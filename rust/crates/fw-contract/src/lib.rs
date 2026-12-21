@@ -4,12 +4,18 @@
 
 pub mod delegation_contract;
 pub mod dispatch;
+pub mod hook_health;
+pub mod mailbox;
+pub mod token_efficiency;
 pub mod operations;
 pub mod pairing;
 pub mod payload;
 pub mod project_memory;
 pub mod settings;
 pub mod thread_api;
+pub mod thread_bookmark;
+pub mod thread_lifecycle;
+pub mod thread_profile;
 pub mod tool_profile;
 pub mod turn_events;
 pub mod turn_settlement;
@@ -191,6 +197,9 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/delegates/{id}", Internal, "Read one delegated task", true),
     route("GET", "/v1/events/stream", Internal, "Stream daemon events over SSE", true),
     route("GET", "/v1/wake/inbox", Internal, "Read wake events", true),
+    route("GET", mailbox::MESSAGES, Internal, "Poll mailbox message envelopes for a recipient", true),
+    route("POST", mailbox::MESSAGES, Internal, "Send a mailbox message envelope", true),
+    route("POST", mailbox::MESSAGE_ACK, Internal, "Acknowledge a mailbox message envelope", true),
     route("GET", "/v1/telemetry/resources", Operator, "Read resource telemetry", true),
     route("GET", "/v1/token-economics", Operator, "Read token economics", true),
     route("GET", "/v1/prs", Operator, "List watched pull requests", true),
@@ -233,6 +242,11 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", "/v1/providers/test", Operator, "Run a provider readiness probe", true),
     route("POST", "/v1/diagnostics/export", Operator, "Export a redacted diagnostics archive", true),
     route("POST", "/v1/hook-modules/toggle", Operator, "Toggle a hook guard module", true),
+    route("GET", "/v1/token-efficiency/status", Operator, "Inspect provider token settings", true),
+    route("POST", "/v1/token-efficiency/apply", Operator, "Preview or apply token settings", true),
+    route("POST", "/v1/token-efficiency/rollback", Operator, "Restore provider settings", true),
+    route("GET", "/v1/hooks/health", Operator, "Report per-client hook target health", true),
+    route("POST", "/v1/hooks/repair", Operator, "Preview or apply hook target repair from a local session", true),
     route("GET", "/v1/local-llm/status", Ui, "Read local LLM runtime status", true),
     route("POST", "/v1/local-llm/start", Operator, "Start the local LLM runtime", true),
     route("POST", "/v1/local-llm/stop", Operator, "Stop the local LLM runtime", true),
@@ -242,6 +256,14 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/rag/engine", Ui, "Read the active search engine and choices", true),
     route("POST", "/v1/rag/engine", Operator, "Select the search engine", true),
     route("POST", "/v1/prompt", Ui, "Send a prompt", true),
+    route("GET", thread_profile::PROFILE, Ui, "Read thread settings, effective policy and runtime", true),
+    route("PATCH", thread_profile::PROFILE, Ui, "Merge thread settings. Null restores inheritance", true),
+    route("GET", thread_profile::HEALTH, Ui, "Read thread lifecycle health", true),
+    route("GET", thread_bookmark::BOOKMARK, Ui, "Read the latest verified thread bookmark, markdown mirror and restore state", true),
+    route("POST", thread_bookmark::BOOKMARK, Ui, "Save and verify a dual JSON and Markdown thread bookmark", true),
+    route("POST", thread_lifecycle::EVALUATE, Ui, "Evaluate a thread lifecycle observation without committing an action", true),
+    route("POST", thread_bookmark::RESTORE, Ui, "Return a verified bookmark restore bundle and record restore state", true),
+    route(POST, thread_api::CLEAR, Ui, "Clear a native thread with a handoff summary", true),
     route("GET", "/v1/threads/{id}", Ui, "Read a thread page, preview one message or export the full thread", true),
     route(POST, thread_api::INTERRUPT, Ui, "Request interruption of the current or specified active prompt", true),
     route(POST, thread_api::MESSAGES, Ui, "Append a message and return the thread or a receipt", true),

@@ -71,6 +71,48 @@ final class ConnectionStateDecider {
         }
     }
 
+    static boolean transportFailure(int code) {
+        return code == ERROR_HOST_LOOKUP || code == ERROR_CONNECT || code == ERROR_IO
+                || code == ERROR_TIMEOUT;
+    }
+
+    private volatile long probeGeneration;
+
+    boolean isCurrentProbe(long generation) {
+        return generation == probeGeneration;
+    }
+
+    // UI thread only. A health response does not prove the page can load.
+    private final java.util.List<String> failedOrigins = new java.util.ArrayList<>();
+
+    boolean canFailOverTo(String candidate) {
+        return failedOrigins.size() < ServerHistory.MAX_RECENT_URLS
+                && failedOrigins.stream().noneMatch(url -> ApkUpdateVerifier.isSameOrigin(url, candidate));
+    }
+
+    void recordFailover(String departed) {
+        if (canFailOverTo(departed)) failedOrigins.add(departed);
+    }
+
+    private boolean probing;
+
+    long beginProbe() {
+        if (probing) return -1;
+        probing = true;
+        return ++probeGeneration;
+    }
+
+    void cancelProbe() {
+        probeGeneration++;
+        probing = false;
+    }
+
+    boolean finishProbe(long generation) {
+        if (!probing || !isCurrentProbe(generation)) return false;
+        probing = false;
+        return true;
+    }
+
     private boolean waitingForNetwork;
 
     boolean takeNetworkRetry(boolean transportAllowed) {
@@ -80,6 +122,7 @@ final class ConnectionStateDecider {
     }
 
     long onNavigationStarted() {
+        cancelProbe();
         waitingForNetwork = false;
         return ++currentNavigationId;
     }
@@ -109,6 +152,7 @@ final class ConnectionStateDecider {
         boolean clearOverlay = navigationId == currentNavigationId && navigationId > failedNavigationId
                 && transportAllowed && ApkUpdateVerifier.isSameOrigin(server, startedUrl)
                 && ApkUpdateVerifier.isSameOrigin(server, url) && url.equals(currentUrl);
+        if (clearOverlay) failedOrigins.clear();
         return new PageFinish(PhoneSettingsBridge.isAllowed(server, url, currentUrl, transportAllowed),
                 BubblePage.isDocument(server, url), clearOverlay);
     }

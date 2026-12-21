@@ -7,7 +7,6 @@ import android.app.PictureInPictureParams;
 import android.Manifest;
 import android.content.pm.PackageManager;
 import android.content.ActivityNotFoundException;
-import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -28,7 +27,6 @@ import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.provider.MediaStore;
 import android.provider.Settings;
 import android.speech.RecognizerIntent;
 import android.text.InputType;
@@ -79,6 +77,9 @@ public final class MainActivity extends Activity {
     private static final String PREFS = "fw_app_prefs";
     private static final String KEY_URL = "server_url";
     private static final String KEY_PREVIOUS = "previous_server_url";
+    private static final String KEY_PRIMARY = "failover_primary";
+    private static final int HEALTH_TIMEOUT_MS = 3000;
+    private static final int HEALTH_INTERVAL_MS = 15000;
     private static final String KEY_RECENT = "recent_server_urls";
     private static final String PREF_PIP_ENABLED = "pip_enabled";
     private static final boolean DEFAULT_PIP_ENABLED = false;
@@ -132,6 +133,7 @@ public final class MainActivity extends Activity {
     private volatile boolean updating = false;
 
     private WebView webView;
+    private android.window.OnBackInvokedCallback backInvokedCallback;
     private ValueCallback<Uri[]> pendingFileChooserCallback;
     private PermissionRequest pendingAudioPermissionRequest;
     private boolean voiceRecognitionInFlight;
@@ -139,6 +141,17 @@ public final class MainActivity extends Activity {
     private boolean pendingBubbleSettings;
     private View errorOverlay;
     private TextView errorTitle;
+    private LinearLayout failoverBanner;
+    private TextView failoverLabel;
+    private final java.util.concurrent.ExecutorService healthWorker =
+            Executors.newSingleThreadExecutor(task -> new Thread(task, "orbis-health"));
+    private final Handler healthHandler = new Handler(Looper.getMainLooper());
+    private final Runnable healthTick = new Runnable() {
+        @Override public void run() {
+            probeServers(false, false);
+            healthHandler.postDelayed(this, HEALTH_INTERVAL_MS);
+        }
+    };
     private View progress;
     private long lastBackMs = -1;
     private ConnectivityManager connectivity;
@@ -161,8 +174,9 @@ public final class MainActivity extends Activity {
             getWindow().setNavigationBarContrastEnforced(false);
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            backInvokedCallback = this::onBackPressed;
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
-                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::onBackPressed);
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, backInvokedCallback);
         }
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -184,9 +198,33 @@ public final class MainActivity extends Activity {
         webView = new WebView(this);
         webView.setBackgroundColor(CANVAS_BG_COLOR);
         configureWebView(webView);
-        root.addView(webView, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT));
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        failoverBanner = new LinearLayout(this);
+        failoverBanner.setBackgroundColor(CARD_BG_COLOR);
+        failoverBanner.setGravity(Gravity.CENTER_VERTICAL);
+        failoverLabel = cardText("", BODY_TEXT_SP, ACCENT);
+        failoverLabel.setMinHeight(dp(ACTION_MIN_HEIGHT_DP));
+        failoverLabel.setGravity(Gravity.CENTER);
+        failoverLabel.setOnClickListener(v -> probeServers(true, false));
+        failoverBanner.addView(failoverLabel, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        android.widget.Button dismiss = new android.widget.Button(this);
+        dismiss.setText("× Dismiss");
+        dismiss.setContentDescription("Dismiss and stay on this server");
+        dismiss.setMinHeight(dp(ACTION_MIN_HEIGHT_DP));
+        dismiss.setOnClickListener(v -> {
+            connectionState.cancelProbe();
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().remove(KEY_PRIMARY).apply();
+            showFailoverBanner();
+        });
+        failoverBanner.addView(dismiss);
+        content.addView(failoverBanner, LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        content.addView(webView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+        root.addView(content);
+        showFailoverBanner();
 
         errorOverlay = buildErrorOverlay();
         errorOverlay.setVisibility(View.GONE);
@@ -263,6 +301,7 @@ public final class MainActivity extends Activity {
 
     private void configureWebView(WebView view) {
         WebSettings settings = view.getSettings();
+        settings.setUserAgentString(settings.getUserAgentString() + " OrbisNativeFailover");
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
@@ -289,6 +328,15 @@ public final class MainActivity extends Activity {
 
             @Override
             public boolean onJsPrompt(WebView web, String url, String message, String value, JsPromptResult result) {
+                if ("FleetWatchAndroid.failover".equals(message)) {
+                    String saved = savedUrl(MainActivity.this);
+                    boolean allowed = !isFinishing() && !isDestroyed() && web == webView
+                            && PhoneSettingsBridge.isAllowed(saved, url, web.getUrl(),
+                                    !isCleartextUrl(saved) || hasActiveVpnTransport(MainActivity.this));
+                    result.confirm(Boolean.toString(allowed));
+                    if (allowed) probeServers(false, "drain".equals(value));
+                    return true;
+                }
                 if (message != null && message.startsWith(PhoneSettingsBridge.PREFIX)) {
                     runOnUiThread(() -> {
                         String server = savedUrl(MainActivity.this);
@@ -348,7 +396,7 @@ public final class MainActivity extends Activity {
                 }
                 pendingFileChooserCallback = filePathCallback;
 
-                if (launchFileChooser(fileChooserParams)) {
+                if (FileChooserHelper.launch(MainActivity.this, fileChooserParams, REQUEST_FILE_CHOOSER)) {
                     return true;
                 }
                 pendingFileChooserCallback.onReceiveValue(null);
@@ -435,7 +483,7 @@ public final class MainActivity extends Activity {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && page.attachBubbles) {
                     BubbleWebView.attach(v, server, null, null);
                 }
-                if (page.clearOverlay) {
+                if (page.clearOverlay && webView != null) {
                     webView.setVisibility(View.VISIBLE);
                     errorOverlay.setVisibility(View.GONE);
                 }
@@ -445,6 +493,11 @@ public final class MainActivity extends Activity {
             public void onReceivedError(WebView v, WebResourceRequest request, WebResourceError error) {
                 if (request != null && request.isForMainFrame()) {
                     if (certificateFailure) return;
+                    if (error != null && ConnectionStateDecider.transportFailure(error.getErrorCode())
+                            && ApkUpdateVerifier.isSameOrigin(
+                                    savedUrl(MainActivity.this), request.getUrl().toString())) {
+                        probeServers(false, false);
+                    }
                     showOfflineError(error != null ? error.getErrorCode() : 0, false,
                             request.getUrl(), error != null ? error.getDescription() : "Connection failed");
                 }
@@ -454,6 +507,8 @@ public final class MainActivity extends Activity {
             public void onReceivedHttpError(WebView v, WebResourceRequest request, WebResourceResponse response) {
                 if (!request.isForMainFrame()) return;
                 int status = response.getStatusCode();
+                if (status >= 500 && ApkUpdateVerifier.isSameOrigin(
+                        savedUrl(MainActivity.this), request.getUrl().toString())) probeServers(false, false);
                 if (status >= HttpURLConnection.HTTP_BAD_REQUEST) {
                     showOfflineError(ConnectionStateDecider.ERROR_CONNECT, false,
                             request.getUrl(), "HTTP " + status);
@@ -468,6 +523,7 @@ public final class MainActivity extends Activity {
                     return;
                 }
                 certificateFailure = true;
+                connectionState.cancelProbe();
                 showOfflineError(ConnectionStateDecider.ERROR_FAILED_SSL_HANDSHAKE, true);
             }
         });
@@ -545,7 +601,9 @@ public final class MainActivity extends Activity {
             this::reloadPage, this::triggerApkUpdate,
             this::getPageBubblesEnabled, this::setPageBubblesEnabled,
             this::isVoiceInputAvailable, this::startVoiceInput,
-            () -> webView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK),
+            () -> {
+                if (webView != null) webView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            },
             new PhoneSettingsBridge.MessageSettings() {
                 public boolean enabled() { return messageBubblesEnabled(MainActivity.this); }
                 public void setEnabled(boolean enabled) { setMessageBubblesEnabled(enabled); }
@@ -1223,7 +1281,7 @@ public final class MainActivity extends Activity {
         connectionState.onMainFrameFailure(currentNavigationId, decision.action);
         progress.animate().cancel();
         progress.setVisibility(View.GONE);
-        webView.setVisibility(View.INVISIBLE);
+        if (webView != null) webView.setVisibility(View.INVISIBLE);
         errorAction.setEnabled(true);
         errorAction.setAlpha(1f);
         errorAction.setText("Retry");
@@ -1278,7 +1336,99 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private String primaryServer() {
+        String url = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_PRIMARY, "");
+        return isValidUrl(url) ? url : "";
+    }
+
+    private void showFailoverBanner() {
+        String primary = primaryServer();
+        failoverBanner.setVisibility(primary.isEmpty() ? View.GONE : View.VISIBLE);
+        if (primary.isEmpty()) return;
+        failoverLabel.setText("Switched to " + Uri.parse(savedUrl(this)).getAuthority()
+                + "   Switch back to " + Uri.parse(primary).getAuthority());
+    }
+
+    private boolean transportAllowed(String url) {
+        return !isCleartextUrl(url) || hasActiveVpnTransport(this);
+    }
+
+    private boolean healthy(String url) throws IOException {
+        if (!transportAllowed(url)) return false;
+        URL endpoint = URI.create(url).resolve("/v1/health").toURL();
+        HttpURLConnection request = (HttpURLConnection) endpoint.openConnection();
+        try {
+            request.setInstanceFollowRedirects(false);
+            request.setConnectTimeout(HEALTH_TIMEOUT_MS);
+            request.setReadTimeout(HEALTH_TIMEOUT_MS);
+            request.setUseCaches(false);
+            int code = request.getResponseCode();
+            if (code == HttpURLConnection.HTTP_UNAUTHORIZED || code == HttpURLConnection.HTTP_FORBIDDEN) {
+                throw new SecurityException("Health check requires authorization");
+            }
+            return code == HttpURLConnection.HTTP_OK;
+        } finally {
+            request.disconnect();
+        }
+    }
+
+    private boolean reachablePeer(String url) {
+        try {
+            return healthy(url);
+        } catch (IOException | RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    private void probeServers(boolean switchBack, boolean disconnected) {
+        ServerHistory history = serverHistory();
+        String primary = primaryServer();
+        if (history.current.isEmpty() || isDestroyed() || isFinishing()
+                || (switchBack ? primary.isEmpty() : certificateFailure || history.recent.isEmpty())) return;
+        if (!switchBack) {
+            history.recent.removeIf(url -> !connectionState.canFailOverTo(url));
+            if (history.recent.isEmpty()) return;
+        }
+        if (switchBack || disconnected) connectionState.cancelProbe();
+        long generation = connectionState.beginProbe();
+        if (generation < 0) return;
+        healthWorker.execute(() -> {
+            if (!connectionState.isCurrentProbe(generation)) return;
+            String target = "";
+            if (switchBack) {
+                if (reachablePeer(primary)) target = primary;
+            } else if (disconnected || primaryOffline(history.current)) {
+                target = history.firstHealthy(url ->
+                        connectionState.isCurrentProbe(generation) && reachablePeer(url));
+            }
+            String selected = target;
+            runOnUiThread(() -> {
+                if (!connectionState.finishProbe(generation) || isFinishing() || isDestroyed()
+                        || !history.current.equals(savedUrl(this))) return;
+                if (selected.isEmpty() || !transportAllowed(selected)) {
+                    if (switchBack) Toast.makeText(this, "Primary still offline", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (!switchBack) connectionState.recordFailover(history.current);
+                String original = primary.isEmpty() ? history.current : primary;
+                persistServer(selected, ApkUpdateVerifier.isSameOrigin(original, selected) ? "" : original);
+                loadSavedUrl();
+            });
+        });
+    }
+
+    private boolean primaryOffline(String server) {
+        try {
+            return !healthy(server);
+        } catch (javax.net.ssl.SSLException | RuntimeException unsafe) {
+            return false;
+        } catch (IOException offline) {
+            return true;
+        }
+    }
+
     private void loadSavedUrl() {
+        connectionState.cancelProbe();
         String saved = savedUrl(this);
         if (saved.isEmpty()) {
             showOfflineError(0, false);
@@ -1296,7 +1446,7 @@ public final class MainActivity extends Activity {
             errorAction.setEnabled(false);
             errorAction.setAlpha(DISABLED_ACTION_ALPHA);
         }
-        webView.loadUrl(saved);
+        if (webView != null) webView.loadUrl(saved);
     }
 
     static String savedUrl(Context context) {
@@ -1334,6 +1484,11 @@ public final class MainActivity extends Activity {
     }
 
     private void persistServer(String candidate) {
+        persistServer(candidate, "");
+    }
+
+    private void persistServer(String candidate, String primary) {
+        connectionState.cancelProbe();
         ServerHistory history = serverHistory().switchTo(candidate);
         if (messageBubblesEnabled(this) && !history.current.equals(savedUrl(this))) {
             MessageBubbles.clear(this);
@@ -1342,7 +1497,9 @@ public final class MainActivity extends Activity {
                 .putString(KEY_URL, history.current)
                 .putString(KEY_PREVIOUS, history.previous())
                 .putString(KEY_RECENT, history.encode())
+                .putString(KEY_PRIMARY, primary)
                 .apply();
+        showFailoverBanner();
     }
 
     private void showUrlDialog() {
@@ -1391,7 +1548,7 @@ public final class MainActivity extends Activity {
             ValueCallback<Uri[]> callback = pendingFileChooserCallback;
             pendingFileChooserCallback = null;
             if (callback != null) {
-                callback.onReceiveValue(extractChooserUris(resultCode, data));
+                callback.onReceiveValue(FileChooserHelper.extractUris(resultCode, data));
             }
             return;
         }
@@ -1435,6 +1592,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        if (webView != null) webView.onResume();
         connectivity = getSystemService(ConnectivityManager.class);
         if (connectivity != null) {
             try {
@@ -1449,18 +1607,21 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        healthHandler.post(healthTick);
         updatePictureInPictureParams();
     }
 
     @Override
     protected void onPause() {
         lastBackMs = -1;
-        COOKIE_WRITES.execute(CookieManager.getInstance()::flush);
+        healthHandler.removeCallbacks(healthTick);
+        connectionState.cancelProbe();
         super.onPause();
     }
 
     @Override
     protected void onStop() {
+        if (webView != null) webView.onPause();
         if (connectivity != null) {
             connectivity.unregisterNetworkCallback(networkCallback);
             networkCallback = null;
@@ -1472,119 +1633,25 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        connectionState.cancelProbe();
+        healthHandler.removeCallbacks(healthTick);
+        healthWorker.shutdownNow();
         clearPendingAudioPermissionRequest();
         voiceRecognitionInFlight = false;
         if (pendingFileChooserCallback != null) {
             pendingFileChooserCallback.onReceiveValue(null);
             pendingFileChooserCallback = null;
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backInvokedCallback != null) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backInvokedCallback);
+            backInvokedCallback = null;
+        }
+        if (progress != null) {
+            progress.animate().cancel();
+        }
+        WebViewLifecycle.destroy(webView);
+        webView = null;
         super.onDestroy();
-    }
-
-    private static final String ACTION_PICK_IMAGES = "android.provider.action.PICK_IMAGES";
-    private static final String EXTRA_PICK_IMAGES_MAX = "android.provider.extra.PICK_IMAGES_MAX";
-    private static final int PHOTO_PICKER_MAX_ITEMS = 10;
-
-    private static boolean isImageOnlyChooser(WebChromeClient.FileChooserParams params) {
-        if (params == null) {
-            return false;
-        }
-        String[] accept = params.getAcceptTypes();
-        if (accept == null || accept.length == 0) {
-            return false;
-        }
-        boolean hasImage = false;
-        boolean hasNonImage = false;
-        for (String raw : accept) {
-            if (raw == null) {
-                continue;
-            }
-            String trimmed = raw.trim();
-            if (trimmed.isEmpty()) {
-                continue;
-            }
-            if (trimmed.startsWith("image/")) {
-                hasImage = true;
-            } else {
-                hasNonImage = true;
-            }
-        }
-        return hasImage && !hasNonImage;
-    }
-
-    private boolean launchFileChooser(WebChromeClient.FileChooserParams params) {
-        boolean allowMultiple = params == null
-            || params.getMode() == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE;
-        boolean imageOnly = isImageOnlyChooser(params);
-        if (imageOnly) {
-            // Prefer Android's native Photo Picker (same photo library sheet used by T3 / Chrome).
-            Intent photoPicker = new Intent(ACTION_PICK_IMAGES);
-            photoPicker.setType("image/*");
-            if (allowMultiple) {
-                photoPicker.putExtra(EXTRA_PICK_IMAGES_MAX, PHOTO_PICKER_MAX_ITEMS);
-            }
-            try {
-                startActivityForResult(photoPicker, REQUEST_FILE_CHOOSER);
-                return true;
-            } catch (ActivityNotFoundException ignored) {
-                // Fall back to system gallery picker on older Android builds without Photo Picker.
-            }
-
-            Intent galleryPicker = new Intent(
-                Intent.ACTION_PICK,
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-            );
-            galleryPicker.setType("image/*");
-            if (allowMultiple) {
-                galleryPicker.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-            }
-            try {
-                startActivityForResult(galleryPicker, REQUEST_FILE_CHOOSER);
-                return true;
-            } catch (ActivityNotFoundException ignored) {
-                // Fall back to ACTION_OPEN_DOCUMENT below.
-            }
-        }
-
-        Intent docIntent = buildFileChooserIntent(params);
-        try {
-            startActivityForResult(docIntent, REQUEST_FILE_CHOOSER);
-            return true;
-        } catch (ActivityNotFoundException ignored) {
-            return false;
-        }
-    }
-
-    private static Intent buildFileChooserIntent(WebChromeClient.FileChooserParams params) {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        boolean allowMultiple = params == null
-            || params.getMode() == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE;
-        intent.setType(isImageOnlyChooser(params) ? "image/*" : "*/*");
-        if (allowMultiple) {
-            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-        }
-        return intent;
-    }
-
-    private static Uri[] extractChooserUris(int resultCode, Intent data) {
-        if (resultCode != Activity.RESULT_OK || data == null) {
-            return null;
-        }
-        ClipData clip = data.getClipData();
-        if (clip != null && clip.getItemCount() > 0) {
-            int count = clip.getItemCount();
-            java.util.ArrayList<Uri> uris = new java.util.ArrayList<>(count);
-            for (int i = 0; i < count; i++) {
-                Uri u = clip.getItemAt(i).getUri();
-                if (u != null) {
-                    uris.add(u);
-                }
-            }
-            return uris.isEmpty() ? null : uris.toArray(new Uri[0]);
-        }
-        Uri single = data.getData();
-        return single != null ? new Uri[] { single } : null;
     }
 
     @Override

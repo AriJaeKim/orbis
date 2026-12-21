@@ -6,6 +6,8 @@ use super::*;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromptRequest {
+    #[serde(default)]
+    pub target_node: Option<String>,
     #[serde(default, rename = "async")]
     pub asynchronous: bool,
     #[serde(default, deserialize_with = "crate::http::client_request_id")]
@@ -71,6 +73,44 @@ pub struct PromptRequest {
     pub max_agents: Option<String>,
 }
 
+/// A mode alone cannot grant blanket tool permission. Internal and scheduled
+/// requests default to ordinary provider checks, even in accept-edits mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgyPromptMode {
+    pub(crate) mode: crate::runner::AgyMode,
+    pub(crate) skip_permissions: bool,
+    pub(super) thread_full_access: bool,
+}
+
+impl AgyPromptMode {
+    pub(crate) fn resolve(
+        requested: Option<&str>,
+        read_only: bool,
+        ceiling: Option<RuntimeMode>,
+        allow_skip: bool,
+    ) -> Self {
+        use crate::runner::AgyMode;
+        let mode = AgyMode::resolve(requested, read_only, ceiling);
+        Self {
+            mode,
+            skip_permissions: allow_skip
+                && mode != AgyMode::Plan
+                && ceiling == Some(RuntimeMode::FullAccess),
+            thread_full_access: false,
+        }
+    }
+
+    /// Re-reading managed policy at launch may narrow but never widen admission.
+    pub(super) fn clamp(self, ceiling: Option<RuntimeMode>) -> Self {
+        // A missing managed limit can only preserve an explicit thread grant.
+        let ceiling = ceiling.or(self.thread_full_access.then_some(RuntimeMode::FullAccess));
+        Self {
+            thread_full_access: self.thread_full_access,
+            ..Self::resolve(Some(self.mode.as_str()), false, ceiling, self.skip_permissions)
+        }
+    }
+}
+
 /// Validated, provider-resolved prompt request passed to [`PromptExecutor`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedPromptRequest {
@@ -84,6 +124,8 @@ pub struct ResolvedPromptRequest {
     pub prompt_id: Option<String>,
     /// Validated non-default Claude permission mode; `None` adds no CLI flag.
     pub permission_mode: Option<ClaudePermissionMode>,
+    /// Kept across provider fallbacks, independent of Claude's permission flags.
+    pub agy_mode: AgyPromptMode,
 }
 
 /// Result returned by a [`PromptExecutor`] implementation.
@@ -140,6 +182,7 @@ impl std::error::Error for PromptError {}
 /// Fixed, prompt-free text for retry trace events (never raw provider stderr).
 pub(super) fn retry_trace_detail(err: &PromptError) -> String {
     match err {
+        PromptError::InvalidInput(msg) if msg == "protected_context_too_large" => msg.clone(),
         PromptError::InvalidInput(msg) if msg == "prompt_interrupted" => {
             "prompt_interrupted: The prompt was interrupted.".to_owned()
         }
@@ -149,6 +192,9 @@ pub(super) fn retry_trace_detail(err: &PromptError) -> String {
                 && let Some(msg) = exit.actionable_message()
             {
                 return format!("cli_failed: {msg}");
+            }
+            if cli_runner_io::known_agy_status(raw) {
+                return raw.clone();
             }
             let f = BackendFailure::classify(raw);
             format!("{}: {}", f.reason(), f.message())
@@ -179,6 +225,8 @@ impl PromptError {
     }
 }
 
+pub(super) const AGY_NEEDS_PERMISSION: &str = "agy_status_needs_permission";
+
 /// Stable, user-safe classification of a [`PromptError::Backend`] message.
 ///
 /// Backend messages can carry redacted provider stderr, so the HTTP layer never echoes them.
@@ -198,6 +246,8 @@ pub(super) enum BackendFailure {
     CliError,
     /// The cloud CLI produced more output than the daemon accepts.
     OutputTooLarge,
+    /// A headless tool call needed interactive approval.
+    AgyNeedsPermission,
     /// The Antigravity CLI returned malformed JSON or an error status.
     AgyError,
     /// The local model returned an error.
@@ -223,6 +273,7 @@ impl BackendFailure {
             "missing content in harness response" => Self::HarnessResponse,
             m if m.starts_with("cli_failed") => Self::CliFailed,
             m if m.starts_with("cli_status_") || m.starts_with("cli_error") => Self::CliError,
+            AGY_NEEDS_PERMISSION => Self::AgyNeedsPermission,
             m if m.starts_with("agy_") => Self::AgyError,
             m if m.starts_with("invalid harness response") => Self::HarnessResponse,
             _ => Self::Unknown,
@@ -237,6 +288,7 @@ impl BackendFailure {
             Self::CliIo => "cli_io_error",
             Self::CliError => "cli_error",
             Self::OutputTooLarge => "output_too_large",
+            Self::AgyNeedsPermission => AGY_NEEDS_PERMISSION,
             Self::AgyError => "agy_error",
             Self::LocalModel => "local_model_error",
             Self::HarnessResponse => "harness_bad_response",
@@ -262,6 +314,9 @@ impl BackendFailure {
                 "The provider reported an error for this prompt. Try again or pick another model."
             }
             Self::OutputTooLarge => "The reply was too large to return. Ask for a shorter answer.",
+            Self::AgyNeedsPermission => {
+                "Antigravity blocked a tool because it could not ask for permission in this session. Try again in an interactive session."
+            }
             Self::AgyError => {
                 "The Antigravity provider returned an error. Try again or pick another model."
             }
@@ -294,6 +349,9 @@ pub(super) fn prompt_backend_error_response(raw: &str) -> Response {
     let mut error = json!({
         "code": "prompt_backend_error", "reason": failure.reason(), "message": failure.message(),
     });
+    if cli_runner_io::known_agy_status(raw) {
+        error["detail"] = json!(raw);
+    }
     if matches!(failure, BackendFailure::CliFailed)
         && let Some((_, detail)) = raw.strip_suffix(')').and_then(|s| s.rsplit_once(", "))
         && is_cli_failure_detail(detail)
@@ -327,6 +385,7 @@ pub(crate) fn is_backend_failure_reason(reason: &str) -> bool {
         CliIo,
         CliError,
         OutputTooLarge,
+        AgyNeedsPermission,
         AgyError,
         LocalModel,
         HarnessResponse,
@@ -351,6 +410,16 @@ pub(crate) fn is_cli_failure_detail(detail: &str) -> bool {
 
 /// Injectable backend that executes validated prompts for `POST /v1/prompt`.
 pub trait PromptExecutor: Send + Sync {
+    /// Concrete target used when an explicit local request omits its model.
+    fn loopback_default(&self, _provider: &str) -> Option<(&str, &str)> {
+        None
+    }
+
+    /// Only argv-based prompt transports need the CLI handoff preflight.
+    fn uses_cli_arguments(&self, _request: &ResolvedPromptRequest, _task_routed: bool) -> bool {
+        false
+    }
+
     /// Apply once before policy evaluation so retries use the same rule snapshot.
     fn append_project_rules(&self, _project: Option<&str>, _prompt: &mut String) {}
 

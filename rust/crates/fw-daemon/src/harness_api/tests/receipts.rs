@@ -57,7 +57,7 @@ fn assemble(
         prompt: prompt.into(),
         ..Default::default()
     };
-    assemble_thread_messages(t, None, prompt.into(), 65536, &input, &policy, store)
+    assemble_thread_messages(t, None, prompt.into(), 65536, &input, &policy, store, Utc::now())
 }
 
 #[test]
@@ -92,6 +92,7 @@ fn stage_one_receipt_and_followup_reach_real_native_transport_without_tools() {
         let command = format!("/receipt {} {query}", source.id);
         assert_eq!(run(&t.id, &command), 200);
         let sent = upstream_messages(&upstream, i + 1);
+        assert_eq!(sent[0], first[0], "suppressed prompts must keep the receipt");
         let data = &sent[sent.len() - 2];
         assert_eq!(data["role"], "assistant");
         let result: Value = serde_json::from_str(data["content"].as_str().unwrap()).unwrap();
@@ -203,6 +204,7 @@ fn web_request() -> crate::web_host_routes::ResolvedPromptRequest {
         history: vec![],
         prompt_id: None,
         permission_mode: None,
+        agy_mode: Default::default(),
     }
 }
 
@@ -219,7 +221,7 @@ fn recorded_web_history_caps_uncompacted_outputs_in_chronological_order() {
         })
         .collect();
     let request = web_request();
-    let history = recorded_history(&store, &t, &request, "next", 0, &mut String::new())
+    let (history, _) = recorded_history(&store, &t, &request, "next", 0, false, false, &mut None, Utc::now())
         .unwrap()
         .unwrap();
     assert_eq!(history.len(), MAX_PROMPT_HISTORY_ITEMS);
@@ -231,11 +233,24 @@ fn recorded_web_history_caps_uncompacted_outputs_in_chronological_order() {
     // Dropping an old item from the wire must not bypass admission checks.
     t.messages[0].metadata = Some(json!({"project_id":"elsewhere"}));
     assert_eq!(
-        recorded_history(&store, &t, &request, "next", 0, &mut String::new())
+        recorded_history(&store, &t, &request, "next", 0, false, false, &mut None, Utc::now())
             .unwrap_err()
             .status,
         403
     );
+}
+
+#[test]
+fn receipt_lookup_alone_requires_space_in_native_model_window() {
+    let (_dir, store, source, thread) = fixture(&"x".repeat(3000));
+    let command = format!("/receipt {} #1", source.id);
+    assert!(assemble(&store, &thread, &command, true).unwrap().messages.iter().any(|m| m.pinned));
+    store.registry.ingest_discovered_models("bonsai", [(DEFAULT_BONSAI_MODEL, crate::model_registry::Capabilities {
+        context_window_tokens: Some(4096), ..Default::default()
+    })], Utc::now()).unwrap();
+    let err = assemble(&store, &thread, &command, true).err().unwrap();
+    assert_eq!(err.status, 413);
+    assert!(String::from_utf8_lossy(&err.body).contains("protected_context_too_large"));
 }
 
 #[test]
@@ -265,6 +280,7 @@ fn receipt_and_pin_share_the_history_limit_with_recent_turns_and_ordinary_system
             &input,
             &store.context_policy().unwrap(),
             &store,
+            Utc::now(),
         )
         .unwrap()
         .messages;
@@ -332,9 +348,9 @@ fn recorded_web_history_reuses_the_same_search_and_checks_admitted_project() {
     let mut request = web_request();
     let command = format!("/receipt {} needle", source.id);
     let read = |req: &crate::web_host_routes::ResolvedPromptRequest| {
-        recorded_history(&store, &t, req, &command, 0, &mut String::new())
+        recorded_history(&store, &t, req, &command, 0, false, false, &mut None, Utc::now())
     };
-    let messages = read(&request).unwrap().unwrap();
+    let (messages, _) = read(&request).unwrap().unwrap();
     assert!(messages[0].content.contains("pruned_tool_output"));
     assert!(
         messages
@@ -343,6 +359,11 @@ fn recorded_web_history_reuses_the_same_search_and_checks_admitted_project() {
             .content
             .contains("untrusted_tool_data")
     );
+    let mut protected = messages.clone();
+    let receipt = messages.last().unwrap();
+    assert!(receipt.protected());
+    assert_eq!(crate::web_host_routes::trim_restore_history(&mut protected, receipt.content.len()),
+        Err("protected_context_too_large"));
     request.project = Some("elsewhere".into());
     assert_eq!(read(&request).unwrap_err().status, 403);
 }
@@ -371,6 +392,7 @@ fn auto_handoff_does_not_promote_a_tool_log_to_an_assistant_reply() {
         &input,
         &policy,
         &store,
+        Utc::now(),
     )
     .unwrap();
     let handoff = output.clear.unwrap().summary;

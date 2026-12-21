@@ -53,7 +53,7 @@ fn accepted_images_survive_readback_restart_and_replay_with_original_text() {
     assert_ne!(second, first);
     assert_eq!(meta, &json!({"upload_ids":[first, second]}));
     let staged = crate::attachments_routes::resolve_upload_id(&uploads, second).unwrap();
-    assert_eq!(fs::read(staged).unwrap(), fs::read(old).unwrap());
+    assert_eq!(fs::read(staged).unwrap(), fs::read(&old).unwrap());
     assert_eq!(run_record(root.path())["id"], accepted.id);
 
     drop(cfg);
@@ -65,6 +65,14 @@ fn accepted_images_survive_readback_restart_and_replay_with_original_text() {
     assert_eq!(tail.thread.messages[0], accepted);
     assert_eq!(recent_thread_history(&tail.thread)[0]["content"], text);
     let store = Arc::new(Mutex::new(store));
+    for id in [first, second] {
+        fs::File::options().write(true).open(uploads.join(id)).unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
+    }
+    expire_uploads(&uploads, &store, &[]);
+    for id in [first, second] {
+        assert!(uploads.join(id).is_file(), "metadata-only image removed after restart");
+    }
     let mut restarted = WebHostConfig::new()
         .with_prompt_threads(store.clone())
         .with_prompt_executor(executor.clone())

@@ -28,6 +28,7 @@ fn request() -> ResolvedPromptRequest {
         attachments: Vec::new(),
         prompt_id: Some("test-loopback".into()),
         permission_mode: None,
+        agy_mode: Default::default(),
     }
 }
 
@@ -241,16 +242,26 @@ fn fallback_keeps_one_deadline_and_only_sanitized_failure_telemetry() {
 }
 
 #[test]
-fn rejected_or_interrupted_packets_never_fall_through() {
-    for status in [400, 401, 403, 413, 422] {
-        let fixture = Arc::new(Fixture::default());
-        fixture.push(status, json!({"error":{"message":"private"}}));
-        let err = fixture.executor().execute(&request()).unwrap_err();
-        assert!(matches!(
-            err,
-            PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_)
-        ));
-        assert!(!err.to_string().contains("private"));
+fn only_context_refusals_can_retry_within_a_pool_and_interrupts_stop_dispatch() {
+    for provider in ["local", "qwen4"] {
+        for status in [400, 401, 403, 413, 422] {
+            let fixture = Arc::new(Fixture::default());
+            let attempts = if provider == "local" && status == 413 { 2 } else { 1 };
+            for _ in 0..attempts {
+                fixture.push(status, json!({"error":{"message":"private"}}));
+            }
+            let req = ResolvedPromptRequest { provider: provider.into(), ..request() };
+            let err = fixture.executor().execute(&req).unwrap_err();
+            assert_eq!(fixture.calls.lock().unwrap().len(), attempts);
+            if status == 413 {
+                assert_eq!(err, PromptError::InvalidInput("protected_context_too_large".into()));
+            }
+            assert!(matches!(
+                err,
+                PromptError::InvalidInput(_) | PromptError::ForbiddenModel(_)
+            ));
+            assert!(!err.to_string().contains("private"));
+        }
     }
     let fixture = Arc::new(Fixture {
         cancel_on_call: true,

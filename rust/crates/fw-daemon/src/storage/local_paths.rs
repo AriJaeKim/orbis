@@ -1,6 +1,20 @@
 #![forbid(unsafe_code)]
 
-use std::{fs, io, path::Path};
+use std::{fs, io, path::{Path, PathBuf}};
+
+// Both daemons and hook repair write the same host provider files.
+pub(crate) static PROVIDER_CONFIG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn provider_backup_root(home: &Path) -> PathBuf {
+    home.join(".fleet-watch/backups/token-efficiency")
+}
+
+pub(crate) fn lock_provider_files(home: &Path) -> io::Result<super::FileLock> {
+    verify_local_path(home, false)?;
+    let dir = provider_backup_root(home);
+    super::ensure_dir_no_reparse(&dir)?;
+    super::lock(&dir.join("provider.lock"))?.ok_or_else(|| io::ErrorKind::WouldBlock.into())
+}
 
 #[cfg(windows)]
 const DRIVE_FIXED: u32 = 3;
@@ -120,28 +134,90 @@ fn pin_directory(path: &Path, sharing: u32) -> io::Result<fs::File> {
     Ok(pin)
 }
 
+/// Resolve Windows path spelling only while the parent chain is pinned.
+/// Unix opens each path component relative to the previous descriptor.
+pub(crate) fn open_local_mirror(path: &Path) -> io::Result<fs::File> {
+    #[cfg(windows)]
+    {
+        let parent = path.parent().ok_or_else(|| super::invalid("missing parent"))?;
+        let name = path.file_name().ok_or_else(|| super::invalid("missing file"))?;
+        let _pins = pin_directories(parent)?;
+        open_local_file(&parent.canonicalize()?.join(name))
+    }
+    #[cfg(not(windows))]
+    open_local_file(path)
+}
+
+/// Undo creation of a local mirror without following a replaced ancestor.
+pub(crate) fn remove_local(path: &Path, expected: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| super::invalid("missing parent"))?;
+    #[cfg(unix)]
+    let name = path.file_name().ok_or_else(|| super::invalid("missing file"))?;
+    #[cfg(windows)]
+    let _pins = pin_directories(parent)?;
+    #[cfg(unix)]
+    let dir = crate::unix_dir::open_root(parent)?;
+    let file = open_local_mirror(path)?;
+    if super::read_bounded(file.try_clone()?, expected.len())? != expected {
+        return Err(super::invalid("local file changed before rollback"));
+    }
+    #[cfg(unix)]
+    return crate::unix_dir::unlink(&dir, name, &file);
+    #[cfg(windows)]
+    return fs::remove_file(path);
+    #[cfg(not(any(unix, windows)))]
+    Err(super::invalid("unsupported filesystem"))
+}
+
 pub(crate) fn atomic_private_local(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    atomic_private_local_checked(path, bytes, || Ok(()), &mut false)
+}
+
+/// Validate after staging and before every rename. Publication precedes directory sync.
+pub(crate) fn atomic_private_local_checked(
+    path: &Path,
+    bytes: &[u8],
+    validate: impl FnMut() -> io::Result<()>,
+    published: &mut bool,
+) -> io::Result<()> {
+    *published = false;
     verify_local_path(path, false)?;
     let parent = path.parent().ok_or_else(|| super::invalid("missing parent"))?;
     #[cfg(windows)]
     {
         use std::io::Write;
         use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-        let _pins = pin_directories(parent)?;
-        // Prevent an empty directory from becoming a junction before staging.
-        // MoveFileExW needs write sharing on the parent for the final rename.
-        let guard = pin_directory(parent, FILE_SHARE_READ)?;
         let policy = super::private_file::OwnerOnly::new()?;
+        // Deny directory mutation only until create_new makes the directory
+        // nonempty. Keep the no-delete pins during the write and rename.
+        let mut retries = super::LOCKED_RENAME_RETRIES;
+        let (_pins, guard) = loop {
+            let result = pin_directories(parent).and_then(|pins| {
+                pin_directory(parent, FILE_SHARE_READ).map(|guard| (pins, guard))
+            });
+            match result {
+                Ok(pair) => break pair,
+                Err(e) if retries > 0 && e.raw_os_error() == Some(super::WIN_ERROR_SHARING_VIOLATION) => {
+                    retries -= 1;
+                    std::thread::sleep(std::time::Duration::from_millis(super::LOCKED_RENAME_RETRY_DELAY_MS));
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        if !fw_core::storage::file_path_matches(&guard, &parent.canonicalize()?) {
+            return Err(super::invalid("redirected media parent"));
+        }
         super::replace_with(path, policy.permissions(), Some(&policy), |file| {
-            file.write_all(bytes)?;
             drop(guard);
-            Ok(())
-        })
+            file.write_all(bytes)
+        }, validate)?;
+        *published = true;
+        Ok(())
     }
     #[cfg(unix)]
     {
         let name = path.file_name().ok_or_else(|| super::invalid("missing file"))?;
-        crate::unix_dir::atomic_private(parent, name, bytes)
+        crate::unix_dir::atomic_private_checked(parent, name, bytes, validate, published)
     }
     #[cfg(not(any(unix, windows)))]
     Err(super::invalid("unsupported filesystem"))
@@ -160,6 +236,25 @@ fn media_pins_block_ancestor_and_destination_renames() {
     }
     drop(pins);
     fs::rename(&media, media.with_extension("moved")).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn concurrent_media_publications_keep_every_file() {
+    let temp = super::tests::TempDir::new("media-publish");
+    let gate = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for id in 0..4 {
+            let path = temp.path().join(format!("image-{id}.bin"));
+            let gate = &gate;
+            scope.spawn(move || {
+                gate.wait();
+                let bytes = vec![id; 128 * 1024];
+                atomic_private_local(&path, &bytes).unwrap();
+                assert_eq!(fs::read(path).unwrap(), bytes);
+            });
+        }
+    });
 }
 
 #[cfg(test)]

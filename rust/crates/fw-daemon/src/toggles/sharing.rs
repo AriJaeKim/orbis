@@ -111,6 +111,17 @@ impl FleetSharingConfig {
             })
     }
 
+    /// Failover transfers ownership of both queues. Inherited routing defaults
+    /// alone must never enroll a previously linked machine.
+    pub(crate) fn failover_peer(&self, name: &str, ip: &str) -> bool {
+        let keys = [name, ip];
+        self.effective(&keys, FleetCapability::Services)
+            && self.effective(&keys, FleetCapability::Schedules)
+            && self.peers.iter().any(|(key, p)| {
+                keys.iter().any(|id| id.eq_ignore_ascii_case(key)) && p.schedules == Some(true)
+            })
+    }
+
     /// Validate peer override count and peer keys.
     pub fn validate(&self) -> Result<(), ToggleError> {
         if self.shared_project_ids.len() > 64

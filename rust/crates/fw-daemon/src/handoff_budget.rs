@@ -157,6 +157,18 @@ pub fn handoff_budget(input: &HandoffBudgetInput<'_>) -> u64 {
     handoff_byte_cap(input.token_cap).min(free)
 }
 
+/// Use the same work reserve and attachment allowance before recording and on retry.
+pub(crate) fn restore_budget(window: u64, prompt: &str, prefix_bytes: u64, images: usize) -> usize {
+    handoff_budget(&HandoffBudgetInput {
+        token_cap: DEFAULT_HANDOFF_TOKEN_CAP,
+        user_text: prompt,
+        attachments: &vec![AttachmentKind::Image; images],
+        context_usage: None,
+        native_context_estimate: prefix_bytes,
+        model_context_window: Some(window),
+    }) as usize
+}
+
 /// Keep handed-off command evidence small so it cannot crowd out conversation;
 /// verdicts are at the tail, so the tail is kept.
 pub fn limit_command_output(output: &str) -> String {

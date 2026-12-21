@@ -27,7 +27,7 @@ pub(in crate::web_host_routes) fn scheduled_allowed(
 }
 
 /// Apply the same eligibility mask to initial Auto selection and every retry.
-/// An inherited thread provider may run first, but never retry loopback.
+/// Scheduled Auto runs require tools, including on retries.
 pub(crate) fn auto_providers(
     snap: &Snapshot<'_>,
     assignment: Option<&[String]>,
@@ -66,31 +66,35 @@ pub(crate) fn available(status: &Value, providers: &Value, name: &str, orchestra
     crate::managed::check(name).is_ok() && endpoint_available(status, providers, name, orchestrator)
 }
 
-fn endpoint_available(status: &Value, providers: &Value, name: &str, orchestrator: bool) -> bool {
-    (orchestrator || !endpoint_is_held(status, providers, None, name))
-        && provider_name_aliases(name)
-            .iter()
-            .copied()
-            .chain([name])
-            .all(|key| {
-                let endpoint = &providers[key];
-                let meter = &status["meters"][key];
-                [endpoint, meter].into_iter().all(|entry| {
-                    [
-                        "enabled",
-                        "available",
-                        "installed",
-                        "authenticated",
-                        "login_valid",
-                        "auth_ok",
-                    ]
-                    .iter()
-                    .all(|field| entry[*field] != false)
-                })
+pub(crate) fn endpoint_flags_available(status: &Value, providers: &Value, name: &str) -> bool {
+    provider_name_aliases(name)
+        .iter()
+        .copied()
+        .chain([name])
+        .all(|key| {
+            let endpoint = &providers[key];
+            let meter = &status["meters"][key];
+            [endpoint, meter].into_iter().all(|entry| {
+                [
+                    "enabled",
+                    "available",
+                    "installed",
+                    "authenticated",
+                    "login_valid",
+                    "auth_ok",
+                ]
+                .iter()
+                .all(|field| entry[*field] != false)
             })
+        })
 }
 
-fn cloud_kind(name: &str) -> Option<ProviderKind> {
+fn endpoint_available(status: &Value, providers: &Value, name: &str, orchestrator: bool) -> bool {
+    (orchestrator || !endpoint_is_held(status, providers, None, name))
+        && endpoint_flags_available(status, providers, name)
+}
+
+pub(in crate::web_host_routes) fn cloud_kind(name: &str) -> Option<ProviderKind> {
     SCHEDULE_TOOL_CAPABLE_PROVIDERS
         .into_iter()
         .find(|&kind| provider_aliases(kind).contains(&name))

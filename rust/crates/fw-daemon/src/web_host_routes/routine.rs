@@ -46,6 +46,7 @@ impl PromptTurn<'_> {
         }
         let Self {
             active,
+            restore_reservation,
             durable, log,
             receipt,
             dispatched,
@@ -81,6 +82,7 @@ impl PromptTurn<'_> {
         if let Some((queue, pid, tid)) = steer_carry_over {
             let _ = queue.carry_over(&pid, &tid);
         }
+        drop(restore_reservation);
         drop(active);
     }
 }
@@ -98,9 +100,9 @@ pub(crate) fn assemble(
     let packet = Packet::new(Audience::Orchestrator, project, Some(&store.source), None);
     core.include_packet(store, project, "");
     let mut spent = request.prompt.len().saturating_sub(raw.len());
-    // Reserve every protected system message before selecting optional preferences.
+    // Reserve all protected history before selecting optional preferences.
     for item in &request.history {
-        if item.role == crate::native_harness::ChatRole::System {
+        if item.protected() {
             spent = spent.saturating_add(item.content.len());
         }
     }
@@ -108,10 +110,10 @@ pub(crate) fn assemble(
         .build(core.text(), spent, &[("routine", &prefs)])
         .map_err(|e| error(413, e))?;
     let mut remaining = Audience::Orchestrator.bytes() - spent - core.len() - block.len();
-    // Keep protected system messages. Select only complete turns, newest first.
+    // Keep protected turns. Select only complete turns, newest first.
     request.history.reverse();
     request.history.retain(|item| {
-        if item.role == crate::native_harness::ChatRole::System {
+        if item.protected() {
             return true;
         }
         if item.content.len() > remaining {

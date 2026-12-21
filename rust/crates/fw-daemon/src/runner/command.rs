@@ -97,6 +97,38 @@ fn mcp_tool_profile(mode: PermissionMode) -> &'static str {
     }
 }
 
+/// Antigravity execution mode, independent of automatic provider selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgyMode {
+    Plan,
+    #[default]
+    AcceptEdits,
+    Auto,
+}
+
+impl AgyMode {
+    pub(crate) fn resolve(mode: Option<&str>, read_only: bool, ceiling: Option<RuntimeMode>) -> Self {
+        let mode = mode.unwrap_or_default().trim();
+        if read_only || ["plan", "read_only", "read-only"].iter().any(|m| mode.eq_ignore_ascii_case(m))
+            || RuntimeMode::AutoAcceptEdits.is_above(ceiling)
+        {
+            Self::Plan
+        } else if mode.eq_ignore_ascii_case("auto") && !RuntimeMode::Auto.is_above(ceiling) {
+            Self::Auto
+        } else {
+            Self::AcceptEdits
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::AcceptEdits => "accept-edits",
+            Self::Auto => "auto",
+        }
+    }
+}
+
 impl PermissionMode {
     /// All permission modes ordered from least to most permissive.
     pub const ALL: [Self; 5] = [
@@ -135,7 +167,7 @@ impl PermissionMode {
         self > parent
     }
 
-    pub(super) fn dispatch_modes(self) -> DispatchModes {
+    pub(crate) fn dispatch_modes(self) -> DispatchModes {
         DispatchModes {
             runtime_mode: match self {
                 Self::ReadOnly | Self::Supervised => RuntimeMode::ApprovalRequired,
@@ -332,16 +364,16 @@ pub(super) fn build_command_plan_with_effort(
             let dispatch =
                 ModelFamily::Gemini.render(&packet, effort, request.permission_mode.as_str());
             let agy_mode = match request.permission_mode {
-                PermissionMode::ReadOnly | PermissionMode::Supervised => "plan",
-                PermissionMode::AutoAcceptEdits => "accept-edits",
-                PermissionMode::Auto | PermissionMode::FullAccess => "auto",
+                PermissionMode::ReadOnly | PermissionMode::Supervised => AgyMode::Plan,
+                PermissionMode::AutoAcceptEdits | PermissionMode::FullAccess => AgyMode::AcceptEdits,
+                PermissionMode::Auto => AgyMode::Auto,
             };
             let mut args = vec![
                 "--output-format".into(),
                 "json".into(),
                 "--disable-slash-commands".into(),
                 "--mode".into(),
-                agy_mode.into(),
+                agy_mode.as_str().into(),
                 "--model".into(),
                 request.model.clone(),
             ];

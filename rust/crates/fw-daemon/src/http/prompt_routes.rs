@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// Browser sends include the local legacy UI. A worker can never inherit a pin.
+pub(super) fn interactive_browser(head: &Head<'_>, token: Option<&BearerToken>) -> bool {
+    head.fw_run_id.is_none() && token.is_some_and(|t| t.authorizes_cookie(head.cookie))
+}
+
 /// Only a signed-in browser session can originate automatic preferences.
 /// Private API tokens, legacy UI cookies and worker requests carry no such provenance.
 pub(super) fn user_input(head: &Head<'_>, token: Option<&BearerToken>) -> bool {
@@ -10,8 +15,52 @@ pub(super) fn user_input(head: &Head<'_>, token: Option<&BearerToken>) -> bool {
             && t.authorizes_cookie(head.cookie))
 }
 
+#[test]
+fn recorded_ml_pin_requires_browser_cookie_without_worker_identity() {
+    use crate::web_host_routes::tests::StubPromptExecutor;
+    use sha2::{Digest, Sha256};
+    let mut token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
+    let cookie = token.legacy_browser_cookie();
+    let cookie_header = format!("Cookie: {}={cookie}\r\n", token.session_cookie());
+    for (provider, model) in [("codex", "gpt-6.2-sol"), ("agy", "gemini-helium")] {
+        let root = crate::storage::tests::TempDir::new("browser-ml");
+        let store = crate::threads::ThreadStore::open(root.path()).unwrap();
+        store.create_thread(crate::threads::NewThread {
+            id: Some("chat".into()), title: "Test".into(), provider: provider.into(),
+            model: model.into(), project_id: None,
+        }, Utc::now()).unwrap();
+        let svc = SessionService::without_runner(store);
+        let web = WebHostConfig::new().with_prompt_executor(
+            std::sync::Arc::new(StubPromptExecutor::new("ok")));
+        let snap = Snapshot { status: &json!({}), providers: &json!({
+            "codex":{"enabled":true}, "antigravity":{"enabled":true}
+        }) };
+        let body = json!({"thread_id":"chat","record_in_thread":true,"provider":provider,
+            "model":model,"prompt":"Review Qwen embeddings"}).to_string();
+        for (headers, browser) in [
+            ("Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n".to_owned(), false),
+            (format!("{cookie_header}X-FW-Run-Id: worker\r\n"), false),
+            (cookie_header.clone(), true),
+        ] {
+            let raw = format!("POST /v1/prompt HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len());
+            let head = parse_head(raw.as_bytes()).unwrap();
+            assert_eq!(interactive_browser(&head, Some(&token)), browser);
+            let response = respond(Resource::WebPrompt, &head, &snap, Some(&web), Some(&svc),
+                Some(&token), None, None, None, None, None, None, None, Utc::now(), None, None).unwrap();
+            let value: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(response.status, if browser { 200 } else { 409 }, "{value}");
+            if !browser {
+                assert_eq!(value["error"]["code"], "ml_provider_excluded");
+            }
+        }
+        token.browser = auth::Browser::Session(Sha256::digest(cookie.as_bytes()).into());
+    }
+}
+
 pub(crate) struct PromptDelegation<'a> {
     pub sessions: &'a SessionService,
+    pub balancer: Option<&'a crate::workload_balancer::WorkloadBalancer>,
+    pub telemetry: Option<&'a crate::resource_telemetry::ResourceTelemetry>,
     pub live: Option<&'a crate::live_routes::LiveServices>,
 }
 
@@ -33,17 +82,22 @@ impl PromptDelegation<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn launch(
         &self, input: Value, history: &[crate::native_harness::ChatMessage],
+        prompt_restore: Option<&(String, u64)>,
         prompt_fingerprint: Option<&str>, snap: &Snapshot<'_>, toggles: Option<&ToggleStore>,
         policy: Option<&AutoPolicyStore>, now: DateTime<Utc>,
-    ) -> Result<crate::threads::DelegateRun, Response> {
+    ) -> Result<(crate::threads::DelegateRun, Option<crate::runner::CompletionEvent>), Response> {
         // Use the same parent, policy, resource, permission and capacity gates as POST.
-        let balance = BalanceContext { live: self.live, prompt_history: history, prompt_fingerprint, ..Default::default() };
-        let placement = place_delegate(input.to_string().as_bytes(), self.sessions, snap, toggles, policy, balance, now)?;
-        let DelegatePlacement::Local(response) = placement else {
-            return Err(error(503, "balance_unavailable"));
+        let auto = input["target_node"] == "auto";
+        let balance = BalanceContext {
+            live: self.live, prompt_fingerprint,
+            recorded: RecordedPrompt { history, restore: prompt_restore },
+            authenticated: auto && self.balancer.is_some(), balancer: self.balancer.filter(|_| auto),
+            telemetry: self.telemetry, portable: auto.then_some(crate::toggles::FleetCapability::Services),
+            ..Default::default()
         };
+        let (response, event) = portable::place(&input, self.sessions, snap, toggles, policy, balance, now)?;
         let payload: Value = serde_json::from_slice(&response.body).map_err(|_| error(503, "delegate_receipt_unavailable"))?;
-        serde_json::from_value(payload["delegate"].clone()).map_err(|_| error(503, "delegate_receipt_unavailable"))
+        serde_json::from_value(payload["delegate"].clone()).map(|worker| (worker, event)).map_err(|_| error(503, "delegate_receipt_unavailable"))
     }
 }
 
@@ -63,6 +117,8 @@ pub(super) fn respond(
     ad_hoc: Option<&AdHocStore>,
     feature_requests: Option<&FeatureRequestStore>,
     now: DateTime<Utc>,
+    balancer: Option<&crate::workload_balancer::WorkloadBalancer>,
+    telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
 ) -> Option<Response> {
     Some(match res {
         Resource::WebPrompt => {
@@ -73,6 +129,7 @@ pub(super) fn respond(
                     .with_prompt_wake_inbox(sessions.wake_inbox())
             });
             if let Some(cfg) = web_with_threads.as_mut() {
+                cfg.interactive_browser = interactive_browser(head, token);
                 cfg.authenticated_user = user_input(head, token);
             }
             if token.is_some_and(|t| t.authorizes(head.authorization))
@@ -100,7 +157,9 @@ pub(super) fn respond(
                 ad_hoc,
                 feature_requests,
                 now,
-                sessions.filter(|_| head.fw_run_id.is_none()).map(|sessions| PromptDelegation { sessions, live: live_services }),
+                sessions.filter(|_| head.fw_run_id.is_none()).map(|sessions| PromptDelegation {
+                    sessions, live: live_services, balancer: balancer.filter(|_| token.is_some()), telemetry,
+                }),
             )
         }
         Resource::ThreadInterrupt(id) => {
@@ -144,4 +203,62 @@ pub(super) fn respond(
         Resource::ThreadOutput => respond_thread_output(head.query, web_host, sessions),
         _ => return None,
     })
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct RecordedPrompt<'a> {
+    pub(super) history: &'a [crate::native_harness::ChatMessage],
+    pub(super) restore: Option<&'a (String, u64)>,
+}
+
+/// Called only by the local worker transport that includes recorded history.
+/// Remote, replay and isolated text packets never reach this point.
+pub(super) fn prepare_worker_restore<'a>(
+    svc: &SessionService, recorded: RecordedPrompt<'a>, input: &mut CreateDelegateBody,
+    isolation: Option<&crate::runner::WorktreeIsolation>, provider: &str, model: &str, task: &str,
+) -> Result<(Option<&'a str>, usize), Response> {
+    let limit = crate::context_packet::Audience::Delegate.bytes();
+    if recorded.restore.is_none() && !recorded.history.iter().any(|m| m.protected()) {
+        return Ok((None, limit));
+    }
+    let handle = svc.thread_store();
+    let store = handle.lock().map_err(|_| error(503, "threads_unavailable"))?;
+    let catalog = store.registry.list().map_err(|_| error(503, "registry_unavailable"))?;
+    let window = match recorded.restore {
+        Some((_, window)) => *window,
+        None => store.thread_context_policy(&input.parent_thread_id)
+            .map_err(|_| error(503, "context_policy_unavailable"))?
+            .effective_window_tokens(crate::handoff_budget::DEFAULT_CONTEXT_WINDOW)
+            .unwrap_or(crate::handoff_budget::DEFAULT_CONTEXT_WINDOW),
+    };
+    let capacity = catalog.iter()
+        .find(|m| m.provider_id == crate::model_registry::catalog_provider(provider) && m.model_id == model)
+        .and_then(|m| m.capabilities.context_window_tokens)
+        .map_or(window, |maximum| maximum.min(window));
+    drop(store);
+    let limit = limit.min(crate::handoff_budget::restore_budget(capacity, task, 0, 0));
+    if input.prompt.len() > task.len() + limit {
+        let required: Vec<_> = recorded.history.iter().filter(|m| m.protected()).cloned().collect();
+        input.prompt = task.to_owned();
+        svc.packet_with_history(
+            &input.parent_thread_id, isolation, input.worktree.as_deref(),
+            &mut input.prompt, None, &required, limit,
+        ).map_err(map_service_error)?;
+    }
+    Ok((recorded.restore.map(|(sha, _)| sha.as_str()), limit))
+}
+
+pub(crate) fn confirm_restore(
+    handle: &std::sync::Mutex<crate::threads::ThreadStore>, parent: &str, sha: &str, now: DateTime<Utc>,
+) {
+    // Admission succeeded. A stale digest or failed write must leave the
+    // bookmark pending, never turn a successful launch into a retry.
+    let committed = handle.lock().is_ok_and(|store| {
+        crate::threads::ThreadKey::parse(parent).is_ok_and(|key| {
+            store.restore_bookmark(&key, Some(sha), now).is_ok()
+        })
+    });
+    if !committed {
+        eprintln!("restore receipt unavailable");
+    }
 }

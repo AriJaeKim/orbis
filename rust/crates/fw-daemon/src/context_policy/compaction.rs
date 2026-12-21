@@ -369,7 +369,7 @@ pub fn compact_context(
     input: CompactionInput<'_>,
     summarize: impl FnOnce(CompactionSummaryRequest<'_>) -> Option<String>,
 ) -> Option<CompactedContext> {
-    if !policy.auto_compact_enabled || policy.validate().is_err() {
+    if !policy.auto_compact_enabled || policy.validate_persisted().is_err() {
         return None;
     }
     let used_tokens = input.used_tokens?;
@@ -394,7 +394,60 @@ pub fn compact_context(
         return None;
     }
 
-    let mut turns = input.turns.to_vec();
+    Some(compact_due(
+        input.turns,
+        used_tokens,
+        trigger_tokens,
+        |turns| {
+            policy
+                .resolve_compaction_model(input.provider, input.main_model, input.explicit_model)
+                .ok()
+                .and_then(|model| {
+                    summarize(CompactionSummaryRequest {
+                        provider: input.provider,
+                        model,
+                        max_output_tokens: policy.compaction_max_output_tokens,
+                        prompt: &build_epistemic_compaction_prompt(turns),
+                    })
+                })
+        },
+    ))
+}
+
+/// Apply an already-authorized projection without a second policy decision or
+/// background request. Only replace turns covered by a smaller bounded summary.
+pub(crate) fn compact_deterministically(
+    turns: &[CompactionTurn],
+    used_tokens: u64,
+    trigger_tokens: u64,
+) -> CompactedContext {
+    compact_due(turns, used_tokens, trigger_tokens, |_| None)
+}
+
+/// Reapply only the stages committed for this prefix. Current usage and
+/// later turns must not change which records the summary covers.
+pub(crate) fn replay_projection(turns: &[CompactionTurn], summarized: bool) -> CompactedContext {
+    // A zero trigger always reaches the deterministic fallback. Otherwise
+    // the original prefix received only tool receipts.
+    if summarized {
+        return compact_deterministically(turns, 0, 0);
+    }
+    let mut turns = turns.to_vec();
+    prune_tool_results(&mut turns);
+    CompactedContext {
+        stage1_estimated_tokens: estimate_tokens(turns.iter().flatten()),
+        turns,
+        summary: None,
+    }
+}
+
+fn compact_due(
+    turns: &[CompactionTurn],
+    used_tokens: u64,
+    trigger_tokens: u64,
+    summarize: impl FnOnce(&[CompactionTurn]) -> Option<String>,
+) -> CompactedContext {
+    let mut turns = turns.to_vec();
     let before_tokens = estimate_tokens(turns.iter().flatten());
     prune_tool_results(&mut turns);
     let after_tokens = estimate_tokens(turns.iter().flatten());
@@ -407,7 +460,7 @@ pub fn compact_context(
     };
     let (numerator, denominator) = STAGE1_SUFFICIENT_RATIO;
     if u128::from(stage1_estimated_tokens) * denominator < u128::from(trigger_tokens) * numerator {
-        return Some(result);
+        return result;
     }
 
     let historical = historical_turn_count(&result.turns);
@@ -418,22 +471,11 @@ pub fn compact_context(
             .filter(|entry| entry.replaceable_by_summary()),
     );
     if replaceable_tokens == 0 {
-        return Some(result);
+        return result;
     }
-    let summary = policy
-        .resolve_compaction_model(input.provider, input.main_model, input.explicit_model)
-        .ok()
-        .and_then(|model| {
-            summarize(CompactionSummaryRequest {
-                provider: input.provider,
-                model,
-                max_output_tokens: policy.compaction_max_output_tokens,
-                prompt: &build_epistemic_compaction_prompt(&result.turns),
-            })
-        })
-        .filter(|summary| {
-            !summary.trim().is_empty() && estimate_entry_tokens(summary) < replaceable_tokens
-        });
+    let summary = summarize(&result.turns).filter(|summary| {
+        !summary.trim().is_empty() && estimate_entry_tokens(summary) < replaceable_tokens
+    });
     result.summary = match summary {
         Some(summary) => {
             for turn in &mut result.turns[..historical] {
@@ -461,7 +503,7 @@ pub fn compact_context(
             }
         }
     };
-    Some(result)
+    result
 }
 
 #[cfg(test)]

@@ -1,6 +1,34 @@
 {
   "components": {
     "schemas": {
+      "AckMessageRequest": {
+        "additionalProperties": false,
+        "description": "Optional empty request body for `POST /v1/messages/{id}/ack`.",
+        "type": "object"
+      },
+      "AckMessageResponse": {
+        "description": "Response body for `POST /v1/messages/{id}/ack`.",
+        "properties": {
+          "already_acked": {
+            "type": "boolean"
+          },
+          "message": {
+            "$ref": "#/components/schemas/MessageEnvelope"
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "message",
+          "already_acked"
+        ],
+        "type": "object"
+      },
       "ActionsMode": {
         "enum": [
           "off",
@@ -216,6 +244,32 @@
           "qwen4"
         ],
         "type": "string"
+      },
+      "AutoClearTrigger": {
+        "oneOf": [
+          {
+            "enum": [
+              "after_task_handoff",
+              "at_95_full",
+              "manual_only"
+            ],
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "after_idle_minutes": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "after_idle_minutes"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "BacklogClosed": {
         "properties": {
@@ -486,6 +540,236 @@
         ],
         "type": "object"
       },
+      "BindingPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "branch": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failover_opt_in": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "mcp_profile": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ml_claude_excluded": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "project_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "review_panel": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "skills_profile": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_root": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worktree_path": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "BookmarkPaths": {
+        "additionalProperties": false,
+        "properties": {
+          "custom_markdown_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "json_path": {
+            "type": "string"
+          },
+          "markdown_path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "json_path",
+          "markdown_path"
+        ],
+        "type": "object"
+      },
+      "BookmarkRestoreBundle": {
+        "properties": {
+          "bookmark": {
+            "$ref": "#/components/schemas/ThreadBookmark"
+          },
+          "content_sha256": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_restore_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "markdown_sha256": {
+            "type": "string"
+          },
+          "paths": {
+            "$ref": "#/components/schemas/BookmarkPaths"
+          },
+          "restore_prompt": {
+            "type": "string"
+          },
+          "restored_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "thread_key",
+          "generation",
+          "content_sha256",
+          "markdown_sha256",
+          "bookmark",
+          "paths",
+          "restore_prompt"
+        ],
+        "type": "object"
+      },
+      "BookmarkRestoreState": {
+        "additionalProperties": false,
+        "properties": {
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_bookmark": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_bookmark_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_clear": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_clear_blocked_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_restore": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_restore_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "needs_restore": {
+            "type": "boolean"
+          },
+          "restored_bookmark_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "generation",
+          "needs_restore"
+        ],
+        "type": "object"
+      },
+      "BookmarkSaveSource": {
+        "enum": [
+          "manual",
+          "external_hook"
+        ],
+        "type": "string"
+      },
+      "BookmarkSource": {
+        "enum": [
+          "manual",
+          "auto_compact",
+          "auto_clear",
+          "pre_failover",
+          "external_hook"
+        ],
+        "type": "string"
+      },
       "CapabilityGrant": {
         "additionalProperties": false,
         "description": "What a run may do. A missing field is denied; a missing grant is\n[`CapabilityGrant::WORKER_DEFAULT`].",
@@ -524,6 +808,68 @@
           "skipped"
         ],
         "type": "string"
+      },
+      "ClearThreadBody": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_last_message_id": {
+            "type": "string"
+          },
+          "handoff_summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_last_message_id",
+          "handoff_summary"
+        ],
+        "type": "object"
+      },
+      "ClientHealth": {
+        "description": "Per-file health summary.",
+        "properties": {
+          "checked": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "client": {
+            "type": "string"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exists": {
+            "type": "boolean"
+          },
+          "file": {
+            "type": "string"
+          },
+          "findings": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/Scope"
+          },
+          "status": {
+            "$ref": "#/components/schemas/Health"
+          }
+        },
+        "required": [
+          "client",
+          "scope",
+          "file",
+          "exists",
+          "status",
+          "checked",
+          "findings"
+        ],
+        "type": "object"
       },
       "CloseBacklogRequest": {
         "additionalProperties": false,
@@ -667,6 +1013,9 @@
               "null"
             ]
           },
+          "read_only": {
+            "type": "boolean"
+          },
           "reasoning_effort": {
             "type": [
               "string",
@@ -684,6 +1033,12 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "target_node": {
+            "type": [
+              "string",
+              "null"
             ]
           },
           "target_thread_id": {
@@ -1454,6 +1809,267 @@
         ],
         "type": "object"
       },
+      "EfficiencyApply": {
+        "additionalProperties": false,
+        "properties": {
+          "claude": {
+            "$ref": "#/components/schemas/EfficiencyClaude",
+            "default": {
+              "auto_compact_window": 155000,
+              "enable_tool_search": true,
+              "max_mcp_output_tokens": 12000
+            }
+          },
+          "codex": {
+            "$ref": "#/components/schemas/EfficiencyCodex",
+            "default": {
+              "model_auto_compact_token_limit": 160000,
+              "model_reasoning_effort": "medium",
+              "tool_output_token_limit": 10000
+            }
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/EfficiencyProvider"
+            },
+            "maxItems": 3,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "providers",
+          "dry_run"
+        ],
+        "type": "object"
+      },
+      "EfficiencyChange": {
+        "properties": {
+          "backup_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "diff": {
+            "items": {
+              "$ref": "#/components/schemas/EfficiencyDiff"
+            },
+            "type": "array"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/EfficiencyProvider"
+          }
+        },
+        "required": [
+          "provider",
+          "diff"
+        ],
+        "type": "object"
+      },
+      "EfficiencyClaude": {
+        "additionalProperties": false,
+        "properties": {
+          "auto_compact_window": {
+            "default": 155000,
+            "format": "uint32",
+            "maximum": 500000,
+            "minimum": 50000,
+            "type": "integer"
+          },
+          "enable_tool_search": {
+            "default": true,
+            "type": "boolean"
+          },
+          "max_mcp_output_tokens": {
+            "default": 12000,
+            "format": "uint32",
+            "maximum": 100000,
+            "minimum": 1000,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "EfficiencyCodex": {
+        "additionalProperties": false,
+        "properties": {
+          "model_auto_compact_token_limit": {
+            "default": 160000,
+            "format": "uint32",
+            "maximum": 500000,
+            "minimum": 50000,
+            "type": "integer"
+          },
+          "model_reasoning_effort": {
+            "$ref": "#/components/schemas/EfficiencyEffort",
+            "default": "medium"
+          },
+          "tool_output_token_limit": {
+            "default": 10000,
+            "format": "uint32",
+            "maximum": 100000,
+            "minimum": 1000,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "EfficiencyDiff": {
+        "properties": {
+          "after": true,
+          "before": true,
+          "field": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "field",
+          "before",
+          "after"
+        ],
+        "type": "object"
+      },
+      "EfficiencyDrift": {
+        "enum": [
+          "aligned",
+          "drifted",
+          "missing_file"
+        ],
+        "type": "string"
+      },
+      "EfficiencyEffort": {
+        "enum": [
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "type": "string"
+      },
+      "EfficiencyInspection": {
+        "properties": {
+          "backups": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "current": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "drift": {
+            "$ref": "#/components/schemas/EfficiencyDrift"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "$ref": "#/components/schemas/EfficiencyProvider"
+          },
+          "recommended": {
+            "additionalProperties": true,
+            "type": "object"
+          }
+        },
+        "required": [
+          "provider",
+          "current",
+          "recommended",
+          "drift",
+          "backups"
+        ],
+        "type": "object"
+      },
+      "EfficiencyProvider": {
+        "enum": [
+          "claude",
+          "codex",
+          "gemini"
+        ],
+        "type": "string"
+      },
+      "EfficiencyReport": {
+        "properties": {
+          "changes": {
+            "items": {
+              "$ref": "#/components/schemas/EfficiencyChange"
+            },
+            "type": "array"
+          },
+          "dry_run": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "dry_run",
+          "changes"
+        ],
+        "type": "object"
+      },
+      "EfficiencyRestored": {
+        "properties": {
+          "backup_id": {
+            "type": "string"
+          },
+          "pre_rollback_backup_id": {
+            "type": "string"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/EfficiencyProvider"
+          }
+        },
+        "required": [
+          "provider",
+          "backup_id",
+          "pre_rollback_backup_id"
+        ],
+        "type": "object"
+      },
+      "EfficiencyRollback": {
+        "additionalProperties": false,
+        "properties": {
+          "backup_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "$ref": "#/components/schemas/EfficiencyProvider"
+          }
+        },
+        "required": [
+          "provider"
+        ],
+        "type": "object"
+      },
+      "EfficiencyStatus": {
+        "properties": {
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/EfficiencyInspection"
+            },
+            "type": "array"
+          },
+          "rtk_available": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "providers",
+          "rtk_available"
+        ],
+        "type": "object"
+      },
       "EngineLimits": {
         "additionalProperties": false,
         "properties": {
@@ -1597,6 +2213,129 @@
         ],
         "type": "string"
       },
+      "Finding": {
+        "description": "One unhealthy path in one registered command.",
+        "properties": {
+          "client": {
+            "type": "string"
+          },
+          "event": {
+            "type": "string"
+          },
+          "field": {
+            "description": "`command` or `commandWindows`.",
+            "type": "string"
+          },
+          "file": {
+            "type": "string"
+          },
+          "group": {
+            "description": "Antigravity group key (`fleet-watch:auto_clear`); `None` for flat hook maps.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issue": {
+            "$ref": "#/components/schemas/Issue"
+          },
+          "path": {
+            "type": "string"
+          },
+          "repair_target": {
+            "description": "Durable replacement `repair` would write; `None` when no canonical copy exists.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "$ref": "#/components/schemas/Scope"
+          }
+        },
+        "required": [
+          "client",
+          "scope",
+          "file",
+          "event",
+          "field",
+          "path",
+          "issue"
+        ],
+        "type": "object"
+      },
+      "Health": {
+        "description": "Health of one client file, or of the whole report (worst file wins).",
+        "enum": [
+          "healthy",
+          "degraded",
+          "broken"
+        ],
+        "type": "string"
+      },
+      "HealthReport": {
+        "description": "Full health report.",
+        "properties": {
+          "advisories": {
+            "description": "`outside_canonical` adapters; informational only.",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            },
+            "type": "array"
+          },
+          "canonical_hooks_dir": {
+            "type": "string"
+          },
+          "canonical_hooks_dir_exists": {
+            "type": "boolean"
+          },
+          "clients": {
+            "items": {
+              "$ref": "#/components/schemas/ClientHealth"
+            },
+            "type": "array"
+          },
+          "commands_checked": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "findings": {
+            "description": "`missing` and `ephemeral_worktree` paths; non-empty means `ok == false`.",
+            "items": {
+              "$ref": "#/components/schemas/Finding"
+            },
+            "type": "array"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skill_dir": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/Health"
+          }
+        },
+        "required": [
+          "schema_version",
+          "ok",
+          "status",
+          "skill_dir",
+          "canonical_hooks_dir",
+          "canonical_hooks_dir_exists",
+          "commands_checked",
+          "clients",
+          "findings",
+          "advisories"
+        ],
+        "type": "object"
+      },
       "HealthResponse": {
         "properties": {
           "environment": {
@@ -1627,10 +2366,29 @@
         ],
         "type": "object"
       },
+      "HookRepairRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "apply": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "InitialScheduleStatus": {
         "enum": [
           "active",
           "paused"
+        ],
+        "type": "string"
+      },
+      "Issue": {
+        "description": "Why a registered command path is unhealthy.",
+        "enum": [
+          "ephemeral_worktree",
+          "outside_canonical",
+          "missing"
         ],
         "type": "string"
       },
@@ -1926,6 +2684,217 @@
             "type": "object"
           }
         ]
+      },
+      "MessageEnvelope": {
+        "description": "Canonical persisted mailbox envelope (tolerant on disk for forward compatibility).",
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "dedupe_key": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MessageKind"
+          },
+          "ml_tainted": {
+            "default": true,
+            "description": "Effective ML context, including inherited reply and sender signals.",
+            "type": "boolean"
+          },
+          "refs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "refusal_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reply_to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/MessageState"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "ts": {
+            "type": "string"
+          },
+          "urgency": {
+            "$ref": "#/components/schemas/MessageUrgency",
+            "default": "queue"
+          }
+        },
+        "required": [
+          "id",
+          "seq",
+          "ts",
+          "from",
+          "to",
+          "kind",
+          "subject",
+          "body",
+          "state"
+        ],
+        "type": "object"
+      },
+      "MessageKind": {
+        "description": "Canonical message kind across all providers and surfaces.",
+        "enum": [
+          "note",
+          "handoff",
+          "bookmark_ref",
+          "status",
+          "completion",
+          "pr_update"
+        ],
+        "type": "string"
+      },
+      "MessageState": {
+        "description": "Lifecycle state of a persisted mailbox message envelope.",
+        "enum": [
+          "queued",
+          "delivered",
+          "acked",
+          "refused"
+        ],
+        "type": "string"
+      },
+      "MessageUrgency": {
+        "description": "Delivery urgency for a mailbox message.",
+        "enum": [
+          "queue",
+          "steer",
+          "urgent"
+        ],
+        "type": "string"
+      },
+      "OverridePatch": {
+        "additionalProperties": false,
+        "properties": {
+          "auto_bookmark_enabled": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "auto_clear_enabled": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "auto_clear_threshold_pct": {
+            "default": null,
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "auto_clear_threshold_tokens": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "auto_clear_trigger": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AutoClearTrigger"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "auto_compact_enabled": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "auto_compact_threshold_pct": {
+            "default": null,
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "auto_compact_threshold_tokens": {
+            "default": null,
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "auto_restore_enabled": {
+            "default": null,
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "compact_rearm_pct": {
+            "default": null,
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "custom_bookmark_md_path": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
       },
       "PaceModel": {
         "properties": {
@@ -2291,6 +3260,50 @@
         ],
         "type": "string"
       },
+      "PollMessagesResponse": {
+        "description": "Response body for `GET /v1/messages`.",
+        "properties": {
+          "discarded_through": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "latest_sequence": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/MessageEnvelope"
+            },
+            "type": "array"
+          },
+          "next_since": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "messages",
+          "latest_sequence",
+          "discarded_through",
+          "next_since",
+          "has_more"
+        ],
+        "type": "object"
+      },
       "ProjectMemory": {
         "properties": {
           "category": {
@@ -2546,6 +3559,13 @@
             "default": null,
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "target_node": {
+            "default": null,
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -3305,6 +4325,137 @@
         ],
         "type": "string"
       },
+      "RefusedMessageResponse": {
+        "description": "HTTP 409 from a refused send. The receipt contains no message content.",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ErrorDetail"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/MessageEnvelope"
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "error",
+          "receipt"
+        ],
+        "type": "object"
+      },
+      "RepairChange": {
+        "description": "One planned or applied path rewrite.",
+        "properties": {
+          "client": {
+            "type": "string"
+          },
+          "event": {
+            "type": "string"
+          },
+          "field": {
+            "description": "`command` or `commandWindows`.",
+            "type": "string"
+          },
+          "file": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "group": {
+            "description": "Antigravity group key (`fleet-watch:auto_clear`); `None` for flat hook maps.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "client",
+          "file",
+          "event",
+          "field",
+          "from",
+          "to"
+        ],
+        "type": "object"
+      },
+      "RepairError": {
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "file": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "error"
+        ],
+        "type": "object"
+      },
+      "RepairReport": {
+        "description": "Result of a dry run or apply.",
+        "properties": {
+          "applied": {
+            "type": "boolean"
+          },
+          "backups": {
+            "description": "Backup copies written before each changed file was replaced.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "changes": {
+            "items": {
+              "$ref": "#/components/schemas/RepairChange"
+            },
+            "type": "array"
+          },
+          "errors": {
+            "description": "File-level failures, including any rejected concurrent changes.",
+            "items": {
+              "$ref": "#/components/schemas/RepairError"
+            },
+            "type": "array"
+          },
+          "files_changed": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "health": {
+            "$ref": "#/components/schemas/HealthReport",
+            "description": "Health after the repair (dry run: unchanged current health)."
+          },
+          "unrepairable": {
+            "items": {
+              "$ref": "#/components/schemas/Unrepairable"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "applied",
+          "changes",
+          "unrepairable",
+          "backups",
+          "errors",
+          "files_changed",
+          "health"
+        ],
+        "type": "object"
+      },
       "ResultReceipt": {
         "additionalProperties": false,
         "description": "A worker's answer to a [`TaskPacket`]. The host fills the last four fields.",
@@ -3928,6 +5079,21 @@
         ],
         "type": "object"
       },
+      "Scope": {
+        "description": "Where a client hook file was found.",
+        "oneOf": [
+          {
+            "const": "host",
+            "description": "The user's own client home (`~/.claude`, `~/.codex`, `~/.gemini/config`).",
+            "type": "string"
+          },
+          {
+            "const": "t3_provider",
+            "description": "An isolated T3 Antigravity provider home.",
+            "type": "string"
+          }
+        ]
+      },
       "ScopeSize": {
         "description": "Scope size of the requested task (defaults to `medium`).",
         "enum": [
@@ -3936,6 +5102,95 @@
           "large"
         ],
         "type": "string"
+      },
+      "SendMessageRequest": {
+        "additionalProperties": false,
+        "description": "Inbound request DTO for `POST /v1/messages`.",
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "dedupe_key": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "from": {
+            "default": null,
+            "description": "Optional claimed sender identity. Verified against authenticated caller context;\nmismatches are rejected with 403 Forbidden. When omitted, the server stamps it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MessageKind"
+          },
+          "ml_tainted": {
+            "default": null,
+            "description": "Explicit ML taint flag. An explicit `false` never masks other ML signals.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "refs": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reply_to": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "urgency": {
+            "$ref": "#/components/schemas/MessageUrgency",
+            "default": "queue"
+          }
+        },
+        "required": [
+          "to",
+          "kind",
+          "subject",
+          "body"
+        ],
+        "type": "object"
+      },
+      "SendMessageResponse": {
+        "description": "Response body for `POST /v1/messages`.",
+        "properties": {
+          "deduplicated": {
+            "type": "boolean"
+          },
+          "message": {
+            "$ref": "#/components/schemas/MessageEnvelope"
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "message",
+          "deduplicated"
+        ],
+        "type": "object"
       },
       "SessionResponse": {
         "properties": {
@@ -4714,6 +5969,12 @@
               }
             ]
           },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "recent_outputs": {
             "items": {
               "$ref": "#/components/schemas/T3RecentOutput"
@@ -5283,6 +6544,335 @@
         ],
         "type": "object"
       },
+      "ThreadBindings": {
+        "additionalProperties": false,
+        "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failover_opt_in": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "mcp_profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ml_claude_excluded": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "review_panel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "skills_profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workspace_root": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worktree_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ThreadBookmark": {
+        "additionalProperties": false,
+        "description": "Authoritative secret-redacted bookmark record persisted in `sessions/bookmarks/<key>.json`.",
+        "properties": {
+          "active_goals": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "content_sha256": {
+            "type": "string"
+          },
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key_decisions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_step": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "open_files": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pending_tasks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "saved_at": {
+            "type": "string"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source": {
+            "$ref": "#/components/schemas/BookmarkSource"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "thread_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "thread_key",
+          "generation",
+          "revision",
+          "saved_at",
+          "source",
+          "summary",
+          "content_sha256"
+        ],
+        "type": "object"
+      },
+      "ThreadBookmarkResponse": {
+        "properties": {
+          "bookmark": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ThreadBookmark"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "content_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "markdown_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "markdown_preview": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "markdown_sha256": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "paths": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BookmarkPaths"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "restore_state": {
+            "$ref": "#/components/schemas/BookmarkRestoreState"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "thread_key",
+          "restore_state"
+        ],
+        "type": "object"
+      },
+      "ThreadBookmarkRestoreRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_sha256": {
+            "default": null,
+            "description": "Optional SHA-256 precondition; returns 409 if the stored bookmark digest differs.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ThreadBookmarkSaveRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "active_goals": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "key_decisions": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message_id": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_step": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "open_files": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pending_tasks": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BookmarkSaveSource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "summary"
+        ],
+        "type": "object"
+      },
+      "ThreadBookmarkSaveResponse": {
+        "properties": {
+          "bookmark": {
+            "$ref": "#/components/schemas/ThreadBookmark"
+          },
+          "content_sha256": {
+            "type": "string"
+          },
+          "markdown_preview": {
+            "type": "string"
+          },
+          "markdown_sha256": {
+            "type": "string"
+          },
+          "paths": {
+            "$ref": "#/components/schemas/BookmarkPaths"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "thread_key",
+          "bookmark",
+          "content_sha256",
+          "markdown_sha256",
+          "paths",
+          "markdown_preview"
+        ],
+        "type": "object"
+      },
       "ThreadClearEvent": {
         "properties": {
           "cleared_at": {
@@ -5304,6 +6894,24 @@
         ],
         "type": "object"
       },
+      "ThreadClearResponse": {
+        "properties": {
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread": {
+            "$ref": "#/components/schemas/ThreadRecord"
+          }
+        },
+        "required": [
+          "schema_version",
+          "thread"
+        ],
+        "type": "object"
+      },
       "ThreadDeleted": {
         "properties": {
           "ok": {
@@ -5319,6 +6927,45 @@
         "required": [
           "schema_version",
           "ok"
+        ],
+        "type": "object"
+      },
+      "ThreadHealthResponse": {
+        "properties": {
+          "effective_policy": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "runtime": {
+            "$ref": "#/components/schemas/ThreadRuntime"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_key": {
+            "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "schema_version",
+          "revision",
+          "thread_key",
+          "effective_policy",
+          "runtime",
+          "warnings"
         ],
         "type": "object"
       },
@@ -5349,6 +6996,259 @@
         "required": [
           "thread_id",
           "interrupt_requested"
+        ],
+        "type": "object"
+      },
+      "ThreadLifecycleCacheImpact": {
+        "properties": {
+          "cold_rebuild_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "prefix_bust_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "read_multiplier": {
+            "format": "double",
+            "type": "number"
+          },
+          "write_multiplier": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "read_multiplier",
+          "write_multiplier",
+          "prefix_bust_tokens",
+          "cold_rebuild_tokens"
+        ],
+        "type": "object"
+      },
+      "ThreadLifecycleCosts": {
+        "properties": {
+          "cache_impact": {
+            "$ref": "#/components/schemas/ThreadLifecycleCacheImpact"
+          },
+          "clear_restore_effective_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "compact_effective_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "drift_score": {
+            "format": "double",
+            "type": "number"
+          },
+          "estimated_savings_pct": {
+            "format": "double",
+            "type": "number"
+          },
+          "estimated_savings_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "compact_effective_tokens",
+          "clear_restore_effective_tokens",
+          "estimated_savings_tokens",
+          "estimated_savings_pct",
+          "cache_impact",
+          "drift_score"
+        ],
+        "type": "object"
+      },
+      "ThreadLifecycleDecision": {
+        "enum": [
+          "compact",
+          "clear_bookmark_restore",
+          "defer"
+        ],
+        "type": "string"
+      },
+      "ThreadLifecycleEvaluation": {
+        "properties": {
+          "cost_comparison": {
+            "$ref": "#/components/schemas/ThreadLifecycleCosts"
+          },
+          "decision": {
+            "$ref": "#/components/schemas/ThreadLifecycleDecision"
+          },
+          "hard_clear_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ideal_trigger_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "next_armed": {
+            "type": "boolean"
+          },
+          "rearm_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason_codes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "require_bookmark_verified": {
+            "type": "boolean"
+          },
+          "trigger_hit": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "trigger_hit",
+          "ideal_trigger_tokens",
+          "hard_clear_tokens",
+          "rearm_tokens",
+          "decision",
+          "reason_codes",
+          "require_bookmark_verified",
+          "next_armed",
+          "cost_comparison"
+        ],
+        "type": "object"
+      },
+      "ThreadLifecycleObservation": {
+        "additionalProperties": false,
+        "properties": {
+          "active_multi_file_diff": {
+            "default": false,
+            "type": "boolean"
+          },
+          "active_uncommitted_edit": {
+            "default": false,
+            "type": "boolean"
+          },
+          "avg_turn_growth_tokens": {
+            "default": 4000,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bookmark_tokens": {
+            "default": 3000,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bookmark_unavailable": {
+            "default": true,
+            "type": "boolean"
+          },
+          "cache_state": {
+            "default": "unknown",
+            "type": "string"
+          },
+          "cache_ttl_seconds": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "compact_mutates_prefix": {
+            "default": false,
+            "type": "boolean"
+          },
+          "context_window": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "current_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "effort": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "horizon_turns": {
+            "default": 6,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "live_subagent_wait": {
+            "default": false,
+            "type": "boolean"
+          },
+          "max_compactions_before_clear": {
+            "default": 2,
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mid_tool_chain": {
+            "default": false,
+            "type": "boolean"
+          },
+          "model": {
+            "type": "string"
+          },
+          "prefix_tokens": {
+            "default": 8000,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "stale_turn_ratio": {
+            "default": 0.0,
+            "format": "double",
+            "type": "number"
+          },
+          "summary_tokens": {
+            "default": 2000,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "task_handoff_complete": {
+            "default": false,
+            "type": "boolean"
+          },
+          "task_profile": {
+            "default": "standard",
+            "type": "string"
+          },
+          "tool_output_bloat_ratio": {
+            "default": 0.0,
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "provider",
+          "model",
+          "context_window",
+          "current_tokens"
         ],
         "type": "object"
       },
@@ -5540,8 +7440,20 @@
           "id": {
             "type": "string"
           },
+          "model": {
+            "type": "string"
+          },
+          "permission_ceiling": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pinned": {
             "type": "boolean"
+          },
+          "provider": {
+            "type": "string"
           },
           "settled": {
             "type": "boolean"
@@ -5554,6 +7466,8 @@
           }
         },
         "required": [
+          "provider",
+          "model",
           "id",
           "title",
           "pinned",
@@ -5606,6 +7520,95 @@
         ],
         "type": "object"
       },
+      "ThreadOverrides": {
+        "additionalProperties": false,
+        "properties": {
+          "auto_bookmark_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "auto_clear_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "auto_clear_threshold_pct": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "auto_clear_threshold_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "auto_clear_trigger": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AutoClearTrigger"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "auto_compact_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "auto_compact_threshold_pct": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "auto_compact_threshold_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "auto_restore_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "compact_rearm_pct": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "custom_bookmark_md_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "ThreadPatch": {
         "additionalProperties": false,
         "properties": {
@@ -5615,9 +7618,27 @@
               "null"
             ]
           },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "permission_ceiling": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pinned": {
             "type": [
               "boolean",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -5657,6 +7678,86 @@
         "required": [
           "schema_version",
           "thread"
+        ],
+        "type": "object"
+      },
+      "ThreadProfilePatch": {
+        "additionalProperties": false,
+        "minProperties": 1,
+        "properties": {
+          "bindings": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BindingPatch"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "overrides": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OverridePatch"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ThreadProfileResponse": {
+        "properties": {
+          "bindings": {
+            "$ref": "#/components/schemas/ThreadBindings"
+          },
+          "effective_policy": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "overridden_fields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "overrides": {
+            "$ref": "#/components/schemas/ThreadOverrides"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "runtime": {
+            "$ref": "#/components/schemas/ThreadRuntime"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "thread_key": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "schema_version",
+          "revision",
+          "thread_key",
+          "overrides",
+          "bindings",
+          "effective_policy",
+          "overridden_fields",
+          "runtime"
         ],
         "type": "object"
       },
@@ -5894,6 +7995,12 @@
           "model": {
             "type": "string"
           },
+          "permission_ceiling": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "pinned": {
             "default": false,
             "type": "boolean"
@@ -5998,6 +8105,103 @@
         ],
         "type": "object"
       },
+      "ThreadRuntime": {
+        "additionalProperties": false,
+        "properties": {
+          "generation": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hysteresis_armed": {
+            "type": "boolean"
+          },
+          "last_bookmark": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_bookmark_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_bookmark_warning": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_clear": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_clear_blocked_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_compact": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_restore": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_restore_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observed_context_pct": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "observed_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "prior_compactions": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "restored_bookmark_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "token_source": {
+            "$ref": "#/components/schemas/TokenSource"
+          }
+        },
+        "required": [
+          "hysteresis_armed",
+          "token_source"
+        ],
+        "type": "object"
+      },
       "ThreadSummary": {
         "properties": {
           "archived": {
@@ -6023,6 +8227,12 @@
           },
           "model": {
             "type": "string"
+          },
+          "permission_ceiling": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "pinned": {
             "type": "boolean"
@@ -6419,6 +8629,14 @@
         ],
         "type": "object"
       },
+      "TokenSource": {
+        "enum": [
+          "reported",
+          "estimated",
+          "unknown"
+        ],
+        "type": "string"
+      },
       "TurnDependency": {
         "description": "One durable dependency row. `status` already reflects reconciliation: a pending\nchild whose thread was interrupted, or one past the bounded wait, reads `lost`.",
         "properties": {
@@ -6650,6 +8868,53 @@
           "dependencies",
           "waiting_runtime_requests",
           "truncated"
+        ],
+        "type": "object"
+      },
+      "Unrepairable": {
+        "description": "A finding repair cannot fix, with the reason.",
+        "properties": {
+          "client": {
+            "type": "string"
+          },
+          "event": {
+            "type": "string"
+          },
+          "field": {
+            "description": "`command` or `commandWindows`.",
+            "type": "string"
+          },
+          "file": {
+            "type": "string"
+          },
+          "group": {
+            "description": "Antigravity group key (`fleet-watch:auto_clear`); `None` for flat hook maps.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "issues": {
+            "items": {
+              "$ref": "#/components/schemas/Issue"
+            },
+            "type": "array"
+          },
+          "path": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "client",
+          "file",
+          "event",
+          "field",
+          "path",
+          "issues",
+          "reason"
         ],
         "type": "object"
       }
@@ -7774,6 +10039,82 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/hooks/health": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthReport"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Report per-client hook target health",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/hooks/repair": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HookRepairRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RepairReport"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Preview or apply hook target repair from a local session",
+        "x-audience": "Operator"
+      }
+    },
     "/v1/integrations/t3": {
       "get": {
         "responses": {
@@ -8611,6 +10952,207 @@
         ],
         "summary": "List memory files",
         "x-audience": "Ui"
+      }
+    },
+    "/v1/messages": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_refused",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PollMessagesResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Mailbox unavailable"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Poll mailbox message envelopes for a recipient",
+        "x-audience": "Internal"
+      },
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SendMessageResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RefusedMessageResponse"
+                }
+              }
+            },
+            "description": "ML delivery refused. Includes the scrubbed receipt."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Mailbox unavailable"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Send a mailbox message envelope",
+        "x-audience": "Internal"
+      }
+    },
+    "/v1/messages/{id}/ack": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AckMessageRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AckMessageResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Mailbox unavailable"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Acknowledge a mailbox message envelope",
+        "x-audience": "Internal"
       }
     },
     "/v1/models/catalog": {
@@ -10886,6 +13428,223 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/threads/{id}/bookmark": {
+      "get": {
+        "description": "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadBookmarkResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Read the latest verified thread bookmark, markdown mirror and restore state",
+        "x-audience": "Ui"
+      },
+      "post": {
+        "description": "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThreadBookmarkSaveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadBookmarkSaveResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Save and verify a dual JSON and Markdown thread bookmark",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/threads/{id}/clear": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClearThreadBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadClearResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Clear a native thread with a handoff summary",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/threads/{id}/health": {
+      "get": {
+        "description": "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadHealthResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Read thread lifecycle health",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/threads/{id}/interrupt": {
       "post": {
         "parameters": [
@@ -10965,6 +13724,66 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/threads/{id}/lifecycle/evaluate": {
+      "post": {
+        "description": "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThreadLifecycleObservation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadLifecycleEvaluation"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Evaluate a thread lifecycle observation without committing an action",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/threads/{id}/messages": {
       "post": {
         "parameters": [
@@ -11031,6 +13850,174 @@
           }
         ],
         "summary": "Append a message and return the thread or a receipt",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/threads/{id}/profile": {
+      "get": {
+        "description": "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadProfileResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Read thread settings, effective policy and runtime",
+        "x-audience": "Ui"
+      },
+      "patch": {
+        "description": "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThreadProfilePatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ThreadProfileResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Merge thread settings. Null restores inheritance",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/threads/{id}/restore": {
+      "post": {
+        "description": "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ThreadBookmarkRestoreRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BookmarkRestoreBundle"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Return a verified bookmark restore bundle and record restore state",
         "x-audience": "Ui"
       }
     },
@@ -11162,6 +14149,125 @@
           }
         ],
         "summary": "Read token economics",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/token-efficiency/apply": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EfficiencyApply"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EfficiencyReport"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Preview or apply token settings",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/token-efficiency/rollback": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EfficiencyRollback"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EfficiencyRestored"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Restore provider settings",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/token-efficiency/status": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EfficiencyStatus"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Inspect provider token settings",
         "x-audience": "Operator"
       }
     },

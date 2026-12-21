@@ -82,7 +82,7 @@ pub const MAX_ID_LEN: usize = 64;
 pub const MAX_LAST_EVENT_ID_LEN: usize = 128;
 pub const DEFAULT_SSE_MAX_EVENTS: usize = 64;
 pub const MAX_SSE_EVENTS: usize = 256;
-pub const DEFAULT_SSE_POLL_TIMEOUT_MS: u64 = 250;
+pub const DEFAULT_SSE_POLL_TIMEOUT_MS: u64 = 5_000;
 pub const MAX_SSE_POLL_TIMEOUT_MS: u64 = 5000;
 pub const MAX_SSE_STREAM_BYTES: usize = 512 * 1024;
 
@@ -545,6 +545,8 @@ pub struct DaemonClientError {
     pub code: DaemonErrorCode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub daemon_code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
     pub next_action: DaemonNextAction,
     pub message: &'static str,
 }
@@ -683,13 +685,14 @@ impl DaemonClientError {
                 "This window does not match the running Fleet Watch daemon.",
             ),
         };
-        Self { code, daemon_code: None, next_action, message }
+        Self { code, daemon_code: None, http_status: None, next_action, message }
     }
 
     fn after_send_lost_reply(code: DaemonErrorCode) -> Self {
         Self {
             code,
             daemon_code: None,
+            http_status: None,
             next_action: DaemonNextAction::VerifyOutcome,
             message: "The prompt was sent, but the daemon reply was lost. Check the thread or daemon status before sending again to avoid duplicates.",
         }
@@ -699,17 +702,20 @@ impl DaemonClientError {
     /// Never surfaces raw upstream error text.
     pub fn from_http_error(status: u16, body: &[u8]) -> Self {
         if status == HTTP_UNAUTHORIZED {
-            return Self::new(DaemonErrorCode::Unauthorized);
+            return Self { http_status: Some(status), ..Self::new(DaemonErrorCode::Unauthorized) };
         }
         if let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(body) {
             if let Some(raw_code) = root.get("error").and_then(|e| e.get("code")).and_then(Value::as_str) {
                 let known = allowlisted_daemon_code(raw_code)
                     .or_else(|| crate::daemon_state::allowlisted_code(raw_code))
-                    .or_else(|| steer::allowlisted_code(raw_code));
+                    .or_else(|| steer::allowlisted_code(raw_code))
+                    .or_else(|| crate::lifecycle_ipc::allowlisted_code(raw_code))
+                    .or_else(|| crate::mailbox_ipc::allowlisted_code(raw_code));
                 if let Some((daemon_code, next_action, message)) = known {
                     return Self {
                         code: DaemonErrorCode::HttpError,
                         daemon_code: Some(daemon_code),
+                        http_status: Some(status),
                         next_action,
                         message,
                     };
@@ -720,22 +726,25 @@ impl DaemonClientError {
             429 | 503 => Self {
                 code: DaemonErrorCode::HttpError,
                 daemon_code: None,
+                http_status: Some(status),
                 next_action: DaemonNextAction::Wait,
                 message: "The daemon harness is busy right now. Wait a moment before trying again.",
             },
             403 => Self {
                 code: DaemonErrorCode::HttpError,
                 daemon_code: None,
+                http_status: Some(status),
                 next_action: DaemonNextAction::Configure,
                 message: "The daemon refused this request due to configuration or policy. Check your settings before trying again.",
             },
             502 | 504 => Self {
                 code: DaemonErrorCode::HttpError,
                 daemon_code: None,
+                http_status: Some(status),
                 next_action: DaemonNextAction::VerifyOutcome,
                 message: "The prompt may have been dispatched before an upstream error occurred. Check the thread or daemon status before sending again to avoid duplicates.",
             },
-            _ => Self::new(DaemonErrorCode::HttpError),
+            _ => Self { http_status: Some(status), ..Self::new(DaemonErrorCode::HttpError) },
         }
     }
 }
@@ -837,6 +846,34 @@ pub(crate) fn request_object_client_with(
     api: &LocalApi, method: &str, path: &str, body: Option<&[u8]>, require_schema: bool,
 ) -> Result<serde_json::Map<String, Value>, DaemonClientError> {
     request_object_client_deadline(api, method, path, body, require_schema, IO_DEADLINE)
+}
+
+pub(crate) fn exchange_and_parse_reply(
+    api: &LocalApi,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>), DaemonClientError> {
+    if body.is_some_and(|b| b.len() > MAX_REQUEST_BODY_BYTES) || !valid_method(method) || !valid_path(path) {
+        return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+    }
+    let reply = match exchange_with_stage_deadline(api, method, path, body, IO_DEADLINE, MAX_RESPONSE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(ExchangeError { reason, after_send }) => {
+            if after_send && method == "POST" && reason == DaemonFallbackReason::Unreachable {
+                return Err(DaemonClientError::after_send_lost_reply(DaemonErrorCode::Unreachable));
+            }
+            return Err(DaemonClientError::from(reason));
+        }
+    };
+    let (status, _, body_slice) = match parse_reply(&reply) {
+        Ok(parsed) => parsed,
+        Err(DaemonFallbackReason::MalformedResponse) if method == "POST" => {
+            return Err(DaemonClientError::after_send_lost_reply(DaemonErrorCode::MalformedResponse));
+        }
+        Err(reason) => return Err(DaemonClientError::from(reason)),
+    };
+    Ok((status, body_slice.to_vec()))
 }
 
 pub(crate) fn request_object_client_deadline(
@@ -947,30 +984,30 @@ fn valid_thread_message(row: &Value) -> bool {
         && matches!(row["role"].as_str(), Some("user" | "assistant" | "system" | "delegate"))
         && row["content"].is_string()
         && row["created_at"].as_str().is_some_and(|s| !s.is_empty())
-        && row.get("partial").is_none_or(Value::is_boolean)
+        && row.get("partial").map_or(true, Value::is_boolean)
         && ["finish_reason", "rag_context_preview"].iter()
             .all(|key| row[*key].is_null() || row[*key].is_string())
         && (row["metadata"].is_null() || (row["metadata"].is_object()
-            && row["metadata"].get("upload_ids").is_none_or(|ids|
+            && row["metadata"].get("upload_ids").map_or(true, |ids|
                 ids.as_array().is_some_and(|ids| ids.iter().all(Value::is_string)))))
 }
 
 fn valid_thread(row: &Value, id: Option<&str>) -> bool {
     let Some(messages) = row["messages"].as_array() else { return false };
     let mut seen = std::collections::HashSet::new();
-    row["id"].as_str().is_some_and(|s| valid_resource_id(s) && id.is_none_or(|i| i == s))
+    row["id"].as_str().is_some_and(|s| valid_resource_id(s) && id.map_or(true, |i| i == s))
         && ["title", "provider", "model", "created_at", "updated_at"].iter()
             .all(|key| row[*key].as_str().is_some_and(|s| !s.is_empty()))
-        && ["role", "effort", "source"].iter().all(|key| row.get(*key).is_none_or(Value::is_string))
+        && ["role", "effort", "source"].iter().all(|key| row.get(*key).map_or(true, Value::is_string))
         && ["pinned", "starred", "archived", "settled"].iter()
-            .all(|key| row.get(*key).is_none_or(Value::is_boolean))
+            .all(|key| row.get(*key).map_or(true, Value::is_boolean))
         && (row["project_id"].is_null() || row["project_id"].is_string())
-        && row.get("traces").is_none_or(Value::is_array)
+        && row.get("traces").map_or(true, Value::is_array)
         && (row["message_count"].is_null() || row["message_count"].as_u64()
             .is_some_and(|n| n >= messages.len() as u64 && n <= MAX_SAFE_JS_INTEGER))
         && messages.iter().all(|m| valid_thread_message(m)
             && m["id"].as_str().is_some_and(|id| seen.insert(id)))
-        && row.get("clear_events").is_none_or(|events| events.as_array().is_some_and(|events|
+        && row.get("clear_events").map_or(true, |events| events.as_array().is_some_and(|events|
             events.iter().all(|e| e["cleared_at"].is_string()
                 && e["cleared_count"].as_u64().is_some_and(|n| n <= MAX_SAFE_JS_INTEGER)
                 && e["handoff_message_id"].as_str().is_some_and(valid_resource_id))))
@@ -989,7 +1026,7 @@ fn valid_page(reply: &serde_json::Map<String, Value>, id: &str, cursor: Option<&
         (Some(Value::Null), Some(Value::Bool(false))) => true,
         (Some(Value::String(next)), Some(Value::Bool(true))) => {
             thread["messages"].get(0).is_some() && valid_page_cursor(next)
-                && cursor.is_none_or(|prev| !next.eq_ignore_ascii_case(prev))
+                && cursor.map_or(true, |prev| !next.eq_ignore_ascii_case(prev))
         }
         _ => false,
     }
@@ -1249,8 +1286,8 @@ pub fn get_fleet_peers(api: &LocalApi) -> Result<Value, DaemonClientError> {
     let reply = request_object_client(api, "GET", FLEET_PEERS_ROUTE, None)?;
     let has_peers = reply.get("peers").is_some_and(Value::is_array)
         || reply.get("nodes").is_some_and(Value::is_array);
-    let ok_valid = reply.get("ok").is_none_or(Value::is_boolean);
-    let sharing_valid = reply.get("fleet_sharing").is_none_or(Value::is_object);
+    let ok_valid = reply.get("ok").map_or(true, Value::is_boolean);
+    let sharing_valid = reply.get("fleet_sharing").map_or(true, Value::is_object);
     if !has_peers || !ok_valid || !sharing_valid {
         return Err(DaemonClientError::new(DaemonErrorCode::MalformedResponse));
     }
@@ -1291,153 +1328,9 @@ pub fn build_sse_request(api: &LocalApi, last_event_id: Option<&str>) -> Result<
     Ok(request.into_bytes())
 }
 
-fn parse_sse_block(block: &str) -> Option<SseFrame> {
-    let mut id: Option<String> = None;
-    let mut event: Option<String> = None;
-    let mut data_lines: Vec<&str> = Vec::new();
-    for line in block.split('\n') {
-        if line.is_empty() || line.starts_with(':') {
-            continue;
-        }
-        let (field, value) = match line.split_once(':') {
-            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
-            None => (line, ""),
-        };
-        match field {
-            "id" if !value.contains('\0') => id = Some(value.to_owned()),
-            "event" => event = Some(value.to_owned()),
-            "data" => data_lines.push(value),
-            _ => {}
-        }
-    }
-    if !data_lines.is_empty() || event.is_some() || id.is_some() {
-        Some(SseFrame { id, event, data: data_lines.join("\n") })
-    } else {
-        None
-    }
-}
-
-/// Find the earliest raw-byte SSE frame boundary (`\r\n\r\n`, `\n\n`, or mixed line endings),
-/// returning `(frame_end, delimiter_len)`. ASCII CR/LF bytes never occur inside multi-byte UTF-8 sequences.
-fn find_sse_frame_end(buf: &[u8]) -> Option<(usize, usize)> {
-    for (i, &b) in buf.iter().enumerate() {
-        if b == b'\n' {
-            if buf.get(i + 1) == Some(&b'\n') {
-                return Some((i, 2));
-            }
-            if buf.get(i + 1..i + 3) == Some(b"\r\n") {
-                return Some((i, 3));
-            }
-        } else if b == b'\r' {
-            if buf.get(i + 1..i + 4) == Some(b"\n\r\n") {
-                return Some((i, 4));
-            }
-            if buf.get(i + 1..i + 3) == Some(b"\n\n") {
-                return Some((i, 3));
-            }
-            if buf.get(i + 1) == Some(&b'\r') {
-                return Some((i, 2));
-            }
-        }
-    }
-    None
-}
-
-/// Incrementally decode SSE body bytes without treating a chunk boundary as malformed UTF-8.
-/// The pending buffer can only contain the incomplete suffix of one UTF-8 scalar (at most 3 bytes).
-#[derive(Default)]
-struct SseUtf8Decoder {
-    pending: Vec<u8>,
-}
-
-impl SseUtf8Decoder {
-    fn push(&mut self, bytes: &[u8]) -> String {
-        let mut input = std::mem::take(&mut self.pending);
-        input.extend_from_slice(bytes);
-        let mut output = String::new();
-        let mut offset = 0;
-        while offset < input.len() {
-            match std::str::from_utf8(&input[offset..]) {
-                Ok(valid) => {
-                    output.push_str(valid);
-                    break;
-                }
-                Err(error) => {
-                    let valid_end = offset + error.valid_up_to();
-                    output.push_str(std::str::from_utf8(&input[offset..valid_end]).expect("validated UTF-8 prefix"));
-                    offset = valid_end;
-                    match error.error_len() {
-                        Some(invalid_len) => {
-                            output.push('\u{fffd}');
-                            offset += invalid_len;
-                        }
-                        None => {
-                            self.pending.extend_from_slice(&input[offset..]);
-                            debug_assert!(self.pending.len() <= 3);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        output
-    }
-
-    fn finish(&mut self) -> String {
-        if self.pending.is_empty() {
-            String::new()
-        } else {
-            self.pending.clear();
-            "\u{fffd}".to_owned()
-        }
-    }
-}
-
-/// Drain and UTF-8 decode all complete SSE frames from `byte_buf`.
-/// Returns `Ok(true)` when `max_events` is reached. `byte_buf` contains only valid UTF-8.
-fn drain_complete_sse_frames(
-    byte_buf: &mut Vec<u8>,
-    frames: &mut Vec<SseFrame>,
-    latest_id: &mut Option<String>,
-    max_events: usize,
-) -> Result<bool, DaemonClientError> {
-    while let Some((frame_end, delim_len)) = find_sse_frame_end(byte_buf) {
-        let frame_str = std::str::from_utf8(&byte_buf[..frame_end])
-            .map_err(|_| DaemonClientError::new(DaemonErrorCode::MalformedResponse))?;
-        let parsed = if frame_str.contains('\r') {
-            let normalized = frame_str.replace("\r\n", "\n").replace('\r', "\n");
-            parse_sse_block(&normalized)
-        } else {
-            parse_sse_block(frame_str)
-        };
-        byte_buf.drain(..frame_end + delim_len);
-        if let Some(frame) = parsed {
-            if let Some(id) = frame.id.as_ref().filter(|s| !s.is_empty()) {
-                *latest_id = Some(id.clone());
-            }
-            frames.push(frame);
-            if frames.len() >= max_events {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// Parse complete SSE frames (`\n\n` delimited) from a buffer, returning `(frames, remaining_tail)`.
-pub fn parse_sse_frames(raw: &str) -> (Vec<SseFrame>, String) {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let mut frames = Vec::new();
-    let mut rest = normalized.as_str();
-    while let Some(pos) = rest.find("\n\n") {
-        let block = &rest[..pos];
-        rest = &rest[pos + 2..];
-        if let Some(frame) = parse_sse_block(block) {
-            frames.push(frame);
-        }
-    }
-    (frames, rest.to_owned())
-}
+mod sse_frames;
+pub use sse_frames::parse_sse_frames;
+use sse_frames::{drain_complete_sse_frames, SseUtf8Decoder};
 
 fn parse_sse_head(head_bytes: &[u8]) -> Result<u16, DaemonFallbackReason> {
     let malformed = DaemonFallbackReason::MalformedResponse;
@@ -1469,22 +1362,69 @@ fn parse_sse_head(head_bytes: &[u8]) -> Result<u16, DaemonFallbackReason> {
     }
 }
 
-/// Connect to `GET /v1/events/stream` on `127.0.0.1` with optional `Last-Event-ID`, read up to `max_events` frames
-/// within `timeout_ms`, and return them. Never leaks the bearer token.
+type EventSlot = Option<(String, SseConnection)>;
+
+/// The desktop owns one event pump. A new pump or endpoint replaces its predecessor.
+/// Taking the slot before I/O ensures errors and EOF always discard the old socket.
+#[derive(Default, Clone)]
+pub(crate) struct EventStream(std::sync::Arc<std::sync::Mutex<EventSlot>>);
+
+impl EventStream {
+    pub(crate) fn close(&self, id: &str) {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(|(owner, _)| owner == id) {
+            *slot = None;
+        }
+    }
+
+    pub(crate) fn poll(
+        &self,
+        id: String,
+        api: &LocalApi,
+        cursor: Option<&str>,
+        max_events: Option<usize>,
+        timeout_ms: Option<u64>,
+    ) -> Result<SsePollResult, DaemonClientError> {
+        if id.is_empty() || id.len() > MAX_ID_LEN || cursor.is_some_and(|s| !valid_last_event_id(s)) {
+            return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+        }
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut connection = match slot.take() {
+            Some((owner, conn)) if owner == id && conn.api == *api => conn,
+            _ => open_events(api, cursor)?,
+        };
+        let batch = connection.read_batch(cursor, max_events, timeout_ms)?;
+        if !batch.eof {
+            *slot = Some((id, connection));
+        }
+        Ok(batch)
+    }
+}
+
+struct SseConnection {
+    api: LocalApi,
+    stream: TcpStream,
+    utf8: SseUtf8Decoder,
+    pending: Vec<u8>,
+    handshake_bytes: usize,
+}
+
+/// One-shot callers have no stream owner and release the connection after one batch.
 pub fn poll_events(
     api: &LocalApi,
     last_event_id: Option<&str>,
     max_events: Option<usize>,
     timeout_ms: Option<u64>,
 ) -> Result<SsePollResult, DaemonClientError> {
+    open_events(api, last_event_id)?.read_batch(last_event_id, max_events, timeout_ms)
+}
+
+fn open_events(api: &LocalApi, last_event_id: Option<&str>) -> Result<SseConnection, DaemonClientError> {
     let addr = api.addr();
     if !addr.ip().is_loopback() {
         return Err(DaemonClientError::new(DaemonErrorCode::InvalidEndpoint));
     }
     let request = build_sse_request(api, last_event_id)?;
-    let max_events = max_events.unwrap_or(DEFAULT_SSE_MAX_EVENTS).clamp(1, MAX_SSE_EVENTS);
-    let poll_ms = timeout_ms.unwrap_or(DEFAULT_SSE_POLL_TIMEOUT_MS).clamp(1, MAX_SSE_POLL_TIMEOUT_MS);
-
     let mut stream = connect_loopback(addr).map_err(DaemonClientError::from)?;
     let head_deadline = Instant::now() + IO_DEADLINE;
     stream
@@ -1519,50 +1459,64 @@ pub fn poll_events(
 
     parse_sse_head(&raw[..head_end])?;
 
-    let mut total_bytes = raw.len();
-    let body_start = head_end + HEAD_END.len();
     let mut utf8 = SseUtf8Decoder::default();
-    let mut byte_buf = utf8.push(&raw[body_start..]).into_bytes();
-    drop(raw);
-    let mut frames = Vec::new();
-    let mut latest_id = last_event_id.map(str::to_owned);
-    let mut eof = false;
+    let pending = utf8.push(&raw[head_end + HEAD_END.len()..]).into_bytes();
+    Ok(SseConnection {
+        api: api.clone(), stream, utf8, pending,
+        handshake_bytes: head_end + HEAD_END.len(),
+    })
+}
 
-    if drain_complete_sse_frames(&mut byte_buf, &mut frames, &mut latest_id, max_events)? {
-        return Ok(SsePollResult { frames, last_event_id: latest_id, eof: false });
-    }
-
-    let stream_deadline = Instant::now() + Duration::from_millis(poll_ms);
-    while let Some(rem) = stream_deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
-        if stream.set_read_timeout(Some(rem)).is_err() {
-            break;
-        }
-        match stream.read(&mut chunk) {
-            Ok(0) => {
-                byte_buf.extend_from_slice(utf8.finish().as_bytes());
-                if drain_complete_sse_frames(&mut byte_buf, &mut frames, &mut latest_id, max_events)? {
-                    return Ok(SsePollResult { frames, last_event_id: latest_id, eof: false });
-                }
-                eof = true;
+impl SseConnection {
+    fn read_batch(
+        &mut self,
+        cursor: Option<&str>,
+        max_events: Option<usize>,
+        timeout_ms: Option<u64>,
+    ) -> Result<SsePollResult, DaemonClientError> {
+        let limit = max_events.unwrap_or(DEFAULT_SSE_MAX_EVENTS).clamp(1, MAX_SSE_EVENTS);
+        let poll_ms = timeout_ms.unwrap_or(DEFAULT_SSE_POLL_TIMEOUT_MS).clamp(1, MAX_SSE_POLL_TIMEOUT_MS);
+        let mut deadline = Instant::now() + Duration::from_millis(poll_ms);
+        let mut frames = Vec::new();
+        let mut latest_id = cursor.map(str::to_owned);
+        let mut eof = false;
+        let mut chunk = vec![0u8; READ_CHUNK];
+        // Include carry-over so a partial frame cannot grow unbounded across polls.
+        let mut bytes = std::mem::take(&mut self.handshake_bytes) + self.pending.len() + self.utf8.pending.len();
+        loop {
+            if bytes > MAX_SSE_STREAM_BYTES {
+                return Err(DaemonClientError::new(DaemonErrorCode::ResponseTooLarge));
+            }
+            let first = frames.is_empty();
+            if drain_complete_sse_frames(&mut self.pending, &mut frames, &mut latest_id, limit)? || eof {
                 break;
             }
-            Ok(n) => {
-                total_bytes += n;
-                if total_bytes > MAX_SSE_STREAM_BYTES {
-                    return Err(DaemonClientError::new(DaemonErrorCode::ResponseTooLarge));
-                }
-                byte_buf.extend_from_slice(utf8.push(&chunk[..n]).as_bytes());
-                if drain_complete_sse_frames(&mut byte_buf, &mut frames, &mut latest_id, max_events)? {
-                    return Ok(SsePollResult { frames, last_event_id: latest_id, eof: false });
-                }
+            // Coalesce adjacent frames without delaying live events for the idle timeout.
+            if first && !frames.is_empty() {
+                deadline = deadline.min(Instant::now() + Duration::from_millis(25));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
-            Err(_) => break,
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            self.stream.set_read_timeout(Some(remaining))
+                .map_err(|_| DaemonClientError::new(DaemonErrorCode::Unreachable))?;
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    self.pending.extend_from_slice(self.utf8.finish().as_bytes());
+                    eof = true;
+                }
+                Ok(n) => {
+                    bytes += n;
+                    self.pending.extend_from_slice(self.utf8.push(&chunk[..n]).as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
+                Err(_) => eof = true,
+            }
         }
+        Ok(SsePollResult { frames, last_event_id: latest_id, eof })
     }
-
-    Ok(SsePollResult { frames, last_event_id: latest_id, eof })
 }
 
 pub fn with_local_api_in<T>(
@@ -2314,6 +2268,58 @@ mod tests {
         assert_eq!(err.daemon_code, Some("cursor_expired"));
         assert_eq!(err.next_action, DaemonNextAction::CheckStatus);
         assert!(!err.message.contains("untrusted detail"));
+    }
+
+    #[test]
+    fn idle_stream_reuses_one_socket_and_preserves_split_frames_until_closed() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let api = api(listener.local_addr().unwrap().port());
+        let (resume, ready) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            drop(listener); // Any subsequent connect must fail, including idle reconnects.
+            peer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            assert!(read_head(&mut peer).starts_with("GET /v1/events/stream "));
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nid: e-1\ndata: \xc3").unwrap();
+            ready.recv_timeout(Duration::from_secs(10)).unwrap();
+            peer.write_all(b"\xa9\n\nid: e-2\ndata: next\n\n").unwrap();
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        });
+        let stream = EventStream::default();
+        for _ in 0..80 {
+            let batch = stream.poll("pump".into(), &api, None, None, Some(1)).unwrap();
+            assert!(batch.frames.is_empty() && !batch.eof);
+        }
+        stream.close("old-pump");
+        resume.send(()).unwrap();
+        let first = stream.poll("pump".into(), &api, None, Some(1), None).unwrap();
+        assert_eq!(first.frames[0].data, "\u{e9}");
+        let second = stream.poll("pump".into(), &api, Some("e-1"), Some(1), None).unwrap();
+        assert_eq!(second.frames[0].data, "next");
+        assert_eq!(second.last_event_id.as_deref(), Some("e-2"));
+        stream.close("pump");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn stream_reauthenticates_with_resume_cursor_on_credential_change_and_eof() {
+        let (port, heads) = serve(3, |_| {
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nid: e-1\ndata: first\n\n".to_vec()
+        });
+        let mut endpoint = api(port);
+        let stream = EventStream::default();
+        let first = stream.poll("pump".into(), &endpoint, None, Some(1), None).unwrap();
+        assert!(!first.eof);
+        assert!(heads.recv().unwrap().contains("GET /v1/events/stream "));
+        endpoint.credential = Credential("replacement".into());
+        for _ in 0..2 {
+            let batch = stream.poll("pump".into(), &endpoint, Some("e-1"), None, None).unwrap();
+            assert_eq!(batch.frames.len(), 1);
+            assert!(batch.eof);
+            let head = heads.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(head.contains("Authorization: Bearer replacement\r\n"));
+            assert!(head.contains("Last-Event-ID: e-1\r\n"));
+        }
     }
 
     #[test]

@@ -450,3 +450,44 @@ def hooks(hook, cli, daemon, page, scripts, cli_connected):
         }
         result[name] = [reason for reason, ok in checks.items() if not ok]
     return result, set()
+
+
+def token_efficiency(wiring_status):
+    efficiency_status = wiring_status((
+        ("web/index.html", 'import("./assets/token_efficiency.js")'),
+        ("web/assets/token_efficiency.js", "V1_ROUTES.getTokenEfficiencyStatus"),
+        ("web/assets/token_efficiency.js", "V1_ROUTES.postTokenEfficiencyApply"),
+        ("web/assets/token_efficiency.js", "V1_ROUTES.postTokenEfficiencyRollback"),
+        ("rust/crates/fw-cli/src/lib.rs", "token_efficiency::run"),
+        ("rust/crates/fw-daemon/src/http/preflighted_dispatch.rs", "token_efficiency::respond"),
+    ))
+    return (
+        f"**Token Efficiency ({efficiency_status}).** In Settings under Safety & Hooks, "
+        "[Token Efficiency](../web/assets/token_efficiency.js) previews and applies editable Claude "
+        "and Codex limits. Gemini and rtk are inspection only. "
+        "[fleet-watch token-efficiency](../rust/crates/fw-cli/src/token_efficiency.rs) uses the same "
+        "daemon routes. Run `apply --dry-run --provider codex` to preview defaults. "
+        "Rollback requires one provider and restores the entire selected file from "
+        "`~/.fleet-watch/backups/token-efficiency/`, or undoes creation of an unchanged file. "
+        "Each restore saves the previous state. Orbis keeps the latest 20 backups per provider "
+        "and destination. Claude launches default to `MAX_MCP_OUTPUT_TOKENS=12000` unless overridden."
+    )
+
+
+T3_DELIVERY_AND_RESTORE = (
+    "**T3 delivery and mailbox** — Live & Wired. The bridge reads SQLite projections in read-only mode. "
+    "Auto and Queue can use the installed T3 CLI after an explicit MCP runtime refusal. Steer keeps its "
+    "runtime restriction. Restricted transfers return HTTP 403. Check T3 runtime permissions before "
+    "retrying the same takeover. An uncertain send stays in the delivery journal. POST /v1/messages "
+    "queues T3 delivery independently of admission. The daemon retries queued envelopes in batches of "
+    "eight and rechecks restricted recipients. Urgent messages notify verified native threads and "
+    "delegates without copying the body into a wake.",
+    "**Bookmark restore** — Live & Wired. With automatic restore enabled, the next recorded prompt uses "
+    "the verified bookmark once and saves its digest with the user turn. An existing clear snapshot can "
+    "supply the same summary. Auto routing can replace older conversation with a verified summary. It "
+    "preserves system instructions, pinned turns and handoffs, and stops if required context exceeds "
+    "the model or CLI budget. T3 checkpoints carry up to 4 KiB of portable summary with the full "
+    "bookmark digest and generation. After launch, the receiving node retries pending profile writes on "
+    "reopen and during recovery without relaunching. The profile retains inherited ML restrictions even "
+    "without a bookmark.",
+)

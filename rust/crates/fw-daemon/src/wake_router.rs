@@ -345,30 +345,70 @@ enum WakeHoldReason {
     Billing,
 }
 
-#[derive(Clone, Default)]
-struct BotPair {
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct BotPair {
     last: Option<(bool, i64)>,
     exchanges_ms: VecDeque<i64>,
     hold_until_ms: Option<i64>,
 }
 
+mod bot_pairs_serde {
+    use super::BotPair;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub(super) fn serialize<S: Serializer>(
+        pairs: &BTreeMap<(String, String), BotPair>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let rows: Vec<(&(String, String), &BotPair)> = pairs.iter().collect();
+        rows.serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<(String, String), BotPair>, D::Error> {
+        let rows: Vec<((String, String), BotPair)> = Vec::deserialize(deserializer)?;
+        Ok(rows.into_iter().collect())
+    }
+}
+
 /// One pair per configured bot pair, independent of the channel that carried
 /// the handoff. Each pair keeps up to MAX_BOT_EXCHANGES_IN_WINDOW reversals.
-#[derive(Clone, Default)]
-struct BotLoopGuard {
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct BotLoopGuard {
+    #[serde(default, with = "bot_pairs_serde")]
     pairs: BTreeMap<(String, String), BotPair>,
 }
 
 impl BotLoopGuard {
-    fn reset_for(&mut self, target: &str) {
+    pub(crate) fn reset_for(&mut self, target: &str) {
         self.pairs
             .retain(|(first, second), _| first != target && second != target);
     }
 
-    fn prune(&mut self, now_ms: i64) {
+    pub(crate) fn prune(&mut self, now_ms: i64) {
         let cutoff_ms = now_ms.saturating_sub(BOT_LOOP_WINDOW_SECS * MILLIS_PER_SEC);
-        self.pairs
-            .retain(|_, pair| pair.last.is_some_and(|(_, at_ms)| at_ms > cutoff_ms));
+        self.pairs.retain(|_, pair| {
+            pair.last.is_some_and(|(_, at_ms)| at_ms > cutoff_ms)
+                || pair.hold_until_ms.is_some_and(|until_ms| until_ms > now_ms)
+        });
+    }
+
+    pub(crate) fn trim_to(&mut self, max_pairs: usize) {
+        while self.pairs.len() > max_pairs {
+            let oldest = self
+                .pairs
+                .iter()
+                .min_by_key(|(_, pair)| {
+                    pair.hold_until_ms
+                        .or_else(|| pair.last.map(|(_, at)| at))
+                        .unwrap_or(i64::MIN)
+                })
+                .map(|(k, _)| k.clone());
+            let Some(key) = oldest else { break };
+            self.pairs.remove(&key);
+        }
     }
 
     fn pair_key(sender: &str, target: &str) -> (String, String) {
@@ -379,14 +419,14 @@ impl BotLoopGuard {
         }
     }
 
-    fn is_held(&self, sender: &str, target: &str, now_ms: i64) -> bool {
+    pub(crate) fn is_held(&self, sender: &str, target: &str, now_ms: i64) -> bool {
         self.pairs
             .get(&Self::pair_key(sender, target))
             .and_then(|pair| pair.hold_until_ms)
             .is_some_and(|until_ms| now_ms < until_ms)
     }
 
-    fn admit(&mut self, sender: &str, target: &str, now_ms: i64) -> bool {
+    pub(crate) fn admit(&mut self, sender: &str, target: &str, now_ms: i64) -> bool {
         let key = Self::pair_key(sender, target);
         let forward = sender < target;
         let pair = self.pairs.entry(key).or_default();

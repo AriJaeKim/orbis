@@ -345,10 +345,15 @@ impl Ticket {
         let loop_key = loop_id.map(|id| digest(&id)).transpose()?;
         let mut owner = Owner::new()?;
         mutate(dir, |rows, now| {
+            // T3 uses its request digest as the execution root. Check the
+            // mailbox once, lazily, before expiring any such confirmation.
+            let mut pending = None;
             rows.retain(|r| {
                 r.phase == Phase::OutcomeUnknown // Age cannot prove an effect did not happen.
                     || r.worker.as_ref().is_some_and(|w| !w.projected)
                     || r.finished_ms.is_none_or(|time| now.saturating_sub(time) < TTL_MS)
+                    || (r.root == r.key && pending.get_or_insert_with(|| crate::t3_chat::pending_mailbox_keys(dir))
+                        .as_ref().map_or(true, |keys| keys.contains(&r.key)))
             });
             if let Some(prior) = previous(dir, rows, &key, &fingerprint)? {
                 return Ok((prior, false));
@@ -418,6 +423,19 @@ impl Ticket {
             }
             row.routing = routing;
             row.peer = Some((name.into(), port));
+            Ok(((), true))
+        })
+    }
+
+    /// Keep the same request reserved across a confirmed pre-launch rejection.
+    pub(crate) fn unbind_rejected(&self, name: &str, port: u16) -> io::Result<()> {
+        mutate(&self.dir, |rows, _| {
+            let row = self.owned(rows)?;
+            if row.phase != Phase::Submitted || row.peer.as_ref().is_none_or(|(n,p)| n != name || *p != port) {
+                return Err(storage::invalid("peer claim changed"));
+            }
+            row.peer = None;
+            row.routing = None;
             Ok(((), true))
         })
     }

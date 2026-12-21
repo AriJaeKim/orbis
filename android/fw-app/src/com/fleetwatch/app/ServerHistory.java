@@ -23,6 +23,17 @@ final class ServerHistory {
         }
     }
 
+    String firstHealthy(java.util.function.Predicate<String> healthy) {
+        List<String> checked = new ArrayList<>();
+        checked.add(current);
+        for (String candidate : recent) {
+            if (checked.stream().anyMatch(url -> ApkUpdateVerifier.isSameOrigin(url, candidate))) continue;
+            checked.add(candidate);
+            if (healthy.test(candidate)) return candidate;
+        }
+        return "";
+    }
+
     String previous() {
         return recent.isEmpty() ? "" : recent.get(0);
     }

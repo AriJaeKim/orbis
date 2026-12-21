@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 use super::{
+    ThreadKey,
+    bookmark::{BookmarkInput, BookmarkSource, default_bookmark_writer},
     handoff::sanitize_handoff,
     model::{
         MAX_CLEAR_EVENTS, MAX_CLEAR_EVENTS_FILE_BYTES, STORE_SCHEMA_VERSION, StoreError,
@@ -232,13 +234,18 @@ impl ThreadStore {
             let _ = crate::storage::remove_if_present(&pending_path);
         };
 
+        let key = ThreadKey::parse(thread_id)?;
+        let handoff = &thread.messages[0];
+        let tx = self.stage_clear_bookmark(&key, original.clear_events.len(),
+            BookmarkInput::handoff(BookmarkSource::Manual, &handoff.content, &handoff.id),
+            now, default_bookmark_writer)?;
         if let Err(err) = write_file(&pending_path, &audit_bytes) {
             discard_staged();
-            return Err(err.into());
+            return Err(tx.abort(self, &key, now, err.into()));
         }
         if let Err(err) = self.retain_pre_clear_log(&messages_path, &backup_path) {
             discard_staged();
-            return Err(err.into());
+            return Err(tx.abort(self, &key, now, err.into()));
         }
         if let Err(err) = write_file(&thread_path, &thread_bytes) {
             // The log is untouched, so the original metadata is safe to restore.
@@ -246,10 +253,22 @@ impl ThreadStore {
                 eprintln!("warning: failed to restore metadata for thread {thread_id}: {restore}");
             }
             discard_staged();
-            return Err(err.into());
+            return Err(tx.abort(self, &key, now, err.into()));
         }
         self.forget_log(thread_id);
-        write_file(&messages_path, &messages_bytes)?;
+        if let Err(err) = write_file(&messages_path, &messages_bytes) {
+            // Preserve both logs for reconcile_clear. Compare against the exact
+            // replacement before deciding whether to undo its bookmark.
+            match read(&messages_path, messages_bytes.len()) {
+                Ok(bytes) if bytes == messages_bytes => { tx.finish(self, &key, now, false); }
+                Ok(_) => return Err(tx.abort(self, &key, now, err.into())),
+                Err(e) if e.kind() == io::ErrorKind::InvalidData =>
+                    return Err(tx.abort(self, &key, now, err.into())),
+                Err(_) => {} // Unknown outcome: keep the verified restore point.
+            }
+            return Err(err.into());
+        }
+        tx.finish(self, &key, now, false);
         if let Err(err) = write_file(&audit_path, &audit_bytes) {
             eprintln!("warning: deferred clear audit publish for thread {thread_id}: {err}");
             return Ok(thread);

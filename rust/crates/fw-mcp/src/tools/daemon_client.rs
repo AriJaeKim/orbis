@@ -1,6 +1,7 @@
 //! Authenticated JSON requests to the daemon published on loopback.
 
-use super::rag_search::{load_local_api, request_json, DaemonError, LocalApiEndpoint};
+use super::local_endpoint::Endpoint;
+use super::rag_search::DaemonError;
 use super::{append_only_annotations, read_only_annotations, BadArguments, ToolOutput};
 use crate::strict_json::redact_secrets;
 use serde_json::{json, Map, Value};
@@ -10,11 +11,11 @@ use std::time::{Duration, Instant};
 /// Canonical daemon prompt dispatch route (shares the extended prompt timeout).
 pub(super) const WEB_PROMPT_PATH: &str = "/v1/prompt";
 
-pub(super) struct DaemonClient(LocalApiEndpoint);
+pub(super) struct DaemonClient(Endpoint);
 
 impl DaemonClient {
     pub(super) fn connect(skill_dir: &Path) -> Result<Self, ToolOutput> {
-        load_local_api(skill_dir).map(Self).map_err(tool_error)
+        Endpoint::load(skill_dir).map(Self).map_err(tool_error)
     }
 
     pub(super) fn request(
@@ -29,8 +30,7 @@ impl DaemonClient {
             Duration::from_secs(30)
         };
         let body = body.map(Value::to_string).unwrap_or_default();
-        request_json(
-            &self.0,
+        self.0.request(
             method,
             route,
             &body,

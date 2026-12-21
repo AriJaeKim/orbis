@@ -9,6 +9,9 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::Bookmarks | Resource::Skills => matches!(method, "GET" | "HEAD" | "PUT"),
         Resource::UiTheme => matches!(method, "GET" | "HEAD" | "PATCH"),
         Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => matches!(method, "GET" | "HEAD"),
+        Resource::HooksHealth | Resource::EfficiencyStatus => matches!(method, "GET" | "HEAD"),
+        Resource::HooksRepair
+            | Resource::EfficiencyApply | Resource::EfficiencyRollback => method == "POST",
         Resource::Peers => matches!(method, "GET" | "POST"),
         Resource::DelegationBalancePolicy => method == "PUT",
         Resource::Health
@@ -52,6 +55,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::TurnSettlement
         | Resource::ThreadOutput
         | Resource::ThreadTail(_)
+        | Resource::ThreadHealth(_)
         | Resource::LocalLlmStatus
         | Resource::WorkspaceTree
         | Resource::LocalMedia
@@ -64,7 +68,6 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::RagProbe
         | Resource::LoopsCatalog
         | Resource::ProviderCapabilities
-        | Resource::LegacyThreadDetail
         | Resource::UpdaterStatus
         | Resource::SecretsPending
         | Resource::Devices
@@ -82,6 +85,8 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         }
         Resource::Backlog | Resource::FeatureRequests => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::AdHocThreads => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::ThreadProfile(_) => matches!(method, "GET" | "HEAD" | "PATCH"),
+        Resource::ThreadBookmark(_) => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Thread(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::AdHocThread(_) => matches!(method, "GET" | "HEAD" | "DELETE"),
         Resource::CustomScripts => matches!(method, "GET" | "HEAD" | "POST"),
@@ -126,6 +131,8 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::ThreadHandoff(_)
         | Resource::ImportHandoff
         | Resource::ThreadClear(_)
+        | Resource::ThreadLifecycle(_)
+        | Resource::ThreadRestore(_)
         | Resource::ThreadArchive(_)
         | Resource::ThreadInterrupt(_)
         | Resource::DelegateCancel(_)
@@ -203,6 +210,8 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::WakeInbox | Resource::PrWatches | Resource::PrCiLogs(_) => {
             matches!(method, "GET" | "HEAD")
         }
+        Resource::Messages => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::MessageAck(_) => method == "POST",
         Resource::PrWatchSettings => method == "PUT",
         Resource::XWatch => matches!(method, "GET" | "HEAD" | "PATCH"),
         Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_) => {

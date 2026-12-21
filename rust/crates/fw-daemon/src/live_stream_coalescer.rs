@@ -36,6 +36,7 @@ pub const DEFAULT_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub enum EntityFamily {
     Message,
     TurnItem,
+    LocalReading,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,7 +139,18 @@ impl<K: Eq, V> LiveStreamCoalescer<K, V> {
         Ok(())
     }
 
-    fn clear_pending(&mut self) {
+    /// Synchronous receivers transfer ownership one event at a time, without a batch ACK.
+    pub(crate) fn pop_front(&mut self) -> Option<V> {
+        if self.in_flight.is_some() {
+            return None;
+        }
+        let (cursor, (bytes, value)) = self.pending.pop_first()?;
+        self.pending_bytes -= bytes;
+        self.replaceable.retain(|_, id| *id != cursor);
+        Some(value)
+    }
+
+    pub(crate) fn clear_pending(&mut self) {
         self.pending.clear();
         self.pending_bytes = 0;
         self.family_keys.clear();

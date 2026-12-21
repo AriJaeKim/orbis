@@ -1,8 +1,7 @@
-//! Import only completed Codex image outputs. No client-supplied source path.
+//! Import completed provider images from events and disposable homes. No client-supplied source path.
 use super::{CLI_EMPTY_OUTPUT, MAX_MESSAGE_CONTENT_BYTES, PromptError, truncate_utf8_bytes};
 use crate::{
     file_policy,
-    html_render_safety::{MIME_PNG, image_mime_from_bytes},
     storage,
 };
 use serde_json::Value;
@@ -72,11 +71,9 @@ fn stage(src: &Path, base: &Path, state: &Path) -> Option<String> {
     let canonical = std::fs::canonicalize(src).ok()?;
     let canonical_base = std::fs::canonicalize(base).ok()?;
     let rel = canonical.strip_prefix(&canonical_base).ok()?;
-    if rel.components().count() != 2
-        || !canonical
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+    let ext = canonical.extension()?.to_str()?.to_ascii_lowercase();
+    if !(1..=4).contains(&rel.components().count())
+        || !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")
         || rel.iter().any(|s| {
             s.to_str().is_none_or(|name| {
                 name.starts_with('.')
@@ -90,12 +87,12 @@ fn stage(src: &Path, base: &Path, state: &Path) -> Option<String> {
     }
     let file = storage::open_local_file(&canonical).ok()?;
     let bytes = storage::read_bounded(file, MAX_BYTES).ok()?;
-    if image_mime_from_bytes(&bytes) != Some(MIME_PNG) {
+    if !super::bytes_match_ext(if ext == "jpeg" { "jpg" } else { &ext }, &bytes) {
         return None;
     }
     let dir = state.join("media");
     storage::ensure_dir_no_reparse(&dir).ok()?;
-    let name = format!("{:x}.png", Sha256::digest(&bytes));
+    let name = format!("{:x}.{ext}", Sha256::digest(&bytes));
     let dst = dir.join(&name);
     storage::verify_local_path(&dst, false).ok()?;
     if !file_policy::visible_path(&dst, &policy) {
@@ -185,10 +182,22 @@ fn replace_source(text: &mut String, src: &Path, dst: &str) {
     rewrite(&normalized);
 }
 
-pub(super) fn merge(
+mod outputs;
+pub(super) use outputs::Outputs;
+
+#[cfg(test)]
+fn merge(
     reply: Result<String, PromptError>,
     images: &[PathBuf],
     base: &Path,
+    state: &Path,
+) -> Result<String, PromptError> {
+    merge_images(reply, images.iter().map(|src| (src.as_path(), base)), state)
+}
+
+fn merge_images<'a>(
+    reply: Result<String, PromptError>,
+    images: impl Iterator<Item = (&'a Path, &'a Path)>,
     state: &Path,
 ) -> Result<String, PromptError> {
     let empty_output = reply.is_err();
@@ -198,10 +207,15 @@ pub(super) fn merge(
         Err(err) => return Err(err),
     };
     let mut changed = false;
-    for src in images.iter().take(MAX_IMAGES) {
+    let mut staged = 0;
+    for (src, base) in images {
+        if staged >= MAX_IMAGES {
+            break;
+        }
         let Some(path) = stage(src, base, state) else {
             continue;
         };
+        staged += 1;
         replace_source(&mut text, src, &path);
         let target = format!("]({path})");
         if let Some((before, _)) = text.split_once(&target)

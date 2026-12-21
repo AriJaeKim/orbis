@@ -20,6 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const STALE_S: f64 = 600.0;
 pub const WARN_EVERY_S: f64 = 3600.0;
+const MAX_SESSIONS: usize = 512;
 pub const KEEP_S: f64 = 7.0 * 86400.0;
 pub const SEEN_REFRESH_S: f64 = 3600.0;
 pub const MAX_LINES: usize = 5;
@@ -78,14 +79,26 @@ fn load_json(path: &Path) -> Map<String, Value> {
     }
 }
 
-fn install_cmd(daemon_dir: &Path, key: &str) -> String {
-    let doc = load_json(&daemon_dir.join("install.json"));
+fn install_cmd(doc: &Map<String, Value>, key: &str) -> String {
     if let Some(s) = doc.get(key).and_then(Value::as_str) {
         if !s.trim().is_empty() {
             return s.to_owned();
         }
     }
     generic_cmd(key).to_owned()
+}
+
+// Reserve a slot for the current cursor even on clock rollback or timestamp ties.
+fn prune_sessions(sessions: &mut Map<String, Value>, now: f64) {
+    let seen = |v: &Value| number(v.get("seen"), Some(0.0));
+    sessions.retain(|_, v| seen(v).is_some_and(|t| now - t <= KEEP_S));
+    if sessions.len() >= MAX_SESSIONS {
+        let mut entries: Vec<_> = std::mem::take(sessions).into_iter().collect();
+        entries.select_nth_unstable_by(MAX_SESSIONS - 1, |(ka, a), (kb, b)| {
+            seen(b).partial_cmp(&seen(a)).unwrap().then_with(|| ka.cmp(kb))
+        });
+        sessions.extend(entries.into_iter().take(MAX_SESSIONS - 1));
+    }
 }
 
 fn save_json(path: &Path, obj: &Value) {
@@ -319,7 +332,10 @@ where
 {
     let skill_abs = abspath(skill);
     let d = skill_abs.join("daemon");
-    let _ = fs::create_dir_all(&d);
+    if !d.is_dir() {
+        let _ = fs::create_dir_all(&d);
+    }
+    let install = std::cell::LazyCell::new(|| load_json(&d.join("install.json")));
 
     let ev = d.join("events.jsonl");
     let ev1 = d.join("events.1.jsonl");
@@ -332,13 +348,13 @@ where
     let lock_acquired = lock_guard.is_some();
     let now = clock();
 
-    let seen = load_json(&seen_path);
-    let mut sess = match seen.get("sessions") {
-        Some(Value::Object(m)) => m.clone(),
+    let mut seen = load_json(&seen_path);
+    let mut sess = match seen.remove("sessions") {
+        Some(Value::Object(m)) => m,
         _ => Map::new(),
     };
-    let existing_me = match sess.get(sid) {
-        Some(Value::Object(m)) => Some(m.clone()),
+    let existing_me = match sess.remove(sid) {
+        Some(Value::Object(m)) => Some(m),
         _ => None,
     };
     let st = load_json(&d.join("status.json"));
@@ -422,7 +438,7 @@ where
                     if !msg.is_empty() {
                         out.push(format!(
                             "USAGE UPDATE | {msg} (tell the user; apply only after they say yes, with: {})",
-                            install_cmd(&d, "update")
+                            install_cmd(&install, "update")
                         ));
                     }
                 }
@@ -449,8 +465,8 @@ where
             .unwrap_or_else(|| "no status.json yet".to_owned());
         out.push(format!(
             "usage daemon is not running ({last}); start it: {}; if it stays down, run: {}",
-            install_cmd(&d, "start"),
-            install_cmd(&d, "check")
+            install_cmd(&install, "start"),
+            install_cmd(&install, "check")
         ));
         me.insert("warned".to_owned(), json!(now));
     }
@@ -479,7 +495,8 @@ where
     let prev_off_int = me.get("off").and_then(strict_u64);
     let prev_id = me.get("id").and_then(Value::as_str);
     let last_seen = number(me.get("seen"), Some(0.0));
-    let dirty = refreshed
+    let dirty = sess.len() >= MAX_SESSIONS
+        || refreshed
         || !out.is_empty()
         || prev_off_int != Some(off)
         || prev_id != Some(cur.as_str())
@@ -497,17 +514,8 @@ where
         if let Some(state) = inject_state {
             me.insert(inject::STATE_KEY.to_owned(), state);
         }
+        prune_sessions(&mut sess, now);
         sess.insert(sid.to_owned(), Value::Object(me));
-
-        sess.retain(|_, v| {
-            let Some(obj) = v.as_object() else {
-                return false;
-            };
-            let Some(s) = number(obj.get("seen"), Some(0.0)) else {
-                return false;
-            };
-            now - s <= KEEP_S
-        });
 
         let mut root = Map::new();
         root.insert("v".to_owned(), json!(1));
@@ -577,4 +585,26 @@ pub fn run_with(skill: &Path, force_compact: bool) {
         let cfg = InjectConfig::load(&abspath(skill), force_compact);
         run_io_cfg(skill, io::stdin().lock(), io::stdout().lock(), &cfg);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_newest_cursors_and_reserves_current_slot() {
+        let now = KEEP_S * 2.0;
+        let mut sessions: Map<_, _> = (0..MAX_SESSIONS + 10)
+            .map(|i| (i.to_string(), json!({"seen": now - i as f64})))
+            .collect();
+        sessions.insert("old".into(), json!({"seen": 0}));
+        sessions.insert("bad".into(), Value::Null);
+        prune_sessions(&mut sessions, now);
+        assert_eq!(sessions.len(), MAX_SESSIONS - 1);
+        for i in 0..MAX_SESSIONS - 1 {
+            assert!(sessions.contains_key(&i.to_string()));
+        }
+        prune_sessions(&mut sessions, now + KEEP_S + 1.0);
+        assert!(sessions.is_empty());
+    }
 }

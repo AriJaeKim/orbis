@@ -109,7 +109,7 @@ test("backticked PNG paths render as images in standalone lines and inline code"
   assert.equal(thumbs.length, 2);
 });
 
-test("markdown image fallback renders /v1/uploads/ PNGs even if thread_media.js is absent", () => {
+test("markdown image renderers never emit unauthenticated raw img for /v1/uploads/ or /v1/media/local", () => {
   const document = makeDom();
   const ctx = vm.createContext({ document, window: {} });
   vm.runInContext(
@@ -120,13 +120,17 @@ test("markdown image fallback renders /v1/uploads/ PNGs even if thread_media.js 
 
   const root = document.createElement("div");
   ctx.window.fwRenderRichText(root, "![Attached image](/v1/uploads/att-demo_1.png)");
-  const fig = root.children[0].children[0];
-  assert.equal(fig.className, "fw-md-media");
-  assert.equal(fig.children[0].tag, "img");
-  const expected = "/v1/media/local?path=%2Fv1%2Fuploads%2Fatt-demo_1.png";
-  assert.equal(fig.children[0].src, expected);
+  assert.equal(root.children[0].children[0].nodeType, 3);
+  assert.equal(root.children[0].children[0].text, "[image: Attached image]");
+  const dataRoot = document.createElement("div");
+  ctx.window.fwRenderRichText(dataRoot, "![Inline](data:image/png;base64,iVBORw0KGgo=)");
+  assert.equal(dataRoot.children[0].children[0].className, "fw-md-media");
+  assert.equal(dataRoot.children[0].children[0].children[0].tag, "img");
+  ctx.window.__fwIsSafeMediaUrl = ctx.isSafeMediaUrl;
   vm.runInContext(section('<script id="fwT3MarkdownRendererScript">', "</script>").replace(/^[^>]+>/, ""), ctx);
-  assert.ok(ctx.window.renderFwMarkdown("![Photo](/api/uploads/att-demo_1.png)").includes('src="' + expected + '"'));
+  const markup = ctx.window.renderFwMarkdown("![Photo](/api/uploads/att-demo_1.png)");
+  assert.doesNotMatch(markup, /<img/i);
+  assert.match(markup, /<fw-local-image data-path="\/api\/uploads\/att-demo_1\.png">Photo<\/fw-local-image>/);
 });
 
 test("ensureConversationThread surfaces real POST /v1/threads error instead of generic message", async () => {

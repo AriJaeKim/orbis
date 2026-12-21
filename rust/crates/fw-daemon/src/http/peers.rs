@@ -31,10 +31,39 @@ fn result_id(query: &str) -> Option<&str> {
         .filter(|id| validate_id(id).is_ok())
 }
 
+pub(super) fn local_transfer(head: &Head<'_>) -> bool {
+    head.method == "POST" && matches!(head.query,
+        Some("scope=t3_mirror" | "scope=t3_resume" | "scope=t3_auto" | "scope=t3_drain" | "scope=t3_forget"))
+}
+
+pub(super) fn transfer(head: &Head<'_>, b: &WorkloadBalancer, live: Option<&LiveServices>) -> Response {
+    let Some(live) = live else { return error(503, "t3_unavailable"); };
+    let body = match parse_json_body_with_limit(head.body, 2048) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    match crate::t3_handoff::action(live, b, head.query.unwrap_or_default(), body) {
+        Ok(result) => json_response(200, &json!({"schema_version":SCHEMA_VERSION,"result":result})),
+        Err(code) => transfer_error(code),
+    }
+}
+
+fn transfer_error(code: &'static str) -> Response {
+    error(if code == "t3_runtime_restricted" { 403 } else { 409 }, code)
+}
+
+#[test]
+fn transfer_runtime_ceiling_is_forbidden() {
+    let response = transfer_error("t3_runtime_restricted");
+    assert_eq!(response.status, 403);
+    assert!(String::from_utf8_lossy(&response.body).contains("t3_runtime_restricted"));
+    assert_eq!(transfer_error("t3_resume_fenced").status, 409);
+}
+
 pub(super) fn peer_scope(head: &Head<'_>) -> bool {
     match (head.method, head.query) {
-        ("GET", Some("scope=local" | "scope=projects"))
-        | ("POST", Some("scope=delegate" | "scope=handoff")) => true,
+        ("GET", Some("scope=local" | "scope=projects" | "scope=lease"))
+        | ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff" | "scope=lease_handoff" | "scope=t3_checkpoints")) => true,
         ("GET", Some(query)) => result_id(query).is_some(),
         _ => false,
     }
@@ -71,6 +100,7 @@ fn shared_projects(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, tag = "action", rename_all = "snake_case")]
 enum Change {
+    YieldLease,
     Link {
         url: String,
         username: Option<String>,
@@ -84,6 +114,12 @@ enum Change {
 
 pub(super) fn change(body: &[u8], b: &WorkloadBalancer) -> Result<Response, Response> {
     let revoked = match parse_json_body_with_limit(body, 8192)? {
+        Change::YieldLease => {
+            let notified = b.yield_lease().ok_or_else(|| error(409, "lease_fenced"))?;
+            return Ok(json_response(200, &json!({
+                "schema_version": SCHEMA_VERSION, "draining": true, "notified": notified
+            })));
+        }
         Change::Link {
             url,
             username,
@@ -333,6 +369,7 @@ fn inbound_allowed(
     balancer: &WorkloadBalancer,
     live: Option<&LiveServices>,
     sharing: &crate::toggles::FleetSharingConfig,
+    schedule: bool,
 ) -> bool {
     let Some(auth::Browser::Peer(_, Some(source))) = token.map(|t| &t.browser) else {
         return false;
@@ -342,7 +379,7 @@ fn inbound_allowed(
     let nodes = live.and_then(|l| l.fleet_peers.as_ref())
         .map(|backend| backend.list_peers()).unwrap_or_default();
     let names = balancer.linked_names_at(&address);
-    machine_allowed(sharing, ip, &nodes, &names)
+    machine_allowed(sharing, ip, &nodes, &names, schedule)
 }
 
 fn machine_allowed(
@@ -350,8 +387,10 @@ fn machine_allowed(
     ip: std::net::IpAddr,
     nodes: &[crate::live_routes::FleetPeer],
     links: &[String],
+    schedule: bool,
 ) -> bool {
-    use crate::toggles::FleetCapability::Services;
+    use crate::toggles::FleetCapability::{Services, Schedules};
+    let allows = |keys: &[&str]| sharing.effective(keys, Services) && (!schedule || sharing.effective(keys, Schedules));
     let address = ip.to_string();
     let mut matches = nodes.iter().filter(|node| {
         node.tailscale_ips.iter().chain(node.ip.iter())
@@ -361,17 +400,17 @@ fn machine_allowed(
         if node.is_self || matches.next().is_some() {
             return false;
         }
-        return sharing.effective(&[
+        return allows(&[
             node.dns_name.as_deref().unwrap_or_default(),
             node.dns.as_deref().unwrap_or_default(),
             &node.hostname, &node.host, &address,
-        ], Services);
+        ]);
     }
     // Never inherit a global allow for an unidentified remote source.
     if ip.is_loopback() {
-        return sharing.effective(&[&address, "localhost"], Services);
+        return allows(&[&address, "localhost"]);
     }
-    matches!(links, [name] if sharing.effective(&[name, &address], Services))
+    matches!(links, [name] if allows(&[name, &address]))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -391,7 +430,13 @@ pub(super) fn respond(
         return error(503, "balance_unavailable");
     };
     let sharing = crate::toggles::FleetSharingConfig::from_store(toggles);
-    if head.query.is_some() && !inbound_allowed(token, b, live, &sharing) {
+    if local_transfer(head) {
+        if token.is_none_or(|t| matches!(t.browser, auth::Browser::Peer(..))) {
+            return error(403, "local_session_required");
+        }
+        return transfer(head,b,live);
+    }
+    if head.query.is_some() && !inbound_allowed(token, b, live, &sharing, matches!(head.query, Some("scope=schedule" | "scope=lease" | "scope=lease_handoff"))) {
         return error(403, "service_sharing_disabled");
     }
     let handle = || -> Result<Response, Response> {
@@ -400,10 +445,35 @@ pub(super) fn respond(
         match (head.method, head.query) {
             ("GET", None) => Ok(json_response(
                 200,
-                &json!({"schema_version":SCHEMA_VERSION,"peers":b.views()}),
+                &json!({"schema_version":SCHEMA_VERSION,"peers":b.views(),
+                    "t3":live.and_then(|l|crate::t3_handoff::view(l,b.linked()).ok())}),
             )),
             // Direct in-process callers. Socket requests use the bounded worker.
             ("POST", None) => change(head.body, b),
+            ("GET", Some("scope=lease")) | ("POST", Some("scope=lease_handoff")) => {
+                owner()?;
+                let Some(auth::Browser::Peer(_, Some(source))) = token.map(|t| &t.browser) else {
+                    return Err(error(403, "peer_session_required"));
+                };
+                let names = b.linked_names_at(&source.to_canonical().to_string());
+                let [name] = names.as_slice() else { return Err(error(403, "unlinked_peer")); };
+                let lease = (head.method == "POST").then(||
+                    parse_json_body_with_limit(head.body, crate::failover_leases::MAX_BYTES)).transpose()?;
+                let view = b.peer_lease(name, lease, now.timestamp()).ok_or_else(|| error(409, "lease_fenced"))?;
+                Ok(json_response(200, &json!(view)))
+            }
+            ("POST", Some("scope=t3_checkpoints")) => {
+                owner()?;
+                let Some(auth::Browser::Peer(_,Some(ip))) = token.map(|t| &t.browser) else {
+                    return Err(error(403,"peer_session_required"));
+                };
+                let names = b.linked_names_at(&ip.to_canonical().to_string());
+                let [sender] = names.as_slice() else { return Err(error(403,"unknown_peer")); };
+                let record = parse_json_body_with_limit(head.body,16*1024)?;
+                crate::t3_handoff::receive(live.ok_or_else(||error(503,"t3_unavailable"))?,b,sender,record)
+                    .map_err(|code|error(409,code))?;
+                Ok(json_response(200,&json!({"schema_version":SCHEMA_VERSION,"accepted":true})))
+            }
             ("GET", Some("scope=projects")) => {
                 owner()?;
                 if sharing.shared_project_ids.is_empty() {
@@ -454,7 +524,7 @@ pub(super) fn respond(
                 sessions.ok_or_else(|| error(503, "sessions_unavailable"))?,
                 telemetry,
             ),
-            ("POST", Some("scope=delegate" | "scope=handoff")) => receive(
+            ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff")) => receive(
                 head,
                 owner()?,
                 &sharing.shared_project_ids,
@@ -482,14 +552,18 @@ fn inbound_peers_require_known_machine_and_apply_service_overrides() {
     })).unwrap();
     let nodes = [node];
     let mut sharing = crate::toggles::FleetSharingConfig::default();
-    assert!(!machine_allowed(&sharing, ip, &[], &[]));
-    assert!(machine_allowed(&sharing, ip, &nodes, &[]));
+    assert!(!machine_allowed(&sharing, ip, &[], &[], false));
+    assert!(machine_allowed(&sharing, ip, &nodes, &[], false));
+    sharing.schedules = false;
+    assert!(!machine_allowed(&sharing, ip, &nodes, &[], true));
+    sharing.peers.entry("worker.example.ts.net".into()).or_default().schedules = Some(true);
+    assert!(machine_allowed(&sharing, ip, &nodes, &[], true));
     sharing.peers.entry("worker.example.ts.net".into()).or_default().services = Some(false);
-    assert!(!machine_allowed(&sharing, ip, &nodes, &[]));
-    assert!(!machine_allowed(&sharing, ip, &[], &["worker.example.ts.net".into()]));
+    assert!(!machine_allowed(&sharing, ip, &nodes, &[], false));
+    assert!(!machine_allowed(&sharing, ip, &[], &["worker.example.ts.net".into()], false));
     sharing.services = false;
     sharing.peers.clear();
-    assert!(!machine_allowed(&sharing, ip, &nodes, &[]));
+    assert!(!machine_allowed(&sharing, ip, &nodes, &[], false));
     sharing.peers.entry("worker".into()).or_default().services = Some(true);
-    assert!(machine_allowed(&sharing, ip, &nodes, &[]));
+    assert!(machine_allowed(&sharing, ip, &nodes, &[], false));
 }

@@ -1,207 +1,196 @@
-//! `fleet-watch hooks doctor`: verify every registered client hook resolves to the
-//! canonical Fleet Watch hook location and never into an ephemeral worktree.
+//! `fleet-watch hooks doctor` and `fleet-watch hooks repair`.
 //!
-//! Read-only. It scans the Claude, Codex and Antigravity hook files, pulls absolute
-//! paths out of each registered command, and reports three issues:
-//! `ephemeral_worktree` (the path sits in a `*-wt` folder or linked git worktree),
-//! `outside_canonical` (an adapter script outside `<skill-dir>/hooks/`) and
-//! `missing` (the path does not exist).
+//! Both use the shared [`fw_hooks::doctor`] classifier, the same rules the daemon's
+//! `GET /v1/hooks/health` applies. `doctor` is read-only and exits 1 when any
+//! registered command targets a `missing` path or an `ephemeral_worktree`, naming the
+//! client, file, event and path. `repair` defaults to a dry run; `--apply` backs up
+//! each changed file to `<file>.bak-<UTC stamp>` and replaces it atomically, rewriting
+//! only dead or ephemeral targets to their copies under `<skill-dir>/hooks-pack/adapters/ or feature-lane-runtime/tools/` or
+//! `<skill-dir>/bin/fw-hook-shim[.exe]`.
 
-use crate::hooks::{host_root_for, option_value, BoxResult, MAX_CLIENT_FILE_BYTES};
-use crate::{default_skill_dir, invalid_args, json_strict, path_safety, CliOutput, EXIT_ERROR, EXIT_OK};
-use fw_hooks::registry::{self, Client, STATUS_LINE};
+use crate::hooks::{option_value, BoxResult};
+use crate::{default_skill_dir, invalid_args, CliOutput, EXIT_ERROR, EXIT_OK};
+use fw_hooks::doctor::{self, HookFile};
+use fw_hooks::doctor_repair::repair_hooks;
+use fw_hooks::registry;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-/// Script extensions treated as hook adapters that must live in the canonical folder.
-const ADAPTER_EXTENSIONS: [&str; 7] = ["py", "js", "cjs", "mjs", "ts", "ps1", "sh"];
+/// Parsed `doctor` / `repair` options.
+struct Options {
+    skill: PathBuf,
+    home: Option<PathBuf>,
+    t3_root: Option<PathBuf>,
+    apply: bool,
+}
 
 pub(crate) fn run(args: &[String], help: &str) -> CliOutput {
-    match doctor(args, help) {
-        Ok(report) => {
-            let ok = report["ok"] == true;
-            CliOutput {
-                exit_code: if ok { EXIT_OK } else { EXIT_ERROR },
-                stdout: format!("{}\n", serde_json::to_string_pretty(&report).unwrap_or_default()),
-                stderr: String::new(),
-            }
-        }
-        Err(e) => invalid_args(&format!("hooks doctor: {e}"), false),
+    render(parse(args, help, false).and_then(|o| doctor_report(&o)), "doctor")
+}
+
+pub(crate) fn run_repair(args: &[String], help: &str) -> CliOutput {
+    render(parse(args, help, true).and_then(|o| repair_report(&o)), "repair")
+}
+
+fn render(result: BoxResult<Value>, verb: &str) -> CliOutput {
+    match result {
+        Ok(report) => CliOutput {
+            exit_code: if report["ok"] == true { EXIT_OK } else { EXIT_ERROR },
+            stdout: format!("{}\n", serde_json::to_string_pretty(&report).unwrap_or_default()),
+            stderr: String::new(),
+        },
+        Err(e) => invalid_args(&format!("hooks {verb}: {e}"), false),
     }
 }
 
-fn doctor(args: &[String], help: &str) -> BoxResult<Value> {
-    let (mut skill, mut home) = (None, None::<PathBuf>);
+fn parse(args: &[String], help: &str, repair: bool) -> BoxResult<Options> {
+    let (mut skill, mut home, mut t3_root) = (None, None::<PathBuf>, None::<PathBuf>);
+    let (mut dry, mut apply) = (false, false);
     let mut it = args.iter().map(String::as_str);
     while let Some(flag) = it.next() {
+        let mut value = || option_value(it.next()).map(PathBuf::from).ok_or(help);
         match flag {
-            "--skill-dir" if skill.is_none() => skill = Some(PathBuf::from(option_value(it.next()).ok_or(help)?)),
-            "--host-home" if home.is_none() => home = Some(PathBuf::from(option_value(it.next()).ok_or(help)?)),
+            "--skill-dir" if skill.is_none() => skill = Some(value()?),
+            "--host-home" if home.is_none() => home = Some(value()?),
+            "--t3-providers-dir" if t3_root.is_none() => t3_root = Some(value()?),
+            "--dry-run" if repair && !dry => dry = true,
+            "--apply" if repair && !apply => apply = true,
             _ => return Err(help.into()),
         }
     }
-    if home.as_ref().is_some_and(|path| !path.is_absolute() || !path.is_dir())
-    {
-        return Err("expected an existing absolute --host-home directory".into());
+    if dry && apply {
+        return Err("choose --dry-run or --apply, not both".into());
+    }
+    for dir in [&home, &t3_root].into_iter().flatten() {
+        if !dir.is_absolute() || !dir.is_dir() {
+            return Err("expected an existing absolute --host-home / --t3-providers-dir directory".into());
+        }
     }
     let skill = std::path::absolute(skill.unwrap_or_else(default_skill_dir))?;
-    let hooks_dir = registry::canonical_hooks_dir(&skill);
-    let mut findings = Vec::new();
-    let mut checked = 0_usize;
-    for client in Client::ALL {
-        let root = host_root_for(client, home.as_deref())?;
-        let Some(doc) = read_client(&root.join(client.host_file().1))? else { continue };
-        for (event, command) in registered_commands(&doc) {
-            checked += 1;
-            for path in command_paths(&command) {
-                for issue in classify(&path, &hooks_dir) {
-                    findings.push(json!({
-                        "client": client.name(), "event": event,
-                        "path": path.display().to_string(), "issue": issue,
-                    }));
-                }
-            }
-        }
-    }
-    let skill_issue = registry::ephemeral_worktree_root(&skill).map(|w| w.display().to_string());
-    Ok(json!({
-        "ok": findings.is_empty() && skill_issue.is_none(),
-        "skill_dir": skill.display().to_string(),
-        "canonical_hooks_dir": hooks_dir.display().to_string(),
-        "canonical_hooks_dir_exists": hooks_dir.is_dir(),
-        "skill_dir_worktree": skill_issue,
-        "commands_checked": checked,
-        "findings": findings,
-    }))
+    Ok(Options { skill, home, t3_root, apply })
 }
 
-fn read_client(path: &Path) -> BoxResult<Option<Value>> {
-    let (path, exists) = path_safety::prepare_safe_path(path, false).map_err(|e| e.as_code())?;
-    if !exists {
-        return Ok(None);
-    }
-    let bytes = path_safety::read_bytes_safe(&path, None, MAX_CLIENT_FILE_BYTES).map_err(|e| e.as_code())?;
-    let doc = json_strict::parse_object_strict(&bytes).map_err(|_| "invalid client JSON")?;
-    Ok(Some(Value::Object(doc)))
+/// Files to inspect; an explicit `--host-home` ignores `CLAUDE_CONFIG_DIR`/`CODEX_HOME`.
+fn files(o: &Options) -> (Vec<HookFile>, Option<PathBuf>) {
+    let home = o.home.clone().or_else(std::env::home_dir);
+    let explicit = o.home.is_some();
+    let var = move |key: &str| if explicit { None } else { std::env::var_os(key) };
+    let t3 = o.t3_root.clone().or_else(|| home.as_deref().map(doctor::default_t3_providers_root));
+    (doctor::discover_files(home.as_deref(), &var, t3.as_slice()), home)
 }
 
-/// Every `(event, command)` registered in a client hook document.
-fn registered_commands(doc: &Value) -> Vec<(String, String)> {
-    let mut found = Vec::new();
-    if let Some(cmd) = doc[STATUS_LINE]["command"].as_str() {
-        found.push((STATUS_LINE.to_owned(), cmd.to_owned()));
-    }
-    for (event, groups) in doc["hooks"].as_object().into_iter().flatten() {
-        let entries = groups.as_array().into_iter().flatten();
-        let hooks = entries.flat_map(|g| g["hooks"].as_array().into_iter().flatten());
-        for cmd in hooks.filter_map(|h| h["command"].as_str()) {
-            found.push((event.clone(), cmd.to_owned()));
-        }
-    }
-    found
+fn doctor_report(o: &Options) -> BoxResult<Value> {
+    let (files, home) = files(o);
+    let report = doctor::inspect(&files, &o.skill, home.as_deref());
+    let skill_issue = registry::ephemeral_worktree_root(&o.skill).map(|w| w.display().to_string());
+    let mut value = serde_json::to_value(&report)?;
+    value["ok"] = json!(report.ok && skill_issue.is_none());
+    value["skill_dir_worktree"] = json!(skill_issue);
+    Ok(value)
 }
 
-/// Absolute paths in a command line; double quotes group, `~/` expands to the home dir.
-fn command_paths(command: &str) -> Vec<PathBuf> {
-    let mut tokens = Vec::new();
-    let (mut current, mut quoted) = (String::new(), false);
-    for c in command.chars() {
-        match c {
-            '"' | '\'' => quoted = !quoted,
-            c if c.is_whitespace() && !quoted => tokens.push(std::mem::take(&mut current)),
-            c => current.push(c),
-        }
+fn repair_report(o: &Options) -> BoxResult<Value> {
+    if let Some(root) = registry::ephemeral_worktree_root(&o.skill) {
+        return Err(format!("skill dir is inside ephemeral worktree {}", root.display()).into());
     }
-    tokens.push(current);
-    tokens
-        .into_iter()
-        .filter_map(|t| match t.strip_prefix("~/") {
-            Some(rest) => std::env::home_dir().map(|h| h.join(rest)),
-            None => Some(PathBuf::from(t)).filter(|p| p.is_absolute()),
-        })
-        .collect()
-}
-
-fn classify(path: &Path, hooks_dir: &Path) -> Vec<&'static str> {
-    let mut issues = Vec::new();
-    if registry::ephemeral_worktree_root(path).is_some() {
-        issues.push("ephemeral_worktree");
-    }
-    let adapter = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| ADAPTER_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
-    if adapter && !path.starts_with(hooks_dir) {
-        issues.push("outside_canonical");
-    }
-    if !path.exists() {
-        issues.push("missing");
-    }
-    issues
+    let (files, home) = files(o);
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let report = repair_hooks(&files, &o.skill, home.as_deref(), o.apply, &stamp)?;
+    let mut value = serde_json::to_value(&report)?;
+    // Dry run: ok when everything found can be fixed. Apply: ok when health is clean.
+    let ok = report.errors.is_empty() && report.health.clients.iter().all(|c| c.error.is_none())
+        && if o.apply { report.health.ok } else { report.unrepairable.is_empty() };
+    value["ok"] = json!(ok);
+    value["mode"] = json!(if o.apply { "apply" } else { "dry_run" });
+    Ok(value)
 }
 
 #[cfg(test)]
+#[path = "../../fw-hooks/src/tests/doctor_fixture.rs"]
+#[allow(dead_code)]
+mod doctor_fixture;
+
+#[cfg(test)]
 mod tests {
+    use super::doctor_fixture::HookFixture;
     use super::*;
+    use std::path::Path;
+
+    fn args(fx: &HookFixture, extra: &[&str]) -> Vec<String> {
+        let mut out: Vec<String> = extra.iter().map(|s| (*s).to_owned()).collect();
+        for (flag, dir) in [("--skill-dir", &fx.skill), ("--host-home", &fx.home), ("--t3-providers-dir", &fx.t3_root)] {
+            out.extend([flag.to_owned(), dir.display().to_string()]);
+        }
+        out
+    }
 
     #[test]
-    fn invalid_explicit_home_fails_doctor() {
+    fn invalid_options_fail() {
         for home in ["relative", "--skill-dir", ""] {
             let args = ["--host-home", home].map(String::from);
-            assert!(doctor(&args, "usage").is_err());
+            assert!(parse(&args, "usage", false).is_err());
         }
         let file = std::env::current_exe().unwrap();
-        let args = ["--host-home".into(), file.display().to_string()];
-        assert!(doctor(&args, "usage").is_err());
-    }
-
-    #[test]
-    fn worktree_and_non_canonical_adapters_are_reported() {
-        let base = std::env::temp_dir().join(format!("fw-hooks-doctor-{}", std::process::id()));
-        let skill = base.join(".fleet-watch");
-        let hooks = registry::canonical_hooks_dir(&skill);
-        std::fs::create_dir_all(&hooks).unwrap();
-        let good = hooks.join("codex.py");
-        std::fs::write(&good, "").unwrap();
-        let wt = base.join("cuw-wt").join("adapters").join("codex.py");
-        let cfg = skill.join("hooks-guard-config.json");
-        let doc = json!({
-            "statusLine": {"command": format!("python \"{}\"", good.display())},
-            "hooks": {"PreToolUse": [{"hooks": [
-                {"type": "command", "command": format!("python {} --config {}", wt.display(), cfg.display())},
-            ]}]},
-        });
-        let commands = registered_commands(&doc);
-        assert_eq!(commands.len(), 2);
-        assert_eq!(command_paths(&commands[0].1), vec![good.clone()]);
-        assert!(classify(&good, &hooks).is_empty(), "canonical adapter is clean");
-        assert_eq!(classify(&wt, &hooks), ["ephemeral_worktree", "outside_canonical", "missing"]);
-        assert_eq!(classify(&cfg, &hooks), ["missing"], "configs may live anywhere in the skill dir");
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn doctor_reads_client_files_and_fails_on_findings() {
-        let base = std::env::temp_dir().join(format!("fw-hooks-doctor-run-{}", std::process::id()));
-        let skill = base.join(".fleet-watch");
-        std::fs::create_dir_all(registry::canonical_hooks_dir(&skill)).unwrap();
-        let args = |home: &Path| {
-            ["--skill-dir", skill.to_str().unwrap(), "--host-home", home.to_str().unwrap()].map(String::from)
-        };
-        let clean = run(&args(&base), "help");
-        assert_eq!(clean.exit_code, EXIT_OK, "{}", clean.stdout);
-        let codex = base.join(".codex");
-        std::fs::create_dir_all(&codex).unwrap();
-        let bad = base.join("fw-wt").join("lane").join("feature_lane.py");
-        let doc = json!({"hooks": {"Stop": [{"hooks": [{"command": format!("python {}", bad.display())}]}]}});
-        std::fs::write(codex.join("hooks.json"), doc.to_string()).unwrap();
-        let out = run(&args(&base), "help");
-        assert_eq!(out.exit_code, EXIT_ERROR);
-        let report: Value = serde_json::from_str(&out.stdout).unwrap();
-        assert_eq!(report["commands_checked"], 1);
-        assert_eq!(report["findings"][0]["issue"], "ephemeral_worktree");
-        assert_eq!(report["findings"][0]["client"], "codex");
+        assert!(parse(&["--host-home".into(), file.display().to_string()], "usage", false).is_err());
+        assert!(parse(&["--apply".into()], "usage", false).is_err(), "doctor has no --apply");
+        assert!(parse(&["--apply".into(), "--dry-run".into()], "usage", true).is_err());
         assert_eq!(run(&["--bogus".to_owned()], "help").exit_code, crate::EXIT_INVALID_ARGS);
-        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hooks_doctor_flags_every_planted_hook_and_repair_clears_them() {
+        let fx = HookFixture::new("fw-cli-hooks-doctor");
+        let out = run(&args(&fx, &[]), "help");
+        assert_eq!(out.exit_code, EXIT_ERROR, "{}", out.stdout);
+        let report: Value = serde_json::from_str(&out.stdout).unwrap();
+        let paths: Vec<String> = report["findings"].as_array().unwrap().iter()
+            .map(|f| f["path"].as_str().unwrap().replace('\\', "/")).collect();
+        for planted in fx.planted() {
+            assert!(paths.contains(&planted.replace('\\', "/")), "{planted} missing from {paths:?}");
+        }
+        let first = &report["findings"][0];
+        for key in ["client", "event", "path", "issue", "file", "field"] {
+            assert!(first[key].is_string(), "{key} reported: {first}");
+        }
+        assert!(report["clients"].as_array().unwrap().iter().any(|c| c["scope"] == "t3_provider"));
+
+        let dry = run_repair(&args(&fx, &["--dry-run"]), "help");
+        assert_eq!(dry.exit_code, EXIT_OK, "{}", dry.stdout);
+        assert_eq!(run(&args(&fx, &[]), "help").exit_code, EXIT_ERROR, "dry run changed nothing");
+        let applied = run_repair(&args(&fx, &["--apply"]), "help");
+        assert_eq!(applied.exit_code, EXIT_OK, "{}", applied.stdout);
+        let applied: Value = serde_json::from_str(&applied.stdout).unwrap();
+        assert_eq!(applied["mode"], "apply");
+        assert_eq!(applied["backups"].as_array().unwrap().len(), 4);
+        assert_eq!(applied["health"]["findings"].as_array().unwrap().len(), 0);
+        let clean = run(&args(&fx, &[]), "help");
+        assert_eq!(clean.exit_code, EXIT_OK, "{}", clean.stdout);
+        let codex = std::fs::read_to_string(&fx.codex_file).unwrap();
+        assert!(codex.contains(&serde_json::to_string(&fx.user_command).unwrap()), "user hook preserved");
+        fx.cleanup();
+    }
+
+    #[test]
+    fn malformed_config_fails_repair_preview() {
+        let fx = HookFixture::new("fw-cli-doctor-invalid");
+        std::fs::write(&fx.codex_file, b"{").unwrap();
+        let out = run_repair(&args(&fx, &["--dry-run"]), "help");
+        assert_eq!(out.exit_code, EXIT_ERROR);
+        assert!(out.stdout.contains("invalid JSON"));
+        fx.cleanup();
+    }
+
+    #[test]
+    fn skill_dir_inside_a_worktree_fails_doctor_and_blocks_repair() {
+        let fx = HookFixture::new("fw-cli-hooks-skill-in-worktree");
+        let skill = fx.home.join("cuw-wt").join("skill");
+        std::fs::create_dir_all(&skill).unwrap();
+        let mut a = args(&fx, &[]);
+        a[1] = skill.display().to_string();
+        let report: Value = serde_json::from_str(&run(&a, "help").stdout).unwrap();
+        assert!(report["skill_dir_worktree"].is_string());
+        assert_eq!(run_repair(&a, "help").exit_code, crate::EXIT_INVALID_ARGS);
+        assert!(Path::new(&fx.codex_file).is_file());
+        fx.cleanup();
     }
 }

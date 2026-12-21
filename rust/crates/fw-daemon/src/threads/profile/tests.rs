@@ -1,0 +1,362 @@
+use super::*;
+use crate::storage::tests::{RedirectGuard, TempDir};
+use serde_json::{Value, json};
+use std::fs;
+
+fn patch(value: Value) -> ThreadProfilePatch {
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn surfaces_are_distinct_and_native_validation_stays_strict() {
+    let id = ThreadKey::parse("abc").unwrap();
+    assert_eq!(id, ThreadKey::parse("orbis:abc").unwrap());
+    assert_eq!(id.storage_key(), "orbis-ba7816bf8f01cfea");
+    assert_eq!(
+        ThreadKey::parse("t3:abc").unwrap().storage_key(),
+        "t3-ba7816bf8f01cfea"
+    );
+    assert!(ThreadKey::parse("t3:thread:example").is_ok());
+    for bad in [
+        "",
+        "orbis:",
+        "t3:",
+        "t3:a/b",
+        "orbis:CON",
+        "t3:a%3Ab",
+        "mcp:launch:a",
+        "orbis:a:b",
+        &"a".repeat(65),
+    ] {
+        assert!(ThreadKey::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn sparse_settings_and_runtime_survive_reopen_and_independent_writers() {
+    let dir = TempDir::new("profile-reopen");
+    let now = Utc::now();
+    for raw in ["main-console", &format!("t3:mcp:launch:{}", "a".repeat(64))] {
+        let key = ThreadKey::parse(raw).unwrap();
+        let store = ThreadStore::open(dir.path()).unwrap();
+        let other = ThreadStore::open(dir.path()).unwrap();
+        let path = dir.path().join("notes.md");
+        let p = store
+            .patch_thread_profile(
+                &key,
+                patch(json!({
+                    "overrides":{"auto_compact_enabled":false,"custom_bookmark_md_path": path},
+                    "bindings":{"branch":"demo","failover_opt_in":false}
+                })),
+                now,
+            )
+            .unwrap();
+        assert_eq!(p.revision, 1);
+        other
+            .update_thread_runtime(&key, now, |runtime| {
+                runtime.hysteresis_armed = false;
+                runtime.observed_tokens = Some(42);
+                runtime.token_source = TokenSource::Reported;
+                runtime.last_bookmark = Some(now);
+            })
+            .unwrap();
+        let global = ContextPolicy {
+            auto_compact_enabled: true,
+            auto_restore_enabled: true,
+            auto_compact_threshold_pct: 77,
+            ..Default::default()
+        };
+        store.set_context_policy(global.clone()).unwrap();
+        drop(store);
+        drop(other);
+        let store = ThreadStore::open(dir.path()).unwrap();
+        let p = store.thread_profile(&key).unwrap();
+        assert_eq!(p.revision, 2);
+        assert_eq!(p.thread_key, key.as_str());
+        assert_eq!(p.runtime.last_bookmark, Some(now));
+        assert!(!p.runtime.hysteresis_armed);
+        let resolved = effective_policy(&global, Some(&p));
+        assert_eq!(
+            resolved.overridden_fields,
+            ["auto_compact_enabled", "custom_bookmark_md_path"]
+        );
+        assert!(!resolved.effective_policy.auto_compact_enabled);
+        assert!(resolved.effective_policy.auto_restore_enabled);
+        assert_eq!(resolved.effective_policy.auto_compact_threshold_pct, 77);
+        let reset = store
+            .patch_thread_profile(&key, patch(json!({"overrides":null})), now)
+            .unwrap();
+        assert_eq!(reset.revision, 3);
+        assert_eq!(reset.runtime, p.runtime);
+        assert_eq!(reset.bindings, p.bindings);
+        assert_eq!(
+            effective_policy(&global, Some(&reset)).effective_policy,
+            global
+        );
+    }
+}
+
+#[test]
+fn collision_unknown_fields_and_exhausted_revisions_cannot_be_overwritten() {
+    let dir = TempDir::new("profile-collision");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let key = ThreadKey::parse("t3:thread:demo").unwrap();
+    let profile = store
+        .update_thread_runtime(&key, Utc::now(), |_| {})
+        .unwrap();
+    let path = store.profile_path(&key);
+    for (field, value) in [
+        ("thread_key", json!("orbis:demo")),
+        ("unknown", json!(true)),
+        ("schema_version", json!(2)),
+        ("revision", json!(u64::MAX)),
+        ("runtime", json!({"unknown":true})),
+        ("overrides", json!({"forged":true})),
+    ] {
+        let mut bad = json!(profile);
+        bad[field] = value;
+        let bytes = serde_json::to_vec(&bad).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        if field != "revision" {
+            assert!(store.thread_profile(&key).is_err());
+        }
+        assert!(
+            store
+                .update_thread_runtime(&key, Utc::now(), |_| {})
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn redirects_and_unsafe_bookmarks_are_rejected_before_writing() {
+    let dir = TempDir::new("profile-paths");
+    let target = TempDir::new("profile-target");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let link = dir.path().join("sessions").join("profiles");
+    let _guard = RedirectGuard::new(link, target.path());
+    let key = ThreadKey::parse("main-console").unwrap();
+    assert!(store.thread_profile(&key).is_err());
+    assert!(
+        store
+            .update_thread_runtime(&key, Utc::now(), |_| {})
+            .is_err()
+    );
+    assert!(validate_bookmark_path("relative.md").is_err());
+    for name in [
+        "sessions/profiles/b.md",
+        "sessions/../b.md",
+        "not.txt",
+        "Ariex/b.md",
+        "HeavyPlayToys/b.md",
+        "ASDF/b.md",
+        "other/b.md",
+        "Other./b.md",
+        "aux.md",
+        "b:stream.md",
+    ] {
+        assert!(
+            validate_bookmark_path(dir.path().join(name).to_str().unwrap()).is_err(),
+            "{name}"
+        );
+    }
+    assert_eq!(fs::read_dir(target.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn runtime_receipts_survive_global_policy_drift() {
+    let dir = TempDir::new("profile-drift");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let key = ThreadKey::parse("drift").unwrap();
+    let now = Utc::now();
+    let settings = || patch(json!({"overrides": {"compact_rearm_pct": 70}}));
+    store.patch_thread_profile(&key, settings(), now).unwrap();
+    store
+        .set_context_policy(ContextPolicy {
+            auto_compact_threshold_pct: 65,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(store.patch_thread_profile(&key, settings(), now).is_err());
+    store
+        .update_thread_runtime(&key, now, |r| r.last_bookmark = Some(now))
+        .unwrap();
+    let saved = store.thread_profile(&key).unwrap();
+    assert_eq!(saved.revision, 2);
+    assert_eq!(saved.overrides.compact_rearm_pct, Some(70));
+    assert_eq!(saved.runtime.last_bookmark, Some(now));
+}
+
+#[test]
+fn saved_lifecycle_opt_out_survives_reopening() {
+    let dir = crate::storage::tests::TempDir::new("policy-optout");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    assert_eq!(store.context_policy().unwrap(), ContextPolicy::default());
+    let off = ContextPolicy {
+        auto_compact_enabled: false,
+        auto_clear_enabled: false,
+        auto_bookmark_enabled: false,
+        auto_restore_enabled: false,
+        ..Default::default()
+    };
+    store.set_context_policy(off.clone()).unwrap();
+    let reopened = ThreadStore::open(dir.path()).unwrap();
+    assert_eq!(reopened.context_policy().unwrap(), off);
+}
+
+#[test]
+fn projection_profile_failure_and_interrupted_append_retry_once_after_reopen() {
+    check_projection_recovery(true);
+}
+
+#[test]
+fn tail_recovers_pending_projection_without_snapshot_after_reopen() {
+    check_projection_recovery(false);
+}
+
+fn check_projection_recovery(with_snapshot: bool) {
+    use crate::threads::NewMessage;
+    const ID: &str = "thr_projection";
+    let root = TempDir::new("paired-user");
+    let mut store = ThreadStore::open(root.path()).unwrap();
+    // Opening the store eagerly loads Main Console. Exercise the tail reader first.
+    crate::threads::tests::new_thread(&store, ID);
+    let now = Utc::now();
+    let key = ThreadKey::parse(ID).unwrap();
+    let (_, initial) = store
+        .append_message(
+            ID,
+            NewMessage {
+                id: None,
+                role: "assistant".into(),
+                content: "ready".into(),
+                partial: false,
+                finish_reason: None,
+            },
+            now,
+        )
+        .unwrap();
+    if with_snapshot {
+        store
+            .commit_auto_clear(initial.plan_clear("ready", now).unwrap())
+            .unwrap();
+    }
+    let before = store.get_thread(ID).unwrap();
+    let prior = store.thread_profile(&key).unwrap();
+    let tail = &before.messages.last().unwrap().id;
+    let policy = store.context_policy().unwrap();
+    let user = store
+        .prepare_recorded_user(
+            NewMessage {
+                id: Some("msg_retry".into()),
+                role: "user".into(),
+                content: "continue".into(),
+                partial: false,
+                finish_reason: None,
+            },
+            None,
+            now,
+        )
+        .unwrap();
+    let commit = |s: &ThreadStore| {
+        s.commit_projection(
+            ID,
+            prior.revision,
+            &policy,
+            Some(tail),
+            Some(Projection {
+                entries: 1,
+                handoff_id: with_snapshot.then(|| tail.clone()),
+                summarized: false,
+            }),
+            prior.runtime.last_bookmark_sha.clone(),
+            false,
+            false,
+            Some(user.clone()),
+            now,
+        )
+    };
+    store.fail_profile_write = true;
+    assert!(matches!(commit(&store), Err(StoreError::Io(_))));
+    drop(store);
+    let reopened = ThreadStore::open(root.path()).unwrap();
+    assert_eq!(reopened.get_thread(ID).unwrap(), before);
+    assert!(reopened.thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
+    assert_eq!(
+        reopened.thread_profile(&key).unwrap().revision,
+        prior.revision
+    );
+
+    // Simulate power loss after the complete line synced, before profile rename.
+    storage::atomic_private(&reopened.projection_pending_path(ID), user.id.as_bytes()).unwrap();
+    let mut bytes = fs::read(reopened.messages_path(ID)).unwrap();
+    serde_json::to_writer(&mut bytes, &user).unwrap();
+    bytes.push(b'\n');
+    fs::write(reopened.messages_path(ID), bytes).unwrap();
+    drop(reopened);
+    let mut retry = ThreadStore::open(root.path()).unwrap();
+    assert!(retry.projection_pending_path(ID).exists());
+    let page = retry.get_thread_tail_limited(ID, 4096, 1, None).unwrap();
+    assert_eq!(page.thread.messages, before.messages[before.messages.len() - 1..]);
+    assert!(!retry.projection_pending_path(ID).exists());
+    assert_eq!(retry.get_thread(ID).unwrap(), before);
+    retry.fail_metadata_write = true;
+    commit(&retry).unwrap();
+    // The other crash window has a committed profile and a stale pending marker.
+    storage::atomic_private(&retry.projection_pending_path(ID), user.id.as_bytes()).unwrap();
+    drop(retry);
+    let saved = ThreadStore::open(root.path()).unwrap();
+    let mut expected = before.messages;
+    expected.push(user);
+    let page = saved.get_thread_tail_limited(ID, 4096, 1, None).unwrap();
+    assert_eq!(page.thread.messages, expected[expected.len() - 1..]);
+    assert!(!saved.projection_pending_path(ID).exists());
+    assert_eq!(saved.get_thread(ID).unwrap().messages, expected);
+    let profile = saved.thread_profile(&key).unwrap();
+    assert_eq!(profile.revision, prior.revision + 1);
+    assert_eq!(profile.runtime.restored_bookmark_sha, prior.runtime.last_bookmark_sha);
+    assert_eq!(profile.runtime.prior_compactions, 1);
+    assert!(!profile.runtime.hysteresis_armed);
+}
+
+#[test]
+fn projection_publication_error_after_rename_keeps_synced_user() {
+    use crate::threads::{MAIN_CONSOLE_THREAD_ID as ID, NewMessage};
+    let root = TempDir::new("projection-dir-sync");
+    let store = ThreadStore::open(root.path()).unwrap();
+    let now = Utc::now();
+    let key = ThreadKey::parse(ID).unwrap();
+    let user = store
+        .prepare_recorded_user(
+            NewMessage {
+                id: Some("msg_committed".into()),
+                role: "user".into(),
+                content: "continue".into(),
+                partial: false,
+                finish_reason: None,
+            },
+            None,
+            now,
+        )
+        .unwrap();
+    {
+        let _guard = store.thread_lock().unwrap();
+        let publish = || {
+            store.edit_profile_locked(&key, now, |profile| {
+                profile.projection_user = Some(user.id.clone());
+                Ok(())
+            })?;
+            Err(io::Error::other("directory sync failed after rename").into())
+        };
+        store
+            .append_with_profile_locked(ID, user.clone(), None, Some(publish))
+            .unwrap();
+    }
+    assert!(!store.projection_pending_path(ID).exists());
+    drop(store);
+    let reopened = ThreadStore::open(root.path()).unwrap();
+    let profile = reopened.thread_profile(&key).unwrap();
+    assert_eq!(profile.projection_user.as_ref(), Some(&user.id));
+    assert_eq!(reopened.get_thread(ID).unwrap().messages, [user]);
+}

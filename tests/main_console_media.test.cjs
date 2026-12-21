@@ -34,7 +34,8 @@ async function consoleView(t) {
     }, { hasBearer: () => true }),
     routeModule: await import("data:text/javascript;base64," + Buffer.from(read("assets/generated/v1-routes.js")).toString("base64"))
   });
-  vm.runInContext(read("assets/thread_media.js").replace('import("./generated/v1-routes.js")', "window.routeModule") +
+  vm.runInContext(read("assets/thread_documents.js") + "\n" +
+    read("assets/thread_media.js").replace('import("./generated/v1-routes.js")', "window.routeModule") +
     section("function isSafeMediaUrl(", "function isValidThreadLinkId(") +
     section("function appendInlineRich(", "// 1. Compact Auto pill") +
     section("function t3Outputs()", "let t3Pending;") +
@@ -102,6 +103,10 @@ test("visible T3 reads preempt detached Main bodies, and returning resumes share
     assert.match(image.src, /^blob:fresh/);
     image.dispatchEvent(new ctx.Event("load"));
   }
+  assert.deepEqual(revoked, blobs.slice(0, 1));
+  ctx.__fwSavedMainConsoleHtml = "";
+  stream.replaceChildren();
+  await tick();
   assert.deepEqual(revoked, blobs);
   assert.deepEqual(timers, []);
 });
@@ -182,7 +187,7 @@ test("return to Main keeps a decoded private image, its zoom handler and the ori
   await tick();
   const thumb = row.querySelector(".fw-media-thumb"), image = thumb.querySelector("img");
   image.dispatchEvent(new ctx.Event("load"));
-  assert.deepEqual(revoked, [image.src]);
+  assert.deepEqual(revoked, []);
   const toggle = row.querySelector(".reply-toggle");
   for (const id of ["fwMainConsoleLiveFeed", "fwOrchWorkingBubble"]) {
     const transient = ctx.document.createElement("div");
@@ -439,4 +444,21 @@ test("a delayed attachment cannot cross threads with colliding composite output 
   assert.equal(stream.querySelector("img"), image);
   assert.equal(requests.length, 1);
   assert.equal(reads, 0);
+});
+
+test("feed previewToken keeps retrying or failed images mounted instead of collapsing to raw markdown", async t => {
+  const { ctx, stream, render } = await consoleView(t);
+  ctx.fwPrivateFetch = Object.assign(async () => ({ ok: false, status: 403 }), { hasBearer: () => true });
+  ctx.allThreads.push({ id: "b", messages: [{ role: "assistant", id: "m", content: "See ![shot](output/fail.png)" }] });
+  render();
+  await tick();
+  const row = stream.querySelector(".orch-feed-output");
+  assert.ok(row.querySelector(".fw-media-retry"));
+  assert.doesNotMatch(row.textContent, /!\[shot\]/);
+  // Re-rendering with updated text must keep the mounted retry button rather than collapsing to markdown.
+  ctx.allThreads[0].messages[0].content = "Updated ![shot](output/fail.png)";
+  render();
+  await tick();
+  assert.ok(row.querySelector(".fw-media-retry"));
+  assert.doesNotMatch(row.textContent, /!\[shot\]/);
 });

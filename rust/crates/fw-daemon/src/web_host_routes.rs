@@ -68,7 +68,7 @@ use crate::{
         validate_model,
     },
     toggles::{ToggleState, ToggleStore},
-    wake_inbox::{KIND_DELEGATE_COMPLETION, KIND_DELEGATE_COMPLETION_BATCH, WakeInbox},
+    wake_inbox::WakeInbox,
 };
 use chrono::{DateTime, Utc};
 use fw_core::{
@@ -123,15 +123,17 @@ pub const V1_PROMPT_PATH: &str = "/v1/prompt";
 pub const API_HOOKS_CONFIG_PATH: &str = "/v1/hooks/config";
 /// Persistent, user-defined hook declarations.
 pub const API_HOOKS_CUSTOM_PATH: &str = "/v1/hooks/custom";
+/// Per-client hook health from the shared doctor.
+pub const API_HOOKS_HEALTH_PATH: &str = "/v1/hooks/health";
+/// Local-session dry-run or apply of the shared hook repair.
+pub const API_HOOKS_REPAIR_PATH: &str = "/v1/hooks/repair";
 /// Bound JSON edits, including the custom hook script field.
 pub(crate) const MAX_HOOKS_EDIT_BODY_BYTES: usize = 64 * 1024;
 /// Canonical v1 route path for Safety tab hook module toggles.
 pub const V1_HOOK_MODULES_TOGGLE_PATH: &str = "/v1/hook-modules/toggle";
-/// Legacy Stage-1 route path for Safety tab hook module toggles.
-pub const API_HOOKS_TOGGLE_PATH: &str = "/api/hooks/toggle";
 /// File name inside `<daemon_dir>` where Safety tab hook toggles are persisted.
 pub const HOOKS_TOGGLES_FILE_NAME: &str = "hooks_toggles.json";
-/// Upper bound on `POST /api/hooks/toggle` request bodies (4 KiB).
+/// Upper bound on `POST /v1/hook-modules/toggle` request bodies (4 KiB).
 pub const MAX_HOOKS_TOGGLE_BODY_BYTES: usize = 4 * 1024;
 /// Upper bound on persisted `hooks_toggles.json` file size (64 KiB).
 pub const MAX_HOOKS_TOGGLES_FILE_BYTES: usize = 64 * 1024;
@@ -148,8 +150,6 @@ pub const V1_TURNS_SETTLEMENT_PATH: &str = "/v1/turns/settlement";
 pub const V1_PROMPT_STEER_PATH: &str = "/v1/prompt/steer";
 /// Canonical v1 route path for bounded redacted thread output reads.
 pub const V1_THREAD_OUTPUT_PATH: &str = "/v1/thread-output";
-/// Legacy route path for bounded redacted thread output reads.
-pub const API_THREAD_OUTPUT_PATH: &str = "/api/thread-output";
 
 /// Maximum trace events retained per `prompt_id` in the in-memory ring buffer.
 pub const MAX_PROMPT_TRACE_EVENTS_PER_PROMPT: usize = 128;
@@ -168,11 +168,11 @@ pub const MAX_TRACE_ITEM_SNIPPET_CHARS: usize = 512;
 /// Maximum Unicode scalar values retained for item metadata fields (`source`, `kind`, `path_or_id`).
 pub const MAX_TRACE_ITEM_META_CHARS: usize = 160;
 /// Bound the amount of automatic event context added to any one prompt.
-const MAX_QUEUED_WAKE_NOTICES_PER_PROMPT: usize = 16;
+pub(crate) const MAX_QUEUED_WAKE_NOTICES_PER_PROMPT: usize = 16;
 const MAX_QUEUED_WAKE_NOTICE_BYTES: usize = 256;
 
-mod batch_wake_notice;
-use batch_wake_notice::{MAX_BATCH_WAKE_NOTICE_BYTES, format_delegate_batch_wake_notice};
+pub(crate) mod batch_wake_notice;
+pub(crate) use batch_wake_notice::{APPLIED_WAKE_SEQUENCES_META_KEY, MAX_BATCH_WAKE_NOTICE_BYTES, account_watch_payload_has_ml, format_delegate_batch_wake_notice, persisted_applied_wake_sequences};
 
 /// Maximum queued mid-turn steer messages retained per thread/prompt target.
 pub const MAX_QUEUED_STEERS: usize = 16;
@@ -432,6 +432,7 @@ pub struct WebHostConfig {
     active_thread_prompts: Arc<Mutex<BTreeMap<String, ThreadPromptState>>>,
     active_prompt_count: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) authenticated_user: bool,
+    pub(crate) interactive_browser: bool,
     scheduled_turn: bool,
     pub(crate) schedule_orchestrator: bool,
     pub(crate) schedule_auto: bool,
@@ -567,6 +568,8 @@ mod desktop_settings;
 pub(crate) use desktop_settings::DesktopRoute;
 mod hooks_config;
 mod hooks_custom;
+mod hooks_health;
+pub(crate) use hooks_health::{HookHosts, respond_hooks_health};
 mod hooks_toggle;
 pub use hooks_toggle::*;
 
@@ -760,7 +763,9 @@ pub(crate) mod tests {
         }
         let calls = executor.recorded.lock().unwrap();
         assert_eq!(calls[0].history.len(), 1);
-        assert_eq!(calls[0].history[0], ChatMessage::assistant(summary));
+        assert_eq!(calls[0].history[0].content, summary);
+        assert!(calls[0].history[0].verified_handoff);
+        assert!(format_cli_prompt_with_history("next", &calls[0].history).contains(&summary));
         assert_eq!(calls[1].history[0], calls[0].history[0]);
         assert_eq!(calls[1].history[1], ChatMessage::user("next"));
         assert_eq!(calls[1].history[2], ChatMessage::assistant("recorded answer"));
@@ -1903,6 +1908,7 @@ pub(crate) mod tests {
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         for stream_json in [false, true] {
             let (_, args) = build_cli_command_spec_for_mode(&req, stream_json).unwrap();
@@ -2286,7 +2292,7 @@ pub(crate) mod tests {
 
         // Valid thread ID with alphanumeric, `:`, `_`, `-`, `.` succeeds.
         let resp = route_with_web_host(
-            &http_get("/api/thread-output?id=mcp:launch:abc_123-v1.0", ""),
+            &http_get("/v1/thread-output?id=mcp:launch:abc_123-v1.0", ""),
             &snap,
             &cfg,
             None,
@@ -2302,16 +2308,16 @@ pub(crate) mod tests {
 
         // Invalid / traversal / control-char IDs are rejected with 400.
         for bad_target in [
-            "/api/thread-output",
-            "/api/thread-output?id=",
-            "/api/thread-output?id=..",
-            "/api/thread-output?id=../secret",
-            "/api/thread-output?id=foo..bar",
-            "/api/thread-output?id=foo/bar",
-            "/api/thread-output?id=foo\\bar",
-            "/api/thread-output?id=%2e%2e",
-            "/api/thread-output?id=abc%00def",
-            "/api/thread-output?other=abc",
+            "/v1/thread-output",
+            "/v1/thread-output?id=",
+            "/v1/thread-output?id=..",
+            "/v1/thread-output?id=../secret",
+            "/v1/thread-output?id=foo..bar",
+            "/v1/thread-output?id=foo/bar",
+            "/v1/thread-output?id=foo\\bar",
+            "/v1/thread-output?id=%2e%2e",
+            "/v1/thread-output?id=abc%00def",
+            "/v1/thread-output?other=abc",
         ] {
             let resp = route_with_web_host(
                 &http_get(bad_target, ""),
@@ -2335,7 +2341,7 @@ pub(crate) mod tests {
         let cfg_missing =
             WebHostConfig::new().with_thread_output_reader(Arc::new(StubThreadReader::empty_not_found()));
         let resp = route_with_web_host(
-            &http_get("/api/thread-output?id=valid_id-1", ""),
+            &http_get("/v1/thread-output?id=valid_id-1", ""),
             &snap,
             &cfg_missing,
             None,
@@ -2424,11 +2430,11 @@ pub(crate) mod tests {
         let raw_huge = send_loopback_request(&server, &snap, &huge_headers);
         assert!(raw_huge.starts_with("HTTP/1.1 413 Content Too Large\r\n"));
 
-        // 5. GET /api/thread-output valid & traversal over TCP
+        // 5. GET /v1/thread-output valid & traversal over TCP
         let raw_thread_ok = send_loopback_request(
             &server,
             &snap,
-            &http_get("/api/thread-output?id=thread:01_ok.txt", &auth_hdr),
+            &http_get("/v1/thread-output?id=thread:01_ok.txt", &auth_hdr),
         );
         assert!(raw_thread_ok.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(raw_thread_ok.contains("\"thread_id\":\"thread:01_ok.txt\""));
@@ -2436,7 +2442,7 @@ pub(crate) mod tests {
         let raw_thread_bad = send_loopback_request(
             &server,
             &snap,
-            &http_get("/api/thread-output?id=../escape", &auth_hdr),
+            &http_get("/v1/thread-output?id=../escape", &auth_hdr),
         );
         assert!(raw_thread_bad.starts_with("HTTP/1.1 400 Bad Request\r\n"));
 
@@ -3009,6 +3015,7 @@ pub(crate) mod tests {
             history: vec![ChatMessage::assistant("restored handoff")],
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
 
         // 1. No HarnessService attached -> PromptError::Unavailable.
@@ -3698,7 +3705,7 @@ pub(crate) mod tests {
             &server,
             &snap,
             &http_post(
-                API_HOOKS_TOGGLE_PATH,
+                V1_HOOK_MODULES_TOGGLE_PATH,
                 br#"{"hook":"guard_paths","enabled":false}"#,
                 "",
             ),
@@ -3709,7 +3716,7 @@ pub(crate) mod tests {
         let services = crate::live_routes::LiveServices::new().with_daemon_dir(&dir);
         let no_token_resp = crate::http::route_with_live_services(
             &http_post(
-                API_HOOKS_TOGGLE_PATH,
+                V1_HOOK_MODULES_TOGGLE_PATH,
                 br#"{"hook":"guard_paths","enabled":true}"#,
                 "",
             ),
@@ -3734,7 +3741,7 @@ pub(crate) mod tests {
             let resp = send_loopback_request(
                 &server,
                 &snap,
-                &http_post(API_HOOKS_TOGGLE_PATH, &bad_body, &auth_hdr),
+                &http_post(V1_HOOK_MODULES_TOGGLE_PATH, &bad_body, &auth_hdr),
             );
             assert!(
                 resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
@@ -3749,7 +3756,7 @@ pub(crate) mod tests {
             &server,
             &snap,
             &http_post(
-                API_HOOKS_TOGGLE_PATH,
+                V1_HOOK_MODULES_TOGGLE_PATH,
                 br#"{"hook":"guard_paths","enabled":true}"#,
                 &auth_hdr,
             ),
@@ -3763,7 +3770,7 @@ pub(crate) mod tests {
             &server,
             &snap,
             &http_post(
-                API_HOOKS_TOGGLE_PATH,
+                V1_HOOK_MODULES_TOGGLE_PATH,
                 br#"{"key":"guard_commands","enabled":false}"#,
                 &auth_hdr,
             ),
@@ -3790,7 +3797,7 @@ pub(crate) mod tests {
             &server,
             &snap,
             &http_post(
-                API_HOOKS_TOGGLE_PATH,
+                V1_HOOK_MODULES_TOGGLE_PATH,
                 br#"{"hook":"guard_commands","enabled":true}"#,
                 &auth_hdr,
             ),
@@ -4055,7 +4062,7 @@ pub(crate) mod tests {
         let raw_hooks_toggle = send_loopback_request(
             &server,
             &snap,
-            &http_post(API_HOOKS_TOGGLE_PATH, hooks_toggle_body, &cookie_hdr),
+            &http_post(V1_HOOK_MODULES_TOGGLE_PATH, hooks_toggle_body, &cookie_hdr),
         );
         assert!(
             raw_hooks_toggle.starts_with("HTTP/1.1 200 OK\r\n"),
@@ -4131,8 +4138,8 @@ pub(crate) mod tests {
                 "POST /v1/toggles",
             ),
             (
-                http_post(API_HOOKS_TOGGLE_PATH, hooks_toggle_body, &cookie_hdr),
-                "POST /api/hooks/toggle",
+                http_post(V1_HOOK_MODULES_TOGGLE_PATH, hooks_toggle_body, &cookie_hdr),
+                "POST /v1/hook-modules/toggle",
             ),
             (
                 http_post(V1_PROMPT_PATH, &orch_chat_body, &cookie_hdr),
@@ -4483,6 +4490,7 @@ pub(crate) mod tests {
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
 
         let out_qwen = exec.execute(&make_req("qwen4")).unwrap();
@@ -4607,6 +4615,7 @@ pub(crate) mod tests {
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let (prog, args) = build_cli_command_spec(&req_claude).unwrap();
         assert_eq!(prog, "claude");
@@ -4702,6 +4711,7 @@ pub(crate) mod tests {
                     history: Vec::new(),
                     prompt_id: None,
                     permission_mode: None,
+                    agy_mode: Default::default(),
                 })
                 .unwrap();
             assert_eq!(out.reply, "cli ok");
@@ -4830,6 +4840,7 @@ pub(crate) mod tests {
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let out = exec.execute(&req).unwrap();
         assert_eq!(out.reply, "colab auth ok");
@@ -4931,6 +4942,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             effort: None, project: None, attachments: vec![], history: vec![],
             prompt_id: Some("codex-api-run".into()),
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let traces = PromptTraceStore::new();
         let out = exec.execute_with_trace(&req, Some(&traces)).unwrap();
@@ -4985,6 +4997,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
                 history: Vec::new(),
                 prompt_id: None,
                 permission_mode: None,
+                agy_mode: Default::default(),
             };
             let (prog, args, stdin_prompt) = build_cli_stdin_command_spec(&req).unwrap();
             assert_eq!(prog, provider);
@@ -5010,6 +5023,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let (_, args, stdin_prompt) = build_cli_stdin_command_spec(&req).unwrap();
         assert!(args.windows(2).any(|pair| pair == ["--image", host_path]));
@@ -5129,6 +5143,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let out = runner.run_prompt(&req).unwrap();
         assert_eq!(out.reply, metachar_prompt);
@@ -5161,6 +5176,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let (args, model) = build_agy_command_args(&req, Duration::from_secs(60)).unwrap();
         assert_eq!(model, "gemini-4-hydrogen");
@@ -5272,6 +5288,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let (prog, args) = build_cli_command_spec(&codex_req).unwrap();
         assert_eq!(prog, "codex");
@@ -5365,6 +5382,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let (unlimited, _) = build_agy_command_args(&req, Duration::ZERO).unwrap();
         assert!(unlimited.windows(2).any(|pair| pair == ["--print-timeout", "0s"]));
@@ -5653,6 +5671,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let out = runner.run_prompt(&req).unwrap();
         let actual = strip_windows_verbatim_prefix(fs::canonicalize(out.reply.trim()).unwrap());
@@ -5704,6 +5723,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         for ceiling in ["approval-required", "auto-accept-edits"] {
             write_ceiling_policy(&runner.managed_policy_path, ceiling);
@@ -5871,6 +5891,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             history: history.clone(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
 
         let (_, claude_args) = build_cli_command_spec(&base_req).unwrap();
@@ -6495,13 +6516,13 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         );
         inbox.push(
             thread,
-            KIND_DELEGATE_COMPLETION,
+            crate::wake_inbox::KIND_DELEGATE_COMPLETION,
             json!({"marker": "child finished"}),
             later.to_rfc3339(),
         );
         inbox.push(
             "other-thread",
-            KIND_DELEGATE_COMPLETION,
+            crate::wake_inbox::KIND_DELEGATE_COMPLETION,
             json!({"marker": "other child"}),
             now.to_rfc3339(),
         );
@@ -6527,7 +6548,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         assert_eq!(first_page.events[0].kind, crate::wake_inbox::KIND_PR_UPDATE);
         assert!(first_page.has_more);
         let second_page = inbox.poll(Some(thread), first_page.next_since, 1);
-        assert_eq!(second_page.events[0].kind, KIND_DELEGATE_COMPLETION);
+        assert_eq!(second_page.events[0].kind, crate::wake_inbox::KIND_DELEGATE_COMPLETION);
         assert_eq!(inbox.pending_for_prompt("other-thread").len(), 1);
     }
 
@@ -6806,6 +6827,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
                 history: Vec::new(),
                 prompt_id: Some("cli_trace_1".into()),
                 permission_mode: None,
+                agy_mode: Default::default(),
             };
             let out = runner.run_prompt(&req).unwrap();
             assert_eq!(out.reply, "Streamed OK");
@@ -7359,6 +7381,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
     include!("web_host_routes/ml_isolation_tests.rs");
     include!("schedule_compute_tests.rs");
     include!("schedule_admission_tests.rs");
+    include!("web_host_routes/auto_mode_tests.rs");
 
     fn schedule_run_for_fallback_test() -> crate::schedules::DueScheduleRun {
         crate::schedules::DueScheduleRun {
@@ -7592,7 +7615,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         let auth = format!("Authorization: Bearer {token_value}\r\n");
         let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
         let snap = Snapshot {
-            status: &json!({}),
+            status: &quota_status_with_meters(10., 10., 20., 20., 30., 30., json!({})),
             providers: &providers,
         };
         let payload = json!({"prompt":"ping","thread_id":feed.id,"record_in_thread":true,
@@ -9790,6 +9813,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let err = exec.execute(&req).expect_err("both slots busy");
         assert!(matches!(err, PromptError::Busy(_)));

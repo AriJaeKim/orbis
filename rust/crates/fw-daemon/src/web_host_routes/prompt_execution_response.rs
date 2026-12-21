@@ -86,7 +86,7 @@ pub(super) fn execution_response(
         }
         return error(409, "prompt_interrupted");
     }
-    match exec_result {
+    let response = match exec_result {
         Ok(out) if evidence && !crate::cores::verified(&out.reply) => {
             error(422, "core_evidence_missing")
         }
@@ -98,10 +98,16 @@ pub(super) fn execution_response(
                 .map(|(store, id)| store.execution(id, &out.provider)).unwrap_or_default();
             execution.insert("provider".into(), json!(out.provider));
             execution.entry("model").or_insert_with(|| json!(out.model));
+            let mut persisted_metadata = execution.clone();
+            if !applied_wakes.is_empty() {
+                let mut wake_seqs: Vec<u64> = applied_wakes.iter().copied().collect();
+                wake_seqs.sort_unstable();
+                persisted_metadata.insert(APPLIED_WAKE_SEQUENCES_META_KEY.into(), json!(wake_seqs));
+            }
             let mut settlement_pending = false;
             let thread_reply_truncated = match recording {
-                Some((store, id)) => {
-                    let Ok(store) = store.lock() else {
+                Some((store_handle, id)) => {
+                    let Ok(store) = store_handle.lock() else {
                         return error(500, "thread_reply_save_failed");
                     };
                     let Ok(message) = super::prompt_inputs::append_prompt_with_metadata(
@@ -109,12 +115,16 @@ pub(super) fn execution_response(
                         id,
                         "assistant",
                         &out.reply,
-                        Some(Value::Object(execution.clone())),
+                        Some(Value::Object(persisted_metadata)),
                         Utc::now(),
                     ) else {
                         return error(500, "thread_reply_save_failed");
                     };
                     drop(store);
+                    if let Some(sha) = turn.deferred_restore.take() {
+                        crate::http::confirm_restore(store_handle, id, &sha, now);
+                    }
+                    turn.restore_reservation = None;
                     if let Some(active) = turn.active.as_ref() {
                         // finish() has already excluded interrupts. A durable reply must
                         // never fall through to the guard's Failed settlement.
@@ -245,6 +255,9 @@ pub(super) fn execution_response(
             }
             json_response(200, &Value::Object(body_obj))
         }
+        Err(PromptError::InvalidInput(code)) if code == "protected_context_too_large" => {
+            error(413, "protected_context_too_large")
+        }
         Err(PromptError::InvalidInput(_)) => error(400, "invalid_request"),
         Err(PromptError::ForbiddenModel(_)) => error(400, "forbidden_model"),
         Err(PromptError::QuotaExhausted(raw)) => {
@@ -255,7 +268,7 @@ pub(super) fn execution_response(
 
             let failed_at = now + chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
             if recovery.is_none()
-                && let Some(cfg) = config.filter(|cfg| cfg.held_prompts.is_some())
+                && let Some(cfg) = config.filter(|cfg| !cfg.scheduled_turn && cfg.held_prompts.is_some())
                 && let Some((_, id)) = recording
                 && let Some(message) = user_message
                 && let Some(model) = resolved.model
@@ -298,6 +311,7 @@ pub(super) fn execution_response(
                         effort: resolved.effort,
                         delegate_mode: options.delegate_mode,
                         max_agents: options.max_agents.clone(),
+                        in_flight_gen: None,
                     });
                 }
             }
@@ -322,7 +336,18 @@ pub(super) fn execution_response(
         Err(PromptError::Unavailable(_)) => error(503, "prompt_executor_unavailable"),
         Err(PromptError::Timeout(raw)) => cli_error_response(504, json!({"code":"prompt_timeout"}), &raw),
         Err(PromptError::Backend(raw)) => prompt_backend_error_response(&raw),
+    };
+    with_attempts(response, &exec_attempts)
+}
+
+pub(super) fn with_attempts(mut response: Response, attempts: &[PromptAttemptRecord]) -> Response {
+    if response.status >= 400 && !attempts.is_empty()
+        && let Ok(Value::Object(mut body)) = serde_json::from_slice(&response.body)
+    {
+        body.insert("attempts".into(), json!(attempts));
+        response.body = Value::Object(body).to_string().into_bytes();
     }
+    response
 }
 
 /// Retry only the terminal write. The reply is durable and execution must not be repeated.
@@ -444,5 +469,105 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    #[test]
+    fn recorded_restore_stays_pending_on_validation_or_save_failure_until_retry_succeeds() {
+        use crate::threads::{ThreadKey, bookmark::ThreadBookmarkSaveRequest};
+        let now = DateTime::parse_from_rfc3339("2026-12-14T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let status = json!({});
+        let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
+        let snap = Snapshot { status: &status, providers: &providers };
+
+        struct EvidenceThenPass(Mutex<usize>);
+        impl PromptExecutor for EvidenceThenPass {
+            fn execute(
+                &self,
+                req: &ResolvedPromptRequest,
+            ) -> Result<PromptExecutionOutput, PromptError> {
+                assert!(req.history.iter().any(|m| {
+                    m.verified_handoff && m.content.contains("pending review note")
+                }));
+                let mut n = self.0.lock().unwrap();
+                *n += 1;
+                let reply = if *n == 1 {
+                    "missing proof".into()
+                } else {
+                    "checked\nEvidence: all tests green".into()
+                };
+                Ok(PromptExecutionOutput {
+                    reply,
+                    provider: req.provider.clone(),
+                    model: req.model.clone().unwrap_or_else(|| "claude-sonnet-4-5".into()),
+                    latency_ms: Some(1),
+                })
+            }
+        }
+
+        let dir = crate::storage::tests::temp_root("restore-evidence-422");
+        let core = json!({
+            "id": "user-audit",
+            "name": "Audit",
+            "description": "Review changes",
+            "instructions": "Cite evidence.",
+            "model": "",
+            "provider": "",
+            "harness": "",
+            "trigger": "",
+            "profile": "inherit",
+            "verification": "evidence",
+            "enabled": true
+        });
+        std::fs::write(dir.join("custom-cores.json"), json!([core]).to_string()).unwrap();
+        let store = Arc::new(Mutex::new(ThreadStore::open(&dir).unwrap()));
+        store
+            .lock()
+            .unwrap()
+            .create_thread(
+                NewThread {
+                    id: Some("thr_restore".into()),
+                    title: "Restore".into(),
+                    provider: "claude".into(),
+                    model: "claude-sonnet-4-5".into(),
+                    project_id: None,
+                },
+                now,
+            )
+            .unwrap();
+        let key = ThreadKey::parse("thr_restore").unwrap();
+        let save: ThreadBookmarkSaveRequest =
+            serde_json::from_value(json!({"summary":"pending review note"})).unwrap();
+        let saved = store.lock().unwrap().save_bookmark(&key, save.into(), now).unwrap();
+        let mut cfg = WebHostConfig::new()
+            .with_prompt_threads(Arc::clone(&store))
+            .with_prompt_executor(Arc::new(EvidenceThenPass(Mutex::new(0))));
+        cfg.core_dir = Some(dir.clone());
+        let body = serde_json::to_vec(&json!({
+            "prompt": "verify",
+            "thread_id": "thr_restore",
+            "record_in_thread": true,
+            "provider": "claude",
+            "core_id": "user-audit"
+        }))
+        .unwrap();
+
+        let first = respond_api_prompt_with_all_stores(
+            None, &body, &snap, Some(&cfg), None, None, None, None, now,
+        );
+        assert_eq!(first.status, 422, "{}", String::from_utf8_lossy(&first.body));
+        assert!(String::from_utf8_lossy(&first.body).contains("core_evidence_missing"));
+        let runtime = store.lock().unwrap().thread_profile(&key).unwrap().runtime;
+        assert!(runtime.restored_bookmark_sha.is_none());
+        assert!(runtime.last_restore_sha.is_none());
+        assert!(store.lock().unwrap().get_thread("thr_restore").unwrap().messages.iter().all(|m| m.role != "assistant"));
+
+        let second = respond_api_prompt_with_all_stores(
+            None, &body, &snap, Some(&cfg), None, None, None, None, now,
+        );
+        assert_eq!(second.status, 200, "{}", String::from_utf8_lossy(&second.body));
+        let runtime = store.lock().unwrap().thread_profile(&key).unwrap().runtime;
+        assert_eq!(runtime.restored_bookmark_sha.as_deref(), Some(saved.bookmark.content_sha256.as_str()));
     }
 }

@@ -101,46 +101,7 @@
     }
   }
 
-  // Scope a reply's output folder to this render and validate each relative link.
-  function outputPaths() {
-    let folder = "", waiting = false;
-    return line => {
-      if (line == null) { folder = ""; waiting = false; return; }
-      const label = /^\s*(?:\*\*)?output (?:directory|folder)(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.*)$/i.exec(line);
-      if (label || waiting) {
-        const raw = (label ? label[1] : line).trim();
-        waiting = !raw;
-        const dir = raw.replace(/^([`"'])(.*)\1$/, "$2").replace(/[\\/]+$/, "");
-        folder = /^(?:file:\/\/\/|workspace:\/\/|%userprofile%[\\/]|[a-z]:[\\/]|\/(?![\\/])|(?:output|media|artifacts|reports|scratch)(?:\/|$)|\.\/)/i.test(dir)
-          && !/[`\r\n]/.test(dir) ? dir : "";
-        return line;
-      }
-      if (!folder) return line;
-      function qualify(name) {
-        const relative = localPath(name);
-        if (!relative || relative.startsWith("/") || relative.includes(":") || HOME.test(relative)
-            || /^(?:~|\$HOME|uploads)\//i.test(relative) || relative.includes("`")) return null;
-        // append() decodes once. Escape literal percentages and Markdown delimiters.
-        const path = (folder + "/" + relative.replace(/%/g, "%25")).replace(/\)/g, "%29");
-        return localPath(path) ? path : null;
-      }
-      const attached = /^(\s*attached file:\s*)(.+)$/i.exec(line);
-      if (attached) {
-        const path = qualify(attached[2].trim().replace(/^([`"'])(.*)\1$/, "$2"));
-        if (path) return attached[1] + path;
-      }
-      // Match whole tokens once so labels and destinations stay together.
-      let matched = false;
-      const expanded = line.replace(/!?\[([^\[\]\n]*)\]\(([^)\n]+)\)|`([^`\n]+)`|"([^"\n]+)"|'([^'\n]+)'/g,
-        (token, label, href, code, double, single) => {
-          matched = true;
-          const path = qualify(href ?? code ?? double ?? single);
-          if (!path) return token;
-          return href ? "![" + label + "](" + path + ")" : "`" + path + "`";
-        });
-      return matched ? expanded : qualify(line) || line;
-    };
-  }
+  const outputPaths = () => window.fwThreadDocuments?.outputPaths?.(localPath, HOME) || (line => line);
 
   function standalone(parent, line) {
     let path = String(line || "").trim();
@@ -153,78 +114,30 @@
       && append(parent, path, "Local image");
   }
 
-  function miniButton(textContent, className = "mini-btn") {
-    return Object.assign(document.createElement("button"), { type: "button", className, textContent });
-  }
   function downloadButton(url, name) {
-    const button = miniButton("Download", "mini-btn fw-media-download");
-    button.addEventListener("click", async () => {
-      button.disabled = true;
-      try {
-        const response = url.startsWith("data:") ? await fetch(url)
-          : await fwPrivateFetch(url, { cache: "no-store" });
-        if (!response.ok) throw new Error("Image unavailable");
-        const blob = await response.blob();
-        const type = /^image\/(png|jpeg|gif|webp)$/i.exec(blob.type);
-        if (!type) throw new Error("Unsupported image");
-        const base = name.split(/[\\/]/).pop().replace(IMAGE, "")
-          .replace(/[^\p{L}\p{N} _-]/gu, "_").trim().slice(0, 100);
-        const link = document.createElement("a");
-        link.download = (base || "image") + "." + type[1].toLowerCase().replace("jpeg", "jpg");
-        link.href = URL.createObjectURL(blob);
-        try {
-          document.body.append(link);
-          link.click();
-          button.textContent = "Download";
-        } finally {
-          link.remove();
-          // Allow mobile browsers to start reading before releasing the blob.
-          setTimeout(() => URL.revokeObjectURL(link.href), 60000);
-        }
-      } catch {
-        button.textContent = "Retry download";
-      } finally {
-        button.disabled = false;
-      }
-    });
-    return button;
-  }
-
-  function previewDialog(label) {
-    const dialog = document.createElement("dialog"), close = miniButton("Close");
-    dialog.className = "fw-media-zoom";
-    dialog.setAttribute("aria-label", label);
-    close.addEventListener("click", () => dialog.close());
-    dialog.append(close);
-    return dialog;
-  }
-  function showPreview(button, dialog, cleanup) {
-    // Watch only the source's ancestors, and let synchronous moves settle.
-    const observer = new window.MutationObserver(() => {
-      if (!button.isConnected && dialog.open) dialog.close();
-    });
-    for (let parent = button.parentNode; parent; parent = parent.parentNode) {
-      observer.observe(parent, { childList: true });
+    if (window.fwThreadDocuments?.downloadButton) {
+      return window.fwThreadDocuments.downloadButton(url, name, IMAGE);
     }
-    dialog.addEventListener("close", () => {
-      observer.disconnect();
-      cleanup();
-      dialog.remove();
-      if (button.isConnected) button.focus();
-    }, { once: true });
-    document.body.append(dialog);
-    dialog.showModal();
+    return Object.assign(document.createElement("button"), {
+      type: "button", className: "mini-btn fw-media-download", textContent: "Download",
+    });
   }
 
-  function zoom(button, image, url, name) {
-    const dialog = previewDialog(image.alt || "Image preview");
-    dialog.addEventListener("click", event => { if (event.target === dialog) dialog.close(); });
-    dialog.append(downloadButton(url, name), image);
-    showPreview(button, dialog, () => { if (image.parentNode === dialog) button.append(image); });
+  const zoom = (button, image, url, name) => window.fwThreadDocuments?.zoom?.(button, image, url, name, IMAGE);
+
+  function hasT3Button(parent, id) {
+    for (const node of parent?.querySelectorAll?.("[data-fw-t3-id]") || []) {
+      if (node.dataset?.fwT3Id === id) return true;
+    }
+    return false;
   }
 
   function append(parent, raw, alt) {
-    if (isT3Attachment(raw)) return thumbnail(parent, raw, alt, true, alt || "");
+    if (isT3Attachment(raw)) {
+      const t3Id = raw.slice(t3Prefix.length);
+      if (hasT3Button(parent, t3Id)) return true;
+      return thumbnail(parent, raw, alt, true, alt || "", null, t3Id);
+    }
     const path = localPath(raw);
     if (!path) return false;
     // Managed uploads are path references resolved by the local media handler.
@@ -234,20 +147,36 @@
   // Build T3 image paths from validated IDs. Ignore the server-provided URL.
   async function t3Attachments(parent, attachments) {
     if (!parent || !Array.isArray(attachments) || !attachments.length) return 0;
-    // Use the same generated prefix and offline default as Markdown. The
-    // caller keeps this row across polls, even if the module never arrives.
+    // Deduplicate against already-mounted Markdown or image_refs T3 buttons.
+    const seen = new Set(Array.from(parent.querySelectorAll?.("[data-fw-t3-id]") || [], node => node.dataset?.fwT3Id));
     let shown = 0;
     for (const item of attachments.slice(0, 16)) {
-      if (item?.type !== "image" || typeof item.id !== "string" || !T3_ATTACHMENT_ID.test(item.id)) continue;
+      if (item?.type !== "image" || typeof item.id !== "string" || !T3_ATTACHMENT_ID.test(item.id) || seen.has(item.id)) continue;
+      seen.add(item.id);
       const url = t3Prefix + item.id;
       const name = typeof item.name === "string" && item.name.trim() ? item.name.trim() : "T3 image";
-      if (thumbnail(parent, url, name, true, typeof item.name === "string" ? item.name : "")) shown += 1;
+      if (thumbnail(parent, url, name, true, typeof item.name === "string" ? item.name : "", null, item.id)) shown += 1;
     }
     return shown;
   }
 
   // Match Desktop's TranscriptImages. Share in-flight bytes only. Each reader owns its blob URL and retries.
-  const MAX_READS = 3, waiting = new Map(), active = new Set();
+  const MAX_READS = 3, MAX_LIVE_BLOBS = 128, MEDIA_SELECTOR = ".fw-media-thumb, .fw-media-retry";
+  const waiting = new Map(), active = new Set(), liveBlobs = new Map(), phases = new WeakMap();
+  const mounts = new WeakMap(), reconnectHandlers = new WeakMap(), parked = new Set(), reconnectable = new Set();
+  let authRefresh = null;
+  const isAndroidWebView = () => /OrbisNativeFailover/i.test(window.navigator?.userAgent || "");
+  async function refreshAuth() {
+    if (!authRefresh) {
+      authRefresh = (async () => {
+        if (typeof window.__fwCheckAuthGate === "function") await window.__fwCheckAuthGate();
+        else if (typeof window.fetch === "function") {
+          await window.fetch("/", { method: "GET", credentials: "same-origin", cache: "no-store" });
+        }
+      })().catch(() => {}).finally(() => { authRefresh = null; });
+    }
+    await authRefresh;
+  }
   // Reclaim only under pressure, and never interrupt a connected co-reader.
   function makeRoom() {
     if (active.size < MAX_READS) return true;
@@ -269,20 +198,45 @@
   }
   async function read(job) {
     try {
-      const response = await job.send(job.url, { cache: "no-store", signal: job.controller?.signal });
+      let response = await job.send(job.url, { cache: "no-store", signal: job.controller?.signal });
       if (job.controller?.signal.aborted) return {};
-      if (!response.ok) return { retry: [404, 408, 425, 429].includes(response.status) || response.status >= 500 };
+      if (response.status === 401) {
+        await refreshAuth();
+        if (job.controller?.signal.aborted) return {};
+        response = await job.send(job.url, { cache: "no-store", signal: job.controller?.signal });
+        if (job.controller?.signal.aborted) return {};
+      }
+      if (!response.ok) {
+        const transient = [404, 408, 425, 429].includes(response.status)
+          || response.status >= 500 || (response.status === 403 && isAndroidWebView());
+        return { retry: transient, retryOnReconnect: transient || response.status === 403 };
+      }
       if (!/^image\/(?:png|jpeg|gif|webp)(?:;|$)/i.test(response.headers.get("Content-Type"))) return {};
       return { data: await response.blob() };
-    } catch { return { retry: true }; }
+    } catch { return { retry: true, retryOnReconnect: true }; }
+  }
+  function remount(root = document) {
+    for (const button of parked) mounts.get(button)?.();
+    for (const node of root?.querySelectorAll?.(MEDIA_SELECTOR) || []) mounts.get(node)?.();
+  }
+  function onReconnect() {
+    remount();
+    if (window.navigator?.onLine === false) return;
+    for (const button of [...reconnectable]) {
+      if (!button.isConnected) { reconnectable.delete(button); continue; }
+      reconnectHandlers.get(button)?.();
+    }
+  }
+  if (typeof window.fwOnReconnect === "function") window.fwOnReconnect(onReconnect);
+  else {
+    window.addEventListener?.("online", onReconnect);
+    document.addEventListener?.("visibilitychange", () => { if (!document.hidden) remount(); });
   }
   // Only the saved Main Console snapshot keeps detached rows alive.
-  const mounts = new WeakMap(), parked = new Set();
   const nearby = window.IntersectionObserver && new window.IntersectionObserver(entries => {
     for (const entry of entries) mounts.get(entry.target)?.(entry.isIntersecting);
   }, { rootMargin: "300px" });
   if (window.MutationObserver && document.documentElement) {
-    const selector = ".fw-media-thumb, .fw-media-retry";
     let snapshot;
     new window.MutationObserver(records => {
       if (snapshot !== window.__fwSavedMainConsoleHtml) {
@@ -292,20 +246,24 @@
       for (const record of records) for (const node of [...record.removedNodes, ...record.addedNodes]) {
         if (node.nodeType !== 1) continue;
         mounts.get(node)?.();
-        if (node.childElementCount) for (const child of node.querySelectorAll(selector)) mounts.get(child)?.();
+        if (node.childElementCount) for (const child of node.querySelectorAll(MEDIA_SELECTOR)) mounts.get(child)?.();
       }
     }).observe(document.documentElement, { childList: true, subtree: true });
   }
 
-  function thumbnail(parent, url, alt, privateMedia, name = "", uploadId = null) {
+  function thumbnail(parent, url, alt, privateMedia, name = "", uploadId = null, t3Id = null) {
     const button = document.createElement("button");
     button.type = "button";
     if (uploadId) button.setAttribute("data-fw-upload-id", uploadId);
+    if (t3Id) button.setAttribute("data-fw-t3-id", t3Id);
     const image = Object.assign(document.createElement("img"), {
       alt: alt || "Local image", loading: "eager", decoding: "async", referrerPolicy: "no-referrer",
     });
     // Keep retry state on this thumbnail so a poll cannot reset its budget.
-    let phase = "direct", retries = 0, timer = null, blob = null, fallback = false, job;
+    let phase = "direct", retries = 0, redecodeRetries = 0, reconnectRetries = 0;
+    let timer = null, blob = null, fallback = false, canReconnect = false, job;
+    const setPhase = next => { phase = next; phases.set(button, next); };
+    setPhase("direct");
     function showImage() {
       button.className = "fw-media-thumb";
       button.setAttribute("aria-label", "Enlarge " + image.alt);
@@ -318,7 +276,36 @@
       const group = waiting.get(url);
       if (group?.delete(start) && !group.size) waiting.delete(url);
     }
-    function release() {
+    function revokeBlob() {
+      liveBlobs.delete(button);
+      if (blob) { URL.revokeObjectURL(blob); blob = null; }
+    }
+    function evictBlob() {
+      revokeBlob();
+      if (phase === "ready" || phase === "decoding") {
+        setPhase("waiting");
+        image.removeAttribute("src");
+        if (button.isConnected) mount();
+        else if (retained()) parked.add(button);
+      }
+    }
+    function trackBlob(nextBlob) {
+      revokeBlob();
+      blob = nextBlob;
+      liveBlobs.set(button, { evict: evictBlob, image });
+      while (liveBlobs.size > MAX_LIVE_BLOBS) {
+        let victim = null;
+        for (const [node, entry] of liveBlobs) {
+          if (node !== button && !entry.image.closest?.("dialog[open]") && entry.image.parentNode === node) {
+            victim = entry.evict;
+            break;
+          }
+        }
+        if (!victim) break;
+        victim();
+      }
+    }
+    function releaseJob() {
       parked.delete(button);
       dequeue();
       nearby?.unobserve(button);
@@ -327,12 +314,25 @@
         drain(job);
       }
       job = null;
-      if (blob) URL.revokeObjectURL(blob);
-      blob = null;
     }
-    function unavailable(transient) {
+    function release() {
+      releaseJob();
+      revokeBlob();
+    }
+    function clearRowFailed() {
+      const row = button.closest?.(".orch-entry");
+      if (!row?.dataset?.mediaFailed) return;
+      const thumbs = row.querySelectorAll?.(MEDIA_SELECTOR) || [];
+      if ([...thumbs].every(node => phases.get(node) === "ready")) delete row.dataset.mediaFailed;
+    }
+    function unavailable(transient, retryOnReconnect = false) {
+      const row = button.closest?.(".orch-entry");
       release();
-      phase = "failed";
+      setPhase("failed");
+      canReconnect = Boolean(transient || retryOnReconnect);
+      if (canReconnect) reconnectable.add(button);
+      else reconnectable.delete(button);
+      if (row) row.dataset.mediaFailed = "1";
       button.disabled = false;
       const dialog = image.closest?.("dialog.fw-media-zoom");
       if (dialog) { image.remove(); dialog.close(); }
@@ -347,7 +347,8 @@
       return button.isConnected || (Array.isArray(saved) && saved.some(node => node.contains(button)));
     }
     function pause() {
-      phase = "waiting";
+      if (phase === "ready" && retained()) { parked.add(button); return; }
+      setPhase("waiting");
       image.removeAttribute("src");
       release();
       if (retained()) parked.add(button);
@@ -358,6 +359,7 @@
         nearby?.unobserve(button);
         if (job && waiting.size) drain();
         if (retained()) return parked.add(button);
+        reconnectable.delete(button);
         if (timer === null && phase === "failed") return parked.delete(button);
         if (timer !== null) clearTimeout(timer);
         timer = null;
@@ -375,11 +377,15 @@
     function loadPrivate(visible) {
       fallback = true;
       timer = null;
-      phase = "waiting";
+      setPhase("waiting");
       button.disabled = true;
       mount(visible);
       return job?.promise;
     }
+    reconnectHandlers.set(button, () => {
+      if (phase !== "failed" || !canReconnect || timer !== null || reconnectRetries >= RETRY_DELAYS_MS.length) return;
+      timer = setTimeout(loadPrivate, RETRY_DELAYS_MS[reconnectRetries++]);
+    });
     function start() {
       if (!button.isConnected) return true;
       const send = window.fwPrivateFetch || fwPrivateFetch;
@@ -402,11 +408,11 @@
       dequeue();
       nearby?.unobserve(button);
       if (direct) {
-        phase = "direct";
+        setPhase("direct");
         button.disabled = false;
         image.src = url;
       } else {
-        phase = "fetch";
+        setPhase("fetch");
         button.disabled = true;
         const current = job;
         job.promise.then(result => {
@@ -415,10 +421,10 @@
           if (!retained()) return mount();
           if (send !== (window.fwPrivateFetch || fwPrivateFetch) || auth !== send.mediaAuthEpoch ||
               bearer !== !!send.hasBearer?.()) return loadPrivate();
-          if (!result.data) return unavailable(result.retry);
+          if (!result.data) return unavailable(result.retry, result.retryOnReconnect);
           try {
-            blob = URL.createObjectURL(result.data);
-            phase = "decoding";
+            trackBlob(URL.createObjectURL(result.data));
+            setPhase("decoding");
             image.src = blob;
             showImage();
             button.disabled = false;
@@ -429,19 +435,31 @@
     }
     image.addEventListener("load", () => {
       if (phase === "decoding" || phase === "direct") {
-        release();
-        phase = "ready";
-        mounts.delete(button);
+        releaseJob();
+        setPhase("ready");
+        reconnectable.delete(button);
+        clearRowFailed();
       }
     });
     image.addEventListener("error", () => {
       if (phase === "direct" && privateMedia) { release(); return loadPrivate(true); }
       if (phase === "direct") return unavailable(false);
-      if (phase === "decoding") unavailable(true);
+      if (phase === "decoding") return unavailable(true);
+      if (phase === "ready") {
+        if (!button.isConnected && !retained()) return;
+        if (!privateMedia) return unavailable(false);
+        if (redecodeRetries < RETRY_DELAYS_MS.length) {
+          redecodeRetries++;
+          release();
+          return loadPrivate(true);
+        }
+        return unavailable(false);
+      }
     });
     button.addEventListener("click", () => {
       if (phase === "failed") {
         if (timer !== null) clearTimeout(timer);
+        retries = redecodeRetries = reconnectRetries = 0;
         return loadPrivate(true);
       }
       if (phase !== "fetch" && phase !== "waiting") zoom(button, image, url, name);
@@ -450,42 +468,19 @@
     parent.appendChild(button);
     parent.appendChild(downloadButton(url, name));
     if (privateMedia && window.fwPrivateFetch?.hasBearer) {
-      phase = "waiting";
+      setPhase("waiting");
       mounts.set(button, mount);
       if (button.isConnected) mount();
     } else image.src = url;
     return true;
   }
-  function parseDocument(raw) {
-    return window.fwThreadDocuments?.parseDocument(raw);
-  }
-  function documentLink(parent, raw, label) {
-    return window.fwThreadDocuments?.documentLink(parent, raw, label, { miniButton, previewDialog, showPreview }) || false;
-  }
-  document.addEventListener?.("click", event => {
-    const button = event.target?.closest?.("button[data-fw-doc]");
-    if (!button) return;
-    const doc = parseDocument(button.dataset.fwDoc);
-    if (doc) window.fwThreadDocuments.viewDocument(button, doc, { previewDialog, showPreview });
-  });
-
-  // Only repair complete UTF-8 sequences misdecoded by Windows PowerShell.
-  // Keep valid Unicode and unrelated command output unchanged.
-  function shellText(command, text) {
-    if (!/\bpowershell(?:\.exe)?\b/i.test(command) || !/[\u00c3\u00c2\u00e2\u00f0]/.test(text)) return text;
-    const high = "\u20ac\u0081\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\u008d\u017d\u008f" +
-      "\u0090\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\u009d\u017e\u0178";
-    const sequence = /[\u00c3\u00c2\u00e2\u00f0][\x80-\xbf\u0152\u0153\u0160\u0161\u0178\u017d\u017e\u0192\u02c6\u02dc\u2013-\u2026\u2030\u2039\u203a\u20ac\u2122]{1,3}/g;
-    return text.replace(sequence, seq => {
-      const bytes = Array.from(seq, c => high.includes(c) ? 128 + high.indexOf(c) : c.charCodeAt(0));
-      try { return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(bytes)); }
-      catch { return seq; }
-    });
-  }
-
+  const canRender = raw => isT3Attachment(raw) || Boolean(localPath(raw));
+  const parseDocument = raw => window.fwThreadDocuments?.parseDocument(raw);
+  const documentLink = (parent, raw, label) => window.fwThreadDocuments?.documentLink(parent, raw, label) || false;
+  const shellText = (command, text) => window.fwThreadDocuments?.shellText?.(command, text) ?? text;
 
   window.fwThreadMedia = Object.freeze({
-    append, localMediaUrl, documentLink, parseDocument, shellText, standalone, outputPaths, withUploads, appendMetadataUploads,
-    appendInlineUploads, t3Attachments, isT3Attachment, imageReferences
+    append, canRender, localMediaUrl, documentLink, parseDocument, shellText, standalone, outputPaths, withUploads,
+    appendMetadataUploads, appendInlineUploads, t3Attachments, isT3Attachment, imageReferences, remount
   });
 })();

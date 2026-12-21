@@ -65,6 +65,48 @@ fn expect_closed(mut client: TcpStream) {
 }
 
 #[test]
+fn sse_shutdown_flushes_configured_origins_before_dispatch_stops() {
+    let dir = temp_root("drain-peer");
+    let server = LoopbackServer::bind(0, None).unwrap().with_workload_balancer(dir.clone());
+    server.workload_balancer.as_ref().unwrap().simulated_link();
+    let (server, dispatch) = start(server);
+    let mut stream = send(
+        server.local_addr().unwrap(),
+        "GET /v1/events/stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    );
+    let mut header = [0; 12];
+    stream.read_exact(&mut header).unwrap();
+    assert_eq!(&header, b"HTTP/1.1 200");
+    server.announce_shutdown();
+    drop(dispatch);
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    assert_eq!(reply.matches("event: daemon_draining").count(), 1);
+    assert!(reply.contains(r#""peers":["https://linked.example.org:8444"]"#));
+    assert!(!reply.contains(&"a".repeat(48)));
+    drop(server);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn peer_health_probe_exposes_only_liveness_without_credentials() {
+    let (server, _dispatch) = start(LoopbackServer::bind(0, None).unwrap());
+    let probe = |extra: &str| {
+        let request = format!(
+            "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://desk.test\r\n\
+             Accept: application/vnd.orbis.liveness+json\r\n{extra}\r\n"
+        );
+        exchange(server.local_addr().unwrap(), &request)
+    };
+    let reply = probe("");
+    assert!(reply.contains("Access-Control-Allow-Origin: *"));
+    assert_eq!(reply.split_once("\r\n\r\n").unwrap().1, r#"{"ok":true}"#);
+    for extra in ["Cookie: session=test\r\n", "Authorization: Bearer test\r\n"] {
+        assert!(!probe(extra).contains("Access-Control-Allow-Origin"));
+    }
+}
+
+#[test]
 fn transient_reader_spawn_failure_drops_only_that_connection() {
     let server = LoopbackServer::bind(0, None).unwrap();
     server

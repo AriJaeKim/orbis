@@ -7,9 +7,13 @@
 //! New items go to the target thread's wake inbox once; seen IDs persist atomically.
 #![forbid(unsafe_code)]
 
+mod drain;
 mod feed;
 mod fetch;
 mod outbox;
+#[cfg(test)]
+pub(crate) use drain::DrainOutcome;
+pub(crate) use drain::{AccountWatchDrainer, DrainContext};
 use outbox::{Delivery, PendingWakes};
 #[cfg(test)]
 mod tests;

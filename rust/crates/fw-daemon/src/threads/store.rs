@@ -6,7 +6,7 @@ use super::{
         MAIN_CONSOLE_ROLE, MAIN_CONSOLE_THREAD_ID, MAIN_CONSOLE_THREAD_TITLE,
         MAIN_ORCHESTRATOR_PROVIDER, MAX_MESSAGE_CONTENT_BYTES, MAX_THREAD_LOG_BYTES, NewThread,
         PROJECT_FEED_MODEL, PROJECT_FEED_ROLE, SESSIONS_DIR, STORE_SCHEMA_VERSION, StoreError,
-        StoredContextPolicy, StoredPermissionCeiling, THREADS_DIR, ThreadMessage, ThreadPatch,
+        StoredContextPolicy, StoredPermissionCeiling, THREADS_DIR, ThreadMessage,
         ThreadPreferences, ThreadRecord, is_main_console_id,
     },
     validation::{
@@ -39,6 +39,12 @@ pub struct ThreadStore {
     pub(super) max_thread_log_bytes: u64,
     #[cfg(test)]
     pub(super) fail_metadata_write: bool,
+    #[cfg(test)]
+    pub(super) fail_profile_write: bool,
+    #[cfg(test)]
+    pub(crate) fail_preferences_write: bool,
+    #[cfg(test)]
+    pub(crate) fail_ceiling: (bool, bool),
     pub(super) clear_events_dir: PathBuf,
     /// Legacy location, read only to import files left by older binaries.
     pub(super) restart_runs_dir: PathBuf,
@@ -78,12 +84,19 @@ impl ThreadStore {
             max_thread_log_bytes: MAX_THREAD_LOG_BYTES,
             #[cfg(test)]
             fail_metadata_write: false,
+            #[cfg(test)]
+            fail_profile_write: false,
+            #[cfg(test)]
+            fail_preferences_write: false,
+            #[cfg(test)]
+            fail_ceiling: (false, false),
             clear_events_dir,
             restart_runs_dir: sessions.join("restart-runs"),
             lineage: Default::default(),
             context_policy_path: sessions.join("context-policy.json"),
         };
         store.ensure_main_console()?;
+        crate::t3_handoff::reconcile_profiles(state_dir, &store);
         Ok(store)
     }
 
@@ -105,6 +118,7 @@ impl ThreadStore {
         let stamp = now.to_rfc3339();
         let record = ThreadRecord {
             id: MAIN_CONSOLE_THREAD_ID.to_owned(),
+            pending_title: false,
             title: MAIN_CONSOLE_THREAD_TITLE.to_owned(),
             provider: MAIN_CONSOLE_PROVIDER.to_owned(),
             model: MAIN_CONSOLE_MODEL.to_owned(),
@@ -114,6 +128,7 @@ impl ThreadStore {
             clear_events: Vec::new(),
             project_id: None,
             role: Some(MAIN_CONSOLE_ROLE.to_owned()),
+            permission_ceiling: Some(crate::runner::PermissionMode::Supervised.as_str().to_owned()),
             pinned: false,
             settled: false,
             starred: false,
@@ -157,7 +172,7 @@ impl ThreadStore {
         }
         stored
             .context_policy
-            .validate()
+            .validate_persisted()
             .map_err(|err| StoreError::Corrupt(err.into()))?;
         Ok(stored.context_policy)
     }
@@ -215,6 +230,20 @@ impl ThreadStore {
         Self::parse_preferences(self.preference_bytes(id)?.as_deref())
     }
 
+    pub(super) fn write_preferences(
+        &self,
+        id: &str,
+        preferences: &ThreadPreferences,
+    ) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if self.fail_preferences_write {
+            return Err(io::Error::other("injected preferences write failure").into());
+        }
+        let bytes = serde_json::to_vec(preferences).map_err(io::Error::other)?;
+        atomic(&self.preferences_path(id), &bytes, None)?;
+        Ok(())
+    }
+
     pub(super) fn preference_bytes(&self, id: &str) -> Result<Option<Vec<u8>>, StoreError> {
         match read(&self.preferences_path(id), Self::MAX_PREFERENCES_BYTES) {
             Ok(bytes) => Ok(Some(bytes)),
@@ -232,39 +261,47 @@ impl ThreadStore {
         }
     }
 
-    pub(super) fn permission_ceiling_path(&self, id: &str) -> Result<PathBuf, StoreError> {
-        validate_id(id)?;
-        Ok(self.permission_ceilings_dir.join(format!("{id}.json")))
+    pub(super) fn write_permission_ceiling_locked(
+        &self,
+        id: &str,
+        mode: crate::runner::PermissionMode,
+    ) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if self.fail_ceiling.0 {
+            return Err(io::Error::other("injected ceiling write failure").into());
+        }
+        let path = self.permission_ceiling_path(id)?;
+        let bytes = serde_json::to_vec(&StoredPermissionCeiling {
+            schema_version: STORE_SCHEMA_VERSION,
+            permission_ceiling: mode.as_str().to_owned(),
+        })
+        .map_err(io::Error::other)?;
+        atomic(&path, &bytes, None)?;
+        Ok(())
     }
 
-    pub(super) fn delegate_path(&self, id: &str) -> Result<PathBuf, StoreError> {
-        validate_id(id)?;
-        Ok(self.delegates_dir.join(format!("{id}.json")))
+    pub(super) fn write_default_permission_ceiling(&self, id: &str) -> Result<(), StoreError> {
+        self.write_permission_ceiling_locked(id, crate::runner::PermissionMode::Supervised)
     }
 
-    pub(crate) fn delegate_live_path(&self, id: &str) -> Result<PathBuf, StoreError> {
-        Ok(self.delegate_path(id)?.with_extension("live.lock"))
+    pub(super) fn rollback_file_locked(path: &Path, previous: Option<&[u8]>) -> Result<(), StoreError> {
+        match previous {
+            Some(bytes) => atomic(path, bytes, None)?,
+            None => crate::storage::remove_if_present(path)?,
+        }
+        Ok(())
     }
 
-    pub(super) fn messages_path(&self, id: &str) -> PathBuf {
-        self.threads_dir.join(format!("{id}.messages.jsonl"))
+    pub(super) fn rollback_preferences_locked(&self, id: &str, previous: Option<&[u8]>) -> Result<(), StoreError> {
+        Self::rollback_file_locked(&self.preferences_path(id), previous)
     }
 
-    pub(super) fn clear_events_path(&self, id: &str) -> Result<PathBuf, StoreError> {
-        validate_id(id)?;
-        Ok(self.clear_events_dir.join(format!("{id}.json")))
-    }
-
-    // A clear's audit stays staged here until its log swap commits.
-    pub(super) fn pending_clear_events_path(&self, id: &str) -> Result<PathBuf, StoreError> {
-        validate_id(id)?;
-        Ok(self.clear_events_dir.join(format!("{id}.json.pending")))
-    }
-
-    // The pre-clear log is retained here until the clear's outcome is reconciled.
-    pub(super) fn pre_clear_log_path(&self, id: &str) -> PathBuf {
-        self.threads_dir
-            .join(format!("{id}.messages.jsonl.pre-clear"))
+    pub(super) fn rollback_permission_ceiling_locked(&self, id: &str, previous: Option<&[u8]>) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if self.fail_ceiling.1 {
+            return Err(io::Error::other("injected ceiling rollback failure").into());
+        }
+        Self::rollback_file_locked(&self.permission_ceiling_path(id)?, previous)
     }
 
     // Coordinate readers and writers across independently opened stores.
@@ -289,6 +326,34 @@ impl ThreadStore {
             self.threads_dir
                 .join(format!("ext-{}.prompt.lock", &digest[..32]))
         }
+    }
+
+    fn thread_restore_lock_path(&self, id: &str) -> PathBuf {
+        if validate_id(id).is_ok() {
+            self.threads_dir.join(format!("{id}.restore.lock"))
+        } else {
+            let digest = blake3::hash(id.as_bytes()).to_hex();
+            self.threads_dir
+                .join(format!("ext-{}.restore.lock", &digest[..32]))
+        }
+    }
+
+    /// Acquire a non-blocking per-thread reservation for an in-flight bookmark restore.
+    /// Returns `Ok(None)` when another native or recorded web request is already
+    /// delivering a restore for `id`.
+    pub(crate) fn try_lock_thread_restore(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::storage::FileLock>, StoreError> {
+        let path = self.thread_restore_lock_path(id);
+        Ok(crate::storage::lock(&path)?)
+    }
+
+    /// Probe whether any process currently holds the restore lock for `id`,
+    /// without creating the lock file if absent.
+    pub(crate) fn has_active_thread_restore_lock(&self, id: &str) -> Result<bool, StoreError> {
+        let path = self.thread_restore_lock_path(id);
+        Ok(crate::storage::is_locked(&path)?)
     }
 
     /// Acquire a non-blocking cross-process lock for executing a prompt on `id`.
@@ -343,23 +408,7 @@ impl ThreadStore {
         partial: bool,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, StoreError> {
-        if content.is_empty() || content.len() > MAX_MESSAGE_CONTENT_BYTES {
-            return Err(StoreError::InvalidInput(
-                "message content must be 1..=131072 bytes".into(),
-            ));
-        }
-        let message = ThreadMessage {
-            id: generate_id("msg")?,
-            role: "user".to_owned(),
-            content: content.to_owned(),
-            created_at: now.to_rfc3339(),
-            finish_reason: None,
-            partial,
-            kind: None,
-            metadata: None,
-        };
-        let _guard = self.thread_lock()?;
-        self.create_thread_locked(input, None, vec![message], now)
+        self.create_chat(input, Some((content, partial)), false, now)
     }
 
     pub(crate) fn import_handoff(
@@ -390,6 +439,17 @@ impl ThreadStore {
         messages: Vec<ThreadMessage>,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, StoreError> {
+        self.create_chat_locked(input, role, messages, false, now)
+    }
+
+    pub(super) fn create_chat_locked(
+        &self,
+        input: NewThread,
+        role: Option<String>,
+        messages: Vec<ThreadMessage>,
+        mut pending_title: bool,
+        now: DateTime<Utc>,
+    ) -> Result<ThreadRecord, StoreError> {
         let explicit_id = input.id.is_some();
         let id = match input.id {
             Some(id) => {
@@ -403,7 +463,11 @@ impl ThreadStore {
             return Err(StoreError::AlreadyExists(format!("thread {id}")));
         }
         self.check_not_deleting(&id)?;
-        let title = validate_title(&input.title)?;
+        let mut title = validate_title(&input.title)?;
+        if pending_title && messages.len() == 1 {
+            pending_title = false;
+            Self::resolve_placeholder(&mut title, &messages[0]);
+        }
         let provider = validate_thread_provider_name(&input.provider)?;
         validate_model(&input.model)?;
         if let Some(project_id) = input.project_id.as_deref() {
@@ -413,6 +477,7 @@ impl ThreadStore {
             self.ensure_no_delegate_history(&id)?;
         }
         verify_dir_no_reparse(&self.clear_events_dir)?;
+        self.remove_native_bookmarks(&id)?;
         // Drop orphaned clear state left by an earlier thread with this ID.
         for orphan in [
             self.clear_events_path(&id)?,
@@ -427,6 +492,7 @@ impl ThreadStore {
         let stamp = now.to_rfc3339();
         let record = ThreadRecord {
             id,
+            pending_title,
             title,
             provider,
             model: input.model,
@@ -436,6 +502,7 @@ impl ThreadStore {
             clear_events: Vec::new(),
             project_id: input.project_id,
             role,
+            permission_ceiling: Some(crate::runner::PermissionMode::Supervised.as_str().to_owned()),
             pinned: false,
             settled: false,
             starred: false,
@@ -482,9 +549,11 @@ impl ThreadStore {
                 crate::storage::remove_if_present(&orphan)?;
             }
         }
+        self.remove_native_bookmarks(&id)?;
         let stamp = now.to_rfc3339();
         let record = ThreadRecord {
             id,
+            pending_title: false,
             title: resolved_title,
             provider: MAIN_ORCHESTRATOR_PROVIDER.to_owned(),
             model: PROJECT_FEED_MODEL.to_owned(),
@@ -494,6 +563,7 @@ impl ThreadStore {
             clear_events: Vec::new(),
             project_id: Some(project_id.to_owned()),
             role: Some(PROJECT_FEED_ROLE.to_owned()),
+            permission_ceiling: Some(crate::runner::PermissionMode::Supervised.as_str().to_owned()),
             pinned: false,
             settled: false,
             starred: false,
@@ -593,6 +663,18 @@ impl ThreadStore {
         self.locked_permission_ceiling(id).map(|(_, mode)| mode)
     }
 
+    /// Atomically persist the server-owned permission ceiling for an existing thread.
+    pub fn set_permission_ceiling(
+        &self,
+        id: &str,
+        mode: crate::runner::PermissionMode,
+    ) -> Result<(), StoreError> {
+        let path = self.thread_path(id)?;
+        let _guard = self.thread_lock()?;
+        self.load_thread(id, &path)?;
+        self.write_permission_ceiling_locked(id, mode)
+    }
+
     pub(crate) fn locked_permission_ceiling(&self, id: &str) -> Result<(File, String), StoreError> {
         let guard = self.thread_lock()?;
         self.load_thread(id, &self.thread_path(id)?)?;
@@ -625,42 +707,6 @@ impl ThreadStore {
     /// Fails closed if any persisted thread file is malformed or has an unsupported schema version.
     pub fn list_threads(&self) -> Result<Vec<ThreadRecord>, StoreError> {
         self.list_page(None, None, None)
-    }
-
-    /// Atomically update organization metadata without rewriting the transcript.
-    pub fn patch_thread(&self, id: &str, patch: ThreadPatch) -> Result<ThreadRecord, StoreError> {
-        if patch.archived == Some(true) {
-            Self::ensure_removable(id)?;
-        }
-        let path = self.thread_path(id)?;
-        let _guard = self.thread_lock()?;
-        let (mut thread, _) = self.read_thread_record(id, &path)?;
-        let mut preferences = self.read_preferences(id)?;
-        if patch.title.is_none() && patch.pinned.is_none() && patch.starred.is_none() && patch.archived.is_none()
-            && patch.settled.is_none()
-        {
-            return Err(StoreError::InvalidInput("at least one thread field is required".into()));
-        }
-        if let Some(title) = patch.title {
-            thread.title = validate_title(&title)?;
-            preferences.title = Some(thread.title.clone());
-        }
-        preferences.pinned = patch.pinned.unwrap_or(preferences.pinned);
-        preferences.settled_override = patch.settled.unwrap_or(preferences.settled_override);
-        preferences.starred = patch.starred.unwrap_or(preferences.starred);
-        preferences.archived = patch.archived.unwrap_or(preferences.archived);
-        if preferences.archived {
-            crate::project_memory::Store::new(self.state_dir()).archive_task(id)
-                .map_err(|_| io::Error::other("task archive unavailable"))?;
-        }
-        let bytes = serde_json::to_vec(&preferences).map_err(io::Error::other)?;
-        atomic(&self.preferences_path(id), &bytes, None)?;
-        thread.pinned = preferences.pinned;
-        thread.settled = preferences.settled_override;
-        thread.starred = preferences.starred;
-        thread.archived = preferences.archived;
-        thread.messages.clear();
-        Ok(thread)
     }
 
     /// Remove one thread and its transcript under the same lock used by append and clear.
@@ -712,13 +758,16 @@ impl ThreadStore {
         let deleting = self.deleting_thread_path(id);
         if crate::storage::regular_exists_no_follow(&deleting)? {
             self.forget_log(id);
+            self.remove_native_bookmarks(id)?;
             for path in [
                 self.messages_path(id),
                 self.clear_events_path(id)?,
                 self.pending_clear_events_path(id)?,
+                self.projection_pending_path(id),
                 self.pre_clear_log_path(id),
                 self.permission_ceiling_path(id)?,
                 self.preferences_path(id),
+                self.thread_restore_lock_path(id),
                 deleting,
             ] {
                 crate::storage::remove_if_present(&path)?;

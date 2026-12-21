@@ -104,7 +104,10 @@ function loadWebRenderRichText(doc, media = false) {
     extractVisualSpec: () => null,
     createSandboxedVisualCardEl: () => doc.createElement("div"),
   });
-  if (media) vm.runInContext(fs.readFileSync("web/assets/thread_media.js", "utf8"), ctx);
+  if (media) {
+    vm.runInContext(fs.readFileSync("web/assets/thread_documents.js", "utf8"), ctx);
+    vm.runInContext(fs.readFileSync("web/assets/thread_media.js", "utf8"), ctx);
+  }
   vm.runInContext(snippet, ctx);
   assert.equal(typeof windowObj.fwRenderRichText, "function");
   return windowObj.fwRenderRichText;

@@ -57,13 +57,18 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         APK_MANIFEST_PATH => Some(Resource::ApkManifest),
         HEALTHZ_PATH => Some(Resource::Healthz),
         V1_PROMPT_PATH => Some(Resource::WebPrompt),
-        "/v1/local-llm/status" | "/api/local-llm/status" => Some(Resource::LocalLlmStatus),
-        "/v1/local-llm/start" | "/api/local-llm/start" => Some(Resource::LocalLlmStart),
-        "/v1/local-llm/stop" | "/api/local-llm/stop" => Some(Resource::LocalLlmStop),
-        "/v1/local-llm/config" | "/api/local-llm/config" => Some(Resource::LocalLlmConfig),
-        V1_HOOK_MODULES_TOGGLE_PATH | API_HOOKS_TOGGLE_PATH => Some(Resource::HooksToggle),
+        "/v1/local-llm/status" => Some(Resource::LocalLlmStatus),
+        "/v1/local-llm/start" => Some(Resource::LocalLlmStart),
+        "/v1/local-llm/stop" => Some(Resource::LocalLlmStop),
+        "/v1/local-llm/config" => Some(Resource::LocalLlmConfig),
+        V1_HOOK_MODULES_TOGGLE_PATH => Some(Resource::HooksToggle),
         API_HOOKS_CONFIG_PATH => Some(Resource::HooksConfig),
         API_HOOKS_CUSTOM_PATH => Some(Resource::HooksCustom),
+        "/v1/token-efficiency/status" => Some(Resource::EfficiencyStatus),
+        "/v1/token-efficiency/apply" => Some(Resource::EfficiencyApply),
+        "/v1/token-efficiency/rollback" => Some(Resource::EfficiencyRollback),
+        API_HOOKS_HEALTH_PATH => Some(Resource::HooksHealth),
+        API_HOOKS_REPAIR_PATH => Some(Resource::HooksRepair),
         crate::attachments_routes::V1_ATTACHMENTS_PATH => Some(Resource::Attachments),
         crate::attachments_routes::V1_TRANSCRIBE_PATH => Some(Resource::Transcribe),
         crate::clarify::CLARIFY_PATH => Some(Resource::Clarify),
@@ -72,7 +77,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         V1_TURNS_EVENTS_PATH => Some(Resource::TurnEvents),
         V1_TURNS_SETTLEMENT_PATH => Some(Resource::TurnSettlement),
         V1_PROMPT_STEER_PATH => Some(Resource::PromptSteer),
-        V1_THREAD_OUTPUT_PATH | API_THREAD_OUTPUT_PATH => Some(Resource::ThreadOutput),
+        V1_THREAD_OUTPUT_PATH => Some(Resource::ThreadOutput),
         "/v1/file-policy" => Some(Resource::FilePolicy),
         "/v1/file-policy/check" => Some(Resource::FileCheck),
         "/v1/file-policy/session" => Some(Resource::FileSession),
@@ -119,7 +124,6 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         crate::model_drift::MODEL_DRIFT_CONFIG_PATH => Some(Resource::ModelDrift(
             crate::model_drift::routes::DriftRoute::Config,
         )),
-        "/api/thread" => Some(Resource::LegacyThreadDetail),
         crate::export_import_routes::EXPORT_CONFIGS_MD_PATH => Some(Resource::ExportConfigsMd),
         crate::export_import_routes::EXPORT_INFO_PATH => Some(Resource::ExportInfo),
         crate::export_import_routes::IMPORT_SERVICE_PATH => Some(Resource::ImportService),
@@ -204,6 +208,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/wake/poll" => Some(Resource::WakePoll),
         "/v1/wake/delivery" => Some(Resource::WakeDelivery),
         "/v1/wake/inbox" => Some(Resource::WakeInbox),
+        "/v1/messages" => Some(Resource::Messages),
         "/v1/prs/settings" => Some(Resource::PrWatchSettings),
         "/v1/prs" => Some(Resource::PrWatches),
         "/v1/prs/watch" => Some(Resource::PrWatchCreate),
@@ -236,6 +241,26 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
                 if let Some(id) = rest.strip_suffix("/handoff") {
                     return (!id.is_empty() && !id.contains('/'))
                         .then_some(Resource::ThreadHandoff(id));
+                }
+                if let Some(id) = rest.strip_suffix("/profile") {
+                    return (!id.is_empty() && !id.contains('/'))
+                        .then_some(Resource::ThreadProfile(id));
+                }
+                if let Some(id) = rest.strip_suffix("/health") {
+                    return (!id.is_empty() && !id.contains('/'))
+                        .then_some(Resource::ThreadHealth(id));
+                }
+                if let Some(id) = rest.strip_suffix("/bookmark") {
+                    return (!id.is_empty() && !id.contains('/'))
+                        .then_some(Resource::ThreadBookmark(id));
+                }
+                if let Some(id) = rest.strip_suffix("/restore") {
+                    return (!id.is_empty() && !id.contains('/'))
+                        .then_some(Resource::ThreadRestore(id));
+                }
+                if let Some(id) = rest.strip_suffix("/lifecycle/evaluate") {
+                    return (!id.is_empty() && !id.contains('/'))
+                        .then_some(Resource::ThreadLifecycle(id));
                 }
                 if let Some(id) = rest.strip_suffix("/clear") {
                     return (!id.is_empty() && !id.contains('/'))
@@ -277,6 +302,12 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
                 }
                 if !rest.is_empty() && !rest.contains('/') {
                     return Some(Resource::Delegate(rest));
+                }
+                return None;
+            }
+            if let Some(rest) = path.strip_prefix("/v1/messages/") {
+                if let Some(id) = rest.strip_suffix("/ack") {
+                    return (!id.is_empty() && !id.contains('/')).then_some(Resource::MessageAck(id));
                 }
                 return None;
             }

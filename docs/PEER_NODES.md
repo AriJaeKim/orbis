@@ -24,11 +24,12 @@
    caches and may be unavailable. An advertised model list limits placement to its entries.
 5. To disconnect, choose Unlink. This removes the outgoing link and requests remote logout.
    An unreachable peer cannot confirm logout. The credential expires under the receiving
-   daemon's session policy. Account reset also revokes sessions. Sign in again after a sender
-   restart. Unlinking does not cancel work already accepted by another machine.
+   daemon's session policy. Account reset also revokes sessions. Links survive a sender
+   restart. Sign in again after expiry or revocation. Unlinking does not cancel accepted work.
 
 The sender exchanges the password once over verified TLS for a scoped session. It retains
-only the session in memory. There is no fallback to a local API token. A peer session can
+the session and pinned endpoint in encrypted, owner-only files under the daemon state
+directory. It refreshes capacity after restart. There is no fallback to a local API token. A peer session can
 read the local report, fetch its own worker results, list shared projects, submit read-only
 work and sign out. It cannot manage links, relay work, request worktrees or browse threads.
 Each worker has a dedicated parent on the receiver. Signing in again starts a new session
@@ -42,6 +43,17 @@ auto to compare eligible computers. With Full Fleet, an eligible peer role and m
 preference enabled, an auto provider can also use a healthy linked worker without an
 explicit target. Unknown, stale and saturated samples cannot win.
 
+An explicit auto target can try up to three ranked peers and an eligible local runner.
+Only a failure before sending or a confirmed pre-launch refusal allows another attempt.
+After an uncertain write, Orbis checks the original peer by ID.
+
+For a portable threaded prompt, enable auto delegation and Full Fleet. Use the auto
+provider with `read_only` set to true and `target_node` set to `auto`. Omit project,
+history, attachments and file scope. For a schedule, use the same two fields with
+`execution_mode` set to `delegate`. Keep actions off and omit compute and core settings.
+Both computers must allow service sharing. Schedules also require schedule sharing on
+both ends. The sender waits for the remote worker's filtered result.
+
 For project handoff, choose **Allow incoming read-only work** on the receiver. Select
 the projects to share and save. The list starts empty. All authenticated peer sessions
 can see the selected active projects and submit tasks to them. On the sender, choose a
@@ -50,6 +62,36 @@ The current thread supplies the parent ID. Its history stays local. The sender p
 `/v1/delegates` with a named target node and `remote_project_id`. An unavailable target
 fails the request. The daemon never retries the work on a different computer.
 
+## Schedule and backlog failover
+
+Link each computer to every other member in both directions. Allow service sharing
+and explicitly enable **Schedules** for each peer by linked name or IP. Inherited
+defaults alone leave local scheduling unchanged. Enable the scheduler and automatic
+refill on each member that will run them. Use the same schedule and item IDs on
+each machine. The lease replicates reservations. Task definitions and checkouts
+remain local.
+
+The first election requires all members online. The lowest persistent node ID
+starts as owner. Each launch requires a durable reservation on all eligible
+successors. A missing acknowledgement can skip work. The daemon keeps a schedule
+timestamp per ID and reserves each backlog item ID once. Give a new task a new ID.
+A full or damaged store, changed membership or revoked sharing blocks launches.
+
+Shutdown drains the owner and allows up to 1.5 seconds for handoff to the
+highest-ranked healthy peer. To yield before sleep, send `{"action":"yield_lease"}`
+to `POST /v1/peers` with local operator authorization. `notified` reports whether
+the target acknowledged the drain. An abrupt sleep uses the offline path.
+After 45 seconds without renewal,
+the first eligible standby by node ID can take over with all other surviving
+members. If the handoff was lost, the returning owner can adopt a takeover at
+the same epoch as its own drain when membership matches and all reservations
+are preserved. A second outage before resynchronization can pause work.
+
+Linked peer sessions inspect `GET /v1/peers?scope=lease` and send newer lease
+records to `POST /v1/peers?scope=lease_handoff`. Both require an identified
+source and schedule sharing. Replayed or conflicting epochs return HTTP 409.
+Keep `failover-leases.json` local to each daemon and preserve it through restarts.
+
 ## Check results
 
 Choose **View result** for a worker on its peer card or use
@@ -57,3 +99,34 @@ Choose **View result** for a worker on its peer card or use
 session. Direct lookup also works for older workers. Each summary, receipt summary and
 optional delegate log is filtered and limited to 8 KiB. Logs require capture on the
 receiver. Numeric exit codes are unknown when the runner only records terminal state.
+
+## Transfer a T3 thread
+
+Link both computers on the tailnet and enable service sharing. In **Peer computers > T3 threads**,
+select a local thread and choose **Mirror to**. This shares its title, sanitized last completed
+assistant message, Git origin, branch and commit with the selected computer. It does not copy
+files, unsaved work or the full transcript. Ensure the destination checkout is ready.
+
+Choose **Stop and transfer** to interrupt and archive the source. For unattended work, enable
+transfer on shutdown on the source and automatic resume on the standby. Both default to off.
+The standby checks every 15 seconds. For manual work, choose **Resume in T3 here** after release.
+If multiple local projects match, enter the local T3 project ID before resuming.
+T3 starts a new approval-required thread with the checkpoint. The original stays archived.
+The transfer link opens the new thread in the destination dashboard.
+
+A dropped connection alone cannot prove that T3 stopped. An offline source without a confirmed
+release stays blocked. Reconnect it and finish the transfer. A lost launch response pins the
+local project and request ID for a manual retry. Never manually restart the archived source.
+
+Choose **Cancel mirror** on the source before stopping starts. Choose **Forget checkpoint**
+on either computer after a successful resume. This removes the local checkpoint and leaves
+both T3 threads intact. The source sends a cancellation to the standby when linked.
+Finished entries expire after 30 days on the next store update. Shutdown waits up to
+1.5 seconds for transfers. The next start retries pending stops.
+
+The local GET peers response includes discovery and checkpoint state. The existing POST peers
+route accepts local scopes t3_mirror, t3_auto, t3_drain, t3_resume and t3_forget with source_node,
+source_thread_id and the displayed epoch (zero for a new mirror). Supply standby for a mirror,
+auto_failover for a toggle or project_id to select an explicit local project when the origin
+has no unique match. Only reciprocal peer sessions can push t3_checkpoints. A peer cannot
+enable auto-resume or initiate a launch.

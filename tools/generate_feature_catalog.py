@@ -1,29 +1,21 @@
 """Generate the Orbis feature catalog from public source declarations."""
 from collections import defaultdict
 from pathlib import Path
-import re
-import sys
-
-# Isolated script execution (-I) omits the repository from sys.path.
+import re, sys
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools import feature_reality, generate_architecture_map as atlas
-
-ROOT = atlas.ROOT
-OUTPUT = ROOT / "docs/FEATURE_CATALOG.md"
-DAEMON = atlas.CRATES / "fw-daemon/src"
-DESKTOP = ROOT / "desktop/src"
+from tools import catalog_wiring, feature_reality, generate_architecture_map as atlas
+ROOT, OUTPUT = atlas.ROOT, atlas.ROOT / "docs/FEATURE_CATALOG.md"
+DAEMON, DESKTOP = atlas.CRATES / "fw-daemon/src", atlas.ROOT / "desktop/src"
 codes, table = atlas.codes, atlas.table
 
-# Editorial groupings only. Each row needs matching dispatch entries. More
-# specific prefixes win, including when the general group comes first.
 PLATFORM = "Core Platform & Control Plane"
 ROUTING = "Multi-Agent Orchestration & Routing"
 ECONOMICS = "Token Economics, Meters & Pacing"
 KNOWLEDGE = "RAG, Knowledge & Memory"
 GOVERNANCE = "Governance, Safety & Review"
 
-DOMAINS = {
+DOMAINS = {  # Specific prefixes win regardless of order.
     PLATFORM: {
         "Authentication & sessions": "auth devices",
         "Tailscale & Serve proxy": "tailscale",
@@ -32,15 +24,13 @@ DOMAINS = {
         "Browser pairing (origin-bound)": "pairing",
         "Licensing": "license",
         "Secrets request flow": "secrets",
-        "SSE events": "events/stream",
-        "Worktrees": "worktrees",
+        "SSE events": "events/stream", "Worktrees": "worktrees",
         "PR watch & CI logs": "prs",
         "Workspace files & Git": "workspace",
         "Fleet & dashboard": "fleet dashboard live",
         "Import & export": "import export",
         "Standalone cutover": "standalone cutover",
-        "Preview": "preview",
-        "Attachments & transcription": "attachments transcribe",
+        "Preview": "preview", "Attachments & transcription": "attachments transcribe",
         "Local thread images": "media",
         "Feature requests & backlog": "feature-requests backlog",
         "Runtime switches & capabilities": "toggles capabilities",
@@ -49,21 +39,18 @@ DOMAINS = {
         "Auto-delegation & resource guards": "auto delegates",
         "Prompt router, steering & queue": "prompt orchestrator clarify adhoc",
         "Dispatch evaluation & ledger": "dispatch",
-        "Model drift": "models/drift",
-        "Custom cores": "cores",
+        "Model drift": "models/drift", "Custom cores": "cores",
         "Multi-provider adapters & models": "providers models local-llm",
-        "Custom harnesses": "harness harnesses",
-        "Polymath Packs": "packs",
+        "Custom harnesses": "harness harnesses", "Polymath Packs": "packs",
         "Schedules": "schedules fw-schedules",
         "24/7 improvement loops": "loops",
         "Coach lessons (L2.5)": "coach",
         "T3 SQLite reads & CLI delivery": "t3 integrations/t3",
-        "Threads & output": "thread threads thread-output",
-        "Wake delivery": "wake",
-        "MCP servers": "mcp",
-        "Experiments": "experiments",
+        "Threads & output": "thread threads thread-output", "Wake delivery": "wake",
+        "MCP servers": "mcp", "Experiments": "experiments",
     },
     ECONOMICS: {
+        "Provider token efficiency": "token-efficiency",
         "Usage meters & token economics": "token-economics",
         "Pacing modes": "pacing providers/pacing-mode",
         "Delegation balance policy": "delegation/balance",
@@ -134,31 +121,49 @@ def evidence(settings, tools):
             "shows polling status and failure logs. Enable or disable polling in Settings → PR Watch & CI Logs. "
             "The primary daemon saves `pr_watch.enabled` and applies it immediately."
         )
-    peer_wiring = (
+    def wiring_status(checks):
+        wired = all(token in atlas.read(ROOT / path) for path, token in checks)
+        return "Live & Wired" if wired else "Partially Wired / Drifted"
+    details[ECONOMICS].append(catalog_wiring.token_efficiency(wiring_status))
+    peer_status = wiring_status((
         ("web/index.html", "/assets/peer_nodes.js"),
-        ("web/assets/peer_nodes.js", "V1_ROUTES.postPeers"),
-        ("web/assets/peer_nodes.js", "V1_ROUTES.postDelegates"),
-        ("web/assets/peer_nodes.js", "V1_ROUTES.getDelegates"),
-        ("web/assets/peer_nodes.js", "V1_ROUTES.postPeersPairingCode"),
+        ("web/assets/peer_failover.js", "await healthy(target)"),
+        ("rust/crates/fw-daemon/src/runtime/daemon_loop.rs", "server.announce_shutdown()"),
+        ("rust/crates/fw-daemon/src/runtime/daemon_loop.rs", "b.drain_lease()"),
+        ("rust/crates/fw-daemon/src/schedule_output.rs", 'reserve_launch("schedules"'),
+        ("rust/crates/fw-daemon/src/backlog/slot_refill_dispatch.rs", 'reserve_launch("backlog"'),
+        ("android/fw-app/src/com/fleetwatch/app/MainActivity.java", "history.firstHealthy("),
+        *(("web/assets/peer_nodes.js", f"V1_ROUTES.{route}")
+          for route in ("postPeers", "postDelegates", "getDelegates", "postPeersPairingCode")),
         ("rust/crates/fw-daemon/src/http/peers.rs", "shared_projects("),
+        ("rust/crates/fw-daemon/src/http/peers.rs", "t3_handoff::receive("),
+        ("rust/crates/fw-daemon/src/t3_handoff/runtime.rs", "transfer::launch("),
+        ("web/assets/peer_nodes.js", "Resume in T3 here"),
         ("rust/crates/fw-daemon/src/workload_balancer/linked.rs", "tailnet_dispatch::result("),
+        ("rust/crates/fw-daemon/src/workload_balancer.rs", "PeerCache::restore("),
+        ("rust/crates/fw-daemon/src/workload_balancer/linked/persistence.rs", "peer_links::save("),
+        ("rust/crates/fw-daemon/src/http/stream_io.rs", "job.dispatch("),
+        ("rust/crates/fw-daemon/src/http/peer_dispatch.rs", "Attempt::RejectedUnavailable("),
+        ("rust/crates/fw-daemon/src/schedule_dispatch.rs", "portable::place("),
+        ("rust/crates/fw-daemon/src/http/prompt_routes.rs", "portable::place("),
         ("rust/crates/fw-daemon/src/http/auth.rs", "auth_store::redeem_pairing("),
         ("rust/crates/fw-mcp/src/tools/mod.rs", "environment_link::handle_call("),
         ("rust/crates/fw-daemon/src/http/preflighted_dispatch.rs", "peers::respond("),
         ("rust/crates/fw-daemon/src/delegate_placement.rs", "filtered_snapshot("),
         ("rust/crates/fw-daemon/src/http/session_routes.rs", "extend_delegates("),
-    )
-    peer_status = "Live & Wired" if all(
-        token in atlas.read(ROOT / path) for path, token in peer_wiring
-    ) else "Partially Wired / Drifted"
+    ))
     details[ROUTING].append(
         f"**Peer computers** \u00b7 {peer_status}. Open Parallel Work Lanes, then Peer computers. "
         "Choose providers and generate a single-use code under Settings > Peer Nodes. Enter the private HTTPS address and code or Orbis login "
-        "on the sender or use environment_link with a code. Link in both directions for reciprocal work. Links last for the daemon session. "
+        "on the sender or use environment_link with a code. Link in both directions for reciprocal work. Encrypted links survive restarts. "
+        "Auto placement can retry confirmed pre-launch failures. Read-only prompts and delegate schedules support auto placement. "
         "GET /v1/peers reports capacity and worker metadata. POST /v1/delegates with target_node "
         "set to auto and permission_mode set to read_only can place portable tasks from project-free threads. "
         "Full Fleet with mesh preference also supports implicit auto placement. "
-        "Choose shared projects on the receiver. Hand off a read-only task or view a worker result on its peer card. See [peer setup](PEER_NODES.md)."
+        "Reciprocal per-peer Schedules opt-in enables fenced schedule and backlog takeover after drain or lease expiry. "
+        "Choose shared projects on the receiver. Send read-only tasks or view results on its peer card. "
+        "Mirror a T3 thread to one standby. Cancel before stopping. After release, resume manually or opt in to auto-resume. Forget finished checkpoints or let them expire after 30 days. "
+        "On disconnect, web and Android try saved peers. Use the banner to switch back. See [peer setup](PEER_NODES.md)."
     )
     receipt_wiring = (
         ("http/session_routes.rs", "store.append_tool_output"),
@@ -176,7 +181,7 @@ def evidence(settings, tools):
         "as quoted data. Lookup expires 24 hours after the output was recorded and stops "
         "at clear or deletion. [Input and limits](tool-receipts.md)."
     )
-    delegation_wiring = (
+    delegation_status = wiring_status((
         ("web/index.html", "persistDelegationToDaemon({ always_delegate:"),
         ("desktop/src/components/streamSettings.tsx", "always_delegate: change.always"),
         ("desktop/src/prompterShell.ts", "await sendRecordedTurn("),
@@ -184,14 +189,9 @@ def evidence(settings, tools):
         ("desktop/src/daemonThreads.ts", "daemon_web_prompt"),
         ("desktop/src-tauri/src/daemon_client.rs", 'api, "POST", "/v1/prompt"'),
         ("rust/crates/fw-daemon/src/web_host_routes/prompt_dispatch.rs", "settings.always_delegate"),
-        ("rust/crates/fw-daemon/src/http/prompt_routes.rs", "place_delegate("),
-    )
-    def wiring_status(checks):
-        return "Live & Wired" if all(
-            token in atlas.read(ROOT / path) for path, token in checks
-        ) else "Partially Wired / Drifted"
-
-    delegation_status = wiring_status(delegation_wiring)
+        ("rust/crates/fw-daemon/src/http/prompt_routes.rs", "portable::place("),
+        ("rust/crates/fw-daemon/src/http/portable.rs", "place_delegate("),
+    ))
     daemon = "rust/crates/fw-daemon/src"
     watch_status = wiring_status((
         ("web/index.html", "/assets/x_watch_panel.js"),
@@ -259,6 +259,7 @@ def evidence(settings, tools):
         "Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. "
         "Both skip meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. "
         "Select Auto to return to automatic pacing.",
+        "**Shared skills (Live & Wired).** Fleet > Skills manages sharing via /v1/skills. Claude skips skills with ML markers in any staged file.",
         "**Model discovery (Live & Wired).** Web and Desktop use the provider catalog. "
         "Reported capabilities and successful prompt or delegate completions confirm provider-specific models. "
         "Only measured samples contribute to performance profiles. A name alone stays pending. "
@@ -288,7 +289,7 @@ def evidence(settings, tools):
         "`fw_core::routing_receipt::prepare_eligible_menu`. "
         "`revalidate_and_decide` handles provider selections, which GLiClass "
         "never makes.",
-        "The T3 bridge reads SQLite projections in read-only mode and delivers messages through the installed CLI. "
+        *catalog_wiring.T3_DELIVERY_AND_RESTORE,
         "Native chat polls send the active thread ETag and skip transcript parsing and rendering on HTTP 304. "
         "The web client displays the last transcript for up to 16 recently viewed T3 threads "
         "while refreshing from the daemon. This cache lives only in page memory.",
@@ -332,9 +333,9 @@ def evidence(settings, tools):
         details[KNOWLEDGE].append("Hybrid RRF combines ranked results with compact int8 vector search.")
     if "start_thread_search(" in dynamic:
         details[KNOWLEDGE].append(
-            "Hybrid retrieval searches conversations and the code index concurrently. "
-            "Slow conversation scans yield to indexed results within the existing stage budget."
-        )
+            "**Hybrid retrieval** — Live & Wired. Conversations and the code index run concurrently. "
+            "Timed-out workers signal cancellation. Repeated searches reuse verified conversation snippets "
+            "and read-only SQLite queries until the underlying data changes. Each prompt applies the current visibility policy.")
     if "orchestrator_thread_id" in atlas.production(DAEMON / "http/projects.rs") and (
         "fwProjectOrchestrator" in atlas.read(ROOT / "web/index.html")
         and "orchestratorThreadId" in atlas.read(ROOT / "desktop/src/App.tsx")

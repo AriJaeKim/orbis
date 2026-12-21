@@ -567,13 +567,11 @@ fn parse_usage_json(bytes: &[u8], observed_at: f64) -> Result<UsageReport, Meter
 }
 
 fn window(minutes: u32, w: &fw_meters::Window) -> Option<Value> {
-    let pct: f64 = format!("{:.2}", w.usage_percent).parse().ok()?;
-    if !(0.0..=100.0).contains(&pct) || !w.reset_at.is_finite() {
-        return None;
-    }
+    let [percent, reset] = fw_meters::compact_window(w)?;
+    let pct: f64 = format!("{percent:.2}").parse().ok()?;
     Some(
         json!({"window_min": minutes, "pct": if pct == 0.0 { 0.0 } else { pct },
-                "resets_at_epoch": w.reset_at.trunc() as i64}),
+                "resets_at_epoch": reset.trunc() as i64}),
     )
 }
 
@@ -775,6 +773,8 @@ pub(crate) fn meter_entry(result: &Value, zone: &Zone) -> Value {
     out
 }
 
+#[cfg(test)]
+mod window_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

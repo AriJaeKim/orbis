@@ -12,6 +12,7 @@ mod images;
 
 type Links = BTreeMap<String, Value>;
 type Result<T> = std::result::Result<T, Response>;
+const OVERSIZED: &str = "_history_oversized";
 const LINKS: &str = "t3-thread-links.json";
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
@@ -95,7 +96,9 @@ impl Change {
     fn apply(mut self, dir: &Path) -> Result<()> {
         if let Some(id) = self.remove_history.as_deref()
             && (self.history.is_some() || !t3_chat::valid(id)
-                || self.records.get(id).is_none_or(|row| row["deleted"] != true))
+                || self.records.get(id).is_none_or(|row| {
+                    row["deleted"] != true && !(owns_history(id, row) && row[OVERSIZED] == true)
+                }))
         {
             return Err(failed());
         }
@@ -109,15 +112,14 @@ impl Change {
                 && let Some(row) = self.records.get_mut(id)
             {
                 // An unavailable cache must not prevent text recovery.
-                *row = images::public_row(row);
+                images::reconcile(dir, id, row);
             }
         }
-        save(&dir.join(LINKS), &self.records)?;
         if let Some(id) = self.remove_history.as_deref() {
             storage::remove_if_present(&snapshot(dir, id)).map_err(|_| failed())?;
             images::persist(dir, id, &[]).map_err(|_| failed())?;
         }
-        Ok(())
+        save(&dir.join(LINKS), &self.records)
     }
 }
 
@@ -174,12 +176,17 @@ pub(super) fn recover_appointment(dir: &Path) -> Result<()> {
         return Ok(());
     }
     let raw = storage::read(&marker, INTENT_LIMIT).map_err(|_| failed())?;
-    let intent: Intent = serde_json::from_slice(&raw).map_err(|_| failed())?;
+    let mut intent: Intent = serde_json::from_slice(&raw).map_err(|_| failed())?;
     let actual = registry_digest(dir)?;
     if actual != intent.before && actual != intent.after {
         return Err(error(503, "project_appointment_pending"));
     }
     let committed = actual == intent.after;
+    if committed && let Some((id, _)) = &intent.change.history
+        && let Some(row) = intent.change.records.get_mut(id)
+    {
+        images::reconcile(dir, id, row);
+    }
     settle(dir, intent, committed)
 }
 
@@ -263,6 +270,9 @@ fn prepare(
     patch: ThreadPatch,
     project: Option<&Value>,
 ) -> Result<(Value, Change)> {
+    if patch.provider.is_some() || patch.model.is_some() || patch.permission_ceiling.is_some() {
+        return Err(error(400, "invalid_request"));
+    }
     if !t3_chat::valid(id) {
         return Err(error(400, "invalid_id"));
     }
@@ -272,7 +282,7 @@ fn prepare(
     {
         release(&mut records, previous, project);
     }
-    let mut history = None;
+    let (mut history, mut remove_history) = (None, None);
     let row = records.entry(id.to_owned()).or_insert(json!({}));
     if row["deleted"] == true {
         return Err(error(404, "thread_deleted"));
@@ -286,10 +296,16 @@ fn prepare(
             .and_then(|mut s| s.exists([id]))
             .map_err(|_| failed())?
     {
-        let detail = t3_chat::history::saved_detail(&db, id, MAX_BYTES)
-            .map_err(|_| failed())?
-            .ok_or_else(|| error(413, "thread_history_too_large"))?;
-        history = Some((id.to_owned(), detail));
+        history = t3_chat::history::saved_detail(&db, id, MAX_BYTES)
+            .map_err(|_| failed())?.map(|detail| (id.to_owned(), detail));
+        // Only confirmed overflow invalidates a snapshot. Offline edits preserve it.
+        if history.is_none() {
+            remove_history = Some(id.to_owned());
+            *row = images::public_row(row);
+            row[OVERSIZED] = json!(true);
+        } else if let Some(fields) = row.as_object_mut() {
+            fields.remove(OVERSIZED);
+        }
         let title:String=db.query_row("SELECT coalesce(substr(title,1,160),'') FROM orchestration_v2_projection_threads WHERE thread_id=?1",[id],|r|r.get(0)).map_err(|_|failed())?;
         row["original_title"] = json!(crate::harness_api::redact_text(&title));
     } else if row["original_title"].is_null() {
@@ -319,7 +335,7 @@ fn prepare(
     if result["title"].is_null() {
         result["title"] = result["original_title"].clone()
     }
-    Ok((result, Change { records, history, remove_history: None, image_data }))
+    Ok((result, Change { records, history, remove_history, image_data }))
 }
 
 pub(super) fn appoint(
@@ -522,6 +538,8 @@ fn recent_page(head: &Head, target: t3_chat::Target) -> Option<t3_chat::history:
     t3_chat::history::RecentPage::parse(head.query.unwrap_or_default())
 }
 
+pub(crate) use images::visit_saved_uploads;
+
 fn saved_history(dir: &Path, id: &str) -> Result<Value> {
     let bytes = storage::read(&snapshot(dir, id), MAX_BYTES).map_err(|_| failed())?;
     let data: Value = serde_json::from_slice(&bytes).map_err(|_| failed())?;
@@ -596,14 +614,16 @@ fn refresh_history(
     if links(dir)?.get(id).is_none_or(|row| row["deleted"] == true) {
         return Err(error(404, "thread_deleted"));
     }
-    // A disappearing projection permits local edits but cannot repair a
-    // stale prefix. Require a fresh, size-checked saved_detail before writing.
     let (_, change) = prepare(dir, live, id, ThreadPatch::default(), None)?;
     if change.history.is_none() {
+        if change.remove_history.is_some()
+            && (link[OVERSIZED] != true || storage::regular_exists_no_follow(&snapshot(dir, id)).map_err(|_| failed())?)
+        {
+            change.apply(dir)?;
+        }
         return Err(failed());
     }
     change.apply(dir)?;
-
     if !t3_chat::history::saved_tail_matches(&saved_history(dir, id)?, data, page) {
         return Err(failed());
     }
@@ -679,6 +699,18 @@ pub(super) fn bridge(
     response
 }
 
+fn current_links(dir: &Path, id: Option<&str>) -> Result<Links> {
+    let records = links(dir)?;
+    if id.and_then(|id| records.get(id)).is_some_and(|r| r["deleted"] == true) {
+        return Err(error(404, "thread_deleted"));
+    }
+    Ok(records)
+}
+
+pub(crate) fn t3_thread_available(dir: &Path, id: &str) -> bool {
+    current_links(dir, Some(id)).is_ok()
+}
+
 fn project_bridge(
     svc: Option<&SessionService>,
     head: &Head,
@@ -695,25 +727,14 @@ fn project_bridge(
     };
     // Guard sends before delivery. For reads, resolve ownership after the
     // bridge returns so a delete during a slow read takes precedence.
-    let current_links = || {
-        let records = links(&dir)?;
-        if id
-            .as_ref()
-            .and_then(|id| records.get(id))
-            .is_some_and(|r| r["deleted"] == true)
-        {
-            return Err(error(404, "thread_deleted"));
-        }
-        Ok(records)
-    };
     if head.method == "POST" {
-        return match current_links() {
+        return match current_links(&dir, id.as_deref()) {
             Ok(_) => read(),
             Err(response) => response,
         };
     }
     let resp = read();
-    let records = match current_links() {
+    let records = match current_links(&dir, id.as_deref()) {
         Ok(records) if records.is_empty() => return resp,
         Ok(records) => records,
         Err(response) => return response,

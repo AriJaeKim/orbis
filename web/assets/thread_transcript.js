@@ -194,6 +194,7 @@
           if (row === cursor || (active && row.parentNode === stream && row.contains(active))) cursor = row.nextSibling;
           else stream.insertBefore(row, cursor);
         }
+        root.fwThreadMedia?.remount?.(stream);
       }
     };
   }

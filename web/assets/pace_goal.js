@@ -74,13 +74,19 @@
           (hours == null ? "unknown" : Number(hours.toPrecision(3)) + "h"), 0, remaining / 100 * (1 + urgency));
       }
       const t = prices.find(m => match(m, row))?.totals;
-      const costUsd = t?.cost_complete === true ? t.total_cost_usd : t?.priced_cost_usd;
-      if (!finite(costUsd) || costUsd <= 0 ||
-          !finite(t?.processed_tokens) || t.processed_tokens <= 0) continue;
-      const unit = costUsd * MILLION / t.processed_tokens;
+      const isComplete = t?.cost_complete === true;
+      const isPartial = t?.cost_complete === false;
+      const costUsd = isComplete ? t.total_cost_usd : (isPartial ? t.priced_cost_usd : null);
+      const pricedTokens = isComplete
+        ? t.processed_tokens
+        : (isPartial && finite(t.processed_tokens) && finite(t.unpriced_tokens) && t.unpriced_tokens >= 0
+            ? t.processed_tokens - t.unpriced_tokens
+            : null);
+      if (!finite(costUsd) || costUsd <= 0 || !finite(pricedTokens) || pricedTokens <= 0) continue;
+      const unit = costUsd * MILLION / pricedTokens;
       const monthly = prefs.monthly_mtokens == null ? null : unit * prefs.monthly_mtokens;
       if (!finite(unit) || (prefs.budget_usd != null && (!finite(monthly) || monthly > prefs.budget_usd))) continue;
-      const suffix = t?.cost_complete === false ? " (priced subset)" : "";
+      const suffix = isPartial ? " (priced subset)" : "";
       add(row, "API estimate", dollars(unit) + "/M" + (monthly == null ? "" : " · " + dollars(monthly) + "/month") + suffix, unit, 0);
     }
     // Compare only observed quality. Never turn missing calibration into a pass rate.

@@ -4,8 +4,8 @@
 
 use fw_contract::{
     AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
-    operations::*, pairing::*, payload::*, project_memory::*, settings::*, turn_events::*, turn_settlement::*,
-    work::*,
+    hook_health::*, mailbox::*, operations::*, pairing::*, payload::*, project_memory::*, settings::*, turn_events::*, turn_settlement::*,
+    token_efficiency::*, work::*,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
 use serde_json::json;
@@ -38,6 +38,18 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
     let read = |response| (None, Some(response));
     let write = |request, response| (Some(request), Some(response));
     match (route.method, route.path) {
+        ("GET", "/v1/token-efficiency/status") => read(content::<EfficiencyStatus>(schemas)),
+        ("POST", "/v1/token-efficiency/apply") => write(
+            content::<EfficiencyApply>(schemas), content::<EfficiencyReport>(schemas),
+        ),
+        ("POST", "/v1/token-efficiency/rollback") => write(
+            content::<EfficiencyRollback>(schemas), content::<EfficiencyRestored>(schemas),
+        ),
+        ("GET", "/v1/hooks/health") => read(content::<HealthReport>(schemas)),
+        ("POST", "/v1/hooks/repair") => write(
+            content::<HookRepairRequest>(schemas),
+            content::<RepairReport>(schemas),
+        ),
         ("GET", "/v1/rag/threads/search") => read(content::<ThreadRagSearchResult>(schemas)),
         ("POST", "/v1/rag/threads/search") => write(
             content::<ThreadRagQuery>(schemas),
@@ -156,6 +168,15 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<RuntimeRequestConsume>(schemas),
             content::<RuntimeRequestResponse>(schemas),
         ),
+        ("GET", MESSAGES) => read(content::<PollMessagesResponse>(schemas)),
+        ("POST", MESSAGES) => write(
+            content::<SendMessageRequest>(schemas),
+            content::<SendMessageResponse>(schemas),
+        ),
+        ("POST", MESSAGE_ACK) => write(
+            content::<AckMessageRequest>(schemas),
+            content::<AckMessageResponse>(schemas),
+        ),
         _ => (None, None),
     }
 }
@@ -223,6 +244,15 @@ fn main() {
                 responses["503"] =
                     json!({"description": "Snapshot unavailable or stale", "content": body});
             }
+            if matches!(route.path, MESSAGES | MESSAGE_ACK) {
+                responses["503"] = json!({"description": "Mailbox unavailable", "content": error});
+            }
+            if route.method == "POST" && route.path == MESSAGES {
+                responses["409"] = json!({
+                    "description": "ML delivery refused. Includes the scrubbed receipt.",
+                    "content": content::<RefusedMessageResponse>(&mut schemas)
+                });
+            }
             responses["2XX"]["content"] = body;
             responses["default"] = json!({"description": "Daemon error", "content": error});
         }
@@ -250,7 +280,7 @@ fn main() {
             _ => {}
         }
         if let Some(request) = request {
-            let required = route.path != "/v1/schedules/{id}/run";
+            let required = !matches!(route.path, "/v1/schedules/{id}/run" | "/v1/hooks/repair" | MESSAGE_ACK);
             operation.insert(
                 "requestBody",
                 json!({"required": required, "content": request}),
@@ -275,6 +305,12 @@ fn main() {
                     ("after_seq", "integer"),
                     ("limit", "integer"),
                     ("thread_id", "string"),
+                ],
+                MESSAGES => &[
+                    ("to", "string"),
+                    ("since", "integer"),
+                    ("limit", "integer"),
+                    ("include_refused", "boolean"),
                 ],
                 TURN_SETTLEMENT => &[("thread_id", "string"), ("prompt_id", "string")],
                 "/v1/threads/{id}" => &[

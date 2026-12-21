@@ -23,9 +23,11 @@ CLIENTS = ("desktop/src/generated/v1-client.ts", "mobile/src/generated/v1-client
 THREAD_CLIENTS = tuple(path.replace("v1-client", "v1-threads") for path in CLIENTS)
 CONTRACTS = tuple(path.replace("v1-client", "v1-contract") for path in CLIENTS)
 DELEGATION_TYPES = tuple(path.replace("v1-client", "v1-delegation") for path in CLIENTS)
+LIFECYCLE_TYPES = tuple(path.replace("v1-client", "v1-lifecycle") for path in CLIENTS)
 WORK_TYPES = tuple(path.replace("v1-client", "v1-work") for path in CLIENTS)
 MEMORY_TYPES = tuple(path.replace("v1-client", "v1-project-memory") for path in CLIENTS)
 ONBOARDING_TYPES = tuple(path.replace("v1-client", "v1-onboarding") for path in CLIENTS)
+MAILBOX_TYPES = tuple(path.replace("v1-client", "v1-mailbox") for path in CLIENTS)
 APPROVAL_TYPES = tuple(path.replace("v1-client", "v1-approvals") for path in CLIENTS)
 WEB = "web/assets/generated/v1-routes.js"
 BASELINE = ROOT / "docs/raw_route_literal_baseline.json"
@@ -40,6 +42,9 @@ LITERAL = re.compile(
 
 # Independent of the generated spec so a dropped operation cannot pass by regenerating all clients.
 AUDITED_ROUTES = {
+    "/v1/token-efficiency/status": {"GET"},
+    "/v1/token-efficiency/apply": {"POST"},
+    "/v1/token-efficiency/rollback": {"POST"},
     "/v1/peers/pairing-code": {"POST"},
     "/v1/peers": {"GET", "POST"},
     "/v1/delegation/balance": {"GET"},
@@ -76,6 +81,12 @@ AUDITED_ROUTES = {
     "/v1/integrations/t3/threads/{id}/send": {"POST"},
     "/v1/integrations/t3/outputs": {"GET"},
     "/v1/integrations/t3/attachments/{id}": {"GET"},
+    "/v1/threads/{id}/profile": {"GET", "PATCH"},
+    "/v1/threads/{id}/health": {"GET"},
+    "/v1/threads/{id}/bookmark": {"GET", "POST"},
+    "/v1/threads/{id}/restore": {"POST"},
+    "/v1/threads/{id}/lifecycle/evaluate": {"POST"},
+    "/v1/threads/{id}/clear": {"POST"},
     "/v1/threads/{id}/messages": {"POST"},
     "/v1/threads/{id}/interrupt": {"POST"},
     "/v1/thread-output": {"GET"},
@@ -220,7 +231,7 @@ class GeneratedClients(unittest.TestCase):
             subprocess.run([sys.executable, "-I", "tools/generate_v1_clients.py", "--output-root", tmp],
                            check=True, cwd=ROOT)
             for path in (*CLIENTS, *THREAD_CLIENTS, *CONTRACTS, *WORK_TYPES, *MEMORY_TYPES, *DELEGATION_TYPES,
-                         *ONBOARDING_TYPES, *APPROVAL_TYPES, WEB):
+                         *ONBOARDING_TYPES, *APPROVAL_TYPES, *MAILBOX_TYPES, *LIFECYCLE_TYPES, WEB):
                 with self.subTest(path=path):
                     self.assertEqual((ROOT / path).read_bytes(), (Path(tmp) / path).read_bytes())
 
@@ -232,6 +243,19 @@ class GeneratedClients(unittest.TestCase):
             const routes = mod.V1_ROUTES;
             const route = mod.v1Route;
             const t3 = "/v1/integrations/t3/threads/";
+            for (const op of ["getThreadsIdProfile", "patchThreadsIdProfile", "getThreadsIdHealth",
+                              "getThreadsIdBookmark", "postThreadsIdBookmark", "postThreadsIdRestore",
+                              "postThreadsIdLifecycleEvaluate"]) {
+                const raw = "t3:mcp:launch:" + "a".repeat(64);
+                if (route(op, raw) !== routes[op].replace("{id}", encodeURIComponent(raw)))
+                    throw new Error("thread key encoding");
+            }
+            if (route("postThreadsIdLifecycleEvaluate", "t3:abc") !== "/v1/threads/t3%3Aabc/lifecycle/evaluate")
+                throw new Error("lifecycle evaluate t3 key encoding");
+            if (routes.postThreadsIdClear !== "/v1/threads/{id}/clear")
+                throw new Error("missing postThreadsIdClear route");
+            if (route("postThreadsIdClear", "thr-1") !== "/v1/threads/thr-1/clear")
+                throw new Error("clear native thread encoding");
             const expand = "getIntegrationsT3ThreadsIdMessagesMessageId";
             if (route(expand, "mcp:launch:1", "turn%3A2") !== t3 + "mcp%3Alaunch%3A1/messages/turn%253A2")
                 throw new Error("T3 IDs must be encoded exactly once");
@@ -243,7 +267,8 @@ class GeneratedClients(unittest.TestCase):
                 "/v1/threads?view=summary&archived=false") throw new Error("summary query");
             for (const args of [["getThreadOutput"], ["getThreadOutput", ""], ["getThreadOutput", "a%3Ab"],
                                 ["getMediaLocal"], [expand, "t"], [expand, "t", "../x"],
-                                [expand, "t", "a%zz"], [expand, "t%2F", "m"], ["getThreadsId", "mcp:x"]]) {
+                                [expand, "t", "a%zz"], [expand, "t%2F", "m"], ["getThreadsId", "mcp:x"],
+                                ["postThreadsIdClear", "t3:abc"]]) {
                 let rejected = false;
                 try { route(...args); } catch { rejected = true; }
                 if (!rejected) throw new Error("invalid route " + args);
@@ -263,7 +288,8 @@ class GeneratedClients(unittest.TestCase):
             self.assertEqual(dict(re.findall(r'^  (\w+): "([^"]+)",', source, re.M)),
                              {name: route for name, (_, route) in expected.items()})
             thread_source = (ROOT / path).with_name("v1-threads.ts").read_text(encoding="utf-8")
-            methods = re.findall(r"^ +async (\w+)<", source + thread_source, re.M)
+            onboarding = (ROOT / path).with_name("v1-onboarding.ts").read_text(encoding="utf-8")
+            methods = re.findall(r"^ +async (\w+)<", source + thread_source + onboarding, re.M)
             self.assertCountEqual(methods, expected.keys())
 
     def test_typescript_dispatch(self):
@@ -285,6 +311,12 @@ class GeneratedClients(unittest.TestCase):
                 examples.write_text(f'import type * as API from "{module}";\n'
                                     f'import {{V1_CLIENT}} from "{client}";\n' + """
                     const request = async (_: string, path: string) => path;
+                    const preview: API.V1Requests["postTokenEfficiencyApply"] = {
+                        providers: ["claude", "codex"], dry_run: true, codex: {model_reasoning_effort: "high"}
+                    };
+                    // @ts-expect-error the installer only supports the bounded effort set
+                    preview.codex = {model_reasoning_effort: "max"};
+                    V1_CLIENT.getTokenEfficiencyStatus(request);
                     V1_CLIENT.getThreads(async (_: "GET", path: "/v1/threads") => path);
                     V1_CLIENT.getThreads(request, {view: "summary", archived: false});
                     V1_CLIENT.getThreadsId(request, "t", {preview: 1});
@@ -404,9 +436,12 @@ class GeneratedClients(unittest.TestCase):
                             "--outDir", tmp, *CLIENTS, WEB], cwd=ROOT, check=True)
             for path in CLIENTS:
                 compiled = (Path(tmp) / path).with_suffix(".js")
-                # Resolve the one generated runtime import without a package install.
-                module = b"data:text/javascript;base64," + base64.b64encode(compiled.with_name("v1-threads.js").read_bytes())
-                source = compiled.read_bytes().replace(b'"./v1-threads"', b'"' + module + b'"')
+                # Resolve generated runtime imports without a package install.
+                source = compiled.read_bytes()
+                for name in ("v1-threads", "v1-onboarding"):
+                    script = compiled.with_name(name + ".js").read_bytes()
+                    module = b"data:text/javascript;base64," + base64.b64encode(script)
+                    source = source.replace(f'"./{name}"'.encode(), b'"' + module + b'"')
                 result = node("""
                     import {readFileSync} from 'node:fs';
                     const mod = await import('data:text/javascript;base64,' + readFileSync(0).toString('base64'));
@@ -430,6 +465,18 @@ class GeneratedClients(unittest.TestCase):
                     }
                     const client = mod.V1_CLIENT;
                     const pathOnly = async (_, path) => path;
+                    const profile = await client.patchThreadsIdProfile(pathOnly, "t3:thread:one");
+                    if (profile !== "/v1/threads/t3%3Athread%3Aone/profile")
+                        throw new Error("profile key encoding");
+                    const bookmark = await client.postThreadsIdBookmark(pathOnly, "t3:thread:one");
+                    if (bookmark !== "/v1/threads/t3%3Athread%3Aone/bookmark")
+                        throw new Error("bookmark key encoding");
+                    const evaluation = await client.postThreadsIdLifecycleEvaluate(pathOnly, "t3:thread:one");
+                    if (evaluation !== "/v1/threads/t3%3Athread%3Aone/lifecycle/evaluate")
+                        throw new Error("lifecycle key encoding");
+                    const restore = await client.postThreadsIdRestore(pathOnly, "t3:thread:one");
+                    if (restore !== "/v1/threads/t3%3Athread%3Aone/restore")
+                        throw new Error("restore key encoding");
                     const output = await client.getThreadOutput(pathOnly, "mcp:launch:abc_123-v1.0");
                     if (output !== "/v1/thread-output?id=mcp%3Alaunch%3Aabc_123-v1.0")
                         throw new Error("thread output encoding");

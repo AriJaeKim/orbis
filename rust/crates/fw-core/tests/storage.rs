@@ -354,3 +354,20 @@ with u.readings_lock(sys.argv[1]):
         ErrorKind::TimedOut
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn exit_259_is_dead_while_child_handle_is_held() {
+    const CHILD: &str = "FW_STORAGE_EXIT_259_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        std::process::exit(259);
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "exit_259_is_dead_while_child_handle_is_held"])
+        .env(CHILD, "1")
+        .spawn()
+        .unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(259));
+    assert!(process_dead(child.id()));
+    assert!(!process_dead(std::process::id()));
+}

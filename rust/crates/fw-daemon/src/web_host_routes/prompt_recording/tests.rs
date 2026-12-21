@@ -4,13 +4,97 @@ use crate::storage::tests::TempDir;
 use std::fs;
 
 mod images;
+mod lifecycle;
 
 const ID: &str = "admission";
+
+#[test]
+fn identical_wake_crashes_halt_on_fourth_restart() {
+    use crate::x_watch::{AccountWatchDrainer, DrainContext, DrainOutcome};
+    let (root, cfg, executor) = fixture();
+    let inbox = Arc::new(crate::wake_inbox::WakeInbox::open(root.path()).unwrap());
+    assert!(inbox.push_account_batch(&crate::storage::nonce().unwrap(), ID, &Utc::now().to_rfc3339(), vec![json!({
+        "source": "x_watch", "account": "news", "source_kind": "x_post",
+        "id": "one", "title": "item", "url": "https://x.com/news/status/1",
+    })]));
+    let cfg = cfg.with_prompt_wake_inbox(inbox.clone());
+    let seq = inbox.pending_account_watch_for_thread_fresh(ID).unwrap()[0].sequence;
+    let prompt = &format!("[Account watch wake] Triage 1 queued update(s) from watched accounts (sequences {seq}..={seq}).");
+    let mut ids = std::collections::HashSet::new();
+    for crash in 1..=4 {
+        let guard = cfg.begin_thread_prompt(ID).unwrap();
+        let (user, _) = guard.record_run(true, prompt, &[], Utc::now(), &mut false, |store| {
+            Ok((None, wake_retry(&store.get_thread(ID).unwrap(), prompt)))
+        }).unwrap();
+        assert!(ids.insert(user.id.clone()));
+        // Simulate process loss before the guard can settle the running lineage.
+        guard.clear_recorded();
+        drop(guard);
+        let store = cfg.prompt_threads.as_ref().unwrap().lock().unwrap();
+        store.reconcile_interrupted_runs(Utc::now()).unwrap();
+        let record = store.recorded_run(ID).unwrap().unwrap();
+        assert_eq!(record.runs.len(), crash);
+        assert_eq!(record.runs.last().unwrap().id, user.id);
+        assert_eq!(record.continuation.is_some(), crash < 4);
+        if crash == 4 {
+            assert_eq!(record.halt_reason.as_deref(), Some("crash_loop_halted"));
+        }
+    }
+    let threads = cfg.prompt_threads.as_ref().unwrap();
+    let before = threads.lock().unwrap().get_thread(ID).unwrap().messages.len();
+    let ctx = DrainContext {
+        web: cfg.clone().for_schedule(),
+        auto_policy: None,
+        provider_eval: None,
+        status: json!({"meters":{"claude":{"enabled":true,"available":true,"auth_ok":true}}}),
+        providers: json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}}),
+        now: Utc::now(),
+    };
+    let outcome = AccountWatchDrainer::new().drain_thread_sync(
+        ID, threads, &inbox, &ctx, std::time::Instant::now(),
+    );
+    assert_eq!(outcome, DrainOutcome::Blocked("crash_loop_halted".into()));
+    assert!(executor.0.lock().unwrap().is_empty());
+    assert_eq!(inbox.pending_account_watch_for_thread_fresh(ID).unwrap()[0].sequence, seq);
+    {
+        let store = threads.lock().unwrap();
+        assert_eq!(store.get_thread(ID).unwrap().messages.len(), before);
+        let record = store.recorded_run(ID).unwrap().unwrap();
+        assert_eq!(record.runs.len(), 4);
+        assert_eq!(record.halt_reason.as_deref(), Some("crash_loop_halted"));
+    }
+    let snap = Snapshot { status: &ctx.status, providers: &ctx.providers };
+    let body = json!({"prompt":"resume","thread_id":ID,"record_in_thread":true});
+    let response = respond_api_prompt(None, body.to_string().as_bytes(), &snap, Some(&cfg), Utc::now());
+    assert_eq!(response.status, 200);
+    assert_eq!(executor.0.lock().unwrap().len(), 1);
+    assert!(threads.lock().unwrap().recorded_run(ID).unwrap().unwrap().halt_reason.is_none());
+}
+
+#[test]
+fn urgent_mailbox_signal_only_steers_the_bound_active_turn() {
+    let cfg = WebHostConfig::new();
+    let now = Utc::now();
+    let guard = cfg.begin_thread_prompt(ID).unwrap();
+    cfg.signal_mailbox(ID, now);
+    assert!(cfg.prompt_steer_queue.list(ID).is_empty());
+    guard.bind_request(None, Some("active".into()));
+    cfg.signal_mailbox("unrelated", now);
+    assert!(cfg.prompt_steer_queue.list("unrelated").is_empty());
+    cfg.signal_mailbox(ID, now);
+    drop(guard);
+    cfg.signal_mailbox(ID, now);
+    assert_eq!(cfg.prompt_steer_queue.list(ID).len(), 1);
+}
 
 #[derive(Default)]
 struct Recorder(Mutex<Vec<String>>);
 
 impl PromptExecutor for Recorder {
+    fn uses_cli_arguments(&self, _: &ResolvedPromptRequest, _: bool) -> bool {
+        true
+    }
+
     fn execute(
         &self,
         req: &ResolvedPromptRequest,
@@ -275,7 +359,7 @@ fn interrupted_admission_and_rejected_append_leave_history_unchanged() {
     assert_eq!(cfg.interrupt_thread_prompt(ID, None).status, 202);
     assert_eq!(
         active
-            .record_run("never sent", &[], Utc::now(), &mut false, |_| Ok(()))
+            .record_run(false, "never sent", &[], Utc::now(), &mut false, |_| Ok((None, None)))
             .unwrap_err()
             .status,
         409
@@ -285,7 +369,7 @@ fn interrupted_admission_and_rejected_append_leave_history_unchanged() {
     let active = cfg.begin_thread_prompt(ID).unwrap();
     assert_eq!(
         active
-            .record_run("", &[], Utc::now(), &mut false, |_| Ok(()))
+            .record_run(false, "", &[], Utc::now(), &mut false, |_| Ok((None, None)))
             .unwrap_err()
             .status,
         500
@@ -303,7 +387,7 @@ fn saved_reply_retries_only_completed_and_never_drops_to_failed() {
         let (root, cfg, _) = fixture();
         let active = cfg.begin_thread_prompt(ID).unwrap();
         active
-            .record_run("turn", &[], Utc::now(), &mut false, |_| Ok(()))
+            .record_run(false, "turn", &[], Utc::now(), &mut false, |_| Ok((None, None)))
             .unwrap();
         assert!(active.finish());
         let store = cfg.prompt_threads.as_ref().unwrap();

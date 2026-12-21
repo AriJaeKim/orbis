@@ -6,10 +6,8 @@
     const group = document.createElement("div");
     group.className = "setting-group";
     group.id = "peerPairing";
-    group.innerHTML = `<div class="setting-group-label">Peer Nodes</div>
-      <p>Share only with a trusted sender. Each code works once for five minutes and replaces the previous code.</p>
-      <button class="mini-btn" type="button">Generate pairing code</button>
-      <output class="mono" style="overflow-wrap:anywhere"></output>`;
+    const groupContent = document.getElementById("peerPairingTemplate")?.content;
+    if (groupContent) group.append(groupContent.cloneNode(true));
     settings.append(group);
     const button = group.querySelector("button");
     const output = group.querySelector("output");
@@ -47,34 +45,8 @@
   const section = document.createElement("details");
   section.id = "peerNodes";
   section.className = "stack";
-  section.innerHTML = `
-    <summary class="panel-title">Peer computers</summary>
-    <p>Use a code from the other computer’s Settings → Peer Nodes or its Orbis login. Link from both computers for two-way access.
-    Links last until sign-out, expiry or daemon restart. Only share work with trusted computers.</p>
-    <form class="stack" autocomplete="off">
-      <label>Peer HTTPS address <input name="url" type="url" placeholder="https://worker.example.net:8444" required></label>
-      <label>Pairing code <input name="pairing_code" type="password" autocomplete="off" maxlength="32"></label>
-      <label>Orbis username <input name="username" autocomplete="off"></label>
-      <label>Orbis password <input name="password" type="password" autocomplete="new-password"></label>
-      <div><button class="mini-btn is-accent" type="submit">Link computer</button></div>
-    </form>
-    <p role="status"></p>
-    <div class="stack" data-linked></div>
-    <details><summary>Allow incoming read-only work</summary>
-      <p>Choose the providers this computer offers. Full Fleet with mesh preference can send portable read-only tasks automatically.</p>
-      <form class="stack" data-share>
-        <label><input type="checkbox" value="codex"> Codex</label>
-        <label><input type="checkbox" value="claude"> Claude</label>
-        <label><input type="checkbox" value="agy"> Gemini</label>
-        <button class="mini-btn" type="submit" disabled>Save providers</button>
-      </form>
-      <form class="stack" data-projects>
-        <p>Share selected project names and repository tags with signed-in peers. They can send read-only tasks to these projects.</p>
-        <div data-options></div>
-        <button class="mini-btn" type="submit" disabled>Save shared projects</button>
-      </form>
-    </details>
-    <pre data-output hidden aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>`;
+  const sectionContent = document.getElementById("peerNodesTemplate")?.content;
+  if (sectionContent) section.append(sectionContent.cloneNode(true));
   panel.append(section);
   const form = section.querySelector("form");
   const share = section.querySelector("[data-share]");
@@ -169,7 +141,105 @@
     }
   }
 
-  function render(peers) {
+  async function transfer(scope, body) {
+    if (busy) return;
+    busy = true;
+    generation++;
+    status.textContent = "Updating T3 transfer...";
+    try {
+      const { V1_ROUTES } = await routes();
+      const {result} = await request(V1_ROUTES.postPeers + "?scope=t3_" + scope, body);
+      if (scope === "forget") {
+        status.textContent = result?.peer_notified === false ?
+          "Removed locally. Peer update unconfirmed." : "Checkpoint removed.";
+      } else {
+        status.textContent = scope === "resume" ? "Resumed in T3." : "Transfer settings updated.";
+      }
+    } catch {
+      status.textContent = "Transfer unconfirmed. Check the peer link, T3 and local project before retrying.";
+    } finally {
+      busy = false;
+      await refresh(true);
+    }
+  }
+
+  function threads(t3, peers) {
+    if (!t3) return;
+    const area = element("div", "", "stack");
+    area.append(element("strong", "T3 threads", "panel-title"));
+    const known = new Set();
+    for (const {checkpoint: c, standby, stopping, pending_project} of t3.checkpoints) {
+      const {source_node, source_thread_id, epoch} = c;
+      const body = {source_node, source_thread_id, epoch};
+      const here = source_node === t3.local_node;
+      const target = peers.find(p => p.node_id === standby);
+      const source = peers.find(p => p.node_id === source_node);
+      const row = element("div", "", "stack");
+      known.add(source_thread_id);
+      row.append(element("span", source_node, "badge"), element("strong", c.title, "lane-sub"));
+      if (c.resumed_thread_id) {
+        const link = element("a", "Transferred to " + standby + " \u00b7 " + c.resumed_thread_id, "lane-sub");
+        const dest = standby === t3.local_node ? "" :
+          target && /^[a-z0-9.-]+$/.test(standby) && Number.isInteger(target.port) ?
+            "https://" + standby + ":" + target.port : null;
+        if (dest !== null) link.href = dest + "/?thread=" + encodeURIComponent("t3:" + c.resumed_thread_id);
+        row.append(button("Forget checkpoint", () => transfer("forget", body)), link);
+      } else if (stopping || (here && c.tombstone_target_node)) {
+        row.append(element("span", stopping ? "Waiting for T3 to stop" : "Released to " + standby, "lane-sub"));
+      } else {
+        const toggle = element("input", "", "");
+        toggle.type = "checkbox";
+        toggle.checked = c.auto_failover;
+        toggle.onchange = () => transfer("auto", {...body, auto_failover: toggle.checked});
+        const label = element("label", "", "");
+        label.append(toggle, here ? " Transfer to " + standby + " on shutdown" : " Automatically resume after release");
+        row.append(label);
+        if (here) {
+          const drain = button("Stop and transfer to " + standby, () => transfer("drain", body));
+          drain.disabled = target?.status !== "online";
+          row.append(button("Cancel mirror", () => transfer("forget", body)), drain);
+        } else if (standby === t3.local_node) {
+          const released = c.tombstone_target_node === standby;
+          const state = released ? "Source stopped" : source?.status === "offline" ?
+            "Offline \u00b7 waiting for a confirmed stop" : "Mirrored \u00b7 waiting for release";
+          row.append(element("span", state, "lane-sub"));
+          const project = element("input", "", "");
+          project.type = "text";
+          project.maxLength = 256;
+          project.placeholder = "Optional local T3 project ID";
+          project.setAttribute("aria-label", project.placeholder);
+          if (released && !pending_project) row.append(project);
+          const resume = button("Resume in T3 here", () => {
+            const project_id = project.value?.trim();
+            return transfer("resume", project_id ? {...body, project_id} : body);
+          });
+          resume.disabled = !released || !source || source.status === "login_required";
+          if (pending_project) row.append(element("span", "Launch unconfirmed. Retry uses the same request.", "lane-sub"));
+          row.append(resume);
+        }
+      }
+      area.append(row);
+    }
+    const available = (t3.threads || []).filter(t => !known.has(t.source_thread_id));
+    const online = peers.filter(p => p.status === "online");
+    if (available.length && online.length) {
+      const select = element("select", "", "");
+      select.setAttribute("aria-label", "Local T3 thread");
+      for (const t of available) {
+        const option = element("option", t.title, "");
+        option.value = t.source_thread_id;
+        select.append(option);
+      }
+      area.append(select, element("span", "Mirroring shares the title, latest assistant summary and Git details.", "lane-sub"));
+      for (const p of online) area.append(button("Mirror to " + p.node_id, () => transfer("mirror", {
+        source_node: t3.local_node, source_thread_id: select.value, epoch: 0, standby: p.node_id
+      })));
+    }
+    list.append(area);
+  }
+
+  function render(peers, t3) {
+    window.fwPairing?.failover?.remember(peers);
     list.replaceChildren();
     if (!peers.length) list.append(element("p", "No computers linked.", "lane-sub"));
     for (const peer of peers) {
@@ -204,6 +274,7 @@
       row.append(login, remove);
       list.append(row);
     }
+    threads(t3, peers);
   }
   async function request(url, body, method = "POST") {
     const options = {credentials: "same-origin", cache: "no-store", redirect: "error"};
@@ -240,14 +311,14 @@
     password.value = "";
     return change(body);
   };
-  async function refresh() {
-    if (busy || !section.open || document.hidden || list.contains?.(document.activeElement)
-        || Array.from(list.querySelectorAll?.("textarea") || []).some(t => t.value)) return;
+  async function refresh(force = false) {
+    if (busy || !section.open || document.hidden || (!force && list.contains?.(document.activeElement))
+        || (!force && Array.from(list.querySelectorAll?.("textarea, input[type=text]") || []).some(t => t.value))) return;
     const current = ++generation;
     try {
       const { V1_ROUTES } = await import("./generated/v1-routes.js");
       const result = await request(V1_ROUTES.getPeers);
-      if (current === generation) render(result.peers);
+      if (current === generation) render(result.peers, result.t3);
     } catch {
       if (current === generation) list.replaceChildren(element("p", "Peer status unavailable.", "lane-sub"));
     }

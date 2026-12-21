@@ -232,6 +232,7 @@ test("local Markdown images and links render safe, zoomable thumbnails with esca
   const doc = window.document, root = doc.querySelector("div");
   window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   window.HTMLDialogElement.prototype.close = function () { this.dispatchEvent(new window.Event("close")); };
+  window.eval(read("assets/thread_documents.js"));
   window.eval(read("assets/thread_media.js"));
   window.eval(section("function isSafeMediaUrl(", "function isValidThreadLinkId(") +
     section("function appendInlineRich(", "window.fwRenderRichText =") + "window.inline = appendInlineRich;");
@@ -253,6 +254,7 @@ test("local Markdown images and links render safe, zoomable thumbnails with esca
 test("chat rows render sent and generated images again on history reload", t => {
   const window = page(t, "<div></div>");
   const row = window.document.querySelector("div");
+  window.eval(read("assets/thread_documents.js"));
   window.eval(read("assets/thread_media.js"));
   window.eval(section("function isSafeMediaUrl(", "function isValidThreadLinkId(") +
     section("function appendInlineRich(", "// 1. Compact Auto pill:"));

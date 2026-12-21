@@ -10,15 +10,19 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    io::Write,
     path::Path,
-    process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
+mod cli;
+use cli::{client, run};
 pub(crate) mod history;
 mod journal;
+pub(crate) use journal::pending_mailbox_keys;
 mod mcp;
+mod project;
+pub(crate) use project::project_export;
+pub(crate) mod transfer;
 pub(crate) use history::{Target, attachment_id};
 
 pub(crate) const MAX_BODY: usize = 64 * 1024;
@@ -51,6 +55,9 @@ pub(crate) fn open(dir: &Path) -> rusqlite::Result<Connection> {
     db.execute_batch("BEGIN")?;
     Ok(db)
 }
+mod binding;
+pub(crate) use binding::thread_binding;
+
 fn rows(db: &Connection, sql: &str, args: impl rusqlite::Params) -> rusqlite::Result<Vec<Value>> {
     db.prepare(sql)?
         .query_map(args, |r| {
@@ -173,7 +180,17 @@ fn list(db: &Connection, offset: u32) -> rusqlite::Result<Value> {
         "SELECT json_extract(payload_json,'$.text') FROM orchestration_v2_projection_messages
          WHERE rowid=?1",
     )?;
+    let mut binding_stmt = db.prepare(
+        "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+    )?;
     for thread in &mut threads {
+        if let Some(id) = thread["id"].as_str()
+            && let Ok(raw) = binding_stmt.query_row([id], |row| row.get::<_, String>(0))
+            && let Some((provider, model)) = binding::binding(&raw)
+        {
+            thread["provider"] = Value::String(provider);
+            thread["model"] = Value::String(model);
+        }
         redact_field(&mut thread["title"], MAX_TITLE_CHARS);
         redact_field(&mut thread["project"], MAX_TITLE_CHARS);
         redact_field(&mut thread["preview"], PREVIEW_CHARS);
@@ -239,6 +256,7 @@ pub(crate) struct Delivery<'a> {
     request_id: Option<&'a str>,
     retry_only: bool,
     waiting: bool,
+    recheck: Option<&'a dyn Fn() -> bool>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -247,6 +265,7 @@ pub(crate) enum DeliveryError {
     RuntimeChanged,
     Unconfirmed,
     Runtime,
+    Interaction,
     NotSendable,
 }
 
@@ -262,7 +281,8 @@ pub(crate) fn respond(
     target: Target<'_>,
     live: Option<&LiveServices>,
     uploads: Option<&Path>,
-    export: impl FnOnce(&str) -> Result<Vec<u8>, Response>,
+    profiles: Option<&std::sync::Mutex<crate::threads::ThreadStore>>,
+    export: impl FnOnce(&str) -> Result<project::Export, Response>,
 ) -> Response {
     let request = match history::Request::parse(target, head) {
         Ok(request) => request,
@@ -291,6 +311,14 @@ pub(crate) fn respond(
     if head.method != "POST" {
         return request.read(&db).unwrap_or_else(|_| error(503, "t3_state_unavailable"));
     }
+    let state = live.and_then(|s| s.daemon_dir.as_deref());
+    if let (Some(id), Some(root)) = (id, state) {
+        match crate::t3_handoff::send_allowed(root, id) {
+            Ok(true) => {}
+            Ok(false) => return error(409, "t3_thread_transferred"),
+            Err(_) => return error(503, "t3_store_unavailable"),
+        }
+    }
     let push: Push = match parse_json_body_with_limit(head.body, MAX_BODY) {
         Ok(p) => p,
         Err(r) => return r,
@@ -315,25 +343,27 @@ pub(crate) fn respond(
         },
         None => false,
     };
-    let options = Delivery {
-        port: service.port, mode: push.mode.unwrap_or_default(),
-        request_id, retry_only: push.retry_only, waiting,
-    };
-    let (verb, target, input) = match (id, push.project_id, push.message, push.thread_id) {
+    let mode = push.mode.unwrap_or_default();
+    let address = id.map(|v| format!("t3:{v}")).or_else(|| push.thread_id.clone());
+    if push.upload_ids.len() > crate::web_host_routes::MAX_PROMPT_ATTACHMENTS {
+        return error(400, "too_many_attachments");
+    }
+    let mut paths = Vec::new();
+    for upload in &push.upload_ids {
+        let Some(root) = uploads else {
+            return error(503, "uploads_unavailable");
+        };
+        match crate::attachments_routes::resolve_upload_id(root, upload) {
+            Ok(path) => paths.push(path),
+            Err(response) => return response,
+        }
+    }
+    let restricted_uploads = || paths.iter().any(|path| binding::restricted_upload(path));
+    let (verb, target, input, clean_summary) = match (id, push.project_id, push.message, push.thread_id) {
         (Some(id), None, Some(mut m), None)
             if !m.trim().is_empty() || !push.upload_ids.is_empty() =>
         {
-            if push.upload_ids.len() > crate::web_host_routes::MAX_PROMPT_ATTACHMENTS {
-                return error(400, "too_many_attachments");
-            }
-            for upload in push.upload_ids {
-                let Some(root) = uploads else {
-                    return error(503, "uploads_unavailable");
-                };
-                let path = match crate::attachments_routes::resolve_upload_id(root, &upload) {
-                    Ok(path) => path,
-                    Err(response) => return response,
-                };
+            for path in &paths {
                 if !m.is_empty() {
                     m.push('\n');
                 }
@@ -342,39 +372,96 @@ pub(crate) fn respond(
                     return error(413, "payload_too_large");
                 }
             }
-            ("send", id.to_owned(), m.into_bytes())
+            ("send", id.to_owned(), m.into_bytes(), None)
         }
-        (None, Some(project), message, source) if valid(&project) && push.upload_ids.is_empty() => {
-            let project_sql = "SELECT 1 FROM projection_projects
-                WHERE project_id=?1 AND deleted_at IS NULL AND archived_at IS NULL";
-            match db
-                .prepare(project_sql)
-                .and_then(|mut stmt| stmt.exists([&project]))
-            {
-                Ok(true) => {}
-                Ok(false) => return error(404, "t3_project_not_found"),
-                Err(_) => return error(503, "t3_state_unavailable"),
+        (None, Some(project), message, source) if valid(&project) => {
+            // The project-start contract has no attachments or pinned recipient.
+            if restricted_uploads() {
+                return error(409, "claude_ml_context_excluded");
             }
-            let input = match (message, source) {
-                (Some(m), None) if !m.trim().is_empty() => m.into_bytes(),
-                (None, Some(source)) => match export(&source) {
-                    Ok(packet) => packet,
-                    Err(r) => return r,
-                },
-                _ => return error(400, "invalid_request"),
+            if !paths.is_empty() {
+                return error(400, "invalid_request");
+            }
+            let packet = match project::start(&db, &project, message, source, export) {
+                Ok(packet) => packet,
+                Err(response) => return response,
             };
-            ("start", project, input)
+            ("start", project, packet.bytes, packet.clean_summary)
         }
         _ => return error(400, "invalid_request"),
     };
     drop(db);
+    let marked = std::str::from_utf8(&input).map_or(true, |text| {
+        crate::dispatch_eval::ml_isolation::packet_has_ml(text, clean_summary.as_deref())
+    });
+    let allowed = |persist: bool| {
+        let tainted = marked || restricted_uploads();
+        let restricted = tainted || address.as_deref().is_some_and(|key| {
+            profiles.is_none_or(|store| crate::wake_inbox::delivery_adapter::profile_excluded(store, key))
+        });
+        // Project starts use the CLI default and cannot pin a model.
+        !restricted || id.is_some_and(|thread| {
+            thread_binding(dir, thread, mode).is_some()
+                && (!persist || !tainted || profiles.is_some_and(|profiles| profiles.lock().is_ok_and(|store| {
+                    store.reconcile_takeover(thread, None, true).is_ok()
+                })))
+        })
+    };
+    if !allowed(false) {
+        return error(409, "claude_ml_context_excluded");
+    }
+    let recheck = || {
+        allowed(true) && id.is_none_or(|thread| {
+            (mode == DeliveryMode::Steer || waiting || open(dir)
+                .is_ok_and(|db| matches!(active_question(&db, thread), Ok(false))))
+                && state.is_none_or(|root| sendable(root, thread))
+        })
+    };
+    let options = Delivery {
+        port: service.port, mode, request_id, retry_only: push.retry_only, waiting,
+        recheck: Some(&recheck),
+    };
     if !local_runtime(dir, service.port) {
         return error(503, "t3_local_runtime_unavailable");
     }
-    let state = live.and_then(|service| service.daemon_dir.as_deref());
     journal::once(state, &target, input, options, |bytes| {
+        if !allowed(true) {
+            return Err(DeliveryError::NotSendable);
+        }
         deliver(dir, verb, &target, bytes, options)
     })
+}
+
+// Re-read local ownership and drain state at each transport boundary.
+fn sendable(root: &Path, id: &str) -> bool {
+    crate::http::t3_thread_available(root, id)
+        && matches!(crate::t3_handoff::send_allowed(root, id), Ok(true))
+}
+
+pub(crate) fn mailbox_send(
+    live: &LiveServices, id: &str, request_id: &str, input: Vec<u8>,
+    mode: DeliveryMode, authorized: &dyn Fn() -> bool,
+) -> bool {
+    let (Some(dir), Some(root)) = (live.bridge_userdata.as_deref(), live.daemon_dir.as_deref()) else { return false };
+    let Some(service) = bridge(Some(live)).filter(|s| s.up) else { return false };
+    let recheck = || {
+        valid(id) && sendable(root, id)
+            && open(dir).is_ok_and(|db| {
+                db.prepare(&format!("SELECT 1{ACTIVE} AND t.thread_id=?1"))
+                    .and_then(|mut stmt| stmt.exists([id])).unwrap_or(false)
+                    && matches!(active_question(&db, id), Ok(false))
+            }) && authorized()
+    };
+    let options = Delivery {
+        port: service.port, mode, request_id: Some(request_id),
+        retry_only: false, waiting: false, recheck: Some(&recheck),
+    };
+    journal::once(Some(root), id, input, options, |bytes| {
+        if !local_runtime(dir, service.port) || !recheck() {
+            return Err(DeliveryError::Unavailable);
+        }
+        deliver(dir, "send", id, bytes, options)
+    }).status == 200
 }
 
 fn active_question(db: &Connection, id: &str) -> rusqlite::Result<bool> {
@@ -397,13 +484,31 @@ fn local_runtime(dir: &Path, port: u16) -> bool {
 pub(crate) fn deliver(
     dir: &Path, verb: &str, target: &str, input: Vec<u8>, options: Delivery<'_>,
 ) -> Result<Value, DeliveryError> {
+    deliver_with(verb, target, input, options, |message| mcp::send(dir, target, message, options), |input| {
+        if !local_runtime(dir, options.port) {
+            return Err(DeliveryError::RuntimeChanged);
+        }
+        let mut cmd = client(dir).map_err(|_| DeliveryError::Unavailable)?;
+        cmd.args(["thread", verb, target, "-", "--json"]);
+        run(&mut cmd, input)
+    })
+}
+
+fn deliver_with(
+    verb: &str, target: &str, input: Vec<u8>, options: Delivery<'_>,
+    send: impl FnOnce(&str) -> Result<Value, DeliveryError>,
+    cli: impl FnOnce(Vec<u8>) -> Result<Vec<u8>, DeliveryError>,
+) -> Result<Value, DeliveryError> {
     if options.waiting && options.mode == DeliveryMode::Steer {
         return Err(DeliveryError::NotSendable);
     }
     if verb == "send" && !(options.waiting && options.mode == DeliveryMode::Auto) {
         let message = std::str::from_utf8(&input).map_err(std::io::Error::other)?;
-        match mcp::send(dir, target, message, options) {
+        match send(message) {
             Ok(receipt) => return Ok(receipt),
+            // A structured runtime refusal precedes submission. Never downgrade
+            // steer, answer a pending question for Queue, or retry an ambiguous call.
+            Err(DeliveryError::Runtime) if options.mode != DeliveryMode::Steer && !options.waiting => {}
             // A legacy sender has no retry identity. Use the previous queue-only
             // path only if no tool call could have been sent. Never retry a send.
             Err(DeliveryError::Unavailable)
@@ -411,93 +516,18 @@ pub(crate) fn deliver(
             Err(failure) => return Err(failure),
         }
     }
-    let mut cmd = client(dir).map_err(|_| DeliveryError::Unavailable)?;
-    cmd.args(["thread", verb, target, "-", "--json"]);
-    run(&mut cmd, input)?;
+    if options.recheck.is_some_and(|check| !check()) {
+        return Err(DeliveryError::NotSendable);
+    }
+    let stdout = cli(input)?;
+    if verb == "send" {
+        return mcp::cli_receipt(&stdout, target, options.waiting).ok_or(DeliveryError::Unconfirmed);
+    }
     Ok(json!({"accepted":true, "source":"t3", "delivery":"accepted"}))
-}
-
-fn client(dir: &Path) -> std::io::Result<Command> {
-    let home = dir
-        .parent()
-        .ok_or_else(|| std::io::Error::other("missing home"))?;
-    #[cfg(windows)]
-    // Invoke the desktop CLI entry point directly. A .cmd shim can expand
-    // percent escapes in imported thread IDs and outlive a timed-out child.
-    let mut cmd = {
-        let install = std::env::var_os("LOCALAPPDATA")
-            .map(std::path::PathBuf::from)
-            .ok_or_else(|| std::io::Error::other("missing local app data"))?
-            .join("Programs/t3code");
-        let exe = ["T3 Code (Nightly).exe", "T3 Code.exe"]
-            .map(|name| install.join(name))
-            .into_iter()
-            .find(|path| path.is_file())
-            .ok_or_else(|| std::io::Error::other("missing T3 client"))?;
-        let mut client = Command::new(exe);
-        client
-            .env("ELECTRON_RUN_AS_NODE", "1")
-            .env("T3CODE_DESKTOP_CLI_LAUNCHER", "1")
-            .env("T3CODE_CLI_PATH", home.join("bin/t3.cmd"))
-            .arg(install.join("resources/server.asar/apps/server/dist/bin.mjs"));
-        client
-    };
-    #[cfg(not(windows))]
-    let mut cmd = Command::new("t3");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd.current_dir(home).env("T3CODE_HOME", home);
-    Ok(cmd)
-}
-fn run(cmd: &mut Command, input: Vec<u8>) -> std::io::Result<()> {
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut pipe = child.stdin.take().expect("piped stdin");
-    let writer = std::thread::spawn(move || pipe.write_all(&input));
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                return writer
-                    .join()
-                    .unwrap_or_else(|_| Err(std::io::Error::other("stdin failed")));
-            }
-            Ok(Some(_)) => break,
-            Ok(None) if start.elapsed() < CLI_TIMEOUT => std::thread::sleep(CLI_POLL),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-        }
-    }
-    Err(std::io::Error::other("unconfirmed delivery"))
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn active_question_is_not_masked_by_queued_or_resolved_work() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        assert!(super::active_question(&db, "one").is_err());
-        db.execute_batch("
-            CREATE TABLE orchestration_v2_projection_runs(thread_id,ordinal,status,completed_at);
-            INSERT INTO orchestration_v2_projection_runs VALUES
-                ('one',1,'waiting',NULL), ('one',2,'queued',NULL),
-                ('two',1,'waiting',123), ('three',1,'running',NULL);
-        ").unwrap();
-        assert!(super::active_question(&db, "one").unwrap());
-        assert!(!super::active_question(&db, "two").unwrap());
-        assert!(!super::active_question(&db, "three").unwrap());
-    }
-
     use super::*;
     use crate::{
         http::parse_head,
@@ -506,7 +536,7 @@ mod tests {
     };
     use std::{
         collections::BTreeMap,
-        io::{BufRead, BufReader, Read},
+        io::{BufRead, BufReader, Read, Write},
         net::{TcpListener, TcpStream},
         sync::Arc,
     };
@@ -527,6 +557,7 @@ mod tests {
     fn projects_threads_messages_and_push_over_local_bridge() {
         let fix = TempGitFixture::new("t3-chat");
         let state = crate::storage::tests::TempDir::new("t3-chat-state");
+        let profiles = std::sync::Mutex::new(crate::threads::ThreadStore::open(state.path()).unwrap());
         let dir = &fix.outside;
         let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = server.local_addr().unwrap();
@@ -565,6 +596,7 @@ mod tests {
                 id,
                 Some(&live),
                 None,
+                Some(&profiles),
                 |_| panic!(),
             )
         };
@@ -590,6 +622,14 @@ mod tests {
         assert_eq!(row["title"], title);
         assert_eq!(row["project"], title);
         assert_eq!(data(id)["subagents"][0]["title"], title);
+        let mut unavailable = live.clone();
+        unavailable.daemon_dir = Some(dir.join("statev2.sqlite"));
+        let send = parse_head(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        let blocked = respond(
+            |_, _, _, _, _| panic!(), &send, id, Some(&unavailable), None, None, |_| panic!(),
+        );
+        assert_eq!(blocked.status, 503);
+        assert_eq!(serde_json::from_slice::<Value>(&blocked.body).unwrap()["error"]["code"], "t3_store_unavailable");
         // Stand in for the CLI transport. The production client owns T3 authentication.
         let mock = std::thread::spawn(move || {
             for expected in ["send/mcp:launch:1", "start/p"] {
@@ -634,6 +674,13 @@ mod tests {
                     if expected == 503 {
                         assert_eq!(options.mode, DeliveryMode::Queue);
                         assert_eq!(options.request_id, Some("ui-2"));
+                        assert!(options.recheck.unwrap()());
+                        let result = deliver_with(verb, thread, input, options, |_| {
+                            db.execute("UPDATE orchestration_v2_projection_runs SET status='waiting'", []).unwrap();
+                            Err(DeliveryError::Runtime)
+                        }, |_| panic!("queued text must not answer the question"));
+                        assert_eq!(result, Err(DeliveryError::NotSendable));
+                        db.execute("UPDATE orchestration_v2_projection_runs SET status='running'", []).unwrap();
                         return Err(DeliveryError::Unconfirmed);
                     }
                     assert_eq!(expected, 200);
@@ -642,7 +689,7 @@ mod tests {
                     assert_eq!(options.request_id, Some("ui-1"));
                     assert_eq!(input, format!("follow up\nAttached file: {}", image.display()).as_bytes());
                     Ok(json!({"accepted":true,"source":"t3","delivery":"steered"}))
-                }, &head, target, Some(&live), Some(dir), |_| panic!(),
+                }, &head, target, Some(&live), Some(dir), Some(&profiles), |_| panic!(),
             );
             assert_eq!(response.status, expected);
             let receipt = serde_json::from_slice::<Value>(&response.body).unwrap();
@@ -680,6 +727,7 @@ mod tests {
                 id,
                 Some(&live),
                 Some(dir),
+                Some(&profiles),
                 |_| panic!(),
             );
             assert_eq!(response.status, status);
@@ -715,9 +763,10 @@ mod tests {
                 target,
                 Some(&live),
                 None,
+                Some(&profiles),
                 |source| {
                     assert_eq!(source, "local");
-                    Ok(b"packet".to_vec())
+                    Ok(project::Export { bytes: b"packet".to_vec(), clean_summary: None })
                 },
             );
             assert_eq!(response.status, 200);
@@ -732,6 +781,7 @@ mod tests {
                 id,
                 Some(&live),
                 None,
+                Some(&profiles),
                 |_| panic!()
             )
             .status,
@@ -744,3 +794,7 @@ mod tests {
 
 #[cfg(test)]
 mod list_tests;
+#[cfg(test)]
+mod isolation_tests;
+#[cfg(test)]
+mod fallback_tests;

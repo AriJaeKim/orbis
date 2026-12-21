@@ -13,6 +13,8 @@ use crate::tools::{
     parse_fields, project_payload, read_only_annotations, BadArguments, ToolOutput,
     MAX_FIELDS_LENGTH,
 };
+use super::byte_budget::serialized_len;
+use super::local_endpoint::Endpoint;
 use serde_json::{json, Map, Value};
 use std::fmt;
 use std::io::{Read, Write};
@@ -94,9 +96,9 @@ const MIN_TRUNCATED_QUERY_BYTES: usize = 32;
 /// Ellipsis appended when truncating a snippet or query string.
 const TRUNCATION_ELLIPSIS: &str = "...";
 /// Relative directory holding `local-api.json` inside `<skill_dir>`.
-const DAEMON_DIR: &str = "daemon";
+pub(super) const DAEMON_DIR: &str = "daemon";
 /// Daemon loopback endpoint descriptor filename.
-const LOCAL_API_FILE: &str = "local-api.json";
+pub(super) const LOCAL_API_FILE: &str = "local-api.json";
 /// Daemon route for thread & conversation RAG search.
 pub const RAG_THREADS_SEARCH_PATH: &str = "/v1/rag/threads/search";
 /// Daemon route for indexed document RAG probe.
@@ -175,8 +177,10 @@ impl fmt::Debug for LocalApiEndpoint {
 /// Failure category for loopback `fw-daemon` communication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DaemonError {
+    InvalidRunId,
     Unreachable,
     Timeout,
+    Unauthorized,
     AuthRejected,
     Unavailable,
     HttpError(u16),
@@ -186,9 +190,10 @@ pub(crate) enum DaemonError {
 impl DaemonError {
     pub(crate) fn reason(self) -> &'static str {
         match self {
+            Self::InvalidRunId => "invalid_fw_run_id",
             Self::Unreachable => "daemon_unreachable",
             Self::Timeout => "daemon_timeout",
-            Self::AuthRejected => "daemon_auth_rejected",
+            Self::Unauthorized | Self::AuthRejected => "daemon_auth_rejected",
             Self::Unavailable => "rag_endpoint_unavailable",
             Self::HttpError(_) => "daemon_http_error",
             Self::InvalidResponse => "invalid_daemon_response",
@@ -198,7 +203,7 @@ impl DaemonError {
     const fn daemon_responded(self) -> bool {
         matches!(
             self,
-            Self::AuthRejected | Self::Unavailable | Self::HttpError(_) | Self::InvalidResponse
+            Self::Unauthorized | Self::AuthRejected | Self::Unavailable | Self::HttpError(_) | Self::InvalidResponse
         )
     }
 }
@@ -344,8 +349,12 @@ pub fn load_local_api(skill_dir: &Path) -> Result<LocalApiEndpoint, &'static str
     let Some(root) = resolve_skill_root(skill_dir) else {
         return Err("local_api_unsafe_path");
     };
+    read_local_api(&root)
+}
+
+pub(super) fn read_local_api(root: &Path) -> Result<LocalApiEndpoint, &'static str> {
     let path = root.join(DAEMON_DIR).join(LOCAL_API_FILE);
-    let read = read_bytes(&path, Some(&root), MAX_LOCAL_API_BYTES);
+    let read = read_bytes(&path, Some(root), MAX_LOCAL_API_BYTES);
     let Some(bytes) = read.bytes else {
         return match read.state {
             SourceState::Missing => Err("daemon_unconfigured"),
@@ -512,7 +521,7 @@ fn parse_optional_filter(
 /// Handle one `tools/call` for `rag_search`.
 pub fn handle_call(skill_dir: &Path, args: &Map<String, Value>) -> Result<ToolOutput, BadArguments> {
     let parsed = parse_args(args)?;
-    let endpoint = match load_local_api(skill_dir) {
+    let endpoint = match Endpoint::load(skill_dir) {
         Ok(ep) => ep,
         Err(reason) => {
             let mut payload = unavailable_payload(&parsed, reason, None, None, Vec::new());
@@ -527,7 +536,7 @@ pub fn handle_call(skill_dir: &Path, args: &Map<String, Value>) -> Result<ToolOu
         }
     };
 
-    let output = execute_search(&endpoint, &parsed, Duration::from_millis(REQUEST_TIMEOUT_MS));
+    let output = search(&endpoint, &parsed, Duration::from_millis(REQUEST_TIMEOUT_MS));
     Ok(output)
 }
 
@@ -537,7 +546,11 @@ pub fn execute_search(
     args: &RagSearchArgs,
     timeout: Duration,
 ) -> ToolOutput {
-    if !endpoint.addr.ip().is_loopback() {
+    search(&Endpoint::fixed(endpoint.clone()), args, timeout)
+}
+
+fn search(endpoint: &Endpoint, args: &RagSearchArgs, timeout: Duration) -> ToolOutput {
+    if !endpoint.current.addr.ip().is_loopback() {
         let mut payload =
             unavailable_payload(args, "non_loopback_endpoint", None, None, Vec::new());
         if let Some(ref fields) = args.fields {
@@ -562,12 +575,12 @@ pub fn execute_search(
         let threads = args.scope.includes_threads().then(|| {
             scope.spawn(|| {
                 let body = thread_body(args);
-                timed(|| loopback_request(endpoint, "POST", RAG_THREADS_SEARCH_PATH, &body, deadline))
+                timed(|| endpoint.request("POST", RAG_THREADS_SEARCH_PATH, &body, deadline, MAX_HTTP_RESPONSE_BYTES))
             })
         });
         let probe = args.scope.includes_docs().then(|| {
             let route = probe_route(args);
-            timed(|| loopback_request(endpoint, "GET", &route, "", deadline))
+            timed(|| endpoint.request("GET", &route, "", deadline, MAX_HTTP_RESPONSE_BYTES))
         });
         (
             engine.join().expect("engine worker"),
@@ -784,8 +797,8 @@ fn thread_body(args: &RagSearchArgs) -> String {
     Value::Object(body_map).to_string()
 }
 
-fn fetch_engine(endpoint: &LocalApiEndpoint, deadline: Instant) -> Option<String> {
-    let resp = loopback_request(endpoint, "GET", RAG_ENGINE_PATH, "", deadline).ok()?;
+fn fetch_engine(endpoint: &Endpoint, deadline: Instant) -> Option<String> {
+    let resp = endpoint.request("GET", RAG_ENGINE_PATH, "", deadline, MAX_HTTP_RESPONSE_BYTES).ok()?;
     let raw = resp.get("engine").and_then(Value::as_str)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -956,30 +969,32 @@ pub fn enforce_byte_budget(mut payload: Value, max_bytes: usize) -> Value {
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("truncated".to_owned(), Value::Bool(true));
 
-        // 1. Drop trailing hits until the JSON fits within `max_bytes`.
-        loop {
-            if serialized_len_map(obj) <= max_bytes {
-                return payload;
-            }
-            let popped = obj
-                .get_mut("hits")
-                .and_then(Value::as_array_mut)
-                .and_then(Vec::pop)
-                .is_some();
-            if !popped {
-                break;
+        // Count the empty envelope once, then the longest fitting prefix.
+        // Keep the array key in place to preserve the original field order.
+        let mut hits = obj.get_mut("hits").and_then(Value::as_array_mut).map(std::mem::take);
+        let mut bytes = serialized_len(obj);
+        if let Some(items) = hits.as_mut() {
+            for (i, hit) in items.iter().enumerate() {
+                let next = bytes.saturating_add(serialized_len(hit)).saturating_add(usize::from(i != 0));
+                if next > max_bytes {
+                    items.truncate(i);
+                    break;
+                }
+                bytes = next;
             }
         }
-
-        // 2. If still over budget (e.g. a very long query string), trim `query`.
-        if serialized_len_map(obj) > max_bytes {
-            if let Some(Value::String(q)) = obj.get_mut("query") {
-                *q = truncate_utf8(q, MIN_TRUNCATED_QUERY_BYTES);
-            }
+        if let Some(items) = hits {
+            obj["hits"] = Value::Array(items);
+        }
+        if bytes <= max_bytes {
+            return payload;
+        }
+        if let Some(Value::String(q)) = obj.get_mut("query") {
+            *q = truncate_utf8(q, MIN_TRUNCATED_QUERY_BYTES);
         }
     }
 
-    // 3. Last-resort fallback: if the payload still exceeds `max_bytes` (e.g. an oversized
+    // Last-resort fallback: if the payload still exceeds `max_bytes` (e.g. an oversized
     //    metadata or engine string), return a minimal envelope guaranteed <= `max_bytes`.
     if serialized_len(&payload) > max_bytes {
         let available = payload
@@ -1002,14 +1017,6 @@ pub fn enforce_byte_budget(mut payload: Value, max_bytes: usize) -> Value {
     }
 
     payload
-}
-
-fn serialized_len(value: &Value) -> usize {
-    serde_json::to_vec(value).map_or(usize::MAX, |v| v.len())
-}
-
-fn serialized_len_map(map: &Map<String, Value>) -> usize {
-    serde_json::to_vec(map).map_or(usize::MAX, |v| v.len())
 }
 
 fn round_latency_ms(elapsed: Duration) -> f64 {
@@ -1070,8 +1077,7 @@ pub(super) fn request_json(
     deadline: Instant,
     max_response_bytes: usize,
 ) -> Result<Value, DaemonError> {
-    let mut stream = send_loopback_request(endpoint, method, route, body, deadline)?;
-    read_http_json_response(&mut stream, deadline, max_response_bytes)
+    checked_response(exchange_json(endpoint, method, route, body, deadline, max_response_bytes)?)
 }
 
 /// One loopback exchange that keeps the HTTP status and, when it parses, the JSON body of
@@ -1084,8 +1090,50 @@ pub(crate) fn loopback_exchange(
     body: &str,
     deadline: Instant,
 ) -> Result<(u16, Result<Value, DaemonError>), DaemonError> {
+    exchange_json(endpoint, method, route, body, deadline, MAX_HTTP_RESPONSE_BYTES)
+}
+
+pub(super) type Exchange = (u16, Result<Value, DaemonError>);
+
+pub(super) fn exchange_json(
+    endpoint: &LocalApiEndpoint,
+    method: &str,
+    route: &str,
+    body: &str,
+    deadline: Instant,
+    max_bytes: usize,
+) -> Result<Exchange, DaemonError> {
     let mut stream = send_loopback_request(endpoint, method, route, body, deadline)?;
-    read_http_response(&mut stream, deadline, MAX_HTTP_RESPONSE_BYTES)
+    read_http_response(&mut stream, deadline, max_bytes)
+}
+
+fn validated_run_id(value: Option<&std::ffi::OsStr>) -> Result<Option<&str>, DaemonError> {
+    let Some(value) = value.filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .filter(|id| super::daemon_client::valid_id(id)
+            && !crate::sources::is_windows_device_path(Path::new(id)))
+        .map(Some)
+        .ok_or(DaemonError::InvalidRunId)
+}
+
+#[test]
+fn message_run_id_cannot_silently_become_console() {
+    use std::ffi::OsStr;
+    assert_eq!(validated_run_id(None), Ok(None));
+    assert_eq!(validated_run_id(Some(OsStr::new(""))), Ok(None));
+    assert_eq!(validated_run_id(Some(OsStr::new("run-1"))), Ok(Some("run-1")));
+    for bad in [" ", "run\r\nx", "_bad", "NUL", &"x".repeat(65)] {
+        assert_eq!(validated_run_id(Some(OsStr::new(bad))), Err(DaemonError::InvalidRunId));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let bad = std::ffi::OsString::from_wide(&[0xd800]);
+        assert_eq!(validated_run_id(Some(&bad)), Err(DaemonError::InvalidRunId));
+    }
 }
 
 fn send_loopback_request(
@@ -1095,6 +1143,8 @@ fn send_loopback_request(
     body: &str,
     deadline: Instant,
 ) -> Result<TcpStream, DaemonError> {
+    let raw_run_id = std::env::var_os(super::delegate_lineage::RUN_ID_ENV);
+    let run_id = validated_run_id(raw_run_id.as_deref())?;
     if !endpoint.addr.ip().is_loopback() {
         return Err(DaemonError::Unreachable);
     }
@@ -1121,6 +1171,9 @@ fn send_loopback_request(
         "{method} {route} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n",
         endpoint.addr, endpoint.token
     );
+    if let Some(run_id) = run_id {
+        let _ = write!(request, "X-FW-Run-Id: {run_id}\r\n");
+    }
     if !body.is_empty() {
         let _ = write!(
             request,
@@ -1137,15 +1190,11 @@ fn send_loopback_request(
     Ok(stream)
 }
 
-fn read_http_json_response(
-    stream: &mut TcpStream,
-    deadline: Instant,
-    max_response_bytes: usize,
-) -> Result<Value, DaemonError> {
-    let (status, body) = read_http_response(stream, deadline, max_response_bytes)?;
+pub(super) fn checked_response((status, body): Exchange) -> Result<Value, DaemonError> {
     if !(HTTP_STATUS_OK_MIN..=HTTP_STATUS_OK_MAX).contains(&status) {
         return Err(match status {
-            HTTP_STATUS_UNAUTHORIZED | HTTP_STATUS_FORBIDDEN => DaemonError::AuthRejected,
+            HTTP_STATUS_UNAUTHORIZED => DaemonError::Unauthorized,
+            HTTP_STATUS_FORBIDDEN => DaemonError::AuthRejected,
             HTTP_STATUS_SERVICE_UNAVAILABLE => DaemonError::Unavailable,
             other => DaemonError::HttpError(other),
         });

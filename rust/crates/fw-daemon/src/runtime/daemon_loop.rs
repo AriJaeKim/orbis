@@ -1,6 +1,7 @@
 use super::{
     LicenseConfig, Options, RunOutcome, WORKTREES_CONFIG_KEY,
     paths::{default_runtime_fw_dir, default_skills_dirs, detect_local_rag_index},
+    phone_pwa::PhonePwaWorker,
     resolve_skill_dir_for_state_dir,
     status::{empty_status, schedule_cloud_snapshot},
 };
@@ -16,7 +17,6 @@ use crate::{
     hook_timers::{HookTimerAccess, HookTimerWorker},
     http::Snapshot,
     live_routes::{LiveServices, LocalRagBackend, TailscalePeersBackend},
-    phone_pwa::PhonePwaServer,
     runner::{AgentRunner, SessionService},
     schedules::{ScheduleAccess, SchedulerWorker},
     slot_refill_publisher,
@@ -50,40 +50,6 @@ const CANCEL_INTENT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 /// Host RAM reader for the scheduler's ceiling guard; shares the RAG auto-sync source.
 fn host_ram_probe() -> crate::schedules::RamProbe {
     Arc::new(|| crate::host::sample_memory().map(|snap| snap.used_percent))
-}
-
-struct PhonePwaWorker {
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-impl PhonePwaWorker {
-    fn spawn(server: PhonePwaServer) -> io::Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop);
-        let handle = thread::Builder::new()
-            .name("fw-phone-pwa".into())
-            .spawn(move || {
-                server.serve_until(&worker_stop);
-            })?;
-        Ok(Self {
-            stop,
-            handle: Some(handle),
-        })
-    }
-
-    fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for PhonePwaWorker {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
 }
 
 pub(super) fn run_loop<P>(
@@ -158,8 +124,10 @@ where
     }
     let skill_dir = resolve_skill_dir_for_state_dir(dir).unwrap_or_else(|| PathBuf::from("."));
     let fw_dir = default_runtime_fw_dir().unwrap_or_else(|| skill_dir.clone());
+    let mut mailbox_live = None;
     // Built before `fw_dir` moves into the RAG indexer; it spawns nothing until ticked.
     let x_watcher = crate::x_watch::XWatcher::new(fw_dir.clone(), Arc::new(crate::x_watch::CurlFetch));
+    let account_watch_drainer = crate::x_watch::AccountWatchDrainer::new();
     let rag_path = detect_local_rag_index(Some(&fw_dir), dir, &skill_dir);
     let rules = crate::project_rules::Source(dir.to_path_buf(), options.workspace_roots.clone());
     let frozen = crate::frozen_context::Store::new(rules.clone());
@@ -291,6 +259,7 @@ where
         live_services.coach = coach.clone();
         live_services.bridge_userdata.clone_from(&options.bridge_userdata);
         live_services = live_services.with_fw_dir(&fw_dir);
+        mailbox_live = Some(live_services.clone());
         let local_rag_backend: Option<Arc<dyn crate::live_routes::RagBackend>> =
             rag_path.clone().map(|rag_index| {
                 Arc::new(LocalRagBackend::new(rag_index)) as Arc<dyn crate::live_routes::RagBackend>
@@ -437,6 +406,13 @@ where
             .unwrap_or_else(|| crate::auto_policy::AutoPolicyStore::new(dir)),
         options.providers.clone(),
     );
+    let failover = http.as_ref().and_then(|server| server.lease_balancer());
+    if let Some(b) = &failover {
+        refill.failover = Some(b.clone());
+        if let Some(service) = schedule_access.service().or_else(|| schedule_access.manual_run_service()) {
+            let _ = service.failover.set(b.clone());
+        }
+    }
     refill.queue.root = Some(fw_dir.clone());
     refill.pr_snapshot = Some(pr_snapshot);
     let mut phone_pwa_worker = phone_pwa.map(PhonePwaWorker::spawn).transpose()?;
@@ -545,6 +521,7 @@ where
             }
         }
         let sessions = Arc::new(sessions);
+        crate::wake_inbox::delivery_adapter::dispatch(&sessions, mailbox_live.as_ref());
         if let Some(service) = &worktrees {
             if !options.shared_state {
                 refill.worktrees = Some(service.clone());
@@ -629,10 +606,20 @@ where
         let _ = slot_refill_publisher::clear(dir);
     }
     let mut next = Instant::now();
+    let mut next_lease_poll = next;
     let mut next_refill = next;
     let mut next_cancel_poll = Instant::now();
+    let db_maintenance = crate::db_maintenance::DbMaintenanceTicker::new(dir.to_path_buf());
     let mut status_observed_at = None;
-    while !stop.load(Ordering::Relaxed) && !regular_exists_no_follow(&stopped)? {
+    let mut stop_check = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        if stop_check_due(&mut stop_check, Instant::now()) && regular_exists_no_follow(&stopped)? {
+            break;
+        }
+        if !options.shared_state && Instant::now() >= next_lease_poll {
+            if let Some(b) = &failover { b.poll_lease(); }
+            next_lease_poll = Instant::now() + Duration::from_secs(10);
+        }
         if Instant::now() >= next {
             let started = Instant::now();
             let observed_at = crate::clock::epoch_now();
@@ -731,19 +718,22 @@ where
             next_cancel_poll = Instant::now() + CANCEL_INTENT_POLL_INTERVAL;
         }
         api.serve_one(&status)?;
-        if !options.shared_state
-            && let Some(watcher) = sessions.as_ref().and_then(|svc| svc.pr_watcher())
-        {
-            // Bounded and non-blocking: runs `gh` on a worker thread at most once per
-            // interval, and only while at least one PR is watched.
-            watcher.spawn_tick_if_due(crate::pr_watch::DEFAULT_TICK_INTERVAL);
-        }
-        if !options.shared_state
-            && let Some(svc) = sessions.as_ref()
-        {
-            // Checks once a minute on a worker thread; per-account intervals (hourly by
-            // default) decide what is fetched. Nothing runs without x-watch-config.json.
-            x_watcher.spawn_tick_if_due(&svc.wake_inbox());
+        if !options.shared_state {
+            db_maintenance.spawn_tick_if_due();
+            if let Some(watcher) = sessions.as_ref().and_then(|svc| svc.pr_watcher()) {
+                watcher.spawn_tick_if_due(crate::pr_watch::DEFAULT_TICK_INTERVAL);
+            }
+            if let Some(svc) = sessions.as_ref() {
+                x_watcher.spawn_tick_if_due(&svc.wake_inbox());
+                if let Some(server) = &http {
+                    server.tick_account_watch_drain(
+                        &account_watch_drainer,
+                        &Snapshot { status: &status, providers: &options.providers },
+                        svc,
+                        Utc::now(),
+                    );
+                }
+            }
         }
         if let Some(dispatch) = &mut dispatch {
             dispatch.check()?;
@@ -751,6 +741,16 @@ where
         thread::sleep(
             Duration::from_millis(20).min(next.saturating_duration_since(Instant::now())),
         );
+    }
+    // Overlap the one-second peer RPC with worker shutdown.
+    const HANDOFF_BUDGET: Duration = Duration::from_millis(1500);
+    let handoff = failover
+        .as_ref()
+        .filter(|_| !options.shared_state)
+        .and_then(|b| b.drain_lease())
+        .map(|done| (done, Instant::now() + HANDOFF_BUDGET));
+    if let Some(server) = &http {
+        server.announce_shutdown();
     }
     drop(coach_worker);
     drop(dispatch);
@@ -772,5 +772,24 @@ where
     if let Some(worker) = phone_pwa_worker.as_mut() {
         worker.shutdown();
     }
+    if let Some((done, deadline)) = handoff {
+        let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    }
     Ok(RunOutcome::Finished)
+}
+
+fn stop_check_due(deadline: &mut Instant, now: Instant) -> bool {
+    if now < *deadline {
+        return false;
+    }
+    *deadline = now + Duration::from_millis(250);
+    true
+}
+
+#[test]
+fn stop_checks_are_throttled_independently_of_api_ticks() {
+    let start = Instant::now();
+    let mut deadline = start;
+    let ticks = (0..50).map(|i| start + Duration::from_millis(i * 20));
+    assert_eq!(ticks.filter(|&at| stop_check_due(&mut deadline, at)).count(), 4);
 }

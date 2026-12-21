@@ -31,6 +31,22 @@ MEDIA = {"/v1/media/local", T3 + "/attachments/{id}"}
 THREAD_READ = {
     "/v1/thread-output": {"get": ("Ui", None, "ThreadOutputResponse")},
     "/v1/threads": {"get": ("Ui", None, "ThreadListResponse")},
+    "/v1/threads/{id}/profile": {
+        "get": ("Ui", None, "ThreadProfileResponse"),
+        "patch": ("Ui", "ThreadProfilePatch", "ThreadProfileResponse"),
+    },
+    "/v1/threads/{id}/health": {"get": ("Ui", None, "ThreadHealthResponse")},
+    "/v1/threads/{id}/bookmark": {
+        "get": ("Ui", None, "ThreadBookmarkResponse"),
+        "post": ("Ui", "ThreadBookmarkSaveRequest", "ThreadBookmarkSaveResponse"),
+    },
+    "/v1/threads/{id}/lifecycle/evaluate": {
+        "post": ("Ui", "ThreadLifecycleObservation", "ThreadLifecycleEvaluation"),
+    },
+    "/v1/threads/{id}/restore": {
+        "post": ("Ui", "ThreadBookmarkRestoreRequest", "BookmarkRestoreBundle"),
+    },
+    "/v1/threads/{id}/clear": {"post": ("Ui", "ClearThreadBody", "ThreadClearResponse")},
     "/v1/threads/{id}/interrupt": {"post": ("Ui", "ThreadInterruptRequest", "ThreadInterruptResponse")},
     "/v1/threads/{id}/messages": {"post": ("Ui", "ThreadAppendRequest", "ThreadAppendResponse")},
     T3 + "/threads": {
@@ -43,6 +59,11 @@ THREAD_READ = {
     T3 + "/outputs": {"get": ("Ui", None, "T3OutputsResponse")},
 }
 SESSION_OR_BEARER = {
+    "/v1/threads/{id}/profile": {
+        "get": ("Ui", None, "ThreadProfileResponse"),
+        "patch": ("Ui", "ThreadProfilePatch", "ThreadProfileResponse"),
+    },
+    "/v1/threads/{id}/health": {"get": ("Ui", None, "ThreadHealthResponse")},
     "/v1/rag/threads/search": {
         "get": ("Ui", None, "ThreadRagSearchResult"),
         "post": ("Ui", "ThreadRagQuery", "ThreadRagSearchResult"),
@@ -93,6 +114,25 @@ class ContractTests(unittest.TestCase):
             [*COMMAND, "--features", "serde_json/preserve_order", "--", "--stdout"], cwd=ROOT)
         self.assertEqual(self.generated, generated)
 
+    def test_token_efficiency_requires_unique_providers_and_returns_restore_point(self):
+        providers = self.schemas["EfficiencyApply"]["properties"]["providers"]
+        self.assertIs(providers["uniqueItems"], True)
+        self.assertIn("pre_rollback_backup_id", self.schemas["EfficiencyRestored"]["required"])
+
+    def test_hook_health_and_optional_repair_body(self):
+        health = self.paths["/v1/hooks/health"]["get"]
+        repair = self.paths["/v1/hooks/repair"]["post"]
+        self.assertFalse(repair["requestBody"]["required"])
+        for part, name in [(health["responses"]["2XX"], "HealthReport"),
+                           (repair["requestBody"], "HookRepairRequest"),
+                           (repair["responses"]["2XX"], "RepairReport")]:
+            self.assertEqual(part["content"]["application/json"]["schema"]["$ref"],
+                             "#/components/schemas/" + name)
+        request = self.schemas["HookRepairRequest"]
+        self.assertFalse(request["additionalProperties"])
+        self.assertFalse(request["properties"]["apply"]["default"])
+        self.assertIn("errors", self.schemas["RepairReport"]["required"])
+
     def test_operation_metadata(self):
         for path, operations in self.paths.items():
             for verb, operation in operations.items():
@@ -130,7 +170,7 @@ class ContractTests(unittest.TestCase):
                     parts = [(op["responses"]["2XX"], response, "V1Responses")]
                     if request:
                         self.assertEqual(op["requestBody"]["required"],
-                                         request not in ("RunScheduleRequest", "ThreadInterruptRequest"))
+                                         request not in ("RunScheduleRequest", "ThreadInterruptRequest", "ThreadBookmarkRestoreRequest"))
                         parts.append((op["requestBody"], request, "V1Requests"))
                     for part, schema, table in parts:
                         ref = part["content"]["application/json"]["schema"]["$ref"]
@@ -175,6 +215,15 @@ class ContractTests(unittest.TestCase):
         self.assertCountEqual(message["required"], ["role", "content"])
         for field in ("role", "content", "timestamp"):
             self.assertEqual(message["properties"][field]["type"], "string")
+
+    def test_bookmark_save_limits_client_control(self):
+        request = self.schemas["ThreadBookmarkSaveRequest"]
+        self.assertFalse(request["additionalProperties"])
+        self.assertNotIn("generation", request["properties"])
+        source = request["properties"]["source"]["anyOf"]
+        self.assertIn({"$ref": "#/components/schemas/BookmarkSaveSource"}, source)
+        self.assertCountEqual(self.schemas["BookmarkSaveSource"]["enum"], ["manual", "external_hook"])
+        self.assertIn("auto_clear", self.schemas["BookmarkSource"]["enum"])
 
     def test_interrupt_requires_a_matching_prompt_when_specified(self):
         request = self.schemas["ThreadInterruptRequest"]
@@ -378,10 +427,11 @@ class ContractTests(unittest.TestCase):
     def test_inventory_includes_external_route_parsers(self):
         groups = route_groups()
         self.assertIn("/v1/cores", groups["/v1/(root)"])
-        for family in ("/api", "/v1"):
-            self.assertIn(family + "/hooks/", webhook_formats())
-            self.assertNotIn(family + "/hooks/", groups.get(family + "/hooks", []))
-        self.assertIn("/api/hooks/toggle", groups["/api/hooks"])
+        self.assertIn("/v1/hooks/", webhook_formats())
+        self.assertNotIn("/api/hooks/", webhook_formats())
+        self.assertNotIn("/v1/hooks/", groups.get("/v1/hooks", []))
+        self.assertNotIn("/api/hooks", groups)
+        self.assertIn("/v1/hook-modules/toggle", groups["/v1/hook-modules"])
 
     def test_nested_module_constants_are_scoped(self):
         http = """

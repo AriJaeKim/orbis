@@ -1,5 +1,56 @@
 //! Detect context independently of task kind. An explicit false never masks other signals.
 use super::DispatchEvalRequest;
+use crate::native_harness::ChatMessage;
+
+impl ChatMessage {
+    pub(crate) fn has_ml_context(&self) -> bool {
+        handoff_has_ml(&self.content, self.verified_handoff && self.generated_snapshot)
+    }
+}
+
+/// Only the fixed hook notice and a known local provider label are routing-neutral.
+/// Inspect the rest, including any new bookmark appended after the excerpt.
+pub(crate) fn handoff_has_ml(text: &str, generated: bool) -> bool {
+    if generated && let Some((provider, metadata, body)) = snapshot_fields(text) {
+        return (!crate::auto_router::is_local_provider(provider) && marker(provider))
+            || marker(metadata) || marker(body);
+    }
+    marker(text)
+}
+
+/// Scan the entire assembled packet, exempting at most one exact, already
+/// classified snapshot. Copies in task text, rules or other turns still count.
+pub(crate) fn packet_has_ml(text: &str, clean_snapshot: Option<&str>) -> bool {
+    if let Some((before, after)) = clean_snapshot.and_then(|s| text.split_once(s)) {
+        marker(before) || marker(after)
+    } else {
+        marker(text)
+    }
+}
+
+fn snapshot_fields(text: &str) -> Option<(&str, &str, &str)> {
+    use fw_hooks::handoff_snapshot::MARKER;
+    let header = text.strip_prefix(MARKER)?.strip_prefix(concat!(
+        "\n# Handoff snapshot\n\n",
+        "Automatic zero-LLM snapshot written by Fleet Watch at an idle Stop. ",
+        "A handoff the agent writes itself replaces it.\n\n- Written: ",
+    ))?;
+    let (written, rest) = header.split_once('\n')?;
+    let stamp = chrono::DateTime::parse_from_rfc3339(written).ok()?;
+    if stamp.format("%Y-%m-%dT%H:%M:%SZ").to_string() != written || stamp.offset().local_minus_utc() != 0 {
+        return None;
+    }
+    let (provider, rest) = rest.strip_prefix("- Provider: ")?.split_once('\n')?;
+    let (metadata, body) = rest.split_once("\n\n## Last assistant message (excerpt)\n\n")?;
+    let mut lines = metadata.split('\n');
+    let valid = |s: &str| !s.is_empty() && s.trim() == s && !s.contains('\r');
+    for label in ["- Session: ", "- Thread: ", "- Working directory: "] {
+        if !valid(lines.next()?.strip_prefix(label)?) {
+            return None;
+        }
+    }
+    (valid(provider) && lines.next().is_none() && body.starts_with('>')).then_some((provider, metadata, body))
+}
 
 impl DispatchEvalRequest {
     /// Merge validated packet scope before risk, confirmation and model selection.
@@ -30,6 +81,15 @@ impl DispatchEvalRequest {
             && self.has_ml_context()
     }
 
+    pub(crate) fn inspect_recorded_prompt(&mut self, prompt: &str, history: &[ChatMessage]) {
+        let snapshot = history.iter().find(|m| m.verified_handoff && m.generated_snapshot);
+        if history.iter().any(ChatMessage::has_ml_context)
+            || packet_has_ml(prompt, snapshot.map(|m| m.content.as_str()))
+        {
+            self.touches_ml = Some(true);
+        }
+    }
+
     // Also inspect the actual prompt without copying it into routing metadata.
     pub(crate) fn inspect_prompt(&mut self, prompt: &str) {
         if marker(prompt) {
@@ -39,6 +99,12 @@ impl DispatchEvalRequest {
 }
 
 pub(crate) fn marker(text: &str) -> bool {
+    let normalized = normalize_identifier(text);
+    matches_marker(&normalized)
+        || (normalized.len() != text.len() && matches_marker(&text.to_ascii_lowercase()))
+}
+
+pub(crate) fn normalize_identifier(text: &str) -> String {
     // Split punctuation and identifier boundaries. Substrings like "storage" and
     // "html" must not be treated as RAG or ML.
     let mut normalized = String::with_capacity(text.len());
@@ -58,8 +124,7 @@ pub(crate) fn marker(text: &str) -> bool {
         normalized.push(ch.to_ascii_lowercase());
         previous = ch;
     }
-    matches_marker(&normalized)
-        || (normalized.len() != text.len() && matches_marker(&text.to_ascii_lowercase()))
+    normalized
 }
 
 fn matches_marker(normalized: &str) -> bool {

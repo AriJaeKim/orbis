@@ -15,7 +15,9 @@ import { autoTaskRoutingClient } from "./components/auto-task-routing/autoTaskRo
 import { api, OFFLINE } from "./api";
 import {
   BROWSER_AUTH_REFRESH_MAX_RETRIES,
+  BROWSER_FETCH_TIMEOUT_MS,
   browserCreateSchedule,
+  browserDaemonFetchJson,
   browserDeleteSchedule,
   browserGetDashboardSnapshot,
   browserGetHealth,
@@ -24,6 +26,7 @@ import {
   browserListSchedules,
   browserListThreads,
   browserPatchSchedule,
+  browserSendMailboxMessage,
   browserSendWebPrompt,
   browserTranscribeAudio,
   browserUploadAttachment,
@@ -433,5 +436,150 @@ describe("browserDaemonTransport", () => {
       });
     }
     expect(connectionOutcome(settled[0], Date.now())).toEqual({ ok: false, kind: "blocked" });
+  });
+
+  it("routes browserSendMailboxMessage through authenticatedRequest with 401 refresh, 409 receipt validation, and error scrubbing", async () => {
+    const req = {
+      to: "orbis:main-console",
+      kind: "note" as const,
+      urgency: "queue" as const,
+      subject: "Hi",
+      body: "Body",
+      dedupe_key: "mb-1",
+    };
+
+    // 401 -> GET / cookie refresh -> 201 Created
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ error: { code: "unauthorized" } }, 401))
+      .mockResolvedValueOnce(new Response("<html>ok</html>", { status: 200 }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          schema_version: 1,
+          deduplicated: false,
+          message: { id: "msg_1", seq: 1, from: "orbis:main-console", to: "orbis:main-console", kind: "note", state: "delivered", subject: "Hi", body: "Body", ts: timestamp },
+        }, 201),
+      );
+    const ok = await browserSendMailboxMessage(req);
+    expect(ok.refused).toBe(false);
+    expect(ok.status).toBe(201);
+    expect(fetchMock.mock.calls.map(([u, init]) => [u, init?.method, init?.credentials])).toEqual([
+      [V1_ROUTES.postMessages, "POST", "same-origin"],
+      [ROUTE_COOKIE_REFRESH, "GET", "same-origin"],
+      [V1_ROUTES.postMessages, "POST", "same-origin"],
+    ]);
+
+    // Valid 409 claude_ml_context_excluded returns scrubbed receipt (omits raw upstream error.message).
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        schema_version: 1,
+        error: { code: "claude_ml_context_excluded", message: "raw /secret/path" },
+        receipt: { id: "rcpt_1", seq: 2, state: "refused", refusal_reason: "claude_ml_context_excluded" },
+      }, 409),
+    );
+    const refused = await browserSendMailboxMessage(req);
+    expect(refused).toMatchObject({
+      refused: true,
+      status: 409,
+      error: { code: "claude_ml_context_excluded" },
+      receipt: { id: "rcpt_1", state: "refused" },
+    });
+    expect(refused.refused).toBe(true);
+    if (refused.refused) {
+      expect("message" in refused.error).toBe(false);
+    }
+
+    // 409 with invalid schema_version or missing receipt fails closed with scrubbed error.
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        schema_version: 2,
+        error: { code: "claude_ml_context_excluded", message: "raw /secret/path" },
+        receipt: { id: "rcpt_bad" },
+      }, 409),
+    );
+    await expect(browserSendMailboxMessage(req)).rejects.toMatchObject({
+      code: "http_error",
+      daemon_code: "claude_ml_context_excluded",
+      http_status: 409,
+      message: "The Fleet Watch daemon reported HTTP 409.",
+    });
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        schema_version: 1,
+        error: { code: "claude_ml_context_excluded", message: "raw /secret/path" },
+        receipt: null,
+      }, 409),
+    );
+    await expect(browserSendMailboxMessage(req)).rejects.toMatchObject({
+      code: "http_error",
+      daemon_code: "claude_ml_context_excluded",
+      http_status: 409,
+      message: "The Fleet Watch daemon reported HTTP 409.",
+    });
+
+    // Non-409 daemon error scrubs raw upstream error.message while preserving daemon_code and http_status.
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        schema_version: 1,
+        error: { code: "send_forbidden", message: "internal secret detail" },
+      }, 403),
+    );
+    await expect(browserSendMailboxMessage(req)).rejects.toMatchObject({
+      code: "http_error",
+      daemon_code: "send_forbidden",
+      http_status: 403,
+      message: "The Fleet Watch daemon reported HTTP 403.",
+    });
+  });
+
+  it("enforces bounded timeout and aborts when a response body stalls after headers resolve", async () => {
+    vi.useFakeTimers();
+    try {
+      const signals: Array<AbortSignal | null | undefined> = [];
+      const stalledResponse = () =>
+        new Response(new ReadableStream({ start() {} }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+
+      fetchMock.mockImplementationOnce(async (_url, init) => {
+        signals.push(init?.signal);
+        return stalledResponse();
+      });
+
+      const sendPromise = browserSendMailboxMessage({
+        to: "orbis:main-console",
+        kind: "note",
+        urgency: "queue",
+        subject: "Stalled",
+        body: "Body",
+        dedupe_key: "mb-stalled-1",
+      });
+      const sendCheck = expect(sendPromise).rejects.toMatchObject({
+        code: "unreachable",
+        next_action: "verify_outcome",
+      });
+      await vi.advanceTimersByTimeAsync(BROWSER_FETCH_TIMEOUT_MS);
+      await sendCheck;
+      expect(signals[0]?.aborted).toBe(true);
+
+      fetchMock.mockImplementationOnce(async (_url, init) => {
+        signals.push(init?.signal);
+        return stalledResponse();
+      });
+      const getPromise = browserDaemonFetchJson({
+        method: "GET",
+        path: ROUTE_THREADS,
+      });
+      const getCheck = expect(getPromise).rejects.toMatchObject({
+        code: "unreachable",
+        next_action: "check_status",
+      });
+      await vi.advanceTimersByTimeAsync(BROWSER_FETCH_TIMEOUT_MS);
+      await getCheck;
+      expect(signals[1]?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

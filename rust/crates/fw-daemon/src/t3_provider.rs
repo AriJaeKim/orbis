@@ -11,7 +11,7 @@ use std::{
 
 const MAX_AUTH_BYTES: usize = 256 * 1024;
 const AGY_TOKEN: &str = "antigravity-oauth-token";
-const AGY_DIR: &str = ".gemini/antigravity-cli";
+pub(crate) const AGY_DIR: &str = ".gemini/antigravity-cli";
 
 pub(crate) enum Auth {
     ExplicitAgy,
@@ -332,6 +332,7 @@ impl Auth {
             "gemini" => {
                 let dir = root.join(AGY_DIR);
                 storage::ensure_dir_no_reparse(&dir)?;
+                staging::agy_settings(home, &dir)?;
                 if file != AGY_TOKEN {
                     storage::atomic_private_local(
                         &dir.join("antigravity-oauth-token-unified-session"),
@@ -345,6 +346,7 @@ impl Auth {
         };
         storage::atomic_private_local(&target, &bytes)?;
         crate::mcp_manager::stage_enabled_for_provider(home, provider, root)?;
+        guard.stage_skills(home)?;
         Ok(guard)
     }
 }

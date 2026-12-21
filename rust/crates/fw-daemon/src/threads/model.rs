@@ -19,6 +19,14 @@ pub const MAX_DELEGATE_FILE_BYTES: usize = 256 * 1024;
 pub const MAX_CLEAR_EVENTS: usize = 64;
 /// Upper bound on a single persisted clear-events sidecar file (64 KiB).
 pub const MAX_CLEAR_EVENTS_FILE_BYTES: usize = 64 * 1024;
+/// Upper bound on a single persisted thread bookmark file (`.json`, `.md`, or custom `.md`) (64 KiB).
+pub const MAX_BOOKMARK_FILE_BYTES: usize = 64 * 1024;
+/// Upper bound on an optional bookmark next-step note (4 KiB).
+pub const MAX_BOOKMARK_NEXT_STEP_BYTES: usize = 4 * 1024;
+/// Maximum items in any bookmark list field (`active_goals`, `pending_tasks`, `open_files`, `key_decisions`).
+pub const MAX_BOOKMARK_LIST_ITEMS: usize = 32;
+/// Maximum byte length of a single bookmark list item (1 KiB).
+pub const MAX_BOOKMARK_ITEM_BYTES: usize = 1024;
 /// Maximum length of a path-safe record identifier.
 pub const MAX_ID_LEN: usize = 64;
 /// Maximum length of a project identifier.
@@ -71,6 +79,7 @@ pub(super) const SESSIONS_DIR: &str = "sessions";
 pub(super) const THREADS_DIR: &str = "threads";
 pub(super) const DELEGATES_DIR: &str = "delegates";
 pub(super) const CLEAR_EVENTS_DIR: &str = "clear-events";
+pub(super) const BOOKMARKS_DIR: &str = "bookmarks";
 
 /// Allowed message roles within a thread.
 pub const VALID_MESSAGE_ROLES: [&str; 4] = ["user", "assistant", "system", "delegate"];
@@ -161,6 +170,8 @@ pub struct ThreadMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadRecord {
+    #[serde(skip)]
+    pub(crate) pending_title: bool,
     pub id: String,
     pub title: String,
     pub provider: String,
@@ -174,6 +185,8 @@ pub struct ThreadRecord {
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_ceiling: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -202,10 +215,13 @@ impl ThreadRecord {
     }
 }
 
-/// Changes to a thread's display and organization metadata.
+/// Changes to a thread's routing, display and organization metadata.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadPatch {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub permission_ceiling: Option<String>,
     pub title: Option<String>,
     pub pinned: Option<bool>,
     pub settled: Option<bool>,
@@ -216,6 +232,10 @@ pub struct ThreadPatch {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ThreadPreferences {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) model: Option<String>,
     pub(super) title: Option<String>,
     pub(super) pinned: bool,
     pub(super) starred: bool,
@@ -397,6 +417,8 @@ impl From<io::Error> for StoreError {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StoredThreadBody {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) pending_title: bool,
     pub(super) id: String,
     pub(super) title: String,
     pub(super) provider: String,
@@ -413,6 +435,7 @@ pub(super) struct StoredThreadBody {
 impl From<&ThreadRecord> for StoredThreadBody {
     fn from(thread: &ThreadRecord) -> Self {
         Self {
+            pending_title: thread.pending_title,
             id: thread.id.clone(),
             title: thread.title.clone(),
             provider: thread.provider.clone(),

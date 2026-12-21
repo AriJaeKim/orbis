@@ -252,15 +252,16 @@ pub(crate) fn bytes_match_ext(ext: &str, b: &[u8]) -> bool {
 
 /// Maximum aggregate bytes retained in the uploads directory.
 pub(crate) const MAX_UPLOADS_DIR_BYTES: u64 = 128 * 1024 * 1024;
-/// Uploaded files older than this are evicted before accepting a new upload.
+/// Only unreferenced uploads older than this are eligible for eviction.
 pub(crate) const UPLOAD_TTL_SECS: u64 = 24 * 60 * 60;
 /// Prefix of every daemon-issued upload id / file name.
 pub(crate) const UPLOAD_ID_PREFIX: &str = "att-";
 
-/// Evict expired daemon-issued uploads and return the remaining aggregate size in bytes.
-pub(super) fn evict_and_measure_uploads(dir: &Path) -> io::Result<u64> {
-    let ttl = std::time::Duration::from_secs(UPLOAD_TTL_SECS);
-    let now = std::time::SystemTime::now();
+mod retention;
+pub(crate) use retention::expire_uploads;
+
+/// Writers count every byte even when thread history is unavailable.
+fn scan_uploads(dir: &Path, mut visit: impl FnMut(&str, &std::fs::Metadata)) -> io::Result<u64> {
     let mut total = 0u64;
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -274,13 +275,8 @@ pub(super) fn evict_and_measure_uploads(dir: &Path) -> io::Result<u64> {
         if !meta.is_file() {
             continue;
         }
-        let expired = meta
-            .modified()
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
-            .is_some_and(|age| age > ttl);
-        if expired && std::fs::remove_file(entry.path()).is_ok() {
-            continue;
+        if let Some(id) = name.to_str() {
+            visit(id, &meta);
         }
         total = total.saturating_add(meta.len());
     }
@@ -321,7 +317,7 @@ impl<'a> UploadBatch<'a> {
             }
         })?;
         let guard = UPLOAD_WRITER.lock().unwrap_or_else(|e| e.into_inner());
-        let used = evict_and_measure_uploads(uploads_dir)
+        let used = scan_uploads(uploads_dir, |_, _| {})
             .map_err(|e| ImageAttachmentError::Io(e.to_string()))?;
         Ok(Self {
             dir: uploads_dir,

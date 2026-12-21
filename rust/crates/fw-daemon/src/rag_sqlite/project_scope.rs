@@ -61,9 +61,11 @@ pub(crate) fn has_rows(
     use std::time::{Duration, Instant};
     const PRESENCE_BUDGET_MS: u64 = 25;
     let deadline = Instant::now() + Duration::from_millis(PRESENCE_BUDGET_MS);
-    let Some(conn) = super::open_readonly_sqlite(db, deadline) else {
+    let Some(mut lease) = super::reader::checkout(db, deadline) else {
         return false;
     };
+    let reader = lease.reader();
+    let conn = &reader.conn;
     let tables: &[&str] = match engine {
         RagEngineKind::SymbolAst => &["symbols", "symbols_fts"],
         RagEngineKind::TreeIndex => &["fw_doc_files"],
@@ -71,7 +73,7 @@ pub(crate) fn has_rows(
         _ => return false,
     };
     tables.iter().any(|table| {
-        let cols = super::load_table_columns(&conn, table);
+        let cols = reader.meta.columns(conn, table);
         if cols.is_empty() {
             return false;
         }

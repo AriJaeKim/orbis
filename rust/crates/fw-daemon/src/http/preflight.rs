@@ -23,6 +23,21 @@ pub(super) fn preflight_head<'a>(
     };
     // A paired browser token is confined to its allowlist before any other auth rule.
     pairing_routes::check_paired_route(token, res, head.method)?;
+    let mailbox = matches!(res, Resource::Messages | Resource::MessageAck(_));
+    if mailbox && (auth::peer_id(head).is_some()
+        || matches!(token.map(|t| &t.browser), Some(auth::Browser::Peer(..))))
+    {
+        return Err(error(403, "bearer_required"));
+    }
+    // Hook repair rewrites this machine's client configs: a peer session gets an
+    // explicit 403 before any other auth rule, never a generic 401.
+    if matches!(res, Resource::HooksRepair | Resource::EfficiencyStatus
+        | Resource::EfficiencyApply | Resource::EfficiencyRollback)
+        && (auth::peer_id(head).is_some()
+            || matches!(token.map(|t| &t.browser), Some(auth::Browser::Peer(..))))
+    {
+        return Err(error(403, "local_session_required"));
+    }
     // Configuration and control routes require the private local API bearer even when
     // this listener also accepts browser cookies. Selected dashboard GETs are allowed
     // over authenticated browser sessions; writes remain strictly bearer-only.
@@ -39,7 +54,10 @@ pub(super) fn preflight_head<'a>(
             | Resource::McpServer(_)
     ) || (head.method != "GET"
         && matches!(res, Resource::CustomHarnesses | Resource::WakeStatus | Resource::Experiments(_)));
-    if bearer_only && !token.is_some_and(|token| token.authorizes(head.authorization)) {
+    // Only signed-in, non-worker console sessions can use cookie auth here.
+    // The general cookie and mutation Origin checks below still apply.
+    let mailbox_bearer = mailbox && !(web_host_cookie_auth && prompt_routes::user_input(head, token));
+    if (bearer_only || mailbox_bearer) && !token.is_some_and(|token| token.authorizes(head.authorization)) {
         return Err(error(401, "unauthorized"));
     }
     // Authentication precedes method and body handling so an unauthenticated
@@ -107,6 +125,11 @@ pub(super) fn preflight_head<'a>(
                 | Resource::HooksToggle
                 | Resource::HooksConfig
                 | Resource::HooksCustom
+                | Resource::EfficiencyStatus
+                | Resource::EfficiencyApply
+                | Resource::EfficiencyRollback
+                | Resource::HooksHealth
+                | Resource::HooksRepair
                 | Resource::CodexApiSettings
                 | Resource::ProviderPacingMode
                 | Resource::WakeStatus | Resource::Experiments(_)
@@ -167,7 +190,6 @@ pub(super) fn preflight_head<'a>(
                 | Resource::ProviderCapabilities
                 | Resource::ProviderEval
                 | Resource::ProviderOutcome
-                | Resource::LegacyThreadDetail
                 | Resource::ThreadInterrupt(_)
                 | Resource::ExportConfigsMd
                 | Resource::ExportInfo
@@ -225,7 +247,12 @@ pub(super) fn preflight_head<'a>(
     {
         return Err(error(401, "unauthorized"));
     }
-    if res == Resource::Peers && head.query.is_some()
+    if res == Resource::Peers && peers::local_transfer(head)
+        && (auth::peer_id(head).is_some() || matches!(token.map(|t| &t.browser), Some(auth::Browser::Peer(..))))
+    {
+        return Err(error(403, "local_session_required"));
+    }
+    if res == Resource::Peers && head.query.is_some() && !peers::local_transfer(head)
         && !matches!(token.map(|t| &t.browser), Some(auth::Browser::Peer(..)))
     {
         return Err(error(403, "peer_session_required"));
@@ -319,11 +346,81 @@ pub(super) fn demo_read(head: &Head<'_>) -> bool {
         )
 }
 
+/// Add setup instructions only after the normal access checks have rejected
+/// an unauthenticated browser. API bearer errors retain the generic response.
+pub(super) fn browser_rejection(
+    rejection: Response,
+    head: &Head<'_>,
+    token: Option<&BearerToken>,
+    cookie_ui: bool,
+) -> Response {
+    if rejection.status != 401 || !cookie_ui || head.authorization.is_some()
+        || !token.is_some_and(|t| t.browser == auth::Browser::RemoteLoginDisabled)
+    {
+        return rejection;
+    }
+    let mut response = json_response(401, &json!({
+        "schema_version": SCHEMA_VERSION,
+        "error": { "code": "unauthorized", "message": auth::REMOTE_LOGIN_HELP },
+    }));
+    response.headers.push(("WWW-Authenticate", WWW_AUTHENTICATE.into()));
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const TOK: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn mailbox_peer_denied_before_bearer_validation() {
+        let mut peer = BearerToken::new(TOK).unwrap();
+        peer.browser = auth::Browser::Peer([0; 32], None);
+        let local = BearerToken::new(TOK).unwrap();
+        for route in ["GET /v1/messages", "POST /v1/messages", "POST /v1/messages/msg-1/ack"] {
+            for (token, header, status) in [
+                (&peer, "Peer synthetic", 403),
+                (&peer, "Bearer invalid", 403),
+                (&local, "Peer synthetic", 403),
+                (&local, "Bearer invalid", 401),
+            ] {
+                let raw = format!("{route} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {header}\r\nContent-Length: 0\r\n\r\n");
+                let head = parse_head(raw.as_bytes()).unwrap();
+                let denied = preflight_head(&head, Some(token), false, false, true, false).err().unwrap();
+                assert_eq!(denied.status, status, "{route}");
+            }
+        }
+    }
+
+    #[test]
+    fn remote_login_disabled_explains_setup_only_on_browser_routes() {
+        let token = BearerToken::new(TOK).unwrap();
+        let raw = b"GET /v1/projects HTTP/1.1\r\nHost: office.example.ts.net:8444\r\n\r\n";
+        let head = parse_head(raw).unwrap();
+        let denied = auth::scoped(&token, None, &head, raw, "loopback", 1).unwrap();
+        let rejection = |token: &BearerToken, web| {
+            let err = preflight_head(&head, Some(token), false, false, web, false).err().unwrap();
+            browser_rejection(err, &head, Some(token), web)
+        };
+        let response = rejection(&denied, true);
+        assert_eq!(response.status, 401);
+        assert_eq!(response.header("WWW-Authenticate"), Some("Bearer"));
+        assert_eq!(response.header("Cache-Control"), Some("no-store"));
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["error"]["code"], "unauthorized");
+        let hint = body["error"]["message"].as_str().unwrap();
+        assert!(hint.contains("http://127.0.0.1:39180"));
+        assert!(hint.contains("Settings") && hint.contains("Login"));
+        assert!(hint.contains("fleet-watch auth init") && !hint.contains("run fleet-watch"));
+        let generic = error(401, "unauthorized").body;
+        assert_eq!(rejection(&denied, false).body, generic);
+        let bearer = parse_head(b"GET /v1/live HTTP/1.1\r\nHost: office.example.ts.net\r\nAuthorization: Bearer wrong\r\n\r\n").unwrap();
+        let response = browser_rejection(error(401, "unauthorized"), &bearer, Some(&denied), true);
+        assert_eq!(response.body, generic);
+        let signed_out = BearerToken { browser: auth::Browser::Denied, ..token };
+        assert_eq!(rejection(&signed_out, true).body, generic);
+    }
 
     #[test]
     fn custom_harnesses_get_allows_browser_cookie_while_writes_require_bearer() {
@@ -356,6 +453,66 @@ mod tests {
             );
             let bearer_head = parse_head(bearer_raw.as_bytes()).unwrap();
             assert!(preflight_head(&bearer_head, Some(&token), false, false, true, false).is_ok_and(|r| r == Resource::CustomHarnesses), "{method}");
+        }
+    }
+
+    #[test]
+    fn token_efficiency_is_authenticated_local_only() {
+        let token = BearerToken::new(TOK).unwrap();
+        for (action, method, wrong) in [
+            ("status", "GET", "POST"), ("apply", "POST", "GET"), ("rollback", "POST", "GET"),
+        ] {
+            let check = |verb: &str, auth: &str| {
+                let raw = format!(
+                    "{verb} /v1/token-efficiency/{action} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAuthorization: {auth} {TOK}\r\n\r\n"
+                );
+                let head = parse_head(raw.as_bytes()).unwrap();
+                preflight_head(&head, Some(&token), false, false, false, false)
+                    .err().map(|err| err.status)
+            };
+            assert_eq!(check(method, "Bearer"), None);
+            assert_eq!(check(wrong, "Bearer"), Some(405));
+            assert_eq!(check(method, "Peer"), Some(403));
+            assert_eq!(check(method, "Invalid"), Some(401));
+            let raw = format!("{method} /v1/token-efficiency/{action} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n");
+            let bearer = format!("{raw}Authorization: Bearer {TOK}\r\n\r\n");
+            let head = parse_head(bearer.as_bytes()).unwrap();
+            let paired = BearerToken { browser: auth::Browser::Paired([1; 32]), ..BearerToken::new(TOK).unwrap() };
+            for (credential, status) in [(None, 401), (Some(&paired), 403)] {
+                assert_eq!(preflight_head(&head, credential, false, false, true, false).err().unwrap().status, status);
+            }
+            if method == "POST" {
+                for origin in ["", "Origin: http://127.0.0.1:7778\r\n"] {
+                    let cookie = format!("{raw}{origin}Cookie: {}={}\r\n\r\n", token.session_cookie(), token.legacy_browser_cookie());
+                    let head = parse_head(cookie.as_bytes()).unwrap();
+                    assert_eq!(preflight_head(&head, Some(&token), false, false, true, false).err().unwrap().status, 403);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hooks_repair_is_local_session_only_and_health_is_read_only() {
+        let token = BearerToken::new(TOK).unwrap();
+        let raw = |method: &str, path: &str| {
+            let len = if method == "POST" { 2 } else { 0 };
+            format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAuthorization: Bearer {TOK}\r\nContent-Length: {len}\r\n\r\n")
+        };
+        let repair = raw("POST", "/v1/hooks/repair");
+        let head = parse_head(repair.as_bytes()).unwrap();
+        assert!(preflight_head(&head, Some(&token), false, false, false, false).is_ok_and(|r| r == Resource::HooksRepair));
+        let peer = repair.replace("Authorization: Bearer ", "Authorization: Peer ");
+        let peer_head = parse_head(peer.as_bytes()).unwrap();
+        let err = preflight_head(&peer_head, Some(&token), false, false, false, false).err().unwrap();
+        assert_eq!(err.status, 403);
+        assert!(String::from_utf8_lossy(&err.body).contains("local_session_required"));
+        let health = raw("GET", "/v1/hooks/health");
+        let head = parse_head(health.as_bytes()).unwrap();
+        assert!(preflight_head(&head, Some(&token), false, false, false, false).is_ok_and(|r| r == Resource::HooksHealth));
+        for (method, path) in [("POST", "/v1/hooks/health"), ("GET", "/v1/hooks/repair")] {
+            let wrong = raw(method, path);
+            let head = parse_head(wrong.as_bytes()).unwrap();
+            assert_eq!(preflight_head(&head, Some(&token), false, false, false, false).err().unwrap().status, 405, "{method} {path}");
         }
     }
 }

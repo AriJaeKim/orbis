@@ -38,6 +38,14 @@ fn filtered_events_seek_by_thread_and_sequence() {
     assert!(!detail.contains("TEMP B-TREE"), "{detail}");
 }
 
+#[test]
+fn continuation_lookup_seeks_by_thread_prompt_and_kind() {
+    let db = connect(&root("continuation-plan")).unwrap();
+    let detail = plan(&db, lineage::CONTINUATION_LOOKUP, params!["thread", "run"]);
+    assert!(detail.contains("USING INDEX turn_events_lookup"), "{detail}");
+    assert!(detail.contains("thread_id=? AND prompt_id=? AND kind=?"), "{detail}");
+}
+
 fn request() -> ResolvedPromptRequest {
     ResolvedPromptRequest {
         prompt: "hello".into(),
@@ -49,6 +57,7 @@ fn request() -> ResolvedPromptRequest {
         history: Vec::new(),
         prompt_id: None,
         permission_mode: None,
+        agy_mode: Default::default(),
     }
 }
 
@@ -211,4 +220,32 @@ fn cursor_is_monotonic_bounded_and_survives_restart() {
     let seqs: Vec<i64> = all.events.iter().map(|e| e.seq).collect();
     assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
     assert_eq!(&seqs[seqs.len() - 3..], [14, 15, 16]);
+}
+
+#[test]
+fn retention_preserves_decisions_without_a_terminal_envelope_or_halt_note() {
+    let dir = root("turn-retention");
+    let journal = Journal::open(&dir).unwrap();
+    journal.0.lock().unwrap().execute_batch(
+        "INSERT INTO continuation_runs(thread_id,ordinal,run_id,status,requested_at_ms,updated_at,halt_reason)
+         VALUES('t',0,'p','failed',1,'now','held');
+         INSERT INTO turn_events(thread_id,prompt_id,kind,created_at) VALUES
+            ('t','p','continuation_halted','now'),
+            ('delegate_recovery_a','a','continuation_scheduled','now'),
+            ('delegate_recovery_b','b','continuation_scheduled','now'),
+            ('t','p','completed','now');
+         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<50000)
+         INSERT INTO turn_events(kind,created_at) SELECT 'completed','now' FROM n;"
+    ).unwrap();
+    let lineage = Lineage::for_dir(&dir).unwrap();
+    lineage.prune_events(["b"].into_iter()).unwrap();
+    let count = || journal.0.lock().unwrap().query_row(
+        "SELECT COUNT(*) FROM turn_events", [], |row| row.get::<_, i64>(0)
+    ).unwrap();
+    assert_eq!(count(), 50002);
+    assert!(lineage.recorded_continuation_event("t", "p").unwrap().is_some());
+    assert!(lineage.recorded_continuation_event("delegate_recovery_a", "a").unwrap().is_some());
+    lineage.mark_halt_notified("t", "p").unwrap();
+    lineage.prune_events(["a"].into_iter()).unwrap();
+    assert_eq!(count(), 50000);
 }

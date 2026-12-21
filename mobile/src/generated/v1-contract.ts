@@ -11,87 +11,124 @@ export type {
   RuntimeRequestResponse, RuntimeRequestsResponse
 };
 import type {
-  AuthorProvider, CapabilityGrant, CheckStatus, Delegate, DelegateRequest, DelegateResponse,
-  DelegateRouting, DelegatesResponse, DispatchTaskKind, ExecutionRole, PeerReceipt, PermissionMode,
-  ReceiptCheck, ReceiptStatus, ResultReceipt, RiskLevel, ScopeSize, TaskBudget, TaskConstraints,
-  TaskIsolation, TaskKind, TaskPacket, TaskScope
+  AuthorProvider, CapabilityGrant, CheckStatus, Delegate, DelegateRequest,
+  DelegateResponse, DelegateRouting, DelegatesResponse, DispatchTaskKind, ExecutionRole,
+  PeerReceipt, PermissionMode, ReceiptCheck, ReceiptStatus, ResultReceipt, RiskLevel,
+  ScopeSize, TaskBudget, TaskConstraints, TaskIsolation, TaskKind, TaskPacket, TaskScope
 } from "./v1-delegation";
 export type {
-  AuthorProvider, CapabilityGrant, CheckStatus, Delegate, DelegateRequest, DelegateResponse,
-  DelegateRouting, DelegatesResponse, DispatchTaskKind, ExecutionRole, PeerReceipt, PermissionMode,
-  ReceiptCheck, ReceiptStatus, ResultReceipt, RiskLevel, ScopeSize, TaskBudget, TaskConstraints,
-  TaskIsolation, TaskKind, TaskPacket, TaskScope
+  AuthorProvider, CapabilityGrant, CheckStatus, Delegate, DelegateRequest,
+  DelegateResponse, DelegateRouting, DelegatesResponse, DispatchTaskKind, ExecutionRole,
+  PeerReceipt, PermissionMode, ReceiptCheck, ReceiptStatus, ResultReceipt, RiskLevel,
+  ScopeSize, TaskBudget, TaskConstraints, TaskIsolation, TaskKind, TaskPacket, TaskScope
 };
 import type {
-  DoctorCli, DoctorDaemon, DoctorResource, DoctorResponse, PairingApproveRequest, PairingApproved,
-  PairingBeginRequest, PairingDisconnectRequest, PairingDisconnected, PairingGrant, PairingSession,
-  PairingSessions
+  ThreadLifecycleCacheImpact, ThreadLifecycleCosts, ThreadLifecycleDecision,
+  ThreadLifecycleEvaluation, ThreadLifecycleObservation
+} from "./v1-lifecycle";
+export type {
+  ThreadLifecycleCacheImpact, ThreadLifecycleCosts, ThreadLifecycleDecision,
+  ThreadLifecycleEvaluation, ThreadLifecycleObservation
+};
+import type {
+  AckMessageRequest, AckMessageResponse, MessageEnvelope, MessageKind, MessageState,
+  MessageUrgency, PollMessagesResponse, RefusedMessageResponse, SendMessageRequest,
+  SendMessageResponse
+} from "./v1-mailbox";
+export type {
+  AckMessageRequest, AckMessageResponse, MessageEnvelope, MessageKind, MessageState,
+  MessageUrgency, PollMessagesResponse, RefusedMessageResponse, SendMessageRequest,
+  SendMessageResponse
+};
+import type {
+  AuthInitRequest, AuthInitResponse, AuthStatus, ClientHealth, DoctorCli, DoctorDaemon,
+  DoctorResource, DoctorResponse, EfficiencyApply, EfficiencyChange, EfficiencyClaude,
+  EfficiencyCodex, EfficiencyDiff, EfficiencyDrift, EfficiencyEffort,
+  EfficiencyInspection, EfficiencyProvider, EfficiencyReport, EfficiencyRestored,
+  EfficiencyRollback, EfficiencyStatus, Finding, Health, HealthReport,
+  HookRepairRequest, Issue, LoginRequest, PaceModel, PairingApproveRequest,
+  PairingApproved, PairingBeginRequest, PairingDisconnectRequest, PairingDisconnected,
+  PairingGrant, PairingSession, PairingSessions, Provider, ProviderAuth,
+  ProviderAuthResponse, ProviderPacingMode, ProviderPacingRequest,
+  ProviderPacingResponse, ProviderRegistry, ProviderSettings, ProvidersResponse,
+  RepairChange, RepairError, RepairReport, Scope, SessionResponse, Unrepairable
 } from "./v1-onboarding";
 export type {
-  DoctorCli, DoctorDaemon, DoctorResource, DoctorResponse, PairingApproveRequest, PairingApproved,
-  PairingBeginRequest, PairingDisconnectRequest, PairingDisconnected, PairingGrant, PairingSession,
-  PairingSessions
+  AuthInitRequest, AuthInitResponse, AuthStatus, ClientHealth, DoctorCli, DoctorDaemon,
+  DoctorResource, DoctorResponse, EfficiencyApply, EfficiencyChange, EfficiencyClaude,
+  EfficiencyCodex, EfficiencyDiff, EfficiencyDrift, EfficiencyEffort,
+  EfficiencyInspection, EfficiencyProvider, EfficiencyReport, EfficiencyRestored,
+  EfficiencyRollback, EfficiencyStatus, Finding, Health, HealthReport,
+  HookRepairRequest, Issue, LoginRequest, PaceModel, PairingApproveRequest,
+  PairingApproved, PairingBeginRequest, PairingDisconnectRequest, PairingDisconnected,
+  PairingGrant, PairingSession, PairingSessions, Provider, ProviderAuth,
+  ProviderAuthResponse, ProviderPacingMode, ProviderPacingRequest,
+  ProviderPacingResponse, ProviderRegistry, ProviderSettings, ProvidersResponse,
+  RepairChange, RepairError, RepairReport, Scope, SessionResponse, Unrepairable
 };
 import type {
-  CreateProjectMemory, PatchProjectMemory, ProjectMemory, ProjectMemoryDeleted, ProjectMemoryList,
-  ProjectMemoryResponse
+  CreateProjectMemory, PatchProjectMemory, ProjectMemory, ProjectMemoryDeleted,
+  ProjectMemoryList, ProjectMemoryResponse
 } from "./v1-project-memory";
 export type {
-  CreateProjectMemory, PatchProjectMemory, ProjectMemory, ProjectMemoryDeleted, ProjectMemoryList,
-  ProjectMemoryResponse
+  CreateProjectMemory, PatchProjectMemory, ProjectMemory, ProjectMemoryDeleted,
+  ProjectMemoryList, ProjectMemoryResponse
 };
 import type {
-  DependencyKind, DependencyStatus, SettlementState, T3Accepted, T3Attachment, T3CreateRequest,
-  T3DetachedSummary, T3Message, T3Output, T3OutputsResponse, T3RecentOutput, T3SendRequest,
-  T3Subagent, T3ThreadResponse, T3ThreadSummary, T3ThreadsResponse, T3Timestamp, T3Trace,
-  ThreadAppendRequest, ThreadAppendResponse, ThreadAssistantTrace, ThreadInterruptRequest,
-  ThreadInterruptResponse, ThreadListChild, ThreadListResponse, ThreadOutputMessage,
-  ThreadOutputResponse, ThreadReceipt, ThreadSummary, ThreadToolResult, TurnDependency, TurnEvent,
-  TurnEventKind, TurnEventPayload, TurnEventsResponse, TurnSettlementResponse
+  BookmarkPaths, BookmarkRestoreBundle, BookmarkRestoreState, BookmarkSaveSource,
+  BookmarkSource, ClearThreadBody, DependencyKind, DependencyStatus, SettlementState,
+  T3Accepted, T3Attachment, T3CreateRequest, T3DetachedSummary, T3Message, T3Output,
+  T3OutputsResponse, T3RecentOutput, T3SendRequest, T3Subagent, T3ThreadResponse,
+  T3ThreadSummary, T3ThreadsResponse, T3Timestamp, T3Trace, ThreadAppendRequest,
+  ThreadAppendResponse, ThreadAssistantTrace, ThreadBookmark, ThreadBookmarkResponse,
+  ThreadBookmarkRestoreRequest, ThreadBookmarkSaveRequest, ThreadBookmarkSaveResponse,
+  ThreadClearResponse, ThreadInterruptRequest, ThreadInterruptResponse, ThreadListChild,
+  ThreadListResponse, ThreadOutputMessage, ThreadOutputResponse, ThreadReceipt,
+  ThreadSummary, ThreadToolResult, TurnDependency, TurnEvent, TurnEventKind,
+  TurnEventPayload, TurnEventsResponse, TurnSettlementResponse
 } from "./v1-threads";
 export type {
-  DependencyKind, DependencyStatus, SettlementState, T3Accepted, T3Attachment, T3CreateRequest,
-  T3DetachedSummary, T3Message, T3Output, T3OutputsResponse, T3RecentOutput, T3SendRequest,
-  T3Subagent, T3ThreadResponse, T3ThreadSummary, T3ThreadsResponse, T3Timestamp, T3Trace,
-  ThreadAppendRequest, ThreadAppendResponse, ThreadAssistantTrace, ThreadInterruptRequest,
-  ThreadInterruptResponse, ThreadListChild, ThreadListResponse, ThreadOutputMessage,
-  ThreadOutputResponse, ThreadReceipt, ThreadSummary, ThreadToolResult, TurnDependency, TurnEvent,
-  TurnEventKind, TurnEventPayload, TurnEventsResponse, TurnSettlementResponse
+  BookmarkPaths, BookmarkRestoreBundle, BookmarkRestoreState, BookmarkSaveSource,
+  BookmarkSource, ClearThreadBody, DependencyKind, DependencyStatus, SettlementState,
+  T3Accepted, T3Attachment, T3CreateRequest, T3DetachedSummary, T3Message, T3Output,
+  T3OutputsResponse, T3RecentOutput, T3SendRequest, T3Subagent, T3ThreadResponse,
+  T3ThreadSummary, T3ThreadsResponse, T3Timestamp, T3Trace, ThreadAppendRequest,
+  ThreadAppendResponse, ThreadAssistantTrace, ThreadBookmark, ThreadBookmarkResponse,
+  ThreadBookmarkRestoreRequest, ThreadBookmarkSaveRequest, ThreadBookmarkSaveResponse,
+  ThreadClearResponse, ThreadInterruptRequest, ThreadInterruptResponse, ThreadListChild,
+  ThreadListResponse, ThreadOutputMessage, ThreadOutputResponse, ThreadReceipt,
+  ThreadSummary, ThreadToolResult, TurnDependency, TurnEvent, TurnEventKind,
+  TurnEventPayload, TurnEventsResponse, TurnSettlementResponse
 };
 import type {
-  ActionsMode, AdHocStatus, AdHocThreadRecord, BacklogClosed, BacklogCounts, BacklogEntry,
-  BacklogItem, BacklogMutationResponse, BacklogRequest, BacklogResponse, CloseBacklogRequest,
-  CloseStatus, CreateScheduleRequest, ExecutionMode, InitialScheduleStatus, PromptRequest,
-  PromptResponse, RagEngineConfig, RagEngineOption, RagEngineResponse, RagEngineType,
-  RagEngineUpdate, RagEngineUpdated, ReceiptKind, RunRoute, RunScheduleRequest, Schedule,
-  ScheduleCadence, ScheduleCategory, ScheduleCounts, ScheduleQueued, ScheduleResponse,
-  ScheduleStatus, Scheduler, SchedulesResponse, TerminalReceipt, ThreadClearEvent, ThreadDeleted,
-  ThreadMessage, ThreadMetadata, ThreadPatch, ThreadPatched, ThreadRagHit, ThreadRagQuery,
-  ThreadRagSearchResult, ThreadRecord, ThreadResponse
+  ActionsMode, AdHocStatus, AdHocThreadRecord, AutoClearTrigger, BacklogClosed,
+  BacklogCounts, BacklogEntry, BacklogItem, BacklogMutationResponse, BacklogRequest,
+  BacklogResponse, BindingPatch, CloseBacklogRequest, CloseStatus,
+  CreateScheduleRequest, ExecutionMode, InitialScheduleStatus, OverridePatch,
+  PromptRequest, PromptResponse, RagEngineConfig, RagEngineOption, RagEngineResponse,
+  RagEngineType, RagEngineUpdate, RagEngineUpdated, ReceiptKind, RunRoute,
+  RunScheduleRequest, Schedule, ScheduleCadence, ScheduleCategory, ScheduleCounts,
+  ScheduleQueued, ScheduleResponse, ScheduleStatus, Scheduler, SchedulesResponse,
+  TerminalReceipt, ThreadBindings, ThreadClearEvent, ThreadDeleted,
+  ThreadHealthResponse, ThreadMessage, ThreadMetadata, ThreadOverrides, ThreadPatch,
+  ThreadPatched, ThreadProfilePatch, ThreadProfileResponse, ThreadRagHit,
+  ThreadRagQuery, ThreadRagSearchResult, ThreadRecord, ThreadResponse, ThreadRuntime,
+  TokenSource
 } from "./v1-work";
 export type {
-  ActionsMode, AdHocStatus, AdHocThreadRecord, BacklogClosed, BacklogCounts, BacklogEntry,
-  BacklogItem, BacklogMutationResponse, BacklogRequest, BacklogResponse, CloseBacklogRequest,
-  CloseStatus, CreateScheduleRequest, ExecutionMode, InitialScheduleStatus, PromptRequest,
-  PromptResponse, RagEngineConfig, RagEngineOption, RagEngineResponse, RagEngineType,
-  RagEngineUpdate, RagEngineUpdated, ReceiptKind, RunRoute, RunScheduleRequest, Schedule,
-  ScheduleCadence, ScheduleCategory, ScheduleCounts, ScheduleQueued, ScheduleResponse,
-  ScheduleStatus, Scheduler, SchedulesResponse, TerminalReceipt, ThreadClearEvent, ThreadDeleted,
-  ThreadMessage, ThreadMetadata, ThreadPatch, ThreadPatched, ThreadRagHit, ThreadRagQuery,
-  ThreadRagSearchResult, ThreadRecord, ThreadResponse
-};
-export type AuthInitRequest = {
-  password: string;
-  username: string;
-};
-export type AuthInitResponse = {
-  enabled: boolean;
-  recovery_codes: Array<string>;
-};
-export type AuthStatus = {
-  authenticated: boolean;
-  enabled: boolean;
-  lockout_remaining_s: number;
+  ActionsMode, AdHocStatus, AdHocThreadRecord, AutoClearTrigger, BacklogClosed,
+  BacklogCounts, BacklogEntry, BacklogItem, BacklogMutationResponse, BacklogRequest,
+  BacklogResponse, BindingPatch, CloseBacklogRequest, CloseStatus,
+  CreateScheduleRequest, ExecutionMode, InitialScheduleStatus, OverridePatch,
+  PromptRequest, PromptResponse, RagEngineConfig, RagEngineOption, RagEngineResponse,
+  RagEngineType, RagEngineUpdate, RagEngineUpdated, ReceiptKind, RunRoute,
+  RunScheduleRequest, Schedule, ScheduleCadence, ScheduleCategory, ScheduleCounts,
+  ScheduleQueued, ScheduleResponse, ScheduleStatus, Scheduler, SchedulesResponse,
+  TerminalReceipt, ThreadBindings, ThreadClearEvent, ThreadDeleted,
+  ThreadHealthResponse, ThreadMessage, ThreadMetadata, ThreadOverrides, ThreadPatch,
+  ThreadPatched, ThreadProfilePatch, ThreadProfileResponse, ThreadRagHit,
+  ThreadRagQuery, ThreadRagSearchResult, ThreadRecord, ThreadResponse, ThreadRuntime,
+  TokenSource
 };
 export type CoreMode = "bundled" | "custom";
 export type CustomCorePatch = {
@@ -128,11 +165,6 @@ export type HealthResponse = {
   schema_version: number;
   service: string;
   version: string;
-};
-export type LoginRequest = {
-  password: string;
-  stay_logged_in?: boolean;
-  username: string;
 };
 export type LoopCatalogResponse = {
   calibration: unknown;
@@ -201,59 +233,6 @@ export type LoopResponse = {
   schema_version: number;
   updated_at_ms: number;
 };
-export type PaceModel = {
-  burn_mode: boolean;
-  model: string;
-  provider: string;
-  tier: string;
-};
-export type Provider = {
-  auth_mode?: string | null;
-  display_name?: string | null;
-  enabled?: boolean | null;
-  [key: string]: unknown;
-};
-export type ProviderAuth = {
-  auth_method?: string | null;
-  auth_ready: boolean;
-  authenticated?: boolean | null;
-  enabled: boolean;
-  endpoint?: string | null;
-  installed?: boolean | null;
-  status: string;
-};
-export type ProviderAuthResponse = {
-  ok: boolean;
-  providers: Record<string, ProviderAuth>;
-  schema_version: number;
-};
-export type ProviderPacingMode = "auto" | "normal" | "catch_up" | "slow" | "burn" | "hold" | "never_hold" | "never_hold_slow";
-export type ProviderPacingRequest = {
-  mode: ProviderPacingMode;
-  provider_id: string;
-};
-export type ProviderPacingResponse = {
-  provider_pacing_modes: Record<string, string>;
-};
-export type ProviderRegistry = {
-  anthropic?: Provider | null;
-  antigravity?: Provider | null;
-  claude?: Provider | null;
-  codex?: Provider | null;
-  gemini?: Provider | null;
-  openai?: Provider | null;
-  [key: string]: unknown;
-};
-export type ProviderSettings = {
-  always_active?: boolean | null;
-  burn_mode?: boolean | null;
-  daily_cu_cap?: number | null;
-  step_down_enabled?: boolean | null;
-};
-export type ProvidersResponse = {
-  providers: ProviderRegistry;
-  schema_version: number;
-};
 export type ReadyResponse = {
   max_snapshot_age_s: number;
   ready: boolean;
@@ -267,9 +246,6 @@ export type SafetyGuardrailsPatch = {
   mutation_and_drift_canaries?: boolean;
   protected_path_overlay_and_diff_gate?: boolean;
   signed_junit_merge_receipts?: boolean;
-};
-export type SessionResponse = {
-  authenticated: boolean;
 };
 export type SlotRefill = {
   enabled: boolean;
@@ -357,9 +333,12 @@ export type V1Requests = {
   postBacklog: BacklogRequest;
   postBacklogIdClose: CloseBacklogRequest;
   postDelegates: DelegateRequest;
+  postHooksRepair: HookRepairRequest;
   postIntegrationsT3Threads: T3CreateRequest;
   postIntegrationsT3ThreadsIdSend: T3SendRequest;
   postLoopsToggle: LoopRequest;
+  postMessages: SendMessageRequest;
+  postMessagesIdAck: AckMessageRequest;
   postPairingApprove: PairingApproveRequest;
   postPairingBegin: PairingBeginRequest;
   postPairingDisconnect: PairingDisconnectRequest;
@@ -375,10 +354,17 @@ export type V1Requests = {
   postSchedules: CreateScheduleRequest;
   postSchedulesIdRun: RunScheduleRequest;
   patchThreadsId: ThreadPatch;
+  postThreadsIdBookmark: ThreadBookmarkSaveRequest;
+  postThreadsIdClear: ClearThreadBody;
   postThreadsIdInterrupt: ThreadInterruptRequest;
+  postThreadsIdLifecycleEvaluate: ThreadLifecycleObservation;
   postThreadsIdMessages: ThreadAppendRequest;
+  patchThreadsIdProfile: ThreadProfilePatch;
+  postThreadsIdRestore: ThreadBookmarkRestoreRequest;
   patchToggles: TogglePatch;
   postToggles: TogglePatch;
+  postTokenEfficiencyApply: EfficiencyApply;
+  postTokenEfficiencyRollback: EfficiencyRollback;
 };
 
 export type V1Responses = {
@@ -395,6 +381,8 @@ export type V1Responses = {
   postDelegates: DelegateResponse;
   getDoctor: DoctorResponse;
   getHealth: HealthResponse;
+  getHooksHealth: HealthReport;
+  postHooksRepair: RepairReport;
   getIntegrationsT3AttachmentsId: Uint8Array;
   getIntegrationsT3Outputs: T3OutputsResponse;
   getIntegrationsT3Threads: T3ThreadsResponse;
@@ -405,6 +393,9 @@ export type V1Responses = {
   getLoopsCatalog: LoopCatalogResponse;
   postLoopsToggle: LoopResponse;
   getMediaLocal: Uint8Array;
+  getMessages: PollMessagesResponse;
+  postMessages: SendMessageResponse;
+  postMessagesIdAck: AckMessageResponse;
   postPairingApprove: PairingApproved;
   postPairingBegin: PairingGrant;
   postPairingDisconnect: PairingDisconnected;
@@ -435,11 +426,22 @@ export type V1Responses = {
   deleteThreadsId: ThreadDeleted;
   getThreadsId: ThreadResponse;
   patchThreadsId: ThreadPatched;
+  getThreadsIdBookmark: ThreadBookmarkResponse;
+  postThreadsIdBookmark: ThreadBookmarkSaveResponse;
+  postThreadsIdClear: ThreadClearResponse;
+  getThreadsIdHealth: ThreadHealthResponse;
   postThreadsIdInterrupt: ThreadInterruptResponse;
+  postThreadsIdLifecycleEvaluate: ThreadLifecycleEvaluation;
   postThreadsIdMessages: ThreadAppendResponse;
+  getThreadsIdProfile: ThreadProfileResponse;
+  patchThreadsIdProfile: ThreadProfileResponse;
+  postThreadsIdRestore: BookmarkRestoreBundle;
   getToggles: TogglesResponse;
   patchToggles: TogglesResponse;
   postToggles: TogglesResponse;
+  postTokenEfficiencyApply: EfficiencyReport;
+  postTokenEfficiencyRollback: EfficiencyRestored;
+  getTokenEfficiencyStatus: EfficiencyStatus;
   getTurnsEvents: TurnEventsResponse;
   getTurnsSettlement: TurnSettlementResponse;
 };

@@ -34,7 +34,7 @@ function mount(hasBackdrop = true) {
     addEventListener(){}, clearTimeout(){},
     setTimeout(fn,ms){this.expire=fn;this.ttl=ms;}, setInterval(fn) { this.poll = fn; }
   };
-  let peers = [];
+  let peers = [], t3;
   const fetch = async (url, opts) => {
     calls.push({url,opts});
     return {ok:true, json:async () => ({
@@ -42,14 +42,14 @@ function mount(hasBackdrop = true) {
       projects:[{id:"one",name:"One"},{id:"two",name:"Two"},{id:"old",archived:true}],
       toggles:{fleet_sharing:{shared_project_ids:["one"]}},
       delegate:{id:"office.test:worker",state:"completed",summary:"<img>",peer_receipt:{summary:"verified"},transcript:"done"},
-      peers, revoked:false, policy:{local_capabilities:["os:linux","provider:codex"], max_heavy_jobs:2}})};
+      peers, t3, revoked:false, policy:{local_capabilities:["os:linux","provider:codex"], max_heavy_jobs:2}})};
   };
   const filename = path.resolve(__dirname, "../web/assets/peer_nodes.js");
   vm.runInNewContext(fs.readFileSync(filename, "utf8"), {window, document, fetch, MutationObserver}, {
     filename, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
   });
   assert.equal(panel.children[0],section);
-  return {button, output, backdrop, calls, options, projectForm, status, form, share, boxes, window, section, list, set: rows => {peers = rows;}};
+  return {button, output, backdrop, calls, options, projectForm, status, form, share, boxes, window, section, list, set: (rows, data) => {peers = rows; t3 = data;}};
 }
 test("settings without a backdrop skip the close observer", () => {
   assert.equal(mount(false).backdrop.close, undefined);
@@ -243,4 +243,79 @@ test("polling stops when Peer Nodes is collapsed or the tab is hidden", async ()
   await section.ontoggle();
   assert.equal(stopped, 2, "collapsing section must stop polling");
   assert.equal(activeTick, null);
+});
+
+const primary = "source.tailnet.example";
+const standby = "standby.tailnet.example";
+const mirror = {source_node: primary, source_thread_id: "mcp:launch:one", epoch: 4, title: "<img src=x>", auto_failover: false};
+
+test("offline T3 mirror requires explicit release, local opt-in and epoch-pinned resume", async () => {
+  const {window, list, calls, set} = mount();
+  const checkpoint = {...mirror};
+  set([{node_id: primary, status: "offline"}], {local_node: standby, checkpoints: [{standby, checkpoint}]});
+  await window.poll();
+  const row = () => list.children.at(-1).children[1].children;
+  assert.equal(row()[0].textContent, primary);
+  assert.equal(row()[1].textContent, "<img src=x>");
+  assert.equal(row()[1].innerHTML, undefined);
+  assert.equal(row().at(-1).disabled, true);
+  const toggle = row()[2].children[0];
+  assert.equal(toggle.checked, false);
+  toggle.checked = true;
+  await toggle.onchange();
+  const lastPost = () => calls.filter(c => c.opts.method === "POST").at(-1);
+  assert.equal(lastPost().url, "/v1/peers?scope=t3_auto");
+  assert.equal(JSON.parse(lastPost().opts.body).auto_failover, true);
+  checkpoint.tombstone_target_node = standby;
+  await window.poll();
+  const resume = row().at(-1);
+  assert.equal(resume.textContent, "Resume in T3 here");
+  assert.equal(resume.disabled, false);
+  await resume.onclick();
+  assert.equal(lastPost().url, "/v1/peers?scope=t3_resume");
+  assert.deepEqual(JSON.parse(lastPost().opts.body), {source_node: primary, source_thread_id: "mcp:launch:one", epoch: 4});
+  row().at(-2).value = "project-override";
+  await row().at(-1).onclick();
+  assert.equal(JSON.parse(lastPost().opts.body).project_id, "project-override");
+});
+
+test("T3 source drain and tombstone use only the selected linked computer", async () => {
+  const {window, list, calls, set} = mount();
+  const checkpoint = {...mirror};
+  set([{node_id: standby, port: 8444, status: "online"}], {local_node: primary, checkpoints: [{standby, checkpoint}]});
+  await window.poll();
+  const action = () => list.children.at(-1).children[1].children.at(-1);
+  await action().onclick();
+  assert.equal(calls.find(c => c.opts.method === "POST").url, "/v1/peers?scope=t3_drain");
+  checkpoint.resumed_thread_id = "new:thread";
+  checkpoint.tombstone_target_node = standby;
+  await window.poll();
+  assert.equal(action().href, "https://" + standby + ":8444/?thread=t3%3Anew%3Athread");
+  assert.equal(action().onclick, undefined);
+});
+
+test("only unfinished local mirrors and completed transfers offer removal", async () => {
+  const {window, list, calls, set} = mount();
+  for (const [local_node, stopping, released, resumed, label] of [
+    [primary, false, false, false, "Cancel mirror"],
+    [standby, false, false, false, null],
+    [primary, true, false, false, null],
+    [primary, false, true, false, null],
+    [standby, false, true, false, null],
+    [primary, false, true, true, "Forget checkpoint"],
+    [standby, false, true, true, "Forget checkpoint"],
+  ]) {
+    const checkpoint = {...mirror, tombstone_target_node: released ? standby : null,
+      resumed_thread_id: resumed ? "new:thread" : null};
+    set([], {local_node, checkpoints: [{standby, stopping, checkpoint}]});
+    await window.poll();
+    const row = list.children.at(-1).children[1];
+    const button = row.children.find(n => ["Cancel mirror", "Forget checkpoint"].includes(n.textContent));
+    assert.equal(button?.textContent ?? null, label);
+    if (!button) continue;
+    await button.onclick();
+    const post = calls.filter(c => c.opts.method === "POST").at(-1);
+    assert.equal(post.url, "/v1/peers?scope=t3_forget");
+    assert.deepEqual(JSON.parse(post.opts.body), {source_node: primary, source_thread_id: mirror.source_thread_id, epoch: mirror.epoch});
+  }
 });

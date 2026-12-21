@@ -297,6 +297,16 @@ impl LoopbackServer {
         {
             let mut response = if res == Resource::Healthz {
                 respond_healthz(head.query, self.environment)
+            } else if head.method == "GET"
+                && head.accept.as_deref() == Some("application/vnd.orbis.liveness+json")
+                && head.authorization.is_none()
+                && head.cookie.is_none()
+                && head.origin.is_some_and(crate::pairing::valid_origin)
+            {
+                // Browser peer probes can read liveness only, never the version or environment.
+                let mut probe = json_response(200, &json!({"ok": true}));
+                probe.headers.push(("Access-Control-Allow-Origin", "*".into()));
+                probe
             } else {
                 json_response(200, &health_value(self.environment, self.web_host.demo_mode))
             };

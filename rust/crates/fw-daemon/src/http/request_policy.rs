@@ -9,6 +9,9 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::Bookmarks | Resource::Skills => "GET, HEAD, PUT",
         Resource::UiTheme => "GET, HEAD, PATCH",
         Resource::Approvals | Resource::RagTelemetry | Resource::TeamRoster | Resource::GlassesHud => ALLOW,
+        Resource::HooksHealth | Resource::EfficiencyStatus => ALLOW,
+        Resource::HooksRepair
+            | Resource::EfficiencyApply | Resource::EfficiencyRollback => "POST",
         Resource::Peers => "GET, POST",
         Resource::DelegationBalancePolicy => "PUT",
         Resource::Health
@@ -52,6 +55,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::TurnSettlement
         | Resource::ThreadOutput
         | Resource::ThreadTail(_)
+        | Resource::ThreadHealth(_)
         | Resource::LocalLlmStatus
         | Resource::WorkspaceTree
         | Resource::LocalMedia
@@ -64,7 +68,6 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::RagProbe
         | Resource::LoopsCatalog
         | Resource::ProviderCapabilities
-        | Resource::LegacyThreadDetail
         | Resource::UpdaterStatus
         | Resource::SecretsPending
         | Resource::Devices
@@ -81,6 +84,8 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::WorktreePrune => "POST",
         Resource::Backlog | Resource::FeatureRequests => "GET, HEAD, POST",
         Resource::AdHocThreads => "GET, HEAD, POST",
+        Resource::ThreadProfile(_) => "GET, HEAD, PATCH",
+        Resource::ThreadBookmark(_) => "GET, HEAD, POST",
         Resource::Thread(_) => "GET, HEAD, PATCH, DELETE",
         Resource::AdHocThread(_) => "GET, HEAD, DELETE",
         Resource::CustomScripts => "GET, HEAD, POST",
@@ -123,6 +128,8 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::ThreadHandoff(_)
         | Resource::ImportHandoff
         | Resource::ThreadClear(_)
+        | Resource::ThreadLifecycle(_)
+        | Resource::ThreadRestore(_)
         | Resource::ThreadArchive(_)
         | Resource::ThreadInterrupt(_)
         | Resource::DelegateCancel(_)
@@ -196,6 +203,8 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::HookTimerRun(_) => "POST",
         Resource::HookTimerLogs(_) | Resource::ScheduleArtifact(..) => ALLOW,
         Resource::WakeInbox | Resource::PrWatches | Resource::PrCiLogs(_) => ALLOW,
+        Resource::Messages => "GET, HEAD, POST",
+        Resource::MessageAck(_) => "POST",
         Resource::PrWatchSettings => "PUT",
         Resource::XWatch => "GET, HEAD, PATCH",
         Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_) => "POST",
@@ -223,7 +232,10 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::ModelRefresh => crate::model_catalog_routes::MAX_MODEL_REFRESH_BODY_BYTES,
         Resource::DispatchEvaluate | Resource::DispatchT3 => MAX_DISPATCH_EVAL_BODY_BYTES,
         Resource::DispatchLedger => MAX_DISPATCH_LEDGER_BODY_BYTES,
-        Resource::Thread(_) => MAX_THREAD_PATCH_BODY_BYTES,
+        Resource::Thread(_) | Resource::ThreadProfile(_) | Resource::ThreadRestore(_) | Resource::ThreadLifecycle(_) => {
+            MAX_THREAD_PATCH_BODY_BYTES
+        }
+        Resource::ThreadBookmark(_) => crate::threads::bookmark::MAX_JSON_BYTES,
         Resource::SafeConsoleCheck | Resource::WakePoll => 0,
         Resource::WakeDelivery => crate::wake_router::MAX_WAKE_DELIVERY_BODY_BYTES,
         Resource::SchedulePreview => MAX_SCHEDULE_PREVIEW_BODY_BYTES,
@@ -263,7 +275,8 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::PromptSteer => MAX_PROMPT_STEER_BODY_BYTES,
         Resource::Desktop(route) => route.body_limit(),
         Resource::HooksToggle => MAX_HOOKS_TOGGLE_BODY_BYTES,
-        Resource::HooksConfig | Resource::HooksCustom => MAX_HOOKS_EDIT_BODY_BYTES,
+        Resource::HooksConfig | Resource::HooksCustom | Resource::HooksRepair
+            | Resource::EfficiencyApply | Resource::EfficiencyRollback => MAX_HOOKS_EDIT_BODY_BYTES,
         Resource::Clarify => crate::clarify::MAX_CLARIFY_BODY_BYTES,
         // A photo is base64 JSON far above the plain prompt cap. Without an uploads
         // directory the route answers 503 uploads_unavailable, never a false 413.
@@ -333,6 +346,8 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         | Resource::PrCiRerun(_) => {
             MAX_PR_WATCH_BODY_BYTES
         }
+        Resource::Messages => misc_routes::MAX_MESSAGE_HTTP_BODY_BYTES,
+        Resource::MessageAck(_) => misc_routes::MAX_MESSAGE_ACK_BODY_BYTES,
         _ => MAX_BODY_BYTES,
     }
 }

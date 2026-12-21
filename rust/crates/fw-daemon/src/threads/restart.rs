@@ -3,7 +3,7 @@
 use super::*;
 use super::continuation_gate::{self, HELD_NOTE};
 use crate::web_host_routes::durable_turn::{LineageEvent, LineageRecord};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use crate::restart_continuation::{
     DEFAULT_MAX_CONSECUTIVE_RESTARTS, Decision, FailReason, LiveEvidence,
     ParentLink, RestartInput, RunRecord, RunStatus, StopEvidence, ThreadState, decide,
@@ -107,10 +107,16 @@ impl ThreadStore {
         // Probe live `.started` locks after acquiring `thread_lock` so a concurrent
         // shared-state daemon cannot create a delegate between the claim snapshot and scan.
         let live_schedules = crate::schedules::live_schedule_claims(self.state_dir());
-        for thread_id in self.unsettled_restart_threads(&lineage)? {
-            self.reconcile_or_defer_recorded_run(&thread_id, now);
+        let legacy: HashSet<_> = self.legacy_restart_threads()?.into_iter().collect();
+        for thread_id in self.unsettled_restart_threads(&lineage, &legacy)? {
+            self.reconcile_or_defer_recorded_run(&thread_id, now, legacy.contains(&thread_id));
         }
-        for mut run in self.list_delegates()? {
+        let delegates = self.list_delegates()?;
+        let terminal = delegates.iter().filter(|r| r.state.is_terminal()).map(|r| r.id.as_str());
+        if let Err(error) = lineage.prune_events(terminal) {
+            eprintln!("warning: turn event retention deferred: {error}");
+        }
+        for mut run in delegates {
             if !run.state.is_terminal()
                 && !live_refills.live.contains(&run.id)
                 && !live_schedules.is_live_delegate(&run.id)
@@ -123,7 +129,7 @@ impl ThreadStore {
     }
 
     // A live owner or a failed probe/write leaves this target for a later pass.
-    fn reconcile_or_defer_recorded_run(&self, id: &str, now: DateTime<Utc>) -> bool {
+    fn reconcile_or_defer_recorded_run(&self, id: &str, now: DateTime<Utc>, legacy: bool) -> bool {
         match self.has_active_thread_prompt_lock(id) {
             Ok(true) => return true,
             Ok(false) => {}
@@ -132,7 +138,7 @@ impl ThreadStore {
                 return true;
             }
         }
-        if let Err(error) = self.reconcile_recorded_run(id, now) {
+        if let Err(error) = self.reconcile_recorded_run(id, now, legacy) {
             eprintln!("warning: recorded run recovery failed: {error}");
             return true;
         }
@@ -175,7 +181,7 @@ impl ThreadStore {
                     if validate_id(thread_id).is_err() {
                         return false;
                     }
-                    self.reconcile_or_defer_recorded_run(thread_id, now)
+                    self.reconcile_or_defer_recorded_run(thread_id, now, true)
                 })
             });
             if !orphan.thread_ids.is_empty() {
@@ -201,10 +207,11 @@ impl ThreadStore {
         &self,
         thread_id: &str,
         now: DateTime<Utc>,
+        legacy: bool,
     ) -> Result<(), StoreError> {
         let thread_path = self.thread_path(thread_id)?;
         let lineage = self.lineage()?;
-        let Some(mut record) = self.read_recorded_run(&lineage, thread_id)? else {
+        let Some(mut record) = self.load_restart_run(&lineage, thread_id, legacy)? else {
             return Ok(());
         };
         let source = record.runs.last_mut().expect("validated restart history");
@@ -285,7 +292,9 @@ impl ThreadStore {
                     HELD_NOTE,
                     Some(serde_json::json!({"reason": reason, "quota_pct": gate.quota_pct})),
                     now,
-                )
+                )?;
+                lineage.mark_halt_notified(thread_id, &source_id).map_err(io::Error::other)?;
+                Ok(())
             }
             Decision::Resume(plan) => {
                 self.append_restart_note(
@@ -317,7 +326,9 @@ impl ThreadStore {
                     FAILED_NOTE,
                     Some(serde_json::json!({"reason": reason})),
                     now,
-                )
+                )?;
+                lineage.mark_halt_notified(thread_id, &source_id).map_err(io::Error::other)?;
+                Ok(())
             }
             Decision::Skip(_) => Ok(()),
         }
@@ -347,6 +358,7 @@ impl ThreadStore {
         };
         let note_id = restart_id("restart_", &key);
         if thread.messages.iter().any(|msg| msg.id == note_id) {
+            lineage.mark_halt_notified(thread_id, &source.id).map_err(io::Error::other)?;
             return Ok(());
         }
         let latest_turn_message = thread
@@ -367,7 +379,9 @@ impl ThreadStore {
                 .and_then(|payload| payload.get("quota_pct").and_then(serde_json::Value::as_f64));
             Some(serde_json::json!({"reason": reason, "quota_pct": quota_pct}))
         };
-        self.append_restart_note(thread_id, &key, content, metadata, now)
+        self.append_restart_note(thread_id, &key, content, metadata, now)?;
+        lineage.mark_halt_notified(thread_id, &source.id).map_err(io::Error::other)?;
+        Ok(())
     }
 
     fn append_restart_note(

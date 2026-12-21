@@ -87,6 +87,7 @@ pub(super) struct PromptTarget {
     pub resolved_model: Option<String>,
     pub effort: Option<String>,
     pub permission_mode: Option<ClaudePermissionMode>,
+    pub agy_mode: AgyPromptMode,
 }
 
 pub(super) struct SelectedProvider {
@@ -109,6 +110,106 @@ pub(super) struct ProviderContext<'a> {
     pub orchestrator: bool,
 }
 
+// Thread ceilings apply even when Auto reaches agy only after a fallback.
+// Missing or invalid state cannot authorize unattended tools.
+fn agy_prompt_mode(
+    req: &PromptRequest,
+    config: Option<&WebHostConfig>,
+    managed: Option<RuntimeMode>,
+) -> AgyPromptMode {
+    use crate::runner::PermissionMode;
+    let thread = req.thread_id.as_deref().map(str::trim).filter(|id| !id.is_empty()).map(|id| {
+        config.and_then(|cfg| cfg.prompt_threads.as_ref())
+            .and_then(|store| store.lock().ok()?.permission_ceiling(id).ok())
+            .and_then(|raw| PermissionMode::parse(&raw).ok())
+            .unwrap_or(PermissionMode::ReadOnly)
+            .dispatch_modes().runtime_mode
+    });
+    let ceiling = managed.into_iter().chain(thread).min();
+    let mut mode = AgyPromptMode::resolve(
+        req.mode.as_deref(),
+        req.read_only == Some(true),
+        ceiling,
+        config.is_some_and(|cfg| !cfg.scheduled_turn),
+    );
+    mode.thread_full_access = thread == Some(RuntimeMode::FullAccess);
+    mode
+}
+
+pub(super) fn effective_auto_policy(
+    req: &PromptRequest,
+    services: PromptServices<'_>,
+    snap: &Snapshot<'_>,
+    toggle_state: Option<&ToggleState>,
+    managed: Option<&ManagedPolicy>,
+    orchestrator: bool,
+) -> AutoRoutePolicy {
+    let mut policy = AutoRoutePolicy::from_stores(
+        services.auto_policy,
+        services.provider_eval,
+        &req.prompt,
+        &req.touched_paths,
+        services.now,
+    );
+    policy.sync_ml_isolation(toggle_state);
+    if req.touches_ml == Some(true) {
+        policy.task.get_or_insert_with(|| DispatchEvalRequest::inferred("", &req.touched_paths))
+            .touches_ml = Some(true);
+    }
+    policy.managed = managed.cloned();
+    if !orchestrator {
+        apply_pacing_holds_to_policy(&mut policy, snap.status, snap.providers, toggle_state);
+    }
+    policy
+}
+
+pub(super) fn allows_saved_route(
+    req: &PromptRequest,
+    provider: &str,
+    model: &str,
+    policy: &AutoRoutePolicy,
+    config: Option<&WebHostConfig>,
+    task: Option<&(TaskRoute, AutoRoutingRule)>,
+) -> bool {
+    let endpoint = match schedule_runner::admission::cloud_kind(provider) {
+        Some(ProviderKind::Antigravity) => "gemini",
+        Some(kind) => kind.as_str(),
+        None => crate::runner::targets::built_in_text(provider).unwrap_or(provider),
+    };
+    if !policy.allows_endpoint(endpoint)
+        || ((is_local_provider(endpoint) || endpoint == COLAB_PROVIDER)
+            && !policy.is_candidate_capable(endpoint, model))
+    {
+        return false;
+    }
+    if req.attachments.iter().any(is_image_attachment) {
+        return is_vision_provider(provider)
+            && config.and_then(|cfg| cfg.prompt_executor.as_deref()).is_none_or(|exec| {
+                exec.vision_provider_available(provider)
+                    || (matches!(provider, "agy" | "antigravity" | "gemini")
+                        && (exec.vision_provider_available("antigravity")
+                            || exec.vision_provider_available("gemini")))
+            });
+    }
+    task.is_none_or(|(route, rule)| {
+        // Auto supplies a default model per eligible provider. Explicit pins and
+        // the Complex tier still require the model admitted for that route.
+        task_target(route, provider).is_some_and(|(id, _)| {
+            id == model || (rule.tier != TaskTier::Complex && rule.model == "auto")
+        })
+    })
+}
+
+/// Only the primary and admitted alternatives can satisfy a configured task rule.
+pub(super) fn task_target<'a>(route: &'a TaskRoute, provider: &str) -> Option<(&'a str, EffortLevel)> {
+    if provider_name_aliases(&route.provider).contains(&provider) {
+        return Some((&route.model, route.effort));
+    }
+    route.alternatives.iter()
+        .find(|alt| provider_name_aliases(alt.provider.as_str()).contains(&provider))
+        .map(|alt| (alt.model.as_str(), alt.effort))
+}
+
 pub(super) fn select_provider(
     req: &PromptRequest,
     preferences: ModelPreferences,
@@ -128,9 +229,8 @@ pub(super) fn select_provider(
     } = context;
     let PromptServices {
         config,
-        auto_policy,
-        provider_eval,
         now,
+        ..
     } = services;
     let ModelPreferences {
         requested_model,
@@ -140,23 +240,7 @@ pub(super) fn select_provider(
     } = preferences;
     let is_auto = matches!(raw_provider, None | Some("auto"));
     let mut auto_route_policy = if is_auto {
-        let mut policy = AutoRoutePolicy::from_stores(
-            auto_policy,
-            provider_eval,
-            &req.prompt,
-            &req.touched_paths,
-            now,
-        );
-        policy.sync_ml_isolation(toggle_state);
-        if req.touches_ml == Some(true) {
-            policy.task.get_or_insert_with(|| DispatchEvalRequest::inferred("", &req.touched_paths))
-                .touches_ml = Some(true);
-        }
-        policy.managed = managed.cloned();
-        if !orchestrator {
-            apply_pacing_holds_to_policy(&mut policy, snap.status, snap.providers, toggle_state);
-        }
-        Some(policy)
+        Some(effective_auto_policy(req, services, snap, toggle_state, managed, orchestrator))
     } else {
         None
     };
@@ -253,7 +337,7 @@ pub(super) fn select_provider(
                 });
                 if let Some(inferred) = inferred_allowed {
                     (inferred.to_owned(), requested_model.clone())
-                } else if local_auto_fallback
+                } else if local_auto_fallback && !policy.ml_isolation()
                     && (policy.allows_tier(AutoRouteTier::Local)
                         || policy.allows_tier(AutoRouteTier::Colab))
                 {
@@ -300,6 +384,12 @@ pub(super) fn select_provider(
         }
     };
 
+    // History assembly verifies concrete targets before dispatch_auto runs.
+    let resolved_model = if auto_route_policy.as_ref().is_some_and(AutoRoutePolicy::ml_isolation) {
+        crate::runner::targets::ml_model(&provider).map(str::to_owned)
+    } else {
+        resolved_model
+    };
     if let Some(ref model) = resolved_model
         && is_forbidden_model(model)
     {
@@ -314,8 +404,11 @@ pub(super) fn select_provider(
     {
         return Err(error(403, code));
     }
+    // Provider Auto is not agy's sandbox-enabling execution mode. Carry the
+    // choice even if a different provider is tried first.
+    let ceiling = managed.and_then(|p| p.limits.max_runtime_mode);
+    let agy_mode = agy_prompt_mode(req, config, ceiling);
     let permission_mode = if provider == "claude" {
-        let ceiling = managed.and_then(|p| p.limits.max_runtime_mode);
         match enforce_claude_mode_ceiling(permission_mode, explicit_permission_mode, ceiling) {
             ClaudeModeCeiling::Allowed(mode) => mode,
             ClaudeModeCeiling::Refused => return Err(error(403, "runtime_mode_ceiling")),
@@ -335,6 +428,7 @@ pub(super) fn select_provider(
             resolved_model,
             effort,
             permission_mode,
+            agy_mode,
         },
         requested_model,
         auto_route_policy,

@@ -19,6 +19,10 @@ pub struct LoopbackPromptEndpoint {
 }
 
 impl LoopbackPromptEndpoint {
+    pub(super) fn selected_model<'a>(&'a self, request: &'a ResolvedPromptRequest) -> &'a str {
+        request.model.as_deref().filter(|m| !m.eq_ignore_ascii_case("auto")).unwrap_or(&self.model)
+    }
+
     /// Construct a loopback endpoint candidate (`base_url` must be `http://127.0.0.1:<port>`).
     #[must_use]
     pub fn new(

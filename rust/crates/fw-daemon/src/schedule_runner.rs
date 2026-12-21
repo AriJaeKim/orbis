@@ -143,6 +143,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             history: Vec::new(),
             prompt_id: Some(crate::execution_journal::schedule_root(&run.occurrence_id)),
             permission_mode: None,
+            agy_mode: Default::default(),
         };
         let is_auto = req.provider == "auto";
         // A schedule pinned to an ML-capable provider (e.g. `codex` or `agy`) without

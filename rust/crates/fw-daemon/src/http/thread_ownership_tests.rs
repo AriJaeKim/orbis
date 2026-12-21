@@ -61,9 +61,59 @@ fn owned_poll(svc: &SessionService, live: &LiveServices, suffix: &str, headers: 
             target,
             Some(live),
             None,
+            Some(&svc.thread_store()),
             |_| panic!("unexpected export"),
         )
     })
+}
+
+#[test]
+fn oversized_history_allows_metadata_and_never_detaches_a_stale_prefix() {
+    let temp = TempDir::new("t3-oversized-patch");
+    let dir = temp.path();
+    let (svc, live, db) = owned_poll_setup(dir);
+    let path = snapshot(dir, "mcp:1");
+    assert!(path.exists());
+    storage::remove_if_present(&path).unwrap();
+    assert!(visit_saved_uploads(dir, |_| {}).is_err());
+    save(&path, &json!({"id":"mcp:1","messages":[]})).unwrap();
+    let text = "x".repeat(128 * 1024);
+    db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+         INSERT INTO orchestration_v2_projection_messages
+         SELECT printf('m%d',i),'mcp:1','user',i,json_object('text',?2) FROM n",
+        rusqlite::params![(MAX_BYTES / text.len() + 1) as i64, text],
+    ).unwrap();
+    let patch = json!({"pinned":true,"starred":true,"title":"Long thread","archived":true});
+    let raw = format!(
+        "PATCH /v1/threads/t3%3Amcp%3A1 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{patch}",
+        patch.to_string().len()
+    );
+    let reply = external(&svc, Some(&live), &parse_head(raw.as_bytes()).unwrap(), "mcp:1");
+    assert_eq!(reply.status, 200);
+    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert!(body["thread"].get(OVERSIZED).is_none());
+    visit_saved_uploads(dir, |_| panic!("unexpected saved upload")).unwrap();
+    let records = links(dir).unwrap();
+    for (key, value) in patch.as_object().unwrap() {
+        assert_eq!(&body["thread"][key], value);
+        assert_eq!(&records["mcp:1"][key], value);
+    }
+    assert!(!path.exists());
+    save(&path, &json!({"id":"mcp:1","messages":[]})).unwrap();
+    let poll = owned_poll(&svc, &live, "?limit=1", "");
+    assert_eq!(poll.status, 200);
+    let data: Value = serde_json::from_slice(&poll.body).unwrap();
+    assert_eq!(data["snapshot_status"], "degraded");
+    assert!(!path.exists());
+    db.execute("UPDATE orchestration_v2_projection_threads SET archived_at=1", []).unwrap();
+    assert_ne!(owned_poll(&svc, &live, "", "").status, 200);
+
+    db.execute("UPDATE orchestration_v2_projection_threads SET archived_at=NULL", []).unwrap();
+    db.execute("DELETE FROM orchestration_v2_projection_messages WHERE created_at>0", []).unwrap();
+    assert_eq!(owned_poll(&svc, &live, "", "").status, 200);
+    assert!(links(dir).unwrap()["mcp:1"].get(OVERSIZED).is_none());
+    assert_eq!(saved_history(dir, "mcp:1").unwrap()["messages"][0]["content"], "original");
 }
 
 #[test]
@@ -277,6 +327,7 @@ fn offline_reads_only_owned_history_and_never_accepts_sends() {
                     target,
                     Some(live),
                     None,
+                    Some(&svc.thread_store()),
                     |_| panic!("offline export"),
                 )
             })
@@ -578,10 +629,21 @@ fn offline_image_rejects_corrupt_data_and_live_denials_and_expires_removed_refer
     let snapshot_now = || own(dir, Some(&live), "t", ThreadPatch::default(), None).unwrap();
     snapshot_now();
     let source = dir.join("attachments/photo.gif");
-    std::fs::write(&source, b"not a gif").unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _lock = std::fs::File::options().write(true).share_mode(0).open(&source).unwrap();
+        snapshot_now();
+        assert_eq!(offline_asset(&svc, "photo", Some(dir)).body, RASTER);
+    }
+    std::fs::write(&source, b"GIF").unwrap();
+    snapshot_now();
+    assert_eq!(offline_asset(&svc, "photo", Some(dir)).body, RASTER);
+    assert_eq!(offline_asset(&svc, "photo", None).body, RASTER);
+    std::fs::write(&source, b"not a gif at all").unwrap();
     assert_eq!(offline_asset(&svc, "photo", Some(dir)).status, 415);
-    std::fs::write(&source, b"GIF87alive").unwrap();
-    assert_eq!(offline_asset(&svc, "photo", Some(dir)).body, b"GIF87alive");
+    std::fs::write(&source, b"GIF87alive123").unwrap();
+    assert_eq!(offline_asset(&svc, "photo", Some(dir)).body, b"GIF87alive123");
     std::fs::remove_file(&source).unwrap();
     assert_eq!(offline_asset(&svc, "photo", Some(dir)).body, RASTER);
     snapshot_now();
@@ -644,10 +706,26 @@ fn recovery_backfills_missing_media_without_journaling_binary_content() {
     stage(dir, Some(bytes), prepared).unwrap();
     storage::atomic(&dir.join("projects.json"), bytes, None).unwrap();
     recover_appointment(dir).unwrap();
+    assert!(links(dir).unwrap()["t"].get("_saved_images").is_none());
     assert!(!archive_path(dir).exists());
     assert_eq!(offline_asset(&svc, "photo", None).status, 503);
     let page = t3_chat::history::RecentPage::parse("").unwrap();
     let poll = page.read(&db, "t");
     refresh_history(dir, "t", &poll, &page, &links(dir).unwrap()["t"], Some(&live)).unwrap();
     assert_eq!(offline_asset(&svc, "photo", None).body, RASTER);
+}
+
+#[test]
+fn external_route_fields_are_rejected_before_ownership_changes() {
+    let dir = TempDir::new("external-route");
+    for data in [
+        json!({"provider":"codex","pinned":true}),
+        json!({"model":"gpt-6.3-astra"}),
+        json!({"permission_ceiling":"full_access"}),
+    ] {
+        let response = prepare(dir.path(), None, "chat", serde_json::from_value(data).unwrap(), None)
+            .err().unwrap();
+        assert_eq!(response.status, 400);
+        assert_eq!(serde_json::from_slice::<Value>(&response.body).unwrap()["error"]["code"], "invalid_request");
+    }
 }

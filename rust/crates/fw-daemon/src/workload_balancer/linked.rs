@@ -1,4 +1,4 @@
-//! In-memory outbound sessions. No passwords, bearer credentials or remote prompts on disk.
+//! Outbound sessions persist encrypted. Reports and capacity samples stay in memory.
 use super::*;
 use crate::tailnet_dispatch;
 use serde_json::Value;
@@ -286,6 +286,9 @@ fn resolve(url: &str) -> Option<PeerEndpoint> {
     })
 }
 
+mod leases;
+mod persistence;
+
 impl PeerCache {
     fn fresh(&self, name: &str) -> Option<&Report> {
         let sample = self.observations.get(name)?;
@@ -303,7 +306,12 @@ impl PeerCache {
         self.observations.remove(&name);
         self.reports.remove(&name);
         match reply {
-            Some((401, _)) => link.session = None,
+            Some((401, _)) => {
+                link.session = None;
+                if self.persist(&self.links).is_err() {
+                    eprintln!("failed to persist peer session eviction");
+                }
+            }
             Some((200, bytes)) => {
                 if let Some(report) = decode(&bytes) {
                     self.observations.insert(
@@ -359,10 +367,18 @@ impl WorkloadBalancer {
                 tailnet_dispatch::logout(&store, &endpoint);
                 return Err(error(409, "peer_limit"));
             }
+            let mut next = cache.links.clone();
+            let old = next.insert(name.clone(), endpoint.clone());
+            if cache.persist(&next).is_err() {
+                drop(cache);
+                tailnet_dispatch::logout(&store, &endpoint);
+                return Err(error(503, "peer_store_unavailable"));
+            }
             cache.observations.remove(&name);
             cache.reports.remove(&name);
             cache.link_refresh.last = None;
-            cache.links.insert(name, endpoint)
+            cache.links = next;
+            old
         };
         if let Some(old) = old.filter(|e| e.session.is_some()) {
             tailnet_dispatch::logout(&store, &old);
@@ -373,10 +389,10 @@ impl WorkloadBalancer {
     pub(crate) fn unlink(&self, name: &str) -> Result<bool, Response> {
         let endpoint = {
             let mut cache = self.cache();
-            let link = cache
-                .links
-                .remove(name)
-                .ok_or_else(|| error(404, "unknown_peer"))?;
+            let mut next = cache.links.clone();
+            let link = next.remove(name).ok_or_else(|| error(404, "unknown_peer"))?;
+            cache.persist(&next).map_err(|_| error(503, "peer_store_unavailable"))?;
+            cache.links = next;
             cache.observations.remove(name);
             cache.reports.remove(name);
             link
@@ -402,8 +418,27 @@ impl WorkloadBalancer {
         }
     }
 
+    /// Project only configured names and ports. No discovery, refresh or session serialization.
+    pub(crate) fn failover_origins(&self) -> Vec<String> {
+        let policy = self.policy().unwrap_or_default();
+        let cache = self.cache();
+        let links = cache.links.iter().map(|(name, link)| (name, &link.config));
+        links.chain(policy.peers.iter().filter(|(name, _)| !cache.links.contains_key(*name)))
+            .filter(|(name, config)| valid_host(name) && config.port != 0)
+            .take(8)
+            .map(|(name, config)| format!("https://{name}:{}", config.port))
+            .collect()
+    }
+
     pub(crate) fn linked(&self) -> bool {
         !self.cache().links.is_empty()
+    }
+
+    pub(crate) fn transfer_link(&self, name: &str, healthy: bool) -> Option<PeerEndpoint> {
+        let cache = self.cache();
+        if healthy { cache.fresh(name)?; }
+        cache.links.get(name).filter(|e| e.session.is_some()
+            && crate::live_routes::is_tailscale_cgnat_ipv4(&e.ip)).cloned()
     }
 
     pub(crate) fn refresh_links(&self) {
@@ -466,6 +501,11 @@ impl WorkloadBalancer {
         }
     }
 
+    pub(crate) fn matches_parent(&self, name: &str, id: &str, parent: &str, observed: Option<&str>) -> bool {
+        self.cache().links.get(name).and_then(|e| e.session.as_ref())
+            .is_some_and(|token| Some(remote_parent(token.raw_token(), id, parent).as_str()) == observed)
+    }
+
     pub(crate) fn reject_session(&self, endpoint: &PeerEndpoint) {
         if endpoint.session.is_some() {
             self.cache()
@@ -503,13 +543,19 @@ fn project(name: &str, agent: &Agent) -> Value {
 }
 
 pub(crate) fn lookup(
+    balancer: &WorkloadBalancer,
     store: &crate::toggles::ToggleStore,
     endpoint: &PeerEndpoint,
     id: &str,
     parent: &str,
 ) -> Option<Response> {
-    let (200, bytes) = tailnet_dispatch::report(store, endpoint)? else {
-        return None;
+    let bytes = match tailnet_dispatch::report(store, endpoint)? {
+        (200, bytes) => bytes,
+        (401, _) => {
+            balancer.reject_session(endpoint);
+            return None;
+        }
+        _ => return None,
     };
     let expected = remote_parent(endpoint.session.as_ref()?.raw_token(), id, parent);
     let mut agent = decode(&bytes)?
@@ -584,6 +630,17 @@ mod tests {
     }
 
     impl WorkloadBalancer {
+        pub(crate) fn simulated_refused_link(&self) {
+            self.simulated_link();
+            let mut cache = self.cache();
+            let name = "linked.example.org";
+            let endpoint = cache.links.get_mut(name).unwrap();
+            endpoint.ip = "127.0.0.1".into();
+            endpoint.config.port = std::net::TcpListener::bind("127.0.0.1:0").unwrap()
+                .local_addr().unwrap().port();
+            cache.observations.get_mut(name).unwrap().endpoint = endpoint.clone();
+        }
+
         pub(crate) fn simulated_link(&self) {
             let e = link("linked.example.org");
             let mut cache = self.cache();
@@ -607,6 +664,36 @@ mod tests {
             ]);
             cache.observe(e, Some((200, serde_json::to_vec(&report).unwrap())));
         }
+    }
+
+    #[test]
+    fn encrypted_links_restore_without_stale_capacity_and_evict_durably() {
+        let root = crate::storage::tests::temp_root("peer-link-restart");
+        let e = link("linked.example.org");
+        let b = WorkloadBalancer::new(root.clone());
+        b.simulated_link();
+        {
+            let cache = b.cache();
+            cache.persist(&cache.links).unwrap();
+        }
+        let secret = e.session.as_ref().unwrap().raw_token();
+        let bytes = std::fs::read(root.join("peer-links/links.enc")).unwrap();
+        assert!(!bytes.windows(secret.len()).any(|s| s == secret.as_bytes()));
+        assert!(!json!(b.views()).to_string().contains(secret));
+        drop(b);
+        let b = WorkloadBalancer::new(root.clone());
+        assert_eq!(b.cache().links.get(&e.name), Some(&e));
+        assert!(b.cache().fresh(&e.name).is_none());
+        b.reject_session(&e);
+        drop(b);
+        let b = WorkloadBalancer::new(root.clone());
+        assert_eq!(b.views()[0]["status"], "login_required");
+        assert!(!b.unlink(&e.name).unwrap());
+        assert!(!WorkloadBalancer::new(root.clone()).linked());
+        let mut damaged = bytes;
+        *damaged.last_mut().unwrap() ^= 1;
+        crate::storage::atomic_private(&root.join("peer-links/links.enc"), &damaged).unwrap();
+        assert!(!WorkloadBalancer::new(root).linked());
     }
 
     #[test]

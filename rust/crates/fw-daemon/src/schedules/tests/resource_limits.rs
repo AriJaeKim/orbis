@@ -62,6 +62,7 @@ fn guard_service(dispatcher: &Arc<GuardDispatcher>, cap: Option<usize>) -> Sched
 
 fn cron_req(name: &str, expression: &str) -> CreateScheduleRequest {
     CreateScheduleRequest {
+        read_only: false, target_node: None,
         name: name.into(),
         ..sample_req(ScheduleCadence::Cron {
             expression: expression.into(),
@@ -241,6 +242,30 @@ fn capped_tick_fires_the_earliest_due_schedule_first() {
     service.tick(400_000);
     service.tick(400_000);
     assert_eq!(dispatcher.ids(), vec![fast, medium, slow]);
+}
+
+#[test]
+fn failover_same_due_run_is_dispatched_once_across_transfer() {
+    let (a, b) = crate::failover_leases::tests::pair();
+    let dispatcher = GuardDispatcher::ok();
+    let first = guard_service(&dispatcher, None);
+    let second = guard_service(&dispatcher, None);
+    assert!(first.failover.set(a.clone()).is_ok());
+    assert!(second.failover.set(b.clone()).is_ok());
+    let now = rfc3339_ms("2027-01-04T12:00:00Z");
+    create_top_of_hour_burst(&first, now - 60_000);
+    let ids = create_top_of_hour_burst(&second, now - 60_000);
+    assert_eq!(second.request_run(&ids[0], now), Err(ScheduleError::Io("lease_fenced".into())));
+    assert_eq!(second.tick(now).succeeded, 0);
+    assert_eq!(second.store().count_due(now), 4);
+    let runs = first.store().tick_due(now).unwrap();
+    let dispatch = |svc: &ScheduleService| {
+        svc.dispatch_runs(runs.clone(), now, std::time::Instant::now(), Default::default())
+    };
+    assert_eq!(dispatch(&first).succeeded, 4);
+    crate::failover_leases::tests::transfer(&a, &b);
+    assert_eq!(dispatch(&second).succeeded, 0);
+    assert_eq!(dispatcher.call_count(), 4);
 }
 
 #[test]

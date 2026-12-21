@@ -72,6 +72,12 @@ pub(super) fn prepare_prompt(
     let max_agents = options.max_agents.as_deref();
     let device_tier_override = options.device_tier_override;
     let uploads_dir = config.and_then(|cfg| cfg.uploads_dir.as_deref());
+    if req.attachments.iter().any(|v| v.get("data_url").is_some())
+        && let Some(dir) = uploads_dir
+        && let Some(store) = config.and_then(|cfg| cfg.prompt_threads.as_deref())
+    {
+        expire_uploads(dir, store, &req.attachments);
+    }
     let (processed_attachments, uploads) =
         prompt_inputs::stage_prompt_attachments(req.attachments, uploads_dir, now)?;
     let saved_paths = &uploads.paths;
@@ -96,7 +102,10 @@ pub(super) fn prepare_prompt(
 
     let (reservation, applied_wakes) = if let Some((tid, cfg)) = thread_id.zip(config) {
         let (batch, wakes) = cfg.prompt_steer_queue
-            .try_apply_to_prompt(tid, &cfg.prompt_wake_inbox, &mut prompt_text)
+            .try_apply_to_prompt(
+                tid, &cfg.prompt_wake_inbox, &mut prompt_text,
+                &target.provider, target.resolved_model.as_deref(),
+            )
             .map_err(|(status, code)| error(status, code))?;
         if let Some(journal) = cfg.journal.as_deref() && !wakes.is_empty() {
             let events = cfg.prompt_wake_inbox.events_for(tid);
@@ -168,6 +177,7 @@ pub(super) fn prepare_prompt(
         history,
         prompt_id: options.prompt_id.clone(),
         permission_mode: target.permission_mode,
+        agy_mode: target.agy_mode,
     };
     Ok((
         resolved,

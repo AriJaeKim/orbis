@@ -25,6 +25,10 @@ impl Default for CompactionHysteresis {
 }
 
 impl CompactionHysteresis {
+    pub(crate) fn from_runtime(armed: bool) -> Self {
+        Self { armed }
+    }
+
     /// Returns a freshly armed hysteresis latch.
     pub const fn armed() -> Self {
         Self { armed: true }
@@ -100,7 +104,7 @@ pub fn evaluate_context_action_with_hysteresis(
     task_handoff_complete: bool,
     hysteresis: &mut CompactionHysteresis,
 ) -> ContextAction {
-    if policy.validate().is_err() {
+    if policy.validate_persisted().is_err() {
         return ContextAction::None;
     }
     let Some(usage_pct) = usage_pct else {
@@ -152,7 +156,7 @@ pub fn evaluate_context_action_for_tokens(
     task_handoff_complete: bool,
     hysteresis: &mut CompactionHysteresis,
 ) -> ContextAction {
-    if policy.validate().is_err() {
+    if policy.validate_persisted().is_err() {
         return ContextAction::None;
     }
     let usage_pct = policy.usage_pct(used_tokens, model_max_tokens);
@@ -164,7 +168,12 @@ pub fn evaluate_context_action_for_tokens(
                 && u128::from(used_tokens) * PERCENT_SCALE
                     <= u128::from(limit) * u128::from(rearm_pct)
         } else {
-            usage_pct.is_some_and(|pct| pct <= rearm_pct)
+            policy
+                .effective_window_tokens(model_max_tokens)
+                .is_some_and(|window| {
+                    u128::from(used_tokens) * PERCENT_SCALE
+                        <= u128::from(window) * u128::from(rearm_pct)
+                })
         };
         if should_rearm {
             hysteresis.armed = true;
@@ -225,7 +234,7 @@ pub fn evaluate_context_action_for_context(
     task_handoff_complete: bool,
     hysteresis: &mut CompactionHysteresis,
 ) -> ContextAction {
-    if policy.validate().is_err() {
+    if policy.validate_persisted().is_err() {
         return ContextAction::None;
     }
     let effective = policy.effective_for_context(model, task, effort, model_max_tokens);
@@ -318,7 +327,7 @@ pub fn should_warm_cache_compact(
     policy: &ContextPolicy,
 ) -> bool {
     if !is_continue_mode
-        || policy.validate().is_err()
+        || policy.validate_persisted().is_err()
         || evaluate_context_action_for_tokens(
             policy,
             current_tokens,

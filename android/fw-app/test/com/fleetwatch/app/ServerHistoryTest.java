@@ -25,6 +25,16 @@ public final class ServerHistoryTest {
         ServerHistory dirty = new ServerHistory(A, "invalid", A + "\n" + B + "\n" + B + "\nfile:///bad");
         equal(Arrays.asList(B), dirty.recent);
 
+        ServerHistory failover = new ServerHistory(A, A + "/dashboard",
+                B + "/one\n" + B + "/two\nhttps://other.example.com\nhttps://last.example.com");
+        java.util.List<String> attempts = new java.util.ArrayList<>();
+        equal("https://other.example.com", failover.firstHealthy(url -> {
+            attempts.add(url);
+            return !url.startsWith(B);
+        }));
+        equal(Arrays.asList(B + "/one", "https://other.example.com"), attempts);
+        equal("", failover.firstHealthy(url -> false));
+
         ServerHistory history = first;
         for (int i = 0; i < 8; i++) history = history.switchTo(A + "/" + i);
         equal(ServerHistory.MAX_RECENT_URLS, history.recent.size());

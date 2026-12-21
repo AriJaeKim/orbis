@@ -36,7 +36,7 @@ test("the embedded dashboard includes every local stylesheet, script and dynamic
 });
 
 test("every linked web/assets/styles/*.css exists, respects 600-line cap, and is embedded in web_ui/embedded_assets.rs", () => {
-  const links = [...html.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*href="assets\/(styles\/[^"]+)"[^>]*>/g)]
+  const links = [...html.matchAll(/<link\b[^>]*rel="stylesheet"[^>]*href="\/?assets\/(styles\/[^"]+)"[^>]*>/g)]
     .map((m) => m[1]);
   assert.ok(links.length >= 34, `expected >= 34 extracted CSS links, got ${links.length}`);
   const unique = new Set(links);
@@ -100,7 +100,9 @@ test("Waves 4 through 6 keep the original IDs, synchronous scripts and embedded 
   for (const [id, file] of assets) {
     const attr = id ? ` id="${id}"` : "";
     const tag = file.endsWith(".css")
-      ? `<link${attr} rel="stylesheet" href="assets/${file}">`
+      ? id === "fwModelSheetAndMobileFixCss"
+        ? `<link${attr} rel="stylesheet" href="/assets/${file}">`
+        : `<link${attr} rel="stylesheet" href="assets/${file}">`
       : id === "fwAiRoutingScript"
         ? '<script id="fwAiRoutingScript" src="/assets/ai_routing.js" data-auth-url="/v1/providers/auth" data-prompt-url="/v1/prompt"></script>'
         : `<script${attr} src="assets/${file}"></script>`;

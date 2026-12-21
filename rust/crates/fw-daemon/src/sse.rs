@@ -85,6 +85,8 @@ pub enum LiveEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         updated_at: Option<String>,
     },
+    /// Terminal advisory. Only validated peer origins may appear on the wire.
+    DaemonDraining { reason: String, peers: Vec<String> },
     /// Liveness heartbeat carrying an RFC 3339 UTC timestamp.
     Heartbeat { timestamp: String },
     /// A native harness prompt was accepted and dispatched. Never carries prompt text.
@@ -383,7 +385,7 @@ impl LiveEvent {
             Self::ThreadMessageDelta { thread_id, .. } => Some(DeltaKey::Thread(thread_id.clone())),
             Self::DelegateStateChanged { task_id, .. } => Some(DeltaKey::Delegate(task_id.clone())),
             Self::LocalReadingUpdated { .. } => Some(DeltaKey::LocalReading),
-            Self::Heartbeat { .. } => None,
+            Self::Heartbeat { .. } | Self::DaemonDraining { .. } => None,
             Self::HarnessPromptStarted { request_id, .. }
             | Self::HarnessPromptFinished { request_id, .. } => {
                 Some(DeltaKey::HarnessRequest(request_id.clone()))
@@ -396,6 +398,7 @@ impl LiveEvent {
             Self::ThreadMessageDelta { .. } => "thread",
             Self::DelegateStateChanged { .. } => "delegate",
             Self::LocalReadingUpdated { .. } => "reading",
+            Self::DaemonDraining { .. } => "daemon",
             Self::Heartbeat { .. } => "heartbeat",
             Self::HarnessPromptStarted { .. } | Self::HarnessPromptFinished { .. } => "harness",
         }
@@ -408,6 +411,7 @@ impl LiveEvent {
             Self::DelegateStateChanged { .. } => "delegate_state_changed",
             Self::LocalReadingUpdated { .. } => "local_reading_updated",
             Self::Heartbeat { .. } => "heartbeat",
+            Self::DaemonDraining { .. } => "daemon_draining",
             Self::HarnessPromptStarted { .. } => "harness_prompt_started",
             Self::HarnessPromptFinished { .. } => "harness_prompt_finished",
         }
@@ -456,6 +460,13 @@ impl LiveEvent {
                 prompt_tokens,
                 completion_tokens,
                 total_tokens,
+            },
+            Self::DaemonDraining { peers, .. } => Self::DaemonDraining {
+                reason: "shutdown".into(),
+                peers: peers.into_iter()
+                    .filter(|p| p.starts_with("https://") && crate::pairing::valid_origin(p))
+                    .take(8)
+                    .collect(),
             },
             other => other,
         }
@@ -766,6 +777,7 @@ impl Write for BoundedByteCounter {
     }
 }
 
+#[cfg(debug_assertions)]
 fn exceeds_payload_limit(event: &impl Serialize, limit: usize) -> bool {
     let mut counter = BoundedByteCounter { written: 0, limit };
     serde_json::to_writer(&mut counter, event).is_err()
@@ -830,6 +842,10 @@ fn truncate_oversized_event(event: LiveEvent, max_bytes: usize) -> LiveEvent {
             }),
             updated_at: updated_at.map(|ts| truncate_utf8(&ts, TRUNCATED_SHORT_FIELD_MAX_BYTES)),
         },
+        LiveEvent::DaemonDraining { .. } => LiveEvent::DaemonDraining {
+            reason: "shutdown".into(),
+            peers: Vec::new(),
+        },
         LiveEvent::Heartbeat { timestamp } => LiveEvent::Heartbeat {
             timestamp: truncate_utf8(&timestamp, TRUNCATED_SHORT_FIELD_MAX_BYTES),
         },
@@ -864,6 +880,7 @@ fn truncate_oversized_event(event: LiveEvent, max_bytes: usize) -> LiveEvent {
             total_tokens,
         },
     };
+    #[cfg(debug_assertions)]
     debug_assert!(!exceeds_payload_limit(&bounded, max_bytes));
     bounded
 }
@@ -901,8 +918,11 @@ enum Delivery {
     Lagged,
 }
 
+use crate::live_stream_coalescer::{DEFAULT_MAX_BYTES, EntityFamily, LiveStreamCoalescer};
+
 struct SubscriberQueue {
-    queue: VecDeque<Arc<Broadcast>>,
+    queue: LiveStreamCoalescer<(), Arc<Broadcast>>,
+    last_reading: Option<DateTime<FixedOffset>>,
     closed: bool,
     lagged: bool,
 }
@@ -916,7 +936,8 @@ impl SubscriberInner {
     fn new(capacity: usize) -> Self {
         Self {
             state: Mutex::new(SubscriberQueue {
-                queue: VecDeque::with_capacity(capacity.min(64)),
+                queue: LiveStreamCoalescer::new(capacity, DEFAULT_MAX_BYTES),
+                last_reading: None,
                 closed: false,
                 lagged: false,
             }),
@@ -1095,15 +1116,23 @@ impl EventBus {
             id: state.next_id.saturating_add(1),
             event,
         };
-        let payload = sequenced.payload(&sequenced.event, &sequenced.wire_id());
-        if exceeds_payload_limit(&payload, MAX_EVENT_PAYLOAD_BYTES) {
+        let cursor = sequenced.wire_id();
+        let payload = sequenced.payload(&sequenced.event, &cursor);
+        let mut counter = BoundedByteCounter { written: 0, limit: MAX_EVENT_PAYLOAD_BYTES };
+        if serde_json::to_writer(&mut counter, &payload).is_err() {
             if !truncate {
                 return Err(PublishError::PayloadTooLarge {
                     max_bytes: MAX_EVENT_PAYLOAD_BYTES,
                 });
             }
             sequenced.event = truncate_oversized_event(sequenced.event, MAX_EVENT_PAYLOAD_BYTES);
+            counter.written = 0;
+            serde_json::to_writer(&mut counter, &sequenced.payload(&sequenced.event, &cursor))
+                .map_err(|_| PublishError::PayloadTooLarge { max_bytes: MAX_EVENT_PAYLOAD_BYTES })?;
         }
+        // JSON is a single line. Keep frame encoding lazy outside the bus lock.
+        let wire_bytes = counter.written
+            + "id: \nevent: \ndata: \n\n".len() + cursor.len() + sequenced.event.event_name().len();
         let broadcast = Arc::new(Broadcast {
             event: sequenced.clone(),
             frame: Default::default(),
@@ -1119,7 +1148,12 @@ impl EventBus {
         if let Some(key) = sequenced.event.delta_key() {
             record_delta_key(&mut state, key, sequenced.id, SSE_DELTA_KEY_RING_CAPACITY);
         }
-        let max_queue = self.inner.config.subscriber_queue_capacity;
+        let reading = match &sequenced.event {
+            LiveEvent::LocalReadingUpdated { snapshot, updated_at }
+                if snapshot.is_object() && !is_truncated_status(snapshot) =>
+                SseStatusRecovery::parse_timestamp(snapshot, updated_at.as_deref()),
+            _ => None,
+        };
         let mut evict = Vec::new();
         for (&sub_id, sub) in &state.subscribers {
             let mut q = sub.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1127,15 +1161,18 @@ impl EventBus {
                 evict.push(sub_id);
                 continue;
             }
-            if q.queue.len() >= max_queue {
+            // A stale reading must never replace a fresher pending snapshot.
+            let key = reading.filter(|at| q.last_reading.is_none_or(|last| *at >= last))
+                .map(|_| (EntityFamily::LocalReading, ()));
+            q.last_reading = reading;
+            if q.queue.offer(sequenced.id, key, wire_bytes, Arc::clone(&broadcast)).is_err() {
                 // Slow consumer: free queued events immediately and trigger clean disconnect.
-                q.queue.clear();
+                q.queue.clear_pending();
                 q.lagged = true;
                 q.closed = true;
                 sub.condvar.notify_all();
                 evict.push(sub_id);
             } else {
-                q.queue.push_back(Arc::clone(&broadcast));
                 sub.condvar.notify_one();
             }
         }
@@ -1447,7 +1484,7 @@ impl Drop for EventSubscription {
         {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             state.closed = true;
-            state.queue.clear();
+            state.queue.clear_pending();
             self.inner.condvar.notify_all();
         }
         let mut bus_state = self
@@ -1585,6 +1622,16 @@ pub fn stream_to_writer<W: Write>(
     config: StreamConfig,
     shutdown: Option<&AtomicBool>,
 ) -> StreamExit {
+    stream_with_probe(writer, subscription, config, shutdown, |_| false)
+}
+
+fn stream_with_probe<W: Write>(
+    writer: &mut W,
+    subscription: &mut EventSubscription,
+    config: StreamConfig,
+    shutdown: Option<&AtomicBool>,
+    disconnected: impl Fn(&mut W) -> bool,
+) -> StreamExit {
     if writer
         .write_all(&sse_handshake_response().to_bytes())
         .is_err()
@@ -1614,6 +1661,9 @@ pub fn stream_to_writer<W: Write>(
         if let Some(session) = &subscription.session {
             wait = wait.min(session.remaining());
         }
+        // Detect a departed reader without sending extra heartbeats or changing
+        // the activity clock. Publications still wake the condvar immediately.
+        wait = wait.min(Duration::from_millis(SHUTDOWN_POLL_INTERVAL_MS));
         let delivery = subscription.next_delivery(wait, shutdown);
         // Check after waking, before writing even a queued replay or lag frame.
         if subscription.session.as_mut().is_some_and(|s| s.revoked()) {
@@ -1625,11 +1675,17 @@ pub fn stream_to_writer<W: Write>(
                 if writer.write_all(frame.as_bytes()).is_err() || writer.flush().is_err() {
                     return StreamExit::IoError;
                 }
+                if matches!(ev.event.event, LiveEvent::DaemonDraining { .. }) {
+                    return StreamExit::Shutdown;
+                }
                 last_activity = Instant::now();
             }
             Delivery::Timeout => {
                 if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                     return StreamExit::Shutdown;
+                }
+                if disconnected(writer) {
+                    return StreamExit::IoError;
                 }
                 let now = Instant::now();
                 if crate::http_guards::reserve_heartbeat(&mut last_activity, now, config.heartbeat_interval) {
@@ -1674,10 +1730,28 @@ pub fn serve_sse_stream(
     {
         return StreamExit::IoError;
     }
-    let exit = stream_to_writer(&mut stream, &mut subscription, config, shutdown);
+    let exit = stream_with_probe(&mut stream, &mut subscription, config, shutdown, |socket| {
+        // The SSE worker owns the socket. Restore blocking writes after each peek.
+        if socket.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let peek = socket.peek(&mut [0]);
+        socket.set_nonblocking(false).is_err()
+            || match peek {
+                Ok(n) => n == 0,
+                Err(e) => !matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ),
+            }
+    });
     let _ = stream.shutdown(std::net::Shutdown::Write);
     exit
 }
+
+#[cfg(test)]
+#[path = "sse_live_tests.rs"]
+mod live_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1700,203 +1774,12 @@ mod tests {
         assert!(!bus.subscribe(request_cursor(None)).unwrap().replay_truncated());
     }
 
-    #[test]
-    fn replay_and_live_share_stable_domain_metadata_without_duplicates() {
-        let bus = EventBus::new();
-        let first = bus.publish(LiveEvent::heartbeat_now());
-        let second = bus.publish(LiveEvent::LocalReadingUpdated {
-            snapshot: json!({}), updated_at: None,
-        });
-        let mut sub = bus.subscribe(Some(LastEventId::with_epoch(bus.epoch(), first.id))).unwrap();
-        let third = bus.publish(LiveEvent::heartbeat_now());
-        assert_eq!((first.revision, second.revision, third.revision), (1, 1, 2));
-        for expected in [second, third] {
-            let Some(RecvOutcome::Event(actual)) = sub.try_recv() else { panic!("missing event") };
-            assert_eq!(actual.to_sse_frame(), expected.to_sse_frame());
-            let frame = actual.to_sse_frame();
-            let data: Value = serde_json::from_str(frame.split_once("data: ").unwrap().1).unwrap();
-            assert_eq!(data["transport"]["cursor"], actual.wire_id());
-            assert_eq!(data["transport"]["revision"], actual.revision);
-        }
-        assert_eq!(sub.try_recv(), None);
-    }
-
-    #[test]
-    fn fanout_and_replay_share_a_single_encoded_frame() {
-        let bus = EventBus::default();
-        let mut a = bus.subscribe(None).unwrap();
-        let mut b = bus.subscribe(None).unwrap();
-        let original = bus.publish(LiveEvent::heartbeat_now());
-        let mut replay = bus
-            .subscribe(Some(LastEventId::with_epoch(bus.epoch(), 0)))
-            .unwrap();
-        let receive = |s: &mut EventSubscription| match s.next_delivery(Duration::ZERO, None) {
-            Delivery::Event(ev) => ev,
-            _ => panic!("missing event"),
-        };
-        let first = receive(&mut a);
-        assert!(first.frame.get().is_none());
-        assert_eq!(first.frame(), original.to_sse_frame());
-        assert!(Arc::ptr_eq(&first, &receive(&mut b)));
-        assert!(Arc::ptr_eq(&first, &receive(&mut replay)));
-    }
-
-    #[test]
-    fn default_slots_reclaim_on_disconnect_and_overflow() {
-        let bus = EventBus::new();
-        let mut slots: Vec<_> = (0..64).map(|_| bus.subscribe(None).unwrap()).collect();
-        assert!(matches!(bus.subscribe(None), Err(SubscribeError::TooManySubscribers)));
-        slots.pop();
-        slots.push(bus.subscribe(None).unwrap());
-        for _ in 0..DEFAULT_SUBSCRIBER_QUEUE_CAPACITY {
-            bus.publish(LiveEvent::heartbeat_now());
-        }
-        assert_eq!(slots[0].inner.state.lock().unwrap().queue.len(), DEFAULT_SUBSCRIBER_QUEUE_CAPACITY);
-        bus.publish(LiveEvent::heartbeat_now());
-        assert!(slots[0].inner.state.lock().unwrap().queue.is_empty());
-        assert_eq!(bus.subscriber_count(), 0);
-        let replacement = bus.subscribe(None).unwrap();
-        drop(slots);
-        assert_eq!(bus.subscriber_count(), 1);
-        drop(replacement);
-        assert_eq!(bus.subscriber_count(), 0);
-    }
-
     fn bearer() -> BearerToken {
         BearerToken::new(TOKEN).unwrap()
     }
 
     fn req(method: &str, path: &str, extra: &str) -> Vec<u8> {
         format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:7777\r\n{extra}\r\n").into_bytes()
-    }
-
-    #[test]
-    fn live_event_variants_serialize_with_deterministic_wire_framing() {
-        let cases = [
-            (
-                1,
-                "thread_message_delta",
-                LiveEvent::ThreadMessageDelta {
-                    thread_id: "thr-1".into(),
-                    message_id: "msg-9".into(),
-                    delta: "hello world".into(),
-                    done: false,
-                },
-            ),
-            (
-                2,
-                "delegate_state_changed",
-                LiveEvent::DelegateStateChanged {
-                    task_id: "task-42".into(),
-                    state: "result_available".into(),
-                    summary: Some("completed cleanly".into()),
-                },
-            ),
-            (
-                3,
-                "local_reading_updated",
-                LiveEvent::LocalReadingUpdated {
-                    snapshot: json!({"weekly_pct": 12.5, "level": "under"}),
-                    updated_at: Some("2026-12-06T12:00:00+00:00".into()),
-                },
-            ),
-            (
-                4,
-                "heartbeat",
-                LiveEvent::Heartbeat {
-                    timestamp: "2026-12-06T12:00:05+00:00".into(),
-                },
-            ),
-        ];
-
-        for (id, expected_name, event) in cases {
-            assert_eq!(event.event_name(), expected_name);
-            let seq = SequencedEvent {
-                epoch: "0123456789abcdef".into(),
-                id,
-                revision: 1,
-                published_at_ms: 1_797_000_005_000,
-                event: event.clone(),
-            };
-            let frame = seq.to_sse_frame();
-            assert!(
-                frame.ends_with("\n\n"),
-                "frame must end with \\n\\n: {frame:?}"
-            );
-            let lines: Vec<&str> = frame.strip_suffix("\n\n").unwrap().split('\n').collect();
-            assert_eq!(lines.len(), 3, "expected id/event/data lines: {lines:?}");
-            assert_eq!(lines[0], format!("id: 0123456789abcdef-{id}"));
-            assert_eq!(lines[1], format!("event: {expected_name}"));
-            let data_json = lines[2].strip_prefix("data: ").expect("data prefix");
-            let parsed: LiveEvent = serde_json::from_str(data_json).unwrap();
-            assert_eq!(parsed, event);
-        }
-    }
-
-    #[test]
-    fn local_reading_updated_sanitizes_secrets_before_broadcast() {
-        let bus = EventBus::new();
-        let leak = ["sk", "-ant-", "abcdefghijklmnop"].concat();
-        let published = bus.publish(LiveEvent::LocalReadingUpdated {
-            snapshot: json!({
-                "weekly_pct": 42.0,
-                "api_key": leak,
-                "accessToken": "secret-val",
-                "instance": "private-daemon-id",
-                "api_key_env": "ANTHROPIC_API_KEY",
-                "api_key_present": true,
-                "upstream": "https://user:hunter2@api.example.com/v1"
-            }),
-            updated_at: Some("2026-12-06T12:00:00+00:00".into()),
-        });
-        let frame = published.to_sse_frame();
-        assert!(frame.contains("\"weekly_pct\":42.0"));
-        assert!(frame.contains("\"api_key_env\":\"ANTHROPIC_API_KEY\""));
-        assert!(frame.contains("\"api_key_present\":true"));
-        assert!(!frame.contains("sk-ant-"));
-        assert!(!frame.contains("secret-val"));
-        assert!(!frame.contains("private-daemon-id"));
-        assert!(!frame.contains("hunter2"));
-    }
-
-    #[test]
-    fn crlf_and_control_char_injection_is_strictly_sanitized() {
-        let dirty_id = "42\r\ndata: injected\n\nevent: admin\0\u{2028}\u{2029}";
-        let dirty_event = "heartbeat\r\nid: 999\ndata: forged\x0b\x0c\u{0085}";
-        let dirty_data = "line1\r\nevent: forged\n\nid: 999\rline4";
-
-        let clean_id = sanitize_sse_field(dirty_id);
-        assert!(!clean_id.contains(['\r', '\n', '\0', '\u{2028}', '\u{2029}']));
-        let clean_event = sanitize_sse_field(dirty_event);
-        assert!(!clean_event.contains(['\r', '\n', '\0', '\x0b', '\x0c', '\u{0085}']));
-
-        let frame = format_sse_frame(Some(dirty_id), Some(dirty_event), dirty_data);
-        assert!(frame.ends_with("\n\n"));
-        assert!(!frame.contains('\r'));
-        assert!(!frame.contains('\0'));
-
-        let body = frame.strip_suffix("\n\n").unwrap();
-        let lines: Vec<&str> = body.split('\n').collect();
-        // Exactly 1 id line, 1 event line, and 5 data lines (including the empty line from \n\n).
-        assert_eq!(lines.len(), 7, "{lines:?}");
-        assert_eq!(lines[0], format!("id: {clean_id}"));
-        assert_eq!(lines[1], format!("event: {clean_event}"));
-        assert_eq!(lines[2], "data: line1");
-        assert_eq!(lines[3], "data: event: forged");
-        assert_eq!(lines[4], "data: ");
-        assert_eq!(lines[5], "data: id: 999");
-        assert_eq!(lines[6], "data: line4");
-
-        // All-control id/event are omitted rather than emitting blank fields.
-        let bare = format_sse_frame(Some("\r\n\0"), Some("\n\r"), "ok");
-        assert_eq!(bare, "data: ok\n\n");
-
-        // Comments are also sanitized to a single line.
-        let comment = format_sse_comment("keepalive\r\nevent: evil\ndata: x");
-        assert!(!comment.contains('\r'));
-        assert_eq!(comment.matches('\n').count(), 2);
-        assert!(comment.starts_with(':'));
-        assert!(comment.ends_with("\n\n"));
     }
 
     #[test]

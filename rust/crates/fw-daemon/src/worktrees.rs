@@ -34,7 +34,14 @@ pub(crate) struct RefillChecks {
 
 impl Default for RefillChecks {
     fn default() -> Self {
-        Self { repos: Default::default(), remaining: 8, time_left: Duration::from_secs(1) }
+        Self {
+            repos: Default::default(),
+            remaining: 8,
+            #[cfg(test)]
+            time_left: DEFAULT_GIT_TIMEOUT,
+            #[cfg(not(test))]
+            time_left: Duration::from_secs(1),
+        }
     }
 }
 
@@ -68,6 +75,16 @@ impl RefillChecks {
 pub(crate) mod cleanup;
 mod diff;
 mod git;
+
+/// Read one local Git fact without fetching, running hooks or forwarding stderr.
+pub(crate) fn handoff_git(root: &std::path::Path, args: &[&str]) -> Option<String> {
+    if !root.is_absolute() { return None; }
+    let mut cmd = git::git_command(root);
+    cmd.env("GIT_NO_LAZY_FETCH", "1").env("GIT_ALLOW_PROTOCOL", "").args(args);
+    let result = git::run_git_bounded_with_timeout(cmd, 512, 512, std::time::Duration::from_secs(2)).ok()?;
+    if !result.status.success() || result.stdout_truncated { return None; }
+    Some(String::from_utf8(result.stdout).ok()?.trim_end().to_owned())
+}
 mod lifecycle;
 mod redaction;
 mod service;

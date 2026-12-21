@@ -64,3 +64,33 @@ fn invalid_snapshots_disable_writes() {
         assert_eq!(std::fs::read(journal.path()).unwrap(), corrupt);
     }
 }
+
+#[test]
+fn maintenance_migrates_markers_and_prunes_only_old_idle_locks() {
+    let root = temp_root("steer-maintenance");
+    let journal = SteerJournal::new(root.clone());
+    ensure_dir_no_reparse(&journal.marker_dir()).unwrap();
+    let path = journal.committed_marker_path("old");
+    let legacy = root.join(path.file_name().unwrap());
+    std::fs::write(&legacy, b"old").unwrap();
+    let old = journal.reservation_path("old");
+    let busy = journal.reservation_path("busy");
+    let fresh = journal.reservation_path("fresh");
+    for path in [&old, &busy] {
+        std::fs::File::create(path).unwrap().set_modified(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(3601)
+        ).unwrap();
+    }
+    std::fs::File::create(&fresh).unwrap();
+    let _lease = crate::storage::lock(&busy).unwrap().unwrap();
+    let guard = journal.begin().unwrap();
+    assert!(path.exists() && !legacy.exists());
+    assert!(!old.exists() && busy.exists() && fresh.exists());
+    assert!(journal.has_committed_markers.load(Ordering::Acquire));
+    journal.save(&guard, &[]).unwrap();
+    assert!(!journal.has_committed_markers.load(Ordering::Acquire));
+    assert!(!path.exists());
+    let peer = SteerJournal::new(root);
+    peer.record_committed(&["later".into()]);
+    assert!(journal.load_committed([item("later", "p")].iter()).unwrap().contains("later"));
+}

@@ -14,6 +14,7 @@ pub const T3_SEND: &str = "/v1/integrations/t3/threads/{id}/send";
 pub const T3_MESSAGE: &str = "/v1/integrations/t3/threads/{id}/messages/{message_id}";
 pub const T3_OUTPUTS: &str = "/v1/integrations/t3/outputs";
 pub const INTERRUPT: &str = "/v1/threads/{id}/interrupt";
+pub const CLEAR: &str = "/v1/threads/{id}/clear";
 pub const MESSAGES: &str = "/v1/threads/{id}/messages";
 pub const THREAD_OUTPUT: &str = "/v1/thread-output";
 pub const MAX_THREAD_ID_LEN: usize = 128;
@@ -49,6 +50,19 @@ pub struct ThreadInterruptResponse {
 }
 
 #[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClearThreadBody {
+    pub expected_last_message_id: String,
+    pub handoff_summary: String,
+}
+
+#[derive(JsonSchema)]
+pub struct ThreadClearResponse {
+    pub schema_version: u8,
+    pub thread: ThreadRecord,
+}
+
+#[derive(JsonSchema)]
 pub struct ThreadOutputMessage {
     pub role: String,
     pub content: String,
@@ -81,6 +95,8 @@ pub struct ThreadSummary {
     pub title: String,
     pub provider: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_ceiling: Option<String>,
     pub role: Nullable<String>,
     pub project_id: Nullable<String>,
     pub created_at: String,
@@ -201,7 +217,7 @@ pub enum ThreadAppendResponse {
     Full {
         schema_version: u8,
         message: ThreadMessage,
-        thread: ThreadRecord,
+        thread: Box<ThreadRecord>,
     },
     Compact {
         schema_version: u8,
@@ -296,6 +312,7 @@ pub struct T3ThreadSummary {
     pub project: Nullable<String>,
     pub project_id: Nullable<String>,
     pub status: String,
+    pub provider: Option<String>,
     pub model: Nullable<String>,
     pub updated_at: T3Timestamp,
     pub subagents_count: usize,
@@ -529,7 +546,29 @@ pub fn describe(
     operation: &mut BTreeMap<&str, Value>,
     schemas: &mut SchemaGenerator,
 ) {
+    use crate::thread_bookmark::*;
+    use crate::thread_lifecycle::*;
+    use crate::thread_profile::*;
     let (request, response) = match (route.method, route.path) {
+        ("GET", PROFILE) => (None, content::<ThreadProfileResponse>(schemas)),
+        ("PATCH", PROFILE) => (
+            Some(content::<ThreadProfilePatch>(schemas)),
+            content::<ThreadProfileResponse>(schemas),
+        ),
+        ("GET", HEALTH) => (None, content::<ThreadHealthResponse>(schemas)),
+        ("GET", BOOKMARK) => (None, content::<ThreadBookmarkResponse>(schemas)),
+        ("POST", BOOKMARK) => (
+            Some(content::<ThreadBookmarkSaveRequest>(schemas)),
+            content::<ThreadBookmarkSaveResponse>(schemas),
+        ),
+        ("POST", EVALUATE) => (
+            Some(content::<ThreadLifecycleObservation>(schemas)),
+            content::<ThreadLifecycleEvaluation>(schemas),
+        ),
+        ("POST", RESTORE) => (
+            Some(content::<ThreadBookmarkRestoreRequest>(schemas)),
+            content::<BookmarkRestoreBundle>(schemas),
+        ),
         ("GET", THREAD_OUTPUT) => (None, content::<ThreadOutputResponse>(schemas)),
         ("GET", "/v1/threads") => (None, content::<ThreadListResponse>(schemas)),
         ("GET", "/v1/threads/{id}") => {
@@ -539,6 +578,10 @@ pub fn describe(
         ("POST", INTERRUPT) => (
             Some(content::<ThreadInterruptRequest>(schemas)),
             content::<ThreadInterruptResponse>(schemas),
+        ),
+        ("POST", CLEAR) => (
+            Some(content::<ClearThreadBody>(schemas)),
+            content::<ThreadClearResponse>(schemas),
         ),
         ("POST", MESSAGES) => (
             Some(content::<ThreadAppendRequest>(schemas)),
@@ -565,6 +608,9 @@ pub fn describe(
         }
         _ => return,
     };
+    if matches!(route.path, PROFILE | HEALTH | BOOKMARK | RESTORE | EVALUATE) {
+        operation.insert("description", "URL-encode the ID once. Use orbis:<id>, a bare native ID or t3:<raw_id>.".into());
+    }
     if route.method == "GET" || route.path == T3_SEND {
         thread_parameters(route.path, operation);
     }
@@ -572,7 +618,7 @@ pub fn describe(
         {"bearerAuth":[]}, {"sessionCookie":[]}, {"stagingSessionCookie":[]}
     ]));
     if let Some(body) = request {
-        operation.insert("requestBody", json!({"required":route.path != INTERRUPT,"content":body}));
+        operation.insert("requestBody", json!({"required": !matches!(route.path, INTERRUPT | RESTORE), "content": body}));
     }
     let responses = operation.get_mut("responses").unwrap();
     responses["2XX"]["content"] = response;

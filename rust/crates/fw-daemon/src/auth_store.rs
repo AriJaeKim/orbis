@@ -1,6 +1,7 @@
 //! Optional single-owner browser login. The host CLI and daemon serialize all
 //! read/modify/write transactions under the same OS file lock.
 #![forbid(unsafe_code)]
+pub(crate) mod peer_links;
 mod stream_session;
 pub(crate) use stream_session::StreamSession;
 use crate::http::RuntimeEnvironment;

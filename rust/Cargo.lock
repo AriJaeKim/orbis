@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "fw-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "caseless",
  "chrono",
@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "fw-contract"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "schemars",
  "serde",
@@ -812,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "fw-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
  "caseless",
@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "fw-daemon"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aws-lc-rs",
  "blake3",
@@ -873,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "fw-hooks"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "caseless",
  "chrono",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "fw-mcp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.23.1",
  "caseless",
@@ -910,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "fw-meters"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -984,6 +984,18 @@ name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+dependencies = [
+ "foldhash",
+]
+
+[[package]]
+name = "hashlink"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
+dependencies = [
+ "hashbrown",
+]
 
 [[package]]
 name = "hermit-abi"
@@ -1836,6 +1848,7 @@ dependencies = [
  "bitflags",
  "fallible-iterator",
  "fallible-streaming-iterator",
+ "hashlink",
  "libsqlite3-sys",
  "smallvec",
 ]

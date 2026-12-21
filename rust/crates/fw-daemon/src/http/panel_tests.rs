@@ -128,6 +128,11 @@ fn panel_routes_auth_and_persisted_round_trips() {
     let saved = write("PUT", skills, list.clone());
     assert_eq!(saved["skills"], list["skills"]);
     assert_eq!(saved["configured"], true);
+    let custom = write("PUT", skills, json!({"skills":[entry],"instructions":{"skill-a":"Use RAG."}}));
+    assert_eq!(custom["catalog"][0]["providers"], json!(["Codex","Gemini"]));
+    assert_eq!(custom["catalog"][0]["source"], "Custom");
+    assert_eq!(write("PUT", skills, list.clone()), custom);
+    assert_eq!(write("PUT", skills, json!({"skills":[entry],"instructions":{}})), saved);
     let mut bad = entry.clone();
     bad["path"] = json!(".agents/skills/../SKILL.md");
     for invalid in [

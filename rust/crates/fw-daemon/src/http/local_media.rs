@@ -62,6 +62,7 @@ fn respond_with_home(
     else {
         return error(400, "invalid_request");
     };
+    let raw = raw.replace('\\', "/");
     let empty = WorkspaceRoots::new();
     let roots = roots.unwrap_or(&empty);
     let uploads = web.and_then(|w| w.uploads_dir.as_deref());
@@ -74,10 +75,12 @@ fn respond_with_home(
         resolved.as_path()
     } else if let Some(id) = raw.strip_prefix("/v1/uploads/") {
         let Some(dir) = uploads else { return error(403, "media_denied") };
-        let Ok(file) = crate::attachments_routes::resolve_upload_id(dir, id) else {
-            return error(403, "media_denied");
+        resolved = match crate::attachments_routes::resolve_upload_id(dir, id) {
+            Ok(file) => file,
+            Err(resp) if resp.status == 404 => return error(404, "upload_not_found"),
+            Err(resp) if resp.status == 503 => return resp,
+            Err(_) => return error(403, "media_denied"),
         };
-        resolved = file;
         resolved.as_path()
     } else if let Some(rest) = raw.strip_prefix("workspace://") {
         let Some((name, rel)) = rest.split_once('/') else { return error(403, "media_denied") };
@@ -93,9 +96,11 @@ fn respond_with_home(
             MEDIA_DIRS
                 .contains(&first)
                 .then(|| dir.join(&raw))
-                .filter(|candidate| candidate.is_file())
         });
-        if let Some(candidate) = daemon_candidate {
+        if let Some(candidate) = daemon_candidate.filter(|candidate| {
+            !matches!(fs::symlink_metadata(candidate), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                || roots.project_paths().count() != 1
+        }) {
             resolved = candidate;
             resolved.as_path()
         } else {
@@ -121,13 +126,14 @@ fn respond_with_home(
         .chain(project_workspaces(policy_dir));
     let (root, brain) = match allowed.find(|base| base.parent().is_some() && path_within_root(path, base)) {
         Some(root) => (root, false),
-        None => match brain_media_roots(home).into_iter().find(|base| path_within_root(path, base)) {
+        None => match brain_media_roots(home, path).into_iter().find(|base| path_within_root(path, base)) {
             Some(root) => (root, true),
             None => return error(403, "media_denied"),
         },
     };
-    let Some((mime, body)) = read_image(path, &root, brain, roots, policy_dir) else {
-        return error(403, "media_denied");
+    let (mime, body) = match read_image(path, &root, brain, roots, policy_dir) {
+        Ok(image) => image,
+        Err(response) => return response,
     };
     let mut headers = base_headers(MEDIA_CACHE);
     headers.push(("Content-Type", mime.into()));
@@ -156,33 +162,27 @@ fn project_workspaces(state_dir: Option<&Path>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Maximum provider-instance folders scanned under `.t3/userdata/providers/antigravity`.
-const MAX_BRAIN_PROVIDER_DIRS: usize = 64;
-
-/// Antigravity writes generated images under `brain/<conversation>/`. The `brain` folder
-/// itself is the root, so the dot folders above it (`.gemini`, `.t3`) never reach the
-/// segment checks. Only existing, non-reparse directories are returned.
-fn brain_media_roots(home: Option<&Path>) -> Vec<PathBuf> {
-    let Some(home) = home.filter(|h| h.is_absolute()) else {
-        return Vec::new();
-    };
-    let mut candidates = vec![home.join(".gemini").join("antigravity").join("brain")];
-    let providers = home.join(".t3").join("userdata").join("providers").join("antigravity");
-    if storage::verify_dir_no_reparse(&providers).is_ok()
-        && let Ok(entries) = fs::read_dir(&providers)
+// Derive only the requested instance from the fixed provider prefix. The
+// complete directory chain is checked for redirects before opening the file.
+fn brain_media_roots(home: Option<&Path>, path: &Path) -> Vec<PathBuf> {
+    let Some(home) = home.filter(|h| h.is_absolute()) else { return Vec::new() };
+    let mut candidates = vec![home.join(".gemini/antigravity/brain")];
+    let providers = home.join(".t3/userdata/providers/antigravity");
+    if path_within_root(path, &providers)
+        && let Some(Component::Normal(instance)) = path.components().nth(providers.components().count())
+        && instance.to_str().is_some_and(|s| safe_relative(s) && !s.starts_with('.'))
     {
-        candidates.extend(
-            entries
-                .flatten()
-                .take(MAX_BRAIN_PROVIDER_DIRS)
-                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink()))
-                .map(|entry| entry.path().join("antigravity-acp").join("brain")),
-        );
+        candidates.push(providers.join(instance).join("antigravity-acp/brain"));
     }
     candidates
-        .into_iter()
-        .filter(|path| storage::verify_dir_no_reparse(path).is_ok() && path.is_dir())
-        .collect()
+}
+
+fn media_io(err: std::io::Error) -> Response {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => error(404, "media_not_found"),
+        std::io::ErrorKind::InvalidData => error(403, "media_denied"),
+        _ => error(503, "media_unavailable"),
+    }
 }
 
 fn safe_relative(path: &str) -> bool {
@@ -222,20 +222,21 @@ fn read_image(
     brain: bool,
     roots: &WorkspaceRoots,
     policy_dir: Option<&Path>,
-) -> Option<(&'static str, Vec<u8>)> {
-    storage::verify_local_path(path, false).ok()?;
-    let mime = match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+) -> Result<(&'static str, Vec<u8>), Response> {
+    let denied = || error(403, "media_denied");
+    storage::verify_local_path(path, false).map_err(media_io)?;
+    let mime = match path.extension().and_then(|s| s.to_str()).ok_or_else(denied)?.to_ascii_lowercase().as_str() {
         "png" => MIME_PNG,
         "jpg" | "jpeg" => MIME_JPEG,
         "gif" => MIME_GIF,
         "webp" => MIME_WEBP,
-        _ => return None,
+        _ => return Err(denied()),
     };
     // A brain root sits under a dot folder on purpose; only the segments below it are checked.
-    let checked = if brain { path.strip_prefix(root).ok()? } else { path };
+    let checked = if brain { path.strip_prefix(root).map_err(|_| denied())? } else { path };
     for part in checked.components() {
         if let Component::Normal(name) = part {
-            let name = name.to_str()?;
+            let name = name.to_str().ok_or_else(denied)?;
             let lower = name.to_ascii_lowercase();
             if name.contains(':')
                 || roots.is_blocked_segment(name)
@@ -253,32 +254,44 @@ fn read_image(
                         | ".gemini"
                 )
             {
-                return None;
+                return Err(denied());
             }
         }
     }
-    let policy = file_policy::load(policy_dir).ok()?;
+    let policy = file_policy::load(policy_dir).map_err(|_| error(503, "media_policy_unavailable"))?;
     if !file_policy::visible_path(path, &policy) {
-        return None;
+        return Err(denied());
     }
-    storage::verify_dir_no_reparse(root).ok()?;
-    let root = fs::canonicalize(root).ok()?;
-    let target = fs::canonicalize(path).ok()?;
-    let relative = target.strip_prefix(&root).ok()?;
+    storage::verify_file_no_reparse(path).map_err(media_io)?;
+    let root = fs::canonicalize(root).map_err(media_io)?;
+    let target = fs::canonicalize(path).map_err(media_io)?;
+    let relative = target.strip_prefix(&root).map_err(|_| denied())?;
     if relative.iter().any(|part| {
         part.to_str()
             .is_none_or(|s| s.starts_with('.') || roots.is_blocked_segment(s) || is_blocked_file(s))
     }) {
-        return None;
+        return Err(denied());
     }
-    let file = storage::open_local_file(&target).ok()?;
-    if !file_policy::visible_path(&target, &policy)
-        || file.metadata().ok()?.len() > MAX_LOCAL_MEDIA_BYTES as u64
-    {
-        return None;
+    let file = storage::open_local_file(&target).map_err(media_io)?;
+    if !file_policy::visible_path(&target, &policy) {
+        return Err(denied());
     }
-    let bytes = storage::read_bounded(file, MAX_LOCAL_MEDIA_BYTES).ok()?;
-    (image_mime_from_bytes(&bytes) == Some(mime)).then_some((mime, bytes))
+    let len = file.metadata().map_err(media_io)?.len();
+    if len > MAX_LOCAL_MEDIA_BYTES as u64 {
+        return Err(error(413, "media_too_large"));
+    }
+    let bytes = storage::read_bounded(file, MAX_LOCAL_MEDIA_BYTES)
+        .map_err(|_| error(503, "media_unavailable"))?;
+    if bytes.len() as u64 != len {
+        return Err(error(503, "media_unavailable"));
+    }
+    if image_mime_from_bytes(&bytes) != Some(mime) {
+        if bytes.len() < 12 {
+            return Err(error(503, "media_unavailable"));
+        }
+        return Err(error(415, "unsupported_media_type"));
+    }
+    Ok((mime, bytes))
 }
 
 #[cfg(test)]
@@ -391,6 +404,9 @@ mod tests {
             assert_eq!(get(path, &roots, "").status, 401);
             assert_eq!(get(path, &roots, &auth).body, PNG, "{path}");
         }
+        let missing = get("/v1/uploads/att-missing.png", &roots, &auth);
+        assert_eq!(missing.status, 404);
+        assert!(String::from_utf8_lossy(&missing.body).contains("upload_not_found"));
         roots.insert("another", uploads);
         for path in [
             "demo image.png", "/v1/uploads/other.png", "/v1/uploads/../project/demo image.png",
@@ -420,6 +436,15 @@ mod tests {
         let resp = respond(&head, Some(&roots), None, Some(&daemon), None);
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, PNG);
+        let raw = raw.replace("%2F", "%5C");
+        let head = super::super::head::parse_head(raw.as_bytes()).unwrap();
+        assert_eq!(respond(&head, Some(&roots), None, Some(&daemon), None).body, PNG);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _lock = fs::File::options().write(true).share_mode(0).open(output.join("chart.png")).unwrap();
+            assert_eq!(respond(&head, Some(&roots), None, Some(&daemon), None).status, 503);
+        }
     }
 
     #[test]
@@ -464,9 +489,7 @@ mod tests {
             "token.png",
             "key.txt",
             "image.svg",
-            "fake.jpg",
-            "fake.png",
-            "large.png",
+
             "safe/image.png&path=other.png",
             "safe/image.png%00",
         ] {
@@ -476,6 +499,9 @@ mod tests {
                 "{name}: {}",
                 response.status
             );
+        }
+        for (name, status) in [("fake.jpg", 415), ("fake.png", 415), ("large.png", 413), ("gone.png", 404)] {
+            assert_eq!(request(&root.join(name), &roots, &web, Some(&token), &auth).status, status);
         }
         let valid = root.join("safe/image.png");
         let ads = root.join("safe/image.png:stream.png");
@@ -492,9 +518,9 @@ mod tests {
             .status,
             403
         );
-        assert!(read_image(&valid, &root, false, &roots, None).is_some());
+        assert!(read_image(&valid, &root, false, &roots, None).is_ok());
         fs::write(dir.path().join("file-policy.json"), b"{}invalid").unwrap();
-        assert!(read_image(&valid, &root, false, &roots, Some(dir.path())).is_none());
+        assert_eq!(read_image(&valid, &root, false, &roots, Some(dir.path())).unwrap_err().status, 503);
     }
 
     #[test]
@@ -573,13 +599,13 @@ mod tests {
         assert_eq!(ok.status, 200);
         assert_eq!(ok.body, PNG);
         for denied in [
-            project.join(".git/shot.png"), project.join("token.png"), project.join("docs/fake.png"),
+            project.join(".git/shot.png"), project.join("token.png"),
             archived.join("shot.png"), outside.join("shot.png"), project.join("docs/../../outside/shot.png"),
         ] {
             assert_eq!(get(&denied, Some(&state)).status, 403, "{}", denied.display());
         }
         fs::write(state.join("file-policy.json"), b"{}invalid").unwrap();
-        assert_eq!(get(&shot, Some(&state)).status, 403, "invalid file policy fails closed");
+        assert_eq!(get(&shot, Some(&state)).status, 503, "invalid file policy fails closed");
     }
 
     /// Older chat messages carry `%USERPROFILE%/...` links. They expand to the home folder and
@@ -614,12 +640,13 @@ mod tests {
             "%USERPROFILE%/Pictures/shot.png",
             "%USERPROFILE%/Documents/Yura/../../Pictures/shot.png",
             "%USERPROFILE%\\Documents\\Yura\\..\\..\\Pictures\\shot.png",
-            "%USERPROFILE%/Documents/Yura/missing.png",
+
             "%USERPROFILE%Documents/Yura/shot.png",
             "%USERPROFILE%/C:/Documents/Yura/shot.png",
         ] {
             assert_eq!(get(raw, Some(&home)).status, 403, "{raw}");
         }
+        assert_eq!(get("%USERPROFILE%/Documents/Yura/missing.png", Some(&home)).status, 404);
         assert_eq!(get("%USERPROFILE%/Documents/Yura/shot.png", None).status, 403);
         assert_eq!(
             get("%USERPROFILE%/Documents/Yura/shot.png", Some(Path::new("relative"))).status,
@@ -641,10 +668,13 @@ mod tests {
             .join("antigravity-acp")
             .join("brain");
         let gem_brain = home.join(".gemini").join("antigravity").join("brain");
+        let providers = t3.join("providers/antigravity");
+        for i in 0..70 {
+            fs::create_dir_all(providers.join(format!("aaa{i:03}"))).unwrap();
+        }
         fs::create_dir_all(t3_brain.join("conv1")).unwrap();
         fs::create_dir_all(gem_brain.join("conv2")).unwrap();
         fs::write(t3_brain.join("conv1").join("cat.jpg"), JPEG).unwrap();
-        fs::write(gem_brain.join("conv2").join("cat.png"), PNG).unwrap();
         fs::write(t3_brain.join("conv1").join("notes.png"), b"not an image").unwrap();
         fs::write(t3.join("statev2.sqlite"), b"SQLite format 3").unwrap();
         fs::write(t3.join("secret.png"), PNG).unwrap();
@@ -659,11 +689,15 @@ mod tests {
         let ok = get(&t3_brain.join("conv1").join("cat.jpg"));
         assert_eq!(ok.status, 200);
         assert_eq!(ok.body, JPEG);
-        let ok = get(&gem_brain.join("conv2").join("cat.png"));
+        let partial = gem_brain.join("conv2/partial.png");
+        fs::write(&partial, &PNG[..4]).unwrap();
+        assert_eq!(get(&partial).status, 503);
+        fs::write(&partial, PNG).unwrap();
+        let ok = get(&partial);
         assert_eq!(ok.status, 200);
         assert_eq!(ok.body, PNG);
+        assert_eq!(get(&t3_brain.join("conv1/notes.png")).status, 415);
         for denied in [
-            t3_brain.join("conv1").join("notes.png"),
             t3.join("statev2.sqlite"),
             t3.join("secret.png"),
             t3_brain.join("conv1").join("..").join("..").join("..").join("..").join("..").join("secret.png"),
@@ -671,7 +705,7 @@ mod tests {
         ] {
             assert_eq!(get(&denied).status, 403, "{}", denied.display());
         }
-        assert!(brain_media_roots(None).is_empty());
-        assert!(brain_media_roots(Some(Path::new("relative"))).is_empty());
+        assert!(brain_media_roots(None, &t3).is_empty());
+        assert!(brain_media_roots(Some(Path::new("relative")), &t3).is_empty());
     }
 }

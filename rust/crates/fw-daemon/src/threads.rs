@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod auto_clear;
+pub mod bookmark;
 mod cancel_intent;
 mod clear;
 mod continuation_gate;
@@ -18,6 +19,9 @@ mod delegate_lineage;
 mod delegates;
 pub(crate) mod project_assignment;
 mod handoff;
+pub mod key;
+pub mod profile;
+pub use key::ThreadKey;
 mod log_io;
 mod listing;
 mod verified_log;
@@ -26,6 +30,7 @@ mod restart;
 mod restart_lineage;
 mod scheduled;
 mod store;
+mod patch;
 mod tail;
 mod validation;
 pub(crate) use validation::validate_title;
@@ -44,7 +49,9 @@ pub(crate) use listing::ThreadMetadata;
 pub use model::{
     CreateThreadRequest, DelegateLineage, DelegateRun, DelegateState, MAIN_CONSOLE_MODEL, MAIN_CONSOLE_PROVIDER,
     MAIN_CONSOLE_ROLE, MAIN_CONSOLE_THREAD_ID, MAIN_CONSOLE_THREAD_TITLE,
-    MAIN_ORCHESTRATOR_PROVIDER, MAX_CLEAR_EVENTS, MAX_CLEAR_EVENTS_FILE_BYTES,
+    MAIN_ORCHESTRATOR_PROVIDER, MAX_BOOKMARK_FILE_BYTES, MAX_BOOKMARK_ITEM_BYTES,
+    MAX_BOOKMARK_LIST_ITEMS, MAX_BOOKMARK_NEXT_STEP_BYTES, MAX_CLEAR_EVENTS,
+    MAX_CLEAR_EVENTS_FILE_BYTES,
     MAX_DELEGATE_FILE_BYTES, MAX_ID_LEN, MAX_MESSAGE_CONTENT_BYTES, MAX_MESSAGE_METADATA_BYTES,
     MAX_MODEL_LEN, MAX_OUTPUT_KIND_LEN, MAX_PROJECT_ID_LEN, MAX_SUMMARY_BYTES,
     MAX_THREAD_FILE_BYTES, MAX_THREAD_LOG_BYTES, MAX_TITLE_LEN, NewDelegate, NewMessage, NewThread,

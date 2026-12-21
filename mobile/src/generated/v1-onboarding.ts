@@ -1,5 +1,28 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
+export type AuthInitRequest = {
+  password: string;
+  username: string;
+};
+export type AuthInitResponse = {
+  enabled: boolean;
+  recovery_codes: Array<string>;
+};
+export type AuthStatus = {
+  authenticated: boolean;
+  enabled: boolean;
+  lockout_remaining_s: number;
+};
+export type ClientHealth = {
+  checked: number;
+  client: string;
+  error?: string | null;
+  exists: boolean;
+  file: string;
+  findings: number;
+  scope: Scope;
+  status: Health;
+};
 export type DoctorCli = {
   id: string;
   label: string;
@@ -24,6 +47,99 @@ export type DoctorResponse = {
   os: string;
   provider_clis: Array<DoctorCli>;
   schema_version: number;
+};
+export type EfficiencyApply = {
+  claude?: EfficiencyClaude;
+  codex?: EfficiencyCodex;
+  dry_run: boolean;
+  providers: Array<EfficiencyProvider>;
+};
+export type EfficiencyChange = {
+  backup_id?: string | null;
+  diff: Array<EfficiencyDiff>;
+  provider: EfficiencyProvider;
+};
+export type EfficiencyClaude = {
+  auto_compact_window?: number;
+  enable_tool_search?: boolean;
+  max_mcp_output_tokens?: number;
+};
+export type EfficiencyCodex = {
+  model_auto_compact_token_limit?: number;
+  model_reasoning_effort?: EfficiencyEffort;
+  tool_output_token_limit?: number;
+};
+export type EfficiencyDiff = {
+  after: unknown;
+  before: unknown;
+  field: string;
+};
+export type EfficiencyDrift = "aligned" | "drifted" | "missing_file";
+export type EfficiencyEffort = "low" | "medium" | "high" | "xhigh";
+export type EfficiencyInspection = {
+  backups: Array<string>;
+  current: Record<string, unknown>;
+  drift: EfficiencyDrift;
+  error?: string | null;
+  provider: EfficiencyProvider;
+  recommended: Record<string, unknown>;
+};
+export type EfficiencyProvider = "claude" | "codex" | "gemini";
+export type EfficiencyReport = {
+  changes: Array<EfficiencyChange>;
+  dry_run: boolean;
+};
+export type EfficiencyRestored = {
+  backup_id: string;
+  pre_rollback_backup_id: string;
+  provider: EfficiencyProvider;
+};
+export type EfficiencyRollback = {
+  backup_id?: string | null;
+  provider: EfficiencyProvider;
+};
+export type EfficiencyStatus = {
+  providers: Array<EfficiencyInspection>;
+  rtk_available: boolean;
+};
+export type Finding = {
+  client: string;
+  event: string;
+  field: string;
+  file: string;
+  group?: string | null;
+  issue: Issue;
+  path: string;
+  repair_target?: string | null;
+  scope: Scope;
+};
+export type Health = "healthy" | "degraded" | "broken";
+export type HealthReport = {
+  advisories: Array<Finding>;
+  canonical_hooks_dir: string;
+  canonical_hooks_dir_exists: boolean;
+  clients: Array<ClientHealth>;
+  commands_checked: number;
+  findings: Array<Finding>;
+  ok: boolean;
+  schema_version: number;
+  skill_dir: string;
+  status: Health;
+};
+export type HookRepairRequest = {
+  apply?: boolean;
+};
+export type Issue = "ephemeral_worktree" | "outside_canonical" | "missing";
+export type LoginRequest = {
+  password: string;
+  stay_logged_in?: boolean;
+  username: string;
+};
+export type PaceModel = {
+  burn_mode: boolean;
+  model: string;
+  provider: string;
+  tier: string;
 };
 export type PairingApproveRequest = {
   grant_id: string;
@@ -63,3 +179,112 @@ export type PairingSessions = {
   pending: Array<PairingGrant>;
   sessions: Array<PairingSession>;
 };
+export type Provider = {
+  auth_mode?: string | null;
+  display_name?: string | null;
+  enabled?: boolean | null;
+  [key: string]: unknown;
+};
+export type ProviderAuth = {
+  auth_method?: string | null;
+  auth_ready: boolean;
+  authenticated?: boolean | null;
+  enabled: boolean;
+  endpoint?: string | null;
+  installed?: boolean | null;
+  status: string;
+};
+export type ProviderAuthResponse = {
+  ok: boolean;
+  providers: Record<string, ProviderAuth>;
+  schema_version: number;
+};
+export type ProviderPacingMode = "auto" | "normal" | "catch_up" | "slow" | "burn" | "hold" | "never_hold" | "never_hold_slow";
+export type ProviderPacingRequest = {
+  mode: ProviderPacingMode;
+  provider_id: string;
+};
+export type ProviderPacingResponse = {
+  provider_pacing_modes: Record<string, string>;
+};
+export type ProviderRegistry = {
+  anthropic?: Provider | null;
+  antigravity?: Provider | null;
+  claude?: Provider | null;
+  codex?: Provider | null;
+  gemini?: Provider | null;
+  openai?: Provider | null;
+  [key: string]: unknown;
+};
+export type ProviderSettings = {
+  always_active?: boolean | null;
+  burn_mode?: boolean | null;
+  daily_cu_cap?: number | null;
+  step_down_enabled?: boolean | null;
+};
+export type ProvidersResponse = {
+  providers: ProviderRegistry;
+  schema_version: number;
+};
+export type RepairChange = {
+  client: string;
+  event: string;
+  field: string;
+  file: string;
+  from: string;
+  group?: string | null;
+  to: string;
+};
+export type RepairError = {
+  error: string;
+  file: string;
+};
+export type RepairReport = {
+  applied: boolean;
+  backups: Array<string>;
+  changes: Array<RepairChange>;
+  errors: Array<RepairError>;
+  files_changed: number;
+  health: HealthReport;
+  unrepairable: Array<Unrepairable>;
+};
+export type Scope = "host" | "t3_provider";
+export type SessionResponse = {
+  authenticated: boolean;
+};
+export type Unrepairable = {
+  client: string;
+  event: string;
+  field: string;
+  file: string;
+  group?: string | null;
+  issues: Array<Issue>;
+  path: string;
+  reason: string;
+};
+
+type Request<M, P, T> = (method: M, path: P) => Promise<T>;
+export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES) {
+  return {
+    async getDoctor<T>(request: Request<"GET", typeof V1_ROUTES.getDoctor, T>) {
+      return request("GET", V1_ROUTES.getDoctor); },
+    async getHooksHealth<T>(request: Request<"GET", typeof V1_ROUTES.getHooksHealth, T>) {
+      return request("GET", V1_ROUTES.getHooksHealth); },
+    async postHooksRepair<T>(request: Request<"POST", typeof V1_ROUTES.postHooksRepair, T>) {
+      return request("POST", V1_ROUTES.postHooksRepair); },
+    async postPairingApprove<T>(request: Request<"POST", typeof V1_ROUTES.postPairingApprove, T>) {
+      return request("POST", V1_ROUTES.postPairingApprove); },
+    async postPairingBegin<T>(request: Request<"POST", typeof V1_ROUTES.postPairingBegin, T>) {
+      return request("POST", V1_ROUTES.postPairingBegin); },
+    async postPairingDisconnect<T>(request: Request<"POST", typeof V1_ROUTES.postPairingDisconnect, T>) {
+      return request("POST", V1_ROUTES.postPairingDisconnect); },
+    async getPairingSessions<T>(request: Request<"GET", typeof V1_ROUTES.getPairingSessions, T>) {
+      return request("GET", V1_ROUTES.getPairingSessions); },
+    async postTokenEfficiencyApply<T>(request: Request<"POST", typeof V1_ROUTES.postTokenEfficiencyApply, T>) {
+      return request("POST", V1_ROUTES.postTokenEfficiencyApply); },
+    async postTokenEfficiencyRollback<T>(request: Request<"POST", typeof V1_ROUTES.postTokenEfficiencyRollback, T>) {
+      return request("POST", V1_ROUTES.postTokenEfficiencyRollback); },
+    async getTokenEfficiencyStatus<T>(request: Request<"GET", typeof V1_ROUTES.getTokenEfficiencyStatus, T>) {
+      return request("GET", V1_ROUTES.getTokenEfficiencyStatus); },
+  };
+}

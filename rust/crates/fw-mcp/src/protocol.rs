@@ -12,7 +12,7 @@ use crate::strict_json::{
 use crate::tool_exposure::{SearchableTool, ToolExposure, ToolExposureMode, TOOL_SEARCH};
 use crate::tool_profile::ToolProfile;
 use crate::tools::{
-    call_tool_with_context, collab_tools, lesson_tools, list_tools_with_context,
+    call_tool_with_context, collab_tools, lesson_tools, list_tools_with_context, message_tools,
 };
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
@@ -362,6 +362,16 @@ impl McpServer {
                         if opts.omit_empty_metadata && compact_call && !explicit_fields {
                             omit_empty_metadata(tool_name, &mut payload);
                         }
+                        let mut is_error = output.is_error;
+                        if tool_name == "message_poll" && !is_error {
+                            // The frame carries both structured JSON and an escaped text copy.
+                            let framing = tool_result(id_val.clone(), "", Value::Null, false)
+                                .to_string().len() + 1;
+                            let frame_budget = self.config.max_output_bytes.saturating_sub(framing) / 3;
+                            let budget = opts.max_tool_text_bytes.min(frame_budget);
+                            let since = args_map.get("since").and_then(Value::as_u64).unwrap_or(0);
+                            is_error = !message_tools::fit_poll_page(&mut payload, since, budget);
+                        }
                         let Ok(text) = encode_compact_string(&payload) else {
                             return Some(jsonrpc_error(id_val, ERR_INTERNAL, "internal error"));
                         };
@@ -377,14 +387,7 @@ impl McpServer {
                             } else {
                                 bound_tool_answer(payload, text, opts.max_tool_text_bytes)
                             };
-                        Some(jsonrpc_result(
-                            id_val,
-                            json!({
-                                "content": [{ "type": "text", "text": text }],
-                                "structuredContent": structured,
-                                "isError": output.is_error
-                            }),
-                        ))
+                        Some(tool_result(id_val, &text, structured, is_error))
                     }
                     Err(bad) => Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, &bad.0)),
                 }
@@ -527,6 +530,17 @@ pub fn jsonrpc_result(id: Value, result: Value) -> Value {
         "id": id,
         "result": result
     })
+}
+
+fn tool_result(id: Value, text: &str, structured: Value, is_error: bool) -> Value {
+    jsonrpc_result(
+        id,
+        json!({
+            "content": [{ "type": "text", "text": text }],
+            "structuredContent": structured,
+            "isError": is_error
+        }),
+    )
 }
 
 fn write_safe_frame<W: Write>(

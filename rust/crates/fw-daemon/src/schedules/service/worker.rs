@@ -6,7 +6,9 @@ use std::{
     io,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
+    time::Duration,
 };
 
 /// Only the primary exposes the background-ticking scheduler worker.
@@ -102,6 +104,23 @@ impl ScheduleAccess {
 }
 
 impl ScheduleService {
+    /// Block until a manual run is queued, `stop` is set, or `timeout` passes.
+    fn wait_for_work(&self, timeout: Duration, stop: &AtomicBool) {
+        // A yield can race a manual enqueue. Keep the queue intact without spinning.
+        let fenced = self.check_lease().is_err();
+        let pending = self.lock_pending();
+        let _ = self.wake.wait_timeout_while(pending, timeout, |pending| {
+            (fenced || pending.is_empty()) && !stop.load(Ordering::Relaxed)
+        });
+    }
+
+    /// Wake a waiting scheduler thread. Taking the backlog lock first closes the
+    /// gap between the waiter's check and its wait, so a stop is never missed.
+    fn wake_waiter(&self) {
+        let _pending = self.lock_pending();
+        self.wake.notify_all();
+    }
+
     /// Block until a manual run is queued, a deferred manual retry/commit is
     /// due, or `stop` is set. Idle queues wait indefinitely with zero polling.
     fn wait_for_manual_work(&self, stop: &AtomicBool) {

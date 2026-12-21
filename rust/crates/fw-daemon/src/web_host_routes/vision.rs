@@ -24,7 +24,7 @@ pub(crate) fn vision_error_response(err: &PromptError) -> Response {
 }
 
 pub(crate) fn is_vision_provider(provider: &str) -> bool {
-    matches!(provider, "claude" | "codex" | "gemini" | "antigravity")
+    matches!(provider, "claude" | "codex" | "gemini" | "antigravity" | "agy")
         || fw_core::providers::codex_api_id(provider).is_some()
 }
 

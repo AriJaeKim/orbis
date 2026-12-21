@@ -10,6 +10,8 @@ use child_links::{ThreadEntry, ThreadPage, child_links};
 mod delegate_tests;
 
 mod thread_summary;
+mod bookmark;
+mod profile;
 
 #[cfg(test)]
 mod receipt_tests;
@@ -109,6 +111,15 @@ pub(super) fn respond_session(
                 Err(err) => map_service_error(err.into()),
             }
         }
+        (Resource::ThreadProfile(id), "GET" | "HEAD" | "PATCH")
+        | (Resource::ThreadHealth(id), "GET" | "HEAD") => {
+            profile::respond(svc, id, head, matches!(res, Resource::ThreadHealth(_)), now)
+        }
+        (Resource::ThreadBookmark(id), "GET" | "HEAD" | "POST") => {
+            bookmark::respond_bookmark(svc, id, head, now)
+        }
+        (Resource::ThreadLifecycle(id), "POST") => profile::evaluate(svc, id, head),
+        (Resource::ThreadRestore(id), "POST") => bookmark::respond_restore(svc, id, head, now),
         (Resource::ThreadClear(id), "POST") => {
             if validate_id(id).is_err() {
                 return error(400, "invalid_id");
@@ -176,42 +187,25 @@ pub(super) fn respond_session(
             {
                 return error(400, "reserved_thread_id");
             }
-            match svc.create_thread_with_initial_message(
+            let pending_title = input.title.is_none();
+            match svc.create_chat(
                 NewThread {
                     id: input.id,
-                    title: input.title,
+                    title: input.title.unwrap_or_else(|| {
+                        crate::text_generation_prompts::placeholder_thread_title("Orbis", 0)
+                    }),
                     provider: input.provider,
                     model: input.model,
                     project_id: input.project_id,
                 },
                 input.initial_message.as_deref(),
+                pending_title,
                 now,
             ) {
                 Ok(thread) => json_response(
                     201,
                     &json!({"schema_version": SCHEMA_VERSION, "thread": thread}),
                 ),
-                Err(e) => map_service_error(e),
-            }
-        }
-        (Resource::LegacyThreadDetail, "GET" | "HEAD") => {
-            let id = match legacy_thread_id_query(head.query) {
-                Ok(id) => id,
-                Err(code) => return error(400, code),
-            };
-            if validate_id(&id).is_err() {
-                return error(400, "invalid_id");
-            }
-            match svc.get_thread(&id) {
-                Ok(thread) => {
-                    let mut body = json!({
-                        "schema_version": SCHEMA_VERSION,
-                        "ok": true,
-                        "thread": thread,
-                    });
-                    attach_parent_delegates(&mut body, svc, &id, "subagents", 40);
-                    json_response(200, &body)
-                }
                 Err(e) => map_service_error(e),
             }
         }
@@ -266,7 +260,11 @@ pub(super) fn respond_session(
                                     let content: String = text.chars().take(768).collect();
                                     let truncated = content.len() < text.len();
                                     msg["content"] = json!(content);
-                                    msg.as_object_mut().unwrap().remove("metadata");
+                                    if let Some(metadata) = msg.as_object_mut().unwrap().remove("metadata")
+                                        && let Some(ids) = metadata["upload_ids"].as_array()
+                                    {
+                                        msg["metadata"] = json!({"upload_ids": ids});
+                                    }
                                     body["preview"] = json!(true);
                                     body["content_truncated"] = json!(truncated);
                                 }
@@ -339,6 +337,9 @@ pub(super) fn respond_session(
                             "thread": {
                                 "id": thread.id,
                                 "title": thread.title,
+                                "provider": thread.provider,
+                                "model": thread.model,
+                                "permission_ceiling": thread.permission_ceiling,
                                 "pinned": thread.pinned,
                                 "settled": thread.settled,
                                 "starred": thread.starred,

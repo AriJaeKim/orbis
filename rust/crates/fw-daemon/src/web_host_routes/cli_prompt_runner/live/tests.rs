@@ -11,6 +11,7 @@ fn request() -> ResolvedPromptRequest {
         attachments: vec![],
         project: None,
         permission_mode: None,
+        agy_mode: Default::default(),
     }
 }
 
@@ -69,7 +70,7 @@ fn app_server_steers_a_started_turn_without_replaying_it_in_the_reply() {
             &store,
             Instant::now(),
             &mut || handed += 1,
-            None,
+            generated_media::Outputs::new("codex", None, None),
             tx,
             incoming,
         )
@@ -120,6 +121,7 @@ fn failed_steered_turn_does_not_replay_the_original_prompt() {
     let cfg = WebHostConfig::new();
     let scope = Scope::enter(Some(&cfg), None, req.prompt_id.clone());
     let context = AutoFallbackContext {
+        restore: None,
         status: json!({}),
         providers: json!({}),
         policy: AutoRoutePolicy::from_stores(None, None, "summarize this", &[], now),
@@ -254,7 +256,7 @@ fn turn_start_write_failure_or_negative_response_preserves_prepared_input() {
             &mut || {
                 reservation.take().unwrap().commit();
             },
-            None,
+            generated_media::Outputs::new("codex", None, None),
             tx,
             incoming,
         );
@@ -293,7 +295,7 @@ fn full_writer_after_start_restores_unsent_steer_and_leaves_the_rest_in_order() 
         &PromptTraceStore::new(),
         Instant::now(),
         &mut || handed += 1,
-        None,
+        generated_media::Outputs::new("codex", None, None),
         tx,
         incoming,
     );
@@ -353,7 +355,7 @@ fn rejection_allows_later_steers_and_completion_settles_only_the_pending_one() {
                 &store,
                 Instant::now(),
                 &mut || handed += 1,
-                None,
+                generated_media::Outputs::new("codex", None, None),
                 tx,
                 incoming,
             )

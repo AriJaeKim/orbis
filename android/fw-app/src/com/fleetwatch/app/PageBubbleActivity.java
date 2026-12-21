@@ -51,8 +51,10 @@ public final class PageBubbleActivity extends Activity {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView web, WebResourceRequest request) {
                 String url = request.getUrl().toString();
-                boolean allowed = request.isForMainFrame() ? BubblePage.isDocument(server, url)
-                        : ApkUpdateVerifier.isSameOrigin(server, url);
+                boolean allowed = request.isForMainFrame()
+                        ? BubblePage.isDocument(server, url)
+                        : (ApkUpdateVerifier.isSameOrigin(server, url)
+                                || BubblePage.isAllowedSubresource(server, url));
                 if (allowed && transportAllowed(url)) return null;
                 return new WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", Collections.emptyMap(),
                         new ByteArrayInputStream(new byte[0]));
@@ -83,11 +85,21 @@ public final class PageBubbleActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        if (view != null) view.onResume();
+    }
+
+    @Override
+    protected void onStop() {
+        if (view != null) view.onPause();
+        super.onStop();
+    }
+
+    @Override
     protected void onDestroy() {
-        if (view != null) {
-            setContentView(new android.view.View(this));
-            view.destroy();
-        }
+        WebViewLifecycle.destroy(view);
+        view = null;
         super.onDestroy();
     }
 }

@@ -20,6 +20,7 @@ use std::{
 };
 
 mod thread_search;
+use super::cancel::{Cancel, cancelled};
 
 const SCORE_FALLBACK_PROBE: f64 = 1.0;
 
@@ -35,6 +36,7 @@ const STOP_WORDS: &[&str] = &[
 pub struct CompositeLocalRagRetriever {
     thread_state_dir: Option<PathBuf>,
     store: Arc<std::sync::OnceLock<ThreadStore>>,
+    snippets: Arc<thread_search::Snippets>,
     rag_backend: Option<Arc<dyn RagBackend>>,
     vectors: Option<Arc<dyn RagVectorProvider>>,
     thread_workers: Arc<AtomicUsize>,
@@ -62,6 +64,7 @@ impl CompositeLocalRagRetriever {
         Self {
             thread_state_dir: None,
             store: Default::default(),
+            snippets: Default::default(),
             rag_backend: None,
             vectors: None,
             thread_workers: Default::default(),
@@ -76,6 +79,7 @@ impl CompositeLocalRagRetriever {
     #[must_use]
     pub fn with_thread_state_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.thread_state_dir = Some(dir.into());
+        self.snippets = Default::default();
         self.store = Default::default();
         self
     }
@@ -116,6 +120,9 @@ impl CompositeLocalRagRetriever {
         max_hits: usize,
         metadata_only: bool,
     ) -> Result<Option<Vec<RagHitItem>>, StoreError> {
+        if cancelled() {
+            return Ok(None);
+        }
         let Some(dir) = self.thread_state_dir.as_deref() else {
             return Ok(None);
         };
@@ -123,17 +130,24 @@ impl CompositeLocalRagRetriever {
             store
         } else {
             let opened = ThreadStore::open(dir)?;
+            opened.enable_search_cache();
             self.store.get_or_init(|| opened)
         };
         let scope = project.map(str::trim).filter(|p| !p.is_empty());
         // Filter thread scope from lightweight metadata before loading any `.jsonl` message logs.
+        let mut key = blake3::Hasher::new();
+        serde_json::to_writer(&mut key, &(query, project, max_hits, metadata_only))
+            .map_err(std::io::Error::other)?;
         let metadata = store.list_metadata()?;
         let mut threads = Vec::new();
         for meta in metadata {
+            if cancelled() {
+                return Ok(None);
+            }
             if meta.project_id.as_deref() != scope {
                 continue;
             }
-            match store.get_thread(&meta.id) {
+            match store.search_record(&meta.id, &mut key) {
                 Ok(thread) if thread.project_id.as_deref() == scope => threads.push(thread),
                 Ok(_) | Err(StoreError::NotFound(_)) => continue,
                 Err(err) => return Err(err),
@@ -145,6 +159,14 @@ impl CompositeLocalRagRetriever {
         } else {
             store.latest_delegates(MAX_THREAD_RAG_DELEGATES)?
         };
+        if cancelled() {
+            return Ok(None);
+        }
+        serde_json::to_writer(&mut key, &delegates).map_err(std::io::Error::other)?;
+        let key = key.finalize();
+        if let Some(hits) = self.snippets.get(key) {
+            return Ok(Some(hits));
+        }
         let req = ThreadRagQuery {
             source: None,
             query: query.to_owned(),
@@ -157,7 +179,7 @@ impl CompositeLocalRagRetriever {
         let Ok(res) = search_records(&threads, &delegates, &req) else {
             return Ok(None);
         };
-        let hits = res
+        let hits: Vec<_> = res
             .hits
             .into_iter()
             .map(|h| {
@@ -175,6 +197,7 @@ impl CompositeLocalRagRetriever {
                 }
             })
             .collect();
+        self.snippets.insert(key, &hits);
         Ok(Some(hits))
     }
 
@@ -423,16 +446,16 @@ impl RagRetriever for CompositeLocalRagRetriever {
 
 // An uncooperative third-party provider may outlive its receiver. Charge
 // admission until the actual worker exits, including panic and spawn failure.
-const MAX_VECTOR_WORKERS: usize = 8;
-struct WorkerSlot(Arc<AtomicUsize>);
+const MAX_WORKERS_PER_STAGE: usize = 8;
+pub(super) struct WorkerSlot(Arc<AtomicUsize>);
 
 impl WorkerSlot {
-    fn acquire(active: &Arc<AtomicUsize>) -> Result<Self, VectorFallbackReason> {
+    pub(super) fn acquire(active: &Arc<AtomicUsize>) -> Result<Self, VectorFallbackReason> {
         use std::sync::atomic::Ordering::Relaxed;
         #[allow(deprecated)] // try_update is newer than the daemon's Rust 1.89 minimum.
         active
             .fetch_update(Relaxed, Relaxed, |n| {
-                (n < MAX_VECTOR_WORKERS).then_some(n + 1)
+                (n < MAX_WORKERS_PER_STAGE).then_some(n + 1)
             })
             .map(|_| Self(Arc::clone(active)))
             .map_err(|_| VectorFallbackReason::WorkerSaturated)
@@ -454,7 +477,7 @@ fn run_vector_stage(
     top_k: usize,
     budget: Duration,
 ) -> VectorSearch {
-    if budget.is_zero() {
+    if budget.is_zero() || cancelled() {
         return VectorSearch::Fallback(VectorFallbackReason::StageTimeout);
     }
     let deadline = Instant::now() + budget;
@@ -465,10 +488,16 @@ fn run_vector_stage(
     let (tx, rx) = mpsc::channel();
     let provider = Arc::clone(provider);
     let (query, project) = (query.to_owned(), project.map(str::to_owned));
+    let cancel = Cancel::default();
+    let install = cancel.worker();
     let spawned = thread::Builder::new()
         .name(RAG_STAGE_WORKER_THREAD_NAME.to_owned())
         .spawn(move || {
             let _slot = slot;
+            install();
+            if cancelled() {
+                return;
+            }
             let result =
                 provider.search_until(&query, project.as_deref(), metadata_only, top_k, deadline);
             let _ = tx.send(result);
@@ -480,6 +509,7 @@ fn run_vector_stage(
         Ok(result) if Instant::now() < deadline => result,
         Ok(_) => VectorSearch::Fallback(VectorFallbackReason::StageTimeout),
         Err(mpsc::RecvTimeoutError::Timeout) => {
+            cancel.signal();
             VectorSearch::Fallback(VectorFallbackReason::StageTimeout)
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -720,14 +750,23 @@ mod tests {
         let hits = query("alpha", false);
         assert!(!hits.is_empty());
         assert!(hits.iter().all(|h| h.path_or_id == "thread:alpha"));
+        let store_cache = retriever.store.get().unwrap();
+        let parsed = store_cache.search_parse_count();
         assert_eq!(hits, query("alpha", false));
+        assert_eq!(store_cache.search_parse_count(), parsed);
         assert!(!query("alpha", true)[0].snippet.contains("turboprobe"));
         let path = store.threads_dir().join("alpha.messages.jsonl");
         let bytes = std::fs::read_to_string(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
         std::fs::write(&path, bytes.replace("turboprobe", "otherprobe")).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(modified).unwrap();
         assert!(query("alpha", false).is_empty());
         store.delete_thread("bravo").unwrap();
         assert!(query("bravo", false).is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+#[cfg(test)]
+#[path = "local/hotpath_tests.rs"]
+mod hotpath;

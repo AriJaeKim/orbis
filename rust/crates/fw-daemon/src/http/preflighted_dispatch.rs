@@ -124,7 +124,7 @@ pub(super) fn respond_preflighted(
         res,
         Resource::Pacing | Resource::DashboardSnapshot | Resource::DispatchEvaluate | Resource::DispatchT3
     ) || (res == Resource::Delegates && head.method == "POST")
-        || (res == Resource::Peers && matches!(head.query, Some("scope=local" | "scope=delegate" | "scope=handoff")));
+        || (res == Resource::Peers && matches!(head.query, Some("scope=local" | "scope=delegate" | "scope=schedule" | "scope=handoff")));
     let preview_pacing = demo && matches!(res, Resource::Pacing | Resource::DashboardSnapshot);
     let snap = if needs_pacing && !preview_pacing && let Some(store) = toggles {
         let state = match store.load() {
@@ -151,7 +151,7 @@ pub(super) fn respond_preflighted(
     };
     if let Some(response) = prompt_routes::respond(
         res, head, snap, web_host, sessions, token, custom_providers, rw, live_services,
-        auto_policy, provider_eval, ad_hoc, feature_requests, now,
+        auto_policy, provider_eval, ad_hoc, feature_requests, now, workload_balancer, resource_telemetry,
     ) {
         return response;
     }
@@ -182,6 +182,17 @@ pub(super) fn respond_preflighted(
             live_services.and_then(|s| s.fw_dir.as_deref()),
         );
     }
+    if matches!(res, Resource::EfficiencyStatus | Resource::EfficiencyApply
+        | Resource::EfficiencyRollback)
+    {
+        let home = crate::live_routes::default_home_dir();
+        return token_efficiency::respond(res, head.query, head.body, home.as_deref());
+    }
+    if matches!(res, Resource::HooksHealth | Resource::HooksRepair) {
+        let skill = live_services.and_then(|s| s.fw_dir.as_deref()).or(rw.map(|r| r.skill_dir.as_path()));
+        let hosts = crate::web_host_routes::HookHosts::from_env();
+        return crate::web_host_routes::respond_hooks_health(head.method, head.query, head.body, skill, &hosts);
+    }
     if res == Resource::HooksCustom {
         return respond_hooks_custom(head.method, head.query, head.body, effective_daemon_dir);
     }
@@ -196,6 +207,12 @@ pub(super) fn respond_preflighted(
     }
     if let Some(action) = res.local_llm_action() {
         return respond_local_llm(action, head, web_host, live_services, token);
+    }
+    if matches!(res, Resource::Attachments | Resource::Transcribe | Resource::DeviceScreenshot(_) | Resource::PreviewScreenshot)
+        && let Some(dir) = web_host.and_then(|web| web.uploads_dir.as_deref())
+        && let Some(svc) = sessions
+    {
+        crate::web_host_routes::expire_uploads(dir, &svc.thread_store(), &[]);
     }
     if let Some(response) = interaction_routes::respond(
         res, head, web_host, effective_daemon_dir, preview_sessions, clarify_backend, now,
@@ -354,12 +371,21 @@ pub(super) fn respond_preflighted(
     {
         return error(503, "endpoint_unavailable");
     }
+    if matches!(res, Resource::Messages | Resource::MessageAck(_)) {
+        return misc_routes::respond_messages(
+            res, head, sessions, token, live_services, web_host, now,
+        );
+    }
     if matches!(
         res,
         Resource::Threads
             | Resource::Thread(_)
             | Resource::ThreadTail(_)
-            | Resource::LegacyThreadDetail
+            | Resource::ThreadHealth(_)
+            | Resource::ThreadProfile(_)
+            | Resource::ThreadBookmark(_)
+            | Resource::ThreadLifecycle(_)
+            | Resource::ThreadRestore(_)
             | Resource::ThreadMessages(_)
             | Resource::ThreadHandoff(_)
             | Resource::ImportHandoff
@@ -421,14 +447,22 @@ pub(super) fn respond_preflighted(
             _ => Target::Threads,
         };
         let uploads = web_host.and_then(|cfg| cfg.uploads_dir.as_deref());
-        return thread_ownership::bridge(sessions, head, target, live_services, || crate::t3_chat::respond(crate::t3_chat::deliver, head, target, live_services, uploads, |source| {
+        let export = |source: &str| {
             validate_id(source).map_err(|_| error(400, "invalid_id"))?;
             let svc = sessions.ok_or_else(|| error(503, "sessions_unavailable"))?;
-            svc.get_thread(source).and_then(|thread| {
+            let thread = svc.get_thread(source).map_err(map_service_error)?;
+            crate::t3_chat::project_export(&thread, || {
                 crate::portable_handoff::Export::default()
-                    .build(&thread, &svc.context_policy()?).map_err(Into::into)
-            }).map_err(map_service_error)
-        }));
+                    .build(&thread, &svc.context_policy().map_err(map_service_error)?)
+                    .map_err(|err| map_service_error(err.into()))
+            })
+        };
+        return thread_ownership::bridge(sessions, head, target, live_services, || {
+            let profiles = sessions.map(|svc| svc.thread_store());
+            crate::t3_chat::respond(
+                crate::t3_chat::deliver, head, target, live_services, uploads, profiles.as_deref(), export,
+            )
+        });
     }
     if res == Resource::IntegrationStatus {
         if head.query.is_some_and(|q| !q.is_empty()) {

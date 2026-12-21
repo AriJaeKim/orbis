@@ -1,7 +1,7 @@
 use super::{Response, error};
 use crate::{
     auto_policy::{AutoDelegateMode, AutoPolicy},
-    auto_router::{AutoDelegatePeer, AutoDelegateResources, evaluate_delegate_resources},
+    auto_router::{AutoDelegatePeer, AutoDelegateResources, evaluate_placement_resources},
     live_routes::*,
     runner::SessionService,
     web_host_routes::PromptExecutor,
@@ -117,6 +117,18 @@ pub(super) fn admit(
     now: DateTime<Utc>,
     read_only: bool,
 ) -> Result<(LiveServices, f64), Response> {
+    admit_placement(policy, classification, svc, live, now, read_only, false)
+}
+
+pub(super) fn admit_placement(
+    policy: &AutoPolicy,
+    classification: &crate::auto_policy::ClassifyPromptResponse,
+    svc: &SessionService,
+    live: Option<&LiveServices>,
+    now: DateTime<Utc>,
+    read_only: bool,
+    portable: bool,
+) -> Result<(LiveServices, f64), Response> {
     let mut services = live.cloned().unwrap_or_default();
     let hw = services
         .hardware_prober
@@ -134,18 +146,21 @@ pub(super) fn admit(
         _ => Vec::new(),
     };
     let observed: Vec<_> = peers.iter().map(AutoDelegatePeer::from).collect();
-    let decision = evaluate_delegate_resources(
+    let peers_only = portable && read_only && policy.auto_delegate_mode == AutoDelegateMode::FullFleet
+        && resources.ram_pct.is_some_and(|ram| ram >= policy.resource_guards.max_ram_pct);
+    let decision = evaluate_placement_resources(
         policy,
         &resources,
         classification,
         &observed,
         read_only,
+        peers_only,
     );
     if !decision.allow_delegate {
         return Err(error(503, &decision.reason));
     }
     // A daemon without a loopback executor cannot launch local inference.
-    if let Some(exec) = &svc.loopback_executor {
+    if !peers_only && let Some(exec) = &svc.loopback_executor {
         let slots = exec
             .provider_slot_snapshot()
             .ok_or_else(|| error(503, "local_requests_unavailable"))?;

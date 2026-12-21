@@ -105,6 +105,8 @@ impl LoopbackServer {
                 let response = parse_head(&raw).map(|head| {
                     let mut response = if let Some(id) = head.path.strip_prefix("/v1/delegates/") {
                         peers::remote_result(&balancer, id)
+                    } else if peers::local_transfer(&head) {
+                        peers::transfer(&head, &balancer, live.as_ref())
                     } else {
                         peers::change(head.body, &balancer).unwrap_or_else(|err| err)
                     };
@@ -127,76 +129,55 @@ impl LoopbackServer {
         &self,
         stream: &mut crate::tls::HttpStream,
         conn_slot: ActiveSlotGuard,
-        endpoint: crate::workload_balancer::PeerEndpoint,
-        id: String,
-        input: CreateDelegateBody,
-        mut pending: PendingPeer,
+        job: peer_dispatch::Job,
+        sessions: Option<Arc<SessionService>>,
+        snap: &Snapshot,
+        caller: Option<String>,
     ) {
         let Some(slot) =
             try_acquire_slot(&self.active_peer_dispatches, MAX_CONCURRENT_PEER_DISPATCHES)
         else {
-            drop(pending);
+            drop(job);
             write_response(stream, error(429, "peer_dispatch_busy"));
             return;
         };
         let Some(balancer) = self.workload_balancer.clone() else {
-            drop(pending);
+            drop(job);
             write_response(stream, error(503, "balance_unavailable"));
             return;
         };
         let Ok(mut reply_stream) = stream.try_clone() else {
-            drop(pending);
+            drop(job);
             write_response(stream, error(503, "peer_dispatch_unavailable"));
             return;
         };
         let Some(store) = self.toggles.clone() else {
-            drop(pending);
+            drop(job);
             write_response(stream, error(503, "tls_policy_unavailable"));
             return;
         };
-        let node = endpoint.name.clone();
-        let routing = input.routing.clone();
+        let status = snap.status.clone();
+        let providers = snap.providers.clone();
+        let policy = self.auto_policy.clone();
+        let telemetry = self.resource_telemetry.clone();
+        let events = self.events.clone();
         let live = self.live_services.clone();
         let worker = std::thread::Builder::new()
             .name("fw-peer-dispatch".into())
             .spawn(move || {
                 let _conn_slot = conn_slot;
                 let _slot = slot;
-                let mut ticket = pending.lookup.take();
-                let lookup_only = ticket.is_some();
-                let response = if lookup_only {
-                    crate::tailnet_dispatch::lookup(&store, &endpoint, &id, &input.parent_thread_id)
-                } else {
-                    let parent=input.parent_thread_id.clone();
-                    let input=match peer_export::Export::checked(input) {
-                        Ok(input)=>input,
-                        Err(response)=>{write_response(&mut reply_stream,response);return;}
+                let response = job.dispatch(&balancer, &store, false, |input, route| {
+                    let svc = sessions.as_deref().ok_or_else(|| error(503, "sessions_unavailable"))?;
+                    let balance = BalanceContext {
+                        balancer: Some(&balancer), live: live.as_ref(), authenticated: true,
+                        telemetry: telemetry.as_deref(), caller_run_id: caller.as_deref(), ..Default::default()
                     };
-                    crate::tailnet_dispatch::dispatch(&store, &endpoint, &id, &parent, &input, || {
-                        let claim = pending.claim.as_ref().ok_or_else(|| error(503, "missing_peer_claim"))?;
-                        claim.bind_peer(&node, endpoint.config.port, routing.clone())
-                            .map_err(|_| error(503, "execution_journal_unavailable"))?;
-                        balancer.check_remote_claim(&id, Some(&node), Utc::now())?;
-                        ticket = pending.start();
-                        balancer.record_dispatch(&node);
-                        Ok(())
-                    })
-                };
-                drop(pending);
-                let response = crate::workload_balancer::routed_response(response, routing);
-                if response.status == 401 {
-                    balancer.reject_session(&endpoint);
-                }
-                if let Some(ticket) = ticket && !(lookup_only && response.status == 502) {
-                    let result = if response.status == 502 {
-                        ticket.unknown()
-                    } else {
-                        ticket.resolve_peer(response.status)
-                    };
-                    if let Err(err) = result {
-                        eprintln!("peer receipt persistence failed: {err}");
-                    }
-                }
+                    let result = peer_dispatch::local(input, svc, &Snapshot { status: &status, providers: &providers },
+                        &store, policy.as_ref(), balance, route)?;
+                    crate::delegate_events::publish_created(&events, &result);
+                    Ok(result)
+                });
                 if (200..300).contains(&response.status)
                     && let Some(live) = live
                 {

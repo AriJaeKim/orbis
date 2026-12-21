@@ -1,5 +1,6 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
+import { onboardingClient } from "./v1-onboarding";
 import { threadClient } from "./v1-threads";
 export type { V1Queries } from "./v1-threads";
 export const V1_ROUTES = Object.freeze({
@@ -53,6 +54,8 @@ export const V1_ROUTES = Object.freeze({
   postHookModulesToggle: "/v1/hook-modules/toggle",
   getHookTimers: "/v1/hook-timers",
   postHookTimers: "/v1/hook-timers",
+  getHooksHealth: "/v1/hooks/health",
+  postHooksRepair: "/v1/hooks/repair",
   getIntegrationsT3: "/v1/integrations/t3",
   getIntegrationsT3AttachmentsId: "/v1/integrations/t3/attachments/{id}",
   getIntegrationsT3Outputs: "/v1/integrations/t3/outputs",
@@ -76,6 +79,9 @@ export const V1_ROUTES = Object.freeze({
   patchMcpServersId: "/v1/mcp/servers/{id}",
   getMediaLocal: "/v1/media/local",
   getMemoryFiles: "/v1/memory-files",
+  getMessages: "/v1/messages",
+  postMessages: "/v1/messages",
+  postMessagesIdAck: "/v1/messages/{id}/ack",
   getModelsCatalog: "/v1/models/catalog",
   getModelsDrift: "/v1/models/drift",
   patchModelsDriftConfig: "/v1/models/drift/config",
@@ -149,12 +155,23 @@ export const V1_ROUTES = Object.freeze({
   deleteThreadsId: "/v1/threads/{id}",
   getThreadsId: "/v1/threads/{id}",
   patchThreadsId: "/v1/threads/{id}",
+  getThreadsIdBookmark: "/v1/threads/{id}/bookmark",
+  postThreadsIdBookmark: "/v1/threads/{id}/bookmark",
+  postThreadsIdClear: "/v1/threads/{id}/clear",
+  getThreadsIdHealth: "/v1/threads/{id}/health",
   postThreadsIdInterrupt: "/v1/threads/{id}/interrupt",
+  postThreadsIdLifecycleEvaluate: "/v1/threads/{id}/lifecycle/evaluate",
   postThreadsIdMessages: "/v1/threads/{id}/messages",
+  getThreadsIdProfile: "/v1/threads/{id}/profile",
+  patchThreadsIdProfile: "/v1/threads/{id}/profile",
+  postThreadsIdRestore: "/v1/threads/{id}/restore",
   getToggles: "/v1/toggles",
   patchToggles: "/v1/toggles",
   postToggles: "/v1/toggles",
   getTokenEconomics: "/v1/token-economics",
+  postTokenEfficiencyApply: "/v1/token-efficiency/apply",
+  postTokenEfficiencyRollback: "/v1/token-efficiency/rollback",
+  getTokenEfficiencyStatus: "/v1/token-efficiency/status",
   postTranscribe: "/v1/transcribe",
   getTurnsEvents: "/v1/turns/events",
   getTurnsSettlement: "/v1/turns/settlement",
@@ -181,6 +198,7 @@ const bind = (path: string, id: string, project = false): string => {
 };
 export const V1_CLIENT = Object.freeze({
   ...threadClient(V1_ROUTES, bind),
+  ...onboardingClient(V1_ROUTES),
   async getAgentRules<T>(request: Request<"GET", typeof V1_ROUTES.getAgentRules, T>) {
     return request("GET", V1_ROUTES.getAgentRules); },
   async putAgentRules<T>(request: Request<"PUT", typeof V1_ROUTES.putAgentRules, T>) {
@@ -251,8 +269,6 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postDispatchEvaluate); },
   async postDispatchT3<T>(request: Request<"POST", typeof V1_ROUTES.postDispatchT3, T>) {
     return request("POST", V1_ROUTES.postDispatchT3); },
-  async getDoctor<T>(request: Request<"GET", typeof V1_ROUTES.getDoctor, T>) {
-    return request("GET", V1_ROUTES.getDoctor); },
   async getEventsStream<T>(request: Request<"GET", typeof V1_ROUTES.getEventsStream, T>) {
     return request("GET", V1_ROUTES.getEventsStream); },
   async getFeatureRequests<T>(request: Request<"GET", typeof V1_ROUTES.getFeatureRequests, T>) {
@@ -327,14 +343,6 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getModelsRegistry); },
   async getPacing<T>(request: Request<"GET", typeof V1_ROUTES.getPacing, T>) {
     return request("GET", V1_ROUTES.getPacing); },
-  async postPairingApprove<T>(request: Request<"POST", typeof V1_ROUTES.postPairingApprove, T>) {
-    return request("POST", V1_ROUTES.postPairingApprove); },
-  async postPairingBegin<T>(request: Request<"POST", typeof V1_ROUTES.postPairingBegin, T>) {
-    return request("POST", V1_ROUTES.postPairingBegin); },
-  async postPairingDisconnect<T>(request: Request<"POST", typeof V1_ROUTES.postPairingDisconnect, T>) {
-    return request("POST", V1_ROUTES.postPairingDisconnect); },
-  async getPairingSessions<T>(request: Request<"GET", typeof V1_ROUTES.getPairingSessions, T>) {
-    return request("GET", V1_ROUTES.getPairingSessions); },
   async getPeers<T>(request: Request<"GET", typeof V1_ROUTES.getPeers, T>) {
     return request("GET", V1_ROUTES.getPeers); },
   async postPeers<T>(request: Request<"POST", typeof V1_ROUTES.postPeers, T>) {
@@ -447,12 +455,6 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getTeamRoster); },
   async getTelemetryResources<T>(request: Request<"GET", typeof V1_ROUTES.getTelemetryResources, T>) {
     return request("GET", V1_ROUTES.getTelemetryResources); },
-  async postThreads<T>(request: Request<"POST", typeof V1_ROUTES.postThreads, T>) {
-    return request("POST", V1_ROUTES.postThreads); },
-  async deleteThreadsId<T>(request: Request<"DELETE", string, T>, id: string) {
-    return request("DELETE", bind(V1_ROUTES.deleteThreadsId, id)); },
-  async patchThreadsId<T>(request: Request<"PATCH", string, T>, id: string) {
-    return request("PATCH", bind(V1_ROUTES.patchThreadsId, id)); },
   async getToggles<T>(request: Request<"GET", typeof V1_ROUTES.getToggles, T>) {
     return request("GET", V1_ROUTES.getToggles); },
   async patchToggles<T>(request: Request<"PATCH", typeof V1_ROUTES.patchToggles, T>) {

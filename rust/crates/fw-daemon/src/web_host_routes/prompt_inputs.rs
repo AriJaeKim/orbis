@@ -125,6 +125,9 @@ pub(super) fn validate_and_extract_prompt_history(
             _ => continue,
         };
         messages.push(ChatMessage {
+            pinned: false,
+            verified_handoff: false,
+            generated_snapshot: false,
             role,
             content: content.to_owned(),
         });
@@ -284,12 +287,21 @@ pub fn respond_api_prompt_with_stores(
     )
 }
 
+#[cfg(test)]
 pub(super) fn recent_thread_history(thread: &ThreadRecord) -> Vec<Value> {
+    recent_thread_context(thread).0
+}
+
+/// Preserve provenance separately from JSON. Never accept a snapshot flag from the wire.
+/// The worker confirmation guard still needs the complete recent history.
+pub(super) fn recent_thread_context(thread: &ThreadRecord) -> (Vec<Value>, bool) {
     const MAX_HISTORY_BYTES: usize = 12 * 1024;
     const ITEM_ENVELOPE_RESERVE: usize = 128;
     let mut history = Vec::new();
     let mut bytes = 0;
-    for message in thread.post_clear_messages().0.iter().rev() {
+    let (messages, active) = thread.post_clear_messages();
+    let mut generated = false;
+    for (index, message) in messages.iter().enumerate().rev() {
         if !matches!(message.role.as_str(), "user" | "assistant" | "system") {
             continue;
         }
@@ -308,11 +320,12 @@ pub(super) fn recent_thread_history(thread: &ThreadRecord) -> Vec<Value> {
             }
             break;
         }
+        generated = active && index == 0 && message.is_handoff_snapshot();
         bytes += item_len;
         history.push(item);
     }
     history.reverse();
-    history
+    (history, generated)
 }
 
 pub(super) fn append_thread_prompt_message(
@@ -341,7 +354,7 @@ pub(super) fn append_prompt_with_metadata(
 pub(super) fn prompt_message(role: &str, content: &str) -> NewMessage {
     let clean = fw_core::secrets::redact_rule(content);
     let truncated = clean.len() > MAX_MESSAGE_CONTENT_BYTES;
-    let bounded = if role == "assistant" {
+    let bounded = if matches!(role, "assistant" | "user") {
         generated_media::bounded_content(clean)
     } else {
         truncate_utf8_bytes(&clean, MAX_MESSAGE_CONTENT_BYTES).to_owned()
@@ -400,6 +413,39 @@ pub(crate) fn respond_with_delegation(
         now,
         None,
         None,
+        &mut turn,
+    );
+    turn.finish(&response);
+    response
+}
+
+/// Run a prompt turn transferring a caller-held per-thread prompt lock.
+/// Used by background wake drains so pending-wake verification and turn
+/// execution remain atomic under the thread's `.prompt.lock`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn respond_api_prompt_with_lock(
+    query: Option<&str>,
+    body: &[u8],
+    snap: &Snapshot<'_>,
+    config: Option<&WebHostConfig>,
+    auto_policy: Option<&AutoPolicyStore>,
+    provider_eval: Option<&ProviderEvalStore>,
+    now: DateTime<Utc>,
+    prompt_lock: Option<crate::storage::FileLock>,
+) -> Response {
+    let mut turn = PromptTurn { account_watch: true, ..Default::default() };
+    let response = respond_api_prompt_inner(
+        query,
+        body,
+        snap,
+        config,
+        auto_policy,
+        provider_eval,
+        None,
+        None,
+        now,
+        None,
+        prompt_lock,
         &mut turn,
     );
     turn.finish(&response);

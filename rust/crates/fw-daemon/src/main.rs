@@ -102,6 +102,7 @@ struct CliArgs {
     detached: bool,
     staging: bool,
     demo: bool,
+    web: bool,
     port: Option<u16>,
     shared_state: bool,
     config: Option<PathBuf>,
@@ -119,6 +120,7 @@ where
     let mut detached = false;
     let mut staging = false;
     let mut demo = false;
+    let mut web = false;
     let mut port = None;
     let mut shared_state = false;
     let mut config = None;
@@ -155,6 +157,7 @@ where
             "--no-task" => detached = true,
             "--staging" if !staging => staging = true,
             "--demo" if !demo => demo = true,
+            "--web" if !web => web = true,
             "--shared-state" if !shared_state => shared_state = true,
             "--config" if config.is_none() => config = Some(next(&mut args)?.into()),
             "--web-index" if web_index.is_none() => web_index = Some(next(&mut args)?.into()),
@@ -189,7 +192,7 @@ where
         || bundle.is_some() && action != "--apply-update"
         || install.is_some() && !update_action
         || staging && update_action
-        || (port.is_some() || shared_state || demo || config.is_some() || web_index.is_some())
+        || (port.is_some() || shared_state || demo || web || config.is_some() || web_index.is_some())
             && action != "--run"
     {
         return Err(error("option does not apply to this action"));
@@ -202,6 +205,7 @@ where
         detached,
         staging,
         demo,
+        web,
         port,
         shared_state,
         config,
@@ -278,6 +282,7 @@ fn execute() -> io::Result<Value> {
                     staging: cli.staging,
                     shared_state: cli.shared_state,
                     demo: cli.demo,
+                    web: cli.web,
                     port: cli.port,
                     config: cli.config,
                     web_index: cli.web_index,
@@ -407,6 +412,18 @@ mod tests {
         assert_eq!(cli.config, Some("dev.json".into()));
         assert_eq!(cli.web_index, Some("dev.html".into()));
         assert_eq!(cli.port, Some(39281));
+    }
+
+    #[test]
+    fn web_dashboard_is_a_run_only_opt_in() {
+        let cli = parse_args(os_args(&["--run", "--web", "--port", "39180"])).unwrap();
+        assert!(cli.web);
+        assert_eq!(cli.port, Some(39180));
+        assert!(!parse_args(os_args(&["--run"])).unwrap().web);
+        for action in ["--status", "--start", "--stop"] {
+            assert!(parse_args(os_args(&[action, "--web"])).is_err());
+        }
+        assert!(parse_args(os_args(&["--run", "--web", "--web"])).is_err());
     }
 
     #[test]

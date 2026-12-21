@@ -151,7 +151,12 @@ class StoreRegistry(unittest.TestCase):
             ("restart_runs", "sessions/restart-runs/*", "CanonicalJson", "threads::store"),
             ("clear_events", "sessions/clear-events/*", "CanonicalJson", "threads::store"),
             ("context_policy", "sessions/context-policy.json", "CanonicalJson", "threads::store"),
+            ("thread_bookmarks", "sessions/bookmarks/*", "CanonicalJson", "threads::bookmark"),
+            ("thread_profiles", "sessions/profiles/*", "CanonicalJson", "threads::profile"),
+            ("thread_messages", "thread-messages.json", "CanonicalJson", "wake_inbox::durable"),
             ("t3_appointment_intent", "t3-appointment.pending.json", "LockOrLog", "http::thread_ownership"),
+            ("t3_handoff", "t3-handoff-checkpoints.json", "CanonicalJson", "t3_handoff"),
+            ("t3_handoff_lock", "t3-handoff-checkpoints.lock", "LockOrLog", "t3_handoff"),
             ("t3_thread_links", "t3-thread-links.json", "CanonicalJson", "http::thread_ownership"),
             ("t3_thread_history", "t3-history-*.json", "CanonicalJson", "http::thread_ownership"),
             ("t3_thread_images", "t3-images-*.bin", "StagedMedia", "http::thread_ownership"),
@@ -170,7 +175,12 @@ class StoreRegistry(unittest.TestCase):
             ("steer_queue", "steer_queue.json", "CanonicalJson", "web_host_routes::steer_journal"),
             ("steer_queue_lock", "steer_queue.lock", "LockOrLog", "web_host_routes::steer_journal"),
             # Only created when a provider reserves pending user input.
-            ("steer_reservation", "steer-reservation-<hash>.lock", "LockOrLog", "web_host_routes::steer_journal"),
+            ("steer_reservation", "steer/steer-reservation-<hash>.lock", "LockOrLog", "web_host_routes::steer_journal"),
+            # Created only when a failover group is configured.
+            ("failover_leases", "failover-leases.json", "CanonicalJson", "failover_leases"),
+            ("failover_leases_lock", "failover-leases.json.lock", "LockOrLog", "failover_leases"),
+            # Written on the first outbound remote delegate claim only.
+            ("delegation_placement_claims", "delegation-placement-claims.json", "CanonicalJson", "workload_balancer::claims"),
         ):
             self.assertIn(entry, stores())
             paths.remove(entry[1])

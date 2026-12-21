@@ -101,9 +101,10 @@ struct Live {
 struct Memory {
     pending: Vec<Grant>,
     sessions: Vec<Live>,
+    remembered: Option<(storage::FileStamp, Vec<Remembered>)>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Remembered {
     token_sha256: String,
@@ -218,6 +219,29 @@ fn remembered_expiry(row: &Remembered) -> u64 {
     row.created_at.saturating_add(REMEMBERED_SESSION_TTL_S)
 }
 
+// Stamps are read hints only. Mutations always reload under the sidecar lock.
+fn cached_current(root: &Path, now: u64) -> io::Result<Vec<Remembered>> {
+    let path = store_path(root);
+    storage::verify_parent_no_reparse(&path)?;
+    let Some(stamp) = storage::file_stamp(&path) else {
+        if let Some(state) = memory().get_mut(root) {
+            state.remembered = None;
+        }
+        return load_current(root, now);
+    };
+    if let Some((saved, rows)) = memory().get(root).and_then(|state| state.remembered.as_ref())
+        && *saved == stamp
+    {
+        return Ok(rows.iter().filter(|r| remembered_expiry(r) > now).cloned().collect());
+    }
+    let mut rows = load(root)?;
+    if storage::file_stamp(&path).as_ref() == Some(&stamp) {
+        memory().entry(root.into()).or_default().remembered = Some((stamp, rows.clone()));
+    }
+    rows.retain(|row| remembered_expiry(row) > now);
+    Ok(rows)
+}
+
 /// [`load`] without the connections whose thirty days are over.
 fn load_current(root: &Path, now: u64) -> io::Result<Vec<Remembered>> {
     let mut rows = load(root)?;
@@ -229,7 +253,11 @@ fn load_current(root: &Path, now: u64) -> io::Result<Vec<Remembered>> {
 fn save(root: &Path, remembered: Vec<Remembered>) -> io::Result<()> {
     let file = StoreFile { schema_version: STORE_SCHEMA_VERSION, remembered };
     let bytes = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
-    storage::atomic_private(&store_path(root), &bytes)
+    let path = store_path(root);
+    storage::atomic_private(&path, &bytes)?;
+    memory().entry(root.into()).or_default().remembered =
+        storage::file_stamp(&path).map(|stamp| (stamp, file.remembered));
+    Ok(())
 }
 
 fn decode(hex_digest: &str) -> Option<Digest32> {
@@ -349,7 +377,7 @@ pub fn resolve(root: Option<&Path>, token: &str, now: u64) -> Option<Session> {
             return Some(live_session(live));
         }
     }
-    load_current(root?, now)
+    cached_current(root?, now)
         .ok()?
         .iter()
         .filter_map(remembered_session)
@@ -365,7 +393,7 @@ pub fn sessions(root: Option<&Path>, now: u64) -> io::Result<Vec<Session>> {
         state.sessions.iter().map(live_session).collect()
     };
     if let Some(root) = root {
-        list.extend(load_current(root, now)?.iter().filter_map(remembered_session).map(|(_, session)| session));
+        list.extend(cached_current(root, now)?.iter().filter_map(remembered_session).map(|(_, session)| session));
     }
     Ok(list)
 }

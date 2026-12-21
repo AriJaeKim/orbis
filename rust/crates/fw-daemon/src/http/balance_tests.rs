@@ -96,7 +96,7 @@ fn auto_delegate_admits_local_work_and_stops_at_the_live_job_cap() {
         .unwrap()
         .with_workload_balancer(root.clone());
     server.resource_telemetry =
-        Some(crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(32.0, 17.0));
+        Some(Arc::new(crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(32.0, 17.0)));
     let header = auth(&format!("Bearer {TOKEN}"));
     let send = |raw: &[u8]| balance_request(&server, &svc, raw);
     let mut policy =
@@ -437,6 +437,41 @@ fn peer_auto_provider_uses_implicit_link_only_with_mesh_preference() {
 }
 
 #[test]
+fn failover_http_lease_requires_peer_scope_and_rejects_replay() {
+    let (root, svc, _) = session_harness();
+    let svc = Arc::new(svc);
+    crate::auth_store::init(&root, "owner", "test").unwrap();
+    let (a, b) = crate::failover_leases::tests::pair();
+    b.simulated_refused_link();
+    let mut server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+    server.workload_balancer = Some(b.clone());
+    server.web_host.core_dir = Some(root.clone());
+    server.toggles = Some(ToggleStore::new(&root));
+    let send = |raw: &[u8]| balance_request(&server, &svc, raw);
+    let path = "/v1/peers?scope=lease";
+    assert_eq!(send(&get(path, "")).0, 401);
+    assert_eq!(send(&get(path, &auth(&format!("Bearer {TOKEN}")))).0, 403);
+    let (status, result) = send(&post(
+        "/v1/auth/login", "", br#"{"username":"owner","password":"test","scope":"peer"}"#,
+    ));
+    assert_eq!(status, 200);
+    let peer = auth(&format!("Peer {}", result["peer_session"].as_str().unwrap()));
+    let (status, view) = send(&get(path, &peer));
+    assert_eq!(status, 200, "{view}");
+    let mut lease = view["lease"].clone();
+    assert_eq!(lease["epoch"], 1);
+    let submit = |lease: &Value| send(&post("/v1/peers?scope=lease_handoff", &peer, lease.to_string().as_bytes()));
+    assert_eq!(submit(&lease).0, 409);
+    lease["epoch"] = json!(2);
+    lease["draining"] = json!(true);
+    lease["successor"] = view["node_id"].clone();
+    assert_eq!(submit(&lease).0, 200);
+    assert_eq!(submit(&lease).0, 409);
+    assert_eq!(send(&get(path, &peer)).1["lease"], lease);
+    assert!(!a.reserve_launch("backlog", "after-drain", 0));
+}
+
+#[test]
 fn peer_http_routes_accept_scoped_work_but_reject_relay_and_arbitrary_projects() {
     let (root, svc, stub) = session_harness();
     let svc = Arc::new(svc);
@@ -447,7 +482,7 @@ fn peer_http_routes_accept_scoped_work_but_reject_relay_and_arbitrary_projects()
     server.web_host.core_dir = Some(root.clone());
     server.toggles = Some(ToggleStore::new(&root));
     server.resource_telemetry =
-        Some(crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(24.0, 8.0));
+        Some(Arc::new(crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(24.0, 8.0)));
     let send = |raw: &[u8]| balance_request(&server, &svc, raw);
     let header = auth(&format!("Bearer {TOKEN}"));
     assert_eq!(send(&get("/v1/peers", "")).0, 401);
@@ -462,6 +497,14 @@ fn peer_http_routes_accept_scoped_work_but_reject_relay_and_arbitrary_projects()
         result["peer_session"].as_str().unwrap()
     ));
     assert_eq!(send(&get("/v1/peers", &peer)).0, 401);
+    for scope in ["t3_resume", "t3_auto", "t3_mirror", "t3_drain", "t3_forget"] {
+        let path = format!("/v1/peers?scope={scope}");
+        assert_eq!(send(&post(&path, "", b"{}")).0, 401);
+        assert_eq!(send(&post(&path, &peer, b"{}")).0, 403);
+        assert_eq!(send(&post(&path, &header, b"{}")).0, 503);
+    }
+    assert_eq!(send(&post("/v1/peers?scope=t3_checkpoints", &header, b"{}")).0, 403);
+    assert_eq!(send(&post("/v1/peers?scope=t3_checkpoints", &peer, b"{}")).0, 403);
     let mut policy = crate::workload_balancer::BalancePolicy::default();
     policy.local_capabilities.push("provider:codex".into());
     assert_eq!(
@@ -599,4 +642,127 @@ fn peer_http_routes_accept_scoped_work_but_reject_relay_and_arbitrary_projects()
     assert_eq!(send(&get(result_path, &peer)).0, 401);
     assert_eq!(send(&get("/v1/peers?scope=local", &peer)).0, 401);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn balance_tests_portable_prompt_and_schedule_offload_obey_sharing_and_saturation() {
+    use crate::toggles::FleetCapability::{Schedules, Services};
+    use crate::resource_telemetry::ResourceTelemetry;
+    let (root, svc, stub) = session_harness();
+    let policy = AutoPolicyStore::new(&root);
+    let toggles = ToggleStore::new(&root);
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
+    balancer.simulated_link();
+    let _ = local_codex_capacity(&balancer);
+    let mut fleet = crate::auto_policy::AutoPolicy {
+        auto_delegate_mode: crate::auto_policy::AutoDelegateMode::FullFleet,
+        ..Default::default()
+    };
+    fleet.peer_roles.insert("linked.example.org".into(), crate::auto_policy::PeerRole::FullWorker);
+    std::fs::write(policy.policy_path(), serde_json::to_vec(&fleet).unwrap()).unwrap();
+    for (cap, ram, cpu, allowed) in [
+        (Services, 85., 10., true), (Schedules, 20., 85., true),
+        (Schedules, 85., 10., false), (Services, 15., 10., true),
+    ] {
+        let patch = json!({
+            "prefer_local_colab_mesh_delegates":ram < 20.,
+            "fleet_sharing":{"peers":{"linked.example.org":{"schedules":allowed}}}
+        });
+        toggles.apply_patch(&serde_json::from_value(patch).unwrap(), at(NOW).timestamp_millis()).unwrap();
+        let input = json!({
+            "id":"portable", "parent_thread_id":"main-console","provider":"auto",
+            "permission_mode":"read_only","task_kind":"research","target_node":"auto",
+            "prompt":"Summarize this text", "text_only":false
+        });
+        let live = delegate_guards::sample(Some(ram), Some(200.), Some(0));
+        let telemetry = ResourceTelemetry::with_host_sample_for_test(ram, cpu);
+        let result = place_delegate(input.to_string().as_bytes(), &svc,
+            &Snapshot { status: &dispatch_status(45.,20.,60.), providers: &json!({}) },
+            Some(&toggles), Some(&policy), BalanceContext {
+                authenticated:true, balancer:Some(&balancer), portable:Some(cap),
+                live:Some(&live), telemetry:Some(&telemetry), ..Default::default()
+            }, at(NOW));
+        match result {
+            Ok(DelegatePlacement::Remote {endpoint, input, pending, ..}) => {
+                assert!(allowed);
+                assert_eq!(endpoint.name,"linked.example.org");
+                assert!(peers::portable_request(&input));
+                if ram >= 85. || cpu >= 85. {
+                    assert!(pending.local.is_none());
+                }
+            }
+            Err(r) if !allowed => assert_eq!(r.status,503),
+            Err(r) => panic!("unexpected denial: {}",body(&r)),
+            _ => panic!("unexpected local execution"),
+        }
+    }
+    assert!(stub.recorded_runs().is_empty());
+}
+
+#[test]
+fn balance_tests_prompt_auto_uses_link_then_local_only_with_capacity() {
+    let (root, svc, stub) = session_harness();
+    let policy = AutoPolicyStore::new(&root);
+    let toggles = ToggleStore::new(&root);
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(root);
+    let healthy = local_codex_capacity(&balancer);
+    balancer.simulated_refused_link();
+    let mut fleet = crate::auto_policy::AutoPolicy {
+        auto_delegate_mode: crate::auto_policy::AutoDelegateMode::FullFleet,
+        ..Default::default()
+    };
+    fleet.peer_roles.insert("linked.example.org".into(), crate::auto_policy::PeerRole::FullWorker);
+    std::fs::write(policy.policy_path(), serde_json::to_vec(&fleet).unwrap()).unwrap();
+    let patch = json!({"prefer_local_colab_mesh_delegates":true,
+        "auto_delegation":{"enabled":true,"mode":"smart","always_delegate":false}});
+    toggles.apply_patch(&serde_json::from_value(patch).unwrap(), at(NOW).timestamp_millis()).unwrap();
+    let mut web = WebHostConfig::new().with_prompt_executor(Arc::new(
+        crate::web_host_routes::tests::StubPromptExecutor::new("inline"),
+    ));
+    web.task_routing_toggles = Some(toggles.clone());
+    let key = crate::threads::ThreadKey::parse("main-console").unwrap();
+    let save: crate::threads::bookmark::ThreadBookmarkSaveRequest =
+        serde_json::from_value(json!({"summary":"Private bookmark"})).unwrap();
+    let handle = svc.thread_store();
+    handle.lock().unwrap().save_bookmark(&key, save.into(), at(NOW)).unwrap();
+    let request = |telemetry, read_only: bool| {
+        let body = json!({"provider":"auto","target_node":"auto","read_only":read_only,
+            "thread_id":"main-console","record_in_thread":true,"prompt":"Summarize the notes"});
+        let mut status = live_delegate_status();
+        status["meters"]["codex"]["five_hour"]["pct"] = json!(10.);
+        status["meters"]["gemini"]["primary"]["pct"] = json!(65.);
+        route_full(&post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), body.to_string().as_bytes()),
+            &Snapshot {status:&status, providers:&json!({})},
+            RouteServices {
+                sessions:Some(&svc), web_host:Some(&web), toggles:Some(&toggles),
+                auto_policy:Some(&policy), live_services:Some(&delegate_guards::healthy()),
+                workload_balancer:Some(&balancer), resource_telemetry:Some(telemetry),
+                ..Default::default()
+            }, Some(&bearer()), &T3QuotaConfig::default(), Utc::now())
+    };
+    let full = crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(24.,85.);
+    assert_eq!(code(&request(&full, false)), "portable_prompt_required");
+    let denied = request(&full, true);
+    assert_eq!(code(&denied), "peer_dispatch_unavailable", "{}", body(&denied));
+    assert!(stub.recorded_runs().is_empty());
+    assert!(handle.lock().unwrap().thread_profile(&key).unwrap().runtime.restored_bookmark_sha.is_none());
+    let accepted = request(&healthy, true);
+    assert_eq!(accepted.status, 200, "{}", body(&accepted));
+    assert_eq!(stub.recorded_runs().len(), 1);
+}
+
+fn trigger_next_auto_clear(svc: &SessionService, id: &str) {
+    svc.set_context_policy(crate::context_policy::ContextPolicy {
+        auto_compact_enabled: false,
+        auto_clear_enabled: true,
+        auto_clear_threshold_tokens: Some(5000),
+        ..Default::default()
+    }).unwrap();
+    let handle = svc.thread_store();
+    let store = handle.lock().unwrap();
+    for content in ["prior ".repeat(4200), "Private checkpoint".to_owned()] {
+        store.append_message(id, crate::threads::NewMessage {
+            id: None, role: "assistant".into(), content, partial: false, finish_reason: None,
+        }, at(NOW)).unwrap();
+    }
 }

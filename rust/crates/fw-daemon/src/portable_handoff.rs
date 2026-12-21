@@ -55,6 +55,18 @@ fn clean(text: &str) -> Result<String, StoreError> {
     threads::redact_portable(text, threads::MAX_MESSAGE_CONTENT_BYTES).map(|s| redact_text(&s))
 }
 
+/// Peer checkpoints never carry local path fragments or URLs in prose.
+pub(crate) fn peer_text(text: &str, limit: usize) -> Option<String> {
+    if text.len() > limit || text.contains('\0') { return None; }
+    let clean = clean(text).ok()?;
+    let result = if clean.contains(['/', '\\', '%']) {
+        "[redacted]".to_owned()
+    } else {
+        clean.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    (!result.is_empty() && result.len() <= limit).then_some(result)
+}
+
 fn rolled_back(m: &ThreadMessage) -> bool {
     m.kind.as_deref() == Some("rolled_back")
         || m.metadata.as_ref().is_some_and(|meta| {

@@ -7,7 +7,7 @@ pub(super) fn default_runtime_fw_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".fleet-watch"))
 }
 
-pub(super) fn default_skills_dirs_from_home(home: Option<&Path>, skill_dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn default_skills_dirs_from_home(home: Option<&Path>, skill_dir: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(home_dir) = home.filter(|p| !p.as_os_str().is_empty()) {
         dirs.push(home_dir.join("Documents").join(".agents").join("skills"));
@@ -17,6 +17,16 @@ pub(super) fn default_skills_dirs_from_home(home: Option<&Path>, skill_dir: &Pat
         let local_skills = skill_dir.join(".agents").join("skills");
         if !dirs.contains(&local_skills) {
             dirs.push(local_skills);
+        }
+    }
+    if let Some(home) = home.filter(|p| !p.as_os_str().is_empty()) {
+        for relative in [
+            ".claude/skills",
+            ".codex/skills",
+            ".gemini/skills",
+            ".gemini/config/skills",
+        ] {
+            dirs.push(home.join(relative));
         }
     }
     dirs

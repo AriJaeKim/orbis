@@ -6,6 +6,15 @@ use crate::execution_journal::{Admission, Phase, Ticket, digest};
 
 const SCOPE: &str = "t3-thread-send";
 
+pub(crate) fn pending_mailbox_keys(
+    dir: &Path,
+) -> std::io::Result<std::collections::HashSet<String>> {
+    crate::wake_inbox::WakeInbox::queued_t3_ids(dir)?
+        .into_iter()
+        .map(|id| digest(&(SCOPE, format!("mbx:{id}"))))
+        .collect()
+}
+
 pub(super) fn once(
     state: Option<&Path>,
     target: &str,
@@ -55,6 +64,17 @@ pub(super) fn once(
                 );
             }
             Ok(Admission::Replay(_)) => return uncertain(),
+            // Older mailbox deliveries used Auto for every urgency. A matching
+            // confirmed receipt still settles that envelope after an upgrade.
+            Ok(Admission::Conflict)
+                if id.starts_with("mbx:")
+                    && matches!(
+                        Ticket::prior_receipt(dir, SCOPE, id, &(target, super::DeliveryMode::Auto, message)),
+                        Ok(Some(Admission::Replay(row))) if row.phase == Phase::Confirmed && row.status == Some(200)
+                    ) =>
+            {
+                return json_response(200, &json!({"accepted":true,"replayed":true}));
+            }
             Ok(Admission::Conflict) => return error(409, "t3_request_conflict"),
             Ok(Admission::Busy) | Err(_) => return unavailable(),
         }
@@ -86,7 +106,9 @@ pub(super) fn once(
             match rejection {
                 DeliveryError::Unavailable => error(503, "t3_send_unavailable"),
                 DeliveryError::RuntimeChanged => error(503, "t3_local_runtime_unavailable"),
-                DeliveryError::Runtime => error(403, "t3_runtime_restricted"),
+                DeliveryError::Runtime | DeliveryError::Interaction => {
+                    error(403, "t3_runtime_restricted")
+                }
                 DeliveryError::NotSendable => error(409, "t3_thread_not_sendable"),
                 DeliveryError::Unconfirmed => unreachable!(),
             }
@@ -109,6 +131,7 @@ mod tests {
             mode: DeliveryMode::Auto,
             request_id: Some("draft-example-key"),
             retry_only: false,
+            recheck: None,
             waiting: false,
         }
     }
@@ -120,11 +143,87 @@ mod tests {
     }
 
     #[test]
+    fn queued_confirmation_survives_expiry_and_unrelated_admission_until_settled() {
+        use crate::wake_inbox::{MessageKind, MessageUrgency, NewMessage, WakeInbox};
+        for mode in [DeliveryMode::Queue, DeliveryMode::Auto] {
+            let dir = TempDir::new("mailbox-crash");
+            let state = Some(dir.path());
+            let inbox = WakeInbox::open(dir.path()).unwrap();
+            let msg = inbox
+                .send_message(
+                    NewMessage {
+                        from: "orbis:sender".into(),
+                        to: "t3:target".into(),
+                        kind: MessageKind::Note,
+                        urgency: MessageUrgency::Queue,
+                        subject: "update".into(),
+                        body: "ready".into(),
+                        ml_tainted: false,
+                        refs: vec![],
+                        dedupe_key: None,
+                        reply_to: None,
+                    },
+                    chrono::Utc::now(),
+                )
+                .unwrap()
+                .message;
+            let key = format!("mbx:{}", msg.id);
+            let opts = Delivery {
+                request_id: Some(&key),
+                mode,
+                ..options()
+            };
+            assert_eq!(once(state, "target", vec![], opts, sent).status, 200);
+            drop(inbox);
+            let path = dir.path().join("execution-journal.json");
+            let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let row = &mut doc["entries"][0];
+            for field in ["prepared_ms", "submitted_ms", "finished_ms"] {
+                row[field] = json!(1);
+            }
+            row["owner"]["heartbeat_ms"] = json!(1);
+            std::fs::write(&path, doc.to_string()).unwrap();
+            assert_eq!(once(state, "other", vec![], options(), sent).status, 200);
+            let reopened = WakeInbox::open(dir.path()).unwrap();
+            assert_eq!(reopened.pending_t3_deliveries(0).len(), 1);
+            let retry = Delivery {
+                mode: DeliveryMode::Queue,
+                ..opts
+            };
+            let res = once(state, "target", vec![], retry, |_| {
+                panic!("duplicate submission")
+            });
+            assert_eq!(body(&res)["replayed"], true);
+            reopened.mark_delivered(&msg.id).unwrap();
+            let next = Delivery {
+                request_id: Some("next"),
+                ..options()
+            };
+            assert_eq!(once(state, "other", vec![], next, sent).status, 200);
+            assert!(
+                Ticket::prior_receipt(dir.path(), SCOPE, &key, &("target", mode, ""))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn receipt_checks_never_resubmit_missing_or_expired_drafts() {
         let dir = TempDir::new("chat-send-retry-only");
         let state = Some(dir.path());
-        let retry = || once(state, "thread", vec![], Delivery { retry_only: true, ..options() },
-            |_| panic!("a status check must not send"));
+        let retry = || {
+            once(
+                state,
+                "thread",
+                vec![],
+                Delivery {
+                    retry_only: true,
+                    ..options()
+                },
+                |_| panic!("a status check must not send"),
+            )
+        };
         let missing = retry();
         assert_eq!(missing.status, 409);
         assert_eq!(body(&missing)["error"]["code"], "t3_receipt_missing");

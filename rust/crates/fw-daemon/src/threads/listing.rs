@@ -15,6 +15,7 @@ struct Entry {
     seen: bool,
     record: blake3::Hash,
     preferences: Option<blake3::Hash>,
+    permission_ceiling: Option<blake3::Hash>,
     row: ThreadRecord,
     count: Option<usize>,
 }
@@ -52,14 +53,17 @@ impl ListingCache {
         id: &str,
         path: &Path,
     ) -> Result<(ThreadRecord, Option<usize>), StoreError> {
-        // Hash the exact bytes we validate, including preference changes from peer stores.
+        // Hash the exact bytes we validate, including preference and ceiling changes from peer stores.
         let raw = ThreadStore::thread_bytes(id, path)?;
         let prefs = store.preference_bytes(id)?;
+        let ceiling = store.permission_ceiling_bytes(id)?;
         let record = blake3::hash(&raw);
         let preferences = prefs.as_deref().map(blake3::hash);
+        let permission_ceiling = ceiling.as_deref().map(blake3::hash);
         if let Some(entry) = self.entries.get_mut(id)
             && entry.record == record
             && entry.preferences == preferences
+            && entry.permission_ceiling == permission_ceiling
         {
             entry.seen = true;
             #[cfg(test)]
@@ -71,6 +75,7 @@ impl ListingCache {
         let (row, count) = ThreadStore::thread_record(
             ThreadStore::parse_thread_file(id, &raw)?,
             ThreadStore::parse_preferences(prefs.as_deref())?,
+            ThreadStore::parse_permission_ceiling_safe(ceiling.as_deref()),
         );
         // Never retain inline legacy messages, reconciled logs or clear audit data.
         const MAX_RECORDS: usize = 4096;
@@ -82,6 +87,7 @@ impl ListingCache {
                     seen: true,
                     record,
                     preferences,
+                    permission_ceiling,
                     row: row.clone(),
                     count,
                 },
@@ -99,6 +105,8 @@ pub(crate) struct ThreadMetadata {
     pub title: String,
     pub provider: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_ceiling: Option<String>,
     pub role: Option<String>,
     pub project_id: Option<String>,
     pub created_at: String,
@@ -158,6 +166,7 @@ impl ThreadStore {
             title: row.title,
             provider: row.provider,
             model: row.model,
+            permission_ceiling: row.permission_ceiling,
             role: row.role,
             project_id: row.project_id,
             created_at: row.created_at,

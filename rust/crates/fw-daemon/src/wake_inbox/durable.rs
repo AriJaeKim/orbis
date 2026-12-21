@@ -35,27 +35,25 @@ impl Disk {
         self.path.with_file_name(PR_EVENTS_FILE)
     }
 
-    fn save(&self, state: &InboxState, previous: Sidecars) -> io::Result<()> {
+    fn mailbox_path(&self) -> PathBuf {
+        self.path.with_file_name(mailbox::FILE)
+    }
+
+    fn save(&self, state: &mut InboxState, previous: Sidecars) -> io::Result<()> {
         if state.sequence == u64::MAX {
             return Err(storage::invalid("outbox sequence exhausted"));
         }
-        let current = Sidecars::from_state(state, true, true);
+        let current = Sidecars::from_state(state, true, true, true);
         let changed = previous.pr != current.pr;
         if changed && !previous.pr_available {
             return Err(storage::invalid("PR outbox unavailable"));
         }
-        let accounts = if previous.account != current.account || previous.last_batch != current.last_batch {
-            if !previous.account_available {
-                return Err(storage::invalid("account outbox unavailable"));
-            }
-            let bytes = account::encode(state)?;
-            if bytes.len() > MAX_BYTES {
-                return Err(storage::invalid("account outbox size exceeded"));
-            }
-            Some(bytes)
-        } else {
-            None
-        };
+        let mailbox_changed =
+            previous.mailbox != current.mailbox || previous.bot_loops != current.bot_loops
+                || previous.mailbox_discarded_through != current.mailbox_discarded_through;
+        if mailbox_changed && !previous.mailbox_available {
+            return Err(storage::invalid("mailbox outbox unavailable"));
+        }
         let encode_rows = |keep: fn(&RetainedEvent) -> bool| -> io::Result<Vec<u8>> {
             let rows: Vec<_> = state.events.iter().filter(|r| keep(r)).collect();
             let bytes = serde_json::to_vec(&rows)?;
@@ -69,6 +67,12 @@ impl Disk {
         } else {
             None
         };
+        let mailbox_bytes = if mailbox_changed {
+            let previous_tail = previous.mailbox.last().map_or(0, |&(seq, _)| seq);
+            Some(mailbox::encode(state, previous_tail)?)
+        } else {
+            None
+        };
         // Persist the cursor before any sidecar. A failed write leaves a gap,
         // but rollback binaries will never reuse the reserved sequence.
         storage::atomic(&self.path, &encode(state)?, None)?;
@@ -76,18 +80,43 @@ impl Disk {
             storage::atomic(&self.pr_path(), &terminal, None)?;
             storage::atomic(&self.pr_events_path(), &events, None)?;
         }
-        if let Some(bytes) = accounts {
-            storage::atomic(&self.path.with_file_name(account::FILE), &bytes, None)?;
+        if let Some(bytes) = mailbox_bytes {
+            storage::atomic_private(&self.mailbox_path(), &bytes)?;
+        }
+        if previous.account != current.account || previous.last_batch != current.last_batch {
+            // Never gate a completion on compacting already-acknowledged account
+            // history. New batches and acknowledgements still require a receipt.
+            let pending = |rows: &[(u64, bool)]| rows.iter()
+                .filter_map(|&(seq, applied)| (!applied).then_some(seq)).collect::<Vec<_>>();
+            let required = previous.last_batch != current.last_batch
+                || pending(&previous.account) != pending(&current.account);
+            let save = || {
+                if !previous.account_available {
+                    return Err(storage::invalid("account outbox unavailable"));
+                }
+                let bytes = account::encode(state)?;
+                if bytes.len() > MAX_BYTES {
+                    return Err(storage::invalid("account outbox size exceeded"));
+                }
+                storage::atomic(&self.path.with_file_name(account::FILE), &bytes, None)
+            };
+            if let Err(err) = save() {
+                if required {
+                    return Err(err);
+                }
+                eprintln!("warning: account history compaction deferred: {err}");
+            }
         }
         Ok(())
     }
 
-    pub(super) fn stamps(&self) -> [Option<storage::FileStamp>; 4] {
+    pub(super) fn stamps(&self) -> [Option<storage::FileStamp>; 5] {
         [
             storage::file_stamp(&self.path),
             storage::file_stamp(&self.path.with_file_name(account::FILE)),
             storage::file_stamp(&self.pr_path()),
             storage::file_stamp(&self.pr_events_path()),
+            storage::file_stamp(&self.mailbox_path()),
         ]
     }
 }
@@ -98,12 +127,21 @@ struct Sidecars {
     pr: Vec<(u64, bool)>,
     account: Vec<(u64, bool)>,
     last_batch: Option<String>,
+    mailbox_discarded_through: u64,
+    mailbox: Vec<(u64, mailbox::MessageState)>,
+    bot_loops: Vec<u8>,
     pr_available: bool,
     account_available: bool,
+    mailbox_available: bool,
 }
 
 impl Sidecars {
-    fn from_state(state: &InboxState, pr_available: bool, account_available: bool) -> Self {
+    fn from_state(
+        state: &InboxState,
+        pr_available: bool,
+        account_available: bool,
+        mailbox_available: bool,
+    ) -> Self {
         let keys = |keep: fn(&RetainedEvent) -> bool| {
             state.events.iter().filter(|r| keep(r))
                 .map(|r| (r.event.sequence, r.applied_to_prompt)).collect()
@@ -112,8 +150,12 @@ impl Sidecars {
             pr: keys(durable_pr),
             account: keys(account::is_account),
             last_batch: state.last_account_batch.clone(),
+            mailbox_discarded_through: state.mailbox_discarded_through,
+            mailbox: state.messages.iter().map(|m| (m.seq, m.state)).collect(),
+            bot_loops: serde_json::to_vec(&state.bot_loops).unwrap_or_default(),
             pr_available,
             account_available,
+            mailbox_available,
         }
     }
 }
@@ -123,6 +165,7 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 const PR_EVENTS_FILE: &str = "pr-wake-events.json";
 /// Unapplied non-terminal PR wakes kept across restarts. Older ones become trimmable history.
 pub(super) const MAX_PENDING_PR_EVENTS: usize = MAX_INBOX_EVENTS / 2;
+pub(super) const MAX_PENDING_ACCOUNT_EVENTS: usize = MAX_INBOX_EVENTS / 2;
 
 #[derive(Serialize, Deserialize)]
 struct Snapshot {
@@ -135,6 +178,10 @@ struct Snapshot {
 
 impl Disk {
     fn read(&self) -> io::Result<(InboxState, Sidecars)> {
+        self.read_changed(None)
+    }
+
+    fn read_completion(&self) -> io::Result<InboxState> {
         let mut state = InboxState::default();
         match storage::read(&self.path, MAX_BYTES) {
             Ok(bytes) => {
@@ -200,9 +247,38 @@ impl Disk {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let pr_available = match self
-            .read_pr(&mut state, &self.pr_path(), terminal_pr)
-            .and_then(|()| self.read_pr(&mut state, &self.pr_events_path(), nonterminal_pr))
+        Ok(state)
+    }
+
+    // Only readers use stamp hints. Every mutation reloads under the writer lock.
+    fn read_changed(&self, cache: Option<(&InboxState, [bool; 5])>) -> io::Result<(InboxState, Sidecars)> {
+        let mut state = if let Some((old, [true, ..])) = cache {
+            InboxState {
+                sequence: old.sequence,
+                discarded_through: old.discarded_through,
+                events: old.events.iter().filter(|r| !r.completed_batch_runs.is_empty()).cloned().collect(),
+                completed_batch_runs: old.completed_batch_runs.clone(),
+                batches: old.batches.iter().filter(|(_, g)| g.deadline.is_some())
+                    .map(|(k, g)| (k.clone(), g.clone())).collect(),
+                ..Default::default()
+            }
+        } else {
+            self.read_completion()?
+        };
+        let reuse = |index: usize, keep: fn(&RetainedEvent) -> bool| {
+            cache.filter(|(_, same)| same[index]).map(|(old, _)| {
+                old.events.iter().filter(|r| keep(r)).cloned().collect::<Vec<_>>()
+            })
+        };
+        let mut read_pr = |index, path: PathBuf, keep: fn(&RetainedEvent) -> bool| {
+            if let Some(rows) = reuse(index, keep) {
+                Self::join_rows(&mut state, rows, keep)
+            } else {
+                self.read_pr(&mut state, &path, keep)
+            }
+        };
+        let pr_available = match read_pr(2, self.pr_path(), terminal_pr)
+            .and_then(|()| read_pr(3, self.pr_events_path(), nonterminal_pr))
         {
             Ok(()) => true,
             Err(err) => {
@@ -210,15 +286,76 @@ impl Disk {
                 false
             }
         };
-        let accounts = match self.read_accounts(&mut state) {
+        let account_result = if let Some(rows) = reuse(1, account::is_account) {
+            state.last_account_batch = cache.and_then(|(old, _)| old.last_account_batch.clone());
+            Self::join_rows(&mut state, rows, account::valid_row)
+        } else {
+            self.read_accounts(&mut state)
+        };
+        let accounts = match account_result {
             Ok(()) => true,
             Err(err) => {
                 eprintln!("warning: account wake outbox unavailable: {err}");
                 false
             }
         };
-        let before = Sidecars::from_state(&state, pr_available, accounts);
+        let mailbox_available = if let Some((old, same)) = cache.filter(|(_, same)| same[4]) {
+            let _ = same;
+            state.mailbox_discarded_through = old.mailbox_discarded_through;
+            state.messages = old.messages.clone();
+            state.bot_loops = old.bot_loops.clone();
+            true
+        } else {
+            match self.read_mailbox(&mut state) {
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("warning: mailbox outbox unavailable: {err}");
+                    false
+                }
+            }
+        };
+        state.mailbox_unavailable = !mailbox_available;
+        state.account_unavailable = !accounts;
+        state.pr_unavailable = !pr_available;
+        let before = Sidecars::from_state(&state, pr_available, accounts, mailbox_available);
         Ok((state, before))
+    }
+
+    fn read_mailbox(&self, state: &mut InboxState) -> io::Result<()> {
+        let path = self.mailbox_path();
+        match storage::read(&path, mailbox::MAX_MAILBOX_FILE_BYTES) {
+            Ok(bytes) => {
+                let value = fw_core::json::parse_strict(
+                    &bytes,
+                    fw_core::json::Limits {
+                        max_bytes: mailbox::MAX_MAILBOX_FILE_BYTES,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|_| storage::invalid("invalid mailbox sidecar"))?;
+                let saved: mailbox::SavedMailbox = serde_json::from_value(value)?;
+                if saved.version != mailbox::MAILBOX_VERSION
+                    || saved.discarded_through > state.sequence
+                    || saved.messages.len() > mailbox::MAX_MAILBOX_MESSAGES
+                {
+                    return Err(storage::invalid("invalid mailbox sidecar header"));
+                }
+                let mut previous = 0;
+                for msg in &saved.messages {
+                    if msg.seq <= previous || !mailbox::valid_envelope(msg, state.sequence) {
+                        return Err(storage::invalid("invalid mailbox sidecar entry"));
+                    }
+                    previous = msg.seq;
+                }
+                state.mailbox_discarded_through = saved.discarded_through;
+                state.messages = saved.messages.into();
+                state.bot_loops = saved.bot_loops;
+                state.bot_loops.trim_to(mailbox::MAX_BOT_LOOP_PAIRS);
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn read_sidecar<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
@@ -346,6 +483,36 @@ impl InboxState {
 }
 
 impl WakeInbox {
+    pub(crate) fn pending_ml_for_thread(dir: &Path, id: &str) -> io::Result<bool> {
+        use crate::dispatch_eval::ml_isolation::marker;
+        let disk = Disk { path: dir.join("completion-outbox.json") };
+        let _lock = disk.lock()?;
+        let (state, sources) = disk.read()?;
+        Ok(!sources.account_available || !sources.mailbox_available || !sources.pr_available
+            || state.messages.iter().any(|m| m.state == MessageState::Queued
+                && super::mailbox::wake_thread_id(&m.to) == id
+                && (m.ml_tainted || marker(&m.subject) || marker(&m.body)
+                    || m.refs.iter().any(|v| marker(v))))
+            || state.batches.iter().any(|((thread, _), group)| thread == id
+                && group.members.iter().filter_map(|m| m.completion.as_ref())
+                    .any(|v| v["ml_tainted"] == true || marker(&v.to_string())))
+            || state.events.iter().any(|row| !row.applied_to_prompt && row.event.thread_id == id
+                && (crate::web_host_routes::batch_wake_notice::wake_is_ml_tainted(&row.event)
+                    || crate::dispatch_eval::ml_isolation::marker(&row.event.payload.to_string()))))
+    }
+
+    // Read an atomic snapshot without nesting the inbox and journal locks.
+    // Delivery can only settle after confirmation. A stale queued snapshot
+    // merely retains a receipt until the next prune.
+    pub(crate) fn queued_t3_ids(dir: &Path) -> io::Result<Vec<String>> {
+        let disk = Disk { path: dir.join("completion-outbox.json") };
+        let mut state = disk.read_completion()?;
+        disk.read_mailbox(&mut state)?;
+        Ok(state.messages.into_iter()
+            .filter(|m| m.state == MessageState::Queued && m.to.starts_with("t3:"))
+            .map(|m| m.id).collect())
+    }
+
     #[cfg(test)]
     pub(crate) fn open(dir: &Path) -> io::Result<Self> {
         Self::open_for_role(dir, false)
@@ -357,16 +524,18 @@ impl WakeInbox {
         };
         let _lock = disk.lock()?;
         let (mut state, previous) = disk.read()?;
-        let all_available = previous.account_available && previous.pr_available;
+        let all_available =
+            previous.account_available && previous.pr_available && previous.mailbox_available;
         if !shared_state && !state.batches.is_empty() {
             for (key, group) in std::mem::take(&mut state.batches) {
                 state.publish_batch(key, group, true);
             }
-            disk.save(&state, previous)?;
+            disk.save(&mut state, previous)?;
         }
         state.disk_stamps = all_available.then(|| (Instant::now(), disk.stamps()));
         Ok(Self {
             state: Mutex::new(state),
+            adapter: Default::default(),
             disk: Some(disk),
             unavailable: false,
         })
@@ -390,16 +559,17 @@ impl WakeInbox {
         let (mut staged, previous) = disk.read()?;
         staged.merge_local(state)?;
         staged.flush_expired(Instant::now());
-        let all_available = previous.account_available && previous.pr_available;
+        let all_available =
+            previous.account_available && previous.pr_available && previous.mailbox_available;
         let result = change(&mut staged);
-        disk.save(&staged, previous)?;
+        disk.save(&mut staged, previous)?;
         staged.disk_stamps = all_available.then(|| (Instant::now(), disk.stamps()));
         *state = staged;
         Ok(result)
     }
 
     pub(super) fn refresh_if_changed(&self, state: &mut InboxState) -> io::Result<()> {
-        const MAX_STAMP_HINT: Duration = Duration::from_millis(250);
+        const MAX_STAMP_HINT: Duration = Duration::from_secs(2);
         if self.unavailable {
             return Ok(());
         }
@@ -415,10 +585,15 @@ impl WakeInbox {
             return Ok(());
         }
         let _lock = disk.lock()?;
-        let (mut staged, previous) = disk.read()?;
+        let stamps = disk.stamps();
+        let cache = state.disk_stamps.as_ref()
+            .filter(|(at, _)| at.elapsed() < MAX_STAMP_HINT)
+            .map(|(at, saved)| (*at, std::array::from_fn(|i| saved[i] == stamps[i])));
+        let (mut staged, previous) = disk.read_changed(cache.map(|(_, same)| (&*state, same)))?;
         staged.merge_local(state)?;
         staged.disk_stamps =
-            (previous.account_available && previous.pr_available).then(|| (Instant::now(), disk.stamps()));
+            (previous.account_available && previous.pr_available && previous.mailbox_available)
+                .then(|| (cache.map_or_else(Instant::now, |(at, _)| at), stamps));
         *state = staged;
         Ok(())
     }
@@ -464,16 +639,22 @@ pub(super) fn is_durable(row: &RetainedEvent) -> bool {
     !row.completed_batch_runs.is_empty() || durable_pr(row) || account::is_account(row)
 }
 
-/// Sequences of the oldest unapplied non-terminal PR wakes beyond
-/// [`MAX_PENDING_PR_EVENTS`]. They are trimmed like history so the sidecar stays bounded.
-pub(super) fn pr_event_overflow(events: &VecDeque<RetainedEvent>) -> HashSet<u64> {
-    let pending: Vec<u64> = events
-        .iter()
-        .filter(|r| !r.applied_to_prompt && nonterminal_pr(r))
-        .map(|r| r.event.sequence)
-        .collect();
-    let excess = pending.len().saturating_sub(MAX_PENDING_PR_EVENTS);
-    pending.into_iter().take(excess).collect()
+/// Count backwards so the newest pending events in each sidecar survive.
+pub(super) fn pending_overflow(events: &VecDeque<RetainedEvent>) -> HashSet<u64> {
+    let mut pr = 0;
+    let mut accounts = 0;
+    events.iter().rev().filter(|row| !row.applied_to_prompt).filter_map(|row| {
+        let excess = if nonterminal_pr(row) {
+            pr += 1;
+            pr > MAX_PENDING_PR_EVENTS
+        } else if account::is_account(row) {
+            accounts += 1;
+            accounts > MAX_PENDING_ACCOUNT_EVENTS
+        } else {
+            false
+        };
+        excess.then_some(row.event.sequence)
+    }).collect()
 }
 
 fn matches_payload(row: &RetainedEvent) -> bool {
@@ -521,271 +702,5 @@ fn encode(state: &InboxState) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::storage::tests::temp_root;
-
-    fn complete(inbox: &WakeInbox, id: &str) -> io::Result<()> {
-        inbox.complete_delegate(
-            "parent",
-            id,
-            json!({"run_id":id,"parent_thread_id":"parent"}),
-            "now".into(),
-        )
-    }
-
-    #[test]
-    fn corrupt_pr_sidecar_preserves_delegate_delivery_and_recovery_data() {
-        let dir = temp_root("bad-pr-sidecar");
-        let inbox = WakeInbox::open(&dir).unwrap();
-        complete(&inbox, "first").unwrap();
-        let path = dir.join("pr-wake-outbox.json");
-        std::fs::write(&path, b"{").unwrap();
-        let reopened = WakeInbox::open(&dir).unwrap();
-        complete(&reopened, "second").unwrap();
-        let payload = json!({"event":"merged", "unwatched":true});
-        assert_eq!(reopened.push("owner", KIND_PR_UPDATE, payload, "now"), 0);
-        assert_eq!(std::fs::read(&path).unwrap(), b"{");
-        let pending = WakeInbox::open(&dir).unwrap().pending_for_prompt("parent");
-        assert_eq!(pending.len(), 2);
-        assert_eq!(pending[0].payload["run_id"], "first");
-        assert_eq!(pending[1].payload["run_id"], "second");
-    }
-
-    #[test]
-    fn unapplied_completions_survive_pressure_and_restart() {
-        let dir = temp_root("delegate-pressure");
-        let inbox = WakeInbox::open(&dir).unwrap();
-        inbox
-            .update(&mut inbox.lock_state(), |state| {
-                for n in 0..=MAX_INBOX_EVENTS {
-                    let id = format!("run-{n}");
-                    state.push(
-                        "parent",
-                        KIND_DELEGATE_COMPLETION,
-                        json!({"run_id":id,"parent_thread_id":"parent"}),
-                        "now".into(),
-                        vec![id],
-                    );
-                    state.push("other", KIND_PR_UPDATE, json!({}), "now".into(), vec![]);
-                }
-            })
-            .unwrap();
-        let reopened = WakeInbox::open(&dir).unwrap();
-        let pending = reopened.pending_for_prompt("parent");
-        assert_eq!(pending.len(), MAX_INBOX_EVENTS + 1);
-        reopened.mark_applied_to_prompt(&pending.iter().map(|e| e.sequence).collect());
-        assert_eq!(
-            WakeInbox::open(&dir).unwrap().events_for("parent").len(),
-            MAX_INBOX_EVENTS
-        );
-    }
-
-    #[test]
-    fn terminal_pr_survives_history_pressure_and_rollback_format() {
-        let dir = temp_root("terminal-pressure");
-        let inbox = WakeInbox::open(&dir).unwrap();
-        let payload = json!({"event":"merged", "unwatched":true});
-        let seq = inbox.push("owner", KIND_PR_UPDATE, payload, "now");
-        assert_eq!(seq, 1);
-        inbox
-            .update(&mut inbox.lock_state(), |state| {
-                for _ in 0..=MAX_INBOX_EVENTS {
-                    state.push("other", KIND_PR_UPDATE, json!({}), "now".into(), vec![]);
-                }
-            })
-            .unwrap();
-        complete(&inbox, "run").unwrap();
-        let snapshot: Snapshot =
-            serde_json::from_slice(&std::fs::read(dir.join("completion-outbox.json")).unwrap())
-                .unwrap();
-        assert!(snapshot.discarded_through > seq);
-        assert_eq!(snapshot.events.len(), 1);
-        assert_eq!(snapshot.events[0].event.kind, KIND_DELEGATE_COMPLETION);
-        let restarted = WakeInbox::open(&dir).unwrap();
-        assert_eq!(restarted.pending_for_prompt("owner")[0].sequence, seq);
-        restarted.mark_applied_to_prompt(&HashSet::from([seq]));
-        assert!(
-            WakeInbox::open(&dir)
-                .unwrap()
-                .pending_for_prompt("owner")
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn pending_terminal_backlog_can_exceed_history_limit() {
-        let dir = temp_root("terminal-backlog");
-        let inbox = WakeInbox::open(&dir).unwrap();
-        let payload = json!({"event":"closed", "unwatched":true});
-        inbox
-            .update(&mut inbox.lock_state(), |state| {
-                for _ in 0..=MAX_INBOX_EVENTS {
-                    state.push(
-                        "owner",
-                        KIND_PR_UPDATE,
-                        payload.clone(),
-                        "now".into(),
-                        vec![],
-                    );
-                }
-            })
-            .unwrap();
-        let other = WakeInbox::open(&dir).unwrap();
-        complete(&other, "run").unwrap();
-        assert_eq!(
-            other.pending_for_prompt("owner").len(),
-            MAX_INBOX_EVENTS + 1
-        );
-        inbox.mark_applied_to_prompt(&(1..=MAX_INBOX_EVENTS as u64).collect());
-        let restarted = WakeInbox::open(&dir).unwrap();
-        assert_eq!(restarted.pending_for_prompt("owner").len(), 1);
-        assert_eq!(restarted.pending_for_prompt("parent").len(), 1);
-        // Neither pending wake counts toward the applied history limit.
-        assert_eq!(restarted.poll(None, 0, 1).discarded_through, 0);
-        restarted.push("other", KIND_PR_UPDATE, json!({}), "now");
-        assert_eq!(restarted.poll(None, 0, 1).discarded_through, 1);
-    }
-
-    #[test]
-    fn terminal_pr_survives_restart_and_shared_ack() {
-        let dir = temp_root("terminal-pr");
-        let first = WakeInbox::open(&dir).unwrap();
-        for event in ["merged", "closed"] {
-            let payload = json!({"event":event, "unwatched":true});
-            assert_ne!(first.push("owner", KIND_PR_UPDATE, payload, "now"), 0);
-        }
-        let second = WakeInbox::open(&dir).unwrap();
-        assert_eq!(second.pending_for_prompt("owner").len(), 2);
-        assert!(second.pending_for_prompt("other").is_empty());
-        second.mark_applied_to_prompt(&HashSet::from([1]));
-        complete(&first, "other-run").unwrap();
-        let restarted = WakeInbox::open(&dir).unwrap();
-        let pending = restarted.pending_for_prompt("owner");
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].payload["event"], "closed");
-        assert_eq!(restarted.events_for("owner").len(), 2);
-    }
-
-    #[test]
-    fn durable_pr_cursor_survives_restart_and_shared_writers_merge_acks() {
-        let dir = temp_root("shared-outbox");
-        let a = WakeInbox::open(&dir).unwrap();
-        let b = WakeInbox::open(&dir).unwrap();
-        let cursor = a.push("parent", KIND_PR_UPDATE, json!({"private":"pr"}), "now");
-        assert_eq!(cursor, 1);
-        assert_eq!(WakeInbox::open(&dir).unwrap().latest_sequence(), cursor);
-        complete(&b, "b").unwrap();
-        let page = b.poll(None, cursor, 2);
-        assert_eq!(page.events.len(), 1);
-        assert_eq!(page.events[0].sequence, 2);
-        complete(&a, "a").unwrap();
-        assert_eq!(a.events_for("parent").len(), 3);
-        b.mark_applied_to_prompt(&HashSet::from([2]));
-        complete(&a, "a").unwrap();
-        complete(&b, "c").unwrap();
-        let restarted = WakeInbox::open(&dir).unwrap();
-        assert_eq!(restarted.latest_sequence(), 4);
-        assert_eq!(restarted.poll(None, cursor, 4).events.len(), 3);
-        assert_eq!(
-            restarted
-                .pending_for_prompt("parent")
-                .iter()
-                .map(|e| e.sequence)
-                .collect::<Vec<_>>(),
-            [3, 4]
-        );
-    }
-
-    #[test]
-    fn durable_shared_writer_preserves_pending_batch_and_flushes_once() {
-        let dir = temp_root("shared-batch");
-        let a = WakeInbox::open(&dir).unwrap();
-        let batch = DelegateBatch::from_fields(Some("group".into()), Some(2))
-            .unwrap()
-            .unwrap();
-        for id in ["first", "second"] {
-            a.register_batch_member("parent", &batch, id, || Ok::<_, ()>(()))
-                .unwrap();
-        }
-        complete(&a, "first").unwrap();
-        let b = WakeInbox::open_for_role(&dir, true).unwrap();
-        assert!(b.poll(None, 0, 4).events.is_empty());
-        assert_eq!(b.push("parent", KIND_PR_UPDATE, json!({}), "now"), 1);
-        complete(&a, "second").unwrap();
-        complete(&b, "first").unwrap();
-        let page = WakeInbox::open(&dir).unwrap().poll(None, 0, 4);
-        assert_eq!(page.events.len(), 1);
-        assert_eq!(page.events[0].kind, KIND_DELEGATE_COMPLETION_BATCH);
-        assert_eq!(page.events[0].payload["timed_out"], false);
-        assert_eq!(page.events[0].sequence, 2);
-    }
-
-    #[test]
-    fn durable_outbox_failed_mutations_publish_nothing() {
-        let dir = temp_root("failed-outbox");
-        let inbox = WakeInbox::open(&dir).unwrap();
-        complete(&inbox, "first").unwrap();
-        let path = dir.join("completion-outbox.json");
-        let good = std::fs::read(&path).unwrap();
-        std::fs::write(&path, "invalid").unwrap();
-        assert!(complete(&inbox, "second").is_err());
-        inbox.mark_applied_to_prompt(&HashSet::from([1]));
-        assert_eq!(inbox.push("parent", KIND_PR_UPDATE, json!({}), "now"), 0);
-        assert_eq!(inbox.latest_sequence(), 1);
-        assert_eq!(inbox.pending_for_prompt("parent").len(), 1);
-        std::fs::write(&path, good).unwrap();
-        complete(&inbox, "second").unwrap();
-        assert_eq!(inbox.latest_sequence(), 2);
-        let unavailable = WakeInbox::unavailable();
-        assert!(complete(&unavailable, "first").is_err());
-        assert_eq!(unavailable.latest_sequence(), 0);
-    }
-
-    fn pr_event(event: &str) -> Value {
-        json!({"watch_id":"pr_1", "event":event, "unwatched":false})
-    }
-
-    #[test]
-    fn nonterminal_pr_wakes_survive_restart_once_in_their_own_sidecar() {
-        let dir = temp_root("nonterminal-pr");
-        let first = WakeInbox::open(&dir).unwrap();
-        for event in ["checks_failed", "conflict", "review_changed"] {
-            assert_ne!(first.push("owner", KIND_PR_UPDATE, pr_event(event), "now"), 0);
-        }
-        // Rollback binaries read only the terminal file, which stays free of these rows.
-        let terminal: Vec<Value> =
-            serde_json::from_slice(&std::fs::read(dir.join("pr-wake-outbox.json")).unwrap()).unwrap();
-        assert!(terminal.is_empty());
-        let second = WakeInbox::open(&dir).unwrap();
-        let pending = second.pending_for_prompt("owner");
-        assert_eq!(pending.len(), 3);
-        assert_eq!(pending[0].payload["event"], "checks_failed");
-        second.mark_applied_to_prompt(&HashSet::from([1, 2]));
-        // A peer write merges the acknowledgement; the next restart delivers only the rest.
-        complete(&first, "other-run").unwrap();
-        let restarted = WakeInbox::open(&dir).unwrap();
-        let pending = restarted.pending_for_prompt("owner");
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].payload["event"], "review_changed");
-    }
-
-    #[test]
-    fn pending_nonterminal_pr_wakes_are_bounded_and_corrupt_sidecar_fails_closed() {
-        let dir = temp_root("nonterminal-cap");
-        let inbox = WakeInbox::open(&dir).unwrap();
-        inbox
-            .update(&mut inbox.lock_state(), |state| {
-                for _ in 0..MAX_INBOX_EVENTS + 8 {
-                    state.push("owner", KIND_PR_UPDATE, pr_event("checks_failed"), "now".into(), vec![]);
-                }
-            })
-            .unwrap();
-        let restarted = WakeInbox::open(&dir).unwrap();
-        let pending = restarted.pending_for_prompt("owner").len();
-        assert_eq!(pending, MAX_PENDING_PR_EVENTS);
-        std::fs::write(dir.join(PR_EVENTS_FILE), "bad").unwrap();
-        let degraded = WakeInbox::open(&dir).unwrap();
-        assert_eq!(degraded.push("owner", KIND_PR_UPDATE, pr_event("conflict"), "now"), 0);
-    }
-}
+#[path = "durable_tests.rs"]
+mod tests;

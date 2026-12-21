@@ -101,7 +101,7 @@ pub(super) fn scope(
 }
 
 /// The only routes a paired browser token may reach outside `/v1/pairing/*`: read-only
-/// health, readiness, status and the project list. Everything else is denied, including
+/// health, readiness, status, project list and raster media. Everything else is denied, including
 /// secrets, updater, devices, schedule and hook runs, harness prompts, approvals, team
 /// routes and any route added later. Widening this list is an auth change.
 pub(super) fn paired_allowed(res: Resource<'_>, method: &str) -> bool {
@@ -114,6 +114,8 @@ pub(super) fn paired_allowed(res: Resource<'_>, method: &str) -> bool {
                 | Resource::Status
                 | Resource::Capabilities
                 | Resource::Doctor
+                | Resource::LocalMedia
+                | Resource::T3Attachment(_)
                 | Resource::Projects
         )
 }

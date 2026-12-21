@@ -477,7 +477,13 @@ impl LocalRagBackend {
         let Some((path, docs_path)) = self.search_paths(include_docs) else {
             return RagProbeReport::unavailable(terms.to_vec());
         };
-        let raw = match project {
+        use crate::rag_sqlite::read_cache::{Key, Mode};
+        let key = Key {
+            index: path, docs: docs_path.as_deref(), terms: &bounded_terms,
+            limit: RAG_PROBE_TOP_K, project,
+            mode: if include_docs { Mode::Probe } else { Mode::Symbols },
+        };
+        let raw = self.search_cache.get_or_query(key, || match project {
             Some(id) => crate::rag_sqlite::query(
                 path,
                 docs_path.as_deref(),
@@ -489,7 +495,7 @@ impl LocalRagBackend {
             ),
             None if !include_docs => prober.query_symbols(path, &bounded_terms, RAG_PROBE_TOP_K),
             None => prober.query_terms(path, docs_path.as_deref(), &bounded_terms, RAG_PROBE_TOP_K),
-        };
+        });
         let Some(raw_hits) = raw else {
             return RagProbeReport::unavailable(terms.to_vec());
         };

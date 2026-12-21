@@ -26,9 +26,10 @@ impl SessionService {
         prompt: &mut String,
         text_envelope_bytes: Option<usize>,
     ) -> Result<bool, ServiceError> {
-        self.packet_with_history(parent, isolation, worktree, prompt, text_envelope_bytes, &[])
+        self.packet_with_history(parent, isolation, worktree, prompt, text_envelope_bytes, &[], Audience::Delegate.bytes())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn packet_with_history(
         &self,
         parent: &str,
@@ -37,7 +38,9 @@ impl SessionService {
         prompt: &mut String,
         text_envelope_bytes: Option<usize>,
         history: &[crate::native_harness::ChatMessage],
+        limit: usize,
     ) -> Result<bool, ServiceError> {
+        let limit = limit.min(Audience::Delegate.bytes());
         let id = self.get_thread(parent)?.project_id;
         let project = id.as_deref();
         let source = self.project_rules.as_ref();
@@ -71,7 +74,7 @@ impl SessionService {
         }
         if source.is_none() && project.is_none() && routine.is_empty() {
             if text_envelope_bytes.is_none() && !history.is_empty() {
-                *prompt = recorded_task(prompt, history, Audience::Delegate.bytes()).map_err(invalid)?;
+                *prompt = recorded_task(prompt, history, limit).map_err(invalid)?;
             }
             return Ok(false);
         }
@@ -80,13 +83,13 @@ impl SessionService {
         } else {
             Audience::Delegate
         };
-        let packet = Packet::new(audience, project, source, repo.as_deref());
+        let packet = Packet::new(audience, project, source, repo.as_deref()).bounded(limit);
         // Reserve mandatory rules and the revision header before selecting
         // recent turns. Older turns and optional memories yield to the latest
         // requested result. A task must never silently lose a receipt lookup.
         let history_bytes = if text_envelope_bytes.is_none() && !history.is_empty() {
             let reserved = packet.build(&rules, 2, &[]).map_err(invalid)?.len() + rules.len() + 2;
-            let room = Audience::Delegate.bytes().saturating_sub(reserved);
+            let room = limit.saturating_sub(reserved);
             let grounded = recorded_task(prompt, history, room).map_err(invalid)?;
             let added = grounded.len() - prompt.len();
             *prompt = grounded;
@@ -116,9 +119,10 @@ fn recorded_task(
     history: &[crate::native_harness::ChatMessage],
     room: usize,
 ) -> Result<String, &'static str> {
+    let (prefix, rest) = crate::frozen_context::split_cli(history);
     let result = crate::web_host_routes::format_history_with_budget(task, history, room);
     if result.len().saturating_sub(task.len()) > room
-        || (result == task && history.iter().any(|m| !m.content.trim().is_empty()))
+        || (result.len() == prefix.len() + task.len() && rest.iter().any(|m| !m.content.trim().is_empty()))
     {
         return Err("protected_context_too_large");
     }

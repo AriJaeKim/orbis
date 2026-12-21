@@ -50,6 +50,8 @@ struct SteerQueueFile<T> {
 pub(super) struct SteerJournal {
     state_dir: PathBuf,
     disabled: AtomicBool,
+    has_committed_markers: AtomicBool,
+    maintenance: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl SteerJournal {
@@ -57,6 +59,8 @@ impl SteerJournal {
         Self {
             state_dir,
             disabled: AtomicBool::new(false),
+            has_committed_markers: AtomicBool::new(false),
+            maintenance: std::sync::Mutex::new(None),
         }
     }
 
@@ -93,7 +97,9 @@ impl SteerJournal {
             });
         match parsed {
             Ok(mut file) if file.schema_version == STEER_QUEUE_SCHEMA_VERSION && valid(&file.targets) => {
-                let committed = self.load_committed()?;
+                let committed = self.load_committed(
+                    file.targets.iter().flat_map(|t| t.pending.iter())
+                )?;
                 if !committed.is_empty() {
                     for target in &mut file.targets {
                         target.pending.retain(|item| !committed.contains(&item.id));
@@ -110,7 +116,7 @@ impl SteerJournal {
 
     fn committed_marker_path(&self, id: &str) -> PathBuf {
         let key = blake3::hash(id.as_bytes()).to_hex();
-        self.state_dir.join(format!("steer-committed-{key}.done"))
+        self.marker_dir().join(format!("steer-committed-{key}.done"))
     }
 
     /// Persist accepted steer IDs as lock-free per-item markers when a
@@ -120,7 +126,7 @@ impl SteerJournal {
         if ids.is_empty() || self.disabled.load(Ordering::SeqCst) {
             return;
         }
-        if let Err(err) = ensure_dir_no_reparse(&self.state_dir) {
+        if let Err(err) = ensure_dir_no_reparse(&self.marker_dir()) {
             eprintln!("[web-host] {}", self.disable(&format!("steer committed marker failed: {err}")));
             return;
         }
@@ -130,11 +136,29 @@ impl SteerJournal {
                 eprintln!("[web-host] {}", self.disable(&format!("steer committed marker failed: {err}")));
                 return;
             }
+            self.has_committed_markers.store(true, Ordering::Release);
         }
     }
 
-    pub(super) fn load_committed(&self) -> Result<HashSet<String>, String> {
-        let entries = std::fs::read_dir(&self.state_dir)
+    fn marker_dir(&self) -> PathBuf {
+        self.state_dir.join("steer")
+    }
+
+    // A peer may have written a marker since startup, even while this process
+    // held the queue lock. Probe exact pending IDs again after pinning.
+    pub(super) fn load_committed<'a>(
+        &self, mut pending: impl Iterator<Item = &'a PromptSteerItem>,
+    ) -> Result<HashSet<String>, String> {
+        if !self.has_committed_markers.load(Ordering::Acquire) {
+            let found = pending.any(|item| {
+                !matches!(regular_exists_no_follow(&self.committed_marker_path(&item.id)), Ok(false))
+            });
+            if !found {
+                return Ok(HashSet::new());
+            }
+            self.has_committed_markers.store(true, Ordering::Release);
+        }
+        let entries = std::fs::read_dir(self.marker_dir())
             .map_err(|err| self.disable(&err.to_string()))?;
         let mut committed = HashSet::new();
         for entry in entries {
@@ -166,7 +190,11 @@ impl SteerJournal {
     }
 
     fn clear_committed(&self, remaining_pending: &HashSet<&str>) {
-        let Ok(entries) = std::fs::read_dir(&self.state_dir) else {
+        if !self.has_committed_markers.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(self.marker_dir()) else {
+            self.has_committed_markers.store(true, Ordering::Release);
             return;
         };
         for entry in entries.flatten() {
@@ -187,8 +215,8 @@ impl SteerJournal {
             let Ok(id) = String::from_utf8(bytes) else {
                 continue;
             };
-            if !remaining_pending.contains(id.as_str()) {
-                let _ = crate::storage::remove_if_present(&path);
+            if remaining_pending.contains(id.as_str()) || crate::storage::remove_if_present(&path).is_err() {
+                self.has_committed_markers.store(true, Ordering::Release);
             }
         }
     }
@@ -199,8 +227,62 @@ impl SteerJournal {
             return Err("steer queue store disabled".to_owned());
         }
         ensure_dir_no_reparse(&self.state_dir).map_err(|err| err.to_string())?;
-        crate::storage::store_lock(&self.path().with_extension("lock"))
-            .map_err(|err| err.to_string())
+        let guard = crate::storage::store_lock(&self.path().with_extension("lock"))
+            .map_err(|err| err.to_string())?;
+        ensure_dir_no_reparse(&self.marker_dir()).map_err(|err| err.to_string())?;
+        self.maintain().map_err(|err| self.disable(&err.to_string()))?;
+        Ok(guard)
+    }
+
+    // Run under the queue lock so no peer can acquire a new lease between
+    // checking an old lock and unlinking it. Sharing violations mean busy.
+    fn maintain(&self) -> std::io::Result<()> {
+        use std::time::{Duration, Instant};
+        const LEASE_AGE: Duration = Duration::from_secs(3600);
+        let mut last = self.maintenance.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.is_some_and(|at| at.elapsed() < LEASE_AGE) {
+            return Ok(());
+        }
+        let dir = self.marker_dir();
+        for root in [&dir, &self.state_dir] {
+            if root == &self.state_dir && last.is_some() {
+                continue;
+            }
+            for entry in std::fs::read_dir(root)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let path = entry.path();
+                if name.starts_with("steer-committed-") && name.ends_with(".done") {
+                    if root == &self.state_dir {
+                        let bytes = read(&path, MAX_STEER_ID_LEN)?;
+                        let expected = format!("steer-committed-{}.done", blake3::hash(&bytes));
+                        if bytes.is_empty() || expected != name || std::str::from_utf8(&bytes).is_err() {
+                            return Err(crate::storage::invalid("corrupt legacy steer marker"));
+                        }
+                        atomic(&dir.join(name), &bytes, None)?;
+                        crate::storage::remove_if_present(&path)?;
+                    }
+                    self.has_committed_markers.store(true, Ordering::Release);
+                } else if name.strip_prefix("steer-reservation-")
+                    .and_then(|n| n.strip_suffix(".lock"))
+                    .is_some_and(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()))
+                    && entry.metadata().is_ok_and(|meta| meta.is_file() && meta.len() == 0
+                        && meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > LEASE_AGE))
+                    && let Ok(Some(_lease)) = crate::storage::lock(&path)
+                {
+                    let _ = crate::storage::remove_if_present(&path);
+                }
+            }
+        }
+        *last = Some(Instant::now());
+        Ok(())
+    }
+
+    pub(super) fn legacy_busy(&self, target: &str) -> bool {
+        let path = self.reservation_path(target);
+        let legacy = self.state_dir.join(path.file_name().expect("reservation filename"));
+        crate::storage::is_locked(&legacy).unwrap_or(true)
     }
 
     /// A provider handoff can outlast the queue transaction. A separate OS
@@ -208,7 +290,7 @@ impl SteerJournal {
     /// Never use the user-provided target itself as a filename.
     pub(super) fn reservation_path(&self, target: &str) -> PathBuf {
         let key = blake3::hash(target.as_bytes()).to_hex();
-        self.state_dir.join(format!("steer-reservation-{key}.lock"))
+        self.marker_dir().join(format!("steer-reservation-{key}.lock"))
     }
 
     pub(super) fn stamp(&self) -> Option<crate::storage::FileStamp> {
@@ -238,11 +320,12 @@ impl SteerJournal {
             return Err("steer queue snapshot too large".to_owned());
         }
         atomic(&path, &bytes, None).map_err(|err| err.to_string())?;
-        let remaining_pending: HashSet<&str> = targets
-            .iter()
-            .flat_map(|t| t.pending.iter().map(|i| i.id.as_str()))
-            .collect();
-        self.clear_committed(&remaining_pending);
+        if self.has_committed_markers.load(Ordering::Acquire) {
+            let remaining_pending = targets.iter()
+                .flat_map(|t| t.pending.iter().map(|i| i.id.as_str()))
+                .collect();
+            self.clear_committed(&remaining_pending);
+        }
         Ok(())
     }
 }

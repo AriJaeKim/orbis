@@ -42,6 +42,19 @@ To use a custom installation, pass the same `--skill-dir DIR` to both executable
 
 ## Browser sign-in
 
+1. On the computer that will host Orbis, open [the local dashboard](http://127.0.0.1:39180).
+   If Orbis is stopped, use PowerShell, Command Prompt or a macOS / Linux terminal.
+   Enter `fw-daemon --run --web --port 39180` and keep that terminal open.
+   The web dashboard is enabled for this run only. This command does not set up remote networking.
+2. For remote access, open [Login on the host](http://127.0.0.1:39180/#login) on that same computer.
+   In **Settings → General → Login & Remote Access**, choose a username and password,
+   select **Enable Login** and save the one-time recovery codes privately. Local use can skip this step.
+3. On the other device, return to the private HTTPS address that opened Orbis.
+   Select **Check again** and sign in. The loopback address above always refers to the device using it.
+
+**Copy AI Setup Prompt** includes the host address and setup status. Review it before sharing.
+Keep passwords and recovery codes out of chats and command history.
+
 With browser login enabled, Orbis signs you out after 30 minutes of inactivity or 12 hours from sign-in, whichever comes first. The default cookie lasts for the browser session.
 
 On a trusted device, select **Stay logged in for 30 days** to keep access across browser and daemon restarts. The 30 days start when you sign in. Activity does not extend the deadline. Signing out revokes that session immediately. Resetting the password revokes all sessions.
@@ -209,6 +222,27 @@ For clients using `mcpServers`, replace both example paths with your executable 
 ```
 
 For Gemini on Windows, add `"gemini"` to `meters`. The daemon uses `AGY_BIN` exclusively when set. Otherwise it checks `%LOCALAPPDATA%\agy\bin\agy.exe` and then searches its PATH for `agy.exe`. Restart the daemon after changing its environment.
+
+### Antigravity tool permissions
+
+Android and web prompts use `agy --print`, which cannot ask for tool approval.
+For direct `/v1/prompt` requests, the stricter of the stored thread ceiling and
+managed runtime limit applies, including when automatic routing falls back to Gemini.
+The Claude-only `permission_mode` field has no effect on Antigravity.
+
+- `read_only: true`, plan mode, an approval-required policy, or a `read_only` or
+  `supervised` thread selects `plan`. New threads default to `supervised`.
+  An unreadable or invalid thread ceiling also selects `plan`.
+- Other requests default to `accept-edits`. An explicit `mode: "auto"` selects
+  `auto` if the ceiling permits it. Selecting the Auto provider does not select this mode.
+- For an interactive prompt in either editing mode, Orbis adds
+  `--dangerously-skip-permissions` only with an explicit full-access thread or managed
+  ceiling and no stricter limit. Unthreaded requests without a managed ceiling
+  retain provider checks.
+  Scheduled and ad hoc jobs retain provider checks.
+
+If Antigravity reports denied tools without a reply, Orbis returns
+`agy_status_needs_permission`. Use an interactive provider session to approve the tool.
 
 ### T3 Code sign-in
 

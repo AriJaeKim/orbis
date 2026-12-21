@@ -20,6 +20,15 @@ pub enum ChatRole {
 /// Its [`fmt::Debug`] implementation omits `content` (prompts may contain pasted secrets).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
+    /// Set only after validating the persisted boundary. Never trust a wire marker.
+    #[serde(skip)]
+    pub(crate) verified_handoff: bool,
+    /// Only audited automatic clears qualify for generated header handling.
+    #[serde(skip)]
+    pub(crate) generated_snapshot: bool,
+    /// Pinned by persisted thread metadata, never by a request field.
+    #[serde(skip)]
+    pub(crate) pinned: bool,
     pub role: ChatRole,
     pub content: String,
 }
@@ -34,10 +43,17 @@ impl fmt::Debug for ChatMessage {
 }
 
 impl ChatMessage {
+    pub(crate) fn protected(&self) -> bool {
+        self.pinned || self.verified_handoff || self.role == ChatRole::System
+    }
+
     pub fn system(content: impl Into<String>) -> Self {
         Self {
             role: ChatRole::System,
             content: content.into(),
+            pinned: false,
+            verified_handoff: false,
+            generated_snapshot: false,
         }
     }
 
@@ -45,6 +61,9 @@ impl ChatMessage {
         Self {
             role: ChatRole::User,
             content: content.into(),
+            pinned: false,
+            verified_handoff: false,
+            generated_snapshot: false,
         }
     }
 
@@ -52,6 +71,9 @@ impl ChatMessage {
         Self {
             role: ChatRole::Assistant,
             content: content.into(),
+            pinned: false,
+            verified_handoff: false,
+            generated_snapshot: false,
         }
     }
 }

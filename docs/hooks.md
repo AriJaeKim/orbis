@@ -6,9 +6,24 @@ The native hook executable is `fw-hook-shim`. Install the binary for your platfo
 fw-hook-shim --version
 fleet-watch doctor --json
 fleet-watch hooks doctor
+fleet-watch hooks repair --dry-run
 ```
 
-Keep the skill directory at its canonical location (`~/.fleet-watch`) and any provider hook adapters in `~/.fleet-watch/hooks/`. Agent worktrees are deleted after each task, so a hook registered there breaks silently. `fleet-watch hooks install` refuses a `--skill-dir` inside a `*-wt` folder or linked git worktree. `fleet-watch hooks doctor` reads the Claude, Codex and Antigravity hook files and exits 1 when a registered command points into a worktree (`ephemeral_worktree`), at an adapter script outside `~/.fleet-watch/hooks/` (`outside_canonical`) or at a missing file (`missing`). It changes nothing.
+Keep the skill directory at `~/.fleet-watch`. The deployed files are
+
+- `hooks-pack/adapters/` for `antigravity.py`, `claude_code.py`, `codex.py` and `codex_t3.py`
+- `feature-lane-runtime/tools/` for `feature_lane.py` and `feature_native_receipt.py`
+- `bin/` for `fw-hook-shim` or `fw-hook-shim.exe`
+
+Agent worktrees disappear after cleanup. The installer refuses skill directories inside a `*-wt` folder or linked worktree.
+
+`fleet-watch hooks doctor` reads Claude settings and status line, both Codex command fields, Antigravity groups and nested hooks, and up to 64 T3 homes under `~/.t3/userdata/providers/antigravity/`. It exits 1 for missing targets, ephemeral worktrees, inaccessible or invalid configs and incomplete provider scans. Scripts outside the deployed directories are advisory. Inspection writes nothing.
+
+In Antigravity, the legacy `auto_clear` and `auto_restore` groups register commands for both `SessionStart` and `PreInvocation`. The doctor checks both events.
+
+`fleet-watch hooks repair --dry-run` previews changes. It exits 1 for unreadable files or unresolved problems. Use `--apply` to redirect missing or ephemeral managed script and shim invocations to installed copies. A matching filename alone is insufficient. Repair refuses linked config paths, duplicate JSON keys, files over 2 MB and concurrent edits detected before replacement. It preserves a UTF-8 BOM and unrelated settings. Each replacement is atomic per file. Restore the adjacent `<file>.bak-<UTC stamp>` backup to undo a change. Check `errors` and `backups` for partial results.
+
+The daemon serves `GET /v1/hooks/health` and `POST /v1/hooks/repair`. Only `{"apply": true}` requests writes. An empty body or `{}` previews them. The repair endpoint rejects paired peers with HTTP 403. Browser sessions must pass a same-origin check.
 
 ## Configure a guard
 

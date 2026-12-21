@@ -908,6 +908,7 @@ impl AdHocStore {
         let is_high_risk = auto_route_policy.as_ref().is_some_and(|policy| policy.is_high_risk);
         let route = if let Some(policy) = auto_route_policy {
             DetachedRoute::Auto(Box::new(AutoFallbackContext {
+                restore: None,
                 scheduled_auto: false,
                 status: snap.status.clone(),
                 providers: snap.providers.clone(),
@@ -985,6 +986,9 @@ impl AdHocStore {
             history: Vec::new(),
             prompt_id: Some(prompt_id),
             permission_mode: None,
+            agy_mode: crate::web_host_routes::AgyPromptMode::resolve(
+                mode.as_deref(), false, managed.as_ref().and_then(|p| p.limits.max_runtime_mode), false,
+            ),
         };
 
         let store_clone = self.clone();
@@ -1680,6 +1684,9 @@ mod tests {
     impl PromptExecutor for FallbackAdHocExecutor {
         fn execute(&self, req: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
             self.calls.lock().unwrap().push(req.provider.clone());
+            if req.prompt_id.as_deref() == Some("adhoc-fb-trace") {
+                assert_eq!(req.agy_mode.mode, crate::runner::AgyMode::Plan);
+            }
             if req.provider == self.fail_provider {
                 return Err(PromptError::Timeout("provider timed out".into()));
             }
@@ -1741,7 +1748,7 @@ mod tests {
                     touched_paths: Vec::new(),
                     prompt_id: Some("adhoc-fb-trace".into()),
                     rag_auto_inject: None,
-                    mode: None,
+                    mode: Some("read_only".into()),
                     device_tier: None,
                 },
                 &snap,

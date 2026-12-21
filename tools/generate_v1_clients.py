@@ -87,6 +87,12 @@ def ts_type(schema):
     raise ValueError(f"Unsupported contract schema: {schema}")
 
 
+HOOK_DOCTOR_TYPES = {
+    "ClientHealth", "Finding", "Health", "HealthReport", "HookRepairRequest", "Issue",
+    "RepairChange", "RepairError", "RepairReport", "Scope", "Unrepairable",
+}
+
+
 DELEGATION_TYPES = {
     "AuthorProvider", "DispatchTaskKind", "RiskLevel", "ScopeSize",
     "CapabilityGrant", "CheckStatus", "Delegate", "DelegateRequest", "DelegateResponse", "DelegateRouting",
@@ -101,7 +107,8 @@ def contract_types(spec, routes):
     exports = {}
     work = HEADER + 'import type { Delegate, TaskPacket } from "./v1-delegation";\n'
     threads = HEADER + 'import type { ThreadMessage, ThreadRecord } from "./v1-work";\n'
-    memory = delegation = onboarding = approvals = HEADER
+    mailbox = HEADER + 'import type { ErrorDetail } from "./v1-contract";\n'
+    memory = delegation = onboarding = approvals = lifecycle = HEADER
     for name, schema in sorted(spec["components"]["schemas"].items()):
         definition = f"export type {name} = {ts_type(schema)};\n"
         if "ProjectMemory" in name:
@@ -110,20 +117,29 @@ def contract_types(spec, routes):
         elif name.startswith(("Approval", "Decision", "PendingApproval", "RuntimeRequest")):
             approvals += definition
             module = "v1-approvals"
-        elif name.startswith(("Doctor", "Pairing")):
+        elif name in HOOK_DOCTOR_TYPES or name.startswith(("Doctor", "Pairing", "Efficiency", "Provider")) or name in {
+            "AuthInitRequest", "AuthInitResponse", "AuthStatus", "LoginRequest", "PaceModel", "SessionResponse",
+        }:
             onboarding += definition
             module = "v1-onboarding"
         elif name in DELEGATION_TYPES:
             delegation += definition
             module = "v1-delegation"
-        elif name.startswith(("T3", "Turn", "Dependency", "Settlement", "ThreadAppend", "ThreadAssistant",
+        elif name.startswith(("Message", "AckMessage", "PollMessages", "SendMessage", "RefusedMessage")):
+            mailbox += definition
+            module = "v1-mailbox"
+        elif name.startswith("ThreadLifecycle"):
+            lifecycle += definition
+            module = "v1-lifecycle"
+        elif name.startswith(("T3", "Turn", "Dependency", "Settlement", "Bookmark", "ClearThread",
+                              "ThreadBookmark", "ThreadClearResponse", "ThreadAppend", "ThreadAssistant",
                               "ThreadReceipt", "ThreadSummary", "ThreadList", "ThreadOutput",
                               "ThreadInterrupt", "ThreadTool")):
             threads += definition
             module = "v1-threads"
         elif name.startswith(("AdHoc", "Backlog", "Prompt", "RagEngine", "Thread")) or "Schedule" in name or name in {
             "ActionsMode", "CloseBacklogRequest", "CloseStatus", "ExecutionMode", "ReceiptKind",
-            "RunRoute", "TerminalReceipt",
+            "RunRoute", "TerminalReceipt", "AutoClearTrigger", "TokenSource", "BindingPatch", "OverridePatch",
         }:
             work += definition
             module = "v1-work"
@@ -135,7 +151,7 @@ def contract_types(spec, routes):
     # each schema as a separate alias in the shared contract entry point.
     declarations = []
     for module, names in sorted(exports.items()):
-        members = textwrap.fill(", ".join(names), width=100, initial_indent="  ",
+        members = textwrap.fill(", ".join(names), width=88, initial_indent="  ",
                                 subsequent_indent="  ", break_long_words=False)
         declarations.append(f'import type {{\n{members}\n}} from "./{module}";\n')
         declarations.append(f"export type {{\n{members}\n}};\n")
@@ -160,10 +176,11 @@ def contract_types(spec, routes):
         output += f"\nexport type {name} = {{\n"
         output += "".join(f"  {op}: {value};\n" for op, value in table.items())
         output += "};\n"
-    return output, memory, delegation, work, onboarding, approvals, threads
+    return output, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle
 
 
 QUERY_PATHS = {
+    "/v1/messages",
     "/v1/threads", "/v1/threads/{id}", "/v1/integrations/t3/threads",
     "/v1/integrations/t3/threads/{id}", "/v1/integrations/t3/outputs",
 }
@@ -197,6 +214,10 @@ def route_helpers(typescript):
         "function threadOutputPath(path: string, id: string)" if typescript else
         "/** @param {string} path @param {string | undefined} id */\nfunction threadOutputPath(path, id)"
     )
+    thread_key = (
+        "function threadKey(id: string)" if typescript else
+        "/** @param {string | undefined} id */\nfunction threadKey(id)"
+    )
     return "\n" + signature + """ {
   const pairs = Object.entries(query ?? {}).filter(([, value]) => value !== undefined);
   if (!pairs.length) return path;
@@ -214,13 +235,19 @@ def route_helpers(typescript):
   if (!id || id.length > (message ? 1024 : 256) || id.includes("..") || !valid.test(id)) throw new Error("Invalid T3 identifier");
   return encodeURIComponent(id);
 }
+
+""" + thread_key + """ {
+  if (id?.startsWith("t3:") && !id.includes("%")) return "t3%3A" + t3Id(id.slice(3));
+  if (!id || !/^(?:orbis:)?[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid thread key");
+  return encodeURIComponent(id);
+}
 """
 
 
 def generate(root):
     spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
     routes = operations(spec)
-    payloads, memory, delegation, work, onboarding, approvals, threads = contract_types(spec, routes)
+    payloads, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle = contract_types(spec, routes)
     queries = query_types(spec, routes)
     entries = "".join(f'  {name}: "{path}",\n' for name, (_, path) in routes.items())
     shared = HEADER + "export const V1_ROUTES = Object.freeze({\n" + entries
@@ -239,6 +266,10 @@ export function v1Route(operation, id, itemId, query) {
     if (!id) throw new Error("Missing media path");
     return withQuery(path, { path: id });
   }
+  if (path === V1_ROUTES.getThreadsIdProfile || path === V1_ROUTES.getThreadsIdHealth
+      || path === V1_ROUTES.getThreadsIdBookmark || path === V1_ROUTES.postThreadsIdRestore
+      || path === V1_ROUTES.postThreadsIdLifecycleEvaluate)
+    return path.replace("{id}", threadKey(id));
   if (path.startsWith("/v1/integrations/t3/threads/")) {
     path = path.replace("{id}", t3Id(id));
     if (path.includes("{message_id}")) path = path.replace("{message_id}", t3Id(itemId, true));
@@ -254,7 +285,8 @@ export function v1Route(operation, id, itemId, query) {
   return withQuery(path.replace("{id}", id), query);
 }
 """
-    client = HEADER + 'import { threadClient } from "./v1-threads";\n'
+    client = HEADER + 'import { onboardingClient } from "./v1-onboarding";\n'
+    client += 'import { threadClient } from "./v1-threads";\n'
     client += 'export type { V1Queries } from "./v1-threads";\n'
     client += shared.removeprefix(HEADER) + """} as const);
 
@@ -276,8 +308,14 @@ type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, bind: (path: string, id: string) => string) {
   return {
 """
+    onboarding += """
+type Request<M, P, T> = (method: M, path: P) => Promise<T>;
+export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES) {
+  return {
+"""
     client += """export const V1_CLIENT = Object.freeze({
   ...threadClient(V1_ROUTES, bind),
+  ...onboardingClient(V1_ROUTES),
 """
     for name, (verb, path) in routes.items():
         target = f"V1_ROUTES.{name}"
@@ -285,8 +323,17 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
         if "{project_id}" in path:
             target = f"bind({target}, projectId, true)"
             parameters += ", projectId: string"
+        profile = path in {
+            "/v1/threads/{id}/profile",
+            "/v1/threads/{id}/health",
+            "/v1/threads/{id}/bookmark",
+            "/v1/threads/{id}/restore",
+            "/v1/threads/{id}/lifecycle/evaluate",
+        }
         if "{id}" in path:
-            if path.startswith("/v1/integrations/t3/threads/"):
+            if profile:
+                target += '.replace("{id}", threadKey(id))'
+            elif path.startswith("/v1/integrations/t3/threads/"):
                 target += '.replace("{id}", t3Id(id))'
             else:
                 target = f"bind({target}, id)"
@@ -318,19 +365,27 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
                 f'    if (args.length === 1) return args[0]("{verb}", V1_ROUTES.{name});\n'
                 f'    return args[0]("{verb}", withQuery(V1_ROUTES.{name}, args[1])); }},\n'
             )
-        if name in queries or name in {"getMediaLocal", "getThreadOutput", "postThreadsIdMessages", "postThreadsIdInterrupt"} or path.startswith("/v1/integrations/t3/threads"):
+        if (profile or name in queries or path.startswith(("/v1/messages", "/v1/threads", "/v1/integrations/t3/threads"))
+                or name in {"getMediaLocal", "getThreadOutput"}):
             threads += "".join("  " + line for line in method.splitlines(keepends=True))
+        elif path.startswith(("/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/")) or path == "/v1/doctor":
+            onboarding += "".join("  " + line for line in method.splitlines(keepends=True))
         else:
             client += method
+    onboarding += "  };\n}\n"
     threads += "  };\n}\n"
     client += "});\n"
     for target, content in (
+        ("desktop/src/generated/v1-mailbox.ts", mailbox),
+        ("mobile/src/generated/v1-mailbox.ts", mailbox),
         ("desktop/src/generated/v1-threads.ts", threads),
         ("mobile/src/generated/v1-threads.ts", threads),
         ("desktop/src/generated/v1-approvals.ts", approvals),
         ("mobile/src/generated/v1-approvals.ts", approvals),
         ("desktop/src/generated/v1-onboarding.ts", onboarding),
         ("mobile/src/generated/v1-onboarding.ts", onboarding),
+        ("desktop/src/generated/v1-lifecycle.ts", lifecycle),
+        ("mobile/src/generated/v1-lifecycle.ts", lifecycle),
         ("desktop/src/generated/v1-work.ts", work),
         ("mobile/src/generated/v1-work.ts", work),
         ("desktop/src/generated/v1-delegation.ts", delegation),

@@ -158,6 +158,7 @@ fn tick_due_isolates_leap_day_and_invalid_schedule_errors() {
         serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
     let invalid_id = "sched-0000000000000000".to_owned();
     persisted.items.push(ScheduleRecord {
+        read_only: false, target_node: None,
         auto_retire: false,
         stall: None,
         route: Default::default(),
@@ -247,6 +248,7 @@ fn tick_due_skips_idle_scans_via_due_hint_and_invalidates_on_write() {
     let created = store
         .create(
             CreateScheduleRequest {
+                read_only: false, target_node: None,
                 route: Default::default(),
                 actions_mode: Default::default(),
                 backlog_repo: None,

@@ -2,7 +2,7 @@ use super::config::SubprocessRunnerConfig;
 use crate::runner::{AgentProvider, CommandPlan, RunnerError};
 use fw_core::direct_cli_runner::{
     CLAUDE_ENABLE_TOOL_SEARCH_ENV, ensure_claude_resume_prompt, is_claude_resume_args,
-    resolve_claude_tool_search_env,
+    CLAUDE_DEFAULTS, CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV, claude_env_value,
 };
 use std::{
     collections::BTreeMap,
@@ -75,6 +75,7 @@ pub(crate) fn provider_allowed_env_vars(provider: AgentProvider) -> &'static [&'
             "CLAUDE_CODE_USE_BEDROCK",
             "CLAUDE_CODE_USE_VERTEX",
             CLAUDE_ENABLE_TOOL_SEARCH_ENV,
+            CLAUDE_MAX_MCP_OUTPUT_TOKENS_ENV,
         ],
         AgentProvider::Codex => &[
             "OPENAI_API_KEY",
@@ -144,13 +145,10 @@ pub(crate) fn build_child_env(
         env_map.insert(OsString::from(key), OsString::from(val));
     }
     if provider == AgentProvider::Claude {
-        let explicit = env_map
-            .get(OsStr::new(CLAUDE_ENABLE_TOOL_SEARCH_ENV))
-            .map(OsString::as_os_str);
-        env_map.insert(
-            OsString::from(CLAUDE_ENABLE_TOOL_SEARCH_ENV),
-            resolve_claude_tool_search_env(explicit),
-        );
+        for (key, default) in CLAUDE_DEFAULTS {
+            let explicit = env_map.get(OsStr::new(key)).map(OsString::as_os_str);
+            env_map.insert(OsString::from(key), claude_env_value(explicit, default));
+        }
     }
     env_map
 }
@@ -202,8 +200,9 @@ pub(super) fn is_allowed_env_key(key: &str) -> bool {
 pub(super) fn is_allowed_plan_env_key(provider: AgentProvider, key: &str) -> bool {
     is_allowed_env_key(key)
         || (provider == AgentProvider::Claude
-            && (key == CLAUDE_ENABLE_TOOL_SEARCH_ENV
-                || (cfg!(windows) && key.eq_ignore_ascii_case(CLAUDE_ENABLE_TOOL_SEARCH_ENV))))
+            && CLAUDE_DEFAULTS.iter().any(|&(name, _)| {
+                key == name || (cfg!(windows) && key.eq_ignore_ascii_case(name))
+            }))
 }
 
 pub(super) fn is_executable_file(path: &Path) -> bool {
@@ -221,7 +220,7 @@ pub(super) fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-pub(super) fn resolve_bare_program_in_path(
+pub(crate) fn resolve_bare_program_in_path(
     program: &str,
     path_var: Option<&OsStr>,
 ) -> Result<PathBuf, RunnerError> {

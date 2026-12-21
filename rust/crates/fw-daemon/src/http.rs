@@ -22,6 +22,7 @@
 #![forbid(unsafe_code)]
 
 mod api_sunset;
+mod token_efficiency;
 mod auth;
 mod peers;
 mod peer_source;
@@ -30,7 +31,7 @@ mod dispatch_pool;
 pub(crate) mod project_counts;
 pub(crate) mod projects;
 mod thread_ownership;
-pub(crate) use thread_ownership::delete_native;
+pub(crate) use thread_ownership::{delete_native, t3_thread_available, visit_saved_uploads};
 mod status;
 mod worktree_activity;
 
@@ -48,7 +49,7 @@ mod live_rag_routes;
 mod pairing_routes;
 mod doctor_route;
 mod prompt_routes;
-pub(crate) use prompt_routes::PromptDelegation;
+pub(crate) use prompt_routes::{PromptDelegation, confirm_restore};
 mod web_delivery;
 mod local_media;
 mod t3_attachments;
@@ -225,8 +226,8 @@ use crate::{
     },
     toggles::{MAX_TOGGLES_BODY_BYTES, TOGGLES_PATH, ToggleStore, respond_toggles},
     web_host_routes::{
-        API_HOOKS_CONFIG_PATH, API_HOOKS_CUSTOM_PATH, API_HOOKS_TOGGLE_PATH,
-        API_THREAD_OUTPUT_PATH, DesktopRoute, V1_HOOK_MODULES_TOGGLE_PATH, V1_THREAD_OUTPUT_PATH,
+        API_HOOKS_CONFIG_PATH, API_HOOKS_CUSTOM_PATH, API_HOOKS_HEALTH_PATH, API_HOOKS_REPAIR_PATH,
+        DesktopRoute, V1_HOOK_MODULES_TOGGLE_PATH, V1_THREAD_OUTPUT_PATH,
         APK_DOWNLOAD_PATH, APK_DOWNLOAD_PREFIX, APK_MANIFEST_PATH, HEALTHZ_PATH,
         MAX_HOOKS_EDIT_BODY_BYTES, MAX_HOOKS_TOGGLE_BODY_BYTES,
         MAX_PROMPT_BODY_BYTES, MAX_PROMPT_STEER_BODY_BYTES,
@@ -297,6 +298,7 @@ use schedule_dispatch::respond_schedules;
 
 #[derive(Default)]
 struct BalanceContext<'a> {
+    portable: Option<crate::toggles::FleetCapability>,
     // Trusted scheduler metadata only. HTTP input cannot opt out of admission.
     inherited_auto: bool,
     scheduled_selection: Option<&'a std::cell::RefCell<Option<String>>>,
@@ -304,7 +306,7 @@ struct BalanceContext<'a> {
     scheduled_request_bytes: Option<usize>,
     // Supplied only by an admitted interactive prompt. Never serialize thread history to a text target.
     prompt_fingerprint: Option<&'a str>,
-    prompt_history: &'a [crate::native_harness::ChatMessage],
+    recorded: prompt_routes::RecordedPrompt<'a>,
     schedule_loopback: Option<crate::web_host_routes::HarnessPromptExecutor>,
     schedule_effort: Option<crate::dispatch_eval::EffortLevel>,
     balancer: Option<&'a crate::workload_balancer::WorkloadBalancer>,
@@ -321,11 +323,13 @@ enum DelegatePlacement {
         endpoint: crate::workload_balancer::PeerEndpoint,
         id: String,
         input: Box<CreateDelegateBody>,
-        pending: PendingPeer,
+        pending: Box<PendingPeer>,
     },
 }
 
 include!("delegate_placement.rs");
+mod peer_dispatch;
+mod portable;
 mod delegate_guards;
 mod delegate_lineage;
 
@@ -339,7 +343,7 @@ pub struct LoopbackServer {
     sse_config: crate::sse::StreamConfig,
     t3_quota: T3QuotaConfig,
     token_economics: Arc<crate::token_economics::TokenEconomicsCache>,
-    resource_telemetry: Option<crate::resource_telemetry::ResourceTelemetry>,
+    resource_telemetry: Option<Arc<crate::resource_telemetry::ResourceTelemetry>>,
     workload_balancer: Option<Arc<crate::workload_balancer::WorkloadBalancer>>,
     colab_budget_paths: Option<Vec<PathBuf>>,
     coach_lessons_path: Option<PathBuf>,
@@ -1296,6 +1300,10 @@ mod tests {
         ] {
             for req in [
                 post(tick, headers, b"{}"),
+                post("/v1/peers?scope=t3_resume", headers, b"{}"),
+                post("/v1/peers?scope=t3_auto", headers, b"{}"),
+                post("/v1/peers?scope=t3_drain", headers, b"{}"),
+                post("/v1/peers?scope=t3_forget", headers, b"{}"),
                 post(list, headers, script.as_bytes()),
             ] {
                 let denied = send(req);
@@ -2617,6 +2625,7 @@ mod tests {
         );
 
         let mut policy = json!({
+            "schema_version": 2, "auto_bookmark_enabled": true, "auto_restore_enabled": true,
             "auto_compact_enabled": true,
             "auto_compact_threshold_pct": 92,
             "auto_clear_enabled": true,
@@ -2688,6 +2697,7 @@ mod tests {
         };
 
         let valid = json!({
+            "schema_version": 2, "auto_bookmark_enabled": true, "auto_restore_enabled": true,
             "auto_compact_enabled": true,
             "auto_compact_threshold_pct": 80,
             "auto_clear_enabled": true,
@@ -5372,9 +5382,9 @@ mod tests {
             raw
         };
         // Leave the health request unanswered until another endpoint has replied.
-        let first = send("/api/local-llm/status");
+        let first = send("/v1/local-llm/status");
         assert!(read(send("/v1/health")).starts_with("HTTP/1.1 200"));
-        assert!(read(send("/api/local-llm/status")).contains("local_llm_busy"));
+        assert!(read(send("/v1/local-llm/status")).contains("local_llm_busy"));
         drop(listener);
         assert!(read(first).starts_with("HTTP/1.1 200"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -5412,10 +5422,10 @@ mod tests {
             }
             raw
         };
-        const STATUS: &str = "/api/local-llm/status";
-        const START: &str = "/api/local-llm/start";
-        const STOP: &str = "/api/local-llm/stop";
-        const CONFIG: &str = "/api/local-llm/config";
+        const STATUS: &str = "/v1/local-llm/status";
+        const START: &str = "/v1/local-llm/start";
+        const STOP: &str = "/v1/local-llm/stop";
+        const CONFIG: &str = "/v1/local-llm/config";
         let legacy_cookie = bearer().legacy_browser_cookie();
         let cookie = format!("Cookie: fw_session={legacy_cookie}\r\n");
         let primary = auth(&format!("Bearer {TOKEN}"));
@@ -7360,13 +7370,13 @@ mod tests {
         assert!(resource("/v1/threads/a/b").is_none());
         assert!(resource("/v1/feature-requests/").is_none());
         assert!(resource("/v1/feature-requests/a/b").is_none());
-        assert!(resource("/api/thread") == Some(Resource::LegacyThreadDetail));
         assert!(resource("/v1/providers/script") == Some(Resource::ProvidersScript));
         assert!(resource("/v1/export/configs-md") == Some(Resource::ExportConfigsMd));
         assert!(resource("/v1/export/info") == Some(Resource::ExportInfo));
         assert!(resource("/v1/import/service") == Some(Resource::ImportService));
         assert!(resource("/v1/prompt") == Some(Resource::WebPrompt));
-        assert!(resource("/api/hooks/toggle") == Some(Resource::HooksToggle));
+        assert!(resource("/v1/hook-modules/toggle") == Some(Resource::HooksToggle));
+        assert!(resource("/v1/thread-output") == Some(Resource::ThreadOutput));
         assert!(resource("/v1/schedules") == Some(Resource::Schedules));
         assert!(resource("/v1/schedules/preview") == Some(Resource::SchedulePreview));
         assert!(resource("/v1/schedules/sched_1") == Some(Resource::Schedule("sched_1")));
@@ -7431,76 +7441,41 @@ mod tests {
             "/api/standalone/cutover",
             "/api/hooks/config",
             "/api/hooks/custom",
+            "/api/hooks/toggle",
+            "/api/local-llm/config",
+            "/api/local-llm/start",
+            "/api/local-llm/status",
+            "/api/local-llm/stop",
+            "/api/thread",
+            "/api/thread-output",
         ] {
             assert!(resource(path).is_none(), "{path}");
         }
     }
 
     #[test]
-    fn legacy_thread_detail_returns_thread_and_validates_query() {
-        let root = crate::storage::tests::temp_root("fw-legacy-thread-detail");
+    fn retired_legacy_api_routes_return_not_found() {
+        let root = crate::storage::tests::temp_root("fw-retired-legacy-api");
         let store = crate::threads::ThreadStore::open(&root).unwrap();
         let stub = std::sync::Arc::new(crate::runner::StubAgentRunner::new());
         let svc = SessionService::new(store, stub);
-        let created = svc
-            .create_thread(
-                NewThread {
-                    id: Some("thr_legacy_1".into()),
-                    title: "Legacy Detail Test".into(),
-                    provider: "agy".into(),
-                    model: "gemini-4-neon".into(),
-                    project_id: None,
-                },
-                at(NOW),
-            )
-            .unwrap();
-        assert_eq!(created.id, "thr_legacy_1");
-
         let auth = format!("Authorization: Bearer {}\r\n", TOKEN);
 
-        // Missing auth -> 401.
-        let unauth = send_session(
-            Some(&svc),
-            b"GET /api/thread?id=thr_legacy_1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-        );
-        assert_eq!(unauth.status, 401);
-
-        // Missing id -> 400.
-        let missing = send_session(
-            Some(&svc),
-            format!("GET /api/thread HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\r\n").as_bytes(),
-        );
-        assert_eq!(missing.status, 400);
-
-        // Unknown param -> 400.
-        let bad_param = send_session(
-            Some(&svc),
-            format!(
-                "GET /api/thread?id=thr_legacy_1&extra=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\r\n"
-            )
-            .as_bytes(),
-        );
-        assert_eq!(bad_param.status, 400);
-
-        // Unknown thread -> 404.
-        let not_found = send_session(
-            Some(&svc),
-            format!("GET /api/thread?id=thr_missing HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\r\n")
-                .as_bytes(),
-        );
-        assert_eq!(not_found.status, 404);
-
-        // Valid thread -> 200 with thread + subagents list.
-        let ok = send_session(
-            Some(&svc),
-            format!("GET /api/thread?id=thr_legacy_1 HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\r\n")
-                .as_bytes(),
-        );
-        assert_eq!(ok.status, 200);
-        let body: Value = serde_json::from_slice(&ok.body).unwrap();
-        assert_eq!(body["ok"], true);
-        assert_eq!(body["thread"]["id"], "thr_legacy_1");
-        assert!(body["subagents"].as_array().unwrap().is_empty());
+        for (method, target) in [
+            ("GET", "/api/thread?id=thr_legacy_1"),
+            ("GET", "/api/thread-output?id=thr_legacy_1"),
+            ("POST", "/api/hooks/toggle"),
+            ("GET", "/api/local-llm/status"),
+            ("POST", "/api/local-llm/start"),
+            ("POST", "/api/local-llm/stop"),
+            ("PUT", "/api/local-llm/config"),
+        ] {
+            let resp = send_session(
+                Some(&svc),
+                format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\r\n").as_bytes(),
+            );
+            assert_eq!(resp.status, 404, "{method} {target}");
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -8986,6 +8961,7 @@ mod tests {
             .store()
             .create(
                 crate::schedules::CreateScheduleRequest {
+                    read_only: false, target_node: None,
                     route: Default::default(),
                     actions_mode: Default::default(),
                     backlog_repo: None,

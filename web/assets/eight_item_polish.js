@@ -58,13 +58,24 @@
     const nav = document.querySelector(".bottom-nav");
     if (!nav) return;
     const DISMISS_KEY = "fw_orb_chats_dismissed_v1";
+    const COMPACT_MAX_WIDTH_PX = 1023;
     const POST_TRANSITION_SYNC_MS = 280;
     const SWIPE_DISMISS_THRESHOLD_PX = 36;
-    const isDismissed = () => {
+    const DEFAULT_BTN_WIDTH_PX = 104;
+    const DEFAULT_BTN_HEIGHT_PX = 42;
+    const BUBBLE_GAP_PX = 8;
+    const EDGE_X_MARGIN_PX = 10;
+    const EDGE_Y_MARGIN_PX = 8;
+    const DEFAULT_VIEWPORT_HEIGHT_PX = 844;
+    const MIN_NAV_SIZE_PX = 10;
+
+    const readDismissed = () => {
       try { return localStorage.getItem(DISMISS_KEY) === "1"; } catch (_) { return false; }
     };
+    let dismissed = readDismissed();
     const setDismissed = (val) => {
-      try { localStorage.setItem(DISMISS_KEY, val ? "1" : "0"); } catch (_) {}
+      dismissed = Boolean(val);
+      try { localStorage.setItem(DISMISS_KEY, dismissed ? "1" : "0"); } catch (_) {}
     };
 
     let chatsBtn = document.getElementById("fwOrbChatsBtn");
@@ -128,58 +139,168 @@
       }, { passive: true });
     }
 
-    let syncTimer = null, inspectorVisible = false;
+    let syncTimer = null;
+    let rafPending = false;
+    let inspectorVisible = false;
+    let cachedBtnW = 0;
+    let cachedBtnH = 0;
+    let lastLeft = "";
+    let lastTop = "";
+    const hasResizeObserver = typeof window.ResizeObserver === "function";
+
+    function scheduleRafSync() {
+      if (rafPending) return;
+      if (typeof window.requestAnimationFrame === "function") {
+        rafPending = true;
+        window.requestAnimationFrame(() => {
+          rafPending = false;
+          syncCompactChatsBubble();
+        });
+      } else {
+        syncCompactChatsBubble();
+      }
+    }
+
     const inspector = document.querySelector("#orbInspectorPanel .orb-panel-head");
-    if (inspector && window.IntersectionObserver) new IntersectionObserver(([entry]) => {
-      inspectorVisible = entry.isIntersecting; syncCompactChatsBubble();
-    }).observe(inspector);
+    if (inspector && window.IntersectionObserver) {
+      new IntersectionObserver(([entry]) => {
+        inspectorVisible = Boolean(entry && entry.isIntersecting);
+        scheduleRafSync();
+      }).observe(inspector);
+    }
+
     function syncCompactChatsBubble() {
       const vw = window.innerWidth || 0;
-      const isCompact = vw > 0 && vw <= 1023;
+      const isCompact = vw > 0 && vw <= COMPACT_MAX_WIDTH_PX;
+      if (!isCompact) {
+        if (!chatsBtn.classList.contains("is-hidden")) {
+          chatsBtn.classList.add("is-hidden");
+        }
+        return;
+      }
+
+      // READ phase: collect all class and layout reads before any DOM write.
       const pillOpen = nav.classList.contains("is-pill-open");
       const morphing = document.body.classList.contains("fw-flip-morphing");
-      const onChats = Boolean(document.getElementById("tab-overview")?.classList.contains("is-active"));
-      chatsBtn.classList.toggle("is-active", onChats);
+      const tabOverview = document.getElementById("tab-overview");
+      const onChats = Boolean(tabOverview && tabOverview.classList.contains("is-active"));
+      const currentlyActive = chatsBtn.classList.contains("is-active");
+      const currentlyHidden = chatsBtn.classList.contains("is-hidden");
+      const hideByState = pillOpen || morphing || onChats || inspectorVisible || dismissed;
 
-      if (!isCompact || pillOpen || morphing || onChats || inspectorVisible || isDismissed()) {
-        chatsBtn.classList.add("is-hidden");
+      let r = null;
+      let vh = 0;
+      let btnW = cachedBtnW;
+      let btnH = cachedBtnH;
+      if (!hideByState) {
+        r = nav.getBoundingClientRect();
+        vh = window.innerHeight || DEFAULT_VIEWPORT_HEIGHT_PX;
+        if (!currentlyHidden && (!btnW || !btnH)) {
+          btnW = chatsBtn.offsetWidth || 0;
+          btnH = chatsBtn.offsetHeight || 0;
+          if (btnW > 0) cachedBtnW = btnW;
+          if (btnH > 0) cachedBtnH = btnH;
+        }
+      }
+
+      // WRITE phase: apply only changed classes and inline coordinates.
+      if (currentlyActive !== onChats) {
+        chatsBtn.classList.toggle("is-active", onChats);
+      }
+      const navInvalid = !r || r.width < MIN_NAV_SIZE_PX || r.height < MIN_NAV_SIZE_PX
+        || r.width > vw * 0.5;
+      if (hideByState || navInvalid) {
+        if (!currentlyHidden) {
+          chatsBtn.classList.add("is-hidden");
+        }
         return;
       }
-      const r = nav.getBoundingClientRect();
-      if (!r || r.width < 10 || r.height < 10 || r.width > vw * 0.5) {
-        chatsBtn.classList.add("is-hidden");
-        return;
+
+      const w = btnW || DEFAULT_BTN_WIDTH_PX;
+      const h = btnH || DEFAULT_BTN_HEIGHT_PX;
+      let left = r.left - w - BUBBLE_GAP_PX;
+      if (left < EDGE_X_MARGIN_PX) left = r.right + BUBBLE_GAP_PX;
+      left = Math.max(EDGE_X_MARGIN_PX, Math.min(vw - w - EDGE_X_MARGIN_PX, left));
+      const top = Math.max(
+        EDGE_Y_MARGIN_PX,
+        Math.min(vh - h - EDGE_Y_MARGIN_PX, r.top + (r.height - h) / 2),
+      );
+      const nextLeft = Math.round(left) + "px";
+      const nextTop = Math.round(top) + "px";
+      if (currentlyHidden) {
+        chatsBtn.classList.remove("is-hidden");
+        if (!hasResizeObserver && (!cachedBtnW || !cachedBtnH)) {
+          scheduleRafSync();
+        }
       }
-      chatsBtn.classList.remove("is-hidden");
-      const btnW = chatsBtn.offsetWidth || 104;
-      const btnH = chatsBtn.offsetHeight || 42;
-      const gap = 8;
-      let left = r.left - btnW - gap;
-      if (left < 10) left = r.right + gap;
-      left = Math.max(10, Math.min(vw - btnW - 10, left));
-      const top = Math.max(8, Math.min((window.innerHeight || 844) - btnH - 8, r.top + (r.height - btnH) / 2));
-      chatsBtn.style.left = Math.round(left) + "px";
-      chatsBtn.style.top = Math.round(top) + "px";
+      if (nextLeft !== lastLeft) {
+        chatsBtn.style.left = nextLeft;
+        lastLeft = nextLeft;
+      }
+      if (nextTop !== lastTop) {
+        chatsBtn.style.top = nextTop;
+        lastTop = nextTop;
+      }
     }
+
+    function onPointerMove() {
+      const vw = window.innerWidth || 0;
+      if (vw <= 0 || vw > COMPACT_MAX_WIDTH_PX || dismissed) return;
+      scheduleRafSync();
+    }
+
+    function onResize() {
+      cachedBtnW = 0;
+      cachedBtnH = 0;
+      scheduleRafSync();
+    }
+
     function scheduleSyncAfterTransition() {
-      window.requestAnimationFrame(syncCompactChatsBubble);
+      const vw = window.innerWidth || 0;
+      if ((vw <= 0 || vw > COMPACT_MAX_WIDTH_PX || dismissed)
+          && chatsBtn.classList.contains("is-hidden")) {
+        return;
+      }
+      scheduleRafSync();
       if (syncTimer) clearTimeout(syncTimer);
       syncTimer = setTimeout(syncCompactChatsBubble, POST_TRANSITION_SYNC_MS);
     }
 
     window.__fwSyncCompactChatsBubble = syncCompactChatsBubble;
     syncCompactChatsBubble();
-    window.addEventListener("resize", syncCompactChatsBubble, { passive: true });
-    window.addEventListener("pointermove", syncCompactChatsBubble, { passive: true });
+    window.addEventListener("storage", (ev) => {
+      if (!ev || ev.key === null) {
+        dismissed = readDismissed();
+        scheduleRafSync();
+      } else if (ev.key === DISMISS_KEY) {
+        dismissed = ev.newValue === "1";
+        scheduleRafSync();
+      }
+    });
+    window.addEventListener("resize", onResize, { passive: true });
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
     window.addEventListener("pointerup", scheduleSyncAfterTransition, { passive: true });
-    nav.addEventListener("transitionend", syncCompactChatsBubble, { passive: true });
+    nav.addEventListener("transitionend", scheduleRafSync, { passive: true });
     window.addEventListener("fw-tab-change", scheduleSyncAfterTransition);
     if (typeof window.MutationObserver === "function") {
       new window.MutationObserver(scheduleSyncAfterTransition)
         .observe(nav, { attributes: true, attributeFilter: ["class", "style"] });
     }
-    if (typeof window.ResizeObserver === "function") {
-      new window.ResizeObserver(syncCompactChatsBubble).observe(nav);
+    if (hasResizeObserver) {
+      new window.ResizeObserver(scheduleRafSync).observe(nav);
+      new window.ResizeObserver((entries) => {
+        const entry = entries && entries[0];
+        if (!entry) return;
+        const box = entry.borderBoxSize && entry.borderBoxSize[0];
+        const rect = entry.contentRect;
+        const w = Math.round((box && box.inlineSize) || (rect && rect.width) || 0);
+        const h = Math.round((box && box.blockSize) || (rect && rect.height) || 0);
+        if (w > 0 && h > 0 && (w !== cachedBtnW || h !== cachedBtnH)) {
+          cachedBtnW = w;
+          cachedBtnH = h;
+          scheduleRafSync();
+        }
+      }).observe(chatsBtn);
     }
   }
   initCompactChatsBubble();

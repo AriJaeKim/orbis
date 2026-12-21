@@ -109,6 +109,16 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/oss_onboarding.js"),
     ),
     (
+        "connect_guide.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/connect_guide.js"),
+    ),
+    (
+        "peer_failover.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/peer_failover.js"),
+    ),
+    (
         "connect_onboarding.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/connect_onboarding.js"),
@@ -559,6 +569,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/safety_guardrails_panel.js"),
     ),
     (
+        "token_efficiency.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/token_efficiency.js"),
+    ),
+    (
         "t3_text_threads.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/t3_text_threads.js"),
@@ -577,6 +592,21 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "ui_theme_sync.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/ui_theme_sync.js"),
+    ),
+    (
+        "thread_main_model.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/thread_main_model.js"),
+    ),
+    (
+        "context_lifecycle_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/context_lifecycle_panel.js"),
+    ),
+    (
+        "thread_mailbox_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/thread_mailbox_panel.js"),
     ),
 ];
 
@@ -604,6 +634,20 @@ mod tests {
     #[test]
     fn embedded_assets_include_peer_nodes_and_ui_theme_sync_js() {
         for asset in ["peer_nodes.js", "ui_theme_sync.js"] {
+            let entry = EMBEDDED_WEB_UI_ASSETS
+                .iter()
+                .find(|(path, _, _)| *path == asset)
+                .unwrap_or_else(|| {
+                    panic!("{asset} must be registered in EMBEDDED_WEB_UI_ASSETS")
+                });
+            assert_eq!(entry.1, WEB_UI_CONTENT_TYPE_JS);
+            assert!(!entry.2.is_empty());
+        }
+    }
+
+    #[test]
+    fn embedded_assets_include_lifecycle_and_mailbox_panels() {
+        for asset in ["context_lifecycle_panel.js", "thread_mailbox_panel.js"] {
             let entry = EMBEDDED_WEB_UI_ASSETS
                 .iter()
                 .find(|(path, _, _)| *path == asset)

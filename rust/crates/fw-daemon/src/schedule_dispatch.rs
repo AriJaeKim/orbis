@@ -150,6 +150,8 @@ use std::sync::{OnceLock, mpsc};
 pub(crate) type Routes = Arc<OnceLock<ScheduleRoutes>>;
 
 pub(crate) struct ScheduleRoutes {
+    balancer: Option<Arc<crate::workload_balancer::WorkloadBalancer>>,
+    telemetry: Option<Arc<crate::resource_telemetry::ResourceTelemetry>>,
     sessions: Arc<SessionService>,
     web: WebHostConfig,
     pub(crate) policy: Option<AutoPolicyStore>,
@@ -244,6 +246,8 @@ impl LoopbackServer {
             .with_prompt_wake_inbox(svc.wake_inbox());
         web.t3_quota = self.t3_quota.clone();
         let _ = routes.set(ScheduleRoutes {
+            balancer: self.workload_balancer.clone(),
+            telemetry: self.resource_telemetry.clone(),
             web,
             sessions: svc,
             policy: self.auto_policy.clone(),
@@ -414,7 +418,10 @@ impl ScheduleRoutes {
                         prompt,
                         attempts,
                     }));
-                } else if ml_auto_fallback {
+                } else if ml_auto_fallback
+                    || (configured.schedule_auto && crate::threads::is_reserved_scheduled_id(thread))
+                {
+                    // Scheduler-owned threads store history, not a durable provider pin.
                     body["provider"] = json!("auto");
                 } else if run.use_schedule_provider {
                     let provider = run.provider.as_deref()
@@ -481,20 +488,31 @@ impl ScheduleRoutes {
                 let selected = std::cell::RefCell::new(None);
                 let attempt = |child: &str, provider: &str, model: Option<&str>, effort, exec, providers: &Value| {
                     selected.replace((provider != "auto").then(|| provider.to_owned()));
-                    let body = json!({"id":child,"parent_thread_id":thread,"prompt":prompt,
+                    let mut body = json!({"id":child,"parent_thread_id":thread,"prompt":prompt,
                         "provider":provider,"model":model,"text_only": (child != id).then_some(false)});
+                    let auto = run.routing.read_only && run.routing.target_node.as_deref() == Some("auto");
+                    if run.routing.read_only {
+                        body["permission_mode"] = json!("read_only");
+                        body["task_kind"] = json!("research");
+                        body["text_only"] = json!(false);
+                        body["target_node"] = json!(run.routing.target_node);
+                    }
                     self.delegate(
                         child,
                         body,
                         &Snapshot { status: snap.status, providers },
                         BalanceContext {
+                            balancer: self.balancer.as_deref().filter(|_| run.routing.target_node.is_some()),
+                            telemetry: self.telemetry.as_deref(),
+                            authenticated: run.routing.read_only,
+                            portable: auto.then_some(crate::toggles::FleetCapability::Schedules),
                             live: self.live.as_ref(),
                             schedule_loopback: exec,
                             schedule_effort: effort,
                             prepared_project: computed.then_some(req.project.as_deref()),
                             scheduled_selection: Some(&selected),
                             scheduled_request_bytes: Some(run.prompt.len()),
-                            inherited_auto: requested_auto && provider != "auto",
+                            inherited_auto: (auto || requested_auto) && provider != "auto",
                             ..Default::default()
                         },
                     )
@@ -564,8 +582,8 @@ impl ScheduleRoutes {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.to_owned(), tx);
-        let placement = place_delegate(
-            body.to_string().as_bytes(),
+        let placement = portable::place(
+            &body,
             &self.sessions,
             snap,
             self.toggles.as_ref(),
@@ -574,7 +592,10 @@ impl ScheduleRoutes {
             Utc::now(),
         );
         let result = match placement {
-            Ok(DelegatePlacement::Local(_)) => {
+            // A peer-reported failure is post-launch, even if its summary resembles a local quota error.
+            Ok((_, Some(event))) if !event.state.has_reply() => Err("peer worker failed".into()),
+            Ok((_, Some(event))) => Ok(event),
+            Ok((_, None)) => {
                 match rx.recv_timeout(crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT) {
                     Ok(event) => Ok(event),
                     Err(_) => {
@@ -586,9 +607,6 @@ impl ScheduleRoutes {
                         Err(format!("delegate {id} completion timeout"))
                     }
                 }
-            }
-            Ok(DelegatePlacement::Remote { .. }) => {
-                Err("remote schedule placement unavailable".into())
             }
             // A missing executable emits a failure synchronously before placement returns.
             // Generic runner errors may follow a launch and must never be replayed.

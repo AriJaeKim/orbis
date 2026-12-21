@@ -361,7 +361,7 @@ fn paired_scope_denies_every_sensitive_resource() {
             assert!(check_paired_route(None, res, method).is_ok());
         }
     }
-    for res in [Resource::Health, Resource::Ready, Resource::Status, Resource::Doctor, Resource::Projects] {
+    for res in [Resource::Health, Resource::Ready, Resource::Status, Resource::Doctor, Resource::Projects, Resource::LocalMedia, Resource::T3Attachment("image")] {
         assert!(paired_allowed(res, "GET") && paired_allowed(res, "HEAD"));
         for method in ["POST", "PUT", "PATCH", "DELETE"] {
             assert!(!paired_allowed(res, method), "{method}");
@@ -432,6 +432,19 @@ fn bearerless_paired_token_is_scoped_and_cors_is_gated() {
     let err = scope(None, Some(&root), &head, &blocked, "127.0.0.1", NOW).unwrap_err();
     assert_eq!(code(&err), (403, "pairing_scope".into()));
     assert!(cors_headers(Some(&root), &head, &blocked, "127.0.0.1", NOW).is_empty());
+
+    for path in [fw_contract::ROUTE_MEDIA_LOCAL.to_owned(), fw_contract::T3_ATTACHMENT.replace("{id}", "img")] {
+        let raw = request("GET", &path, &paired_headers, "");
+        let head = parse_head(&raw).unwrap();
+        let cors = cors_headers(Some(&root), &head, &raw, "127.0.0.1", NOW);
+        assert_eq!(cors, allow_origin(APP));
+        let mut response = error(404, "missing");
+        response.headers.push(("Cross-Origin-Resource-Policy", "same-origin".into()));
+        let wire = crate::http::api_sunset::wire_bytes(&response, &cors);
+        assert!(String::from_utf8_lossy(&wire).contains("Cross-Origin-Resource-Policy: cross-origin"));
+        let wrong = request("GET", &path, &format!("{}{}", bearer(&token), origin("https://wrong.example")), "");
+        assert!(cors_headers(Some(&root), &parse_head(&wrong).unwrap(), &wrong, "127.0.0.1", NOW).is_empty());
+    }
 
     let allowed_get = request("GET", "/v1/doctor", &paired_headers, "");
     let head = parse_head(&allowed_get).unwrap();

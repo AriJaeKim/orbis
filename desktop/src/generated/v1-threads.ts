@@ -1,6 +1,40 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 import type { ThreadMessage, ThreadRecord } from "./v1-work";
+export type BookmarkPaths = {
+  custom_markdown_path?: string | null;
+  json_path: string;
+  markdown_path: string;
+};
+export type BookmarkRestoreBundle = {
+  bookmark: ThreadBookmark;
+  content_sha256: string;
+  generation: number;
+  last_restore_sha?: string | null;
+  markdown_sha256: string;
+  paths: BookmarkPaths;
+  restore_prompt: string;
+  restored_at?: string | null;
+  schema_version: number;
+  thread_key: string;
+};
+export type BookmarkRestoreState = {
+  generation: number;
+  last_bookmark?: string | null;
+  last_bookmark_sha?: string | null;
+  last_clear?: string | null;
+  last_clear_blocked_reason?: string | null;
+  last_restore?: string | null;
+  last_restore_sha?: string | null;
+  needs_restore: boolean;
+  restored_bookmark_sha?: string | null;
+};
+export type BookmarkSaveSource = "manual" | "external_hook";
+export type BookmarkSource = "manual" | "auto_compact" | "auto_clear" | "pre_failover" | "external_hook";
+export type ClearThreadBody = {
+  expected_last_message_id: string;
+  handoff_summary: string;
+};
 export type DependencyKind = "child_delegate" | "runtime_request" | "pr_watch";
 export type DependencyStatus = "pending" | "delivered" | "consumed" | "cancelled" | "lost";
 export type SettlementState = "settled" | "waiting_for_dependencies" | "waiting_for_input";
@@ -116,6 +150,7 @@ export type T3ThreadSummary = {
   preview: string | null;
   project: string | null;
   project_id: string | null;
+  provider?: string | null;
   recent_outputs: Array<T3RecentOutput>;
   source: "t3";
   starred?: boolean | null;
@@ -181,6 +216,59 @@ export type ThreadAssistantTrace = {
   rag_context_preview?: string | null;
   rag_trace: unknown;
 };
+export type ThreadBookmark = {
+  active_goals?: Array<string>;
+  content_sha256: string;
+  generation: number;
+  key_decisions?: Array<string>;
+  message_id?: string | null;
+  next_step?: string | null;
+  open_files?: Array<string>;
+  pending_tasks?: Array<string>;
+  revision: number;
+  saved_at: string;
+  schema_version: number;
+  source: BookmarkSource;
+  summary: string;
+  thread_key: string;
+};
+export type ThreadBookmarkResponse = {
+  bookmark?: ThreadBookmark | null;
+  content_sha256?: string | null;
+  markdown_path?: string | null;
+  markdown_preview?: string | null;
+  markdown_sha256?: string | null;
+  paths?: BookmarkPaths | null;
+  restore_state: BookmarkRestoreState;
+  schema_version: number;
+  thread_key: string;
+};
+export type ThreadBookmarkRestoreRequest = {
+  expected_sha256?: string | null;
+};
+export type ThreadBookmarkSaveRequest = {
+  active_goals?: Array<string>;
+  key_decisions?: Array<string>;
+  message_id?: string | null;
+  next_step?: string | null;
+  open_files?: Array<string>;
+  pending_tasks?: Array<string>;
+  source?: BookmarkSaveSource | null;
+  summary: string;
+};
+export type ThreadBookmarkSaveResponse = {
+  bookmark: ThreadBookmark;
+  content_sha256: string;
+  markdown_preview: string;
+  markdown_sha256: string;
+  paths: BookmarkPaths;
+  schema_version: number;
+  thread_key: string;
+};
+export type ThreadClearResponse = {
+  schema_version: number;
+  thread: ThreadRecord;
+};
 export type ThreadInterruptRequest = {
   expected_prompt_id?: string;
 };
@@ -229,6 +317,7 @@ export type ThreadSummary = {
   id: string;
   message_count: number | null;
   model: string;
+  permission_ceiling?: string | null;
   pinned: boolean;
   project_id: string | null;
   provider: string;
@@ -293,6 +382,7 @@ export type V1Queries = {
   getIntegrationsT3Outputs: { limit?: number; cursor?: string; };
   getIntegrationsT3Threads: { offset?: number; };
   getIntegrationsT3ThreadsId: { limit?: number; max_chars?: number; max_bytes?: number; before_id?: string; before_seq?: number; before_trace_id?: string; };
+  getMessages: { to?: string; since?: number; limit?: number; include_refused?: boolean; };
   getThreads: { view?: "full" | "summary"; include_children?: "1"; project?: string; archived?: boolean; limit?: number; cursor?: string; };
   getThreadsId: { max_bytes?: number; cursor?: string; full?: 1; preview?: 1; include_delegates?: 0; };
 };
@@ -312,6 +402,12 @@ function threadOutputPath(path: string, id: string) {
 function t3Id(id: string, message = false) {
   const valid = message ? /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%[0-9a-fA-F]{2})*$/ : /^[a-zA-Z0-9](?:[a-zA-Z0-9:_.-]|%3A)*$/;
   if (!id || id.length > (message ? 1024 : 256) || id.includes("..") || !valid.test(id)) throw new Error("Invalid T3 identifier");
+  return encodeURIComponent(id);
+}
+
+function threadKey(id: string) {
+  if (id?.startsWith("t3:") && !id.includes("%")) return "t3%3A" + t3Id(id.slice(3));
+  if (!id || !/^(?:orbis:)?[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)) throw new Error("Invalid thread key");
   return encodeURIComponent(id);
 }
 
@@ -337,17 +433,47 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
     async getMediaLocal<T>(request: Request<"GET", string, T>, path: string) {
       if (!path) throw new Error("Missing media path");
       return request("GET", withQuery(V1_ROUTES.getMediaLocal, { path })); },
+    async getMessages<T>(...args: [request: Request<"GET", typeof V1_ROUTES.getMessages, T>] |
+      [request: Request<"GET", string, T>, query: V1Queries["getMessages"] | undefined]) {
+      if (args.length === 1) return args[0]("GET", V1_ROUTES.getMessages);
+      return args[0]("GET", withQuery(V1_ROUTES.getMessages, args[1])); },
+    async postMessages<T>(request: Request<"POST", typeof V1_ROUTES.postMessages, T>) {
+      return request("POST", V1_ROUTES.postMessages); },
+    async postMessagesIdAck<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postMessagesIdAck, id)); },
     async getThreadOutput<T>(request: Request<"GET", string, T>, id: string) {
       return request("GET", threadOutputPath(V1_ROUTES.getThreadOutput, id)); },
     async getThreads<T>(...args: [request: Request<"GET", typeof V1_ROUTES.getThreads, T>] |
       [request: Request<"GET", string, T>, query: V1Queries["getThreads"] | undefined]) {
       if (args.length === 1) return args[0]("GET", V1_ROUTES.getThreads);
       return args[0]("GET", withQuery(V1_ROUTES.getThreads, args[1])); },
+    async postThreads<T>(request: Request<"POST", typeof V1_ROUTES.postThreads, T>) {
+      return request("POST", V1_ROUTES.postThreads); },
+    async deleteThreadsId<T>(request: Request<"DELETE", string, T>, id: string) {
+      return request("DELETE", bind(V1_ROUTES.deleteThreadsId, id)); },
     async getThreadsId<T>(request: Request<"GET", string, T>, id: string, query?: V1Queries["getThreadsId"]) {
       return request("GET", withQuery(bind(V1_ROUTES.getThreadsId, id), query)); },
+    async patchThreadsId<T>(request: Request<"PATCH", string, T>, id: string) {
+      return request("PATCH", bind(V1_ROUTES.patchThreadsId, id)); },
+    async getThreadsIdBookmark<T>(request: Request<"GET", string, T>, id: string) {
+      return request("GET", V1_ROUTES.getThreadsIdBookmark.replace("{id}", threadKey(id))); },
+    async postThreadsIdBookmark<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", V1_ROUTES.postThreadsIdBookmark.replace("{id}", threadKey(id))); },
+    async postThreadsIdClear<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postThreadsIdClear, id)); },
+    async getThreadsIdHealth<T>(request: Request<"GET", string, T>, id: string) {
+      return request("GET", V1_ROUTES.getThreadsIdHealth.replace("{id}", threadKey(id))); },
     async postThreadsIdInterrupt<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", bind(V1_ROUTES.postThreadsIdInterrupt, id)); },
+    async postThreadsIdLifecycleEvaluate<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", V1_ROUTES.postThreadsIdLifecycleEvaluate.replace("{id}", threadKey(id))); },
     async postThreadsIdMessages<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", bind(V1_ROUTES.postThreadsIdMessages, id)); },
+    async getThreadsIdProfile<T>(request: Request<"GET", string, T>, id: string) {
+      return request("GET", V1_ROUTES.getThreadsIdProfile.replace("{id}", threadKey(id))); },
+    async patchThreadsIdProfile<T>(request: Request<"PATCH", string, T>, id: string) {
+      return request("PATCH", V1_ROUTES.patchThreadsIdProfile.replace("{id}", threadKey(id))); },
+    async postThreadsIdRestore<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", V1_ROUTES.postThreadsIdRestore.replace("{id}", threadKey(id))); },
   };
 }

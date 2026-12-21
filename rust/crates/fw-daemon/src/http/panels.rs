@@ -122,7 +122,7 @@ pub(super) fn respond(
             dir.map(approvals::ApprovalInboxStore::new).as_ref(),
             now.timestamp_millis(),
         ),
-        Resource::Skills => skills::respond(dir, head),
+        Resource::Skills => skills::respond(dir, head, live.map_or(&[], |s| s.skills_dirs.as_slice())),
         Resource::Bookmarks => match dir {
             None => error(503, "endpoint_unavailable"),
             Some(dir) if head.method == "PUT" => bookmarks::respond_bookmarks_put(dir, head.body),

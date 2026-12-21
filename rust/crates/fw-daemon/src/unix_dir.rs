@@ -70,7 +70,13 @@ fn open_child(parent: &File, name: &OsStr, flags: libc::c_int) -> io::Result<Fil
 }
 
 /// Stage and publish relative to one descriptor, even if an ancestor is renamed.
-pub(crate) fn atomic_private(parent: &Path, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn atomic_private_checked(
+    parent: &Path,
+    name: &OsStr,
+    bytes: &[u8],
+    mut validate: impl FnMut() -> io::Result<()>,
+    published: &mut bool,
+) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::MetadataExt;
     let dir = open_root(parent)?;
@@ -93,7 +99,9 @@ pub(crate) fn atomic_private(parent: &Path, name: &OsStr, bytes: &[u8]) -> io::R
         if (current.dev(), current.ino()) != (pinned.dev(), pinned.ino()) {
             return Err(io::Error::other("media directory replaced"));
         }
+        validate()?;
         renameat(&dir, source.as_c_str(), &dir, target.as_c_str())?;
+        *published = true;
         Ok(())
     })();
     if result.is_err() {
@@ -285,6 +293,9 @@ fn worktree_unlink_rejects_name_swapped_after_open() {
 #[cfg(test)]
 #[test]
 fn unix_dir_staging_is_private_and_replaces_only_the_named_entry() {
+    fn atomic_private(parent: &Path, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
+        atomic_private_checked(parent, name, bytes, || Ok(()), &mut false)
+    }
     use std::os::unix::fs::{PermissionsExt, symlink};
     let root = std::env::temp_dir()
         .canonicalize()

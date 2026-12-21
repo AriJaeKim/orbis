@@ -75,6 +75,11 @@ pub(super) enum Resource<'a> {
     Thread(&'a str),
     ThreadMessages(&'a str),
     ThreadClear(&'a str),
+    ThreadProfile(&'a str),
+    ThreadHealth(&'a str),
+    ThreadBookmark(&'a str),
+    ThreadLifecycle(&'a str),
+    ThreadRestore(&'a str),
     ThreadHandoff(&'a str),
     ImportHandoff,
     ThreadArchive(&'a str),
@@ -141,6 +146,11 @@ pub(super) enum Resource<'a> {
     HooksToggle,
     HooksConfig,
     HooksCustom,
+    EfficiencyStatus,
+    EfficiencyApply,
+    EfficiencyRollback,
+    HooksHealth,
+    HooksRepair,
     Clarify,
     PromptHistory,
     PromptTrace,
@@ -199,7 +209,6 @@ pub(super) enum Resource<'a> {
     ProviderEval,
     ProviderOutcome,
     ModelDrift(crate::model_drift::routes::DriftRoute),
-    LegacyThreadDetail,
     ExportConfigsMd,
     ExportInfo,
     ImportService,
@@ -225,6 +234,10 @@ pub(super) enum Resource<'a> {
     ThreadTail(&'a str),
     /// `GET /v1/wake/inbox`: structured wake events (delegate completions, PR updates).
     WakeInbox,
+    /// `GET|HEAD|POST /v1/messages`: unified cross-provider thread mailbox.
+    Messages,
+    /// `POST /v1/messages/{id}/ack`: acknowledge a mailbox envelope.
+    MessageAck(&'a str),
     /// `GET /v1/prs`.
     PrWatches,
     /// `PUT /v1/prs/settings`.

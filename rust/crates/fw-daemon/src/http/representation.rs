@@ -139,6 +139,11 @@ pub(super) fn representation_for(
         | Resource::Threads
         | Resource::Thread(_)
         | Resource::ThreadTail(_)
+        | Resource::ThreadHealth(_)
+        | Resource::ThreadProfile(_)
+        | Resource::ThreadBookmark(_)
+        | Resource::ThreadLifecycle(_)
+        | Resource::ThreadRestore(_)
         | Resource::ThreadMessages(_)
         | Resource::ThreadHandoff(_)
         | Resource::ImportHandoff
@@ -169,6 +174,8 @@ pub(super) fn representation_for(
         | Resource::WakePoll
         | Resource::WakeDelivery
         | Resource::WakeInbox
+        | Resource::Messages
+        | Resource::MessageAck(_)
         | Resource::PrWatches
         | Resource::PrWatchSettings
         | Resource::PrWatchCreate
@@ -200,6 +207,11 @@ pub(super) fn representation_for(
         | Resource::HooksToggle
         | Resource::HooksConfig
         | Resource::HooksCustom
+        | Resource::EfficiencyStatus
+        | Resource::EfficiencyApply
+        | Resource::EfficiencyRollback
+        | Resource::HooksHealth
+        | Resource::HooksRepair
         | Resource::Clarify
         | Resource::Attachments
         | Resource::Transcribe
@@ -255,7 +267,6 @@ pub(super) fn representation_for(
         | Resource::ProviderEval
         | Resource::ProviderOutcome
         | Resource::ModelDrift(_)
-        | Resource::LegacyThreadDetail
         | Resource::ExportConfigsMd
         | Resource::ExportInfo
         | Resource::ImportService

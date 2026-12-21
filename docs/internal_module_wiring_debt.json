@@ -1,0 +1,50 @@
+{
+  "Rust internal modules (fw-daemon)": {
+    "Built / Unwired": [
+      "idle_compaction",
+      "pairing_auth",
+      "webhook_triggers"
+    ],
+    "Partially Wired / Drifted": [],
+    "Dead / Legacy": []
+  },
+  "Rust internal modules (fw-core)": {
+    "Built / Unwired": [
+      "connectors",
+      "curated_memory",
+      "diagnostics",
+      "diff_helpers",
+      "headless_doctor",
+      "jira_adf",
+      "pulse_spectrum",
+      "rag_directory",
+      "rag_mrl_funnel",
+      "remote_refill",
+      "repo_integrity",
+      "scheduler",
+      "thread_connectors"
+    ],
+    "Partially Wired / Drifted": [],
+    "Dead / Legacy": []
+  },
+  "Rust internal modules (fw-meters)": {
+    "Built / Unwired": [
+      "credential_pool",
+      "pty_query_responder",
+      "transcript_reader"
+    ],
+    "Partially Wired / Drifted": [],
+    "Dead / Legacy": []
+  },
+  "Desktop top-level components": {
+    "Built / Unwired": [
+      "CoreGateWaterfall.tsx",
+      "MasterDetailPane.tsx",
+      "RagCorpusStrip.tsx",
+      "StateViews.tsx",
+      "TufteMicroCharts.tsx"
+    ],
+    "Partially Wired / Drifted": [],
+    "Dead / Legacy": []
+  }
+}
