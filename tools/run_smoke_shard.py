@@ -58,6 +58,7 @@ PURE = (
     "test_live_lane_receipt.py",
     "test_llm_work_templates.py",
     "test_macos_install.py",
+    "test_model_sheet_css.py",
     "test_oss_metadata.py",
     "test_oss_privacy_guard.py",
     "test_phone_dashboard_projection.py",
