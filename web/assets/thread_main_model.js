@@ -110,11 +110,11 @@
       if (saved?.id !== id || saved.provider !== providers[family] || saved.model !== model)
         throw new Error("Unexpected thread response");
       const row = window.__fwAllThreads?.find(t => (t.thread_id || t.id) === id);
-      if (row) Object.assign(row, { provider: saved.provider, model, ...(saved.permission_ceiling ? { permission_ceiling: saved.permission_ceiling } : {}) });
+      if (row) Object.assign(row, { provider: saved.provider, model: saved.model });
       select.disabled = false;
-      show(saved);
+      show({ ...current, id, provider: saved.provider, model: saved.model });
       window.__fwSetComposerTarget(family, model, "Auto", { skipSave: true });
-      status.textContent = "Saved";
+      status.textContent = (select.disabled || permSelect.disabled) ? "Saving..." : "Saved";
     } catch (error) {
       if (request !== modelGen || window.__fwActiveChatThreadId !== id) return;
       select.disabled = false;
@@ -148,8 +148,8 @@
       const row = window.__fwAllThreads?.find(t => (t.thread_id || t.id) === id);
       if (row) Object.assign(row, { permission_ceiling: saved.permission_ceiling });
       permSelect.disabled = false;
-      show(saved);
-      status.textContent = "Saved";
+      show({ ...current, id, permission_ceiling: saved.permission_ceiling });
+      status.textContent = (select.disabled || permSelect.disabled) ? "Saving..." : "Saved";
     } catch (error) {
       if (request !== permGen || window.__fwActiveChatThreadId !== id) return;
       permSelect.disabled = false;

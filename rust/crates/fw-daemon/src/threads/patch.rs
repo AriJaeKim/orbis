@@ -146,17 +146,36 @@ impl ThreadStore {
         preferences.settled_override = patch.settled.unwrap_or(preferences.settled_override);
         preferences.starred = patch.starred.unwrap_or(preferences.starred);
         preferences.archived = patch.archived.unwrap_or(preferences.archived);
-        if preferences.archived {
-            crate::project_memory::Store::new(self.state_dir())
-                .archive_task(id)
-                .map_err(|_| io::Error::other("task archive unavailable"))?;
-        }
-        if has_pref_patch {
-            self.write_preferences(id, &preferences)?;
-        }
+        let previous_ceiling = if permission_ceiling.is_some() {
+            self.permission_ceiling_bytes(id)?
+        } else {
+            None
+        };
         if let Some(mode) = permission_ceiling {
             self.write_permission_ceiling_locked(id, mode)?;
             thread.permission_ceiling = Some(mode.as_str().to_owned());
+        }
+        let commit_prefs = || -> Result<(), StoreError> {
+            if preferences.archived {
+                crate::project_memory::Store::new(self.state_dir())
+                    .archive_task(id)
+                    .map_err(|_| io::Error::other("task archive unavailable"))?;
+            }
+            if has_pref_patch {
+                self.write_preferences(id, &preferences)?;
+            }
+            Ok(())
+        };
+        if let Err(err) = commit_prefs() {
+            if permission_ceiling.is_some()
+                && let Ok(ceiling_path) = self.permission_ceiling_path(id)
+            {
+                let _ = match previous_ceiling.as_deref() {
+                    Some(bytes) => crate::storage::atomic(&ceiling_path, bytes, None),
+                    None => crate::storage::remove_if_present(&ceiling_path),
+                };
+            }
+            return Err(err);
         }
         thread.pinned = preferences.pinned;
         thread.settled = preferences.settled_override;

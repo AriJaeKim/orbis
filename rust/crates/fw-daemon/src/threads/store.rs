@@ -258,8 +258,7 @@ impl ThreadStore {
         let path = self.permission_ceiling_path(id)?;
         match read(&path, 64 * 1024) {
             Ok(bytes) => Ok(Some(bytes)),
-            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::InvalidData) => Ok(None),
-            Err(error) => Err(error.into()),
+            Err(_) => Ok(None),
         }
     }
 

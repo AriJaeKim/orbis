@@ -196,3 +196,77 @@ test("switching away and back invalidates an in-flight PATCH", async () => {
   assert.equal(ui.targets.length, 0);
   assert.equal(ui.status.textContent, "");
 });
+
+test("concurrent model and permission PATCHes: permission finishes first, stale model response keeps new ceiling", async () => {
+  const pending = {};
+  const ui = await editor(pair => new Promise(resolve => {
+    const key = pair.permission_ceiling ? "perm" : "model";
+    pending[key] = () => resolve({
+      ok: true,
+      json: async () => ({
+        thread: key === "perm"
+          ? { id: "links", provider: "agy", model: "gemini-helium", permission_ceiling: "full_access" }
+          : { id: "links", provider: "codex", model: "gpt-6.3-astra", permission_ceiling: "supervised" },
+      }),
+    });
+  }));
+  const modelSave = ui.pick("gpt-6.3-astra");
+  const permSave = ui.pickPerm("full_access");
+  await Promise.resolve();
+  assert.equal(ui.select.disabled, true);
+  assert.equal(ui.permSelect.disabled, true);
+  assert.equal(ui.status.textContent, "Saving...");
+  pending.perm();
+  await permSave;
+  assert.equal(ui.permSelect.disabled, false);
+  assert.equal(ui.select.disabled, true);
+  assert.equal(ui.status.textContent, "Saving...");
+  assert.equal(ui.thread.permission_ceiling, "full_access");
+  assert.equal(ui.permSelect.value, "full_access");
+  pending.model();
+  await modelSave;
+  assert.equal(ui.select.disabled, false);
+  assert.equal(ui.permSelect.disabled, false);
+  assert.equal(ui.status.textContent, "Saved");
+  assert.equal(ui.thread.provider, "codex");
+  assert.equal(ui.thread.model, "gpt-6.3-astra");
+  assert.equal(ui.thread.permission_ceiling, "full_access");
+  assert.equal(ui.permSelect.value, "full_access");
+  assert.match(ui.select.options[0].text, /gpt-6\.3-astra/);
+});
+
+test("concurrent model and permission PATCHes: model finishes first, stale permission response keeps new model", async () => {
+  const pending = {};
+  const ui = await editor(pair => new Promise(resolve => {
+    const key = pair.permission_ceiling ? "perm" : "model";
+    pending[key] = () => resolve({
+      ok: true,
+      json: async () => ({
+        thread: key === "perm"
+          ? { id: "links", provider: "agy", model: "gemini-helium", permission_ceiling: "full_access" }
+          : { id: "links", provider: "codex", model: "gpt-6.3-astra", permission_ceiling: "supervised" },
+      }),
+    });
+  }));
+  const modelSave = ui.pick("gpt-6.3-astra");
+  const permSave = ui.pickPerm("full_access");
+  await Promise.resolve();
+  pending.model();
+  await modelSave;
+  assert.equal(ui.select.disabled, false);
+  assert.equal(ui.permSelect.disabled, true);
+  assert.equal(ui.status.textContent, "Saving...");
+  assert.equal(ui.thread.provider, "codex");
+  assert.equal(ui.thread.model, "gpt-6.3-astra");
+  assert.match(ui.select.options[0].text, /gpt-6\.3-astra/);
+  pending.perm();
+  await permSave;
+  assert.equal(ui.select.disabled, false);
+  assert.equal(ui.permSelect.disabled, false);
+  assert.equal(ui.status.textContent, "Saved");
+  assert.equal(ui.thread.provider, "codex");
+  assert.equal(ui.thread.model, "gpt-6.3-astra");
+  assert.equal(ui.thread.permission_ceiling, "full_access");
+  assert.equal(ui.permSelect.value, "full_access");
+  assert.match(ui.select.options[0].text, /gpt-6\.3-astra/);
+});

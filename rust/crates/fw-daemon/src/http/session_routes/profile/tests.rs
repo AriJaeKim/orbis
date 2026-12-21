@@ -391,4 +391,174 @@ fn permission_ceiling_patch_roundtrip_validation_and_policy_ceiling() {
         400,
     );
     assert_eq!(t3_err["error"]["code"], "invalid_request");
+
+    // Corrupt managed policy file fails closed with 503 managed_policy_unavailable.
+    let corrupt_policy = root.join("corrupt-policy.json");
+    std::fs::write(&corrupt_policy, b"{not valid json").unwrap();
+    let err = req(
+        Some(&corrupt_policy),
+        "PATCH",
+        &format!("/v1/threads/{id}"),
+        &json!({"permission_ceiling": "full_access"}).to_string(),
+        503,
+    );
+    assert_eq!(err["error"]["code"], crate::managed::UNAVAILABLE);
+    assert_eq!(store.permission_ceiling(id).unwrap(), "auto_accept_edits");
+}
+
+#[test]
+fn permission_ceiling_sidecar_fails_closed_and_invalidates_listing_cache() {
+    use crate::{runner::PermissionMode, storage::tests::RedirectGuard, threads::NewThread};
+    let dir = TempDir::new("perm-ceiling-fail-closed");
+    let root = dir.path();
+    let store = ThreadStore::open(root).unwrap();
+    let id = "ceiling-cache";
+    store
+        .create_thread(
+            NewThread {
+                id: Some(id.into()),
+                title: "Cache".into(),
+                provider: "agy".into(),
+                model: "gemini-helium".into(),
+                project_id: None,
+            },
+            Utc::now(),
+        )
+        .unwrap();
+    let sidecar = root
+        .join("sessions")
+        .join("permission-ceilings")
+        .join(format!("{id}.json"));
+    let listed_ceiling = || {
+        store
+            .list_threads()
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == id)
+            .unwrap()
+            .permission_ceiling
+            .unwrap()
+    };
+    let summary_ceiling = || {
+        store
+            .list_summaries(None, None)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.id == id)
+            .unwrap()
+            .permission_ceiling
+            .unwrap()
+    };
+
+    // Warm ListingCache with initial "supervised".
+    assert_eq!(listed_ceiling(), "supervised");
+    assert_eq!(summary_ceiling(), "supervised");
+
+    // 1. Corrupt sidecar invalidates ListingCache and fails closed to "read_only".
+    std::fs::write(&sidecar, b"{corrupt").unwrap();
+    assert_eq!(listed_ceiling(), "read_only");
+    assert_eq!(summary_ceiling(), "read_only");
+    assert_eq!(store.get_thread(id).unwrap().permission_ceiling.as_deref(), Some("read_only"));
+    assert!(store.permission_ceiling(id).is_err());
+
+    // 2. Updating sidecar invalidates ListingCache to the new ceiling.
+    store.set_permission_ceiling(id, PermissionMode::FullAccess).unwrap();
+    assert_eq!(listed_ceiling(), "full_access");
+    assert_eq!(summary_ceiling(), "full_access");
+
+    // 3. Missing sidecar invalidates ListingCache and fails closed to "read_only".
+    std::fs::remove_file(&sidecar).unwrap();
+    assert_eq!(listed_ceiling(), "read_only");
+    assert_eq!(summary_ceiling(), "read_only");
+    assert!(store.permission_ceiling(id).is_err());
+
+    // 4. Symlinked / redirected sidecar invalidates ListingCache and fails closed to "read_only".
+    store.set_permission_ceiling(id, PermissionMode::AutoAcceptEdits).unwrap();
+    assert_eq!(summary_ceiling(), "auto_accept_edits");
+    std::fs::remove_file(&sidecar).unwrap();
+    let target = TempDir::new("perm-ceiling-redir-target");
+    let _guard = RedirectGuard::new(sidecar.clone(), target.path());
+    assert_eq!(listed_ceiling(), "read_only");
+    assert_eq!(summary_ceiling(), "read_only");
+    assert_eq!(store.get_thread(id).unwrap().permission_ceiling.as_deref(), Some("read_only"));
+    assert!(store.permission_ceiling(id).is_err());
+}
+
+#[test]
+fn mixed_metadata_and_failing_ceiling_patch_is_atomic() {
+    use crate::{
+        storage::tests::RedirectGuard,
+        threads::{NewThread, ThreadPatch},
+    };
+    let dir = TempDir::new("mixed-patch-atomic");
+    let root = dir.path();
+    let store = ThreadStore::open(root).unwrap();
+    let id = "atomic-chat";
+    store
+        .create_thread(
+            NewThread {
+                id: Some(id.into()),
+                title: "Original".into(),
+                provider: "agy".into(),
+                model: "gemini-helium".into(),
+                project_id: None,
+            },
+            Utc::now(),
+        )
+        .unwrap();
+    let missing_policy = root.join("no-policy.json");
+    request_with_policy(
+        root,
+        Some(&missing_policy),
+        "PATCH",
+        &format!("/v1/threads/{id}"),
+        &json!({"pinned": true}).to_string(),
+        200,
+    );
+    let prefs_path = store.threads_dir().join(format!("{id}.preferences"));
+    let prefs_before = std::fs::read(&prefs_path).unwrap();
+
+    // 1. Failing ceiling write leaves preferences untouched.
+    let sidecar = root
+        .join("sessions")
+        .join("permission-ceilings")
+        .join(format!("{id}.json"));
+    std::fs::remove_file(&sidecar).unwrap();
+    let redir_target = TempDir::new("atomic-ceiling-redir");
+    {
+        let _guard = RedirectGuard::new(sidecar.clone(), redir_target.path());
+        request_with_policy(
+            root,
+            Some(&missing_policy),
+            "PATCH",
+            &format!("/v1/threads/{id}"),
+            &json!({"title": "Half Applied", "starred": true, "permission_ceiling": "full_access"})
+                .to_string(),
+            500,
+        );
+        assert_eq!(std::fs::read(&prefs_path).unwrap(), prefs_before);
+        let unchanged = store.get_thread(id).unwrap();
+        assert_eq!(unchanged.title, "Original");
+        assert!(!unchanged.starred);
+    }
+
+    // 2. Failing preferences write rolls back ceiling to its previous value.
+    store
+        .set_permission_ceiling(id, crate::runner::PermissionMode::Supervised)
+        .unwrap();
+    std::fs::remove_file(&prefs_path).unwrap();
+    let pref_redir = TempDir::new("atomic-pref-redir");
+    {
+        let _guard = RedirectGuard::new(prefs_path.clone(), pref_redir.path());
+        let err = store.patch_thread(
+            id,
+            ThreadPatch {
+                starred: Some(true),
+                permission_ceiling: Some("full_access".into()),
+                ..Default::default()
+            },
+        );
+        assert!(err.is_err());
+    }
+    assert_eq!(store.permission_ceiling(id).unwrap(), "supervised");
 }

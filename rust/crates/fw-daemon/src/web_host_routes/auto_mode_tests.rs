@@ -269,6 +269,10 @@ mod auto_mode_tests {
             );
         }
     }
+
+    mod saved_route_tests {
+        include!("auto_mode_saved_route_tests.rs");
+    }
 }
 
 #[test]
@@ -636,102 +640,5 @@ mod auto_replay {
         let req = exec.recorded.lock().unwrap().pop().unwrap();
         assert_eq!(req.agy_mode.mode, AgyMode::Plan);
         assert!(!req.agy_mode.skip_permissions);
-    }
-
-    #[test]
-    fn auto_prompt_honors_native_thread_saved_model_and_enforces_ml_isolation() {
-        use crate::threads::{NewThread, ThreadKey};
-        let root = temp_dir("auto-saved-model");
-        let store = ThreadStore::open(&root).unwrap();
-        let id = "link-investigation-triage";
-        store.create_thread(NewThread {
-            id: Some(id.into()), title: "Links".into(), provider: "agy".into(),
-            model: "gemini-helium".into(), project_id: None,
-        }, fixed_now()).unwrap();
-        let ml_claude = "ml-claude-thread";
-        store.create_thread(NewThread {
-            id: Some(ml_claude.into()), title: "ML Audit".into(), provider: "claude".into(),
-            model: "claude-opus-5-5".into(), project_id: None,
-        }, fixed_now()).unwrap();
-        let ml_key = ThreadKey::parse(ml_claude).unwrap();
-        store.patch_thread_profile(
-            &ml_key,
-            serde_json::from_value(json!({"bindings": {"ml_claude_excluded": true}})).unwrap(),
-            fixed_now(),
-        ).unwrap();
-
-        let store = Arc::new(Mutex::new(store));
-        let exec = Arc::new(StubPromptExecutor::new("ok"));
-        let mut cfg = WebHostConfig::new()
-            .with_prompt_threads(store.clone())
-            .with_prompt_executor(exec.clone());
-        let (status, providers) = cloud_snapshot_for_test()().unwrap();
-        let snap = Snapshot { status: &status, providers: &providers };
-
-        // 1. Composer on Auto honors saved agy / gemini-helium (not gemini-4-neon).
-        let body = json!({
-            "thread_id": id, "log_in_thread": true, "provider": "auto", "prompt": "Summarize links"
-        });
-        let resp = route_with_web_host(&http_post("/v1/prompt", body.to_string().as_bytes(), ""), &snap, &cfg, None, fixed_now());
-        assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
-        let req = exec.recorded.lock().unwrap().pop().unwrap();
-        assert_eq!(req.provider, "agy");
-        assert_eq!(req.model.as_deref(), Some("gemini-helium"));
-
-        // 2. Explicit composer override still wins over saved thread model.
-        let override_body = json!({
-            "thread_id": id, "log_in_thread": true, "provider": "codex",
-            "model": "gpt-6.3-astra", "prompt": "Summarize links"
-        });
-        let resp = route_with_web_host(&http_post("/v1/prompt", override_body.to_string().as_bytes(), ""), &snap, &cfg, None, fixed_now());
-        assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
-        let req = exec.recorded.lock().unwrap().pop().unwrap();
-        assert_eq!(req.provider, "codex");
-        assert_eq!(req.model.as_deref(), Some("gpt-6.3-astra"));
-
-        // 3. Disabled saved provider respects provider availability (does not force disabled agy).
-        let mut disabled_providers = providers.clone();
-        disabled_providers["antigravity"]["enabled"] = json!(false);
-        let disabled_snap = Snapshot { status: &status, providers: &disabled_providers };
-        let resp = route_with_web_host(&http_post("/v1/prompt", body.to_string().as_bytes(), ""), &disabled_snap, &cfg, None, fixed_now());
-        assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
-        let req = exec.recorded.lock().unwrap().pop().unwrap();
-        assert_ne!(req.provider, "agy");
-        assert_ne!(req.provider, "antigravity");
-
-        // 4. Managed policy denying saved provider still fails closed with 403.
-        let deny_policy = unique_temp_policy_path("deny-agy-saved");
-        fs::write(&deny_policy, json!({
-            "schema_version": 1,
-            "organization": "Org",
-            "limits": { "denied_providers": ["antigravity"] }
-        }).to_string()).unwrap();
-        let deny_cfg = WebHostConfig::new()
-            .with_managed_policy_path(deny_policy)
-            .with_prompt_threads(store.clone())
-            .with_prompt_executor(exec.clone());
-        let resp = route_with_web_host(&http_post("/v1/prompt", body.to_string().as_bytes(), ""), &snap, &deny_cfg, None, fixed_now());
-        assert_eq!(resp.status, 403, "{}", parse_json_body(&resp));
-        assert_eq!(parse_json_body(&resp)["error"]["code"], crate::managed::DENIED);
-
-        // 5. Claude saved on an ML thread with provider: auto is STILL hard-blocked (409 claude_ml_context_excluded).
-        let claude_auto = json!({
-            "thread_id": ml_claude, "log_in_thread": true, "provider": "auto", "prompt": "Continue"
-        });
-        let resp = route_with_web_host(&http_post("/v1/prompt", claude_auto.to_string().as_bytes(), ""), &snap, &cfg, None, fixed_now());
-        assert_eq!(resp.status, 409, "{}", parse_json_body(&resp));
-        assert_eq!(parse_json_body(&resp)["error"]["code"], "claude_ml_context_excluded");
-        assert!(exec.recorded.lock().unwrap().is_empty());
-
-        // 6. Interactive browser send on ML prompt in agy/gemini-helium thread honors saved route.
-        cfg.interactive_browser = true;
-        let ml_agy = json!({
-            "thread_id": id, "log_in_thread": true, "provider": "auto", "prompt": "Review Qwen embeddings"
-        });
-        let resp = route_with_web_host(&http_post("/v1/prompt", ml_agy.to_string().as_bytes(), ""), &snap, &cfg, None, fixed_now());
-        assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
-        let req = exec.recorded.lock().unwrap().pop().unwrap();
-        assert_eq!(req.provider, "agy");
-        assert_eq!(req.model.as_deref(), Some("gemini-helium"));
     }
 }
