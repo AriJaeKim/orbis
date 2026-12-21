@@ -173,6 +173,8 @@ pub struct ThreadRecord {
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ThreadPatch {
+    pub provider: Option<String>,
+    pub model: Option<String>,
     pub title: Option<String>,
     pub pinned: Option<bool>,
     pub settled: Option<bool>,
@@ -266,6 +268,8 @@ pub struct ThreadResponse {
 
 #[derive(JsonSchema)]
 pub struct ThreadMetadata {
+    pub provider: String,
+    pub model: String,
     pub id: String,
     pub title: String,
     pub pinned: bool,

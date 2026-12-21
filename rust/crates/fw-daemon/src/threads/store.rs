@@ -6,7 +6,7 @@ use super::{
         MAIN_CONSOLE_ROLE, MAIN_CONSOLE_THREAD_ID, MAIN_CONSOLE_THREAD_TITLE,
         MAIN_ORCHESTRATOR_PROVIDER, MAX_MESSAGE_CONTENT_BYTES, MAX_THREAD_LOG_BYTES, NewThread,
         PROJECT_FEED_MODEL, PROJECT_FEED_ROLE, SESSIONS_DIR, STORE_SCHEMA_VERSION, StoreError,
-        StoredContextPolicy, StoredPermissionCeiling, THREADS_DIR, ThreadMessage, ThreadPatch,
+        StoredContextPolicy, StoredPermissionCeiling, THREADS_DIR, ThreadMessage,
         ThreadPreferences, ThreadRecord, is_main_console_id,
     },
     validation::{
@@ -219,6 +219,16 @@ impl ThreadStore {
 
     pub(super) fn read_preferences(&self, id: &str) -> Result<ThreadPreferences, StoreError> {
         Self::parse_preferences(self.preference_bytes(id)?.as_deref())
+    }
+
+    pub(super) fn write_preferences(
+        &self,
+        id: &str,
+        preferences: &ThreadPreferences,
+    ) -> Result<(), StoreError> {
+        let bytes = serde_json::to_vec(preferences).map_err(io::Error::other)?;
+        atomic(&self.preferences_path(id), &bytes, None)?;
+        Ok(())
     }
 
     pub(super) fn preference_bytes(&self, id: &str) -> Result<Option<Vec<u8>>, StoreError> {
@@ -662,43 +672,6 @@ impl ThreadStore {
     /// Fails closed if any persisted thread file is malformed or has an unsupported schema version.
     pub fn list_threads(&self) -> Result<Vec<ThreadRecord>, StoreError> {
         self.list_page(None, None, None)
-    }
-
-    /// Atomically update organization metadata without rewriting the transcript.
-    pub fn patch_thread(&self, id: &str, patch: ThreadPatch) -> Result<ThreadRecord, StoreError> {
-        if patch.archived == Some(true) {
-            Self::ensure_removable(id)?;
-        }
-        let path = self.thread_path(id)?;
-        let _guard = self.thread_lock()?;
-        let (mut thread, _) = self.read_thread_record(id, &path)?;
-        let mut preferences = self.read_preferences(id)?;
-        if patch.title.is_none() && patch.pinned.is_none() && patch.starred.is_none() && patch.archived.is_none()
-            && patch.settled.is_none()
-        {
-            return Err(StoreError::InvalidInput("at least one thread field is required".into()));
-        }
-        if let Some(title) = patch.title {
-            thread.title = validate_title(&title)?;
-            thread.pending_title = false;
-            preferences.title = Some(thread.title.clone());
-        }
-        preferences.pinned = patch.pinned.unwrap_or(preferences.pinned);
-        preferences.settled_override = patch.settled.unwrap_or(preferences.settled_override);
-        preferences.starred = patch.starred.unwrap_or(preferences.starred);
-        preferences.archived = patch.archived.unwrap_or(preferences.archived);
-        if preferences.archived {
-            crate::project_memory::Store::new(self.state_dir()).archive_task(id)
-                .map_err(|_| io::Error::other("task archive unavailable"))?;
-        }
-        let bytes = serde_json::to_vec(&preferences).map_err(io::Error::other)?;
-        atomic(&self.preferences_path(id), &bytes, None)?;
-        thread.pinned = preferences.pinned;
-        thread.settled = preferences.settled_override;
-        thread.starred = preferences.starred;
-        thread.archived = preferences.archived;
-        thread.messages.clear();
-        Ok(thread)
     }
 
     /// Remove one thread and its transcript under the same lock used by append and clear.

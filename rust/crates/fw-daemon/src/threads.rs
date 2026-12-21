@@ -30,6 +30,7 @@ mod restart;
 mod restart_lineage;
 mod scheduled;
 mod store;
+mod patch;
 mod tail;
 mod validation;
 pub(crate) use validation::validate_title;

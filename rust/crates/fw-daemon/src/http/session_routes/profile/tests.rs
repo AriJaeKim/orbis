@@ -7,8 +7,9 @@ fn request(root: &Path, method: &str, id: &str, route: &str, body: &str, status:
     let svc = SessionService::with_optional_runner(ThreadStore::open(root).unwrap(), None);
     let token = "a".repeat(32);
     let auth = BearerToken::new(&token).unwrap();
+    let suffix = if route.is_empty() { String::new() } else { format!("/{route}") };
     let raw = format!(
-        "{method} /v1/threads/{id}/{route} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} /v1/threads/{id}{suffix} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     let empty = json!({});
@@ -149,5 +150,125 @@ fn profile_patch_reconciles_inherited_watermarks() {
         assert_eq!(p["auto_compact_threshold_pct"], pct);
         assert!(p["compact_rearm_pct"].as_u64().unwrap() < pct);
         assert!(p["auto_clear_threshold_pct"].as_u64().is_none_or(|n| n > pct));
+    }
+}
+
+#[test]
+fn main_model_patch_roundtrip_and_ml_exclusion() {
+    use crate::threads::{NewThread, NewMessage};
+    let dir = TempDir::new("main-model");
+    let root = dir.path();
+    let store = ThreadStore::open(root).unwrap();
+    seed_routes(&store);
+    let id = "investigation";
+    store.create_thread(NewThread {
+        id: Some(id.into()), title: "Links".into(), provider: "agy".into(),
+        model: "gemini-helium".into(), project_id: None,
+    }, Utc::now()).unwrap();
+    let patch = |data: Value, status| request(root, "PATCH", id, "", &data.to_string(), status);
+    let claude = json!({"provider":"claude","model":"claude-opus-5-5"});
+    patch(claude.clone(), 200);
+    let saved = patch(json!({"provider":"codex","model":"gpt-6.3-astra"}), 200);
+    assert_eq!(saved["thread"]["model"], "gpt-6.3-astra");
+    assert_eq!(saved["thread"]["provider"], "codex");
+    let fetched = request(root, "GET", id, "", "", 200);
+    assert_eq!(fetched["thread"]["model"], "gpt-6.3-astra");
+    for t in [store.get_thread(id).unwrap(), store.list_threads().unwrap().into_iter().find(|t| t.id == id).unwrap()] {
+        assert_eq!((t.provider.as_str(), t.model.as_str()), ("codex", "gpt-6.3-astra"));
+    }
+    for invalid in [json!({"model":""}), json!({"provider":"agy"}), json!({"provider":"bad"}),
+                    json!({"model":"gemini-4-neon"}), json!({"model":"gpt invalid"}), json!({"model":"gpt-nonexistent-999"})] {
+        patch(invalid, 400);
+    }
+    let path = store.threads_dir().join("investigation.preferences");
+    let before = std::fs::read(&path).unwrap();
+    let mut rename = claude.clone();
+    rename["title"] = json!("Qwen benchmark");
+    assert_eq!(patch(rename, 409)["error"]["code"], "claude_ml_context_excluded");
+    let profile = |flag| {
+        let body = json!({"bindings":{"ml_claude_excluded":flag}});
+        request(root, "PATCH", id, "profile", &body.to_string(), 200)
+    };
+    profile(true);
+    assert_eq!(patch(claude.clone(), 409)["error"]["code"], "claude_ml_context_excluded");
+    profile(false);
+    let inbox = crate::wake_inbox::WakeInbox::open(root).unwrap();
+    assert!(inbox.push_account_batch(
+        &crate::storage::nonce().unwrap(), id, "2026-12-12T00:00:00Z",
+        vec![json!({"account":"example","source":"x_watch","source_kind":"github_atom",
+                    "id":"a1","title":"New embeddings","url":null})],
+    ));
+    assert_eq!(patch(claude.clone(), 409)["error"]["code"], "claude_ml_context_excluded");
+    inbox.mark_applied_to_prompt(&inbox.pending_for_prompt(id).iter().map(|w| w.sequence).collect());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    patch(claude.clone(), 200);
+    patch(json!({"provider":"codex","model":"gpt-6.3-astra"}), 200);
+    store.append_message(id, NewMessage {
+        id: None, role: "user".into(), content: "Review the Qwen embeddings".into(),
+        finish_reason: None, partial: false,
+    }, Utc::now()).unwrap();
+    assert_eq!(patch(claude, 409)["error"]["code"], "claude_ml_context_excluded");
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+fn seed_routes(store: &ThreadStore) {
+    store.registry.ingest_catalog([
+        ("claudeAgent", "claude-opus-5-5", Default::default()),
+        ("codex", "gpt-6.3-astra", Default::default()),
+        ("antigravity", "gemini-helium", Default::default()),
+    ], Utc::now()).unwrap();
+}
+
+#[test]
+fn main_model_guards_leave_preferences_untouched() {
+    use crate::threads::{NewThread, NewMessage};
+    use crate::wake_inbox::{DelegateBatch, WakeInbox};
+    for case in ["bookmark", "metadata", "batch", "rename", "project", "lead"] {
+        let dir = TempDir::new(case);
+        let root = dir.path();
+        let store = ThreadStore::open(root).unwrap();
+        seed_routes(&store);
+        let id = "links";
+        store.create_thread(NewThread {
+            id: Some(id.into()), title: "Links".into(), provider: "agy".into(),
+            model: "gemini-helium".into(), project_id: (case == "project").then(|| "qwen".into()),
+        }, Utc::now()).unwrap();
+        let patch = |data: Value, status| request(root, "PATCH", id, "", &data.to_string(), status);
+        let mut change = json!({"provider":"claude","model":"claude-opus-5-5"});
+        patch(json!({"pinned":true}), 200);
+        match case {
+            "rename" => {
+                patch(change, 200);
+                change = json!({"title":"Qwen benchmark"});
+            }
+            "bookmark" | "metadata" => {
+                let (msg, _) = store.append_message_with_metadata(id, NewMessage {
+                    id: None, role: "user".into(), content: "Read notes".into(),
+                    finish_reason: None, partial: false,
+                }, (case == "metadata").then(|| json!({"tool_output":"Qwen embeddings"})), Utc::now()).unwrap();
+                if case == "bookmark" {
+                    store.clear_with_handoff(id, &msg.id, "Routine notes", Utc::now()).unwrap();
+                    request(root, "POST", id, "bookmark", r#"{"summary":"Qwen embeddings"}"#, 200);
+                }
+            }
+            "batch" => {
+                let inbox = WakeInbox::open(root).unwrap();
+                let group = DelegateBatch::from_fields(Some("group".into()), Some(2)).unwrap().unwrap();
+                inbox.register_batch_member(id, &group, "run", || Ok::<_, ()>(())).unwrap();
+                inbox.complete_delegate(id, "run", json!({"result":"Qwen embeddings"}), "now".into()).unwrap();
+                assert!(inbox.pending_for_prompt(id).is_empty());
+            }
+            "lead" => std::fs::write(root.join("projects.json"),
+                json!([{"id":"demo","orchestrator_thread_id":id,"target":{"provider":"codex"}}]).to_string()).unwrap(),
+            _ => {}
+        }
+        let path = store.threads_dir().join("links.preferences");
+        let before = std::fs::read(&path).unwrap();
+        if case == "lead" {
+            assert_eq!(patch(change, 400)["error"]["code"], "invalid_request");
+        } else {
+            assert_eq!(patch(change, 409)["error"]["code"], "claude_ml_context_excluded", "{case}");
+        }
+        assert_eq!(std::fs::read(path).unwrap(), before, "{case}");
     }
 }

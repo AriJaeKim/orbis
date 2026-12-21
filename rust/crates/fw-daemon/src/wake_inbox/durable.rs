@@ -483,6 +483,24 @@ impl InboxState {
 }
 
 impl WakeInbox {
+    pub(crate) fn pending_ml_for_thread(dir: &Path, id: &str) -> io::Result<bool> {
+        use crate::dispatch_eval::ml_isolation::marker;
+        let disk = Disk { path: dir.join("completion-outbox.json") };
+        let _lock = disk.lock()?;
+        let (state, sources) = disk.read()?;
+        Ok(!sources.account_available || !sources.mailbox_available || !sources.pr_available
+            || state.messages.iter().any(|m| m.state == MessageState::Queued
+                && super::mailbox::wake_thread_id(&m.to) == id
+                && (m.ml_tainted || marker(&m.subject) || marker(&m.body)
+                    || m.refs.iter().any(|v| marker(v))))
+            || state.batches.iter().any(|((thread, _), group)| thread == id
+                && group.members.iter().filter_map(|m| m.completion.as_ref())
+                    .any(|v| v["ml_tainted"] == true || marker(&v.to_string())))
+            || state.events.iter().any(|row| !row.applied_to_prompt && row.event.thread_id == id
+                && (crate::web_host_routes::batch_wake_notice::wake_is_ml_tainted(&row.event)
+                    || crate::dispatch_eval::ml_isolation::marker(&row.event.payload.to_string()))))
+    }
+
     // Read an atomic snapshot without nesting the inbox and journal locks.
     // Delivery can only settle after confirmation. A stale queued snapshot
     // merely retains a receipt until the next prune.
