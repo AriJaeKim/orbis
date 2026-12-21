@@ -445,17 +445,26 @@ impl PromptSteerQueue {
                     continue;
                 }
                 let wake = &wakes[run.ordinal as usize];
-                let (notice_body, notice_limit) =
-                    if wake.kind == crate::wake_inbox::KIND_DELEGATE_COMPLETION_BATCH {
+                let (notice_body, notice_limit) = match wake.kind.as_str() {
+                    crate::wake_inbox::KIND_DELEGATE_COMPLETION_BATCH => {
                         let summary = format_delegate_batch_wake_notice(&wake.payload)
                             .unwrap_or_else(|| wake.payload.to_string());
                         (secrets::redact_string(&summary), MAX_BATCH_WAKE_NOTICE_BYTES)
-                    } else {
+                    }
+                    crate::wake_inbox::KIND_ACCOUNT_WATCH_ITEM => {
+                        let summary =
+                            super::batch_wake_notice::format_account_watch_wake_notice(&wake.payload)
+                                .unwrap_or_else(|| wake.payload.to_string());
                         (
-                            secrets::redact_string(&wake.payload.to_string()),
-                            MAX_QUEUED_WAKE_NOTICE_BYTES,
+                            secrets::redact_string(&summary),
+                            super::batch_wake_notice::MAX_ACCOUNT_WATCH_WAKE_NOTICE_BYTES,
                         )
-                    };
+                    }
+                    _ => (
+                        secrets::redact_string(&wake.payload.to_string()),
+                        MAX_QUEUED_WAKE_NOTICE_BYTES,
+                    ),
+                };
                 // The outbound policy also inspects this prefix on every fallback.
                 // Put the signal before the truncated payload for opaque ML messages.
                 if wake.kind == crate::wake_inbox::KIND_MAILBOX_MESSAGE

@@ -262,6 +262,7 @@ pub struct WakeInbox {
 }
 
 mod account;
+pub(crate) use account::PendingAccountThread;
 mod durable;
 pub mod mailbox;
 pub(crate) mod delivery_adapter;

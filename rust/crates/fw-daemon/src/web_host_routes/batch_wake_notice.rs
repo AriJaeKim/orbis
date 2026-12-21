@@ -1,6 +1,31 @@
 /// Bounded notice budget for combined delegate-batch completion wakes so `timed_out`,
 /// `pending_run_ids`, and per-child states are never truncated away by verbose child summaries.
 pub(super) const MAX_BATCH_WAKE_NOTICE_BYTES: usize = 1024;
+/// Bounded notice budget for `account_watch_item` wakes so account, source kind, URL, ID,
+/// and title all remain intact without chopping off the link at the end of a JSON object.
+pub(super) const MAX_ACCOUNT_WATCH_WAKE_NOTICE_BYTES: usize = 640;
+
+pub(super) fn format_account_watch_wake_notice(payload: &serde_json::Value) -> Option<String> {
+    let account = payload.get("account")?.as_str().filter(|s| !s.is_empty())?;
+    let source_kind = payload.get("source_kind")?.as_str()?;
+    let id = payload.get("id")?.as_str().filter(|s| !s.is_empty())?;
+    let title = payload.get("title")?.as_str()?;
+    let url = payload.get("url").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let mut out = format!("account=@{account} source={source_kind}");
+    if let Some(link) = url {
+        out.push_str(" url=");
+        out.push_str(link);
+    }
+    if url != Some(id) {
+        out.push_str(" id=");
+        out.push_str(id);
+    }
+    if !title.is_empty() {
+        out.push_str(" title=");
+        out.push_str(title);
+    }
+    Some(out)
+}
 
 pub(super) fn format_delegate_batch_wake_notice(payload: &serde_json::Value) -> Option<String> {
     let group_id = payload.get("batch_group_id")?.as_str()?;

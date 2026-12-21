@@ -47,7 +47,69 @@ pub(super) fn valid_row(row: &RetainedEvent) -> bool {
     is_account(row) && valid_payload(&row.event.payload)
 }
 
+/// Summary of unapplied `account_watch_item` wakes waiting for one target thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingAccountThread {
+    pub thread_id: String,
+    pub first_sequence: u64,
+    pub last_sequence: u64,
+    pub count: usize,
+}
+
 impl WakeInbox {
+    /// Threads with unapplied `account_watch_item` wakes, ordered oldest-first by sequence.
+    pub(crate) fn pending_account_watch_threads(&self) -> Vec<PendingAccountThread> {
+        let state = self.ready_state();
+        let mut by_thread: BTreeMap<String, PendingAccountThread> = BTreeMap::new();
+        for row in &state.events {
+            if row.applied_to_prompt || !is_account(row) {
+                continue;
+            }
+            let seq = row.event.sequence;
+            by_thread
+                .entry(row.event.thread_id.clone())
+                .and_modify(|entry| {
+                    entry.first_sequence = entry.first_sequence.min(seq);
+                    entry.last_sequence = entry.last_sequence.max(seq);
+                    entry.count += 1;
+                })
+                .or_insert_with(|| PendingAccountThread {
+                    thread_id: row.event.thread_id.clone(),
+                    first_sequence: seq,
+                    last_sequence: seq,
+                    count: 1,
+                });
+        }
+        let mut threads: Vec<PendingAccountThread> = by_thread.into_values().collect();
+        threads.sort_by(|a, b| {
+            a.first_sequence
+                .cmp(&b.first_sequence)
+                .then_with(|| a.thread_id.cmp(&b.thread_id))
+        });
+        threads
+    }
+
+    /// Re-read durable state from disk (bypassing the stamp cache) and return all unapplied
+    /// `account_watch_item` events for `thread_id` in ascending sequence order.
+    pub(crate) fn pending_account_watch_for_thread_fresh(&self, thread_id: &str) -> Vec<InboxEvent> {
+        let mut state = self.lock_state();
+        state.disk_stamps = None;
+        if let Err(err) = self.refresh_if_changed(&mut state) {
+            eprintln!("wake inbox account refresh failed: {err}");
+            return Vec::new();
+        }
+        let mut events: Vec<InboxEvent> = state
+            .events
+            .iter()
+            .filter(|row| {
+                !row.applied_to_prompt && is_account(row) && row.event.thread_id == thread_id
+            })
+            .map(|row| row.event.clone())
+            .collect();
+        events.sort_by_key(|event| event.sequence);
+        events
+    }
+
     /// A partial batch cannot be visible. The cursor may advance on a failed
     /// sidecar write, but the same batch ID remains safe to resubmit.
     pub(crate) fn push_account_batch(
@@ -166,5 +228,96 @@ mod tests {
         assert_eq!(seen[0].payload["id"], "a1");
         writer.mark_applied_to_prompt(&seen.iter().map(|e| e.sequence).collect());
         assert!(reader.pending_for_prompt("thread").is_empty());
+    }
+
+    #[test]
+    fn loads_prod_schema_account_sidecar_alongside_large_completion_outbox() {
+        let tmp = TempDir::new("fw-account-prod-schema");
+        let completion_events: Vec<Value> = (835..=1351_u64)
+            .map(|seq| {
+                let run_id = format!("del_run_{seq}");
+                json!({
+                    "event": {
+                        "sequence": seq,
+                        "thread_id": "thr_parent_prod",
+                        "kind": KIND_DELEGATE_COMPLETION,
+                        "emitted_at": "2026-12-20T03:00:00Z",
+                        "payload": {
+                            "run_id": run_id,
+                            "parent_thread_id": "thr_parent_prod",
+                            "state": "completed"
+                        }
+                    },
+                    "applied_to_prompt": false,
+                    "completed_batch_runs": [format!("del_run_{seq}")]
+                })
+            })
+            .collect();
+        let account_events: Vec<Value> = (1352..=1387_u64)
+            .map(|seq| {
+                json!({
+                    "event": {
+                        "sequence": seq,
+                        "thread_id": "link-investigation-triage",
+                        "kind": KIND_ACCOUNT_WATCH_ITEM,
+                        "emitted_at": "2026-12-20T12:40:49.154404800+00:00",
+                        "payload": {
+                            "source": "x_watch",
+                            "account": if seq % 2 == 0 { "dextune" } else { "gaoyy9" },
+                            "source_kind": "x_post",
+                            "id": format!("https://x.com/dextune/status/{seq}"),
+                            "title": format!("Tracked post #{seq}"),
+                            "url": format!("https://x.com/dextune/status/{seq}")
+                        }
+                    },
+                    "applied_to_prompt": false,
+                    "completed_batch_runs": []
+                })
+            })
+            .collect();
+        std::fs::write(
+            tmp.path().join("completion-outbox.json"),
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "sequence": 1387,
+                "discarded_through": 834,
+                "events": completion_events,
+                "batches": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join(FILE),
+            serde_json::to_vec(&json!({
+                "last_batch": "20cf2268d3d6e517df47d5d28908748f",
+                "events": account_events
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let inbox = WakeInbox::open(tmp.path()).unwrap();
+        let page = inbox.poll(Some("link-investigation-triage"), 0, DEFAULT_POLL_LIMIT);
+        assert_eq!(page.events.len(), 36);
+        assert_eq!(page.latest_sequence, 1387);
+        assert_eq!(page.discarded_through, 834);
+        assert_eq!(page.next_since, 1387);
+        assert!(!page.has_more);
+        assert_eq!(page.events[0].sequence, 1352);
+        assert_eq!(page.events[35].sequence, 1387);
+
+        let pending_threads = inbox.pending_account_watch_threads();
+        assert_eq!(
+            pending_threads,
+            vec![PendingAccountThread {
+                thread_id: "link-investigation-triage".into(),
+                first_sequence: 1352,
+                last_sequence: 1387,
+                count: 36,
+            }]
+        );
+        let fresh = inbox.pending_account_watch_for_thread_fresh("link-investigation-triage");
+        assert_eq!(fresh.len(), 36);
     }
 }
