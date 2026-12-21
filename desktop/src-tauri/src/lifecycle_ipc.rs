@@ -1,0 +1,471 @@
+//! Tauri IPC bridge for per-thread context lifecycle routes (`/v1/threads/{id}/*`).
+//!
+//! Proxies profile, health, bookmark, clear, restore, and dry-run evaluation calls
+//! through the loopback-only, bearer-authenticated `daemon_client`. Every path segment
+//! is validated before any socket opens and structured HTTP status + allowlisted daemon
+//! error codes are preserved for the Desktop UI.
+
+use serde_json::Value;
+
+use crate::daemon_client::{
+    encode_json_body, request_object_client_with, valid_resource_id, DaemonClientError,
+    DaemonErrorCode, DaemonNextAction, LocalApi, THREADS_ROUTE,
+};
+
+const MAX_T3_KEY_INNER_BYTES: usize = 256;
+const MAX_BOOKMARK_REQUEST_BYTES: usize = 64 * 1024;
+
+/// Allowlisted daemon `error.code` values for context lifecycle routes.
+pub(crate) fn allowlisted_code(
+    raw: &str,
+) -> Option<(&'static str, DaemonNextAction, &'static str)> {
+    use DaemonNextAction::{CheckStatus, Configure, Wait};
+    let known = match raw {
+        "invalid_effective_policy" => (
+            "invalid_effective_policy",
+            Configure,
+            "The combined context policy is invalid. Adjust or reset overrides.",
+        ),
+        "restore_already_in_flight" => (
+            "restore_already_in_flight",
+            Wait,
+            "A bookmark restore is already in flight for this thread. Wait and retry.",
+        ),
+        "conflict" => (
+            "conflict",
+            CheckStatus,
+            "The thread or bookmark state changed. Reload before retrying.",
+        ),
+        "not_found" => (
+            "not_found",
+            CheckStatus,
+            "The requested thread or bookmark was not found.",
+        ),
+        "protected_context_too_large" => (
+            "protected_context_too_large",
+            Configure,
+            "Protected context exceeds the model budget.",
+        ),
+        "sessions_unavailable" => (
+            "sessions_unavailable",
+            CheckStatus,
+            "The daemon session service is unavailable.",
+        ),
+        "invalid_context_window" => (
+            "invalid_context_window",
+            Configure,
+            "The context window value is invalid.",
+        ),
+        "invalid_current_tokens" => (
+            "invalid_current_tokens",
+            Configure,
+            "The current token count is invalid.",
+        ),
+        "invalid_cache_state" => (
+            "invalid_cache_state",
+            Configure,
+            "The cache state value is invalid.",
+        ),
+        "invalid_provider" => ("invalid_provider", Configure, "The provider value is invalid."),
+        "invalid_model" => ("invalid_model", Configure, "The model value is invalid."),
+        _ => return None,
+    };
+    Some(known)
+}
+
+/// Validate and percent-encode a thread key (`orbis:<id>`, bare `<id>`, or `t3:<id>`).
+/// Rejects path traversal, percent escapes, control characters, and reserved names.
+pub(crate) fn encode_thread_key(raw: &str) -> Result<String, DaemonClientError> {
+    if raw.is_empty()
+        || raw.contains('%')
+        || raw.contains("..")
+        || raw.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+    }
+    if let Some(inner) = raw.strip_prefix("t3:") {
+        if inner.is_empty()
+            || inner.len() > MAX_T3_KEY_INNER_BYTES
+            || !inner.as_bytes()[0].is_ascii_alphanumeric()
+            || !inner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'.' | b'-'))
+        {
+            return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+        }
+        return Ok(format!("t3%3A{}", inner.replace(':', "%3A")));
+    }
+    let bare = raw.strip_prefix("orbis:").unwrap_or(raw);
+    if !valid_resource_id(bare) {
+        return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+    }
+    Ok(format!("orbis%3A{bare}"))
+}
+
+/// Validate a native `orbis` thread ID (accepts bare `<id>` or `orbis:<id>`, rejects `t3:*`).
+pub(crate) fn validate_native_thread_id(raw: &str) -> Result<&str, DaemonClientError> {
+    if raw.starts_with("t3:") {
+        return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+    }
+    let bare = raw.strip_prefix("orbis:").unwrap_or(raw);
+    if !valid_resource_id(bare) {
+        return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+    }
+    Ok(bare)
+}
+
+fn encode_object_body(payload: &Value, max_bytes: usize) -> Result<Vec<u8>, DaemonClientError> {
+    if !payload.is_object() {
+        return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+    }
+    let encoded = encode_json_body(payload)?;
+    if encoded.len() > max_bytes {
+        return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+    }
+    Ok(encoded)
+}
+
+/// `GET /v1/threads/{id}/profile`
+pub fn get_thread_profile(api: &LocalApi, thread_key: &str) -> Result<Value, DaemonClientError> {
+    let encoded = encode_thread_key(thread_key)?;
+    let path = format!("{THREADS_ROUTE}/{encoded}/profile");
+    request_object_client_with(api, "GET", &path, None, true).map(Value::Object)
+}
+
+/// `PATCH /v1/threads/{id}/profile`
+pub fn patch_thread_profile(
+    api: &LocalApi,
+    thread_key: &str,
+    payload: &Value,
+) -> Result<Value, DaemonClientError> {
+    let encoded = encode_thread_key(thread_key)?;
+    let body = encode_object_body(payload, crate::daemon_client::MAX_REQUEST_BODY_BYTES)?;
+    let path = format!("{THREADS_ROUTE}/{encoded}/profile");
+    request_object_client_with(api, "PATCH", &path, Some(&body), true).map(Value::Object)
+}
+
+/// `GET /v1/threads/{id}/health`
+pub fn get_thread_health(api: &LocalApi, thread_key: &str) -> Result<Value, DaemonClientError> {
+    let encoded = encode_thread_key(thread_key)?;
+    let path = format!("{THREADS_ROUTE}/{encoded}/health");
+    request_object_client_with(api, "GET", &path, None, true).map(Value::Object)
+}
+
+/// `GET /v1/threads/{id}/bookmark`
+pub fn get_thread_bookmark(api: &LocalApi, thread_key: &str) -> Result<Value, DaemonClientError> {
+    let encoded = encode_thread_key(thread_key)?;
+    let path = format!("{THREADS_ROUTE}/{encoded}/bookmark");
+    request_object_client_with(api, "GET", &path, None, true).map(Value::Object)
+}
+
+/// `POST /v1/threads/{id}/bookmark`
+pub fn save_thread_bookmark(
+    api: &LocalApi,
+    thread_key: &str,
+    payload: &Value,
+) -> Result<Value, DaemonClientError> {
+    let encoded = encode_thread_key(thread_key)?;
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| DaemonClientError::new(DaemonErrorCode::InvalidInput))?;
+    match obj.get("summary").and_then(Value::as_str) {
+        Some(s) if !s.trim().is_empty() && !s.contains('\0') => {}
+        _ => return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput)),
+    }
+    let body = encode_object_body(payload, MAX_BOOKMARK_REQUEST_BYTES)?;
+    let path = format!("{THREADS_ROUTE}/{encoded}/bookmark");
+    request_object_client_with(api, "POST", &path, Some(&body), true).map(Value::Object)
+}
+
+/// `POST /v1/threads/{id}/clear`
+pub fn clear_thread(
+    api: &LocalApi,
+    thread_id: &str,
+    payload: &Value,
+) -> Result<Value, DaemonClientError> {
+    let native_id = validate_native_thread_id(thread_id)?;
+    let obj = payload
+        .as_object()
+        .ok_or_else(|| DaemonClientError::new(DaemonErrorCode::InvalidInput))?;
+    let valid_text = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty() && !s.contains('\0'))
+    };
+    if !valid_text("expected_last_message_id") || !valid_text("handoff_summary") {
+        return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+    }
+    let body = encode_object_body(payload, crate::daemon_client::MAX_REQUEST_BODY_BYTES)?;
+    let path = format!("{THREADS_ROUTE}/{native_id}/clear");
+    request_object_client_with(api, "POST", &path, Some(&body), true).map(Value::Object)
+}
+
+/// `POST /v1/threads/{id}/restore`
+pub fn restore_thread_bookmark(
+    api: &LocalApi,
+    thread_key: &str,
+    payload: Option<&Value>,
+) -> Result<Value, DaemonClientError> {
+    let encoded = encode_thread_key(thread_key)?;
+    let empty = serde_json::json!({});
+    let body = encode_object_body(
+        payload.unwrap_or(&empty),
+        crate::daemon_client::MAX_REQUEST_BODY_BYTES,
+    )?;
+    let path = format!("{THREADS_ROUTE}/{encoded}/restore");
+    request_object_client_with(api, "POST", &path, Some(&body), true).map(Value::Object)
+}
+
+/// `POST /v1/threads/{id}/lifecycle/evaluate` (unstamped `ThreadLifecycleEvaluation` response).
+pub fn evaluate_thread_lifecycle(
+    api: &LocalApi,
+    thread_key: &str,
+    payload: &Value,
+) -> Result<Value, DaemonClientError> {
+    let encoded = encode_thread_key(thread_key)?;
+    let body = encode_object_body(payload, crate::daemon_client::MAX_REQUEST_BODY_BYTES)?;
+    let path = format!("{THREADS_ROUTE}/{encoded}/lifecycle/evaluate");
+    let reply = request_object_client_with(api, "POST", &path, Some(&body), false)?;
+    if !reply.get("decision").and_then(Value::as_str).is_some_and(|d| !d.trim().is_empty()) {
+        return Err(DaemonClientError::new(DaemonErrorCode::MalformedResponse));
+    }
+    Ok(Value::Object(reply))
+}
+
+#[tauri::command]
+pub async fn daemon_get_thread_profile(thread_key: String) -> Result<Value, DaemonClientError> {
+    crate::blocking_daemon(move |api| get_thread_profile(api, &thread_key)).await
+}
+
+#[tauri::command]
+pub async fn daemon_patch_thread_profile(
+    thread_key: String,
+    payload: Value,
+) -> Result<Value, DaemonClientError> {
+    crate::blocking_daemon(move |api| patch_thread_profile(api, &thread_key, &payload)).await
+}
+
+#[tauri::command]
+pub async fn daemon_get_thread_health(thread_key: String) -> Result<Value, DaemonClientError> {
+    crate::blocking_daemon(move |api| get_thread_health(api, &thread_key)).await
+}
+
+#[tauri::command]
+pub async fn daemon_get_thread_bookmark(thread_key: String) -> Result<Value, DaemonClientError> {
+    crate::blocking_daemon(move |api| get_thread_bookmark(api, &thread_key)).await
+}
+
+#[tauri::command]
+pub async fn daemon_save_thread_bookmark(
+    thread_key: String,
+    payload: Value,
+) -> Result<Value, DaemonClientError> {
+    crate::blocking_daemon(move |api| save_thread_bookmark(api, &thread_key, &payload)).await
+}
+
+#[tauri::command]
+pub async fn daemon_clear_thread(
+    thread_id: String,
+    payload: Value,
+) -> Result<Value, DaemonClientError> {
+    crate::blocking_daemon(move |api| clear_thread(api, &thread_id, &payload)).await
+}
+
+#[tauri::command]
+pub async fn daemon_restore_thread_bookmark(
+    thread_key: String,
+    payload: Option<Value>,
+) -> Result<Value, DaemonClientError> {
+    crate::blocking_daemon(move |api| restore_thread_bookmark(api, &thread_key, payload.as_ref()))
+        .await
+}
+
+#[tauri::command]
+pub async fn daemon_evaluate_thread_lifecycle(
+    thread_key: String,
+    payload: Value,
+) -> Result<Value, DaemonClientError> {
+    crate::blocking_daemon(move |api| evaluate_thread_lifecycle(api, &thread_key, &payload)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon_client::test_support::{serve_once, unused_port};
+    use crate::daemon_client::validate_local_api;
+    use serde_json::json;
+
+    const TOKEN: &str = "SECRETtokenVALUE0123456789abcdefghijklmnop";
+
+    fn api(port: u16) -> LocalApi {
+        validate_local_api(&json!({"token": TOKEN, "http_port": port}))
+            .unwrap()
+            .unwrap()
+    }
+
+    fn http_reply(status: &str, body: &str) -> &'static str {
+        Box::leak(
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_boxed_str(),
+        )
+    }
+
+    #[test]
+    fn encodes_valid_thread_keys_and_rejects_traversal_or_crlf() {
+        assert_eq!(encode_thread_key("main-console").unwrap(), "orbis%3Amain-console");
+        assert_eq!(encode_thread_key("orbis:thr_1").unwrap(), "orbis%3Athr_1");
+        assert_eq!(encode_thread_key("t3:mcp:launch:abc.1").unwrap(), "t3%3Amcp%3Alaunch%3Aabc.1");
+        assert_eq!(validate_native_thread_id("orbis:thr_1").unwrap(), "thr_1");
+        assert_eq!(validate_native_thread_id("thr_1").unwrap(), "thr_1");
+
+        for bad in [
+            "",
+            " ",
+            "../etc",
+            "orbis:a/b",
+            "orbis:a\r\nX-Inject: 1",
+            "orbis:CON",
+            "t3:",
+            "t3:..",
+            "t3:a..b",
+            "t3:a%3Ab",
+            "t3:a/b",
+            "t3:a\nb",
+            "t3:_bad",
+            &format!("t3:{}", "a".repeat(257)),
+        ] {
+            assert_eq!(encode_thread_key(bad).unwrap_err().code, DaemonErrorCode::InvalidInput, "{bad}");
+        }
+        assert_eq!(
+            validate_native_thread_id("t3:abc").unwrap_err().code,
+            DaemonErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
+    fn proxies_profile_health_bookmark_clear_restore_and_evaluate() {
+        let (port, h) = serve_once(http_reply(
+            "200 OK",
+            r#"{"schema_version":1,"thread_key":"orbis:main-console","overrides":{},"effective_policy":{}}"#,
+        ));
+        let profile = get_thread_profile(&api(port), "orbis:main-console").unwrap();
+        assert_eq!(profile["thread_key"], "orbis:main-console");
+        assert!(h.join().unwrap().starts_with("GET /v1/threads/orbis%3Amain-console/profile HTTP/1.1\r\n"));
+
+        let (port, h) = serve_once(http_reply(
+            "200 OK",
+            r#"{"schema_version":1,"thread_key":"t3:mcp:1","overrides":{"auto_compact_enabled":true},"effective_policy":{}}"#,
+        ));
+        patch_thread_profile(&api(port), "t3:mcp:1", &json!({"overrides":{"auto_compact_enabled":true}})).unwrap();
+        assert!(h.join().unwrap().starts_with("PATCH /v1/threads/t3%3Amcp%3A1/profile HTTP/1.1\r\n"));
+
+        let (port, h) = serve_once(http_reply(
+            "200 OK",
+            r#"{"schema_version":1,"thread_key":"orbis:main-console","runtime":{},"warnings":[]}"#,
+        ));
+        get_thread_health(&api(port), "main-console").unwrap();
+        assert!(h.join().unwrap().starts_with("GET /v1/threads/orbis%3Amain-console/health HTTP/1.1\r\n"));
+
+        let (port, h) = serve_once(http_reply(
+            "200 OK",
+            r#"{"schema_version":1,"thread_key":"orbis:main-console","bookmark":null,"restore_state":{"needs_restore":false}}"#,
+        ));
+        get_thread_bookmark(&api(port), "orbis:main-console").unwrap();
+        assert!(h.join().unwrap().starts_with("GET /v1/threads/orbis%3Amain-console/bookmark HTTP/1.1\r\n"));
+
+        let (port, h) = serve_once(http_reply(
+            "200 OK",
+            r#"{"schema_version":1,"thread_key":"orbis:main-console","content_sha256":"abc","bookmark":{"thread_key":"orbis:main-console"}}"#,
+        ));
+        save_thread_bookmark(&api(port), "orbis:main-console", &json!({"summary":"Saved state"})).unwrap();
+        assert!(h.join().unwrap().starts_with("POST /v1/threads/orbis%3Amain-console/bookmark HTTP/1.1\r\n"));
+
+        let (port, h) = serve_once(http_reply(
+            "200 OK",
+            r#"{"schema_version":1,"thread":{"id":"thr_1","messages":[{"id":"m2"}]}}"#,
+        ));
+        clear_thread(
+            &api(port),
+            "orbis:thr_1",
+            &json!({"expected_last_message_id":"m1","handoff_summary":"Carry forward"}),
+        )
+        .unwrap();
+        assert!(h.join().unwrap().starts_with("POST /v1/threads/thr_1/clear HTTP/1.1\r\n"));
+
+        let (port, h) = serve_once(http_reply(
+            "200 OK",
+            r#"{"schema_version":1,"thread_key":"orbis:thr_1","content_sha256":"abc","restore_prompt":"Resume"}"#,
+        ));
+        restore_thread_bookmark(&api(port), "orbis:thr_1", Some(&json!({"expected_sha256":"abc"}))).unwrap();
+        assert!(h.join().unwrap().starts_with("POST /v1/threads/orbis%3Athr_1/restore HTTP/1.1\r\n"));
+
+        let (port, h) = serve_once(http_reply(
+            "200 OK",
+            r#"{"decision":"compact","trigger_hit":true,"next_armed":false,"reason_codes":["threshold"]}"#,
+        ));
+        let eval = evaluate_thread_lifecycle(
+            &api(port),
+            "t3:mcp:1",
+            &json!({"provider":"codex","model":"gpt-6.3-astra","context_window":200000,"current_tokens":150000}),
+        )
+        .unwrap();
+        assert_eq!(eval["decision"], "compact");
+        assert!(h
+            .join()
+            .unwrap()
+            .starts_with("POST /v1/threads/t3%3Amcp%3A1/lifecycle/evaluate HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn preserves_structured_http_status_and_allowlisted_error_codes() {
+        for (status_line, status, code) in [
+            ("409 Conflict", 409, "invalid_effective_policy"),
+            ("409 Conflict", 409, "restore_already_in_flight"),
+            ("409 Conflict", 409, "conflict"),
+            ("404 Not Found", 404, "not_found"),
+            ("413 Payload Too Large", 413, "protected_context_too_large"),
+        ] {
+            let body = json!({"schema_version":1,"error":{"code":code,"message":"secret /private/path"}}).to_string();
+            let (port, h) = serve_once(http_reply(status_line, &body));
+            let err = patch_thread_profile(&api(port), "orbis:main-console", &json!({"overrides":{}})).unwrap_err();
+            h.join().unwrap();
+            assert_eq!(err.code, DaemonErrorCode::HttpError);
+            assert_eq!(err.http_status, Some(status));
+            assert_eq!(err.daemon_code, Some(code));
+            let serialized = serde_json::to_string(&err).unwrap();
+            assert!(!serialized.contains("/private/path") && !serialized.contains(TOKEN));
+        }
+
+        let (port, h) = serve_once(http_reply("403 Forbidden", r#"{"error":{"code":"unknown_policy"}}"#));
+        let err = get_thread_profile(&api(port), "orbis:main-console").unwrap_err();
+        h.join().unwrap();
+        assert_eq!(err.http_status, Some(403));
+        assert_eq!(err.daemon_code, None);
+    }
+
+    #[test]
+    fn rejects_invalid_bodies_before_connecting() {
+        let api = api(unused_port());
+        assert_eq!(
+            save_thread_bookmark(&api, "orbis:main-console", &json!({"summary":"   "}))
+                .unwrap_err()
+                .code,
+            DaemonErrorCode::InvalidInput
+        );
+        assert_eq!(
+            clear_thread(&api, "orbis:main-console", &json!({"expected_last_message_id":"","handoff_summary":"x"}))
+                .unwrap_err()
+                .code,
+            DaemonErrorCode::InvalidInput
+        );
+        assert_eq!(
+            patch_thread_profile(&api, "orbis:main-console", &json!([1]))
+                .unwrap_err()
+                .code,
+            DaemonErrorCode::InvalidInput
+        );
+    }
+}

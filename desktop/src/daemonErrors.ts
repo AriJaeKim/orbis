@@ -18,6 +18,7 @@ export type DaemonErrorCode =
 export interface DaemonClientError {
   code: DaemonErrorCode | string;
   daemon_code?: string;
+  http_status?: number;
   next_action: DaemonNextAction;
   message: string;
 }

@@ -545,6 +545,8 @@ pub struct DaemonClientError {
     pub code: DaemonErrorCode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub daemon_code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
     pub next_action: DaemonNextAction,
     pub message: &'static str,
 }
@@ -683,13 +685,14 @@ impl DaemonClientError {
                 "This window does not match the running Fleet Watch daemon.",
             ),
         };
-        Self { code, daemon_code: None, next_action, message }
+        Self { code, daemon_code: None, http_status: None, next_action, message }
     }
 
     fn after_send_lost_reply(code: DaemonErrorCode) -> Self {
         Self {
             code,
             daemon_code: None,
+            http_status: None,
             next_action: DaemonNextAction::VerifyOutcome,
             message: "The prompt was sent, but the daemon reply was lost. Check the thread or daemon status before sending again to avoid duplicates.",
         }
@@ -699,17 +702,20 @@ impl DaemonClientError {
     /// Never surfaces raw upstream error text.
     pub fn from_http_error(status: u16, body: &[u8]) -> Self {
         if status == HTTP_UNAUTHORIZED {
-            return Self::new(DaemonErrorCode::Unauthorized);
+            return Self { http_status: Some(status), ..Self::new(DaemonErrorCode::Unauthorized) };
         }
         if let Ok(Value::Object(root)) = serde_json::from_slice::<Value>(body) {
             if let Some(raw_code) = root.get("error").and_then(|e| e.get("code")).and_then(Value::as_str) {
                 let known = allowlisted_daemon_code(raw_code)
                     .or_else(|| crate::daemon_state::allowlisted_code(raw_code))
-                    .or_else(|| steer::allowlisted_code(raw_code));
+                    .or_else(|| steer::allowlisted_code(raw_code))
+                    .or_else(|| crate::lifecycle_ipc::allowlisted_code(raw_code))
+                    .or_else(|| crate::mailbox_ipc::allowlisted_code(raw_code));
                 if let Some((daemon_code, next_action, message)) = known {
                     return Self {
                         code: DaemonErrorCode::HttpError,
                         daemon_code: Some(daemon_code),
+                        http_status: Some(status),
                         next_action,
                         message,
                     };
@@ -720,22 +726,25 @@ impl DaemonClientError {
             429 | 503 => Self {
                 code: DaemonErrorCode::HttpError,
                 daemon_code: None,
+                http_status: Some(status),
                 next_action: DaemonNextAction::Wait,
                 message: "The daemon harness is busy right now. Wait a moment before trying again.",
             },
             403 => Self {
                 code: DaemonErrorCode::HttpError,
                 daemon_code: None,
+                http_status: Some(status),
                 next_action: DaemonNextAction::Configure,
                 message: "The daemon refused this request due to configuration or policy. Check your settings before trying again.",
             },
             502 | 504 => Self {
                 code: DaemonErrorCode::HttpError,
                 daemon_code: None,
+                http_status: Some(status),
                 next_action: DaemonNextAction::VerifyOutcome,
                 message: "The prompt may have been dispatched before an upstream error occurred. Check the thread or daemon status before sending again to avoid duplicates.",
             },
-            _ => Self::new(DaemonErrorCode::HttpError),
+            _ => Self { http_status: Some(status), ..Self::new(DaemonErrorCode::HttpError) },
         }
     }
 }
@@ -837,6 +846,34 @@ pub(crate) fn request_object_client_with(
     api: &LocalApi, method: &str, path: &str, body: Option<&[u8]>, require_schema: bool,
 ) -> Result<serde_json::Map<String, Value>, DaemonClientError> {
     request_object_client_deadline(api, method, path, body, require_schema, IO_DEADLINE)
+}
+
+pub(crate) fn exchange_and_parse_reply(
+    api: &LocalApi,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>), DaemonClientError> {
+    if body.is_some_and(|b| b.len() > MAX_REQUEST_BODY_BYTES) || !valid_method(method) || !valid_path(path) {
+        return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+    }
+    let reply = match exchange_with_stage_deadline(api, method, path, body, IO_DEADLINE, MAX_RESPONSE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(ExchangeError { reason, after_send }) => {
+            if after_send && method == "POST" && reason == DaemonFallbackReason::Unreachable {
+                return Err(DaemonClientError::after_send_lost_reply(DaemonErrorCode::Unreachable));
+            }
+            return Err(DaemonClientError::from(reason));
+        }
+    };
+    let (status, _, body_slice) = match parse_reply(&reply) {
+        Ok(parsed) => parsed,
+        Err(DaemonFallbackReason::MalformedResponse) if method == "POST" => {
+            return Err(DaemonClientError::after_send_lost_reply(DaemonErrorCode::MalformedResponse));
+        }
+        Err(reason) => return Err(DaemonClientError::from(reason)),
+    };
+    Ok((status, body_slice.to_vec()))
 }
 
 pub(crate) fn request_object_client_deadline(
@@ -947,30 +984,30 @@ fn valid_thread_message(row: &Value) -> bool {
         && matches!(row["role"].as_str(), Some("user" | "assistant" | "system" | "delegate"))
         && row["content"].is_string()
         && row["created_at"].as_str().is_some_and(|s| !s.is_empty())
-        && row.get("partial").is_none_or(Value::is_boolean)
+        && row.get("partial").map_or(true, Value::is_boolean)
         && ["finish_reason", "rag_context_preview"].iter()
             .all(|key| row[*key].is_null() || row[*key].is_string())
         && (row["metadata"].is_null() || (row["metadata"].is_object()
-            && row["metadata"].get("upload_ids").is_none_or(|ids|
+            && row["metadata"].get("upload_ids").map_or(true, |ids|
                 ids.as_array().is_some_and(|ids| ids.iter().all(Value::is_string)))))
 }
 
 fn valid_thread(row: &Value, id: Option<&str>) -> bool {
     let Some(messages) = row["messages"].as_array() else { return false };
     let mut seen = std::collections::HashSet::new();
-    row["id"].as_str().is_some_and(|s| valid_resource_id(s) && id.is_none_or(|i| i == s))
+    row["id"].as_str().is_some_and(|s| valid_resource_id(s) && id.map_or(true, |i| i == s))
         && ["title", "provider", "model", "created_at", "updated_at"].iter()
             .all(|key| row[*key].as_str().is_some_and(|s| !s.is_empty()))
-        && ["role", "effort", "source"].iter().all(|key| row.get(*key).is_none_or(Value::is_string))
+        && ["role", "effort", "source"].iter().all(|key| row.get(*key).map_or(true, Value::is_string))
         && ["pinned", "starred", "archived", "settled"].iter()
-            .all(|key| row.get(*key).is_none_or(Value::is_boolean))
+            .all(|key| row.get(*key).map_or(true, Value::is_boolean))
         && (row["project_id"].is_null() || row["project_id"].is_string())
-        && row.get("traces").is_none_or(Value::is_array)
+        && row.get("traces").map_or(true, Value::is_array)
         && (row["message_count"].is_null() || row["message_count"].as_u64()
             .is_some_and(|n| n >= messages.len() as u64 && n <= MAX_SAFE_JS_INTEGER))
         && messages.iter().all(|m| valid_thread_message(m)
             && m["id"].as_str().is_some_and(|id| seen.insert(id)))
-        && row.get("clear_events").is_none_or(|events| events.as_array().is_some_and(|events|
+        && row.get("clear_events").map_or(true, |events| events.as_array().is_some_and(|events|
             events.iter().all(|e| e["cleared_at"].is_string()
                 && e["cleared_count"].as_u64().is_some_and(|n| n <= MAX_SAFE_JS_INTEGER)
                 && e["handoff_message_id"].as_str().is_some_and(valid_resource_id))))
@@ -989,7 +1026,7 @@ fn valid_page(reply: &serde_json::Map<String, Value>, id: &str, cursor: Option<&
         (Some(Value::Null), Some(Value::Bool(false))) => true,
         (Some(Value::String(next)), Some(Value::Bool(true))) => {
             thread["messages"].get(0).is_some() && valid_page_cursor(next)
-                && cursor.is_none_or(|prev| !next.eq_ignore_ascii_case(prev))
+                && cursor.map_or(true, |prev| !next.eq_ignore_ascii_case(prev))
         }
         _ => false,
     }
@@ -1249,8 +1286,8 @@ pub fn get_fleet_peers(api: &LocalApi) -> Result<Value, DaemonClientError> {
     let reply = request_object_client(api, "GET", FLEET_PEERS_ROUTE, None)?;
     let has_peers = reply.get("peers").is_some_and(Value::is_array)
         || reply.get("nodes").is_some_and(Value::is_array);
-    let ok_valid = reply.get("ok").is_none_or(Value::is_boolean);
-    let sharing_valid = reply.get("fleet_sharing").is_none_or(Value::is_object);
+    let ok_valid = reply.get("ok").map_or(true, Value::is_boolean);
+    let sharing_valid = reply.get("fleet_sharing").map_or(true, Value::is_object);
     if !has_peers || !ok_valid || !sharing_valid {
         return Err(DaemonClientError::new(DaemonErrorCode::MalformedResponse));
     }

@@ -181,6 +181,16 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
               <ContextWindowPanel initialConfig={config} effectiveConfig={config} storage={null} onChange={save} />} />
             : <fieldset disabled><ContextWindowPanel storage={null} /></fieldset>} />,
       }))),
+  def("context-lifecycle", "Context lifecycle", "operator", "Per-thread context health, overrides, bookmarks, clear, restore and evaluator.",
+    () => import("../components/context-lifecycle/ContextLifecyclePanel")
+      .then(({ ContextLifecyclePanel }) => ({
+        default: () => <ContextLifecyclePanel />,
+      }))),
+  def("thread-mailbox", "Thread mailbox", "agents", "Unified cross-provider thread mailbox with fail-closed ML isolation.",
+    () => import("../components/thread-mailbox/ThreadMailboxPanel")
+      .then(({ ThreadMailboxPanel }) => ({
+        default: () => <ThreadMailboxPanel />,
+      }))),
   def("turn-events", "Turn Events & Settlement", "agents", "Inspect lifecycle events and open dependencies by thread.",
     () => import("./TurnEvents")),
   def("account-watch", "Account Watch", "operator", "Manage public feeds and check delivery status.",

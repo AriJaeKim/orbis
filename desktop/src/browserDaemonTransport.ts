@@ -121,10 +121,15 @@ function makeClientError(
   nextAction: DaemonNextAction,
   message: string,
   daemonCode?: string,
+  httpStatus?: number,
 ): DaemonClientError {
-  return daemonCode
-    ? { code, daemon_code: daemonCode, next_action: nextAction, message }
-    : { code, next_action: nextAction, message };
+  return {
+    code,
+    ...(daemonCode ? { daemon_code: daemonCode } : {}),
+    ...(httpStatus !== undefined ? { http_status: httpStatus } : {}),
+    next_action: nextAction,
+    message,
+  };
 }
 
 function extractDaemonCode(body: unknown): string | undefined {
@@ -269,7 +274,7 @@ async function authenticatedRequest(options: BrowserJsonRequestOptions, media = 
   }
 
   if (response.status === HTTP_STATUS_UNAUTHORIZED) {
-    throw makeClientError("unauthorized", "configure", "The Fleet Watch daemon refused this session.");
+    throw makeClientError("unauthorized", "configure", "The Fleet Watch daemon refused this session.", undefined, HTTP_STATUS_UNAUTHORIZED);
   }
   return response;
 }
@@ -289,7 +294,7 @@ async function readDaemonJson(
   } catch (error) {
     if (readJson && isObj(error) && (error.code === "response_too_large" || error.code === "unreachable")) throw error;
     if (!response.ok) {
-      throw makeClientError("http_error", "check_status", `The Fleet Watch daemon reported HTTP ${response.status}.`);
+      throw makeClientError("http_error", "check_status", `The Fleet Watch daemon reported HTTP ${response.status}.`, undefined, response.status);
     }
     throw makeClientError("malformed_response", "check_status", "The Fleet Watch daemon returned unreadable data.");
   }
@@ -303,6 +308,7 @@ function validateDaemonJson(response: Response, parsed: unknown, requireSchemaVe
       "check_status",
       `The Fleet Watch daemon reported HTTP ${response.status}.`,
       daemonCode,
+      response.status,
     );
   }
 

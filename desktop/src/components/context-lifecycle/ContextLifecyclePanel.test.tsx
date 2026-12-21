@@ -1,0 +1,327 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ThreadLifecycleEvaluation } from "../../generated/v1-lifecycle";
+import type {
+  BookmarkRestoreBundle,
+  ThreadBookmarkResponse,
+  ThreadBookmarkSaveResponse,
+  ThreadClearResponse,
+} from "../../generated/v1-threads";
+import type { ThreadHealthResponse, ThreadProfileResponse } from "../../generated/v1-work";
+import { ContextLifecyclePanel } from "./ContextLifecyclePanel";
+import { parseThreadKey, type LifecycleClient } from "./lifecycleClient";
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+function makeProfile(key: string, extra: Partial<ThreadProfileResponse> = {}): ThreadProfileResponse {
+  return {
+    schema_version: 1,
+    thread_key: key,
+    revision: 1,
+    bindings: { ml_claude_excluded: false },
+    overrides: {},
+    overridden_fields: [],
+    effective_policy: {
+      auto_compact_enabled: true,
+      auto_compact_threshold_pct: 75,
+      compact_rearm_pct: 60,
+      auto_clear_threshold_pct: 90,
+    },
+    runtime: {
+      hysteresis_armed: true,
+      token_source: "unknown",
+      observed_context_pct: null,
+      prior_compactions: 0,
+      generation: 1,
+      last_bookmark_sha: null,
+    },
+    ...extra,
+  };
+}
+
+function makeHealth(key: string, extra: Partial<ThreadHealthResponse> = {}): ThreadHealthResponse {
+  return {
+    schema_version: 1,
+    thread_key: key,
+    revision: 1,
+    effective_policy: {},
+    runtime: {
+      hysteresis_armed: true,
+      token_source: "unknown",
+      observed_context_pct: null,
+      prior_compactions: 1,
+      generation: 2,
+      last_clear_blocked_reason: null,
+      last_bookmark_sha: null,
+    },
+    warnings: [],
+    ...extra,
+  };
+}
+
+function makeBookmark(key: string, sha: string | null = null): ThreadBookmarkResponse {
+  if (!sha) {
+    return {
+      schema_version: 1,
+      thread_key: key,
+      bookmark: null,
+      content_sha256: null,
+      restore_state: { generation: 0, needs_restore: false },
+    };
+  }
+  return {
+    schema_version: 1,
+    thread_key: key,
+    content_sha256: sha,
+    markdown_path: "/tmp/bm.md",
+    markdown_preview: "Saved preview",
+    bookmark: {
+      schema_version: 1,
+      thread_key: key,
+      generation: 2,
+      revision: 1,
+      saved_at: "2026-01-01T00:00:00Z",
+      source: "manual",
+      summary: "Saved summary",
+      content_sha256: sha,
+    },
+    restore_state: { generation: 2, needs_restore: true, last_bookmark_sha: sha },
+  };
+}
+
+function makeClient(overrides: Partial<LifecycleClient> = {}): LifecycleClient {
+  return {
+    getProfile: vi.fn(async (key) => makeProfile(key)),
+    patchProfile: vi.fn(async (key, patch) =>
+      makeProfile(key, {
+        overrides: patch.overrides ?? {},
+        overridden_fields: patch.overrides ? Object.keys(patch.overrides) : [],
+      }),
+    ),
+    getHealth: vi.fn(async (key) => makeHealth(key)),
+    getBookmark: vi.fn(async (key) => makeBookmark(key)),
+    saveBookmark: vi.fn(async (key, req): Promise<ThreadBookmarkSaveResponse> => ({
+      schema_version: 1,
+      thread_key: key,
+      content_sha256: "sha-new-1234567890",
+      markdown_sha256: "md-1",
+      markdown_preview: req.summary,
+      paths: { json_path: "/tmp/bm.json", markdown_path: "/tmp/bm.md" },
+      bookmark: {
+        schema_version: 1,
+        thread_key: key,
+        generation: 3,
+        revision: 1,
+        saved_at: "2026-01-01T00:00:00Z",
+        source: "manual",
+        summary: req.summary,
+        content_sha256: "sha-new-1234567890",
+      },
+    })),
+    clearThread: vi.fn(async (nativeId, body): Promise<ThreadClearResponse> => ({
+      schema_version: 1,
+      thread: {
+        id: nativeId,
+        title: "Main",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:01:00Z",
+        messages: [{ id: "m_handoff", role: "system", content: body.handoff_summary, created_at: "2026-01-01T00:01:00Z" }],
+        clear_events: [{ cleared_at: "2026-01-01T00:01:00Z", cleared_count: 5, handoff_message_id: "m_handoff" }],
+      },
+    })),
+    restoreBookmark: vi.fn(async (key): Promise<BookmarkRestoreBundle> => ({
+      schema_version: 1,
+      thread_key: key,
+      generation: 2,
+      content_sha256: "sha-bm-1234567890",
+      markdown_sha256: "md-1",
+      paths: { json_path: "/tmp/bm.json", markdown_path: "/tmp/bm.md" },
+      restore_prompt: "Resume from bookmark gen 2",
+      bookmark: {
+        schema_version: 1,
+        thread_key: key,
+        generation: 2,
+        revision: 1,
+        saved_at: "2026-01-01T00:00:00Z",
+        source: "manual",
+        summary: "Saved summary",
+        content_sha256: "sha-bm-1234567890",
+      },
+    })),
+    evaluateLifecycle: vi.fn(async (): Promise<ThreadLifecycleEvaluation> => ({
+      decision: "compact",
+      trigger_hit: true,
+      next_armed: false,
+      rearm_tokens: 120000,
+      hard_clear_tokens: 190000,
+      ideal_trigger_tokens: 150000,
+      require_bookmark_verified: false,
+      reason_codes: ["threshold_reached"],
+      cost_comparison: {
+        compact_effective_tokens: 40000,
+        clear_restore_effective_tokens: 25000,
+        estimated_savings_tokens: 15000,
+        estimated_savings_pct: 37.5,
+        drift_score: 0.1,
+        cache_impact: { cold_rebuild_tokens: 1000, prefix_bust_tokens: 500, read_multiplier: 0.1, write_multiplier: 1.25 },
+      },
+    })),
+    getNativeThread: vi.fn(async (nativeId) => ({
+      id: nativeId,
+      messages: [{ id: "m_last_1", role: "assistant", content: "Done" }],
+    })),
+    ...overrides,
+  };
+}
+
+describe("ContextLifecyclePanel", () => {
+  it("parses valid orbis/t3 keys and rejects unsafe keys", () => {
+    expect(parseThreadKey("main-console")).toEqual({ key: "orbis:main-console", kind: "orbis", nativeId: "main-console" });
+    expect(parseThreadKey("t3:mcp:launch:1")).toEqual({ key: "t3:mcp:launch:1", kind: "t3", nativeId: null });
+    expect(() => parseThreadKey("t3:a%3Ab")).toThrow();
+    expect(() => parseThreadKey("../bad")).toThrow();
+  });
+
+  it("renders unknown observed context as em-dash, ML badge, warnings, and overridden markers", async () => {
+    const client = makeClient({
+      getProfile: vi.fn(async (k) =>
+        makeProfile(k, {
+          bindings: { ml_claude_excluded: true },
+          overrides: { auto_compact_threshold_pct: 70 },
+          overridden_fields: ["auto_compact_threshold_pct"],
+        }),
+      ),
+      getHealth: vi.fn(async (k) => makeHealth(k, { warnings: ["worktree_missing"] })),
+    });
+    render(<ContextLifecyclePanel client={client} />);
+    await waitFor(() => expect(screen.getByTestId("lifecycle-status").textContent).toContain("Loaded lifecycle state"));
+    expect(screen.getByTestId("lifecycle-ml-badge").textContent).toContain("ML-Isolated");
+    expect(screen.getByTestId("lifecycle-health-summary").textContent).toContain("Observed context: —");
+    expect(screen.getByTestId("lifecycle-health-warnings").textContent).toContain("worktree_missing");
+    const row = document.querySelector('[data-field="auto_compact_threshold_pct"]');
+    expect(row?.getAttribute("data-overridden")).toBe("true");
+  });
+
+  it("preserves dirty profile drafts across refresh and PATCHes only edited fields", async () => {
+    const client = makeClient();
+    render(<ContextLifecyclePanel client={client} />);
+    await waitFor(() => expect(screen.getByTestId("lifecycle-status").textContent).toContain("Loaded lifecycle state"));
+
+    const pctInput = document.querySelector('input[name="auto_compact_threshold_pct"]') as HTMLInputElement;
+    fireEvent.change(pctInput, { target: { value: "72" } });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(client.getProfile).toHaveBeenCalledTimes(2));
+    expect(pctInput.value).toBe("72");
+
+    fireEvent.click(screen.getByRole("button", { name: "Save profile" }));
+    await waitFor(() => expect(client.patchProfile).toHaveBeenCalledTimes(1));
+    expect(client.patchProfile).toHaveBeenCalledWith("orbis:main-console", {
+      overrides: { auto_compact_threshold_pct: 72 },
+    });
+  });
+
+  it("keeps Reset overrides enabled on 409 invalid_effective_policy while preserving unsaved draft", async () => {
+    let conflict = true;
+    const client = makeClient({
+      getProfile: vi.fn(async (k) => {
+        if (conflict) {
+          throw { code: "http_error", daemon_code: "invalid_effective_policy", http_status: 409, message: "invalid" };
+        }
+        return makeProfile(k);
+      }),
+      patchProfile: vi.fn(async (k, patch) => {
+        if (patch.overrides === null) conflict = false;
+        return makeProfile(k);
+      }),
+    });
+    render(<ContextLifecyclePanel client={client} />);
+    await waitFor(() =>
+      expect(screen.getByTestId("lifecycle-profile-error").textContent).toContain("409 invalid_effective_policy"),
+    );
+
+    const saveBtn = screen.getByRole("button", { name: "Save profile" }) as HTMLButtonElement;
+    const resetBtn = screen.getByRole("button", { name: "Reset overrides" }) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(true);
+    expect(resetBtn.disabled).toBe(false);
+
+    fireEvent.click(resetBtn);
+    await waitFor(() => expect(client.patchProfile).toHaveBeenCalledWith("orbis:main-console", { overrides: null }));
+    await waitFor(() => expect(saveBtn.disabled).toBe(false));
+  });
+
+  it("evaluates lifecycle, disables clear for t3 threads, and handles restore + conflict invalidation", async () => {
+    const sha = "sha-bm-1234567890";
+    const rt = {
+      hysteresis_armed: true,
+      token_source: "reported" as const,
+      observed_context_pct: 64,
+      prior_compactions: 1,
+      generation: 2,
+      last_bookmark_sha: sha,
+    };
+    const client = makeClient({
+      getProfile: vi.fn(async (k) => makeProfile(k, { runtime: rt })),
+      getBookmark: vi.fn(async (k) => makeBookmark(k, sha)),
+      getHealth: vi.fn(async (k) => makeHealth(k, { runtime: rt })),
+    });
+    const copied: string[] = [];
+    render(
+      <ContextLifecyclePanel
+        client={client}
+        confirmAction={() => true}
+        copyToClipboard={async (text) => { copied.push(text); }}
+      />,
+    );
+    await waitFor(() => expect(screen.getByTestId("lifecycle-bookmark-info").textContent).toContain("Needs restore"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Evaluate lifecycle" }));
+    await waitFor(() => expect(screen.getByTestId("lifecycle-eval-output").textContent).toContain("decision: compact"));
+    expect(client.evaluateLifecycle).toHaveBeenCalledWith(
+      "orbis:main-console",
+      expect.objectContaining({ provider: "codex", model: "gpt-6.3-astra", context_window: 200000, current_tokens: 150000 }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore bookmark" }));
+    await waitFor(() => expect(screen.getByTestId("lifecycle-restore-prompt").textContent).toContain("Resume from bookmark"));
+    expect(screen.getByTestId("lifecycle-bookmark-info").textContent).toContain("Restored/current");
+    fireEvent.click(screen.getByRole("button", { name: "Copy restore prompt" }));
+    await waitFor(() => expect(copied).toEqual(["Resume from bookmark gen 2"]));
+
+    // Switch to t3:* thread: clears restore prompt and disables native clear.
+    const keyInput = document.querySelector('input[name="thread_key"]') as HTMLInputElement;
+    fireEvent.change(keyInput, { target: { value: "t3:mcp:thread-1" } });
+    expect(screen.queryByTestId("lifecycle-restore-prompt")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Load thread" }));
+    await waitFor(() => expect(screen.getByTestId("lifecycle-status").textContent).toContain("t3:mcp:thread-1"));
+    expect((screen.getByRole("button", { name: "Clear native thread" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("clears native thread after confirmation and handles 409 restore_already_in_flight", async () => {
+    const sha = "sha-bm-1234567890";
+    const client = makeClient({
+      getBookmark: vi.fn(async (k) => makeBookmark(k, sha)),
+      restoreBookmark: vi.fn(async () => {
+        throw { code: "http_error", daemon_code: "restore_already_in_flight", http_status: 409, message: "in flight" };
+      }),
+    });
+    render(<ContextLifecyclePanel client={client} confirmAction={() => true} />);
+    await waitFor(() => expect(screen.getByTestId("lifecycle-status").textContent).toContain("Loaded lifecycle state"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Restore bookmark" }));
+    await waitFor(() => expect(screen.getByTestId("lifecycle-status").textContent).toContain("restore_already_in_flight"));
+
+    const handoff = document.querySelector('textarea[name="clear_handoff"]') as HTMLTextAreaElement;
+    fireEvent.change(handoff, { target: { value: "Carry forward state" } });
+    fireEvent.click(screen.getByRole("button", { name: "Clear native thread" }));
+    await waitFor(() => expect(client.clearThread).toHaveBeenCalledWith("main-console", {
+      expected_last_message_id: "m_last_1",
+      handoff_summary: "Carry forward state",
+    }));
+  });
+});
