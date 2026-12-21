@@ -327,12 +327,17 @@ class SyntheticRustCallerTests(unittest.TestCase):
                         if a < b {
                             crate::only_cfg_if_test::f();
                         }
-                        if a > b {
+                        if a > ::std::i32::MIN {
                             crate::after_cfg_if_lt_gt::f();
                         }
 
                         #[cfg(test)]
-                        if <Foo<{ 1 + 2 }> as Check>::ok() {
+                        if <Foo<Bar> as Check<{ 1 + 2 }>>::ok() {
+                            crate::only_cfg_if_test::f();
+                        }
+
+                        #[cfg(test)]
+                        if check::<Foo<Bar>, { 1 + 2 }>() {
                             crate::only_cfg_if_test::f();
                         }
 
@@ -521,16 +526,20 @@ class SyntheticDesktopComponentTests(unittest.TestCase):
                         return x as unknown as import("./components/TypeQueryOnly")
                     }
                     import { ViaImportedBarrel } from "./liveBarrel"
-                    export function App(enabled: boolean, load: () => unknown) {
+                    export function App(enabled: boolean, load: () => unknown, fallback: unknown) {
                         const chosen = enabled ? load() : import("./components/LiveTernaryDynamic");
+                        const coalesced = fallback ?? enabled
+                        const typedAfterCoalesce: import("./components/TypeQueryOnly") = coalesced as never
                         return (
-                            <div>
+                            <div
+                                // note (a, b);
+                            >
                                 <p>Don't</p>
                                 <div>import("./components/OnlyJsxText")</div>
                                 {() => import("./components/LiveAfterApostrophe")}
                                 <p>It's</p>
                                 <p>Don't</p>{() => import("./components/LiveSameLineApostrophe")}<p>It's</p>
-                                <ViaImportedBarrel data-chosen={chosen} />
+                                <ViaImportedBarrel data-chosen={chosen} data-t={typedAfterCoalesce} />
                             </div>
                         );
                     }

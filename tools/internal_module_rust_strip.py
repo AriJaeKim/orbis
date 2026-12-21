@@ -181,7 +181,14 @@ def _matching_angle_end(text, start):
     n, depth, angle, i = len(text), 0, 1, start + 1
     while i < n:
         ch = text[i]
-        if ch in "([{":
+        if ch == "{" and depth == 0:
+            prev = i - 1
+            while prev > start and text[prev].isspace():
+                prev -= 1
+            if text[prev] not in ("<", ",", "="):
+                return None
+            depth += 1
+        elif ch in "([{":
             depth += 1
         elif ch in ")]}":
             if depth == 0:
@@ -204,7 +211,7 @@ def _matching_angle_end(text, start):
 
 def _consume_block_header_and_body(text, j, *, allow_generics=True):
     """Scan a block item header (respecting parens/brackets/const-generic `{}`) and consume `{...}` or `;`."""
-    n, pb_depth, angle = len(text), 0, 0
+    n, pb_depth = len(text), 0
     while j < n:
         ch = text[j]
         if ch in "([":
@@ -217,16 +224,15 @@ def _consume_block_header_and_body(text, j, *, allow_generics=True):
                 is_turbofish = j >= 2 and text[j - 2:j] == "::"
                 is_qpath = text[_skip_ws(text, end):].startswith("::")
                 if allow_generics or is_turbofish or is_qpath:
-                    angle += 1
-        elif ch == ">" and pb_depth == 0 and angle > 0 and (j == 0 or text[j - 1] not in ("-", "=")):
-            angle -= 1
+                    j = end
+                    continue
         elif ch == "{":
             end = _balanced_end(text, j, "{", "}")
-            if pb_depth == 0 and angle == 0:
+            if pb_depth == 0:
                 return end
             j = end
             continue
-        elif ch == ";" and pb_depth == 0 and angle == 0:
+        elif ch == ";" and pb_depth == 0:
             return j + 1
         j += 1
     return n
