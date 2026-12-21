@@ -112,7 +112,9 @@ fn family(provider: &str, id: &str) -> String {
 }
 
 pub(crate) fn apply_model_options(id: &str, row: &mut Value) {
-    use fw_core::direct_cli_runner::{CARBON_DEFAULT, CARBON_EFFORTS, is_carbon};
+    use fw_core::direct_cli_runner::{
+        CARBON_DEFAULT, CARBON_EFFORTS, CLAUDE_56_DEFAULT, CLAUDE_56_EFFORTS, is_carbon,
+    };
     if id == "gemini-helium" {
         row["label"] = json!("Gemini Helium");
         row["supported_effort_levels"] = json!(["low", "medium", "high", "xhigh"]);
@@ -123,6 +125,18 @@ pub(crate) fn apply_model_options(id: &str, row: &mut Value) {
         row["supported_effort_levels"] = json!(CARBON_EFFORTS);
         row["default_effort"] = json!(CARBON_DEFAULT);
         row["option_key"] = json!("thought_level");
+    } else if id.eq_ignore_ascii_case("claude-opus-5-6")
+        || id.eq_ignore_ascii_case("claude-sonnet-5-6")
+    {
+        row["label"] = json!(if id.eq_ignore_ascii_case("claude-opus-5-6") {
+            "Claude Opus 5.6"
+        } else {
+            "Claude Sonnet 5.6"
+        });
+        row["supported_effort_levels"] = json!(CLAUDE_56_EFFORTS);
+        row["default_effort"] = json!(CLAUDE_56_DEFAULT);
+        row["option_key"] = json!("effort");
+        row["ultracode"] = json!([false, true]);
     }
 }
 

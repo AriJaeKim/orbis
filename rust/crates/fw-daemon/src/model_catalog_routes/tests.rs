@@ -5,6 +5,26 @@ use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
+fn claude_56_catalog_defaults_include_efforts_and_ultracode() {
+    for (id, expected_label) in [
+        ("claude-opus-5-6", "Claude Opus 5.6"),
+        ("claude-sonnet-5-6", "Claude Sonnet 5.6"),
+    ] {
+        let model = build_model(&Value::Null, id, "", [], None).unwrap();
+        assert_eq!(model.label, expected_label);
+        assert_eq!(
+            model.supported_effort_levels,
+            ["low", "medium", "high", "xhigh", "max", "ultrathink"]
+        );
+        let mut row = json!(model);
+        crate::model_registry::apply_model_options(&model.id, &mut row);
+        assert_eq!(row["default_effort"], "medium");
+        assert_eq!(row["option_key"], "effort");
+        assert_eq!(row["ultracode"], json!([false, true]));
+    }
+}
+
+#[test]
 fn helium_catalog_defaults() {
     let model = build_model(&Value::Null, "gemini-helium", "", [], None).unwrap();
     assert_eq!(model.label, "Gemini Helium");

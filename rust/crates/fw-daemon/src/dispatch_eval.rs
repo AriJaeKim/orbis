@@ -1534,7 +1534,7 @@ mod tests {
             assert!(
                 matches!(
                     decision.model.as_deref(),
-                    Some("claude-opus-5-5" | "gpt-6.3-astra" | "gemini-4-neon")
+                    Some("claude-opus-5-6" | "gpt-6.3-astra" | "gemini-4-neon")
                 ),
                 "unexpected model for {path}: {:?}",
                 decision.model
@@ -1615,7 +1615,7 @@ mod tests {
         assert_eq!(d.effort, Some(EffortLevel::Medium));
         assert!(matches!(
             d.model.as_deref(),
-            Some("gemini-4-neon" | "gpt-6.2-sol" | "claude-sonnet-5-5")
+            Some("gemini-4-neon" | "gpt-6.2-sol" | "claude-sonnet-5-6")
         ));
     }
 

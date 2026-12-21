@@ -173,6 +173,20 @@ fn build_model(
     } else if fw_core::direct_cli_runner::is_carbon(id) {
         supported_effort_levels = fw_core::direct_cli_runner::CARBON_EFFORTS.map(str::to_owned).to_vec();
         "Gemini 4 Carbon"
+    } else if id.eq_ignore_ascii_case("claude-opus-5-6") {
+        if supported_effort_levels.is_empty() {
+            supported_effort_levels = fw_core::direct_cli_runner::CLAUDE_56_EFFORTS
+                .map(str::to_owned)
+                .to_vec();
+        }
+        "Claude Opus 5.6"
+    } else if id.eq_ignore_ascii_case("claude-sonnet-5-6") {
+        if supported_effort_levels.is_empty() {
+            supported_effort_levels = fw_core::direct_cli_runner::CLAUDE_56_EFFORTS
+                .map(str::to_owned)
+                .to_vec();
+        }
+        "Claude Sonnet 5.6"
     } else {
         label
     };

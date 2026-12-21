@@ -244,6 +244,9 @@ pub(super) fn infer_supports_thinking(model_id: &str) -> bool {
         "claude-4",
         "claude-opus-4",
         "claude-sonnet-4",
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-fable-5",
         "gemini-2.5",
         "gemini-3",
         "gemini-4",
@@ -327,6 +330,8 @@ pub(super) fn map_effort_levels(
         let is_full_scale = [
             "opus",
             "sonnet-4",
+            "sonnet-5",
+            "fable-5",
             "claude-4",
             "gpt-5",
             "o3",

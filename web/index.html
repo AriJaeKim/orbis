@@ -21730,6 +21730,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     "gemini-helium": "Gemini Helium",
     "gemini-4-hydrogen": "Gemini 4 Hydrogen",
     "gemini-4-carbon": "Gemini 4 Carbon",
+    "claude-opus-5-6": "Claude Opus 5.6",
+    "claude-sonnet-5-6": "Claude Sonnet 5.6",
     "claude-opus-5-5": "Claude Opus 5.5",
     "claude-sonnet-5-5": "Claude Sonnet 5.5",
     "claude-fable-5-2": "Claude Fable 5.2",
@@ -21758,6 +21760,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     { id: "gpt-6.2-astra", provider: "Codex", provider_group: "Codex", label: "GPT-6.2 Astra", favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh", "max", "ultra"], default_effort: "low", badge: "Live" },
     { id: "gpt-6.1-terra", provider: "Codex", provider_group: "Codex", label: "GPT-6.1 Terra", favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh", "max", "ultra"], default_effort: "low", badge: "Live" },
     { id: "gpt-6-luna", provider: "Codex", provider_group: "Codex", label: "GPT-6 Luna", favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh", "max"], default_effort: "medium", badge: "Live" },
+    { id: "claude-opus-5-6", provider: "Claude", provider_group: "Claude", label: "Claude Opus 5.6",
+      favorite: true,
+      efforts: ["auto", "low", "medium", "high", "xhigh", "max", "ultrathink"],
+      default_effort: "medium", ultracode: [false, true], badge: "Live" },
+    { id: "claude-sonnet-5-6", provider: "Claude", provider_group: "Claude", label: "Claude Sonnet 5.6",
+      favorite: true,
+      efforts: ["auto", "low", "medium", "high", "xhigh", "max", "ultrathink"],
+      default_effort: "medium", ultracode: [false, true], badge: "Live" },
     { id: "claude-opus-5-5", provider: "Claude", provider_group: "Claude", label: "Claude Opus 5.5", favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh", "max", "ultrathink"], default_effort: "medium", badge: "Live" },
     { id: "claude-sonnet-5-5", provider: "Claude", provider_group: "Claude", label: "Claude Sonnet 5.5", favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh", "max", "ultrathink"], default_effort: "high", badge: "Live" },
     { id: "claude-fable-5-2", provider: "Claude", provider_group: "Claude", label: "Claude Fable 5.2", favorite: true, efforts: ["auto", "low", "medium", "high", "xhigh", "max", "ultrathink"], default_effort: "medium", badge: "Live" },
@@ -21770,7 +21780,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   window.FW_T3_MODEL_CATALOG = DEFAULT_T3_MODEL_CATALOG.slice();
   const MODEL_CATALOG = window.FW_MODEL_CATALOG = {
     Auto: ["Auto"],
-    Claude: ["Auto", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-haiku-5-5"],
+    Claude: ["Auto", "claude-opus-5-6", "claude-sonnet-5-6",
+      "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-haiku-5-5"],
     Codex: ["Auto", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"],
     "Codex API Key": ["Auto", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"],
     Gemini: GEMINI_DEFAULT_MODELS.concat(["Auto"]),
@@ -21811,7 +21822,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const allowed = levels.filter(e => /^(auto|low|medium|high|xhigh|max)$/i.test(e)
       || (/^(gpt-6\.3-astra|gpt-6\.2-astra|gpt-6\.2-sol|gpt-6\.1-terra)$/.test(model) && /^ultra$/i.test(e))
       || (model === "gpt-6.3-astra" && /^persistent$/i.test(e))
-      || (/^(claude-opus-5-5|claude-sonnet-5-5|claude-haiku-5-5|claude-fable-5-2)$/.test(model) && /^ultrathink$/i.test(e)));
+      || (/^(claude-opus-5-6|claude-sonnet-5-6|claude-opus-5-5|claude-sonnet-5-5|claude-haiku-5-5|claude-fable-5-2)$/
+        .test(model) && /^ultrathink$/i.test(e)));
     return allowed.length ? allowed : ["auto"];
   };
   window.fwModelEfforts = (family, model) => {
@@ -22813,7 +22825,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
   const autoDefaults = window.FW_COMPOSER_DEFAULTS = Object.freeze({
     "Auto": "Auto",
-    "Claude": "Claude Sonnet 5.5",
+    "Claude": "Claude Sonnet 5.6",
     "Codex": "GPT-6.2 Sol",
     "Codex API Key": "CLI default",
     "Antigravity": "Gemini 4 Neon",
@@ -24231,7 +24243,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       add("auto", "Auto", "auto", false);
       add("codex", "Codex", "gpt-6.3-astra", false);
       add("agy", "Gemini (Agy)", "gemini-4-neon", false);
-      add("claude", "Claude", "claude-sonnet-5-5", false);
+      add("claude", "Claude", "claude-sonnet-5-6", false);
       for (const id of ["qwen4", "bonsai", "colab"]) add(id, id, "auto", true);
       choose();
       try {
@@ -39214,7 +39226,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     if (targetMode === "vibe") {
       state.simpleTempo = onboardingDraft.vibeAutoApprove ? "fast" : "safe";
       state.askClarifyByMode.vibe = !!onboardingDraft.vibeClarify;
-      let fallback = "claude-sonnet-5-5";
+      let fallback = "claude-sonnet-5-6";
       const provChoice = onboardingDraft.vibeProvider || "Auto";
       if (provChoice === "Claude") {
         syncComposerModelCascade("Claude", "Auto", "Auto");
@@ -46177,7 +46189,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   /* ───────────────────────── model catalog ───────────────────────── */
 
   var MODEL_CATALOG = ["claude-opus", "claude-sonnet", "codex", "gemini-neon",
-    "gemini-helium", "gpt-6.3-astra", "claude-fable-5-2", "gemini-hydrogen", "gemini-carbon", "local-bonsai", "ollama", "colab-t4"];
+    "gemini-helium", "gpt-6.3-astra", "claude-opus-5-6", "claude-sonnet-5-6",
+    "claude-fable-5-2", "gemini-hydrogen", "gemini-carbon", "local-bonsai", "ollama", "colab-t4"];
 
   /* ───────────────────────── rule schemas (deterministic) ───────────────────────── */
 
@@ -50092,7 +50105,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 
   /* ═════════ 1. PROVIDERS: Quick Connect | Advanced Granularity ═════════ */
   const PROVIDERS = [
-    { id: "claude", name: "Claude Code", kind: "cli", login: "claude login", env: "ANTHROPIC_API_KEY", models: ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"] },
+    { id: "claude", name: "Claude Code", kind: "cli", login: "claude login", env: "ANTHROPIC_API_KEY",
+      models: ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5",
+        "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"] },
     { id: "codex", name: "Codex", kind: "cli", login: "codex login", env: "OPENAI_API_KEY", models: [] },
     { id: "gemini", name: "Gemini", kind: "cli", login: "gemini auth login", env: "GEMINI_API_KEY", optIn: true, models: [] },
     { id: "bonsai", name: "Local Bonsai", kind: "local", endpoint: "http://127.0.0.1:8089", models: [] },

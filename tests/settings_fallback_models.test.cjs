@@ -225,3 +225,18 @@ test("Helium and Astra keep provider defaults and supported effort choices", () 
   assert.ok(window.fwModelEfforts("Codex", "gpt-6.3-astra").includes("Persistent"));
   assert.ok(window.FW_MODEL_CATALOG.Codex.includes("future-model"));
 });
+
+test("Claude 5.6 models keep medium default effort, ultrathink support and 5.5 compatibility", () => {
+  const { window } = setup();
+  for (const id of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+    assert.ok(window.FW_MODEL_CATALOG.Claude.includes(id), id);
+    const entry = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === id);
+    assert.equal(entry.default_effort, "medium", id);
+    assert.deepEqual([...entry.ultracode], [false, true], id);
+    assert.deepEqual([...window.fwModelEfforts("Claude", id)], ["Auto", "Low", "Medium", "High", "XHigh", "Max", "Ultrathink"]);
+  }
+  for (const id of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-haiku-5-5"]) {
+    assert.ok(window.FW_MODEL_CATALOG.Claude.includes(id), id);
+    assert.ok(window.fwModelEfforts("Claude", id).includes("Ultrathink"), id);
+  }
+});

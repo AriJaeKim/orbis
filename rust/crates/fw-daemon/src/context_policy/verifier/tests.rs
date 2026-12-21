@@ -147,6 +147,15 @@ fn safety_and_size_guards_never_allow_emergency_clear() {
 #[test]
 fn reference_model_vectors_include_price_breaks_and_prefix_penalties() {
     for (provider, id, ideal, hard, compact, clear) in [
+        ("claude", "claude-opus-5-6", 155000, 379000, 103885, 143900),
+        (
+            "anthropic",
+            "claude-sonnet-5-6",
+            155000,
+            379000,
+            103885,
+            143900,
+        ),
         ("claude", "claude-opus-5-5", 155000, 379000, 103885, 143900),
         (
             "anthropic",

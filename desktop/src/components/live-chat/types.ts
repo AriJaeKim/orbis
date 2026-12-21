@@ -38,6 +38,10 @@ export const MODELS_BY_FAMILY: Readonly<Record<ProviderFamily, readonly { value:
   auto: [{ value: "auto", label: "Auto" }],
   claude: [
     { value: "auto", label: "Auto" },
+    { value: "claude-opus-5-6", label: "Claude Opus 5.6" },
+    { value: "claude-sonnet-5-6", label: "Claude Sonnet 5.6" },
+    { value: "claude-opus-5-5", label: "Claude Opus 5.5" },
+    { value: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
     { value: "claude-fable-5-2", label: "Claude Fable 5.2" },
     { value: "claude-opus-4-6", label: "Opus 4.6" },
     { value: "claude-sonnet-4-6", label: "Sonnet 4.6" },
