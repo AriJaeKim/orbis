@@ -1,5 +1,17 @@
 use super::*;
 
+#[derive(Clone, Debug)]
+pub(super) struct ClaimedHookTimer {
+    pub(super) record: HookTimerRecord,
+    pub(super) run_number: u64,
+    claimed_at_ms: i64,
+    prev_status: HookTimerStatus,
+    prev_next_run_at_ms: Option<i64>,
+    prev_run_count: u64,
+    prev_last_run_at_ms: Option<i64>,
+    prev_updated_at_ms: i64,
+}
+
 impl HookTimerStore {
     /// Create and atomically persist a new hook timer.
     pub fn create(
@@ -196,6 +208,87 @@ impl HookTimerStore {
 
     pub(super) fn paused(&self) -> bool {
         self.state_dir().is_some_and(crate::estop::active)
+    }
+
+    /// Claim the next due active timer not in `skip`, returning pre-claim metadata so an
+    /// ESTOP engaged before execution begins can restore the timer without consuming it.
+    pub(super) fn claim_next_due(
+        &self,
+        now_ms: i64,
+        skip: &std::collections::BTreeSet<String>,
+    ) -> Result<Option<ClaimedHookTimer>, HookTimerError> {
+        if self.paused() {
+            return Ok(None);
+        }
+        self.mutate_and_persist(|staged| {
+            for record in staged.values_mut() {
+                if skip.contains(&record.id) || record.status != HookTimerStatus::Active {
+                    continue;
+                }
+                let Some(next_at) = record.next_run_at_ms else {
+                    continue;
+                };
+                if next_at > now_ms {
+                    continue;
+                }
+                let prev_status = record.status;
+                let prev_next_run_at_ms = record.next_run_at_ms;
+                let prev_run_count = record.run_count;
+                let prev_last_run_at_ms = record.last_run_at_ms;
+                let prev_updated_at_ms = record.updated_at_ms;
+                record.run_count = record.run_count.saturating_add(1);
+                record.last_run_at_ms = Some(now_ms);
+                record.updated_at_ms = now_ms;
+                let reached_max = record
+                    .max_runs
+                    .is_some_and(|max| record.run_count >= max);
+                if matches!(record.cadence, HookTimerCadence::Once { .. }) || reached_max {
+                    record.status = HookTimerStatus::Completed;
+                    record.next_run_at_ms = None;
+                } else {
+                    record.next_run_at_ms = Some(compute_next_run_ms(&record.cadence, now_ms)?);
+                }
+                return Ok((
+                    true,
+                    Some(ClaimedHookTimer {
+                        record: record.clone(),
+                        run_number: record.run_count,
+                        claimed_at_ms: now_ms,
+                        prev_status,
+                        prev_next_run_at_ms,
+                        prev_run_count,
+                        prev_last_run_at_ms,
+                        prev_updated_at_ms,
+                    }),
+                ));
+            }
+            Ok((false, None))
+        })
+    }
+
+    /// Restore a due timer claimed right before ESTOP engaged so it remains due on resume.
+    /// Skips restoration if the state directory vanished or the record changed concurrently.
+    pub(super) fn release_unstarted_claim(
+        &self,
+        claim: &ClaimedHookTimer,
+    ) -> Result<(), HookTimerError> {
+        if self.state_dir().is_some_and(|dir| !dir.is_dir()) {
+            return Ok(());
+        }
+        self.mutate_and_persist(|staged| {
+            let Some(record) = staged.get_mut(&claim.record.id) else {
+                return Ok((false, ()));
+            };
+            if record.run_count != claim.run_number || record.updated_at_ms != claim.claimed_at_ms {
+                return Ok((false, ()));
+            }
+            record.status = claim.prev_status;
+            record.next_run_at_ms = claim.prev_next_run_at_ms;
+            record.run_count = claim.prev_run_count;
+            record.last_run_at_ms = claim.prev_last_run_at_ms;
+            record.updated_at_ms = claim.prev_updated_at_ms;
+            Ok((true, ()))
+        })
     }
 
     /// Collect all active hook timers whose `next_run_at_ms <= now_ms` and advance their

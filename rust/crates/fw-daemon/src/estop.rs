@@ -31,6 +31,20 @@ fn verify_latch(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+// Sibling advisory lock outside the replaceable state directory so concurrent
+// POST/DELETE across processes serialize even if the state directory is replaced.
+fn estop_lock_path(dir: &Path) -> io::Result<PathBuf> {
+    let normalized = std::path::absolute(dir)?;
+    let mut name = std::ffi::OsString::from(".");
+    name.push(
+        normalized
+            .file_name()
+            .ok_or_else(|| storage::invalid("missing ESTOP state directory name"))?,
+    );
+    name.push(".estop-lock");
+    Ok(normalized.with_file_name(name))
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Sentinel {
@@ -141,25 +155,38 @@ pub(crate) fn engage(dir: &Path, reason: Option<String>, now: DateTime<Utc>) -> 
     let latch = estop_latch_path(dir)?;
     let path = dir.join(NAME);
     storage::regular_exists_no_follow(&path)?;
-    let mut paused = PAUSED.lock().map_err(|_| storage::invalid("ESTOP lock poisoned"))?;
-    paused.insert(key, Handle::from_path(dir)?);
-    // Write the durable pause first. Still block work in the state directory
-    // if its parent is read-only, and surface the failure to the API caller.
-    let latched = verify_latch(&latch).and_then(|()| storage::atomic_private(&latch, LATCH));
-    let result = if bytes.len() > MAX_SENTINEL_BYTES {
-        Err(storage::invalid("ESTOP too large"))
-    } else {
-        storage::atomic_private(&path, &bytes)
+    // Always acquire the cross-process lock before PAUSED so waiting for a
+    // sibling process never blocks local check() or bus.last_estop polling.
+    let lock_path = estop_lock_path(dir)?;
+    let lock = storage::store_lock(&lock_path);
+    let outcome = {
+        let mut paused = PAUSED.lock().map_err(|_| storage::invalid("ESTOP lock poisoned"))?;
+        storage::ensure_dir_no_reparse(dir)?;
+        storage::regular_exists_no_follow(&path)?;
+        paused.insert(key, Handle::from_path(dir)?);
+        // Write the durable pause first. Still block work in the state directory
+        // if its parent is read-only, and surface the failure to the API caller.
+        let latched = match &lock {
+            Ok(_) => verify_latch(&latch).and_then(|()| storage::atomic_private(&latch, LATCH)),
+            Err(_) => Ok(()),
+        };
+        let result = if bytes.len() > MAX_SENTINEL_BYTES {
+            Err(storage::invalid("ESTOP too large"))
+        } else {
+            storage::atomic_private(&path, &bytes)
+        };
+        if result.is_err() {
+            // Never truncate a previous pause or follow a redirect on the fallback path.
+            let mut options = std::fs::OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let _ = storage::regular(&path, &mut options).and_then(|(file, _)| file.sync_all());
+        }
+        result.and(latched)
     };
-    if result.is_err() {
-        // Never truncate a previous pause or follow a redirect on the fallback path.
-        let mut options = std::fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let _ = storage::regular(&path, &mut options).and_then(|(file, _)| file.sync_all());
-    }
-    result.and(latched)
+    drop(lock?);
+    outcome
 }
 
 pub(crate) fn clear(dir: &Path) -> io::Result<()> {
@@ -168,7 +195,14 @@ pub(crate) fn clear(dir: &Path) -> io::Result<()> {
     let dir = absolute.as_path();
     let key = pause_key(dir);
     let latch = estop_latch_path(dir)?;
+    if !dir.is_dir() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    // Acquire cross-process lock before PAUSED; PAUSED drops before _lock.
+    let lock_path = estop_lock_path(dir)?;
+    let _lock = storage::store_lock(&lock_path)?;
     let mut paused = PAUSED.lock().map_err(|_| storage::invalid("ESTOP lock poisoned"))?;
+    storage::verify_dir_no_reparse(dir)?;
     if !dir.is_dir() {
         return Err(io::ErrorKind::NotFound.into());
     }
@@ -242,6 +276,72 @@ mod tests {
     use super::*;
     use crate::hook_timers::{HookRunStatus, HookTimerAccess};
     use std::fs;
+
+    #[test]
+    fn estop_cross_process_lock_serializes_concurrent_engage_and_clear() {
+        use std::{thread, time::Duration};
+        let tmp = storage::tests::TempDir::new("estop-xproc");
+        let dir = tmp.path().join("daemon");
+        let latch = estop_latch_path(&dir).unwrap();
+        let lock_path = estop_lock_path(&dir).unwrap();
+        engage(&dir, Some("initial".into()), Utc::now()).unwrap();
+        assert!(dir.join(NAME).is_file() && latch.is_file());
+
+        // Hold the sibling OS lock (simulating another process mid-mutation) without
+        // holding PAUSED; clear must wait before removing either file, and active()
+        // must remain responsive without deadlocking.
+        let guard = storage::store_lock(&lock_path).unwrap();
+        let clear_dir = dir.clone();
+        let clearer = thread::spawn(move || clear(&clear_dir));
+        thread::sleep(Duration::from_millis(80));
+        assert!(!clearer.is_finished(), "clear must wait for sibling OS lock");
+        assert!(active(&dir));
+        assert!(dir.join(NAME).is_file() && latch.is_file());
+        drop(guard);
+        clearer.join().unwrap().unwrap();
+        assert!(!dir.join(NAME).exists() && !latch.exists());
+
+        // Simulate the P1 interleaving: Process A holds the lock mid-DELETE (ESTOP
+        // already removed, latch about to be removed) while Process B starts POST.
+        // Process B must serialize behind Process A so A cannot strip B's latch.
+        engage(&dir, Some("before-race".into()), Utc::now()).unwrap();
+        let guard = storage::store_lock(&lock_path).unwrap();
+        fs::remove_file(dir.join(NAME)).unwrap();
+        let engage_dir = dir.clone();
+        let engager = thread::spawn(move || engage(&engage_dir, Some("after-race".into()), Utc::now()));
+        thread::sleep(Duration::from_millis(80));
+        assert!(!engager.is_finished(), "engage must wait for sibling OS lock");
+        assert!(!dir.join(NAME).exists(), "engage must not write ESTOP before lock");
+        fs::remove_file(&latch).unwrap();
+        drop(guard);
+        engager.join().unwrap().unwrap();
+
+        // Both files must be intact, surviving directory replacement + restart.
+        assert!(dir.join(NAME).is_file() && latch.is_file());
+        fs::rename(&dir, tmp.path().join("old")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        assert!(PAUSED.lock().unwrap().remove(&pause_key(&dir)).is_some());
+        assert!(active(&dir));
+        clear(&dir).unwrap();
+        assert!(!active(&dir) && !latch.exists());
+    }
+
+    #[test]
+    fn estop_lock_redirect_fails_closed_on_engage_and_clear() {
+        let tmp = storage::tests::TempDir::new("estop-lock-link");
+        let dir = tmp.path().join("daemon");
+        fs::create_dir(&dir).unwrap();
+        let target = tmp.path().join("other");
+        fs::create_dir(&target).unwrap();
+        let _guard = storage::tests::RedirectGuard::new(estop_lock_path(&dir).unwrap(), &target);
+        assert!(engage(&dir, Some("locked-out".into()), Utc::now()).is_err());
+        assert!(active(&dir) && dir.join(NAME).is_file());
+        assert!(clear(&dir).is_err());
+        assert!(active(&dir) && dir.join(NAME).is_file());
+        drop(_guard);
+        clear(&dir).unwrap();
+        assert!(!active(&dir));
+    }
 
     #[test]
     fn estop_survives_restart_after_directory_replacement() {

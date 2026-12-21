@@ -29,12 +29,19 @@ impl SseStatusRecovery {
 
     /// Returns the path for an authenticated unconditional GET when a new fetch is needed.
     pub fn on_event(&mut self, event: LiveEvent) -> Option<&'static str> {
-        let LiveEvent::LocalReadingUpdated {
-            snapshot,
-            updated_at,
-        } = event
-        else {
-            return None;
+        let (snapshot, updated_at) = match event {
+            LiveEvent::LocalReadingUpdated {
+                snapshot,
+                updated_at,
+            } => (snapshot, updated_at),
+            LiveEvent::Heartbeat { .. } => {
+                if self.estop_unconfirmed && !self.fetch_pending {
+                    self.fetch_pending = true;
+                    return Some("/v1/status");
+                }
+                return None;
+            }
+            _ => return None,
         };
 
         if is_truncated_status(&snapshot) {
@@ -67,7 +74,12 @@ impl SseStatusRecovery {
         }
 
         if let Some(reading) = Self::validate(snapshot, updated_at.as_deref()) {
+            let carries_estop = reading.snapshot["estop"]["active"].is_boolean();
             self.apply(reading);
+            if self.estop_unconfirmed && carries_estop && !self.fetch_pending {
+                self.fetch_pending = true;
+                return Some("/v1/status");
+            }
         }
         None
     }
@@ -310,6 +322,49 @@ mod status_recovery_tests {
             crate::estop::poll(dir, &bus);
             assert!(stream.try_recv().is_none());
         }
+    }
+
+    #[test]
+    fn estop_failed_release_confirmation_retries_on_subsequent_heartbeat_snapshot() {
+        let mut recovery = SseStatusRecovery::default();
+        assert_eq!(recovery.on_event(estop_marker()), Some("/v1/status"));
+        assert_eq!(recovery.finish_fetch(Some(&estop_response(true))), None);
+        let initial = recovery.reading().unwrap();
+        assert!(!initial.stale);
+        assert_eq!(initial.snapshot["estop"]["active"], true);
+
+        // DELETE emits an estop_changed marker, and the confirmation GET fails once.
+        let delete_marker = inline(json!({
+            "truncated": true, "reason": "estop_changed", "estop": {"active": false}
+        }));
+        assert_eq!(recovery.on_event(delete_marker), Some("/v1/status"));
+        assert_eq!(recovery.finish_fetch(None), None);
+        let after_fail = recovery.reading().unwrap();
+        assert!(after_fail.stale);
+        assert_eq!(after_fail.snapshot["estop"]["active"], true);
+
+        // An ordinary periodic reading carrying active:false stays fail-closed until
+        // confirmed, and re-triggers a confirmation GET rather than staying stale forever.
+        let mut heartbeat_snapshot = status(SECOND, 22);
+        heartbeat_snapshot["estop"] = json!({"active": false});
+        assert_eq!(recovery.on_event(inline(heartbeat_snapshot)), Some("/v1/status"));
+        let during_retry = recovery.reading().unwrap();
+        assert!(during_retry.stale);
+        assert_eq!(during_retry.snapshot["estop"]["active"], true);
+        assert_eq!(during_retry.snapshot["weekly_pct"], 22);
+
+        // If that retry also fails, an SSE Heartbeat event also re-triggers confirmation.
+        assert_eq!(recovery.finish_fetch(None), None);
+        assert_eq!(
+            recovery.on_event(LiveEvent::Heartbeat {
+                timestamp: THIRD.into(),
+            }),
+            Some("/v1/status")
+        );
+        assert_eq!(recovery.finish_fetch(Some(&estop_response(false))), None);
+        let confirmed = recovery.reading().unwrap();
+        assert!(!confirmed.stale);
+        assert_eq!(confirmed.snapshot["estop"]["active"], false);
     }
 
     #[test]

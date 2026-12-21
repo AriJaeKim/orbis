@@ -82,27 +82,36 @@ impl HookTimerService {
         if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return report;
         }
-        match self.store.claim_due(now_ms) {
-            Ok(due) => {
-                for (record, run_number) in due {
-                    if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        let mut claimed_ids = std::collections::BTreeSet::new();
+        loop {
+            if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) || self.store.paused() {
+                break;
+            }
+            match self.store.claim_next_due(now_ms, &claimed_ids) {
+                Ok(Some(claim)) => {
+                    claimed_ids.insert(claim.record.id.clone());
+                    let Some(result) = self.execute_if_unpaused(&claim.record, now_ms) else {
+                        if let Err(err) = self.store.release_unstarted_claim(&claim) {
+                            report.store_error = Some(err.to_string());
+                        }
                         break;
-                    }
-                    let result = self.execute_guarded(&record, now_ms);
+                    };
                     if result.status.is_error() {
                         report.errors += 1;
                     }
                     report.executed += 1;
                     if let Err(err) =
                         self.store
-                            .record_run_result(&record.id, run_number, result)
+                            .record_run_result(&claim.record.id, claim.run_number, result)
                     {
                         report.store_error = Some(err.to_string());
                     }
                 }
-            }
-            Err(err) => {
-                report.store_error = Some(err.to_string());
+                Ok(None) => break,
+                Err(err) => {
+                    report.store_error = Some(err.to_string());
+                    break;
+                }
             }
         }
         report
@@ -150,14 +159,23 @@ impl HookTimerService {
         self.manual_queue.lock().map(|q| q.len()).unwrap_or(0)
     }
 
-    fn execute_guarded(&self, record: &HookTimerRecord, now_ms: i64) -> HookExecutionResult {
+    fn execute_if_unpaused(
+        &self,
+        record: &HookTimerRecord,
+        now_ms: i64,
+    ) -> Option<HookExecutionResult> {
         if self.store.paused() {
-            return executor::spawn_error_result(now_ms, crate::estop::BLOCKED.into());
+            return None;
         }
-        match catch_unwind(AssertUnwindSafe(|| self.executor.execute(record, now_ms))) {
+        Some(match catch_unwind(AssertUnwindSafe(|| self.executor.execute(record, now_ms))) {
             Ok(res) => res,
             Err(_) => executor::spawn_error_result(now_ms, EXECUTOR_PANIC_SUMMARY.to_owned()),
-        }
+        })
+    }
+
+    fn execute_guarded(&self, record: &HookTimerRecord, now_ms: i64) -> HookExecutionResult {
+        self.execute_if_unpaused(record, now_ms)
+            .unwrap_or_else(|| executor::spawn_error_result(now_ms, crate::estop::BLOCKED.into()))
     }
 
     fn wait_for_work(&self, timeout: Duration, stop: &AtomicBool) {

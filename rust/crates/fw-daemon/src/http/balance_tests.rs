@@ -561,12 +561,10 @@ fn peer_http_routes_accept_scoped_work_but_reject_relay_and_arbitrary_projects()
     input["task_kind"] = json!("fix");
     assert_eq!(submit(&input).0, 403);
     input["task_kind"] = json!("research");
-    let thread_count = svc.list_threads().unwrap().len();
+    let before = svc.list_threads().unwrap().len();
     crate::estop::engage(&root, None, Utc::now()).unwrap();
-    let (status, result) = submit(&input);
-    assert_eq!(status, 503, "{result}");
-    assert_eq!(result["error"]["code"], "estop_active");
-    assert_eq!(svc.list_threads().unwrap().len(), thread_count);
+    let (status, res) = submit(&input);
+    assert_eq!((status, res["error"]["code"].as_str(), svc.list_threads().unwrap().len()), (503, Some("estop_active"), before), "{res}");
     crate::estop::clear(&root).unwrap();
     let (status, result) = submit(&input);
     assert_eq!(status, 201, "{result}");

@@ -444,3 +444,130 @@ fn manual_queue_enforces_cap_without_over_claiming() {
         u64::try_from(MAX_PENDING_MANUAL_HOOK_RUNS).unwrap()
     );
 }
+
+#[test]
+fn estop_engaged_during_due_tick_preserves_remaining_one_shot_timer_for_resume() {
+    struct EngageOnFirstExecutor {
+        dir: PathBuf,
+        ran: Arc<Mutex<Vec<String>>>,
+    }
+    impl HookTimerExecutor for EngageOnFirstExecutor {
+        fn execute(&self, timer: &HookTimerRecord, started_at_ms: i64) -> HookExecutionResult {
+            let mut ran = self.ran.lock().unwrap();
+            ran.push(timer.id.clone());
+            if ran.len() == 1 {
+                crate::estop::engage(&self.dir, Some("mid-tick".into()), Utc::now()).unwrap();
+            }
+            HookExecutionResult {
+                started_at_ms,
+                finished_at_ms: started_at_ms + 10,
+                duration_ms: 10,
+                status: HookRunStatus::Succeeded,
+                exit_code: Some(0),
+                timed_out: false,
+                error: None,
+                stdout: "ok".into(),
+                stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+            }
+        }
+    }
+
+    let tmp = crate::storage::tests::TempDir::new("fw-hook-timers-estop-once");
+    let dir = tmp.path().join("daemon");
+    fs::create_dir(&dir).unwrap();
+    let store = HookTimerStore::open(dir.join(HOOK_TIMERS_FILE_NAME)).unwrap();
+    let mut req1 = base_create_req("once-first", "git");
+    req1.cadence = HookTimerCadence::Once {
+        delay_secs: TEST_ONCE_DELAY_SECS,
+    };
+    let mut req2 = base_create_req("once-second", "git");
+    req2.cadence = HookTimerCadence::Once {
+        delay_secs: TEST_ONCE_DELAY_SECS,
+    };
+    let t1 = store.create(req1, TEST_NOW_MS).unwrap();
+    let t2 = store.create(req2, TEST_NOW_MS).unwrap();
+
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let service = HookTimerService::new(
+        store,
+        Box::new(EngageOnFirstExecutor {
+            dir: dir.clone(),
+            ran: Arc::clone(&ran),
+        }),
+    );
+
+    let due_ms = TEST_NOW_MS + i64::try_from(TEST_ONCE_DELAY_SECS).unwrap() * MILLIS_PER_SECOND;
+    let first_tick = service.tick(due_ms);
+    assert_eq!(first_tick.executed, 1);
+    assert_eq!(first_tick.errors, 0);
+    assert_eq!(first_tick.store_error, None);
+
+    let ran_ids = ran.lock().unwrap().clone();
+    assert_eq!(ran_ids.len(), 1);
+    let (completed_id, waiting_id) = if ran_ids[0] == t1.id {
+        (&t1.id, &t2.id)
+    } else {
+        (&t2.id, &t1.id)
+    };
+    let completed = service.store().get(completed_id).unwrap().unwrap();
+    assert_eq!(completed.status, HookTimerStatus::Completed);
+    assert_eq!(completed.run_count, 1);
+    assert_eq!(completed.last_status, Some(HookRunStatus::Succeeded));
+
+    // The second one-shot must remain Active and due, not consumed with a spawn error.
+    let waiting = service.store().get(waiting_id).unwrap().unwrap();
+    assert_eq!(waiting.status, HookTimerStatus::Active);
+    assert_eq!(waiting.run_count, 0);
+    assert_eq!(waiting.error_count, 0);
+    assert_eq!(waiting.last_error, None);
+    assert_eq!(waiting.next_run_at_ms, Some(due_ms));
+
+    // Subsequent ticks while paused do not consume it.
+    assert_eq!(service.tick(due_ms + 5_000).executed, 0);
+
+    // Clearing ESTOP lets the waiting one-shot execute on resume.
+    crate::estop::clear(&dir).unwrap();
+    let resume_tick = service.tick(due_ms + 10_000);
+    assert_eq!(resume_tick.executed, 1);
+    assert_eq!(resume_tick.errors, 0);
+    let resumed = service.store().get(waiting_id).unwrap().unwrap();
+    assert_eq!(resumed.status, HookTimerStatus::Completed);
+    assert_eq!(resumed.run_count, 1);
+    assert_eq!(resumed.error_count, 0);
+    assert_eq!(resumed.last_status, Some(HookRunStatus::Succeeded));
+    assert_eq!(ran.lock().unwrap().len(), 2);
+
+    // Also verify release_unstarted_claim restores a timer if ESTOP engages
+    // right between claim_next_due and execution.
+    let mut req3 = base_create_req("once-race", "git");
+    req3.cadence = HookTimerCadence::Once {
+        delay_secs: TEST_ONCE_DELAY_SECS,
+    };
+    let t3 = service.store().create(req3, due_ms + 10_000).unwrap();
+    let t3_due = due_ms + 20_000;
+    let claim = service
+        .store()
+        .claim_next_due(t3_due, &std::collections::BTreeSet::new())
+        .unwrap()
+        .expect("t3 should be claimed");
+    assert_eq!(claim.record.id, t3.id);
+    assert_eq!(
+        service.store().get(&t3.id).unwrap().unwrap().status,
+        HookTimerStatus::Completed
+    );
+    crate::estop::engage(&dir, None, Utc::now()).unwrap();
+    service.store().release_unstarted_claim(&claim).unwrap();
+    let restored = service.store().get(&t3.id).unwrap().unwrap();
+    assert_eq!(restored.status, HookTimerStatus::Active);
+    assert_eq!(restored.run_count, 0);
+    assert_eq!(restored.next_run_at_ms, Some(t3_due));
+    crate::estop::clear(&dir).unwrap();
+    let final_tick = service.tick(t3_due + 1);
+    assert_eq!(final_tick.executed, 1);
+    assert_eq!(
+        service.store().get(&t3.id).unwrap().unwrap().status,
+        HookTimerStatus::Completed
+    );
+}

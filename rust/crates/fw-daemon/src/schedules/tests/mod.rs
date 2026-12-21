@@ -137,3 +137,19 @@ fn estop_shutdown_leaves_pending_run_queued() {
     shutdown.join().unwrap();
     assert_eq!(service.pending_runs(), 1);
 }
+
+#[test]
+fn estop_bare_persisted_filename_uses_working_directory() {
+    use std::path::Path;
+    let mut store = ScheduleStore::in_memory();
+    assert_eq!(store.state_dir(), None);
+    store.path = Some(PathBuf::from(SCHEDULES_FILE_NAME));
+    assert_eq!(store.state_dir(), Some(Path::new(".")));
+    let service = ScheduleService::new(store, Box::new(RecordOnlyDispatcher));
+    assert_eq!(service.state_dir(), Some(Path::new(".")));
+    if !Path::new("ESTOP").exists() {
+        assert!(!service.estopped());
+        assert_eq!(service.check_lease(), Ok(()));
+        assert_eq!(service.last_deferred_reason(), None);
+    }
+}

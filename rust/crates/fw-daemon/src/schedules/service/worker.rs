@@ -112,7 +112,7 @@ impl ScheduleAccess {
 
 impl ScheduleService {
     pub(crate) fn state_dir(&self) -> Option<&Path> {
-        self.store.path.as_deref().and_then(Path::parent)
+        self.store.state_dir()
     }
 
     pub(crate) fn estopped(&self) -> bool {
@@ -193,7 +193,7 @@ impl ScheduleService {
         recovered: Vec<RecoveredOrphan>,
         now_ms: i64,
     ) {
-        let Some(state_dir) = self.store.path.as_deref().and_then(Path::parent) else {
+        let Some(state_dir) = self.state_dir() else {
             return;
         };
         let mut orphans = std::mem::take(&mut self.lock_retries().orphan_retries);
