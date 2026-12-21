@@ -12,6 +12,7 @@
     "Built / Unwired": [
       "connectors",
       "curated_memory",
+      "diagnostics",
       "diff_helpers",
       "headless_doctor",
       "jira_adf",

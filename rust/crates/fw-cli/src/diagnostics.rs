@@ -212,8 +212,8 @@ fn scrub_jsonl_tail(raw: &[u8], truncated_head: bool, max_lines: usize) -> (Vec<
                 }
             }
         }
-        // Free text can contain paths outside the home directory. The tail is
-        // already bounded, so keep the whole line after both redaction passes.
+        // Unquoted paths redact through end of line because names may contain
+        // spaces. The scrubber also masks high-entropy tokens of 32+ characters.
         let text = redact::scrub(line, None);
         out_lines.push(fw_core::feedback_scrub::scrub_feedback_text(&text, &[], usize::MAX).text);
     }
@@ -687,13 +687,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn malformed_event_scrubs_absolute_paths_without_clipping_or_changing_json() {
+    fn malformed_event_scrubs_quoted_path_and_preserves_adjacent_json() {
         let prefix = "event ".repeat(60);
         let input = format!("{prefix}'/tmp/private/a.log' ops@example.com done\n{{\"id\":1}}\n");
         let (bytes, count, cut) = scrub_jsonl_tail(input.as_bytes(), false, 2);
         assert_eq!((count, cut), (2, false));
         let output = String::from_utf8(bytes).unwrap();
         assert_eq!(output, format!("{prefix}'[redacted]' <email> done\n{{\"id\":1}}\n"));
+    }
+
+    #[test]
+    fn malformed_event_redacts_unquoted_path_through_end_of_line() {
+        let input = b"open /var/log/orbis/x.log failed: EACCES (code 13)\n";
+        let (bytes, _, _) = scrub_jsonl_tail(input, false, 1);
+        assert_eq!(bytes, b"open [redacted]\n");
     }
 
     #[test]
