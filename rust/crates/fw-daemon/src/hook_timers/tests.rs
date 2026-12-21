@@ -1,0 +1,446 @@
+use super::*;
+use crate::storage::tests::{RedirectFixture, temp_root};
+use std::sync::atomic::AtomicUsize;
+
+pub(super) const TEST_NOW_MS: i64 = 1_770_000_000_000;
+const TEST_INTERVAL_SECS: u64 = 30;
+const TEST_ONCE_DELAY_SECS: u64 = 10;
+const TEST_SHORT_TIMEOUT_MS: u64 = 150;
+const TEST_NORMAL_TIMEOUT_MS: u64 = 5_000;
+
+struct StaticExecutor {
+    status: HookRunStatus,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    error: Option<String>,
+    calls: AtomicUsize,
+}
+
+impl StaticExecutor {
+    fn ok(stdout: &str) -> Self {
+        Self {
+            status: HookRunStatus::Succeeded,
+            exit_code: Some(0),
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+            error: None,
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn fail(exit_code: i32, stderr: &str, error: &str) -> Self {
+        Self {
+            status: HookRunStatus::Failed,
+            exit_code: Some(exit_code),
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+            error: Some(error.to_owned()),
+            calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl HookTimerExecutor for StaticExecutor {
+    fn execute(&self, _timer: &HookTimerRecord, started_at_ms: i64) -> HookExecutionResult {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        HookExecutionResult {
+            started_at_ms,
+            finished_at_ms: started_at_ms + 25,
+            duration_ms: 25,
+            status: self.status,
+            exit_code: self.exit_code,
+            timed_out: self.status == HookRunStatus::TimedOut,
+            error: self.error.clone(),
+            stdout: self.stdout.clone(),
+            stderr: self.stderr.clone(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        }
+    }
+}
+
+pub(super) fn base_create_req(name: &str, command: &str) -> CreateHookTimerRequest {
+    CreateHookTimerRequest {
+        name: name.to_owned(),
+        description: Some("health check hook".to_owned()),
+        command: command.to_owned(),
+        args: vec!["--version".to_owned()],
+        working_dir: None,
+        env: BTreeMap::new(),
+        cadence: HookTimerCadence::Interval {
+            interval_secs: TEST_INTERVAL_SECS,
+        },
+        timeout_ms: Some(TEST_NORMAL_TIMEOUT_MS),
+        max_runs: None,
+        status: None,
+    }
+}
+
+fn test_python_or_executable() -> Option<(String, Vec<String>)> {
+    for candidate in ["python3", "python"] {
+        if resolve_command_for_exec(candidate).is_ok() {
+            return Some((candidate.to_owned(), Vec::new()));
+        }
+    }
+    None
+}
+
+#[test]
+fn crud_create_edit_delete_and_reopen_persists_atomically() {
+    let dir = temp_root("fw-hook-timers-crud");
+    let path = dir.join(HOOK_TIMERS_FILE_NAME);
+    let store = HookTimerStore::open(&path).unwrap();
+
+    let created = store
+        .create(base_create_req("nightly-check", "git"), TEST_NOW_MS)
+        .unwrap();
+    assert!(created.id.starts_with(HOOK_TIMER_ID_PREFIX));
+    assert_eq!(created.name, "nightly-check");
+    assert_eq!(created.status, HookTimerStatus::Active);
+    assert_eq!(
+        created.next_run_at_ms,
+        Some(TEST_NOW_MS + i64::try_from(TEST_INTERVAL_SECS).unwrap() * MILLIS_PER_SECOND)
+    );
+
+    let updated = store
+        .update(
+            &created.id,
+            UpdateHookTimerRequest {
+                name: Some("hourly-check".to_owned()),
+                description: Some(String::new()),
+                args: Some(vec!["status".to_owned(), "--short".to_owned()]),
+                cadence: Some(HookTimerCadence::Cron {
+                    expression: "0 * * * *".to_owned(),
+                }),
+                timeout_ms: Some(10_000),
+                status: Some(HookTimerStatus::Paused),
+                ..UpdateHookTimerRequest::default()
+            },
+            TEST_NOW_MS + 1000,
+        )
+        .unwrap();
+    assert_eq!(updated.name, "hourly-check");
+    assert_eq!(updated.description, None);
+    assert_eq!(updated.args, vec!["status", "--short"]);
+    assert_eq!(updated.timeout_ms, 10_000);
+    assert_eq!(updated.status, HookTimerStatus::Paused);
+
+    // Reopen from disk and verify persistence.
+    let reopened = HookTimerStore::open(&path).unwrap();
+    let fetched = reopened.get(&created.id).unwrap().unwrap();
+    assert_eq!(fetched, updated);
+    assert_eq!(reopened.list().unwrap().len(), 1);
+
+    // Delete and verify removal persists.
+    let deleted = reopened.delete(&created.id).unwrap();
+    assert_eq!(deleted.id, created.id);
+    assert!(reopened.get(&created.id).unwrap().is_none());
+    let reopened_after_delete = HookTimerStore::open(&path).unwrap();
+    assert!(reopened_after_delete.list().unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn once_cadence_fires_once_and_marks_completed() {
+    let store = HookTimerStore::in_memory();
+    let mut req = base_create_req("one-shot-alert", "git");
+    req.cadence = HookTimerCadence::Once {
+        delay_secs: TEST_ONCE_DELAY_SECS,
+    };
+    let created = store.create(req, TEST_NOW_MS).unwrap();
+    let service = HookTimerService::new(store, Box::new(StaticExecutor::ok("done")));
+
+    // Not due yet.
+    let before = service.tick(TEST_NOW_MS + 5_000);
+    assert_eq!(before.executed, 0);
+
+    // Due at +10s.
+    let after = service.tick(TEST_NOW_MS + 10_000);
+    assert_eq!(after.executed, 1);
+    assert_eq!(after.errors, 0);
+
+    let record = service.store().get(&created.id).unwrap().unwrap();
+    assert_eq!(record.status, HookTimerStatus::Completed);
+    assert_eq!(record.next_run_at_ms, None);
+    assert_eq!(record.run_count, 1);
+    assert_eq!(record.run_logs.len(), 1);
+    assert_eq!(record.run_logs[0].status, HookRunStatus::Succeeded);
+}
+
+#[test]
+fn timeout_enforced_and_logged_as_error_with_real_subprocess() {
+    let Some((python, _)) = test_python_or_executable() else {
+        return;
+    };
+    let dir = temp_root("fw-hook-timers-timeout");
+    let store = HookTimerStore::open(dir.join(HOOK_TIMERS_FILE_NAME)).unwrap();
+    let mut req = base_create_req("slow-hook", &python);
+    req.args = vec![
+        "-c".to_owned(),
+        "import time; print('starting', flush=True); time.sleep(5)".to_owned(),
+    ];
+    req.timeout_ms = Some(TEST_SHORT_TIMEOUT_MS);
+
+    let created = store.create(req, TEST_NOW_MS).unwrap();
+    let service = HookTimerService::with_subprocess_executor(store);
+    let log = service.run_timer_now(&created.id, TEST_NOW_MS + 100).unwrap();
+
+    assert_eq!(log.status, HookRunStatus::TimedOut);
+    assert!(log.timed_out);
+    assert!(
+        log.error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("timed out"))
+    );
+
+    let persisted = service.store().get(&created.id).unwrap().unwrap();
+    assert_eq!(persisted.error_count, 1);
+    assert_eq!(persisted.last_status, Some(HookRunStatus::TimedOut));
+    assert!(persisted.last_error.is_some());
+
+    let err_logs = service.store().logs(&created.id, true, None).unwrap();
+    assert_eq!(err_logs.len(), 1);
+    assert_eq!(err_logs[0].status, HookRunStatus::TimedOut);
+    assert!(err_logs[0].timed_out);
+    assert_eq!(err_logs[0].error, log.error);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn secret_redaction_strips_tokens_urls_and_flags_from_logs_and_errors() {
+    let store = HookTimerStore::in_memory();
+    let created = store
+        .create(base_create_req("secret-leak-check", "git"), TEST_NOW_MS)
+        .unwrap();
+    let fake_bearer_token = ["sk", "-live-", "secret-token-999999999999"].concat();
+    let executor = StaticExecutor::fail(
+        1,
+        &format!(
+            "Authorization: Bearer {fake_bearer_token}\nhttps://alice:supersecretpass@example.com/api\n--api-key topsecretvalue12345"
+        ),
+        "failed with api_key=my_ultra_secret_key_12345678",
+    );
+    let service = HookTimerService::new(store, Box::new(executor));
+    let log = service.run_timer_now(&created.id, TEST_NOW_MS + 50).unwrap();
+
+    assert_eq!(log.status, HookRunStatus::Failed);
+    assert_eq!(log.exit_code, Some(1));
+    assert!(!log.stderr.contains(&fake_bearer_token));
+    assert!(!log.stderr.contains("supersecretpass"));
+    assert!(!log.stderr.contains("topsecretvalue12345"));
+    assert!(
+        !log.error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("my_ultra_secret_key_12345678")
+    );
+    assert!(log.stderr.contains("<redacted>"));
+    assert!(
+        log.error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("<redacted>")
+    );
+}
+
+#[test]
+fn rejects_invalid_commands_shells_relative_paths_and_symlinks() {
+    let store = HookTimerStore::in_memory();
+
+    // Empty, control chars, shell interpreters, batch scripts, relative paths, parent traversal.
+    for bad_cmd in [
+        "",
+        "   ",
+        "git\nstatus",
+        "sh",
+        "bash",
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "pwsh.exe",
+        "C:/Windows/System32/cmd.exe",
+        "/bin/sh",
+        "./script.py",
+        "../evil",
+        "scripts/run.sh",
+        "C:/temp/hook.cmd",
+        "C:/temp/hook.bat",
+        "C:/temp/../bin/tool.exe",
+    ] {
+        let err = store.create(base_create_req("bad", bad_cmd), TEST_NOW_MS);
+        assert!(
+            matches!(err, Err(HookTimerError::InvalidInput(_))),
+            "expected InvalidInput for command '{bad_cmd}', got {err:?}"
+        );
+    }
+
+    // Redirected working_dir and redirected store path must fail closed.
+    let fixture = RedirectFixture::new("fw-hook-timers-reparse");
+    let mut req = base_create_req("redirected-wd", "git");
+    req.working_dir = Some(fixture.link.to_string_lossy().into_owned());
+    assert!(matches!(
+        store.create(req, TEST_NOW_MS),
+        Err(HookTimerError::InvalidInput(_))
+    ));
+
+    let redirected_store = HookTimerStore::open(fixture.link.join(HOOK_TIMERS_FILE_NAME));
+    assert!(redirected_store.is_err());
+
+    // Forbidden env keys must be rejected.
+    let mut bad_env = base_create_req("bad-env", "git");
+    bad_env
+        .env
+        .insert("LD_PRELOAD".to_owned(), "/tmp/evil.so".to_owned());
+    assert!(matches!(
+        store.create(bad_env, TEST_NOW_MS),
+        Err(HookTimerError::InvalidInput(_))
+    ));
+
+    // Out-of-range timeout must be rejected.
+    let mut bad_timeout = base_create_req("bad-timeout", "git");
+    bad_timeout.timeout_ms = Some(MIN_HOOK_TIMER_TIMEOUT_MS - 1);
+    assert!(matches!(
+        store.create(bad_timeout, TEST_NOW_MS),
+        Err(HookTimerError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn run_logs_ring_is_bounded_to_max_entries() {
+    let store = HookTimerStore::in_memory();
+    let created = store
+        .create(base_create_req("bounded-ring", "git"), TEST_NOW_MS)
+        .unwrap();
+    let service = HookTimerService::new(store, Box::new(StaticExecutor::ok("ok")));
+
+    let total_runs = MAX_HOOK_TIMER_RUN_LOGS + 10;
+    for i in 0..total_runs {
+        let ts = TEST_NOW_MS + i64::try_from(i).unwrap() * 100;
+        let _ = service.run_timer_now(&created.id, ts).unwrap();
+    }
+
+    let record = service.store().get(&created.id).unwrap().unwrap();
+    assert_eq!(record.run_count, u64::try_from(total_runs).unwrap());
+    assert_eq!(record.run_logs.len(), MAX_HOOK_TIMER_RUN_LOGS);
+    assert_eq!(record.run_logs[0].run_number, 11);
+    assert_eq!(
+        record.run_logs.last().unwrap().run_number,
+        u64::try_from(total_runs).unwrap()
+    );
+}
+
+#[test]
+fn env_clear_isolates_daemon_env_and_passes_only_baseline_plus_record_env() {
+    let mut record_env = BTreeMap::new();
+    record_env.insert("FW_HOOK_TEST_VAR".to_owned(), "hello_hook".to_owned());
+
+    let fake_openai_key = ["sk", "-live-", "should-never-leak"].concat();
+    let synthetic_parent: BTreeMap<&str, &str> = BTreeMap::from([
+        ("PATH", "/usr/bin"),
+        ("HOME", "/tmp/hook-home"),
+        ("OPENAI_API_KEY", fake_openai_key.as_str()),
+        ("FW_DAEMON_TOKEN", "daemon-secret-token"),
+        ("AWS_SECRET_ACCESS_KEY", "aws-secret"),
+    ]);
+    let built = build_hook_child_env(&record_env, |key| {
+        synthetic_parent.get(key).map(OsString::from)
+    });
+    let built_map: BTreeMap<String, String> = built
+        .into_iter()
+        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+        .collect();
+
+    assert_eq!(built_map.get("PATH").map(String::as_str), Some("/usr/bin"));
+    assert_eq!(
+        built_map.get("FW_HOOK_TEST_VAR").map(String::as_str),
+        Some("hello_hook")
+    );
+    assert!(!built_map.contains_key("OPENAI_API_KEY"));
+    assert!(!built_map.contains_key("FW_DAEMON_TOKEN"));
+    assert!(!built_map.contains_key("AWS_SECRET_ACCESS_KEY"));
+
+    // Verify real subprocess execution clears inherited parent env (e.g. CARGO_PKG_NAME).
+    let Some((python, _)) = test_python_or_executable() else {
+        return;
+    };
+    assert!(
+        std::env::var_os("CARGO_PKG_NAME").is_some(),
+        "expected CARGO_PKG_NAME in test process env"
+    );
+    const ENV_CLEAR_SUBPROCESS_TIMEOUT_MS: u64 = 15_000;
+    let store = HookTimerStore::in_memory();
+    let mut req = base_create_req("env-clear-probe", &python);
+    req.timeout_ms = Some(ENV_CLEAR_SUBPROCESS_TIMEOUT_MS);
+    req.args = vec![
+        "-c".to_owned(),
+        "import os; print(os.environ.get('CARGO_PKG_NAME', 'ABSENT') + '|' + os.environ.get('FW_HOOK_TEST_VAR', 'MISSING'))".to_owned(),
+    ];
+    req.env = record_env;
+    let created = store.create(req, TEST_NOW_MS).unwrap();
+    let service = HookTimerService::with_subprocess_executor(store);
+    let log = service.run_timer_now(&created.id, TEST_NOW_MS + 10).unwrap();
+
+    assert_eq!(log.status, HookRunStatus::Succeeded, "stderr: {}", log.stderr);
+    assert_eq!(log.stdout.trim(), "ABSENT|hello_hook");
+}
+
+#[test]
+fn rejects_windows_exe_shells_and_script_extensions() {
+    let store = HookTimerStore::in_memory();
+    for bad_cmd in [
+        "bash.exe",
+        "BASH.EXE",
+        "wsl",
+        "wsl.exe",
+        "sh.exe",
+        "zsh.exe",
+        "fish.exe",
+        "C:/Program Files/Git/bin/bash.exe",
+        "C:/Windows/System32/wsl.exe",
+        "hook.ps1",
+        "hook.vbs",
+        "hook.wsf",
+        "hook.com",
+        "hook.sh",
+        "hook.bash",
+        "hook.zsh",
+        "hook.dash",
+        "hook.ksh",
+        "hook.fish",
+        "C:/temp/run.ps1",
+    ] {
+        let err = store.create(base_create_req("bad-shell-ext", bad_cmd), TEST_NOW_MS);
+        assert!(
+            matches!(err, Err(HookTimerError::InvalidInput(_))),
+            "expected InvalidInput for '{bad_cmd}', got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn manual_queue_enforces_cap_without_over_claiming() {
+    let store = HookTimerStore::in_memory();
+    let created = store
+        .create(base_create_req("cap-test", "git"), TEST_NOW_MS)
+        .unwrap();
+    let service = HookTimerService::new(store, Box::new(StaticExecutor::ok("ok")));
+
+    for i in 0..MAX_PENDING_MANUAL_HOOK_RUNS {
+        let ts = TEST_NOW_MS + i64::try_from(i).unwrap();
+        service.request_run(&created.id, ts).unwrap();
+    }
+    assert_eq!(service.pending_runs(), MAX_PENDING_MANUAL_HOOK_RUNS);
+
+    // Next request must be rejected with Backlogged and not increment run_count.
+    let overflow = service.request_run(&created.id, TEST_NOW_MS + 10_000);
+    assert_eq!(overflow, Err(HookTimerError::Backlogged));
+    assert_eq!(service.pending_runs(), MAX_PENDING_MANUAL_HOOK_RUNS);
+    let record = service.store().get(&created.id).unwrap().unwrap();
+    assert_eq!(
+        record.run_count,
+        u64::try_from(MAX_PENDING_MANUAL_HOOK_RUNS).unwrap()
+    );
+}

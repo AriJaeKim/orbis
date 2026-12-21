@@ -465,10 +465,11 @@ fn colab_error_bodies_carry_actionable_messages_and_keep_codes() {
     };
     let tok = test_token();
     let auth = format!("Bearer {TEST_TOKEN}");
-    let resp = route_with_colab(
+    let dir = crate::storage::tests::TempDir::new("no-colab-controller");
+    let resp = crate::http::route_with_toggles(
         &req_bytes("POST", COLAB_START_PATH, Some(&auth), r#"{"tier":"t4"}"#),
         &snap,
-        None,
+        Some(&crate::toggles::ToggleStore::new(dir.path())),
         Some(&tok),
         Utc::now(),
     );

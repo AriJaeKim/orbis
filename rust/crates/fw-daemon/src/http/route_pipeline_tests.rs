@@ -11,12 +11,14 @@ fn route_pipeline_host_memory_overrides_snapshot() {
         &auth(&format!("Bearer {TOKEN}")),
         br#"{"task_kind":"implementation","risk_level":"medium"}"#,
     );
+    let dir = crate::storage::tests::TempDir::new("route-memory");
     let evaluate = |host_memory| {
         let r = route_full(
             &raw,
             &snap,
             RouteServices {
                 host_memory,
+                toggles: Some(&ToggleStore::new(dir.path())),
                 ..Default::default()
             },
             Some(&bearer()),

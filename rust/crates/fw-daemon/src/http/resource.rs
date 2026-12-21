@@ -263,7 +263,7 @@ pub(super) struct EstopStore<'a> {
     dir: Option<&'a std::path::Path>,
     sessions: Option<&'a SessionService>,
     live: Option<&'a crate::live_routes::LiveServices>,
-    has_colab: bool,
+    web_host: Option<&'a WebHostConfig>,
 }
 
 impl<'a> RouteServices<'a> {
@@ -278,12 +278,16 @@ impl<'a> RouteServices<'a> {
             .or_else(|| self.schedules?.state_dir())
             .or_else(|| self.custom_scripts.map(CustomScriptsStore::state_dir))
             .or_else(|| self.ad_hoc.map(AdHocStore::state_dir))
-            .or_else(|| self.colab?.state_dir());
+            .or_else(|| self.colab?.state_dir())
+            .or_else(|| self.custom_providers.map(CustomProviderStore::state_dir))
+            .or_else(|| self.provider_eval.map(ProviderEvalStore::state_dir))
+            .or_else(|| self.hook_timers?.service()?.store().state_dir())
+            .or_else(|| self.web_host?.task_routing_toggles.as_ref().map(ToggleStore::state_dir));
         EstopStore {
             dir,
             sessions: self.sessions,
             live: self.live_services,
-            has_colab: self.colab.is_some(),
+            web_host: self.web_host,
         }
     }
 }
@@ -294,6 +298,11 @@ impl EstopStore<'_> {
             return Ok(Some(dir.into()));
         }
         // Resolve the session fallback only for requests that need the sentinel.
+        if self.sessions.is_none() && let Some(host) = self.web_host {
+            return host.prompt_state_dir()
+                .map(|dir| dir.map(Into::into))
+                .map_err(|_| error(503, "estop_unavailable"));
+        }
         self.sessions.map(|svc| {
             svc.read_store().map(|store| store.state_dir().to_owned().into())
                 .map_err(|_| error(503, "estop_unavailable"))
@@ -327,6 +336,7 @@ impl Resource<'_> {
                 | Self::CoachTick | Self::CustomScriptRun(_) | Self::ColabStart
                 | Self::AdHocThreads | Self::Transcribe | Self::ModelRefresh | Self::RegistryProbe
                 | Self::LocalLlmStart | Self::Verify | Self::CoreVerify
+                | Self::ProviderIngest | Self::ProviderEval
                 | Self::ProvidersScript | Self::ProvidersTest | Self::PrCiRerun(_)
         );
         if self != Self::Estop && !admission {
@@ -334,11 +344,6 @@ impl Resource<'_> {
         }
         let resolved = match store.dir() {
             Ok(Some(dir)) => dir,
-            Ok(None) if self == Self::ColabStart && store.has_colab => {
-                return Some(error(503, "estop_unavailable"));
-            }
-            // Stateless route fixtures have no daemon store or executor.
-            Ok(None) if admission => return None,
             Ok(None) => return Some(error(503, "estop_unavailable")),
             Err(response) => return Some(response),
         };
@@ -481,8 +486,44 @@ mod estop_tests {
         let run = request("/v1/custom-scripts/echo_one/run");
         assert_error(route_with_custom_scripts(run.as_bytes(), &snap, Some(&scripts), Some(&token), now),
             503, crate::estop::BLOCKED);
+        let hooks = HookTimerAccess::open(tmp.path());
+        let timer = request("/v1/hook-timers/ht-test/run");
+        assert_error(route_with_hook_timers(timer.as_bytes(), &snap, Some(&hooks), Some(&token), now),
+            503, crate::estop::BLOCKED);
+        let threads = crate::threads::ThreadStore::open(tmp.path()).unwrap();
+        let host = WebHostConfig::new().with_prompt_threads(Arc::new(std::sync::Mutex::new(threads)));
+        let mut toggles = WebHostConfig::new();
+        toggles.task_routing_toggles = Some(ToggleStore::new(tmp.path()));
+        let prompt = request("/v1/prompt");
+        for web in [&host, &toggles] {
+            assert_error(route_with_web_host(prompt.as_bytes(), &snap, web, Some(&token), now),
+                503, crate::estop::BLOCKED);
+        }
+        assert_error(route_with_web_host(prompt.as_bytes(), &snap, &WebHostConfig::new(), Some(&token), now),
+            503, "estop_unavailable");
         let start = request("/v1/colab/start");
         assert_error(route_with_colab(start.as_bytes(), &snap, Some(&colab), Some(&token), now),
+            503, crate::estop::BLOCKED);
+    }
+
+    #[test]
+    fn estop_provider_eval_never_invokes_probe_runner() {
+        use crate::provider_eval::{ProbeOutcome, ProbeRequest, ProbeRunner};
+        struct NoProbe;
+        impl ProbeRunner for NoProbe {
+            fn run_probe(&self, _: &ProbeRequest) -> ProbeOutcome {
+                panic!("ESTOP must prevent probe execution")
+            }
+        }
+        let dir = crate::storage::tests::TempDir::new("estop-eval");
+        let store = ProviderEvalStore::with_runner(dir.path(), Arc::new(NoProbe));
+        let now = Utc::now();
+        crate::estop::engage(dir.path(), None, now).unwrap();
+        let token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
+        let snap = Snapshot { status: &json!({}), providers: &json!({}) };
+        let body = r#"{"provider":"anthropic","model":"claude-sonnet-4","skip":false}"#;
+        let raw = format!("POST /v1/providers/eval HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        assert_error(route_with_provider_eval(raw.as_bytes(), &snap, Some(&store), Some(&token), now),
             503, crate::estop::BLOCKED);
     }
 

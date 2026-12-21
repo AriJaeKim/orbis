@@ -296,6 +296,12 @@ impl WebHostConfig {
         Self { schedule_unattended: true, account_watch: true, ..self.for_schedule() }
     }
 
+    pub(crate) fn prompt_state_dir(&self) -> Result<Option<std::path::PathBuf>, ()> {
+        self.prompt_threads.as_ref().map(|threads| {
+            threads.lock().map(|store| store.state_dir().to_owned()).map_err(|_| ())
+        }).transpose()
+    }
+
     pub(crate) fn with_prompt_threads(mut self, store: Arc<Mutex<ThreadStore>>) -> Self {
         self.prompt_threads = Some(store);
         self

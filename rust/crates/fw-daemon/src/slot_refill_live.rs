@@ -606,6 +606,8 @@ pub(crate) fn tick(
     let counts = &snapshot.active_slots_per_pool;
     let active =
         (!counts.is_empty()).then(|| counts.values().copied().fold(0usize, usize::saturating_add));
+    let stopped = crate::estop::active(dir);
+    let candidates = if stopped { Vec::new() } else { candidates };
     let assignments = plan_refills(&policy, &snapshot, &candidates).assignments;
 
     let burn_mode = candidates.iter().any(|c| snapshot.burn_mode_providers.contains(&c.provider));
@@ -616,6 +618,7 @@ pub(crate) fn tick(
     let mut current = active;
     let mut launched = 0;
     let dispatch_status = match (automatic, sessions, active, planned) {
+        _ if stopped => crate::estop::BLOCKED,
         (false, _, _, _) => "advisory",
         (_, _, _, None) => "occupancy_unavailable",
         (_, None, _, _) => "executor_unavailable",
@@ -767,8 +770,19 @@ pub(crate) fn tick(
     } else {
         (snapshot, candidates)
     };
-    let burn_active = automatic
-        && (routes.burn_queued || candidates.iter().any(|c| snapshot.burn_mode_providers.contains(&c.provider)));
+    // A stop can also be observed during a claim or the post-claim refresh.
+    let estop_blocked = dispatch_status == crate::estop::BLOCKED || crate::estop::active(dir);
+    let (dispatch_status, candidates, planned) = if estop_blocked {
+        (crate::estop::BLOCKED, Vec::new(), Some(0))
+    } else {
+        (dispatch_status, candidates, planned)
+    };
+    let burn_active = !estop_blocked
+        && automatic
+        && (routes.burn_queued
+            || candidates
+                .iter()
+                .any(|c| snapshot.burn_mode_providers.contains(&c.provider)));
     let final_scaling = crate::engine_limits_gate::refill_capacity_details(
         &t, &policy, burn_active, snapshot.current_ram_pct, snapshot.current_cpu_pct,
     );

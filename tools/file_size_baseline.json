@@ -516,12 +516,6 @@
       "lineage_id": "rust/crates/fw-daemon/src/gemini.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/hook_timers.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 2397,
-      "lineage_id": "rust/crates/fw-daemon/src/hook_timers.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-daemon/src/html_render_safety.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1212,
@@ -622,12 +616,6 @@
       "advisory_until": "2027-03-31",
       "initial_lines": 809,
       "lineage_id": "rust/crates/fw-daemon/src/slot_refill_publisher.rs",
-      "mode": "advisory"
-    },
-    "rust/crates/fw-daemon/src/sse.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 2769,
-      "lineage_id": "rust/crates/fw-daemon/src/sse.rs",
       "mode": "advisory"
     },
     "rust/crates/fw-daemon/src/standalone_cutover_route.rs": {
@@ -819,6 +807,7 @@
     "rust/crates/fw-daemon/src/dynamic_rag.rs": "rust/crates/fw-daemon/src/dynamic_rag.rs",
     "rust/crates/fw-daemon/src/harness_api.rs": "rust/crates/fw-daemon/src/harness_api.rs",
     "rust/crates/fw-daemon/src/harness_api/tests.rs": "rust/crates/fw-daemon/src/harness_api/tests.rs",
+    "rust/crates/fw-daemon/src/hook_timers.rs": "rust/crates/fw-daemon/src/hook_timers.rs",
     "rust/crates/fw-daemon/src/live_routes.rs": "rust/crates/fw-daemon/src/live_routes.rs",
     "rust/crates/fw-daemon/src/model_catalog_routes.rs": "rust/crates/fw-daemon/src/model_catalog_routes.rs",
     "rust/crates/fw-daemon/src/modular_choices.rs": "rust/crates/fw-daemon/src/modular_choices.rs",
@@ -827,6 +816,7 @@
     "rust/crates/fw-daemon/src/runner.rs": "rust/crates/fw-daemon/src/runner.rs",
     "rust/crates/fw-daemon/src/runtime.rs": "rust/crates/fw-daemon/src/runtime.rs",
     "rust/crates/fw-daemon/src/schedules.rs": "rust/crates/fw-daemon/src/schedules.rs",
+    "rust/crates/fw-daemon/src/sse.rs": "rust/crates/fw-daemon/src/sse.rs",
     "rust/crates/fw-daemon/src/subprocess_runner.rs": "rust/crates/fw-daemon/src/subprocess_runner.rs",
     "rust/crates/fw-daemon/src/threads.rs": "rust/crates/fw-daemon/src/threads.rs",
     "rust/crates/fw-daemon/src/toggles.rs": "rust/crates/fw-daemon/src/toggles.rs",

@@ -1,0 +1,297 @@
+use super::*;
+
+/// A validated daemon status snapshot retained for display during recovery.
+#[derive(Debug)]
+pub struct RecoveredStatus {
+    pub snapshot: Value,
+    pub stale: bool,
+    updated_at: DateTime<FixedOffset>,
+}
+
+/// Consumer-side state for a decoded SSE stream and its status fallback.
+///
+/// The caller dispatches the requested GET using the stream's bearer token and
+/// reports its completion once, including transport failure or cancellation.
+#[derive(Debug, Default)]
+pub struct SseStatusRecovery {
+    reading: Option<RecoveredStatus>,
+    fetch_pending: bool,
+    refetch_untimestamped: bool,
+    pending_marker_at: Option<DateTime<FixedOffset>>,
+}
+
+impl SseStatusRecovery {
+    pub fn reading(&self) -> Option<&RecoveredStatus> {
+        self.reading.as_ref()
+    }
+
+    /// Returns the path for an authenticated unconditional GET when a new fetch is needed.
+    pub fn on_event(&mut self, event: LiveEvent) -> Option<&'static str> {
+        let LiveEvent::LocalReadingUpdated {
+            snapshot,
+            updated_at,
+        } = event
+        else {
+            return None;
+        };
+
+        if is_truncated_status(&snapshot) {
+            if let Some(marker_at) = Self::parse_timestamp(&snapshot, updated_at.as_deref()) {
+                self.pending_marker_at = Some(
+                    self.pending_marker_at
+                        .map_or(marker_at, |t| t.max(marker_at)),
+                );
+            } else if self.fetch_pending {
+                // ESTOP transitions have no telemetry timestamp to compare against the GET.
+                self.refetch_untimestamped = true;
+            }
+            if self.fetch_pending {
+                return None;
+            }
+            self.fetch_pending = true;
+            return Some("/v1/status");
+        }
+
+        if let Some(reading) = Self::validate(snapshot, updated_at.as_deref()) {
+            self.apply(reading);
+        }
+        None
+    }
+
+    /// Completes the pending unconditional GET. Pass `None` on transport failure.
+    ///
+    /// Refetch when behind a marker or an untimestamped change overlapped the GET.
+    pub fn finish_fetch(&mut self, response: Option<&Response>) -> Option<&'static str> {
+        if !std::mem::take(&mut self.fetch_pending) {
+            return None;
+        }
+        let pending_marker_at = self.pending_marker_at.take();
+        let fetched = response
+            .filter(|response| response.status == 200)
+            .and_then(|response| serde_json::from_slice::<Value>(&response.body).ok())
+            .filter(|body| body["schema_version"].as_u64() == Some(u64::from(http::SCHEMA_VERSION)))
+            .and_then(|mut body| {
+                let mut reading = Self::validate(body["status"].take(), None)?;
+                if let Some(estop) = body.get_mut("estop") {
+                    reading.snapshot["estop"] = estop.take();
+                }
+                Some(reading)
+            });
+
+        let failed = fetched.is_none();
+        if let Some(reading) = fetched {
+            self.apply(reading);
+        }
+        let refetch = std::mem::take(&mut self.refetch_untimestamped);
+        if !failed || refetch {
+            self.pending_marker_at = pending_marker_at
+                .filter(|marker| self.reading.as_ref().is_none_or(|r| r.updated_at < *marker));
+        }
+        self.fetch_pending = refetch || self.pending_marker_at.is_some();
+        if let Some(reading) = &mut self.reading {
+            reading.stale = failed || self.fetch_pending;
+        }
+        self.fetch_pending.then_some("/v1/status")
+    }
+
+    pub(super) fn parse_timestamp(
+        snapshot: &Value,
+        event_timestamp: Option<&str>,
+    ) -> Option<DateTime<FixedOffset>> {
+        let timestamp = snapshot["updated_at"].as_str().or(event_timestamp)?;
+        DateTime::parse_from_rfc3339(timestamp).ok()
+    }
+
+    fn validate(snapshot: Value, event_timestamp: Option<&str>) -> Option<RecoveredStatus> {
+        if !snapshot.is_object() || is_truncated_status(&snapshot) {
+            return None;
+        }
+        let updated_at = Self::parse_timestamp(&snapshot, event_timestamp)?;
+        Some(RecoveredStatus {
+            snapshot,
+            stale: false,
+            updated_at,
+        })
+    }
+
+    fn apply(&mut self, mut reading: RecoveredStatus) {
+        if let Some(current) = &mut self.reading {
+            // The sentinel changes independently of telemetry ordering.
+            if reading.updated_at < current.updated_at {
+                if let Some(estop) = reading.snapshot.get_mut("estop") {
+                    current.snapshot["estop"] = estop.take();
+                }
+                return;
+            }
+            if reading.snapshot.get("estop").is_none()
+                && let Some(estop) = current.snapshot.get_mut("estop")
+            {
+                reading.snapshot["estop"] = estop.take();
+            }
+        }
+        self.reading = Some(reading);
+    }
+}
+
+pub(super) fn is_truncated_status(snapshot: &Value) -> bool {
+    snapshot["truncated"].as_bool() == Some(true)
+}
+
+#[cfg(test)]
+mod status_recovery_tests {
+    use super::*;
+    use serde_json::json;
+
+    const FIRST: &str = "2026-12-07T06:30:00-08:00";
+    const SECOND: &str = "2026-12-07T14:30:01Z";
+    const THIRD: &str = "2026-12-07T14:30:01.500Z";
+
+    fn status(updated_at: &str, weekly_pct: u8) -> Value {
+        json!({"updated_at": updated_at, "weekly_pct": weekly_pct})
+    }
+
+    fn inline(snapshot: Value) -> LiveEvent {
+        LiveEvent::LocalReadingUpdated {
+            updated_at: snapshot["updated_at"].as_str().map(str::to_owned),
+            snapshot,
+        }
+    }
+
+    fn response(snapshot: &Value) -> Response {
+        Response {
+            status: 200,
+            headers: Vec::new(),
+            body: serde_json::to_vec(&json!({
+                "schema_version": http::SCHEMA_VERSION,
+                "status": snapshot,
+            }))
+            .unwrap(),
+        }
+    }
+
+    fn estop_marker() -> LiveEvent {
+        inline(json!({"truncated": true, "reason": "estop_changed"}))
+    }
+
+    fn estop_response(active: bool) -> Response {
+        let mut response = response(&status(FIRST, 11));
+        let mut body: Value = serde_json::from_slice(&response.body).unwrap();
+        body["estop"] = json!({"active": active});
+        response.body = serde_json::to_vec(&body).unwrap();
+        response
+    }
+
+    #[test]
+    fn estop_survives_newer_inline_telemetry() {
+        let mut recovery = SseStatusRecovery::default();
+        assert_eq!(recovery.on_event(estop_marker()), Some("/v1/status"));
+        recovery.on_event(inline(status(SECOND, 12)));
+        assert_eq!(recovery.finish_fetch(Some(&estop_response(true))), None);
+        assert_eq!(recovery.reading().unwrap().snapshot["weekly_pct"], 12);
+        recovery.on_event(inline(status(THIRD, 13)));
+        assert_eq!(
+            recovery.reading().unwrap().snapshot["estop"]["active"],
+            true
+        );
+    }
+
+    #[test]
+    fn estop_overlapping_changes_request_one_followup_even_on_failure() {
+        for first in [Some(estop_response(true)), None] {
+            let mut recovery = SseStatusRecovery::default();
+            recovery.on_event(inline(status(FIRST, 11)));
+            assert_eq!(recovery.on_event(estop_marker()), Some("/v1/status"));
+            assert_eq!(recovery.on_event(estop_marker()), None);
+            assert_eq!(recovery.finish_fetch(first.as_ref()), Some("/v1/status"));
+            let prior = recovery.reading().unwrap();
+            assert!(prior.stale);
+            if first.is_some() {
+                assert_eq!(prior.snapshot["estop"]["active"], true);
+            }
+            assert_eq!(recovery.finish_fetch(Some(&estop_response(false))), None);
+            let latest = recovery.reading().unwrap();
+            assert!(!latest.stale);
+            assert_eq!(latest.snapshot["estop"]["active"], false);
+        }
+    }
+
+    fn oversized_status_at(updated_at: &str, weekly_pct: u8) -> (Value, LiveEvent) {
+        let mut full = status(updated_at, weekly_pct);
+        full["details"] = json!("a".repeat(MAX_EVENT_PAYLOAD_BYTES));
+        let marker = EventBus::new().publish(inline(full.clone()));
+        (full, marker.event)
+    }
+
+    fn oversized_status() -> (Value, LiveEvent) {
+        oversized_status_at(SECOND, 12)
+    }
+
+    #[test]
+    fn ten_markers_share_one_fetch_and_never_replace_visible_status() {
+        let mut recovery = SseStatusRecovery::default();
+        let previous = status(FIRST, 11);
+        recovery.on_event(inline(previous.clone()));
+        let (full, marker) = oversized_status();
+        assert_eq!(recovery.on_event(marker.clone()), Some("/v1/status"));
+        for _ in 0..10 {
+            assert_eq!(recovery.on_event(marker.clone()), None);
+            assert_eq!(recovery.reading().unwrap().snapshot, previous);
+        }
+        recovery.finish_fetch(Some(&response(&full)));
+        let reading = recovery.reading().unwrap();
+        assert_eq!(reading.snapshot, full);
+        assert!(!reading.stale);
+    }
+
+    #[test]
+    fn newer_inline_status_survives_late_fetch() {
+        let mut recovery = SseStatusRecovery::default();
+        let (full, marker) = oversized_status();
+        assert_eq!(recovery.on_event(marker), Some("/v1/status"));
+        let newer = status(THIRD, 13);
+        recovery.on_event(inline(newer.clone()));
+        recovery.finish_fetch(Some(&response(&full)));
+        assert_eq!(recovery.reading().unwrap().snapshot, newer);
+        assert!(!recovery.reading().unwrap().stale);
+    }
+
+    #[test]
+    fn newer_marker_during_inflight_fetch_marks_stale_and_requests_refetch() {
+        let mut recovery = SseStatusRecovery::default();
+        let (snap_a, marker_a) = oversized_status_at(SECOND, 12);
+        let (snap_b, marker_b) = oversized_status_at(THIRD, 14);
+
+        assert_eq!(recovery.on_event(marker_a), Some("/v1/status"));
+        assert_eq!(recovery.on_event(marker_b), None);
+
+        assert_eq!(
+            recovery.finish_fetch(Some(&response(&snap_a))),
+            Some("/v1/status")
+        );
+        let reading = recovery.reading().unwrap();
+        assert_eq!(reading.snapshot, snap_a);
+        assert!(reading.stale);
+
+        assert_eq!(recovery.finish_fetch(Some(&response(&snap_b))), None);
+        let reading = recovery.reading().unwrap();
+        assert_eq!(reading.snapshot, snap_b);
+        assert!(!reading.stale);
+    }
+
+    #[test]
+    fn failed_fetch_retains_status_and_allows_retry() {
+        let mut recovery = SseStatusRecovery::default();
+        let prior = status(FIRST, 11);
+        recovery.on_event(inline(prior.clone()));
+        let (full, marker) = oversized_status();
+        assert_eq!(recovery.on_event(marker.clone()), Some("/v1/status"));
+        recovery.finish_fetch(None);
+        let reading = recovery.reading().unwrap();
+        assert_eq!(reading.snapshot, prior);
+        assert!(reading.stale);
+        assert_eq!(recovery.on_event(marker), Some("/v1/status"));
+        recovery.finish_fetch(Some(&response(&full)));
+        assert_eq!(recovery.reading().unwrap().snapshot, full);
+        assert!(!recovery.reading().unwrap().stale);
+    }
+}

@@ -586,7 +586,23 @@ pub use hooks_toggle::*;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::http::{BearerToken, LoopbackServer, route_with_web_host};
+    use crate::http::{BearerToken, LoopbackServer};
+
+    // Give standalone prompt fixtures a state directory without overriding a
+    // test's real prompt store or routing toggles.
+    fn route_with_web_host(
+        raw: &[u8], snap: &Snapshot, host: &WebHostConfig, token: Option<&BearerToken>, now: DateTime<Utc>,
+    ) -> Response {
+        if raw.starts_with(b"POST ") && host.core_dir.is_none()
+            && host.prompt_threads.is_none() && host.task_routing_toggles.is_none()
+        {
+            let dir = crate::storage::tests::TempDir::new("web-host");
+            let mut configured = host.clone();
+            configured.core_dir = Some(dir.path().to_owned());
+            return crate::http::route_with_web_host(raw, snap, &configured, token, now);
+        }
+        crate::http::route_with_web_host(raw, snap, host, token, now)
+    }
     use chrono::TimeZone;
     use std::{
         fs,
@@ -2387,6 +2403,7 @@ pub(crate) mod tests {
 
         let server = LoopbackServer::bind(0, Some(token))
             .unwrap()
+            .with_toggle_store(ToggleStore::new(&dir))
             .with_web_ui_index_path(index_path)
             .with_prompt_executor(executor)
             .with_thread_output_reader(reader);
@@ -3123,6 +3140,7 @@ pub(crate) mod tests {
 
         let server = LoopbackServer::bind(0, Some(token))
             .unwrap()
+            .with_toggle_store(ToggleStore::new(&dir))
             .with_prompt_executor(exec)
             .with_uploads_dir(dir.clone());
 
@@ -3173,6 +3191,7 @@ pub(crate) mod tests {
         let exec = Arc::new(HarnessPromptExecutor::unavailable().with_cli_runner(cli.clone()));
         let server = LoopbackServer::bind(0, Some(token))
             .unwrap()
+            .with_toggle_store(ToggleStore::new(&dir))
             .with_prompt_executor(exec)
             .with_uploads_dir(dir.clone());
         let (status, providers) = (json!({}), json!({}));
@@ -3476,6 +3495,7 @@ pub(crate) mod tests {
 
         let server = LoopbackServer::bind(0, Some(token))
             .unwrap()
+            .with_toggle_store(ToggleStore::new(&dir))
             .with_prompt_executor(exec)
             .with_uploads_dir(dir.clone());
 
