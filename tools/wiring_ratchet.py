@@ -100,18 +100,18 @@ def check_base_debt(baseline):
         check_shrink_only(baseline, previous)
 
 
-def check_shrink_only(baseline, previous):
+def check_shrink_only(baseline, previous, *, label="docs/feature_wiring_debt.json"):
     for surface, groups in baseline.items():
         for status, names in groups.items():
             added = set(names) - set(previous.get(surface, {}).get(status, []))
             if added:
                 raise ValueError(
-                    "Remove additions to docs/feature_wiring_debt.json: "
+                    f"Remove additions to {label}: "
                     f"{surface} / {status} / {sorted(added)}"
                 )
 
 
-def check_wiring(matrix, baseline):
+def check_wiring(matrix, baseline, *, label="docs/feature_wiring_debt.json"):
     """Require the exact current inventory, including removals."""
     errors = []
     current = wiring_debt(matrix)
@@ -135,6 +135,6 @@ def check_wiring(matrix, baseline):
             for name in sorted(set(names) - set(current.get(surface, {}).get(status, [])))
         ]
         raise ValueError(
-            "Remove cleared entries from docs/feature_wiring_debt.json "
+            f"Remove cleared entries from {label} "
             "and keep lists sorted and unique:\n" + "\n".join(cleared)
         )

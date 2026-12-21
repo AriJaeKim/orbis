@@ -5,19 +5,16 @@ import json
 from pathlib import Path
 import re
 
-from tools import catalog_wiring
+from tools import catalog_wiring, feature_reality_callers, generate_architecture_map as atlas
+from tools import internal_module_callers
 from tools.daemon_routes import ROUTE, code, rust
-from tools import feature_reality_callers
-from tools import generate_architecture_map as atlas
 from tools.tauri_calls import invocations
 from tools.settings_bindings import has_binding, script_controls
-from tools.wiring_ratchet import (
-    DEBT_BASELINE,
-    check_base_debt,
-    check_shrink_only,
-    check_wiring,
-    wiring_debt,
-)
+from tools.wiring_ratchet import DEBT_BASELINE, check_base_debt, check_shrink_only, check_wiring, wiring_debt
+INTERNAL_DEBT_BASELINE = internal_module_callers.DEBT_BASELINE
+internal_modules = internal_module_callers.classify
+check_internal_wiring = internal_module_callers.check_internal_wiring
+check_internal_base_debt = internal_module_callers.check_base_debt
 
 ROOT, CRATES = atlas.ROOT, atlas.CRATES
 DAEMON = CRATES / "fw-daemon/src"
