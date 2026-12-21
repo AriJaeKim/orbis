@@ -4,6 +4,8 @@ pub mod contract;
 pub mod daemon_client;
 pub mod daemon_state;
 pub mod license_diag;
+pub mod lifecycle_ipc;
+pub mod mailbox_ipc;
 pub mod panel_ipc;
 pub mod providers;
 pub mod release_ipc;
@@ -452,7 +454,7 @@ async fn get_daemon_live_view() -> Result<daemon_client::DaemonLiveView, ShellEr
     blocking(daemon_client::live_view).await
 }
 
-async fn blocking_daemon<T: Send + 'static>(
+pub(crate) async fn blocking_daemon<T: Send + 'static>(
     work: impl FnOnce(&daemon_client::LocalApi) -> Result<T, daemon_client::DaemonClientError> + Send + 'static,
 ) -> Result<T, daemon_client::DaemonClientError> {
     tauri::async_runtime::spawn_blocking(move || daemon_client::with_local_api(work))
@@ -752,7 +754,19 @@ pub fn run() {
             release_ipc::get_token_economics,
             release_ipc::get_orbis_snapshot,
             updates::get_update_status,
-            updates::check_update_manifest
+            updates::check_update_manifest,
+            lifecycle_ipc::daemon_get_thread_profile,
+            lifecycle_ipc::daemon_patch_thread_profile,
+            lifecycle_ipc::daemon_get_thread_health,
+            lifecycle_ipc::daemon_get_thread_bookmark,
+            lifecycle_ipc::daemon_save_thread_bookmark,
+            lifecycle_ipc::daemon_clear_thread,
+            lifecycle_ipc::daemon_restore_thread_bookmark,
+            lifecycle_ipc::daemon_evaluate_thread_lifecycle,
+            mailbox_ipc::daemon_list_messages,
+            mailbox_ipc::daemon_send_message,
+            mailbox_ipc::daemon_ack_message,
+            mailbox_ipc::daemon_list_t3_threads
         ])
         .run(tauri::generate_context!())
         .expect("the Fleet Watch window could not start");
