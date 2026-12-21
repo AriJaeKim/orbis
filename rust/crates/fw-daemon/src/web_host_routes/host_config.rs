@@ -105,7 +105,7 @@ impl WebHostConfig {
         let mut held = self.held_prompts.as_ref()?.lock().ok()?;
         let mut picked = None;
         for (id, prompt) in held.iter() {
-            if prompt.in_flight
+            if prompt.in_flight_gen.is_some()
                 || self.is_thread_prompt_active(id)
                 || !matches!(
                     limit_recovery_command(&prompt.candidate, true, now.timestamp_millis(), false),
@@ -130,21 +130,21 @@ impl WebHostConfig {
         }
         let (id, lock) = picked?;
         let prompt = held.get_mut(&id)?;
-        prompt.in_flight = true;
-        let mut taken = prompt.clone();
-        taken.in_flight = false;
-        Some((taken, lock))
+        let generation = held_prompt::next_held_gen();
+        prompt.in_flight_gen = Some(generation);
+        Some((prompt.clone(), lock))
     }
 
     pub(crate) fn restore_held_prompt(&self, mut prompt: HeldPrompt) {
-        prompt.in_flight = false;
+        let generation = prompt.in_flight_gen.take();
         if let Some(held) = &self.held_prompts
             && let Ok(mut held) = held.lock()
         {
             let len = held.len();
             match held.entry(prompt.candidate.id.clone()) {
                 std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    if entry.get().in_flight {
+                    let current = entry.get().in_flight_gen;
+                    if current.is_some() && (generation.is_none() || current == generation) {
                         entry.insert(prompt);
                     }
                 }
@@ -156,10 +156,12 @@ impl WebHostConfig {
         }
     }
 
-    pub(crate) fn release_in_flight_held_prompt(&self, id: &str) {
+    pub(crate) fn release_in_flight_held_prompt(&self, id: &str, generation: u64) {
         if let Some(held) = &self.held_prompts
             && let Ok(mut held) = held.lock()
-            && held.get(id).is_some_and(|prompt| prompt.in_flight)
+            && held
+                .get(id)
+                .is_some_and(|prompt| prompt.in_flight_gen == Some(generation))
         {
             held.remove(id);
         }

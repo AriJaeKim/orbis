@@ -4,6 +4,12 @@ use super::*;
 
 pub(super) const MAX_HELD_PROMPTS: usize = 256;
 
+static NEXT_HELD_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(super) fn next_held_gen() -> u64 {
+    NEXT_HELD_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct HeldPrompt {
     pub(super) candidate: crate::usage_limit_recovery::LimitRecoveryCandidate,
@@ -13,17 +19,26 @@ pub(crate) struct HeldPrompt {
     pub(super) effort: Option<String>,
     pub(super) delegate_mode: Option<&'static str>,
     pub(super) max_agents: Option<String>,
-    pub(super) in_flight: bool,
+    pub(super) in_flight_gen: Option<u64>,
 }
 
 struct InFlightHeldGuard<'a> {
     config: &'a WebHostConfig,
     id: String,
+    generation: Option<u64>,
+}
+
+impl InFlightHeldGuard<'_> {
+    fn disarm(&mut self) {
+        self.generation = None;
+    }
 }
 
 impl Drop for InFlightHeldGuard<'_> {
     fn drop(&mut self) {
-        self.config.release_in_flight_held_prompt(&self.id);
+        if let Some(generation) = self.generation {
+            self.config.release_in_flight_held_prompt(&self.id, generation);
+        }
     }
 }
 
@@ -43,9 +58,10 @@ impl HeldPrompt {
         now: DateTime<Utc>,
         prompt_lock: Option<crate::storage::FileLock>,
     ) {
-        let _in_flight = InFlightHeldGuard {
+        let mut in_flight = InFlightHeldGuard {
             config,
             id: self.candidate.id.clone(),
+            generation: self.in_flight_gen,
         };
         let body = json!({
             "prompt": crate::usage_limit_recovery::RESUME_TEXT,
@@ -60,7 +76,6 @@ impl HeldPrompt {
             None, body.to_string().as_bytes(), snap, Some(config), None, None, None, None,
             now, Some(&self), prompt_lock, &mut turn,
         );
-        turn.finish(&response);
         if response.status == 409
             && serde_json::from_slice::<Value>(&response.body).is_ok_and(|v| {
                 matches!(
@@ -69,8 +84,11 @@ impl HeldPrompt {
                 )
             })
         {
+            in_flight.disarm();
             config.restore_held_prompt(self);
         }
+        drop(in_flight);
+        turn.finish(&response);
     }
 }
 
@@ -124,7 +142,7 @@ mod tests {
             effort: None,
             delegate_mode: None,
             max_agents: None,
-            in_flight: false,
+            in_flight_gen: None,
         }
     }
 
@@ -451,9 +469,10 @@ mod tests {
         // Dequeue reserves the slot while in flight so a 257th prompt cannot steal it.
         let (dequeued, prompt_lock) =
             cfg.take_due_prompt(&prod_store, &status, now).expect("due prompt dequeued");
+        let stale_gen = dequeued.in_flight_gen.expect("in_flight_gen assigned");
         let mut overflow = make_held(&thread, &msg.id, future_ms);
         overflow.candidate.id = "overflow-257".into();
-        cfg.restore_held_prompt(overflow);
+        cfg.restore_held_prompt(overflow.clone());
         assert!(!cfg.held_prompts.as_ref().unwrap().lock().unwrap().contains_key("overflow-257"));
 
         // Peer acquires restore lock; resume hits 409 and requeues into its reserved slot.
@@ -462,13 +481,28 @@ mod tests {
         {
             let map = cfg.held_prompts.as_ref().unwrap().lock().unwrap();
             assert_eq!(map.len(), MAX_HELD_PROMPTS);
-            assert!(!map.get(&thread.id).expect("original prompt preserved").in_flight);
+            assert!(map.get(&thread.id).expect("original prompt preserved").in_flight_gen.is_none());
         }
         drop(restore_lock);
 
-        // Once restore lock is released, prompt resumes and frees its slot.
+        // Once restore lock is released, worker B reserves a newer generation; a stale guard
+        // from worker A dropping now must not release worker B's reservation.
         let (retry, prompt_lock) =
             cfg.take_due_prompt(&prod_store, &status, now).expect("requeued prompt picked up");
+        assert_ne!(retry.in_flight_gen, Some(stale_gen));
+        let stale_guard = InFlightHeldGuard {
+            config: &cfg,
+            id: thread.id.clone(),
+            generation: Some(stale_gen),
+        };
+        drop(stale_guard);
+        cfg.restore_held_prompt(overflow);
+        {
+            let map = cfg.held_prompts.as_ref().unwrap().lock().unwrap();
+            assert_eq!(map.len(), MAX_HELD_PROMPTS);
+            assert!(!map.contains_key("overflow-257"));
+            assert_eq!(map.get(&thread.id).unwrap().in_flight_gen, retry.in_flight_gen);
+        }
         retry.resume_with_lock(&snap, &cfg, now, Some(prompt_lock));
         assert_eq!(cfg.held_prompts.as_ref().unwrap().lock().unwrap().len(), MAX_HELD_PROMPTS - 1);
         let _ = std::fs::remove_dir_all(&dir);
