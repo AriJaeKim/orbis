@@ -48,23 +48,6 @@ impl ThreadStore {
             || crate::wake_inbox::WakeInbox::pending_ml_for_thread(self.state_dir(), id)?)
     }
 
-    fn rollback_permission_ceiling_locked(
-        &self,
-        id: &str,
-        previous_ceiling: Option<&[u8]>,
-    ) -> Result<(), StoreError> {
-        #[cfg(test)]
-        if self.fail_ceiling_rollback {
-            return Err(io::Error::other("injected ceiling rollback failure").into());
-        }
-        let ceiling_path = self.permission_ceiling_path(id)?;
-        match previous_ceiling {
-            Some(bytes) => crate::storage::atomic(&ceiling_path, bytes, None)?,
-            None => crate::storage::remove_if_present(&ceiling_path)?,
-        }
-        Ok(())
-    }
-
     /// Atomically update organization metadata without rewriting the transcript.
     pub fn patch_thread(&self, id: &str, patch: ThreadPatch) -> Result<ThreadRecord, StoreError> {
         if patch.archived == Some(true) {
