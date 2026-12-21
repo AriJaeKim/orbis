@@ -87,6 +87,9 @@
     }
   });
   window.fwThreadMainModel = { show };
-  window.addEventListener("fw:active-thread-changed", () => show());
+  window.addEventListener("fw:active-thread-changed", event => {
+    const active = event?.detail?.threadKey ?? window.__fwActiveChatThreadId;
+    if (active !== (current?.id || current?.thread_id)) hide();
+  });
   show();
 })();

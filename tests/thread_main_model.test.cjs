@@ -133,7 +133,9 @@ test("same-thread history refresh preserves a pending save and applies its resul
   const save = ui.pick("gpt-6.3-astra");
   await Promise.resolve();
   const options = ui.select.options;
+  ui.window["fw:active-thread-changed"]({ detail: { threadKey: "links" } });
   ui.window.fwThreadMainModel.show({ ...ui.thread });
+  assert.equal(ui.field.hidden, false);
   assert.equal(ui.select.disabled, true);
   assert.equal(ui.select.options, options);
   assert.equal(ui.select.value, "gpt-6.3-astra");
@@ -145,4 +147,25 @@ test("same-thread history refresh preserves a pending save and applies its resul
   assert.equal(ui.select.disabled, false);
   assert.match(ui.select.options[0].text, /gpt-6.3-astra/);
   assert.equal(ui.status.textContent, "Saved");
+});
+
+test("switching away and back invalidates an in-flight PATCH", async () => {
+  let finish;
+  const ui = await editor(pair => new Promise(resolve => {
+    finish = () => resolve({ ok: true, json: async () => ({ thread: { id: "links", ...pair } }) });
+  }));
+  const save = ui.pick("gpt-6.3-astra");
+  await Promise.resolve();
+  ui.window.__fwActiveChatThreadId = "other";
+  ui.window["fw:active-thread-changed"]({ detail: { threadKey: "other" } });
+  assert.equal(ui.field.hidden, true);
+  assert.equal(ui.select.disabled, false);
+  ui.window.__fwActiveChatThreadId = "links";
+  ui.window["fw:active-thread-changed"]({ detail: { threadKey: "links" } });
+  ui.window.fwThreadMainModel.show({ ...ui.thread });
+  finish();
+  await save;
+  assert.equal(ui.thread.model, "gemini-helium");
+  assert.equal(ui.targets.length, 0);
+  assert.equal(ui.status.textContent, "");
 });
