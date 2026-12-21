@@ -1,7 +1,7 @@
 //! Synthetic command_regex replay. Compile each pattern once with the native hook engine.
-//! A non-shell tool isolates the requested regex from unrelated built-in shell guards.
+//! Shares the deobfuscated command-guard engine with `fw-hooks` (`guard_commands`).
 use super::*;
-use fw_hooks::guards::{self, COMMANDS};
+use fw_hooks::guards::{self, BuiltinPreviewVerdict, Failure, COMMANDS};
 
 const MAX_EXAMPLES: usize = 32;
 const MAX_COMMAND_CHARS: usize = 4096;
@@ -49,11 +49,13 @@ impl<'a> Rule<'a> {
             }
             let event = json!({"hook_event_name":"PreToolUse","tool_name":PREVIEW_TOOL,
                 "tool_input":{"command":example["command"]}});
-            let response = guards::evaluate(COMMANDS, &config, &event).ok()?;
-            if response != guards::ALLOW && response != hit {
-                return None;
-            }
-            matches.push(Some(response == hit));
+            let matched = match guards::evaluate(COMMANDS, &config, &event) {
+                Ok(response) if response == hit => true,
+                Ok(response) if response == guards::ALLOW => false,
+                Err(Failure::ParserBudgetExceeded) => false,
+                _ => return None,
+            };
+            matches.push(Some(matched));
         }
         Some(Self {
             id,
@@ -64,7 +66,12 @@ impl<'a> Rule<'a> {
 }
 
 // Highest severity wins. Preserve policy order for ties and replace a draft in place.
-fn decide<'a>(policy: &[&Rule<'a>], index: usize) -> (&'a str, Option<&'a str>) {
+// Built-in deobfuscated shell guards apply to `bash` examples at the same severity tiers.
+fn decide<'a>(
+    policy: &[&Rule<'a>],
+    index: usize,
+    builtin: Option<BuiltinPreviewVerdict>,
+) -> (&'a str, Option<&'a str>) {
     for action in ACTIONS {
         for rule in policy {
             if rule.action != action {
@@ -73,6 +80,11 @@ fn decide<'a>(policy: &[&Rule<'a>], index: usize) -> (&'a str, Option<&'a str>) 
             if rule.matches[index] == Some(true) {
                 return (rule.action, Some(rule.id));
             }
+        }
+        if let Some(verdict) = builtin
+            && verdict.decision == action
+        {
+            return (verdict.decision, Some(verdict.rule_id));
         }
     }
     ("allow", None)
@@ -128,8 +140,15 @@ pub(in crate::web_host_routes) fn preview(body: &Value) -> Option<Response> {
     }
     let mut results = Vec::with_capacity(examples.len());
     for (i, e) in examples.iter().enumerate() {
-        let (before, old_id) = decide(&current, i);
-        let (after, new_id) = decide(&proposed, i);
+        let builtin = if e["tool"] == "bash" {
+            e["command"]
+                .as_str()
+                .and_then(guards::preview_builtin_command)
+        } else {
+            None
+        };
+        let (before, old_id) = decide(&current, i, builtin);
+        let (after, new_id) = decide(&proposed, i, builtin);
         results.push(json!({
             "exampleId":e["id"],"label":e["label"],"tool":e["tool"],"command":e["command"],
             "currentDecision":before,"currentRuleId":old_id,"draftDecision":after,

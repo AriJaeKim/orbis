@@ -1,0 +1,339 @@
+//! ANSI-C (`$'...'`) quote decoding and PowerShell Base64 UTF-16LE decoding.
+//!
+//! Portions derived from NousResearch/hermes-agent
+//! (https://github.com/NousResearch/hermes-agent) under the MIT License:
+//! `approval/detection/ansi_c.py`.
+#![forbid(unsafe_code)]
+
+use super::deobfuscate::{ScanBudget, MAX_SUBSTITUTION_DEPTH};
+use super::Failure;
+
+/// Whether `#` at `index` starts a shell comment (must begin a word and not follow an odd
+/// number of backslashes).
+pub(super) fn is_shell_comment_start(command: &str, index: usize) -> bool {
+    let bytes = command.as_bytes();
+    if bytes.get(index) != Some(&b'#') {
+        return false;
+    }
+    if index == 0 {
+        return true;
+    }
+    let prev = bytes[index - 1];
+    if !(prev.is_ascii_whitespace()
+        || matches!(prev, b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'))
+    {
+        return false;
+    }
+    let backslashes = bytes[..index - 1]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count();
+    backslashes % 2 == 0
+}
+
+fn skip_continuations(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        if i + 1 < bytes.len() && bytes[i] == b'\\' && bytes[i + 1] == b'\n' {
+            i += 2;
+        } else if i + 2 < bytes.len()
+            && bytes[i] == b'\\'
+            && bytes[i + 1] == b'\r'
+            && bytes[i + 2] == b'\n'
+        {
+            i += 3;
+        } else {
+            return i;
+        }
+    }
+}
+
+fn decode_ansi_c_body(body: &str, budget: &mut ScanBudget) -> Result<String, Failure> {
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        budget.spend(1)?;
+        if bytes[i] != b'\\' || i + 1 >= bytes.len() {
+            let ch = body[i..].chars().next().unwrap();
+            if ch == '\0' {
+                break;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let esc_start = i;
+        i += 1;
+        let next = bytes[i];
+        match next {
+            b'x' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && i - start < 2 && bytes[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+                if i > start {
+                    if let Ok(code) = u32::from_str_radix(&body[start..i], 16) {
+                        if code == 0 {
+                            break;
+                        }
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                            continue;
+                        }
+                    }
+                }
+                out.push_str(&body[esc_start..i]);
+            }
+            b'u' | b'U' => {
+                let max_digits = if next == b'u' { 4 } else { 8 };
+                i += 1;
+                let start = i;
+                while i < bytes.len() && i - start < max_digits && bytes[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+                if i > start {
+                    if let Ok(code) = u32::from_str_radix(&body[start..i], 16) {
+                        if code == 0 {
+                            break;
+                        }
+                        if code <= 0x10ffff && !(0xd800..=0xdfff).contains(&code) {
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                out.push_str(&body[esc_start..i]);
+            }
+            b'0'..=b'7' => {
+                let start = i;
+                while i < bytes.len() && i - start < 3 && (b'0'..=b'7').contains(&bytes[i]) {
+                    i += 1;
+                }
+                let code = u32::from_str_radix(&body[start..i], 8).unwrap_or(0) & 0xff;
+                if code == 0 {
+                    break;
+                }
+                if let Some(ch) = char::from_u32(code) {
+                    out.push(ch);
+                }
+            }
+            b'c' if i + 1 < bytes.len() => {
+                let ctrl_ch = body[i + 1..].chars().next().unwrap();
+                i += 1 + ctrl_ch.len_utf8();
+                let code = u32::from(ctrl_ch) & 0x1f;
+                if code == 0 {
+                    break;
+                }
+                if let Some(ch) = char::from_u32(code) {
+                    out.push(ch);
+                }
+            }
+            b'a' | b'b' | b'e' | b'E' | b'f' | b'n' | b'r' | b't' | b'v' | b'\\' | b'\''
+            | b'"' | b'?' => {
+                out.push(match next {
+                    b'a' => '\x07',
+                    b'b' => '\x08',
+                    b'e' | b'E' => '\x1b',
+                    b'f' => '\x0c',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    b'v' => '\x0b',
+                    other => other as char,
+                });
+                i += 1;
+            }
+            _ => {
+                let ch = body[i..].chars().next().unwrap();
+                out.push('\\');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    budget.spend_expansion(out.len())?;
+    Ok(out)
+}
+
+fn find_ansi_c_span_end(command: &str, quote_pos: usize) -> Option<usize> {
+    let bytes = command.as_bytes();
+    let mut i = quote_pos + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            return Some(i + 1);
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = command[i + 1..].chars().next().unwrap();
+            i += 1 + next.len_utf8();
+        } else {
+            let ch = command[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuoteCtx {
+    Unquoted,
+    Double,
+    SubstParen(usize),
+    SubstBacktick,
+}
+
+/// Rewrite shell-recognized ANSI-C `$'...'` spans into plain single-quoted decoded literals
+/// (and drop the `$` of `$"..."`). Non-executing and strictly budgeted.
+pub(super) fn expand_ansi_c_quotes(command: &str, budget: &mut ScanBudget) -> Result<String, Failure> {
+    if !command.contains('$') {
+        return Ok(command.to_owned());
+    }
+    let bytes = command.as_bytes();
+    let mut out = String::with_capacity(command.len());
+    let mut stack = vec![QuoteCtx::Unquoted];
+    let mut i = 0;
+    while i < bytes.len() {
+        budget.spend(1)?;
+        if stack.len() > MAX_SUBSTITUTION_DEPTH + 4 {
+            return Err(Failure::ParserBudgetExceeded);
+        }
+        let after_cont = skip_continuations(bytes, i);
+        if after_cont != i {
+            i = after_cont;
+            continue;
+        }
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next = command[i + 1..].chars().next().unwrap();
+            let end = i + 1 + next.len_utf8();
+            out.push_str(&command[i..end]);
+            i = end;
+            continue;
+        }
+        let after_dollar = if b == b'$' {
+            skip_continuations(bytes, i + 1)
+        } else {
+            i + 1
+        };
+        let following = bytes.get(after_dollar).copied();
+        if b == b'$' && following == Some(b'$') {
+            out.push_str("$$");
+            i = after_dollar + 1;
+            continue;
+        }
+        match *stack.last().unwrap() {
+            QuoteCtx::Double => {
+                if b == b'"' {
+                    stack.pop();
+                    out.push('"');
+                    i += 1;
+                } else if b == b'$' && following == Some(b'(') {
+                    stack.push(QuoteCtx::SubstParen(0));
+                    out.push_str("$(");
+                    i = after_dollar + 1;
+                } else if b == b'`' {
+                    stack.push(QuoteCtx::SubstBacktick);
+                    out.push('`');
+                    i += 1;
+                } else {
+                    let ch = command[i..].chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            _ => {
+                if b == b'$' && following == Some(b'\'') {
+                    if let Some(end) = find_ansi_c_span_end(command, after_dollar) {
+                        let decoded =
+                            decode_ansi_c_body(&command[after_dollar + 1..end - 1], budget)?;
+                        out.push('\'');
+                        for ch in decoded.chars() {
+                            if ch == '\'' {
+                                out.push_str("'\"'\"'");
+                            } else {
+                                out.push(ch);
+                            }
+                        }
+                        out.push('\'');
+                        i = end;
+                        continue;
+                    }
+                }
+                if b == b'$' && following == Some(b'"') {
+                    i = after_dollar;
+                    continue;
+                }
+                if b == b'\'' {
+                    let end = command[i + 1..]
+                        .find('\'')
+                        .map_or(bytes.len(), |rel| i + rel + 2);
+                    out.push_str(&command[i..end]);
+                    i = end;
+                    continue;
+                }
+                if b == b'#' && is_shell_comment_start(command, i) {
+                    let end = command[i..].find('\n').map_or(bytes.len(), |rel| i + rel);
+                    out.push_str(&command[i..end]);
+                    i = end;
+                    continue;
+                }
+                if b == b'"' {
+                    stack.push(QuoteCtx::Double);
+                } else if b == b'`' && *stack.last().unwrap() == QuoteCtx::SubstBacktick {
+                    stack.pop();
+                } else if b == b'(' {
+                    if let Some(QuoteCtx::SubstParen(depth)) = stack.last_mut() {
+                        *depth += 1;
+                    }
+                } else if b == b')' {
+                    if let Some(QuoteCtx::SubstParen(depth)) = stack.last_mut() {
+                        if *depth > 0 {
+                            *depth -= 1;
+                        } else {
+                            stack.pop();
+                        }
+                    }
+                }
+                let ch = command[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    budget.spend_expansion(out.len())?;
+    Ok(out)
+}
+
+/// Decode a PowerShell `-EncodedCommand` Base64 UTF-16LE payload.
+pub(super) fn decode_powershell_base64(arg: &str) -> Option<String> {
+    let mut bytes = Vec::new();
+    let mut bits = 0;
+    let mut buffer = 0u16;
+    for c in arg.trim_end_matches('=').bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u16::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((buffer >> bits) as u8);
+        }
+    }
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    if bits == 6 || pairs.is_empty() || !remainder.is_empty() {
+        return None;
+    }
+    let units = pairs.iter().copied().map(u16::from_le_bytes);
+    char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .ok()
+}

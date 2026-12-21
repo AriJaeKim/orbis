@@ -1,5 +1,6 @@
 //! Inspect literal command text without opening a repository or executing a shell.
-use super::{envelope, Checked, Failure::Invalid, ALLOW, BRANCHES};
+#![forbid(unsafe_code)]
+use super::{deobfuscate, envelope, unicode, Checked, Failure::Invalid, ALLOW, BRANCHES};
 use serde_json::Value;
 
 struct Guard<'a> {
@@ -247,39 +248,69 @@ fn mentions_git(text: &str) -> bool {
 }
 
 pub(super) fn evaluate(text: &str, opts: &Value) -> Checked<String> {
+    let invisible = unicode::has_invisible_or_bidi(text);
+    let deobf = deobfuscate::deobfuscated_variants(text)?;
+    let any_mentions_git = |s: &str| {
+        mentions_git(s) || (s.contains(['\'', '"']) && mentions_git(&s.replace(['\'', '"'], "")))
+    };
     if !text.contains('\0')
-        && !mentions_git(text)
-        && !(text.contains(['\'', '"']) && mentions_git(&text.replace(['\'', '"'], "")))
+        && !invisible
+        && !any_mentions_git(text)
+        && !deobf.iter().any(|v| any_mentions_git(v))
     {
         return Ok(ALLOW.into());
     }
-    let mut guard = Guard {
-        opts,
-        current: String::new(),
-        unqualified: false,
-    };
     let message = opts["message"].as_str().unwrap_or("");
+    let configured_action = opts["action"].as_str().ok_or(Invalid)?;
     if text.contains('\0') {
         for sep in ["", " "] {
-            if let (Ok(Some(rule)), Some("deny")) = (
+            let mut guard = Guard {
+                opts,
+                current: String::new(),
+                unqualified: false,
+            };
+            if let (Ok(Some(rule)), "deny") = (
                 guard.inspect(&text.replace('\0', sep), 0),
-                opts["action"].as_str(),
+                configured_action,
             ) {
                 return Ok(envelope(BRANCHES, "deny", rule, message));
             }
         }
         return Err(Invalid);
     }
-    if let Some(rule) = guard.inspect(text, 0)? {
+    let mut unqualified = false;
+    let mut saw_invalid = false;
+    for candidate in std::iter::once(text).chain(deobf.iter().map(String::as_str)) {
+        if !any_mentions_git(candidate) {
+            continue;
+        }
+        let mut guard = Guard {
+            opts,
+            current: String::new(),
+            unqualified: false,
+        };
+        match guard.inspect(candidate, 0) {
+            Ok(Some(rule)) => return Ok(envelope(BRANCHES, configured_action, rule, message)),
+            Ok(None) => unqualified |= guard.unqualified,
+            Err(super::Failure::ParserBudgetExceeded) => {
+                return Err(super::Failure::ParserBudgetExceeded);
+            }
+            Err(Invalid) => saw_invalid = true,
+        }
+    }
+    if saw_invalid {
+        return Err(Invalid);
+    }
+    if invisible {
         return Ok(envelope(
             BRANCHES,
-            opts["action"].as_str().ok_or(Invalid)?,
-            rule,
-            message,
+            "ask",
+            "invisible-control",
+            "Hidden Unicode control in shell input.",
         ));
     }
     let action = opts["unqualified_push"].as_str().ok_or(Invalid)?;
-    if guard.unqualified && action != "allow" {
+    if unqualified && action != "allow" {
         return Ok(envelope(BRANCHES, action, "unqualified-push", message));
     }
     Ok(ALLOW.into())
