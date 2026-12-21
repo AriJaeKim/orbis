@@ -2,7 +2,7 @@
 
 use super::{
     model::{
-        MAX_MESSAGE_CONTENT_BYTES, MAX_THREAD_FILE_BYTES, NewMessage, STORE_SCHEMA_VERSION,
+        MAX_MESSAGE_CONTENT_BYTES, MAX_THREAD_FILE_BYTES, NewMessage, NewThread, STORE_SCHEMA_VERSION,
         StoreError, StoredPermissionCeiling, StoredThread, StoredThreadBody, ThreadMessage,
         ThreadRecord,
     },
@@ -50,6 +50,7 @@ impl ThreadStore {
         let envelope = StoredThread {
             schema_version: STORE_SCHEMA_VERSION,
             thread: StoredThreadBody {
+                pending_title: thread.pending_title,
                 id: thread.id.clone(),
                 title: thread.title.clone(),
                 provider: thread.provider.clone(),
@@ -372,6 +373,7 @@ impl ThreadStore {
         } = stored;
         let thread = ThreadRecord {
             id: body.id,
+            pending_title: body.pending_title && preferences.title.is_none(),
             title: preferences.title.unwrap_or(body.title),
             provider: body.provider,
             model: body.model,
@@ -561,6 +563,48 @@ impl ThreadStore {
         )
     }
 
+    pub(crate) fn create_chat(
+        &self,
+        input: NewThread,
+        initial: Option<(&str, bool)>,
+        pending_title: bool,
+        now: DateTime<Utc>,
+    ) -> Result<ThreadRecord, StoreError> {
+        let Some((content, partial)) = initial else {
+            let _guard = self.thread_lock()?;
+            return self.create_chat_locked(input, None, Vec::new(), pending_title, now);
+        };
+        if content.is_empty() || content.len() > MAX_MESSAGE_CONTENT_BYTES {
+            return Err(StoreError::InvalidInput(
+                "message content must be 1..=131072 bytes".into(),
+            ));
+        }
+        let message = ThreadMessage {
+            id: generate_id("msg")?,
+            role: "user".to_owned(),
+            content: content.to_owned(),
+            created_at: now.to_rfc3339(),
+            finish_reason: None,
+            partial,
+            kind: None,
+            metadata: None,
+        };
+        let _guard = self.thread_lock()?;
+        self.create_chat_locked(input, None, vec![message], pending_title, now)
+    }
+
+    pub(super) fn resolve_placeholder(title: &mut String, message: &ThreadMessage) {
+        if message.role != "user" || !crate::text_generation_prompts::is_placeholder_thread_title(title) {
+            return;
+        }
+        let safe = crate::harness_api::redact_text(&message.content);
+        let line = safe.trim().lines().next().unwrap_or_default();
+        let bounded = crate::dynamic_rag::truncate_utf8_bytes(line, super::MAX_TITLE_LEN);
+        if let Ok(candidate) = super::validate_title(bounded) {
+            *title = candidate;
+        }
+    }
+
     pub(super) fn append_with_profile_locked(
         &self,
         thread_id: &str,
@@ -657,6 +701,10 @@ impl ThreadStore {
         }
         if paired && let Err(err) = crate::storage::remove_if_present(&pending) {
             eprintln!("warning: committed projection marker cleanup failed: {err}");
+        }
+        if thread.pending_title && message.role == "user" {
+            thread.pending_title = false;
+            Self::resolve_placeholder(&mut thread.title, &message);
         }
         thread.messages.push(message.clone());
         thread.messages.extend(following);

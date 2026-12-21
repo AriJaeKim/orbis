@@ -412,17 +412,27 @@ impl SessionService {
         initial_message: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, ServiceError> {
-        let Some(text) = initial_message.filter(|t| !t.trim().is_empty()) else {
-            return self.create_thread(input, now);
-        };
+        self.create_chat(input, initial_message, false, now)
+    }
+
+    pub(crate) fn create_chat(
+        &self,
+        input: NewThread,
+        initial_message: Option<&str>,
+        pending_title: bool,
+        now: DateTime<Utc>,
+    ) -> Result<ThreadRecord, ServiceError> {
         let input = redact_title(input);
-        let redacted = crate::harness_api::redact_text(text);
-        let bounded = crate::dynamic_rag::truncate_utf8_bytes(&redacted, MAX_MESSAGE_CONTENT_BYTES);
+        let redacted = initial_message.filter(|t| !t.trim().is_empty()).map(crate::harness_api::redact_text);
+        let initial = redacted.as_deref().map(|text| {
+            let bounded = crate::dynamic_rag::truncate_utf8_bytes(text, MAX_MESSAGE_CONTENT_BYTES);
+            (bounded, bounded.len() != text.len())
+        });
         let store = self
             .store
             .lock()
             .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
-        Ok(store.create_thread_with_user_message(input, bounded, bounded.len() != redacted.len(), now)?)
+        Ok(store.create_chat(input, initial, pending_title, now)?)
     }
 
     pub fn get_thread(&self, id: &str) -> Result<ThreadRecord, ServiceError> {
@@ -625,6 +635,58 @@ mod tests {
 
         let blank = svc.create_thread_with_initial_message(thread("thr_blank"), Some("   "), now).unwrap();
         assert!(blank.messages.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn omitted_titles_follow_the_first_user_message_only() {
+        let root = crate::storage::tests::temp_root("fw-service-placeholder");
+        let svc = SessionService::without_runner(ThreadStore::open(&root).unwrap());
+        let now = Utc::now();
+        let empty = |id| NewThread { title: "Orbis thread 1".into(), ..thread(id) };
+        let seeded = svc.create_chat(
+            empty("seed"), Some(&"\u{754c}".repeat(100)), true, now,
+        ).unwrap();
+        assert_eq!(seeded.title, "\u{754c}".repeat(85));
+        svc.create_chat(empty("later"), None, true, now).unwrap();
+        let svc = SessionService::without_runner(ThreadStore::open(&root).unwrap());
+        for content in ["First line\nmore", "Second"] {
+            svc.append_message("later", NewMessage {
+                id: None, role: "user".into(), content: content.into(),
+                finish_reason: None, partial: false,
+            }, now).unwrap();
+            assert_eq!(svc.get_thread("later").unwrap().title, "First line");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn caller_title_survives_first_user_message() {
+        let root = crate::storage::tests::temp_root("fw-service-explicit-title");
+        let svc = SessionService::without_runner(ThreadStore::open(&root).unwrap());
+        let input = NewThread { title: "Fix login thread 2".into(), ..thread("explicit") };
+        let record = svc.create_thread_with_initial_message(input, Some("First"), Utc::now()).unwrap();
+        assert_eq!(record.title, "Fix login thread 2");
+        assert_eq!(svc.get_thread("explicit").unwrap().title, record.title);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn patched_title_survives_first_user_message_and_reload() {
+        let root = crate::storage::tests::temp_root("fw-service-patched-title");
+        let svc = SessionService::without_runner(ThreadStore::open(&root).unwrap());
+        let input = NewThread { title: "Orbis thread 1".into(), ..thread("patched") };
+        svc.create_chat(input, None, true, Utc::now()).unwrap();
+        svc.patch_thread("patched", ThreadPatch {
+            title: Some("Review thread 3".into()), ..Default::default()
+        }).unwrap();
+        let (_, record) = svc.append_message("patched", NewMessage {
+            id: None, role: "user".into(), content: "First".into(),
+            finish_reason: None, partial: false,
+        }, Utc::now()).unwrap();
+        assert_eq!(record.title, "Review thread 3");
+        let store = ThreadStore::open(&root).unwrap();
+        assert_eq!(store.get_thread("patched").unwrap().title, record.title);
         let _ = std::fs::remove_dir_all(root);
     }
 
