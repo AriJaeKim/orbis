@@ -2,12 +2,59 @@
 
 use super::*;
 
+/// Browser sends include the local legacy UI. A worker can never inherit a pin.
+pub(super) fn interactive_browser(head: &Head<'_>, token: Option<&BearerToken>) -> bool {
+    head.fw_run_id.is_none() && token.is_some_and(|t| t.authorizes_cookie(head.cookie))
+}
+
 /// Only a signed-in browser session can originate automatic preferences.
 /// Private API tokens, legacy UI cookies and worker requests carry no such provenance.
 pub(super) fn user_input(head: &Head<'_>, token: Option<&BearerToken>) -> bool {
     head.fw_run_id.is_none() && head.authorization.is_none()
         && token.is_some_and(|t| matches!(t.browser, auth::Browser::Session(_))
             && t.authorizes_cookie(head.cookie))
+}
+
+#[test]
+fn recorded_ml_pin_requires_browser_cookie_without_worker_identity() {
+    use crate::web_host_routes::tests::StubPromptExecutor;
+    use sha2::{Digest, Sha256};
+    let mut token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
+    let cookie = token.legacy_browser_cookie();
+    let cookie_header = format!("Cookie: {}={cookie}\r\n", token.session_cookie());
+    for (provider, model) in [("codex", "gpt-6.2-sol"), ("agy", "gemini-helium")] {
+        let root = crate::storage::tests::TempDir::new("browser-ml");
+        let store = crate::threads::ThreadStore::open(root.path()).unwrap();
+        store.create_thread(crate::threads::NewThread {
+            id: Some("chat".into()), title: "Test".into(), provider: provider.into(),
+            model: model.into(), project_id: None,
+        }, Utc::now()).unwrap();
+        let svc = SessionService::without_runner(store);
+        let web = WebHostConfig::new().with_prompt_executor(
+            std::sync::Arc::new(StubPromptExecutor::new("ok")));
+        let snap = Snapshot { status: &json!({}), providers: &json!({
+            "codex":{"enabled":true}, "antigravity":{"enabled":true}
+        }) };
+        let body = json!({"thread_id":"chat","record_in_thread":true,"provider":provider,
+            "model":model,"prompt":"Review Qwen embeddings"}).to_string();
+        for (headers, browser) in [
+            ("Authorization: Bearer 0123456789abcdef0123456789abcdef\r\n".to_owned(), false),
+            (format!("{cookie_header}X-FW-Run-Id: worker\r\n"), false),
+            (cookie_header.clone(), true),
+        ] {
+            let raw = format!("POST /v1/prompt HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len());
+            let head = parse_head(raw.as_bytes()).unwrap();
+            assert_eq!(interactive_browser(&head, Some(&token)), browser);
+            let response = respond(Resource::WebPrompt, &head, &snap, Some(&web), Some(&svc),
+                Some(&token), None, None, None, None, None, None, None, Utc::now(), None, None).unwrap();
+            let value: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(response.status, if browser { 200 } else { 409 }, "{value}");
+            if !browser {
+                assert_eq!(value["error"]["code"], "ml_provider_excluded");
+            }
+        }
+        token.browser = auth::Browser::Session(Sha256::digest(cookie.as_bytes()).into());
+    }
 }
 
 pub(crate) struct PromptDelegation<'a> {
@@ -82,6 +129,7 @@ pub(super) fn respond(
                     .with_prompt_wake_inbox(sessions.wake_inbox())
             });
             if let Some(cfg) = web_with_threads.as_mut() {
+                cfg.interactive_browser = interactive_browser(head, token);
                 cfg.authenticated_user = user_input(head, token);
             }
             if token.is_some_and(|t| t.authorizes(head.authorization))

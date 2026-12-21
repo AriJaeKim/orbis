@@ -2,6 +2,15 @@
 
 use super::*;
 
+fn wake_retry(thread: &ThreadRecord, raw_prompt: &str) -> Option<ThreadMessage> {
+    thread.post_clear_messages().0.iter().rev()
+        .find(|m| matches!(m.role.as_str(), "user" | "assistant")
+            || (m.role == "system" && m.kind.as_deref() == Some("restart_continuation")))
+        .filter(|m| m.role == "user" && m.content == raw_prompt
+            && m.metadata.as_ref().is_some_and(|v| v["account_watch"] == true))
+        .cloned()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_prompt<'a>(
     admission: &prompt_thread_admission::ThreadAdmission<'_>,
@@ -55,7 +64,7 @@ pub(super) fn record_prompt<'a>(
                 .map_err(|(status, code)| error(status, code))?;
         }
         if let Some(policy) = explicit {
-            prompt_dispatch::check_explicit(policy, resolved)?;
+            prompt_dispatch::check_explicit(policy, resolved, turn.interactive_pin)?;
         }
         if let Some(journal) = config.and_then(|cfg| cfg.journal.as_ref()) {
             let generated = resolved.prompt_id.is_none().then(crate::storage::nonce).and_then(Result::ok);
@@ -88,7 +97,7 @@ pub(super) fn record_prompt<'a>(
                 .expect("recording requires an active thread prompt");
             let mut restore_reservation = None;
             let (message, cleared) =
-                active.record_run(raw_prompt, &image_ids, now, &mut turn.mutated, |store| {
+                active.record_run(turn.account_watch, raw_prompt, &image_ids, now, &mut turn.mutated, |store| {
                     let Ok(thread) = store.get_thread(id) else {
                         return Err(error(500, "thread_read_failed"));
                     };
@@ -106,6 +115,7 @@ pub(super) fn record_prompt<'a>(
                         raw_prompt,
                         frozen_bytes,
                         hinted,
+                        turn.interactive_pin && single_target,
                         &mut pending,
                         now,
                     ) {
@@ -116,6 +126,19 @@ pub(super) fn record_prompt<'a>(
                         Ok(None) => None,
                         Err(response) => return Err(response),
                     };
+                    // A changed batch or restart continuation needs its own message and run ID.
+                    let retry = if turn.account_watch && !matches!(pending, Some(crate::harness_api::Pending::Clear(_))) {
+                        wake_retry(&thread, raw_prompt)
+                    } else {
+                        None
+                    };
+                    if let Some(user) = &retry
+                        && let Some(i) = resolved.history.iter().rposition(|m| matches!(m.role, ChatRole::User | ChatRole::Assistant))
+                        && matches!(resolved.history[i].role, ChatRole::User)
+                        && resolved.history[i].content == user.content
+                    {
+                        resolved.history.remove(i);
+                    }
                     let generation = match &pending {
                         Some(crate::harness_api::Pending::Clear(plan)) => plan.at.to_rfc3339(),
                         _ => crate::frozen_context::generation(&thread),
@@ -170,7 +193,7 @@ pub(super) fn record_prompt<'a>(
                             *slot = deferred_receipt;
                         }
                     }
-                    Ok(pending)
+                    Ok((pending, retry))
                 })?;
             // A clear creates a new digest inside the audited write.
             if let Some(slot) = deferred {

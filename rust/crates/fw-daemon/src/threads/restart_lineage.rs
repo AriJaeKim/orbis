@@ -128,7 +128,6 @@ impl ThreadStore {
     }
 
     /// The recorded lineage of one thread, for callers outside this module.
-    #[cfg(test)]
     pub(crate) fn recorded_run(&self, thread_id: &str) -> Result<Option<LineageRecord>, StoreError> {
         validate_id(thread_id)?;
         let lineage = self.lineage()?;

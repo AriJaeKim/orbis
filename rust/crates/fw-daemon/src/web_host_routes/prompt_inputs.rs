@@ -433,7 +433,7 @@ pub(crate) fn respond_api_prompt_with_lock(
     now: DateTime<Utc>,
     prompt_lock: Option<crate::storage::FileLock>,
 ) -> Response {
-    let mut turn = PromptTurn::default();
+    let mut turn = PromptTurn { account_watch: true, ..Default::default() };
     let response = respond_api_prompt_inner(
         query,
         body,

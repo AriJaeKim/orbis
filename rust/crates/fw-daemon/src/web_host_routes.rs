@@ -432,6 +432,7 @@ pub struct WebHostConfig {
     active_thread_prompts: Arc<Mutex<BTreeMap<String, ThreadPromptState>>>,
     active_prompt_count: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) authenticated_user: bool,
+    pub(crate) interactive_browser: bool,
     scheduled_turn: bool,
     pub(crate) schedule_orchestrator: bool,
     pub(crate) schedule_auto: bool,

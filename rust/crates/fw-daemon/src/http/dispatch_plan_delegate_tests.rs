@@ -36,6 +36,9 @@ fn ml_isolation_dispatch_eval_and_delegates_exclude_claude_on_ml_prompt_or_path(
         task["model"] = json!("gpt-6.2-sol");
         task["parent_thread_id"] = json!("main-console");
         assert_eq!(code(&request("/v1/delegates", &task)), "ml_provider_excluded");
+        task["provider"] = json!("agy");
+        task["model"] = json!("gemini-helium");
+        assert_eq!(code(&request("/v1/delegates", &task)), "ml_provider_excluded");
     }
     for packet in [
         json!({"version":1,"task_id":"p","objective":"Review model-routing","constraints":{"isolation":"none"}}),

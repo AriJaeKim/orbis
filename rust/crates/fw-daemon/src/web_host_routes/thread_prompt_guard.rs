@@ -67,11 +67,12 @@ impl ActiveThreadPrompt<'_> {
     /// history, so a rejected interrupt or failed run write cannot leave an unsent turn.
     pub(super) fn record_run(
         &self,
+        account_watch: bool,
         raw_prompt: &str,
         image_ids: &[String],
         now: DateTime<Utc>,
         mutated: &mut bool,
-        prepare: impl FnOnce(&ThreadStore) -> Result<Option<crate::harness_api::Pending>, Response>,
+        prepare: impl FnOnce(&ThreadStore) -> Result<(Option<crate::harness_api::Pending>, Option<ThreadMessage>), Response>,
     ) -> Result<(ThreadMessage, Option<(String, u64)>), Response> {
         let mut active = self.config.active_thread_prompts.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -89,18 +90,38 @@ impl ActiveThreadPrompt<'_> {
         let store = store
             .lock()
             .map_err(|_| error(503, "threads_unavailable"))?;
-        let pending = prepare(&store)?;
-        let message_id = crate::threads::generate_id("msg")
-            .map_err(|_| error(500, "thread_user_message_save_failed"))?;
+        // Keep the prompt lock across the lineage check and run creation. A pending
+        // wake survives a crash halt and must not start a fresh restart budget.
+        if account_watch && store.recorded_run(&self.id)
+            .map_err(|_| error(500, "thread_run_read_failed"))?
+            .is_some_and(|record| record.halt_reason.as_deref() == Some("crash_loop_halted"))
+        {
+            return Err(error(409, "crash_loop_halted"));
+        }
+        let (pending, retry) = prepare(&store)?;
+        let message_id = match &retry {
+            Some(message) => message.id.clone(),
+            None => crate::threads::generate_id("msg")
+                .map_err(|_| error(500, "thread_user_message_save_failed"))?,
+        };
         store
             .begin_recorded_run(&self.id, message_id.clone(), now)
             .map_err(|_| error(500, "thread_run_save_failed"))?;
         *mutated = true;
         // An append failure leaves the guard responsible for settling this ID as failed.
         state.recorded = true;
+        if let Some(user) = retry {
+            let deferred = pending.map(|action| action.commit_with_user(&store, None))
+                .transpose()?.flatten();
+            return Ok((user, deferred));
+        }
         let mut message = prompt_inputs::prompt_message("user", raw_prompt);
         message.id = Some(message_id);
-        let metadata = (!image_ids.is_empty()).then(|| json!({ "upload_ids": image_ids }));
+        let metadata = if account_watch {
+            Some(json!({"account_watch": true}))
+        } else {
+            (!image_ids.is_empty()).then(|| json!({ "upload_ids": image_ids }))
+        };
         if let Some(action) = pending {
             let user = store.prepare_recorded_user(message, metadata, now)
                 .map_err(|_| error(500, "thread_user_message_save_failed"))?;
