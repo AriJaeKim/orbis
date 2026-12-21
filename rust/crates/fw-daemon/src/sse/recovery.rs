@@ -220,6 +220,9 @@ mod status_recovery_tests {
             assert_ne!(latest.snapshot["estop"]["active"], false);
             assert_eq!(latest.snapshot["weekly_pct"], 22);
             recovery.on_event(estop_marker());
+            recovery.finish_fetch(Some(&response(&status(THIRD, 23))));
+            assert!(recovery.reading().unwrap().stale);
+            recovery.on_event(estop_marker());
             recovery.finish_fetch(Some(&estop_response(true)));
             assert!(!recovery.reading().unwrap().stale);
             assert_eq!(recovery.reading().unwrap().snapshot["estop"]["active"], true);

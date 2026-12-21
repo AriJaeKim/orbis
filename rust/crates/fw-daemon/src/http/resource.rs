@@ -455,10 +455,13 @@ mod estop_tests {
             assert_eq!(recovery.on_event(event.event), Some("/v1/status"));
             let fetched = json_response(200, &json!({
                 "schema_version": SCHEMA_VERSION,
-                "status": {"updated_at": "2020-01-01T00:00:00Z"}
+                "status": {"updated_at": "2020-01-01T00:00:00Z"},
+                "estop": {"active": store.active().unwrap()}
             }));
             assert_eq!(recovery.finish_fetch(Some(&fetched)), None);
-            assert!(!recovery.reading().unwrap().stale);
+            let reading = recovery.reading().unwrap();
+            assert!(!reading.stale);
+            assert_eq!(reading.snapshot["estop"]["active"], active);
             assert_eq!(recovery.finish_fetch(Some(&fetched)), None);
         }
     }
