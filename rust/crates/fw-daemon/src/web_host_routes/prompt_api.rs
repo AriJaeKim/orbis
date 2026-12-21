@@ -307,7 +307,14 @@ pub(super) fn respond_api_prompt_inner<'a>(
         .and_then(|(task, provider)| task_target(task, provider))
     {
         req.model.get_or_insert_with(|| model.to_owned());
-        req.effort.get_or_insert_with(|| effort.as_str().to_owned());
+        if req
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(|e| e.is_empty() || e.eq_ignore_ascii_case("auto"))
+        {
+            req.effort = Some(effort.as_str().to_owned());
+        }
     }
     let preferences = match model_preferences(&req) {
         Ok(preferences) => preferences,

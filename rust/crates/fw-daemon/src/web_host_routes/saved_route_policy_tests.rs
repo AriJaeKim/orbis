@@ -501,6 +501,89 @@ fn recorded_auto_ml_title_excludes_claude_with_empty_history() {
         "claude_ml_context_excluded"
     );
     assert!(exec.recorded.lock().unwrap().is_empty());
+
+    // Browser Auto on the same Claude-saved ML-titled thread also rejects 409 even with omitted history.
+    let browser_auto = route_with_web_host(
+        &http_post(
+            "/v1/prompt",
+            json!({"prompt":"Summarize next steps","provider":"auto","thread_id":"ml-title-thread","log_in_thread":true})
+                .to_string()
+                .as_bytes(),
+            "",
+        ),
+        &Snapshot {
+            status: &status,
+            providers: &providers,
+        },
+        &cfg,
+        None,
+        fixed_now(),
+    );
+    assert_eq!(browser_auto.status, 409, "unexpected body: {}", parse_json_body(&browser_auto));
+    assert_eq!(
+        parse_json_body(&browser_auto)["error"]["code"],
+        "claude_ml_context_excluded"
+    );
+    assert!(exec.recorded.lock().unwrap().is_empty());
+}
+
+#[test]
+fn explicit_auto_effort_receives_configured_task_effort_on_saved_route() {
+    let root = temp_dir("auto-effort-saved-route");
+    let store = ThreadStore::open(&root).unwrap();
+    store
+        .create_thread(
+            NewThread {
+                id: Some("chat".into()),
+                title: "Chat".into(),
+                project_id: None,
+                provider: "claude".into(),
+                model: "claude-haiku-5-5".into(),
+            },
+            fixed_now(),
+        )
+        .unwrap();
+    let toggles = ToggleStore::new(&root);
+    let mut rules = crate::auto_task_routing::default_rules();
+    rules[0].model = "claude-haiku-5-5".into();
+    rules[0].match_keywords.push("summarize links".into());
+    toggles
+        .apply_patch(
+            &crate::toggles::TogglePatch {
+                auto_routing_rules: Some(rules),
+                ..Default::default()
+            },
+            fixed_now().timestamp_millis(),
+        )
+        .unwrap();
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let mut cfg = WebHostConfig::new()
+        .with_prompt_threads(Arc::new(Mutex::new(store)))
+        .with_prompt_executor(exec.clone());
+    cfg.task_routing_toggles = Some(toggles);
+    let status = quota_status_with_meters(10., 10., 10., 10., 10., 10., json!({}));
+    let providers = json!({"claude":{"enabled":true}});
+    let body = json!({
+        "prompt": "Summarize links",
+        "provider": "auto",
+        "effort": "auto",
+        "thread_id": "chat",
+        "log_in_thread": true
+    });
+    let res = route_with_web_host(
+        &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
+        &Snapshot {
+            status: &status,
+            providers: &providers,
+        },
+        &cfg,
+        None,
+        fixed_now(),
+    );
+    assert_eq!(res.status, 200, "unexpected body: {}", parse_json_body(&res));
+    let sent = exec.recorded.lock().unwrap().pop().unwrap();
+    assert_eq!(sent.provider, "claude");
+    assert_eq!(sent.effort.as_deref(), Some("low"));
 }
 
 #[test]

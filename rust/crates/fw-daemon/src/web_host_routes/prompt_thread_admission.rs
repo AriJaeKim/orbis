@@ -426,6 +426,14 @@ pub(super) fn admit_thread<'a>(
                                 || history.iter().skip(usize::from(active)).any(|m| {
                                     crate::dispatch_eval::ml_isolation::marker(&m.content)
                                 })
+                                || (active
+                                    && req.history.is_none()
+                                    && history.first().is_some_and(|snap_msg| {
+                                        crate::dispatch_eval::ml_isolation::handoff_has_ml(
+                                            &snap_msg.content,
+                                            snap_msg.is_handoff_snapshot(),
+                                        )
+                                    }))
                                 || req.history.as_ref().is_some_and(|h| {
                                     h.iter().skip(usize::from(generated_snapshot)).any(|m| {
                                         crate::dispatch_eval::ml_isolation::marker(&m.to_string())

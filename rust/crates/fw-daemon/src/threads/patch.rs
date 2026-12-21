@@ -148,34 +148,38 @@ impl ThreadStore {
         preferences.starred = patch.starred.unwrap_or(preferences.starred);
         preferences.archived = patch.archived.unwrap_or(preferences.archived);
         // Commit preferences, then permission ceiling, then task-memory archive.
-        // A failed preferences write never touches the ceiling; a failed ceiling
-        // write rolls back any partially-renamed ceiling before restoring preferences.
+        // Roll back every touched file independently and aggregate any rollback errors.
         let previous_ceiling = if permission_ceiling.is_some() {
             self.permission_ceiling_snapshot_bytes(id)?
         } else {
             None
         };
-        if has_pref_patch {
-            self.write_preferences(id, &preferences)?;
+        let rollback = |restore_ceiling: bool, err: StoreError| -> StoreError {
+            let mut notes = Vec::new();
+            if restore_ceiling
+                && let Err(rollback_err) =
+                    self.rollback_permission_ceiling_locked(id, previous_ceiling.as_deref())
+            {
+                notes.push(format!("permission ceiling rollback failed: {rollback_err}"));
+            }
+            if has_pref_patch
+                && let Err(rollback_err) =
+                    self.rollback_preferences_locked(id, previous_prefs.as_deref())
+            {
+                notes.push(format!("preferences rollback failed: {rollback_err}"));
+            }
+            if notes.is_empty() {
+                err
+            } else {
+                StoreError::Io(io::Error::other(format!("{err}; {}", notes.join("; "))))
+            }
+        };
+        if has_pref_patch && let Err(err) = self.write_preferences(id, &preferences) {
+            return Err(rollback(false, err));
         }
         if let Some(mode) = permission_ceiling {
             if let Err(err) = self.write_permission_ceiling_locked(id, mode) {
-                if let Err(rollback_err) =
-                    self.rollback_permission_ceiling_locked(id, previous_ceiling.as_deref())
-                {
-                    return Err(StoreError::Io(io::Error::other(format!(
-                        "{err}; permission ceiling rollback failed: {rollback_err}"
-                    ))));
-                }
-                if has_pref_patch
-                    && let Err(rollback_err) =
-                        self.rollback_preferences_locked(id, previous_prefs.as_deref())
-                {
-                    return Err(StoreError::Io(io::Error::other(format!(
-                        "{err}; preferences rollback failed: {rollback_err}"
-                    ))));
-                }
-                return Err(err);
+                return Err(rollback(true, err));
             }
             thread.permission_ceiling = Some(mode.as_str().to_owned());
         }
@@ -184,23 +188,7 @@ impl ThreadStore {
                 .archive_task(id)
                 .map_err(|_| StoreError::Io(io::Error::other("task archive unavailable")))
         {
-            if permission_ceiling.is_some()
-                && let Err(rollback_err) =
-                    self.rollback_permission_ceiling_locked(id, previous_ceiling.as_deref())
-            {
-                return Err(StoreError::Io(io::Error::other(format!(
-                    "{err}; permission ceiling rollback failed: {rollback_err}"
-                ))));
-            }
-            if has_pref_patch
-                && let Err(rollback_err) =
-                    self.rollback_preferences_locked(id, previous_prefs.as_deref())
-            {
-                return Err(StoreError::Io(io::Error::other(format!(
-                    "{err}; preferences rollback failed: {rollback_err}"
-                ))));
-            }
-            return Err(err);
+            return Err(rollback(permission_ceiling.is_some(), err));
         }
         thread.pinned = preferences.pinned;
         thread.settled = preferences.settled_override;

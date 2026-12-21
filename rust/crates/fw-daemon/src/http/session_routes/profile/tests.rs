@@ -632,4 +632,29 @@ fn mixed_metadata_and_failing_ceiling_patch_is_atomic() {
     assert_eq!(store.permission_ceiling(id).unwrap(), "supervised");
     assert!(!store.get_thread(id).unwrap().archived);
     std::fs::remove_dir(&wal_blocker).unwrap();
+
+    // 5. Fault-injected ceiling write failure must roll back preferences even if ceiling rollback also fails.
+    for fail_rollback in [false, true] {
+        store.fail_ceiling = (true, fail_rollback);
+        let err = store
+            .patch_thread(
+                id,
+                ThreadPatch {
+                    starred: Some(true),
+                    permission_ceiling: Some("full_access".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("injected ceiling write failure"), "got: {err}");
+        assert_eq!(
+            err.contains("permission ceiling rollback failed"),
+            fail_rollback,
+            "got: {err}"
+        );
+        assert!(!store.get_thread(id).unwrap().starred);
+        assert_eq!(store.permission_ceiling(id).unwrap(), "supervised");
+    }
+    store.fail_ceiling = (false, false);
 }

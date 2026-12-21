@@ -43,6 +43,8 @@ pub struct ThreadStore {
     pub(super) fail_profile_write: bool,
     #[cfg(test)]
     pub(crate) fail_preferences_write: bool,
+    #[cfg(test)]
+    pub(crate) fail_ceiling: (bool, bool),
     pub(super) clear_events_dir: PathBuf,
     /// Legacy location, read only to import files left by older binaries.
     pub(super) restart_runs_dir: PathBuf,
@@ -86,6 +88,8 @@ impl ThreadStore {
             fail_profile_write: false,
             #[cfg(test)]
             fail_preferences_write: false,
+            #[cfg(test)]
+            fail_ceiling: (false, false),
             clear_events_dir,
             restart_runs_dir: sessions.join("restart-runs"),
             lineage: Default::default(),
@@ -262,6 +266,10 @@ impl ThreadStore {
         id: &str,
         mode: crate::runner::PermissionMode,
     ) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if self.fail_ceiling.0 {
+            return Err(io::Error::other("injected ceiling write failure").into());
+        }
         let path = self.permission_ceiling_path(id)?;
         let bytes = serde_json::to_vec(&StoredPermissionCeiling {
             schema_version: STORE_SCHEMA_VERSION,
@@ -276,10 +284,7 @@ impl ThreadStore {
         self.write_permission_ceiling_locked(id, crate::runner::PermissionMode::Supervised)
     }
 
-    pub(super) fn rollback_file_locked(
-        path: &Path,
-        previous: Option<&[u8]>,
-    ) -> Result<(), StoreError> {
+    pub(super) fn rollback_file_locked(path: &Path, previous: Option<&[u8]>) -> Result<(), StoreError> {
         match previous {
             Some(bytes) => atomic(path, bytes, None)?,
             None => crate::storage::remove_if_present(path)?,
@@ -287,19 +292,15 @@ impl ThreadStore {
         Ok(())
     }
 
-    pub(super) fn rollback_preferences_locked(
-        &self,
-        id: &str,
-        previous: Option<&[u8]>,
-    ) -> Result<(), StoreError> {
+    pub(super) fn rollback_preferences_locked(&self, id: &str, previous: Option<&[u8]>) -> Result<(), StoreError> {
         Self::rollback_file_locked(&self.preferences_path(id), previous)
     }
 
-    pub(super) fn rollback_permission_ceiling_locked(
-        &self,
-        id: &str,
-        previous: Option<&[u8]>,
-    ) -> Result<(), StoreError> {
+    pub(super) fn rollback_permission_ceiling_locked(&self, id: &str, previous: Option<&[u8]>) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if self.fail_ceiling.1 {
+            return Err(io::Error::other("injected ceiling rollback failure").into());
+        }
         Self::rollback_file_locked(&self.permission_ceiling_path(id)?, previous)
     }
 
