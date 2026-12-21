@@ -703,3 +703,96 @@ fn explicit_claude_rejects_truncated_browser_snapshot_with_tail_ml_marker() {
     assert_eq!(code(&resp), "claude_ml_context_excluded", "{}", body(&resp));
     assert!(stub.recorded_runs().is_empty());
 }
+
+#[test]
+fn ml_tainted_cleared_snapshot_drains_pre_clear_turns_for_eligible_provider() {
+    struct CaptureExec(std::sync::Mutex<Vec<crate::web_host_routes::ResolvedPromptRequest>>);
+    impl crate::web_host_routes::PromptExecutor for CaptureExec {
+        fn execute(
+            &self,
+            req: &crate::web_host_routes::ResolvedPromptRequest,
+        ) -> Result<crate::web_host_routes::PromptExecutionOutput, crate::web_host_routes::PromptError> {
+            self.0.lock().unwrap().push(req.clone());
+            Ok(crate::web_host_routes::PromptExecutionOutput {
+                reply: "ok".into(), provider: req.provider.clone(),
+                model: req.model.clone().unwrap_or_default(), latency_ms: Some(1),
+            })
+        }
+    }
+    let (_root, svc, _stub) = session_harness();
+    let handle = svc.thread_store();
+    let id = "ml-clear-drain-pre-clear";
+    let snap_content = {
+        let st = handle.lock().unwrap();
+        st.create_thread(crate::threads::NewThread {
+            id: Some(id.into()), title: "Notes".into(),
+            provider: "auto".into(), model: "auto".into(), project_id: None,
+        }, at(NOW)).unwrap();
+        st.append_message(id, crate::threads::NewMessage {
+            id: None, role: "user".into(), content: "PRE-CLEAR SECRET TURN".into(),
+            partial: false, finish_reason: None,
+        }, at(NOW)).unwrap();
+        let before = st.get_thread(id).unwrap();
+        let plan = before.plan_clear("Fine-tune Qwen LoRA weights in Colab", at(NOW)).unwrap();
+        st.commit_auto_clear(plan).unwrap();
+        st.get_thread(id).unwrap().verified_history().unwrap().0[0].content.clone()
+    };
+    let exec = Arc::new(CaptureExec(std::sync::Mutex::new(Vec::new())));
+    let web = WebHostConfig::new().with_prompt_threads(handle).with_prompt_executor(exec.clone());
+    let providers = json!({"claude": {"enabled": true}, "codex": {"enabled": true}});
+    let status = dispatch_status(10., 10., 10.);
+    let snap = Snapshot { status: &status, providers: &providers };
+    let resp = route_full(
+        &post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), json!({
+            "provider": "auto", "thread_id": id, "log_in_thread": true, "prompt": "Continue",
+            "history": [
+                {"role": "user", "content": "PRE-CLEAR SECRET TURN"},
+                {"role": "assistant", "content": snap_content}
+            ]
+        }).to_string().as_bytes()),
+        &snap, RouteServices { sessions: Some(&svc), web_host: Some(&web), ..Default::default() },
+        Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
+    );
+    assert_eq!(resp.status, 200, "{}", body(&resp));
+    let recorded = exec.0.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_ne!(recorded[0].provider, "claude");
+    assert_eq!(recorded[0].history.len(), 1);
+    assert!(!recorded[0].history[0].content.contains("PRE-CLEAR SECRET TURN"));
+}
+
+#[test]
+fn auto_project_selection_respects_worker_cap_for_members_and_leads() {
+    let (root, svc, _stub) = session_harness();
+    std::fs::write(
+        root.join("projects.json"),
+        r#"[{"id":"codex-only","providers":["codex"],"lead_thread_id":"lead-capped","target":{"provider":"codex"}}]"#,
+    ).unwrap();
+    let handle = svc.thread_store();
+    {
+        let st = handle.lock().unwrap();
+        for tid in ["member-capped", "lead-capped"] {
+            st.create_thread(crate::threads::NewThread {
+                id: Some(tid.into()), title: "Capped".into(),
+                provider: "codex".into(), model: "gpt-6.3-astra".into(),
+                project_id: Some("codex-only".into()),
+            }, at(NOW)).unwrap();
+        }
+    }
+    let web = WebHostConfig::new()
+        .with_prompt_threads(handle)
+        .with_prompt_executor(Arc::new(StaticOkReply("ok")));
+    let providers = json!({"codex": {"enabled": true}});
+    let status = dispatch_status(10., 90., 10.);
+    let snap = Snapshot { status: &status, providers: &providers };
+    for tid in ["member-capped", "lead-capped"] {
+        let resp = route_full(
+            &post("/v1/prompt", &auth(&format!("Bearer {TOKEN}")), json!({
+                "provider": "auto", "thread_id": tid, "log_in_thread": true, "prompt": "Continue"
+            }).to_string().as_bytes()),
+            &snap, RouteServices { sessions: Some(&svc), web_host: Some(&web), ..Default::default() },
+            Some(&bearer()), &T3QuotaConfig::default(), at(NOW),
+        );
+        assert_eq!(resp.status, 503, "{tid}: {}", body(&resp));
+    }
+}

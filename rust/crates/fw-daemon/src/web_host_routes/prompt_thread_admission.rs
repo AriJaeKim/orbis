@@ -332,13 +332,13 @@ pub(super) fn admit_thread<'a>(
                                 .flatten()
                         });
                         if let Some(idx) = boundary {
+                            client_history.drain(..idx);
                             if crate::dispatch_eval::ml_isolation::handoff_has_ml(
                                 &snap_msg.content,
                                 true,
                             ) {
                                 req.touches_ml = Some(true);
                             } else {
-                                client_history.drain(..idx);
                                 generated_snapshot = true;
                             }
                         }

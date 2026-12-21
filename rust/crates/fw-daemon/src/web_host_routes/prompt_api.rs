@@ -164,6 +164,10 @@ pub(super) fn respond_api_prompt_inner<'a>(
                 && (orchestrator || !endpoint_is_held(snap.status, snap.providers, toggle_state.as_ref(), id))
                 && (!config.is_some_and(|cfg| cfg.schedule_auto)
                     || schedule_runner::admission::scheduled_allowed(id, managed.as_ref()))
+                && (!(is_auto || admission.route_overridden)
+                    || orchestrator
+                    || !snap.status["meters"].is_object()
+                    || !crate::dispatch_eval::worker_capped(snap.status, snap.providers, id, now))
                 && schedule_runner::admission::project_available(snap, id, orchestrator, now)
         })
     };
