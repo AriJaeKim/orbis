@@ -221,7 +221,7 @@ def _consume_block_header_and_body(text, j, *, allow_generics=True):
         elif ch == "<" and pb_depth == 0 and (j + 1 >= n or text[j + 1] not in ("<", "=")):
             end = _matching_angle_end(text, j)
             if end is not None:
-                is_turbofish = j >= 2 and text[j - 2:j] == "::"
+                is_turbofish = text[:j].rstrip().endswith("::")
                 is_qpath = text[_skip_ws(text, end):].startswith("::")
                 if allow_generics or is_turbofish or is_qpath:
                     j = end
