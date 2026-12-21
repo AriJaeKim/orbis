@@ -275,6 +275,9 @@ pub(super) fn admit_thread<'a>(
                             .map(str::trim)
                             .is_none_or(|m| m.is_empty() || m.eq_ignore_ascii_case("auto"));
                     if auto_request && !thread.archived {
+                        let (history, active) = thread
+                            .verified_history()
+                            .map_err(|_| error(409, "invalid_handoff"))?;
                         let thread_ml =
                             crate::harness_api::recorded_ml_context(&threads, &thread)?
                                 || crate::dispatch_eval::ml_isolation::marker(&thread.title)
@@ -282,7 +285,7 @@ pub(super) fn admit_thread<'a>(
                                     .project_id
                                     .as_deref()
                                     .is_some_and(crate::dispatch_eval::ml_isolation::marker)
-                                || thread.messages.iter().any(|m| {
+                                || history.iter().skip(usize::from(active)).any(|m| {
                                     crate::dispatch_eval::ml_isolation::marker(&m.content)
                                 });
                         if thread_ml {

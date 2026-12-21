@@ -6,50 +6,27 @@ fn auto_prompt_honors_native_thread_saved_model_and_enforces_ml_isolation() {
     let root = temp_dir("auto-saved-model");
     let store = ThreadStore::open(&root).unwrap();
     let id = "link-investigation-triage";
-    store
-        .create_thread(
-            NewThread {
-                id: Some(id.into()),
-                title: "Links".into(),
-                provider: "agy".into(),
-                model: "gemini-helium".into(),
-                project_id: None,
-            },
-            fixed_now(),
-        )
-        .unwrap();
+    store.create_thread(NewThread {
+        id: Some(id.into()), title: "Links".into(),
+        provider: "agy".into(), model: "gemini-helium".into(), project_id: None,
+    }, fixed_now()).unwrap();
     let ml_claude = "ml-claude-thread";
-    store
-        .create_thread(
-            NewThread {
-                id: Some(ml_claude.into()),
-                title: "ML Audit".into(),
-                provider: "claude".into(),
-                model: "claude-opus-5-5".into(),
-                project_id: None,
-            },
-            fixed_now(),
-        )
-        .unwrap();
-    let ml_key = ThreadKey::parse(ml_claude).unwrap();
-    store
-        .patch_thread_profile(
-            &ml_key,
-            serde_json::from_value(json!({"bindings": {"ml_claude_excluded": true}})).unwrap(),
-            fixed_now(),
-        )
-        .unwrap();
-
+    store.create_thread(NewThread {
+        id: Some(ml_claude.into()), title: "ML Audit".into(),
+        provider: "claude".into(), model: "claude-opus-5-5".into(), project_id: None,
+    }, fixed_now()).unwrap();
+    store.patch_thread_profile(
+        &ThreadKey::parse(ml_claude).unwrap(),
+        serde_json::from_value(json!({"bindings": {"ml_claude_excluded": true}})).unwrap(),
+        fixed_now(),
+    ).unwrap();
     let store = Arc::new(Mutex::new(store));
     let exec = Arc::new(StubPromptExecutor::new("ok"));
     let cfg = WebHostConfig::new()
         .with_prompt_threads(store.clone())
         .with_prompt_executor(exec.clone());
     let (status, providers) = cloud_snapshot_for_test()().unwrap();
-    let snap = Snapshot {
-        status: &status,
-        providers: &providers,
-    };
+    let snap = Snapshot { status: &status, providers: &providers };
 
     // 1. Composer on Auto honors saved agy / gemini-helium (not gemini-4-neon).
     let body = json!({
@@ -735,37 +712,31 @@ fn auto_prompt_enforces_ml_isolation_on_auto_saved_thread() {
         id: Some(id.into()), title: "Notes".into(),
         provider: "auto".into(), model: "auto".into(), project_id: None,
     }, fixed_now()).unwrap();
-    let key = ThreadKey::parse(id).unwrap();
     store.patch_thread_profile(
-        &key, serde_json::from_value(json!({"bindings": {"ml_claude_excluded": true}})).unwrap(), fixed_now(),
+        &ThreadKey::parse(id).unwrap(),
+        serde_json::from_value(json!({"bindings": {"ml_claude_excluded": true}})).unwrap(), fixed_now(),
     ).unwrap();
     let exec = Arc::new(StubPromptExecutor::new("ok"));
     let cfg = WebHostConfig::new()
         .with_prompt_threads(Arc::new(Mutex::new(store)))
         .with_prompt_executor(exec.clone());
-
-    // 1. Even when Claude has lowest usage, neutral follow-up on Auto ML thread picks an ML target.
     let status = quota_status_with_meters(1.0, 1.0, 40.0, 40.0, 50.0, 50.0, json!({}));
     let providers = json!({"claude": {"enabled": true}, "codex": {"enabled": true}, "antigravity": {"enabled": true}});
-    let neutral = json!({"thread_id": id, "log_in_thread": true, "provider": "auto", "prompt": "Continue"});
-    let resp = route_with_web_host(
-        &http_post("/v1/prompt", neutral.to_string().as_bytes(), ""),
-        &Snapshot { status: &status, providers: &providers }, &cfg, None, fixed_now(),
+    let claude_only = json!({"claude": {"enabled": true}, "codex": {"enabled": false}, "antigravity": {"enabled": false}});
+    let post = |tid: &str, provs: &Value| route_with_web_host(
+        &http_post("/v1/prompt", json!({"thread_id": tid, "log_in_thread": true, "provider": "auto", "prompt": "Continue"}).to_string().as_bytes(), ""),
+        &Snapshot { status: &status, providers: provs }, &cfg, None, fixed_now(),
     );
+
+    // 1. Even when Claude has lowest usage, neutral follow-up on Auto ML thread picks an ML target.
+    let resp = post(id, &providers);
     assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
     let req = exec.recorded.lock().unwrap().pop().unwrap();
     assert_ne!(req.provider, "claude");
-    assert!(
-        crate::runner::targets::ml_target(&req.provider, req.model.as_deref().unwrap_or("")),
-        "auto thread bypassed ML target policy: provider={} model={:?}", req.provider, req.model
-    );
+    assert!(crate::runner::targets::ml_target(&req.provider, req.model.as_deref().unwrap_or("")));
 
     // 2. When only Claude is available, Auto refuses to route the neutral follow-up to Claude.
-    let claude_only = json!({"claude": {"enabled": true}, "codex": {"enabled": false}, "antigravity": {"enabled": false}});
-    let resp = route_with_web_host(
-        &http_post("/v1/prompt", neutral.to_string().as_bytes(), ""),
-        &Snapshot { status: &status, providers: &claude_only }, &cfg, None, fixed_now(),
-    );
+    let resp = post(id, &claude_only);
     assert_eq!(resp.status, 503, "{}", parse_json_body(&resp));
     assert_eq!(parse_json_body(&resp)["error"]["code"], "no_eligible_provider");
     assert!(exec.recorded.lock().unwrap().is_empty());
@@ -783,12 +754,31 @@ fn auto_prompt_enforces_ml_isolation_on_auto_saved_thread() {
             partial: false, finish_reason: None,
         }, fixed_now()).unwrap();
     }
-    let neutral_msg = json!({"thread_id": msg_id, "log_in_thread": true, "provider": "auto", "prompt": "Continue"});
-    let resp = route_with_web_host(
-        &http_post("/v1/prompt", neutral_msg.to_string().as_bytes(), ""),
-        &Snapshot { status: &status, providers: &claude_only }, &cfg, None, fixed_now(),
-    );
+    let resp = post(msg_id, &claude_only);
     assert_eq!(resp.status, 503, "{}", parse_json_body(&resp));
     assert_eq!(parse_json_body(&resp)["error"]["code"], "no_eligible_provider");
     assert!(exec.recorded.lock().unwrap().is_empty());
+
+    // 4. Neutral automatic clear (handoff contains literal "zero-LLM") still routes to Claude when only Claude is available.
+    let clear_id = "auto-neutral-cleared";
+    {
+        let st = cfg.prompt_threads.as_ref().unwrap().lock().unwrap();
+        st.create_thread(NewThread {
+            id: Some(clear_id.into()), title: "General".into(),
+            provider: "auto".into(), model: "auto".into(), project_id: None,
+        }, fixed_now()).unwrap();
+        st.append_message(clear_id, crate::threads::NewMessage {
+            id: None, role: "user".into(), content: "Plan the release notes for the mobile settings page".into(),
+            partial: false, finish_reason: None,
+        }, fixed_now()).unwrap();
+        let before = st.get_thread(clear_id).unwrap();
+        let plan = before.plan_clear("continuing release notes", fixed_now()).unwrap();
+        st.commit_auto_clear(plan).unwrap();
+        let cleared = st.get_thread(clear_id).unwrap();
+        let (history, active) = cleared.verified_history().unwrap();
+        assert!(active && history[0].is_handoff_snapshot() && history[0].content.contains("zero-LLM"));
+    }
+    let resp = post(clear_id, &claude_only);
+    assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+    assert_eq!(exec.recorded.lock().unwrap().pop().unwrap().provider, "claude");
 }
