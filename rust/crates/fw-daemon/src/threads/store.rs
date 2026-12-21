@@ -261,19 +261,6 @@ impl ThreadStore {
         }
     }
 
-    pub(super) fn permission_ceiling_path(&self, id: &str) -> Result<PathBuf, StoreError> {
-        validate_id(id)?;
-        Ok(self.permission_ceilings_dir.join(format!("{id}.json")))
-    }
-
-    pub(super) fn permission_ceiling_bytes(&self, id: &str) -> Result<Option<Vec<u8>>, StoreError> {
-        let path = self.permission_ceiling_path(id)?;
-        match read(&path, 64 * 1024) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(_) => Ok(None),
-        }
-    }
-
     pub(super) fn write_permission_ceiling_locked(
         &self,
         id: &str,
@@ -308,15 +295,6 @@ impl ThreadStore {
             None => crate::storage::remove_if_present(&ceiling_path)?,
         }
         Ok(())
-    }
-
-    pub(super) fn parse_permission_ceiling_safe(raw: Option<&[u8]>) -> String {
-        raw.and_then(|bytes| parse_strict_record::<StoredPermissionCeiling>(bytes, 64 * 1024).ok())
-            .filter(|stored| stored.schema_version == STORE_SCHEMA_VERSION)
-            .and_then(|stored| crate::runner::PermissionMode::parse(&stored.permission_ceiling).ok())
-            .unwrap_or(crate::runner::PermissionMode::ReadOnly)
-            .as_str()
-            .to_owned()
     }
 
     // Coordinate readers and writers across independently opened stores.

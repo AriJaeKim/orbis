@@ -27,7 +27,7 @@
   status.setAttribute("role", "status");
   const field = document.createElement("div");
   if (field.style) {
-    field.style.display = "inline-flex";
+    field.style.display = "none";
     field.style.gap = "6px";
     field.style.alignItems = "center";
     field.style.flexWrap = "wrap";
@@ -67,6 +67,7 @@
     permError = "";
     current = null;
     field.hidden = true;
+    if (field.style) field.style.display = "none";
     select.hidden = false;
     select.disabled = false;
     permSelect.disabled = false;
@@ -112,6 +113,7 @@
       permSelect.value = currentCeiling(current);
     }
     field.hidden = false;
+    if (field.style) field.style.display = "inline-flex";
   }
   select.addEventListener("change", async () => {
     const thread = current;

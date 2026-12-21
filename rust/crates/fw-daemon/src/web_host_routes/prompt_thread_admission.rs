@@ -241,7 +241,9 @@ pub(super) fn admit_thread<'a>(
         };
         let mut thread_project_id = None;
         let mut resolved_project = None;
-        if let Some(id) = thread_id {
+        if let Some(id) = thread_id
+            && crate::threads::validate_id(id).is_ok()
+        {
             match threads.get_thread_with_lead(id) {
                 Ok((thread, appointment)) => {
                     let project = resolve_thread_project(&threads, &thread, appointment)?;
@@ -272,132 +274,134 @@ pub(super) fn admit_thread<'a>(
                             .as_deref()
                             .map(str::trim)
                             .is_none_or(|m| m.is_empty() || m.eq_ignore_ascii_case("auto"));
-                    if auto_request && !thread.archived && project_controlled {
-                        if crate::harness_api::recorded_ml_context(&threads, &thread)? {
+                    if auto_request && !thread.archived {
+                        let thread_ml =
+                            crate::harness_api::recorded_ml_context(&threads, &thread)?
+                                || crate::dispatch_eval::ml_isolation::marker(&thread.title)
+                                || thread
+                                    .project_id
+                                    .as_deref()
+                                    .is_some_and(crate::dispatch_eval::ml_isolation::marker);
+                        if thread_ml {
                             req.touches_ml = Some(true);
                         }
-                        if let Some(row) = project.as_ref()
-                            && apply_project_target(req, row, reads_thread_route)?
-                        {
-                            route_overridden = true;
-                            req.resolved_model = None;
-                        }
-                    } else if auto_request
-                        && !thread.archived
-                        && !project_controlled
-                        && reads_thread_route
-                        && thread.role.as_deref() != Some(crate::threads::SCHEDULED_WORK_ROLE)
-                    {
-                        let saved_provider = thread.provider.trim().to_ascii_lowercase();
-                        if !saved_provider.is_empty()
-                            && saved_provider != "auto"
-                            && saved_provider != crate::threads::MAIN_ORCHESTRATOR_PROVIDER
-                        {
-                            let saved_model = thread.model.trim();
-                            let has_image = req.attachments.iter().any(is_image_attachment);
-                            let thread_ml =
-                                crate::harness_api::recorded_ml_context(&threads, &thread)?
-                                    || crate::dispatch_eval::ml_isolation::marker(&thread.title)
-                                    || thread
-                                        .project_id
-                                        .as_deref()
-                                        .is_some_and(crate::dispatch_eval::ml_isolation::marker);
-                            if thread_ml {
-                                req.touches_ml = Some(true);
-                            }
-                            let is_claude =
-                                matches!(saved_provider.as_str(), "claude" | "anthropic");
-                            let has_ml = thread_ml
-                                || req.touches_ml == Some(true)
-                                || crate::runner::targets::ml_work(&req.prompt, &req.touched_paths)
-                                || config.is_some_and(|cfg| {
-                                    cfg.prompt_wake_inbox.has_pending_ml_account_watch(
-                                        id,
-                                        MAX_QUEUED_WAKE_NOTICES_PER_PROMPT,
-                                    )
-                                })
-                                || req.history.as_ref().is_some_and(|h| {
-                                    h.iter().any(|m| {
-                                        crate::dispatch_eval::ml_isolation::marker(&m.to_string())
-                                    })
-                                });
-                            let toggles = config
-                                .and_then(|cfg| cfg.task_routing_toggles.as_ref())
-                                .map(ToggleStore::load)
-                                .transpose();
-                            let toggle_unavailable = toggles.is_err();
-                            let toggle_state = toggles.ok().flatten();
-                            let provider_available = !toggle_unavailable
-                                && !endpoint_is_held(
-                                    snap.status,
-                                    snap.providers,
-                                    toggle_state.as_ref(),
-                                    saved_provider.as_str(),
-                                )
-                                && !crate::dispatch_eval::worker_capped(
-                                    snap.status,
-                                    snap.providers,
-                                    saved_provider.as_str(),
-                                    now,
-                                )
-                                && provider_name_aliases(saved_provider.as_str())
-                                    .iter()
-                                    .copied()
-                                    .chain([saved_provider.as_str()])
-                                    .all(|key| {
-                                        [&snap.providers[key], &snap.status["meters"][key]]
-                                            .into_iter()
-                                            .all(|entry| {
-                                                [
-                                                    "enabled",
-                                                    "available",
-                                                    "installed",
-                                                    "authenticated",
-                                                    "login_valid",
-                                                    "auth_ok",
-                                                ]
-                                                .iter()
-                                                .all(|field| entry[*field] != false)
-                                            })
-                                    });
-                            let vision_ok = is_vision_provider(saved_provider.as_str())
-                                && config
-                                    .and_then(|cfg| cfg.prompt_executor.as_deref())
-                                    .is_none_or(|exec| {
-                                        exec.vision_provider_available(saved_provider.as_str())
-                                            || (matches!(
-                                                saved_provider.as_str(),
-                                                "agy" | "antigravity" | "gemini"
-                                            ) && (exec.vision_provider_available("antigravity")
-                                                || exec.vision_provider_available("gemini")))
-                                    });
-                            let ml_ok = !has_ml
-                                || crate::runner::targets::ml_target(
-                                    saved_provider.as_str(),
-                                    saved_model,
-                                );
-                            if (is_claude && has_ml)
-                                || (provider_available && ml_ok && (!has_image || vision_ok))
+                        if project_controlled {
+                            if let Some(row) = project.as_ref()
+                                && apply_project_target(req, row, reads_thread_route)?
                             {
-                                req.provider = Some(saved_provider);
-                                if !saved_model.is_empty()
-                                    && !saved_model.eq_ignore_ascii_case("auto")
-                                {
-                                    req.model = Some(saved_model.to_owned());
-                                }
+                                route_overridden = true;
                                 req.resolved_model = None;
+                            }
+                        } else if reads_thread_route
+                            && thread.role.as_deref() != Some(crate::threads::SCHEDULED_WORK_ROLE)
+                        {
+                            let saved_provider = thread.provider.trim().to_ascii_lowercase();
+                            if !saved_provider.is_empty()
+                                && saved_provider != "auto"
+                                && saved_provider != crate::threads::MAIN_ORCHESTRATOR_PROVIDER
+                            {
+                                let saved_model = thread.model.trim();
+                                let has_image = req.attachments.iter().any(is_image_attachment);
+                                let is_claude =
+                                    matches!(saved_provider.as_str(), "claude" | "anthropic");
+                                let has_ml = thread_ml
+                                    || req.touches_ml == Some(true)
+                                    || crate::runner::targets::ml_work(
+                                        &req.prompt,
+                                        &req.touched_paths,
+                                    )
+                                    || config.is_some_and(|cfg| {
+                                        cfg.prompt_wake_inbox.has_pending_ml_account_watch(
+                                            id,
+                                            MAX_QUEUED_WAKE_NOTICES_PER_PROMPT,
+                                        )
+                                    })
+                                    || req.history.as_ref().is_some_and(|h| {
+                                        h.iter().any(|m| {
+                                            crate::dispatch_eval::ml_isolation::marker(
+                                                &m.to_string(),
+                                            )
+                                        })
+                                    });
+                                let toggles = config
+                                    .and_then(|cfg| cfg.task_routing_toggles.as_ref())
+                                    .map(ToggleStore::load)
+                                    .transpose();
+                                let toggle_unavailable = toggles.is_err();
+                                let toggle_state = toggles.ok().flatten();
+                                let provider_available = !toggle_unavailable
+                                    && !endpoint_is_held(
+                                        snap.status,
+                                        snap.providers,
+                                        toggle_state.as_ref(),
+                                        saved_provider.as_str(),
+                                    )
+                                    && !crate::dispatch_eval::worker_capped(
+                                        snap.status,
+                                        snap.providers,
+                                        saved_provider.as_str(),
+                                        now,
+                                    )
+                                    && provider_name_aliases(saved_provider.as_str())
+                                        .iter()
+                                        .copied()
+                                        .chain([saved_provider.as_str()])
+                                        .all(|key| {
+                                            [&snap.providers[key], &snap.status["meters"][key]]
+                                                .into_iter()
+                                                .all(|entry| {
+                                                    [
+                                                        "enabled",
+                                                        "available",
+                                                        "installed",
+                                                        "authenticated",
+                                                        "login_valid",
+                                                        "auth_ok",
+                                                    ]
+                                                    .iter()
+                                                    .all(|field| entry[*field] != false)
+                                                })
+                                        });
+                                let vision_ok = is_vision_provider(saved_provider.as_str())
+                                    && config
+                                        .and_then(|cfg| cfg.prompt_executor.as_deref())
+                                        .is_none_or(|exec| {
+                                            exec.vision_provider_available(saved_provider.as_str())
+                                                || (matches!(
+                                                    saved_provider.as_str(),
+                                                    "agy" | "antigravity" | "gemini"
+                                                ) && (exec.vision_provider_available("antigravity")
+                                                    || exec.vision_provider_available("gemini")))
+                                        });
+                                let ml_ok = !has_ml
+                                    || crate::runner::targets::ml_target(
+                                        saved_provider.as_str(),
+                                        saved_model,
+                                    );
+                                if (is_claude && has_ml)
+                                    || (provider_available && ml_ok && (!has_image || vision_ok))
+                                {
+                                    req.provider = Some(saved_provider);
+                                    if !saved_model.is_empty()
+                                        && !saved_model.eq_ignore_ascii_case("auto")
+                                    {
+                                        req.model = Some(saved_model.to_owned());
+                                    }
+                                    req.resolved_model = None;
+                                }
                             }
                         }
                     }
                     resolved_project = project;
                 }
+                Err(StoreError::NotFound(_)) => {}
                 Err(StoreError::Corrupt(code)) if code == "unsafe_project_store" => {
                     return Err(error(503, "unsafe_project_store"));
                 }
                 Err(StoreError::Corrupt(code)) if code == "invalid_project_store" => {
                     return Err(error(503, "invalid_project_store"));
                 }
-                Err(_) => {}
+                Err(_) => return Err(error(500, "thread_read_failed")),
             }
         }
         if let Some(row) = resolved_project.as_ref() {

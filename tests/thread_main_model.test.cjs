@@ -362,3 +362,26 @@ test("concurrent PATCHes retain permission error when model PATCH succeeds after
   assert.equal(ui.permSelect.value, "auto_accept_edits");
   assert.equal(ui.status.textContent, "Saved");
 });
+
+test("hide clears inline display so hidden is not overridden, and show restores inline-flex", async () => {
+  const ui = await editor();
+  assert.equal(ui.field.hidden, false);
+  assert.equal(ui.field.style.display, "inline-flex");
+
+  // Hiding via switching to an external thread sets display: none alongside hidden: true.
+  ui.window.__fwActiveChatThreadId = "t3:external";
+  ui.window["fw:active-thread-changed"]({ detail: { threadKey: "t3:external" } });
+  assert.equal(ui.field.hidden, true);
+  assert.equal(ui.field.style.display, "none");
+
+  // Hiding via project_feed also keeps display: none.
+  ui.window.__fwActiveChatThreadId = ui.thread.id;
+  ui.window.fwThreadMainModel.show({ ...ui.thread, role: "project_feed" });
+  assert.equal(ui.field.hidden, true);
+  assert.equal(ui.field.style.display, "none");
+
+  // Showing a native thread again restores inline-flex and clears hidden.
+  ui.window.fwThreadMainModel.show(ui.thread);
+  assert.equal(ui.field.hidden, false);
+  assert.equal(ui.field.style.display, "inline-flex");
+});

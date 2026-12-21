@@ -672,3 +672,101 @@ fn auto_prompt_project_controlled_lead_applies_non_first_target_provider_model_a
     assert_eq!(req.provider, "codex");
     assert_ne!(req.model.as_deref(), Some("gemini-helium"));
 }
+
+#[test]
+fn auto_prompt_fails_closed_on_ambiguous_lead_and_corrupt_native_thread() {
+    let root = temp_dir("auto-thread-fail-closed");
+    let store = ThreadStore::open(&root).unwrap();
+    store.create_thread(NewThread {
+        id: Some("conflict-chat".into()), title: "Conflict".into(),
+        provider: "agy".into(), model: "gemini-helium".into(), project_id: None,
+    }, fixed_now()).unwrap();
+    fs::write(root.join("projects.json"), json!([
+        { "id": "proj-a", "orchestrator_thread_id": "conflict-chat", "providers": ["codex"] },
+        { "id": "proj-b", "orchestrator_thread_id": "conflict-chat", "providers": ["codex"] },
+        { "id": "agy-only", "providers": ["agy"] }
+    ]).to_string()).unwrap();
+    fs::write(store.threads_dir().join("corrupt-chat.json"), b"{corrupt").unwrap();
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let cfg = WebHostConfig::new()
+        .with_prompt_threads(Arc::new(Mutex::new(store)))
+        .with_prompt_executor(exec.clone());
+    let (status, providers) = cloud_snapshot_for_test()().unwrap();
+    let snap = Snapshot { status: &status, providers: &providers };
+
+    // Ambiguous lead appointment and corrupt native thread state fail closed (no fallback to req.project).
+    for id in ["conflict-chat", "corrupt-chat"] {
+        let body = json!({
+            "thread_id": id, "log_in_thread": true, "project": "agy-only",
+            "provider": "auto", "prompt": "Summarize status"
+        });
+        let resp = route_with_web_host(
+            &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
+            &snap, &cfg, None, fixed_now(),
+        );
+        assert_eq!(resp.status, 500, "{id}: {}", parse_json_body(&resp));
+        assert_eq!(parse_json_body(&resp)["error"]["code"], "thread_read_failed");
+        assert!(exec.recorded.lock().unwrap().is_empty(), "{id}");
+    }
+
+    // Missing native thread and external T3 thread ID still fall through to caller req.project.
+    for id in ["missing-chat", "t3:external"] {
+        let body = json!({
+            "thread_id": id, "log_in_thread": true, "project": "agy-only",
+            "provider": "auto", "prompt": "Summarize status"
+        });
+        let resp = route_with_web_host(
+            &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
+            &snap, &cfg, None, fixed_now(),
+        );
+        assert_eq!(resp.status, 200, "{id}: {}", parse_json_body(&resp));
+        let req = exec.recorded.lock().unwrap().pop().unwrap();
+        assert_eq!(req.project.as_deref(), Some("agy-only"), "{id}");
+        assert_eq!(req.provider, "gemini", "{id}");
+    }
+}
+
+#[test]
+fn auto_prompt_enforces_ml_isolation_on_auto_saved_thread() {
+    let root = temp_dir("auto-saved-ml-isolation");
+    let store = ThreadStore::open(&root).unwrap();
+    let id = "auto-ml-chat";
+    store.create_thread(NewThread {
+        id: Some(id.into()), title: "Notes".into(),
+        provider: "auto".into(), model: "auto".into(), project_id: None,
+    }, fixed_now()).unwrap();
+    let key = ThreadKey::parse(id).unwrap();
+    store.patch_thread_profile(
+        &key, serde_json::from_value(json!({"bindings": {"ml_claude_excluded": true}})).unwrap(), fixed_now(),
+    ).unwrap();
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let cfg = WebHostConfig::new()
+        .with_prompt_threads(Arc::new(Mutex::new(store)))
+        .with_prompt_executor(exec.clone());
+
+    // 1. Even when Claude has lowest usage, neutral follow-up on Auto ML thread picks an ML target.
+    let status = quota_status_with_meters(1.0, 1.0, 40.0, 40.0, 50.0, 50.0, json!({}));
+    let providers = json!({"claude": {"enabled": true}, "codex": {"enabled": true}, "antigravity": {"enabled": true}});
+    let neutral = json!({"thread_id": id, "log_in_thread": true, "provider": "auto", "prompt": "Continue"});
+    let resp = route_with_web_host(
+        &http_post("/v1/prompt", neutral.to_string().as_bytes(), ""),
+        &Snapshot { status: &status, providers: &providers }, &cfg, None, fixed_now(),
+    );
+    assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+    let req = exec.recorded.lock().unwrap().pop().unwrap();
+    assert_ne!(req.provider, "claude");
+    assert!(
+        crate::runner::targets::ml_target(&req.provider, req.model.as_deref().unwrap_or("")),
+        "auto thread bypassed ML target policy: provider={} model={:?}", req.provider, req.model
+    );
+
+    // 2. When only Claude is available, Auto refuses to route the neutral follow-up to Claude.
+    let claude_only = json!({"claude": {"enabled": true}, "codex": {"enabled": false}, "antigravity": {"enabled": false}});
+    let resp = route_with_web_host(
+        &http_post("/v1/prompt", neutral.to_string().as_bytes(), ""),
+        &Snapshot { status: &status, providers: &claude_only }, &cfg, None, fixed_now(),
+    );
+    assert_eq!(resp.status, 503, "{}", parse_json_body(&resp));
+    assert_eq!(parse_json_body(&resp)["error"]["code"], "no_eligible_provider");
+    assert!(exec.recorded.lock().unwrap().is_empty());
+}

@@ -2,8 +2,9 @@
 
 use super::{
     model::{
-        MAX_MESSAGE_CONTENT_BYTES, MAX_THREAD_FILE_BYTES, NewMessage, NewThread, STORE_SCHEMA_VERSION,
-        StoreError, StoredThread, StoredThreadBody, ThreadMessage, ThreadRecord,
+        MAX_MESSAGE_CONTENT_BYTES, MAX_THREAD_FILE_BYTES, NewMessage, NewThread,
+        STORE_SCHEMA_VERSION, StoreError, StoredPermissionCeiling, StoredThread, StoredThreadBody,
+        ThreadMessage, ThreadRecord,
     },
     store::ThreadStore,
     validation::{
@@ -61,6 +62,28 @@ impl ThreadStore {
     pub(super) fn pre_clear_log_path(&self, id: &str) -> PathBuf {
         self.threads_dir
             .join(format!("{id}.messages.jsonl.pre-clear"))
+    }
+
+    pub(super) fn permission_ceiling_path(&self, id: &str) -> Result<PathBuf, StoreError> {
+        validate_id(id)?;
+        Ok(self.permission_ceilings_dir.join(format!("{id}.json")))
+    }
+
+    pub(super) fn permission_ceiling_bytes(&self, id: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let path = self.permission_ceiling_path(id)?;
+        match read(&path, 64 * 1024) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    pub(super) fn parse_permission_ceiling_safe(raw: Option<&[u8]>) -> String {
+        raw.and_then(|bytes| parse_strict_record::<StoredPermissionCeiling>(bytes, 64 * 1024).ok())
+            .filter(|stored| stored.schema_version == STORE_SCHEMA_VERSION)
+            .and_then(|stored| crate::runner::PermissionMode::parse(&stored.permission_ceiling).ok())
+            .unwrap_or(crate::runner::PermissionMode::ReadOnly)
+            .as_str()
+            .to_owned()
     }
 
     // Serialize metadata in the base on-disk format so rolled-back readers still parse it.
