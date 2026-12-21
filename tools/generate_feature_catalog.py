@@ -4,7 +4,7 @@ from pathlib import Path
 import re, sys
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools import catalog_wiring, feature_reality, generate_architecture_map as atlas
+from tools import catalog_notes, catalog_wiring, feature_reality, generate_architecture_map as atlas
 ROOT, OUTPUT = atlas.ROOT, atlas.ROOT / "docs/FEATURE_CATALOG.md"
 DAEMON, DESKTOP = atlas.CRATES / "fw-daemon/src", atlas.ROOT / "desktop/src"
 codes, table = atlas.codes, atlas.table
@@ -358,8 +358,8 @@ def evidence(settings, tools):
             "and 8 KiB for local text workers. Peer dispatch excludes local grounding."
         )
     gates = sorted(p.stem for p in (ROOT / "tests").glob("test_oss_*.py"))
-    if gates:
-        details[GOVERNANCE].append("OSS and privacy gates · " + codes(gates))
+    if gates: details[GOVERNANCE].append("OSS and privacy gates · " + codes(gates))
+    details[GOVERNANCE].append(catalog_notes.redaction_and_spill(wiring_status))
     return details
 
 

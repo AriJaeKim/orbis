@@ -106,6 +106,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("x_watch_lock", "<fw>/x-watch-config.json.lock", LockOrLog, "x_watch", None),
     store!("generated_media", "media/*.png", StagedMedia, "storage::local_paths", None),
     store!("backlog_queue", "<fw>/backlog-queue.json", ExternalJson, "backlog::queue", None),
+    store!("hook_outputs", "<spill-dir>/<session>/*.txt", ExternalText, "fw_hooks::output_spill", None),
     store!("hook_config", "<fw>/hooks-config.json", ExternalJson, "web_host_routes::hooks_toggle", None),
     store!("skill_config", "<skill>/config.json", ExternalJson, "web_host_routes::hooks_toggle", None),
     store!("warm_budget", "<fw>/<warm-profile>/budget.json", ExternalJson, "colab_clear_lock", None),

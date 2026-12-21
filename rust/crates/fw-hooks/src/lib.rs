@@ -10,6 +10,7 @@ pub mod guards;
 pub mod handoff_snapshot;
 pub mod inject;
 pub mod lesson_prompt_inject;
+pub mod output_spill;
 pub mod prompt_cache_guard;
 pub mod rag_inject;
 pub mod registry;

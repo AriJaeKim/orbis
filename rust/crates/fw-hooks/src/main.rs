@@ -42,7 +42,13 @@ fn main() {
             dispatch_gate_hook::run(&skill_dir);
         }
         Some(Mode::AutoRefill { skill_dir }) => {
-            if let Some(output) = auto_refill::advisory(&skill_dir) {
+            if let Some(mut output) = auto_refill::advisory(&skill_dir) {
+                fw_hooks::output_spill::spill_hook_envelope_context(
+                    &mut output,
+                    None,
+                    "auto_refill",
+                    Some(&skill_dir),
+                );
                 write_stdout_safe(io::stdout().lock(), output.to_string().as_bytes());
             }
         }
