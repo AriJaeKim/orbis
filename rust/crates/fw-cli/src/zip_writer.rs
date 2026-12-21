@@ -18,10 +18,6 @@ const VERSION_MADE_BY_UNIX: u16 = (3 << 8) | 20;
 const METHOD_DEFLATE: u16 = 8;
 const FLAG_UTF8: u16 = 0x0800;
 
-// Fixed DOS date/time: 2020-01-01 00:00:00
-// Date: ((2020 - 1980) << 9) | (1 << 5) | 1 = (40 << 9) | 33 = 0x5021
-const FIXED_DOS_TIME: u16 = 0x0000;
-const FIXED_DOS_DATE: u16 = 0x5021;
 // Unix regular file mode 0o100644 << 16 (or 0o644 << 16 matching Python ZipInfo).
 const UNIX_EXTERNAL_ATTR: u32 = 0o644 << 16;
 
@@ -42,6 +38,7 @@ fn deflate_raw(data: &[u8]) -> io::Result<Vec<u8>> {
 /// Build a deterministic ZIP byte buffer from sorted `(archive_path -> bytes)` members.
 pub fn build_deterministic_zip(members: &BTreeMap<String, Vec<u8>>) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
+    let (time, date) = fw_core::diagnostics::dos_date_time();
     let mut records = Vec::with_capacity(members.len());
 
     for (name, data) in members {
@@ -69,8 +66,8 @@ pub fn build_deterministic_zip(members: &BTreeMap<String, Vec<u8>>) -> io::Resul
         out.extend_from_slice(&VERSION_NEEDED.to_le_bytes());
         out.extend_from_slice(&FLAG_UTF8.to_le_bytes());
         out.extend_from_slice(&METHOD_DEFLATE.to_le_bytes());
-        out.extend_from_slice(&FIXED_DOS_TIME.to_le_bytes());
-        out.extend_from_slice(&FIXED_DOS_DATE.to_le_bytes());
+        out.extend_from_slice(&time.to_le_bytes());
+        out.extend_from_slice(&date.to_le_bytes());
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&compressed_size.to_le_bytes());
         out.extend_from_slice(&uncompressed_size.to_le_bytes());
@@ -98,8 +95,8 @@ pub fn build_deterministic_zip(members: &BTreeMap<String, Vec<u8>>) -> io::Resul
         out.extend_from_slice(&VERSION_NEEDED.to_le_bytes());
         out.extend_from_slice(&FLAG_UTF8.to_le_bytes());
         out.extend_from_slice(&METHOD_DEFLATE.to_le_bytes());
-        out.extend_from_slice(&FIXED_DOS_TIME.to_le_bytes());
-        out.extend_from_slice(&FIXED_DOS_DATE.to_le_bytes());
+        out.extend_from_slice(&time.to_le_bytes());
+        out.extend_from_slice(&date.to_le_bytes());
         out.extend_from_slice(&rec.crc32.to_le_bytes());
         out.extend_from_slice(&rec.compressed_size.to_le_bytes());
         out.extend_from_slice(&rec.uncompressed_size.to_le_bytes());
@@ -138,6 +135,16 @@ mod tests {
     use super::*;
     use flate2::read::DeflateDecoder;
     use std::io::Read;
+
+    #[test]
+    fn diagnostics_timestamp_matches_in_both_headers() {
+        let zip = build_deterministic_zip(&BTreeMap::from([("log".into(), vec![])])).unwrap();
+        let end = zip.len() - 22;
+        let central = u32::from_le_bytes(zip[end + 16..end + 20].try_into().unwrap()) as usize;
+        // Midnight on 2020-01-01, in little-endian DOS format.
+        assert_eq!(&zip[10..14], &[0, 0, 0x21, 0x50]);
+        assert_eq!(&zip[central + 12..central + 16], &zip[10..14]);
+    }
 
     #[test]
     fn builds_reproducible_valid_zip() {

@@ -12,9 +12,7 @@
     "Built / Unwired": [
       "connectors",
       "curated_memory",
-      "diagnostics",
       "diff_helpers",
-      "feedback_scrub",
       "headless_doctor",
       "jira_adf",
       "pulse_spectrum",

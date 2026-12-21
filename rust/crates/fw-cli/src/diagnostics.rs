@@ -203,19 +203,19 @@ fn scrub_jsonl_tail(raw: &[u8], truncated_head: bool, max_lines: usize) -> (Vec<
         if line.trim().is_empty() {
             continue;
         }
-        match json_strict::parse_strict(line.as_bytes()) {
-            Ok(val) => {
-                let scrubbed = redact::scrub_json_value(&val, None);
-                if let Ok(compact) = json_strict::to_canonical_json_bytes(&scrubbed) {
-                    if let Ok(text) = String::from_utf8(compact) {
-                        out_lines.push(text);
-                        continue;
-                    }
+        if let Ok(val) = json_strict::parse_strict(line.as_bytes()) {
+            let scrubbed = redact::scrub_json_value(&val, None);
+            if let Ok(compact) = json_strict::to_canonical_json_bytes(&scrubbed) {
+                if let Ok(text) = String::from_utf8(compact) {
+                    out_lines.push(text);
+                    continue;
                 }
-                out_lines.push(redact::scrub(line, None));
             }
-            Err(_) => out_lines.push(redact::scrub(line, None)),
         }
+        // Free text can contain paths outside the home directory. The tail is
+        // already bounded, so keep the whole line after both redaction passes.
+        let text = redact::scrub(line, None);
+        out_lines.push(fw_core::feedback_scrub::scrub_feedback_text(&text, &[], usize::MAX).text);
     }
     let count = out_lines.len();
     let text = if out_lines.is_empty() {
@@ -685,6 +685,16 @@ pub fn run_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_event_scrubs_absolute_paths_without_clipping_or_changing_json() {
+        let prefix = "event ".repeat(60);
+        let input = format!("{prefix}'/tmp/private/a.log' ops@example.com done\n{{\"id\":1}}\n");
+        let (bytes, count, cut) = scrub_jsonl_tail(input.as_bytes(), false, 2);
+        assert_eq!((count, cut), (2, false));
+        let output = String::from_utf8(bytes).unwrap();
+        assert_eq!(output, format!("{prefix}'[redacted]' <email> done\n{{\"id\":1}}\n"));
+    }
 
     #[test]
     fn trace_cli_orders_children_and_rejects_untrusted_labels() {
