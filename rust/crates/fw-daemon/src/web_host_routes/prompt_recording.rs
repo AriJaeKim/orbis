@@ -35,19 +35,13 @@ pub(super) fn record_prompt<'a>(
     let prepare = |resolved: &mut ResolvedPromptRequest,
                    generation,
                    history_window: Option<u64>,
-                   pending: Option<&crate::harness_api::Pending>| -> Result<(), Response> {
+                   window: Option<u64>| -> Result<(), Response> {
         if let Some(store) = config.and_then(|cfg|cfg.frozen_context.as_ref()) {
             super::routine::assemble(store, &mut core, resolved, raw_prompt, thread_id)?;
         }
         core.attach(resolved, thread_id, generation, has_harness);
         // Routing may add a frozen packet or image inputs after history selection.
         // Refuse before the journal or either log can consume the restore.
-        use crate::harness_api::Pending;
-        let window = match pending {
-            Some(Pending::Clear(plan)) => Some(plan.window_tokens),
-            Some(Pending::Projection { restore_receipt: Some((_, window)), .. }) => Some(*window),
-            _ => None,
-        };
         let (_, history) = crate::frozen_context::split_cli(&resolved.history);
         if window.is_some() && !history.iter().any(|m| m.verified_handoff) {
             return Err(error(409, "restore_unavailable"));
@@ -126,6 +120,18 @@ pub(super) fn record_prompt<'a>(
                         Some(crate::harness_api::Pending::Clear(plan)) => plan.at.to_rfc3339(),
                         _ => crate::frozen_context::generation(&thread),
                     };
+                    let restore_window = match &pending {
+                        Some(crate::harness_api::Pending::Clear(plan)) => Some(plan.window_tokens),
+                        Some(crate::harness_api::Pending::Projection {
+                            restore_receipt: Some((_, window)),
+                            ..
+                        }) => Some(*window),
+                        _ => None,
+                    };
+                    #[cfg(test)]
+                    if let Some(hook) = BEFORE_RESTORE_LOCK_HOOK.with_borrow_mut(Option::take) {
+                        hook();
+                    }
                     if pending
                         .as_ref()
                         .is_some_and(crate::harness_api::Pending::needs_restore_reservation)
@@ -136,14 +142,32 @@ pub(super) fn record_prompt<'a>(
                             Err(_) => return Err(error(500, "threads_unavailable")),
                         }
                     }
-                    prepare(resolved, generation, history_window, pending.as_ref())?;
+                    let mut deferred_receipt = None;
+                    if deferred.is_some()
+                        && matches!(
+                            pending,
+                            Some(crate::harness_api::Pending::Projection {
+                                compact: None,
+                                rearm: false,
+                                ..
+                            })
+                        )
+                    {
+                        let mut plan = pending.take().expect("matched restore-only projection");
+                        deferred_receipt = plan.defer_receipt();
+                        // Revalidate snapshot and pending bookmark under threads.lock now that
+                        // `.restore.lock` is held, before prepare/journal/log side effects.
+                        plan.commit_with_user(store, None)?;
+                    }
+                    prepare(resolved, generation, history_window, restore_window)?;
                     // Placement may send only the raw task, or late model validation may fail.
                     // Keep compaction and the user write atomic while deferring the
                     // restore receipt until admission with the protected history.
-                    if let (Some(slot), Some(plan)) = (deferred.as_deref_mut(), &mut pending) {
-                        *slot = plan.defer_receipt();
-                        if matches!(plan, crate::harness_api::Pending::Projection { compact: None, rearm: false, .. }) {
-                            return Ok(None);
+                    if let Some(slot) = deferred.as_deref_mut() {
+                        if let Some(plan) = &mut pending {
+                            *slot = plan.defer_receipt();
+                        } else if deferred_receipt.is_some() {
+                            *slot = deferred_receipt;
                         }
                     }
                     Ok(pending)
@@ -186,3 +210,8 @@ pub(super) fn record_prompt<'a>(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_RESTORE_LOCK_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}

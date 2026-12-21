@@ -117,7 +117,9 @@ impl WebHostConfig {
             let Ok(store) = store.lock() else {
                 continue;
             };
-            if !store.allows_limit_recovery(id, now.timestamp_millis()) {
+            if !store.allows_limit_recovery(id, now.timestamp_millis())
+                || store.has_active_thread_restore_lock(id).unwrap_or(true)
+            {
                 continue;
             }
             if let Ok(Some(lock)) = store.try_lock_thread_prompt(id) {

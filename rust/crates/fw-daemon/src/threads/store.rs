@@ -317,6 +317,13 @@ impl ThreadStore {
         Ok(crate::storage::lock(&path)?)
     }
 
+    /// Probe whether any process currently holds the restore lock for `id`,
+    /// without creating the lock file if absent.
+    pub(crate) fn has_active_thread_restore_lock(&self, id: &str) -> Result<bool, StoreError> {
+        let path = self.thread_restore_lock_path(id);
+        Ok(crate::storage::is_locked(&path)?)
+    }
+
     /// Acquire a non-blocking cross-process lock for executing a prompt on `id`.
     /// Returns `Ok(None)` when another daemon (e.g. DEV or PROD on shared state)
     /// already holds the lock for this thread.

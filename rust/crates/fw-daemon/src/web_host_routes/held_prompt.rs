@@ -46,8 +46,12 @@ impl HeldPrompt {
         );
         turn.finish(&response);
         if response.status == 409
-            && serde_json::from_slice::<Value>(&response.body)
-                .is_ok_and(|v| v["error"]["code"] == "thread_prompt_already_running")
+            && serde_json::from_slice::<Value>(&response.body).is_ok_and(|v| {
+                matches!(
+                    v["error"]["code"].as_str(),
+                    Some("thread_prompt_already_running" | "restore_already_in_flight")
+                )
+            })
         {
             config.restore_held_prompt(self);
         }
@@ -209,6 +213,154 @@ mod tests {
                 .is_some(),
             "prompt lock must be released after resume finishes"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_already_in_flight_requeues_held_prompt_and_skips_while_locked() {
+        use crate::context_policy::ContextPolicy;
+        use crate::threads::{ThreadKey, bookmark::ThreadBookmarkSaveRequest};
+
+        let dir = crate::storage::tests::temp_root("fw-held-prompt-restore-lock");
+        let now = Utc::now();
+        let reset_ms = now.timestamp_millis() - 1_000;
+
+        let prod_store = Arc::new(Mutex::new(ThreadStore::open(&dir).unwrap()));
+        let peer_store = ThreadStore::open(&dir).unwrap();
+        prod_store
+            .lock()
+            .unwrap()
+            .set_context_policy(ContextPolicy {
+                auto_clear_enabled: false,
+                auto_compact_enabled: false,
+                auto_restore_enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let thread = prod_store
+            .lock()
+            .unwrap()
+            .create_thread(
+                crate::threads::NewThread {
+                    id: Some("thr-limit-restore".into()),
+                    title: "Limit recovery restore".into(),
+                    provider: "codex".into(),
+                    model: "gpt-5.4".into(),
+                    project_id: None,
+                },
+                now,
+            )
+            .unwrap();
+        let (msg, _) = prod_store
+            .lock()
+            .unwrap()
+            .append_message(
+                &thread.id,
+                crate::threads::NewMessage {
+                    id: None,
+                    role: "user".into(),
+                    content: "work".into(),
+                    finish_reason: None,
+                    partial: false,
+                },
+                now,
+            )
+            .unwrap();
+        let key = ThreadKey::parse(&thread.id).unwrap();
+        let save: ThreadBookmarkSaveRequest =
+            serde_json::from_value(json!({"summary":"saved before limit"})).unwrap();
+        let saved = prod_store
+            .lock()
+            .unwrap()
+            .save_bookmark(&key, save.into(), now)
+            .unwrap();
+
+        let cfg = WebHostConfig::default()
+            .with_usage_limit_recovery()
+            .with_prompt_executor(Arc::new(OkExec))
+            .with_prompt_threads(Arc::clone(&prod_store));
+        let held = make_held(&thread, &msg.id, reset_ms);
+        cfg.restore_held_prompt(held.clone());
+
+        let status = json!({});
+        let providers = json!({"codex":{"enabled":true,"models":["gpt-5.4"]}});
+        let snap = Snapshot {
+            status: &status,
+            providers: &providers,
+        };
+
+        // 1. While a peer holds `.restore.lock`, `take_due_prompt` skips the held prompt
+        //    without spinning or dequeueing it.
+        let restore_lock = peer_store
+            .try_lock_thread_restore(&thread.id)
+            .unwrap()
+            .expect("peer acquires restore lock");
+        assert!(cfg.take_due_prompt(&prod_store, &status, now).is_none());
+
+        // 2. If `resume_with_lock` races with `.restore.lock` and hits 409
+        //    `restore_already_in_flight`, it must requeue the held prompt instead of dropping it.
+        cfg.held_prompts
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .remove(&thread.id);
+        let prompt_lock = prod_store
+            .lock()
+            .unwrap()
+            .try_lock_thread_prompt(&thread.id)
+            .unwrap()
+            .expect("prompt lock available while only restore lock is held");
+        held.resume_with_lock(&snap, &cfg, now, Some(prompt_lock));
+        assert!(
+            cfg.held_prompts
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .contains_key(&thread.id),
+            "409 restore_already_in_flight must requeue the held prompt"
+        );
+        assert_eq!(
+            prod_store
+                .lock()
+                .unwrap()
+                .get_thread(&thread.id)
+                .unwrap()
+                .messages
+                .len(),
+            1
+        );
+        drop(restore_lock);
+
+        // 3. Once `.restore.lock` is released, the requeued prompt resumes and confirms restore.
+        let (dequeued, prompt_lock) = cfg
+            .take_due_prompt(&prod_store, &status, now)
+            .expect("take_due_prompt acquires due prompt once restore lock is released");
+        dequeued.resume_with_lock(&snap, &cfg, now, Some(prompt_lock));
+        let guard = prod_store.lock().unwrap();
+        let updated = guard.get_thread(&thread.id).unwrap();
+        assert_eq!(updated.messages.len(), 3);
+        assert_eq!(updated.messages[1].content, RESUME_TEXT);
+        assert_eq!(updated.messages[2].content, "resumed-ok");
+        assert_eq!(
+            guard
+                .thread_profile(&key)
+                .unwrap()
+                .runtime
+                .last_restore_sha
+                .as_deref(),
+            Some(saved.bookmark.content_sha256.as_str())
+        );
+        assert!(
+            !cfg.held_prompts
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .contains_key(&thread.id)
+        );
+        drop(guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

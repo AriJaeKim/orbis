@@ -672,3 +672,118 @@ fn mixed_native_and_recorded_web_restores_share_thread_reservation() {
     );
     assert!(store.try_lock_thread_restore(id).unwrap().is_some());
 }
+
+#[test]
+fn cross_process_stale_restore_only_projection_is_rejected_without_writing_or_redelivering() {
+    use crate::threads::{NewThread, bookmark::ThreadBookmarkSaveRequest};
+
+    struct CountingExec(Mutex<Vec<ResolvedPromptRequest>>);
+    impl PromptExecutor for CountingExec {
+        fn execute(
+            &self,
+            req: &ResolvedPromptRequest,
+        ) -> Result<PromptExecutionOutput, PromptError> {
+            self.0.lock().unwrap().push(req.clone());
+            Ok(PromptExecutionOutput {
+                reply: "unexpected".into(),
+                provider: req.provider.clone(),
+                model: req.model.clone().unwrap_or_default(),
+                latency_ms: Some(1),
+            })
+        }
+    }
+
+    let root = TempDir::new("cross-daemon-stale-restore");
+    let now = Utc::now();
+    let id = "cross-daemon-restore";
+    let store_a = Arc::new(Mutex::new(ThreadStore::open(root.path()).unwrap()));
+    let store_b = Arc::new(Mutex::new(ThreadStore::open(root.path()).unwrap()));
+    store_a
+        .lock()
+        .unwrap()
+        .set_context_policy(ContextPolicy {
+            auto_clear_enabled: false,
+            auto_compact_enabled: false,
+            auto_restore_enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    store_a
+        .lock()
+        .unwrap()
+        .create_thread(
+            NewThread {
+                id: Some(id.into()),
+                title: "Cross Daemon Restore".into(),
+                provider: "claude".into(),
+                model: "claude-sonnet-4-5".into(),
+                project_id: None,
+            },
+            now,
+        )
+        .unwrap();
+    let key = ThreadKey::parse(id).unwrap();
+    let save: ThreadBookmarkSaveRequest =
+        serde_json::from_value(json!({"summary":"bookmark A"})).unwrap();
+    let saved = store_a
+        .lock()
+        .unwrap()
+        .save_bookmark(&key, save.into(), now)
+        .unwrap();
+    let sha = saved.bookmark.content_sha256.clone();
+
+    // Daemon A holds `.restore.lock` while delivering bookmark A.
+    let lock_a = store_a
+        .lock()
+        .unwrap()
+        .try_lock_thread_restore(id)
+        .unwrap()
+        .expect("daemon A holds restore reservation");
+    let store_a_hook = Arc::clone(&store_a);
+    let sha_hook = sha.clone();
+    super::super::BEFORE_RESTORE_LOCK_HOOK.set(Some(Box::new(move || {
+        // Daemon A confirms bookmark A and releases `.restore.lock` after Daemon B
+        // has already built its stale restore-only projection.
+        crate::http::confirm_restore(&store_a_hook, id, &sha_hook, now);
+        drop(lock_a);
+    })));
+
+    let exec_b = Arc::new(CountingExec(Mutex::new(Vec::new())));
+    let cfg_b = WebHostConfig::new()
+        .with_prompt_threads(Arc::clone(&store_b))
+        .with_prompt_executor(exec_b.clone());
+    let status = json!({});
+    let providers = json!({"claude":{"enabled":true,"models":["claude-sonnet-4-5"]}});
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let req = json!({
+        "prompt":"daemon B prompt",
+        "thread_id":id,
+        "record_in_thread":true,
+        "provider":"claude",
+        "model":"claude-sonnet-4-5"
+    })
+    .to_string();
+
+    let resp = respond_api_prompt(None, req.as_bytes(), &snap, Some(&cfg_b), now);
+    assert_eq!(resp.status, 409, "{}", String::from_utf8_lossy(&resp.body));
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["error"]["code"], "lifecycle_commit_failed");
+    assert!(
+        exec_b.0.lock().unwrap().is_empty(),
+        "stale projection must not invoke executor or redeliver bookmark A"
+    );
+    let guard_a = store_a.lock().unwrap();
+    assert!(
+        guard_a.get_thread(id).unwrap().messages.is_empty(),
+        "stale projection must not append a user turn"
+    );
+    let profile = guard_a.thread_profile(&key).unwrap();
+    assert_eq!(profile.runtime.last_restore_sha.as_deref(), Some(sha.as_str()));
+    assert!(
+        guard_a.try_lock_thread_restore(id).unwrap().is_some(),
+        "restore reservation must be released after stale projection rejection"
+    );
+}
