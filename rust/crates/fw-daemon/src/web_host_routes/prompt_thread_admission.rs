@@ -274,10 +274,31 @@ pub(super) fn admit_thread<'a>(
                             .as_deref()
                             .map(str::trim)
                             .is_none_or(|m| m.is_empty() || m.eq_ignore_ascii_case("auto"));
-                    if auto_request && !thread.archived {
-                        let (history, active) = thread
+                    let (history, active) = if !thread.archived {
+                        thread
                             .verified_history()
-                            .map_err(|_| error(409, "invalid_handoff"))?;
+                            .map_err(|_| error(409, "invalid_handoff"))?
+                    } else {
+                        (&[][..], false)
+                    };
+                    if !thread.archived
+                        && active
+                        && let Some(snap_msg) = history.first().filter(|m| m.is_handoff_snapshot())
+                        && let Some(client_history) = req.history.as_mut()
+                        && let Some(idx) = client_history.iter().rposition(|item| {
+                            item.get("role").and_then(Value::as_str)
+                                == Some(snap_msg.role.as_str())
+                                && item.get("content").and_then(Value::as_str).is_some_and(|c| {
+                                    c == snap_msg.content
+                                        || (c.encode_utf16().count() == 1400
+                                            && snap_msg.content.starts_with(c))
+                                })
+                        })
+                    {
+                        client_history.drain(..idx);
+                        generated_snapshot = true;
+                    }
+                    if auto_request && !thread.archived {
                         let thread_ml =
                             crate::harness_api::recorded_ml_context(&threads, &thread)?
                                 || crate::dispatch_eval::ml_isolation::marker(&thread.title)
@@ -287,6 +308,11 @@ pub(super) fn admit_thread<'a>(
                                     .is_some_and(crate::dispatch_eval::ml_isolation::marker)
                                 || history.iter().skip(usize::from(active)).any(|m| {
                                     crate::dispatch_eval::ml_isolation::marker(&m.content)
+                                })
+                                || req.history.as_ref().is_some_and(|h| {
+                                    h.iter().skip(usize::from(generated_snapshot)).any(|m| {
+                                        crate::dispatch_eval::ml_isolation::marker(&m.to_string())
+                                    })
                                 });
                         if thread_ml {
                             req.touches_ml = Some(true);
@@ -321,13 +347,6 @@ pub(super) fn admit_thread<'a>(
                                             id,
                                             MAX_QUEUED_WAKE_NOTICES_PER_PROMPT,
                                         )
-                                    })
-                                    || req.history.as_ref().is_some_and(|h| {
-                                        h.iter().any(|m| {
-                                            crate::dispatch_eval::ml_isolation::marker(
-                                                &m.to_string(),
-                                            )
-                                        })
                                     });
                                 let toggles = config
                                     .and_then(|cfg| cfg.task_routing_toggles.as_ref())
@@ -348,26 +367,11 @@ pub(super) fn admit_thread<'a>(
                                         saved_provider.as_str(),
                                         now,
                                     )
-                                    && provider_name_aliases(saved_provider.as_str())
-                                        .iter()
-                                        .copied()
-                                        .chain([saved_provider.as_str()])
-                                        .all(|key| {
-                                            [&snap.providers[key], &snap.status["meters"][key]]
-                                                .into_iter()
-                                                .all(|entry| {
-                                                    [
-                                                        "enabled",
-                                                        "available",
-                                                        "installed",
-                                                        "authenticated",
-                                                        "login_valid",
-                                                        "auth_ok",
-                                                    ]
-                                                    .iter()
-                                                    .all(|field| entry[*field] != false)
-                                                })
-                                        });
+                                    && schedule_runner::admission::endpoint_flags_available(
+                                        snap.status,
+                                        snap.providers,
+                                        saved_provider.as_str(),
+                                    );
                                 let vision_ok = is_vision_provider(saved_provider.as_str())
                                     && config
                                         .and_then(|cfg| cfg.prompt_executor.as_deref())

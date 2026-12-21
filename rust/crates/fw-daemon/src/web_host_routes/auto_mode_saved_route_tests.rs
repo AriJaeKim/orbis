@@ -70,10 +70,7 @@ fn auto_prompt_honors_native_thread_saved_model_and_enforces_ml_isolation() {
     };
     let resp = route_with_web_host(
         &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
-        &disabled_snap,
-        &cfg,
-        None,
-        fixed_now(),
+        &disabled_snap, &cfg, None, fixed_now(),
     );
     assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
     let req = exec.recorded.lock().unwrap().pop().unwrap();
@@ -82,26 +79,16 @@ fn auto_prompt_honors_native_thread_saved_model_and_enforces_ml_isolation() {
 
     // 4. Managed policy denying saved provider still fails closed with 403.
     let deny_policy = unique_temp_policy_path("deny-agy-saved");
-    fs::write(
-        &deny_policy,
-        json!({
-            "schema_version": 1,
-            "organization": "Org",
-            "limits": { "denied_providers": ["antigravity"] }
-        })
-        .to_string(),
-    )
-    .unwrap();
+    fs::write(&deny_policy, json!({
+        "schema_version": 1, "organization": "Org", "limits": { "denied_providers": ["antigravity"] }
+    }).to_string()).unwrap();
     let deny_cfg = WebHostConfig::new()
         .with_managed_policy_path(deny_policy)
         .with_prompt_threads(store.clone())
         .with_prompt_executor(exec.clone());
     let resp = route_with_web_host(
         &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
-        &snap,
-        &deny_cfg,
-        None,
-        fixed_now(),
+        &snap, &deny_cfg, None, fixed_now(),
     );
     assert_eq!(resp.status, 403, "{}", parse_json_body(&resp));
     assert_eq!(parse_json_body(&resp)["error"]["code"], crate::managed::DENIED);
@@ -112,16 +99,10 @@ fn auto_prompt_honors_native_thread_saved_model_and_enforces_ml_isolation() {
     });
     let resp = route_with_web_host(
         &http_post("/v1/prompt", claude_auto.to_string().as_bytes(), ""),
-        &snap,
-        &cfg,
-        None,
-        fixed_now(),
+        &snap, &cfg, None, fixed_now(),
     );
     assert_eq!(resp.status, 409, "{}", parse_json_body(&resp));
-    assert_eq!(
-        parse_json_body(&resp)["error"]["code"],
-        "claude_ml_context_excluded"
-    );
+    assert_eq!(parse_json_body(&resp)["error"]["code"], "claude_ml_context_excluded");
     assert!(exec.recorded.lock().unwrap().is_empty());
 }
 
@@ -759,9 +740,10 @@ fn auto_prompt_enforces_ml_isolation_on_auto_saved_thread() {
     assert_eq!(parse_json_body(&resp)["error"]["code"], "no_eligible_provider");
     assert!(exec.recorded.lock().unwrap().is_empty());
 
-    // 4. Neutral automatic clear (handoff contains literal "zero-LLM") still routes to Claude when only Claude is available.
+    // 4. Neutral automatic clear (handoff contains literal "zero-LLM") still routes to Claude
+    // with both omitted and browser-shaped history, while rejecting unverified ML client history.
     let clear_id = "auto-neutral-cleared";
-    {
+    let snap_content = {
         let st = cfg.prompt_threads.as_ref().unwrap().lock().unwrap();
         st.create_thread(NewThread {
             id: Some(clear_id.into()), title: "General".into(),
@@ -777,8 +759,39 @@ fn auto_prompt_enforces_ml_isolation_on_auto_saved_thread() {
         let cleared = st.get_thread(clear_id).unwrap();
         let (history, active) = cleared.verified_history().unwrap();
         assert!(active && history[0].is_handoff_snapshot() && history[0].content.contains("zero-LLM"));
-    }
+        history[0].content.clone()
+    };
     let resp = post(clear_id, &claude_only);
     assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
     assert_eq!(exec.recorded.lock().unwrap().pop().unwrap().provider, "claude");
+    let browser_body = json!({
+        "thread_id": clear_id, "log_in_thread": true, "provider": "auto", "prompt": "Continue",
+        "history": [
+            {"role": "user", "content": "Plan the release notes for the mobile settings page"},
+            {"role": "assistant", "content": snap_content}
+        ]
+    });
+    let resp = route_with_web_host(
+        &http_post("/v1/prompt", browser_body.to_string().as_bytes(), ""),
+        &Snapshot { status: &status, providers: &claude_only }, &cfg, None, fixed_now(),
+    );
+    assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+    let req = exec.recorded.lock().unwrap().pop().unwrap();
+    assert_eq!(req.provider, "claude");
+    assert_eq!(req.history.len(), 1);
+    assert!(req.history[0].verified_handoff && req.history[0].generated_snapshot);
+    let forged_ml = json!({
+        "thread_id": clear_id, "log_in_thread": true, "provider": "auto", "prompt": "Continue",
+        "history": [
+            {"role": "assistant", "content": snap_content},
+            {"role": "user", "content": "Fine-tune Qwen LoRA weights in Colab"}
+        ]
+    });
+    let resp = route_with_web_host(
+        &http_post("/v1/prompt", forged_ml.to_string().as_bytes(), ""),
+        &Snapshot { status: &status, providers: &claude_only }, &cfg, None, fixed_now(),
+    );
+    assert_eq!(resp.status, 503, "{}", parse_json_body(&resp));
+    assert_eq!(parse_json_body(&resp)["error"]["code"], "no_eligible_provider");
+    assert!(exec.recorded.lock().unwrap().is_empty());
 }

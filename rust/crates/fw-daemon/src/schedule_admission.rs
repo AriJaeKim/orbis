@@ -66,28 +66,32 @@ pub(crate) fn available(status: &Value, providers: &Value, name: &str, orchestra
     crate::managed::check(name).is_ok() && endpoint_available(status, providers, name, orchestrator)
 }
 
+pub(crate) fn endpoint_flags_available(status: &Value, providers: &Value, name: &str) -> bool {
+    provider_name_aliases(name)
+        .iter()
+        .copied()
+        .chain([name])
+        .all(|key| {
+            let endpoint = &providers[key];
+            let meter = &status["meters"][key];
+            [endpoint, meter].into_iter().all(|entry| {
+                [
+                    "enabled",
+                    "available",
+                    "installed",
+                    "authenticated",
+                    "login_valid",
+                    "auth_ok",
+                ]
+                .iter()
+                .all(|field| entry[*field] != false)
+            })
+        })
+}
+
 fn endpoint_available(status: &Value, providers: &Value, name: &str, orchestrator: bool) -> bool {
     (orchestrator || !endpoint_is_held(status, providers, None, name))
-        && provider_name_aliases(name)
-            .iter()
-            .copied()
-            .chain([name])
-            .all(|key| {
-                let endpoint = &providers[key];
-                let meter = &status["meters"][key];
-                [endpoint, meter].into_iter().all(|entry| {
-                    [
-                        "enabled",
-                        "available",
-                        "installed",
-                        "authenticated",
-                        "login_valid",
-                        "auth_ok",
-                    ]
-                    .iter()
-                    .all(|field| entry[*field] != false)
-                })
-            })
+        && endpoint_flags_available(status, providers, name)
 }
 
 pub(in crate::web_host_routes) fn cloud_kind(name: &str) -> Option<ProviderKind> {
