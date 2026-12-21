@@ -20,6 +20,7 @@ pub(super) struct Dispatch<'a> {
     pub requested_model: Option<String>,
     pub cloud_risk: RiskLevel,
     pub configured_rule: Option<AutoRoutingRule>,
+    pub touches_ml: bool,
 }
 
 pub(super) struct Outcome {
@@ -229,6 +230,7 @@ fn read_only_console<'a>(
         orchestrator: false, has_image: false, local_auto_fallback: true,
         requested_model: selection.requested_model, cloud_risk: selection.cloud_risk,
         configured_rule: None,
+        touches_ml: policy.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context),
     }, &mut resolved, Some(&policy), services, turn, &mut augmentation)?;
     Ok(PromptExecution {
         result: outcome.result, attempts: outcome.attempts, resolved,
@@ -417,6 +419,7 @@ pub(super) fn dispatch(
         requested_model,
         cloud_risk,
         configured_rule,
+        touches_ml,
     } = dispatch;
     let trace_store = config.map(|cfg| cfg.prompt_trace_store.as_ref());
     // A targeted chat or project can resolve Auto to a concrete first choice.
@@ -431,6 +434,12 @@ pub(super) fn dispatch(
             now,
         );
         policy.sync_ml_isolation(toggle_state.as_ref());
+        if touches_ml {
+            policy
+                .task
+                .get_or_insert_with(|| DispatchEvalRequest::inferred("", touched_paths))
+                .touches_ml = Some(true);
+        }
         policy.managed = managed.cloned();
         policy
     });

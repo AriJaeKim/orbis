@@ -539,7 +539,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         recording: recording.is_some(), touched_paths: &touched_paths, explicit,
         executor, snap, managed: managed.as_ref(), assignment: assignment.as_deref(),
         toggle_state, toggle_unavailable, orchestrator, has_image, local_auto_fallback,
-        requested_model, cloud_risk, configured_rule,
+        requested_model, cloud_risk, configured_rule, touches_ml,
     };
     let outcome = match prompt_dispatch::dispatch(
         dispatch, &mut resolved, auto_route_policy.as_ref(), services, turn, &mut augmentation,
