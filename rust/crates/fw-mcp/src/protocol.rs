@@ -14,6 +14,10 @@ use crate::tool_profile::ToolProfile;
 use crate::tools::{
     call_tool_with_context, collab_tools, lesson_tools, list_tools_with_context, message_tools,
 };
+use fw_core::{
+    arg_coercion::coerce_tool_args_map,
+    schema_sanitizer::sanitize_mcp_tool_descriptor,
+};
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
@@ -134,14 +138,14 @@ impl McpServer {
                 self.exposure.is_listed(STDIO_SESSION, name, ToolExposureMode::Deferred)
             })
         }).collect();
-        tools.push(json!({
+        tools.push(sanitize_mcp_tool_descriptor(&json!({
             "name": TOOL_SEARCH,
             "description": "Find additional tools by keyword and add them to this session's tool list.",
             "inputSchema": {
                 "type": "object", "properties": { "query": { "type": "string" } },
                 "required": ["query"], "additionalProperties": false
             }
-        }));
+        })));
         let start = match cursor {
             None => 0,
             Some(cursor) => match cursor.as_str().and_then(|s| s.parse::<usize>().ok()) {
@@ -318,9 +322,11 @@ impl McpServer {
                         ));
                     }
                 };
+                let catalog = self.tool_catalog();
+                let descriptor = catalog.iter().find(|tool| tool["name"] == tool_name);
                 if self.config.tool_profile != ToolProfile::Implementation
                     && !(self.config.tool_exposure && tool_name == TOOL_SEARCH)
-                    && !self.tool_catalog().iter().any(|tool| tool["name"] == tool_name)
+                    && descriptor.is_none()
                 {
                     return Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, "unknown tool"));
                 }
@@ -329,10 +335,13 @@ impl McpServer {
                         return Some(self.search_tools(id_val, &args_map));
                     }
                     if !self.exposure.is_listed(STDIO_SESSION, tool_name, ToolExposureMode::Deferred)
-                        || !self.tool_catalog().iter().any(|tool| tool["name"] == tool_name)
+                        || descriptor.is_none()
                     {
                         return Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, "unknown tool"));
                     }
+                }
+                if let Some(schema) = descriptor.and_then(|tool| tool.get("inputSchema")) {
+                    args_map = coerce_tool_args_map(schema, &args_map);
                 }
                 let opts = &self.config.compact;
                 if opts.compact_default {

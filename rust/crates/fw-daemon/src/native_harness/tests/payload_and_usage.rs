@@ -312,3 +312,54 @@ fn enable_thinking_sets_chat_template_kwargs_only_when_specified() {
         Value::Bool(false)
     );
 }
+
+#[test]
+fn outbound_tools_are_sanitized_and_tool_call_args_round_trip() {
+    let target = NativeProviderTarget::default();
+    let mut req = NativeChatRequest::new(target, vec![ChatMessage::user("search")]);
+    req.tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "query_records",
+            "parameters": {
+                "type": "object",
+                "$defs": {
+                    "Paging": {
+                        "type": "object",
+                        "properties": {
+                            "page.size": { "type": "integer" }
+                        }
+                    }
+                },
+                "properties": {
+                    "meta": { "type": "object" },
+                    "filter.tag": { "type": "string" },
+                    "paging": { "$ref": "#/$defs/Paging", "default": {} },
+                    "include_archived": { "type": "boolean" }
+                },
+                "required": ["filter.tag"]
+            }
+        }
+    })];
+
+    let payload = build_chat_completions_payload(&req).expect("sanitized payload");
+    let params = &payload["tools"][0]["function"]["parameters"];
+    assert_eq!(
+        params["properties"]["meta"],
+        json!({ "type": "object", "properties": {}, "required": [] })
+    );
+    assert!(params["properties"].get("filter_tag").is_some());
+    assert!(params["properties"].get("filter.tag").is_none());
+    assert_eq!(params["required"], json!(["filter_tag"]));
+    assert!(params["properties"]["paging"].get("default").is_none());
+
+    let model_args = json!({
+        "filter_tag": "urgent",
+        "paging": "{\"page_size\": 25}",
+        "include_archived": "true"
+    });
+    let normalized = normalize_tool_call_arguments(&req.tools, "query_records", &model_args);
+    assert_eq!(normalized["filter.tag"], json!("urgent"));
+    assert_eq!(normalized["paging"]["page.size"], json!(25));
+    assert_eq!(normalized["include_archived"], json!(true));
+}

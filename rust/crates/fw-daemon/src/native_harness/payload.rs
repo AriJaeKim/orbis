@@ -2,6 +2,10 @@ use super::MAX_REQUEST_MESSAGES_BYTES;
 use super::error::NativeHarnessError;
 use super::secrets::SecretValue;
 use super::target::NativeProviderTarget;
+use fw_core::{
+    arg_coercion::coerce_tool_args,
+    schema_sanitizer::sanitize_openai_tool_schemas,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::fmt;
@@ -209,7 +213,8 @@ pub fn build_chat_completions_payload(
         })?,
     );
     if !request.tools.is_empty() {
-        obj.insert("tools".into(), Value::Array(request.tools.clone()));
+        let sanitized_tools = sanitize_openai_tool_schemas(&request.tools);
+        obj.insert("tools".into(), Value::Array(sanitized_tools));
     }
     if let Some(temperature) = request.temperature {
         let num = serde_json::Number::from_f64(temperature).ok_or_else(|| {
@@ -228,6 +233,30 @@ pub fn build_chat_completions_payload(
     }
     obj.insert("stream".into(), Value::Bool(false));
     Ok(Value::Object(obj))
+}
+
+/// Unrename sanitized provider keys and safely coerce stringified arguments for a model
+/// tool call against the original tool declaration in `tools`.
+pub fn normalize_tool_call_arguments(
+    tools: &[Value],
+    tool_name: &str,
+    raw_arguments: &Value,
+) -> Value {
+    let schema = tools.iter().find_map(|tool| {
+        if let Some(fn_obj) = tool.get("function").and_then(Value::as_object)
+            && fn_obj.get("name").and_then(Value::as_str) == Some(tool_name)
+        {
+            return fn_obj.get("parameters");
+        }
+        if tool.get("name").and_then(Value::as_str) == Some(tool_name) {
+            return tool.get("inputSchema").or_else(|| tool.get("parameters"));
+        }
+        None
+    });
+    match schema {
+        Some(params_schema) => coerce_tool_args(params_schema, raw_arguments),
+        None => raw_arguments.clone(),
+    }
 }
 
 /// Conservative token estimate for OpenAI-compatible chat messages (`ceil(utf8_bytes / 4) + 4`

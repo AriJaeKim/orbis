@@ -93,6 +93,7 @@ pub(crate) use error::redact_inline_auth_schemes;
 pub use payload::{
     ChatMessage, ChatRole, NativeChatRequest, build_chat_completions_payload,
     build_chat_completions_payload_with_context_clamp, estimate_chat_messages_tokens,
+    normalize_tool_call_arguments,
 };
 pub(crate) use payload::validate_chat_request;
 pub use response::{

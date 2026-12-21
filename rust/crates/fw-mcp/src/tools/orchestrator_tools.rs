@@ -1,5 +1,6 @@
 use super::daemon_client::{descriptor, output, select, tool_error, validate, DaemonClient};
 use super::{BadArguments, ToolOutput};
+use fw_core::schema_sanitizer::sanitize_parameter_schema;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
@@ -56,17 +57,17 @@ pub(super) fn handle_call(
             "auth_registry_ok": auth["ok"],
             "daemon": select(&health, &["ok", "version", "environment", "status", "schema_version"]),
             "supported_options": {
-                "create_threads": super::thread_tools::tool("create_threads")["inputSchema"],
-                "thread_organize": super::thread_tools::tool("thread_organize")["inputSchema"],
-                "thread_launch": super::thread_tools::tool("thread_launch")["inputSchema"],
-                "thread_send": super::thread_tools::tool("thread_send")["inputSchema"],
-                "schedule_task": super::schedule_tools::tool("schedule_task")["inputSchema"],
-                "worktree_create": super::worktree_tools::tool("worktree_create")["inputSchema"]
+                "create_threads": sanitize_parameter_schema(&super::thread_tools::tool("create_threads")["inputSchema"]),
+                "thread_organize": sanitize_parameter_schema(&super::thread_tools::tool("thread_organize")["inputSchema"]),
+                "thread_launch": sanitize_parameter_schema(&super::thread_tools::tool("thread_launch")["inputSchema"]),
+                "thread_send": sanitize_parameter_schema(&super::thread_tools::tool("thread_send")["inputSchema"]),
+                "schedule_task": sanitize_parameter_schema(&super::schedule_tools::tool("schedule_task")["inputSchema"]),
+                "worktree_create": sanitize_parameter_schema(&super::worktree_tools::tool("worktree_create")["inputSchema"])
             }
         });
         if super::mcp_manager_tools::mcp_tool_enabled(skill_dir) {
             capabilities["supported_options"]["mcp_server_update"] =
-                super::mcp_manager_tools::descriptor()["inputSchema"].take();
+                sanitize_parameter_schema(&super::mcp_manager_tools::descriptor()["inputSchema"]);
         }
         Ok(capabilities)
     })()))

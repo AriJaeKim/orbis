@@ -32,6 +32,7 @@ pub mod usage_history;
 pub mod usage_status;
 mod worktree_tools;
 
+use fw_core::schema_sanitizer::sanitize_mcp_tool_descriptors;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -214,7 +215,7 @@ pub fn list_tools(skill_dir: &Path) -> Vec<Value> {
     if pr_tools::enabled(skill_dir) {
         tools.extend(pr_tools::descriptors());
     }
-    tools
+    sanitize_mcp_tool_descriptors(tools)
 }
 
 /// Dispatch one `tools/call` by name.
@@ -269,7 +270,7 @@ pub fn call_tool(
 pub fn list_tools_for(skill_dir: &Path, collab_file: Option<&Path>) -> Vec<Value> {
     let mut tools = list_tools(skill_dir);
     if collab_file.is_some() {
-        tools.extend(collab_tools::descriptors(skill_dir));
+        tools.extend(sanitize_mcp_tool_descriptors(collab_tools::descriptors(skill_dir)));
     }
     tools
 }
@@ -301,7 +302,10 @@ pub fn list_tools_with_context(
     pinned_agent: Option<&str>,
 ) -> Vec<Value> {
     let mut tools = list_tools_for(skill_dir, collab_file);
-    tools.extend(lesson_tools::descriptors(skill_dir, pinned_agent));
+    tools.extend(sanitize_mcp_tool_descriptors(lesson_tools::descriptors(
+        skill_dir,
+        pinned_agent,
+    )));
     tools
 }
 

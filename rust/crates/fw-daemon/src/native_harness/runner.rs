@@ -148,14 +148,19 @@ impl NativeHarnessRunner {
             .iter()
             .take_while(|m| m.role == ChatRole::System)
             .count();
+        let payload_tools: Vec<Value> = payload
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         // Bound metadata independently of the byte budget (many tiny messages).
-        if count + request.tools.len() > 1024 {
+        if count + payload_tools.len() > 1024 {
             return None;
         }
         let messages = payload["messages"].as_array()?;
         let system_messages = messages.get(..count)?;
         let system: Vec<_> = system_messages.iter().map(fingerprint).collect();
-        let tools: Vec<_> = request.tools.iter().map(fingerprint).collect();
+        let tools: Vec<_> = payload_tools.iter().map(fingerprint).collect();
         let mut hash = Sha256::new();
         hash.update(b"v1");
         hash.update(window.as_bytes());
@@ -169,7 +174,7 @@ impl NativeHarnessRunner {
         if let Some(old) = previous.filter(|s| s.digest == receipt) {
             frame["base"] = json!(receipt);
             frame["system"] = positional_patch(&old.system, &system, system_messages);
-            frame["tools"] = positional_patch(&old.tools, &tools, &request.tools);
+            frame["tools"] = positional_patch(&old.tools, &tools, &payload_tools);
             payload["messages"].as_array_mut()?.drain(..count);
             payload.as_object_mut()?.remove("tools");
         }
