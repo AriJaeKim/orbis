@@ -232,3 +232,93 @@ fn handles_cyclic_ref_in_coercion_without_infinite_recursion() {
     let out = coerce_tool_args(&cyclic, &args);
     assert_eq!(out, args);
 }
+
+#[test]
+fn extreme_exponents_never_panic_and_exceeding_max_exp_stays_untouched() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "i64_min_exp": { "type": "integer" },
+            "zero_huge_exp": { "type": "integer" },
+            "zero_valid_exp": { "type": "integer" },
+            "i64_min_exp_num": { "type": "number" }
+        }
+    });
+    let args = json!({
+        "i64_min_exp": "1e-9223372036854775808",
+        "zero_huge_exp": "0e1001",
+        "zero_valid_exp": "0e0",
+        "i64_min_exp_num": "1e-9223372036854775808"
+    });
+    let out = coerce_tool_args(&schema, &args);
+    assert_eq!(out["i64_min_exp"], json!("1e-9223372036854775808"));
+    assert_eq!(out["zero_huge_exp"], json!("0e1001"));
+    assert_eq!(out["zero_valid_exp"], json!(0));
+    assert_eq!(out["i64_min_exp_num"], json!("1e-9223372036854775808"));
+}
+
+#[test]
+fn null_string_is_not_coerced_when_schema_also_accepts_string() {
+    let schema = json!({
+        "type": "object",
+        "$defs": {
+            "Text": { "type": "string" }
+        },
+        "properties": {
+            "str_or_null": { "type": ["string", "null"] },
+            "nullable_str": { "type": "string", "nullable": true },
+            "anyof_str_or_null": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+            "ref_str_or_null": { "anyOf": [{ "$ref": "#/$defs/Text" }, { "type": "null" }] },
+            "int_or_null": { "type": ["integer", "null"] },
+            "only_null": { "type": "null" }
+        }
+    });
+    let args = json!({
+        "str_or_null": "null",
+        "nullable_str": "null",
+        "anyof_str_or_null": "null",
+        "ref_str_or_null": "null",
+        "int_or_null": "null",
+        "only_null": "null"
+    });
+    let out = coerce_tool_args(&schema, &args);
+    assert_eq!(out["str_or_null"], json!("null"));
+    assert_eq!(out["nullable_str"], json!("null"));
+    assert_eq!(out["anyof_str_or_null"], json!("null"));
+    assert_eq!(out["ref_str_or_null"], json!("null"));
+    assert_eq!(out["int_or_null"], Value::Null);
+    assert_eq!(out["only_null"], Value::Null);
+}
+
+#[test]
+fn exponential_ref_dag_in_schema_accepts_kind_completes_within_budget() {
+    let mut defs = Map::new();
+    for i in 0..40 {
+        let next = format!("#/$defs/u{}", i + 1);
+        defs.insert(
+            format!("u{i}"),
+            json!({
+                "anyOf": [
+                    { "$ref": next },
+                    { "$ref": next }
+                ]
+            }),
+        );
+    }
+    defs.insert("u40".into(), json!({ "type": "object" }));
+    let schema = json!({
+        "type": "object",
+        "$defs": defs,
+        "properties": {
+            "payload": { "$ref": "#/$defs/u0" }
+        }
+    });
+    let start = std::time::Instant::now();
+    let out = coerce_tool_args(&schema, &json!({ "payload": "{\"k\": 1}" }));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed.as_millis() < 250,
+        "exponential DAG in schema_accepts_kind must finish quickly, took {elapsed:?}"
+    );
+    assert!(out.is_object());
+}

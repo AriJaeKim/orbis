@@ -9,6 +9,7 @@
 mod json_pointer;
 mod key_rename;
 
+pub(crate) use json_pointer::canonical_local_ref_pointer;
 pub use json_pointer::{
     MAX_REF_DEPTH, SchemaRefError, resolve_local_schema_ref, resolve_local_schema_ref_checked,
 };
@@ -24,9 +25,12 @@ use std::collections::HashSet;
 
 /// Maximum JSON Schema nesting depth walked before stopping fail-closed.
 pub const MAX_SCHEMA_DEPTH: usize = 64;
+/// Maximum total schema nodes visited during `$ref` / combinator traversal before failing closed.
+pub const MAX_SCHEMA_VISITS: usize = 4096;
 
 const UNION_KEYS: [&str; 2] = ["anyOf", "oneOf"];
 const UNION_META_KEYS: [&str; 4] = ["title", "description", "default", "examples"];
+const LITERAL_VALUE_KEYS: [&str; 4] = ["enum", "examples", "default", "const"];
 const REF_FORBIDDEN_SIBLINGS: [&str; 1] = ["default"];
 const TOP_LEVEL_FORBIDDEN_KEYS: [&str; 5] = ["allOf", "anyOf", "oneOf", "enum", "not"];
 const BARE_TYPE_NAMES: [&str; 7] = [
@@ -69,7 +73,7 @@ pub struct SanitizedSchema {
 
 /// Sanitize a tool parameter JSON Schema and produce its reversible [`KeyRenameMap`].
 pub fn sanitize_parameter_schema_with_map(params: &Value) -> SanitizedSchema {
-    let key_map = build_key_rename_map(params, params, 0);
+    let key_map = build_key_rename_map(params, params);
     let schema = sanitize_parameter_schema(params);
     SanitizedSchema { schema, key_map }
 }
@@ -117,34 +121,49 @@ pub fn sanitize_openai_tool_with_map(tool: &Value) -> (Value, KeyRenameMap) {
     }
 }
 
+/// Sanitize one OpenAI-format tool declaration without building a [`KeyRenameMap`].
+fn sanitize_openai_tool(tool: &Value) -> Value {
+    let mut out = tool.clone();
+    let Some(fn_obj) = out.get_mut("function").and_then(Value::as_object_mut) else {
+        return out;
+    };
+    let sanitized = match fn_obj.get("parameters") {
+        Some(params) if params.is_object() => sanitize_parameter_schema(params),
+        _ => empty_object_schema(),
+    };
+    fn_obj.insert("parameters".to_owned(), sanitized);
+    out
+}
+
 /// Sanitize a slice of OpenAI-format tool declarations without mutating the input.
 pub fn sanitize_openai_tool_schemas(tools: &[Value]) -> Vec<Value> {
-    tools
-        .iter()
-        .map(|tool| sanitize_openai_tool_with_map(tool).0)
-        .collect()
+    tools.iter().map(sanitize_openai_tool).collect()
+}
+
+fn sanitize_mcp_tool_descriptor_in_place(tool: &mut Value) {
+    let Some(obj) = tool.as_object_mut() else {
+        return;
+    };
+    if let Some(schema) = obj.get("inputSchema") {
+        let sanitized = sanitize_parameter_schema(schema);
+        obj.insert("inputSchema".to_owned(), sanitized);
+    }
 }
 
 /// Sanitize one MCP tool descriptor (`{"name": ..., "inputSchema": ...}`).
 /// Descriptors without an `"inputSchema"` key are returned unchanged.
 pub fn sanitize_mcp_tool_descriptor(tool: &Value) -> Value {
     let mut out = tool.clone();
-    let Some(obj) = out.as_object_mut() else {
-        return out;
-    };
-    if let Some(schema) = obj.get("inputSchema") {
-        let sanitized = sanitize_parameter_schema(schema);
-        obj.insert("inputSchema".to_owned(), sanitized);
-    }
+    sanitize_mcp_tool_descriptor_in_place(&mut out);
     out
 }
 
-/// Sanitize a batch of MCP tool descriptors.
-pub fn sanitize_mcp_tool_descriptors(tools: Vec<Value>) -> Vec<Value> {
+/// Sanitize a batch of MCP tool descriptors in place.
+pub fn sanitize_mcp_tool_descriptors(mut tools: Vec<Value>) -> Vec<Value> {
+    for tool in &mut tools {
+        sanitize_mcp_tool_descriptor_in_place(tool);
+    }
     tools
-        .into_iter()
-        .map(|tool| sanitize_mcp_tool_descriptor(&tool))
-        .collect()
 }
 
 fn empty_object_schema() -> Value {
@@ -381,10 +400,12 @@ fn strip_nullable_unions_depth(schema: &Value, keep_nullable_hint: bool, depth: 
         Value::Object(obj) => {
             let mut stripped = Map::with_capacity(obj.len());
             for (k, v) in obj {
-                stripped.insert(
-                    k.clone(),
-                    strip_nullable_unions_depth(v, keep_nullable_hint, depth + 1),
-                );
+                let next_v = if LITERAL_VALUE_KEYS.contains(&k.as_str()) {
+                    v.clone()
+                } else {
+                    strip_nullable_unions_depth(v, keep_nullable_hint, depth + 1)
+                };
+                stripped.insert(k.clone(), next_v);
             }
             collapse_nullable_union_obj(stripped, keep_nullable_hint, depth)
         }
@@ -453,7 +474,12 @@ fn strip_ref_siblings(node: &Value, depth: usize) -> Value {
                 if has_ref && REF_FORBIDDEN_SIBLINGS.contains(&k.as_str()) {
                     continue;
                 }
-                out.insert(k.clone(), strip_ref_siblings(v, depth + 1));
+                let next_v = if LITERAL_VALUE_KEYS.contains(&k.as_str()) {
+                    v.clone()
+                } else {
+                    strip_ref_siblings(v, depth + 1)
+                };
+                out.insert(k.clone(), next_v);
             }
             Value::Object(out)
         }
@@ -533,7 +559,10 @@ fn walk_objects_mut(
     match node {
         Value::Object(map) => {
             let mut count = strip_node(map);
-            for value in map.values_mut() {
+            for (k, value) in map.iter_mut() {
+                if LITERAL_VALUE_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
                 count += walk_objects_mut(value, depth + 1, strip_node);
             }
             count

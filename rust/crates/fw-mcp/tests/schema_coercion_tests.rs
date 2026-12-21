@@ -1,8 +1,9 @@
 //! Integration tests verifying live wiring of `fw_core::schema_sanitizer` and
 //! `fw_core::arg_coercion` into `fw-mcp` `tools/list` and `tools/call`.
 
-use fw_core::schema_sanitizer::is_valid_property_key;
+use fw_core::schema_sanitizer::{is_valid_property_key, sanitize_mcp_tool_descriptor};
 use fw_mcp::protocol::{McpServer, ServerConfig, ERR_INVALID_PARAMS};
+use fw_mcp::tools::{list_tools_with_context, raw_tool_descriptor_with_context};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -112,7 +113,7 @@ fn tools_call_coerces_stringified_booleans_and_integers_but_rejects_invalid_valu
     let queue = tmp.0.join("queue.md");
     fs::write(
         &queue,
-        "# Work Queue\n\n## To-Do\n- [ ] Item A\n\n## Done\n- [x] Item B\n",
+        "# To-Do\n- **Item A** | owner: N | updated: 2026-11-19 00:00 UTC\n\n# Done\n- **Item B** | owner: N | updated: 2026-11-19 00:00 UTC\n",
     )
     .expect("write queue");
     let mut cfg = ServerConfig::new(tmp.0.clone());
@@ -137,6 +138,41 @@ fn tools_call_coerces_stringified_booleans_and_integers_but_rejects_invalid_valu
         "coerced call must succeed: {coerced}"
     );
     assert_eq!(coerced["result"]["isError"], false);
+    let text = coerced["result"]["content"][0]["text"]
+        .as_str()
+        .expect("text content");
+    assert!(
+        text.contains("Item B"),
+        "coerced include_done=\"true\" must include Done item B: {text}"
+    );
+    let items = coerced["result"]["structuredContent"]["items"]
+        .as_array()
+        .expect("items array");
+    assert!(
+        items.iter().any(|item| item["title"] == "Item B"),
+        "structuredContent items must contain Item B: {items:?}"
+    );
+
+    // Coerced include_done="false" must omit Done items, proving boolean coercion actually applied.
+    let without_done = rpc(
+        &mut server,
+        "tools/call",
+        json!({
+            "name": "queue_status",
+            "arguments": {
+                "stale_min": "60",
+                "include_done": "false"
+            }
+        }),
+    );
+    assert_eq!(without_done["result"]["isError"], false);
+    let items_no_done = without_done["result"]["structuredContent"]["items"]
+        .as_array()
+        .expect("items array");
+    assert!(
+        !items_no_done.iter().any(|item| item["title"] == "Item B"),
+        "include_done=\"false\" must exclude Item B: {items_no_done:?}"
+    );
 
     // Invalid boolean ("yes") and overflowing integer are NOT corrupted and still rejected.
     let bad_bool = rpc(
@@ -158,4 +194,65 @@ fn tools_call_coerces_stringified_booleans_and_integers_but_rejects_invalid_valu
         }),
     );
     assert_eq!(bad_overflow["error"]["code"], ERR_INVALID_PARAMS);
+}
+
+#[test]
+fn schedule_task_strips_top_level_oneof_for_llm_compat_and_enforces_modes() {
+    let tmp = TempSkillDir::new("schedule_oneof");
+    let mut server = McpServer::new(ServerConfig::new(tmp.0.clone()));
+
+    let resp = rpc(&mut server, "tools/list", json!({}));
+    let tools = resp["result"]["tools"].as_array().expect("tools array");
+    let schedule = tools
+        .iter()
+        .find(|t| t["name"] == "schedule_task")
+        .expect("schedule_task descriptor");
+    assert!(
+        schedule["inputSchema"].get("oneOf").is_none(),
+        "top-level oneOf must be stripped for LLM provider compatibility"
+    );
+    let desc = schedule["description"].as_str().expect("description");
+    assert!(desc.contains("three mutually exclusive modes"));
+    assert!(desc.contains("schedule_id"));
+    assert!(desc.contains("reset_compute=true"));
+
+    // Raw descriptor retains the 3-mode `oneOf` contract before sanitization.
+    let raw = raw_tool_descriptor_with_context("schedule_task", &tmp.0, None, None)
+        .expect("raw schedule_task descriptor");
+    assert!(raw["inputSchema"]["oneOf"].is_array());
+
+    // Runtime validation still rejects mixed/invalid mode combinations cleanly.
+    let bad_mode = rpc(
+        &mut server,
+        "tools/call",
+        json!({
+            "name": "schedule_task",
+            "arguments": {
+                "schedule_id": "sch-1",
+                "reset_compute": "true",
+                "name": "extra-field"
+            }
+        }),
+    );
+    assert_eq!(bad_mode["error"]["code"], ERR_INVALID_PARAMS);
+}
+
+#[test]
+fn raw_tool_descriptor_lookup_matches_full_catalog_after_sanitization() {
+    let tmp = TempSkillDir::new("raw_parity");
+    let collab = tmp.0.join("collab.md");
+    fs::write(&collab, "").expect("write collab");
+    let listed = list_tools_with_context(&tmp.0, Some(&collab), Some("N"));
+    assert!(!listed.is_empty());
+    for tool in &listed {
+        let name = tool["name"].as_str().expect("tool name");
+        let raw = raw_tool_descriptor_with_context(name, &tmp.0, Some(&collab), Some("N"))
+            .unwrap_or_else(|| panic!("missing raw descriptor for {name}"));
+        assert_eq!(
+            sanitize_mcp_tool_descriptor(&raw),
+            *tool,
+            "sanitized raw descriptor must match tools/list for {name}"
+        );
+    }
+    assert!(raw_tool_descriptor_with_context("nonexistent_tool", &tmp.0, None, None).is_none());
 }

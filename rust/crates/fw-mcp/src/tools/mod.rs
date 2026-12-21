@@ -309,6 +309,67 @@ pub fn list_tools_with_context(
     tools
 }
 
+/// Look up the single unsanitized descriptor for `name` without building or sanitizing
+/// the full catalog. Returns `None` when the tool is unknown or disabled by config.
+pub fn raw_tool_descriptor_with_context(
+    name: &str,
+    skill_dir: &Path,
+    collab_file: Option<&Path>,
+    pinned_agent: Option<&str>,
+) -> Option<Value> {
+    if lesson_tools::is_lesson_tool(name) {
+        return lesson_tools::descriptors(skill_dir, pinned_agent)
+            .into_iter()
+            .find(|tool| tool["name"] == name);
+    }
+    if collab_file.is_some() && collab_tools::is_collab_tool(name) {
+        return collab_tools::descriptors(skill_dir)
+            .into_iter()
+            .find(|tool| tool["name"] == name);
+    }
+    match name {
+        "usage_status" => Some(usage_status::descriptor()),
+        "queue_status" => Some(queue_status::descriptor()),
+        "usage_history" => Some(usage_history::descriptor()),
+        "pace_status" => Some(pace_status::descriptor()),
+        "rag_search" => Some(rag_search::descriptor()),
+        "rag_document" => Some(rag_document::descriptor()),
+        "request_secret" => Some(secret_tools::descriptor()),
+        "mcp_server_update" if mcp_manager_tools::mcp_tool_enabled(skill_dir) => {
+            Some(mcp_manager_tools::descriptor())
+        }
+        "team_gate" if team_gate::mcp_tool_enabled(skill_dir) => Some(team_gate::descriptor()),
+        tool if delegate_tools::is_delegate_tool(tool) => delegate_tools::descriptors()
+            .into_iter()
+            .find(|desc| desc["name"] == tool),
+        "dispatch_evaluate" => Some(dispatch_evaluate::tool()),
+        "environment_link" => Some(environment_link::tool()),
+        "dispatch_t3" => Some(dispatch_t3::tool()),
+        name if project_memory::NAMES.contains(&name) => Some(project_memory::tool(name)),
+        "orchestrator_capabilities" => Some(orchestrator_tools::tool()),
+        name if thread_tools::NAMES.contains(&name) => Some(thread_tools::tool(name)),
+        name if message_tools::NAMES.contains(&name) => Some(message_tools::tool(name)),
+        name if schedule_tools::NAMES.contains(&name) => Some(schedule_tools::tool(name)),
+        name if worktree_tools::NAMES.contains(&name) => Some(worktree_tools::tool(name)),
+        name if device_tools::is_device_tool(name) => device_tools::descriptors()
+            .into_iter()
+            .find(|desc| desc["name"] == name),
+        name if preview_tools::is_preview_tool(name) => preview_tools::descriptors()
+            .into_iter()
+            .find(|desc| desc["name"] == name),
+        name if html_render_tools::is_html_render_tool(name) => html_render_tools::descriptors()
+            .into_iter()
+            .find(|desc| desc["name"] == name),
+        "theme_set" => Some(theme_tools::descriptor()),
+        name if pr_tools::is_pr_tool(name) && pr_tools::enabled(skill_dir) => {
+            pr_tools::descriptors()
+                .into_iter()
+                .find(|desc| desc["name"] == name)
+        }
+        _ => None,
+    }
+}
+
 /// [`call_tool_for`] plus Coach Lesson tools when enabled in `config.json`.
 pub fn call_tool_with_context(
     name: &str,

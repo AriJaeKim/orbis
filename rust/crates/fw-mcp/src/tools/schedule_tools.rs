@@ -10,9 +10,15 @@ pub(super) const NAMES: &[&str] = &["schedule_task", "schedule_list", "schedule_
 pub(super) fn tool(name: &str) -> Value {
     match name {
         "schedule_task" => {
-            let mut descriptor = descriptor(name,
-            "Save a five-field UTC cron schedule. Set once for one occurrence. To edit only compute, send schedule_id and compute, or schedule_id and reset_compute=true.",
-            json!({
+            let mut descriptor = descriptor(
+                name,
+                concat!(
+                    "Manage a five-field UTC cron schedule in one of three mutually exclusive modes: ",
+                    "(1) create with name, prompt, and cron (omit schedule_id and reset_compute; set once=true for one occurrence); ",
+                    "(2) edit compute only with schedule_id and compute; or ",
+                    "(3) reset compute only with schedule_id and reset_compute=true."
+                ),
+                json!({
                 "schedule_id": id(), "reset_compute": boolean(),
                 "name": string(96), "prompt": string(8192), "cron": string(256), "once": boolean(),
                 "target_thread_id": id(), "provider": string(128), "model": string(128),
@@ -35,6 +41,10 @@ pub(super) fn tool(name: &str) -> Value {
                 "client_request_id": client_request_id()
             }),
             &[], false, false);
+            // Document the 3 mutually exclusive modes on the raw schema. `tools/list` runs
+            // `sanitize_mcp_tool_descriptors`, which intentionally strips top-level `oneOf` for
+            // strict OpenAI/Anthropic/Gemini LLM function-calling compatibility; `description`
+            // documents the modes for models and `handle_call` enforces them at runtime.
             descriptor["inputSchema"]["oneOf"] = json!([
                 {"required":["name","prompt","cron"],"not":{"anyOf":[{"required":["schedule_id"]},{"required":["reset_compute"]}]}},
                 {"required":["schedule_id","compute"],"maxProperties":2},

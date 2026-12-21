@@ -34,12 +34,12 @@ def redaction_and_spill(wiring_status):
 def tool_schema_sanitization(wiring_status):
     status = wiring_status((
         ("rust/crates/fw-core/src/schema_sanitizer.rs", "pub fn sanitize_parameter_schema_with_map("),
-        ("rust/crates/fw-core/src/schema_sanitizer.rs", "pub fn resolve_local_schema_ref_checked("),
+        ("rust/crates/fw-core/src/schema_sanitizer/json_pointer.rs", "pub fn resolve_local_schema_ref_checked("),
         ("rust/crates/fw-core/src/arg_coercion.rs", "pub fn coerce_tool_args_map("),
         ("rust/crates/fw-daemon/src/native_harness/payload.rs", "sanitize_openai_tool_schemas(&request.tools)"),
         ("rust/crates/fw-daemon/src/native_harness/payload.rs", "pub fn normalize_tool_call_arguments("),
         ("rust/crates/fw-mcp/src/tools/mod.rs", "sanitize_mcp_tool_descriptors("),
-        ("rust/crates/fw-mcp/src/protocol.rs", "coerce_tool_args_map(schema, &args_map)"),
+        ("rust/crates/fw-mcp/src/protocol.rs", "coerce_tool_args_map(raw_schema, &args_map)"),
     ))
     return (
         f"**Tool schema sanitization & argument coercion** \u00b7 {status}. "
@@ -49,7 +49,9 @@ def tool_schema_sanitization(wiring_status):
         "[schema_sanitizer.rs](../rust/crates/fw-core/src/schema_sanitizer.rs) to fill bare object schemas, "
         "drop `$ref`-adjacent `default` keywords, resolve local `#/...` JSON Pointers with cycle and depth guards, "
         "and deterministically rename property keys to `^[a-zA-Z0-9_-]{1,64}$` with reversible unrenaming. "
-        "Incoming MCP tool calls in [protocol.rs](../rust/crates/fw-mcp/src/protocol.rs) and normalized harness "
-        "tool-call arguments pass through [arg_coercion.rs](../rust/crates/fw-core/src/arg_coercion.rs) to restore "
-        "original keys and safely coerce stringified JSON scalars, objects, and arrays without integer overflow."
+        "Incoming MCP tool calls in [protocol.rs](../rust/crates/fw-mcp/src/protocol.rs) resolve against each "
+        "tool's raw unsanitized schema via [arg_coercion.rs](../rust/crates/fw-core/src/arg_coercion.rs) to restore "
+        "original keys and safely coerce stringified JSON scalars, objects, and arrays without integer overflow; "
+        "`normalize_tool_call_arguments` in [native_harness/payload.rs](../rust/crates/fw-daemon/src/native_harness/payload.rs) "
+        "provides the exported normalization entry point for callers consuming harness tool-call payloads."
     )

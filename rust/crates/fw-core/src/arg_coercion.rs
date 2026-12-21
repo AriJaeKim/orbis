@@ -11,15 +11,16 @@
 
 use crate::json::{Limits, parse_strict};
 use crate::schema_sanitizer::{
-    MAX_SCHEMA_DEPTH, resolve_local_schema_ref, unrename_tool_args_map,
-    unrename_tool_args_with_root,
+    MAX_SCHEMA_DEPTH, MAX_SCHEMA_VISITS, canonical_local_ref_pointer, resolve_local_schema_ref,
+    unrename_tool_args_map, unrename_tool_args_with_root,
 };
 use serde_json::{Map, Number, Value};
+use std::collections::HashSet;
 
 /// Maximum UTF-8 byte length of a single stringified JSON argument eligible for parsing.
 pub const MAX_COERCED_JSON_STRING_BYTES: usize = 256 * 1024;
 /// Maximum exponent magnitude accepted during exact decimal integer parsing.
-const MAX_EXACT_INT_EXP: i64 = 1_000;
+const MAX_EXACT_INT_EXP: u64 = 1_000;
 /// Maximum decimal digits in `u64::MAX` (`18_446_744_073_709_551_615`).
 const MAX_U64_DECIMAL_DIGITS: usize = 20;
 
@@ -98,7 +99,9 @@ pub fn coerce_tool_args_map_with_options(
             && !value.is_array()
         {
             if let Some(s) = value.as_str() {
-                if let Some(coerced) = coerce_string_value(s, expected.as_ref(), &prop_schema) {
+                if let Some(coerced) =
+                    coerce_string_value(s, expected.as_ref(), &prop_schema, params_schema)
+                {
                     let normalized = if coerced.is_array() || coerced.is_object() {
                         let unrenamed =
                             unrename_tool_args_with_root(&prop_schema, params_schema, &coerced);
@@ -121,10 +124,12 @@ pub fn coerce_tool_args_map_with_options(
         }
 
         if let Some(s) = value.as_str() {
-            if expected.is_none() && !schema_allows_null(&prop_schema) {
+            if expected.is_none() && !schema_allows_null(&prop_schema, params_schema) {
                 continue;
             }
-            if let Some(coerced) = coerce_string_value(s, expected.as_ref(), &prop_schema) {
+            if let Some(coerced) =
+                coerce_string_value(s, expected.as_ref(), &prop_schema, params_schema)
+            {
                 let normalized = if coerced.is_array() || coerced.is_object() {
                     let unrenamed =
                         unrename_tool_args_with_root(&prop_schema, params_schema, &coerced);
@@ -205,41 +210,43 @@ fn union_branch_types(schema: &Value, root_schema: &Value) -> Option<ExpectedTyp
     None
 }
 
-fn schema_allows_null(schema: &Value) -> bool {
-    let Some(obj) = schema.as_object() else {
-        return false;
-    };
-    if let Some(t) = obj.get("type") {
-        if t.as_str() == Some("null") {
-            return true;
-        }
-        if t.as_array()
-            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("null")))
-        {
-            return true;
-        }
-    }
-    if obj.get("nullable").and_then(Value::as_bool) == Some(true) {
+fn schema_allows_null(schema: &Value, root_schema: &Value) -> bool {
+    if schema
+        .as_object()
+        .and_then(|obj| obj.get("nullable"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
         return true;
     }
-    ["anyOf", "oneOf"].iter().any(|key| {
-        obj.get(*key)
-            .and_then(Value::as_array)
-            .is_some_and(|variants| {
-                variants.iter().any(|v| {
-                    v.as_object()
-                        .and_then(|m| m.get("type"))
-                        .and_then(Value::as_str)
-                        == Some("null")
-                })
-            })
-    })
+    schema_accepts_kind(schema, "null", root_schema)
 }
 
-fn schema_accepts_kind(schema: &Value, kind: &str, root_schema: &Value, depth: usize) -> bool {
-    if depth >= MAX_SCHEMA_DEPTH || !schema.is_object() {
+fn schema_accepts_kind(schema: &Value, kind: &str, root_schema: &Value) -> bool {
+    let mut visits = 0usize;
+    let mut visited_refs = HashSet::new();
+    schema_accepts_kind_inner(schema, kind, root_schema, 0, &mut visits, &mut visited_refs)
+}
+
+fn schema_accepts_kind_inner(
+    schema: &Value,
+    kind: &str,
+    root_schema: &Value,
+    depth: usize,
+    visits: &mut usize,
+    visited_refs: &mut HashSet<String>,
+) -> bool {
+    if depth >= MAX_SCHEMA_DEPTH || *visits >= MAX_SCHEMA_VISITS || !schema.is_object() {
         return false;
     }
+    *visits += 1;
+
+    if let Some(ptr) = canonical_local_ref_pointer(schema)
+        && !visited_refs.insert(ptr)
+    {
+        return false;
+    }
+
     let resolved = resolve_local_schema_ref(schema, root_schema);
     if let Some(t) = resolved.get("type") {
         if t.as_str() == Some(kind) {
@@ -256,9 +263,16 @@ fn schema_accepts_kind(schema: &Value, kind: &str, root_schema: &Value, depth: u
             .get(*union_key)
             .and_then(Value::as_array)
             .is_some_and(|branches| {
-                branches
-                    .iter()
-                    .any(|branch| schema_accepts_kind(branch, kind, root_schema, depth + 1))
+                branches.iter().any(|branch| {
+                    schema_accepts_kind_inner(
+                        branch,
+                        kind,
+                        root_schema,
+                        depth + 1,
+                        visits,
+                        visited_refs,
+                    )
+                })
             })
     })
 }
@@ -269,15 +283,27 @@ fn normalize_json_strings_for_schema(
     root_schema: &Value,
     depth: usize,
 ) -> Value {
-    if depth >= MAX_SCHEMA_DEPTH || !schema.is_object() {
+    let mut visits = 0usize;
+    normalize_json_strings_inner(value, schema, root_schema, depth, &mut visits)
+}
+
+fn normalize_json_strings_inner(
+    value: &Value,
+    schema: &Value,
+    root_schema: &Value,
+    depth: usize,
+    visits: &mut usize,
+) -> Value {
+    if depth >= MAX_SCHEMA_DEPTH || *visits >= MAX_SCHEMA_VISITS || !schema.is_object() {
         return value.clone();
     }
+    *visits += 1;
     let resolved = resolve_local_schema_ref(schema, root_schema);
     let current = if let Some(s) = value.as_str() {
         let trimmed = s.trim();
-        let expects_array = schema_accepts_kind(&resolved, "array", root_schema, depth + 1);
-        let expects_object = schema_accepts_kind(&resolved, "object", root_schema, depth + 1);
-        let expects_string = schema_accepts_kind(&resolved, "string", root_schema, depth + 1);
+        let expects_array = schema_accepts_kind(&resolved, "array", root_schema);
+        let expects_object = schema_accepts_kind(&resolved, "object", root_schema);
+        let expects_string = schema_accepts_kind(&resolved, "string", root_schema);
         if expects_string
             || !((expects_array && trimmed.starts_with('['))
                 || (expects_object && trimmed.starts_with('{')))
@@ -304,11 +330,12 @@ fn normalize_json_strings_for_schema(
                 items
                     .iter()
                     .map(|item| {
-                        normalize_json_strings_for_schema(
+                        normalize_json_strings_inner(
                             item,
                             items_schema,
                             root_schema,
                             depth + 1,
+                            visits,
                         )
                     })
                     .collect(),
@@ -321,9 +348,13 @@ fn normalize_json_strings_for_schema(
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
                 let next_v = match props.get(&k) {
-                    Some(prop_schema) if prop_schema.is_object() => {
-                        normalize_json_strings_for_schema(&v, prop_schema, root_schema, depth + 1)
-                    }
+                    Some(prop_schema) if prop_schema.is_object() => normalize_json_strings_inner(
+                        &v,
+                        prop_schema,
+                        root_schema,
+                        depth + 1,
+                        visits,
+                    ),
                     _ => v,
                 };
                 out.insert(k, next_v);
@@ -338,8 +369,12 @@ fn coerce_string_value(
     value: &str,
     expected: Option<&ExpectedType>,
     schema: &Value,
+    root_schema: &Value,
 ) -> Option<Value> {
-    if schema_allows_null(schema) && value.trim().eq_ignore_ascii_case("null") {
+    if schema_allows_null(schema, root_schema)
+        && !schema_accepts_kind(schema, "string", root_schema)
+        && value.trim().eq_ignore_ascii_case("null")
+    {
         return Some(Value::Null);
     }
     let expected = expected?;
@@ -478,6 +513,16 @@ fn parse_exact_integer(trimmed: &str) -> Option<Number> {
         Some(idx) => (&sig[..idx], &sig[idx + 1..]),
         None => (sig, ""),
     };
+    let exp: i64 = match exp_opt {
+        None => 0,
+        Some(e) => {
+            let parsed = e.parse::<i64>().ok()?;
+            if parsed.unsigned_abs() > MAX_EXACT_INT_EXP {
+                return None;
+            }
+            parsed
+        }
+    };
     let frac_trimmed = frac_part.trim_end_matches('0');
     let mut digits = String::with_capacity(int_part.len() + frac_trimmed.len());
     digits.push_str(int_part);
@@ -487,20 +532,11 @@ fn parse_exact_integer(trimmed: &str) -> Option<Number> {
         return Some(Number::from(0i64));
     }
 
-    let exp: i64 = match exp_opt {
-        None => 0,
-        Some(e) => {
-            let parsed = e.parse::<i64>().ok()?;
-            if parsed.abs() > MAX_EXACT_INT_EXP {
-                return None;
-            }
-            parsed
-        }
-    };
-    let mut net_exp = exp.checked_sub(frac_trimmed.len() as i64)?;
+    let frac_len = i64::try_from(frac_trimmed.len()).ok()?;
+    let mut net_exp = exp.checked_sub(frac_len)?;
     let sig_no_trailing = sig_digits.trim_end_matches('0');
-    let trailing_zeros = sig_digits.len() - sig_no_trailing.len();
-    net_exp = net_exp.checked_add(trailing_zeros as i64)?;
+    let trailing_zeros = i64::try_from(sig_digits.len() - sig_no_trailing.len()).ok()?;
+    net_exp = net_exp.checked_add(trailing_zeros)?;
     if net_exp < 0 {
         return None;
     }

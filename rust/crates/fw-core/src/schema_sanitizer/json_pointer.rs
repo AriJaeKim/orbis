@@ -43,6 +43,18 @@ pub fn resolve_local_schema_ref(schema: &Value, root_schema: &Value) -> Value {
         .unwrap_or_else(|_| schema.clone())
 }
 
+/// Return the canonical percent-decoded local JSON Pointer (`""` or `"/..."`) if `schema`
+/// carries a local `#...` `$ref` string, or `None` otherwise.
+pub(crate) fn canonical_local_ref_pointer(schema: &Value) -> Option<String> {
+    let ref_str = schema.as_object()?.get("$ref")?.as_str()?;
+    let fragment = ref_str.strip_prefix('#')?;
+    let pointer = percent_decode(fragment)?;
+    if !pointer.is_empty() && !pointer.starts_with('/') {
+        return None;
+    }
+    Some(pointer)
+}
+
 fn resolve_ref_inner(
     schema: &Value,
     root_schema: &Value,

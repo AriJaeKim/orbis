@@ -390,13 +390,243 @@ fn reactive_strips_remove_only_schema_keywords_and_slash_enums() {
 #[test]
 fn adversarial_deep_nesting_does_not_stack_overflow() {
     let mut schema = json!({ "type": "string" });
+    let mut deep_args = json!("leaf");
     for _ in 0..120 {
         schema = json!({
             "type": "object",
             "properties": { "a.b": schema }
         });
+        deep_args = json!({ "a_b": deep_args });
     }
     let out = sanitize_parameter_schema_with_map(&schema);
     assert_eq!(out.schema["type"], "object");
     assert!(out.schema["properties"].get("a_b").is_some());
+
+    // Sanitization stops fail-closed at MAX_SCHEMA_DEPTH (64), leaving deeper raw keys unwalked.
+    let mut cursor = &out.schema;
+    let mut renamed_levels = 0usize;
+    while let Some(next) = cursor.get("properties").and_then(|p| p.get("a_b")) {
+        renamed_levels += 1;
+        cursor = next;
+    }
+    assert!(
+        renamed_levels > 0 && renamed_levels <= MAX_SCHEMA_DEPTH,
+        "renamed_levels={renamed_levels} must be bounded by MAX_SCHEMA_DEPTH={MAX_SCHEMA_DEPTH}"
+    );
+    assert!(
+        cursor.get("properties").and_then(|p| p.get("a.b")).is_some(),
+        "past MAX_SCHEMA_DEPTH, raw key must be preserved fail-closed"
+    );
+
+    // Unrenaming 120-level nested args via both KeyRenameMap and stateless unrename_tool_args
+    // must succeed without stack overflow and restore keys up to the bounded depth.
+    let unrenamed_via_map = out.key_map.unrename_value(&deep_args);
+    assert!(unrenamed_via_map.get("a.b").is_some());
+    let unrenamed_stateless = unrename_tool_args(&schema, &deep_args);
+    assert!(unrenamed_stateless.get("a.b").is_some());
+}
+
+#[test]
+fn exponential_ref_dag_and_structural_cycles_complete_within_budget() {
+    // 40-level branching DAG (`2^40` paths) that would hang without a visit budget.
+    let mut defs = Map::new();
+    for i in 0..40 {
+        let next = format!("#/$defs/n{}", i + 1);
+        defs.insert(
+            format!("n{i}"),
+            json!({
+                "type": "object",
+                "properties": {
+                    "left.branch": { "$ref": next },
+                    "right.branch": { "$ref": next }
+                }
+            }),
+        );
+    }
+    defs.insert(
+        "n40".into(),
+        json!({ "type": "object", "properties": { "leaf.val": { "type": "string" } } }),
+    );
+    // Structural self-cycle (`Node -> properties.next -> Node`).
+    defs.insert(
+        "Node".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "node.id": { "type": "integer" },
+                "next": { "$ref": "#/$defs/Node" },
+                "alt": { "$ref": "#/$defs/Node" }
+            }
+        }),
+    );
+
+    let dag_schema = json!({
+        "type": "object",
+        "$defs": defs,
+        "properties": {
+            "dag": { "$ref": "#/$defs/n0" },
+            "tree": { "$ref": "#/$defs/Node" }
+        }
+    });
+
+    let start = std::time::Instant::now();
+    let sanitized = sanitize_parameter_schema_with_map(&dag_schema);
+    let unrenamed = unrename_tool_args(
+        &dag_schema,
+        &json!({
+            "tree": {
+                "node_id": 1,
+                "next": { "node_id": 2 }
+            }
+        }),
+    );
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed.as_millis() < 250,
+        "exponential DAG + structural cycle must finish quickly, took {elapsed:?}"
+    );
+    assert!(sanitized.schema["properties"].get("dag").is_some());
+    assert_eq!(unrenamed["tree"]["node.id"], json!(1));
+    assert_eq!(unrenamed["tree"]["next"]["node.id"], json!(2));
+}
+
+#[test]
+fn unrenaming_never_clobbers_explicit_literal_original_keys() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "a.b": { "type": "string" },
+            "a~b": { "type": "string" }
+        }
+    });
+    let sanitized = sanitize_parameter_schema_with_map(&schema);
+    // `a.b` sorts before `a~b`, so `a.b -> a_b` and `a~b -> a_b_2`.
+    assert_eq!(sanitized.key_map.original_for("a_b"), Some("a.b"));
+    assert_eq!(sanitized.key_map.original_for("a_b_2"), Some("a~b"));
+
+    // Both original and sanitized alias present (`'.' < '_'` and `'~' > '_'`).
+    let args = json!({
+        "a.b": "literal-dot",
+        "a_b": "alias-dot",
+        "a~b": "literal-tilde",
+        "a_b_2": "alias-tilde"
+    });
+    let via_map = sanitized.key_map.unrename_value(&args);
+    assert_eq!(via_map["a.b"], json!("literal-dot"));
+    assert_eq!(via_map["a~b"], json!("literal-tilde"));
+    assert!(via_map.get("a_b").is_none());
+    assert!(via_map.get("a_b_2").is_none());
+
+    let stateless = unrename_tool_args(&schema, &args);
+    assert_eq!(stateless["a.b"], json!("literal-dot"));
+    assert_eq!(stateless["a~b"], json!("literal-tilde"));
+    assert!(stateless.get("a_b").is_none());
+    assert!(stateless.get("a_b_2").is_none());
+}
+
+#[test]
+fn collision_suffix_assignment_is_lexicographically_deterministic() {
+    let mut props_a = Map::new();
+    props_a.insert("x/y".into(), json!({ "type": "string" }));
+    props_a.insert("x.y".into(), json!({ "type": "string" }));
+    props_a.insert("x:y".into(), json!({ "type": "string" }));
+
+    let mut props_b = Map::new();
+    props_b.insert("x:y".into(), json!({ "type": "string" }));
+    props_b.insert("x.y".into(), json!({ "type": "string" }));
+    props_b.insert("x/y".into(), json!({ "type": "string" }));
+
+    let map_a = rename_property_keys(&props_a);
+    let map_b = rename_property_keys(&props_b);
+    assert_eq!(map_a, map_b);
+    // ASCII order: '.' (46) < '/' (47) < ':' (58)
+    assert_eq!(map_a.get("x.y").map(String::as_str), Some("x_y"));
+    assert_eq!(map_a.get("x/y").map(String::as_str), Some("x_y_2"));
+    assert_eq!(map_a.get("x:y").map(String::as_str), Some("x_y_3"));
+}
+
+#[test]
+fn unrenaming_recurses_into_combinators_and_additional_properties() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "union_obj": {
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "branch.one": { "type": "string" }
+                        }
+                    },
+                    { "type": "null" }
+                ]
+            },
+            "all_obj": {
+                "allOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "base.key": { "type": "integer" }
+                        }
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "extra.key": { "type": "boolean" }
+                        }
+                    }
+                ]
+            },
+            "dyn_map": {
+                "type": "object",
+                "additionalProperties": {
+                    "type": "object",
+                    "properties": {
+                        "entry.score": { "type": "number" }
+                    }
+                }
+            }
+        }
+    });
+    let sanitized = sanitize_parameter_schema_with_map(&schema);
+    let args = json!({
+        "union_obj": { "branch_one": "ok" },
+        "all_obj": { "base_key": 7, "extra_key": true },
+        "dyn_map": {
+            "k1": { "entry_score": 0.9 }
+        }
+    });
+    let expected = json!({
+        "union_obj": { "branch.one": "ok" },
+        "all_obj": { "base.key": 7, "extra.key": true },
+        "dyn_map": {
+            "k1": { "entry.score": 0.9 }
+        }
+    });
+    assert_eq!(sanitized.key_map.unrename_value(&args), expected);
+    assert_eq!(unrename_tool_args(&schema, &args), expected);
+}
+
+#[test]
+fn sanitization_does_not_mutate_literal_enum_examples_default_or_const_values() {
+    let literal_union = json!({ "anyOf": [{ "type": "string" }, { "type": "null" }] });
+    let literal_ref = json!({ "$ref": "#/literal", "default": "keep-me" });
+    let raw = json!({
+        "type": "object",
+        "properties": {
+            "sample": {
+                "type": "object",
+                "default": literal_ref,
+                "examples": [literal_union, literal_ref],
+                "const": literal_ref,
+                "enum": [literal_union, literal_ref]
+            }
+        }
+    });
+    let clean = sanitize_parameter_schema(&raw);
+    let sample = &clean["properties"]["sample"];
+    assert_eq!(sample["default"], literal_ref);
+    assert_eq!(sample["examples"], json!([literal_union, literal_ref]));
+    assert_eq!(sample["const"], literal_ref);
+    assert_eq!(sample["enum"], json!([literal_union, literal_ref]));
 }

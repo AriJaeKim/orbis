@@ -363,3 +363,91 @@ fn outbound_tools_are_sanitized_and_tool_call_args_round_trip() {
     assert_eq!(normalized["paging"]["page.size"], json!(25));
     assert_eq!(normalized["include_archived"], json!(true));
 }
+
+#[test]
+fn prefix_digest_and_patch_replay_track_sanitized_tool_schemas() {
+    let adapter = Arc::new(PrefixAdapter::default());
+    let runner = NativeHarnessRunner::new(adapter.clone(), Arc::new(EnvSecretProvider));
+    let mut req = NativeChatRequest::new(
+        NativeProviderTarget::default(),
+        vec![
+            ChatMessage::system("stable"),
+            ChatMessage::user("first turn"),
+        ],
+    );
+    req.prompt_window = Some("thread-sanitized-tools".into());
+    req.tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "search_docs",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "meta": { "type": "object" },
+                    "filter.tag": { "type": "string" }
+                },
+                "required": ["filter.tag"]
+            }
+        }
+    })];
+    let send = |req: &NativeChatRequest| {
+        runner.complete(req).unwrap();
+        adapter.sent.lock().unwrap().clone()
+    };
+
+    // Enable prefix tracking with an empty initial receipt.
+    *adapter.receipt.lock().unwrap() = Some(String::new());
+    let first = send(&req);
+    let expected_first_tool = json!({
+        "type": "function",
+        "function": {
+            "name": "search_docs",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "meta": { "type": "object", "properties": {}, "required": [] },
+                    "filter_tag": { "type": "string" }
+                },
+                "required": ["filter_tag"]
+            }
+        }
+    });
+    assert_eq!(first["tools"], json!([expected_first_tool]));
+
+    // Second turn with identical raw mutated tool produces a prefix cache hit (`tools: null`).
+    req.messages[1] = ChatMessage::user("second turn");
+    let second = send(&req);
+    assert_eq!(second["fw_prefix"]["base"], first["fw_prefix"]["digest"]);
+    assert_eq!(second["fw_prefix"]["tools"], Value::Null);
+    assert!(second.get("tools").is_none());
+
+    // Appending a second mutated tool emits a positional patch containing the sanitized tool.
+    req.tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "bare_tool",
+            "parameters": { "type": "object" }
+        }
+    }));
+    let patched = send(&req);
+    let expected_second_tool = json!({
+        "type": "function",
+        "function": {
+            "name": "bare_tool",
+            "parameters": { "type": "object", "properties": {}, "required": [] }
+        }
+    });
+    assert_eq!(
+        patched["fw_prefix"]["tools"],
+        json!([[0, 1], expected_second_tool])
+    );
+
+    // Stale receipt forces full replay with both sanitized tools.
+    *adapter.receipt.lock().unwrap() = Some("v1:stale".into());
+    let replayed = send(&req);
+    assert!(replayed["fw_prefix"].get("base").is_none());
+    assert_eq!(
+        replayed["tools"],
+        json!([expected_first_tool, expected_second_tool])
+    );
+}
