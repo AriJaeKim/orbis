@@ -347,10 +347,17 @@ pub(super) fn admit_thread<'a>(
                             && persisted_after.last().is_some_and(|m| {
                                 m.role == "user" && m.content.trim() == pending_prompt.trim()
                             });
+                        let generated = snap_msg.is_handoff_snapshot();
                         let find_boundary = |expected: &[&crate::threads::ThreadMessage]| {
-                            (0..client_history.len()).find(|&idx| {
+                            (0..client_history.len()).rfind(|&idx| {
+                                let tail = client_history.len() - (idx + 1);
+                                let tail_ok = if generated {
+                                    tail >= expected.len()
+                                } else {
+                                    tail == expected.len()
+                                };
                                 matches_browser_turn(&client_history[idx], snap_msg)
-                                    && client_history.len() - (idx + 1) >= expected.len()
+                                    && tail_ok
                                     && expected.iter().enumerate().all(|(offset, msg)| {
                                         matches_browser_turn(&client_history[idx + 1 + offset], msg)
                                     })
@@ -378,7 +385,6 @@ pub(super) fn admit_thread<'a>(
                             }
                             rebuild_browser_history(client_history, snap_msg, &persisted_after)
                         };
-                        let generated = snap_msg.is_handoff_snapshot();
                         if crate::dispatch_eval::ml_isolation::handoff_has_ml(&snap_msg.content, generated) {
                             req.touches_ml = Some(true);
                         } else {

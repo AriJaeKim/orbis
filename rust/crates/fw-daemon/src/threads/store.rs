@@ -276,17 +276,31 @@ impl ThreadStore {
         self.write_permission_ceiling_locked(id, crate::runner::PermissionMode::Supervised)
     }
 
+    pub(super) fn rollback_file_locked(
+        path: &Path,
+        previous: Option<&[u8]>,
+    ) -> Result<(), StoreError> {
+        match previous {
+            Some(bytes) => atomic(path, bytes, None)?,
+            None => crate::storage::remove_if_present(path)?,
+        }
+        Ok(())
+    }
+
     pub(super) fn rollback_preferences_locked(
         &self,
         id: &str,
         previous: Option<&[u8]>,
     ) -> Result<(), StoreError> {
-        let path = self.preferences_path(id);
-        match previous {
-            Some(bytes) => atomic(&path, bytes, None)?,
-            None => crate::storage::remove_if_present(&path)?,
-        }
-        Ok(())
+        Self::rollback_file_locked(&self.preferences_path(id), previous)
+    }
+
+    pub(super) fn rollback_permission_ceiling_locked(
+        &self,
+        id: &str,
+        previous: Option<&[u8]>,
+    ) -> Result<(), StoreError> {
+        Self::rollback_file_locked(&self.permission_ceiling_path(id)?, previous)
     }
 
     // Coordinate readers and writers across independently opened stores.

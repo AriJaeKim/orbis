@@ -577,4 +577,34 @@ fn mixed_metadata_and_failing_ceiling_patch_is_atomic() {
     assert_eq!(std::fs::read(&prefs_path).unwrap(), prefs_before);
     assert!(!store.get_thread(id).unwrap().starred);
     store.fail_preferences_write = false;
+
+    // 3. A failed ceiling write on a combined archive+ceiling PATCH must not archive task memory.
+    let memory = crate::project_memory::Store::new(dir.path());
+    crate::project_memory::routine::Capture::parse(
+        Some(dir.path()),
+        "for this task, i prefer concise",
+        Some("demo"),
+        Some(id),
+    )
+    .unwrap()
+    .save(1_700_000_000_000, None)
+    .unwrap();
+    std::fs::remove_file(&sidecar).unwrap();
+    std::fs::create_dir(&sidecar).unwrap();
+    let archive_err = store
+        .patch_thread(
+            id,
+            ThreadPatch {
+                archived: Some(true),
+                permission_ceiling: Some("full_access".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(!archive_err.to_string().is_empty());
+    assert!(!store.get_thread(id).unwrap().archived);
+    let routines = memory.routines(Some("demo"), Some(id), false, "").unwrap();
+    assert_eq!(routines.len(), 1);
+    assert_eq!(routines[0]["status"], "active");
+    std::fs::remove_dir(&sidecar).unwrap();
 }

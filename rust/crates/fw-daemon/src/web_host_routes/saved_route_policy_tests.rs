@@ -428,6 +428,29 @@ fn manual_clear_strips_stale_browser_turns_without_generated_provenance() {
 }
 
 #[test]
+fn manual_clear_duplicate_summary_never_retains_intervening_pre_clear_turns() {
+    for client in [
+        // Stale transcript containing an earlier identical answer followed by pre-clear turns.
+        json!([
+            {"role":"assistant","content":"Manual clear summary"},
+            {"role":"user","content":"Secret pre-clear follow-up"}
+        ]),
+        // Transcript containing both an earlier identical answer and the manual clear summary.
+        json!([
+            {"role":"assistant","content":"Manual clear summary"},
+            {"role":"user","content":"Secret pre-clear follow-up"},
+            {"role":"assistant","content":"Manual clear summary"}
+        ]),
+    ] {
+        let (store, summary) = cleared_chat(true);
+        let history = browser_history(store, client);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].content, summary);
+        assert!(!history[0].generated_snapshot);
+    }
+}
+
+#[test]
 fn stale_browser_history_is_rebuilt_from_verified_clear_without_pending_prompt() {
     check_pending_prompt(false);
 }

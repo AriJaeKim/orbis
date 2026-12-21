@@ -147,13 +147,14 @@ impl ThreadStore {
         preferences.settled_override = patch.settled.unwrap_or(preferences.settled_override);
         preferences.starred = patch.starred.unwrap_or(preferences.starred);
         preferences.archived = patch.archived.unwrap_or(preferences.archived);
-        // Commit the ceiling last. A failed preferences write must never
-        // require a second successful write to undo a permission elevation.
-        if preferences.archived {
-            crate::project_memory::Store::new(self.state_dir())
-                .archive_task(id)
-                .map_err(|_| io::Error::other("task archive unavailable"))?;
-        }
+        // Commit preferences, then permission ceiling, then task-memory archive.
+        // A failed preferences write never touches the ceiling; a failed ceiling
+        // write rolls back preferences before task memory is archived.
+        let previous_ceiling = if preferences.archived && permission_ceiling.is_some() {
+            self.permission_ceiling_bytes(id)?
+        } else {
+            None
+        };
         if has_pref_patch {
             self.write_preferences(id, &preferences)?;
         }
@@ -170,6 +171,29 @@ impl ThreadStore {
                 return Err(err);
             }
             thread.permission_ceiling = Some(mode.as_str().to_owned());
+        }
+        if preferences.archived
+            && let Err(err) = crate::project_memory::Store::new(self.state_dir())
+                .archive_task(id)
+                .map_err(|_| StoreError::Io(io::Error::other("task archive unavailable")))
+        {
+            if permission_ceiling.is_some()
+                && let Err(rollback_err) =
+                    self.rollback_permission_ceiling_locked(id, previous_ceiling.as_deref())
+            {
+                return Err(StoreError::Io(io::Error::other(format!(
+                    "{err}; permission ceiling rollback failed: {rollback_err}"
+                ))));
+            }
+            if has_pref_patch
+                && let Err(rollback_err) =
+                    self.rollback_preferences_locked(id, previous_prefs.as_deref())
+            {
+                return Err(StoreError::Io(io::Error::other(format!(
+                    "{err}; preferences rollback failed: {rollback_err}"
+                ))));
+            }
+            return Err(err);
         }
         thread.pinned = preferences.pinned;
         thread.settled = preferences.settled_override;
