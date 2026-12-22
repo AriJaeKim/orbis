@@ -607,6 +607,56 @@ fn drift_connector() -> Value {
 }
 
 #[test]
+fn failed_events_only_put_blocks_get_until_recovery() {
+    use crate::web_host_routes::connectors_routes::save_with_events_using;
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+
+    let dir = temp_root("catalog_get_race");
+    let now = fixed_now();
+    let mut body = json!({"connectors":[drift_connector()]});
+    let events = json!(["gate.failed"]);
+    body["connectors"][0]["events"] = events.clone();
+    save_with_events_using(&dir, &body, now.timestamp_millis(), |path, base| {
+        std::fs::write(path, base.to_string())
+    })
+    .unwrap();
+    body["connectors"][0]["events"] = json!(["model_catalog_drift"]);
+    let (started, ready) = channel();
+    let (send, received) = channel();
+    let choices = ModularChoicesStore::new(&dir);
+    std::thread::scope(|scope| {
+        let result = save_with_events_using(&dir, &body, now.timestamp_millis(), |_, _| {
+            scope.spawn(move || {
+                let token = BearerToken::new(TOKEN).unwrap();
+                let snap = Snapshot {
+                    status: &json!({"snapshot_at":"2026-12-21T10:00:00Z"}),
+                    providers: &json!({}),
+                };
+                let raw = format!(
+                    "GET /v1/connectors HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+                );
+                started.send(()).unwrap();
+                let response = route_with_modular_choices(
+                    raw.as_bytes(), &snap, Some(&choices), Some(&token), now,
+                );
+                send.send(response).unwrap();
+            });
+            ready.recv().unwrap();
+            assert!(matches!(
+                received.recv_timeout(std::time::Duration::from_millis(75)),
+                Err(RecvTimeoutError::Timeout)
+            ));
+            Err(std::io::Error::other("base save failed"))
+        });
+        assert_eq!(result.unwrap_err().status, 503);
+    });
+    let response = received.recv().unwrap();
+    assert_eq!(response.status, 200);
+    let doc: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(doc["connectors"][0]["events"], events);
+}
+
+#[test]
 fn failed_events_only_put_blocks_observation_until_recovery() {
     use crate::web_host_routes::connectors_routes::save_with_events_using;
     let dir = temp_root("catalog_put_race");

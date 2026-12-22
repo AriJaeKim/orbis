@@ -538,3 +538,72 @@ fn codex_api_history_is_isolated_from_default_codex() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn catalog_efforts_preserve_namespaces_and_tags_across_withdrawals() {
+    let root = temp_dir("exact_catalog_ids");
+    let daemon = root.join("daemon");
+    fs::create_dir_all(&daemon).unwrap();
+    let env = make_env(&[("FW_SKILL_DIR", root.clone()), ("CODEX_HOME", root.clone())]);
+    let ids = [
+        "vendor-a/model-x",
+        "vendor-b/model-x",
+        "model:tag-a",
+        "model:tag-b",
+    ];
+    let levels = ["ultracode", "high", "deepthink", "hyperthink"];
+    let check = |provider, prefix: &str, withdrawn: bool| {
+        for (index, id) in ids.iter().enumerate() {
+            let model = format!("{prefix}{id}");
+            for effort in levels {
+                let allowed =
+                    build_request_with_env(provider, &model, Some(effort), "hi", &env).is_ok();
+                let expected =
+                    effort == "high" || (effort == levels[index] && !(withdrawn && index % 2 == 0));
+                assert_eq!(allowed, expected, "{model} {effort} withdrawn={withdrawn}");
+            }
+        }
+    };
+    let mut record = valid_custom_provider_record("my-proxy");
+    let template = record["ingested_models"][0].clone();
+    for withdrawn in [false, true] {
+        let mut history = Vec::new();
+        let mut custom = Vec::new();
+        let mut native = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            let active = !withdrawn || i % 2 != 0;
+            history.push(super::valid_drift_entry(
+                i as u64 + 1,
+                "my-proxy",
+                id,
+                1_797_847_200_000 + i as i64,
+                if active { &levels[i..=i] } else { &[] },
+            ));
+            if active {
+                let mut model = template.clone();
+                model["id"] = json!(id);
+                model["effort_levels"] = json!([levels[i]]);
+                custom.push(model);
+                native.push(json!({"slug":id, "visibility":"list",
+                    "supported_reasoning_levels":[{"effort":levels[i]}]}));
+            }
+        }
+        write_history(&daemon, history);
+        check(Provider::Claude, "my-proxy/", withdrawn);
+        record["ingested_models"] = json!(custom);
+        let path = daemon.join("custom-providers.json");
+        let doc = json!({"schema_version":1,"providers":[record]}).to_string();
+        parse_custom_providers_document(doc.as_bytes()).unwrap();
+        fs::write(&path, doc).unwrap();
+        check(Provider::Claude, "my-proxy/", withdrawn);
+        fs::write(
+            root.join("models_cache.json"),
+            json!({"models":native}).to_string(),
+        )
+        .unwrap();
+        check(Provider::Codex, "codex/", withdrawn);
+        check(Provider::Codex, "", withdrawn);
+        fs::remove_file(path).unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
+}
