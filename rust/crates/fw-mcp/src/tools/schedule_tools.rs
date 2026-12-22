@@ -22,7 +22,11 @@ fn caller_schedule_blocker(permission_mode: Option<&str>) -> Option<ToolOutput> 
     caller_requires_full_access(
         permission_mode,
         "schedule_creation_requires_full_access",
-        "Limited agent sessions cannot create, edit, or delete schedules via schedule_task or schedule_delete because scheduled runs can execute outside the caller's permission limit.",
+        concat!(
+            "Limited agent sessions cannot create, edit, or delete schedules via schedule_task or ",
+            "schedule_delete, or set or delete their notes via schedule_notepad, because scheduled ",
+            "runs can execute outside the caller's permission limit."
+        ),
     )
 }
 
@@ -212,6 +216,12 @@ fn handle_call_with_permission(
     }
     if name == "schedule_notepad" {
         let (method, route, body) = notepad_request(args)?;
+        // Notes join the prompt of later runs, so writing one is a schedule change.
+        if let Some(blocker) =
+            caller_schedule_blocker(caller_permission_mode).filter(|_| method != "GET")
+        {
+            return Ok(blocker);
+        }
         return Ok(output(DaemonClient::connect(skill_dir).and_then(
             |client| client.request(method, &route, body.as_ref()),
         )));
@@ -350,6 +360,8 @@ mod tests {
             "reset_compute": true
         });
         let delete = json!({"id": "sch-1"});
+        let set_note = json!({"id": "sch-1", "action": "set", "key": "k", "value": "v"});
+        let delete_note = json!({"id": "sch-1", "action": "delete", "key": "k"});
         let list = json!({"compact": true});
         let missing = Path::new("unused-nonexistent-skill-dir");
 
@@ -359,6 +371,8 @@ mod tests {
                 ("schedule_task", &edit_compute),
                 ("schedule_task", &reset_compute),
                 ("schedule_delete", &delete),
+                ("schedule_notepad", &set_note),
+                ("schedule_notepad", &delete_note),
             ] {
                 let out = handle_call_with_permission(
                     tool,
@@ -385,6 +399,19 @@ mod tests {
             assert_ne!(
                 list_out.payload["reason"], "schedule_creation_requires_full_access",
                 "schedule_list {mode}"
+            );
+        }
+        for args in [&set_note, &delete_note] {
+            let out = handle_call_with_permission(
+                "schedule_notepad",
+                args.as_object().unwrap(),
+                missing,
+                Some("full_access"),
+            )
+            .expect("full access reaches the daemon call");
+            assert_ne!(
+                out.payload["reason"], "schedule_creation_requires_full_access",
+                "{args}"
             );
         }
         assert!(caller_schedule_blocker(None).is_none());
