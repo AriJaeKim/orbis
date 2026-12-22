@@ -170,7 +170,7 @@ fn eligible_cache(provider: &str, path: &Path, id: &str) -> bool {
 }
 
 mod environment;
-pub(crate) use environment::{configure_delegate, discover};
+pub(crate) use environment::{discover, resolve_delegate_env};
 
 fn resolve(
     home: &Path,

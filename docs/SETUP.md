@@ -268,10 +268,24 @@ A prompt that waits for a usage limit to reset keeps the access it was sent with
 thread's limit is lower by then, the lower one applies.
 
 Orbis passes `FW_PERMISSION_MODE` (and `FW_MCP_TOOL_PROFILE=research` in read-only/Plan
-mode) to spawned CLI turns and delegates. `fw-mcp` refuses `schedule_task` creation when
-`FW_PERMISSION_MODE` is set below `full_access`. External MCP clients that connect to a
-standalone `fw-mcp` process do not send a per-session thread or permission limit over MCP;
-set `--tool-profile` or `FW_PERMISSION_MODE` on `fw-mcp` if that client should be limited.
+mode) to spawned CLI turns and delegates. For Claude, an explicit `permission_mode` or
+`FW_CLAUDE_PERMISSION_MODE` clamp also lowers the exported `FW_PERMISSION_MODE`. `fw-mcp`
+refuses `schedule_task` creation and prompt dispatch via `thread_send`, `thread_launch`
+(when `prompt` is provided), and `create_threads` (when any thread carries `prompt`) when
+`FW_PERMISSION_MODE` is set below `full_access` or to an unrecognized value.
+
+Because Codex filters environment variables before spawning stdio MCP servers, Orbis adds
+`env_vars = ["FW_PERMISSION_MODE", "FW_MCP_TOOL_PROFILE"]` when registering or staging
+`fw-mcp` / `orbis` / `fleet-watch` entries in Codex `config.toml`, and passes matching
+`-c mcp_servers.<name>.env_vars=[...]` overrides at launch for standalone Codex configs
+that omit them. If you maintain a standalone Codex `config.toml` entry with a dotted server
+name (which Codex `-c` cannot address) or run Codex outside Orbis, include
+`env_vars = ["FW_PERMISSION_MODE", "FW_MCP_TOOL_PROFILE"]` on that server entry. Claude,
+Antigravity, and the older Gemini CLI inherit the spawned process environment for stdio
+MCP servers unless their own client config overrides those variables. External MCP clients
+that connect to a standalone `fw-mcp` process do not send a per-session thread or
+permission limit over MCP; set `--tool-profile` or `FW_PERMISSION_MODE` on `fw-mcp` if
+that client should be limited.
 
 `supervised` choices saved before this version can't be told apart from the starting
 value. Select them again.
@@ -284,7 +298,7 @@ value. Select them again.
 | Supervised | `--mode plan` | `manual` | `--sandbox read-only` | `plan` |
 | Read-only or Plan | `--mode plan` | `plan` | `--sandbox read-only` | `plan` |
 
-Below full access, Codex also gets `--ask-for-approval never`, so it fails a blocked
+Below full access, Codex also gets `-c approval_policy="never"`, so it fails a blocked
 command instead of waiting for approval.
 
 Claude values are for `--permission-mode` and Gemini values are for `--approval-mode`.

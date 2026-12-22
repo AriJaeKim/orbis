@@ -17,7 +17,9 @@ mod stage;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use stage::stage_enabled_for_provider;
+pub(crate) use stage::{
+    codex_fw_mcp_env_var_args_from_env, stage_enabled_for_provider,
+};
 
 pub(crate) const COLLECTION: &str = "/v1/mcp";
 pub(crate) const SERVERS: &str = "/v1/mcp/servers";

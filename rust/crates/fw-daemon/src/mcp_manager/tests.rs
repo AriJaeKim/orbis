@@ -587,3 +587,107 @@ fn rejects_unsafe_names_shell_injection_bad_urls_and_invalid_targets() {
     assert!(query_targets(Some("targets=codex,antigravity")).is_some());
     assert!(query_targets(Some("targets=codex&all=true")).is_none());
 }
+
+#[test]
+fn codex_fw_mcp_servers_receive_permission_env_vars_in_config_stage_and_cli_args() {
+    let home = Home::new();
+    let mut fw_server = upsert(&[Target::Codex]);
+    fw_server.name = "cuw".into();
+    fw_server.command = Some("C:/Tools/fw-mcp.exe".into());
+    fw_server.args = vec!["--skill-dir".into(), "C:/FleetWatch/data".into()];
+    fw_server.env = BTreeMap::new();
+    update(&home.0, &fw_server.targets, &fw_server.name, Some(&fw_server)).unwrap();
+
+    let saved: DocumentMut = fs::read_to_string(Target::Codex.path(&home.0))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let vars = stage::read_toml_string_array(
+        saved["mcp_servers"]["cuw"].as_table_like().unwrap(),
+        "env_vars",
+    );
+    assert_eq!(vars, vec!["FW_PERMISSION_MODE", "FW_MCP_TOOL_PROFILE"]);
+
+    // Already configured server needs no extra -c override.
+    assert!(stage::codex_fw_mcp_env_var_args(&Target::Codex.path(&home.0)).is_empty());
+
+    // Hand-edited config without env_vars (including custom names, fleet-watch mcp, existing vars,
+    // disabled servers, remote servers, and dotted names).
+    home.write(
+        Target::Codex,
+        concat!(
+            "[mcp_servers.cuw]\n",
+            "command = \"C:/Tools/fw-mcp.exe\"\n",
+            "args = []\n\n",
+            "[mcp_servers.fleet-watch]\n",
+            "command = \"fleet-watch\"\n",
+            "args = [\"mcp\"]\n",
+            "env_vars = [\"EXISTING_VAR\"]\n\n",
+            "[mcp_servers.orbis]\n",
+            "command = \"node\"\n",
+            "args = [\"wrapper.js\"]\n\n",
+            "[mcp_servers.already]\n",
+            "command = \"fw-mcp\"\n",
+            "env_vars = [\"FW_PERMISSION_MODE\", \"FW_MCP_TOOL_PROFILE\"]\n\n",
+            "[mcp_servers.disabled_fw]\n",
+            "command = \"fw-mcp\"\n",
+            "enabled = false\n\n",
+            "[mcp_servers.other]\n",
+            "command = \"sample-tool\"\n\n",
+            "[mcp_servers.\"dotted.fw\"]\n",
+            "command = \"fw-mcp\"\n",
+        )
+        .as_bytes(),
+    );
+
+    // 1. Runtime CLI -c overrides cover enabled override-safe fw-mcp/orbis/fleet-watch servers.
+    let cli_args = stage::codex_fw_mcp_env_var_args(&Target::Codex.path(&home.0));
+    assert_eq!(
+        cli_args,
+        vec![
+            "-c",
+            "mcp_servers.cuw.env_vars=[\"FW_PERMISSION_MODE\",\"FW_MCP_TOOL_PROFILE\"]",
+            "-c",
+            "mcp_servers.fleet-watch.env_vars=[\"EXISTING_VAR\",\"FW_PERMISSION_MODE\",\"FW_MCP_TOOL_PROFILE\"]",
+            "-c",
+            "mcp_servers.orbis.env_vars=[\"FW_PERMISSION_MODE\",\"FW_MCP_TOOL_PROFILE\"]",
+        ]
+    );
+
+    // Env resolver respects CODEX_HOME first, then HOME/USERPROFILE.
+    let via_home = codex_fw_mcp_env_var_args_from_env(|key| {
+        (key == "HOME").then(|| home.0.clone().into_os_string())
+    });
+    assert_eq!(via_home, cli_args);
+    let via_codex_home = codex_fw_mcp_env_var_args_from_env(|key| {
+        (key == "CODEX_HOME").then(|| home.0.join(".codex").into_os_string())
+    });
+    assert_eq!(via_codex_home, cli_args);
+
+    // 2. Staged private CODEX_HOME config injects env_vars for all enabled fw-mcp servers,
+    //    including dotted names, while leaving unrelated servers untouched and omitting disabled ones.
+    let staged = storage::tests::temp_root("fw-mcp-codex-env-vars");
+    stage_enabled_for_provider(&home.0, "codex", &staged).unwrap();
+    let staged_doc: DocumentMut = fs::read_to_string(staged.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    for (name, expected) in [
+        ("cuw", vec!["FW_PERMISSION_MODE", "FW_MCP_TOOL_PROFILE"]),
+        (
+            "fleet-watch",
+            vec!["EXISTING_VAR", "FW_PERMISSION_MODE", "FW_MCP_TOOL_PROFILE"],
+        ),
+        ("orbis", vec!["FW_PERMISSION_MODE", "FW_MCP_TOOL_PROFILE"]),
+        ("dotted.fw", vec!["FW_PERMISSION_MODE", "FW_MCP_TOOL_PROFILE"]),
+    ] {
+        let actual = stage::read_toml_string_array(
+            staged_doc["mcp_servers"][name].as_table_like().unwrap(),
+            "env_vars",
+        );
+        assert_eq!(actual, expected, "staged {name}");
+    }
+    assert!(staged_doc["mcp_servers"]["other"].get("env_vars").is_none());
+    assert!(staged_doc["mcp_servers"].get("disabled_fw").is_none());
+    let _ = fs::remove_dir_all(&staged);
+}

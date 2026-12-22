@@ -10,6 +10,29 @@ use std::time::{Duration, Instant};
 
 /// Canonical daemon prompt dispatch route (shares the extended prompt timeout).
 pub(super) const WEB_PROMPT_PATH: &str = "/v1/prompt";
+pub(super) const PERMISSION_MODE_ENV: &str = "FW_PERMISSION_MODE";
+
+/// Refuse callers whose `FW_PERMISSION_MODE` is set below `full_access` or unrecognized.
+/// Unset or blank means no per-session limit was injected.
+pub(super) fn caller_requires_full_access(
+    permission_mode: Option<&str>,
+    reason: &str,
+    message: &str,
+) -> Option<ToolOutput> {
+    let raw = permission_mode.map(str::trim).filter(|s| !s.is_empty())?;
+    if raw.eq_ignore_ascii_case("full_access") {
+        return None;
+    }
+    Some(ToolOutput {
+        payload: json!({
+            "ok": false,
+            "reason": reason,
+            "caller_permission_mode": raw,
+            "message": message,
+        }),
+        is_error: true,
+    })
+}
 
 pub(super) struct DaemonClient(Endpoint);
 

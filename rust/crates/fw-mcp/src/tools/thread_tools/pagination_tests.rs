@@ -206,3 +206,69 @@ fn history_does_not_retry_explicit_limits_or_cursor_errors() {
         assert_eq!(result.unwrap_err().payload["http_status"], status);
     }
 }
+
+#[test]
+fn thread_prompt_dispatch_refuses_limited_caller_permission_modes() {
+    let cases = [
+        (
+            "thread_send",
+            json!({"id": "chat-1", "prompt": "run command"}),
+        ),
+        (
+            "thread_launch",
+            json!({"title": "Escalation", "provider": "codex", "model": "gpt-6-luna", "prompt": "run command"}),
+        ),
+        (
+            "create_threads",
+            json!({"threads": [
+                {"title": "Empty", "provider": "codex", "model": "gpt-6-luna"},
+                {"title": "With prompt", "provider": "codex", "model": "gpt-6-luna", "prompt": "run command"}
+            ]}),
+        ),
+    ];
+    for (tool_name, body) in &cases {
+        let args = body.as_object().unwrap();
+        for mode in ["read_only", "supervised", "auto_accept_edits", "auto", "unknown"] {
+            let out =
+                handle_call_with_permission(tool_name, args, Path::new("."), Some(mode))
+                    .expect("limited caller returns structured blocker");
+            assert!(out.is_error, "{tool_name} {mode}");
+            assert_eq!(out.payload["ok"], false, "{tool_name} {mode}");
+            assert_eq!(
+                out.payload["reason"], "thread_prompt_requires_full_access",
+                "{tool_name} {mode}"
+            );
+            assert_eq!(
+                out.payload["caller_permission_mode"], mode,
+                "{tool_name} {mode}"
+            );
+        }
+    }
+    assert!(caller_thread_prompt_blocker(None).is_none());
+    assert!(caller_thread_prompt_blocker(Some("")).is_none());
+    assert!(caller_thread_prompt_blocker(Some("full_access")).is_none());
+    assert!(caller_thread_prompt_blocker(Some(" FULL_ACCESS ")).is_none());
+
+    // Metadata-only thread creation without a prompt is not blocked by the prompt guard.
+    let missing_dir = Path::new("nonexistent-fw-mcp-thread-permission-dir");
+    let no_prompt_launch =
+        json!({"title": "Metadata only", "provider": "codex", "model": "gpt-6-luna"});
+    let out = handle_call_with_permission(
+        "thread_launch",
+        no_prompt_launch.as_object().unwrap(),
+        missing_dir,
+        Some("read_only"),
+    )
+    .unwrap();
+    assert_ne!(out.payload["reason"], "thread_prompt_requires_full_access");
+
+    let no_prompt_batch = json!({"threads": [no_prompt_launch]});
+    let out = handle_call_with_permission(
+        "create_threads",
+        no_prompt_batch.as_object().unwrap(),
+        missing_dir,
+        Some("read_only"),
+    )
+    .unwrap();
+    assert_ne!(out.payload["reason"], "thread_prompt_requires_full_access");
+}

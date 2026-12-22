@@ -1,7 +1,12 @@
 //! Config parsing, redacted inventory, atomic edits, and rollback for CLI MCP configs.
 
 use super::{
-    MAX_CONFIG_BYTES, REDACTED_VALUE, Target, Transport, Upsert, redact_map, summary,
+    MAX_CONFIG_BYTES, REDACTED_VALUE, Target, Transport, Upsert, redact_map,
+    stage::{
+        CODEX_FW_MCP_ENV_VARS, is_codex_fw_mcp_stdio, merge_codex_env_vars,
+        read_toml_string_array,
+    },
+    summary,
 };
 use crate::{
     http::{Response, SCHEMA_VERSION, error},
@@ -254,6 +259,7 @@ fn build_json_entry(
 }
 
 fn build_toml_entry(
+    name: &str,
     input: &Upsert,
     existing: Option<&dyn TableLike>,
 ) -> Result<InlineTable, ConfigError> {
@@ -270,6 +276,23 @@ fn build_toml_entry(
             server.insert("command", input.command.as_deref().unwrap_or_default().into());
             server.insert("args", args.into());
             server.insert("env", env_tbl.into());
+            let prior_env_vars = if allow_preserve {
+                existing
+                    .map(|ex| read_toml_string_array(ex, "env_vars"))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let arg_refs: Vec<&str> = input.args.iter().map(String::as_str).collect();
+            let env_vars = if is_codex_fw_mcp_stdio(name, input.command.as_deref(), &arg_refs) {
+                merge_codex_env_vars(prior_env_vars, &CODEX_FW_MCP_ENV_VARS)
+            } else {
+                prior_env_vars
+            };
+            if !env_vars.is_empty() {
+                let vars: Array = env_vars.iter().map(String::as_str).collect();
+                server.insert("env_vars", vars.into());
+            }
         }
         Transport::Http | Transport::Sse => {
             let headers = resolve_redacted_toml(
@@ -439,7 +462,7 @@ impl Config {
                     .ok_or(ConfigError::InvalidConfig)?;
                 if let Some(input) = upsert {
                     let existing = servers.get(name).and_then(Item::as_table_like);
-                    let server = build_toml_entry(input, existing)?;
+                    let server = build_toml_entry(name, input, existing)?;
                     servers.insert(name, value(server));
                     Ok(true)
                 } else {

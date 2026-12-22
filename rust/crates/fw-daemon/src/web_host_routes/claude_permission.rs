@@ -63,10 +63,23 @@ pub(super) fn exceeds_managed_ceiling(
     mode.is_some_and(|mode| mode.access() > PermissionMode::from_ceiling(ceiling))
 }
 
+/// Effective permission access for a resolved CLI launch. For Claude, an explicit
+/// `permission_mode` (or `FW_CLAUDE_PERMISSION_MODE` default) can only lower access.
+pub(super) fn effective_cli_permission_mode(
+    program: &str,
+    request: &ResolvedPromptRequest,
+) -> PermissionMode {
+    let access = request.agy_mode.access;
+    if program == "claude" {
+        request.permission_mode.map_or(access, |mode| access.min(mode.access()))
+    } else {
+        access
+    }
+}
+
 /// Always name the mode, so the user's own Claude settings cannot widen a limited run.
 pub(super) fn push_claude_permission_mode(request: &ResolvedPromptRequest, args: &mut Vec<String>) {
-    let access = request.agy_mode.access;
-    let access = request.permission_mode.map_or(access, |mode| access.min(mode.access()));
+    let access = effective_cli_permission_mode("claude", request);
     args.extend(["--permission-mode".to_owned(), access.claude_mode().to_owned()]);
 }
 
@@ -77,12 +90,13 @@ pub(super) fn push_codex_permission(access: PermissionMode, args: &mut Vec<Strin
     }
 }
 
-/// Start of every `codex exec` command. Approval is a global Codex option, so it goes
-/// before `exec`. Without it a limited run could stop at a prompt nobody can answer.
+/// Start of every `codex exec` command. Approval is a global Codex config override before
+/// `exec` (`-c approval_policy="never"` sets `approval: never` in `codex exec`). Without it
+/// a limited run could stop at a prompt nobody can answer.
 pub(super) fn codex_exec_args(access: PermissionMode) -> Vec<String> {
     let mut args = Vec::new();
     if access.codex_sandbox().is_some() {
-        args.extend(["--ask-for-approval".to_owned(), "never".to_owned()]);
+        args.extend(["-c".to_owned(), "approval_policy=\"never\"".to_owned()]);
     }
     args.extend(["exec".to_owned(), "--skip-git-repo-check".to_owned()]);
     args

@@ -181,6 +181,14 @@ impl CliPromptRunner for StdCliPromptRunner {
             if live.is_some() {
                 direct_args = vec!["app-server".to_owned()];
             }
+            let codex_mcp_args = if program == "codex" && auth.is_none() {
+                crate::mcp_manager::codex_fw_mcp_env_var_args_from_env(|key| std::env::var_os(key))
+            } else {
+                Vec::new()
+            };
+            if !codex_mcp_args.is_empty() {
+                direct_args.splice(..0, codex_mcp_args.iter().cloned());
+            }
             let Some(target) = resolve_cli_target(program, path_var.as_deref()) else {
                 return Err(PromptError::Unavailable("cli_not_found".into()));
             };
@@ -202,6 +210,8 @@ impl CliPromptRunner for StdCliPromptRunner {
                         build_cli_stdin_command_spec_for_mode(request, stream_json)?;
                     if live.is_some() {
                         stdin_args = direct_args;
+                    } else if !codex_mcp_args.is_empty() {
+                        stdin_args.splice(..0, codex_mcp_args.iter().cloned());
                     }
                     let mut cmd = cmd_shim_command(&cmd_path, &stdin_args)?;
                     cmd.stdin(Stdio::piped());
@@ -248,7 +258,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             cmd.current_dir(working_dir);
         }
 
-        let effective_mode = request.agy_mode.access;
+        let effective_mode = effective_cli_permission_mode(program, request);
         cmd.env("FW_PERMISSION_MODE", effective_mode.as_str());
         if effective_mode == PermissionMode::ReadOnly {
             debug_assert_eq!(

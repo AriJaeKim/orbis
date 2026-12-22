@@ -56,7 +56,8 @@ mod headless_permission_tests {
             for args in commands {
                 // A limited Codex run must not wait for an approval nobody can give.
                 let limited_codex = launch.provider == "codex" && access != FullAccess;
-                let never_ask = args.starts_with(&["--ask-for-approval", "never", "exec"].map(String::from));
+                let never_ask =
+                    args.starts_with(&["-c", "approval_policy=\"never\"", "exec"].map(String::from));
                 assert_eq!(never_ask, limited_codex, "{case}: {args:?}");
                 assert_eq!(permission_flags(&args), expected_flags(&launch.provider, access), "{case}: {args:?}");
             }
@@ -414,6 +415,65 @@ mod headless_permission_tests {
             let env_line = fs::read_to_string(root.join("env")).unwrap();
             assert_eq!(env_line.trim(), "read_only|research", "{provider} plan: {env_line}");
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn claude_permission_mode_clamp_exports_matching_fw_permission_mode() {
+        let root = temp_dir("headless-claude-clamp-env");
+        for name in ["claude", "codex"] {
+            #[cfg(windows)]
+            fs::write(
+                root.join(format!("{name}.cmd")),
+                "@echo off\r\necho %*>\"%~dp0argv\"\r\necho %FW_PERMISSION_MODE%^|%FW_MCP_TOOL_PROFILE%>\"%~dp0env\"\r\necho ok\r\n",
+            ).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let script = root.join(name);
+                fs::write(
+                    &script,
+                    "#!/bin/sh\necho \"$*\" > \"$(dirname \"$0\")/argv\"\nprintf '%s|%s\\n' \"$FW_PERMISSION_MODE\" \"$FW_MCP_TOOL_PROFILE\" > \"$(dirname \"$0\")/env\"\necho ok\n",
+                ).unwrap();
+                fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let mut runner = StdCliPromptRunner::new()
+            .with_path_override(root.clone().into_os_string())
+            .with_workspace_dir(&root);
+        runner.managed_policy_path = root.join("no-policy.json");
+
+        for (claude_mode, expected_flag, expected_env) in [
+            (ClaudePermissionMode::Default, "--permission-mode manual", "supervised|"),
+            (ClaudePermissionMode::AcceptEdits, "--permission-mode acceptEdits", "auto_accept_edits|"),
+            (ClaudePermissionMode::DontAsk, "--permission-mode dontAsk", "auto|"),
+            (ClaudePermissionMode::BypassPermissions, "--permission-mode bypassPermissions", "full_access|"),
+        ] {
+            let mut req = request("claude", HeadlessMode::resolve(None, false, None));
+            req.permission_mode = Some(claude_mode);
+            runner.run_prompt(&req).unwrap();
+            let argv = fs::read_to_string(root.join("argv")).unwrap();
+            let args: Vec<String> = argv.replace('"', "").split_whitespace().map(str::to_owned).collect();
+            assert_eq!(permission_flags(&args), expected_flag, "{claude_mode:?}: {argv}");
+            let env_line = fs::read_to_string(root.join("env")).unwrap();
+            assert_eq!(env_line.trim(), expected_env, "{claude_mode:?}: {env_line}");
+        }
+
+        // Plan/ReadOnly stays read_only + research even when Claude permission_mode is higher.
+        let mut plan_req = request("claude", HeadlessMode::resolve(Some("plan"), false, None));
+        plan_req.permission_mode = Some(ClaudePermissionMode::AcceptEdits);
+        runner.run_prompt(&plan_req).unwrap();
+        let env_line = fs::read_to_string(root.join("env")).unwrap();
+        assert_eq!(env_line.trim(), "read_only|research", "plan clamp: {env_line}");
+
+        // Claude-only permission_mode does not lower Codex's exported FW_PERMISSION_MODE.
+        let mut codex_req = request("codex", HeadlessMode::resolve(None, false, None));
+        codex_req.permission_mode = Some(ClaudePermissionMode::Default);
+        assert_eq!(effective_cli_permission_mode("codex", &codex_req), FullAccess);
+        runner.run_prompt(&codex_req).unwrap();
+        let env_line = fs::read_to_string(root.join("env")).unwrap();
+        assert_eq!(env_line.trim(), "full_access|", "codex unaffected: {env_line}");
+
         fs::remove_dir_all(root).unwrap();
     }
 }

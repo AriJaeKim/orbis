@@ -119,19 +119,23 @@ fn codex_npm_shim_runs_node_with_script_before_args() {
     let (exe, script) = resolve_spawn_target("codex", None, Some(root.as_os_str())).unwrap();
     assert_eq!(exe, npm.join("node.exe").canonicalize().unwrap());
     let plan = helper_plan("echo", "x");
-    let cmd = build_std_command(
-        &exe,
-        script.as_deref(),
-        &plan,
-        &BTreeMap::new(),
-        PermissionMode::default(),
-    );
+    let extra = vec![
+        "-c".to_owned(),
+        "mcp_servers.orbis.env_vars=[\"FW_PERMISSION_MODE\",\"FW_MCP_TOOL_PROFILE\"]".to_owned(),
+    ];
+    let child_env = prepare_delegate_env(&plan, &BTreeMap::new(), PermissionMode::default());
+    let cmd = build_std_command(&exe, script.as_deref(), &plan, &extra, child_env);
     let mut args = cmd.get_args();
     assert_eq!(
         Path::new(args.next().unwrap()).canonicalize().unwrap(),
         npm.join("entry.js").canonicalize().unwrap()
     );
-    assert!(args.eq(plan.args.iter().map(OsStr::new)));
+    let expected: Vec<&OsStr> = extra
+        .iter()
+        .chain(plan.args.iter())
+        .map(OsStr::new)
+        .collect();
+    assert!(args.eq(expected));
 }
 
 #[cfg(windows)]

@@ -1,6 +1,6 @@
 use super::{
     CANCEL_FORCE_AFTER_MS, CANCEL_WAIT_DEADLINE_MS, MAX_CAPTURE_BYTES, OUTPUT_QUEUE_CHUNKS,
-    PIPE_DRAIN_GRACE_MS, build_std_command,
+    PIPE_DRAIN_GRACE_MS, build_std_command, prepare_delegate_env,
     capture::{
         ExitReason, MonitorCompletionGuard, OutputDispatchGuard, ProviderSuccessOutcome,
         StreamCapture, StreamOutput, count_in_flight, extract_provider_success_output,
@@ -283,18 +283,38 @@ impl AgentRunner for SubprocessAgentRunner {
         };
         drop(consumed_release);
 
-        let mut cmd = build_std_command(
-            &resolved_program,
-            shim_script.as_deref(),
-            plan,
-            plan_env.as_ref(),
-            request.permission_mode,
-        );
+        let child_env = prepare_delegate_env(plan, plan_env.as_ref(), request.permission_mode);
         // Never hand subscription state to an alternate allowlisted program.
         let quota = self.config.t3_quota.as_ref().filter(|_| {
             plan.program == request.provider.as_str() && plan.provider == request.provider
         });
-        let private_home = crate::t3_provider::configure_delegate(&mut cmd, plan.provider.as_str(), quota)
+        let auth = crate::t3_provider::resolve_delegate_env(&child_env, plan.provider.as_str(), quota)
+            .map_err(|_| {
+                abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
+                RunnerError::ExecutionFailed("provider home unavailable".into())
+            })?;
+        let extra_leading_args = if plan.provider == crate::runner::AgentProvider::Codex
+            && plan.program == "codex"
+            && auth.is_none()
+        {
+            crate::mcp_manager::codex_fw_mcp_env_var_args_from_env(|key| {
+                child_env.get(std::ffi::OsStr::new(key)).cloned()
+            })
+        } else {
+            Vec::new()
+        };
+        let mut cmd = build_std_command(
+            &resolved_program,
+            shim_script.as_deref(),
+            plan,
+            &extra_leading_args,
+            child_env,
+        );
+        let private_home = auth
+            .as_ref()
+            .map(|a| a.configure(&mut cmd))
+            .transpose()
+            .map(Option::flatten)
             .map_err(|_| {
                 abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
                 RunnerError::ExecutionFailed("provider home unavailable".into())

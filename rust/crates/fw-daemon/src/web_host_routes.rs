@@ -4655,8 +4655,8 @@ pub(crate) mod tests {
         assert_eq!(
             args,
             vec![
-                "--ask-for-approval",
-                "never",
+                "-c",
+                "approval_policy=\"never\"",
                 "exec",
                 "--skip-git-repo-check",
                 "--model",
@@ -4983,7 +4983,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         assert!(args.contains("forced_login_method=api") && args.contains("test-model"));
         assert!(args.contains("openai_base_url=https://example.org/v1"));
         // The overrides must follow `exec`, wherever the approval option puts it.
-        assert!(args.replace('"', "").contains("--ask-for-approval never exec --ephemeral"), "{args}");
+        assert!(args.replace('"', "").contains("-c approval_policy=never exec --ephemeral"), "{args}");
         assert!(!args.contains(key) && !args.contains("stdin-only"));
         #[cfg(windows)]
         fs::write(dir.join("codex.cmd"), "@echo off\r\necho %OPENAI_API_KEY% 1>&2\r\nexit /b 1\r\n").unwrap();
@@ -5005,8 +5005,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             (
                 "codex",
                 vec![
-                    "--ask-for-approval",
-                    "never",
+                    "-c",
+                    "approval_policy=\"never\"",
                     "exec",
                     "--skip-git-repo-check",
                     "--model",

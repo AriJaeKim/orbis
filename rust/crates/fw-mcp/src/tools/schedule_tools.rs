@@ -1,27 +1,19 @@
 use super::daemon_client::{
-    boolean, client_request_id, descriptor, id, integer, output, string, validate, DaemonClient,
+    boolean, caller_requires_full_access, client_request_id, descriptor, id, integer, output,
+    string, validate, DaemonClient, PERMISSION_MODE_ENV,
 };
 use super::{BadArguments, ToolOutput};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
 pub(super) const NAMES: &[&str] = &["schedule_task", "schedule_list", "schedule_delete"];
-pub(super) const PERMISSION_MODE_ENV: &str = "FW_PERMISSION_MODE";
 
 fn caller_schedule_blocker(permission_mode: Option<&str>) -> Option<ToolOutput> {
-    let raw = permission_mode.map(str::trim).filter(|s| !s.is_empty())?;
-    if raw.eq_ignore_ascii_case("full_access") {
-        return None;
-    }
-    Some(ToolOutput {
-        payload: json!({
-            "ok": false,
-            "reason": "schedule_creation_requires_full_access",
-            "caller_permission_mode": raw,
-            "message": "Limited agent sessions cannot create schedules via schedule_task because scheduled runs can execute outside the caller's permission limit."
-        }),
-        is_error: true,
-    })
+    caller_requires_full_access(
+        permission_mode,
+        "schedule_creation_requires_full_access",
+        "Limited agent sessions cannot create schedules via schedule_task because scheduled runs can execute outside the caller's permission limit.",
+    )
 }
 
 pub(super) fn tool(name: &str) -> Value {

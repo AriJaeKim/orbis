@@ -22,8 +22,8 @@ fn command_plan_builder_covers_supported_providers_explicitly() {
             "gpt-5.3-codex",
             "codex",
             vec![
-                "--ask-for-approval",
-                "never",
+                "-c",
+                "approval_policy=\"never\"",
                 "exec",
                 "--json",
                 "--model",
@@ -275,8 +275,8 @@ fn command_plan_maps_verified_provider_modes_and_rejects_unverified_clis() {
         req.permission_mode = mode;
         let plan = build_command_plan(&req).unwrap();
         let mut expected = Vec::new();
-        if let Some((approval, _)) = policy {
-            expected.extend(["--ask-for-approval", approval]);
+        if policy.is_some() {
+            expected.extend(["-c", "approval_policy=\"never\""]);
         }
         expected.extend(["exec", "--json", "--model", "gpt-5.3-codex"]);
         if let Some((_, sandbox)) = policy {

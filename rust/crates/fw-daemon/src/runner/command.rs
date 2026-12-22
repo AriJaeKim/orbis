@@ -364,10 +364,10 @@ pub(super) fn build_command_plan_with_effort(
             if let Some((_, effort)) = dispatch.effort_option {
                 effort.append_cli_args("codex", &mut args);
             }
-            // Approval is a global Codex option, before exec. Never grant an
+            // Approval is a global Codex config override before exec. Never grant an
             // unsandboxed retry for unattended workspace edits.
             if let Some(sandbox) = request.permission_mode.codex_sandbox() {
-                args.splice(..0, ["--ask-for-approval".into(), "never".into()]);
+                args.splice(..0, ["-c".into(), "approval_policy=\"never\"".into()]);
                 args.extend(["--sandbox".into(), sandbox.into()]);
             } else {
                 args.push("--dangerously-bypass-approvals-and-sandbox".into());
