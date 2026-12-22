@@ -27,6 +27,8 @@ const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 /// `OpenProcess` error for a PID that no longer exists.
 const ERROR_INVALID_PARAMETER: i32 = 87;
 const WAIT_OBJECT_0: u32 = 0;
+const WAIT_TIMEOUT: u32 = 0x0000_0102;
+const WAIT_FAILED: u32 = u32::MAX;
 /// Largest tree whose exit can be verified. A larger one is reported as unknown.
 const MAX_TRACKED_PROCESSES: usize = 1_024;
 /// Exit code given to processes killed through [`Job::terminate`].
@@ -137,23 +139,36 @@ unsafe extern "system" {
     fn ResumeThread(thread: Handle) -> u32;
 }
 
+/// Outcome of waiting for tracked job members up to a deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct WaitSummary {
+    pub(super) running: u32,
+    pub(super) failed: bool,
+}
+
 /// Handles to processes that were in a job, for waiting until they have exited.
 pub(super) struct Members(Vec<OwnedHandle>);
 
 impl Members {
-    /// Waits until every process has exited or `deadline` passes, and returns how many
-    /// have not. A process signals only after Windows has closed its files and sockets.
-    pub(super) fn wait_exited(&self, deadline: Instant) -> u32 {
-        let running = self.0.iter().filter(|process| {
+    /// Waits until every process has exited or `deadline` passes. A process signals only
+    /// after Windows has closed its files and sockets.
+    pub(super) fn wait_exited(&self, deadline: Instant) -> WaitSummary {
+        let mut running: u32 = 0;
+        let mut failed = false;
+        for process in &self.0 {
             let left_ms = deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis();
             let left_ms = u32::try_from(left_ms).unwrap_or(u32::MAX - 1);
             // SAFETY: the owned handle is live and was opened with `SYNCHRONIZE`.
-            let wait = unsafe { WaitForSingleObject(process.as_raw_handle(), left_ms) };
-            wait != WAIT_OBJECT_0
-        });
-        u32::try_from(running.count()).unwrap_or(u32::MAX)
+            match unsafe { WaitForSingleObject(process.as_raw_handle(), left_ms) } {
+                WAIT_OBJECT_0 => {}
+                WAIT_TIMEOUT => running = running.saturating_add(1),
+                WAIT_FAILED => failed = true,
+                _ => failed = true,
+            }
+        }
+        WaitSummary { running, failed }
     }
 
     #[cfg(test)]
@@ -295,7 +310,7 @@ impl Job {
             process_ids: [0; MAX_TRACKED_PROCESSES],
         };
         self.query(JOB_OBJECT_BASIC_PROCESS_ID_LIST, &mut list)?;
-        let listed = &list.process_ids[..list.listed_processes as usize];
+        let listed = listed_process_ids(&list)?;
         let mut members = Vec::with_capacity(listed.len());
         for &pid in listed {
             let pid = u32::try_from(pid).map_err(io::Error::other)?;
@@ -359,5 +374,40 @@ impl Job {
 
     pub(super) fn raw(&self) -> Handle {
         self.0.as_raw_handle()
+    }
+}
+
+fn listed_process_ids(list: &ProcessIdList) -> io::Result<&[usize]> {
+    if list.listed_processes != list.assigned_processes {
+        return Err(io::Error::other("job process list truncated"));
+    }
+    let count = usize::try_from(list.listed_processes).map_err(io::Error::other)?;
+    list.process_ids
+        .get(..count)
+        .ok_or_else(|| io::Error::other("job process count exceeds buffer"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listed_process_ids_rejects_truncation_and_oversized_counts() {
+        let mut list = ProcessIdList {
+            assigned_processes: 2,
+            listed_processes: 2,
+            process_ids: [0; MAX_TRACKED_PROCESSES],
+        };
+        list.process_ids[0] = 10;
+        list.process_ids[1] = 20;
+        assert_eq!(listed_process_ids(&list).unwrap(), &[10, 20]);
+
+        list.assigned_processes = 3;
+        assert!(listed_process_ids(&list).is_err());
+
+        let oversized = u32::try_from(MAX_TRACKED_PROCESSES + 1).unwrap();
+        list.assigned_processes = oversized;
+        list.listed_processes = oversized;
+        assert!(listed_process_ids(&list).is_err());
     }
 }

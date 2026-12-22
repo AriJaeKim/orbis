@@ -33,6 +33,68 @@ use std::{
     time::{Duration, Instant},
 };
 
+struct ExitedContext<'a> {
+    run_id: &'a str,
+    program: &'static str,
+    success: bool,
+    code: Option<i32>,
+    stdout: &'a str,
+    stdout_truncated: bool,
+    stderr: &'a str,
+    survivors: fw_meters::Survivors,
+}
+
+fn resolve_exited_outcome(
+    ctx: ExitedContext<'_>,
+    sink: &dyn CompletionSink,
+) -> (DelegateState, Option<i32>, Option<String>, String) {
+    if ctx.success {
+        match extract_provider_success_output(ctx.program, ctx.stdout, ctx.stdout_truncated) {
+            ProviderSuccessOutcome::Reply {
+                summary,
+                reply_text,
+            } => {
+                let state = if ctx.stdout_truncated {
+                    DelegateState::Completed
+                } else {
+                    sink.successful_state(ctx.program, &reply_text)
+                };
+                (
+                    state,
+                    ctx.code,
+                    Some(with_survivor_note(&summary, ctx.survivors)),
+                    reply_text,
+                )
+            }
+            ProviderSuccessOutcome::Failed(reason) => (
+                DelegateState::Failed,
+                ctx.code,
+                Some(with_survivor_note(&reason, ctx.survivors)),
+                String::new(),
+            ),
+        }
+    } else {
+        let summary = if ctx.run_id.starts_with("sched-") {
+            // Pass actual stdout so cli_exit_failure refuses replay after output.
+            crate::web_host_routes::cli_exit_failure(
+                ctx.program,
+                ctx.code,
+                ctx.stderr.as_bytes(),
+                ctx.stdout.as_bytes(),
+            )
+            .to_string()
+        } else {
+            format_failure_summary(ctx.code, ctx.stderr, ctx.stdout)
+        };
+        (
+            DelegateState::Failed,
+            ctx.code,
+            Some(with_survivor_note(&summary, ctx.survivors)),
+            String::new(),
+        )
+    }
+}
+
 fn scheduled_reply(run_id: &str, state: DelegateState, stdout: &str) -> Option<String> {
     (run_id.starts_with("sched-") && state.has_reply()).then(|| stdout.to_owned())
 }
@@ -488,44 +550,20 @@ impl AgentRunner for SubprocessAgentRunner {
                         String::new(),
                     ),
                     ExitReason::Exited(status) => {
-                        let code = status.code();
-                        if status.success() {
-                            match extract_provider_success_output(
+                        let (state, code, summary, reply_source) = resolve_exited_outcome(
+                            ExitedContext {
+                                run_id: &run_id,
                                 program,
-                                &stdout,
+                                success: status.success(),
+                                code: status.code(),
+                                stdout: &stdout,
                                 stdout_truncated,
-                            ) {
-                                ProviderSuccessOutcome::Reply {
-                                    summary,
-                                    reply_text,
-                                } => {
-                                    let state = if stdout_truncated {
-                                        DelegateState::Completed
-                                    } else {
-                                        sink.successful_state(program, &reply_text)
-                                    };
-                                    (state, code, false, false, Some(summary), reply_text)
-                                }
-                                ProviderSuccessOutcome::Failed(reason) => (
-                                    DelegateState::Failed,
-                                    code,
-                                    false,
-                                    false,
-                                    Some(reason),
-                                    String::new(),
-                                ),
-                            }
-                        } else {
-                            let summary = if run_id.starts_with("sched-") {
-                                // Pass actual stdout so cli_exit_failure refuses replay after output.
-                                crate::web_host_routes::cli_exit_failure(
-                                    program, code, stderr.as_bytes(), stdout.as_bytes(),
-                                ).to_string()
-                            } else {
-                                format_failure_summary(code, &stderr, &stdout)
-                            };
-                            (DelegateState::Failed, code, false, false, Some(summary), String::new())
-                        }
+                                stderr: &stderr,
+                                survivors,
+                            },
+                            sink.as_ref(),
+                        );
+                        (state, code, false, false, summary, reply_source)
                     }
                 };
 
@@ -681,4 +719,82 @@ fn agy_help_requires_the_complete_mode_vocabulary() {
         "--mode plan automatic accept-edits", "--mode unsupported\n--other plan auto accept-edits"] {
         assert!(!advertises_agy_modes(help));
     }
+}
+
+#[test]
+fn exited_outcome_appends_survivor_note_without_mutating_reply_source() {
+    struct InspectSink;
+    impl CompletionSink for InspectSink {
+        fn emit(&self, _: CompletionEvent) {}
+        fn successful_state(&self, _program: &str, reply: &str) -> DelegateState {
+            assert_eq!(reply, "all good");
+            DelegateState::NoChange
+        }
+    }
+
+    let (state, code, summary, reply_source) = resolve_exited_outcome(
+        ExitedContext {
+            run_id: "sched-1",
+            program: "claude",
+            success: true,
+            code: Some(0),
+            stdout: "all good",
+            stdout_truncated: false,
+            stderr: "",
+            survivors: fw_meters::Survivors::Some(2),
+        },
+        &InspectSink,
+    );
+    assert_eq!(state, DelegateState::NoChange);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        summary.as_deref(),
+        Some("all good; cleanup: 2 processes still running after kill")
+    );
+    assert_eq!(reply_source, "all good");
+    assert_eq!(
+        scheduled_reply("sched-1", state, &reply_source).as_deref(),
+        Some("all good")
+    );
+
+    let (state, _, summary, reply_source) = resolve_exited_outcome(
+        ExitedContext {
+            run_id: "del-1",
+            program: "agy",
+            success: true,
+            code: Some(0),
+            stdout: "   \n",
+            stdout_truncated: false,
+            stderr: "",
+            survivors: fw_meters::Survivors::Unknown,
+        },
+        &InspectSink,
+    );
+    assert_eq!(state, DelegateState::Failed);
+    assert_eq!(
+        summary.as_deref(),
+        Some("agy returned empty output (agy_empty_output); cleanup: process exit could not be verified")
+    );
+    assert!(reply_source.is_empty());
+
+    let (state, code, summary, reply_source) = resolve_exited_outcome(
+        ExitedContext {
+            run_id: "del-2",
+            program: "claude",
+            success: false,
+            code: Some(2),
+            stdout: "",
+            stdout_truncated: false,
+            stderr: "boom",
+            survivors: fw_meters::Survivors::Some(1),
+        },
+        &InspectSink,
+    );
+    assert_eq!(state, DelegateState::Failed);
+    assert_eq!(code, Some(2));
+    assert_eq!(
+        summary.as_deref(),
+        Some("exited with code 2: boom; cleanup: 1 process still running after kill")
+    );
+    assert!(reply_source.is_empty());
 }

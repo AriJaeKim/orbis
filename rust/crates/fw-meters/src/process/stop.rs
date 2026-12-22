@@ -68,6 +68,37 @@ impl Survivors {
     }
 }
 
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChildExit {
+    Exited,
+    Running,
+    Error,
+}
+
+#[cfg(windows)]
+fn resolve_windows_survivors(
+    wait: super::job::WaitSummary,
+    parent: ChildExit,
+    total_unchanged: impl FnOnce() -> bool,
+) -> Survivors {
+    if wait.running > 0 {
+        return Survivors::Some(wait.running);
+    }
+    if parent == ChildExit::Running {
+        return Survivors::Some(1);
+    }
+    if wait.failed || parent == ChildExit::Error {
+        return Survivors::Unknown;
+    }
+    // A process that joined after the first count was killed but never watched.
+    if total_unchanged() {
+        Survivors::None
+    } else {
+        Survivors::Unknown
+    }
+}
+
 impl ChildGuard {
     /// Asks the parent process to exit, without blocking.
     ///
@@ -94,33 +125,64 @@ impl ChildGuard {
     /// [`Survivors::Unknown`] because the containment handle is already released.
     #[cfg(windows)]
     pub fn kill_and_report(&mut self) -> Survivors {
+        self.kill_and_report_with(
+            Duration::from_millis(SURVIVOR_SETTLE_MS),
+            super::job::Job::terminate,
+        )
+    }
+
+    #[cfg(windows)]
+    fn kill_and_report_with(
+        &mut self,
+        settle: Duration,
+        terminate: impl FnOnce(&super::job::Job) -> std::io::Result<()>,
+    ) -> Survivors {
+        self.bounded_kill_attempted = true;
         let Some(job) = self.job.take() else {
-            self.kill_and_wait();
-            return Survivors::Unknown;
+            return self.bounded_fallback_unknown(settle);
         };
         // Killing empties the job's own process list, so hold the processes first.
         let tracked = job.total_processes().and_then(|total| Ok((total, job.members()?)));
-        if job.terminate().is_err() {
+        if terminate(&job).is_err() {
             // Closing the job still kills its members.
             drop(job);
-            self.kill_and_wait();
-            return Survivors::Unknown;
+            return self.bounded_fallback_unknown(settle);
         }
-        let deadline = Instant::now() + Duration::from_millis(SURVIVOR_SETTLE_MS);
+        let deadline = Instant::now() + settle;
         let Ok((total, members)) = tracked else {
-            self.kill_and_wait();
+            drop(job);
+            self.terminate_tree();
+            let _ = self.wait_child_until(deadline);
             return Survivors::Unknown;
         };
-        let running = members.wait_exited(deadline);
-        let parent_exited = matches!(self.child.try_wait(), Ok(Some(_)));
-        if running > 0 || !parent_exited {
-            return Survivors::Some(running.max(1));
-        }
-        // A process that joined after the first count was killed but never watched.
-        if job.total_processes().ok() == Some(total) {
-            Survivors::None
-        } else {
-            Survivors::Unknown
+        let wait = members.wait_exited(deadline);
+        let parent = self.wait_child_until(deadline);
+        resolve_windows_survivors(wait, parent, || job.total_processes().ok() == Some(total))
+    }
+
+    #[cfg(not(unix))]
+    fn bounded_fallback_unknown(&mut self, settle: Duration) -> Survivors {
+        let deadline = Instant::now() + settle;
+        self.terminate_tree();
+        let _ = self.wait_child_until(deadline);
+        Survivors::Unknown
+    }
+
+    #[cfg(not(unix))]
+    fn wait_child_until(&mut self, deadline: Instant) -> ChildExit {
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return ChildExit::Exited,
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return ChildExit::Running;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    thread::sleep(remaining.min(Duration::from_millis(STOP_POLL_MS)));
+                }
+                Err(_) => return ChildExit::Error,
+            }
         }
     }
 
@@ -132,32 +194,39 @@ impl ChildGuard {
     /// was not spawned in its own group.
     #[cfg(unix)]
     pub fn kill_and_report(&mut self) -> Survivors {
+        self.bounded_kill_attempted = true;
         let contained = self.kill_process_group;
         let pgid = self.child.id();
         self.terminate_tree();
         let deadline = Instant::now() + Duration::from_millis(SURVIVOR_SETTLE_MS);
         loop {
             // Reap first: an unreaped parent keeps its own group alive.
-            if matches!(self.child.try_wait(), Ok(Some(_))) {
-                if !contained {
-                    return Survivors::Unknown;
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    if !contained {
+                        return Survivors::Unknown;
+                    }
+                    if super::group::is_gone(pgid) {
+                        return Survivors::None;
+                    }
                 }
-                if super::group::is_gone(pgid) {
-                    return Survivors::None;
-                }
+                Ok(None) => {}
+                Err(_) => return Survivors::Unknown,
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Survivors::Unknown;
             }
-            thread::sleep(Duration::from_millis(STOP_POLL_MS));
+            let remaining = deadline.saturating_duration_since(now);
+            thread::sleep(remaining.min(Duration::from_millis(STOP_POLL_MS)));
         }
     }
 
     /// Kills the child. This platform has no tree containment to check.
     #[cfg(not(any(windows, unix)))]
     pub fn kill_and_report(&mut self) -> Survivors {
-        self.kill_and_wait();
-        Survivors::Unknown
+        self.bounded_kill_attempted = true;
+        self.bounded_fallback_unknown(Duration::from_millis(SURVIVOR_SETTLE_MS))
     }
 }
 

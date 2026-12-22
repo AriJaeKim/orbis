@@ -136,17 +136,155 @@ fn survivors_serialize_with_an_explicit_status_and_default_to_unknown() {
 #[cfg(windows)]
 #[test]
 fn windows_members_are_tracked_past_the_job_kill() {
+    use super::super::job::WaitSummary;
+
     let (mut guard, _line) = spawn_ready(&mut tree_command(false));
     let job = guard.job.take().unwrap();
     let members = job.members().unwrap();
     let running = u32::try_from(members.len()).unwrap();
-    assert_eq!(members.wait_exited(Instant::now()), running);
+    assert_eq!(
+        members.wait_exited(Instant::now()),
+        WaitSummary {
+            running,
+            failed: false,
+        }
+    );
 
     let total = job.total_processes().unwrap();
     job.terminate().unwrap();
     assert_eq!(job.members().unwrap().len(), 0);
     assert_eq!(job.total_processes().unwrap(), total);
-    assert_eq!(members.wait_exited(Instant::now() + OS_WAIT), 0);
+    assert_eq!(
+        members.wait_exited(Instant::now() + OS_WAIT),
+        WaitSummary {
+            running: 0,
+            failed: false,
+        }
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_survivors_some_and_bounded_drop_return_within_settle_window() {
+    let (mut guard, _line) = spawn_ready(&mut tree_command(false));
+    let members = guard.job.as_ref().unwrap().members().unwrap();
+    let expected = u32::try_from(members.len()).unwrap();
+    assert!(expected >= 2, "expected parent + grandchild, got {expected}");
+
+    // Simulate a kill that does not cause members to exit within the settle window.
+    // The real job still closes and cleans up the tree when the call returns.
+    let settle = Duration::from_millis(120);
+    let started = Instant::now();
+    let survivors = guard.kill_and_report_with(settle, |_| Ok(()));
+    assert!(guard.bounded_kill_attempted);
+    drop(guard);
+    let elapsed = started.elapsed();
+
+    assert_eq!(survivors, Survivors::Some(expected));
+    assert!(elapsed >= Duration::from_millis(100), "returned too early: {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(2), "exceeded bounded settle + drop: {elapsed:?}");
+    assert_eq!(members.wait_exited(Instant::now() + OS_WAIT).running, 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_fallback_branches_are_bounded_and_report_unknown() {
+    // 1. TerminateJobObject error branch.
+    let (mut guard, _line) = spawn_ready(&mut tree_command(false));
+    let members = guard.job.as_ref().unwrap().members().unwrap();
+    let started = Instant::now();
+    let survivors = guard.kill_and_report_with(Duration::from_millis(120), |_| {
+        Err(std::io::Error::other("injected terminate failure"))
+    });
+    assert!(guard.bounded_kill_attempted);
+    drop(guard);
+    assert_eq!(survivors, Survivors::Unknown);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(members.wait_exited(Instant::now() + OS_WAIT).running, 0);
+
+    // 2. Missing job fallback branch.
+    let (mut guard, _line) = spawn_ready(&mut tree_command(false));
+    let job = guard.job.take().unwrap();
+    let started = Instant::now();
+    let survivors = guard.kill_and_report_with(Duration::from_millis(120), |_| Ok(()));
+    assert!(guard.bounded_kill_attempted);
+    drop(guard);
+    drop(job);
+    assert_eq!(survivors, Survivors::Unknown);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_wait_errors_report_unknown_instead_of_some() {
+    use super::super::job::WaitSummary;
+
+    assert_eq!(
+        resolve_windows_survivors(
+            WaitSummary {
+                running: 0,
+                failed: true,
+            },
+            ChildExit::Exited,
+            || true,
+        ),
+        Survivors::Unknown
+    );
+    assert_eq!(
+        resolve_windows_survivors(
+            WaitSummary {
+                running: 0,
+                failed: false,
+            },
+            ChildExit::Error,
+            || true,
+        ),
+        Survivors::Unknown
+    );
+    assert_eq!(
+        resolve_windows_survivors(
+            WaitSummary {
+                running: 0,
+                failed: false,
+            },
+            ChildExit::Running,
+            || true,
+        ),
+        Survivors::Some(1)
+    );
+    assert_eq!(
+        resolve_windows_survivors(
+            WaitSummary {
+                running: 2,
+                failed: true,
+            },
+            ChildExit::Error,
+            || true,
+        ),
+        Survivors::Some(2)
+    );
+    assert_eq!(
+        resolve_windows_survivors(
+            WaitSummary {
+                running: 0,
+                failed: false,
+            },
+            ChildExit::Exited,
+            || false,
+        ),
+        Survivors::Unknown
+    );
+    assert_eq!(
+        resolve_windows_survivors(
+            WaitSummary {
+                running: 0,
+                failed: false,
+            },
+            ChildExit::Exited,
+            || true,
+        ),
+        Survivors::None
+    );
 }
 
 #[cfg(windows)]

@@ -1,5 +1,5 @@
 use super::{
-    CANCEL_WAIT_DEADLINE_MS, POLL_INTERVAL,
+    CANCEL_FORCE_AFTER_MS, CANCEL_WAIT_DEADLINE_MS, POLL_INTERVAL,
     capture::{ExitReason, count_in_flight},
     config::{
         ActiveRun, RunOutput, RunsState, SubprocessRunnerConfig, idle_reap_timeout_secs,
@@ -187,17 +187,15 @@ impl Drop for SubprocessAgentRunner {
                 }
             };
             if should_wait {
-                if let Ok(mut slot) = entry.child.lock()
-                    && let Some(guard) = slot.as_mut()
-                {
-                    guard.terminate_tree();
-                }
                 to_wait.push(entry);
             }
         }
 
-        let deadline = Instant::now() + Duration::from_millis(CANCEL_WAIT_DEADLINE_MS);
+        let started = Instant::now();
+        let force_at = started + Duration::from_millis(CANCEL_FORCE_AFTER_MS);
+        let deadline = started + Duration::from_millis(CANCEL_WAIT_DEADLINE_MS);
         for entry in to_wait {
+            let mut forced = false;
             let Ok(mut ctrl) = entry.control.lock() else {
                 continue;
             };
@@ -206,7 +204,22 @@ impl Drop for SubprocessAgentRunner {
                 if now >= deadline {
                     break;
                 }
-                let remaining = deadline.saturating_duration_since(now);
+                if !forced && now >= force_at {
+                    forced = true;
+                    drop(ctrl);
+                    if let Ok(mut slot) = entry.child.lock()
+                        && let Some(guard) = slot.as_mut()
+                    {
+                        guard.terminate_tree();
+                    }
+                    let Ok(guard) = entry.control.lock() else {
+                        break;
+                    };
+                    ctrl = guard;
+                    continue;
+                }
+                let next_stop = if forced { deadline } else { force_at };
+                let remaining = next_stop.saturating_duration_since(now);
                 match entry.cvar.wait_timeout(ctrl, remaining) {
                     Ok((guard, _)) => ctrl = guard,
                     Err(_) => break,
