@@ -36,7 +36,25 @@ export type DeliveryActionResponse = {
   delivery: DeliveryRecord;
   schema_version: number;
 };
-export type DeliveryCode = "offline" | "waiting_for_answer" | "not_authorized" | "thread_archived" | "thread_deleted" | "project_archived" | "project_deleted" | "restricted" | "not_sendable" | "request_conflict" | "unconfirmed" | "send_failed" | "owner_lost" | "auth_hold" | "expired" | "message_gone" | "discarded" | "superseded";
+export type DeliveryCode =
+  | "offline"
+  | "waiting_for_answer"
+  | "not_authorized"
+  | "thread_archived"
+  | "thread_deleted"
+  | "project_archived"
+  | "project_deleted"
+  | "restricted"
+  | "not_sendable"
+  | "request_conflict"
+  | "unconfirmed"
+  | "send_failed"
+  | "owner_lost"
+  | "auth_hold"
+  | "expired"
+  | "message_gone"
+  | "discarded"
+  | "superseded";
 export type DeliveryCounts = {
   attempting?: number | null;
   cancelled?: number | null;

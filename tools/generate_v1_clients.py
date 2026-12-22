@@ -102,6 +102,10 @@ DELEGATION_TYPES = {
 }
 
 
+# Longer string unions are written one choice per line (file-size gate line limit).
+MAX_ENUM_LINE = 200
+
+
 def contract_types(spec, routes):
     output = ""
     exports = {}
@@ -111,6 +115,9 @@ def contract_types(spec, routes):
     memory = delegation = onboarding = approvals = lifecycle = HEADER
     for name, schema in sorted(spec["components"]["schemas"].items()):
         definition = f"export type {name} = {ts_type(schema)};\n"
+        if "enum" in schema and len(definition) > MAX_ENUM_LINE:
+            choices = "".join(f"\n  | {json.dumps(value)}" for value in schema["enum"])
+            definition = f"export type {name} ={choices};\n"
         if "ProjectMemory" in name:
             memory += definition
             module = "v1-project-memory"
