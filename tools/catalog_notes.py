@@ -1,6 +1,29 @@
 """Feature catalog capability notes backed by live production wiring checks."""
 
 
+def provider_tool_permissions(wiring_status):
+    daemon = "rust/crates/fw-daemon/src/"
+    routes = daemon + "web_host_routes/"
+    status = wiring_status((
+        (daemon + "schedule_runner.rs", "HeadlessMode::resolve(None, calibration || run.routing.read_only"),
+        (daemon + "schedule_runner.rs", "target_thread_limit("),
+        (daemon + "runtime/daemon_loop.rs", ".with_routes("),
+        (daemon + "ad_hoc.rs", "HeadlessMode::resolve("),
+        (daemon + "http/server.rs", ".for_account_watch()"),
+        (routes + "prompt_provider_selection.rs", "headless_permission_limit(id, unset)"),
+        (routes + "cli_command_spec.rs", "push_claude_permission_mode(request, &mut args)"),
+        (routes + "cli_command_spec.rs", "push_codex_permission(request.agy_mode.access, &mut args)"),
+        (routes + "cli_command_spec.rs", "push_gemini_permission(request.agy_mode.access, &mut args)"),
+        (routes + "cli_prompt_runner/live.rs", "codex_app_server_sandbox(request.agy_mode.access)"),
+    ))
+    return (
+        f"**Provider tool permissions** \u00b7 {status}. "
+        "Interactive, ad hoc, scheduled and feature-request prompts start Antigravity, Claude, Codex and Gemini "
+        "CLIs with full access. X watch turns start with auto-accept edits. Managed policy, a chosen thread "
+        "permission, Plan and read-only lower it for every provider. Calibration runs are read-only. See [SETUP](SETUP.md), Provider tool permissions."
+    )
+
+
 def redaction_and_spill(wiring_status):
     status = wiring_status((
         ("rust/crates/fw-core/src/redact.rs", "field_dumps::redact_labelled_fields_cow(out)"),
@@ -57,6 +80,7 @@ def process_tree_teardown(wiring_status):
 
 def governance(wiring_status):
     return [
+        provider_tool_permissions(wiring_status),
         redaction_and_spill(wiring_status),
         preview_url_policy(wiring_status),
         process_tree_teardown(wiring_status),

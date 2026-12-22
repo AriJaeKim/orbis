@@ -62,6 +62,7 @@ use crate::{
         read as storage_read, regular, regular_exists_no_follow, verify_dir_no_reparse,
         verify_file_no_reparse, verify_parent_no_reparse,
     },
+    runner::{AgyMode, PermissionMode},
     threads::{
         IdleDispatchMode, MAX_MESSAGE_CONTENT_BYTES, NewMessage, StoreError,
         SubmissionDeduplicator, ThreadMessage, ThreadRecord, ThreadStore, validate_id,
@@ -435,6 +436,12 @@ pub struct WebHostConfig {
     pub(crate) interactive_browser: bool,
     scheduled_turn: bool,
     pub(crate) schedule_orchestrator: bool,
+    /// Set by every `scheduled_turn` caller that may use tools. A scheduled turn
+    /// without it, such as a read-only schedule, runs in Plan mode.
+    pub(crate) schedule_unattended: bool,
+    /// Set for a turn that reads X posts, whose text anybody can write.
+    account_watch: bool,
+    pub(crate) schedule_target_limit: Option<PermissionMode>,
     pub(crate) schedule_auto: bool,
     pub(crate) schedule_pinned_quota_fallback: bool,
     pub(crate) scheduled_compute: Option<Arc<crate::http::schedule_dispatch::ScheduledConsole>>,
@@ -552,7 +559,10 @@ mod prompt_preparation;
 mod prompt_execution_response;
 
 use prompt_request_validation::{PromptOptions, ValidatedPrompt, validate_prompt};
-use prompt_provider_selection::{ProviderContext, SelectedProvider, model_preferences, select_provider};
+use prompt_provider_selection::{
+    ProviderContext, SelectedProvider, model_preferences, select_provider,
+};
+pub(crate) use prompt_provider_selection::thread_permission_limit;
 use prompt_preparation::prepare_prompt;
 use prompt_execution_response::{PromptExecution, execution_response};
 
@@ -1872,12 +1882,12 @@ pub(crate) mod tests {
 
     #[test]
     fn claude_permission_mode_allow_list_and_env_default_fail_closed() {
-        use ClaudePermissionMode::{AcceptEdits, BypassPermissions, DontAsk};
+        use ClaudePermissionMode::{AcceptEdits, BypassPermissions, Default, DontAsk};
         for (raw, expected) in [
             ("acceptEdits", Some(AcceptEdits)),
             ("dontAsk", Some(DontAsk)),
             ("bypassPermissions", Some(BypassPermissions)),
-            ("default", None),
+            ("default", Some(Default)),
             (" dontAsk ", Some(DontAsk)),
         ] {
             assert_eq!(resolve_claude_permission_mode(Some(raw), None), Ok(expected), "{raw}");
@@ -1893,11 +1903,11 @@ pub(crate) mod tests {
         assert_eq!(resolve_claude_permission_mode(None, Some("bogus")), Ok(None));
         assert_eq!(resolve_claude_permission_mode(None, None), Ok(None));
         // An explicit `default` overrides a daemon default.
-        assert_eq!(resolve_claude_permission_mode(Some("default"), Some("bypassPermissions")), Ok(None));
+        assert_eq!(resolve_claude_permission_mode(Some("default"), Some("bypassPermissions")), Ok(Some(Default)));
     }
 
     #[test]
-    fn claude_command_spec_passes_validated_permission_mode_only() {
+    fn claude_command_spec_uses_the_lower_of_the_run_and_request_modes() {
         let mut req = ResolvedPromptRequest {
             prompt: "hi".into(),
             provider: "claude".into(),
@@ -1910,25 +1920,29 @@ pub(crate) mod tests {
             permission_mode: None,
             agy_mode: Default::default(),
         };
-        for stream_json in [false, true] {
-            let (_, args) = build_cli_command_spec_for_mode(&req, stream_json).unwrap();
-            assert!(!args.iter().any(|a| a == "--permission-mode"), "{args:?}");
-            let (_, args, _) = build_cli_stdin_command_spec_for_mode(&req, stream_json).unwrap();
-            assert!(!args.iter().any(|a| a == "--permission-mode"), "{args:?}");
-        }
-        for mode in [
-            ClaudePermissionMode::AcceptEdits,
-            ClaudePermissionMode::DontAsk,
-            ClaudePermissionMode::BypassPermissions,
+        let full = HeadlessMode::resolve(None, false, None);
+        let edits = HeadlessMode::resolve(None, false, Some(RuntimeMode::AutoAcceptEdits));
+        let plan = HeadlessMode::resolve(None, true, None);
+        for (run, mode, expected) in [
+            (full, None, "bypassPermissions"),
+            (full, Some(ClaudePermissionMode::BypassPermissions), "bypassPermissions"),
+            (full, Some(ClaudePermissionMode::DontAsk), "dontAsk"),
+            (full, Some(ClaudePermissionMode::AcceptEdits), "acceptEdits"),
+            (full, Some(ClaudePermissionMode::Default), "manual"),
+            // A request can never raise what the thread, schedule or policy allows.
+            (edits, Some(ClaudePermissionMode::BypassPermissions), "acceptEdits"),
+            (plan, None, "plan"),
+            (plan, Some(ClaudePermissionMode::BypassPermissions), "plan"),
         ] {
-            req.permission_mode = Some(mode);
+            req.agy_mode = run;
+            req.permission_mode = mode;
             for stream_json in [false, true] {
                 let (_, args) = build_cli_command_spec_for_mode(&req, stream_json).unwrap();
                 let at = args.iter().position(|a| a == "--permission-mode").expect("flag");
-                assert_eq!(args[at + 1], mode.as_str());
+                assert_eq!(args[at + 1], expected);
                 let (_, args, _) = build_cli_stdin_command_spec_for_mode(&req, stream_json).unwrap();
                 let at = args.iter().position(|a| a == "--permission-mode").expect("stdin flag");
-                assert_eq!(args[at + 1], mode.as_str());
+                assert_eq!(args[at + 1], expected);
             }
         }
         // Other providers never receive a Claude-only flag.
@@ -1962,24 +1976,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn claude_permission_modes_map_to_runtime_modes_and_env_default_is_clamped() {
-        use ClaudePermissionMode::{AcceptEdits, BypassPermissions, DontAsk};
-        assert_eq!(claude_permission_runtime_mode(None), RuntimeMode::ApprovalRequired);
-        assert_eq!(claude_permission_runtime_mode(Some(AcceptEdits)), RuntimeMode::AutoAcceptEdits);
-        assert_eq!(claude_permission_runtime_mode(Some(DontAsk)), RuntimeMode::Auto);
-        assert_eq!(claude_permission_runtime_mode(Some(BypassPermissions)), RuntimeMode::FullAccess);
-
-        assert_eq!(
-            enforce_claude_mode_ceiling(Some(BypassPermissions), true, None),
-            ClaudeModeCeiling::Allowed(Some(BypassPermissions))
-        );
-        let ceiling = Some(RuntimeMode::AutoAcceptEdits);
-        assert_eq!(
-            enforce_claude_mode_ceiling(Some(AcceptEdits), true, ceiling),
-            ClaudeModeCeiling::Allowed(Some(AcceptEdits))
-        );
-        assert_eq!(enforce_claude_mode_ceiling(Some(DontAsk), false, ceiling), ClaudeModeCeiling::Allowed(None));
-        assert_eq!(enforce_claude_mode_ceiling(Some(DontAsk), true, ceiling), ClaudeModeCeiling::Refused);
+    fn explicit_claude_mode_above_the_managed_ceiling_is_refused() {
+        use ClaudePermissionMode::{AcceptEdits, BypassPermissions, Default, DontAsk};
+        let edits = Some(RuntimeMode::AutoAcceptEdits);
+        for (mode, ceiling, refused) in [
+            (Some(BypassPermissions), None, false),
+            (Some(BypassPermissions), Some(RuntimeMode::Auto), true),
+            (Some(DontAsk), edits, true),
+            (Some(AcceptEdits), edits, false),
+            (Some(Default), Some(RuntimeMode::ApprovalRequired), false),
+            (None, Some(RuntimeMode::ApprovalRequired), false),
+        ] {
+            assert_eq!(exceeds_managed_ceiling(mode, ceiling), refused, "{mode:?} {ceiling:?}");
+        }
     }
 
     #[test]
@@ -2014,7 +2023,9 @@ pub(crate) mod tests {
         // The CLI default stays allowed under the tightest ceiling.
         for mode in [None, Some("default")] {
             assert_eq!(post(mode).status, 200);
-            assert_eq!(executor.recorded.lock().unwrap().last().unwrap().permission_mode, None);
+            let req = executor.recorded.lock().unwrap().pop().unwrap();
+            assert_eq!(req.permission_mode, mode.map(|_| ClaudePermissionMode::Default));
+            assert_eq!(req.agy_mode.access, PermissionMode::Supervised);
         }
 
         // A mode at the ceiling is allowed.
@@ -2056,7 +2067,11 @@ pub(crate) mod tests {
             "prompt": "test", "provider": "codex", "permission_mode": "bypassPermissions"
         }));
         assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
-        assert_eq!(executor.recorded.lock().unwrap().last().unwrap().permission_mode, None);
+        // The Claude mode cannot lift the managed limit on Codex.
+        assert_eq!(
+            executor.recorded.lock().unwrap().last().unwrap().agy_mode.access,
+            PermissionMode::Supervised
+        );
 
         // The same mode on Claude is still refused, and an invalid string still fails with 400.
         let resp = send(json!({
@@ -2091,12 +2106,15 @@ pub(crate) mod tests {
             assert_eq!(resp.status, 400, "{flag}");
             assert_eq!(parse_json_body(&resp)["error"]["code"], "invalid_permission_mode", "{flag}");
         }
-        let resp = post(json!({ "ad_hoc": true, "permission_mode": "bypassPermissions" }));
-        assert_eq!(resp.status, 400);
-        assert_eq!(
-            parse_json_body(&resp)["error"]["code"],
-            "permission_mode_unsupported_for_ad_hoc"
-        );
+        for mode in ["default", "bypassPermissions"] {
+            let resp = post(json!({ "ad_hoc": true, "permission_mode": mode }));
+            assert_eq!(resp.status, 400, "{mode}");
+            assert_eq!(
+                parse_json_body(&resp)["error"]["code"],
+                "permission_mode_unsupported_for_ad_hoc",
+                "{mode}"
+            );
+        }
         assert!(executor.recorded.lock().unwrap().is_empty());
     }
 
@@ -2120,7 +2138,7 @@ pub(crate) mod tests {
             ("acceptEdits", Some(ClaudePermissionMode::AcceptEdits)),
             ("dontAsk", Some(ClaudePermissionMode::DontAsk)),
             ("bypassPermissions", Some(ClaudePermissionMode::BypassPermissions)),
-            ("default", None),
+            ("default", Some(ClaudePermissionMode::Default)),
         ] {
             let resp = post(json!(raw));
             assert_eq!(resp.status, 200, "{raw}");
@@ -4621,7 +4639,10 @@ pub(crate) mod tests {
         assert_eq!(prog, "claude");
         assert_eq!(
             args,
-            vec!["-p", "summarize diff", "--model", "claude-sonnet-4-5"]
+            vec![
+                "-p", "summarize diff", "--model", "claude-sonnet-4-5",
+                "--permission-mode", "acceptEdits"
+            ]
         );
 
         let req_codex = ResolvedPromptRequest {
@@ -4634,10 +4655,14 @@ pub(crate) mod tests {
         assert_eq!(
             args,
             vec![
+                "-c",
+                "approval_policy=\"never\"",
                 "exec",
                 "--skip-git-repo-check",
                 "--model",
                 "gpt-5.3-codex",
+                "--sandbox",
+                "workspace-write",
                 "--",
                 "summarize diff"
             ]
@@ -4650,7 +4675,7 @@ pub(crate) mod tests {
         };
         let (prog, args) = build_cli_command_spec(&req_gemini).unwrap();
         assert_eq!(prog, "gemini");
-        assert_eq!(args, vec!["-p", "summarize diff"]);
+        assert_eq!(args, vec!["-p", "summarize diff", "--approval-mode", "auto_edit"]);
 
         // Rejects forbidden model, flag-like model, and NUL bytes.
         let bad_forb = ResolvedPromptRequest {
@@ -4957,6 +4982,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         let args = fs::read_to_string(dir.join("codex-api-home/codex_api/argv")).unwrap();
         assert!(args.contains("forced_login_method=api") && args.contains("test-model"));
         assert!(args.contains("openai_base_url=https://example.org/v1"));
+        // The overrides must follow `exec`, wherever the approval option puts it.
+        assert!(args.replace('"', "").contains("-c approval_policy=never exec --ephemeral"), "{args}");
         assert!(!args.contains(key) && !args.contains("stdin-only"));
         #[cfg(windows)]
         fs::write(dir.join("codex.cmd"), "@echo off\r\necho %OPENAI_API_KEY% 1>&2\r\nexit /b 1\r\n").unwrap();
@@ -4974,18 +5001,22 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
     fn cli_stdin_command_spec_omits_prompt_from_argv() {
         let dangerous_prompt = "hello %COMSPEC% & calc | echo ^ > < \" '";
         for (provider, expected_args) in [
-            ("claude", vec!["-p", "--model", "claude-sonnet-4-5"]),
+            ("claude", vec!["-p", "--model", "claude-sonnet-4-5", "--permission-mode", "acceptEdits"]),
             (
                 "codex",
                 vec![
+                    "-c",
+                    "approval_policy=\"never\"",
                     "exec",
                     "--skip-git-repo-check",
                     "--model",
                     "claude-sonnet-4-5",
+                    "--sandbox",
+                    "workspace-write",
                     "-",
                 ],
             ),
-            ("gemini", vec!["-p", "", "--model", "claude-sonnet-4-5"]),
+            ("gemini", vec!["-p", "", "--model", "claude-sonnet-4-5", "--approval-mode", "auto_edit"]),
         ] {
             let req = ResolvedPromptRequest {
                 prompt: dangerous_prompt.into(),
@@ -5682,7 +5713,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
     }
 
     #[test]
-    fn scheduled_claude_uses_headless_permissions_in_the_selected_workspace() {
+    fn scheduled_claude_launches_with_the_clamped_mode_in_the_selected_workspace() {
         let root = temp_dir("scheduled-claude");
         let bin = root.join("bin");
         let workspace = root.join("Documents");
@@ -5696,7 +5727,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         #[cfg(windows)]
         fs::write(
             bin.join("claude.cmd"),
-            "@echo off\r\nif not \"%~1\"==\"--permission-mode\" exit /b 2\r\nif not \"%~2\"==\"dontAsk\" exit /b 3\r\nif not \"%~3\"==\"-p\" exit /b 4\r\ncd\r\n",
+            "@echo off\r\necho %*>\"%~dp0argv\"\r\ncd\r\n",
         ).unwrap();
         #[cfg(unix)]
         {
@@ -5704,16 +5735,16 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             let script = bin.join("claude");
             fs::write(
                 &script,
-                "#!/bin/sh\n[ \"$1\" = --permission-mode ] && [ \"$2\" = dontAsk ] && [ \"$3\" = -p ] || exit 2\npwd\n",
+                "#!/bin/sh\necho \"$*\" > \"$(dirname \"$0\")/argv\"\npwd\n",
             ).unwrap();
             fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
         }
 
         let mut runner = StdCliPromptRunner::for_scheduled()
-            .with_path_override(bin.into_os_string())
+            .with_path_override(bin.clone().into_os_string())
             .with_workspace_dir(&workspace);
         runner.managed_policy_path = root.join("policy.json");
-        let req = ResolvedPromptRequest {
+        let mut req = ResolvedPromptRequest {
             prompt: "check workspace".into(),
             provider: "claude".into(),
             model: None,
@@ -5730,9 +5761,20 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             assert!(matches!(runner.run_prompt(&req),
                 Err(PromptError::Unavailable(code)) if code == "runtime_mode_ceiling"));
         }
-        write_ceiling_policy(&runner.managed_policy_path, "auto");
-        let reply = runner.run_prompt(&req).unwrap().reply;
-        assert_eq!(fs::canonicalize(reply.trim()).unwrap(), fs::canonicalize(&workspace).unwrap());
+        let plan = HeadlessMode::resolve(None, true, None);
+        let full = HeadlessMode::resolve(None, false, None);
+        for (ceiling, mode, expected) in [
+            ("auto", full, "dontAsk"),
+            ("full-access", full, "bypassPermissions"),
+            ("full-access", plan, "plan"),
+        ] {
+            write_ceiling_policy(&runner.managed_policy_path, ceiling);
+            req.agy_mode = mode;
+            let reply = runner.run_prompt(&req).unwrap().reply;
+            assert_eq!(fs::canonicalize(reply.trim()).unwrap(), fs::canonicalize(&workspace).unwrap());
+            let argv = fs::read_to_string(bin.join("argv")).unwrap().replace('"', "");
+            assert!(argv.contains(&format!("--permission-mode {expected}")), "{argv}");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -5912,10 +5954,13 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             ..base_req.clone()
         };
         let (_, gemini_args) = build_cli_command_spec(&gemini_req).unwrap();
-        assert_eq!(gemini_args, vec!["-p", expected_prompt.as_str()]);
+        assert_eq!(gemini_args, vec!["-p", expected_prompt.as_str(), "--approval-mode", "auto_edit"]);
 
         let (_, stdin_args, stdin_prompt) = build_cli_stdin_command_spec(&base_req).unwrap();
-        assert_eq!(stdin_args, vec!["-p", "--model", "claude-sonnet-4-5"]);
+        assert_eq!(
+            stdin_args,
+            vec!["-p", "--model", "claude-sonnet-4-5", "--permission-mode", "acceptEdits"]
+        );
         assert_eq!(stdin_prompt, expected_prompt);
 
         let agy_req = ResolvedPromptRequest {
@@ -7382,6 +7427,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
     include!("schedule_compute_tests.rs");
     include!("schedule_admission_tests.rs");
     include!("web_host_routes/auto_mode_tests.rs");
+    include!("web_host_routes/headless_permission_tests.rs");
 
     fn schedule_run_for_fallback_test() -> crate::schedules::DueScheduleRun {
         crate::schedules::DueScheduleRun {

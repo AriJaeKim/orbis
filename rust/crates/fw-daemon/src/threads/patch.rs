@@ -181,7 +181,7 @@ impl ThreadStore {
             if let Err(err) = self.write_permission_ceiling_locked(id, mode) {
                 return Err(rollback(true, err));
             }
-            thread.permission_ceiling = Some(mode.as_str().to_owned());
+            thread.permission_ceiling = Some(super::model::ThreadCeiling::new(mode, true));
         }
         if preferences.archived
             && let Err(err) = crate::project_memory::Store::new(self.state_dir())

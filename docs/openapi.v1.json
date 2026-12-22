@@ -7577,6 +7577,13 @@
               "null"
             ]
           },
+          "permission_ceiling_user_selected": {
+            "description": "False with `supervised`: the starting value, which does not limit background\nCLI runs. False with `read_only`: the saved ceiling is missing or invalid.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "pinned": {
             "type": "boolean"
           },
@@ -8129,6 +8136,13 @@
               "null"
             ]
           },
+          "permission_ceiling_user_selected": {
+            "description": "False with `supervised`: the starting value, which does not limit background\nCLI runs. False with `read_only`: the saved ceiling is missing or invalid.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "pinned": {
             "default": false,
             "type": "boolean"
@@ -8359,6 +8373,13 @@
           "permission_ceiling": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "permission_ceiling_user_selected": {
+            "description": "False with `supervised`: the starting value, which does not limit background\nCLI runs. False with `read_only`: the saved ceiling is missing or invalid.",
+            "type": [
+              "boolean",
               "null"
             ]
           },

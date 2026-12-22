@@ -183,6 +183,16 @@ fn sub_receipt(index: usize, label: Option<&str>, output: &ToolOutput) -> Value 
     })
 }
 
+/// Validate a batched `delegate_task` call without contacting the daemon.
+pub fn validate(args: &Map<String, Value>) -> Result<(), BadArguments> {
+    let group_id = match args.get("batch_group_id") {
+        None => "batch-validate",
+        Some(Value::String(text)) if safe_id(text) => text.as_str(),
+        Some(_) => return Err(BadArguments("invalid batch_group_id".to_owned())),
+    };
+    expand(args, group_id).map(|_| ())
+}
+
 /// Handle a batched `delegate_task` call against an explicit `daemon_dir`.
 pub fn handle_call_in(
     args: &Map<String, Value>,

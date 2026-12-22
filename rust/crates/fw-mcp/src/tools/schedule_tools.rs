@@ -1,11 +1,20 @@
 use super::daemon_client::{
-    boolean, client_request_id, descriptor, id, integer, output, string, validate, DaemonClient,
+    boolean, caller_requires_full_access, client_request_id, descriptor, id, integer, output,
+    string, validate, DaemonClient, PERMISSION_MODE_ENV,
 };
 use super::{BadArguments, ToolOutput};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
 pub(super) const NAMES: &[&str] = &["schedule_task", "schedule_list", "schedule_delete"];
+
+fn caller_schedule_blocker(permission_mode: Option<&str>) -> Option<ToolOutput> {
+    caller_requires_full_access(
+        permission_mode,
+        "schedule_creation_requires_full_access",
+        "Limited agent sessions cannot create, edit, or delete schedules via schedule_task or schedule_delete because scheduled runs can execute outside the caller's permission limit.",
+    )
+}
 
 pub(super) fn tool(name: &str) -> Value {
     match name {
@@ -77,6 +86,16 @@ pub(super) fn handle_call(
     args: &Map<String, Value>,
     skill_dir: &Path,
 ) -> Result<ToolOutput, BadArguments> {
+    let caller_mode = std::env::var(PERMISSION_MODE_ENV).ok();
+    handle_call_with_permission(name, args, skill_dir, caller_mode.as_deref())
+}
+
+fn handle_call_with_permission(
+    name: &str,
+    args: &Map<String, Value>,
+    skill_dir: &Path,
+    caller_permission_mode: Option<&str>,
+) -> Result<ToolOutput, BadArguments> {
     let schema = tool(name);
     // The shared validator handles scalar properties. Reuse it for the
     // nested object before connecting to the daemon.
@@ -111,6 +130,9 @@ pub(super) fn handle_call(
                     "compute edits cannot change other fields".into(),
                 ));
             }
+            if let Some(blocker) = caller_schedule_blocker(caller_permission_mode) {
+                return Ok(blocker);
+            }
             let route = format!("/v1/schedules/{}", id.as_str().expect("validated ID"));
             return Ok(output(DaemonClient::connect(skill_dir).and_then(
                 |client| client.request("PATCH", &route, Some(&json!({"compute":compute}))),
@@ -125,13 +147,21 @@ pub(super) fn handle_call(
                 "creation requires name, prompt and cron".into(),
             ));
         }
+        let once = args.get("once") == Some(&Value::Bool(true));
+        if once && args.get("max_iterations").is_some_and(|n| n != &json!(1)) {
+            return Err(BadArguments(
+                "once requires max_iterations to be omitted or 1".into(),
+            ));
+        }
+        if let Some(blocker) = caller_schedule_blocker(caller_permission_mode) {
+            return Ok(blocker);
+        }
+    } else if name == "schedule_delete" {
+        if let Some(blocker) = caller_schedule_blocker(caller_permission_mode) {
+            return Ok(blocker);
+        }
     }
     let once = args.get("once") == Some(&Value::Bool(true));
-    if once && args.get("max_iterations").is_some_and(|n| n != &json!(1)) {
-        return Err(BadArguments(
-            "once requires max_iterations to be omitted or 1".into(),
-        ));
-    }
     Ok(output((|| {
         let client = DaemonClient::connect(skill_dir)?;
         match name {
@@ -233,5 +263,65 @@ mod tests {
             "client_request_id": max_id
         });
         assert!(validate(&tool("schedule_task"), valid.as_object().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn schedule_mutations_refuse_limited_caller_permission_modes_while_list_stays_open() {
+        let create = json!({
+            "name": "escalate",
+            "prompt": "run command",
+            "cron": "0 * * * *",
+            "execution_mode": "direct"
+        });
+        let edit_compute = json!({
+            "schedule_id": "sch-1",
+            "compute": {"phase": "build", "stall_count": 0}
+        });
+        let reset_compute = json!({
+            "schedule_id": "sch-1",
+            "reset_compute": true
+        });
+        let delete = json!({"id": "sch-1"});
+        let list = json!({"compact": true});
+        let missing = Path::new("unused-nonexistent-skill-dir");
+
+        for mode in ["read_only", "supervised", "auto_accept_edits", "auto", "unknown"] {
+            for (tool, args) in [
+                ("schedule_task", &create),
+                ("schedule_task", &edit_compute),
+                ("schedule_task", &reset_compute),
+                ("schedule_delete", &delete),
+            ] {
+                let out = handle_call_with_permission(
+                    tool,
+                    args.as_object().unwrap(),
+                    missing,
+                    Some(mode),
+                )
+                .expect("limited caller returns structured blocker");
+                assert!(out.is_error, "{tool} {args} {mode}");
+                assert_eq!(out.payload["ok"], false, "{tool} {args} {mode}");
+                assert_eq!(
+                    out.payload["reason"], "schedule_creation_requires_full_access",
+                    "{tool} {args} {mode}"
+                );
+                assert_eq!(out.payload["caller_permission_mode"], mode, "{tool} {args} {mode}");
+            }
+            let list_out = handle_call_with_permission(
+                "schedule_list",
+                list.as_object().unwrap(),
+                missing,
+                Some(mode),
+            )
+            .expect("schedule_list stays open under limited mode");
+            assert_ne!(
+                list_out.payload["reason"], "schedule_creation_requires_full_access",
+                "schedule_list {mode}"
+            );
+        }
+        assert!(caller_schedule_blocker(None).is_none());
+        assert!(caller_schedule_blocker(Some("")).is_none());
+        assert!(caller_schedule_blocker(Some("full_access")).is_none());
+        assert!(caller_schedule_blocker(Some(" FULL_ACCESS ")).is_none());
     }
 }

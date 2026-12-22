@@ -7,8 +7,6 @@ mod exit;
 pub(super) use exit::{agy_exit_error, agy_result_error, known_agy_status};
 pub(crate) use exit::{CliExit, cli_exit_failure, stderr_indicates_auth_prompt};
 
-pub(super) const SCHEDULED_CLAUDE_ARGS: [&str; 2] = ["--permission-mode", "dontAsk"];
-
 /// Use the operator-selected workspace or Documents for scheduled Claude runs.
 /// Do not silently promote the entire profile (or the daemon's cwd) to a
 /// Claude working directory. Other approved roots can be configured through
@@ -56,6 +54,9 @@ pub struct StdCliPromptRunner {
     pub(super) agy_timeout: Duration,
     pub(super) max_output_bytes: usize,
     pub(super) path_override: Option<OsString>,
+    /// Home whose provider configs are checked before launch, instead of the real one.
+    #[cfg(test)]
+    pub(super) home_override: Option<PathBuf>,
     pub(super) workspace_dir_override: Option<PathBuf>,
     pub(super) scheduled: bool,
     pub(super) managed_policy_path: PathBuf,
@@ -86,6 +87,8 @@ impl StdCliPromptRunner {
             agy_timeout: effective_cli_prompt_timeout(Duration::ZERO),
             max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
             path_override: None,
+            #[cfg(test)]
+            home_override: None,
             workspace_dir_override: None,
             scheduled: false,
             managed_policy_path: managed_policy_path(PolicyPlatform::current()),
@@ -105,6 +108,23 @@ impl StdCliPromptRunner {
         self
     }
 
+    /// Re-read managed policy before any provider starts, so a limit added since
+    /// admission still applies. Every task type and launch path uses this request.
+    pub(super) fn launch_request(
+        &self,
+        request: &ResolvedPromptRequest,
+    ) -> Result<ResolvedPromptRequest, PromptError> {
+        let policy = fw_core::managed_policy::read_managed_policy_file(&self.managed_policy_path)
+            .map_err(|_| PromptError::Unavailable(crate::managed::UNAVAILABLE.into()))?;
+        if self.scheduled && request.provider == "claude" {
+            schedule_runner::admission::check_scheduled_mode("claude", policy.as_ref())
+                .map_err(|code| PromptError::Unavailable(code.into()))?;
+        }
+        let mut launch = request.clone();
+        launch.agy_mode = launch.agy_mode.clamp(policy.and_then(|p| p.limits.max_runtime_mode));
+        Ok(launch)
+    }
+
     /// Construct a CLI prompt runner sized for multi-step scheduled autopilot turns using
     /// [`SCHEDULED_CLI_PROMPT_TIMEOUT`] (still honoring bounded [`CLI_PROMPT_TIMEOUT_ENV`]).
     #[must_use]
@@ -112,14 +132,8 @@ impl StdCliPromptRunner {
         Self {
             timeout: effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT),
             agy_timeout: effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT),
-            max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
-            path_override: None,
-            workspace_dir_override: None,
             scheduled: true,
-            managed_policy_path: managed_policy_path(PolicyPlatform::current()),
-            media_state: None,
-            codex_api_dir: None,
-            trace_store: None,
+            ..Self::new()
         }
     }
 

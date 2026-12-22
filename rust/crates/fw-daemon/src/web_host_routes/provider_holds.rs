@@ -8,12 +8,20 @@ use fw_contract::settings::ProviderPacingMode;
 /// provider routing for the item's `project_id`.
 pub struct PromptExecutorFeatureRequestSink {
     pub(super) executor: Arc<dyn PromptExecutor>,
+    routes: crate::http::schedule_dispatch::Routes,
 }
 
 impl PromptExecutorFeatureRequestSink {
     #[must_use]
     pub fn new(executor: Arc<dyn PromptExecutor>) -> Self {
-        Self { executor }
+        Self { executor, routes: Default::default() }
+    }
+
+    /// Where to read the target thread's permission limit.
+    #[must_use]
+    pub(crate) fn with_routes(mut self, routes: crate::http::schedule_dispatch::Routes) -> Self {
+        self.routes = routes;
+        self
     }
 }
 
@@ -34,7 +42,12 @@ impl crate::feature_requests::DispatchSink for PromptExecutorFeatureRequestSink 
             history: Vec::new(),
             prompt_id: None,
             permission_mode: None,
-            agy_mode: Default::default(),
+            agy_mode: HeadlessMode::resolve(None, false, None).limit(
+                crate::http::schedule_dispatch::target_thread_limit(
+                    &self.routes,
+                    record.target_thread_id.as_deref(),
+                ),
+            ),
         };
         match self.executor.execute(&req) {
             Ok(_out) => Ok(crate::feature_requests::DispatchReceipt {

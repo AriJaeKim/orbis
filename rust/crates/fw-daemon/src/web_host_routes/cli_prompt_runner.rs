@@ -5,6 +5,54 @@ use super::*;
 pub(super) mod live;
 
 impl StdCliPromptRunner {
+    /// Environment used to find the provider's own config files.
+    fn config_env(&self, key: &str) -> Option<OsString> {
+        #[cfg(test)]
+        if let Some(home) = &self.home_override {
+            return matches!(key, "HOME" | "USERPROFILE").then(|| home.clone().into_os_string());
+        }
+        std::env::var_os(key)
+    }
+
+    /// Directory the CLI starts in, or `None` for the daemon's own.
+    fn working_dir(
+        &self,
+        program: &str,
+        request: &ResolvedPromptRequest,
+        has_api_key: bool,
+    ) -> Result<Option<PathBuf>, PromptError> {
+        // Image references for providers without a native image flag are relative to
+        // the upload directory. Attachment preparation stores them in one directory.
+        let upload_dir = if request.provider == "codex" || has_api_key {
+            None
+        } else {
+            let paths = cli_image_paths(request)?;
+            let mut parents = paths.iter().map(|path| {
+                Path::new(path).parent().filter(|dir| !dir.as_os_str().is_empty())
+            });
+            let parent = parents.next().flatten();
+            if !paths.is_empty() && (parent.is_none() || parents.any(|dir| dir != parent)) {
+                return Err(PromptError::InvalidInput("images require a shared upload directory".into()));
+            }
+            parent.map(Path::to_path_buf)
+        };
+        if self.scheduled && program == "claude" {
+            let configured = self.workspace_dir_override.clone().or_else(|| {
+                std::env::var_os(CLI_WORKSPACE_DIR_ENV)
+                    .filter(|dir| !dir.is_empty())
+                    .map(PathBuf::from)
+            });
+            return scheduled_claude_workspace(
+                configured.as_deref(),
+                default_user_home_dir().as_deref(),
+            )
+            .map(Some);
+        }
+        Ok(upload_dir
+            .or_else(|| self.workspace_dir_override.clone())
+            .or_else(resolve_cli_workspace_dir))
+    }
+
     fn provider_auth(&self, program: &str) -> Result<Option<crate::t3_provider::Auth>, PromptError> {
         let quota = match (&self.path_override, self.codex_api_dir.as_deref()) {
             (Some(_), _) => None,
@@ -54,6 +102,8 @@ impl CliPromptRunner for StdCliPromptRunner {
         trace_store: Option<&PromptTraceStore>,
         handoff: &mut dyn FnMut(),
     ) -> Result<PromptExecutionOutput, PromptError> {
+        let launch = self.launch_request(request)?;
+        let request = &launch;
         let path_var = self
             .path_override
             .clone()
@@ -76,6 +126,8 @@ impl CliPromptRunner for StdCliPromptRunner {
         let live = live::current(request, effective_trace);
         let mut api_key = None;
         let mut auth = None;
+        // Set when the Codex config check needed the directory first, so both use the same one.
+        let mut codex_working_dir = None;
         let (mut cmd, stdin_prompt): (Command, Option<String>) = if let Some(id) =
             fw_core::providers::codex_api_id(&request.provider)
         {
@@ -96,8 +148,9 @@ impl CliPromptRunner for StdCliPromptRunner {
             // never be parsed as an override of the endpoint or auth mode.
             // Place overrides immediately after "exec". Pin both HTTP and WebSocket
             // Responses to the selected endpoint, even when the CLI ignores the env URL.
-            const AFTER_EXEC: usize = 1;
-            args.splice(AFTER_EXEC..AFTER_EXEC, [
+            let after_exec = args.iter().position(|arg| arg == "exec").map(|exec| exec + 1)
+                .ok_or_else(|| PromptError::Backend("codex_exec_missing".into()))?;
+            args.splice(after_exec..after_exec, [
                 "--ephemeral".into(), "--ignore-user-config".into(),
                 "-c".into(), "forced_login_method=api".into(),
                 "-c".into(), "cli_auth_credentials_store=file".into(),
@@ -133,15 +186,8 @@ impl CliPromptRunner for StdCliPromptRunner {
                 .as_ref()
                 .and_then(|_| find_agy_executable(path_var.as_deref(), self.path_override.is_none()));
             if let (Some(exe), Some(home_dir)) = (agy_exe, agy_home) {
-                let policy = fw_core::managed_policy::read_managed_policy_file(&self.managed_policy_path)
-                    .map_err(|_| PromptError::Unavailable(crate::managed::UNAVAILABLE.into()))?;
-                let mut agy = request.clone();
-                agy.agy_mode = request.agy_mode.clamp(policy.and_then(|p| p.limits.max_runtime_mode));
-                if self.scheduled {
-                    agy.agy_mode.skip_permissions = false;
-                }
                 let (agy_args, agy_model) =
-                    build_agy_command_args_for_mode(&agy, self.agy_timeout, stream_json)?;
+                    build_agy_command_args_for_mode(request, self.agy_timeout, stream_json)?;
                 program = "agy";
                 is_agy_json = true;
                 resolved_model_override = Some(agy_model);
@@ -185,14 +231,21 @@ impl CliPromptRunner for StdCliPromptRunner {
             if live.is_some() {
                 direct_args = vec!["app-server".to_owned()];
             }
-            let scheduled_claude = self.scheduled && program == "claude";
-            if scheduled_claude {
-                // Check once before selecting direct, Node, or Windows stdin shim arguments.
-                let policy = fw_core::managed_policy::read_managed_policy_file(&self.managed_policy_path)
-                    .map_err(|_| PromptError::Unavailable(crate::managed::UNAVAILABLE.into()))?;
-                schedule_runner::admission::check_scheduled_mode(program, policy.as_ref())
-                    .map_err(|code| PromptError::Unavailable(code.into()))?;
-                direct_args.splice(..0, SCHEDULED_CLAUDE_ARGS.map(str::to_owned));
+            let codex_mcp_args = if program == "codex" && auth.is_none() {
+                codex_working_dir = self
+                    .working_dir(program, request, false)?
+                    .or_else(|| std::env::current_dir().ok());
+                crate::mcp_manager::codex_fw_mcp_env_var_args_from_env(
+                    |key| self.config_env(key),
+                    codex_working_dir.as_deref(),
+                    effective_cli_permission_mode(program, request),
+                )
+                .map_err(|code| PromptError::Unavailable(code.into()))?
+            } else {
+                Vec::new()
+            };
+            if !codex_mcp_args.is_empty() {
+                direct_args.splice(..0, codex_mcp_args.iter().cloned());
             }
             let Some(target) = resolve_cli_target(program, path_var.as_deref()) else {
                 return Err(PromptError::Unavailable("cli_not_found".into()));
@@ -215,9 +268,8 @@ impl CliPromptRunner for StdCliPromptRunner {
                         build_cli_stdin_command_spec_for_mode(request, stream_json)?;
                     if live.is_some() {
                         stdin_args = direct_args;
-                    }
-                    if scheduled_claude {
-                        stdin_args.splice(..0, SCHEDULED_CLAUDE_ARGS.map(str::to_owned));
+                    } else if !codex_mcp_args.is_empty() {
+                        stdin_args.splice(..0, codex_mcp_args.iter().cloned());
                     }
                     let mut cmd = cmd_shim_command(&cmd_path, &stdin_args)?;
                     cmd.stdin(Stdio::piped());
@@ -232,38 +284,32 @@ impl CliPromptRunner for StdCliPromptRunner {
             cmd.stdin(Stdio::piped());
         }
 
-        // Image references for providers without a native image flag are relative to
-        // the upload directory. Attachment preparation stores them in one directory.
-        let upload_dir = if request.provider == "codex" || api_key.is_some() {
-            None
-        } else {
-            let paths = cli_image_paths(request)?;
-            let mut parents = paths.iter().map(|path| {
-                Path::new(path).parent().filter(|dir| !dir.as_os_str().is_empty())
-            });
-            let parent = parents.next().flatten();
-            if !paths.is_empty() && (parent.is_none() || parents.any(|dir| dir != parent)) {
-                return Err(PromptError::InvalidInput("images require a shared upload directory".into()));
-            }
-            parent.map(Path::to_path_buf)
+        let working_dir = match codex_working_dir {
+            Some(dir) => Some(dir),
+            None => self.working_dir(program, request, api_key.is_some())?,
         };
-        if self.scheduled && program == "claude" {
-            let configured = self.workspace_dir_override.clone().or_else(|| {
-                std::env::var_os(CLI_WORKSPACE_DIR_ENV)
-                    .filter(|dir| !dir.is_empty())
-                    .map(PathBuf::from)
-            });
-            cmd.current_dir(scheduled_claude_workspace(
-                configured.as_deref(),
-                default_user_home_dir().as_deref(),
-            )?);
-        } else if let Some(working_dir) = upload_dir
-            .or_else(|| self.workspace_dir_override.clone())
-            .or_else(resolve_cli_workspace_dir)
-        {
-            cmd.current_dir(working_dir);
+        if let Some(dir) = &working_dir {
+            cmd.current_dir(dir);
         }
 
+        let effective_mode = effective_cli_permission_mode(program, request);
+        cmd.env("FW_PERMISSION_MODE", effective_mode.as_str());
+        let tool_profile = crate::runner::mcp_tool_profile(effective_mode);
+        if tool_profile != fw_contract::tool_profile::IMPLEMENTATION {
+            debug_assert_eq!(
+                fw_contract::tool_profile::TOOL_PROFILE_ENV,
+                "FW_MCP_TOOL_PROFILE"
+            );
+            cmd.env("FW_MCP_TOOL_PROFILE", tool_profile);
+        }
+        crate::mcp_manager::validate_standalone_json_mcp(
+            program,
+            auth.as_ref(),
+            working_dir.or_else(|| std::env::current_dir().ok()).as_deref(),
+            |key| self.config_env(key),
+            effective_mode,
+        )
+        .map_err(|code| PromptError::Unavailable(code.into()))?;
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {

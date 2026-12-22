@@ -219,7 +219,10 @@ where
             Arc::new(FeatureRequestDispatcher::new(
                 Arc::clone(store),
                 Some(ToggleStore::new(dir)),
-                Arc::new(PromptExecutorFeatureRequestSink::new(Arc::clone(executor))),
+                Arc::new(
+                    PromptExecutorFeatureRequestSink::new(Arc::clone(executor))
+                        .with_routes(schedule_routes.clone()),
+                ),
             ))
         })
     });

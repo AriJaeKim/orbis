@@ -184,7 +184,7 @@ fn drain_claim_and_thread_read_failure_maintain_acyclic_lock_order() {
     let exec = RecordingExecutor::always_ok();
     let web = WebHostConfig::new()
         .with_usage_limit_recovery()
-        .for_schedule()
+        .for_account_watch()
         .with_prompt_executor(exec)
         .with_prompt_threads(Arc::clone(&store))
         .with_prompt_wake_inbox(Arc::clone(&inbox));

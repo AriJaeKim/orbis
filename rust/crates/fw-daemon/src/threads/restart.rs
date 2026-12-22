@@ -448,6 +448,7 @@ impl ThreadStore {
                 Vec::new(),
                 now,
             )?;
+            self.copy_permission_ceiling_locked(&run.parent_thread_id, child_id)?;
         }
         Ok(())
     }

@@ -397,7 +397,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         orchestrator,
     };
     let SelectedProvider {
-        target,
+        mut target,
         requested_model,
         auto_route_policy,
         cloud_risk,
@@ -406,6 +406,9 @@ pub(super) fn respond_api_prompt_inner<'a>(
         Ok(selection) => selection,
         Err(response) => return response,
     };
+    if let Some(held) = recovery {
+        held.restore_permission(&mut target);
+    }
 
     let Some(executor) = executor_opt else {
         return error(503, "prompt_executor_unavailable");

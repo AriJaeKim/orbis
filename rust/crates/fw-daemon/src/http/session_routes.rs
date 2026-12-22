@@ -339,7 +339,11 @@ pub(super) fn respond_session(
                                 "title": thread.title,
                                 "provider": thread.provider,
                                 "model": thread.model,
-                                "permission_ceiling": thread.permission_ceiling,
+                                "permission_ceiling": thread.permission_ceiling.as_deref(),
+                                "permission_ceiling_user_selected": thread
+                                    .permission_ceiling
+                                    .as_ref()
+                                    .map(|ceiling| ceiling.permission_ceiling_user_selected),
                                 "pinned": thread.pinned,
                                 "settled": thread.settled,
                                 "starred": thread.starred,

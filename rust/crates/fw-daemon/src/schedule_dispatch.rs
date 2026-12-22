@@ -277,6 +277,16 @@ fn scheduled_text(name: &str, occurrence_id: &str, prompt: &str) -> String {
     format!("[Scheduled: {name}]\n{prompt}\n\n[Scheduled occurrence: {occurrence_id}]")
 }
 
+/// The limit an explicit target thread sets on work that runs outside that thread,
+/// such as a Direct schedule or a queued feature request. No target sets no limit.
+/// A target that cannot be read gives read only.
+pub(crate) fn target_thread_limit(
+    routes: &Routes,
+    target: Option<&str>,
+) -> crate::runner::PermissionMode {
+    crate::web_host_routes::thread_permission_limit(target, routes.get().map(|routes| &routes.web))
+}
+
 impl ScheduleRoutes {
     fn ensure_work_thread(&self, run: &DueScheduleRun) -> Result<String, String> {
         let threads = self.sessions.thread_store();
@@ -290,6 +300,26 @@ impl ScheduleRoutes {
             chrono::Utc::now(),
         )
         .map_err(|_| "work_thread_unavailable".to_owned())
+    }
+
+    fn redirected_delegate_read_only(&self, run: &DueScheduleRun, thread: &str) -> bool {
+        let Some(orig) = run
+            .target_thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && *t != thread)
+        else {
+            return false;
+        };
+        let ceiling = self
+            .sessions
+            .thread_store()
+            .lock()
+            .ok()
+            .and_then(|store| store.permission_ceiling(orig).ok())
+            .and_then(|raw| crate::runner::PermissionMode::parse(&raw).ok())
+            .unwrap_or(crate::runner::PermissionMode::ReadOnly);
+        ceiling == crate::runner::PermissionMode::ReadOnly
     }
 
     fn target_thread(&self, run: &DueScheduleRun) -> Result<String, String> {
@@ -399,6 +429,15 @@ impl ScheduleRoutes {
                     "prompt_id":id,"rag_auto_inject":true,"ad_hoc":false,"effort":req.effort});
                 let mut configured = self.web.clone();
                 configured.schedule_orchestrator = is_orchestrator;
+                configured.schedule_unattended = !run.routing.read_only;
+                configured.schedule_target_limit = run
+                    .target_thread_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(|orig| {
+                        crate::web_host_routes::thread_permission_limit(Some(orig), Some(&self.web))
+                    });
                 let blind_review = run.compute.is_some_and(|c| c.blind_review);
                 let ml_auto_fallback =
                     requested_auto && run.use_schedule_provider && req.provider == "auto" && !computed;
@@ -485,6 +524,7 @@ impl ScheduleRoutes {
             }
             ExecutionMode::Delegate => {
                 let exec = attempts.local;
+                let redirected_read_only = self.redirected_delegate_read_only(run, thread);
                 let selected = std::cell::RefCell::new(None);
                 let attempt = |child: &str, provider: &str, model: Option<&str>, effort, exec, providers: &Value| {
                     selected.replace((provider != "auto").then(|| provider.to_owned()));
@@ -496,6 +536,8 @@ impl ScheduleRoutes {
                         body["task_kind"] = json!("research");
                         body["text_only"] = json!(false);
                         body["target_node"] = json!(run.routing.target_node);
+                    } else if redirected_read_only {
+                        body["permission_mode"] = json!("read_only");
                     }
                     self.delegate(
                         child,

@@ -74,18 +74,17 @@ pub(crate) fn discover(program: &str, quota: Option<&T3QuotaConfig>) -> io::Resu
     })
 }
 
-pub(crate) fn configure_delegate(
-    cmd: &mut Command,
+pub(crate) fn resolve_delegate_env(
+    env: &std::collections::BTreeMap<OsString, OsString>,
     program: &str,
     quota: Option<&T3QuotaConfig>,
-) -> io::Result<Option<PrivateHome>> {
-    let auth = delegate_auth(env::home_dir().as_deref(), cmd, program, quota)?;
-    match auth {
-        Some(auth) => auth.configure(cmd),
-        None => Ok(None),
-    }
+) -> io::Result<Option<Auth>> {
+    checked(env::home_dir().as_deref(), program, quota, |key| {
+        env.get(std::ffi::OsStr::new(key)).cloned()
+    })
 }
 
+#[cfg(test)]
 pub(super) fn delegate_auth(
     home: Option<&Path>,
     cmd: &Command,

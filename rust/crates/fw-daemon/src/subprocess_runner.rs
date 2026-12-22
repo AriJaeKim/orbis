@@ -7,6 +7,7 @@ use crate::runner::{CommandPlan, PermissionMode};
 use fw_meters::{STOP_GRACE_MS, STOP_POLL_MS, SURVIVOR_SETTLE_MS};
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     path::Path,
     process::{Command, Stdio},
     time::Duration,
@@ -68,15 +69,31 @@ const READ_CHUNK_BYTES: usize = 8 * 1024;
 const OUTPUT_CHUNK_BYTES: usize = 4 * 1024;
 const OUTPUT_QUEUE_CHUNKS: usize = 128;
 
+fn prepare_delegate_env(
+    plan: &CommandPlan,
+    plan_env: &BTreeMap<String, String>,
+    permission_mode: PermissionMode,
+) -> BTreeMap<OsString, OsString> {
+    let mut plan_env = plan_env.clone();
+    plan_env
+        .entry("FW_PERMISSION_MODE".to_owned())
+        .or_insert_with(|| permission_mode.as_str().to_owned());
+    plan_env
+        .entry(fw_contract::tool_profile::TOOL_PROFILE_ENV.to_owned())
+        .or_insert_with(|| crate::runner::mcp_tool_profile(permission_mode).to_owned());
+    env::build_child_env(plan.provider, &plan_env, |key| std::env::var_os(key))
+}
+
 fn build_std_command(
     resolved_program: &Path,
     shim_script: Option<&Path>,
     plan: &CommandPlan,
-    plan_env: &BTreeMap<String, String>,
-    permission_mode: PermissionMode,
+    extra_leading_args: &[String],
+    child_env: BTreeMap<OsString, OsString>,
 ) -> Command {
     let mut cmd = Command::new(resolved_program);
     cmd.args(shim_script)
+        .args(extra_leading_args)
         .args(&plan.args)
         .stdin(if env::effective_stdin_prompt(plan).is_some() {
             Stdio::piped()
@@ -89,11 +106,6 @@ fn build_std_command(
     if let Some(dir) = &plan.cwd {
         cmd.current_dir(dir);
     }
-    let mut plan_env = plan_env.clone();
-    plan_env
-        .entry("FW_PERMISSION_MODE".to_owned())
-        .or_insert_with(|| permission_mode.as_str().to_owned());
-    let child_env = env::build_child_env(plan.provider, &plan_env, |key| std::env::var_os(key));
     cmd.envs(child_env);
     cmd
 }

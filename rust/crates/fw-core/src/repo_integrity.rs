@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::json::strip_jsonc_comments;
 use std::{
     collections::BTreeSet,
     fs, io,
@@ -555,32 +556,6 @@ fn parse_json_or_jsonc(text: &str) -> Option<Value> {
     serde_json::from_str::<Value>(text)
         .ok()
         .or_else(|| serde_json::from_str::<Value>(&strip_jsonc_comments(text)).ok())
-}
-
-fn strip_jsonc_comments(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    let (mut in_string, mut escaped) = (false, false);
-    while let Some(ch) = chars.next() {
-        if in_string {
-            out.push(ch);
-            if escaped { escaped = false; } else if ch == '\\' { escaped = true; } else if ch == '"' { in_string = false; }
-            continue;
-        }
-        if ch == '"' {
-            in_string = true;
-            out.push(ch);
-        } else if ch == '/' && chars.peek() == Some(&'/') {
-            chars.next();
-            while let Some(&next) = chars.peek() { if next == '\n' { break; } chars.next(); }
-        } else if ch == '/' && chars.peek() == Some(&'*') {
-            chars.next();
-            while let Some(c) = chars.next() { if c == '*' && chars.peek() == Some(&'/') { chars.next(); break; } }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use super::{
         MAIN_CONSOLE_ROLE, MAIN_CONSOLE_THREAD_ID, MAIN_CONSOLE_THREAD_TITLE,
         MAIN_ORCHESTRATOR_PROVIDER, MAX_MESSAGE_CONTENT_BYTES, MAX_THREAD_LOG_BYTES, NewThread,
         PROJECT_FEED_MODEL, PROJECT_FEED_ROLE, SESSIONS_DIR, STORE_SCHEMA_VERSION, StoreError,
-        StoredContextPolicy, StoredPermissionCeiling, THREADS_DIR, ThreadMessage,
+        StoredContextPolicy, THREADS_DIR, ThreadCeiling, ThreadMessage,
         ThreadPreferences, ThreadRecord, is_main_console_id,
     },
     validation::{
@@ -128,7 +128,7 @@ impl ThreadStore {
             clear_events: Vec::new(),
             project_id: None,
             role: Some(MAIN_CONSOLE_ROLE.to_owned()),
-            permission_ceiling: Some(crate::runner::PermissionMode::Supervised.as_str().to_owned()),
+            permission_ceiling: Some(ThreadCeiling::unset()),
             pinned: false,
             settled: false,
             starred: false,
@@ -259,29 +259,6 @@ impl ThreadStore {
             Some(bytes) => parse_strict_record(bytes, Self::MAX_PREFERENCES_BYTES),
             None => Ok(ThreadPreferences::default()),
         }
-    }
-
-    pub(super) fn write_permission_ceiling_locked(
-        &self,
-        id: &str,
-        mode: crate::runner::PermissionMode,
-    ) -> Result<(), StoreError> {
-        #[cfg(test)]
-        if self.fail_ceiling.0 {
-            return Err(io::Error::other("injected ceiling write failure").into());
-        }
-        let path = self.permission_ceiling_path(id)?;
-        let bytes = serde_json::to_vec(&StoredPermissionCeiling {
-            schema_version: STORE_SCHEMA_VERSION,
-            permission_ceiling: mode.as_str().to_owned(),
-        })
-        .map_err(io::Error::other)?;
-        atomic(&path, &bytes, None)?;
-        Ok(())
-    }
-
-    pub(super) fn write_default_permission_ceiling(&self, id: &str) -> Result<(), StoreError> {
-        self.write_permission_ceiling_locked(id, crate::runner::PermissionMode::Supervised)
     }
 
     pub(super) fn rollback_file_locked(path: &Path, previous: Option<&[u8]>) -> Result<(), StoreError> {
@@ -502,7 +479,7 @@ impl ThreadStore {
             clear_events: Vec::new(),
             project_id: input.project_id,
             role,
-            permission_ceiling: Some(crate::runner::PermissionMode::Supervised.as_str().to_owned()),
+            permission_ceiling: Some(ThreadCeiling::unset()),
             pinned: false,
             settled: false,
             starred: false,
@@ -563,7 +540,7 @@ impl ThreadStore {
             clear_events: Vec::new(),
             project_id: Some(project_id.to_owned()),
             role: Some(PROJECT_FEED_ROLE.to_owned()),
-            permission_ceiling: Some(crate::runner::PermissionMode::Supervised.as_str().to_owned()),
+            permission_ceiling: Some(ThreadCeiling::unset()),
             pinned: false,
             settled: false,
             starred: false,
@@ -655,45 +632,6 @@ impl ThreadStore {
             metadata,
             now,
         )
-    }
-
-    /// Read the server-owned permission ceiling for an existing parent thread.
-    /// Missing or malformed state is an error so delegation fails closed.
-    pub fn permission_ceiling(&self, id: &str) -> Result<String, StoreError> {
-        self.locked_permission_ceiling(id).map(|(_, mode)| mode)
-    }
-
-    /// Atomically persist the server-owned permission ceiling for an existing thread.
-    pub fn set_permission_ceiling(
-        &self,
-        id: &str,
-        mode: crate::runner::PermissionMode,
-    ) -> Result<(), StoreError> {
-        let path = self.thread_path(id)?;
-        let _guard = self.thread_lock()?;
-        self.load_thread(id, &path)?;
-        self.write_permission_ceiling_locked(id, mode)
-    }
-
-    pub(crate) fn locked_permission_ceiling(&self, id: &str) -> Result<(File, String), StoreError> {
-        let guard = self.thread_lock()?;
-        self.load_thread(id, &self.thread_path(id)?)?;
-        let path = self.permission_ceiling_path(id)?;
-        let bytes = read(&path, 64 * 1024).map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => {
-                StoreError::Corrupt("parent permission ceiling is missing".into())
-            }
-            io::ErrorKind::InvalidData => StoreError::Corrupt(error.to_string()),
-            _ => StoreError::Io(error),
-        })?;
-        let stored: StoredPermissionCeiling = parse_strict_record(&bytes, 64 * 1024)?;
-        if stored.schema_version != STORE_SCHEMA_VERSION {
-            return Err(StoreError::Corrupt(format!(
-                "unsupported permission ceiling schema_version {}",
-                stored.schema_version
-            )));
-        }
-        Ok((guard, stored.permission_ceiling))
     }
 
     /// Fetch one persisted thread by ID. Fails closed on malformed JSON or unsafe IDs.

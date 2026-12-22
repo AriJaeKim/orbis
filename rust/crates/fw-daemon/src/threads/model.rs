@@ -172,9 +172,40 @@ pub struct ThreadMessage {
     pub metadata: Option<serde_json::Value>,
 }
 
+/// The saved permission ceiling as callers see it. `supervised` limits a headless
+/// CLI only when `permission_ceiling_user_selected` is true. A missing or invalid
+/// saved ceiling reads as `read_only` and not selected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadCeiling {
+    pub permission_ceiling: String,
+    #[serde(default)]
+    pub permission_ceiling_user_selected: bool,
+}
+
+impl ThreadCeiling {
+    pub(crate) fn new(mode: crate::runner::PermissionMode, user_selected: bool) -> Self {
+        Self {
+            permission_ceiling: mode.as_str().to_owned(),
+            permission_ceiling_user_selected: user_selected,
+        }
+    }
+
+    /// The ceiling every new thread starts with.
+    pub(crate) fn unset() -> Self {
+        Self::new(crate::runner::PermissionMode::Supervised, false)
+    }
+}
+
+impl std::ops::Deref for ThreadCeiling {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.permission_ceiling
+    }
+}
+
 /// Persistent standalone conversation thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ThreadRecord {
     #[serde(skip)]
     pub(crate) pending_title: bool,
@@ -191,8 +222,8 @@ pub struct ThreadRecord {
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_ceiling: Option<String>,
+    #[serde(flatten)]
+    pub permission_ceiling: Option<ThreadCeiling>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -473,6 +504,12 @@ pub(super) struct StoredThread {
 pub(super) struct StoredPermissionCeiling {
     pub(super) schema_version: u8,
     pub(super) permission_ceiling: String,
+    /// Set when a user chose `supervised`, which is also the value every new thread
+    /// starts with. Other values can only come from a choice, so they need no marker.
+    /// Rollback note: older builds enforce `deny_unknown_fields` on this file, so threads
+    /// explicitly set to `supervised` fail closed until re-selected after rolling back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) user_selected: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

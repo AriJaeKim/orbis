@@ -165,6 +165,7 @@ fn post_api_prompt_and_adhoc_wire_pre_execution_rag_and_record_prompt_trace() {
     let rec = adhoc_store
         .spawn_detached(
             AdHocCreateRequest {
+                thread_limit: None,
                 prompt: "Refactor the clippy lint in http.rs".to_owned(),
                 provider: Some("qwen4".to_owned()),
                 model: Some("qwen4-local".to_owned()),

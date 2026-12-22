@@ -356,6 +356,7 @@ export type ThreadMetadata = {
   id: string;
   model: string;
   permission_ceiling?: string | null;
+  permission_ceiling_user_selected?: boolean | null;
   pinned: boolean;
   provider: string;
   settled: boolean;
@@ -451,6 +452,7 @@ export type ThreadRecord = {
   messages: Array<ThreadMessage>;
   model: string;
   permission_ceiling?: string | null;
+  permission_ceiling_user_selected?: boolean | null;
   pinned?: boolean;
   project_id?: string | null;
   provider: string;
