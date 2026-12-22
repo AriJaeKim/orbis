@@ -672,14 +672,19 @@ pub(crate) fn discover(
                 "fetched_at": fetched_at,
                 "models": allowed_models.iter().map(|model| {
                     let mut row = json!(model);
+                    let hintless = model.supported_effort_levels.is_empty()
+                        && model.capabilities.supports_reasoning_effort.is_none();
                     let stored = stored_caps
                         .get(&(provider.to_owned(), model.id.clone()))
-                        .filter(|(_, locked)| model.inferred_effort_defaults || *locked);
+                        .filter(|(_, locked)| *locked || model.inferred_effort_defaults || hintless);
                     let effective_caps = match stored {
                         Some((caps, locked)) => {
+                            let has_explicit_reasoning = caps.supports_reasoning_effort.is_some()
+                                || caps.supported_effort_levels.is_some();
                             if caps.supports_reasoning_effort == Some(false) {
                                 row["supports_reasoning_effort"] = json!(false);
-                            } else {
+                                caps
+                            } else if has_explicit_reasoning {
                                 if *locked
                                     && let Some(obj) = row.as_object_mut()
                                 {
@@ -688,8 +693,10 @@ pub(crate) fn discover(
                                 if let Some(ref levels) = caps.supported_effort_levels {
                                     row["supported_effort_levels"] = json!(levels);
                                 }
+                                caps
+                            } else {
+                                &model.capabilities
                             }
-                            caps
                         }
                         None => &model.capabilities,
                     };

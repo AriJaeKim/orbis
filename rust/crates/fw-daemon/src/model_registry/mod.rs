@@ -5,6 +5,8 @@ mod probe;
 mod profile;
 mod routes;
 #[cfg(test)]
+mod rollback_tests;
+#[cfg(test)]
 mod tests;
 
 use crate::{provider_ingest::validate_model_id, storage};
@@ -17,8 +19,10 @@ use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 
 const VERSION: u32 = 1;
+const EXTENSIONS_VERSION: u32 = 1;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const FILE: &str = "model_registry.json";
+const EXTENSIONS_FILE: &str = "model_registry_extensions.json";
 const RECENT_HOURS: i64 = 24;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -75,6 +79,115 @@ struct Document {
     schema_version: u32,
     models: Vec<Model>,
     attempts: Vec<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ModelExtensionEntry {
+    provider_id: String,
+    model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    supported_effort_levels: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sample_effort_levels: Vec<Option<Vec<String>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ModelExtensionsDocument {
+    schema_version: u32,
+    #[serde(default)]
+    models: Vec<ModelExtensionEntry>,
+}
+
+impl Default for ModelExtensionsDocument {
+    fn default() -> Self {
+        Self {
+            schema_version: EXTENSIONS_VERSION,
+            models: Vec::new(),
+        }
+    }
+}
+
+impl ModelExtensionsDocument {
+    fn validate(&self) -> Result<()> {
+        if self.schema_version != EXTENSIONS_VERSION {
+            return Err(Error::Unavailable);
+        }
+        let mut keys = std::collections::HashSet::new();
+        for entry in &self.models {
+            if !valid_id(&entry.provider_id)
+                || !valid_id(&entry.model_id)
+                || !keys.insert((&entry.provider_id, &entry.model_id))
+                || entry
+                    .supported_effort_levels
+                    .as_deref()
+                    .is_some_and(|levels| !Capabilities::valid_effort_levels(levels))
+                || entry.sample_effort_levels.len() > WINDOW
+                || entry.sample_effort_levels.iter().any(|levels| {
+                    levels
+                        .as_deref()
+                        .is_some_and(|list| !Capabilities::valid_effort_levels(list))
+                })
+            {
+                return Err(Error::Unavailable);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn split_document_for_disk(doc: &Document) -> (Document, ModelExtensionsDocument) {
+    let mut disk_models = Vec::with_capacity(doc.models.len());
+    let mut ext_models = Vec::new();
+    for m in &doc.models {
+        let mut disk_model = m.clone();
+        let supported_effort_levels = disk_model.capabilities.supported_effort_levels.take();
+        let mut sample_effort_levels = Vec::with_capacity(disk_model.samples.len());
+        let mut any_sample_efforts = false;
+        for sample in &mut disk_model.samples {
+            let levels = sample.capabilities.supported_effort_levels.take();
+            if levels.is_some() {
+                any_sample_efforts = true;
+            }
+            sample_effort_levels.push(levels);
+        }
+        if !any_sample_efforts {
+            sample_effort_levels.clear();
+        }
+        if supported_effort_levels.is_some() || !sample_effort_levels.is_empty() {
+            ext_models.push(ModelExtensionEntry {
+                provider_id: m.provider_id.clone(),
+                model_id: m.model_id.clone(),
+                supported_effort_levels,
+                sample_effort_levels,
+            });
+        }
+        disk_models.push(disk_model);
+    }
+    ext_models.sort_by(|a, b| {
+        a.provider_id
+            .cmp(&b.provider_id)
+            .then_with(|| a.model_id.cmp(&b.model_id))
+    });
+    (
+        Document {
+            schema_version: doc.schema_version,
+            models: disk_models,
+            attempts: doc.attempts.clone(),
+        },
+        ModelExtensionsDocument {
+            schema_version: EXTENSIONS_VERSION,
+            models: ext_models,
+        },
+    )
+}
+
+fn doc_has_inline_extensions(doc: &Document) -> bool {
+    doc.models.iter().any(|m| {
+        m.capabilities.supported_effort_levels.is_some()
+            || m.samples
+                .iter()
+                .any(|s| s.capabilities.supported_effort_levels.is_some())
+    })
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -304,37 +417,106 @@ impl ModelRegistry {
         self.runner = Some(runner);
         self
     }
-    fn load(&self) -> Result<Document> {
+    fn load_extensions(&self) -> Result<(ModelExtensionsDocument, bool)> {
+        let ext_path = self.dir.join(EXTENSIONS_FILE);
+        if !storage::regular_exists_no_follow(&ext_path).map_err(|_| Error::Unavailable)? {
+            return Ok((ModelExtensionsDocument::default(), false));
+        }
+        let bytes = storage::read(&ext_path, MAX_BYTES).map_err(|_| Error::Unavailable)?;
+        let ext: ModelExtensionsDocument =
+            serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
+        ext.validate()?;
+        Ok((ext, true))
+    }
+    fn load_with_meta(&self) -> Result<(Document, bool, bool)> {
         let path = self.dir.join(FILE);
         storage::verify_dir_no_reparse(&self.dir).map_err(|_| Error::Unavailable)?;
+        let (ext, ext_exists) = self.load_extensions()?;
         if !storage::regular_exists_no_follow(&path).map_err(|_| Error::Unavailable)? {
-            return Ok(Document {
-                schema_version: VERSION,
-                models: vec![],
-                attempts: vec![],
-            });
+            return Ok((
+                Document {
+                    schema_version: VERSION,
+                    models: vec![],
+                    attempts: vec![],
+                },
+                false,
+                ext_exists,
+            ));
         }
         let bytes = storage::read(&path, MAX_BYTES).map_err(|_| Error::Unavailable)?;
-        let doc: Document = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
+        let mut doc: Document = serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
+        let had_inline_extensions = doc_has_inline_extensions(&doc);
+        if !ext.models.is_empty() {
+            let ext_map: std::collections::HashMap<_, _> = ext
+                .models
+                .into_iter()
+                .map(|e| ((e.provider_id.clone(), e.model_id.clone()), e))
+                .collect();
+            for m in &mut doc.models {
+                if let Some(entry) = ext_map.get(&(m.provider_id.clone(), m.model_id.clone())) {
+                    if m.capabilities.supports_reasoning_effort != Some(false)
+                        && entry.supported_effort_levels.is_some()
+                    {
+                        m.capabilities.supported_effort_levels =
+                            entry.supported_effort_levels.clone();
+                    }
+                    if entry.sample_effort_levels.len() == m.samples.len() {
+                        for (sample, levels) in
+                            m.samples.iter_mut().zip(entry.sample_effort_levels.iter())
+                        {
+                            if sample.capabilities.supports_reasoning_effort != Some(false)
+                                && levels.is_some()
+                            {
+                                sample.capabilities.supported_effort_levels = levels.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
         doc.validate()?;
-        Ok(doc)
+        Ok((doc, had_inline_extensions, ext_exists))
+    }
+    fn load(&self) -> Result<Document> {
+        Ok(self.load_with_meta()?.0)
     }
     fn edit<T>(&self, change: impl FnOnce(&mut Document) -> Result<T>) -> Result<T> {
         storage::ensure_dir_no_reparse(&self.dir).map_err(|_| Error::Unavailable)?;
         let _lock = storage::lock(&self.dir.join("model_registry.lock"))
             .map_err(|_| Error::Unavailable)?
             .ok_or(Error::Unavailable)?;
-        let mut doc = self.load()?;
-        let encode = |d: &Document| serde_json::to_vec(d).map_err(|_| Error::Unavailable);
-        let prior = encode(&doc)?;
+        let (mut doc, had_inline_extensions, ext_exists) = self.load_with_meta()?;
+        let encode_doc = |d: &Document| serde_json::to_vec(d).map_err(|_| Error::Unavailable);
+        let encode_ext =
+            |e: &ModelExtensionsDocument| serde_json::to_vec(e).map_err(|_| Error::Unavailable);
+        let (prior_disk_doc, prior_ext_doc) = split_document_for_disk(&doc);
+        let prior_disk = encode_doc(&prior_disk_doc)?;
+        let prior_ext = encode_ext(&prior_ext_doc)?;
         let result = change(&mut doc)?;
         doc.validate()?;
-        let bytes = encode(&doc)?;
-        if bytes.len() > MAX_BYTES {
+        let (next_disk_doc, next_ext_doc) = split_document_for_disk(&doc);
+        next_disk_doc.validate()?;
+        next_ext_doc.validate()?;
+        let next_disk = encode_doc(&next_disk_doc)?;
+        let next_ext = encode_ext(&next_ext_doc)?;
+        if next_disk.len() > MAX_BYTES || next_ext.len() > MAX_BYTES {
             return Err(Error::Unavailable);
         }
-        if bytes != prior {
-            storage::atomic(&self.dir.join(FILE), &bytes, None).map_err(|_| Error::Unavailable)?
+        if next_disk != prior_disk || had_inline_extensions {
+            storage::atomic(&self.dir.join(FILE), &next_disk, None)
+                .map_err(|_| Error::Unavailable)?;
+        }
+        let ext_path = self.dir.join(EXTENSIONS_FILE);
+        let ext_needs_write = if next_ext_doc.models.is_empty() {
+            ext_exists
+        } else {
+            !ext_exists || next_ext != prior_ext
+        };
+        if ext_needs_write {
+            if ext_exists {
+                storage::verify_file_no_reparse(&ext_path).map_err(|_| Error::Unavailable)?;
+            }
+            storage::atomic(&ext_path, &next_ext, None).map_err(|_| Error::Unavailable)?;
         }
         Ok(result)
     }

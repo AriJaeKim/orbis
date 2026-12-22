@@ -21855,10 +21855,40 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       colab: "Colab", freehand: "Freehand", qwen4: "Local", ollama: "Ollama", codex_api: "Codex API Key"
   }));
 
-  function collectModelRows(data, registry, capabilities, custom, instanceIds) {
+  function buildBlockedProviders(data, providersData, custom) {
+    const blocked = new Set();
+    const addBlocked = (id) => {
+      if (typeof id !== "string" || !id) return;
+      blocked.add(id);
+      const family = modelAliases.get(id);
+      if (family) blocked.add(family);
+    };
+    if (Array.isArray(data?.providers)) {
+      for (const p of data.providers) {
+        if (p?.provider && p.available === false) addBlocked(p.provider);
+      }
+    }
+    for (const [key, p] of Object.entries(providersData?.providers || {})) {
+      if (p?.enabled === false) {
+        addBlocked(key);
+        if (p.id) addBlocked(p.id);
+      }
+    }
+    for (const p of custom?.providers || []) {
+      if (p?.id && p.enabled === false) addBlocked(p.id);
+    }
+    return blocked;
+  }
+  function isProviderBlocked(blocked, id) {
+    if (typeof id !== "string" || !id) return false;
+    if (blocked.has(id)) return true;
+    const family = modelAliases.get(id);
+    return Boolean(family && blocked.has(family));
+  }
+
+  function collectModelRows(data, registry, capabilities, custom, instanceIds, blockedProviders) {
     const aliases = modelAliases;
-    const blocked = new Set((Array.isArray(data.providers) ? data.providers : [])
-      .filter(p => p.available === false).map(p => p.provider));
+    const blocked = blockedProviders || buildBlockedProviders(data, registry, custom);
     const rows = new Map();
     const enabled = new Set();
     const names = new Map();
@@ -21866,7 +21896,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (p?.id && p.display_name && !aliases.has(p.id)) names.set(p.id, p.display_name);
     }
     function add(key, model) {
-      if (typeof key !== "string" || !key || !model || blocked.has(key) || model.available === false) return;
+      if (typeof key !== "string" || !key || !model || isProviderBlocked(blocked, key) || model.available === false) return;
       let family = aliases.get(key) || names.get(key) || key;
       if (!aliases.has(key) && (BUILTIN_COMPOSER_PROVIDERS.includes(family)
           || (instanceIds.has(family) && instanceIds.get(family) !== key))) family += " (" + key + ")";
@@ -21923,47 +21953,53 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     for (const m of data.catalog || []) add(m.provider, m);
     if (Array.isArray(data.providers)) {
       for (const p of data.providers) {
-        if (!p.available || !Array.isArray(p.models)) continue;
+        if (!p.available || isProviderBlocked(blocked, p.provider) || !Array.isArray(p.models)) continue;
         enabled.add(p.provider);
         for (const model of p.models) add(p.provider, model);
       }
     } else {
       for (const [family, models] of Object.entries(data.providers || {})) {
+        if (isProviderBlocked(blocked, family)) continue;
         for (const [id, efforts] of Object.entries(models || {})) add(family, {id, efforts});
       }
     }
     for (const [key, p] of Object.entries(registry.providers || {})) {
-      if (!p?.enabled || !Array.isArray(p.models) || /^codex_api(?:_|$)/.test(p.id || key)) continue;
-      const provider = p.id || key;
+      const provider = p?.id || key;
+      if (!p?.enabled || isProviderBlocked(blocked, key) || isProviderBlocked(blocked, provider) || !Array.isArray(p.models) || /^codex_api(?:_|$)/.test(provider)) continue;
       enabled.add(provider);
       for (const model of p.models) add(provider, model);
     }
     for (const p of custom.providers || []) {
-      if (!p?.id || p.enabled === false) continue;
+      if (!p?.id || p.enabled === false || isProviderBlocked(blocked, p.id)) continue;
       enabled.add(p.id);
       for (const model of p.ingested_models || []) add(p.id, model);
       if (p.default_model) add(p.id, p.default_model);
     }
     for (const p of capabilities.profiles || []) {
-      if (enabled.has(p.provider)) add(p.provider, p.model);
+      if (enabled.has(p.provider) && !isProviderBlocked(blocked, p.provider)) add(p.provider, p.model);
     }
     return rows;
   }
 
   let fallbackSources;
-  function mergeModelCatalog(data, registry = {}, capabilities = {}, custom = {}) {
+  function mergeModelCatalog(data, registry = {}, capabilities = {}, custom = {}, blockedProviders) {
     instanceIds.clear();
     discovered = {};
     for (const key of Object.keys(MODEL_CATALOG)) delete MODEL_CATALOG[key];
     Object.assign(MODEL_CATALOG, builtinModels);
-    const rows = collectModelRows(data, registry, capabilities, custom, instanceIds);
+    const blocked = blockedProviders || buildBlockedProviders(data, registry, custom);
+    const rows = collectModelRows(data, registry, capabilities, custom, instanceIds, blocked);
     for (const p of Array.isArray(data.providers) ? data.providers : []) {
       const family = modelAliases.get(p.provider);
       if (family && !rows.has(family)) rows.set(family, new Map());
     }
+    for (const id of blocked) {
+      const family = modelAliases.get(id) || id;
+      if (Object.hasOwn(builtinModels, family) && !rows.has(family)) rows.set(family, new Map());
+    }
     fallbackSources = {data, registry, capabilities, custom};
     if (typeof refreshFallbackCatalog === "function") refreshFallbackCatalog();
-    const catalog = DEFAULT_T3_MODEL_CATALOG.filter(m => !rows.has(m.provider));
+    const catalog = DEFAULT_T3_MODEL_CATALOG.filter(m => !rows.has(m.provider) && !isProviderBlocked(blocked, m.provider));
     for (const [family, models] of rows) {
       catalog.push(...models.values());
       discovered[family] = Object.fromEntries([...models].map(([id, m]) => [id, m.efforts]));
@@ -21989,35 +22025,48 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   window.__fwReloadModelCatalog = window.FWModelPanel?.mount(document.getElementById("modelCatalogPanel"), snapshot => {
     const {data, providers, capabilities, custom, registry} = snapshot;
     if (!data) return;
-    const catalog = Array.isArray(data.catalog) ? data.catalog.slice() : [];
-    const blocked = new Set(), active = new Map(), enabledProviders = new Set();
+    const blocked = buildBlockedProviders(data, providers, custom);
+    const catalog = (Array.isArray(data.catalog) ? data.catalog : [])
+      .filter(m => m?.provider && !isProviderBlocked(blocked, m.provider));
+    const filteredProviders = Array.isArray(data.providers)
+      ? data.providers.map(p => (p?.provider && isProviderBlocked(blocked, p.provider)
+        ? {...p, available: false, models: []}
+        : p))
+      : Object.fromEntries(Object.entries(data.providers || {}).filter(([prov]) => !isProviderBlocked(blocked, prov)));
+    const active = new Map(), enabledProviders = new Set();
     const idOf = x => { const r = typeof x === "string" ? x : x?.id || x?.slug || x?.model_id; return typeof r === "string" ? r.trim() : ""; };
     const mark = (prov, item) => { const id = idOf(item); if (prov && id && !active.has(prov + "\0" + id)) active.set(prov + "\0" + id, typeof item === "object" && item ? item : null); };
-    if (Array.isArray(data.providers)) {
-      for (const p of data.providers) {
-        if (!p?.provider) continue;
-        if (p.available === false) blocked.add(p.provider);
-        else if (p.available) { enabledProviders.add(p.provider); for (const item of p.models || []) mark(p.provider, item); }
+    if (Array.isArray(filteredProviders)) {
+      for (const p of filteredProviders) {
+        if (!p?.provider || !p.available || isProviderBlocked(blocked, p.provider)) continue;
+        enabledProviders.add(p.provider);
+        for (const item of p.models || []) mark(p.provider, item);
       }
     } else {
-      for (const [prov, models] of Object.entries(data.providers || {})) { enabledProviders.add(prov); for (const id of Object.keys(models || {})) mark(prov, id); }
+      for (const [prov, models] of Object.entries(filteredProviders)) {
+        if (isProviderBlocked(blocked, prov)) continue;
+        enabledProviders.add(prov);
+        for (const id of Object.keys(models || {})) mark(prov, id);
+      }
     }
     for (const [key, p] of Object.entries(providers?.providers || {})) {
       const pid = p?.id || key;
-      if (p?.enabled === false) { blocked.add(key); blocked.add(pid); }
-      else if (p?.enabled) { enabledProviders.add(pid); for (const item of p.models || []) mark(pid, item); }
+      if (!p?.enabled || isProviderBlocked(blocked, key) || isProviderBlocked(blocked, pid)) continue;
+      enabledProviders.add(pid);
+      for (const item of p.models || []) mark(pid, item);
     }
     for (const p of custom?.providers || []) {
-      if (!p?.id) continue;
-      if (p.enabled === false) blocked.add(p.id);
-      else { enabledProviders.add(p.id); for (const item of p.ingested_models || []) mark(p.id, item); if (p.default_model) mark(p.id, p.default_model); }
+      if (!p?.id || p.enabled === false || isProviderBlocked(blocked, p.id)) continue;
+      enabledProviders.add(p.id);
+      for (const item of p.ingested_models || []) mark(p.id, item);
+      if (p.default_model) mark(p.id, p.default_model);
     }
-    for (const m of catalog) { if (m?.provider && !blocked.has(m.provider)) { enabledProviders.add(m.provider); mark(m.provider, m); } }
-    for (const p of capabilities?.profiles || []) { if (p?.provider && enabledProviders.has(p.provider) && !blocked.has(p.provider)) mark(p.provider, p.model); }
+    for (const m of catalog) { enabledProviders.add(m.provider); mark(m.provider, m); }
+    for (const p of capabilities?.profiles || []) { if (p?.provider && enabledProviders.has(p.provider) && !isProviderBlocked(blocked, p.provider)) mark(p.provider, p.model); }
     const overrideRows = [];
     for (const m of registry?.models || []) {
       const pid = m?.provider_id, mid = typeof m?.model_id === "string" ? m.model_id.trim() : "";
-      if (!pid || !mid || blocked.has(pid)) continue;
+      if (!pid || !mid || isProviderBlocked(blocked, pid)) continue;
       const caps = m.capabilities && typeof m.capabilities === "object" ? m.capabilities : null;
       const isCustom = m.source === "user_custom";
       const isPinned = m.efficiency_profile?.pinned_by_user === true || m.pinned_by_user === true;
@@ -22038,11 +22087,24 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       else if (Array.isArray(caps?.supported_effort_levels) && caps.supported_effort_levels.length > 0) row.supported_effort_levels = caps.supported_effort_levels;
       if (Array.isArray(m.effort_levels) && m.effort_levels.length > 0) row.effort_levels = m.effort_levels;
       if (Array.isArray(m.efforts) && m.efforts.length > 0) row.efforts = m.efforts;
+      const upstreamEfforts = [
+        upstream?.supported_effort_levels,
+        upstream?.capabilities?.supported_effort_levels,
+        upstream?.effort_levels,
+        upstream?.efforts,
+      ].find(a => Array.isArray(a) && a.length > 0);
+      if (isCustom && !hasEfforts) {
+        if (reasoningFlag === undefined && upstreamDisabled) {
+          row.supports_reasoning_effort = false;
+        } else if (reasoningFlag !== false && !upstreamDisabled && upstreamEfforts) {
+          row.supported_effort_levels = upstreamEfforts;
+        }
+      }
       if (typeof m.default_effort === "string" && m.default_effort) row.default_effort = m.default_effort;
       if (typeof m.option_key === "string" && m.option_key) row.option_key = m.option_key;
       overrideRows.push(row);
     }
-    mergeModelCatalog({...data, catalog: [...overrideRows, ...catalog]}, providers || {}, capabilities || {}, custom || {});
+    mergeModelCatalog({...data, catalog: [...overrideRows, ...catalog], providers: filteredProviders}, providers || {}, capabilities || {}, custom || {}, blocked);
     syncComposerModelCascade(state.composer.provider, state.composer.model, state.composer.effort, {skipSave:true});
     window.FW_AI_ROUTING?.notify?.();
     if (typeof window.__fwRefreshModelSheet === "function") window.__fwRefreshModelSheet();
@@ -23778,8 +23840,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     if (!fallbackSources) fallbackSources = {data: {}, registry: {}, capabilities: {}, custom: {}};
     if (custom) fallbackSources.custom = {providers: custom};
     const {data, registry, capabilities} = fallbackSources;
-    const rows = collectModelRows(data, registry, capabilities, fallbackSources.custom, new Map());
-    fallbackCatalog = DEFAULT_T3_MODEL_CATALOG.filter(m => !rows.has(m.provider));
+    const blocked = buildBlockedProviders(data, registry, fallbackSources.custom);
+    const rows = collectModelRows(data, registry, capabilities, fallbackSources.custom, new Map(), blocked);
+    fallbackCatalog = DEFAULT_T3_MODEL_CATALOG.filter(m => !rows.has(m.provider) && !isProviderBlocked(blocked, m.provider));
     for (const models of rows.values()) fallbackCatalog.push(...models.values());
     renderFallbackModels();
   }

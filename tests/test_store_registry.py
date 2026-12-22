@@ -187,6 +187,9 @@ class StoreRegistry(unittest.TestCase):
             ("failover_leases_lock", "failover-leases.json.lock", "LockOrLog", "failover_leases"),
             # Written on the first outbound remote delegate claim only.
             ("delegation_placement_claims", "delegation-placement-claims.json", "CanonicalJson", "workload_balancer::claims"),
+            # Written only when model registry or custom provider extension metadata is persisted.
+            ("model_registry_extensions", "model_registry_extensions.json", "CanonicalJson", "model_registry"),
+            ("custom_providers_extensions", "custom-providers-extensions.json", "CanonicalJson", "provider_ingest::store"),
         ):
             self.assertIn(entry, stores())
             paths.remove(entry[1])

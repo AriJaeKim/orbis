@@ -407,3 +407,157 @@ fn catalog_response_honors_pinned_and_user_custom_overrides_after_explicit_redis
     assert!(custom_sonnet.get("option_key").is_none());
     assert!(custom_sonnet.get("ultracode").is_none());
 }
+
+#[test]
+fn unrelated_pin_or_user_custom_preserves_upstream_thinking_false() {
+    struct NegativeProbe;
+    impl ModelCatalogProbe for NegativeProbe {
+        fn providers(&self) -> Vec<String> {
+            vec!["claudeAgent".into(), "claude".into()]
+        }
+        fn discover(&self, provider: &str, _refresh: bool) -> Option<ProviderDiscovery> {
+            let models = match provider {
+                "claudeAgent" => json!([
+                    { "slug": "claude-opus-5-6", "capabilities": { "thinking": false } }
+                ]),
+                "claude" => json!([
+                    { "slug": "claude-sonnet-5-6", "capabilities": { "thinking": false } }
+                ]),
+                _ => return None,
+            };
+            project_t3(
+                provider,
+                &json!({
+                    "enabled": true, "installed": true, "status": "ready",
+                    "checkedAt": "2026-12-07T10:00:00Z", "models": models
+                }),
+            )
+        }
+    }
+
+    let store = crate::provider_ingest::CustomProviderStore::new(
+        crate::storage::tests::temp_root("catalog-unrelated-pin-negative"),
+    );
+    let empty = json!({});
+    let snap = Snapshot { status: &empty, providers: &empty };
+    let token = BearerToken::new("test-secret-token-0123456789abcdef01").unwrap();
+    let call = |method: &str, path: &str, body: &str| {
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Authorization: Bearer test-secret-token-0123456789abcdef01\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let res = crate::http::route_with_custom_providers(
+            req.as_bytes(), &snap, Some(&store), None, None, Some(&token), Utc::now(),
+        );
+        assert_eq!(res.status, 200, "{method} {path}: {}", String::from_utf8_lossy(&res.body));
+    };
+
+    // Pinned auto_ingested model with only supports_tools: true (no reasoning/effort override).
+    store
+        .registry
+        .ingest_discovered_models(
+            "claudeAgent",
+            [("claude-opus-5-6", crate::model_registry::Capabilities::default())],
+            Utc::now(),
+        )
+        .unwrap();
+    call(
+        "PUT",
+        "/v1/models/registry/claude-opus-5-6?provider_id=claudeAgent",
+        r#"{"capabilities":{"supports_tools":true},"pinned_by_user":true}"#,
+    );
+
+    // User-custom model with only supports_tools: true (no reasoning/effort override).
+    call(
+        "POST",
+        "/v1/models/registry",
+        r#"{"provider_id":"claude","model_id":"claude-sonnet-5-6","capabilities":{"supports_tools":true}}"#,
+    );
+
+    let resp = discover(&NegativeProbe, false, b"", Some(&store.registry), Utc::now());
+    assert_eq!(resp.status, 200);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    let providers = body["providers"].as_array().unwrap();
+    for (prov, id) in [
+        ("claudeAgent", "claude-opus-5-6"),
+        ("claude", "claude-sonnet-5-6"),
+    ] {
+        let row = providers
+            .iter()
+            .find(|p| p["provider"] == prov)
+            .unwrap()["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap();
+        assert_eq!(row["supports_reasoning_effort"], json!(false), "{prov}:{id}");
+        assert_eq!(row["supported_effort_levels"], json!([]), "{prov}:{id}");
+        assert!(row.get("default_effort").is_none(), "{prov}:{id}");
+        assert!(row.get("option_key").is_none(), "{prov}:{id}");
+        assert!(row.get("ultracode").is_none(), "{prov}:{id}");
+    }
+}
+
+#[test]
+fn hintless_rediscovery_preserves_disabled_reasoning_for_non_56_unpinned_models() {
+    struct HintlessOtherProbe;
+    impl ModelCatalogProbe for HintlessOtherProbe {
+        fn providers(&self) -> Vec<String> {
+            vec!["claudeAgent".into(), "codex".into()]
+        }
+        fn discover(&self, provider: &str, _refresh: bool) -> Option<ProviderDiscovery> {
+            let models = match provider {
+                "claudeAgent" => json!([{ "slug": "claude-opus-5-5" }]),
+                "codex" => json!([{ "slug": "gpt-6.3-astra" }]),
+                _ => return None,
+            };
+            project_t3(
+                provider,
+                &json!({
+                    "enabled": true, "installed": true, "status": "ready",
+                    "checkedAt": "2026-12-07T10:00:00Z", "models": models
+                }),
+            )
+        }
+    }
+
+    let root = crate::storage::tests::temp_root("catalog-hintless-non56");
+    let registry = crate::model_registry::ModelRegistry::new(root);
+    let disabled = crate::model_registry::Capabilities {
+        supports_reasoning_effort: Some(false),
+        ..Default::default()
+    };
+    registry
+        .ingest_discovered_models("claudeAgent", [("claude-opus-5-5", disabled.clone())], Utc::now())
+        .unwrap();
+    registry
+        .ingest_discovered_models("codex", [("gpt-6.3-astra", disabled)], Utc::now())
+        .unwrap();
+
+    let resp = discover(&HintlessOtherProbe, false, b"", Some(&registry), Utc::now());
+    assert_eq!(resp.status, 200);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    let providers = body["providers"].as_array().unwrap();
+    for (prov, id) in [
+        ("claudeAgent", "claude-opus-5-5"),
+        ("codex", "gpt-6.3-astra"),
+    ] {
+        let row = providers
+            .iter()
+            .find(|p| p["provider"] == prov)
+            .unwrap()["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap();
+        assert_eq!(row["supports_reasoning_effort"], json!(false), "{prov}:{id}");
+        assert_eq!(row["supported_effort_levels"], json!([]), "{prov}:{id}");
+        assert!(row.get("default_effort").is_none(), "{prov}:{id}");
+        assert!(row.get("option_key").is_none(), "{prov}:{id}");
+        assert!(row.get("ultracode").is_none(), "{prov}:{id}");
+    }
+}
