@@ -9,6 +9,7 @@
 //! reached the parent, so it never consumes or settles anything here.
 use super::*;
 use crate::approval_inbox::{ApprovalInboxStore, RuntimeFilter};
+use crate::runner::{ChildEvent, DeliveryHook};
 use fw_contract::turn_settlement::{
     DependencyKind, DependencyStatus, SettlementState, TurnDependency,
 };
@@ -419,6 +420,27 @@ impl Journal {
         Ok(moved)
     }
 
+    /// `next` carries on the task of `pred`, so every parent turn still waiting on `pred`
+    /// waits on `next` too. Idempotent. Returns how many rows were added.
+    pub(crate) fn transfer_child(&self, pred: &str, next: &str) -> Result<usize, DependencyError> {
+        if ![pred, next].into_iter().all(valid_id) {
+            return Err(DependencyError::InvalidId);
+        }
+        let db = self.dependency_db()?;
+        Ok(db.execute(
+            "INSERT INTO turn_dependencies(parent_thread_id, parent_prompt_id, dep_kind, dep_id,
+                status, created_at, updated_at)
+             SELECT parent_thread_id, parent_prompt_id, dep_kind, ?2,
+                CASE WHEN EXISTS(SELECT 1 FROM dependency_deliveries
+                    WHERE dep_kind='child_delegate' AND dep_id=?2)
+                    THEN 'delivered' ELSE 'pending' END, ?3, ?3
+             FROM turn_dependencies
+             WHERE dep_kind='child_delegate' AND dep_id=?1 AND status IN ('pending','delivered')
+             ON CONFLICT(parent_prompt_id, dep_kind, dep_id) DO NOTHING",
+            params![pred, next, Utc::now().to_rfc3339()],
+        )?)
+    }
+
     /// The parent used a delivered result. Concurrent callers race on one
     /// conditional update, so exactly one sees `Consumed`.
     pub(crate) fn mark_dependency_consumed(
@@ -596,11 +618,31 @@ pub(crate) fn completed_children<'a>(events: impl IntoIterator<Item = &'a InboxE
 /// Records a child's delivery when its completion reaches the parent's wake inbox.
 /// Completion delivery calls it after the inbox write returns, so the inbox lock is
 /// released, and before the run is acknowledged. A failed write leaves the row
-/// pending; the parent's next prompt records it again.
-pub(crate) fn child_delivery_recorder(journal: Arc<Journal>) -> Arc<dyn Fn(&str) + Send + Sync> {
-    Arc::new(move |run_id| {
-        if let Err(err) = journal.record_delivery(DependencyKind::ChildDelegate, run_id) {
-            eprintln!("[web-host] child delivery not journaled for {run_id}: {err:?}");
+/// pending; the parent's next prompt records it again. A replacement is registered
+/// first, so a parent never settles between a `continued` child and its successor.
+pub(crate) fn child_delivery_recorder(journal: Arc<Journal>) -> DeliveryHook {
+    let unlinked = Mutex::new(std::collections::HashSet::new());
+    Arc::new(move |event| match event {
+        ChildEvent::HandedOver { pred, next } => {
+            let linked = journal.transfer_child(pred, next);
+            if let Err(err) = &linked {
+                eprintln!("[web-host] child handover not journaled for {pred}: {err:?}");
+            }
+            if let Ok(mut unlinked) = unlinked.lock() {
+                match linked {
+                    Ok(_) => unlinked.remove(pred),
+                    Err(_) => unlinked.insert(pred.to_owned()),
+                };
+            }
+        }
+        ChildEvent::Delivered(run_id) => {
+            // Without its successor's row, the pending row is what keeps the parent waiting.
+            if unlinked.lock().is_ok_and(|unlinked| unlinked.contains(run_id)) {
+                return;
+            }
+            if let Err(err) = journal.record_delivery(DependencyKind::ChildDelegate, run_id) {
+                eprintln!("[web-host] child delivery not journaled for {run_id}: {err:?}");
+            }
         }
     })
 }

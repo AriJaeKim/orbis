@@ -35,17 +35,7 @@ impl ThreadStore {
         let _guard = self.thread_lock()?;
         let path = self.delegate_path(id)?;
         let loaded = self.read_delegate_file(id, &path)?;
-        let pending_handover = if loaded.delegate.state == DelegateState::Continued
-            && let Some(next) = loaded
-                .delegate
-                .checkpoint
-                .as_ref()
-                .and_then(|c| c.relaunched_as.as_deref())
-        {
-            !crate::storage::regular_exists_no_follow(&self.delegate_path(next)?)?
-        } else {
-            false
-        };
+        let pending_handover = self.is_pending_handover(&loaded.delegate)?;
         if (loaded.delegate.state.is_terminal() && !pending_handover)
             || loaded.cancel_intent.is_some()
         {
@@ -60,6 +50,17 @@ impl ThreadStore {
             &StoredDelegate::from_run(&loaded.delegate, loaded.pending_delivery, Some(intent.clone())),
         )?;
         Ok((loaded.delegate, Some(intent)))
+    }
+
+    /// A `continued` run whose fresh child does not exist yet. Its task is still under way.
+    pub(crate) fn is_pending_handover(&self, run: &DelegateRun) -> Result<bool, StoreError> {
+        if run.state != DelegateState::Continued {
+            return Ok(false);
+        }
+        let Some(next) = run.checkpoint.as_ref().and_then(|c| c.relaunched_as.as_deref()) else {
+            return Ok(false);
+        };
+        Ok(!crate::storage::regular_exists_no_follow(&self.delegate_path(next)?)?)
     }
 
     pub(crate) fn delegate_cancel_intent(&self, id: &str) -> Result<Option<CancelIntent>, StoreError> {

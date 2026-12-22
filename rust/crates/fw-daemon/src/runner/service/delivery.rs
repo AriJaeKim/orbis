@@ -1,5 +1,6 @@
 use super::*;
 use crate::threads::StoreError;
+use fw_core::child_checkpoint::MAX_CHILD_CHECKPOINT_RELAUNCHES;
 
 pub(super) enum Delivery {
     Duplicate,
@@ -136,7 +137,10 @@ impl CoordinatedSink {
                 // The inbox lock is released here. The hook's journal write runs
                 // under the thread store lock only: store, then journal.
                 if let Some(hook) = &self.delivered {
-                    hook(&run.id);
+                    for (pred, next) in &handovers(&store, &run) {
+                        hook(ChildEvent::HandedOver { pred, next });
+                    }
+                    hook(ChildEvent::Delivered(&run.id));
                 }
                 store.acknowledge_delivery(&run)
             });
@@ -145,6 +149,29 @@ impl CoordinatedSink {
             Err(e) => Delivery::Pending(e),
         })
     }
+}
+
+/// The replacement links of this run's chain, oldest first. A fresh child can finish before
+/// the run it replaced is delivered, so its own delivery repeats the earlier links.
+fn handovers(store: &ThreadStore, run: &DelegateRun) -> Vec<(String, String)> {
+    let mut links = Vec::new();
+    let mut current = run.clone();
+    for _ in 0..MAX_CHILD_CHECKPOINT_RELAUNCHES {
+        let Some(pred) = current.checkpoint.as_ref().and_then(|c| c.continued_from.clone()) else {
+            break;
+        };
+        links.push((pred.clone(), current.id.clone()));
+        match store.get_delegate(&pred) {
+            Ok(run) => current = run,
+            Err(_) => break,
+        }
+    }
+    links.reverse();
+    let next = run.checkpoint.as_ref().and_then(|c| c.relaunched_as.clone());
+    if let (DelegateState::Continued, Some(next)) = (run.state, next) {
+        links.push((run.id.clone(), next));
+    }
+    links
 }
 
 pub(super) fn from_run(run: &DelegateRun) -> CompletionEvent {

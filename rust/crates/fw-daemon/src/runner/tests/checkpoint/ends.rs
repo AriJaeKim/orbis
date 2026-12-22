@@ -234,3 +234,25 @@ fn a_saturated_host_holds_a_relaunch_like_any_other_launch() {
     assert_resumable(&f, &next, "checkpoint_relaunch_at_capacity");
     let _ = fs::remove_dir_all(f.root);
 }
+
+#[test]
+fn a_fresh_child_launched_after_checkpoints_are_turned_off_finishes_normally() {
+    let f = fixture("ckpt-turned-off", Some(THRESHOLD));
+    f.start("first");
+    f.checkpoint("first", 1);
+    let runner = f.runner.clone();
+    // Runs during the handover, before the fresh child is launched.
+    f.svc
+        .before_handover_write(move || runner.disabled.store(true, Ordering::SeqCst));
+    let next = successor(&f.hand_over("first"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while f.started() < 2 {
+        assert!(Instant::now() < deadline, "no fresh child");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!f.plan(&next).env.contains_key(CHECKPOINT_DIR_ENV));
+    f.runner.inner.finish_success(&next, "CONTINUE: finished").unwrap();
+    assert_eq!(f.settled(&next).state, DelegateState::Completed);
+    assert_eq!(f.svc.tracked_launches(), 0);
+    let _ = fs::remove_dir_all(f.root);
+}

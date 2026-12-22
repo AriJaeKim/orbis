@@ -527,7 +527,7 @@ pub(super) fn respond_session(
                 Ok(delegate) => {
                     let mut body = json!({"schema_version": SCHEMA_VERSION, "delegate": delegate});
                     // Present while a lease owner has yet to honor the recorded request.
-                    if let Some(intent) = svc.delegate_cancel_intent(id) {
+                    if let Some(intent) = svc.delegate_cancel_intent(&delegate.id) {
                         body["cancel_requested_at"] = json!(intent.cancel_requested_at);
                     }
                     json_response(200, &sanitize(&body))

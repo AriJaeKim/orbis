@@ -138,10 +138,13 @@ fn a_looping_chain_is_an_error_not_a_hang() {
     let original: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     for field in ["continued_from", "relaunched_as"] {
         let mut stored = original.clone();
-        stored["delegate"]["checkpoint"] = serde_json::json!({"relaunch_count": 1, field: "alone"});
+        stored["checkpoint"] = serde_json::json!({"relaunch_count": 1, field: "alone"});
         fs::write(&path, stored.to_string()).unwrap();
         assert!(
-            matches!(store.get_delegate("alone"), Err(StoreError::Corrupt(_))),
+            matches!(
+                store.get_delegate("alone"),
+                Err(StoreError::Corrupt(msg)) if msg.contains("names its own run")
+            ),
             "{field}: {:?}",
             store.get_delegate("alone")
         );

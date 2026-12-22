@@ -34,6 +34,7 @@ pub use request::{
     validate_isolation,
 };
 pub use service::SessionService;
+pub(crate) use service::{ChildEvent, DeliveryHook};
 pub use stub::{RecordedRun, StubAgentRunner, StubBehavior};
 
 // Keep process environment setup at the path pinned by the file-size policy.

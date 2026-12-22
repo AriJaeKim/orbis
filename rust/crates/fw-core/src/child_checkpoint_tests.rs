@@ -239,3 +239,26 @@ fn tool_paths_become_relative_to_the_working_directory() {
     assert_eq!(rel(sibling), None);
     assert_eq!(rel("/etc/passwd"), None);
 }
+
+#[test]
+fn concurrent_first_hooks_of_one_session_all_own_the_pin() {
+    let dir = TempDir::new();
+    for round in 0..50 {
+        let key = format!("del_{round}");
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let hooks: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        pin_session(&dir.0, &key, "session-1")
+                    })
+                })
+                .collect();
+            for hook in hooks {
+                assert!(matches!(hook.join().unwrap(), Ok(true)), "round {round}");
+            }
+        });
+        assert!(!pin_session(&dir.0, &key, "session-2").unwrap());
+    }
+}

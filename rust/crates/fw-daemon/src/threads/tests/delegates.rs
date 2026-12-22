@@ -573,3 +573,49 @@ fn checkpointed_and_continued_delegates_deserialize_on_base_bb4a0497_rollback() 
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_pending_handover_keeps_the_parent_thread() {
+    let root = temp_root("fw-delegates-pending-handover");
+    let store = ThreadStore::open(&root).unwrap();
+    let now = fixed_time("2026-12-06T10:00:00Z");
+    let parent = store
+        .create_thread(
+            NewThread {
+                id: Some("parent-1".into()),
+                title: "Parent".into(),
+                provider: "claude".into(),
+                model: "claude-opus-4-6".into(),
+                project_id: None,
+            },
+            now,
+        )
+        .unwrap();
+    store
+        .create_delegate(
+            NewDelegate {
+                id: Some("del-1".into()),
+                parent_thread_id: parent.id.clone(),
+                provider: "codex".into(),
+                model: "gpt-5.3-codex".into(),
+                worktree: None,
+            },
+            now,
+        )
+        .unwrap();
+    let view = fw_contract::work::DelegateCheckpoint {
+        relaunched_as: Some("del-2".into()),
+        ..Default::default()
+    };
+    store
+        .transition_with_checkpoint("del-1", DelegateState::Continued, None, Some(view), now)
+        .unwrap();
+
+    assert!(matches!(
+        store.delete_with_unlink("parent-1", false, || Ok(())),
+        Err(StoreError::AlreadyExists(msg)) if msg == "thread has active delegates"
+    ));
+    let thread = store.get_thread("parent-1").unwrap();
+    let profile = store.thread_profile(&ThreadKey::parse("parent-1").unwrap()).unwrap();
+    assert!(store.clear_blockers(&thread, &profile).1);
+}

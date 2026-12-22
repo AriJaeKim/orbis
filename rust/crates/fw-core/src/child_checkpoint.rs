@@ -396,7 +396,7 @@ pub fn pin_session(dir: &Path, key: &str, session_id: &str) -> io::Result<bool> 
     if verified.create_exclusive(&name, trimmed.as_bytes())? {
         return Ok(true);
     }
-    let existing = verified.bounded_read(&name, MAX_PINNED_SESSION_BYTES)?;
+    let existing = verified.published_read(&name, MAX_PINNED_SESSION_BYTES)?;
     Ok(std::str::from_utf8(&existing).is_ok_and(|stored| stored.trim() == trimmed))
 }
 

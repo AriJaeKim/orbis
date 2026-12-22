@@ -227,6 +227,23 @@ impl VerifiedDir {
         }
         Ok(data)
     }
+    /// Read a file another process may still be publishing with [`Self::create_exclusive`].
+    /// An empty, changing or still exclusively held file is read again for about a second.
+    pub(crate) fn published_read(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
+        let mut attempts = 100_u32;
+        loop {
+            attempts -= 1;
+            match self.bounded_read(name, limit) {
+                Ok(data) if !data.is_empty() || attempts == 0 => return Ok(data),
+                Ok(_) => {}
+                Err(e)
+                    if attempts > 0
+                        && (e.kind() == io::ErrorKind::Interrupted || sharing(&e)) => {}
+                Err(e) => return Err(e),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     /// Read at most the first `limit` bytes of a verified regular file. The file may
     /// still be growing: appended bytes do not change its head.
     pub fn bounded_head(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {

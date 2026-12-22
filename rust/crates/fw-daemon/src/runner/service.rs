@@ -84,7 +84,14 @@ pub(super) struct CoordinatedSink {
 /// Called with a delegate run id once its completion is in the parent's wake inbox,
 /// after the inbox lock is released and while the thread store lock is held.
 /// It must not take the thread store lock.
-pub(crate) type DeliveryHook = Arc<dyn Fn(&str) + Send + Sync>;
+pub(crate) type DeliveryHook = Arc<dyn Fn(ChildEvent<'_>) + Send + Sync>;
+
+/// What completion delivery tells the parent's journal about a child run.
+pub(crate) enum ChildEvent<'a> {
+    /// `next` carries on the task of `pred`. Sent before either delivery is recorded.
+    HandedOver { pred: &'a str, next: &'a str },
+    Delivered(&'a str),
+}
 
 impl CompletionSink for CoordinatedSink {
     fn intentional_exits_enabled(&self) -> bool {

@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn a_report_loses_every_spelling_of_its_checkpoint_path() {
-        let path = r"C:\Users\A Person\.fleet-watch\daemon\child-checkpoints\del_1.json";
+        let path = r"C:\Users\example\My Data\.fleet-watch\daemon\child-checkpoints\del_1.json";
         let outcome = serde_json::json!({"outcome": "CONTINUE", "checkpoint_path": path,
             "tokens": 100_000, "sequence": 1});
         let escaped = path.replace('\\', "\\\\");

@@ -22,6 +22,7 @@ struct CheckpointRunner {
     panic_on_reserve: AtomicBool,
     panic_on_start: AtomicBool,
     fail_cancel: AtomicBool,
+    disabled: AtomicBool,
 }
 
 impl AgentRunner for CheckpointRunner {
@@ -29,7 +30,7 @@ impl AgentRunner for CheckpointRunner {
         true
     }
     fn child_checkpoint_tokens(&self) -> Option<u64> {
-        self.tokens
+        self.tokens.filter(|_| !self.disabled.load(Ordering::SeqCst))
     }
     fn active_delegate_count(&self) -> Option<usize> {
         self.inner.active_delegate_count()
@@ -98,6 +99,7 @@ fn fixture(label: &str, tokens: Option<u64>) -> Fixture {
         panic_on_reserve: AtomicBool::new(false),
         panic_on_start: AtomicBool::new(false),
         fail_cancel: AtomicBool::new(false),
+        disabled: AtomicBool::new(false),
     });
     let svc = SessionService::new(ThreadStore::open(&root).unwrap(), runner.clone()).into_shared();
     parent_thread(&svc, "parent");

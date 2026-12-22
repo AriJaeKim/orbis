@@ -134,6 +134,23 @@ impl SessionService {
         service
     }
 
+    /// The threshold and directory for a run that can be tracked.
+    fn checkpoint_settings(&self, request: &RunRequest) -> Option<(u64, std::path::PathBuf)> {
+        let tokens = self.runner.as_ref().and_then(|r| r.child_checkpoint_tokens())?;
+        if self.checkpoints.service.get().is_none()
+            || !matches!(
+                request.provider,
+                AgentProvider::Claude | AgentProvider::Codex
+            )
+            || request.run_id.starts_with("sched-")
+            || request.parent_thread_id.starts_with("peer_")
+        {
+            return None;
+        }
+        let dir = self.store.lock().ok().and_then(|s| checkpoint_dir(&s))?;
+        Some((tokens, dir))
+    }
+
     /// Exports the checkpoint settings to an eligible child and remembers how to replace it.
     ///
     /// Peer-owned runs belong to another daemon, and only Claude and Codex have the hook
@@ -146,24 +163,10 @@ impl SessionService {
         checkpoint: Option<&DelegateCheckpoint>,
         plan: &mut CommandPlan,
     ) {
-        let Some(tokens) = self
-            .runner
-            .as_ref()
-            .and_then(|r| r.child_checkpoint_tokens())
-        else {
-            return;
-        };
-        if self.checkpoints.service.get().is_none()
-            || !matches!(
-                request.provider,
-                AgentProvider::Claude | AgentProvider::Codex
-            )
-            || request.run_id.starts_with("sched-")
-            || request.parent_thread_id.starts_with("peer_")
-        {
-            return;
-        }
-        let Some(dir) = self.store.lock().ok().and_then(|s| checkpoint_dir(&s)) else {
+        let Some((tokens, dir)) = self.checkpoint_settings(request) else {
+            // A successor is tracked before it launches. One that launches untracked must
+            // not keep that entry, or its completion would be taken for a handover.
+            self.checkpoints.launches().remove(&request.run_id);
             return;
         };
         let sequence = checkpoint.and_then(|c| c.checkpoint_sequence).unwrap_or(0);
