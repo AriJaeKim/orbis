@@ -11,7 +11,7 @@ use super::{
         holds_grants, is_dotnet_file_op, is_dotnet_folder_op, names_controls, protected,
         self_repo_guard,
     },
-    unicode,
+    start_process, unicode,
     wrappers::{shell_command, wrapper_dir},
     Checked, Failure,
 };
@@ -690,7 +690,9 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                         }
                     }
                     e if super::wrappers::is_command_carrier(e, raw_args) => {
-                        let here = lowercase(wrapper_dir(&raw_words[offset..], local)).or(here);
+                        let here = lowercase(wrapper_dir(&raw_words[offset..], local))
+                            .or_else(|| lowercase(start_process::dir(e, raw_args, local)))
+                            .or(here);
                         match shell_command(e, raw_args) {
                             Ok(inner) => nest(
                                 &mut pending,
@@ -710,6 +712,7 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                         {
                             review = Some(Finding::Windows);
                         }
+                        let here = lowercase(start_process::dir(exe, raw_args, local)).or(here);
                         match shell_command(exe, raw_args) {
                             Ok(inner) => {
                                 let ps = matches!(exe, "pwsh" | "powershell");

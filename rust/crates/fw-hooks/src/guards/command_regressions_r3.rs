@@ -225,8 +225,10 @@ fn p1_6_heredoc_pipe_redirect_alias_shadow_and_commit_message_prose() {
         ],
         false,
     );
-    let commit_apostrophe = "git commit -m \"$(cat <<'EOF'\nFix parser: don't break on quotes\nEOF\n)\"";
-    let commit_branch_prose = "git commit -m \"$(cat <<'EOF'\nDocument git push origin main check\nEOF\n)\"";
+    let commit_apostrophe =
+        "git commit -m \"$(cat <<'EOF'\nFix parser: don't break on quotes\nEOF\n)\"";
+    let commit_branch_prose =
+        "git commit -m \"$(cat <<'EOF'\nDocument git push origin main check\nEOF\n)\"";
     allowed(&[commit_apostrophe, commit_branch_prose], false);
     assert_eq!(branch_decision("Bash", commit_apostrophe), "allow");
     assert_eq!(branch_decision("Bash", commit_branch_prose), "allow");
@@ -238,10 +240,7 @@ fn p1_6_heredoc_pipe_redirect_alias_shadow_and_commit_message_prose() {
 
 #[test]
 fn p1_7_unnormalized_rm_root_variable_targets() {
-    asked(
-        &["rm -rf /./$X", "rm -rf //$X", "rm -rf /tmp/../$X"],
-        false,
-    );
+    asked(&["rm -rf /./$X", "rm -rf //$X", "rm -rf /tmp/../$X"], false);
     allowed(&["rm -rf /tmp/$X"], false);
 }
 
@@ -308,6 +307,7 @@ fn p1_10_xargs_decoders_and_glob_command_words() {
             "echo / | xargs rm -rf --",
             "echo / | xargs -I{} rm -rf {}",
             "echo / | xargs /bin/rm -rf",
+            "find / -print0 | xargs -0 rm -rf --",
         ],
         false,
     );
@@ -317,7 +317,6 @@ fn p1_10_xargs_decoders_and_glob_command_words() {
     );
     asked(
         &[
-            "find / -print0 | xargs -0 rm -rf --",
             "bash <(base64 -d <<< dGVzdA==)",
             "echo 726d | xxd -r -p | sh",
             "echo '/ fr- mr' | rev | sh",

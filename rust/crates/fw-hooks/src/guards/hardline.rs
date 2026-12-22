@@ -8,7 +8,7 @@
 
 use super::{
     ansi_c, command_context as context, deobfuscate, directories, fetch_exec, fetch_subst, heredoc,
-    lex_words, ps_parens, ps_text, redirects, windows_hardline,
+    lex_words, ps_parens, ps_text, redirects, start_process, windows_hardline,
     wrappers::{
         extract_env_split_payload, is_env_assignment, may_expand_to_nothing, peel_wrappers,
         wrapper_dir,
@@ -572,6 +572,7 @@ pub(super) fn inspect_hardline(
                         return Ok(Some(HardlineKind::FetchExec));
                     }
                     if SHELL_CARRIERS.contains(&exe.as_str()) {
+                        let here = start_process::dir(&exe, args, here.as_deref()).or(here);
                         if let Some(inner) = extract_carrier_payload(&exe, all_args) {
                             if inner != current && payloads.insert((inner.clone(), here.clone())) {
                                 let inner_ps =

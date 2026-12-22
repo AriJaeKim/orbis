@@ -2,12 +2,13 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    command_context::short_value, wrappers::may_expand_to_nothing, Checked, Failure::Invalid,
+    command_context::short_value, git_commands, wrappers::may_expand_to_nothing, Checked,
+    Failure::Invalid,
 };
 
 /// Whether `arg` is the long option `name` or an abbreviation of at least `min` bytes, with or
 /// without an attached value. Git accepts any unambiguous abbreviation.
-fn is_long(arg: &str, name: &str, min: usize) -> bool {
+pub(super) fn is_long(arg: &str, name: &str, min: usize) -> bool {
     let key = arg.split('=').next().unwrap_or(arg);
     key.len() >= min && key.starts_with("--") && name.starts_with(key)
 }
@@ -46,6 +47,7 @@ pub(super) fn needs_branch_inspection(text: &str) -> bool {
         "push",
         "branch",
         "update-ref",
+        "symbolic-ref",
         "send-pack",
         "subtree",
         "checkout",
@@ -61,7 +63,7 @@ pub(super) fn needs_branch_inspection(text: &str) -> bool {
     .any(|kw| low.contains(kw))
 }
 
-fn normalize_ref(spec: &str) -> &str {
+pub(super) fn normalize_ref(spec: &str) -> &str {
     let target = spec
         .trim_start_matches('+')
         .rsplit(':')
@@ -87,6 +89,7 @@ pub(super) fn is_git_write_verb(word: &str) -> bool {
             | "checkout"
             | "switch"
             | "worktree"
+            | "symbolic-ref"
     )
 }
 
@@ -96,10 +99,14 @@ pub(super) fn dashed_verb(exe: &str) -> Option<&str> {
         .strip_suffix(".exe")
         .unwrap_or(exe)
         .strip_prefix("git-")?;
-    is_git_write_verb(verb).then_some(verb)
+    let moves = matches!(
+        verb,
+        "merge" | "cherry-pick" | "revert" | "am" | "rebase" | "reset"
+    );
+    (moves || is_git_write_verb(verb)).then_some(verb)
 }
 
-fn global_option_takes_value(option: &str) -> bool {
+pub(super) fn global_option_takes_value(option: &str) -> bool {
     matches!(
         option,
         "-c" | "-C"
@@ -227,7 +234,7 @@ fn strongest(rules: impl IntoIterator<Item = Option<&'static str>>) -> Option<&'
     ask
 }
 
-fn check_ref(
+pub(super) fn check_ref(
     target: &str,
     protected: &dyn Fn(&str) -> bool,
     rule: &'static str,
@@ -251,9 +258,10 @@ fn check_push(
         if options && a == "--" {
             options = false;
         } else if options && a.starts_with('-') && a.len() > 1 {
-            if ["--all", "--mirror", "--branches"]
+            // `--a` can also be `--atomic`.
+            if [("--all", 4), ("--mirror", 3), ("--branches", 3)]
                 .iter()
-                .any(|name| is_long(a, name, 4))
+                .any(|(name, min)| is_long(a, name, *min))
             {
                 return Ok(Some("protected-push"));
             }
@@ -671,7 +679,11 @@ fn check_verb(
         "fetch" | "pull" => Ok(check_fetch(rest, protected)),
         "subtree" => check_subtree(rest, protected, unqualified),
         "worktree" => Ok(check_worktree(rest, protected)),
+        "symbolic-ref" => Ok(git_commands::check_symbolic_ref(rest, protected, current)),
         "commit" if protected(current) => Ok(Some("protected-commit")),
+        "merge" | "cherry-pick" | "revert" | "am" | "rebase" | "reset" => {
+            Ok(git_commands::check_history(verb, rest, protected, current))
+        }
         "checkout" | "switch" => {
             let target = parse_checkout(verb, rest);
             let Some(branch) = target.branch else {

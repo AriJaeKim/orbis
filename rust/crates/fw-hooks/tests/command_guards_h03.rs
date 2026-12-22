@@ -623,3 +623,31 @@ fn fetch_exec_carriers_and_script_operands() {
         assert_cmd_allow("Bash", cmd);
     }
 }
+
+#[test]
+fn the_hook_reads_commands_with_names_outside_ascii() {
+    let dir = std::env::temp_dir().join(format!("fw-guard-names-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("guards.json");
+    let doc = json!({
+        "enabled": true,
+        "modules": { (COMMANDS): { "enabled": true, "on_error": "allow" } }
+    });
+    std::fs::write(&config, doc.to_string()).unwrap();
+    let cli = guards::GuardCli {
+        config,
+        module: COMMANDS.to_owned(),
+    };
+    let run = |command: &str| {
+        let event = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": command }
+        });
+        guards::run_with_reader(&cli, event.to_string().as_bytes())
+    };
+    let (harmless, removal) = (run("find 日本語 -name x"), run("find é; rm -rf /"));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(harmless, ALLOW);
+    assert!(removal.contains("\"deny\""), "{removal}");
+}
