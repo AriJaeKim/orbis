@@ -261,7 +261,7 @@ fn names_stdin(word: &str) -> bool {
     word == "-" || redirects::is_stdin_path(word)
 }
 
-pub(super) fn shell_runs_piped_stdin(args: &[&str]) -> bool {
+pub(super) fn shell_runs_piped_stdin(exe: &str, args: &[&str]) -> bool {
     if redirects::replaces_stdin(args) {
         return false;
     }
@@ -278,7 +278,7 @@ pub(super) fn shell_runs_piped_stdin(args: &[&str]) -> bool {
             }
             "--version" | "--help" | "-V" => return false,
             _ if tok.starts_with(['-', '+']) => {
-                let flags = shell_flags(tok);
+                let flags = shell_flags(exe, tok);
                 if flags.command {
                     return false;
                 }
@@ -336,7 +336,7 @@ pub(super) fn ps_runs_piped_stdin(args: &[&str]) -> bool {
 /// and data paths belong to the script itself.
 pub(super) fn executed_files<'a>(exe: &str, args: &'a [&'a str]) -> Vec<&'a str> {
     if fetch_exec::is_shell_sink(exe) {
-        return shell_files(args);
+        return shell_files(exe, args);
     }
     let mut it = plain(args).iter().copied().peekable();
     if matches!(exe, "deno" | "bun") {
@@ -361,7 +361,7 @@ pub(super) fn executed_files<'a>(exe: &str, args: &'a [&'a str]) -> Vec<&'a str>
     redirects::stdin_file(args).into_iter().collect()
 }
 
-fn shell_files<'a>(args: &'a [&'a str]) -> Vec<&'a str> {
+fn shell_files<'a>(exe: &str, args: &'a [&'a str]) -> Vec<&'a str> {
     let mut files = Vec::new();
     let mut script = None;
     let (mut options, mut stdin) = (true, false);
@@ -372,7 +372,7 @@ fn shell_files<'a>(args: &'a [&'a str]) -> Vec<&'a str> {
         } else if options && matches!(word, "--rcfile" | "--init-file") {
             files.extend(it.next());
         } else if options && word.starts_with(['-', '+']) {
-            let flags = shell_flags(word);
+            let flags = shell_flags(exe, word);
             if flags.noexec {
                 return Vec::new();
             }
@@ -419,9 +419,9 @@ mod tests {
             &["+O", "extglob", "--", "a.sh"],
             &["--rcfile", "a.sh"],
         ] {
-            assert_eq!(shell_files(args), ["a.sh"], "{args:?}");
+            assert_eq!(shell_files("bash", args), ["a.sh"], "{args:?}");
         }
-        assert!(shell_files(&["-n", "a.sh"]).is_empty());
-        assert!(shell_files(&["-c", "echo", "a.sh"]).is_empty());
+        assert!(shell_files("bash", &["-n", "a.sh"]).is_empty());
+        assert!(shell_files("bash", &["-c", "echo", "a.sh"]).is_empty());
     }
 }

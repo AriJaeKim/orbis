@@ -94,7 +94,8 @@ impl<'a> Rule<'a> {
 }
 
 // Highest severity wins. Preserve policy order for ties and replace a draft in place.
-// Built-in deobfuscated shell guards apply to `bash` examples at the same severity tiers.
+// Built-in deobfuscated shell guards apply to `bash` and `powershell` examples at the same
+// severity tiers.
 fn decide<'a>(
     policy: &[&Rule<'a>],
     index: usize,

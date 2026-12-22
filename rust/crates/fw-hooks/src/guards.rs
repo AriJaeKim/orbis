@@ -42,9 +42,12 @@ mod command_regressions_r3;
 mod command_regressions_r4;
 #[cfg(test)]
 mod command_regressions_r5;
+#[cfg(test)]
+mod command_regressions_r6;
 mod commands;
 mod deobfuscate;
 mod desktop;
+mod directories;
 mod fetch_download;
 mod fetch_exec;
 mod fetch_subst;
@@ -53,9 +56,12 @@ mod hardline;
 mod heredoc;
 mod heredoc_commit;
 mod heredoc_shadow;
+mod lex_words;
 pub use desktop::valid_matcher;
+mod parallel;
 mod pipelines;
 mod protected_branches;
+mod ps_parens;
 mod ps_text;
 mod redirects;
 mod self_repo;
@@ -63,6 +69,7 @@ mod shell;
 mod subst_state;
 mod tmux;
 mod unicode;
+mod whatif;
 mod windows_hardline;
 mod wrapper_options;
 mod wrappers;
@@ -610,12 +617,13 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
     if module == write_security_scan::MODULE_NAME {
         return write_security_scan::evaluate(tool.name, input, event, cfg);
     }
-    let canonical = match tool.to_ascii_lowercase().as_str() {
+    let canonical = match tool.name.to_ascii_lowercase().as_str() {
         "bash" | "sh" | "shell" | "exec_command" | "run_command" | "shell_command" => "Bash",
         "powershell" | "pwsh" => "PowerShell",
         "monitor" => "Monitor",
-        _ => tool,
+        _ => tool.name,
     };
+    let sent = tool;
     let normalized;
     let (tool, input) = if matches!(module, COMMANDS | BRANCHES)
         && matches!(canonical, "Bash" | "PowerShell" | "Monitor")
@@ -633,10 +641,10 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
             return Ok(ask(module));
         }
         if key == "command" {
-            (canonical, input)
+            (ToolName::flat(canonical), input)
         } else {
             normalized = serde_json::json!({"command":cmd});
-            (canonical, &normalized)
+            (ToolName::flat(canonical), &normalized)
         }
     } else {
         (tool, input)
@@ -648,12 +656,12 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
         )?;
     }
     if module == COMMANDS {
-        return commands::evaluate(cfg, tool, input, event["cwd"].as_str());
+        return commands::evaluate(cfg, (tool, sent), input, event["cwd"].as_str());
     }
     if module == BRANCHES {
-        if guarded_command(&cfg.opts, tool) {
+        if guarded_command(&cfg.opts, tool) || guarded_command(&cfg.opts, sent) {
             let cmd = input["command"].as_str().ok_or(Invalid)?;
-            return protected_branches::evaluate(cmd, &cfg.opts, tool == "PowerShell");
+            return protected_branches::evaluate(cmd, &cfg.opts, tool.name == "PowerShell");
         }
         return Ok(ALLOW.to_owned());
     }

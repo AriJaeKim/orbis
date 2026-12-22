@@ -4,6 +4,9 @@
 use super::Failure;
 
 fn is_brace_win_backslash(prefix: &str, next: Option<char>) -> bool {
+    if super::lex_words::escapes_syntax(next) {
+        return false;
+    }
     let b = prefix.as_bytes();
     (b.len() >= 2 && b[b.len() - 1] == b':' && b[b.len() - 2].is_ascii_alphabetic())
         || prefix.contains(":\\")
@@ -36,6 +39,9 @@ fn strip_brace_quotes(s: &str) -> String {
             out.push(chars.next().unwrap());
         } else {
             out.push(c);
+            if c == '\\' {
+                out.extend(chars.next_if_eq(&'\\'));
+            }
         }
     }
     out
@@ -185,6 +191,37 @@ fn find_innermost_brace(
         }
     }
     Ok(None)
+}
+
+/// Whether a word was quoted around its braces: unquoted text has no space outside of them.
+fn keeps_braces(word: &str) -> bool {
+    let mut depth = 0usize;
+    let mut outside = false;
+    for ch in word.chars() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ => outside |= depth == 0 && ch.is_whitespace(),
+        }
+    }
+    outside && word.contains('{')
+}
+
+/// The readings of a command: with its braces expanded, and as written when a word such as
+/// the script of `sh -c` was quoted and so reaches the command with its braces. `exhausted`
+/// is set when the expansion is too large, and then only the written words are returned.
+pub(super) fn readings(words: Vec<String>, exhausted: &mut bool) -> Vec<Vec<String>> {
+    if !words.iter().any(|w| w.contains('{')) {
+        return vec![words];
+    }
+    match expand(&words) {
+        Ok(expanded) if words.iter().any(|w| keeps_braces(w)) => vec![expanded, words],
+        Ok(expanded) => vec![expanded],
+        Err(_) => {
+            *exhausted = true;
+            vec![words]
+        }
+    }
 }
 
 pub(super) fn expand(words: &[String]) -> Result<Vec<String>, Failure> {

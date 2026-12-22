@@ -131,7 +131,7 @@ pub(super) struct ShellFlags {
     pub(super) operands: usize,
 }
 
-/// Names that ksh and zsh accept attached to `-o`, as in `-opipefail`.
+/// Names read as attached to `-o`, as in `-opipefail`, for the other shells.
 const SHELL_OPTIONS: &[&str] = &[
     "allexport",
     "errexit",
@@ -147,13 +147,18 @@ const SHELL_OPTIONS: &[&str] = &[
     "xtrace",
 ];
 
-pub(super) fn shell_flags(word: &str) -> ShellFlags {
+pub(super) fn shell_flags(exe: &str, word: &str) -> ShellFlags {
     let on = word.starts_with('-');
     let mut letters = match word.get(1..) {
         Some(rest) if !rest.starts_with('-') => rest,
         _ => "",
     };
-    if let Some(at) = letters.find(['o', 'O']) {
+    if matches!(exe, "zsh" | "ksh") {
+        // Any text after `o` is the option name, and only a bare `-o` takes the next word.
+        if let Some(at) = letters.find('o').filter(|at| at + 1 < letters.len()) {
+            letters = &letters[..at];
+        }
+    } else if let Some(at) = letters.find(['o', 'O']) {
         if SHELL_OPTIONS.contains(&&letters[at + 1..]) {
             letters = &letters[..at];
         }
@@ -164,7 +169,10 @@ pub(super) fn shell_flags(word: &str) -> ShellFlags {
         noexec: on
             && letters.contains('n')
             && letters.bytes().all(|b| matches!(b, b'n' | b'v' | b'x')),
-        operands: letters.bytes().filter(|b| matches!(b, b'o' | b'O')).count(),
+        operands: letters
+            .bytes()
+            .filter(|&b| b == b'o' || (b == b'O' && !matches!(exe, "zsh" | "ksh")))
+            .count(),
     }
 }
 
@@ -194,54 +202,6 @@ fn flock_command(args: &[String]) -> Option<String> {
         "" => tail.first().cloned(),
         attached => Some(attached.to_owned()),
     }
-}
-
-/// GNU parallel hands its template to a shell once per `:::` value, or runs the values
-/// themselves when there is no template.
-fn parallel_command(args: &[String]) -> String {
-    const MAX_BYTES: usize = 64 * 1024;
-    let rest = redirects::plain(wrapper_tail("parallel", args));
-    let split = rest.iter().position(|a| a.starts_with(":::"));
-    let (template, values) = rest.split_at(split.unwrap_or(rest.len()));
-    let template = template.join(" ");
-    let values: Vec<&str> = values
-        .iter()
-        .map(String::as_str)
-        .filter(|a| !a.starts_with(":::"))
-        .collect();
-    if values.is_empty() {
-        return template;
-    }
-    if template.len().saturating_mul(values.len()) > MAX_BYTES {
-        return format!("{template} {}", values.join(" "));
-    }
-    let lines: Vec<String> = values
-        .into_iter()
-        .map(|value| {
-            if template.contains("{}") {
-                template.replace("{}", value)
-            } else {
-                format!("{template} {value}").trim_start().to_owned()
-            }
-        })
-        .collect();
-    lines.join("\n")
-}
-
-/// The commands that `parallel` builds from its standard input. It reads none with `:::`.
-pub(super) fn parallel_input(args: &[String], input: &str) -> Option<String> {
-    if args.iter().any(|a| a.starts_with(":::")) {
-        return None;
-    }
-    let template = redirects::plain(wrapper_tail("parallel", args)).join(" ");
-    let input = input.trim();
-    Some(if template.is_empty() {
-        input.to_owned()
-    } else if template.contains("{}") {
-        template.replace("{}", input)
-    } else {
-        format!("{template} {input}")
-    })
 }
 
 /// The `-c`/`--command` value of `su`, `runuser`, and `script`, including attached and
@@ -392,7 +352,7 @@ pub(super) fn fallback_wrapper_tail<'a>(exe: &str, args: &'a [String]) -> &'a [S
 }
 
 /// The text a POSIX shell runs from `-c` or a here-string.
-fn posix_shell_command(args: &[String]) -> Checked<String> {
+fn posix_shell_command(exe: &str, args: &[String]) -> Checked<String> {
     let mut it = redirects::plain(args).iter();
     let (mut command, mut stdin) = (false, false);
     let mut operand = None;
@@ -407,7 +367,7 @@ fn posix_shell_command(args: &[String]) -> Checked<String> {
                 break;
             }
             flag if flag.starts_with(['-', '+']) => {
-                let flags = shell_flags(flag);
+                let flags = shell_flags(exe, flag);
                 command |= flags.command;
                 stdin |= flags.stdin;
                 for _ in 0..flags.operands {
@@ -448,7 +408,7 @@ pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
         return Ok(flock_command(args).unwrap_or_default());
     }
     if exe == "parallel" {
-        return Ok(parallel_command(args));
+        return Ok(super::parallel::command(args));
     }
     if matches!(exe, "start-process" | "saps" | "start") {
         return context::parse_start_process_command(redirects::plain(args));
@@ -467,7 +427,7 @@ pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
         exe,
         "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish" | "ash" | "csh" | "tcsh" | "source" | "."
     ) {
-        return posix_shell_command(args);
+        return posix_shell_command(exe, args);
     }
     if matches!(exe, "cmd" | "cmd.exe") {
         return Ok(windows_hardline::extract_windows_carrier_payload(exe, args).unwrap_or_default());

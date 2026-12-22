@@ -338,12 +338,19 @@ fn policy_and_safe_inputs() {
 #[test]
 fn credentials_and_request_fields() {
     let mut policy = super::command_policy::Policy::default();
+    let key: Vec<String> = vec!["~/.claude/.credentials.json".into()];
     assert_eq!(
-        policy.inspect("cat", "cat", &["~/.claude/.credentials.json".into()], false, false),
+        policy.inspect("cat", "cat", &key, &key, false, false),
         Some(Finding::SensitiveRead)
     );
     assert_eq!(
-        policy.inspect("curl", "curl", &[], false, false),
+        policy.inspect("curl", "curl", &[], &[], false, false),
+        Some(Finding::SensitiveRead)
+    );
+    // Only a request that sends data is linked to the credential.
+    let post: Vec<String> = vec!["-d".into(), "@-".into()];
+    assert_eq!(
+        policy.inspect("curl", "curl", &post, &post, false, false),
         Some(Finding::SensitiveTransfer)
     );
     let cfg = config(

@@ -158,13 +158,14 @@ fn coach_owner_request(command: &str, depth: usize) -> bool {
 
 pub(super) fn evaluate(
     cfg: &Config,
-    tool: crate::event::ToolName<'_>,
+    // The canonical shell name, and the name the client sent.
+    (tool, sent): (crate::event::ToolName<'_>, crate::event::ToolName<'_>),
     input: &Value,
     cwd: Option<&str>,
 ) -> Checked<String> {
     let shell = matches!(crate::event::tool_alias(tool.name), "Bash" | "PowerShell" | "Monitor");
     let rules = cfg.opts["rules"].as_array().ok_or(Invalid)?;
-    let applicable = |rule: &Value| guarded_command(rule, tool);
+    let applicable = |rule: &Value| guarded_command(rule, tool) || guarded_command(rule, sent);
     if !shell && !rules.iter().any(applicable) {
         return Ok(ALLOW.into());
     }
@@ -193,7 +194,7 @@ pub(super) fn evaluate(
     let deobf_variants = if finding == Some(super::shell::Finding::ParserBudgetExceeded) {
         Vec::new()
     } else {
-        match deobfuscate::deobfuscated_variants(cmd) {
+        match deobfuscate::deobfuscated_variants(cmd, tool.name == "PowerShell") {
             Ok(v) => v,
             Err(ParserBudgetExceeded) => {
                 deobf_budget_exceeded = true;

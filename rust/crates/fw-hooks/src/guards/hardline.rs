@@ -7,8 +7,8 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    ansi_c, command_context as context, deobfuscate, fetch_exec, fetch_subst, heredoc, ps_text,
-    redirects, windows_hardline,
+    ansi_c, command_context as context, deobfuscate, directories, fetch_exec, fetch_subst, heredoc,
+    lex_words, ps_parens, ps_text, redirects, windows_hardline,
     wrappers::{
         extract_env_split_payload, is_env_assignment, may_expand_to_nothing, peel_wrappers,
     },
@@ -125,6 +125,13 @@ fn check_simple_command(
     ps: bool,
 ) -> Option<HardlineKind> {
     let exe = windows_hardline::normalize_exe(program);
+    let split;
+    let args = if windows_hardline::is_cmd_delete(&exe) {
+        split = windows_hardline::split_cmd_switches(args);
+        &split
+    } else {
+        args
+    };
     if context::destructive(&exe, args) {
         return Some(HardlineKind::Destructive);
     }
@@ -285,7 +292,7 @@ pub(super) fn inspect_hardline(
     deobfuscate::check_substitution_depth(raw_command, &mut budget)?;
 
     let whatif_ok = raw_command.to_ascii_lowercase().contains("whatif")
-        && windows_hardline::whatif_preview_is_real(raw_command, powershell);
+        && super::whatif::whatif_preview_is_real(raw_command, powershell);
 
     let shadowed = heredoc::redefines_commands(raw_command)?;
     let mut queue = vec![(raw_command.to_owned(), 0usize, powershell, whatif_ok)];
@@ -294,6 +301,8 @@ pub(super) fn inspect_hardline(
         queue.push((raw_command.replace('\x1b', ""), 0, powershell, whatif_ok));
     }
     let mut inspected = std::collections::HashMap::new();
+    // Text over a limit is reported only when nothing else decides the command.
+    let mut budget_hit = false;
     while let Some((current, depth, is_ps, stmt_whatif_ok)) = queue.pop() {
         if depth > 4 {
             return Err(Failure::ParserBudgetExceeded);
@@ -306,6 +315,26 @@ pub(super) fn inspect_hardline(
             continue;
         }
         *seen = depth;
+        match lex_words::expose_param_hashes(&current, is_ps) {
+            Ok(Some(exposed)) => queue.push((exposed, depth, is_ps, stmt_whatif_ok)),
+            Ok(None) => {}
+            Err(_) => budget_hit = true,
+        }
+        if let Some(flat) = is_ps.then(|| ps_parens::flatten(&current)).flatten() {
+            queue.push((flat, depth, is_ps, stmt_whatif_ok));
+        }
+        if let Some(stripped) = is_ps
+            .then(|| ps_text::strip_glued_comments(&current))
+            .flatten()
+        {
+            queue.push((stripped, depth, is_ps, stmt_whatif_ok));
+        }
+        if let Some(paths) = (!is_ps)
+            .then(|| windows_hardline::cmd_literal_paths(&current))
+            .flatten()
+        {
+            queue.push((paths, depth, is_ps, stmt_whatif_ok));
+        }
         let mixed_preview = !stmt_whatif_ok && current.to_ascii_lowercase().contains("-whatif");
         let heredoc_masked = if depth == 0 {
             heredoc::mask_inert_heredoc_bodies(&current)?
@@ -315,9 +344,7 @@ pub(super) fn inspect_hardline(
         let (bodies, finding) = super::pipelines::stdin_commands(&heredoc_masked, is_ps);
         match finding {
             Some(super::shell::Finding::Hardline(kind)) => return Ok(Some(kind)),
-            Some(super::shell::Finding::ParserBudgetExceeded) => {
-                return Err(Failure::ParserBudgetExceeded);
-            }
+            Some(super::shell::Finding::ParserBudgetExceeded) => budget_hit = true,
             _ => {}
         }
         if is_ps {
@@ -330,6 +357,10 @@ pub(super) fn inspect_hardline(
             }
         }
         for literal in bodies {
+            if is_ps {
+                // `sh` may read it instead of PowerShell.
+                queue.push((literal.clone(), depth + 1, false, false));
+            }
             queue.push((literal, depth + 1, is_ps, false));
         }
         if !is_ps {
@@ -339,8 +370,8 @@ pub(super) fn inspect_hardline(
         }
         let expanded = ansi_c::expand_ansi_c_quotes(&heredoc_masked, &mut budget)?;
         let newline_masked = deobfuscate::mask_quoted_newlines(&expanded, &mut budget)?;
-        let normalized = deobfuscate::normalize_for_detection(&newline_masked, &mut budget)?;
-        let unquoted = deobfuscate::unquote_simple_words(&normalized, &mut budget)?;
+        let normalized = deobfuscate::normalize_for_detection(&newline_masked, is_ps, &mut budget)?;
+        let unquoted = deobfuscate::unquote_simple_words(&normalized, is_ps, &mut budget)?;
         let mut substitutions = Vec::new();
         let original = deobfuscate::mask_quoted_prose(&expanded, &mut budget, &mut Vec::new())?;
         if positionless_hardline_re().is_match(&original) || context::fork_loop(&original) {
@@ -408,12 +439,15 @@ pub(super) fn inspect_hardline(
             {
                 return Ok(Some(HardlineKind::WindowsDestructive));
             }
-            for raw_words in tokenize_for_hardline(variant, is_ps)? {
+            for raw_words in tokenize_for_hardline(variant, is_ps)?
+                .into_iter()
+                .flat_map(|words| context::readings(words, &mut budget_hit))
+            {
                 if scriptblock {
                     queue.push((raw_words.join(" "), depth + 1, true, false));
                     scriptblock = false;
                 }
-                let mut words = context::expand(&raw_words)?;
+                let mut words = raw_words;
                 if redirects::outputs(&words).any(context::device) {
                     return Ok(Some(HardlineKind::Destructive));
                 }
@@ -464,13 +498,13 @@ pub(super) fn inspect_hardline(
                     let exe = windows_hardline::normalize_exe(program);
                     let all_args = args;
                     let args = redirects::plain(all_args);
-                    if matches!(exe.as_str(), "cd" | "pushd" | "set-location") {
+                    if directories::is_change(&exe) {
                         if args.iter().any(|a| a == "-") {
                             std::mem::swap(&mut dir, &mut previous_dir);
                         } else {
-                            let target = args.iter().rfind(|a| !a.starts_with('-'));
-                            let target = target.cloned().unwrap_or_else(|| "~".to_owned());
-                            previous_dir = dir.replace(target);
+                            let target = directories::target(args).unwrap_or("~");
+                            let next = directories::resolve(dir.as_deref(), target);
+                            previous_dir = dir.replace(next);
                         }
                     }
                     let local = words
@@ -504,7 +538,7 @@ pub(super) fn inspect_hardline(
                     if matches!(exe.as_str(), "pwsh" | "powershell") {
                         if let Some(decoded) = windows_hardline::extract_encoded_ps_payload(args) {
                             let inner_whatif = decoded.to_ascii_lowercase().contains("whatif")
-                                && windows_hardline::whatif_preview_is_real(&decoded, true);
+                                && super::whatif::whatif_preview_is_real(&decoded, true);
                             queue.push((decoded, depth + 1, true, inner_whatif));
                         }
                     }
@@ -522,7 +556,11 @@ pub(super) fn inspect_hardline(
                                 let inner_ps =
                                     matches!(exe.as_str(), "pwsh" | "powershell") || is_ps;
                                 let inner_whatif = inner.to_ascii_lowercase().contains("whatif")
-                                    && windows_hardline::whatif_preview_is_real(&inner, inner_ps);
+                                    && super::whatif::whatif_preview_is_real(&inner, inner_ps);
+                                if is_ps && !matches!(exe.as_str(), "pwsh" | "powershell") {
+                                    // PowerShell can start a shell with other quoting rules.
+                                    queue.push((inner.clone(), depth + 1, false, false));
+                                }
                                 queue.push((inner, depth + 1, inner_ps, inner_whatif));
                             }
                         }
@@ -530,6 +568,9 @@ pub(super) fn inspect_hardline(
                 }
             }
         }
+    }
+    if budget_hit {
+        return Err(Failure::ParserBudgetExceeded);
     }
     Ok(None)
 }
@@ -556,7 +597,7 @@ pub(super) fn fallback_inspect(raw_command: &str) -> Option<HardlineKind> {
     let masked = heredoc::mask_inert_heredoc_bodies(raw_command).ok()?;
     let mut budget = deobfuscate::ScanBudget::for_fallback(MAX_FALLBACK_BYTES);
     let visible = deobfuscate::mask_quoted_prose(&masked, &mut budget, &mut Vec::new()).ok()?;
-    let norm = deobfuscate::normalize_for_detection(&visible, &mut budget).ok()?;
+    let norm = deobfuscate::normalize_for_detection(&visible, false, &mut budget).ok()?;
 
     // Reuse normal option and path handling for short statements surrounded
     // by large amounts of whitespace. Keep the bounded patterns below for

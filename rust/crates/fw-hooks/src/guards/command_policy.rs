@@ -8,8 +8,82 @@ use super::{
 
 #[derive(Default)]
 pub(super) struct Policy {
+    /// A command named a credential.
     credential: bool,
-    network: bool,
+    /// A command could read the credential itself, not only its name or mode.
+    content: bool,
+    /// A network command could send data that another command produced.
+    sends: bool,
+    /// Some text of the command contains a pipe.
+    pub(super) piped: bool,
+    /// `xargs` or `parallel` turns piped data into arguments.
+    fed: bool,
+}
+
+const NETWORK: &[&str] = &[
+    "curl",
+    "wget",
+    "ssh",
+    "scp",
+    "nc",
+    "iwr",
+    "irm",
+    "invoke-webrequest",
+    "invoke-restmethod",
+];
+
+/// Commands that read names, modes, and owners but never file contents.
+fn reads_metadata_only(exe: &str) -> bool {
+    matches!(
+        exe,
+        "ls" | "dir"
+            | "gci"
+            | "get-childitem"
+            | "get-item"
+            | "gi"
+            | "get-acl"
+            | "test-path"
+            | "stat"
+            | "du"
+            | "chmod"
+            | "chown"
+            | "chgrp"
+            | "icacls"
+            | "mkdir"
+            | "test"
+            | "["
+            | "[["
+    )
+}
+
+fn is_ssh_folder(path: &str) -> bool {
+    path.replace('\\', "/")
+        .trim_end_matches('/')
+        .ends_with("/.ssh")
+}
+
+/// Whether a network command sends more than its own literal arguments: an upload option, a
+/// file copy, or an expansion. Takes the arguments in their original case.
+fn sends_data(exe: &str, args: &[String]) -> bool {
+    if exe == "scp" || args.iter().any(|a| a.contains(['$', '\x60'])) {
+        return true;
+    }
+    args.iter().any(|arg| {
+        let low = arg.to_ascii_lowercase();
+        let long = |names: &[&str]| names.iter().any(|name| low.starts_with(name));
+        match exe {
+            "curl" => {
+                long(&["--data", "--form", "--upload-file", "--json", "--config"])
+                    || super::command_context::short_value(arg, "AbcCdDeEFhHKmoPQrtTuUwxXyYz")
+                        .is_some_and(|(option, _)| matches!(option, 'd' | 'F' | 'T' | 'K'))
+            }
+            "wget" => long(&["--post", "--body"]),
+            "iwr" | "irm" | "invoke-webrequest" | "invoke-restmethod" => {
+                long(&["-b", "-inf", "-fo"])
+            }
+            _ => false,
+        }
+    })
 }
 
 fn credential_path(path: &str) -> bool {
@@ -246,7 +320,7 @@ pub(super) fn is_glob_program(program: &str, ps: bool) -> bool {
 
 /// Windows recursive deletes outside the workspace. Protected roots are denied elsewhere.
 fn deletes_unreviewed_tree(exe: &str, args: &[String], preview: bool) -> bool {
-    if !matches!(exe, "rd" | "rmdir" | "del" | "erase") || win::relative_targets(args) {
+    if !win::is_cmd_delete(exe) || win::relative_targets(args) {
         return false;
     }
     let slash = |flag: &str| {
@@ -288,27 +362,37 @@ impl Policy {
         program: &str,
         exe: &str,
         all_args: &[String],
+        raw_args: &[String],
         ps: bool,
         whatif_ok: bool,
     ) -> Option<Finding> {
-        let args = redirects::plain(all_args);
+        let split;
+        let mut args = redirects::plain(all_args);
+        if win::is_cmd_delete(exe) {
+            split = win::split_cmd_switches(args);
+            args = &split;
+        }
         let preview = whatif_ok && args.iter().any(|a| a.eq_ignore_ascii_case("-whatif"));
         let has = |word: &str| args.iter().any(|a| a == word);
-        self.network |= matches!(
-            exe,
-            "curl"
-                | "wget"
-                | "ssh"
-                | "scp"
-                | "nc"
-                | "iwr"
-                | "irm"
-                | "invoke-webrequest"
-                | "invoke-restmethod"
-        );
-        self.credential |=
-            has_credential_arg(exe, all_args) && !matches!(exe, "echo" | "printf" | "write-output");
-        if self.credential && self.network {
+        self.fed |= matches!(exe, "xargs" | "parallel");
+        let network = NETWORK.contains(&exe);
+        if !matches!(exe, "echo" | "printf" | "write-output") && has_credential_arg(exe, all_args) {
+            if network {
+                return Some(Finding::SensitiveTransfer);
+            }
+            let metadata = reads_metadata_only(exe);
+            self.content |= !metadata;
+            // Listing or fixing the mode of `~/.ssh` itself reveals no key.
+            self.credential |= !metadata
+                || all_args
+                    .iter()
+                    .any(|a| credential_path(a) && !is_ssh_folder(a));
+        }
+        self.sends |= network
+            && (self.fed
+                || (self.piped && matches!(exe, "ssh" | "nc"))
+                || sends_data(exe, raw_args));
+        if self.content && self.sends {
             return Some(Finding::SensitiveTransfer);
         }
         if self.credential {

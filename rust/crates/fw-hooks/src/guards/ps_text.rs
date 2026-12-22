@@ -98,7 +98,7 @@ fn literal_end(text: &str, start: usize, depth: usize) -> Option<usize> {
 
 /// Split the text after an opening parenthesis at its top-level commas. Also returns the offset
 /// after the matching `)`, or `None` when it never closes.
-fn arguments(text: &str, start: usize, depth: usize) -> Option<(Vec<&str>, usize)> {
+pub(super) fn arguments(text: &str, start: usize, depth: usize) -> Option<(Vec<&str>, usize)> {
     if depth > MAX_NESTING {
         return None;
     }
@@ -129,26 +129,48 @@ fn arguments(text: &str, start: usize, depth: usize) -> Option<(Vec<&str>, usize
     None
 }
 
-fn starts_line_comment(text: &str, i: usize) -> bool {
-    text[i..].starts_with('#')
-        && text[..i]
-            .chars()
-            .next_back()
-            .is_none_or(|p| p.is_whitespace() || ";|&(){}".contains(p))
+pub(super) fn starts_line_comment(text: &str, i: usize) -> bool {
+    text[i..].starts_with('#') && starts_token(text, i)
 }
 
-/// Walk code and report each block comment and string literal that starts in it.
-fn walk(text: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+fn starts_token(text: &str, i: usize) -> bool {
+    text[..i]
+        .chars()
+        .next_back()
+        .is_none_or(|p| p.is_whitespace() || ";|&(){},".contains(p))
+}
+
+/// Whether `<#` at `i` can follow a bare word. An argument keeps it as text, while an
+/// expression such as `$x.y<# c #>` ends there.
+fn continues_word(text: &str, i: usize) -> bool {
+    !starts_token(text, i)
+        && !text[..i].ends_with(|p: char| p == '=' || p == ':' || quote_kind(p).is_some())
+}
+
+/// Walk code and report each block comment and string literal that starts in it. `glued`
+/// also counts a comment written against a bare word.
+fn walk(text: &str, glued: bool) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     let (mut comments, mut strings) = (Vec::new(), Vec::new());
-    let mut unclosed = 0;
+    let (mut unclosed, mut open_brace) = (0, false);
     let mut i = 0;
     while let Some(c) = text[i..].chars().next() {
         let rest = &text[i..];
-        if let Some(comment) = rest.strip_prefix("<#") {
+        if let Some(comment) = rest
+            .strip_prefix("<#")
+            .filter(|_| glued || !continues_word(text, i))
+        {
             let end = comment.find("#>").map_or(text.len(), |at| i + at + 4);
             comments.push(i..end);
             i = end;
             continue;
+        }
+        if !open_brace && rest.starts_with("${") {
+            // A braced variable name may contain any other character.
+            if let Some(end) = rest.find('}') {
+                i += end + 1;
+                continue;
+            }
+            open_brace = true;
         }
         if starts_line_comment(text, i) {
             i += rest.find(['\r', '\n']).unwrap_or(rest.len());
@@ -159,9 +181,15 @@ fn walk(text: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
             continue;
         }
         if unclosed < MAX_UNCLOSED && starts_literal(rest) {
+            let at = i;
             if let Some(end) = string_end(text, i) {
-                strings.push(i..end);
-                i = end;
+                // A string that starts an argument also ends it.
+                if text[end..].starts_with('#') && starts_token(text, i) {
+                    i = end + text[end..].find(['\r', '\n']).unwrap_or(text.len() - end);
+                } else {
+                    i = end;
+                }
+                strings.push(at..end);
                 continue;
             }
             unclosed += 1;
@@ -173,12 +201,22 @@ fn walk(text: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
 
 /// Replace every `<# ... #>` outside a string with a space.
 pub(super) fn strip_block_comments(text: &str) -> Cow<'_, str> {
+    strip(text, false)
+}
+
+/// The text without the block comments that touch a bare word, when there are any.
+pub(super) fn strip_glued_comments(text: &str) -> Option<String> {
+    let stripped = strip(text, true);
+    (stripped != strip(text, false)).then(|| stripped.into_owned())
+}
+
+fn strip(text: &str, glued: bool) -> Cow<'_, str> {
     if !text.contains("<#") {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     let mut from = 0;
-    for comment in walk(text).0 {
+    for comment in walk(text, glued).0 {
         out.push_str(&text[from..comment.start]);
         out.push(' ');
         from = comment.end;
@@ -239,7 +277,7 @@ pub(super) fn dotnet_calls(text: &str) -> Result<Vec<DotnetCall<'_>>, Failure> {
             return Err(Failure::ParserBudgetExceeded);
         }
         let found = cap.get(0).unwrap().range();
-        let strings = strings.get_or_insert_with(|| walk(text).1);
+        let strings = strings.get_or_insert_with(|| walk(text, false).1);
         let before = strings.partition_point(|s| s.start <= found.start);
         if before > 0 && strings[before - 1].end > found.start {
             continue;
@@ -262,7 +300,9 @@ mod tests {
     fn comments_end_only_outside_strings() {
         for (text, expected) in [
             ("<# x #> rm", "  rm"),
-            ("a<#b#>c", "a c"),
+            ("a<#b#>c", "a<#b#>c"),
+            ("'a'<#b#>c", "'a' c"),
+            ("'a'# <#\nrm <#x#>", "'a'# <#\nrm  "),
             ("'<#'; rm; '#>'", "'<#'; rm; '#>'"),
             ("\"$('<#')\" <# ' #> rm", "\"$('<#')\"   rm"),
             ("@'\n<# x #>\n'@ <#y#>", "@'\n<# x #>\n'@  "),

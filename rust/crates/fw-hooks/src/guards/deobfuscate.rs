@@ -502,6 +502,7 @@ fn mask_spans(
 /// strip empty quote pairs (`""`, `''`), and collapse `$IFS` / `${IFS...}` to a space.
 pub(super) fn normalize_for_detection(
     command: &str,
+    ps: bool,
     budget: &mut ScanBudget,
 ) -> Result<String, Failure> {
     let expanded = ansi_c::expand_ansi_c_quotes(command, budget)?;
@@ -526,6 +527,14 @@ pub(super) fn normalize_for_detection(
         }
         // Keep separators throughout a Windows path, including relative script launches.
         if bytes[i] == b'\\' {
+            if !ps && matches!(bytes.get(i + 1), Some(b'\'' | b'"')) {
+                // An escaped quote opens nothing. Keep the pair, or the rest of the line
+                // reads as quoted text.
+                windows_path = false;
+                out.push_str(&joined[i..i + 2]);
+                i += 2;
+                continue;
+            }
             let prev = out.as_bytes().last().copied();
             if windows_path
                 || (prev == Some(b'.') && bytes.get(i + 1) != Some(&b'/'))
@@ -537,6 +546,10 @@ pub(super) fn normalize_for_detection(
                 windows_path = true;
                 out.push('/');
                 i += 1;
+                if !ps && bytes.get(i) == Some(&b'\\') {
+                    out.push('/');
+                    i += 1;
+                }
                 continue;
             }
             if i + 1 < bytes.len() && bytes[i + 1] != b'\n' {
@@ -603,6 +616,7 @@ fn is_simple_unquote_char(c: char) -> bool {
 /// while leaving quoted prose like `echo "rm -rf /"` quoted.
 pub(super) fn unquote_simple_words(
     command: &str,
+    ps: bool,
     budget: &mut ScanBudget,
 ) -> Result<String, Failure> {
     if !command.contains('\'') && !command.contains('"') {
@@ -646,6 +660,12 @@ pub(super) fn unquote_simple_words(
                     }
                     i += ch.len_utf8();
                 }
+            } else if !ps && cur == b'\\' && bytes.get(i + 1) == Some(&b'\\') {
+                unquoted.push_str(r"\\");
+                i += 2;
+            } else if !ps && cur == b'\\' && matches!(bytes.get(i + 1), Some(b'\'' | b'"')) {
+                plain = false;
+                i += 2;
             } else if cur == b'\'' || cur == b'"' {
                 has_quote = true;
                 quote = Some(cur);
@@ -674,7 +694,7 @@ pub(super) fn unquote_simple_words(
 }
 
 /// Produce bounded deobfuscated variants for custom regex rules and branch guards.
-pub(super) fn deobfuscated_variants(command: &str) -> Result<Vec<String>, Failure> {
+pub(super) fn deobfuscated_variants(command: &str, ps: bool) -> Result<Vec<String>, Failure> {
     if command.len() > MAX_DEOBF_BYTES {
         return Err(Failure::ParserBudgetExceeded);
     }
@@ -686,8 +706,8 @@ pub(super) fn deobfuscated_variants(command: &str) -> Result<Vec<String>, Failur
     // read the text with only ESC removed.
     let literal = masked.contains('\x1b').then(|| masked.replace('\x1b', ""));
     for source in std::iter::once(masked).chain(literal) {
-        let normalized = normalize_for_detection(&source, &mut budget)?;
-        let unquoted = unquote_simple_words(&normalized, &mut budget)?;
+        let normalized = normalize_for_detection(&source, ps, &mut budget)?;
+        let unquoted = unquote_simple_words(&normalized, ps, &mut budget)?;
         for cand in [source, normalized, unquoted] {
             if cand != command && !out.contains(&cand) {
                 out.push(cand);
@@ -706,6 +726,7 @@ mod tests {
         assert_eq!(
             normalize_for_detection(
                 r"C:\Windows\System32\diskpart.exe",
+                false,
                 &mut ScanBudget::default()
             )
             .unwrap(),
@@ -720,7 +741,10 @@ mod tests {
             steps: 3 * ifs.len(),
             ..Default::default()
         };
-        assert_eq!(normalize_for_detection(&ifs, &mut budget).unwrap(), ifs);
+        assert_eq!(
+            normalize_for_detection(&ifs, false, &mut budget).unwrap(),
+            ifs
+        );
         let unclosed = format!("$'{}", r"$\'".repeat(10_000));
         let mut budget = ScanBudget {
             steps: unclosed.len(),

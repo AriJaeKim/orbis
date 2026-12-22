@@ -213,37 +213,6 @@ fn is_pipe_decoder(exe: &str) -> bool {
     )
 }
 
-fn xargs_replace_str(args: &[String]) -> Option<&str> {
-    let mut i = 0;
-    while let Some(arg) = args.get(i) {
-        if arg == "--" || !arg.starts_with('-') {
-            break;
-        }
-        if arg == "-I" {
-            return args.get(i + 1).map(String::as_str);
-        }
-        if let Some(val) = arg
-            .strip_prefix("-I")
-            .or_else(|| arg.strip_prefix("--replace="))
-            .filter(|v| !v.is_empty())
-        {
-            return Some(val);
-        }
-        if matches!(arg.as_str(), "-i" | "--replace") {
-            return Some("{}");
-        }
-        if matches!(
-            arg.as_str(),
-            "-n" | "-P" | "-d" | "-L" | "-E" | "-s" | "--max-args" | "--max-procs" | "--delimiter"
-        ) {
-            i += 2;
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
 fn expand_xargs_command(xargs_args: &[String], body: &str) -> Option<String> {
     let tail = super::wrappers::wrapper_tail("xargs", xargs_args);
     let (prog, rest) = tail.split_first()?;
@@ -254,7 +223,8 @@ fn expand_xargs_command(xargs_args: &[String], body: &str) -> Option<String> {
     if val.is_empty() {
         return None;
     }
-    if let Some(repl) = xargs_replace_str(xargs_args) {
+    let values = super::wrapper_options::wrapper_options("xargs").1;
+    if let Some(repl) = super::parallel::replace_str(xargs_args, values) {
         let replaced: Vec<String> = tail.iter().map(|w| w.replace(repl, val)).collect();
         Some(replaced.join(" "))
     } else {
@@ -333,7 +303,7 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
     let mut group_depth = 0usize;
     // The current directory is a protected root.
     let mut at_root = false;
-    let whatif_real = win::whatif_preview_is_real(text, ps);
+    let whatif_real = super::whatif::whatif_preview_is_real(text, ps);
     // Open parentheses since a shell took `<(...)` as its script.
     let mut process_sink = None::<i64>;
     // Two command stages with no separator between them are joined by a pipe.
@@ -372,14 +342,15 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
             continue;
         };
         for raw_words in commands {
-            let words = if raw_words.iter().any(|w| w.contains('{')) {
-                match super::command_context::expand(&raw_words) {
-                    Ok(v) => v,
-                    Err(_) => return Some(Finding::ParserBudgetExceeded),
-                }
-            } else {
-                raw_words
-            };
+            let mut exhausted = false;
+            // A quoted script keeps its braces for the shell that reads it.
+            let words = super::command_context::readings(raw_words, &mut exhausted)
+                .pop()
+                .unwrap_or_default();
+            if exhausted {
+                // Later statements can still decide the command.
+                review = Some(Finding::ParserBudgetExceeded);
+            }
             let (closed, opened) = fetch_exec::compound_edges(&words);
             for _ in 0..closed {
                 data = close_group(&mut frames, data);
@@ -393,6 +364,11 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
             let Some((p, args)) = super::wrappers::peel_wrappers(&words) else {
                 continue;
             };
+            // The end of a compound command passes on what its commands wrote.
+            if matches!(p, "fi" | "done" | "esac") {
+                objects.opaque |= data.is_none();
+                continue;
+            }
             let exe = normalize_exe(p);
             let sourced = matches!(exe.as_str(), "source" | ".");
             if fetch_exec::is_shell_sink(&exe)
@@ -429,7 +405,7 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
             if exe == "parallel" {
                 if let Some(cmd) = data
                     .take()
-                    .and_then(|body| super::wrappers::parallel_input(args, &body))
+                    .and_then(|body| super::parallel::input_command(args, &body))
                 {
                     run(cmd.into());
                 }
@@ -462,10 +438,7 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
                 objects.opaque = true;
                 data = None;
             }
-            if matches!(
-                exe.as_str(),
-                "cd" | "chdir" | "sl" | "set-location" | "pushd" | "push-location"
-            ) {
+            if super::directories::is_change(&exe) {
                 at_root = win::ps_target_operands(operands)
                     .iter()
                     .any(|a| win::protected_root(a));
