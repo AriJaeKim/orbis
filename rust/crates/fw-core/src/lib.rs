@@ -73,6 +73,7 @@ pub mod standalone_cutover;
 pub mod storage;
 #[cfg(feature = "signing")]
 pub mod tailnet_dispatch;
+pub mod t3_instances;
 pub mod thread_connectors;
 pub mod tool_sequence_repair;
 pub mod trace_context;

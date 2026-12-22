@@ -326,6 +326,17 @@ impl ModelDriftStore {
         patch: &DriftConfigPatch,
         now_ms: i64,
     ) -> Result<(DriftConfig, Option<String>), DriftError> {
+        self.patch_config_with_webhook_using(patch, now_ms, |file, ts| {
+            self.save_unlocked(file, ts)
+        })
+    }
+
+    pub(super) fn patch_config_with_webhook_using(
+        &self,
+        patch: &DriftConfigPatch,
+        now_ms: i64,
+        save_base: impl FnOnce(&mut DriftFile, i64) -> Result<(), DriftError>,
+    ) -> Result<(DriftConfig, Option<String>), DriftError> {
         require_timestamp(now_ms)?;
         if patch.is_empty() {
             return Err(DriftError::InvalidInput("empty_patch"));
@@ -341,7 +352,7 @@ impl ModelDriftStore {
                     let _cg = self.catalog_read_guard();
                     self.load_catalog_unlocked()?.catalog_drift_webhook_url
                 };
-                self.save_unlocked(&mut file, now_ms)?;
+                save_base(&mut file, now_ms)?;
                 Ok((file.config, webhook_url))
             }
             (false, Some(new_url)) => {
@@ -366,6 +377,7 @@ impl ModelDriftStore {
                 let mut file = self.load_unlocked()?;
                 let mut catalog = self.load_catalog_unlocked()?;
                 let next_cfg = file.config.patched(patch)?;
+                let prev_catalog_bytes = self.snapshot_catalog_bytes_unlocked()?;
                 catalog.catalog_drift_webhook_url.clone_from(&new_url);
                 let mut overflow = super::catalog::SeenOverflowRing::from_hex(
                     catalog.catalog_drift_seen_overflow.as_deref(),
@@ -373,7 +385,12 @@ impl ModelDriftStore {
                 super::catalog::fit_catalog_drift_within_budget(&mut catalog, now_ms, &mut overflow);
                 self.save_catalog_unlocked(&mut catalog, now_ms)?;
                 file.config = next_cfg;
-                self.save_unlocked(&mut file, now_ms)?;
+                if let Err(err) = save_base(&mut file, now_ms) {
+                    // Roll back the catalog sidecar while still holding both locks so
+                    // a failed combined patch never leaves a new webhook active.
+                    self.restore_catalog_bytes_unlocked(prev_catalog_bytes.as_deref());
+                    return Err(err);
+                }
                 Ok((file.config, new_url))
             }
             (false, None) => Err(DriftError::InvalidInput("empty_patch")),

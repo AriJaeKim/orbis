@@ -16,9 +16,18 @@ use crate::{
     catalog_drift_state::{
         CATALOG_DRIFT_FILE_NAME, MAX_CATALOG_DRIFT_FILE_BYTES, parse_catalog_drift_file,
     },
+    custom_providers_state::{
+        CUSTOM_PROVIDERS_FILE_NAME, CustomProviderKind, MAX_CUSTOM_PROVIDERS_FILE_BYTES,
+        parse_custom_providers_document,
+    },
     json::{Limits, parse_strict},
     skill_dir::{DAEMON_STATE_SUBDIR, HOME_ENV, resolve_default_skill_dir},
     storage::VerifiedDir,
+    t3_instances::{
+        default_provider_instance_ids, is_valid_t3_cache_instance_id, load_provider_instance_ids,
+        resolve_codex_api_instance_id, resolve_provider_instance_id,
+        t3_cache_record_matches_instance, t3_cache_ready,
+    },
 };
 use chrono::{DateTime, FixedOffset};
 use serde_json::Value;
@@ -33,8 +42,6 @@ const MAX_CATALOG_FILE_BYTES: usize = 4 * 1024 * 1024;
 /// Upper bound on `catalog_drift_state.json` (1 MiB, shared with `fw_core::catalog_drift_state`).
 #[cfg(test)]
 const MAX_DRIFT_FILE_BYTES: usize = MAX_CATALOG_DRIFT_FILE_BYTES;
-/// Upper bound on `custom-providers.json` (1 MiB, matching `fw_daemon::provider_ingest::MAX_CUSTOM_PROVIDERS_FILE_BYTES`).
-const MAX_CUSTOM_PROVIDERS_FILE_BYTES: usize = 1024 * 1024;
 /// Upper bound on discovered effort slugs returned for a single model.
 const MAX_DISCOVERED_EFFORTS: usize = 32;
 
@@ -67,26 +74,36 @@ fn insert_valid_effort(efforts: &mut BTreeSet<String>, raw: &str) {
     }
 }
 
-fn t3_cache_ready(record: &Value) -> bool {
-    record["enabled"] == true
-        && record["installed"] == true
-        && record["status"] == "ready"
-        && record.pointer("/auth/status").and_then(Value::as_str) != Some("unauthenticated")
+/// A validated, authoritative live catalog snapshot.
+///
+/// `model_efforts == None` distinguishes authoritative absence (the model was
+/// withdrawn from a valid newer snapshot) from an unavailable or unreadable
+/// cache (`Option<LiveCacheSnapshot> == None`), preventing older caches or
+/// historical drift records from resurrecting withdrawn models.
+struct LiveCacheSnapshot {
+    timestamp: Option<DateTime<FixedOffset>>,
+    model_efforts: Option<BTreeSet<String>>,
 }
 
-type LiveCacheEntry = (Option<DateTime<FixedOffset>>, BTreeSet<String>);
-
-fn collect_t3_cache_efforts(path: &Path, target_base: &str) -> Option<LiveCacheEntry> {
-    let record = read_json_bounded(path, MAX_CATALOG_FILE_BYTES)?;
-    if !t3_cache_ready(&record) {
+fn read_t3_cache_snapshot(
+    path: &Path,
+    expected_instance_id: &str,
+    target_base: &str,
+) -> Option<LiveCacheSnapshot> {
+    if !is_valid_t3_cache_instance_id(expected_instance_id) {
         return None;
     }
+    let record = read_json_bounded(path, MAX_CATALOG_FILE_BYTES)?;
+    if !t3_cache_ready(&record) || !t3_cache_record_matches_instance(&record, expected_instance_id) {
+        return None;
+    }
+    let models = record["models"].as_array()?;
     let checked_at = record["checkedAt"]
         .as_str()
         .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok());
     let mut found = false;
     let mut efforts = BTreeSet::new();
-    for model in record["models"].as_array().into_iter().flatten() {
+    for model in models {
         let Some(slug) = model["slug"].as_str() else {
             continue;
         };
@@ -113,17 +130,21 @@ fn collect_t3_cache_efforts(path: &Path, target_base: &str) -> Option<LiveCacheE
             }
         }
     }
-    found.then_some((checked_at, efforts))
+    Some(LiveCacheSnapshot {
+        timestamp: checked_at,
+        model_efforts: found.then_some(efforts),
+    })
 }
 
-fn collect_codex_cache_efforts(path: &Path, target_base: &str) -> Option<LiveCacheEntry> {
+fn read_codex_cache_snapshot(path: &Path, target_base: &str) -> Option<LiveCacheSnapshot> {
     let doc = read_json_bounded(path, MAX_CATALOG_FILE_BYTES)?;
+    let models = doc["models"].as_array()?;
     let fetched_at = doc["fetched_at"]
         .as_str()
         .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok());
     let mut found = false;
     let mut efforts = BTreeSet::new();
-    for model in doc["models"].as_array().into_iter().flatten() {
+    for model in models {
         if model["visibility"] != "list" {
             continue;
         }
@@ -144,7 +165,10 @@ fn collect_codex_cache_efforts(path: &Path, target_base: &str) -> Option<LiveCac
             }
         }
     }
-    found.then_some((fetched_at, efforts))
+    Some(LiveCacheSnapshot {
+        timestamp: fetched_at,
+        model_efforts: found.then_some(efforts),
+    })
 }
 
 fn drift_provider_matches(provider: Provider, raw: &str) -> bool {
@@ -209,15 +233,23 @@ fn collect_drift_state_efforts(
     }
 }
 
-fn custom_provider_kind_matches(provider: Provider, kind: &str) -> bool {
+fn custom_provider_kind_matches(provider: Provider, kind: CustomProviderKind) -> bool {
     match provider {
-        Provider::Claude => kind == "anthropic_compatible",
+        Provider::Claude => kind == CustomProviderKind::AnthropicCompatible,
         Provider::Codex => matches!(
             kind,
-            "openai_compatible" | "openrouter" | "groq" | "deepseek"
+            CustomProviderKind::OpenaiCompatible
+                | CustomProviderKind::Openrouter
+                | CustomProviderKind::Groq
+                | CustomProviderKind::Deepseek
         ),
-        Provider::Agy => kind == "custom_cli",
-        Provider::Bonsai => matches!(kind, "ollama" | "llamacpp" | "openai_compatible"),
+        Provider::Agy => kind == CustomProviderKind::CustomCli,
+        Provider::Bonsai => matches!(
+            kind,
+            CustomProviderKind::Ollama
+                | CustomProviderKind::Llamacpp
+                | CustomProviderKind::OpenaiCompatible
+        ),
     }
 }
 
@@ -243,62 +275,98 @@ fn collect_custom_provider_efforts(
     target_base: &str,
     out: &mut BTreeSet<String>,
 ) -> bool {
-    let Some(doc) = read_json_bounded(path, MAX_CUSTOM_PROVIDERS_FILE_BYTES) else {
+    let Some(bytes) = read_bytes_bounded(path, MAX_CUSTOM_PROVIDERS_FILE_BYTES) else {
+        return false;
+    };
+    let Ok(doc) = parse_custom_providers_document(&bytes) else {
         return false;
     };
     let mut found = false;
-    for record in doc["providers"].as_array().into_iter().flatten() {
-        let Some(kind) = record["kind"].as_str() else {
-            continue;
-        };
-        let Some(record_id) = record["id"].as_str() else {
-            continue;
-        };
-        if !custom_provider_kind_matches(provider, kind)
-            || !custom_provider_record_scoped(provider, model_prefix, record_id)
+    for record in &doc.providers {
+        if !custom_provider_kind_matches(provider, record.kind)
+            || !custom_provider_record_scoped(provider, model_prefix, &record.id)
         {
             continue;
         }
-        for model in record["ingested_models"].as_array().into_iter().flatten() {
-            let Some(model_id) = model["id"].as_str() else {
-                continue;
-            };
-            if normalized_model_base(model_id) != target_base {
+        for model in &record.ingested_models {
+            if normalized_model_base(&model.id) != target_base {
                 continue;
             }
             found = true;
-            for effort in model["effort_levels"].as_array().into_iter().flatten() {
-                if let Some(slug) = effort.as_str() {
-                    insert_valid_effort(out, slug);
-                }
+            for slug in &model.effort_levels {
+                insert_valid_effort(out, slug);
             }
         }
     }
     found
 }
 
-fn select_freshest_live_cache(
-    t3_entry: Option<LiveCacheEntry>,
-    codex_entry: Option<LiveCacheEntry>,
-) -> Option<BTreeSet<String>> {
-    match (t3_entry, codex_entry) {
+/// Select the authoritative valid live catalog snapshot by timestamp BEFORE
+/// looking up the target model so a newer snapshot that omits a withdrawn model
+/// is never overridden by an older snapshot.
+fn select_authoritative_live_cache(
+    t3_snapshot: Option<LiveCacheSnapshot>,
+    codex_snapshot: Option<LiveCacheSnapshot>,
+) -> Option<LiveCacheSnapshot> {
+    match (t3_snapshot, codex_snapshot) {
         // Align equal-timestamp tie-break (`codex_ts > t3_ts`) with
         // `fw_daemon::model_catalog_routes` (prefer T3 cache on equal timestamps).
-        (Some((Some(t3_ts), t3_efforts)), Some((Some(codex_ts), codex_efforts))) => {
-            if codex_ts > t3_ts {
-                Some(codex_efforts)
-            } else {
-                Some(t3_efforts)
+        (Some(t3), Some(codex)) => match (t3.timestamp, codex.timestamp) {
+            (Some(t3_ts), Some(codex_ts)) => {
+                if codex_ts > t3_ts {
+                    Some(codex)
+                } else {
+                    Some(t3)
+                }
             }
-        }
-        // Prefer timestamped cache over untimestamped cache.
-        (Some((Some(_), t3_efforts)), Some((None, _))) => Some(t3_efforts),
-        (Some((None, _)), Some((Some(_), codex_efforts))) => Some(codex_efforts),
-        // Both untimestamped or only one present: prefer T3 over untimestamped Codex.
-        (Some((_, t3_efforts)), _) => Some(t3_efforts),
-        (None, Some((_, codex_efforts))) => Some(codex_efforts),
+            // Prefer timestamped cache over untimestamped cache.
+            (Some(_), None) => Some(t3),
+            (None, Some(_)) => Some(codex),
+            // Both untimestamped: prefer T3 over untimestamped Codex.
+            (None, None) => Some(t3),
+        },
+        (Some(t3), None) => Some(t3),
+        (None, Some(codex)) => Some(codex),
         (None, None) => None,
     }
+}
+
+fn read_provider_t3_snapshot(
+    provider: Provider,
+    model_prefix: Option<&str>,
+    target_base: &str,
+    skill_dir: Option<&Path>,
+    home: Option<&Path>,
+    env_lookup: &impl Fn(&str) -> Option<OsString>,
+) -> Option<LiveCacheSnapshot> {
+    if provider == Provider::Bonsai {
+        return None;
+    }
+    let instances = match skill_dir {
+        Some(dir) => load_provider_instance_ids(dir).ok()?,
+        None => default_provider_instance_ids(),
+    };
+    let cache_id = match provider {
+        Provider::Claude => resolve_provider_instance_id(&instances, "claude"),
+        Provider::Codex if matches!(model_prefix, Some("codex_api" | "codex_2")) => {
+            resolve_codex_api_instance_id(&instances)?
+        }
+        Provider::Codex => resolve_provider_instance_id(&instances, "codex"),
+        Provider::Agy => resolve_provider_instance_id(&instances, "gemini"),
+        Provider::Bonsai => return None,
+    };
+    if !is_valid_t3_cache_instance_id(cache_id) {
+        return None;
+    }
+    let t3_home = env_lookup("T3CODE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| h.join(".t3")))?;
+    read_t3_cache_snapshot(
+        &t3_home.join("caches").join(format!("{cache_id}.json")),
+        cache_id,
+        target_base,
+    )
 }
 
 fn resolve_home(env_lookup: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
@@ -333,71 +401,67 @@ pub(super) fn discover_catalog_efforts(
     let target_base = normalized_model_base(model);
     let model_prefix = model_provider_prefix(model);
     let home = resolve_home(env_lookup);
+    let skill_dir = resolve_default_skill_dir(env_lookup, Path::is_dir);
     let mut found = BTreeSet::new();
-    let mut found_in_live_cache = false;
-
-    let t3_entry = match provider {
-        Provider::Claude => Some("claudeAgent"),
-        Provider::Codex => Some("codex"),
-        Provider::Agy => Some("antigravity"),
-        Provider::Bonsai => None,
-    }
-    .and_then(|cache_name| {
-        let t3_home = env_lookup("T3CODE_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|h| h.join(".t3")))?;
-        collect_t3_cache_efforts(
-            &t3_home.join("caches").join(format!("{cache_name}.json")),
-            &target_base,
-        )
-    });
-
-    let codex_entry = if provider == Provider::Codex {
-        let codex_home = env_lookup("CODEX_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|h| h.join(".codex")));
-        codex_home.and_then(|root| {
-            collect_codex_cache_efforts(&root.join("models_cache.json"), &target_base)
-        })
-    } else {
-        None
-    };
+    let mut has_authoritative_live_cache = false;
 
     // Only consult native live caches when the model is not explicitly scoped
     // to an unrelated custom provider prefix, or when the prefix matches the
-    // native provider.
+    // native provider. Gate disk reads BEFORE touching native cache files.
     let allow_native_caches = model_prefix
         .as_deref()
         .is_none_or(|prefix| drift_provider_matches(provider, prefix));
 
-    if allow_native_caches
-        && let Some(live_efforts) = select_freshest_live_cache(t3_entry, codex_entry)
-    {
-        found_in_live_cache = true;
-        for slug in live_efforts {
-            insert_valid_effort(&mut found, &slug);
+    if allow_native_caches {
+        let t3_snapshot = read_provider_t3_snapshot(
+            provider,
+            model_prefix.as_deref(),
+            &target_base,
+            skill_dir.as_deref(),
+            home.as_deref(),
+            env_lookup,
+        );
+        let codex_snapshot = if provider == Provider::Codex
+            && !matches!(model_prefix.as_deref(), Some("codex_api" | "codex_2"))
+        {
+            let codex_home = env_lookup("CODEX_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| home.as_ref().map(|h| h.join(".codex")));
+            codex_home.and_then(|root| {
+                read_codex_cache_snapshot(&root.join("models_cache.json"), &target_base)
+            })
+        } else {
+            None
+        };
+
+        if let Some(authoritative) = select_authoritative_live_cache(t3_snapshot, codex_snapshot) {
+            has_authoritative_live_cache = true;
+            if let Some(live_efforts) = authoritative.model_efforts {
+                for slug in live_efforts {
+                    insert_valid_effort(&mut found, &slug);
+                }
+            }
         }
     }
 
-    if !found_in_live_cache
-        && let Some(state_dir) = resolve_default_skill_dir(env_lookup, Path::is_dir)
-            .map(|dir| dir.join(DAEMON_STATE_SUBDIR))
+    if !has_authoritative_live_cache
+        && let Some(state_dir) = skill_dir.map(|dir| dir.join(DAEMON_STATE_SUBDIR))
     {
+        let mut found_in_custom = false;
         if collect_custom_provider_efforts(
-            &state_dir.join("custom-providers.json"),
+            &state_dir.join(CUSTOM_PROVIDERS_FILE_NAME),
             provider,
             model_prefix.as_deref(),
             &target_base,
             &mut found,
         ) {
-            found_in_live_cache = true;
+            found_in_custom = true;
         }
         // Only fall back to historical drift state when no live provider cache
-        // currently lists this model, preventing stale drift entries from
-        // resurrecting efforts that a live catalog already withdrew.
-        if !found_in_live_cache {
+        // currently covers this provider/model, preventing stale drift entries
+        // from resurrecting models or efforts a live catalog already withdrew.
+        if !found_in_custom {
             collect_drift_state_efforts(
                 &state_dir.join(CATALOG_DRIFT_FILE_NAME),
                 provider,

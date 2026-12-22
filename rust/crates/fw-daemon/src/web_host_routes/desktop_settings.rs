@@ -150,10 +150,14 @@ pub(super) fn text(value: &Value, max: usize, required: bool) -> bool {
     })
 }
 
-pub(super) fn save(path: &Path, doc: &Value) -> io::Result<()> {
-    let _lock = hooks_config::lock_for_edit(path)?;
+pub(super) fn save_locked(path: &Path, doc: &Value) -> io::Result<()> {
     regular_exists_no_follow(path)?;
     crate::storage::atomic_private(path, &serde_json::to_vec(doc)?)
+}
+
+pub(super) fn save(path: &Path, doc: &Value) -> io::Result<()> {
+    let _lock = hooks_config::lock_for_edit(path)?;
+    save_locked(path, doc)
 }
 
 pub(super) struct SettingsList {

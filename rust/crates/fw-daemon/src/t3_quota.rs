@@ -18,18 +18,9 @@ use std::{collections::BTreeMap, io, path::Path};
 
 /// T3 HTTP quota-source payload version.
 pub const T3_QUOTA_VERSION: u8 = 1;
-/// Top-level `config.json` key for overriding provider instance IDs.
-pub const T3_PROVIDER_INSTANCE_IDS_KEY: &str = "t3_provider_instance_ids";
-/// Default T3 `providerInstanceId` for Claude.
-pub const DEFAULT_CLAUDE_PROVIDER_INSTANCE_ID: &str = "claudeAgent";
-/// Default T3 `providerInstanceId` for Codex.
-pub const DEFAULT_CODEX_PROVIDER_INSTANCE_ID: &str = "codex";
-/// Default T3 `providerInstanceId` for Gemini / Antigravity.
-pub const DEFAULT_GEMINI_PROVIDER_INSTANCE_ID: &str = "antigravity";
 
 const CONFIG_FILE: &str = "config.json";
 const PROVIDERS: [&str; 3] = ["claude", "codex", "gemini"];
-const MAX_PROVIDER_INSTANCE_ID_LEN: usize = 128;
 const DEFAULT_INTERVAL_S: f64 = 30.0;
 const MAX_INTERVAL_S: f64 = 300.0;
 /// Maximum observation age for `claude` statusline and `gemini` CLI meters (30 min).
@@ -51,21 +42,8 @@ pub struct T3QuotaConfig {
 
 impl Default for T3QuotaConfig {
     fn default() -> Self {
-        let mut provider_instance_ids = BTreeMap::new();
-        provider_instance_ids.insert(
-            "claude".to_owned(),
-            DEFAULT_CLAUDE_PROVIDER_INSTANCE_ID.to_owned(),
-        );
-        provider_instance_ids.insert(
-            "codex".to_owned(),
-            DEFAULT_CODEX_PROVIDER_INSTANCE_ID.to_owned(),
-        );
-        provider_instance_ids.insert(
-            "gemini".to_owned(),
-            DEFAULT_GEMINI_PROVIDER_INSTANCE_ID.to_owned(),
-        );
         Self {
-            provider_instance_ids,
+            provider_instance_ids: default_provider_instance_ids(),
         }
     }
 }
@@ -88,23 +66,9 @@ impl T3QuotaConfig {
     /// `t3_quota_source.provider_instances`) from a parsed `config.json`. Invalid
     /// shapes or values fail closed with an error.
     pub fn from_config(config: &Value) -> io::Result<Self> {
-        let mut out = Self::default();
-        let sources = [
-            config
-                .get("t3_quota_source")
-                .and_then(|section| section.get("provider_instances")),
-            config
-                .get("daemon_http")
-                .and_then(|section| section.get(T3_PROVIDER_INSTANCE_IDS_KEY)),
-            config.get(T3_PROVIDER_INSTANCE_IDS_KEY),
-        ];
-        for source in sources.into_iter().flatten() {
-            if source.is_null() {
-                continue;
-            }
-            apply_provider_instance_ids(&mut out.provider_instance_ids, source)?;
-        }
-        Ok(out)
+        Ok(Self {
+            provider_instance_ids: parse_provider_instance_ids(config)?,
+        })
     }
 
     /// Load from `<skill_dir>/config.json`. A missing or unreadable file falls back to
@@ -155,51 +119,8 @@ impl T3QuotaConfig {
     /// Return the configured T3 `providerInstanceId` for a provider, falling back to
     /// the built-in default if not present in the map.
     pub fn provider_instance_id<'a>(&'a self, provider: &str) -> &'a str {
-        if let Some(id) = self.provider_instance_ids.get(provider) {
-            return id.as_str();
-        }
-        match provider {
-            "claude" => DEFAULT_CLAUDE_PROVIDER_INSTANCE_ID,
-            "codex" => DEFAULT_CODEX_PROVIDER_INSTANCE_ID,
-            fw_core::providers::CODEX_API => fw_core::providers::CODEX_API_T3,
-            "gemini" => DEFAULT_GEMINI_PROVIDER_INSTANCE_ID,
-            _ => "",
-        }
+        resolve_provider_instance_id(&self.provider_instance_ids, provider)
     }
-}
-
-fn apply_provider_instance_ids(
-    target: &mut BTreeMap<String, String>,
-    value: &Value,
-) -> io::Result<()> {
-    let Some(map) = value.as_object() else {
-        return Err(invalid("t3_provider_instance_ids must be a JSON object"));
-    };
-    for (raw_key, raw_val) in map {
-        let key = raw_key.trim().to_ascii_lowercase();
-        if key != fw_core::providers::CODEX_API && !PROVIDERS.contains(&key.as_str()) {
-            return Err(invalid(
-                "t3_provider_instance_ids keys must be one of claude, codex, codex_api, gemini",
-            ));
-        }
-        let Some(val) = raw_val.as_str() else {
-            return Err(invalid(
-                "t3_provider_instance_ids values must be non-empty strings",
-            ));
-        };
-        let trimmed = val.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > MAX_PROVIDER_INSTANCE_ID_LEN
-            || trimmed.chars().any(char::is_control)
-            || secrets::looks_like_raw_secret(trimmed, false)
-        {
-            return Err(invalid(
-                "t3_provider_instance_ids values must be safe non-empty identifiers",
-            ));
-        }
-        target.insert(key, trimmed.to_owned());
-    }
-    Ok(())
 }
 
 fn provider_label(provider: &str) -> &'static str {

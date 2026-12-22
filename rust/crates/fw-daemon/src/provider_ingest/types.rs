@@ -1,43 +1,33 @@
 use super::*;
-use chrono::DateTime;
-use fw_core::secrets::looks_like_raw_secret;
+pub use fw_core::custom_providers_state::{
+    ApiKeyStatus, CustomProviderKind, CustomProviderRecord, CustomProviderView, EnvSecretLookup,
+    IngestedModelProfile, SecretLookup,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Supported custom provider kinds for universal provider onboarding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CustomProviderKind {
-    OpenaiCompatible,
-    AnthropicCompatible,
-    Ollama,
-    Llamacpp,
-    Openrouter,
-    Groq,
-    Deepseek,
-    CustomCli,
+/// Validate an ingested model profile with daemon-level denylist enforcement.
+pub(super) fn validate_ingested_model_profile(
+    profile: &IngestedModelProfile,
+) -> Result<(), ProviderIngestError> {
+    profile
+        .validate_syntax()
+        .map_err(ProviderIngestError::InvalidInput)?;
+    validate_model_id(&profile.id)
 }
 
-impl CustomProviderKind {
-    /// Canonical lowercase snake_case identifier.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::OpenaiCompatible => "openai_compatible",
-            Self::AnthropicCompatible => "anthropic_compatible",
-            Self::Ollama => "ollama",
-            Self::Llamacpp => "llamacpp",
-            Self::Openrouter => "openrouter",
-            Self::Groq => "groq",
-            Self::Deepseek => "deepseek",
-            Self::CustomCli => "custom_cli",
-        }
+/// Validate a custom provider record with daemon-level denylist enforcement.
+pub(super) fn validate_custom_provider_record(
+    record: &CustomProviderRecord,
+) -> Result<(), ProviderIngestError> {
+    record
+        .validate_syntax()
+        .map_err(ProviderIngestError::InvalidInput)?;
+    if let Some(ref model) = record.default_model {
+        validate_model_id(model)?;
     }
-
-    /// Returns `true` when this kind requires a non-empty HTTP/HTTPS `base_url`.
-    #[must_use]
-    pub const fn requires_base_url(self) -> bool {
-        !matches!(self, Self::CustomCli)
+    for model in &record.ingested_models {
+        validate_ingested_model_profile(model)?;
     }
 }
 

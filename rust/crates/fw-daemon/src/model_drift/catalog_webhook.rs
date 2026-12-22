@@ -12,6 +12,9 @@ use crate::{
     web_host_routes::connectors_routes::safe_metadata,
 };
 use fw_core::{
+    catalog_drift_state::{
+        ConnectorEventOptIn, connector_config_fingerprint, is_valid_webhook_url_syntax,
+    },
     connectors::{
         ConnectorConfig, ConnectorKind, OutboundNotification, prepare_outbound_notification,
         validate_connector_config,
@@ -79,13 +82,18 @@ pub(crate) fn validate_webhook_url(raw: &str) -> Result<String, DriftError> {
     if parsed.scheme != UrlScheme::Http || !parsed.is_loopback {
         return Err(DriftError::InvalidInput("invalid_catalog_drift_webhook_url"));
     }
-    if !safe_metadata(trimmed) {
+    let canonical = parsed.canonical_url();
+    if canonical.len() > MAX_WEBHOOK_URL_BYTES
+        || !is_valid_webhook_url_syntax(&canonical)
+        || !safe_metadata(trimmed)
+        || !safe_metadata(&canonical)
+    {
         return Err(DriftError::InvalidInput("invalid_catalog_drift_webhook_url"));
     }
-    let cfg = direct_webhook_config(trimmed.to_owned());
+    let cfg = direct_webhook_config(canonical.clone());
     validate_connector_config(&cfg)
         .map_err(|_| DriftError::InvalidInput("invalid_catalog_drift_webhook_url"))?;
-    Ok(trimmed.to_owned())
+    Ok(canonical)
 }
 
 fn notification_texts(entry: &CatalogDriftEntry) -> (String, String) {
@@ -105,7 +113,7 @@ fn notification_texts(entry: &CatalogDriftEntry) -> (String, String) {
 /// `model_catalog_drift`, returning scrubbed [`OutboundNotification`] payloads.
 fn load_auto_connector_targets(
     state_dir: &Path,
-    connector_events: &BTreeMap<String, Vec<String>>,
+    connector_events: &BTreeMap<String, ConnectorEventOptIn>,
     entry: &CatalogDriftEntry,
     home: Option<&str>,
 ) -> Vec<WebhookTarget> {
@@ -155,9 +163,17 @@ fn load_auto_connector_targets(
         let Some(adapter) = item["providerId"].as_str() else {
             continue;
         };
-        let Some(events) = connector_events.get(id).cloned() else {
+        let Some(opt_in) = connector_events.get(id) else {
             continue;
         };
+        // Reject stale or mismatched connector snapshots whose persisted
+        // configuration identity no longer matches the opted-in fingerprint.
+        let Some(actual_fingerprint) = connector_config_fingerprint(item) else {
+            continue;
+        };
+        if opt_in.config_fingerprint != actual_fingerprint {
+            continue;
+        }
         let cfg = ConnectorConfig {
             id: id.to_owned(),
             kind: ConnectorKind::Messaging,
@@ -169,7 +185,7 @@ fn load_auto_connector_targets(
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
-            events,
+            events: opt_in.events.clone(),
             redact_payloads: true,
         };
         if let Ok(notification) = prepare_outbound_notification(
@@ -233,7 +249,7 @@ fn build_scrubbed_webhook_body(
 pub(super) fn dispatch_configured_webhooks(
     state_dir: &Path,
     configured_url: Option<&str>,
-    connector_events: &BTreeMap<String, Vec<String>>,
+    connector_events: &BTreeMap<String, ConnectorEventOptIn>,
     entry: &CatalogDriftEntry,
     transport: &dyn ProviderIngestTransport,
     deadline: Instant,

@@ -243,112 +243,113 @@ fn webhook_and_connector_hooks_deliver_and_fail_safe() {
     // Also write strictly 11-field base connectors.json exercising fail-closed
     // redaction, event allowlist (persisted in catalog_drift_state.json),
     // approval gating, and HTTPS rejection alongside valid auto-approved sinks.
+    let connectors_doc = json!({
+        "connectors": [
+            {
+                "id": "auto-hook",
+                "providerId": "generic_webhook",
+                "kind": "notification_sink",
+                "label": "Auto Hook",
+                "builtin": false,
+                "enabled": true,
+                "requireHumanApproval": false,
+                "redactPayloads": true,
+                "credentialEnv": "HOOK_TOKEN",
+                "target": "ops",
+                "endpointUrl": "http://127.0.0.1:18778/notify"
+            },
+            {
+                "id": "allowlisted-hook",
+                "providerId": "generic_webhook",
+                "kind": "notification_sink",
+                "label": "Allowlisted Hook",
+                "builtin": false,
+                "enabled": true,
+                "requireHumanApproval": false,
+                "redactPayloads": true,
+                "credentialEnv": "HOOK_TOKEN",
+                "target": "ops",
+                "endpointUrl": "http://127.0.0.1:18781/events"
+            },
+            {
+                "id": "wrong-event-hook",
+                "providerId": "generic_webhook",
+                "kind": "notification_sink",
+                "label": "Wrong Event Hook",
+                "builtin": false,
+                "enabled": true,
+                "requireHumanApproval": false,
+                "redactPayloads": true,
+                "credentialEnv": "HOOK_TOKEN",
+                "target": "ops",
+                "endpointUrl": "http://127.0.0.1:18782/other"
+            },
+            {
+                "id": "missing-redact-hook",
+                "providerId": "generic_webhook",
+                "kind": "notification_sink",
+                "label": "Missing Redact Hook",
+                "builtin": false,
+                "enabled": true,
+                "requireHumanApproval": false,
+                "credentialEnv": "HOOK_TOKEN",
+                "target": "ops",
+                "endpointUrl": "http://127.0.0.1:18783/unredacted"
+            },
+            {
+                "id": "https-hook",
+                "providerId": "generic_webhook",
+                "kind": "notification_sink",
+                "label": "HTTPS Hook",
+                "builtin": false,
+                "enabled": true,
+                "requireHumanApproval": false,
+                "redactPayloads": true,
+                "credentialEnv": "HOOK_TOKEN",
+                "target": "ops",
+                "endpointUrl": "https://example.com/notify"
+            },
+            {
+                "id": "gated-hook",
+                "providerId": "generic_webhook",
+                "kind": "notification_sink",
+                "label": "Gated Hook",
+                "builtin": false,
+                "enabled": true,
+                "requireHumanApproval": true,
+                "redactPayloads": true,
+                "credentialEnv": "HOOK_TOKEN",
+                "target": "ops",
+                "endpointUrl": "http://127.0.0.1:18779/gated"
+            }
+        ]
+    });
     std::fs::write(
         dir.join("connectors.json"),
-        serde_json::to_vec(&json!({
-            "connectors": [
-                {
-                    "id": "auto-hook",
-                    "providerId": "generic_webhook",
-                    "kind": "notification_sink",
-                    "label": "Auto Hook",
-                    "builtin": false,
-                    "enabled": true,
-                    "requireHumanApproval": false,
-                    "redactPayloads": true,
-                    "credentialEnv": "HOOK_TOKEN",
-                    "target": "ops",
-                    "endpointUrl": "http://127.0.0.1:18778/notify"
-                },
-                {
-                    "id": "allowlisted-hook",
-                    "providerId": "generic_webhook",
-                    "kind": "notification_sink",
-                    "label": "Allowlisted Hook",
-                    "builtin": false,
-                    "enabled": true,
-                    "requireHumanApproval": false,
-                    "redactPayloads": true,
-                    "credentialEnv": "HOOK_TOKEN",
-                    "target": "ops",
-                    "endpointUrl": "http://127.0.0.1:18781/events"
-                },
-                {
-                    "id": "wrong-event-hook",
-                    "providerId": "generic_webhook",
-                    "kind": "notification_sink",
-                    "label": "Wrong Event Hook",
-                    "builtin": false,
-                    "enabled": true,
-                    "requireHumanApproval": false,
-                    "redactPayloads": true,
-                    "credentialEnv": "HOOK_TOKEN",
-                    "target": "ops",
-                    "endpointUrl": "http://127.0.0.1:18782/other"
-                },
-                {
-                    "id": "missing-redact-hook",
-                    "providerId": "generic_webhook",
-                    "kind": "notification_sink",
-                    "label": "Missing Redact Hook",
-                    "builtin": false,
-                    "enabled": true,
-                    "requireHumanApproval": false,
-                    "credentialEnv": "HOOK_TOKEN",
-                    "target": "ops",
-                    "endpointUrl": "http://127.0.0.1:18783/unredacted"
-                },
-                {
-                    "id": "https-hook",
-                    "providerId": "generic_webhook",
-                    "kind": "notification_sink",
-                    "label": "HTTPS Hook",
-                    "builtin": false,
-                    "enabled": true,
-                    "requireHumanApproval": false,
-                    "redactPayloads": true,
-                    "credentialEnv": "HOOK_TOKEN",
-                    "target": "ops",
-                    "endpointUrl": "https://example.com/notify"
-                },
-                {
-                    "id": "gated-hook",
-                    "providerId": "generic_webhook",
-                    "kind": "notification_sink",
-                    "label": "Gated Hook",
-                    "builtin": false,
-                    "enabled": true,
-                    "requireHumanApproval": true,
-                    "redactPayloads": true,
-                    "credentialEnv": "HOOK_TOKEN",
-                    "target": "ops",
-                    "endpointUrl": "http://127.0.0.1:18779/gated"
-                }
-            ]
-        }))
-        .unwrap(),
+        serde_json::to_vec(&connectors_doc).unwrap(),
     )
     .unwrap();
+    let opt_in = |id: &str, events: Vec<&str>| {
+        let item = connectors_doc["connectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap();
+        fw_core::catalog_drift_state::ConnectorEventOptIn {
+            config_fingerprint: fw_core::catalog_drift_state::connector_config_fingerprint(item)
+                .unwrap_or_else(|| "0".repeat(64)),
+            events: events.into_iter().map(str::to_owned).collect(),
+        }
+    };
     store
         .set_connector_events(
             std::collections::BTreeMap::from([
-                (
-                    "allowlisted-hook".to_owned(),
-                    vec!["model_catalog_drift".to_owned()],
-                ),
-                ("wrong-event-hook".to_owned(), vec!["gate.failed".to_owned()]),
-                (
-                    "missing-redact-hook".to_owned(),
-                    vec!["model_catalog_drift".to_owned()],
-                ),
-                (
-                    "https-hook".to_owned(),
-                    vec!["model_catalog_drift".to_owned()],
-                ),
-                (
-                    "gated-hook".to_owned(),
-                    vec!["model_catalog_drift".to_owned()],
-                ),
+                ("allowlisted-hook".to_owned(), opt_in("allowlisted-hook", vec!["model_catalog_drift"])),
+                ("wrong-event-hook".to_owned(), opt_in("wrong-event-hook", vec!["gate.failed"])),
+                ("missing-redact-hook".to_owned(), opt_in("missing-redact-hook", vec!["model_catalog_drift"])),
+                ("https-hook".to_owned(), opt_in("https-hook", vec!["model_catalog_drift"])),
+                ("gated-hook".to_owned(), opt_in("gated-hook", vec!["model_catalog_drift"])),
             ]),
             now.timestamp_millis(),
         )
@@ -784,8 +785,22 @@ fn webhook_fanout_caps_targets_per_notification() {
         serde_json::to_vec(&json!({"connectors": connectors})).unwrap(),
     )
     .unwrap();
-    let events_map: std::collections::BTreeMap<String, Vec<String>> = (0..12)
-        .map(|i| (format!("hook-{i}"), vec!["model_catalog_drift".to_owned()]))
+    let events_map: std::collections::BTreeMap<
+        String,
+        fw_core::catalog_drift_state::ConnectorEventOptIn,
+    > = connectors
+        .iter()
+        .map(|item| {
+            let id = item["id"].as_str().unwrap().to_owned();
+            let fp = fw_core::catalog_drift_state::connector_config_fingerprint(item).unwrap();
+            (
+                id,
+                fw_core::catalog_drift_state::ConnectorEventOptIn {
+                    config_fingerprint: fp,
+                    events: vec!["model_catalog_drift".to_owned()],
+                },
+            )
+        })
         .collect();
     store
         .set_connector_events(events_map, fixed_now().timestamp_millis())

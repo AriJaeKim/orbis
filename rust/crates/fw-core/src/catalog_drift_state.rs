@@ -13,6 +13,7 @@ use crate::{
 };
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 
 /// Sidecar file name inside `<state_dir>` for persisted catalog drift state.
@@ -31,6 +32,8 @@ pub const MAX_CATALOG_DRIFT_OVERFLOW_IDS: usize = 16_384;
 pub const MAX_CATALOG_DRIFT_SNAPSHOT_DIGESTS: usize = 64;
 /// Length of a full SHA-256 snapshot digest (64 lowercase hex chars).
 pub const SNAPSHOT_DIGEST_HEX_LEN: usize = 64;
+/// Length of a full SHA-256 connector configuration fingerprint (64 lowercase hex chars).
+pub const CONNECTOR_FINGERPRINT_HEX_LEN: usize = 64;
 /// Length of the hex option-signature fingerprint (64 bits = 16 lowercase hex chars).
 pub const OPTION_SIGNATURE_HEX_LEN: usize = 16;
 /// Prefix of deterministic drift entry identifiers (`mcd-` + 16 lowercase hex chars).
@@ -110,6 +113,16 @@ pub struct CatalogDriftEntry {
     pub acknowledged_by: Option<String>,
 }
 
+/// Identity-bound event opt-in for one connector stored in `catalog_drift_state.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorEventOptIn {
+    /// Lowercase hex SHA-256 fingerprint of the connector's persisted configuration.
+    pub config_fingerprint: String,
+    /// Opted-in event allowlist for this connector configuration.
+    pub events: Vec<String>,
+}
+
 /// Whole persisted sidecar document stored in `<state_dir>/catalog_drift_state.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,10 +142,10 @@ pub struct CatalogDriftFile {
     /// Optional fail-safe loopback webhook URL for catalog drift notifications.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_drift_webhook_url: Option<String>,
-    /// Per-connector event allowlists (`connector_id -> events`), stored in the
-    /// sidecar so `connectors.json` stays strictly rollback-compatible.
+    /// Per-connector identity-bound event allowlists (`connector_id -> opt-in`),
+    /// stored in the sidecar so `connectors.json` stays strictly rollback-compatible.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub connector_events: BTreeMap<String, Vec<String>>,
+    pub connector_events: BTreeMap<String, ConnectorEventOptIn>,
 }
 
 impl Default for CatalogDriftFile {
@@ -213,6 +226,59 @@ pub fn is_valid_option_signature(sig: &str) -> bool {
 #[must_use]
 pub fn is_valid_snapshot_digest(digest: &str) -> bool {
     digest.len() == SNAPSHOT_DIGEST_HEX_LEN && digest.bytes().all(is_lower_hex_byte)
+}
+
+#[must_use]
+pub fn is_valid_connector_fingerprint(fingerprint: &str) -> bool {
+    fingerprint.len() == CONNECTOR_FINGERPRINT_HEX_LEN
+        && fingerprint.bytes().all(is_lower_hex_byte)
+}
+
+/// Compute a deterministic SHA-256 identity fingerprint over a connector's
+/// persisted 11-field configuration (`connectors.json` base schema) so event
+/// opt-ins in `catalog_drift_state.json` cannot transfer across endpoint or
+/// configuration replacements reusing the same connector ID.
+#[must_use]
+pub fn connector_config_fingerprint(item: &serde_json::Value) -> Option<String> {
+    let obj = item.as_object()?;
+    let id = obj.get("id")?.as_str()?;
+    let provider_id = obj.get("providerId")?.as_str()?;
+    let kind = obj.get("kind")?.as_str()?;
+    let builtin = obj.get("builtin")?.as_bool()?;
+    let label = obj.get("label")?.as_str()?;
+    let enabled = obj.get("enabled")?.as_bool()?;
+    let require_human_approval = obj.get("requireHumanApproval")?.as_bool()?;
+    let redact_payloads = obj.get("redactPayloads")?.as_bool()?;
+    let credential_env = obj.get("credentialEnv")?.as_str()?;
+    let target = obj.get("target")?.as_str()?;
+    let endpoint_url = obj.get("endpointUrl")?.as_str()?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"orbis-connector-config-v1\0");
+    for field in [
+        id,
+        provider_id,
+        kind,
+        label,
+        credential_env,
+        target,
+        endpoint_url,
+    ] {
+        hasher.update((field.len() as u64).to_le_bytes());
+        hasher.update(field.as_bytes());
+    }
+    hasher.update([
+        u8::from(builtin),
+        u8::from(enabled),
+        u8::from(require_human_approval),
+        u8::from(redact_payloads),
+    ]);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(CONNECTOR_FINGERPRINT_HEX_LEN);
+    for chunk in digest.as_chunks::<8>().0 {
+        push_hex_8(&mut out, chunk);
+    }
+    Some(out)
 }
 
 /// Validate a compact hex-encoded bounded overflow ring (`1..=MAX_CATALOG_DRIFT_OVERFLOW_IDS`
@@ -306,7 +372,8 @@ pub fn is_valid_connector_event_name(name: &str) -> bool {
         && !looks_like_raw_secret(name, true)
 }
 
-fn is_valid_webhook_url_syntax(raw: &str) -> bool {
+#[must_use]
+pub fn is_valid_webhook_url_syntax(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.len() != raw.len()
@@ -435,12 +502,15 @@ impl CatalogDriftFile {
         {
             return Err(CatalogDriftDecodeError::InvalidState);
         }
-        for (connector_id, events) in &self.connector_events {
-            if !is_valid_connector_id(connector_id) || events.len() > MAX_CONNECTOR_EVENTS {
+        for (connector_id, opt_in) in &self.connector_events {
+            if !is_valid_connector_id(connector_id)
+                || !is_valid_connector_fingerprint(&opt_in.config_fingerprint)
+                || opt_in.events.len() > MAX_CONNECTOR_EVENTS
+            {
                 return Err(CatalogDriftDecodeError::InvalidState);
             }
-            let mut ev_seen = HashSet::with_capacity(events.len());
-            for ev in events {
+            let mut ev_seen = HashSet::with_capacity(opt_in.events.len());
+            for ev in &opt_in.events {
                 if !is_valid_connector_event_name(ev) || !ev_seen.insert(ev.as_str()) {
                     return Err(CatalogDriftDecodeError::InvalidState);
                 }

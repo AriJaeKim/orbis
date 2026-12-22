@@ -236,10 +236,7 @@ fn build_model(
 }
 
 pub(crate) fn ready(record: &Value) -> bool {
-    record["enabled"] == true
-        && record["installed"] == true
-        && record["status"] == "ready"
-        && record.pointer("/auth/status").and_then(Value::as_str) != Some("unauthenticated")
+    fw_core::t3_instances::t3_cache_ready(record)
 }
 
 mod model_sundown;

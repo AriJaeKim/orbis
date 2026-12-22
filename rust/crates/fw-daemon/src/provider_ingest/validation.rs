@@ -1,7 +1,11 @@
 use super::*;
 use crate::browser_url_policy::{EgressPolicy, UrlBlock};
 use crate::model_catalog_routes::is_denied_model;
-use fw_core::secrets::{has_url_credentials, is_forbidden_secret_field, looks_like_raw_secret};
+pub(crate) use fw_core::custom_providers_state::{UrlScheme, parse_validated_url};
+use fw_core::custom_providers_state::{
+    validate_api_key_env_syntax, validate_custom_provider_id_syntax, validate_display_name_syntax,
+    validate_model_id_syntax, validate_provider_base_url_syntax,
+};
 use serde_json::Value;
 use std::net::{IpAddr, Ipv6Addr};
 
@@ -208,34 +212,12 @@ pub(crate) fn parse_validated_url(raw: &str) -> Result<ValidatedUrl, &'static st
 
 /// Validate a custom provider identifier (`[a-z0-9][a-z0-9_-]{0,63}`).
 pub fn validate_custom_provider_id(id: &str) -> Result<(), ProviderIngestError> {
-    if !(1..=MAX_ID_LEN).contains(&id.len())
-        || matches!(
-            id,
-            "schema_version" | "custom" | "ingest" | "auth" | "test" | "script" | "pacing-mode"
-        )
-        || !(id.as_bytes()[0].is_ascii_lowercase() || id.as_bytes()[0].is_ascii_digit())
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
-    {
-        return Err(ProviderIngestError::InvalidInput("invalid_provider_id"));
-    }
-    Ok(())
+    validate_custom_provider_id_syntax(id).map_err(ProviderIngestError::InvalidInput)
 }
 
 /// Validate a provider display name (1..=128 printable chars, never a raw secret).
 pub fn validate_display_name(name: &str) -> Result<(), ProviderIngestError> {
-    let trimmed = name.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().count() > MAX_DISPLAY_NAME_LEN
-        || trimmed.chars().any(char::is_control)
-    {
-        return Err(ProviderIngestError::InvalidInput("invalid_display_name"));
-    }
-    if looks_like_raw_secret(trimmed, false) || has_url_credentials(trimmed) {
-        return Err(ProviderIngestError::InvalidInput("raw_secret_forbidden"));
-    }
-    Ok(())
+    validate_display_name_syntax(name).map_err(ProviderIngestError::InvalidInput)
 }
 
 /// Validate `base_url` against strict URL scheme and host rules for `kind`.
@@ -243,15 +225,7 @@ pub fn validate_provider_base_url(
     kind: CustomProviderKind,
     base_url: &str,
 ) -> Result<String, ProviderIngestError> {
-    let trimmed = base_url.trim();
-    if trimmed.is_empty() {
-        if kind.requires_base_url() {
-            return Err(ProviderIngestError::InvalidInput("missing_base_url"));
-        }
-        return Ok(String::new());
-    }
-    let parsed = parse_validated_url(trimmed).map_err(ProviderIngestError::InvalidInput)?;
-    Ok(parsed.canonical_base())
+    validate_provider_base_url_syntax(kind, base_url).map_err(ProviderIngestError::InvalidInput)
 }
 
 /// Dedicated environment variable prefixes allowed for custom-provider API keys.
@@ -303,20 +277,8 @@ pub fn validate_api_key_env(env_name: &str) -> Result<(), ProviderIngestError> {
 
 /// Validate a model identifier (printable ASCII, no whitespace/control/secrets/denylisted).
 pub fn validate_model_id(model: &str) -> Result<(), ProviderIngestError> {
-    let trimmed = model.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_MODEL_ID_LEN
-        || trimmed
-            .bytes()
-            .any(|b| !b.is_ascii() || b.is_ascii_control() || b.is_ascii_whitespace())
-        || trimmed.contains("..")
-    {
-        return Err(ProviderIngestError::InvalidInput("invalid_model_id"));
-    }
-    if looks_like_raw_secret(trimmed, false) {
-        return Err(ProviderIngestError::InvalidInput("raw_secret_forbidden"));
-    }
-    if is_denied_model(trimmed) {
+    validate_model_id_syntax(model).map_err(ProviderIngestError::InvalidInput)?;
+    if is_denied_model(model.trim()) {
         return Err(ProviderIngestError::InvalidInput("forbidden_model"));
     }
     Ok(())
@@ -325,21 +287,6 @@ pub fn validate_model_id(model: &str) -> Result<(), ProviderIngestError> {
 /// Recursively verify that a parsed JSON request payload contains no forbidden
 /// credential field names (e.g. `api_key`, `secret`, `token`, `authorization`).
 pub(super) fn reject_forbidden_secret_keys(value: &Value) -> Result<(), ProviderIngestError> {
-    match value {
-        Value::Object(map) => {
-            for (key, val) in map {
-                if is_forbidden_secret_field(key) {
-                    return Err(ProviderIngestError::InvalidInput("raw_secret_forbidden"));
-                }
-                reject_forbidden_secret_keys(val)?;
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                reject_forbidden_secret_keys(item)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
+    fw_core::custom_providers_state::reject_forbidden_secret_keys(value)
+        .map_err(ProviderIngestError::InvalidInput)
 }

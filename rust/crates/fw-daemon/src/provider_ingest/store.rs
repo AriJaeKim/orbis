@@ -1,51 +1,24 @@
+use super::types::{validate_custom_provider_record, validate_ingested_model_profile};
 use super::*;
 use crate::storage::{
     atomic, ensure_dir_no_reparse, read, regular_exists_no_follow, verify_dir_no_reparse,
     verify_file_no_reparse,
 };
 use chrono::{DateTime, Utc};
-use fw_core::json::{Limits, parse_strict};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use fw_core::custom_providers_state::{
+    CustomProvidersDocument, parse_custom_providers_document,
+};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// Persisted on-disk document for `<state_dir>/custom-providers.json`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CustomProvidersDocument {
-    schema_version: u8,
-    providers: Vec<CustomProviderRecord>,
-}
-
-impl Default for CustomProvidersDocument {
-    fn default() -> Self {
-        Self {
-            schema_version: CUSTOM_PROVIDERS_SCHEMA_VERSION,
-            providers: Vec::new(),
-        }
+fn validate_document_daemon(doc: &CustomProvidersDocument) -> Result<(), ProviderIngestError> {
+    doc.validate()
+        .map_err(|_| ProviderIngestError::StoreUnavailable)?;
+    for record in &doc.providers {
+        validate_custom_provider_record(record)
+            .map_err(|_| ProviderIngestError::StoreUnavailable)?;
     }
-}
-
-impl CustomProvidersDocument {
-    fn validate(&self) -> Result<(), ProviderIngestError> {
-        if self.schema_version != CUSTOM_PROVIDERS_SCHEMA_VERSION {
-            return Err(ProviderIngestError::StoreUnavailable);
-        }
-        if self.providers.len() > MAX_CUSTOM_PROVIDERS {
-            return Err(ProviderIngestError::StoreUnavailable);
-        }
-        let mut seen = BTreeSet::new();
-        for record in &self.providers {
-            if !seen.insert(record.id.as_str()) {
-                return Err(ProviderIngestError::StoreUnavailable);
-            }
-            record
-                .validate()
-                .map_err(|_| ProviderIngestError::StoreUnavailable)?;
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Atomic, fail-closed store for `<state_dir>/custom-providers.json`.
@@ -89,21 +62,14 @@ impl CustomProviderStore {
         }
         let bytes = read(&path, MAX_CUSTOM_PROVIDERS_FILE_BYTES)
             .map_err(|_| ProviderIngestError::StoreUnavailable)?;
-        let limits = Limits {
-            max_bytes: MAX_CUSTOM_PROVIDERS_FILE_BYTES,
-            ..Limits::default()
-        };
-        let value =
-            parse_strict(&bytes, limits).map_err(|_| ProviderIngestError::StoreUnavailable)?;
-        reject_forbidden_secret_keys(&value).map_err(|_| ProviderIngestError::StoreUnavailable)?;
-        let doc: CustomProvidersDocument =
-            serde_json::from_value(value).map_err(|_| ProviderIngestError::StoreUnavailable)?;
-        doc.validate()?;
+        let doc = parse_custom_providers_document(&bytes)
+            .map_err(|_| ProviderIngestError::StoreUnavailable)?;
+        validate_document_daemon(&doc)?;
         Ok(doc)
     }
 
     fn save_unlocked(&self, doc: &CustomProvidersDocument) -> Result<(), ProviderIngestError> {
-        doc.validate()?;
+        validate_document_daemon(doc)?;
         ensure_dir_no_reparse(&self.state_dir)
             .map_err(|_| ProviderIngestError::StoreUnavailable)?;
         let path = self.path();
@@ -178,7 +144,7 @@ impl CustomProviderStore {
                 ));
             }
             for model in models {
-                model.validate()?;
+                validate_ingested_model_profile(model)?;
             }
         }
 
@@ -221,7 +187,7 @@ impl CustomProviderStore {
                 updated_at: now_str,
                 last_ingested_at: None,
             };
-            record.validate()?;
+            validate_custom_provider_record(&record)?;
             doc.providers.push(record.clone());
             doc.providers.sort_by(|a, b| a.id.cmp(&b.id));
             self.save_unlocked(&doc)?;
@@ -259,7 +225,7 @@ impl CustomProviderStore {
             ));
         }
         for p in &profiles {
-            p.validate()?;
+            validate_ingested_model_profile(p)?;
         }
         let now_str = now.to_rfc3339();
         let _guard = self
