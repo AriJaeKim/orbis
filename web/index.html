@@ -21699,7 +21699,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   "use strict";
 
   const PACE_MODES = window.ORBIS_PACING_MODES.filter((m) => m.wire !== "normal").map((m) => m.label);
-  const paceName = (pace) => pace === "Catch Up" || pace === "Catch-Up" ? "Catch-up" : pace === "Step Down" ? "Slow" : (pace || "Auto");
+  const paceName = (pace) => {
+    if (pace === "Catch Up" || pace === "Catch-Up") return "Catch-up";
+    return pace === "Step Down" ? "Slow" : (pace || "Auto");
+  };
 
   const BUILTIN_COMPOSER_PROVIDERS = [
     "Claude",
@@ -45122,7 +45125,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     },
     liveQuota: {
       title: "How to Use Providers",
-      body: "1) Press & hold any provider card to view live work, turn on Always Active (auto-picks a project), or launch a task. 2) Use each card's pace dropdown to control burn rate. 3) Tap Customize to reorder, toggle, or add providers. Missing readings always show Unknown — never guessed as 0%."
+      body: "1) Press & hold any provider card to view live work, " +
+        "turn on Always Active (auto-picks a project), or launch a task. " +
+        "2) Use each card's pace dropdown to control burn rate. " +
+        "3) Tap Customize to reorder, toggle, or add providers. " +
+        "Missing readings always show Unknown — never guessed as 0%."
     },
     liveConsole: {
       title: "Live Execution Console",
@@ -46956,7 +46963,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     function paintMode(id) {
       var c = cards[id];
       PACING_MODES.forEach(function (m) { c.modeBtns[m[0]].setAttribute("aria-pressed", state[id].mode === m[0] ? "true" : "false"); });
-      c.modeLabel.textContent = "Pace Mode" + (c.modeBtns[state[id].mode] ? "" : ": " + state[id].mode + " (not supported here)");
+      c.modeLabel.textContent = "Pace Mode" +
+        (c.modeBtns[state[id].mode] ? "" : ": " + state[id].mode + " (not supported here)");
     }
     function buildCard(id, label) {
       var st = state[id];
@@ -50365,9 +50373,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (typeof providerHelp === "function") group.previousElementSibling.append(providerHelp("Auto pacing", "pace" + index, auto));
     });
   }
-  const PACING_TO_DAEMON = Object.fromEntries(window.ORBIS_PACING_MODES.map((m) => [m.wire, m.wire === "auto" ? "normal" : m.wire]));
+  const PACING_TO_DAEMON = Object.fromEntries(
+    window.ORBIS_PACING_MODES.map((m) => [m.wire, m.wire === "auto" ? "normal" : m.wire]));
   const PACING_DEMO = "Demo only (not saved to daemon)";
-  const pacingFromDaemon = (raw) => { const mode = String(raw ?? "").trim().toLowerCase(); return !mode || mode === "normal" ? "auto" : mode; };
+  const pacingFromDaemon = (raw) => {
+    const mode = String(raw ?? "").trim().toLowerCase();
+    return !mode || mode === "normal" ? "auto" : mode;
+  };
   async function postPacing(id, value) {
     if (FWX_DEMO) return { ok: false, demo: true, msg: PACING_DEMO };
     try {
