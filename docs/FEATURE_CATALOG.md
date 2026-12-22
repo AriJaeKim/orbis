@@ -16,7 +16,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 62 |
 | Desktop views | 8 |
 | Desktop panels | 33 |
-| Test suites (files) | 466 |
+| Test suites (files) | 467 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -248,6 +248,8 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 
 **Process-tree cleanup** · Live & Wired. Delegates, custom scripts and preview browsers share [stop.rs](../rust/crates/fw-meters/src/process/stop.rs). On Unix, delegate cancel sends SIGTERM to the parent, waits up to 750 ms, then kills the process group. Windows has no graceful step and kills the Job Object at once. Timeouts, custom scripts and preview capture also kill at once on every platform. The kill then waits up to 800 ms and reports what is left. A delegate summary or script result names the count, or says the exit could not be verified. Preview capture writes the same note to the daemon log. On Unix, a process that starts its own session or group is not killed or counted.
 
+**Snapshots around compaction** · Live & Wired. `handoff_snapshot` writes a bounded, SHA-256-checked snapshot on `PreCompact` without a model call. Opt-in settings hold one proactive Claude Code compaction per session, ask for a clean finish at 80% of the clear threshold, and restore only changed items after compaction (at most 2,500 tokens). See [Snapshot around compaction](hooks.md).
+
 ### Test suites
 
 | Suite | Files | Discovery |
@@ -255,7 +257,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Python | 75 | `tests/test_*.py` |
 | Web | 133 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
-| Rust integration | 52 | `rust/crates/*/tests/*.rs` |
+| Rust integration | 53 | `rust/crates/*/tests/*.rs` |
 | Desktop | 192 | `desktop/src/**/*.test.*` |
 | Mobile | 5 | `mobile/tests/*.test.*` |
 | Android Java | 7 | `android/*/test/**/*Test.java` |

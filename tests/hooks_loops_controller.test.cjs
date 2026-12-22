@@ -125,6 +125,7 @@ test("resolveHookModes renders all 12 modes instead of the 3-guard filter", () =
     assert.equal(r.note, mod.CAPABILITY_NOTES[r.capability]);
   }
   assert.deepEqual(rows.filter(r => r.capability === mod.CAP_SELF_OPT_IN).map(r => r.key), ["handoff_snapshot", "lesson_prompt_inject"]);
+  assert.equal(rows.find(r => r.key === "handoff_snapshot").event, "Stop, PreCompact, PostToolUse, SessionStart");
   assert.equal(rows.filter(r => r.capability === mod.CAP_CLIENT_INSTALL).length, 5);
 });
 

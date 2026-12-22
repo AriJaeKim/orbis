@@ -1,4 +1,4 @@
-//! Read-only history for the two context guards. Never persist or echo rows.
+//! Read-only history for the context guards and lifecycle hooks. Never persist or echo rows.
 #![forbid(unsafe_code)]
 
 use crate::guards::parse;
@@ -17,6 +17,7 @@ pub(crate) struct History<'a> {
     session: &'a str,
     bytes: Vec<u8>,
     start: usize,
+    truncated: bool,
 }
 
 impl<'a> History<'a> {
@@ -33,7 +34,8 @@ impl<'a> History<'a> {
             .bounded_tail(path.file_name()?.to_str()?, TAIL_BYTES as usize)
             .ok()?;
         // If the tail begins mid-file, disregard its possibly partial first line.
-        let start = if size > bytes.len() as u64 {
+        let truncated = size > bytes.len() as u64;
+        let start = if truncated {
             bytes.iter().position(|b| *b == b'\n')? + 1
         } else {
             0
@@ -42,6 +44,7 @@ impl<'a> History<'a> {
             session,
             bytes,
             start,
+            truncated,
         })
     }
 
@@ -61,6 +64,218 @@ impl<'a> History<'a> {
             .filter(|row| row["sessionId"] == self.session && row["isSidechain"] != true)
             .take_while(|row| row["subtype"] != "compact_boundary")
             .filter(|row| row["message"]["model"] != SYNTHETIC_MODEL)
+    }
+
+    /// Context size after the newest response, or `None` when a compaction boundary, an
+    /// unreadable completed row, or a truncated response start comes first. Counts only the
+    /// active session's own rows.
+    pub(crate) fn context(&self) -> Option<ContextSample> {
+        let (mut unsent_bytes, mut after_error, mut partial_tail) = (0u64, false, false);
+        let mut lines = self.bytes[self.start..].rsplit(|b| *b == b'\n').enumerate();
+        let mut found: Option<(ContextSample, Option<String>)> = None;
+
+        for (index, line) in &mut lines {
+            if line.is_empty() {
+                continue;
+            }
+            let row = match parse(line) {
+                Ok(row) => row,
+                // An unterminated final segment that fails to parse may be a row mid-flush
+                // (e.g. a tool result or API error). Count its bytes and fail closed for
+                // headroom proof.
+                Err(_) if index == 0 => {
+                    partial_tail = true;
+                    unsent_bytes = unsent_bytes.saturating_add(line.len() as u64);
+                    continue;
+                }
+                Err(_) => return None,
+            };
+            match self.usage_row(&row) {
+                UsageRow::Usage {
+                    tokens,
+                    claude,
+                    id,
+                    model,
+                } => {
+                    let sample = ContextSample {
+                        tokens,
+                        unsent_bytes,
+                        claude,
+                        after_error,
+                        partial_tail,
+                        model,
+                    };
+                    if !claude {
+                        return Some(sample);
+                    }
+                    found = Some((sample, id));
+                    break;
+                }
+                UsageRow::Boundary => return None,
+                UsageRow::ApiError => after_error = true,
+                UsageRow::Other => {}
+            }
+            unsent_bytes = unsent_bytes
+                .saturating_add(line.len() as u64)
+                .saturating_add(u64::from(index > 0));
+        }
+
+        let (mut sample, target_id) = found?;
+        let target_id = target_id?;
+
+        // Claude Code can stream multiple assistant rows with the same `message.id` and
+        // interleave `user` tool_result rows between them. Scan backward to the first row
+        // with that `message.id` and add all non-matching/interleaved bytes in between to
+        // `unsent_bytes`. Fail closed if the tail buffer truncated before the response start.
+        let mut pending_bytes = 0u64;
+        let mut pending_error = false;
+        let mut found_start = false;
+        for (_, line) in lines {
+            if line.is_empty() {
+                continue;
+            }
+            let row = parse(line).ok()?;
+            if self.is_claude_message_id(&row, &target_id) {
+                sample.unsent_bytes = sample.unsent_bytes.saturating_add(pending_bytes);
+                sample.after_error |= pending_error;
+                pending_bytes = 0;
+                pending_error = false;
+                continue;
+            }
+            if self.is_prior_claude_response(&row, &target_id) {
+                found_start = true;
+                break;
+            }
+            match self.usage_row(&row) {
+                UsageRow::Boundary => {
+                    found_start = true;
+                    break;
+                }
+                UsageRow::ApiError => pending_error = true,
+                UsageRow::Usage { .. } | UsageRow::Other => {}
+            }
+            pending_bytes = pending_bytes
+                .saturating_add(line.len() as u64)
+                .saturating_add(1);
+        }
+        if self.truncated && !found_start {
+            return None;
+        }
+        Some(sample)
+    }
+
+    fn is_claude_session_assistant(&self, row: &Value) -> bool {
+        row["type"] == "assistant"
+            && row["sessionId"] == self.session
+            && row["isSidechain"] != true
+            && row["isApiErrorMessage"] != true
+            && row["message"]["model"] != SYNTHETIC_MODEL
+            && !has_error_field(row)
+    }
+
+    fn is_claude_message_id(&self, row: &Value, id: &str) -> bool {
+        self.is_claude_session_assistant(row) && label(&row["message"]["id"]) == Some(id)
+    }
+
+    fn is_prior_claude_response(&self, row: &Value, id: &str) -> bool {
+        self.is_claude_session_assistant(row)
+            && label(&row["message"]["id"]).is_some_and(|other| other != id)
+    }
+
+    fn usage_row(&self, row: &Value) -> UsageRow {
+        let payload = &row["payload"];
+        let has_error = has_error_field(row);
+        let other_session = row.get("sessionId").is_some_and(|s| s != self.session);
+        let (counts, usage, claude, id, model) = match row["type"].as_str().unwrap_or("") {
+            "error" => {
+                if other_session || row["isSidechain"] == true {
+                    return UsageRow::Other;
+                }
+                return UsageRow::ApiError;
+            }
+            "assistant" | "system" => {
+                let message = &row["message"];
+                if row["isSidechain"] == true {
+                    return UsageRow::Other;
+                }
+                if row["type"] == "system"
+                    && (row["subtype"] == "api_error" || has_error)
+                    && !other_session
+                {
+                    return UsageRow::ApiError;
+                }
+                if row["sessionId"] != self.session {
+                    return UsageRow::Other;
+                }
+                if row["subtype"] == "compact_boundary" {
+                    return UsageRow::Boundary;
+                }
+                if row["isApiErrorMessage"] == true
+                    || row["subtype"] == "api_error"
+                    || has_error
+                    || message["model"] == SYNTHETIC_MODEL
+                {
+                    return UsageRow::ApiError;
+                }
+                if row["type"] == "system" {
+                    return UsageRow::Other;
+                }
+                let reply = Reply::claude(message);
+                (
+                    &message["usage"],
+                    reply.map(|r| r.usage),
+                    true,
+                    reply.map(|r| r.id.to_owned()),
+                    reply.map(|r| r.model.to_owned()),
+                )
+            }
+            "session_meta" | "compacted" => return UsageRow::Boundary,
+            "event_msg" if payload["type"] == "context_compacted" => return UsageRow::Boundary,
+            "event_msg" if payload["type"] == "token_count" && !payload["info"].is_null() => {
+                let counts = &payload["info"]["last_token_usage"];
+                (counts, codex_usage(counts), false, None, None)
+            }
+            "token_usage_record" => {
+                let session = payload.get("session_id").filter(|v| !v.is_null());
+                if session.unwrap_or(&payload["thread_id"]) != self.session {
+                    return UsageRow::Boundary;
+                }
+                (
+                    &payload["usage"],
+                    codex_usage(&payload["usage"]),
+                    false,
+                    None,
+                    label(&payload["model"]).map(ToOwned::to_owned),
+                )
+            }
+            _ => {
+                if has_error && !other_session && row["isSidechain"] != true {
+                    return UsageRow::ApiError;
+                }
+                return UsageRow::Other;
+            }
+        };
+        let output_tokens = if claude {
+            let Some(out) = counts["output_tokens"].as_u64() else {
+                return UsageRow::Boundary;
+            };
+            out
+        } else {
+            counts["output_tokens"].as_u64().unwrap_or(0)
+        };
+        // Usage that cannot be read must not fall back to an older, smaller reading.
+        let Some(usage) = usage else {
+            return UsageRow::Boundary;
+        };
+        let Some(tokens) = usage.input_tokens.checked_add(output_tokens) else {
+            return UsageRow::Boundary;
+        };
+        UsageRow::Usage {
+            tokens,
+            claude,
+            id,
+            model,
+        }
     }
 
     pub(crate) fn cache_issue(&self) -> Option<CacheIssue> {
@@ -151,6 +366,40 @@ impl<'a> History<'a> {
         }
         latest.usage.issue_after(prior.usage)
     }
+}
+
+enum UsageRow {
+    Usage {
+        tokens: u64,
+        claude: bool,
+        id: Option<String>,
+        model: Option<String>,
+    },
+    Boundary,
+    ApiError,
+    Other,
+}
+
+/// Newest context measurement in a transcript.
+#[derive(Clone, Debug)]
+pub(crate) struct ContextSample {
+    /// Prompt tokens, including cache reads and writes, plus the response.
+    pub(crate) tokens: u64,
+    /// Transcript bytes written after or interleaved inside that response.
+    pub(crate) unsent_bytes: u64,
+    /// Measured from Claude Code rows.
+    pub(crate) claude: bool,
+    /// An API error followed the response.
+    pub(crate) after_error: bool,
+    /// The transcript ended with an unparseable/mid-flush partial line.
+    pub(crate) partial_tail: bool,
+    /// Model identifier from the sampled response, when present.
+    pub(crate) model: Option<String>,
+}
+
+fn has_error_field(row: &Value) -> bool {
+    row.get("error")
+        .is_some_and(|v| !v.is_null() && *v != Value::Bool(false))
 }
 
 #[derive(Clone, Copy, PartialEq)]

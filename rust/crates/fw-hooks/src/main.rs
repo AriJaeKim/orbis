@@ -15,6 +15,14 @@ fn write_stdout_safe(mut out: impl Write, bytes: &[u8]) {
     let _ = out.flush();
 }
 
+fn is_handoff_snapshot_invocation(args: &[std::ffi::OsString]) -> bool {
+    args.windows(2).any(|pair| {
+        pair[0] == OsStr::new("--module") && pair[1] == OsStr::new(handoff_snapshot::MODULE_NAME)
+    }) || args
+        .iter()
+        .any(|arg| arg == OsStr::new("--module=handoff_snapshot"))
+}
+
 fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.len() == 1 && args[0] == OsStr::new("--version") {
@@ -22,6 +30,7 @@ fn main() {
         write_stdout_safe(io::stdout().lock(), line.as_bytes());
         return;
     }
+    let is_handoff_snapshot = is_handoff_snapshot_invocation(&args);
     match parse_cli(args).map(|(_, mode)| mode) {
         Some(Mode::Guard(cli)) => {
             let output = guards::run(&cli);
@@ -74,7 +83,9 @@ fn main() {
                  fw-hook-shim --module lesson_prompt_inject [--config PATH] [--skill-dir DIR]\n  \
                  fw-hook-shim --module handoff_snapshot [--config PATH] [--skill-dir DIR]"
             );
-            std::process::exit(2);
+            // Claude Code treats exit 2 on PreCompact as a compaction block; never exit 2
+            // on CLI usage errors when invoked for handoff_snapshot.
+            std::process::exit(if is_handoff_snapshot { 1 } else { 2 });
         }
     }
 }
@@ -98,5 +109,22 @@ mod tests {
     #[test]
     fn write_stdout_safe_ignores_broken_pipe() {
         write_stdout_safe(BrokenPipeWriter, b"{}\n");
+    }
+
+    #[test]
+    fn handoff_snapshot_invocation_detection_matches_separate_and_equals_forms() {
+        let os = |items: &[&str]| items.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
+        assert!(is_handoff_snapshot_invocation(&os(&[
+            "--module",
+            "handoff_snapshot",
+            "--bogus"
+        ])));
+        assert!(is_handoff_snapshot_invocation(&os(&[
+            "--module=handoff_snapshot"
+        ])));
+        assert!(!is_handoff_snapshot_invocation(&os(&[
+            "--module",
+            "guard_commands"
+        ])));
     }
 }

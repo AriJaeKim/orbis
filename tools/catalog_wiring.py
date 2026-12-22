@@ -246,7 +246,8 @@ EVENTS = {
     "prompt_cache_guard": "PreToolUse UserPromptSubmit", "surgical_read_guard": "PreToolUse",
     "usage_hook": "UserPromptSubmit SessionStart PostToolUse", "usage_statusline": "statusLine",
     "dispatch_gate_hook": "PreToolUse", "auto_refill": "PreToolUse", "rag_inject": "UserPromptSubmit",
-    "lesson_prompt_inject": "UserPromptSubmit", "handoff_snapshot": "Stop UserPromptSubmit",
+    "lesson_prompt_inject": "UserPromptSubmit",
+    "handoff_snapshot": "Stop UserPromptSubmit PreCompact PostToolUse SessionStart",
 }
 
 

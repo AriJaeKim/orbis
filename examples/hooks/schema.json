@@ -1054,7 +1054,7 @@
         "handoff_snapshot": {
           "type": "object",
           "additionalProperties": false,
-          "description": "Zero-LLM Markdown handoff written atomically at an idle Stop. Claude Code adapter only; inert with codex_t3.",
+          "description": "Zero-LLM Markdown handoff written atomically at an idle Stop. The native shim also writes it on PreCompact and near the clear threshold.",
           "properties": {
             "enabled": {
               "type": "boolean",
@@ -1070,7 +1070,7 @@
               "type": "string",
               "maxLength": 4096,
               "default": "",
-              "description": "Private absolute directory for per-session turn-start stamps. Required when manual_handoff is replace_stale."
+              "description": "Private absolute directory for per-session turn-start stamps and lifecycle state. Required when manual_handoff is replace_stale or any of pre_compact_block_once, soft_stop_nudge, or delta_restore is true."
             },
             "max_bytes": {
               "type": "integer",
@@ -1118,6 +1118,54 @@
               "maximum": 20,
               "default": 8,
               "description": "Most active dispatch rows listed; the rest are counted in one more line."
+            },
+            "pre_compact": {
+              "type": "boolean",
+              "default": true,
+              "description": "Native shim. Write and verify a snapshot on PreCompact. A manual handoff kept by manual_handoff is not replaced."
+            },
+            "pre_compact_block_once": {
+              "type": "boolean",
+              "default": false,
+              "description": "Native shim, Claude Code only. Block one automatic compaction per session after the snapshot is saved. Needs state_root, a known context window and a transcript that proves headroom; otherwise compaction proceeds."
+            },
+            "context_window_tokens": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10000000,
+              "default": 0,
+              "description": "Native shim. Fallback context window for pre_compact_block_once when the event omits context_window.context_window_size. Zero means unknown. Values above 200000 are capped to 200000 for 200K models (including plain 4.6 IDs without [1m]) and whenever CLAUDE_CODE_DISABLE_1M_CONTEXT is enabled, allow up to 1000000 only for native 1M or [1m] models, and never authorize a block for unrecognized models."
+            },
+            "soft_stop_nudge": {
+              "type": "boolean",
+              "default": false,
+              "description": "Native shim. On PostToolUse near auto_clear.token_limit (or the thread's thread_token_limits entry), save a snapshot and ask the agent to finish its current step. Needs state_root."
+            },
+            "nudge_pct": {
+              "type": "integer",
+              "minimum": 50,
+              "maximum": 99,
+              "default": 80,
+              "description": "Percentage of the clear threshold at which soft_stop_nudge starts."
+            },
+            "nudge_cooldown_s": {
+              "type": "integer",
+              "minimum": 60,
+              "maximum": 86400,
+              "default": 600,
+              "description": "Seconds between nudges in one session. Falling below the threshold resets it."
+            },
+            "delta_restore": {
+              "type": "boolean",
+              "default": false,
+              "description": "Native shim. On SessionStart with source compact, add only the snapshot items that changed. Needs state_root."
+            },
+            "delta_max_tokens": {
+              "type": "integer",
+              "minimum": 512,
+              "maximum": 2500,
+              "default": 2500,
+              "description": "Budget for delta_restore, counted at one token per UTF-8 byte."
             }
           },
           "allOf": [
@@ -1156,6 +1204,84 @@
                 "required": [
                   "enabled",
                   "manual_handoff"
+                ]
+              },
+              "then": {
+                "required": [
+                  "state_root"
+                ],
+                "properties": {
+                  "state_root": {
+                    "minLength": 1
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  },
+                  "pre_compact_block_once": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "enabled",
+                  "pre_compact_block_once"
+                ]
+              },
+              "then": {
+                "required": [
+                  "state_root"
+                ],
+                "properties": {
+                  "state_root": {
+                    "minLength": 1
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  },
+                  "soft_stop_nudge": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "enabled",
+                  "soft_stop_nudge"
+                ]
+              },
+              "then": {
+                "required": [
+                  "state_root"
+                ],
+                "properties": {
+                  "state_root": {
+                    "minLength": 1
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  },
+                  "delta_restore": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "enabled",
+                  "delta_restore"
                 ]
               },
               "then": {

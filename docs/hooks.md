@@ -100,7 +100,24 @@ For noisy command output, run `fleet-watch compact-output --error-context 2 --ma
 | `dispatch_gate_hook`, `auto_refill` | `--skill-dir DIR` |
 | `rag_inject`, `lesson_prompt_inject`, `handoff_snapshot` | `--config PATH` or `--skill-dir DIR` |
 
-The [hook configuration schema](../examples/hooks/schema.json) also describes historical modules. The shim has no `auto_clear` or `auto_restore` command. Keep existing client reset and restore adapters until an equivalent is available. `handoff_snapshot` alone writes and verifies a bounded Markdown snapshot on idle `Stop`. Enable the top-level switch and `modules.handoff_snapshot.enabled`, and set `handoff_path` under an existing `roots.references` directory. With `--skill-dir`, the shim reads `hooks-config.json` there. The hook returns `{}` even for skips and failures, so its exit status cannot authorize a reset.
+The [hook configuration schema](../examples/hooks/schema.json) also describes historical modules. The shim has no `auto_clear` or `auto_restore` command. Keep existing client reset and restore adapters until an equivalent is available. `handoff_snapshot` alone writes and verifies a bounded Markdown snapshot on idle `Stop` and on `PreCompact`. Enable the top-level switch and `modules.handoff_snapshot.enabled`, and set `handoff_path` under an existing `roots.references` directory. With `--skill-dir`, the shim reads `hooks-config.json` there. Skips and failures return the event's normal no-op reply, so the exit status cannot authorize a reset.
+
+## Snapshot around compaction
+
+`handoff_snapshot` also handles three context events. Run `fleet-watch hooks install --client NAME --module handoff_snapshot` again to register them on an existing install. Claude Code and Codex dispatch all three. Antigravity has no `PreCompact` or `PostToolUse` registration, so it relies on idle `Stop`.
+
+| Event | Setting under `modules.handoff_snapshot` | Default | Effect |
+| --- | --- | --- | --- |
+| `PreCompact` | `pre_compact` | `true` | Writes the snapshot (4,096 bytes by default) and checks the stored file's SHA-256. |
+| `PreCompact` | `pre_compact_block_once` | `false` | Claude Code only. Exits 2 to hold one automatic compaction per session. |
+| `PostToolUse` | `soft_stop_nudge` | `false` | At `nudge_pct` (80) percent of the clear threshold, writes a snapshot and asks the agent to finish its current step. Repeats after `nudge_cooldown_s` (600). |
+| `SessionStart` with source `compact` | `delta_restore` | `false` | Adds only the Git, verification and dispatch items that changed since the snapshot. |
+
+The last three settings need `state_root`, which holds one small state file per session. The clear threshold is `modules.auto_clear.token_limit`, or the thread's entry in `thread_token_limits`. Token counts come from the event when the host supplies them, otherwise from the newest usage row in the session transcript.
+
+Claude Code also sends an `auto` trigger when it compacts to recover from a context-limit error, and blocking that fails the request. The hook therefore blocks only when the transcript proves headroom. The window comes from the event's `context_window.context_window_size` when supplied, otherwise from `context_window_tokens`. When falling back to `context_window_tokens` above 200,000, the hook checks the sampled transcript row's `message.model`: known 200K models (including plain `claude-opus-4-6` and `claude-sonnet-4-6` without `[1m]`) are capped to 200,000, native 1M models or explicit `[1m]` model IDs may use up to 1,000,000 unless `CLAUDE_CODE_DISABLE_1M_CONTEXT` is enabled (which caps every fallback window to 200,000), and unrecognized models never block. The last measured context (including `output_tokens`) plus everything written after or interleaved inside that response, counted at one token per byte, must fit in 90 percent of the window, with no later API error and no partial EOF line. In every other case compaction proceeds. `PreCompact` prints nothing on success because Claude Code would treat the output as instructions for the summary.
+
+The delta stays within `delta_max_tokens` (at most 2,500, counted at one token per byte) and is injected at most once per recorded snapshot digest. It is skipped when nothing changed, or when another session or a manual handoff has replaced the snapshot file. A manual handoff kept by `manual_handoff` is never overwritten, so no snapshot is written in that case.
 
 ## Managed thread context
 
