@@ -3,6 +3,9 @@
 use super::*;
 
 pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
+    if let Some(route) = crate::updater_restart_routes::RestartRoute::from_path(path) {
+        return Some(Resource::UpdaterRestart(route));
+    }
     if let Some(route) = DesktopRoute::resolve(path) {
         return Some(Resource::Desktop(route));
     }

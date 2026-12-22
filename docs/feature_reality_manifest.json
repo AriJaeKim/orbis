@@ -25,6 +25,11 @@
       "mount(\"modelDriftPanel\", async (content, run)",
       "/v1/models/drift"
     ],
+    "Restart Daemon": [
+      "restartPanel",
+      "mount(\"restartPanel\", async (content, run)",
+      "/v1/updater/restart-when-idle"
+    ],
     "PR Watch & CI Logs": [
       "prWatchPanel",
       "mount(\"prWatchPanel\", async (content, run)",

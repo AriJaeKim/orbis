@@ -73,7 +73,7 @@ pub fn batch_command_line(shim: &str, args: &[&str]) -> Result<String> {
 /// Construct a command for a resolved, trusted batch shim.
 #[cfg(windows)]
 pub(crate) fn batch_command(shim: &std::path::Path, args: &[&str]) -> Result<std::process::Command> {
-    use std::{os::windows::process::CommandExt, path::PathBuf, process::Command};
+    use std::{os::windows::process::CommandExt, process::Command};
 
     let shim = shim
         .to_str()
@@ -82,11 +82,7 @@ pub(crate) fn batch_command(shim: &std::path::Path, args: &[&str]) -> Result<std
             Error::new(ErrorKind::InvalidInput, "expected an absolute Unicode shim path")
         })?;
     let tail = batch_command_line(shim, args)?;
-    let system_root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .ok_or_else(|| Error::new(ErrorKind::NotFound, "Windows system directory unavailable"))?;
-    let mut command = Command::new(system_root.join("System32").join("cmd.exe"));
+    let mut command = Command::new(fw_core::windows_host::system_tool("cmd.exe")?);
     command.raw_arg(tail);
     Ok(command)
 }

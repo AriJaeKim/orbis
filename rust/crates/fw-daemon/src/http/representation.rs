@@ -275,6 +275,7 @@ pub(super) fn representation_for(
         | Resource::UpdaterCheck
         | Resource::UpdaterRemove
         | Resource::UpdaterRestore
+        | Resource::UpdaterRestart(_)
         | Resource::HookTimers
         | Resource::HookTimer(_)
         | Resource::HookTimerRun(_)

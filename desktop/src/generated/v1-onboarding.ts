@@ -286,5 +286,19 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
       return request("POST", V1_ROUTES.postTokenEfficiencyRollback); },
     async getTokenEfficiencyStatus<T>(request: Request<"GET", typeof V1_ROUTES.getTokenEfficiencyStatus, T>) {
       return request("GET", V1_ROUTES.getTokenEfficiencyStatus); },
+    async postUpdaterCheck<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterCheck, T>) {
+      return request("POST", V1_ROUTES.postUpdaterCheck); },
+    async postUpdaterRemove<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterRemove, T>) {
+      return request("POST", V1_ROUTES.postUpdaterRemove); },
+    async postUpdaterRestartCancel<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterRestartCancel, T>) {
+      return request("POST", V1_ROUTES.postUpdaterRestartCancel); },
+    async postUpdaterRestartForce<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterRestartForce, T>) {
+      return request("POST", V1_ROUTES.postUpdaterRestartForce); },
+    async postUpdaterRestartWhenIdle<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterRestartWhenIdle, T>) {
+      return request("POST", V1_ROUTES.postUpdaterRestartWhenIdle); },
+    async postUpdaterRestore<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterRestore, T>) {
+      return request("POST", V1_ROUTES.postUpdaterRestore); },
+    async getUpdaterStatus<T>(request: Request<"GET", typeof V1_ROUTES.getUpdaterStatus, T>) {
+      return request("GET", V1_ROUTES.getUpdaterStatus); },
   };
 }

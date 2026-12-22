@@ -115,8 +115,8 @@ def scheduler(daemon):
                 and ("schedule_access .service() .map(|service| "
                      "SchedulerWorker::spawn(Arc::clone(service)" in runtime
                      or "if let Some(service) = schedule_access.service() { "
-                        "Some(SchedulerWorker::spawn( Arc::clone(service)," in runtime)
-                and has(fn(worker, "spawn"), "let worker_service = Arc::clone(&service)", "worker_service.tick("))
+                        "Some(SchedulerWorker::spawn_gated( Arc::clone(service)," in runtime)
+                and has(fn(worker, "spawn_gated"), "let worker_service = Arc::clone(&service)", "worker_service.tick("))
     due, tick = fn(service, "collect_due_catalog_loops"), fn(service, "tick")
     prompt = (has(due, "due.push(DueScheduleRun {", "let mut loop_prompt = entry .prompt",
                  "loop_prompt_header(&entry.name, &entry.id), loop_prompt,", "loop_dispatch_prompt(&entry)")

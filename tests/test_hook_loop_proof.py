@@ -137,7 +137,7 @@ class HookLoopProofTests(unittest.TestCase):
             ("web", "category: toDaemonScheduleCategory(opts.category)", "custom loop creation"),
             (runtime, ".with_schedules(schedule_access.clone())", "scheduler attachment"),
             ("http/server", "self.modular_choices = Some(ModularChoicesStore::new(&daemon_dir))", "scheduler attachment"),
-            (runtime, "SchedulerWorker::spawn(", "scheduler attachment"),
+            (runtime, "SchedulerWorker::spawn_gated(", "scheduler attachment"),
             ("schedules/service/worker", ".with_modular_choices(", "scheduler attachment"),
             ("schedules/service/worker", "worker_service.tick(", "scheduler attachment"),
             (service, "            dispatcher,", "scheduler attachment"),

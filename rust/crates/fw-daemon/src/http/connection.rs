@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod admission;
+
 impl LoopbackServer {
     pub(super) fn serve_request(
         &self,
@@ -13,7 +15,7 @@ impl LoopbackServer {
         verifier: Option<Arc<dyn VerifyBackend>>,
     ) {
         let dispatch_pool::Request {
-            mut stream, peer, secure, mut raw, conn_slot,
+            mut stream, peer, secure, mut raw, mut conn_slot,
         } = request;
         let root = self.rw_options.as_ref().map(|rw| rw.daemon_dir.as_path())
             .or(self.web_host.core_dir.as_deref());
@@ -269,6 +271,13 @@ impl LoopbackServer {
         {
             head.tls_group = stream.group;
             head.secure_cookie |= secure;
+            match self.admit(&res, &head) {
+                Ok(permit) => conn_slot.1 = permit,
+                Err(response) => {
+                    write_response(&mut stream, response);
+                    return;
+                }
+            }
             if let Some(action) = res.local_llm_action() {
                 let unavailable = |code| {
                     let mut response = error(503, code);

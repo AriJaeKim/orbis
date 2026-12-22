@@ -14669,6 +14669,54 @@
         "x-audience": "Operator"
       }
     },
+    "/v1/updater/restart-cancel": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Cancel a pending daemon restart",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/updater/restart-force": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Restart the daemon without waiting for running work",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/updater/restart-when-idle": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Restart the daemon after running work finishes",
+        "x-audience": "Operator"
+      }
+    },
     "/v1/updater/restore": {
       "post": {
         "responses": {

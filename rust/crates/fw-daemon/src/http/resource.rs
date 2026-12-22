@@ -217,6 +217,7 @@ pub(super) enum Resource<'a> {
     UpdaterCheck,
     UpdaterRemove,
     UpdaterRestore,
+    UpdaterRestart(crate::updater_restart_routes::RestartRoute),
     DispatchLedger,
     SecretsRequest,
     SecretsPending,

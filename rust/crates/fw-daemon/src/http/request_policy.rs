@@ -165,6 +165,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::UpdaterCheck
         | Resource::UpdaterRemove
         | Resource::UpdaterRestore
+        | Resource::UpdaterRestart(_)
         | Resource::CoachLessonsPropose
         | Resource::CoachTick
         | Resource::CoachLessonsVerify
@@ -251,9 +252,10 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         | Resource::ColabSettings => {
             MAX_COLAB_BODY_BYTES
         }
-        Resource::UpdaterCheck | Resource::UpdaterRemove | Resource::UpdaterRestore => {
-            MAX_UPDATER_BODY_BYTES
-        }
+        Resource::UpdaterCheck
+        | Resource::UpdaterRemove
+        | Resource::UpdaterRestore
+        | Resource::UpdaterRestart(_) => MAX_UPDATER_BODY_BYTES,
         Resource::CoachLessonsPropose | Resource::CoachLessonsVerify => MAX_COACH_WRITE_BODY_BYTES,
         Resource::SecretsRequest => MAX_SECRET_REQUEST_BODY_BYTES,
         Resource::SecretsSubmit(_) => MAX_SECRET_SUBMIT_BODY_BYTES,

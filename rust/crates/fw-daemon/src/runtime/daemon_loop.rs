@@ -1,8 +1,10 @@
 use super::{
     LicenseConfig, Options, RunOutcome, WORKTREES_CONFIG_KEY,
+    admission::WorkKind,
     paths::{default_runtime_fw_dir, default_skills_dirs, detect_local_rag_index},
     phone_pwa::PhonePwaWorker,
     resolve_skill_dir_for_state_dir,
+    shutdown,
     signals::stop_check_due,
     status::{empty_status, schedule_cloud_snapshot},
 };
@@ -421,15 +423,22 @@ where
     refill.queue.root = Some(fw_dir.clone());
     refill.pr_snapshot = Some(pr_snapshot);
     refill.telemetry = http.as_ref().and_then(|server| server.resource_telemetry());
-    let mut phone_pwa_worker = phone_pwa.map(PhonePwaWorker::spawn).transpose()?;
-    let mut hook_timer_worker = hook_timer_access
+    let restart = http.as_ref().and_then(|server| server.restart_control()).unwrap_or_default();
+    restart.arm(shutdown::restart_plan(options));
+    let gate = restart.gate();
+    let phone_pwa_worker = phone_pwa.map(PhonePwaWorker::spawn).transpose()?;
+    let hook_timer_worker = hook_timer_access
         .service()
         .filter(|_| !options.shared_state)
         .map(|service| {
-            HookTimerWorker::spawn(Arc::clone(service), options.hook_timers.tick_interval)
+            HookTimerWorker::spawn_gated(
+                Arc::clone(service),
+                options.hook_timers.tick_interval,
+                gate.clone(),
+            )
         })
         .transpose()?;
-    let mut rag_auto_sync_worker = rag_auto_sync_plan
+    let rag_auto_sync_worker = rag_auto_sync_plan
         .filter(|_| !options.shared_state)
         .map(|(state, path)| {
             crate::rag_indexer::AutoSyncWorker::spawn(
@@ -441,17 +450,18 @@ where
             )
         })
         .transpose()?;
-    let mut fr_worker = fr_dispatcher
+    let fr_worker = fr_dispatcher
         .as_ref()
         .filter(|_| !options.shared_state)
         .map(|dispatcher| {
-            FeatureRequestDispatcherWorker::spawn(
+            FeatureRequestDispatcherWorker::spawn_gated(
                 Arc::clone(dispatcher),
                 DEFAULT_FR_DISPATCH_INTERVAL,
+                gate.clone(),
             )
         })
         .transpose()?;
-    let mut colab_keepwarm = if !options.shared_state && options.colab_keepwarm.enabled {
+    let colab_keepwarm = if !options.shared_state && options.colab_keepwarm.enabled {
         http.as_ref()
             .and_then(|server| server.colab_controller().cloned())
             .map(|controller| {
@@ -496,6 +506,7 @@ where
         let mut sessions =
             SessionService::for_daemon(store, runner, options.shared_state, delivered);
         sessions.project_rules = Some(rules);
+        sessions.admission = gate.clone();
         sessions.loopback_executor = shared_harness;
         sessions.delegate_logs_enabled = options.delegate_logs_enabled;
         sessions.verify_endpoint_enabled = options.verify_endpoint_enabled;
@@ -547,13 +558,14 @@ where
     } else {
         None
     };
-    let mut scheduler = if let Some(service) = schedule_access.service() {
-        Some(SchedulerWorker::spawn(
+    let scheduler = if let Some(service) = schedule_access.service() {
+        Some(SchedulerWorker::spawn_gated(
             Arc::clone(service),
             options.schedules.tick_interval,
+            gate.clone(),
         )?)
     } else if let Some(service) = schedule_access.manual_run_service() {
-        Some(SchedulerWorker::spawn_manual(Arc::clone(service))?)
+        Some(SchedulerWorker::spawn_manual_gated(Arc::clone(service), gate.clone())?)
     } else {
         None
     };
@@ -606,8 +618,16 @@ where
     };
     let coach_worker = coach
         .filter(|_| !stop.load(Ordering::Acquire))
-        .map(|runner| runner.spawn())
+        .map(|runner| runner.spawn(gate.clone()))
         .transpose()?;
+    let workers = shutdown::Workers {
+        colab_keepwarm,
+        rag_auto_sync: rag_auto_sync_worker,
+        feature_requests: fr_worker,
+        hook_timers: hook_timer_worker,
+        scheduler,
+        phone_pwa: phone_pwa_worker,
+    };
     let mut poll = start_poll();
     let mut telemetry = crate::telemetry_sqlite::Store::from_env(dir);
     if !options.shared_state && !slot_refill_publisher::live::enabled(dir) {
@@ -621,8 +641,15 @@ where
     let db_maintenance = crate::db_maintenance::DbMaintenanceTicker::new(dir.to_path_buf());
     let mut status_observed_at = None;
     let mut stop_check = Instant::now();
+    let mut restarting = false;
     while !stop.load(Ordering::Relaxed) {
         if stop_check_due(&mut stop_check, Instant::now()) && regular_exists_no_follow(&stopped)? {
+            break;
+        }
+        restarting = restart.poll(dir, || {
+            shutdown::census(&restart, http.as_ref(), sessions.as_ref(), journal.as_ref())
+        });
+        if restarting {
             break;
         }
         if !options.shared_state && Instant::now() >= next_lease_poll {
@@ -692,6 +719,7 @@ where
                 if !options.shared_state
                     && options.usage_limit_recovery
                     && let Some(sessions) = &sessions
+                    && let Ok(_permit) = gate.try_enter(WorkKind::Prompt)
                 {
                     server.tick_usage_limit_recovery(
                         &Snapshot {
@@ -708,7 +736,8 @@ where
         }
         // Only the primary dispatches. Re-read settings even when disabled at startup.
         if !options.shared_state && Instant::now() >= next_refill {
-            if let Err(e) = slot_refill_publisher::live::tick(
+            if let Ok(_permit) = gate.try_enter(WorkKind::Refill)
+                && let Err(e) = slot_refill_publisher::live::tick(
                 &mut refill,
                 &status,
                 status_observed_at,
@@ -728,7 +757,7 @@ where
             next_cancel_poll = Instant::now() + CANCEL_INTENT_POLL_INTERVAL;
         }
         api.serve_one(&status)?;
-        if !options.shared_state {
+        if !options.shared_state && let Ok(_permit) = gate.try_enter(WorkKind::Watch) {
             db_maintenance.spawn_tick_if_due();
             if let Some(watcher) = sessions.as_ref().and_then(|svc| svc.pr_watcher()) {
                 watcher.spawn_tick_if_due(crate::pr_watch::DEFAULT_TICK_INTERVAL);
@@ -752,38 +781,16 @@ where
             Duration::from_millis(20).min(next.saturating_duration_since(Instant::now())),
         );
     }
-    // Overlap the one-second peer RPC with worker shutdown.
-    const HANDOFF_BUDGET: Duration = Duration::from_millis(1500);
     let handoff = failover
         .as_ref()
         .filter(|_| !options.shared_state)
-        .and_then(|b| b.drain_lease())
-        .map(|done| (done, Instant::now() + HANDOFF_BUDGET));
-    if let Some(server) = &http {
-        server.announce_shutdown();
-    }
-    drop(coach_worker);
-    drop(dispatch);
-    if let Some(worker) = colab_keepwarm.as_mut() {
-        worker.shutdown();
-    }
-    if let Some(worker) = rag_auto_sync_worker.as_mut() {
-        worker.shutdown();
-    }
-    if let Some(worker) = fr_worker.as_mut() {
-        worker.shutdown();
-    }
-    if let Some(worker) = hook_timer_worker.as_mut() {
-        worker.shutdown();
-    }
-    if let Some(worker) = scheduler.as_mut() {
-        worker.shutdown();
-    }
-    if let Some(worker) = phone_pwa_worker.as_mut() {
-        worker.shutdown();
-    }
-    if let Some((done, deadline)) = handoff {
-        let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-    }
-    Ok(RunOutcome::Finished)
+        .and_then(|b| b.drain_lease());
+    Ok(shutdown::finish(
+        dir,
+        restarting,
+        handoff,
+        http.as_ref(),
+        (coach_worker, dispatch),
+        workers,
+    ))
 }

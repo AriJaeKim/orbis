@@ -128,7 +128,7 @@ def evidence(settings, tools):
     peer_status = wiring_status((
         ("web/index.html", "/assets/peer_nodes.js"),
         ("web/assets/peer_failover.js", "await healthy(target)"),
-        ("rust/crates/fw-daemon/src/runtime/daemon_loop.rs", "server.announce_shutdown()"),
+        ("rust/crates/fw-daemon/src/runtime/shutdown.rs", "server.announce_shutdown()"),
         ("rust/crates/fw-daemon/src/runtime/daemon_loop.rs", "b.drain_lease()"),
         ("rust/crates/fw-daemon/src/schedule_output.rs", 'reserve_launch("schedules"'),
         ("rust/crates/fw-daemon/src/backlog/slot_refill_dispatch.rs", 'reserve_launch("backlog"'),
@@ -208,6 +208,7 @@ def evidence(settings, tools):
         "The first poll records existing posts. New alerts wait in the saved configuration until the target thread’s inbox "
         "accepts the batch. Restarting retries the same batch without fetching those posts again."
     )
+    details[PLATFORM].append(catalog_notes.restart_when_idle(wiring_status))
     classification_status = wiring_status((
         (f"{daemon}/auto_policy.rs", "store.classify_with_backend(&req)"),
         (f"{daemon}/auto_policy.rs", "policy.classify_for_auto(Some(self)"),

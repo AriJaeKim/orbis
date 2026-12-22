@@ -510,8 +510,13 @@ pub(super) fn respond_preflighted(
     if res == Resource::ColabSettings {
         return respond_colab_settings(head, colab);
     }
+    let restart = rw.map(|rw| (rw.restart.as_ref(), rw.daemon_dir.as_path()));
     if res == Resource::UpdaterStatus {
-        return respond_updater(UpdaterRoute::Status, head, repo_updater, schedules, now);
+        let status = respond_updater(UpdaterRoute::Status, head, repo_updater, schedules, now);
+        return crate::updater_restart_routes::with_restart(status, restart);
+    }
+    if let Resource::UpdaterRestart(route) = res {
+        return crate::updater_restart_routes::respond(route, head, restart);
     }
     if res == Resource::UpdaterCheck {
         return respond_updater(UpdaterRoute::Check, head, repo_updater, schedules, now);

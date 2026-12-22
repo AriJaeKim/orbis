@@ -273,6 +273,7 @@ fn hardware_probe_backend_projects_explicit_metrics_and_null_when_unavailable() 
     let token = BearerToken::new(TOKEN).unwrap();
     let stub = StubHardwareProber {
         report: HardwareReport {
+            gpu: Default::default(),
             ram: HardwareRamReport {
                 used_gb: Some(24.5),
                 avail_gb: Some(39.5),

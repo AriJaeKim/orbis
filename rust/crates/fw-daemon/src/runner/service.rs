@@ -195,6 +195,8 @@ pub struct SessionService {
     pub(crate) pr_watch_config: Option<PathBuf>,
     pub(crate) pr_watch_enabled: std::sync::atomic::AtomicBool,
     policy_host_home: Option<PathBuf>,
+    /// Open unless the daemon loop shares its restart gate.
+    pub(crate) admission: crate::runtime::admission::AdmissionGate,
 }
 
 impl SessionService {
@@ -254,6 +256,7 @@ impl SessionService {
             pr_watch_config: None,
             pr_watch_enabled: Default::default(),
             policy_host_home: None,
+            admission: Default::default(),
         };
         let sink = service.coordinated_sink();
         service.retry.start(requests, sink);
@@ -587,6 +590,16 @@ impl SessionService {
     /// Each live native delegate consumes one heavy job slot.
     pub(crate) fn active_delegate_count(&self) -> Option<usize> {
         self.runner.as_ref()?.active_delegate_count()
+    }
+
+    /// Running delegates for the restart census; `None` when the runner cannot tell.
+    pub(crate) fn drain_delegate_count(&self) -> Option<usize> {
+        let Some(runner) = &self.runner else {
+            return Some(0);
+        };
+        // A checkpoint handover has no live child between the two runs.
+        let handover = usize::from(self.checkpoints.has_active_handover());
+        Some(runner.active_delegate_count()?.max(handover))
     }
 
     pub(crate) fn set_relaunch_context(

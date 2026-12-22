@@ -688,7 +688,7 @@ impl Drop for WinJob {
 fn taskkill_tree(pid: u32, drain_deadline: Instant) {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-    let Ok(mut tk) = Command::new("taskkill")
+    let Ok(mut tk) = Command::new(fw_core::windows_host::system_tool("taskkill.exe").unwrap_or_default())
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

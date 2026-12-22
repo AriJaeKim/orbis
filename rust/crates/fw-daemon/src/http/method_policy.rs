@@ -168,6 +168,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::UpdaterCheck
         | Resource::UpdaterRemove
         | Resource::UpdaterRestore
+        | Resource::UpdaterRestart(_)
         | Resource::CoachLessonsPropose
         | Resource::CoachTick
         | Resource::CoachLessonsVerify

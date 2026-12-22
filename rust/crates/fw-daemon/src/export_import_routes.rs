@@ -851,6 +851,7 @@ pub(crate) fn respond_diagnostics_export(
                 "family": std::env::consts::FAMILY,
                 "os": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
+                "architecture": fw_core::windows_host::architecture(),
             },
         }),
         &skill_native,

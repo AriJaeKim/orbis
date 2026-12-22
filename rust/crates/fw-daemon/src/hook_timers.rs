@@ -116,7 +116,6 @@ const HOOK_TIMER_ID_PREFIX: &str = "ht-";
 const HOOK_TIMER_ID_BYTES: usize = 8;
 const HOOK_TIMER_ID_MAX_ATTEMPTS: usize = 16;
 const HOOK_TIMER_RUN_ID_PREFIX: &str = "htr-";
-const HOOK_TIMER_THREAD_NAME: &str = "fw-hook-timers";
 const HOOK_TIMER_POLL_INTERVAL_MS: u64 = 10;
 const HOOK_TIMER_READ_CHUNK_BYTES: usize = 4 * 1024;
 const HOOK_TIMER_LOCK_WAIT: Duration = Duration::from_secs(2);
@@ -1815,52 +1814,8 @@ impl HookTimerAccess {
     }
 }
 
-/// Background worker thread that ticks [`HookTimerService`] on an interval and
-/// wakes immediately when a manual run is queued.
-pub struct HookTimerWorker {
-    service: Arc<HookTimerService>,
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-impl HookTimerWorker {
-    pub fn spawn(service: Arc<HookTimerService>, interval: Duration) -> io::Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop);
-        let worker_service = Arc::clone(&service);
-        let handle = thread::Builder::new()
-            .name(HOOK_TIMER_THREAD_NAME.into())
-            .spawn(move || {
-                while !worker_stop.load(Ordering::Relaxed) {
-                    let report =
-                        worker_service.tick_with_stop(Utc::now().timestamp_millis(), Some(&worker_stop));
-                    if let Some(err) = &report.store_error {
-                        eprintln!("fw-daemon: hook timer tick store error: {err}");
-                    }
-                    worker_service.wait_for_work(interval, &worker_stop);
-                }
-            })?;
-        Ok(Self {
-            service,
-            stop,
-            handle: Some(handle),
-        })
-    }
-
-    pub fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.service.wake_waiter();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for HookTimerWorker {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
+mod worker;
+pub use worker::HookTimerWorker;
 
 #[cfg(test)]
 mod tests {

@@ -252,3 +252,23 @@ def knowledge_notes(root, wiring_status):
         )
     notes.append(context_precedence(wiring_status))
     return notes
+
+
+def restart_when_idle(wiring_status):
+    daemon = "rust/crates/fw-daemon/src"
+    status = wiring_status((
+        ("web/index.html", "/assets/restart_panel.js"),
+        ("web/assets/restart_panel.js", "postUpdaterRestartWhenIdle"),
+        ("web/assets/restart_panel.js", "postUpdaterRestartCancel"),
+        ("web/assets/restart_panel.js", "postUpdaterRestartForce"),
+        (f"{daemon}/http/preflighted_dispatch.rs", "updater_restart_routes::"),
+        (f"{daemon}/runtime/daemon_loop.rs", "restart.poll("),
+        (f"{daemon}/runtime/daemon_loop.rs", "shutdown::finish("),
+        (f"{daemon}/main.rs", "--restart-when-idle"),
+    ))
+    return (
+        f"**Restart when idle** · {status}. Use Settings > Restart Daemon or `fw-daemon --restart-when-idle "
+        "[--deadline-s N]`. The daemon refuses new work with 503 `daemon_draining`, waits for running work, then "
+        "restarts. At the deadline (120 seconds by default) it accepts work again unless the request chose to restart. "
+        "`GET /v1/updater/status` reports what is still running and the result of the last restart."
+    )

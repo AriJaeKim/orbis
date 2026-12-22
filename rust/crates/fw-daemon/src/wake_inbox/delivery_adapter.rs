@@ -3,6 +3,7 @@ use super::{MessageEnvelope, MessageState, MessageUrgency, WakeInbox, mailbox};
 use crate::{
     live_routes::LiveServices,
     runner::SessionService,
+    runtime::admission::WorkKind,
     t3_chat,
     threads::{ThreadKey, ThreadStore},
     web_host_routes::WebHostConfig,
@@ -63,6 +64,7 @@ pub(crate) fn dispatch(svc: &SessionService, live: Option<&LiveServices>) {
     let profiles = svc.thread_store();
     let weak = Arc::downgrade(&inbox);
     let live = live.clone();
+    let gate = svc.admission.clone();
     if std::thread::Builder::new()
         .name("mailbox-t3".into())
         .spawn(move || {
@@ -70,6 +72,10 @@ pub(crate) fn dispatch(svc: &SessionService, live: Option<&LiveServices>) {
             loop {
                 let Some(inbox) = weak.upgrade() else { break };
                 for msg in inbox.pending_t3_deliveries(after) {
+                    // A refused message stays pending and is retried on the next pass.
+                    let Ok(_permit) = gate.try_enter(WorkKind::Mailbox) else {
+                        break;
+                    };
                     after = msg.seq;
                     attempt(&inbox, &profiles, &live, &msg, t3_chat::mailbox_send);
                 }

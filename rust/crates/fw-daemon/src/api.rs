@@ -344,6 +344,17 @@ fn exchange(dir: &Path, extra: serde_json::Map<String, Value>) -> io::Result<(En
     Ok((ep, response))
 }
 
+/// HTTP port and bearer token of the live daemon. The instance check comes first, so a
+/// stale record never sends the token to another process that reused the port.
+pub(crate) fn http_endpoint(dir: &Path) -> io::Result<(u16, String)> {
+    let (ep, mut response) = exchange(dir, serde_json::Map::new())?;
+    verify_heartbeat(&ep, &mut response)?;
+    let port = ep.http_port.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::Unsupported, "the daemon HTTP API is disabled")
+    })?;
+    Ok((port, ep.token))
+}
+
 fn verify_heartbeat(ep: &Endpoint, response: &mut Value) -> io::Result<Value> {
     if response["instance"].as_str() != Some(&ep.instance) {
         return Err(invalid("wrong daemon instance"));
