@@ -259,13 +259,16 @@ def evidence(settings, tools):
         "Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. Never hold (auto) (`never_hold_auto`) "
         "runs one worker over pace or near a host limit, several during burn or under pace. All skip meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. "
         "Select Auto to return to automatic pacing.",
-        "**Shared skills (Live & Wired).** Fleet > Skills manages sharing via /v1/skills. Claude skips skills with ML markers in any staged file.",
+        "**Shared skills (Live & Wired).** Fleet > Skills manages sharing via /v1/skills. "
+        "When `claude_ml_context_isolation` is enabled, Claude skips skills with ML markers in any staged file.",
         "**Model discovery (Live & Wired).** Web and Desktop use the provider catalog. "
         "Reported capabilities and successful prompt or delegate completions confirm provider-specific models. "
         "Only measured samples contribute to performance profiles. A name alone stays pending. "
         "Lightweight Antigravity tasks use Helium. Explicit Hydrogen and Fable pins remain available.",
         "**Worker routing (Live & Wired).** Workers stop at 85% session or weekly usage. "
-        "Blind reviews require `author_provider` and `reviewer_family`. ML work is restricted to Astra 6.3 and Neon. "
+        "Blind reviews require `author_provider` and `reviewer_family`. "
+        "When `claude_ml_context_isolation` is enabled, routing excludes Claude from ML context. "
+        "Eligible models for ML work include Astra 6.3, Neon and Gemini Helium (`gemini-helium`). "
         "Auto delegates check ranked alternatives before launch. The `routing` receipt records the selected "
         "provider, model, effort, node, mode, reason and failed candidates.",
         "**Auto classification (Live & Wired).** `POST /v1/auto/classify`, "
