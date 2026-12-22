@@ -138,6 +138,9 @@ impl CoordinatedSink {
                 }
                 store.acknowledge_delivery(&run)
             });
+        if saved.is_ok() && run.state != DelegateState::Continued {
+            checkpoint::prune_checkpoint_files(&store, &run.id);
+        }
         Ok(match saved {
             Ok(()) => Delivery::Saved,
             Err(e) => Delivery::Pending(e),
@@ -154,6 +157,7 @@ pub(super) fn from_run(run: &DelegateRun) -> CompletionEvent {
         state: run.state,
         summary: run.summary.clone(),
         emitted_at: run.updated_at.clone(),
+        survivors: None,
     }
 }
 
@@ -193,9 +197,14 @@ impl CoordinatedSink {
                 failure = Some(e);
             }
         }
-        store.pending_completions(|run| {
-            let Some(run) = self.recoverable(run) else { return };
-            if let Err(e) = self.attempt(from_run(&run), None) {
+        store.pending_completions(|run| match self.recoverable(run) {
+            Ok(Some(run)) => {
+                if let Err(e) = self.attempt(from_run(&run), None) {
+                    failure = Some(e);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
                 failure = Some(e);
             }
         })?;

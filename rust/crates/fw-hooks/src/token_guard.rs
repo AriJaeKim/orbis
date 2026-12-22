@@ -52,58 +52,145 @@ impl<'a> History<'a> {
         })
     }
 
-    /// The transcript's opening rows, oldest first. A long session's first prompt lies
-    /// outside the tail, so it needs its own bounded read.
-    pub(crate) fn head_records(&self) -> impl Iterator<Item = Value> {
-        let read = || {
-            let dir = VerifiedDir::strict(self.path.parent()?).ok()?;
-            dir.bounded_head(self.path.file_name()?.to_str()?, HEAD_BYTES).ok()
-        };
-        let mut head = read().unwrap_or_default();
-        // Drop a row cut by the limit, or still being written.
-        head.truncate(head.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1));
-        let rows: Vec<Value> = head
-            .split(|b| *b == b'\n')
-            .filter_map(|line| parse(line).ok())
-            .collect();
-        rows.into_iter()
-    }
-
-    /// Every readable row in the tail, newest first.
-    pub(crate) fn all_records(&self) -> impl Iterator<Item = Value> + '_ {
-        self.bytes[self.start..]
-            .rsplit(|b| *b == b'\n')
-            .skip(1)
-            .filter_map(|line| parse(line).ok())
-    }
-
-    /// Input tokens of the newest model request: how full the context is right now.
-    /// Unknown right after a compaction, until the next request reports usage.
-    pub(crate) fn context_tokens(&self) -> Option<u64> {
-        for row in self.all_records() {
-            let payload = &row["payload"];
-            match row["type"].as_str() {
-                Some("assistant") if row["isSidechain"] != true => {
-                    if row["message"]["model"] != SYNTHETIC_MODEL {
-                        return Some(Reply::claude(&row["message"])?.usage.input_tokens);
-                    }
+    /// The active session's opening rows, oldest first. Fails closed (`None`) on
+    /// unreadable head, corrupt JSONL lines, or foreign `session_meta`.
+    pub(crate) fn session_head_records(&self) -> Option<Vec<Value>> {
+        let dir = VerifiedDir::strict(self.path.parent()?).ok()?;
+        let mut head = dir
+            .bounded_head(self.path.file_name()?.to_str()?, HEAD_BYTES)
+            .ok()?;
+        // Drop only a trailing row cut by the byte cap.
+        if head.len() == HEAD_BYTES {
+            head.truncate(head.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1));
+        }
+        let mut rows = Vec::new();
+        let mut active_meta: Option<String> = None;
+        for line in head.split(|b| *b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let row = parse(line).ok()?;
+            if row["type"] == "session_meta" {
+                active_meta = Self::session_meta_id(&row).map(str::to_owned);
+                if active_meta.as_deref() == Some(self.session) {
+                    rows.clear();
                 }
-                Some("system") if row["subtype"] == "compact_boundary" => return None,
-                Some("compacted") => return None,
-                Some("event_msg") if payload["type"] == "context_compacted" => return None,
-                Some("event_msg") if payload["type"] == "token_count" => {
-                    let last = &payload["info"]["last_token_usage"];
-                    if !last.is_null() {
-                        return Some(codex_usage(last)?.input_tokens);
-                    }
-                }
-                Some("token_usage_record") => {
-                    return Some(codex_usage(&payload["usage"])?.input_tokens);
-                }
-                _ => {}
+                continue;
+            }
+            if active_meta.as_deref().is_some_and(|id| id != self.session) {
+                continue;
+            }
+            if row["isSidechain"] == true || Self::is_error_row(&row) {
+                continue;
+            }
+            if self.row_session_matches(&row) {
+                rows.push(row);
             }
         }
-        None
+        Some(rows)
+    }
+
+    /// The active session's tail rows, newest first, stopping at `session_meta`.
+    /// Fails closed (`None`) on corrupt lines or a foreign `session_meta`.
+    pub(crate) fn session_tail_records(&self) -> Option<Vec<Value>> {
+        let mut rows = Vec::new();
+        for (index, line) in self.bytes[self.start..].rsplit(|b| *b == b'\n').enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let row = match parse(line) {
+                Ok(row) => row,
+                Err(_) if index == 0 => return None,
+                Err(_) => return None,
+            };
+            if row["type"] == "session_meta" {
+                if Self::session_meta_id(&row).is_some_and(|id| id != self.session) {
+                    return None;
+                }
+                break;
+            }
+            if row["isSidechain"] == true || Self::is_error_row(&row) {
+                continue;
+            }
+            if self.row_session_matches(&row) {
+                rows.push(row);
+            }
+        }
+        Some(rows)
+    }
+
+    /// Input tokens of the newest model request for the active session.
+    /// Reuses [`Self::context`] so corrupt lines, error rows, compaction boundaries,
+    /// foreign sessions and partial tails all fail closed.
+    pub(crate) fn context_tokens(&self) -> Option<u64> {
+        let sample = self.context()?;
+        if sample.after_error || sample.partial_tail {
+            return None;
+        }
+        if !sample.claude && !self.codex_session_matches()? {
+            return None;
+        }
+        Some(sample.input_tokens)
+    }
+
+    fn codex_session_matches(&self) -> Option<bool> {
+        for line in self.bytes[self.start..].rsplit(|b| *b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let row = parse(line).ok()?;
+            if row["type"] == "session_meta" {
+                return Some(Self::session_meta_id(&row).is_none_or(|id| id == self.session));
+            }
+        }
+        let dir = VerifiedDir::strict(self.path.parent()?).ok()?;
+        let mut head = dir
+            .bounded_head(self.path.file_name()?.to_str()?, HEAD_BYTES)
+            .ok()?;
+        if head.len() == HEAD_BYTES {
+            head.truncate(head.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1));
+        }
+        let mut matched: Option<bool> = None;
+        for line in head.split(|b| *b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let row = parse(line).ok()?;
+            if row["type"] == "session_meta" {
+                matched = Some(Self::session_meta_id(&row).is_none_or(|id| id == self.session));
+            }
+        }
+        Some(matched.unwrap_or(true))
+    }
+
+    fn session_meta_id(row: &Value) -> Option<&str> {
+        label(&row["payload"]["id"]).or_else(|| label(&row["payload"]["session_id"]))
+    }
+
+    fn is_error_row(row: &Value) -> bool {
+        row["type"] == "error"
+            || row["isApiErrorMessage"] == true
+            || (row["type"] == "system" && row["subtype"] == "api_error")
+            || has_error_field(row)
+            || row["message"]["model"] == SYNTHETIC_MODEL
+    }
+
+    fn row_session_matches(&self, row: &Value) -> bool {
+        if let Some(session) = row.get("sessionId").filter(|v| !v.is_null()) {
+            return session == self.session;
+        }
+        if let Some(session) = row.get("session_id").filter(|v| !v.is_null()) {
+            return session == self.session;
+        }
+        let payload = &row["payload"];
+        if let Some(session) = payload.get("session_id").filter(|v| !v.is_null()) {
+            return session == self.session;
+        }
+        if let Some(thread) = payload.get("thread_id").filter(|v| !v.is_null()) {
+            return thread == self.session;
+        }
+        // Claude rows must always carry an explicit matching session identifier.
+        !matches!(row["type"].as_str(), Some("assistant" | "user" | "system"))
     }
 
     fn records(&self) -> impl Iterator<Item = Value> + '_ {
@@ -151,12 +238,14 @@ impl<'a> History<'a> {
             match self.usage_row(&row) {
                 UsageRow::Usage {
                     tokens,
+                    input_tokens,
                     claude,
                     id,
                     model,
                 } => {
                     let sample = ContextSample {
                         tokens,
+                        input_tokens,
                         unsent_bytes,
                         claude,
                         after_error,
@@ -330,6 +419,7 @@ impl<'a> History<'a> {
         };
         UsageRow::Usage {
             tokens,
+            input_tokens: usage.input_tokens,
             claude,
             id,
             model,
@@ -429,6 +519,7 @@ impl<'a> History<'a> {
 enum UsageRow {
     Usage {
         tokens: u64,
+        input_tokens: u64,
         claude: bool,
         id: Option<String>,
         model: Option<String>,
@@ -443,6 +534,8 @@ enum UsageRow {
 pub(crate) struct ContextSample {
     /// Prompt tokens, including cache reads and writes, plus the response.
     pub(crate) tokens: u64,
+    /// Prompt input tokens (including cache reads and writes), excluding response output tokens.
+    pub(crate) input_tokens: u64,
     /// Transcript bytes written after or interleaved inside that response.
     pub(crate) unsent_bytes: u64,
     /// Measured from Claude Code rows.

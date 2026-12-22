@@ -180,6 +180,7 @@ mod tests {
     fn headroom_needs_a_known_window_and_a_clean_claude_sample() {
         let sample = ContextSample {
             tokens: 150_000,
+            input_tokens: 145_000,
             unsent_bytes: 10_000,
             claude: true,
             after_error: false,

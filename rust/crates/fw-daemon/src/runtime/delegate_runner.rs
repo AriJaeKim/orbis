@@ -173,7 +173,9 @@ impl DelegateRunnerConfig {
     }
 
     /// Load from `<skill_dir>/config.json`. A missing or unreadable file leaves the
-    /// live delegate runner disabled.
+    /// live delegate runner disabled. When `delegate_runner.child_checkpoint_tokens`
+    /// is omitted, daemon checkpoint tracking follows the opt-in `child_checkpoint`
+    /// module in `<skill_dir>/hooks-config.json`.
     pub fn load(skill_dir: &Path) -> io::Result<Self> {
         let limits = fw_core::json::Limits::default();
         let parsed = verify_dir_no_reparse(skill_dir)
@@ -181,7 +183,14 @@ impl DelegateRunnerConfig {
             .ok()
             .and_then(|b| fw_core::json::parse_strict(&b, limits).ok());
         match parsed {
-            Some(config) => Self::from_config(&config),
+            Some(config) => {
+                let mut loaded = Self::from_config(&config)?;
+                if loaded.enabled && config[DELEGATE_RUNNER_CONFIG_KEY]["child_checkpoint_tokens"].is_null() {
+                    loaded.runner.child_checkpoint_tokens =
+                        enabled_hook_checkpoint_tokens(skill_dir, limits);
+                }
+                Ok(loaded)
+            }
             None => Ok(Self::default()),
         }
     }
@@ -210,5 +219,26 @@ impl DelegateRunnerConfig {
         let mut runner = SubprocessAgentRunner::with_config(validated);
         runner.bridge_db = crate::t3_integration::state_path();
         Ok(Some(Arc::new(runner)))
+    }
+}
+
+/// Returns the checkpoint threshold when `<skill_dir>/hooks-config.json` enables
+/// `modules.child_checkpoint` (defaulting to `DEFAULT_CHILD_CHECKPOINT_TOKENS`).
+fn enabled_hook_checkpoint_tokens(skill_dir: &Path, limits: fw_core::json::Limits) -> Option<u64> {
+    let bytes = verify_dir_no_reparse(skill_dir)
+        .and_then(|()| read(&skill_dir.join("hooks-config.json"), limits.max_bytes))
+        .ok()?;
+    let config = fw_core::json::parse_strict(&bytes, limits).ok()?;
+    let module = &config["modules"]["child_checkpoint"];
+    if config["enabled"] != Value::Bool(true) || module["enabled"] != Value::Bool(true) {
+        return None;
+    }
+    match module.get("threshold_tokens") {
+        None | Some(Value::Null) => {
+            Some(fw_core::child_checkpoint::DEFAULT_CHILD_CHECKPOINT_TOKENS)
+        }
+        Some(raw) => raw
+            .as_u64()
+            .filter(|&n| fw_core::child_checkpoint::valid_threshold(n)),
     }
 }

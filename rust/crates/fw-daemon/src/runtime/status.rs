@@ -8,39 +8,47 @@ pub(super) fn empty_status() -> Value {
         "session_budget_src":null,"reset":null,"reset_src":null,"reading":null,"level":null,"pace_line":null})
 }
 
+/// Read the live `status.json` from `dir` and overlay persisted pacing modes and
+/// pre-reset burn windows. Returns `None` if `status.json` is missing, unreadable,
+/// or not a JSON object.
+pub(crate) fn load_live_status(dir: &Path) -> Option<Value> {
+    let status_path = dir.join("status.json");
+    let raw = std::fs::read_to_string(&status_path).ok()?;
+    let mut status: Value = serde_json::from_str(&raw).ok()?;
+    if !status.is_object() {
+        return None;
+    }
+    // Persisted operator pacing holds are read live on every dispatch so a hold set
+    // after the last status write is still strictly honored.
+    let config = resolve_skill_dir_for_state_dir(dir)
+        .map(|skill| load_skill_config(&skill))
+        .unwrap_or(Value::Null);
+    let toggles = crate::toggles::ToggleStore::new(dir).load();
+    overlay_persisted_pacing_modes(&mut status, &config, toggles.as_ref().ok());
+    match toggles {
+        Ok(toggles) => {
+            crate::dispatch_eval::overlay_pre_reset_burn_windows(&mut status, &toggles)
+        }
+        Err(_) => {
+            if let Some(status) = status.as_object_mut() {
+                status.insert(
+                    "pre_reset_burn_settings_unavailable".into(),
+                    Value::Bool(true),
+                );
+            }
+        }
+    }
+    Some(status)
+}
+
 /// Live `(status, providers)` source for scheduled `"auto"` cloud fallback: the daemon's
 /// own freshly written `status.json` plus the loaded provider registry.
 pub(super) fn schedule_cloud_snapshot(
     dir: &Path,
     providers: Value,
 ) -> Arc<crate::web_host_routes::ScheduleCloudSnapshot> {
-    let status_path = dir.join("status.json");
     let dir = dir.to_path_buf();
-    Arc::new(move || {
-        let raw = std::fs::read_to_string(&status_path).ok()?;
-        let mut status: Value = serde_json::from_str(&raw).ok()?;
-        // Persisted operator pacing holds are read live on every dispatch so a hold set
-        // after the last status write is still strictly honored.
-        let config = resolve_skill_dir_for_state_dir(&dir)
-            .map(|skill| load_skill_config(&skill))
-            .unwrap_or(Value::Null);
-        let toggles = crate::toggles::ToggleStore::new(&dir).load();
-        overlay_persisted_pacing_modes(&mut status, &config, toggles.as_ref().ok());
-        match toggles {
-            Ok(toggles) => {
-                crate::dispatch_eval::overlay_pre_reset_burn_windows(&mut status, &toggles)
-            }
-            Err(_) => {
-                if let Some(status) = status.as_object_mut() {
-                    status.insert(
-                        "pre_reset_burn_settings_unavailable".into(),
-                        Value::Bool(true),
-                    );
-                }
-            }
-        }
-        Some((status, providers.clone()))
-    })
+    Arc::new(move || Some((load_live_status(&dir)?, providers.clone())))
 }
 
 /// Resolve each provider from toggles, then legacy config, then the status snapshot.

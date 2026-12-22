@@ -133,11 +133,13 @@ A task may use three fresh children. The `checkpoint` field on `GET /v1/delegate
 | --- | --- |
 | `checkpoint_missing`, `checkpoint_corrupt`, `checkpoint_unreadable` | The child reported `CONTINUE` without a usable checkpoint. The run is `failed`. |
 | `checkpoint_relaunch_cap_reached` | Three fresh children already ran. The run is `blocked`. |
-| `checkpoint_relaunch_at_capacity` | Every runner slot stayed busy for two minutes. The run is `blocked`. |
-| `checkpoint_relaunch_failed` | The fresh child was refused, for example by a lowered permission ceiling. The run is `blocked`. |
+| `checkpoint_relaunch_at_capacity` | Every runner slot or concurrency limit stayed busy for two minutes. The run is `blocked`. |
+| `relaunch_quota_held` | Provider pacing hold, the 85% worker quota cap, or an unreadable quota meter held relaunch for two minutes. The run is `blocked`. |
+| `survivors_present` | Child processes remained running (or exit could not be verified) after teardown, so no successor started. The run is `blocked`. |
+| `checkpoint_relaunch_failed` | The fresh child was refused (for example by managed policy, a missing parent ceiling, or an oversized prompt). A lowered parent permission ceiling instead clamps the fresh child's permission mode monotonically across hops. The run is `blocked`. |
 | `checkpoint_relaunch_interrupted` | The daemon stopped before the fresh child started. The run is `blocked`. |
 
-Change the threshold for daemon children with `delegate_runner.child_checkpoint_tokens` in `config.json` (10,000 to 1,000,000, or `0` to turn relaunches off). Other delegated children, recognized by a `%` in the thread ID or a `thread:subagent:` prefix, use `modules.child_checkpoint.threshold_tokens`. They get a checkpoint under `child-checkpoints` in the skill directory, and their own parent decides what to do with it. Scheduled, refill, peer-owned, Antigravity and local model runs do not take part.
+Daemon checkpoint tracking defaults to off unless `modules.child_checkpoint.enabled` is turned on in `hooks-config.json` (with top-level `enabled: true`) or `delegate_runner.child_checkpoint_tokens` is set in `config.json` (10,000 to 1,000,000, or `0` to keep relaunches off even when the hook is enabled). Other delegated children, recognized by a `%` in the thread ID or a `thread:subagent:` prefix, use `modules.child_checkpoint.threshold_tokens`. They get a checkpoint under `child-checkpoints` in the skill directory, and their own parent decides what to do with it. Scheduled, refill, peer-owned, Antigravity and local model runs do not take part.
 
 ## Managed thread context
 

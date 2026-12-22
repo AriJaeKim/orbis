@@ -24,7 +24,7 @@ pub use delegate_runner::{DELEGATE_RUNNER_CONFIG_KEY, DelegateRunnerConfig};
 pub use options::{Options, RunOverrides};
 pub use phone_pwa::{PHONE_PWA_CONFIG_KEY, PhonePwaRuntimeConfig};
 pub use signals::{install_signals, request_shutdown};
-pub(crate) use status::{clear_cloud_aliases, overlay_persisted_pacing_modes};
+pub(crate) use status::{clear_cloud_aliases, load_live_status, overlay_persisted_pacing_modes};
 pub use web_host::{
     BUNDLED_WEB_UI_DIR, BUNDLED_WEB_UI_INDEX_FILENAME, WEB_HOST_CONFIG_KEY, WebHostRuntimeConfig,
     discover_bundled_web_ui_index, discover_bundled_web_ui_index_from,

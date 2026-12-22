@@ -96,7 +96,8 @@ fn managed_child_checkpoints_at_the_threshold_and_not_one_token_below() {
     let mut child = Child::managed("threshold");
     child.reply(LIMIT - 1, json!([{"type":"text","text":"Lexer done"}]));
     assert_eq!(child.fire(), json!({}));
-    assert!(!child.checkpoints().exists());
+    assert!(!child.checkpoints().join("del_1.json").exists());
+    assert!(child.checkpoints().join("del_1.session").exists());
 
     child.reply(LIMIT, json!([
         {"type":"text","text":"Starting the AST"},
@@ -260,4 +261,129 @@ fn a_checkpoint_that_cannot_be_saved_does_not_stop_the_child() {
     assert!(!child.fires());
     child.env.insert(CHECKPOINT_DIR_ENV, "relative/dir".into());
     assert!(!child.fires());
+}
+
+#[test]
+fn corrupt_lines_foreign_sessions_and_error_rows_fail_closed() {
+    // 1. Corrupt JSONL line in tail fails closed.
+    let mut corrupt = Child::managed("corrupt-tail");
+    corrupt.reply(LIMIT, json!([{"type":"text","text":"Almost done"}]));
+    let transcript = corrupt.root.join("corrupt.jsonl");
+    let body = format!("{}\n{{broken json\n{}\n", corrupt.rows[0], corrupt.rows[1]);
+    fs::write(&transcript, body).unwrap();
+    let mut event = corrupt.event.clone();
+    event["transcript_path"] = json!(transcript);
+    let out = run_io(
+        event.to_string().as_bytes(),
+        None,
+        Some(&corrupt.root),
+        &|key| corrupt.env.get(key).cloned(),
+    );
+    assert_eq!(out, json!({}));
+    assert!(!corrupt.checkpoints().join("del_1.json").exists());
+
+    // 2. Foreign Claude sessionId and error rows are ignored / fail closed.
+    let mut foreign = Child::managed("foreign-session");
+    foreign.rows.push(json!({
+        "type": "user", "sessionId": "other-session",
+        "message": {"role": "user", "content": "Foreign goal"}
+    }));
+    foreign.rows.push(json!({
+        "type": "assistant", "sessionId": "other-session",
+        "message": {
+            "role": "assistant", "id": "m-other", "model": "claude-test",
+            "content": [{"type": "text", "text": "Foreign progress"}],
+            "usage": {"input_tokens": 5, "cache_creation_input_tokens": 1000,
+                "cache_read_input_tokens": LIMIT - 1005, "output_tokens": 10}
+        }
+    }));
+    assert!(!foreign.fires(), "foreign session usage must not trigger checkpoint");
+
+    // API error row with usage must not trigger, and an API error after a valid turn fails closed.
+    let mut err_child = Child::managed("api-error");
+    err_child.rows.push(json!({
+        "type": "assistant", "sessionId": "s1", "isApiErrorMessage": true,
+        "message": {
+            "role": "assistant", "id": "m-err", "model": "claude-test",
+            "content": [{"type": "text", "text": "Error text"}],
+            "usage": {"input_tokens": 5, "cache_creation_input_tokens": 1000,
+                "cache_read_input_tokens": LIMIT - 1005, "output_tokens": 10}
+        }
+    }));
+    assert!(!err_child.fires(), "isApiErrorMessage row must not trigger checkpoint");
+
+    err_child.rows.clear();
+    err_child.rows.push(json!({"type":"user","sessionId":"s1","message":{
+        "role":"user","content":"Port the parser"}}));
+    err_child.reply(LIMIT, json!([{"type":"text","text":"Real progress"}]));
+    err_child.rows.push(json!({
+        "type": "system", "sessionId": "s1", "subtype": "api_error", "error": "rate_limit"
+    }));
+    assert!(!err_child.fires(), "API error after response must fail closed");
+
+    // 3. Codex rollout with foreign session_meta fails closed.
+    let mut codex = Child::managed("codex-foreign");
+    codex.rows = vec![
+        json!({"type":"session_meta","payload":{"id":"other-session"}}),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"Other task"}}),
+        json!({"type":"event_msg","payload":{"type":"token_count","info":{
+            "last_token_usage":{"input_tokens":LIMIT,"cached_input_tokens":0}}}}),
+    ];
+    assert!(!codex.fires(), "foreign Codex session_meta must fail closed");
+}
+
+#[test]
+fn managed_session_pin_blocks_nested_cli_and_config_parent_fallback_works() {
+    // 1. First event pins session_id "s1" even below threshold; nested CLI "s2" cannot write.
+    let mut outer = Child::managed("session-pin");
+    outer.reply(LIMIT - 100, json!([{"type":"text","text":"Outer work"}]));
+    assert!(!outer.fires());
+
+    let mut nested = outer.event.clone();
+    nested["session_id"] = json!("nested-s2");
+    let nested_transcript = outer.root.join("nested.jsonl");
+    let nested_rows = [
+        json!({"type":"user","sessionId":"nested-s2","message":{"role":"user","content":"Nested"}}),
+        json!({"type":"assistant","sessionId":"nested-s2","message":{
+            "role":"assistant","id":"nm1","model":"claude-test",
+            "content":[{"type":"text","text":"Nested progress"}],
+            "usage":{"input_tokens":5,"cache_creation_input_tokens":1000,
+                "cache_read_input_tokens":LIMIT - 1005,"output_tokens":10}}}),
+    ];
+    fs::write(
+        &nested_transcript,
+        nested_rows.map(|r| format!("{r}\n")).concat(),
+    )
+    .unwrap();
+    nested["transcript_path"] = json!(nested_transcript);
+    let nested_out = run_io(
+        nested.to_string().as_bytes(),
+        None,
+        Some(&outer.root),
+        &|key| outer.env.get(key).cloned(),
+    );
+    assert_eq!(nested_out, json!({}), "nested CLI must not hijack outer checkpoint");
+    assert!(!outer.checkpoints().join("del_1.json").exists());
+
+    // Outer child still checkpoints when it crosses threshold.
+    outer.reply(LIMIT, json!([{"type":"text","text":"Outer done"}]));
+    assert!(outer.fires());
+    assert_eq!(outer.load().goal, "Port the parser");
+
+    // 2. Unmanaged child with --config only (no --skill-dir) falls back to config_path.parent().
+    let mut unmanaged = Child::new("config-parent-fallback");
+    unmanaged.reply(LIMIT, json!([{"type":"text","text":"Done"}]));
+    unmanaged.event["thread_id"] = json!("thr_1%2");
+    let transcript = unmanaged.root.join("session.jsonl");
+    let body: String = unmanaged.rows.iter().map(|r| format!("{r}\n")).collect();
+    fs::write(&transcript, body).unwrap();
+    let mut ev = unmanaged.event.clone();
+    ev["transcript_path"] = json!(transcript);
+    let cfg = unmanaged.root.join("hooks-config.json");
+    let out = run_io(ev.to_string().as_bytes(), Some(&cfg), None, &|_| None);
+    assert_ne!(out, json!({}));
+    assert_eq!(
+        fs::read_dir(unmanaged.root.join(UNMANAGED_DIR)).unwrap().count(),
+        1
+    );
 }

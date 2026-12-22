@@ -44,6 +44,7 @@ pub const RUN_ID_ENV: &str = "FW_RUN_ID";
 
 const SCHEMA_VERSION: u8 = 1;
 const MAX_KEY_BYTES: usize = 64;
+const MAX_PINNED_SESSION_BYTES: usize = 512;
 const MAX_GOAL_BYTES: usize = 2_000;
 const MAX_PROGRESS_BYTES: usize = 4_000;
 const MAX_ITEM_BYTES: usize = 240;
@@ -341,12 +342,39 @@ impl ChildCheckpoint {
 
 /// The artifact file for `key`, or `None` when the key is not a plain file stem.
 fn file_name(key: &str) -> Option<String> {
-    let plain = (1..=MAX_KEY_BYTES).contains(&key.len())
+    safe_key(key).then(|| format!("{key}.json"))
+}
+
+fn safe_key(key: &str) -> bool {
+    (1..=MAX_KEY_BYTES).contains(&key.len())
         && key
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        && !key.starts_with('.');
-    plain.then(|| format!("{key}.json"))
+        && !key.starts_with('.')
+}
+
+/// Pin `session_id` to `key` on first event under `dir/<key>.session`.
+/// Returns `Ok(true)` if `session_id` owns `key`, `Ok(false)` if another session already
+/// pinned it (for example a nested CLI inheriting `FW_RUN_ID`), and `Err` on invalid
+/// inputs or unreadable/unsafe directories.
+pub fn pin_session(dir: &Path, key: &str, session_id: &str) -> io::Result<bool> {
+    let trimmed = session_id.trim();
+    if !safe_key(key)
+        || trimmed.is_empty()
+        || trimmed.len() > MAX_PINNED_SESSION_BYTES
+        || trimmed.chars().any(char::is_control)
+        || !dir.is_absolute()
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    fs::create_dir_all(dir)?;
+    let verified = open_verified_dir(dir)?;
+    let name = format!("{key}.session");
+    if verified.create_exclusive(&name, trimmed.as_bytes())? {
+        return Ok(true);
+    }
+    let existing = verified.bounded_read(&name, MAX_PINNED_SESSION_BYTES)?;
+    Ok(std::str::from_utf8(&existing).is_ok_and(|stored| stored.trim() == trimmed))
 }
 
 /// Turn a tool's file argument into a path relative to `cwd`; `None` when it lies outside.

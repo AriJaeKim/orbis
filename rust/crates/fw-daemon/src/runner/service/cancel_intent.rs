@@ -33,7 +33,10 @@ impl SessionService {
     ) -> Result<(DelegateRun, String), ServiceError> {
         let store = self.store.lock().map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
         let (run, intent) = store.request_delegate_cancel(id, reason, now)?;
-        if run.state.is_terminal() && run.state != DelegateState::Cancelled {
+        if run.state.is_terminal()
+            && run.state != DelegateState::Cancelled
+            && !(run.state == DelegateState::Continued && intent.is_some())
+        {
             return Err(ServiceError::Conflict(format!("delegate {id} is already {}", run.state)));
         }
         Ok((run, intent.map_or_else(|| reason.to_owned(), |intent| intent.reason)))

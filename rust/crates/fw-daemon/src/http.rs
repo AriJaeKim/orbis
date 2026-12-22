@@ -330,7 +330,7 @@ enum DelegatePlacement {
 include!("delegate_placement.rs");
 mod peer_dispatch;
 mod portable;
-mod delegate_guards;
+pub(crate) mod delegate_guards;
 mod delegate_lineage;
 
 /// Listener bound to IPv4 loopback. There is no way to choose another address.

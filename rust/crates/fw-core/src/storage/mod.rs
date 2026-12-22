@@ -263,6 +263,19 @@ impl VerifiedDir {
         self.atomic_replace_checked(name, data, || Ok(()))
     }
 
+    /// Create `name` exclusively with `data`. Returns `Ok(true)` if created, `Ok(false)`
+    /// if a file already exists at `name`. Never follows links or overwrites an existing file.
+    pub fn create_exclusive(&self, name: &str, data: &[u8]) -> io::Result<bool> {
+        let mut file = match self.open_file(name, Mode::Stage) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(true)
+    }
+
     /// Recheck the caller's precondition after syncing and before each rename.
     /// The caller must serialize writers through the entire operation.
     pub(crate) fn atomic_replace_checked<E: From<io::Error>>(

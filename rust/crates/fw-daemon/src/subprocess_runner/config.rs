@@ -88,7 +88,7 @@ impl Default for SubprocessRunnerConfig {
             program_paths: BTreeMap::new(),
             max_concurrent_runs: 8,
             max_retained_finished_runs: MAX_RETAINED_FINISHED_RUNS,
-            child_checkpoint_tokens: Some(fw_core::child_checkpoint::DEFAULT_CHILD_CHECKPOINT_TOKENS),
+            child_checkpoint_tokens: None,
         }
     }
 }

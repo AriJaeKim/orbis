@@ -153,6 +153,12 @@ impl CompletionSink for CoordinatedSink {
     }
 }
 
+#[derive(Clone, Default)]
+pub(super) struct RelaunchContext {
+    pub(super) providers: serde_json::Value,
+    pub(super) live: Option<crate::live_routes::LiveServices>,
+}
+
 /// Coordinates the persistent [`ThreadStore`], the active [`AgentRunner`], and
 /// parent-thread wakeup [`CompletionEvent`] delivery.
 pub struct SessionService {
@@ -172,6 +178,7 @@ pub struct SessionService {
     cancel_reasons: Arc<Mutex<HashMap<String, String>>>,
     cancel_scan: Mutex<cancel_intent::Scan>,
     checkpoints: Arc<checkpoint::Checkpoints>,
+    relaunch_context: Mutex<RelaunchContext>,
     inbox: Arc<WakeInbox>,
     delivered: Option<DeliveryHook>,
     retry: delivery::RetryWorker,
@@ -228,6 +235,7 @@ impl SessionService {
             cancel_reasons: Arc::new(Mutex::new(HashMap::new())),
             cancel_scan: Mutex::default(),
             checkpoints: Arc::default(),
+            relaunch_context: Mutex::default(),
             loopback_cancels: Arc::default(),
             inbox: Arc::new(inbox),
             delivered,
@@ -562,10 +570,22 @@ impl SessionService {
         self.runner.as_ref()?.active_delegate_count()
     }
 
+    pub(crate) fn set_relaunch_context(
+        &self,
+        providers: serde_json::Value,
+        live: Option<crate::live_routes::LiveServices>,
+    ) {
+        if let Ok(mut ctx) = self.relaunch_context.lock() {
+            *ctx = RelaunchContext { providers, live };
+        }
+    }
+
     pub(crate) fn has_live_or_unknown_delegates(&self) -> bool {
-        self.runner
-            .as_ref()
-            .is_some_and(|r| r.active_delegate_count().is_none_or(|n| n > 0))
+        self.checkpoints.has_active_handover()
+            || self
+                .runner
+                .as_ref()
+                .is_some_and(|r| r.active_delegate_count().is_none_or(|n| n > 0))
     }
 
     pub fn list_delegates(&self, limit: usize) -> Result<Vec<DelegateRun>, ServiceError> {

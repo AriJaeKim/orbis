@@ -14,8 +14,9 @@ use crate::core_compat::storage::{read_bytes_bounded, ReadState};
 use crate::handoff_snapshot::{self as snapshot, T3_SUBAGENT_PREFIX, T3_THREAD_ENV};
 use crate::token_guard::History;
 use fw_core::child_checkpoint::{
-    relative_to, valid_threshold, CheckpointDraft, ChildCheckpoint, CHECKPOINT_DIR_ENV,
-    CHECKPOINT_SEQUENCE_ENV, CHECKPOINT_TOKENS_ENV, DEFAULT_CHILD_CHECKPOINT_TOKENS, RUN_ID_ENV,
+    pin_session, relative_to, valid_threshold, CheckpointDraft, ChildCheckpoint,
+    CHECKPOINT_DIR_ENV, CHECKPOINT_SEQUENCE_ENV, CHECKPOINT_TOKENS_ENV,
+    DEFAULT_CHILD_CHECKPOINT_TOKENS, RUN_ID_ENV,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -47,6 +48,8 @@ struct Target {
     /// Sequence already used up by the chain before this child.
     base_sequence: u32,
     threshold: u64,
+    /// Managed by an Orbis daemon (`FW_RUN_ID` + `FW_CHILD_CHECKPOINT_DIR`).
+    managed: bool,
 }
 
 /// The enabled module's threshold override, or `None` when the module is off or invalid.
@@ -85,6 +88,7 @@ fn delegated(event: &Value, env: Env<'_>) -> bool {
 fn target(
     event: &Value,
     configured: Option<u64>,
+    config_path: Option<&Path>,
     skill_dir: Option<&Path>,
     env: Env<'_>,
 ) -> Option<Target> {
@@ -108,6 +112,7 @@ fn target(
                 .and_then(|n| n.parse().ok())
                 .filter(|n| valid_threshold(*n))
                 .unwrap_or(configured),
+            managed: true,
         });
     }
     if !delegated(event, env) {
@@ -116,11 +121,13 @@ fn target(
     let session = event["session_id"].as_str().filter(|s| !s.is_empty())?;
     let digest = Sha256::digest(session.as_bytes());
     let hash: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let base_dir = skill_dir.or_else(|| config_path.and_then(Path::parent))?;
     Some(Target {
-        dir: std::path::absolute(skill_dir?).ok()?.join(UNMANAGED_DIR),
+        dir: std::path::absolute(base_dir).ok()?.join(UNMANAGED_DIR),
         key: format!("{SESSION_KEY_PREFIX}{}", &hash[..SESSION_HASH_HEX_CHARS]),
         base_sequence: 0,
         threshold: configured,
+        managed: false,
     })
 }
 
@@ -206,29 +213,26 @@ fn open_steps(name: &str, input: &Value) -> Option<Vec<String>> {
     )
 }
 
-fn first_prompt(history: &History<'_>) -> Option<String> {
-    history
-        .head_records()
-        .find_map(|row| match row["type"].as_str() {
-            Some("user") => message_text(&row["message"]),
-            Some("event_msg") if row["payload"]["type"] == "user_message" => {
-                row["payload"]["message"].as_str().map(str::to_owned)
-            }
-            _ => None,
-        })
+fn first_prompt(history: &History<'_>) -> Option<Option<String>> {
+    let head = history.session_head_records()?;
+    Some(head.into_iter().find_map(|row| match row["type"].as_str() {
+        Some("user") => message_text(&row["message"]),
+        Some("event_msg") if row["payload"]["type"] == "user_message" => {
+            row["payload"]["message"].as_str().map(str::to_owned)
+        }
+        _ => None,
+    }))
 }
 
 /// Collect what the transcript already states. Nothing here is inferred.
-fn draft(event: &Value, history: &History<'_>) -> CheckpointDraft {
+/// Returns `None` if the transcript contains corrupt lines or belongs to another session.
+fn draft(event: &Value, history: &History<'_>) -> Option<CheckpointDraft> {
     let cwd = event["cwd"].as_str().unwrap_or_default();
     let mut replies = Vec::new();
     let mut remaining = None;
     let mut files: Vec<String> = Vec::new();
     // Newest first, so the latest plan and the most recently edited files win.
-    for row in history
-        .all_records()
-        .filter(|row| row["isSidechain"] != true)
-    {
+    for row in history.session_tail_records()? {
         let message = match row["type"].as_str() {
             Some("assistant") => &row["message"],
             Some("response_item") if row["payload"]["role"] == "assistant" => &row["payload"],
@@ -251,26 +255,36 @@ fn draft(event: &Value, history: &History<'_>) -> CheckpointDraft {
         }
     }
     replies.reverse();
-    CheckpointDraft {
-        goal: first_prompt(history).unwrap_or_default(),
+    let goal = first_prompt(history)?.unwrap_or_default();
+    Some(CheckpointDraft {
+        goal,
         progress: replies.join("\n\n"),
         remaining: remaining.unwrap_or_default(),
         files,
         branch: snapshot::git_branch(cwd),
-    }
+    })
 }
 
 /// Write the checkpoint when due and return what to tell the child.
 fn evaluate(
     event: &Value,
     configured: Option<u64>,
+    config_path: Option<&Path>,
     skill_dir: Option<&Path>,
     env: Env<'_>,
 ) -> Option<Value> {
     if event["hook_event_name"] != crate::registry::POST_TOOL_USE {
         return None;
     }
-    let target = target(event, configured, skill_dir, env)?;
+    let target = target(event, configured, config_path, skill_dir, env)?;
+    let session = event["session_id"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())?;
+    // Pin the outer child's session on the first event so nested CLIs inheriting
+    // `FW_RUN_ID` / `FW_CHILD_CHECKPOINT_*` cannot overwrite its checkpoint.
+    if target.managed && !pin_session(&target.dir, &target.key, session).ok()? {
+        return None;
+    }
     let history = History::load(event)?;
     let tokens = history
         .context_tokens()
@@ -286,13 +300,14 @@ fn evaluate(
         .map_or(0, |prior| prior.sequence)
         .max(target.base_sequence)
         .checked_add(1)?;
+    let draft = draft(event, &history)?;
     let mut checkpoint = ChildCheckpoint::from_draft(
         &target.key,
         sequence,
         tokens,
         target.threshold,
         chrono::Utc::now().to_rfc3339(),
-        &draft(event, &history),
+        &draft,
         None,
     );
     // Without a saved checkpoint the child must keep going. The next tool call retries.
@@ -328,7 +343,7 @@ pub fn run_io(
         let threshold = load_config(config_path, skill_dir)?;
         let limits = JsonLimits::strict(snapshot::MAX_STDIN_BYTES, snapshot::MAX_JSON_DEPTH);
         let event = parse_strict(&input, limits).ok()?;
-        evaluate(&event, threshold, skill_dir, env)
+        evaluate(&event, threshold, config_path, skill_dir, env)
     };
     respond().unwrap_or_else(|| json!({}))
 }

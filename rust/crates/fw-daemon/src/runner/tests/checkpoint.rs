@@ -25,6 +25,9 @@ impl AgentRunner for CheckpointRunner {
     fn child_checkpoint_tokens(&self) -> Option<u64> {
         self.tokens
     }
+    fn active_delegate_count(&self) -> Option<usize> {
+        self.inner.active_delegate_count()
+    }
     fn reserve_capacity(&self) -> Result<RunnerPermit, RunnerError> {
         if self.full.load(Ordering::SeqCst) {
             return Err(RunnerError::AtCapacity { limit: 1 });
@@ -50,8 +53,33 @@ struct Fixture {
     svc: Arc<SessionService>,
 }
 
+fn write_meter_status(root: &Path, codex_pct: f64, claude_pct: f64, pacing: serde_json::Value) {
+    let now = Utc::now().to_rfc3339();
+    let status = serde_json::json!({
+        "provider_pacing_modes": pacing,
+        "meters": {
+            "claude": {
+                "ok": true,
+                "stale": false,
+                "as_of": now,
+                "five_hour": {"pct": claude_pct},
+                "seven_day": {"pct": claude_pct}
+            },
+            "codex": {
+                "ok": true,
+                "stale": false,
+                "as_of": now,
+                "five_hour": {"pct": codex_pct, "window_min": 300},
+                "weekly": {"pct": codex_pct, "window_min": 10080}
+            }
+        }
+    });
+    fs::write(root.join("status.json"), serde_json::to_vec(&status).unwrap()).unwrap();
+}
+
 fn fixture(label: &str, tokens: Option<u64>) -> Fixture {
     let root = temp_root(label);
+    write_meter_status(&root, 20.0, 20.0, serde_json::json!({}));
     let runner = Arc::new(CheckpointRunner {
         inner: StubAgentRunner::new(),
         tokens,
@@ -520,5 +548,189 @@ fn the_installed_hook_writes_the_checkpoint_the_daemon_relaunches_from() {
     );
     let prompt = f.plan(&successor(&first)).stdin_prompt.unwrap();
     assert!(prompt.contains("The lexer is ported"), "{prompt}");
+    // Superseded checkpoint and session pin files are pruned after handover finishes.
+    assert!(!f.root.join("child-checkpoints/first.json").exists());
+    assert!(!f.root.join("child-checkpoints/first.session").exists());
+    let _ = fs::remove_dir_all(f.root);
+}
+
+#[test]
+fn relaunch_enforces_quota_hold_hard_cap_and_unreadable_meter() {
+    // 1. Provider hold in toggles.json blocks with relaunch_quota_held.
+    let f = fixture("ckpt-quota-hold", Some(THRESHOLD));
+    f.start("held");
+    f.checkpoint("held", 1);
+    let toggles = crate::toggles::ToggleStore::new(&f.root);
+    let patch: crate::toggles::TogglePatch = serde_json::from_value(serde_json::json!({
+        "provider_pacing": {"codex": {"mode": "hold"}}
+    }))
+    .unwrap();
+    toggles
+        .apply_patch(&patch, Utc::now().timestamp_millis())
+        .unwrap();
+    let held = f.hand_over("held");
+    assert_eq!(held.state, DelegateState::Blocked);
+    assert_eq!(held.checkpoint.unwrap().terminal_reason.as_deref(), Some("relaunch_quota_held"));
+    assert_eq!(f.started(), 1);
+    let _ = fs::remove_dir_all(f.root);
+
+    // 2. Hard cap (>= 85%) in status.json blocks with relaunch_quota_held.
+    let f = fixture("ckpt-quota-cap", Some(THRESHOLD));
+    write_meter_status(&f.root, 86.0, 20.0, serde_json::json!({}));
+    f.start("capped");
+    f.checkpoint("capped", 1);
+    let capped = f.hand_over("capped");
+    assert_eq!(capped.state, DelegateState::Blocked);
+    assert_eq!(capped.checkpoint.unwrap().terminal_reason.as_deref(), Some("relaunch_quota_held"));
+    assert_eq!(f.started(), 1);
+    let _ = fs::remove_dir_all(f.root);
+
+    // 3. Unreadable / missing status.json meter fails closed with relaunch_quota_held.
+    let f = fixture("ckpt-quota-unknown", Some(THRESHOLD));
+    fs::remove_file(f.root.join("status.json")).unwrap();
+    f.start("unknown");
+    f.checkpoint("unknown", 1);
+    let unknown = f.hand_over("unknown");
+    assert_eq!(unknown.state, DelegateState::Blocked);
+    assert_eq!(
+        unknown.checkpoint.unwrap().terminal_reason.as_deref(),
+        Some("relaunch_quota_held")
+    );
+    assert_eq!(f.started(), 1);
+    let _ = fs::remove_dir_all(f.root);
+}
+
+#[test]
+fn cancel_during_handover_wait_and_after_successor_creation_both_succeed() {
+    // 1. Cancel `first` while it is Continued and waiting for a slot.
+    let f = fixture("ckpt-cancel-wait", Some(THRESHOLD));
+    f.start("first");
+    f.runner.full.store(true, Ordering::SeqCst);
+    f.checkpoint("first", 1);
+    f.runner.inner.finish_success("first", "CONTINUE: half done").unwrap();
+    assert_eq!(f.svc.get_delegate("first").unwrap().state, DelegateState::Continued);
+    let next_id = successor(&f.svc.get_delegate("first").unwrap());
+    // Cancelling by `next_id` before `next` exists cancels the pending handover (never 404).
+    f.svc.cancel_delegate(&next_id, Some("stop handover".into()), Utc::now()).unwrap();
+    let cancelled = f.settled("first");
+    assert_eq!(cancelled.state, DelegateState::Cancelled);
+    assert_eq!(cancelled.summary.as_deref(), Some("stop handover"));
+    assert!(f.svc.get_delegate(&next_id).is_err());
+    assert_eq!(f.started(), 1);
+    let _ = fs::remove_dir_all(f.root);
+
+    // 2. Cancel `first` after `next` already started forwards to `next`.
+    let f = fixture("ckpt-cancel-fwd", Some(THRESHOLD));
+    f.start("first");
+    f.checkpoint("first", 1);
+    let first = f.hand_over("first");
+    let next_id = successor(&first);
+    assert_eq!(f.svc.get_delegate(&next_id).unwrap().state, DelegateState::Working);
+    let cancelled_next = f.svc.cancel_delegate("first", Some("stop chain".into()), Utc::now()).unwrap();
+    assert_eq!(cancelled_next.id, next_id);
+    assert_eq!(cancelled_next.state, DelegateState::Cancelled);
+    assert_eq!(f.settled(&next_id).state, DelegateState::Cancelled);
+    let _ = fs::remove_dir_all(f.root);
+}
+
+#[test]
+fn handover_lock_prevents_split_brain_recovery_and_survivors_block_relaunch() {
+    // 1. Dedicated handover lock keeps recovery from blocking an active handover.
+    let f = fixture("ckpt-handover-lock", Some(THRESHOLD));
+    f.start("first");
+    let store = ThreadStore::open(&f.root).unwrap();
+    let view = fw_contract::work::DelegateCheckpoint {
+        relaunched_as: Some("pending-next".into()),
+        checkpoint_sequence: Some(1),
+        ..Default::default()
+    };
+    store
+        .transition_with_checkpoint(
+            "first",
+            DelegateState::Continued,
+            Some("CONTINUE: handed over\n\npart 1".into()),
+            Some(view),
+            Utc::now(),
+        )
+        .unwrap();
+    let handover_lock = crate::storage::lock(&store.delegate_handover_path("first").unwrap())
+        .unwrap()
+        .unwrap();
+    let restarted = SessionService::without_runner(store.clone());
+    assert_eq!(store.get_delegate("first").unwrap().state, DelegateState::Continued);
+    drop(handover_lock);
+    restarted.recover_completions().unwrap();
+    assert_eq!(f.settled("first").state, DelegateState::Blocked);
+    let _ = fs::remove_dir_all(f.root);
+
+    // 2. Structured Survivors::Some / Unknown block relaunch with `survivors_present` and keep note.
+    let f = fixture("ckpt-live-survivors", Some(THRESHOLD));
+    for (id, survivors, expected_note) in [
+        ("alive", fw_meters::Survivors::Some(2), "; cleanup: 2 processes still running after kill"),
+        ("unknown", fw_meters::Survivors::Unknown, "; cleanup: process exit could not be verified"),
+    ] {
+        f.start(id);
+        f.checkpoint(id, 1);
+        let summary = crate::subprocess_runner::with_survivor_note("CONTINUE: done part 1", survivors);
+        f.runner.inner.finish_success_with_survivors(id, summary, survivors).unwrap();
+        let run = f.settled(id);
+        assert_eq!(run.state, DelegateState::Blocked, "{id}");
+        assert_eq!(
+            run.checkpoint.unwrap().terminal_reason.as_deref(),
+            Some("survivors_present")
+        );
+        assert!(run.summary.unwrap().ends_with(expected_note), "{id}");
+    }
+    assert_eq!(f.started(), 2, "must not launch successor while survivors exist");
+    let _ = fs::remove_dir_all(f.root);
+}
+
+#[test]
+fn multi_hop_permissions_are_monotonically_non_escalating_and_refuse_sets_reason() {
+    let f = fixture("ckpt-perm-mono", Some(THRESHOLD));
+    // Raise parent ceiling to Auto for hop 1.
+    f.svc.patch_thread("parent", crate::threads::ThreadPatch {
+        permission_ceiling: Some("auto".into()), ..Default::default()
+    }).unwrap();
+    f.svc.create_delegate(
+        StartDelegateRequest {
+            permission_mode: Some(PermissionMode::Auto),
+            ..delegate_request("hop1", "parent")
+        },
+        Utc::now(),
+    ).unwrap();
+    assert_eq!(f.plan("hop1").env["FW_PERMISSION_MODE"], "auto");
+
+    // Lower parent ceiling to Supervised before hop 2 -> hop 2 is clamped to Supervised.
+    f.svc.patch_thread("parent", crate::threads::ThreadPatch {
+        permission_ceiling: Some("supervised".into()), ..Default::default()
+    }).unwrap();
+    f.checkpoint("hop1", 1);
+    let hop1 = f.hand_over("hop1");
+    let hop2_id = successor(&hop1);
+    assert_eq!(f.plan(&hop2_id).env["FW_PERMISSION_MODE"], "supervised");
+
+    // Raise parent ceiling back to Auto before hop 3 -> hop 3 must NOT re-escalate.
+    f.svc.patch_thread("parent", crate::threads::ThreadPatch {
+        permission_ceiling: Some("auto".into()), ..Default::default()
+    }).unwrap();
+    f.checkpoint(&hop2_id, 2);
+    let hop2 = f.hand_over(&hop2_id);
+    let hop3_id = successor(&hop2);
+    assert_eq!(f.plan(&hop3_id).env["FW_PERMISSION_MODE"], "supervised");
+
+    // Holding handover lock causes refuse() to persist terminal_reason = checkpoint_relaunch_failed.
+    f.start("locked-refuse");
+    f.checkpoint("locked-refuse", 1);
+    let store = ThreadStore::open(&f.root).unwrap();
+    let _held = crate::storage::lock(&store.delegate_handover_path("locked-refuse").unwrap())
+        .unwrap()
+        .unwrap();
+    let refused = f.hand_over("locked-refuse");
+    assert_eq!(refused.state, DelegateState::Blocked);
+    assert_eq!(
+        refused.checkpoint.unwrap().terminal_reason.as_deref(),
+        Some("checkpoint_relaunch_failed")
+    );
     let _ = fs::remove_dir_all(f.root);
 }

@@ -528,20 +528,11 @@ fn place_admitted_delegate(
     if let Some(selected) = balance.scheduled_selection {
         selected.replace(Some(provider.clone()));
     }
-    let _reservation = delegate_guards::reserve(
-        toggles,
-        svc,
-        live,
-        balance.telemetry,
-        snap.status,
-        &provider,
-        mode == PermissionMode::ReadOnly,
-        now,
-    )?;
     let runner_provider = peers::provider_key(&provider);
-    if crate::dispatch_eval::worker_capped(snap.status, snap.providers, runner_provider, now) {
-        return Err(error(503, "hard_cap"));
-    }
+    let _reservation = delegate_guards::admit_delegate_launch(
+        toggles, svc, live, balance.telemetry, snap.status, snap.providers, &provider,
+        runner_provider, mode == PermissionMode::ReadOnly, now,
+    ).map_err(delegate_guards::LaunchGateDenial::into_response)?;
     let automatic = input.provider == "auto" || balance.inherited_auto;
     let mut receipt = fw_contract::work::DelegateRouting {
         mode: if automatic { "auto" } else { "explicit" }.into(),

@@ -600,6 +600,7 @@ impl AgentRunner for SubprocessAgentRunner {
                     state,
                     summary,
                     emitted_at: Utc::now().to_rfc3339(),
+                    survivors: Some(survivors),
                 };
 
                 if let Ok(mut ctrl) = monitor_entry.control.lock() {

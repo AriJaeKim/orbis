@@ -31,6 +31,27 @@ pub(super) fn open_count(services: &LiveServices, now: DateTime<Utc>) -> Option<
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchGateDenial {
+    EngineLimitReached,
+    EngineCountUnavailable,
+    EngineSettingsUnavailable,
+    ProviderPacingDenied,
+    HardCap,
+}
+
+impl LaunchGateDenial {
+    pub(crate) fn into_response(self) -> Response {
+        match self {
+            Self::EngineLimitReached => error(409, "engine_limit_reached"),
+            Self::EngineCountUnavailable => error(503, "engine_count_unavailable"),
+            Self::EngineSettingsUnavailable => error(503, "engine_settings_unavailable"),
+            Self::ProviderPacingDenied => error(503, "provider_pacing_denied"),
+            Self::HardCap => error(503, "hard_cap"),
+        }
+    }
+}
+
 // Hold through the service's reservation so concurrent placements cannot take the last slot twice.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn reserve(
@@ -43,13 +64,51 @@ pub(super) fn reserve(
     read_only: bool,
     now: DateTime<Utc>,
 ) -> Result<Option<std::sync::MutexGuard<'static, ()>>, Response> {
+    reserve_checked(store, svc, live, telemetry, status, provider, read_only, now)
+        .map_err(LaunchGateDenial::into_response)
+}
+
+/// Shared delegate launch admission gate (provider pacing holds/slow, engine concurrency
+/// and open-PR limits, and the 85% worker hard cap). Used by both HTTP placement and
+/// checkpoint relaunch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn admit_delegate_launch(
+    store: Option<&crate::toggles::ToggleStore>,
+    svc: &SessionService,
+    live: Option<&LiveServices>,
+    telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
+    status: &serde_json::Value,
+    providers: &serde_json::Value,
+    provider: &str,
+    runner_provider: &str,
+    read_only: bool,
+    now: DateTime<Utc>,
+) -> Result<Option<std::sync::MutexGuard<'static, ()>>, LaunchGateDenial> {
+    let guard = reserve_checked(store, svc, live, telemetry, status, provider, read_only, now)?;
+    if crate::dispatch_eval::worker_capped(status, providers, runner_provider, now) {
+        return Err(LaunchGateDenial::HardCap);
+    }
+    Ok(guard)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reserve_checked(
+    store: Option<&crate::toggles::ToggleStore>,
+    svc: &SessionService,
+    live: Option<&LiveServices>,
+    telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
+    status: &serde_json::Value,
+    provider: &str,
+    read_only: bool,
+    now: DateTime<Utc>,
+) -> Result<Option<std::sync::MutexGuard<'static, ()>>, LaunchGateDenial> {
     use crate::engine_limits_gate::{Denial, admit_agent};
     use fw_core::{policy_eval::CallerRole, slot_refill::ProviderGateDecision};
     static PLACEMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let Some(store) = store else { return Ok(None) };
     let mut state = store
         .load()
-        .map_err(|_| error(503, "engine_settings_unavailable"))?;
+        .map_err(|_| LaunchGateDenial::EngineSettingsUnavailable)?;
     let mut modes = serde_json::json!({"provider_pacing_modes":status["provider_pacing_modes"]});
     crate::runtime::overlay_persisted_pacing_modes(
         &mut modes,
@@ -107,16 +166,16 @@ pub(super) fn reserve(
     });
     admit_agent(&state, active, prs, CallerRole::Worker, pacing).map_err(
         |reason| match reason {
-            Denial::LimitReached { .. } => error(409, "engine_limit_reached"),
-            Denial::CountUnavailable { .. } => error(503, "engine_count_unavailable"),
-            Denial::ProviderPacing { .. } => error(503, "provider_pacing_denied"),
+            Denial::LimitReached { .. } => LaunchGateDenial::EngineLimitReached,
+            Denial::CountUnavailable { .. } => LaunchGateDenial::EngineCountUnavailable,
+            Denial::ProviderPacing { .. } => LaunchGateDenial::ProviderPacingDenied,
         },
     )?;
     if slow {
         match active {
             Some(0) => {}
-            Some(_) => return Err(error(409, "engine_limit_reached")),
-            None => return Err(error(503, "engine_count_unavailable")),
+            Some(_) => return Err(LaunchGateDenial::EngineLimitReached),
+            None => return Err(LaunchGateDenial::EngineCountUnavailable),
         }
     }
     Ok(guard)

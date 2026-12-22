@@ -14,9 +14,9 @@ fn delegate_runner_builds_with_unlimited_timeout() {
 }
 
 #[test]
-fn child_checkpoint_threshold_defaults_to_100k_and_can_be_changed_or_turned_off() {
+fn child_checkpoint_threshold_defaults_off_and_follows_hook_or_explicit_setting() {
     for (section, expected) in [
-        (json!({"enabled": true}), Some(100_000)),
+        (json!({"enabled": true}), None),
         (json!({"enabled": true, "child_checkpoint_tokens": 60_000}), Some(60_000)),
         (json!({"enabled": true, "child_checkpoint_tokens": 0}), None),
     ] {
@@ -25,6 +25,42 @@ fn child_checkpoint_threshold_defaults_to_100k_and_can_be_changed_or_turned_off(
         let runner = config.build_runner().unwrap().unwrap();
         assert_eq!(runner.child_checkpoint_tokens(), expected, "{section}");
     }
+
+    // Load ties daemon tracking to an enabled child_checkpoint hook when omitted from config.json.
+    let skill = temp_root("fw-delegate-runner-hook-tie");
+    fs::write(
+        skill.join(CONFIG_FILE),
+        serde_json::to_vec(&json!({"delegate_runner": {"enabled": true}})).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        DelegateRunnerConfig::load(&skill).unwrap().runner.child_checkpoint_tokens,
+        None
+    );
+    fs::write(
+        skill.join("hooks-config.json"),
+        serde_json::to_vec(&json!({
+            "enabled": true,
+            "modules": {"child_checkpoint": {"enabled": true, "threshold_tokens": 80_000}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        DelegateRunnerConfig::load(&skill).unwrap().runner.child_checkpoint_tokens,
+        Some(80_000)
+    );
+    // Explicit 0 in config.json overrides the enabled hook.
+    fs::write(
+        skill.join(CONFIG_FILE),
+        serde_json::to_vec(&json!({"delegate_runner": {"enabled": true, "child_checkpoint_tokens": 0}})).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        DelegateRunnerConfig::load(&skill).unwrap().runner.child_checkpoint_tokens,
+        None
+    );
+    let _ = fs::remove_dir_all(&skill);
 }
 
 #[test]
