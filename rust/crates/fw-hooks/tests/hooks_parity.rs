@@ -2516,10 +2516,24 @@ fn protected_branches_unknown_wrappers_ask_while_benign_git_paths_allow() {
         String::from_utf8(out.stdout).unwrap()
     };
 
-    for wrapped in [
+    for known_wrapped in [
         "stdbuf -oL git push origin main",
-        "find . -exec git push origin main ;",
         "doas git push origin main",
+    ] {
+        let stdout = run(known_wrapped);
+        let doc: Value = serde_json::from_str(&stdout)
+            .unwrap_or_else(|e| panic!("{known_wrapped}: {e} ({stdout})"));
+        assert_eq!(
+            doc["hookSpecificOutput"]["permissionDecision"],
+            "deny",
+            "known wrapper must deny protected push: {known_wrapped}"
+        );
+    }
+
+    for wrapped in [
+        "find . -exec git push origin main ;",
+        "proxychains git push origin main",
+        "custom-wrapper --opt git push origin main",
     ] {
         let stdout = run(wrapped);
         let doc: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{wrapped}: {e} ({stdout})"));

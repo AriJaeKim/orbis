@@ -54,7 +54,16 @@ pub struct BuiltinPreviewVerdict {
 /// Evaluate a shell command with the shared deobfuscated hardline / Windows / Unicode /
 /// budgeted-lexer engine used by `guard_commands`.
 pub fn preview_builtin_command(command: &str) -> Option<BuiltinPreviewVerdict> {
-    shell::inspect(command, None, false).map(|finding| BuiltinPreviewVerdict {
+    preview_builtin_command_with_shell(command, false)
+}
+
+/// Evaluate a shell command with an explicit PowerShell dialect flag so daemon previews
+/// match live `Bash` and `PowerShell` hook verdicts.
+pub fn preview_builtin_command_with_shell(
+    command: &str,
+    powershell: bool,
+) -> Option<BuiltinPreviewVerdict> {
+    shell::inspect(command, None, powershell).map(|finding| BuiltinPreviewVerdict {
         decision: if finding.is_deny() {
             "block"
         } else {

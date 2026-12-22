@@ -396,4 +396,49 @@ mod desktop_settings_tests {
             assert_eq!(row["changed"], false);
         }
     }
+
+    #[test]
+    fn guard_preview_respects_powershell_shell_mode() {
+        let dir = TempDir::new("desktop-preview-ps");
+        let draft = json!({
+            "id": "noop",
+            "action": "warn",
+            "pattern": "never_matches_anything",
+            "tool": "any",
+            "matchType": "command_regex",
+            "title": "PS Mode",
+            "failClosed": true
+        });
+        let req = json!({
+            "matcherType": "command_regex",
+            "currentPolicy": [],
+            "draftRule": draft,
+            "examples": [
+                {"id": "ps-tool-match", "label": "ps match", "tool": "powershell", "command": r#"$x -match "^a""#},
+                {"id": "ps-tool-escape", "label": "ps backtick", "tool": "powershell", "command": "Write-Output \"a`tb\""},
+                {"id": "ps-flag-true", "label": "bash with ps=true", "tool": "bash", "ps": true, "command": "Write-Output \"a`tb\""},
+                {"id": "bash-backtick", "label": "bash backtick", "tool": "bash", "command": "Write-Output \"a`tb\""},
+                {"id": "ps-shell-field", "label": "shell=powershell", "tool": "bash", "shell": "powershell", "command": r"rm -Force C:\proj\file.txt"},
+                {"id": "ps-block", "label": "ps hardline", "tool": "powershell", "command": r"Remove-Item -Recurse -Path:C:\"}
+            ]
+        });
+        let reply = send(&dir, "POST", PREVIEW, req.clone(), 200);
+        let rows = reply["results"].as_array().unwrap();
+        assert_eq!(rows[0]["currentDecision"], "allow");
+        assert_eq!(rows[1]["currentDecision"], "allow");
+        assert_eq!(rows[2]["currentDecision"], "allow");
+        assert_eq!(rows[3]["currentDecision"], "require_approval");
+        assert_eq!(rows[3]["currentRuleId"], "windows-evasion");
+        assert_eq!(rows[4]["currentDecision"], "allow");
+        assert_eq!(rows[5]["currentDecision"], "block");
+        assert_eq!(rows[5]["currentRuleId"], "hardline-windows");
+
+        // Invalid `ps` or `shell` values fail closed with 400.
+        let mut bad_ps = req.clone();
+        bad_ps["examples"][0]["ps"] = json!("yes");
+        send(&dir, "POST", PREVIEW, bad_ps, 400);
+        let mut bad_shell = req;
+        bad_shell["examples"][0]["shell"] = json!("fish");
+        send(&dir, "POST", PREVIEW, bad_shell, 400);
+    }
 }

@@ -5,7 +5,7 @@
 //! `approval/detection/ansi_c.py`.
 #![forbid(unsafe_code)]
 
-use super::deobfuscate::{ScanBudget, MAX_SUBSTITUTION_DEPTH};
+use super::deobfuscate::{bare_keyword_at, ScanBudget, SubstParenState, MAX_SUBSTITUTION_DEPTH};
 use super::Failure;
 
 /// Whether `#` at `index` starts a shell comment (must begin a word and not follow an odd
@@ -188,7 +188,7 @@ fn find_ansi_c_span_end(command: &str, quote_pos: usize) -> Option<usize> {
 enum QuoteCtx {
     Unquoted,
     Double,
-    SubstParen(usize),
+    SubstParen(SubstParenState),
     SubstBacktick,
 }
 
@@ -241,7 +241,7 @@ pub(super) fn expand_ansi_c_quotes(
                     out.push('"');
                     i += 1;
                 } else if b == b'$' && following == Some(b'(') {
-                    stack.push(QuoteCtx::SubstParen(0));
+                    stack.push(QuoteCtx::SubstParen(SubstParenState::new()));
                     out.push_str("$(");
                     i = after_dollar + 1;
                 } else if b == b'`' {
@@ -295,20 +295,38 @@ pub(super) fn expand_ansi_c_quotes(
                     continue;
                 }
                 if b == b'"' {
+                    if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
+                        st.cmd_pos = false;
+                    }
                     stack.push(QuoteCtx::Double);
+                } else if b == b'$' && following == Some(b'(') {
+                    stack.push(QuoteCtx::SubstParen(SubstParenState::new()));
+                    out.push_str("$(");
+                    i = after_dollar + 1;
+                    continue;
                 } else if b == b'`' && *stack.last().unwrap() == QuoteCtx::SubstBacktick {
                     stack.pop();
                 } else if b == b'(' {
-                    if let Some(QuoteCtx::SubstParen(depth)) = stack.last_mut() {
-                        *depth += 1;
+                    if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
+                        st.paren_depth += 1;
+                        st.cmd_pos = true;
                     }
                 } else if b == b')' {
-                    if let Some(QuoteCtx::SubstParen(depth)) = stack.last_mut() {
-                        if *depth > 0 {
-                            *depth -= 1;
-                        } else {
-                            stack.pop();
-                        }
+                    let pop = if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
+                        st.close_paren()
+                    } else {
+                        false
+                    };
+                    if pop {
+                        stack.pop();
+                    }
+                } else if matches!(b, b';' | b'|' | b'&' | b'\n' | b'\r' | b'{') {
+                    if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
+                        st.observe_sep(b);
+                    }
+                } else if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
+                    if let Some(word) = bare_keyword_at(command, i) {
+                        st.observe_word(word);
                     }
                 }
                 let ch = command[i..].chars().next().unwrap();
@@ -321,12 +339,17 @@ pub(super) fn expand_ansi_c_quotes(
     Ok(out)
 }
 
-/// Decode a PowerShell `-EncodedCommand` Base64 UTF-16LE payload.
+/// Decode a PowerShell `-EncodedCommand` Base64 UTF-16LE payload, ignoring embedded ASCII whitespace.
 pub(super) fn decode_powershell_base64(arg: &str) -> Option<String> {
+    let cleaned: Vec<u8> = arg.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut end = cleaned.len();
+    while end > 0 && cleaned[end - 1] == b'=' {
+        end -= 1;
+    }
     let mut bytes = Vec::new();
     let mut bits = 0;
     let mut buffer = 0u16;
-    for c in arg.trim_end_matches('=').bytes() {
+    for &c in &cleaned[..end] {
         let value = match c {
             b'A'..=b'Z' => c - b'A',
             b'a'..=b'z' => c - b'a' + 26,

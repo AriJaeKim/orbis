@@ -30,27 +30,141 @@ pub(super) fn is_ps_force_flag(arg: &str) -> bool {
     switch(arg, "force", 2)
 }
 
-/// Check whether a PowerShell command carries a literal narrowing `-Include` (e.g. `-Include *.tmp`).
-pub(super) fn has_narrowing_ps_include(args: &[String]) -> bool {
-    for (i, arg) in args.iter().enumerate() {
-        let lower = arg.to_ascii_lowercase();
-        if lower == "/s" || lower == "--" {
-            return false;
-        }
-        let val = if let Some(rest) = lower.strip_prefix("-inc") {
-            if let Some((_, v)) = rest.split_once(':') {
-                Some(v.trim_matches(['\'', '"']))
-            } else {
-                args.get(i + 1).map(|s| s.trim_matches(['\'', '"']))
+const PS_DASH_PREFIX: [char; 4] = ['-', '\u{2013}', '\u{2014}', '\u{2015}'];
+
+/// Split a PowerShell `-Param:Value` token into `(lowercase_param, unquoted_value)`.
+pub(super) fn ps_param_value(arg: &str) -> Option<(String, &str)> {
+    let stripped = arg.strip_prefix(PS_DASH_PREFIX)?;
+    let (key, val) = stripped.split_once(':')?;
+    if !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Some((key.to_ascii_lowercase(), val.trim_matches(['\'', '"'])))
+    } else {
+        None
+    }
+}
+
+pub(super) fn is_ps_path_param(key: &str) -> bool {
+    key == "lp"
+        || "path".starts_with(key)
+        || (key.len() >= 3 && "literalpath".starts_with(key))
+        || (key.len() >= 3 && "pspath".starts_with(key))
+        || (key.len() >= 3 && "destination".starts_with(key))
+        || (key.len() >= 4 && "filepath".starts_with(key))
+}
+
+fn is_ps_non_path_value_flag(arg: &str) -> bool {
+    let Some(stripped) = arg.strip_prefix(PS_DASH_PREFIX) else {
+        return false;
+    };
+    if stripped.contains(':') || stripped.is_empty() {
+        return false;
+    }
+    let key = stripped.to_ascii_lowercase();
+    matches!(key.as_str(), "ea" | "wa" | "ia" | "ov" | "ev" | "pv")
+        || (key.len() >= 3
+            && [
+                "exclude",
+                "include",
+                "filter",
+                "stream",
+                "credential",
+                "erroraction",
+                "warningaction",
+                "informationaction",
+                "outvariable",
+                "errorvariable",
+                "pipelinevariable",
+            ]
+            .iter()
+            .any(|name| name.starts_with(&key)))
+}
+
+fn is_cmd_slash_switch(arg: &str) -> bool {
+    arg.starts_with('/')
+        && arg.len() >= 2
+        && arg[1..]
+            .split('/')
+            .all(|seg| seg.len() == 1 && seg.as_bytes()[0].is_ascii_alphabetic())
+}
+
+/// Extract target path operands from PowerShell/cmd delete commands, unwrapping `-Path:val` /
+/// `-LiteralPath:val` and skipping values belonging to non-path flags like `-Exclude x`.
+pub(super) fn ps_target_operands(args: &[String]) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some((key, val)) = ps_param_value(arg) {
+            if is_ps_path_param(&key) && !val.is_empty() {
+                out.push(val);
             }
-        } else {
-            None
+            i += 1;
+            continue;
+        }
+        if is_ps_non_path_value_flag(arg) {
+            i += 2;
+            continue;
+        }
+        if let Some(stripped) = arg.strip_prefix(PS_DASH_PREFIX) {
+            let key = stripped.to_ascii_lowercase();
+            if !key.is_empty() && is_ps_path_param(&key) {
+                if let Some(next) = args.get(i + 1) {
+                    out.push(next.as_str());
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if is_cmd_slash_switch(arg) {
+            i += 1;
+            continue;
+        }
+        out.push(arg);
+        i += 1;
+    }
+    out
+}
+
+/// Check whether a PowerShell command carries a literal narrowing `-Include` (e.g. `-Include *.tmp`
+/// or a concrete filename without wildcards/character classes).
+pub(super) fn has_narrowing_ps_include(args: &[String]) -> bool {
+    if args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("/s") || a == "--")
+    {
+        return false;
+    }
+    for (i, arg) in args.iter().enumerate() {
+        let Some(stripped) = arg.strip_prefix(PS_DASH_PREFIX) else {
+            continue;
+        };
+        let lower = stripped.to_ascii_lowercase();
+        let (key, attached) = match lower.split_once(':') {
+            Some((k, v)) => (k, Some(v)),
+            None => (lower.as_str(), None),
+        };
+        if key.len() < 3 || !"include".starts_with(key) {
+            continue;
+        }
+        let val = match attached {
+            Some(v) => Some(v.trim_matches(['\'', '"'])),
+            None => args.get(i + 1).map(|s| s.trim_matches(['\'', '"'])),
         };
         if let Some(v) = val {
-            if !v.is_empty()
-                && !v.contains([',', '$', '`', ';', '&', '|', '(', ')'])
-                && v.chars().any(|c| !matches!(c, '*' | '?' | '.'))
-            {
+            if v.is_empty() || v.contains([',', '$', '`', ';', '&', '|', '(', ')', '[', ']', '?']) {
+                continue;
+            }
+            let literal_ext = v.strip_prefix("*.").is_some_and(|ext| {
+                !ext.is_empty()
+                    && ext
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            });
+            let literal_name =
+                !v.contains('*') && v.bytes().any(|b| b.is_ascii_alphanumeric());
+            if literal_ext || literal_name {
                 return true;
             }
         }
@@ -185,7 +299,13 @@ pub(super) fn whatif_preview_is_real(raw_command: &str) -> bool {
         }) else {
             return false;
         };
-        if pos > 0 && tail[pos - 1].ends_with(',') {
+        if pos > 0
+            && (tail[pos - 1].ends_with(',')
+                || is_ps_non_path_value_flag(tail[pos - 1])
+                || tail[pos - 1]
+                    .strip_prefix(PS_DASH_PREFIX)
+                    .is_some_and(|k| !k.is_empty() && is_ps_path_param(&k.to_ascii_lowercase())))
+        {
             return false;
         }
         if tail
@@ -202,11 +322,11 @@ pub(super) fn whatif_preview_is_real(raw_command: &str) -> bool {
 /// parent traversal and absent operands retain the conservative recursive-delete rule.
 pub(super) fn relative_targets(args: &[String]) -> bool {
     let mut seen = false;
-    for arg in args {
-        let path = arg.replace('\\', "/").to_ascii_lowercase();
-        if path.starts_with('-') || matches!(path.as_str(), "/s" | "/q" | "/f") {
-            continue;
-        }
+    for raw in ps_target_operands(args) {
+        let path = raw
+            .trim_matches(['\'', '"'])
+            .replace('\\', "/")
+            .to_ascii_lowercase();
         if path.starts_with('/')
             || path.contains([':', '$', '%', '~', '`', ',', '*', '?'])
             || path.split('/').any(|part| part == "..")
@@ -219,16 +339,45 @@ pub(super) fn relative_targets(args: &[String]) -> bool {
     seen
 }
 
-fn protected_root(arg: &str) -> bool {
-    if is_drive_root(arg) {
+/// Normalize MSYS (`/c/...`), WSL (`/mnt/c/...`), Cygwin (`/cygdrive/c/...`), and
+/// PowerShell `-Path:...` forms into a canonical lowercase slash-separated path.
+pub(super) fn normalize_windows_path(arg: &str) -> String {
+    let unwrapped = match ps_param_value(arg) {
+        Some((key, val)) if is_ps_path_param(&key) => val,
+        _ => arg,
+    };
+    let path = unwrapped
+        .trim_matches(['\'', '"'])
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let stripped = path
+        .strip_prefix("//?/")
+        .or_else(|| path.strip_prefix("//./"))
+        .unwrap_or(&path);
+    for prefix in ["/mnt/", "/cygdrive/", "/"] {
+        if let Some(rest) = stripped.strip_prefix(prefix) {
+            let b = rest.as_bytes();
+            if b.first().is_some_and(u8::is_ascii_alphabetic)
+                && (b.len() == 1 && prefix != "/" || b.get(1) == Some(&b'/'))
+            {
+                let drive = b[0] as char;
+                let tail = rest.get(2..).unwrap_or("");
+                return format!("{drive}:/{tail}");
+            }
+        }
+    }
+    stripped.to_owned()
+}
+
+pub(super) fn protected_root(arg: &str) -> bool {
+    let path = normalize_windows_path(arg);
+    if is_drive_root(&path) {
         return true;
     }
-    let path = arg.replace('\\', "/").to_ascii_lowercase();
     let root = path.trim_end_matches(['/', '*']);
     if root.is_empty() && path.starts_with('/') {
         return true;
     }
-    let root = root.strip_prefix("//?/").unwrap_or(root);
     if !root.starts_with(['~', '$', '%', '/']) && !root.contains(":/") {
         return false;
     }
@@ -269,7 +418,12 @@ pub(super) fn check_windows_command(
     if matches!(exe, "remove-item" | "ri") {
         let has_rec = args.iter().any(|a| is_ps_recurse_flag(a));
         let has_force = args.iter().any(|a| is_ps_force_flag(a));
-        if has_rec && !has_narrowing_ps_include(args) && args.iter().any(|a| protected_root(a)) {
+        if has_rec
+            && !has_narrowing_ps_include(args)
+            && ps_target_operands(args)
+                .iter()
+                .any(|a| protected_root(a))
+        {
             return Some(HardlineKind::WindowsDestructive);
         }
         if has_rec && has_force && !relative_targets(args) {
@@ -289,7 +443,12 @@ pub(super) fn check_windows_command(
             .any(|a| a.starts_with('/') && a.split('/').any(|f| f == "f"));
         let has_rec = has_slash_s || args.iter().any(|a| is_ps_recurse_flag(a));
         let has_force = args.iter().any(|a| is_ps_force_flag(a));
-        if has_rec && !has_narrowing_ps_include(args) && args.iter().any(|a| protected_root(a)) {
+        if has_rec
+            && !has_narrowing_ps_include(args)
+            && ps_target_operands(args)
+                .iter()
+                .any(|a| protected_root(a))
+        {
             return Some(HardlineKind::WindowsDestructive);
         }
         if matches!(exe, "rd" | "rmdir")
@@ -376,20 +535,33 @@ pub(super) fn check_windows_command(
     }
 }
 
+/// Inspect args for a PowerShell `-EncodedCommand` / `-ec` / `-enc` flag (inline after `:`/`=`
+/// or as the next argument). Returns `None` if no encoded flag is present, `Some(Some(decoded))`
+/// if present and validly decoded, or `Some(None)` if present with a missing/undecodable payload.
+pub(super) fn find_encoded_ps_arg(args: &[String]) -> Option<Option<String>> {
+    for (i, a) in args.iter().enumerate() {
+        let Some(stripped) = a.strip_prefix(shell::PARAM_PREFIX) else {
+            continue;
+        };
+        let (key, inline) = match stripped.split_once([':', '=']) {
+            Some((k, v)) => (k, Some(v)),
+            None => (stripped, None),
+        };
+        let flag = key.to_ascii_lowercase();
+        if !flag.is_empty() && (flag == "ec" || "encodedcommand".starts_with(&flag)) {
+            let raw_val = match inline {
+                Some(v) if !v.is_empty() => Some(v),
+                Some(_) => None,
+                None => args.get(i + 1).map(String::as_str),
+            };
+            return Some(raw_val.and_then(ansi_c::decode_powershell_base64));
+        }
+    }
+    None
+}
+
 pub(super) fn extract_encoded_ps_payload(args: &[String]) -> Option<String> {
-    let idx = args.iter().position(|a| {
-        let flag = a
-            .trim_start_matches(shell::PARAM_PREFIX)
-            .split([':', '='])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        flag.len() < a.len()
-            && !flag.is_empty()
-            && (flag == "ec" || "encodedcommand".starts_with(&flag))
-    })?;
-    args.get(idx + 1)
-        .and_then(|val| ansi_c::decode_powershell_base64(val))
+    find_encoded_ps_arg(args).flatten()
 }
 
 pub(super) fn extract_windows_carrier_payload(exe: &str, args: &[String]) -> Option<String> {

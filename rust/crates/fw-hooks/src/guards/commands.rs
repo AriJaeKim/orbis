@@ -1,7 +1,7 @@
 //! Command text rules are bounded and never start a shell.
 #![forbid(unsafe_code)]
 use super::{
-    ansi_c, ask, deobfuscate, envelope, guarded, Checked, Config,
+    ask, deobfuscate, envelope, guarded, Checked, Config,
     Failure::{Invalid, ParserBudgetExceeded},
     ALLOW, COMMANDS,
 };
@@ -67,11 +67,6 @@ fn owner_verb(args: &[String]) -> bool {
     false
 }
 
-// PowerShell encodes the command as Base64 UTF-16LE. An opaque body must require an owner decision.
-fn encoded_body(arg: &str) -> Option<String> {
-    ansi_c::decode_powershell_base64(arg)
-}
-
 fn coach_owner_request(command: &str, depth: usize) -> bool {
     let literal = mentions_owner_decision(command);
     let lower = command.to_ascii_lowercase();
@@ -102,18 +97,8 @@ fn coach_owner_request(command: &str, depth: usize) -> bool {
             exe.as_str(),
             "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe"
         ) {
-            if let Some(i) = args.iter().position(|a| {
-                let flag = a
-                    .trim_start_matches(super::shell::PARAM_PREFIX)
-                    .to_ascii_lowercase();
-                flag.len() < a.len()
-                    && !flag.is_empty()
-                    && (flag == "ec" || "encodedcommand".starts_with(&flag))
-            }) {
-                return args
-                    .get(i + 1)
-                    .and_then(|s| encoded_body(s))
-                    .is_none_or(|body| coach_owner_request(&body, depth + 1));
+            if let Some(decoded) = super::windows_hardline::find_encoded_ps_arg(args) {
+                return decoded.is_none_or(|body| coach_owner_request(&body, depth + 1));
             }
         }
         if matches!(

@@ -50,7 +50,8 @@ fn is_emoji_block(c: char) -> bool {
 fn is_always_invisible_or_bidi(c: char) -> bool {
     matches!(
         c,
-        '\u{00ad}'
+        '\x1b'
+            | '\u{00ad}'
             | '\u{034f}'
             | '\u{061c}'
             | '\u{115f}'..='\u{1160}'
@@ -109,40 +110,89 @@ pub(super) fn has_invisible_or_bidi(raw: &str) -> bool {
     false
 }
 
-/// Strip ANSI CSI/OSC escape sequences, invisible/bidi/tag/variation-selector code points,
-/// and fold fullwidth ASCII / ideographic space so obfuscated commands normalize cleanly.
+/// Try to match a well-formed ANSI CSI sequence (`ESC [ P* I* F`) starting at `start`.
+/// Rejects quotes, whitespace, and shell separators inside intermediate bytes so an
+/// unterminated or crafted `ESC [` can never swallow subsequent commands.
+fn try_strip_csi(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&0x1b) || bytes.get(start + 1) != Some(&b'[') {
+        return None;
+    }
+    let limit = (start + 64).min(bytes.len());
+    let mut j = start + 2;
+    while j < limit && (0x30..=0x3f).contains(&bytes[j]) {
+        if bytes[j] == b';'
+            && !bytes
+                .get(j + 1)
+                .is_some_and(|&n| (0x30..=0x3f).contains(&n) || matches!(n, b'm' | b'K' | b'J' | b'H' | b'f'))
+        {
+            return None;
+        }
+        j += 1;
+    }
+    while j < limit
+        && (0x21..=0x2f).contains(&bytes[j])
+        && !matches!(bytes[j], b'"' | b'\'' | b'&' | b'(' | b')')
+    {
+        j += 1;
+    }
+    if j < limit && (0x40..=0x7e).contains(&bytes[j]) {
+        Some(j + 1)
+    } else {
+        None
+    }
+}
+
+/// Try to match a bounded, properly terminated ANSI OSC sequence (`ESC ] ... (BEL | ST)`).
+/// Stops before newlines, quotes, or command separators (after an optional `Ps;` prefix) so
+/// unterminated OSC sequences never truncate the remainder of the command.
+fn try_strip_osc(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&0x1b) || bytes.get(start + 1) != Some(&b']') {
+        return None;
+    }
+    let limit = (start + 128).min(bytes.len());
+    let mut j = start + 2;
+    // Allow a single numeric OSC parameter followed by `;` (e.g. `0;title`).
+    let digits_start = j;
+    while j < limit && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j > digits_start && bytes.get(j) == Some(&b';') {
+        j += 1;
+    } else {
+        j = start + 2;
+    }
+    while j < limit {
+        let b = bytes[j];
+        if b == 0x07 {
+            return Some(j + 1);
+        }
+        if b == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
+            return Some(j + 2);
+        }
+        if matches!(b, b'\n' | b'\r' | b'"' | b'\'' | b';' | b'|' | b'&') {
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Strip well-formed ANSI CSI/OSC escape sequences, invisible/bidi/tag/variation-selector code
+/// points, and fold fullwidth ASCII / ideographic space so obfuscated commands normalize cleanly.
+/// Malformed or unterminated escape sequences drop only `ESC` (`0x1b`), preserving all following text.
 pub(super) fn strip_ansi_invisible_and_fold(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        // Strip ANSI escape sequences: CSI (`ESC [ ... final`) and OSC (`ESC ] ... BEL/ST`).
-        if bytes[i] == 0x1b && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'[' {
-                i += 2;
-                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
+        if bytes[i] == 0x1b {
+            if let Some(next) = try_strip_csi(bytes, i).or_else(|| try_strip_osc(bytes, i)) {
+                i = next;
                 continue;
             }
-            if bytes[i + 1] == b']' {
-                i += 2;
-                while i < bytes.len() {
-                    if bytes[i] == 0x07 {
-                        i += 1;
-                        break;
-                    }
-                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                        i += 2;
-                        break;
-                    }
-                    i += 1;
-                }
-                continue;
-            }
+            // Unterminated or invalid escape sequence: drop only ESC, keep remaining bytes.
+            i += 1;
+            continue;
         }
         let ch = input[i..].chars().next().unwrap();
         i += ch.len_utf8();
