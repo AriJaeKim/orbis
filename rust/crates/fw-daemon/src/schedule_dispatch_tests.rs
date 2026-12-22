@@ -208,21 +208,21 @@ fn pinned_console_model_only_forwards_compatible_promoted_models() {
     let plain = "Summarize recent UI fixes";
     // Codex pinned schedule must never inherit a Claude global default model.
     assert_eq!(
-        pinned_console_model("codex", ml, None, Some("claude-sonnet-5-5")),
+        pinned_console_model("codex", ml, None, Some("claude-sonnet-5-5"), true),
         None
     );
     // Non-ML pinned schedule with blank model never overrides its provider default.
     assert_eq!(
-        pinned_console_model("codex", plain, None, Some(crate::dispatch_eval::ASTRA_MODEL)),
+        pinned_console_model("codex", plain, None, Some(crate::dispatch_eval::ASTRA_MODEL), true),
         None
     );
     assert_eq!(
-        pinned_console_model("agy", plain, None, Some("gemini-4-neon")),
+        pinned_console_model("agy", plain, None, Some("gemini-4-neon"), true),
         None
     );
     // Compatible ML-promoted model for Codex overrides None or non-ML explicit model.
     assert_eq!(
-        pinned_console_model("codex", ml, None, Some(crate::dispatch_eval::ASTRA_MODEL)),
+        pinned_console_model("codex", ml, None, Some(crate::dispatch_eval::ASTRA_MODEL), true),
         Some(crate::dispatch_eval::ASTRA_MODEL)
     );
     assert_eq!(
@@ -230,27 +230,56 @@ fn pinned_console_model_only_forwards_compatible_promoted_models() {
             "codex",
             ml,
             Some("gpt-6.2-sol"),
-            Some(crate::dispatch_eval::ASTRA_MODEL)
+            Some(crate::dispatch_eval::ASTRA_MODEL),
+            true,
         ),
         Some(crate::dispatch_eval::ASTRA_MODEL)
     );
     // Non-promoted req.model preserves schedule's explicit run.model.
     assert_eq!(
-        pinned_console_model("codex", ml, Some("gpt-6.2-sol"), Some("claude-sonnet-5-5")),
+        pinned_console_model("codex", ml, Some("gpt-6.2-sol"), Some("claude-sonnet-5-5"), true),
         Some("gpt-6.2-sol")
     );
-    // Antigravity promoted ML model is forwarded for agy, but never for claude or codex.
+    // Antigravity promoted ML models (both gemini-4-neon and gemini-helium) are forwarded for agy,
+    // but never for claude or codex.
     assert_eq!(
-        pinned_console_model("agy", ml, None, Some("gemini-4-neon")),
+        pinned_console_model("agy", ml, None, Some("gemini-4-neon"), true),
         Some("gemini-4-neon")
     );
     assert_eq!(
-        pinned_console_model("codex", ml, None, Some("gemini-4-neon")),
+        pinned_console_model("agy", ml, None, Some("gemini-helium"), true),
+        Some("gemini-helium")
+    );
+    assert_eq!(
+        pinned_console_model("agy", ml, Some("gemini-4-carbon"), Some("gemini-helium"), true),
+        Some("gemini-helium")
+    );
+    assert_eq!(
+        pinned_console_model("codex", ml, None, Some("gemini-4-neon"), true),
         None
     );
     assert_eq!(
-        pinned_console_model("claude", ml, None, Some(crate::dispatch_eval::ASTRA_MODEL)),
+        pinned_console_model("codex", ml, None, Some("gemini-helium"), true),
         None
+    );
+    assert_eq!(
+        pinned_console_model("claude", ml, None, Some(crate::dispatch_eval::ASTRA_MODEL), true),
+        None
+    );
+    // When claude_ml_context_isolation = false, console schedules preserve their explicit run_model.
+    assert_eq!(
+        pinned_console_model("agy", ml, Some("gemini-4-carbon"), Some("gemini-helium"), false),
+        Some("gemini-4-carbon")
+    );
+    assert_eq!(
+        pinned_console_model(
+            "codex",
+            ml,
+            Some("gpt-6.2-sol"),
+            Some(crate::dispatch_eval::ASTRA_MODEL),
+            false,
+        ),
+        Some("gpt-6.2-sol")
     );
 }
 

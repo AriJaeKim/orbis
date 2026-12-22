@@ -37,6 +37,7 @@ export interface MailboxDirectorySources {
   t3Res: T3ThreadsResponse | null;
   delegatesRes: { delegates?: unknown[]; items?: unknown[]; has_more?: boolean; next_cursor?: string | null } | null;
   senderProfile: ThreadProfileResponse | null;
+  togglesRes?: unknown;
 }
 
 export interface MailboxClient {
@@ -114,7 +115,7 @@ export const defaultMailboxClient: MailboxClient = {
   },
 
   async loadDirectorySources() {
-    const [threadsPage, t3Res, delegates, senderProfile] = await Promise.all([
+    const [threadsPage, t3Res, delegates, senderProfile, togglesRes] = await Promise.all([
       listDaemonThreadSummaries()
         .then((page) => ({ threads: page.threads, has_more: page.has_more, next_cursor: page.next_cursor }))
         .catch(() => null),
@@ -123,8 +124,14 @@ export const defaultMailboxClient: MailboxClient = {
         .then((rows) => ({ delegates: rows }))
         .catch(() => null),
       defaultLifecycleClient.getProfile("orbis:main-console").catch(() => null),
+      (useBrowser()
+        ? V1_CLIENT.getToggles((method: "GET", path: string) =>
+            browserDaemonFetchJson({ method, path, requireSchemaVersion: false }),
+          )
+        : invoke<unknown>("daemon_get_toggles")
+      ).catch(() => null),
     ]);
-    return { threadsRes: threadsPage, t3Res, delegatesRes: delegates, senderProfile };
+    return { threadsRes: threadsPage, t3Res, delegatesRes: delegates, senderProfile, togglesRes };
   },
 
   async getThreadProfile(threadKey) {

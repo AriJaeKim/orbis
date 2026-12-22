@@ -127,6 +127,15 @@ export function isProfileExcluded(prof: unknown, expectedKey: string): boolean {
   return !(ex === undefined || ex === null || ex === false);
 }
 
+export function isMlIsolationEnabled(togglesRes: unknown): boolean {
+  if (!isObj(togglesRes)) return true;
+  const toggles = isObj(togglesRes.toggles) ? togglesRes.toggles : togglesRes;
+  const guardrails = isObj(toggles.safety_guardrails) ? toggles.safety_guardrails : null;
+  return !guardrails || typeof guardrails.claude_ml_context_isolation !== "boolean"
+    ? true
+    : guardrails.claude_ml_context_isolation;
+}
+
 export function isDeliverableAddress(addr: string): boolean {
   return Boolean(addr) && !addr.includes("%") && utf8Bytes(addr) <= MAX_ADDRESS_BYTES;
 }
@@ -203,7 +212,9 @@ export function isClaudeBoundView(opts: {
   activeThreadProvider?: string;
   activeThreadModel?: string;
   recipientMap: ReadonlyMap<string, RecipientEntry>;
+  mlIsolationEnabled?: boolean;
 }): boolean {
+  if (opts.mlIsolationEnabled === false) return false;
   if (!opts.directoryVerified) return true;
   const liveProvider = opts.activeThreadProvider ?? "";
   const liveModel = opts.activeThreadModel ?? "";
@@ -291,15 +302,17 @@ export function parseMailboxDirectorySources(
   list: RecipientEntry[];
   verified: boolean;
   nextSenderExcluded: boolean;
+  mlIsolationEnabled: boolean;
   viewKeys: string[];
 } {
-  const { threadsRes, t3Res, delegatesRes, senderProfile } = sources;
+  const { threadsRes, t3Res, delegatesRes, senderProfile, togglesRes } = sources;
   const delItems = delegatesRes?.delegates ?? delegatesRes?.items;
   let verified =
     isCompletePage(threadsRes, threadsRes?.threads, THREAD_SUMMARY_CAP)
     && isCompletePage(t3Res, t3Res?.threads, T3_THREADS_CAP)
     && isCompletePage(delegatesRes, delItems, DELEGATES_CAP);
   const nextSenderExcluded = isProfileExcluded(senderProfile, "orbis:main-console");
+  const mlIsolationEnabled = isMlIsolationEnabled(togglesRes);
 
   const list: RecipientEntry[] = [];
   const addEntry = (item: unknown, prefix: "orbis:" | "t3:" | "delegate:") => {
@@ -338,7 +351,7 @@ export function parseMailboxDirectorySources(
     }
   }
 
-  return { list, verified, nextSenderExcluded, viewKeys: [...viewKeySet] };
+  return { list, verified, nextSenderExcluded, mlIsolationEnabled, viewKeys: [...viewKeySet] };
 }
 
 export function prepareMailboxSend(opts: {
@@ -352,17 +365,19 @@ export function prepareMailboxSend(opts: {
   tainted: boolean;
   recipientMap: ReadonlyMap<string, RecipientEntry>;
   directoryVerified: boolean;
+  mlIsolationEnabled?: boolean;
 }): { fingerprint: string; payload: Omit<SendMessageRequest, "dedupe_key"> } {
   const { target, kind, urgency, body, tainted, recipientMap, directoryVerified } = opts;
+  const restrict = (opts.mlIsolationEnabled ?? true) && tainted;
   if (!target) throw new Error("Recipient is required");
   const trimmedSubject = opts.subject.trim();
   if (utf8Bytes(trimmedSubject) > MAX_SUBJECT_BYTES) throw new Error("Subject exceeds 256 UTF-8 byte cap");
   if (utf8Bytes(body) > MAX_BODY_BYTES) throw new Error("Body exceeds 4096 UTF-8 byte cap");
   const known = resolveRecipient(target, recipientMap);
-  if (tainted && ((known && isClaudeRecipient(known)) || isClaudeText(target))) {
+  if (restrict && ((known && isClaudeRecipient(known)) || isClaudeText(target))) {
     throw new Error("Claude-bound recipient is disabled for ML-tainted messages");
   }
-  if (tainted && !directoryVerified && !target.includes(":")) {
+  if (restrict && !directoryVerified && !target.includes(":")) {
     throw new Error("Directory incomplete; use an explicit recipient address for ML-tainted messages");
   }
   const refs = splitRefs(opts.refsText);

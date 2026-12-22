@@ -75,10 +75,7 @@ impl DispatchEvalRequest {
     }
 
     pub(crate) fn excludes_claude_endpoint(&self, provider: &str) -> bool {
-        ["claude", "claudeagent", "anthropic"]
-            .iter()
-            .any(|name| provider.trim().eq_ignore_ascii_case(name))
-            && self.has_ml_context()
+        is_claude_identifier(provider) && self.has_ml_context()
     }
 
     pub(crate) fn inspect_recorded_prompt(&mut self, prompt: &str, history: &[ChatMessage]) {
@@ -96,6 +93,24 @@ impl DispatchEvalRequest {
             self.touches_ml = Some(true);
         }
     }
+}
+
+pub(crate) fn is_claude_identifier(text: &str) -> bool {
+    normalize_identifier(text)
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .any(|word| {
+            matches!(
+                word,
+                "claude"
+                    | "claudeagent"
+                    | "claudecode"
+                    | "anthropic"
+                    | "opus"
+                    | "sonnet"
+                    | "haiku"
+                    | "fable"
+            )
+        })
 }
 
 pub(crate) fn marker(text: &str) -> bool {

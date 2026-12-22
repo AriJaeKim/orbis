@@ -57,7 +57,7 @@ pub(super) fn check_explicit(
     interactive_pin: bool,
 ) -> Result<(), Response> {
     resolved.inspect_outbound(policy);
-    if policy.excludes_ml_endpoint(&resolved.provider) {
+    if policy.excludes_ml_target(&resolved.provider, resolved.model.as_deref()) {
         return Err(error(409, "claude_ml_context_excluded"));
     }
     if policy.claude_ml_context_isolation
@@ -437,7 +437,9 @@ pub(super) fn dispatch(
             touched_paths,
             now,
         );
-        policy.sync_ml_isolation(toggle_state.as_ref());
+        if config.is_some_and(|cfg| cfg.task_routing_toggles.is_some()) || toggle_state.is_some() {
+            policy.sync_ml_isolation(toggle_state.as_ref());
+        }
         if touches_ml {
             policy
                 .task
@@ -527,7 +529,7 @@ pub(super) fn dispatch(
                 (!explicit.claude_ml_context_isolation
                     || !explicit.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
                     || crate::runner::targets::ml_target(name, model))
-                    && !explicit.excludes_ml_endpoint(name)
+                    && !explicit.excludes_ml_target(name, Some(model))
                     && schedule_runner::admission::scheduled_allowed(name, managed)
                     && !toggle_unavailable
                     && (orchestrator
@@ -586,7 +588,9 @@ pub(super) fn dispatch(
             if inherited_ml && let Some(task) = &mut policy.task {
                 task.touches_ml = Some(true);
             }
-            policy.sync_ml_isolation(toggle_state.as_ref());
+            if config.is_some_and(|cfg| cfg.task_routing_toggles.is_some()) || toggle_state.is_some() {
+                policy.sync_ml_isolation(toggle_state.as_ref());
+            }
             policy.managed = managed.cloned();
             let effective_risk = if policy.is_high_risk {
                 RiskLevel::High

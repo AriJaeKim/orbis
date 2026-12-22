@@ -143,3 +143,191 @@ fn ml_isolation_off_allows_auto_saved_route_project_claude_and_local_gates() {
     assert_eq!(local_resp.status, 200, "{}", parse_json_body(&local_resp));
     assert_eq!(local_exec.calls.lock().unwrap()[0].0, "auto");
 }
+
+#[test]
+fn orbis_prompt_wake_delivery_honors_claude_ml_context_isolation_toggle() {
+    use crate::threads::NewThread;
+    use crate::toggles::TOGGLES_FILE_NAME;
+    use crate::wake_inbox::{MessageKind, MessageUrgency, NewMessage};
+
+    let root = crate::storage::tests::TempDir::new("prompt-wake-ml-toggle");
+    let store = ThreadStore::open(root.path()).unwrap();
+    store
+        .create_thread(
+            NewThread {
+                id: Some("claude-wake".into()),
+                title: "Plain".into(),
+                provider: "claude".into(),
+                model: "claude-opus-5-5".into(),
+                project_id: None,
+            },
+            fixed_now(),
+        )
+        .unwrap();
+
+    let toggles = ToggleStore::new(root.path());
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let mut cfg = WebHostConfig::new()
+        .with_prompt_threads(Arc::new(Mutex::new(store)))
+        .with_prompt_executor(exec.clone());
+    cfg.task_routing_toggles = Some(toggles.clone());
+    let snap = Snapshot {
+        status: &json!({}),
+        providers: &json!({"claude": {"enabled": true, "models": ["claude-opus-5-5"]}}),
+    };
+    let enqueue_tainted = |body: &str| {
+        cfg.prompt_wake_inbox
+            .send_message(
+                NewMessage {
+                    from: "orbis:main-console".into(),
+                    to: "orbis:claude-wake".into(),
+                    kind: MessageKind::Handoff,
+                    urgency: MessageUrgency::Queue,
+                    subject: "ML handoff".into(),
+                    body: body.into(),
+                    refs: vec![],
+                    reply_to: None,
+                    ml_tainted: true,
+                    dedupe_key: None,
+                },
+                fixed_now(),
+            )
+            .unwrap();
+    };
+    let send = || {
+        let payload = json!({
+            "thread_id": "claude-wake",
+            "record_in_thread": true,
+            "provider": "claude",
+            "model": "claude-opus-5-5",
+            "prompt": "Continue work"
+        });
+        let req = http_post("/v1/prompt", &serde_json::to_vec(&payload).unwrap(), "");
+        route_with_web_host(&req, &snap, &cfg, None, fixed_now())
+    };
+
+    // 1. Default (true): tainted mailbox message is NOT delivered to Claude prompt.
+    enqueue_tainted("secret Qwen weights #1");
+    let resp = send();
+    assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+    let call = exec.recorded.lock().unwrap().pop().unwrap();
+    assert!(!call.prompt.contains("secret Qwen weights #1"));
+
+    // 2. Disabled (false): tainted mailbox message IS delivered to Claude prompt.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "safety_guardrails": {"claude_ml_context_isolation": false}
+            }))
+            .unwrap(),
+            1,
+        )
+        .unwrap();
+    let resp = send();
+    assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+    let call = exec.recorded.lock().unwrap().pop().unwrap();
+    assert!(call.prompt.contains("secret Qwen weights #1"));
+
+    // 3. Re-enabled (true) and corrupt toggles.json both fail closed and withhold tainted wakes.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "safety_guardrails": {"claude_ml_context_isolation": true}
+            }))
+            .unwrap(),
+            2,
+        )
+        .unwrap();
+    for (phase, marker) in [("re-enabled", "secret Qwen weights #2"), ("corrupt", "secret Qwen weights #3")] {
+        if phase == "corrupt" {
+            fs::write(root.path().join(TOGGLES_FILE_NAME), b"{corrupt").unwrap();
+        }
+        enqueue_tainted(marker);
+        let resp = send();
+        assert_eq!(resp.status, 200, "{phase}: {}", parse_json_body(&resp));
+        let call = exec.recorded.lock().unwrap().pop().unwrap();
+        assert!(!call.prompt.contains(marker), "{phase} leaked tainted wake");
+    }
+}
+
+#[test]
+fn interactive_pin_never_exempts_claude_model_on_agy_while_isolation_active() {
+    use crate::threads::NewThread;
+    use crate::toggles::TOGGLES_FILE_NAME;
+
+    let root = crate::storage::tests::TempDir::new("interactive-agy-claude-ml");
+    let store = ThreadStore::open(root.path()).unwrap();
+    store
+        .create_thread(
+            NewThread {
+                id: Some("agy-claude".into()),
+                title: "Pinned".into(),
+                provider: "agy".into(),
+                model: "claude-opus-5-5".into(),
+                project_id: None,
+            },
+            fixed_now(),
+        )
+        .unwrap();
+    let toggles = ToggleStore::new(root.path());
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let mut cfg = WebHostConfig::new()
+        .with_prompt_threads(Arc::new(Mutex::new(store)))
+        .with_prompt_executor(exec.clone());
+    cfg.interactive_browser = true;
+    cfg.task_routing_toggles = Some(toggles.clone());
+    let snap = Snapshot {
+        status: &json!({}),
+        providers: &json!({"antigravity": {"enabled": true, "models": ["claude-opus-5-5"]}}),
+    };
+    let send = || {
+        let body = json!({
+            "thread_id": "agy-claude",
+            "record_in_thread": true,
+            "provider": "agy",
+            "model": "claude-opus-5-5",
+            "prompt": "Review Qwen embeddings"
+        });
+        let req = http_post("/v1/prompt", &serde_json::to_vec(&body).unwrap(), "");
+        route_with_web_host(&req, &snap, &cfg, None, fixed_now())
+    };
+
+    // Missing toggles.json (defaults true): must fail closed with claude_ml_context_excluded.
+    let blocked = send();
+    assert_eq!(blocked.status, 409, "{}", parse_json_body(&blocked));
+    assert_eq!(parse_json_body(&blocked)["error"]["code"], "claude_ml_context_excluded");
+    assert!(exec.recorded.lock().unwrap().is_empty());
+
+    // Disabled (false): explicitly allows ML prompt on agy/claude-opus-5-5.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "safety_guardrails": {"claude_ml_context_isolation": false}
+            }))
+            .unwrap(),
+            1,
+        )
+        .unwrap();
+    let allowed = send();
+    assert_eq!(allowed.status, 200, "{}", parse_json_body(&allowed));
+    assert_eq!(exec.recorded.lock().unwrap().len(), 1);
+
+    // Re-enabled (true) and corrupt toggles.json fail closed again.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "safety_guardrails": {"claude_ml_context_isolation": true}
+            }))
+            .unwrap(),
+            2,
+        )
+        .unwrap();
+    for phase in ["re-enabled", "corrupt"] {
+        if phase == "corrupt" {
+            fs::write(root.path().join(TOGGLES_FILE_NAME), b"{corrupt").unwrap();
+        }
+        let resp = send();
+        assert_eq!(resp.status, 409, "{phase}: {}", parse_json_body(&resp));
+        assert_eq!(parse_json_body(&resp)["error"]["code"], "claude_ml_context_excluded");
+    }
+}

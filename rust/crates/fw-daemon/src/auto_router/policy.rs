@@ -191,14 +191,23 @@ impl AutoRoutePolicy {
     }
 
     pub(crate) fn sync_ml_isolation(&mut self, state: Option<&crate::toggles::ToggleState>) {
-        if let Some(state) = state {
-            self.claude_ml_context_isolation = state.safety_guardrails.claude_ml_context_isolation;
-        }
+        self.claude_ml_context_isolation =
+            state.is_none_or(|s| s.safety_guardrails.claude_ml_context_isolation);
     }
 
     pub(crate) fn excludes_ml_endpoint(&self, provider: &str) -> bool {
         self.claude_ml_context_isolation
             && self.task.as_ref().is_some_and(|task| task.excludes_claude_endpoint(provider))
+    }
+
+    pub(crate) fn excludes_ml_target(&self, provider: &str, model: Option<&str>) -> bool {
+        self.excludes_ml_endpoint(provider)
+            || (self.claude_ml_context_isolation
+                && self
+                    .task
+                    .as_ref()
+                    .is_some_and(crate::dispatch_eval::DispatchEvalRequest::has_ml_context)
+                && model.is_some_and(crate::dispatch_eval::ml_isolation::is_claude_identifier))
     }
 
     pub(crate) fn set_task_context(&mut self, prompt: &str, touched_paths: &[String]) {

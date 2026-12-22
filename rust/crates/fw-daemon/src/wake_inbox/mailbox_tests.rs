@@ -595,7 +595,7 @@ fn pending_for_target_delivers_ml_tainted_mail_to_gemini_helium_and_blocks_claud
         ("antigravity", Some("gemini-helium")),
         ("gemini", Some("gemini-helium")),
     ] {
-        let pending = inbox.pending_for_target("worker-1", provider, model);
+        let pending = inbox.pending_for_target("worker-1", provider, model, true);
         assert_eq!(pending.len(), 1, "{provider}/{model:?}");
         assert_eq!(pending[0].payload["ml_tainted"], json!(true));
         assert_eq!(pending[0].payload["body"], "review Qwen embeddings");
@@ -607,8 +607,12 @@ fn pending_for_target_delivers_ml_tainted_mail_to_gemini_helium_and_blocks_claud
         ("agy", None),
     ] {
         assert!(
-            inbox.pending_for_target("worker-1", provider, model).is_empty(),
+            inbox.pending_for_target("worker-1", provider, model, true).is_empty(),
             "{provider}/{model:?}"
         );
+        // When claude_ml_context_isolation = false, ML-tainted mail is delivered even to Claude/unverified targets.
+        let unlocked = inbox.pending_for_target("worker-1", provider, model, false);
+        assert_eq!(unlocked.len(), 1, "disabled isolation {provider}/{model:?}");
+        assert_eq!(unlocked[0].payload["ml_tainted"], json!(true));
     }
 }

@@ -170,7 +170,9 @@ pub(super) fn effective_auto_policy(
         &req.touched_paths,
         services.now,
     );
-    policy.sync_ml_isolation(toggle_state);
+    if services.config.is_some_and(|cfg| cfg.task_routing_toggles.is_some()) || toggle_state.is_some() {
+        policy.sync_ml_isolation(toggle_state);
+    }
     if req.touches_ml == Some(true) {
         policy.task.get_or_insert_with(|| DispatchEvalRequest::inferred("", &req.touched_paths))
             .touches_ml = Some(true);

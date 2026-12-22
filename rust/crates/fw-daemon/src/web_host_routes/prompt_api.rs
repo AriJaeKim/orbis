@@ -277,7 +277,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         && prompt_thread_admission::auto_field(req.provider.as_deref())
         && prompt_thread_admission::auto_field(req.model.as_deref())
     {
-        if policy.excludes_ml_endpoint(provider) {
+        if policy.excludes_ml_target(provider, Some(model)) {
             return error(409, "claude_ml_context_excluded");
         }
         if !crate::managed::allows(managed.as_ref(), provider) {

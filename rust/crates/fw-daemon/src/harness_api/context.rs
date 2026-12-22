@@ -457,7 +457,9 @@ fn assemble_for_provider(
     // dispatch enforces the concrete target after selection.
     let deferred_placement = input.recorded_web && (input.target == "auto"
         // An explicit chat pin is rechecked after attaching the frozen context.
-        || (input.interactive_pin && crate::runner::targets::ml_model(&input.target).is_some()));
+        || (input.interactive_pin
+            && crate::runner::targets::ml_model(&input.target).is_some()
+            && !crate::dispatch_eval::ml_isolation::is_claude_identifier(&input.model)));
     if ml_isolation_enabled && !deferred_placement && (profile.bindings.ml_claude_excluded == Some(true)
         // Recorded web prompts inspect the full packet again after late Auto
         // promotion. Native prompts have no later admission step.

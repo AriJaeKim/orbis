@@ -315,3 +315,55 @@ fn receipt_only_lookup_never_restricts_the_thread() {
         }
     });
 }
+
+#[test]
+fn t3_push_honors_claude_ml_context_isolation_toggle() {
+    use crate::toggles::{TOGGLES_FILE_NAME, ToggleStore};
+
+    with_bridge(|dir, _, _, check, profiles| {
+        let thread = Target::Thread("one");
+        // Default (true): active run is Claude Opus, so ML message is refused with 409.
+        check(thread, json!({"message":"review embeddings"}), "", false);
+
+        // Disabled (false): ML message succeeds even on Claude-bound T3 thread and records taint.
+        let toggles = ToggleStore::new(dir);
+        toggles
+            .apply_patch(
+                &serde_json::from_value(json!({
+                    "safety_guardrails": {"claude_ml_context_isolation": false}
+                }))
+                .unwrap(),
+                1,
+            )
+            .unwrap();
+        check(thread, json!({"message":"review embeddings"}), "", true);
+        let key = ThreadKey::parse("t3:one").unwrap();
+        assert_eq!(
+            profiles
+                .lock()
+                .unwrap()
+                .thread_profile(&key)
+                .unwrap()
+                .bindings
+                .ml_claude_excluded,
+            Some(true)
+        );
+
+        // Re-enabled (true) and corrupt toggles.json both fail closed with 409.
+        toggles
+            .apply_patch(
+                &serde_json::from_value(json!({
+                    "safety_guardrails": {"claude_ml_context_isolation": true}
+                }))
+                .unwrap(),
+                2,
+            )
+            .unwrap();
+        check(thread, json!({"message":"review embeddings"}), "", false);
+        check(thread, json!({"message":"continue"}), "", false);
+
+        std::fs::write(dir.join(TOGGLES_FILE_NAME), b"{corrupt").unwrap();
+        check(thread, json!({"message":"review embeddings"}), "", false);
+        check(thread, json!({"message":"continue"}), "", false);
+    });
+}

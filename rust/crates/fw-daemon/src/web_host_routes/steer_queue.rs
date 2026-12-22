@@ -377,8 +377,12 @@ impl PromptSteerQueue {
         inbox: &WakeInbox,
         prompt: &mut String,
     ) -> (SteerReservation, std::collections::HashSet<u64>) {
+<<<<<<< HEAD
         let (reservation, wakes, _) = self.try_apply_to_prompt(thread, inbox, prompt, "", None).unwrap();
         (reservation, wakes)
+=======
+        self.try_apply_to_prompt(thread, inbox, prompt, "", None, true).unwrap()
+>>>>>>> 886277d (fix(fw-daemon,ui): remediate PR #598 r2 review findings and test_store_registry)
     }
 
     /// The active-thread guard serializes turns for the same thread locally.
@@ -389,13 +393,18 @@ impl PromptSteerQueue {
         prompt: &mut String,
         provider: &str,
         model: Option<&str>,
+<<<<<<< HEAD
     ) -> QueueResult<(SteerReservation, std::collections::HashSet<u64>, bool)> {
+=======
+        ml_isolation: bool,
+    ) -> QueueResult<(SteerReservation, std::collections::HashSet<u64>)> {
+>>>>>>> 886277d (fix(fw-daemon,ui): remediate PR #598 r2 review findings and test_store_registry)
         let reservation = SteerReservation {
             queue: Arc::clone(self),
             target: thread_id.to_owned(),
             items: self.take_pending(thread_id)?,
         };
-        let wakes = inbox.pending_for_target(thread_id, provider, model);
+        let wakes = inbox.pending_for_target(thread_id, provider, model, ml_isolation);
         let requested_at_ms = |timestamp: &str| {
             DateTime::parse_from_rfc3339(timestamp).map_or(0, |time| time.timestamp_millis())
         };

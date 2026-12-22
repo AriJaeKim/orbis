@@ -6,7 +6,7 @@ import type { ThreadProfileResponse } from "../../generated/v1-work";
 import { WorkbenchChatContext } from "../live-chat/WorkbenchChatContext";
 import { ThreadMailboxPanel, WITHHELD_PAYLOAD_TEXT } from "./ThreadMailboxPanel";
 import type { MailboxClient, MailboxDirectorySources } from "./mailboxClient";
-import { isClaudeText, verifiedBinding } from "./mailboxIsolation";
+import { isClaudeText, isMlIsolationEnabled, prepareMailboxSend, verifiedBinding } from "./mailboxIsolation";
 
 afterEach(() => {
   cleanup();
@@ -129,6 +129,32 @@ describe("mailboxIsolation parity", () => {
     expect(verifiedBinding("antigravity_claude", "gemini-helium")).toBe(false);
     expect(verifiedBinding("claude", "claude-opus-5-5")).toBe(false);
     expect(verifiedBinding("codex", "gpt-6.2-sol")).toBe(false);
+    expect(isMlIsolationEnabled({ toggles: { safety_guardrails: { claude_ml_context_isolation: false } } })).toBe(false);
+    expect(isMlIsolationEnabled({ toggles: { safety_guardrails: { claude_ml_context_isolation: true } } })).toBe(true);
+    expect(isMlIsolationEnabled({ toggles: { safety_guardrails: { claude_ml_context_isolation: "false" } } })).toBe(true);
+    expect(isMlIsolationEnabled({ toggles: {} })).toBe(true);
+    expect(isMlIsolationEnabled(null)).toBe(true);
+    expect(isMlIsolationEnabled(undefined)).toBe(true);
+
+    const map = new Map([
+      ["orbis:claude-chat", { address: "orbis:claude-chat", label: "Claude", provider: "claude", model: "claude-opus-5-5", claude_bound: true, ml_claude_excluded: false }],
+    ]);
+    expect(() => prepareMailboxSend({
+      target: "orbis:claude-chat", kind: "note", urgency: "queue", subject: "ML", body: "Weights",
+      refsText: "", replyTo: "", tainted: true, recipientMap: map, directoryVerified: false, mlIsolationEnabled: false,
+    })).not.toThrow();
+    expect(() => prepareMailboxSend({
+      target: "bare-id", kind: "note", urgency: "queue", subject: "ML", body: "Weights",
+      refsText: "", replyTo: "", tainted: true, recipientMap: map, directoryVerified: false, mlIsolationEnabled: false,
+    })).not.toThrow();
+    expect(() => prepareMailboxSend({
+      target: "orbis:claude-chat", kind: "note", urgency: "queue", subject: "ML", body: "Weights",
+      refsText: "", replyTo: "", tainted: true, recipientMap: map, directoryVerified: true, mlIsolationEnabled: true,
+    })).toThrow(/Claude-bound recipient is disabled/);
+    expect(() => prepareMailboxSend({
+      target: "bare-id", kind: "note", urgency: "queue", subject: "ML", body: "Weights",
+      refsText: "", replyTo: "", tainted: true, recipientMap: map, directoryVerified: false,
+    })).toThrow(/Directory incomplete/);
   });
 });
 
@@ -622,5 +648,25 @@ describe("ThreadMailboxPanel", () => {
     rejectAck(new Error("stale ack 503"));
     await new Promise((r) => setTimeout(r, 20));
     expect(screen.getByTestId("mailbox-status").textContent).toBe("1 messages loaded");
+  });
+
+  it("honors claude_ml_context_isolation = false from togglesRes and fails closed when missing or true", async () => {
+    let togglesRes: unknown = { toggles: { safety_guardrails: { claude_ml_context_isolation: false } } };
+    const client = makeClient({
+      loadDirectorySources: vi.fn(async () => makeDir({ togglesRes })),
+    });
+    render(<ThreadMailboxPanel client={client} activeThreadId="claude-chat" />);
+    await waitFor(() => expect(screen.getByTestId("msg-payload-msg_1").textContent).toContain("Sensitive ML payload"));
+
+    const mlCheckbox = document.querySelector('input[name="ml_tainted"]') as HTMLInputElement;
+    fireEvent.click(mlCheckbox);
+    const claudeOpt = document.querySelector('option[value="orbis:claude-chat"]') as HTMLOptionElement;
+    expect(claudeOpt.disabled).toBe(false);
+
+    // Refresh with togglesRes missing -> fails closed, withholds payload, disables Claude option.
+    togglesRes = null;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.getByTestId("msg-payload-msg_1").textContent).toBe(WITHHELD_PAYLOAD_TEXT));
+    expect((document.querySelector('option[value="orbis:claude-chat"]') as HTMLOptionElement).disabled).toBe(true);
   });
 });

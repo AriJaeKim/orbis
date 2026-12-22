@@ -466,12 +466,18 @@ impl ScheduleRoutes {
                     let provider = run.provider.as_deref()
                         .and_then(crate::schedules::explicit_schedule_provider)
                         .ok_or("schedule_provider_required")?;
+                    let ml_isolation = self
+                        .toggles
+                        .as_ref()
+                        .and_then(|store| store.load().ok())
+                        .is_none_or(|t| t.safety_guardrails.claude_ml_context_isolation);
                     body["provider"] = json!(provider);
                     body["model"] = json!(pinned_console_model(
                         provider,
                         &req.prompt,
                         run.model.as_deref(),
                         req.model.as_deref(),
+                        ml_isolation,
                     ));
                 }
                 let mut response = crate::web_host_routes::respond_api_prompt_with_stores(
@@ -671,10 +677,12 @@ fn pinned_console_model<'a>(
     prompt: &str,
     run_model: Option<&'a str>,
     req_model: Option<&'a str>,
+    ml_isolation: bool,
 ) -> Option<&'a str> {
-    if crate::runner::targets::ml_work(prompt, &[])
+    if ml_isolation
+        && crate::runner::targets::ml_work(prompt, &[])
         && let Some(promoted) = req_model
-        && crate::runner::targets::ml_model(provider) == Some(promoted)
+        && crate::runner::targets::ml_target(provider, promoted)
     {
         return Some(promoted);
     }

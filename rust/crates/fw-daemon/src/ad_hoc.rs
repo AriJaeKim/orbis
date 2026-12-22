@@ -787,7 +787,9 @@ impl AdHocStore {
                 &req.touched_paths,
                 now,
             );
-            policy.sync_ml_isolation(toggle_state.as_ref());
+            if config.is_some_and(|cfg| cfg.task_routing_toggles.is_some()) || toggle_state.is_some() {
+                policy.sync_ml_isolation(toggle_state.as_ref());
+            }
             policy.managed = managed.clone();
             apply_pacing_holds_to_policy(
                 &mut policy,

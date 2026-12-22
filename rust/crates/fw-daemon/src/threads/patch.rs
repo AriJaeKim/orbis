@@ -200,8 +200,12 @@ impl ThreadStore {
     }
 }
 
-#[test]
-fn denylist_overrides_registry_membership() {
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denylist_overrides_registry_membership() {
     let dir = crate::storage::tests::TempDir::new("blocked-route");
     let store = ThreadStore::open(dir.path()).unwrap();
     let model = "gpt-6.3-astra";
@@ -330,12 +334,13 @@ fn patch_thread_honors_claude_ml_context_isolation_toggle() {
         if phase == "corrupt" {
             std::fs::write(dir.path().join(TOGGLES_FILE_NAME), b"{corrupt").unwrap();
         }
-        assert!(
-            matches!(
-                store.patch_thread("claude-thread", ml_title()),
-                Err(StoreError::AlreadyExists(ref code)) if code == "claude_ml_context_excluded"
-            ),
-            "{phase}"
-        );
+            assert!(
+                matches!(
+                    store.patch_thread("claude-thread", ml_title()),
+                    Err(StoreError::AlreadyExists(ref code)) if code == "claude_ml_context_excluded"
+                ),
+                "{phase}"
+            );
+        }
     }
 }

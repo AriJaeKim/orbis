@@ -135,9 +135,15 @@ fn attempt(
         if !msg.ml_tainted && !profile_excluded(profiles, &msg.to) {
             return true;
         }
-        let Some(dir) = live.bridge_userdata.as_deref() else { return false };
-        if t3_chat::thread_binding(dir, id, mailbox_mode(msg.urgency)).is_none() {
-            return false;
+        let ml_isolation = profiles
+            .lock()
+            .ok()
+            .is_none_or(|store| crate::toggles::ml_isolation_enabled(store.state_dir()));
+        if ml_isolation {
+            let Some(dir) = live.bridge_userdata.as_deref() else { return false };
+            if t3_chat::thread_binding(dir, id, mailbox_mode(msg.urgency)).is_none() {
+                return false;
+            }
         }
         // Persist before transport. Repeated authorization must neither advance
         // the profile revision again nor consume a pending bookmark.
@@ -324,5 +330,74 @@ mod tests {
                 .state,
             MessageState::Delivered
         );
+    }
+
+    #[test]
+    fn t3_adapter_honors_claude_ml_context_isolation_toggle() {
+        use crate::toggles::{TOGGLES_FILE_NAME, ToggleStore};
+
+        let dir = TempDir::new("adapter-ml-toggle");
+        let inbox = WakeInbox::open(dir.path()).unwrap();
+        let profiles = Mutex::new(ThreadStore::open(dir.path()).unwrap());
+        let mut live = LiveServices::new();
+        live.bridge_userdata = Some(dir.path().to_owned());
+        let db = rusqlite::Connection::open(dir.path().join("statev2.sqlite")).unwrap();
+        db.execute_batch(r#"
+            CREATE TABLE projection_projects(project_id, archived_at, deleted_at);
+            INSERT INTO projection_projects VALUES ('p',NULL,NULL);
+            CREATE TABLE orchestration_v2_projection_threads(thread_id, project_id, archived_at, deleted_at, payload_json);
+            INSERT INTO orchestration_v2_projection_threads VALUES ('opaque','p',NULL,NULL,
+                '{"modelSelection":{"instanceId":"claudeAgent","model":"claude-opus-5-5"}}');
+        "#).unwrap();
+
+        let toggles = ToggleStore::new(dir.path());
+        let first = queue(&inbox, true);
+
+        // Default (true): Claude-bound T3 thread refuses tainted delivery.
+        attempt(&inbox, &profiles, &live, &first, |_, _, _, _, _, authorized| {
+            assert!(!authorized());
+            false
+        });
+        assert_eq!(inbox.pending_t3_deliveries(0), std::slice::from_ref(&first));
+
+        // Disabled (false): bypasses thread_binding gate while preserving ml_tainted/takeover metadata.
+        toggles
+            .apply_patch(
+                &serde_json::from_value(json!({
+                    "safety_guardrails": {"claude_ml_context_isolation": false}
+                }))
+                .unwrap(),
+                1,
+            )
+            .unwrap();
+        attempt(&inbox, &profiles, &live, &first, |_, _, _, _, _, authorized| authorized());
+        assert!(inbox.pending_t3_deliveries(0).is_empty());
+        assert_eq!(
+            inbox.message_by_id(&first.id).unwrap().state,
+            MessageState::Delivered
+        );
+        assert!(profile_excluded(&profiles, &first.to));
+
+        // Re-enabled (true) and corrupt toggles.json both fail closed again.
+        let second = queue(&inbox, true);
+        toggles
+            .apply_patch(
+                &serde_json::from_value(json!({
+                    "safety_guardrails": {"claude_ml_context_isolation": true}
+                }))
+                .unwrap(),
+                2,
+            )
+            .unwrap();
+        for phase in ["re-enabled", "corrupt"] {
+            if phase == "corrupt" {
+                std::fs::write(dir.path().join(TOGGLES_FILE_NAME), b"{corrupt").unwrap();
+            }
+            attempt(&inbox, &profiles, &live, &second, |_, _, _, _, _, authorized| {
+                assert!(!authorized(), "{phase}");
+                false
+            });
+            assert_eq!(inbox.pending_t3_deliveries(0), std::slice::from_ref(&second));
+        }
     }
 }

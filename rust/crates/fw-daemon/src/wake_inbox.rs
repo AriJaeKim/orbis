@@ -478,13 +478,13 @@ impl WakeInbox {
 
     #[cfg(test)]
     pub(crate) fn pending_for_prompt(&self, thread_id: &str) -> Vec<InboxEvent> {
-        self.pending_for_target(thread_id, "", None)
+        self.pending_for_target(thread_id, "", None, true)
     }
 
     pub(crate) fn pending_for_target(
-        &self, thread_id: &str, provider: &str, model: Option<&str>,
+        &self, thread_id: &str, provider: &str, model: Option<&str>, ml_isolation: bool,
     ) -> Vec<InboxEvent> {
-        let allow_ml = mailbox::verified_binding(provider, model.unwrap_or_default());
+        let allow_ml = !ml_isolation || mailbox::verified_binding(provider, model.unwrap_or_default());
         let state = self.ready_state();
         let mut combined: Vec<InboxEvent> = state
             .events

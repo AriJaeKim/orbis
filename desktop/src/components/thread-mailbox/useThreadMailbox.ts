@@ -60,6 +60,7 @@ export function useThreadMailbox(opts: {
   const [recipients, setRecipients] = useState<RecipientEntry[]>([]);
   const [directoryVerified, setDirectoryVerified] = useState(false);
   const [senderMlExcluded, setSenderMlExcluded] = useState(true);
+  const [mlIsolationEnabled, setMlIsolationEnabled] = useState(true);
   const [refusalNotice, setRefusalNotice] = useState("");
 
   const [recipientSelect, setRecipientSelect] = useState("");
@@ -79,6 +80,7 @@ export function useThreadMailbox(opts: {
   const dirSeqRef = useRef(0);
   const renderedClaudeRef = useRef(true);
   const directoryVerifiedRef = useRef(false);
+  const mlIsolationRef = useRef(true);
   const recipientMapRef = useRef<Map<string, RecipientEntry>>(new Map());
   const messageByIdRef = useRef<Map<string, MessageEnvelope>>(new Map());
   const replyToRef = useRef("");
@@ -103,7 +105,7 @@ export function useThreadMailbox(opts: {
 
   const selectedRecipient = recipientSelect ? recipientMap.get(recipientSelect) : undefined;
   const effectiveRecipientSelect =
-    effectiveMlTainted && selectedRecipient && isClaudeRecipient(selectedRecipient)
+    mlIsolationEnabled && effectiveMlTainted && selectedRecipient && isClaudeRecipient(selectedRecipient)
       ? ""
       : recipientSelect;
 
@@ -114,12 +116,13 @@ export function useThreadMailbox(opts: {
     activeThreadProvider,
     activeThreadModel,
     recipientMap,
+    mlIsolationEnabled: mlIsolationEnabled || liveActiveId !== lastActiveRef.current || bindingKey !== lastBindingRef.current,
   });
 
   const invalidateInbox = useCallback((summary: string | null, resetDir: boolean) => {
     if (resetDir || activeRef.current !== lastActiveRef.current) {
-      directoryVerifiedRef.current = false;
-      setDirectoryVerified(false);
+      directoryVerifiedRef.current = false; mlIsolationRef.current = true;
+      setDirectoryVerified(false); setMlIsolationEnabled(true);
       dirSeqRef.current++;
     }
     viewGenRef.current++;
@@ -141,8 +144,8 @@ export function useThreadMailbox(opts: {
     const activeAtStart = activeRef.current;
     const bindingAtStart = bindingRef.current;
     const filterAtStart = toFilterRef.current.trim();
-    directoryVerifiedRef.current = false;
-    setDirectoryVerified(false);
+    directoryVerifiedRef.current = false; mlIsolationRef.current = true;
+    setDirectoryVerified(false); setMlIsolationEnabled(true);
 
     const sources = await client.loadDirectorySources();
     const stillCurrent = () => (
@@ -155,11 +158,8 @@ export function useThreadMailbox(opts: {
     );
     if (!stillCurrent()) return false;
 
-    const { list, verified, nextSenderExcluded, viewKeys } = parseMailboxDirectorySources(
-      sources,
-      activeAtStart,
-      filterAtStart,
-    );
+    const { list, verified, nextSenderExcluded, mlIsolationEnabled: nextMlIsolation, viewKeys } =
+      parseMailboxDirectorySources(sources, activeAtStart, filterAtStart);
 
     if (viewKeys.length > 0) {
       const profs = await Promise.all(
@@ -174,10 +174,9 @@ export function useThreadMailbox(opts: {
     }
 
     recipientMapRef.current = buildRecipientMap(list);
-    directoryVerifiedRef.current = verified;
-    setSenderMlExcluded(nextSenderExcluded);
-    setRecipients(list);
-    setDirectoryVerified(verified);
+    directoryVerifiedRef.current = verified; mlIsolationRef.current = nextMlIsolation;
+    setSenderMlExcluded(nextSenderExcluded); setMlIsolationEnabled(nextMlIsolation);
+    setRecipients(list); setDirectoryVerified(verified);
     return true;
   }, [client]);
 
@@ -326,6 +325,7 @@ export function useThreadMailbox(opts: {
       activeThreadProvider: providerRef.current,
       activeThreadModel: modelRef.current,
       recipientMap: recipientMapRef.current,
+      mlIsolationEnabled: mlIsolationRef.current,
     });
     const prevCursor = cursorRef.current;
     if (prevCursor > 0 && nowClaude !== renderedClaudeRef.current) {
@@ -420,16 +420,10 @@ export function useThreadMailbox(opts: {
       const target = customTo.trim() || effectiveRecipientSelect.trim();
       const tainted = displayMlToggle || replyParentIsTainted(replyTo, messageByIdRef.current) || senderMlExcluded;
       const { fingerprint, payload } = prepareMailboxSend({
-        target,
-        kind,
-        urgency,
-        subject,
-        body,
-        refsText,
-        replyTo,
-        tainted,
+        target, kind, urgency, subject, body, refsText, replyTo, tainted,
         recipientMap: recipientMapRef.current,
         directoryVerified: directoryVerifiedRef.current,
+        mlIsolationEnabled: mlIsolationRef.current,
       });
       const dedupeKey = pendingDedupeRef.current?.fingerprint === fingerprint
         ? pendingDedupeRef.current.key
@@ -463,7 +457,7 @@ export function useThreadMailbox(opts: {
 
   return {
     toFilterInput, includeRefusedInput, messages, inboxSummary, discardedNotice, hasMore,
-    statusText, busy, senderMlExcluded, refusalNotice, deliverableRecipients,
+    statusText, busy, senderMlExcluded, mlIsolationEnabled, refusalNotice, deliverableRecipients,
     recipientSelect: effectiveRecipientSelect, customTo, kind, urgency, subject, body, bodyBytes, bodyOverCap,
     replyTo, refsText, mlToggle: displayMlToggle, effectiveMlTainted, claudeView,
     setToFilterInput, setIncludeRefusedInput,
@@ -480,7 +474,7 @@ export function useThreadMailbox(opts: {
     setMlToggle: (checked: boolean) => {
       markDraftEdited();
       setMlToggle(checked);
-      if (checked && recipientSelect) {
+      if (checked && mlIsolationRef.current && recipientSelect) {
         const sel = recipientMapRef.current.get(recipientSelect);
         if (sel && isClaudeRecipient(sel)) setRecipientSelect("");
       }

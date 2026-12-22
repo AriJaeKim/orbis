@@ -98,7 +98,7 @@ pub(crate) fn dispatch_auto(
             Err(PromptError::InvalidInput("prompt_interrupted".into()))
         } else if let Err(err) = restore {
             Err(err)
-        } else if ctx.policy.excludes_ml_endpoint(&current_req.provider) {
+        } else if ctx.policy.excludes_ml_target(&current_req.provider, current_req.model.as_deref()) {
             Err(PromptError::Unavailable("claude_ml_context_excluded".into()))
         } else if ctx.policy.claude_ml_context_isolation
             && ctx.policy.ml_isolation()

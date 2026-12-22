@@ -359,6 +359,9 @@ pub(crate) fn respond(
         }
     }
     let restricted_uploads = || paths.iter().any(|path| binding::restricted_upload(path));
+    let ml_isolation = || state.map(crate::toggles::ml_isolation_enabled).unwrap_or_else(|| {
+        profiles.is_none_or(|s| s.lock().ok().is_none_or(|g| crate::toggles::ml_isolation_enabled(g.state_dir())))
+    });
     let (verb, target, input, clean_summary) = match (id, push.project_id, push.message, push.thread_id) {
         (Some(id), None, Some(mut m), None)
             if !m.trim().is_empty() || !push.upload_ids.is_empty() =>
@@ -376,12 +379,8 @@ pub(crate) fn respond(
         }
         (None, Some(project), message, source) if valid(&project) => {
             // The project-start contract has no attachments or pinned recipient.
-            if restricted_uploads() {
-                return error(409, "claude_ml_context_excluded");
-            }
-            if !paths.is_empty() {
-                return error(400, "invalid_request");
-            }
+            if ml_isolation() && restricted_uploads() { return error(409, "claude_ml_context_excluded"); }
+            if !paths.is_empty() { return error(400, "invalid_request"); }
             let packet = match project::start(&db, &project, message, source, export) {
                 Ok(packet) => packet,
                 Err(response) => return response,
@@ -396,16 +395,14 @@ pub(crate) fn respond(
     });
     let allowed = |persist: bool| {
         let tainted = marked || restricted_uploads();
-        let restricted = tainted || address.as_deref().is_some_and(|key| {
+        let restricted = ml_isolation() && (tainted || address.as_deref().is_some_and(|key| {
             profiles.is_none_or(|store| crate::wake_inbox::delivery_adapter::profile_excluded(store, key))
+        }));
+        let taint_ok = !persist || !tainted || id.is_none_or(|t| {
+            profiles.is_some_and(|p| p.lock().is_ok_and(|s| s.reconcile_takeover(t, None, true).is_ok()))
         });
         // Project starts use the CLI default and cannot pin a model.
-        !restricted || id.is_some_and(|thread| {
-            thread_binding(dir, thread, mode).is_some()
-                && (!persist || !tainted || profiles.is_some_and(|profiles| profiles.lock().is_ok_and(|store| {
-                    store.reconcile_takeover(thread, None, true).is_ok()
-                })))
-        })
+        (!restricted || id.is_some_and(|t| thread_binding(dir, t, mode).is_some())) && taint_ok
     };
     if !allowed(false) {
         return error(409, "claude_ml_context_excluded");
