@@ -167,6 +167,7 @@ fn json_string(text: &str) -> String {
 
 pub const CARBON_EFFORTS: [&str; 3] = ["low", "medium", "high"];
 pub const CARBON_DEFAULT: &str = "high";
+pub const HELIUM_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
 fn split_effort_suffix(id: &str) -> (&str, Option<&'static str>) {
     id.rsplit_once('-')
@@ -189,13 +190,18 @@ pub fn is_carbon(model: &str) -> bool {
     carbon_parts(model).0.eq_ignore_ascii_case("gemini-4-carbon")
 }
 
+pub fn is_helium(model: &str) -> bool {
+    carbon_parts(model).0.eq_ignore_ascii_case("gemini-helium")
+}
+
 pub fn agy_effort<'a>(model: &str, effort: Option<&'a str>) -> Option<&'a str> {
     let (base, suffix) = carbon_parts(model);
     if base.eq_ignore_ascii_case("gemini-helium") {
-        return Some(match effort {
-            Some("low") => "low",
-            Some("medium") => "medium",
-            Some("xhigh" | "max") => "xhigh",
+        let candidate = effort.or(suffix);
+        return Some(match candidate {
+            Some(e) if e.eq_ignore_ascii_case("low") => "low",
+            Some(e) if e.eq_ignore_ascii_case("medium") => "medium",
+            Some(e) if e.eq_ignore_ascii_case("xhigh") || e.eq_ignore_ascii_case("max") => "xhigh",
             _ => "high",
         });
     }

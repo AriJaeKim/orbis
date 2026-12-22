@@ -341,7 +341,7 @@ pub(crate) fn ingest_provider_models_with_drift(
             .map(|h| crate::model_drift::CatalogObservation {
                 provider: record.id.clone(),
                 model_id: h.id.clone(),
-                observed_efforts: h.observed_efforts.clone(),
+                observed_efforts: h.raw_observed_efforts.clone(),
                 observed_options: h.observed_options.clone(),
             })
             .collect();

@@ -9,7 +9,8 @@ use crate::model_drift::{
     DriftError,
     canary::{CanaryBudget, NONCE_HEX_LEN},
     catalog::{
-        CatalogDriftEntry, MAX_CATALOG_DRIFT_ENTRIES, MAX_CATALOG_DRIFT_SEEN_IDS, is_valid_entry_id,
+        CatalogDriftEntry, MAX_CATALOG_DRIFT_ENTRIES, MAX_CATALOG_DRIFT_SEEN_IDS,
+        MAX_CATALOG_DRIFT_SNAPSHOT_DIGESTS, is_valid_entry_id, is_valid_snapshot_digest,
     },
     config::{DriftConfig, MAX_CANARY_COOLDOWN_SECS, MS_PER_DAY},
     routing::LiveSnapshot,
@@ -56,6 +57,10 @@ pub struct DriftFile {
     /// so replaying >256-model catalogs never re-triggers alerts after rotation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub catalog_drift_seen_ids: Vec<String>,
+    /// Bounded ring of recent catalog observation snapshot SHA-256 digests so
+    /// unchanged replays of >4,096-signature catalogs short-circuit cleanly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub catalog_drift_snapshot_digests: Vec<String>,
 }
 
 impl DriftFile {
@@ -68,6 +73,7 @@ impl DriftFile {
             || self.canary_budgets.len() > MAX_CANARY_BUDGETS
             || self.catalog_drift.len() > MAX_CATALOG_DRIFT_ENTRIES
             || self.catalog_drift_seen_ids.len() > MAX_CATALOG_DRIFT_SEEN_IDS
+            || self.catalog_drift_snapshot_digests.len() > MAX_CATALOG_DRIFT_SNAPSHOT_DIGESTS
             || !valid_timestamp_ms(self.updated_at_ms)
             || self.history.iter().any(|h| !valid_timestamp_ms(h.at_ms))
         {
@@ -114,6 +120,12 @@ impl DriftFile {
         let mut dedup_seen = HashSet::with_capacity(self.catalog_drift_seen_ids.len());
         for id in &self.catalog_drift_seen_ids {
             if !is_valid_entry_id(id) || !dedup_seen.insert(id.as_str()) {
+                return Err(DriftError::StoreUnavailable);
+            }
+        }
+        let mut snap_seen = HashSet::with_capacity(self.catalog_drift_snapshot_digests.len());
+        for digest in &self.catalog_drift_snapshot_digests {
+            if !is_valid_snapshot_digest(digest) || !snap_seen.insert(digest.as_str()) {
                 return Err(DriftError::StoreUnavailable);
             }
         }

@@ -23,7 +23,10 @@ use fw_core::{direct_cli_runner::is_valid_effort_slug, secrets::looks_like_raw_s
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, time::Instant};
+use std::{
+    collections::{BTreeSet, HashSet, VecDeque},
+    time::Instant,
+};
 
 #[path = "catalog_webhook.rs"]
 mod webhook;
@@ -36,6 +39,12 @@ pub const MAX_CATALOG_DRIFT_ENTRIES: usize = 256;
 /// Maximum persisted deduplication IDs retained across catalog rotations so
 /// replaying >256-model catalogs never re-triggers alerts or notifications.
 pub const MAX_CATALOG_DRIFT_SEEN_IDS: usize = 4096;
+/// Maximum persisted catalog observation snapshot SHA-256 digests retained so
+/// unchanged replays of catalogs exceeding [`MAX_CATALOG_DRIFT_SEEN_IDS`]
+/// short-circuit before diffing or evicting.
+pub const MAX_CATALOG_DRIFT_SNAPSHOT_DIGESTS: usize = 64;
+/// Length of a full SHA-256 snapshot digest (64 lowercase hex chars).
+pub const SNAPSHOT_DIGEST_HEX_LEN: usize = 64;
 /// Upper bound on `POST /v1/models/drift/catalog/ack` request bodies (4 KiB).
 pub const MAX_CATALOG_ACK_BODY_BYTES: usize = 4 * 1024;
 /// Length of the hex option-signature fingerprint (64 bits = 16 lowercase hex chars).
@@ -286,15 +295,59 @@ pub(crate) fn is_valid_entry_id(id: &str) -> bool {
     })
 }
 
+pub(crate) fn is_valid_option_signature(sig: &str) -> bool {
+    sig.len() == OPTION_SIGNATURE_HEX_LEN
+        && sig.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn is_valid_snapshot_digest(digest: &str) -> bool {
+    digest.len() == SNAPSHOT_DIGEST_HEX_LEN
+        && digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn compute_snapshot_digest(candidates: &[CatalogDriftEntry]) -> String {
+    let mut sorted: Vec<(&str, &str, &str)> = candidates
+        .iter()
+        .map(|c| {
+            (
+                c.provider.as_str(),
+                c.model_id.as_str(),
+                c.option_signature.as_str(),
+            )
+        })
+        .collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut hasher = Sha256::new();
+    hasher.update(b"orbis-catalog-snapshot-v1\0");
+    hasher.update((sorted.len() as u64).to_le_bytes());
+    for (provider, model_id, sig) in sorted {
+        hasher.update((provider.len() as u64).to_le_bytes());
+        hasher.update(provider.as_bytes());
+        hasher.update((model_id.len() as u64).to_le_bytes());
+        hasher.update(model_id.as_bytes());
+        hasher.update((sig.len() as u64).to_le_bytes());
+        hasher.update(sig.as_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn record_snapshot_digest(digests: &mut Vec<String>, digest: &str) {
+    digests.retain(|existing| existing != digest);
+    if digests.len() >= MAX_CATALOG_DRIFT_SNAPSHOT_DIGESTS {
+        digests.remove(0);
+    }
+    digests.push(digest.to_owned());
+}
+
 impl CatalogDriftEntry {
     pub(crate) fn validate(&self) -> Result<(), DriftError> {
-        let hex_ok = |s: &str, len: usize| {
-            s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        };
         if !is_valid_entry_id(&self.id)
             || !is_valid_provider_token(&self.provider)
             || validate_model_id(&self.model_id).is_err()
-            || !hex_ok(&self.option_signature, OPTION_SIGNATURE_HEX_LEN)
+            || !is_valid_option_signature(&self.option_signature)
             || self.observed_efforts.len() > MAX_DRIFT_EFFORTS
             || self.missing_efforts.len() > MAX_DRIFT_EFFORTS
             || self.new_options.len() > MAX_DRIFT_OPTIONS
@@ -406,32 +459,29 @@ pub fn evaluate_observation(
     })
 }
 
-fn dedup_matches(existing: &CatalogDriftEntry, candidate: &CatalogDriftEntry) -> bool {
-    existing.provider == candidate.provider
-        && existing.model_id == candidate.model_id
-        && existing.option_signature == candidate.option_signature
-}
-
-fn is_catalog_drift_seen(
-    entries: &[CatalogDriftEntry],
-    seen_ids: &[String],
-    candidate: &CatalogDriftEntry,
-) -> bool {
-    entries.iter().any(|e| dedup_matches(e, candidate))
-        || seen_ids.iter().any(|id| id == &candidate.id)
-}
-
-fn record_seen_id(seen_ids: &mut Vec<String>, id: &str) {
-    if seen_ids.iter().any(|existing| existing == id) {
+fn record_seen_id(
+    seen_ids: &mut VecDeque<String>,
+    seen_set: &mut HashSet<String>,
+    id: &str,
+) {
+    if seen_set.contains(id) {
         return;
     }
-    if seen_ids.len() >= MAX_CATALOG_DRIFT_SEEN_IDS {
-        seen_ids.remove(0);
+    if seen_ids.len() >= MAX_CATALOG_DRIFT_SEEN_IDS
+        && let Some(evicted) = seen_ids.pop_front()
+    {
+        seen_set.remove(&evicted);
     }
-    seen_ids.push(id.to_owned());
+    let owned = id.to_owned();
+    seen_set.insert(owned.clone());
+    seen_ids.push_back(owned);
 }
 
-fn make_catalog_room(entries: &mut Vec<CatalogDriftEntry>, seen_ids: &mut Vec<String>) {
+fn make_catalog_room(
+    entries: &mut Vec<CatalogDriftEntry>,
+    seen_ids: &mut VecDeque<String>,
+    seen_set: &mut HashSet<String>,
+) {
     while entries.len() >= MAX_CATALOG_DRIFT_ENTRIES {
         // Never preferentially evict acknowledged entries: evict the oldest
         // unacknowledged entry first, falling back to oldest acknowledged only
@@ -445,7 +495,7 @@ fn make_catalog_room(entries: &mut Vec<CatalogDriftEntry>, seen_ids: &mut Vec<St
         match evict_idx {
             Some(idx) => {
                 let evicted = entries.remove(idx);
-                record_seen_id(seen_ids, &evicted.id);
+                record_seen_id(seen_ids, seen_set, &evicted.id);
             }
             None => return,
         }
@@ -470,9 +520,14 @@ impl ModelDriftStore {
             return Err(DriftError::InvalidInput("invalid_timestamp"));
         }
         let mut candidates = Vec::new();
+        let mut batch_keys = HashSet::new();
         for obs in observations {
             if let Some(entry) = evaluate_observation(obs, now)
-                && !candidates.iter().any(|c| dedup_matches(c, &entry))
+                && batch_keys.insert((
+                    entry.provider.clone(),
+                    entry.model_id.clone(),
+                    entry.option_signature.clone(),
+                ))
             {
                 candidates.push(entry);
             }
@@ -481,35 +536,102 @@ impl ModelDriftStore {
             return Ok(Vec::new());
         }
 
-        // Fast lock-free preflight: avoid acquiring the sidecar write lock when
-        // every candidate signature is already persisted or previously seen.
-        if let Ok(existing) = self.load()
-            && candidates.iter().all(|c| {
-                is_catalog_drift_seen(&existing.catalog_drift, &existing.catalog_drift_seen_ids, c)
-            })
-        {
-            return Ok(Vec::new());
+        let snapshot_digest = compute_snapshot_digest(&candidates);
+
+        // Fast lock-free preflight: short-circuit unchanged catalog snapshots
+        // (including >4,096-signature catalogs) and fully-seen batches before
+        // acquiring the sidecar write lock.
+        if let Ok(existing) = self.load() {
+            if existing
+                .catalog_drift_snapshot_digests
+                .iter()
+                .any(|d| d == &snapshot_digest)
+            {
+                return Ok(Vec::new());
+            }
+            let existing_ids: HashSet<&str> = existing
+                .catalog_drift_seen_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let existing_keys: HashSet<(&str, &str, &str)> = existing
+                .catalog_drift
+                .iter()
+                .map(|e| {
+                    (
+                        e.provider.as_str(),
+                        e.model_id.as_str(),
+                        e.option_signature.as_str(),
+                    )
+                })
+                .collect();
+            if candidates.iter().all(|c| {
+                existing_ids.contains(c.id.as_str())
+                    || existing_keys.contains(&(
+                        c.provider.as_str(),
+                        c.model_id.as_str(),
+                        c.option_signature.as_str(),
+                    ))
+            }) {
+                return Ok(Vec::new());
+            }
         }
 
         let (recorded, webhook_url) = {
             let _g = self.guard()?;
             let mut file = self.load_unlocked()?;
-            let mut newly_recorded = Vec::new();
-            for candidate in candidates {
-                if is_catalog_drift_seen(
-                    &file.catalog_drift,
-                    &file.catalog_drift_seen_ids,
-                    &candidate,
-                ) {
-                    continue;
-                }
-                make_catalog_room(&mut file.catalog_drift, &mut file.catalog_drift_seen_ids);
-                record_seen_id(&mut file.catalog_drift_seen_ids, &candidate.id);
-                file.catalog_drift.push(candidate.clone());
-                newly_recorded.push(candidate);
+            if file
+                .catalog_drift_snapshot_digests
+                .iter()
+                .any(|d| d == &snapshot_digest)
+            {
+                return Ok(Vec::new());
             }
+            // Classify all candidates against the pre-mutation seen ledger first
+            // so inserting one unseen entry in a >4,096-signature catalog never
+            // cascades FIFO eviction across the rest of the same pass.
+            let initial_seen: HashSet<&str> = file
+                .catalog_drift_seen_ids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let initial_keys: HashSet<(&str, &str, &str)> = file
+                .catalog_drift
+                .iter()
+                .map(|e| {
+                    (
+                        e.provider.as_str(),
+                        e.model_id.as_str(),
+                        e.option_signature.as_str(),
+                    )
+                })
+                .collect();
+            let newly_recorded: Vec<CatalogDriftEntry> = candidates
+                .into_iter()
+                .filter(|c| {
+                    !initial_seen.contains(c.id.as_str())
+                        && !initial_keys.contains(&(
+                            c.provider.as_str(),
+                            c.model_id.as_str(),
+                            c.option_signature.as_str(),
+                        ))
+                })
+                .collect();
             let webhook_url = file.config.catalog_drift_webhook_url.clone();
             if !newly_recorded.is_empty() {
+                let mut seen_queue: VecDeque<String> =
+                    file.catalog_drift_seen_ids.drain(..).collect();
+                let mut seen_set: HashSet<String> = seen_queue.iter().cloned().collect();
+                for candidate in &newly_recorded {
+                    make_catalog_room(&mut file.catalog_drift, &mut seen_queue, &mut seen_set);
+                    record_seen_id(&mut seen_queue, &mut seen_set, &candidate.id);
+                    file.catalog_drift.push(candidate.clone());
+                }
+                file.catalog_drift_seen_ids = seen_queue.into_iter().collect();
+                record_snapshot_digest(
+                    &mut file.catalog_drift_snapshot_digests,
+                    &snapshot_digest,
+                );
                 self.save_unlocked(&mut file, now_ms)?;
             }
             (newly_recorded, webhook_url)
@@ -564,7 +686,17 @@ impl ModelDriftStore {
         {
             return Err(DriftError::InvalidInput("invalid_actor"));
         }
-        let has_id = req.id.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if let Some(ref id) = req.id
+            && !is_valid_entry_id(id.trim())
+        {
+            return Err(DriftError::InvalidInput("invalid_drift_id"));
+        }
+        if let Some(ref sig) = req.option_signature
+            && !is_valid_option_signature(sig.trim())
+        {
+            return Err(DriftError::InvalidInput("invalid_option_signature"));
+        }
+        let has_id = req.id.is_some();
         let has_pair = req.provider.is_some() || req.model_id.is_some();
         if !req.all && !has_id && !has_pair {
             return Err(DriftError::InvalidInput("missing_ack_selector"));

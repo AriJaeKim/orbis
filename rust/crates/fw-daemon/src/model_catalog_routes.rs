@@ -172,11 +172,15 @@ fn build_model(
         }
     }
     let raw_observed_efforts = Some(supported_effort_levels.clone());
-    let label = if id == "gemini-helium" {
-        supported_effort_levels = ["low", "medium", "high", "xhigh"].map(str::to_owned).to_vec();
+    let label = if fw_core::direct_cli_runner::is_helium(id) {
+        supported_effort_levels = fw_core::direct_cli_runner::HELIUM_EFFORTS
+            .map(str::to_owned)
+            .to_vec();
         "Gemini Helium"
     } else if fw_core::direct_cli_runner::is_carbon(id) {
-        supported_effort_levels = fw_core::direct_cli_runner::CARBON_EFFORTS.map(str::to_owned).to_vec();
+        supported_effort_levels = fw_core::direct_cli_runner::CARBON_EFFORTS
+            .map(str::to_owned)
+            .to_vec();
         "Gemini 4 Carbon"
     } else {
         label
