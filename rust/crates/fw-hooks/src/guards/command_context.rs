@@ -465,11 +465,13 @@ pub(super) fn embedded(exe: &str, args: &[String]) -> Result<Vec<String>, ()> {
     Ok(out)
 }
 
+/// The longest directory that relative operands are joined to.
+const MAX_DIRECTORY: usize = 1 << 12;
+
+/// The arguments of a command that can delete or change many files, with the relative operands
+/// that can lead to a protected folder joined to the directory `cwd`.
 pub(super) fn scope_args(exe: &str, args: &[String], cwd: Option<&str>) -> Vec<String> {
-    let Some(cwd) = cwd.filter(|c| protected_path(c) || windows_hardline::is_drive_root(c)) else {
-        return args.to_vec();
-    };
-    if !matches!(
+    let scoped = matches!(
         exe,
         "rm" | "remove-item"
             | "rd"
@@ -482,9 +484,10 @@ pub(super) fn scope_args(exe: &str, args: &[String], cwd: Option<&str>) -> Vec<S
             | "chown"
             | "mv"
             | "rsync"
-    ) {
+    );
+    let Some(cwd) = cwd.filter(|c| scoped && c.len() <= MAX_DIRECTORY) else {
         return args.to_vec();
-    }
+    };
     let split;
     let args = if windows_hardline::is_cmd_delete(exe) {
         split = windows_hardline::split_cmd_switches(args);
@@ -493,33 +496,43 @@ pub(super) fn scope_args(exe: &str, args: &[String], cwd: Option<&str>) -> Vec<S
         args
     };
     let root = cwd.trim_end_matches(['/', '\\']);
-    let implied = (exe == "find" && find_roots(args).is_empty()).then(|| format!("{root}/"));
+    let at_root =
+        root.len() <= 128 && (protected_path(cwd) || windows_hardline::is_drive_root(cwd));
+    let place = |item: &str| {
+        if item.is_empty()
+            || item.starts_with(['-', '/', '\\', '$', '~', '%'])
+            || item.contains(':')
+        {
+            item.to_owned()
+        } else if item.split(['/', '\\']).any(|part| part == "..") {
+            super::directories::resolve(Some(cwd), item)
+        } else if at_root {
+            format!("{root}/{item}")
+        } else {
+            item.to_owned()
+        }
+    };
+    let place_all = |text: &str| {
+        if text.contains(',') && !text.starts_with(['-', '/', '\\', '$', '~', ',']) {
+            // Scope every element of a PowerShell array operand.
+            text.split(',').map(place).collect::<Vec<_>>().join(",")
+        } else {
+            place(text)
+        }
+    };
+    let implied =
+        (at_root && exe == "find" && find_roots(args).is_empty()).then(|| format!("{root}/"));
     implied
         .into_iter()
-        .chain(args.iter().map(|a| {
-            if a.contains(',') && !a.starts_with(['-', '/', '\\', '$', '~', ',']) {
-                // Scope every element of a PowerShell array operand.
-                return a
-                    .split(',')
-                    .map(|item| {
-                        if item.is_empty()
-                            || item.starts_with(['/', '\\', '$', '~'])
-                            || item.contains(':')
-                        {
-                            item.to_owned()
-                        } else {
-                            format!("{root}/{item}")
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",");
-            }
-            if !a.starts_with(['-', '/', '\\', '$', '~']) && !a.contains(':') && root.len() <= 128 {
-                format!("{root}/{a}")
-            } else {
-                a.clone()
-            }
-        }))
+        .chain(
+            args.iter()
+                .map(|arg| match windows_hardline::ps_param_value(arg) {
+                    Some((key, value)) if windows_hardline::is_ps_path_param(&key) => {
+                        format!("-{key}:{}", place_all(value))
+                    }
+                    _ => place_all(arg),
+                }),
+        )
         .collect()
 }
 

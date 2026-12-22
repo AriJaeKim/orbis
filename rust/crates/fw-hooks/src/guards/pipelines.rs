@@ -4,87 +4,17 @@
 
 use super::{
     command_policy::process_name,
-    fetch_exec, hardline, ps_text,
+    fetch_exec, hardline, printf, ps_text,
     redirects::{self, plain},
     shell::{self, Finding},
     windows_hardline::{self as win, normalize_exe},
 };
 use std::rc::Rc;
 
-fn decode_printf_escapes(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'\\' || i + 1 >= bytes.len() {
-            let ch = s[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        i += 1;
-        match bytes[i] {
-            b'n' => {
-                out.push('\n');
-                i += 1;
-            }
-            b'r' => {
-                out.push('\r');
-                i += 1;
-            }
-            b't' => {
-                out.push('\t');
-                i += 1;
-            }
-            b'\\' => {
-                out.push('\\');
-                i += 1;
-            }
-            b'\'' => {
-                out.push('\'');
-                i += 1;
-            }
-            b'"' => {
-                out.push('"');
-                i += 1;
-            }
-            b'x' => {
-                i += 1;
-                let start = i;
-                while i < bytes.len() && i - start < 2 && bytes[i].is_ascii_hexdigit() {
-                    i += 1;
-                }
-                if i > start {
-                    if let Ok(code) = u32::from_str_radix(&s[start..i], 16) {
-                        if let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
-                            continue;
-                        }
-                    }
-                }
-                out.push_str("\\x");
-                out.push_str(&s[start..i]);
-            }
-            b'0'..=b'7' => {
-                let start = i;
-                while i < bytes.len() && i - start < 3 && (b'0'..=b'7').contains(&bytes[i]) {
-                    i += 1;
-                }
-                let code = u32::from_str_radix(&s[start..i], 8).unwrap_or(0) & 0xff;
-                if let Some(ch) = char::from_u32(code) {
-                    out.push(ch);
-                }
-            }
-            _ => {
-                let ch = s[i..].chars().next().unwrap();
-                out.push('\\');
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    out
-}
+/// Words with braces that can come before the name of a producer.
+const MAX_BRACED_PREFIX: usize = 4;
+/// The longest text that separate input lines of `xargs` are written into.
+const MAX_XARGS_TEXT: usize = 1 << 18;
 
 /// The literal text that a producer or a `cat` here-string writes.
 fn literal_output(exe: &str, all_args: &[String], ps: bool) -> Option<String> {
@@ -122,21 +52,12 @@ fn literal_output(exe: &str, all_args: &[String], ps: bool) -> Option<String> {
             }
             let joined = args[idx..].join(" ");
             Some(if decode {
-                decode_printf_escapes(&joined)
+                printf::decode_escapes(&joined, true).0
             } else {
                 joined
             })
         }
-        "printf" => {
-            let args = match args.split_first() {
-                Some((first, rest)) if first == "--" => rest,
-                _ => args,
-            };
-            let format_only = args.first().is_some_and(|s| s.starts_with('%'));
-            Some(decode_printf_escapes(
-                &args[usize::from(format_only)..].join(" "),
-            ))
-        }
+        "printf" => Some(printf::output(args)),
         "cat" => redirects::here_string(all_args).map(str::to_owned),
         _ => None,
     }
@@ -149,6 +70,20 @@ fn stage_output(stage: &str, words: &[String], ps: bool) -> Option<String> {
         return Some(program.to_owned());
     }
     literal_output(&normalize_exe(program), args, ps)
+}
+
+/// The text that a stage writes when its braces were quoted. The program can have braces of its
+/// own, as in `{echo,} '{a,b}'`, so the words up to it are expanded.
+fn quoted_output(stage: &str, written: &[String], ps: bool) -> Option<String> {
+    let braced = written.iter().enumerate().filter(|(_, w)| w.contains('{'));
+    stage_output(stage, written, ps).or_else(|| {
+        braced.take(MAX_BRACED_PREFIX).find_map(|(at, _)| {
+            let prefix = super::command_context::readings(written[..=at].to_vec(), &mut false);
+            let mut words = prefix.into_iter().next()?;
+            words.extend_from_slice(&written[at + 1..]);
+            stage_output(stage, &words, ps)
+        })
+    })
 }
 
 /// Literal data flowing through one group or compound command.
@@ -228,19 +163,30 @@ fn expand_xargs_command(xargs_args: &[String], body: &str) -> Option<String> {
     if fetch_exec::is_shell_sink(&normalize_exe(prog)) {
         return Some(body.to_owned());
     }
+    // `xargs -0` splits its input at each NUL.
+    let body = body.replace('\0', "\n");
     let val = body.trim();
     if val.is_empty() {
         return None;
     }
     let values = super::wrapper_options::wrapper_options("xargs").1;
     if let Some(repl) = super::parallel::replace_str(xargs_args, values) {
-        let replaced: Vec<String> = tail.iter().map(|w| w.replace(repl, val)).collect();
-        Some(replaced.join(" "))
+        // Each line is one value. The whole input comes first, in case there are too many.
+        let mut out = String::new();
+        for value in std::iter::once(val).chain(val.lines().filter(|_| val.contains('\n'))) {
+            let replaced: Vec<String> = tail.iter().map(|w| w.replace(repl, value)).collect();
+            out.push_str(&replaced.join(" "));
+            out.push('\n');
+            if out.len() > MAX_XARGS_TEXT {
+                break;
+            }
+        }
+        Some(out)
     } else {
         let mut out = Vec::with_capacity(rest.len() + 2);
         out.push(prog.clone());
         out.extend(rest.iter().cloned());
-        out.push(val.to_owned());
+        out.extend(val.lines().map(str::to_owned));
         Some(out.join(" "))
     }
 }
@@ -400,7 +346,12 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
                     if objects.decoder || (objects.opaque && data.is_none()) {
                         review = Some(Finding::Escape);
                     } else if let Some(body) = data.take() {
-                        run(body);
+                        // Shells skip each NUL that they read.
+                        run(if body.contains('\0') {
+                            body.replace('\0', "").into()
+                        } else {
+                            body
+                        });
                     }
                     data = None;
                 }
@@ -426,7 +377,7 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
             let expanded = readings.first().unwrap_or(&words);
             let mut produced = stage_output(stage, expanded, ps);
             if let Some(written) = written {
-                let literal = stage_output(stage, &written, ps).filter(|t| !t.is_empty());
+                let literal = quoted_output(stage, &written, ps).filter(|t| !t.is_empty());
                 produced = match (literal, produced) {
                     (Some(a), Some(b)) if a != b => Some(format!("{a}\n{b}")),
                     (a, b) => a.or(b),

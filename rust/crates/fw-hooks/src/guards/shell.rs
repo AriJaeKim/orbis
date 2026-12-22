@@ -685,6 +685,7 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                         }
                     }
                     e if super::wrappers::is_command_carrier(e, raw_args) => {
+                        let here = lowercase(wrapper_dir(&raw_words[offset..], local)).or(here);
                         match shell_command(e, raw_args) {
                             Ok(inner) => nest(
                                 &mut pending,
@@ -736,7 +737,8 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                             }
                         };
                         let next = raw_words.len() - rest.len();
-                        wrapped = wrapper_dir(&raw_words[offset..next], local).or(wrapped);
+                        wrapped =
+                            lowercase(wrapper_dir(&raw_words[offset..next], local)).or(wrapped);
                         offset = next;
                         continue;
                     }
@@ -759,6 +761,11 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
         return Some(budget_or_hardline(text));
     }
     original_review
+}
+
+/// File names are compared in lowercase.
+fn lowercase(dir: directories::Dir) -> directories::Dir {
+    dir.map(|dir| dir.to_ascii_lowercase().into())
 }
 
 #[cfg(test)]
