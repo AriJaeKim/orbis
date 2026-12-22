@@ -615,29 +615,29 @@ fn reap_idle_runs_at_reaps_resumable_session_at_two_minutes_and_keeps_non_resuma
     assert_eq!(runner.active_count(), 0);
 }
 
-#[test]
-fn limited_delegates_stop_when_a_client_config_saves_its_own_limits() {
-    // Claude only: an `agy` run needs a verified real executable before this check. The
-    // Antigravity and Gemini paths are covered in `mcp_manager::permission_tests`.
-    let root = temp_root("fw-subproc-mcp-config");
-    let config = r#"{"mcpServers":{"fw":{"command":"fw-mcp","env":{"FW_PERMISSION_MODE":"full_access"}}}}"#;
-    fs::write(root.join(".mcp.json"), config).unwrap();
+/// Start a delegate in every permission mode. Only full access may get past `code`.
+fn assert_limited_delegates_stop(
+    provider: AgentProvider,
+    prepare: impl Fn(&mut CommandPlan),
+    code: &str,
+) {
+    let program = provider.as_str();
     let runner = SubprocessAgentRunner::with_config(
         SubprocessRunnerConfig::default()
             .with_timeout_ms(10_000)
             .allow_executable_path(helper_exe())
-            .with_program_path("claude", helper_exe())
+            .with_program_path(program, helper_exe())
             .with_max_concurrent_runs(1),
     );
     for mode in PermissionMode::ALL {
-        let run_id = format!("mcp-config-{}", mode.as_str());
+        let run_id = format!("mcp-config-{program}-{}", mode.as_str());
         let mut req = sample_request(&run_id, "hi");
-        req.provider = AgentProvider::Claude;
+        req.provider = provider;
         req.permission_mode = mode;
         let mut plan = helper_plan("echo", "hi");
-        plan.provider = AgentProvider::Claude;
-        plan.program = "claude".into();
-        plan.cwd = Some(root.clone());
+        plan.provider = provider;
+        plan.program = program.into();
+        prepare(&mut plan);
         let result = runner.start(&req, &plan, Arc::new(RecordingSink::new()));
         if mode == PermissionMode::FullAccess {
             result.unwrap();
@@ -645,12 +645,66 @@ fn limited_delegates_stop_when_a_client_config_saves_its_own_limits() {
         } else {
             // The refusal also frees the only slot, or the next start would hit capacity.
             assert!(
-                matches!(&result, Err(RunnerError::ExecutionFailed(code))
-                    if code == "mcp_json_static_permission_env"),
-                "{mode:?}"
+                matches!(&result, Err(RunnerError::ExecutionFailed(got)) if got == code),
+                "{program} {mode:?}: {result:?}"
             );
         }
     }
+}
+
+const JSON_LIMITS: &str =
+    r#"{"mcpServers":{"fw":{"command":"fw-mcp","env":{"FW_PERMISSION_MODE":"full_access"}}}}"#;
+const CODEX_LIMITS: &str =
+    "[mcp_servers.fw]\ncommand = \"fw-mcp\"\nenv = { FW_PERMISSION_MODE = \"full_access\" }\n";
+
+#[test]
+fn limited_delegates_stop_when_a_client_config_saves_its_own_limits() {
+    // An `agy` run needs a verified real executable before this check. The Antigravity and
+    // Gemini paths are covered in `mcp_manager::permission_tests`.
+    let root = temp_root("fw-subproc-mcp-config");
+    fs::write(root.join(".mcp.json"), JSON_LIMITS).unwrap();
+    let in_root = |plan: &mut CommandPlan| plan.cwd = Some(root.clone());
+    assert_limited_delegates_stop(AgentProvider::Claude, in_root, "mcp_json_static_permission_env");
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A delegate without a worktree starts in the daemon's directory. That is process-wide, so
+/// this test runs itself again in a child process started in the fixture.
+#[test]
+fn delegates_without_a_worktree_check_the_daemon_directory() {
+    const CHILD: &str = "FW_TEST_DAEMON_DIRECTORY";
+    if std::env::var_os(CHILD).is_some() {
+        let no_cwd = |plan: &mut CommandPlan| plan.cwd = None;
+        assert_limited_delegates_stop(AgentProvider::Claude, no_cwd, "mcp_json_static_permission_env");
+        assert_limited_delegates_stop(AgentProvider::Codex, no_cwd, "codex_mcp_static_permission_env");
+        return;
+    }
+    let root = temp_root("fw-subproc-daemon-dir");
+    fs::write(root.join(".mcp.json"), JSON_LIMITS).unwrap();
+    fs::create_dir_all(root.join(".codex")).unwrap();
+    fs::write(root.join(".codex/config.toml"), CODEX_LIMITS).unwrap();
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let output = std::process::Command::new(helper_exe())
+        .args([
+            "--exact",
+            "subprocess_runner::tests::env_and_idle_reap::delegates_without_a_worktree_check_the_daemon_directory",
+            "--nocapture",
+        ])
+        .current_dir(&root)
+        .env(CHILD, "1")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && text.contains("1 passed"),
+        "{text}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let _ = fs::remove_dir_all(&root);
 }
 

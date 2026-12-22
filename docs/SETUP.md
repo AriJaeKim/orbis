@@ -292,16 +292,21 @@ in three places:
   `FW_PERMISSION_MODE` and `FW_MCP_TOOL_PROFILE` out of its saved `env`.
 - **Private provider homes.** The copied config drops those `env` keys and any
   `--tool-profile` argument. A server that sets one inside a wrapper command, such as
-  `sh -c "FW_PERMISSION_MODE=... fw-mcp"`, is left out of the copy.
-- **Your own provider home.** Below full access, a Codex, Claude, Antigravity or Gemini CLI
-  launch stops if an `fw-mcp` server sets either variable or `--tool-profile`, or if the
-  config can't be read or parsed. Remove the setting to launch again. For Claude this covers
-  `.claude.json` (including its per-project servers), `settings.json` and its `env`, and the
-  project's `.mcp.json` and `.claude/settings*.json`. For Antigravity and Gemini it covers
-  `mcp_config.json` and `settings.json` under `.gemini`, `.agy` and any directory set in
-  `GEMINI_HOME`, `GEMINI_CLI_HOME`, `AGY_HOME`, `AGY_CONFIG_DIR` or
-  `ANTIGRAVITY_APP_DATA_DIR`. Disabled servers count too. The errors start with
-  `codex_mcp_` or `mcp_json_`.
+  `sh -c "FW_PERMISSION_MODE=... fw-mcp"`, is left out of the copy. Project files are not
+  copied, so the project checks below still apply.
+- **Your own provider home and the project.** Below full access, a Codex, Claude, Antigravity
+  or Gemini CLI launch stops if an `fw-mcp` server sets either variable or `--tool-profile`,
+  or if a config can't be read or parsed. Remove the setting to launch again. Disabled
+  servers count too. The errors start with `codex_mcp_` or `mcp_json_`. Orbis checks:
+  - **Codex:** `config.toml` in `CODEX_HOME`, or in `.codex` under your home when that is
+    unset, and `.codex/config.toml` in each folder from the project root to the launch
+    folder. Both `USERPROFILE` and `HOME` are checked. Projects Codex doesn't trust count too.
+  - **Claude:** `.claude.json` (including its per-project servers), `settings.json` and
+    `settings.local.json` with their `env`, and `.mcp.json` and `.claude/settings*.json` in
+    the launch folder and every folder above it.
+  - **Antigravity and Gemini:** `mcp_config.json` and `settings.json` under `.gemini`, `.agy`
+    and any directory set in `GEMINI_HOME`, `GEMINI_CLI_HOME`, `AGY_HOME`, `AGY_CONFIG_DIR`
+    or `ANTIGRAVITY_APP_DATA_DIR`. `settings.json` may contain comments.
 
 A server counts as `fw-mcp` when its command or arguments name `fw-mcp` or `fleet-watch ... mcp`,
 with or without `.exe`, `.cmd` or `.bat`, or when it is named `fw`, `cuw`, `orbis`,
@@ -310,8 +315,10 @@ with or without `.exe`, `.cmd` or `.bat`, or when it is named `fw`, `cuw`, `orbi
 Codex filters environment variables before it starts stdio MCP servers. Orbis adds
 `env_vars = ["FW_PERMISSION_MODE", "FW_MCP_TOOL_PROFILE"]` when it saves or copies an
 `fw-mcp` server, keeping your other `env_vars` entries, and passes a matching
-`-c mcp_servers.<name>.env_vars=[...]` override when your own `config.toml` omits them. Codex
-cannot address a dotted server name with `-c`, so below full access such a server needs both
+`-c mcp_servers.<name>.env_vars=[...]` override when your own `config.toml` or a trusted
+project's `.codex/config.toml` omits them. Codex skips the servers of a project it doesn't
+trust, so those get no override. On Windows, Codex reads your Windows profile folder even if
+`USERPROFILE` points elsewhere. Set `CODEX_HOME` to use another folder. Codex cannot address a dotted server name with `-c`, so below full access such a server needs both
 names in `config.toml` or the launch stops. A symlinked `config.toml` also stops it.
 
 An MCP client that Orbis did not start sends no thread or permission limit. Set

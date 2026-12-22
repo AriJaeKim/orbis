@@ -293,12 +293,19 @@ impl AgentRunner for SubprocessAgentRunner {
                 abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
                 RunnerError::ExecutionFailed("provider home unavailable".into())
             })?;
+        // Without its own directory the child starts in the daemon's.
+        let effective_cwd = plan.cwd.clone().or_else(|| std::env::current_dir().ok());
+        if effective_cwd.is_none() && request.permission_mode != PermissionMode::FullAccess {
+            abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
+            return Err(RunnerError::ExecutionFailed("mcp_json_config_unreadable".into()));
+        }
         let extra_leading_args = if plan.provider == crate::runner::AgentProvider::Codex
             && plan.program == "codex"
             && auth.is_none()
         {
             crate::mcp_manager::codex_fw_mcp_env_var_args_from_env(
                 |key| child_env.get(std::ffi::OsStr::new(key)).cloned(),
+                effective_cwd.as_deref(),
                 request.permission_mode,
             )
             .map_err(|code| {
@@ -312,7 +319,7 @@ impl AgentRunner for SubprocessAgentRunner {
         crate::mcp_manager::validate_standalone_json_mcp(
             &plan.program,
             auth.as_ref(),
-            plan.cwd.as_deref(),
+            effective_cwd.as_deref(),
             |key| child_env.get(std::ffi::OsStr::new(key)).cloned(),
             request.permission_mode,
         )

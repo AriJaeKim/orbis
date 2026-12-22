@@ -8,7 +8,7 @@ use super::{
     config::{Config, read_config},
 };
 use crate::{runner::PermissionMode, storage, t3_provider::Auth};
-use fw_core::json::{Limits, parse_strict};
+use fw_core::json::{Limits, parse_strict, strip_jsonc_comments};
 use serde_json::{Map, Value, json};
 use std::{
     ffi::OsString,
@@ -67,12 +67,12 @@ pub(super) fn is_codex_fw_mcp_stdio(name: &str, command: Option<&str>, args: &[&
 /// A setting in a server's own command line that would replace the limits Orbis passes in the
 /// environment, such as `--tool-profile implementation` or `env FW_PERMISSION_MODE=... fw-mcp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StaticOverride {
+pub(super) enum StaticOverride {
     PermissionEnv,
     ToolProfile,
 }
 
-fn command_line_override(command: Option<&str>, args: &[&str]) -> Option<StaticOverride> {
+pub(super) fn command_line_override(command: Option<&str>, args: &[&str]) -> Option<StaticOverride> {
     let mentions = |needle: &str| {
         command
             .iter()
@@ -135,7 +135,7 @@ pub(super) fn forward_permission_env_vars(existing: Option<&Array>) -> Array {
     merged.iter().map(|entry| entry.clone().decorated("", "")).collect()
 }
 
-fn is_permission_env_table(entry: &TomlValue) -> bool {
+pub(super) fn is_permission_env_table(entry: &TomlValue) -> bool {
     entry
         .as_inline_table()
         .and_then(|table| table.get("name"))
@@ -143,7 +143,7 @@ fn is_permission_env_table(entry: &TomlValue) -> bool {
         .is_some_and(is_permission_env_key)
 }
 
-fn toml_command_line(server: &dyn TableLike) -> (Option<&str>, Vec<&str>) {
+pub(super) fn toml_command_line(server: &dyn TableLike) -> (Option<&str>, Vec<&str>) {
     let args = server
         .get("args")
         .and_then(Item::as_array)
@@ -152,7 +152,7 @@ fn toml_command_line(server: &dyn TableLike) -> (Option<&str>, Vec<&str>) {
     (server.get("command").and_then(Item::as_str), args)
 }
 
-fn table_is_codex_fw_mcp_stdio(name: &str, server: &dyn TableLike) -> bool {
+pub(super) fn table_is_codex_fw_mcp_stdio(name: &str, server: &dyn TableLike) -> bool {
     let (command, args) = toml_command_line(server);
     is_codex_fw_mcp_stdio(name, command, &args)
 }
@@ -163,7 +163,7 @@ pub(super) fn is_permission_env_key(key: &str) -> bool {
         .any(|blocked| key.eq_ignore_ascii_case(blocked))
 }
 
-fn toml_table_sets_permission_env(env: &dyn TableLike) -> bool {
+pub(super) fn toml_table_sets_permission_env(env: &dyn TableLike) -> bool {
     env.iter().any(|(key, _)| is_permission_env_key(key))
 }
 
@@ -230,131 +230,22 @@ fn unpin_codex_server(name: &str, entry: &mut Item) -> bool {
     command_line_override(command, &args).is_none()
 }
 
-fn is_codex_override_safe_server_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-}
-
-/// Emit Codex `-c mcp_servers.<name>.env_vars=[...]` overrides for every enabled stdio
-/// `fw-mcp` / Orbis MCP server in `config_path` that does not already forward both vars.
-///
-/// Only a missing `config.toml` (`NotFound`) yields an empty list. Unreadable, symlinked,
-/// or corrupt configs, static `FW_PERMISSION_MODE`/`FW_MCP_TOOL_PROFILE`/`--tool-profile`
-/// overrides on `fw-mcp` entries, and unaddressable (e.g. dotted) matching server names
-/// return `Err`.
-pub(crate) fn codex_fw_mcp_env_var_args(config_path: &Path) -> Result<Vec<String>, &'static str> {
-    let Some(original) =
-        read_config(config_path).map_err(|_| "codex_mcp_config_unreadable")?
-    else {
-        return Ok(Vec::new());
-    };
-    let Config::Toml(doc) = Config::parse(Target::Codex, Some(&original.bytes))
-        .map_err(|_| "codex_mcp_config_invalid")?
-    else {
-        return Err("codex_mcp_config_invalid");
-    };
-    let Some(servers_item) = doc.get("mcp_servers") else {
-        return Ok(Vec::new());
-    };
-    let Some(servers) = servers_item.as_table_like() else {
-        return Err("codex_mcp_config_invalid");
-    };
-    let mut entries: Vec<(&str, &dyn TableLike)> = Vec::new();
-    for (name, entry) in servers.iter() {
-        let Some(table) = entry.as_table_like() else {
-            return Err("codex_mcp_config_invalid");
-        };
-        entries.push((name, table));
-    }
-    entries.sort_by_key(|(name, _)| *name);
-
-    let mut out = Vec::new();
-    for (name, server) in entries {
-        if !server.get("enabled").and_then(Item::as_bool).unwrap_or(true)
-            || !table_is_codex_fw_mcp_stdio(name, server)
-        {
-            continue;
-        }
-        if server
-            .get("env")
-            .and_then(Item::as_table_like)
-            .is_some_and(toml_table_sets_permission_env)
-        {
-            return Err("codex_mcp_static_permission_env");
-        }
-        let (command, args) = toml_command_line(server);
-        match command_line_override(command, &args) {
-            Some(StaticOverride::PermissionEnv) => return Err("codex_mcp_static_permission_env"),
-            Some(StaticOverride::ToolProfile) => return Err("codex_mcp_static_tool_profile"),
-            None => {}
-        }
-        let existing = match server.get("env_vars") {
-            None => None,
-            Some(item) => Some(item.as_array().ok_or("codex_mcp_config_invalid")?),
-        };
-        if existing.is_some_and(|vars| {
-            !vars.iter().any(is_permission_env_table)
-                && CODEX_FW_MCP_ENV_VARS
-                    .iter()
-                    .all(|required| vars.iter().any(|var| var.as_str() == Some(*required)))
-        }) {
-            continue;
-        }
-        if !is_codex_override_safe_server_name(name) {
-            return Err("codex_mcp_unaddressable_server");
-        }
-        let rendered: Vec<String> = forward_permission_env_vars(existing)
-            .iter()
-            .map(|entry| entry.clone().decorated("", "").to_string())
-            .collect();
-        let rendered = rendered.join(",");
-        // The override is one command-line argument.
-        if rendered.contains(char::is_control) {
-            return Err("codex_mcp_config_invalid");
-        }
-        out.push("-c".to_owned());
-        out.push(format!("mcp_servers.{name}.env_vars=[{rendered}]"));
-    }
-    Ok(out)
-}
-
-pub(crate) fn codex_fw_mcp_env_var_args_from_env(
-    lookup: impl Fn(&str) -> Option<OsString>,
-    effective_access: PermissionMode,
-) -> Result<Vec<String>, &'static str> {
-    let resolved = (|| {
-        let config_path =
-            if let Some(codex_home) = lookup("CODEX_HOME").filter(|v| !v.is_empty()) {
-                PathBuf::from(codex_home).join("config.toml")
-            } else {
-                let Some(home) = lookup("HOME")
-                    .filter(|v| !v.is_empty())
-                    .or_else(|| lookup("USERPROFILE").filter(|v| !v.is_empty()))
-                    .map(PathBuf::from)
-                    .or_else(std::env::home_dir)
-                else {
-                    return Err("codex_mcp_config_unreadable");
-                };
-                Target::Codex.path(&home)
-            };
-        codex_fw_mcp_env_var_args(&config_path)
-    })();
-    match resolved {
-        Ok(args) => Ok(args),
-        Err(code) if effective_access != PermissionMode::FullAccess => Err(code),
-        Err(_) => Ok(Vec::new()),
-    }
-}
-
 /// Size cap for client JSON read only to check it. `~/.claude.json` also holds project
 /// history, so it can outgrow the cap for configs Orbis edits.
 const MAX_CHECKED_JSON_BYTES: usize = 64 * 1024 * 1024;
 
-/// Read a client's JSON config the way the client will, following links. `None` when absent.
-fn read_client_json(path: &Path) -> Result<Option<Map<String, Value>>, &'static str> {
-    const UNREADABLE: &str = "mcp_json_config_unreadable";
+/// The directory a client started in `cwd` sees. Unix reports the real path behind a link.
+pub(super) fn launch_dir(cwd: &Path) -> Option<PathBuf> {
+    if cfg!(unix)
+        && let Ok(real) = std::fs::canonicalize(cwd)
+    {
+        return Some(real);
+    }
+    std::path::absolute(cwd).ok()
+}
+
+/// Read a client's config the way the client will, following links. `None` when absent.
+pub(super) fn read_client_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let read = || match std::fs::metadata(path) {
         Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
             Ok(None)
@@ -364,19 +255,32 @@ fn read_client_json(path: &Path) -> Result<Option<Map<String, Value>>, &'static 
         Ok(_) => storage::read_bounded(std::fs::File::open(path)?, MAX_CHECKED_JSON_BYTES).map(Some),
     };
     // The client replaces its config while it runs, and Windows can refuse a read during that.
-    let bytes = match read().or_else(|_| {
+    read().or_else(|_| {
         std::thread::sleep(std::time::Duration::from_millis(50));
         read()
-    }) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return Ok(None),
-        Err(_) => return Err(UNREADABLE),
+    })
+}
+
+/// Parse a client's JSON config. `comments` accepts `//` and `/* */`, as Gemini does.
+fn read_client_json(
+    path: &Path,
+    comments: bool,
+) -> Result<Option<Map<String, Value>>, &'static str> {
+    const INVALID: &str = "mcp_json_config_invalid";
+    let Some(bytes) = read_client_bytes(path).map_err(|_| "mcp_json_config_unreadable")? else {
+        return Ok(None);
     };
     let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let stripped = if comments {
+        Some(strip_jsonc_comments(std::str::from_utf8(text).map_err(|_| INVALID)?))
+    } else {
+        None
+    };
+    let text = stripped.as_deref().map_or(text, str::as_bytes);
     let limits = Limits { max_bytes: MAX_CHECKED_JSON_BYTES, ..Limits::default() };
     match parse_strict(text, limits) {
         Ok(Value::Object(root)) => Ok(Some(root)),
-        _ => Err("mcp_json_config_invalid"),
+        _ => Err(INVALID),
     }
 }
 
@@ -425,14 +329,16 @@ fn check_client_json(root: &Map<String, Value>) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Every JSON file in which `program` can find MCP servers, or `None` for a program that
-/// does not read any.
+/// Every JSON file in which `program` can find MCP servers. Empty for a program that does not
+/// read any. `include_user_home` adds the user's own files, wherever the environment puts them.
 fn client_json_paths(
     program: &str,
     auth: Option<&Auth>,
     cwd: Option<&Path>,
+    include_user_home: bool,
     lookup: impl Fn(&str) -> Option<OsString>,
-) -> Option<Vec<PathBuf>> {
+) -> Vec<PathBuf> {
+    const CLAUDE_SETTINGS: [&str; 2] = ["settings.json", "settings.local.json"];
     let dir = |key: &str| lookup(key).filter(|v| !v.is_empty()).map(PathBuf::from);
     let mut homes: Vec<PathBuf> = ["HOME", "USERPROFILE"].into_iter().filter_map(dir).collect();
     if homes.is_empty() {
@@ -441,18 +347,23 @@ fn client_json_paths(
     let mut paths = Vec::new();
     match program_stem(program).as_str() {
         "claude" => {
-            if let Some(dir) = dir("CLAUDE_CONFIG_DIR") {
-                paths.extend([".claude.json", "settings.json"].map(|file| dir.join(file)));
+            if !include_user_home {
+                // The staged copy replaces these files.
+            } else if let Some(dir) = dir("CLAUDE_CONFIG_DIR") {
+                paths.push(dir.join(".claude.json"));
+                paths.extend(CLAUDE_SETTINGS.map(|file| dir.join(file)));
             } else {
                 for home in &homes {
-                    paths.extend([Target::Claude.path(home), Target::ClaudeSettings.path(home)]);
+                    paths.push(Target::Claude.path(home));
+                    paths.extend(CLAUDE_SETTINGS.map(|file| home.join(".claude").join(file)));
                 }
             }
-            if let Some(cwd) = cwd {
-                paths.extend(cwd.ancestors().map(|dir| dir.join(".mcp.json")));
-                paths.extend(
-                    ["settings.json", "settings.local.json"].map(|f| cwd.join(".claude").join(f)),
-                );
+            for dir in cwd.into_iter().flat_map(Path::ancestors) {
+                paths.push(dir.join(".mcp.json"));
+                // A home above the project holds the user's settings, handled above.
+                if Some(dir) == cwd || !homes.iter().any(|home| home == dir) {
+                    paths.extend(CLAUDE_SETTINGS.map(|file| dir.join(".claude").join(file)));
+                }
             }
         }
         "agy" | "antigravity" | "gemini" => {
@@ -464,37 +375,44 @@ fn client_json_paths(
                 "antigravity-cli/settings.json",
             ];
             let mut roots: Vec<PathBuf> = Vec::new();
-            if let Some(Auth::StandaloneAgy(home)) = auth {
-                homes.push(home.clone());
-            }
-            for home in &homes {
-                roots.extend([home.join(".gemini"), home.join(".agy/.gemini"), home.join(".agy")]);
-            }
-            for key in [
-                "GEMINI_HOME",
-                "GEMINI_CLI_HOME",
-                "ANTIGRAVITY_APP_DATA_DIR",
-                "AGY_HOME",
-                "AGY_CONFIG_DIR",
-            ] {
-                if let Some(dir) = dir(key) {
-                    roots.extend([dir.join(".gemini"), dir]);
+            if include_user_home {
+                if let Some(Auth::StandaloneAgy(home)) = auth {
+                    homes.push(home.clone());
+                }
+                for home in &homes {
+                    roots.extend(
+                        [".gemini", ".agy/.gemini", ".agy"].map(|folder| home.join(folder)),
+                    );
+                }
+                for key in [
+                    "GEMINI_HOME",
+                    "GEMINI_CLI_HOME",
+                    "ANTIGRAVITY_APP_DATA_DIR",
+                    "AGY_HOME",
+                    "AGY_CONFIG_DIR",
+                ] {
+                    if let Some(dir) = dir(key) {
+                        roots.extend([dir.join(".gemini"), dir]);
+                    }
                 }
             }
             roots.extend(cwd.map(|cwd| cwd.join(".gemini")));
             paths.extend(roots.iter().flat_map(|root| FILES.map(|file| root.join(file))));
         }
-        _ => return None,
+        _ => {}
     }
-    Some(paths)
+    paths
 }
 
-/// Check the user's own Claude, Antigravity or Gemini config before a launch that uses it.
+/// Check the Claude, Antigravity or Gemini configs a launch will use.
 ///
 /// These clients pass the launch environment to stdio MCP servers unless the config sets the
 /// same variable, so `fw-mcp` would run with the saved value instead of the turn's limit.
-/// Below full access, a config that sets one, or that cannot be read, stops the launch. A
-/// staged private home ([`Auth::T3`]) had saved limits removed when it was written.
+/// Below full access, a config that sets one, or that cannot be read, stops the launch.
+///
+/// A staged private home ([`Auth::T3`]) had saved limits removed when it was written, so the
+/// user's own files are skipped for it. Project files in `cwd` are read directly by the client
+/// and are always checked.
 pub(crate) fn validate_standalone_json_mcp(
     program: &str,
     auth: Option<&Auth>,
@@ -502,14 +420,18 @@ pub(crate) fn validate_standalone_json_mcp(
     lookup: impl Fn(&str) -> Option<OsString>,
     effective_access: PermissionMode,
 ) -> Result<(), &'static str> {
-    if effective_access == PermissionMode::FullAccess || matches!(auth, Some(Auth::T3 { .. })) {
+    if effective_access == PermissionMode::FullAccess {
         return Ok(());
     }
-    let mut paths = client_json_paths(program, auth, cwd, lookup).unwrap_or_default();
+    let cwd = cwd.and_then(launch_dir);
+    let include_user_home = !matches!(auth, Some(Auth::T3 { .. }));
+    let mut paths = client_json_paths(program, auth, cwd.as_deref(), include_user_home, lookup);
     paths.sort();
     paths.dedup();
+    let is_claude = program_stem(program) == "claude";
     for path in paths {
-        if let Some(root) = read_client_json(&path)? {
+        let comments = !is_claude && path.ends_with("settings.json");
+        if let Some(root) = read_client_json(&path, comments)? {
             check_client_json(&root)?;
         }
     }

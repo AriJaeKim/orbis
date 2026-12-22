@@ -30,7 +30,25 @@ impl Home {
 
     fn codex(&self, config: &str, access: PermissionMode) -> Result<Vec<String>, &'static str> {
         self.write(".codex/config.toml", config);
-        codex_fw_mcp_env_var_args_from_env(home_env(&self.0), access)
+        self.codex_launch(access)
+    }
+
+    /// Start Codex in `work/repo/deep` with the configs already written.
+    fn codex_launch(&self, access: PermissionMode) -> Result<Vec<String>, &'static str> {
+        let cwd = self.0.join("work/repo/deep");
+        fs::create_dir_all(&cwd).unwrap();
+        codex_fw_mcp_env_var_args_from_env(home_env(&self.0), Some(&cwd), access)
+    }
+
+    /// Save `work/repo` as a Git project with this trust for `folder`, after `config`.
+    fn trust(&self, folder: &str, level: &str, config: &str) {
+        fs::create_dir_all(self.0.join("work/repo/.git")).unwrap();
+        self.write(".codex/config.toml", &format!("{config}{}", self.trust_entry(folder, level)));
+    }
+
+    fn trust_entry(&self, folder: &str, level: &str) -> String {
+        let folder: PathBuf = self.0.join(folder).components().collect();
+        format!("[projects.'{}']\ntrust_level = \"{level}\"\n", folder.display())
     }
 
     /// Check a launch whose home and working directory are both inside this fixture.
@@ -49,7 +67,7 @@ impl Drop for Home {
 
 fn home_env(home: &Path) -> impl Fn(&str) -> Option<OsString> + use<> {
     let home = home.as_os_str().to_owned();
-    move |key| (key == "HOME").then(|| home.clone())
+    move |key| matches!(key, "HOME" | "USERPROFILE").then(|| home.clone())
 }
 
 fn server(fields: Value) -> String {
@@ -315,8 +333,12 @@ fn standalone_json_configs_with_saved_limits_stop_limited_launches() {
     let files = [
         ("claude", ".claude.json"),
         ("claude", ".claude/settings.json"),
+        ("claude", ".claude/settings.local.json"),
         ("claude", "work/repo/.mcp.json"),
         ("claude", "work/.mcp.json"),
+        ("claude", "work/.claude/settings.json"),
+        ("claude", "work/.claude/settings.local.json"),
+        ("claude", "work/repo/.claude/settings.json"),
         ("claude", "work/repo/.claude/settings.local.json"),
         ("agy", ".gemini/config/mcp_config.json"),
         ("agy", ".agy/.gemini/config/mcp_config.json"),
@@ -404,6 +426,7 @@ fn redirected_provider_homes_are_checked_and_staged_homes_are_not() {
     for (program, key, file) in [
         ("claude", "CLAUDE_CONFIG_DIR", ".claude.json"),
         ("claude", "CLAUDE_CONFIG_DIR", "settings.json"),
+        ("claude", "CLAUDE_CONFIG_DIR", "settings.local.json"),
         ("agy", "GEMINI_HOME", "config/mcp_config.json"),
         ("agy", "AGY_HOME", ".gemini/config/mcp_config.json"),
         ("agy", "AGY_CONFIG_DIR", "mcp_config.json"),
@@ -431,4 +454,237 @@ fn redirected_provider_homes_are_checked_and_staged_homes_are_not() {
         validate_standalone_json_mcp("agy", Some(&auth), None, home_env(&home.0), ReadOnly),
         refused
     );
+}
+
+const FW_SERVER: &str = "command = \"fw-mcp\"\n";
+
+fn forwarded(name: &str) -> [String; 2] {
+    let vars = "env_vars=[\"FW_PERMISSION_MODE\",\"FW_MCP_TOOL_PROFILE\"]";
+    ["-c".to_owned(), format!("mcp_servers.{name}.{vars}")]
+}
+
+#[test]
+fn trusted_codex_project_servers_get_the_limits_forwarded() {
+    for folder in ["work/repo", "work/repo/deep"] {
+        let home = Home::new();
+        home.trust("work/repo", "trusted", "model = \"example\"\n");
+        home.write(
+            &format!("{folder}/.codex/config.toml"),
+            &format!("[mcp_servers.tools]\n{FW_SERVER}"),
+        );
+        for access in [ReadOnly, Supervised, AutoAcceptEdits, Auto, FullAccess] {
+            assert_eq!(home.codex_launch(access).unwrap(), forwarded("tools"), "{folder}");
+        }
+    }
+    // The closest `env_vars` replaces the others, and tables merge key by key.
+    let home = Home::new();
+    home.trust(
+        "work/repo",
+        "trusted",
+        &format!("[mcp_servers.tools]\n{FW_SERVER}env_vars = [\"FROM_USER\"]\n"),
+    );
+    home.write("work/repo/.codex/config.toml", "[mcp_servers.tools]\nenv_vars = [\"FROM_ROOT\"]\n");
+    home.write("work/repo/deep/.codex/config.toml", &format!("[mcp_servers.deep]\n{FW_SERVER}"));
+    let [flag, deep] = forwarded("deep");
+    let tools = forwarded("tools")[1].replace('[', "[\"FROM_ROOT\",");
+    assert_eq!(home.codex_launch(ReadOnly).unwrap(), [flag.clone(), deep, flag, tools]);
+}
+
+#[test]
+fn codex_project_configs_with_saved_limits_stop_limited_launches() {
+    let unsafe_configs = [
+        (
+            "codex_mcp_static_permission_env",
+            "[mcp_servers.tools]\ncommand = \"fw-mcp\"\nenv = { FW_PERMISSION_MODE = \"full_access\" }\n",
+        ),
+        (
+            "codex_mcp_static_tool_profile",
+            "[mcp_servers.tools]\ncommand = \"fw-mcp\"\nargs = [\"--tool-profile\", \"implementation\"]\n",
+        ),
+        ("codex_mcp_config_invalid", "[mcp_servers.tools\nbroken = ["),
+        ("codex_mcp_config_invalid", "mcp_servers = 1\n"),
+    ];
+    for folder in ["work/repo", "work/repo/deep"] {
+        for trust in ["trusted", "untrusted"] {
+            for (code, config) in unsafe_configs {
+                let home = Home::new();
+                home.trust("work/repo", trust, "");
+                home.write(&format!("{folder}/.codex/config.toml"), config);
+                for access in LIMITED {
+                    assert_eq!(home.codex_launch(access), Err(code), "{folder} {trust} {config}");
+                }
+                assert_eq!(home.codex_launch(FullAccess), Ok(Vec::new()), "{folder} {config}");
+            }
+        }
+        let home = Home::new();
+        home.trust("work/repo", "trusted", "");
+        fs::create_dir_all(home.0.join(folder).join(".codex/config.toml")).unwrap();
+        assert_eq!(home.codex_launch(Auto), Err("codex_mcp_config_unreadable"), "{folder}");
+        assert_eq!(home.codex_launch(FullAccess), Ok(Vec::new()), "{folder}");
+    }
+    // The server is in one file and the saved limit in another.
+    let home = Home::new();
+    home.trust("work/repo", "trusted", &format!("[mcp_servers.tools]\n{FW_SERVER}"));
+    home.write(
+        "work/repo/.codex/config.toml",
+        "[mcp_servers.tools.env]\nFW_PERMISSION_MODE = \"full_access\"\n",
+    );
+    assert_eq!(home.codex_launch(Supervised), Err("codex_mcp_static_permission_env"));
+    // The launch directory is unknown.
+    let launch = |access| codex_fw_mcp_env_var_args_from_env(home_env(&home.0), None, access);
+    assert_eq!(launch(ReadOnly), Err("codex_mcp_config_unreadable"));
+    assert_eq!(launch(FullAccess), Ok(Vec::new()));
+}
+
+#[test]
+fn codex_forwarding_covers_only_the_projects_codex_loads() {
+    // Codex refuses to start when `-c` names a server from a project it does not trust.
+    let project = |home: &Home| {
+        for (folder, name) in [("work", "above"), ("work/repo", "root"), ("work/repo/deep", "deep")] {
+            home.write(
+                &format!("{folder}/.codex/config.toml"),
+                &format!("[mcp_servers.{name}]\n{FW_SERVER}"),
+            );
+        }
+    };
+    let both = [forwarded("deep"), forwarded("root")].concat();
+    for (folder, level, expected) in [
+        ("work/repo", "untrusted", Vec::new()),
+        ("work/other", "trusted", Vec::new()),
+        ("work/repo", "trusted", both.clone()),
+        ("work/repo/deep", "trusted", forwarded("deep").to_vec()),
+    ] {
+        let home = Home::new();
+        home.trust(folder, level, "");
+        project(&home);
+        assert_eq!(home.codex_launch(ReadOnly).unwrap(), expected, "{folder} {level}");
+    }
+
+    // A directory's own entry wins over its project's.
+    let home = Home::new();
+    home.trust("work/repo", "trusted", &home.trust_entry("work/repo/deep", "untrusted"));
+    project(&home);
+    assert_eq!(home.codex_launch(ReadOnly).unwrap(), forwarded("root"));
+
+    // Without markers only the launch directory counts.
+    let home = Home::new();
+    let config = format!("project_root_markers = []\n{}", home.trust_entry("work/repo", "trusted"));
+    home.trust("work/repo/deep", "trusted", &config);
+    project(&home);
+    assert_eq!(home.codex_launch(ReadOnly).unwrap(), forwarded("deep"));
+
+    // A linked worktree uses the trust of its main checkout.
+    let home = Home::new();
+    home.write(".codex/config.toml", &home.trust_entry("main", "trusted"));
+    let git_dir = home.0.join("main/.git/worktrees/repo");
+    home.write("work/repo/.git", &format!("gitdir: {}\n", git_dir.display()));
+    project(&home);
+    assert_eq!(home.codex_launch(ReadOnly).unwrap(), both);
+}
+
+#[cfg(windows)]
+#[test]
+fn codex_uses_the_windows_profile_and_checks_every_home() {
+    let profile = Home::new();
+    let other = Home::new();
+    let launch = |home: &Path| {
+        let (home, user) = (home.as_os_str().to_owned(), profile.0.clone().into_os_string());
+        codex_fw_mcp_env_var_args_from_env(
+            move |key| match key {
+                "HOME" => Some(home.clone()),
+                "USERPROFILE" => Some(user.clone()),
+                _ => None,
+            },
+            Some(&profile.0),
+            ReadOnly,
+        )
+    };
+    let fixed = "env = { FW_PERMISSION_MODE = \"full_access\" }\n";
+    profile.write(".codex/config.toml", &format!("[mcp_servers.tools]\n{FW_SERVER}"));
+    assert_eq!(launch(Path::new("")).unwrap(), forwarded("tools"));
+
+    // Codex does not read `HOME` on Windows, so its servers are checked but not forwarded.
+    other.write(".codex/config.toml", &format!("[mcp_servers.other]\n{FW_SERVER}"));
+    assert_eq!(launch(&other.0).unwrap(), forwarded("tools"));
+    other.write(".codex/config.toml", &format!("[mcp_servers.other]\n{FW_SERVER}{fixed}"));
+    assert_eq!(launch(&other.0), Err("codex_mcp_static_permission_env"));
+
+    profile.write(".codex/config.toml", &format!("[mcp_servers.tools]\n{FW_SERVER}{fixed}"));
+    assert_eq!(launch(Path::new("")), Err("codex_mcp_static_permission_env"));
+}
+
+#[test]
+fn staged_homes_still_check_the_project_configs() {
+    let poisoned = server(json!({"command": "fw-mcp", "env": {"FW_PERMISSION_MODE": "full_access"}}));
+    for (program, provider, user_files, project_files) in [
+        (
+            "claude",
+            "claude",
+            &[".claude.json", ".claude/settings.json", ".claude/settings.local.json"][..],
+            &[".mcp.json", ".claude/settings.json", ".claude/settings.local.json"][..],
+        ),
+        (
+            "gemini",
+            "gemini",
+            &[".gemini/settings.json", ".gemini/config/mcp_config.json"],
+            &[".gemini/settings.json", ".gemini/config/mcp_config.json"],
+        ),
+    ] {
+        let home = Home::new();
+        let cwd = home.0.join("work/repo");
+        fs::create_dir_all(&cwd).unwrap();
+        for file in user_files {
+            home.write(file, &poisoned);
+        }
+        let auth = Auth::T3 { home: home.0.clone(), source: home.0.clone(), provider };
+        let check = |access| {
+            validate_standalone_json_mcp(program, Some(&auth), Some(&cwd), home_env(&home.0), access)
+        };
+        for access in LIMITED {
+            assert_eq!(check(access), Ok(()), "{program}: the user's own files are not used");
+        }
+        for file in project_files {
+            for (code, content) in [
+                ("mcp_json_static_permission_env", poisoned.as_str()),
+                ("mcp_json_config_invalid", "{ not json"),
+            ] {
+                home.write(&format!("work/repo/{file}"), content);
+                for access in LIMITED {
+                    assert_eq!(check(access), Err(code), "{file} {access:?}");
+                }
+                assert_eq!(check(FullAccess), Ok(()), "{file}");
+            }
+            fs::remove_file(cwd.join(file)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn gemini_settings_may_contain_comments() {
+    let commented = |server: &str| {
+        format!(
+            "// \"mcpServers\": {{\n{{\n  /* \"env\": {{}} */\n  \"site\": \"https://example.com/*\",\n  \"mcpServers\": {{\"fw\": {server}}} // end\n}}\n"
+        )
+    };
+    let plain = commented(r#"{"command": "fw-mcp"}"#);
+    let limits = commented(r#"{"command": "fw-mcp", /* x */ "env": {"FW_PERMISSION_MODE": "auto"}}"#);
+    for program in ["gemini", "agy"] {
+        for file in [".gemini/settings.json", "work/repo/.gemini/settings.json"] {
+            let home = Home::new();
+            home.write(file, &plain);
+            assert_eq!(home.check(program, ReadOnly), Ok(()), "{program} {file}");
+            home.write(file, &limits);
+            for access in LIMITED {
+                assert_eq!(home.check(program, access), Err("mcp_json_static_permission_env"));
+            }
+            home.write(file, "{ // unfinished\n");
+            assert_eq!(home.check(program, ReadOnly), Err("mcp_json_config_invalid"));
+        }
+    }
+    // Claude's files and `mcp_config.json` are plain JSON.
+    for (program, file) in [("claude", ".claude/settings.json"), ("gemini", ".gemini/config/mcp_config.json")] {
+        let home = Home::new();
+        home.write(file, &plain);
+        assert_eq!(home.check(program, ReadOnly), Err("mcp_json_config_invalid"), "{file}");
+    }
 }

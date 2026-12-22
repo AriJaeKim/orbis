@@ -477,6 +477,76 @@ mod headless_permission_tests {
     }
 
     #[test]
+    fn codex_launches_check_and_forward_project_mcp_configs() {
+        let root = temp_dir("headless-codex-project");
+        #[cfg(windows)]
+        fs::write(root.join("codex.cmd"), "@echo off\r\necho %*>\"%~dp0argv\"\r\necho ok\r\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = root.join("codex");
+            fs::write(&script, "#!/bin/sh\necho \"$*\" > \"$(dirname \"$0\")/argv\"\necho ok\n").unwrap();
+            fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let (home, repo) = (root.join("home"), root.join("repo"));
+        let deep = repo.join("deep");
+        for dir in [home.join(".codex"), repo.join(".git"), repo.join(".codex"), deep.join(".codex")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(
+            home.join(".codex/config.toml"),
+            format!("[projects.'{}']\ntrust_level = \"trusted\"\n", repo.display()),
+        )
+        .unwrap();
+        let mut runner = StdCliPromptRunner::new()
+            .with_path_override(root.clone().into_os_string())
+            .with_workspace_dir(&deep);
+        runner.home_override = Some(home);
+        runner.managed_policy_path = root.join("policy.json");
+        let argv = root.join("argv");
+        for dir in [&repo, &deep] {
+            let config = dir.join(".codex/config.toml");
+            for (text, code) in [
+                ("[mcp_servers.tools]\ncommand = \"fw-mcp\"\n", None),
+                (
+                    "[mcp_servers.tools]\ncommand = \"fw-mcp\"\nenv = { FW_PERMISSION_MODE = \"full_access\" }\n",
+                    Some("codex_mcp_static_permission_env"),
+                ),
+                (
+                    "[mcp_servers.tools]\ncommand = \"fw-mcp\"\nargs = [\"--tool-profile=implementation\"]\n",
+                    Some("codex_mcp_static_tool_profile"),
+                ),
+                ("[mcp_servers.tools", Some("codex_mcp_config_invalid")),
+            ] {
+                fs::write(&config, text).unwrap();
+                for (limit, access) in CEILINGS {
+                    set_policy(&runner.managed_policy_path, limit);
+                    let result = runner.run_prompt(&request("codex", HeadlessMode::resolve(None, false, None)));
+                    let case = format!("{} {text} {limit:?}: {result:?}", dir.display());
+                    match code {
+                        Some(code) if access != FullAccess => {
+                            assert!(matches!(&result, Err(PromptError::Unavailable(got)) if got == code), "{case}");
+                            assert!(!argv.exists(), "Codex started: {case}");
+                        }
+                        _ => {
+                            assert!(result.is_ok(), "{case}");
+                            let args = fs::read_to_string(&argv).unwrap().replace(['"', '\\', '^'], "");
+                            assert_eq!(
+                                args.contains("mcp_servers.tools.env_vars=[FW_PERMISSION_MODE,FW_MCP_TOOL_PROFILE]"),
+                                code.is_none(),
+                                "{case}: {args}"
+                            );
+                            fs::remove_file(&argv).unwrap();
+                        }
+                    }
+                }
+            }
+            fs::remove_file(&config).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn claude_permission_mode_clamp_exports_matching_fw_permission_mode() {
         let root = temp_dir("headless-claude-clamp-env");
         for name in ["claude", "codex"] {

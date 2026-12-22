@@ -9,9 +9,48 @@ impl StdCliPromptRunner {
     fn config_env(&self, key: &str) -> Option<OsString> {
         #[cfg(test)]
         if let Some(home) = &self.home_override {
-            return (key == "HOME").then(|| home.clone().into_os_string());
+            return matches!(key, "HOME" | "USERPROFILE").then(|| home.clone().into_os_string());
         }
         std::env::var_os(key)
+    }
+
+    /// Directory the CLI starts in, or `None` for the daemon's own.
+    fn working_dir(
+        &self,
+        program: &str,
+        request: &ResolvedPromptRequest,
+        has_api_key: bool,
+    ) -> Result<Option<PathBuf>, PromptError> {
+        // Image references for providers without a native image flag are relative to
+        // the upload directory. Attachment preparation stores them in one directory.
+        let upload_dir = if request.provider == "codex" || has_api_key {
+            None
+        } else {
+            let paths = cli_image_paths(request)?;
+            let mut parents = paths.iter().map(|path| {
+                Path::new(path).parent().filter(|dir| !dir.as_os_str().is_empty())
+            });
+            let parent = parents.next().flatten();
+            if !paths.is_empty() && (parent.is_none() || parents.any(|dir| dir != parent)) {
+                return Err(PromptError::InvalidInput("images require a shared upload directory".into()));
+            }
+            parent.map(Path::to_path_buf)
+        };
+        if self.scheduled && program == "claude" {
+            let configured = self.workspace_dir_override.clone().or_else(|| {
+                std::env::var_os(CLI_WORKSPACE_DIR_ENV)
+                    .filter(|dir| !dir.is_empty())
+                    .map(PathBuf::from)
+            });
+            return scheduled_claude_workspace(
+                configured.as_deref(),
+                default_user_home_dir().as_deref(),
+            )
+            .map(Some);
+        }
+        Ok(upload_dir
+            .or_else(|| self.workspace_dir_override.clone())
+            .or_else(resolve_cli_workspace_dir))
     }
 
     fn provider_auth(&self, program: &str) -> Result<Option<crate::t3_provider::Auth>, PromptError> {
@@ -87,6 +126,8 @@ impl CliPromptRunner for StdCliPromptRunner {
         let live = live::current(request, effective_trace);
         let mut api_key = None;
         let mut auth = None;
+        // Set when the Codex config check needed the directory first, so both use the same one.
+        let mut codex_working_dir = None;
         let (mut cmd, stdin_prompt): (Command, Option<String>) = if let Some(id) =
             fw_core::providers::codex_api_id(&request.provider)
         {
@@ -191,8 +232,12 @@ impl CliPromptRunner for StdCliPromptRunner {
                 direct_args = vec!["app-server".to_owned()];
             }
             let codex_mcp_args = if program == "codex" && auth.is_none() {
+                codex_working_dir = self
+                    .working_dir(program, request, false)?
+                    .or_else(|| std::env::current_dir().ok());
                 crate::mcp_manager::codex_fw_mcp_env_var_args_from_env(
                     |key| self.config_env(key),
+                    codex_working_dir.as_deref(),
                     effective_cli_permission_mode(program, request),
                 )
                 .map_err(|code| PromptError::Unavailable(code.into()))?
@@ -239,36 +284,12 @@ impl CliPromptRunner for StdCliPromptRunner {
             cmd.stdin(Stdio::piped());
         }
 
-        // Image references for providers without a native image flag are relative to
-        // the upload directory. Attachment preparation stores them in one directory.
-        let upload_dir = if request.provider == "codex" || api_key.is_some() {
-            None
-        } else {
-            let paths = cli_image_paths(request)?;
-            let mut parents = paths.iter().map(|path| {
-                Path::new(path).parent().filter(|dir| !dir.as_os_str().is_empty())
-            });
-            let parent = parents.next().flatten();
-            if !paths.is_empty() && (parent.is_none() || parents.any(|dir| dir != parent)) {
-                return Err(PromptError::InvalidInput("images require a shared upload directory".into()));
-            }
-            parent.map(Path::to_path_buf)
+        let working_dir = match codex_working_dir {
+            Some(dir) => Some(dir),
+            None => self.working_dir(program, request, api_key.is_some())?,
         };
-        if self.scheduled && program == "claude" {
-            let configured = self.workspace_dir_override.clone().or_else(|| {
-                std::env::var_os(CLI_WORKSPACE_DIR_ENV)
-                    .filter(|dir| !dir.is_empty())
-                    .map(PathBuf::from)
-            });
-            cmd.current_dir(scheduled_claude_workspace(
-                configured.as_deref(),
-                default_user_home_dir().as_deref(),
-            )?);
-        } else if let Some(working_dir) = upload_dir
-            .or_else(|| self.workspace_dir_override.clone())
-            .or_else(resolve_cli_workspace_dir)
-        {
-            cmd.current_dir(working_dir);
+        if let Some(dir) = &working_dir {
+            cmd.current_dir(dir);
         }
 
         let effective_mode = effective_cli_permission_mode(program, request);
@@ -284,7 +305,7 @@ impl CliPromptRunner for StdCliPromptRunner {
         crate::mcp_manager::validate_standalone_json_mcp(
             program,
             auth.as_ref(),
-            cmd.get_current_dir().map(Path::to_path_buf).or_else(|| std::env::current_dir().ok()).as_deref(),
+            working_dir.or_else(|| std::env::current_dir().ok()).as_deref(),
             |key| self.config_env(key),
             effective_mode,
         )

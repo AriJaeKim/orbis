@@ -588,6 +588,14 @@ fn rejects_unsafe_names_shell_injection_bad_urls_and_invalid_targets() {
     assert!(query_targets(Some("targets=codex&all=true")).is_none());
 }
 
+fn codex_args(home: &Path) -> Result<Vec<String>, &'static str> {
+    codex_fw_mcp_env_var_args_from_env(
+        |key| (key == "CODEX_HOME").then(|| home.join(".codex").into_os_string()),
+        Some(home),
+        crate::runner::PermissionMode::ReadOnly,
+    )
+}
+
 #[test]
 fn codex_fw_mcp_servers_receive_permission_env_vars_in_config_stage_and_cli_args() {
     use crate::runner::PermissionMode;
@@ -611,7 +619,7 @@ fn codex_fw_mcp_servers_receive_permission_env_vars_in_config_stage_and_cli_args
     assert_eq!(vars, vec!["FW_PERMISSION_MODE", "FW_MCP_TOOL_PROFILE"]);
 
     // Already configured server needs no extra -c override.
-    assert!(stage::codex_fw_mcp_env_var_args(&Target::Codex.path(&home.0)).unwrap().is_empty());
+    assert!(codex_args(&home.0).unwrap().is_empty());
 
     // Hand-edited config without env_vars (including custom names, fleet-watch mcp, existing vars,
     // disabled servers, unrelated servers, and a dotted fw-mcp server that already forwards both).
@@ -644,7 +652,7 @@ fn codex_fw_mcp_servers_receive_permission_env_vars_in_config_stage_and_cli_args
     );
 
     // 1. Runtime CLI -c overrides cover enabled override-safe fw-mcp/orbis/fleet-watch servers.
-    let cli_args = stage::codex_fw_mcp_env_var_args(&Target::Codex.path(&home.0)).unwrap();
+    let cli_args = codex_args(&home.0).unwrap();
     assert_eq!(
         cli_args,
         vec![
@@ -659,13 +667,15 @@ fn codex_fw_mcp_servers_receive_permission_env_vars_in_config_stage_and_cli_args
 
     // Env resolver respects CODEX_HOME first, then HOME/USERPROFILE.
     let via_home = codex_fw_mcp_env_var_args_from_env(
-        |key| (key == "HOME").then(|| home.0.clone().into_os_string()),
+        |key| matches!(key, "HOME" | "USERPROFILE").then(|| home.0.clone().into_os_string()),
+        Some(&home.0),
         PermissionMode::ReadOnly,
     )
     .unwrap();
     assert_eq!(via_home, cli_args);
     let via_codex_home = codex_fw_mcp_env_var_args_from_env(
         |key| (key == "CODEX_HOME").then(|| home.0.join(".codex").into_os_string()),
+        Some(&home.0),
         PermissionMode::ReadOnly,
     )
     .unwrap();
@@ -734,18 +744,18 @@ fn codex_env_var_args_fail_closed_under_limited_access_except_missing_file() {
     };
     // Missing config.toml is allowed even under ReadOnly.
     assert_eq!(
-        codex_fw_mcp_env_var_args_from_env(lookup(&home.0.join("absent")), PermissionMode::ReadOnly),
+        codex_fw_mcp_env_var_args_from_env(lookup(&home.0.join("absent")), Some(&home.0), PermissionMode::ReadOnly),
         Ok(Vec::new())
     );
 
     // Dotted matching server without env_vars fails closed under limited access, ok under FullAccess.
     home.write(Target::Codex, b"[mcp_servers.\"dotted.fw\"]\ncommand = \"fw-mcp\"\n");
     assert_eq!(
-        codex_fw_mcp_env_var_args_from_env(lookup(&home.0.join(".codex")), PermissionMode::ReadOnly),
+        codex_fw_mcp_env_var_args_from_env(lookup(&home.0.join(".codex")), Some(&home.0), PermissionMode::ReadOnly),
         Err("codex_mcp_unaddressable_server")
     );
     assert_eq!(
-        codex_fw_mcp_env_var_args_from_env(lookup(&home.0.join(".codex")), PermissionMode::FullAccess),
+        codex_fw_mcp_env_var_args_from_env(lookup(&home.0.join(".codex")), Some(&home.0), PermissionMode::FullAccess),
         Ok(Vec::new())
     );
 
@@ -755,14 +765,14 @@ fn codex_env_var_args_fail_closed_under_limited_access_except_missing_file() {
         b"[mcp_servers.cuw]\ncommand = \"fw-mcp\"\nenv = { FW_PERMISSION_MODE = \"full_access\" }\n",
     );
     assert_eq!(
-        codex_fw_mcp_env_var_args_from_env(lookup(&home.0.join(".codex")), PermissionMode::Supervised),
+        codex_fw_mcp_env_var_args_from_env(lookup(&home.0.join(".codex")), Some(&home.0), PermissionMode::Supervised),
         Err("codex_mcp_static_permission_env")
     );
 
     // Corrupt TOML fails closed under limited access.
     home.write(Target::Codex, b"[mcp_servers.cuw\nbroken = [");
     assert_eq!(
-        codex_fw_mcp_env_var_args_from_env(lookup(&home.0.join(".codex")), PermissionMode::Auto),
+        codex_fw_mcp_env_var_args_from_env(lookup(&home.0.join(".codex")), Some(&home.0), PermissionMode::Auto),
         Err("codex_mcp_config_invalid")
     );
 
@@ -770,7 +780,7 @@ fn codex_env_var_args_fail_closed_under_limited_access_except_missing_file() {
     let bad_dir = home.0.join("dir-as-config");
     fs::create_dir_all(bad_dir.join("config.toml")).unwrap();
     assert_eq!(
-        codex_fw_mcp_env_var_args_from_env(lookup(&bad_dir), PermissionMode::AutoAcceptEdits),
+        codex_fw_mcp_env_var_args_from_env(lookup(&bad_dir), Some(&home.0), PermissionMode::AutoAcceptEdits),
         Err("codex_mcp_config_unreadable")
     );
 
@@ -780,11 +790,11 @@ fn codex_env_var_args_fail_closed_under_limited_access_except_missing_file() {
     fs::write(target.join("config.toml"), b"[mcp_servers.cuw]\ncommand = \"fw-mcp\"\n").unwrap();
     let link = storage::tests::RedirectGuard::new(home.0.join("linked-codex"), &target);
     assert_eq!(
-        codex_fw_mcp_env_var_args_from_env(lookup(&link.0), PermissionMode::ReadOnly),
+        codex_fw_mcp_env_var_args_from_env(lookup(&link.0), Some(&home.0), PermissionMode::ReadOnly),
         Err("codex_mcp_config_unreadable")
     );
     assert_eq!(
-        codex_fw_mcp_env_var_args_from_env(lookup(&link.0), PermissionMode::FullAccess),
+        codex_fw_mcp_env_var_args_from_env(lookup(&link.0), Some(&home.0), PermissionMode::FullAccess),
         Ok(Vec::new())
     );
 }
