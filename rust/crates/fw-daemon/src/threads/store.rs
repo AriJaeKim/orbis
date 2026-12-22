@@ -7,7 +7,7 @@ use super::{
         MAIN_ORCHESTRATOR_PROVIDER, MAX_MESSAGE_CONTENT_BYTES, MAX_THREAD_LOG_BYTES, NewThread,
         PROJECT_FEED_MODEL, PROJECT_FEED_ROLE, SESSIONS_DIR, STORE_SCHEMA_VERSION, StoreError,
         StoredContextPolicy, THREADS_DIR, ThreadCeiling, ThreadMessage,
-        ThreadPreferences, ThreadRecord, is_main_console_id,
+        ThreadPreferences, ThreadRecord,
     },
     validation::{
         canonical_project_thread_id, generate_id, parse_strict_record, validate_id,
@@ -131,16 +131,6 @@ impl ThreadStore {
         self.initialize_log(&record)?;
         self.write_default_permission_ceiling(&record.id)?;
         Ok(record)
-    }
-
-    /// Reject removal (delete/archive) of the permanent Main Console thread.
-    pub fn ensure_removable(id: &str) -> Result<(), StoreError> {
-        if is_main_console_id(id) {
-            return Err(StoreError::InvalidInput(
-                "the Main Console thread is permanent and cannot be deleted or archived".into(),
-            ));
-        }
-        Ok(())
     }
 
     const MAX_CONTEXT_POLICY_BYTES: usize = 16_384;

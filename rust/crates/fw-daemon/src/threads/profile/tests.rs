@@ -845,3 +845,30 @@ fn legacy_global_and_thread_overrides_accept_valid_updates() {
         }
     }
 }
+
+#[test]
+fn oversized_legacy_override_migration_fails_the_save_without_writing() {
+    let root = TempDir::new("oversized-legacy-override");
+    let store = ThreadStore::open(root.path()).unwrap();
+    let key = ThreadKey::parse("near-limit").unwrap();
+    let profile = store.update_thread_runtime(&key, Utc::now(), |_| {}).unwrap();
+    let mut raw = json!(profile);
+    raw["overrides"] = json!({ "auto_clear_threshold_tokens": 190_000 });
+    raw["bindings"]["role"] = json!("");
+    // Exactly at the 64 KiB cap as saved, so the migrated record cannot fit.
+    let padding = 64 * 1024 - raw.to_string().len();
+    raw["bindings"]["role"] = json!("r".repeat(padding));
+    let path = store.profile_path(&key);
+    fs::write(&path, raw.to_string()).unwrap();
+    store.thread_profile(&key).unwrap();
+
+    let first_v3 = ContextPolicy {
+        auto_clear_threshold_tokens: Some(120_000),
+        auto_compact_threshold_tokens: Some(175_000),
+        ..Default::default()
+    };
+    let failure = store.set_context_policy(first_v3).unwrap_err();
+    assert!(failure.to_string().contains("profile too large"), "{failure}");
+    assert_eq!(fs::read(&path).unwrap(), raw.to_string().into_bytes());
+    assert!(!root.path().join("sessions/context-policy.json").exists());
+}

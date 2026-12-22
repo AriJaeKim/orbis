@@ -19,6 +19,7 @@ pub(super) struct Assembly {
 }
 
 mod policy;
+pub(crate) use policy::resolve_model_policy;
 pub(super) use policy::resolve_policy;
 
 /// Reserve the immutable system prefix before selecting or compacting history.

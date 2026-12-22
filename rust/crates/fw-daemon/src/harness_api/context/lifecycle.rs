@@ -325,7 +325,11 @@ pub(super) fn decide(
         compact_trigger,
         clear_limit,
         rearm: latch.is_armed() && !runtime.hysteresis_armed,
-        require_bookmark_verified: action == ContextAction::Compact && bookmark_available,
-        backstop_snapshot_alert: false,
+        require_bookmark_verified: action == ContextAction::Compact
+            && policy.auto_bookmark_enabled
+            && bookmark_available,
+        backstop_snapshot_alert: action == ContextAction::Compact
+            && policy.auto_bookmark_enabled
+            && !bookmark_available,
     })
 }

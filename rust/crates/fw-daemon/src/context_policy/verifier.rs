@@ -312,7 +312,9 @@ pub(crate) fn evaluate_at_idle(
                 .into_iter()
                 .filter_map(|(flag, name)| flag.then_some(name)),
         );
-        if x.mid_tool_chain || x.live_subagent_wait {
+        // Below the reviewed window size the prompt path lets a live delegate block the clear
+        // but not the compaction backstop.
+        if x.mid_tool_chain || (x.live_subagent_wait && w >= MIN_WINDOW) {
             reasons.push("wait_for_idle");
             if at_hard_ceiling && !clear_disabled {
                 reasons.push("blocked_at_ceiling");
@@ -347,7 +349,10 @@ pub(crate) fn evaluate_at_idle(
             // Compact only at the compact backstop. Prefer a verified snapshot; if snapshot
             // fails/unavailable at the backstop, compact anyway and raise an alert.
             action = Compact;
-            if x.bookmark_unavailable {
+            if !policy.auto_bookmark_enabled {
+                // Bookmarks are switched off: compact without saving or demanding one.
+                reasons.push("backstop_fallback");
+            } else if x.bookmark_unavailable {
                 require_bookmark_verified = false;
                 reasons.push("snapshot_failed_backstop_alert");
             } else {

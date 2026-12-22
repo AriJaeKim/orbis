@@ -10,7 +10,8 @@ pub(super) fn evaluate(svc: &SessionService, raw: &str, head: &Head<'_>) -> Resp
     else {
         return error(400, "invalid_id");
     };
-    let observation = match parse_json_body_with_limit(head.body, MAX_THREAD_PATCH_BODY_BYTES) {
+    let observation: fw_contract::thread_lifecycle::ThreadLifecycleObservation =
+        match parse_json_body_with_limit(head.body, MAX_THREAD_PATCH_BODY_BYTES) {
         Ok(body) => body,
         Err(response) => return response,
     };
@@ -30,7 +31,24 @@ pub(super) fn evaluate(svc: &SessionService, raw: &str, head: &Head<'_>) -> Resp
     if policy.validate_persisted().is_err() {
         return error(409, "invalid_effective_policy");
     }
-    match crate::context_policy::verifier::evaluate(&observation, &policy, &profile.runtime) {
+    // Evaluate what the prompt path would. An unknown task or effort is left to the verifier.
+    let named = |name: &str| serde_json::Value::from(name);
+    let resolved = crate::harness_api::resolve_model_policy(
+        &policy,
+        (&observation.provider, &observation.model),
+        Some(observation.context_window),
+        serde_json::from_value(named(&observation.task_profile)).ok(),
+        observation.effort.as_deref().and_then(|e| serde_json::from_value(named(e)).ok()),
+        &store.registry,
+    );
+    let mut resolved = match resolved {
+        Ok((resolved, _)) => resolved,
+        Err(response) => return response,
+    };
+    // A small selected window switches compaction off in favor of clearing. The verifier
+    // needs the saved switch, because a blocked clear still compacts.
+    resolved.auto_compact_enabled = policy.auto_compact_enabled;
+    match crate::context_policy::verifier::evaluate(&observation, &resolved, &profile.runtime) {
         Ok(result) => json_response(200, &json!(result)),
         Err(code) => error(400, code),
     }

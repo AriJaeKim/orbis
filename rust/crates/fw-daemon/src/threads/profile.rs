@@ -315,6 +315,9 @@ impl ThreadStore {
                 .checked_add(1)
                 .ok_or_else(|| StoreError::Corrupt("profile revision exhausted".into()))?;
             let bytes = serde_json::to_vec(&profile).map_err(io::Error::other)?;
+            if bytes.len() > MAX_PROFILE_BYTES {
+                return Err(invalid("profile too large"));
+            }
             storage::atomic_private(&path, &bytes)?;
         }
         Ok(())
@@ -490,6 +493,16 @@ impl ThreadStore {
                 let on_disk = self.load_bookmark_locked(&key).ok().flatten()?;
                 (on_disk.bookmark.content_sha256 == sha).then(|| (bm_at, sha.to_owned()))
             });
+            if reused_snapshot.is_none() {
+                // A saved or clear-produced bookmark outranks a generated snapshot, which
+                // never replaces it. Its read-back at this time is the compaction receipt.
+                reused_snapshot = self
+                    .load_bookmark_locked(&key)
+                    .ok()
+                    .flatten()
+                    .filter(|v| v.bookmark.source != super::bookmark::BookmarkSource::AutoCompact)
+                    .map(|v| (now, v.bookmark.content_sha256));
+            }
             if reused_snapshot.is_none() {
                 match req.input {
                     Some(bm_input) => match self.stage_bookmark(
