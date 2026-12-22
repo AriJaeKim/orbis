@@ -158,8 +158,7 @@ pub(super) fn respond_preflighted(
     let effective_daemon_dir = rw
         .map(|r| r.daemon_dir.as_path())
         .or_else(|| live_services.and_then(|s| s.daemon_dir.as_deref()));
-    let panel_dir = || effective_daemon_dir.or_else(|| modular_choices.map(|s| s.state_dir()))
-        .or_else(|| rag_policy.map(RagPolicyStore::state_dir));
+    let panel_dir = || panels::state_dir(rw, live_services, modular_choices, rag_policy);
     if matches!(res, Resource::Approvals | Resource::ApprovalDecide(_)
         | Resource::RuntimeRequests | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::Bookmarks | Resource::Skills
         | Resource::UiTheme | Resource::RagTelemetry | Resource::TeamRoster | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud) {
@@ -598,7 +597,10 @@ pub(super) fn respond_preflighted(
         return dashboard_snapshot_response_for(head.query, snap, now, environment);
     }
     if res == Resource::EventsStream {
-        return crate::sse::sse_handshake_response();
+        return match crate::sse::stream_cursor(head.last_event_id, head.query) {
+            Ok(_) => crate::sse::sse_handshake_response(),
+            Err(code) => error(400, code),
+        };
     }
     let (mut value, cache) = representation_for(res, head.query, snap, environment, now);
     if res == Resource::Capabilities {

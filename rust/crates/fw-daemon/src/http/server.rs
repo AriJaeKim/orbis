@@ -100,6 +100,7 @@ impl LoopbackServer {
             repo_updater: None,
             dispatch_ledger: None,
             secrets_prompt: Arc::new(SecretPromptStore::new()),
+            open_requests: Default::default(),
             preview_sessions: PreviewSessionStore::new(),
             shutdown: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -428,6 +429,19 @@ impl LoopbackServer {
     /// Access the bounded SSE event bus backing `GET /v1/events/stream`.
     pub fn event_bus(&self) -> &crate::sse::EventBus {
         &self.events
+    }
+    /// Open approval and secret references for one new event stream.
+    pub(super) fn open_request_feed(&self) -> crate::sse::OpenRequestFeed {
+        let hub = self.open_requests.get_or_init(|| {
+            let dir = panels::state_dir(
+                self.rw_options.as_ref(), self.live_services.as_ref(),
+                self.modular_choices.as_ref(), self.rag_policy.as_ref(),
+            );
+            Arc::new(crate::sse::OpenRequestHub::new(
+                dir.map(std::path::Path::to_owned), Arc::clone(&self.secrets_prompt),
+            ))
+        });
+        crate::sse::OpenRequestFeed::new(Arc::clone(hub))
     }
     pub fn requires_token(&self) -> bool {
         self.token.is_some()

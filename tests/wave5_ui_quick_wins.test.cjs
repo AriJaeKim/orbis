@@ -132,7 +132,10 @@ test("the page loads the event client and wires it to the strip, the open chat a
   assert.match(wiring, /refreshNativeT3\(chat\)/);
   assert.match(wiring, /refreshNativeDelegateCard\(change\.task_id\)/);
   assert.match(wiring, /!window\.FW_DEMO && window\.fwDelegateEvents/);
-  assert.match(wiring, /connect\(\{ url: V1_ROUTES\.getEventsStream, onChange: onDelegateEvents \}\)/);
+  assert.match(wiring, /connect\(\{\s+url: V1_ROUTES\.getEventsStream,\s+onChange: onDelegateEvents,/);
+  assert.match(wiring, /onResync: \(\) => onStreamResync\(V1_ROUTES\.getDelegates\),\s+onOpenRequests,/);
+  const scripts = [...html.matchAll(/<script src="\/assets\/(event_stream_cursor|delegate_events)\.js"><\/script>/g)];
+  assert.deepEqual(scripts.map(m => m[1]), ["event_stream_cursor", "delegate_events"]);
   assert.match(html, /fetch\(V1_ROUTES\.getDelegatesId\.replace\("\{id\}", encodeURIComponent\(taskId\)\)/);
   const routes = fs.readFileSync(path.join(ROOT, "web/assets/generated/v1-routes.js"), "utf8");
   assert.match(routes, /getEventsStream: "\/v1\/events\/stream"/);
@@ -142,6 +145,53 @@ test("the page loads the event client and wires it to the strip, the open chat a
   const assets = fs.readFileSync(path.join(ROOT,
     "rust/crates/fw-daemon/src/web_host_routes/web_ui/embedded_assets.rs"), "utf8");
   assert.ok(assets.includes('"delegate_events.js"'));
+  assert.ok(assets.includes('"event_stream_cursor.js"'));
+});
+
+test("W15 a stream resync re-reads the delegate list and rejects when it cannot", async () => {
+  const setup = (read, chat = null) => {
+    const calls = [];
+    const ctx = vm.createContext({
+      window: { __fwRefreshOrchSubagentStrip: () => calls.push("strip") },
+      allDelegates: ["old"], activeThreadId: "thr-1", currentT3: () => chat,
+      fwPanelReadsInvalidate: url => calls.push("drop " + url),
+      fwPanelRead: async url => { calls.push("read " + url); return { data: await read() }; },
+      refreshNativeT3: (c, force) => calls.push("chat " + c.id + " " + force),
+      refreshNativeDelegateCard: async id => calls.push("card " + id),
+      isInlineSubagent: d => d.state === "running",
+      activeChatStream: () => ({ querySelectorAll: () => [{ dataset: { subagentId: "shown" } }] }),
+    });
+    vm.runInContext(section("  async function onStreamResync(", "  if (!window.FW_DEMO && window.fwDelegateEvents)"), ctx);
+    return { ctx, calls };
+  };
+  const url = "/v1/delegates?limit=500";
+  const delegates = [
+    { id: "live", parent_thread_id: "thr-1", state: "running" },
+    { id: "shown", parent_thread_id: "thr-1", state: "completed" },
+    { id: "done", parent_thread_id: "thr-1", state: "completed" },
+    { id: "elsewhere", parent_thread_id: "thr-2", state: "running" },
+  ];
+  const own = setup(() => ({ delegates }));
+  await own.ctx.onStreamResync("/v1/delegates");
+  assert.deepEqual(own.calls, ["drop " + url, "read " + url, "strip", "card live", "card shown"]);
+  assert.equal(own.ctx.window.__fwAllDelegates, delegates);
+  const t3 = setup(() => ({ delegates }), { id: "chat" });
+  await t3.ctx.onStreamResync("/v1/delegates");
+  assert.deepEqual(t3.calls.slice(2), ["strip", "chat chat true"]);
+  for (const read of [() => { throw new Error("HTTP 503"); }, () => ({}), () => ({ delegates: [null] })]) {
+    const failed = setup(read);
+    await assert.rejects(failed.ctx.onStreamResync("/v1/delegates"));
+    assert.deepEqual(failed.ctx.allDelegates, ["old"]);
+    assert.equal(failed.calls.length, 2);
+  }
+  // A payload that arrives before runtime_approvals.js waits for it.
+  const { ctx } = setup(() => ({}));
+  ctx.onOpenRequests("first");
+  assert.equal(ctx.window.__fwOpenRequestsPayload, "first");
+  const applied = [];
+  ctx.window.fwOpenRequests = { apply: payload => applied.push(payload) };
+  ctx.onOpenRequests("second");
+  assert.deepEqual(applied, ["second"]);
 });
 
 test("delegate bursts refresh T3 only for matching or unknown threads", () => {

@@ -164,6 +164,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/subthreads_tray.js"),
     ),
     (
+        "event_stream_cursor.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/event_stream_cursor.js"),
+    ),
+    (
         "delegate_events.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/delegate_events.js"),

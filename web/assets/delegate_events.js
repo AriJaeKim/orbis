@@ -1,12 +1,16 @@
 // Live delegate updates from the daemon event stream. The caller passes the
 // generated route (V1_ROUTES.getEventsStream) as options.url.
 // The stream only says which delegate changed. Callers re-read the canonical
-// /v1 lists, so a missed event costs one poll interval and nothing else.
+// /v1 lists. When events were lost, onResync re-reads everything, and the resume
+// cursor (event_stream_cursor.js) moves on only after that succeeded.
 (function (root) {
   "use strict";
   const EVENT_NAME = "delegate_state_changed";
   // Bursts (a batch spawn, a cancel cascade) collapse into one refresh.
   const COALESCE_MS = 250;
+  // Every sequenced event moves the cursor, also those nothing here reacts to.
+  const CURSOR_ONLY = ["thread_message_delta", "local_reading_updated",
+    "harness_prompt_started", "harness_prompt_finished"];
   const RETRY_MIN_MS = 5000;
   const RETRY_MAX_MS = 60000;
 
@@ -25,7 +29,18 @@
     }
   }
 
+  function parseObject(data) {
+    try {
+      const value = JSON.parse(data);
+      return value && typeof value === "object" ? value : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   // onChange receives the changed delegates since the last flush, newest state per ID.
+  // onResync re-reads canonical state after a gap and rejects when it could not.
+  // onOpenRequests receives the references of all open approvals and secret prompts.
   function connect(options) {
     const EventSource = options.EventSource ?? root.EventSource;
     const setTimer = options.setTimeout ?? root.setTimeout;
@@ -33,6 +48,10 @@
     if (typeof EventSource !== "function" || typeof options.onChange !== "function" || !options.url) return null;
     let source = null, flushTimer = null, retryTimer = null, retryMs = RETRY_MIN_MS, closed = false;
     let pending = new Map();
+    const cursor = root.fwEventCursor?.create({ url: options.url, storage: options.storage })
+      ?? { accept: () => true, adopt() {}, commit() {}, urlFor: () => options.url };
+    let gap = false, resyncing = false, resyncAgain = false;
+    let resyncTimer = null, resyncMs = RETRY_MIN_MS;
     const flush = () => {
       flushTimer = null;
       const changes = [...pending.values()];
@@ -40,27 +59,94 @@
       if (changes.length) {
         try { options.onChange(changes); } catch (_) {}
       }
+      if (!gap) cursor.commit();
+    };
+    const scheduleFlush = () => {
+      if (flushTimer == null) flushTimer = setTimer(flush, COALESCE_MS);
+    };
+    // True when the event is new. A replay can repeat events the page already has.
+    const fresh = (message) => {
+      if (closed || !cursor.accept(message.lastEventId)) return false;
+      if (message.lastEventId) scheduleFlush();
+      return true;
     };
     const onEvent = (message) => {
+      if (!fresh(message)) return;
       const change = parse(message.data);
       if (!change) return;
       retryMs = RETRY_MIN_MS;
       pending.set(change.task_id, change);
-      if (flushTimer == null) flushTimer = setTimer(flush, COALESCE_MS);
+      scheduleFlush();
+    };
+    const scheduleResync = (delay) => {
+      if (resyncTimer != null) clearTimer(resyncTimer);
+      resyncTimer = setTimer(resync, delay);
+    };
+    async function resync() {
+      resyncTimer = null;
+      resyncing = true;
+      resyncAgain = false;
+      let done = true;
+      try { await options.onResync?.(); } catch (_) { done = false; }
+      resyncing = false;
+      if (closed) return;
+      if (resyncAgain) return scheduleResync(COALESCE_MS);
+      if (!done) {
+        scheduleResync(resyncMs);
+        resyncMs = Math.min(resyncMs * 2, RETRY_MAX_MS);
+        return;
+      }
+      gap = false;
+      resyncMs = RETRY_MIN_MS;
+      if (flushTimer != null) clearTimer(flushTimer);
+      flush();
+    }
+    // A reset arrives as two or three events and needs one resync.
+    const onGap = () => {
+      gap = true;
+      if (resyncing) resyncAgain = true;
+      else scheduleResync(COALESCE_MS);
     };
     const open = () => {
       retryTimer = null;
       if (closed) return;
-      source = new EventSource(options.url);
+      source = new EventSource(cursor.urlFor());
       source.addEventListener(EVENT_NAME, onEvent);
+      for (const name of CURSOR_ONLY) source.addEventListener(name, fresh);
+      // An idle keepalive has no ID of its own, so the browser repeats the last one it
+      // saw. After a reset that ID is stale. Only a sequenced payload names its cursor.
+      source.addEventListener("heartbeat", message => {
+        const info = parseObject(message.data);
+        if (info?.transport?.cursor && info.transport.cursor === message.lastEventId) fresh(message);
+      });
       source.addEventListener("daemon_draining", message => {
-        if (closed) return;
+        if (!fresh(message)) return;
         try {
           const event = JSON.parse(message.data);
           if (event?.type === "daemon_draining" && Array.isArray(event.peers)) {
             root.fwPairing?.failover?.drain(event.peers);
           }
         } catch (_) {}
+      });
+      source.addEventListener("stream_reset", () => {
+        if (closed) return;
+        cursor.adopt(null);
+        onGap();
+      });
+      source.addEventListener("resnapshot_required", message => {
+        if (closed) return;
+        const info = parseObject(message.data);
+        // A lagged reader can still replay what it missed, so its position stays.
+        if (info && (info.replay_truncated ?? info.reason !== "subscriber_lagged")) {
+          cursor.adopt(info.current_cursor);
+        }
+        onGap();
+      });
+      source.addEventListener("lagged", () => { if (!closed) onGap(); });
+      source.addEventListener("open_requests", message => {
+        const payload = closed ? null : parseObject(message.data);
+        if (!Array.isArray(payload?.approvals?.items) || !Array.isArray(payload.secrets?.items)) return;
+        try { options.onOpenRequests?.(payload); } catch (_) {}
       });
       source.onopen = () => { retryMs = RETRY_MIN_MS; };
       source.onerror = () => {
@@ -79,6 +165,7 @@
         closed = true;
         if (flushTimer != null) clearTimer(flushTimer);
         if (retryTimer != null) clearTimer(retryTimer);
+        if (resyncTimer != null) clearTimer(resyncTimer);
         source?.close();
       },
     };

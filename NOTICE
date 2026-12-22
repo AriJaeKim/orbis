@@ -50,9 +50,11 @@ redaction (agent/redaction/field_dumps.py), exact-value streaming secret
 scrubbing (agent/redaction/exact_stream.py), URL sk- slug filtering
 (agent/redaction/url.py), preview URL safety checks
 (tools/browser_url_policy.py, utils/url_safety.py), bounded hook output
-spilling (agent/hook_output_spill.py, utils/spill_safety.py), and process-tree
+spilling (agent/hook_output_spill.py, utils/spill_safety.py), process-tree
 stop order with a survivor check
-(terminal_backends/process_registry_termination.py) from Hermes Agent
+(terminal_backends/process_registry_termination.py), bounded event replay
+(tui_gateway/event_replay.py), and open server-request re-delivery
+(tui_gateway/server_requests.py) from Hermes Agent
 under the MIT License below. The upstream LICENSE credits
 Copyright (c) 2025 Nous Research.
 Its PTY query responder (terminal_backends/pty_query_responder.py) inspired

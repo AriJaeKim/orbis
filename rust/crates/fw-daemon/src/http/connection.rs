@@ -138,10 +138,20 @@ impl LoopbackServer {
                         _ => None,
                     };
                     if res == Resource::EventsStream && head.method == "GET" {
-                        let last_event_id = crate::sse::request_cursor(head.last_event_id);
+                        let last_event_id = match crate::sse::stream_cursor(head.last_event_id, head.query) {
+                            Ok(cursor) => cursor,
+                            Err(code) => {
+                                reject_from_head(&mut stream, &error(400, code));
+                                return;
+                            }
+                        };
                         match self.events.subscribe(last_event_id) {
                             Ok(mut subscription) => {
                                 subscription.session = stream_session();
+                                // The routes that list these requests need a bearer, so their
+                                // references are never sent by a server without one.
+                                subscription.open_requests =
+                                    self.token.is_some().then(|| self.open_request_feed());
                                 let config = self.sse_config;
                                 let shutdown = Arc::clone(&self.shutdown);
                                 let _ = std::thread::Builder::new()

@@ -65,6 +65,7 @@ fn read_http_head(reader: &mut BufReader<TcpStream>) -> String {
     }
 }
 
+/// Next bus frame. Skips `open_requests`, which `sse_replay.rs` covers.
 fn read_sse_frame(reader: &mut BufReader<TcpStream>) -> Option<String> {
     let mut frame = String::new();
     loop {
@@ -75,6 +76,10 @@ fn read_sse_frame(reader: &mut BufReader<TcpStream>) -> Option<String> {
         }
         frame.push_str(&line);
         if line == "\n" {
+            if frame.starts_with("event: open_requests\n") {
+                frame.clear();
+                continue;
+            }
             return Some(frame);
         }
     }
@@ -427,6 +432,7 @@ fn tcp_sse_slow_consumer_backpressure_evicts_and_closes_cleanly() {
             replay_capacity: 8,
             subscriber_queue_capacity: 2,
             max_subscribers: 4,
+            ..BusConfig::default()
         })
         .unwrap();
         let sub = bus.subscribe(None).unwrap();
@@ -481,6 +487,7 @@ fn tcp_sse_slow_consumer_backpressure_evicts_and_closes_cleanly() {
         replay_capacity: 8,
         subscriber_queue_capacity: 2,
         max_subscribers: 4,
+        ..BusConfig::default()
     })
     .unwrap();
     let cfg = StreamConfig {
@@ -590,6 +597,7 @@ fn tcp_sse_enforces_max_subscribers_with_503() {
         replay_capacity: 8,
         subscriber_queue_capacity: 8,
         max_subscribers: 1,
+        ..BusConfig::default()
     })
     .unwrap();
     let cfg = StreamConfig {
@@ -827,6 +835,7 @@ fn tcp_sse_emits_stream_reset_on_epoch_mismatch_future_id_and_evicted_ring_gap()
             replay_capacity: 2,
             subscriber_queue_capacity: 8,
             max_subscribers: 4,
+            ..BusConfig::default()
         })
         .unwrap();
         let epoch = bus.epoch().to_owned();
