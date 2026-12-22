@@ -382,7 +382,7 @@ impl WorkerRuntime {
                     project: None,
                 };
                 if self.daemon_dir.as_deref().or_else(|| self.controller.state_dir())
-                    .is_some_and(crate::estop::active)
+                    .is_none_or(crate::estop::active)
                 {
                     snap.last_decision = Some(KeepWarmDecision::Hold(crate::estop::BLOCKED));
                     snap.last_delay = self.tick_interval;

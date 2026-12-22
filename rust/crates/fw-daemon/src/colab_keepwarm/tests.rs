@@ -360,6 +360,20 @@ fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
 }
 
 #[test]
+fn estop_missing_directory_holds_keepwarm() {
+    let mock = LiveMockColabController::new(status_ready_to_start());
+    let mut worker = ColabKeepWarmWorker::spawn_with_balance_reader(
+        mock.clone(),
+        ColabKeepWarmConfig::default(),
+        Arc::new(|| Some(100.0)),
+    ).unwrap();
+    assert!(wait_until(Duration::from_secs(2), || worker.snapshot().ticks > 0));
+    worker.shutdown();
+    assert_eq!(worker.snapshot().last_decision, Some(KeepWarmDecision::Hold(crate::estop::BLOCKED)));
+    assert!(mock.start_calls.lock().unwrap().is_empty());
+}
+
+#[test]
 fn estop_custom_balance_reader_uses_controller_directory() {
     let tmp = crate::storage::tests::TempDir::new("estop-keepwarm");
     crate::estop::engage(tmp.path(), None, chrono::Utc::now()).unwrap();
@@ -387,6 +401,7 @@ fn worker_auto_starts_when_stopped_and_shuts_down_cleanly() {
         Some(100.0)
     });
 
+    let dir = crate::storage::tests::TempDir::new("keepwarm-start");
     let mut worker = ColabKeepWarmWorker::spawn_inner(
         Arc::clone(&mock) as Arc<dyn ColabController>,
         vec![GpuTier::L4, GpuTier::T4],
@@ -394,7 +409,7 @@ fn worker_auto_starts_when_stopped_and_shuts_down_cleanly() {
         Duration::from_millis(15),
         Duration::from_millis(60),
         reader,
-        None,
+        Some(dir.path().to_owned()),
     )
     .unwrap();
 
@@ -420,6 +435,7 @@ fn worker_applies_backoff_and_fallback_tier_on_start_failures() {
     *mock.fail_with.lock().unwrap() = Some(ColabError::Unavailable("L4 capacity full".into()));
 
     let reader: BalanceReader = Arc::new(|| Some(100.0));
+    let dir = crate::storage::tests::TempDir::new("keepwarm-start");
     let mut worker = ColabKeepWarmWorker::spawn_inner(
         Arc::clone(&mock) as Arc<dyn ColabController>,
         vec![GpuTier::L4, GpuTier::T4],
@@ -427,7 +443,7 @@ fn worker_applies_backoff_and_fallback_tier_on_start_failures() {
         Duration::from_millis(20),
         Duration::from_millis(80),
         reader,
-        None,
+        Some(dir.path().to_owned()),
     )
     .unwrap();
 

@@ -48,6 +48,18 @@ fn setup_headroom_fw_dir(label: &str) -> (PathBuf, PathBuf, PathBuf) {
 }
 
 #[test]
+fn estop_blocks_direct_local_controller_start() {
+    let dir = crate::storage::tests::TempDir::new("estop-local-start");
+    let runner = SlowMockProcessRunner::new(Duration::ZERO, Ok(ColabCommandOutput::default()));
+    let ctrl = LocalColabController::new(dir.path(), dir.path().join("toggles.json"), runner);
+    crate::estop::engage(dir.path(), None, chrono::Utc::now()).unwrap();
+    assert!(matches!(
+        ctrl.start(&ColabStartRequest::default()),
+        Err(ColabError::Unavailable(reason)) if reason == crate::estop::BLOCKED
+    ));
+}
+
+#[test]
 fn local_controller_start_returns_immediately_without_blocking_http_or_status() {
     let (root, fw_dir, toggles_path) = setup_headroom_fw_dir("fw-local-colab-async-start");
     let runner = SlowMockProcessRunner::new(

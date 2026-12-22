@@ -6,6 +6,7 @@ pub struct HookTimerTickReport {
     pub executed: usize,
     pub errors: usize,
     pub store_error: Option<String>,
+    pub(super) retry_queue_len: Option<usize>,
 }
 
 /// Coordinates the persisted [`HookTimerStore`], manual run queue, and [`HookTimerExecutor`].
@@ -149,6 +150,8 @@ impl HookTimerService {
                     report.store_error = Some(err.to_string());
                     if let Ok(mut queue) = self.manual_queue.lock() {
                         queue.push_front((record, run_number));
+                        // Later requests must wake the worker even before it starts waiting.
+                        report.retry_queue_len = Some(queue.len());
                     }
                     break;
                 }
@@ -284,11 +287,7 @@ impl HookTimerWorker {
                     if let Some(err) = &report.store_error {
                         eprintln!("fw-daemon: hook timer tick store error: {err}");
                     }
-                    let backoff = report
-                        .store_error
-                        .is_some()
-                        .then(|| worker_service.pending_runs());
-                    worker_service.wait_for_work(interval, &worker_stop, backoff);
+                    worker_service.wait_for_work(interval, &worker_stop, report.retry_queue_len);
                 }
             })?;
         Ok(Self {

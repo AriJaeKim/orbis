@@ -772,8 +772,8 @@ fn run_queued_after_failed_tick_skips_backoff() {
     service.request_run(&created.id, TEST_NOW_MS).unwrap();
     let saved = fs::read(&path).unwrap();
     fs::write(&path, b"not json").unwrap();
-    assert!(service.tick(TEST_NOW_MS + 1).store_error.is_some());
-    let queued_at_failure = service.pending_runs();
+    let report = service.tick(TEST_NOW_MS + 1);
+    assert!(report.store_error.is_some());
 
     // Queued between the failed tick and the wait, so its wakeup is already gone.
     fs::write(&path, saved).unwrap();
@@ -781,6 +781,7 @@ fn run_queued_after_failed_tick_skips_backoff() {
 
     let timeout = Duration::from_millis(TEST_SHORT_TIMEOUT_MS * 20);
     let started = std::time::Instant::now();
-    service.wait_for_work(timeout, &AtomicBool::new(false), Some(queued_at_failure));
+    assert_eq!(report.retry_queue_len, Some(1));
+    service.wait_for_work(timeout, &AtomicBool::new(false), report.retry_queue_len);
     assert!(started.elapsed() < timeout / 2);
 }
