@@ -154,6 +154,9 @@ struct State {
     previous: Dir,
     /// What `popd` returns to, with the next one first.
     stack: Rc<Vec<Dir>>,
+    /// Whether the way to the directory was written for cmd or PowerShell. The directory may not
+    /// show it, as for the `/home` that `%USERPROFILE%\..` leads to.
+    windows: bool,
 }
 
 /// A subshell that has not ended, with what its parent shell returns to.
@@ -185,6 +188,7 @@ pub(super) struct Tracker {
 impl Tracker {
     pub(super) fn new(dir: Dir) -> Self {
         let state = State {
+            windows: dir.as_deref().is_some_and(is_windows),
             dir,
             ..State::default()
         };
@@ -267,7 +271,7 @@ impl Tracker {
             ")" | "`" => {
                 if let Some(outer) = self.outer.pop() {
                     // cmd also groups with parentheses, but stays in the new directory.
-                    if !(self.is_guarded() && self.dir().is_some_and(is_windows)) {
+                    if !(self.is_guarded() && self.state.windows) {
                         self.state = outer.state;
                     }
                     self.statement = outer.statement;
@@ -283,7 +287,7 @@ impl Tracker {
             "&&" => {}
             "&" => {
                 // For cmd this only separates two commands.
-                if !self.dir().is_some_and(is_windows) {
+                if !self.state.windows {
                     self.state = self.statement.clone();
                 }
                 self.statement = self.state.clone();
@@ -310,6 +314,9 @@ impl Tracker {
             return false;
         }
         let from = self.state.dir.clone();
+        // A POSIX path from the root says nothing about the directory before it.
+        self.state.windows &= !target(args).is_some_and(is_absolute);
+        self.state.windows |= target(args).is_some_and(is_windows);
         // The directory that `+N` or `-N` counts from the start or the end of the stack.
         let count = self.state.stack.len() + 1;
         let nth = args.iter().find_map(|arg| {
@@ -356,6 +363,7 @@ impl Tracker {
         } else {
             self.state.dir = self.destination(args).unwrap_or_else(|| Some("~".into()));
         }
+        self.state.windows |= self.dir().is_some_and(is_windows);
         self.state.previous = from;
         true
     }

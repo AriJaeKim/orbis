@@ -565,7 +565,7 @@ pub(super) fn inspect_hardline(
                         }
                     }
                     if exe == "env" {
-                        if let Some(payload) = extract_env_split_payload(args) {
+                        if let Some(payload) = extract_env_split_payload(all_args) {
                             queue.push((payload, depth + 1, false, false, here.clone()));
                         }
                     }

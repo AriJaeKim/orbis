@@ -270,17 +270,25 @@ pub(super) fn is_windows_backslash(
         return true;
     }
     let head = word.split('\\').next().unwrap_or("");
-    matches!(
-        head.to_ascii_uppercase().as_str(),
-        "HKCU"
-            | "HKLM"
-            | "HKCR"
-            | "HKU"
-            | "HKCC"
-            | "HKEY_CURRENT_USER"
-            | "HKEY_LOCAL_MACHINE"
-            | "HKEY_CLASSES_ROOT"
-            | "HKEY_USERS"
-            | "HKEY_CURRENT_CONFIG"
-    )
+    // A variable of cmd, as in `%USERPROFILE%\x`.
+    let variable = head
+        .strip_prefix('%')
+        .and_then(|rest| rest.split_once('%'))
+        .is_some_and(|(name, _)| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        });
+    variable
+        || matches!(
+            head.to_ascii_uppercase().as_str(),
+            "HKCU"
+                | "HKLM"
+                | "HKCR"
+                | "HKU"
+                | "HKCC"
+                | "HKEY_CURRENT_USER"
+                | "HKEY_LOCAL_MACHINE"
+                | "HKEY_CLASSES_ROOT"
+                | "HKEY_USERS"
+                | "HKEY_CURRENT_CONFIG"
+        )
 }

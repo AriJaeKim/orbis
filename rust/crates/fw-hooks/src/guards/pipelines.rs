@@ -13,8 +13,8 @@ use std::rc::Rc;
 
 /// Words with braces that can come before the name of a producer.
 const MAX_BRACED_PREFIX: usize = 4;
-/// The longest text that separate input lines of `xargs` are written into.
-const MAX_XARGS_TEXT: usize = 1 << 18;
+/// The size at which no more readings of a producer, or input lines of `xargs`, are added.
+const MAX_PIPED_TEXT: usize = 1 << 18;
 
 /// The literal text that a producer or a `cat` here-string writes.
 fn literal_output(exe: &str, all_args: &[String], ps: bool) -> Option<String> {
@@ -72,18 +72,29 @@ fn stage_output(stage: &str, words: &[String], ps: bool) -> Option<String> {
     literal_output(&normalize_exe(program), args, ps)
 }
 
-/// The text that a stage writes when its braces were quoted. The program can have braces of its
-/// own, as in `{echo,} '{a,b}'`, so the words up to it are expanded.
+/// The texts that a stage can write when some of its braces were quoted. The program, its options,
+/// and a format can have braces of their own, as in `{echo,} {-n,} '{a,b}'`, so the words up to
+/// each of the first ones are expanded.
 fn quoted_output(stage: &str, written: &[String], ps: bool) -> Option<String> {
     let braced = written.iter().enumerate().filter(|(_, w)| w.contains('{'));
-    stage_output(stage, written, ps).or_else(|| {
-        braced.take(MAX_BRACED_PREFIX).find_map(|(at, _)| {
-            let prefix = super::command_context::readings(written[..=at].to_vec(), &mut false);
-            let mut words = prefix.into_iter().next()?;
-            words.extend_from_slice(&written[at + 1..]);
-            stage_output(stage, &words, ps)
-        })
-    })
+    let expanded = braced.take(MAX_BRACED_PREFIX).filter_map(|(at, _)| {
+        let prefix = super::command_context::readings(written[..=at].to_vec(), &mut false);
+        let mut words = prefix.into_iter().next()?;
+        words.extend_from_slice(&written[at + 1..]);
+        stage_output(stage, &words, ps)
+    });
+    let mut texts: Vec<String> = Vec::new();
+    let mut size = 0;
+    for text in stage_output(stage, written, ps).into_iter().chain(expanded) {
+        if size > MAX_PIPED_TEXT {
+            break;
+        }
+        if !text.is_empty() && !texts.contains(&text) {
+            size += text.len();
+            texts.push(text);
+        }
+    }
+    (!texts.is_empty()).then(|| texts.join("\n"))
 }
 
 /// Literal data flowing through one group or compound command.
@@ -157,12 +168,53 @@ fn is_pipe_decoder(exe: &str) -> bool {
     )
 }
 
-fn expand_xargs_command(xargs_args: &[String], body: &str) -> Option<String> {
+/// The commands that `xargs` runs for its input. The script of a shell can be the input itself.
+fn xargs_commands(xargs_args: &[String], input: &str) -> Vec<String> {
     let tail = super::wrappers::wrapper_tail("xargs", xargs_args);
-    let (prog, rest) = tail.split_first()?;
-    if fetch_exec::is_shell_sink(&normalize_exe(prog)) {
-        return Some(body.to_owned());
+    let Some((program, _)) = super::wrappers::peel_wrappers(tail) else {
+        return Vec::new();
+    };
+    let shell = fetch_exec::is_shell_sink(&normalize_exe(program));
+    let values = super::wrapper_options::wrapper_options("xargs").1;
+    let mut out: Vec<String> = shell.then(|| input.to_owned()).into_iter().collect();
+    if let Some(repl) = super::parallel::replace_str(xargs_args, values) {
+        out.extend(replaced_words(tail, repl, input));
     }
+    if !shell {
+        out.extend(expand_xargs_command(tail, xargs_args, input));
+    }
+    out
+}
+
+/// The command of `xargs -I` for each input line, with every word quoted, so that the script in
+/// `sh -c 'rm {}'` stays one word. `xargs` removes the quotes that a line has.
+fn replaced_words(tail: &[String], repl: &str, input: &str) -> Option<String> {
+    let input = input.replace('\0', "\n");
+    let command = |value: &str| {
+        let words = tail.iter().map(|w| w.replace(repl, value));
+        let words: Vec<String> = words
+            .map(|w| super::wrappers::quote_word(&w).into_owned())
+            .collect();
+        words.join(" ") + "\n"
+    };
+    let mut out = String::new();
+    for value in input.lines().map(str::trim).filter(|v| !v.is_empty()) {
+        out.push_str(&command(value));
+        if value.contains(['\'', '"', '\\']) {
+            out.push_str(&command(&value.replace(['\'', '"', '\\'], "")));
+        }
+        if out.len() > MAX_PIPED_TEXT {
+            // The lines that are left are read as the values of one command.
+            let all: Vec<&str> = input.lines().collect();
+            out.insert_str(0, &command(&all.join(" ")));
+            break;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn expand_xargs_command(tail: &[String], xargs_args: &[String], body: &str) -> Option<String> {
+    let (prog, rest) = tail.split_first()?;
     // `xargs -0` splits its input at each NUL.
     let body = body.replace('\0', "\n");
     let val = body.trim();
@@ -177,7 +229,7 @@ fn expand_xargs_command(xargs_args: &[String], body: &str) -> Option<String> {
             let replaced: Vec<String> = tail.iter().map(|w| w.replace(repl, value)).collect();
             out.push_str(&replaced.join(" "));
             out.push('\n');
-            if out.len() > MAX_XARGS_TEXT {
+            if out.len() > MAX_PIPED_TEXT {
                 break;
             }
         }
@@ -359,8 +411,8 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
             // `xargs` turns piped literal input into command arguments or shell code.
             if let Some(at) = words.iter().position(|w| normalize_exe(w) == "xargs") {
                 if let Some(body) = data.take() {
-                    if let Some(cmd) = expand_xargs_command(plain(&words[at + 1..]), &body) {
-                        run(cmd.into());
+                    for command in xargs_commands(plain(&words[at + 1..]), &body) {
+                        run(command.into());
                     }
                 }
             }
@@ -377,7 +429,7 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
             let expanded = readings.first().unwrap_or(&words);
             let mut produced = stage_output(stage, expanded, ps);
             if let Some(written) = written {
-                let literal = quoted_output(stage, &written, ps).filter(|t| !t.is_empty());
+                let literal = quoted_output(stage, &written, ps);
                 produced = match (literal, produced) {
                     (Some(a), Some(b)) if a != b => Some(format!("{a}\n{b}")),
                     (a, b) => a.or(b),

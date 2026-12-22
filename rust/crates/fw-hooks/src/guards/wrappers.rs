@@ -77,6 +77,31 @@ pub(super) fn peel_wrappers(mut parts: &[String]) -> Option<(&str, &[String])> {
     None
 }
 
+/// Whether a long option of `env`, without its `--`, takes a value. Any prefix names an option,
+/// and no other one starts with these letters.
+fn env_option_takes_value(name: &str) -> bool {
+    !name.is_empty()
+        && ["unset", "chdir", "argv0"]
+            .iter()
+            .any(|option| option.starts_with(name))
+}
+
+/// Whether the next word is the value of the wrapper option `arg`.
+fn takes_next_word(exe: &str, values: &[&str], arg: &str) -> bool {
+    values.contains(&arg)
+        || (exe == "env" && arg.strip_prefix("--").is_some_and(env_option_takes_value))
+}
+
+/// A word that a POSIX shell reads back unchanged. Redirections keep their meaning.
+pub(super) fn quote_word(word: &str) -> std::borrow::Cow<'_, str> {
+    let plain = |c: char| c.is_alphanumeric() || "_-./:=@%+,^~".contains(c);
+    if word.contains(redirects::MARK) || (!word.is_empty() && word.chars().all(plain)) {
+        word.into()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''")).into()
+    }
+}
+
 /// The directory that `env -C DIR` or `sudo -D DIR` in `words` starts its command in.
 /// `words` holds the wrapper and its options, and may go on with the command of `env -S`.
 pub(super) fn wrapper_dir(words: &[String], current: Option<&str>) -> directories::Dir {
@@ -107,7 +132,9 @@ pub(super) fn wrapper_dir(words: &[String], current: Option<&str>) -> directorie
         if name == "env" && long.len() > 2 && "--split-string".starts_with(long) {
             break;
         }
-        let value = if long.len() >= 5 && "--chdir".starts_with(long) {
+        // `sudo` has more options that start with `--c`.
+        let shortest = if name == "env" { 3 } else { 5 };
+        let value = if long.len() >= shortest && "--chdir".starts_with(long) {
             attached
         } else {
             match context::short_value(word, values) {
@@ -118,7 +145,7 @@ pub(super) fn wrapper_dir(words: &[String], current: Option<&str>) -> directorie
                     continue;
                 }
                 _ => {
-                    if attached.is_none() && wrapper_options(name).1.contains(&long) {
+                    if attached.is_none() && takes_next_word(name, wrapper_options(name).1, long) {
                         it.next();
                     }
                     continue;
@@ -147,9 +174,7 @@ pub(super) fn extract_env_split_payload(args: &[String]) -> Option<String> {
                 return None;
             }
             if !"split-string".starts_with(name) {
-                if value.is_none() && matches!(name, "unset" | "chdir" | "argv0") {
-                    i += 1;
-                }
+                i += usize::from(value.is_none() && env_option_takes_value(name));
                 continue;
             }
             value.unwrap_or("")
@@ -167,15 +192,22 @@ pub(super) fn extract_env_split_payload(args: &[String]) -> Option<String> {
         } else {
             return None;
         };
-        // Later arguments are appended to the split command.
-        let mut payload = split.to_owned();
-        for word in &args[i..] {
+        let split = if split.is_empty() {
+            i += 1;
+            args.get(i - 1).map_or("", String::as_str)
+        } else {
+            split
+        };
+        // `\_` separates words. Each later argument is one more word of the split command.
+        let mut payload = split.replace(r"\_", " ");
+        for word in args.iter().skip(i) {
             if !payload.is_empty() {
                 payload.push(' ');
             }
-            payload.push_str(word);
+            payload.push_str(&quote_word(word));
         }
-        if payload.trim_start().starts_with('-') {
+        let first = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '\\');
+        if payload.trim_start_matches(first).starts_with('-') {
             // The split words can start with more options of `env`.
             payload.insert_str(0, "env ");
         }
@@ -346,7 +378,7 @@ pub(super) fn wrapper_args<'a>(exe: &str, args: &'a [String]) -> Checked<&'a [St
         }
         if flags.contains(&arg.as_str()) || is_self_contained_option(exe, arg) {
             args = tail;
-        } else if values.contains(&arg.as_str()) {
+        } else if takes_next_word(exe, values, arg) {
             args = tail.get(1..).ok_or(Invalid)?;
         } else if (exe == "prlimit" && arg.starts_with("--") && arg.contains('='))
             || values.iter().any(|v| {
@@ -397,7 +429,7 @@ pub(super) fn fallback_wrapper_tail<'a>(exe: &str, args: &'a [String]) -> &'a [S
         }
         if flags.contains(&arg.as_str()) || is_self_contained_option(exe, arg) {
             args = tail;
-        } else if values.contains(&arg.as_str()) {
+        } else if takes_next_word(exe, values, arg) {
             args = tail.get(1..).unwrap_or(&[]);
         } else if arg.starts_with('-') {
             args = tail;

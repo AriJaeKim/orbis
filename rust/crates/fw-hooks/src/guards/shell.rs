@@ -7,7 +7,10 @@ use super::{
     lex_words::{self, is_windows_backslash, take_descriptor},
     ps_parens, ps_text,
     redirects::{self, Redirect},
-    self_repo::{is_dotnet_file_op, names_controls, protected, self_repo_guard},
+    self_repo::{
+        holds_grants, is_dotnet_file_op, is_dotnet_folder_op, names_controls, protected,
+        self_repo_guard,
+    },
     unicode,
     wrappers::{shell_command, wrapper_dir},
     Checked, Failure,
@@ -499,7 +502,12 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
             dotnet
                 .iter()
                 .filter(|call| is_dotnet_file_op(&call.name))
-                .any(|call| call.literals().any(|item| protected(&item, dir)))
+                .any(|call| {
+                    call.literals().any(|item| {
+                        protected(&item, dir)
+                            || (is_dotnet_folder_op(&call.name) && holds_grants(&item, dir))
+                    })
+                })
         };
         if writes_controls(dirs.dir()) {
             return Some(Finding::SelfRepo);
@@ -634,7 +642,7 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                         original_review.get_or_insert(reason);
                     }
                 }
-                if self_repo_guard(exe, args, local) {
+                if self_repo_guard(exe, args, redirects::plain(raw_args), local) {
                     return Some(Finding::SelfRepo);
                 }
                 if let Ok(inners) =
