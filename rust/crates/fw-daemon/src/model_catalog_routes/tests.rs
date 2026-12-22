@@ -405,10 +405,12 @@ fn local_probe_reads_t3_and_codex_caches_from_disk() {
     )
     .unwrap();
     assert!(probe.discover("codex_api", false).is_some());
-    probe.t3_quota = T3QuotaConfig::from_config(&json!({
-        "t3_provider_instance_ids": {"codex_api": "../caches/work-API"}
-    }))
-    .unwrap();
+    let unsafe_id = "../caches/work-API";
+    assert!(T3QuotaConfig::from_config(&json!({
+        "t3_provider_instance_ids": {"codex_api": unsafe_id}
+    })).is_err());
+    // Also exercise discovery with a programmatically constructed configuration.
+    probe.t3_quota.provider_instance_ids.insert("codex_api".into(), unsafe_id.into());
     assert!(probe.discover("codex_api", false).is_none());
     let _ = fs::remove_dir_all(&root);
 
