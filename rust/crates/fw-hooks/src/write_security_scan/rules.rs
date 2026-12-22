@@ -67,9 +67,30 @@ fn regex(pattern: &str) -> Checked<Regex> {
     Regex::new(pattern).map_err(|_| Failure::Invalid)
 }
 
+/// Comment syntax of the code that a rule is about. `//` divides in Python, and `#` starts
+/// a private name in JavaScript, so neither can be read without knowing the language.
+#[derive(Clone, Copy, PartialEq)]
+enum Comments {
+    Hash,
+    Slash,
+}
+
+/// Length of the comment at the start of `rest`, up to its line break or closing mark.
+fn comment(rest: &[u8], comments: Comments) -> Option<usize> {
+    if comments == Comments::Slash && rest.starts_with(b"/*") {
+        let close = rest[2..].windows(2).position(|pair| pair == b"*/");
+        return Some(close.map_or(rest.len(), |at| at + 4));
+    }
+    let line = match comments {
+        Comments::Hash => rest.starts_with(b"#"),
+        Comments::Slash => rest.starts_with(b"//"),
+    };
+    line.then(|| rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len()))
+}
+
 /// Text from the last `(` of a match to its closing bracket, within a byte limit.
-/// Brackets inside quoted strings do not count.
-fn call(text: &str, open: usize) -> &str {
+/// Brackets inside quoted strings and comments do not count.
+fn call(text: &str, open: usize, comments: Comments) -> &str {
     let bytes = &text.as_bytes()[open..];
     let limit = bytes.len().min(MAX_CALL_BYTES);
     let mut depth = 0usize;
@@ -90,6 +111,12 @@ fn call(text: &str, open: usize) -> &str {
                 // Not a string after all, such as an apostrophe in a comment.
                 quote = None;
             }
+            continue;
+        }
+        // `\/` belongs to a regular expression.
+        let escaped = i > 1 && bytes[i - 2] == b'\\';
+        if let Some(length) = comment(&bytes[i - 1..limit], comments).filter(|_| !escaped) {
+            i += length - 1;
             continue;
         }
         match b {
@@ -122,6 +149,10 @@ impl Rule {
         if !self.files.covers(path) {
             return Ok(lines);
         }
+        let comments = match self.files {
+            Files::Only(JS) => Comments::Slash,
+            _ => Comments::Hash,
+        };
         for Check(pattern, when) in self.checks {
             let pattern = regex(pattern)?;
             let condition = match when {
@@ -148,8 +179,8 @@ impl Rule {
                 }
                 let rest = &text[start..line_end];
                 let applies = condition.as_ref().is_none_or(|c| match when {
-                    When::CallHas(_) => c.is_match(call(text, hit.end() - 1)),
-                    When::CallLacks(_) => !c.is_match(call(text, hit.end() - 1)),
+                    When::CallHas(_) => c.is_match(call(text, hit.end() - 1, comments)),
+                    When::CallLacks(_) => !c.is_match(call(text, hit.end() - 1, comments)),
                     When::RestLacks(_) => rest.len() > MAX_CALL_BYTES || !c.is_match(rest),
                     When::MatchLacks(_) => !c.is_match(hit.as_str()),
                     _ => !c.is_match(&text[line_start..line_end]),

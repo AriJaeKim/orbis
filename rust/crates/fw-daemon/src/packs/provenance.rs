@@ -81,21 +81,24 @@ pub(super) fn pin_content(pack: &mut Pack, old: Option<&Pack>) -> Result<(), Res
     let Some(source) = pack.source.as_mut() else {
         return Ok(());
     };
-    let recorded = match old.and_then(|p| p.source.as_ref()) {
-        Some(stored) if stored.same_pin(source) => stored.content_sha256.as_ref(),
-        // An update to another commit may still carry the digest of the last one.
+    let incoming = source.content_sha256.as_ref();
+    match old.and_then(|p| p.source.as_ref()) {
         Some(stored) => {
-            let incoming = source.content_sha256.as_ref();
-            if incoming.is_some_and(|d| *d != digest && Some(d) != stored.content_sha256.as_ref()) {
+            let recorded = stored.content_sha256.as_ref();
+            let same_pin = stored.same_pin(source);
+            if same_pin && recorded.is_some_and(|d| *d != digest) {
+                return Err(error(409, "pin_content_changed"));
+            }
+            // An update to another commit may still carry the digest of the last one.
+            if incoming.is_some_and(|d| *d != digest && (same_pin || Some(d) != recorded)) {
                 return Err(error(400, "content_digest_mismatch"));
             }
-            None
         }
         // An exported pack carries its digest. Edited copies must drop the pin or digest.
-        None => source.content_sha256.as_ref(),
-    };
-    if recorded.is_some_and(|recorded| *recorded != digest) {
-        return Err(error(409, "pin_content_changed"));
+        None if incoming.is_some_and(|d| *d != digest) => {
+            return Err(error(409, "pin_content_changed"));
+        }
+        None => {}
     }
     source.content_sha256 = Some(digest);
     Ok(())

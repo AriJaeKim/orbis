@@ -23,7 +23,7 @@ The panel shows these packs as **Pinned (not fetched)**. A pin shows that the co
 | Situation | Result |
 | --- | --- |
 | New content is saved under the same pin | 409 `pin_content_changed`. Update the commit ID with the content. |
-| The commit ID changes, but `content_sha256` matches neither the new content nor the last saved content | 400 `content_digest_mismatch`. |
+| `content_sha256` does not match the content. With a new commit ID, the last saved digest is also accepted | 400 `content_digest_mismatch`. |
 | The stored pack no longer matches its digest | The pack is marked `modified` and left out of the loop prompt. |
 
 Older Orbis versions reject a pack store that contains `source` or `waivers`. Remove those fields before you go back to an older version.

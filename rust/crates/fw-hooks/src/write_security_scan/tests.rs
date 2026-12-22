@@ -138,6 +138,16 @@ fn patch_markers_are_read_the_way_codex_reads_them() {
         ("x.js", "*** Add File: notes.md\n+ok\n  *** Add File: x.js\n+eval(x)\n*** End Patch"),
         ("b.js", "*** Add File: a.js\n+ok\n*** End Patch\n\n*** Begin Patch\n*** Add File: b.js\n+eval(x)\n*** End Patch"),
         ("a.js", "*** Update File: a.js\n@@\n+eval(x)\n *** End Patch\n"),
+        // After the end of a file, a marker can be indented and another chunk can follow.
+        ("x.js", "*** Update File: notes.md\n@@\n+ok\n*** End of File\n  *** Add File: x.js\n+eval(x)\n*** End Patch"),
+        ("a.js", "*** Update File: a.js\n@@\n-old\n*** End of File\n@@\n+eval(x)\n*** End Patch"),
+        // Only a space marks a context line.
+        ("x.js", "*** Update File: notes.md\n@@\n+ok\n\t*** Add File: x.js\n+eval(x)\n*** End Patch"),
+        // An indented move is checked under both paths.
+        ("b.js", "*** Update File: a.md\n *** Move to: b.js\n@@\n+eval(x)\n*** End Patch"),
+        ("a.js", "*** Update File: a.js\n *** Move to: b.md\n@@\n+eval(x)\n*** End Patch"),
+        ("a.js", "*** Update File: a.js\n *** Add File: b.md\n+eval(x)\n*** End Patch"),
+        ("a.js", "*** Update File: a.js\n@@\n *** Move to: b.md\n+eval(x)\n*** End Patch"),
         ("a.js", "*** Environment ID: one\n*** Add File: a.js\n+eval(x)\n*** End Patch\nEOF"),
     ] {
         let output = check("apply_patch", json!({"command":format!("*** Begin Patch\n{patch}")}), &deny);
@@ -156,7 +166,7 @@ fn patch_markers_are_read_the_way_codex_reads_them() {
 }
 
 #[test]
-fn brackets_inside_strings_do_not_end_or_extend_a_call() {
+fn brackets_inside_strings_and_comments_do_not_end_or_extend_a_call() {
     let lines = |id: &str, path: &str, code: &str| {
         let rule = RULES.iter().find(|r| r.id == id).unwrap();
         rule.lines(path, code).ok().unwrap()
@@ -168,12 +178,20 @@ fn brackets_inside_strings_do_not_end_or_extend_a_call() {
         ("python_subprocess_shell", "a.py", "subprocess.run(cmd, # don't\n  shell=True)"),
         ("child_process_exec", "a.js", r#"execFile("foo)", { shell: true })"#),
         ("child_process_exec", "a.js", "execFile(`a\n)`, { shell: true })"),
+        ("python_subprocess_shell", "a.py", "subprocess.run(cmd,  # a) b\n  shell=True)"),
+        ("python_subprocess_shell", "a.py", "subprocess.run(args[n // 2], shell=True)"),
+        ("child_process_exec", "a.js", "execFile(cmd, // a) b\n  { shell: true })"),
+        ("child_process_exec", "a.js", "execFile(cmd, /* a)\n b) */ { shell: true })"),
+        ("child_process_exec", "a.js", "execFile(this.#cmd, { shell: true })"),
+        ("child_process_exec", "a.js", r"execFile(cmd.replace(/\//g, x), { shell: true })"),
+        ("unsafe_yaml_load", "a.py", "yaml.load(raw  # (\n)\nyaml.load(other, Loader=yaml.SafeLoader)"),
         ("unsafe_yaml_load", "a.py", "yaml.load(\"(\" + raw)\nyaml.load(other, Loader=yaml.SafeLoader)"),
     ] {
         assert_eq!(lines(id, path, code), [1], "{code}");
     }
     for (id, code) in [
         ("python_subprocess_shell", "subprocess.run(\"(\")\nother(shell=True)"),
+        ("unsafe_yaml_load", "yaml.load(raw,  # a) b\n  Loader=yaml.SafeLoader)"),
         ("unsafe_yaml_load", "yaml.load(\")\" + raw, Loader=yaml.SafeLoader)"),
     ] {
         assert!(lines(id, "a.py", code).is_empty(), "{code}");

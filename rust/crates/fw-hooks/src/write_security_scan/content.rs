@@ -49,63 +49,93 @@ enum Section {
     /// In a patch with no file open, or after a deleted file.
     NoFile,
     Add,
+    /// Directly after `*** Update File:`, where a move may follow.
+    UpdateHeader,
     Update,
+    /// After `*** End of File`, where another chunk or file may follow.
+    EndOfFile,
 }
 
-/// Added text per file, read the way Codex reads a patch. An indented marker is a context
-/// line inside an updated file and a real marker everywhere else.
+/// Added text per file, read the way Codex reads a patch. Inside an updated file, a line
+/// that starts with a space is context, even when it looks like a marker.
 fn patch(input: &Value) -> Option<Vec<Target>> {
     let body = one(input, PATCH_KEYS)?.as_str()?.trim();
     let mut targets: Vec<Target> = Vec::new();
+    // How many of the last targets the added lines belong to.
+    let mut open = 0;
     let mut section = Section::Outside;
     let mut found = false;
     let mut lines = body.lines().peekable();
     while let Some(line) = lines.next() {
+        let trimmed = line.trim();
         // Codex also accepts an indented end marker on the last line of the text.
-        let last = lines.peek().is_none();
-        let marker = if section == Section::Update && !(last && line.trim() == END_PATCH) {
-            line.trim_end()
-        } else {
-            line.trim()
-        };
+        let end = trimmed == END_PATCH && lines.peek().is_none();
+        let moved = section == Section::UpdateHeader && trimmed.starts_with("*** Move to: ");
+        let updating = matches!(section, Section::UpdateHeader | Section::Update);
+        if updating && line.starts_with(' ') && !end && !moved {
+            section = Section::Update;
+            continue;
+        }
         if section == Section::Outside {
-            if marker == BEGIN_PATCH {
+            if trimmed == BEGIN_PATCH {
                 section = Section::NoFile;
                 found = true;
-            } else if marker.starts_with("*** ") {
+            } else if trimmed.starts_with("*** ") {
                 return None;
             }
             continue;
         }
-        let in_file = matches!(section, Section::Add | Section::Update);
         let header = |name: &str| {
-            marker
+            trimmed
                 .strip_prefix(name)
                 .map(str::trim)
                 .filter(|path| !path.is_empty())
         };
-        let add = header("*** Add File: ");
-        if marker == END_PATCH {
+        let target = |path: &str| Target {
+            path: path.to_owned(),
+            text: String::new(),
+        };
+        if trimmed == END_PATCH {
             section = Section::Outside;
-        } else if let Some(path) = add.or_else(|| header("*** Update File: ")) {
-            targets.push(Target {
-                path: path.to_owned(),
-                text: String::new(),
-            });
-            section = if add.is_some() { Section::Add } else { Section::Update };
+        } else if let Some(path) = header("*** Add File: ") {
+            targets.push(target(path));
+            (section, open) = (Section::Add, 1);
+        } else if let Some(path) = header("*** Update File: ") {
+            targets.push(target(path));
+            (section, open) = (Section::UpdateHeader, 1);
         } else if header("*** Delete File: ").is_some() {
-            section = Section::NoFile;
+            (section, open) = (Section::NoFile, 0);
         } else if let Some(path) = header("*** Move to: ") {
-            targets.last_mut().filter(|_| in_file)?.path = path.to_owned();
+            if line.starts_with(' ') && moved {
+                // Codex versions differ on whether this is a move or context, so the
+                // text is checked under both paths.
+                targets.push(target(path));
+                open = 2;
+            } else {
+                targets.last_mut().filter(|_| open > 0)?.path = path.to_owned();
+            }
+            section = Section::Update;
         } else if let Some(added) = line.strip_prefix('+') {
-            let target = targets.last_mut().filter(|_| in_file)?;
-            target.text.push_str(added);
-            target.text.push('\n');
-        } else if marker.starts_with("***")
-            && marker != "*** End of File"
-            && header("*** Environment ID:").is_none()
-        {
+            if open == 0 {
+                return None;
+            }
+            for target in targets.iter_mut().rev().take(open) {
+                target.text.push_str(added);
+                target.text.push('\n');
+            }
+            if section != Section::Add {
+                section = Section::Update;
+            }
+        } else if trimmed == "*** End of File" {
+            if open > 0 {
+                section = Section::EndOfFile;
+            }
+        } else if trimmed.starts_with("***") && header("*** Environment ID:").is_none() {
             return None;
+        } else if section == Section::UpdateHeader
+            || (section == Section::EndOfFile && !trimmed.is_empty())
+        {
+            section = Section::Update;
         }
     }
     (found && section == Section::Outside).then_some(targets)

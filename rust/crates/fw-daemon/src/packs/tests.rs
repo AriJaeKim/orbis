@@ -282,6 +282,14 @@ fn a_pin_records_its_content_and_rejects_silent_changes() {
     pack["source"]["sha"] = json!(OTHER_PIN);
     assert_eq!(send(&store, "PUT", "/v1/packs/one", &pack).0, 200);
     assert!(has_brief(&store, "one"));
+    // Under the same pin, a changed pack is reported before a wrong digest.
+    pack["source"]["content_sha256"] = json!("a".repeat(64));
+    let reply = send(&store, "PUT", "/v1/packs/one", &pack);
+    assert_eq!(code(&reply), (400, "content_digest_mismatch"));
+    let mut edited = pack.clone();
+    edited["assets"][0]["content"] = json!("Work loudly.");
+    let reply = send(&store, "PUT", "/v1/packs/one", &edited);
+    assert_eq!(code(&reply), (409, "pin_content_changed"));
     // A new commit may carry the last digest or the right one, never another.
     pack["source"]["sha"] = json!(PIN);
     pack["source"]["content_sha256"] = json!("a".repeat(64));
