@@ -1,10 +1,26 @@
 use super::*;
+use fw_contract::settings::ProviderPacingMode;
 
 pub(crate) fn validate_pacing_mode(mode: &str) -> bool {
-    matches!(
-        mode,
-        "auto" | "normal" | "catch_up" | "slow" | "burn" | "hold" | "never_hold" | "never_hold_slow"
-    )
+    // Only the exact wire form is saved, so readers can compare strings.
+    ProviderPacingMode::parse(mode).is_some_and(|known| known.as_str() == mode)
+}
+
+/// Whether writing `update` for `key` also replaces the `saved` mode of its alias. All alias
+/// modes must agree, or the new mode would do nothing. A hold stays until cleared by name.
+pub(super) fn sibling_mode_follows(
+    key: &str,
+    alias: &str,
+    saved: Option<&str>,
+    update: Option<&str>,
+) -> bool {
+    let Some(saved) = saved.map(ProviderPacingMode::parse) else {
+        return false;
+    };
+    // `local` lists bonsai as a member, but bonsai does not answer to `local`.
+    let same_provider = crate::web_host_routes::provider_name_aliases(alias).contains(&key);
+    saved.is_some_and(ProviderPacingMode::skips_meter_pacing)
+        || (update.is_some() && same_provider && saved != Some(ProviderPacingMode::Hold))
 }
 
 fn validate_pacing_pct(pct: f64) -> bool {

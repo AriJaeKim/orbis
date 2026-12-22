@@ -1,7 +1,7 @@
 //! Settings are read and patched through /v1/toggles. Nested policy objects evolve independently.
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
@@ -13,6 +13,9 @@ pub struct SlotRefillSettings {
     pub min_active_streams: NonZeroU32,
     pub max_active_streams: Option<NonZeroU32>,
     pub max_ram_pct: Option<u8>,
+    /// Streams for a burn-mode provider. Omitted when config.json or the default decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burn_min_streams: Option<NonZeroU32>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -285,8 +288,12 @@ pub struct TogglesResponse {
     pub pace_models: Option<Vec<PaceModel>>,
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
+/// The one list of pacing modes. Rust, web, desktop and mobile derive theirs from it.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
+#[schemars(extend("x-orbis-modes" = pacing_mode_catalog()))]
 pub enum ProviderPacingMode {
     Auto,
     Normal,
@@ -296,6 +303,124 @@ pub enum ProviderPacingMode {
     Hold,
     NeverHold,
     NeverHoldSlow,
+    NeverHoldAuto,
+}
+
+/// Streams a provider may run in a pacing mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacingConcurrency {
+    /// The normal pool target.
+    Normal,
+    /// One worker, started only on an idle host.
+    Serial,
+    /// The daemon picks from host pressure, burn state and weekly pace.
+    Auto,
+}
+
+impl ProviderPacingMode {
+    /// Every mode, in display order.
+    pub const ALL: [Self; 9] = [
+        Self::Auto,
+        Self::Normal,
+        Self::CatchUp,
+        Self::Slow,
+        Self::Burn,
+        Self::Hold,
+        Self::NeverHold,
+        Self::NeverHoldSlow,
+        Self::NeverHoldAuto,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Normal => "normal",
+            Self::CatchUp => "catch_up",
+            Self::Slow => "slow",
+            Self::Burn => "burn",
+            Self::Hold => "hold",
+            Self::NeverHold => "never_hold",
+            Self::NeverHoldSlow => "never_hold_slow",
+            Self::NeverHoldAuto => "never_hold_auto",
+        }
+    }
+
+    /// Reads a saved or reported mode, ignoring surrounding space and ASCII case.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.as_str().eq_ignore_ascii_case(raw))
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Normal => "Normal",
+            Self::CatchUp => "Catch-up",
+            Self::Slow => "Slow",
+            Self::Burn => "Burn",
+            Self::Hold => "Hold",
+            Self::NeverHold => "Never hold",
+            Self::NeverHoldSlow => "Never hold (slow)",
+            Self::NeverHoldAuto => "Never hold (auto)",
+        }
+    }
+
+    #[must_use]
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::Auto => "Let the daemon choose the pace.",
+            Self::Normal => "Follow even pace for the week.",
+            Self::CatchUp => "Spend faster until usage is back on pace.",
+            Self::Slow => "Reduce spending to conserve quota.",
+            Self::Burn => "Ignore over-pace holds under the hard cap.",
+            Self::Hold => "Hold new work on this provider.",
+            Self::NeverHold => "Skip pacing delays. Explicit holds and hard limits still apply.",
+            Self::NeverHoldSlow => {
+                "Skip pacing delays. Start one worker when the host is idle. Hard limits still apply."
+            }
+            Self::NeverHoldAuto => {
+                "Ignores pacing holds. Runs one worker when over pace, several when under."
+            }
+        }
+    }
+
+    /// Whether the mode ignores meter pacing holds. Explicit holds and hard caps still apply.
+    #[must_use]
+    pub const fn skips_meter_pacing(self) -> bool {
+        match self {
+            Self::NeverHold | Self::NeverHoldSlow | Self::NeverHoldAuto => true,
+            Self::Auto | Self::Normal | Self::CatchUp | Self::Slow | Self::Burn | Self::Hold => {
+                false
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn concurrency(self) -> PacingConcurrency {
+        match self {
+            Self::NeverHoldSlow => PacingConcurrency::Serial,
+            Self::NeverHoldAuto => PacingConcurrency::Auto,
+            Self::Auto
+            | Self::Normal
+            | Self::CatchUp
+            | Self::Slow
+            | Self::Burn
+            | Self::Hold
+            | Self::NeverHold => PacingConcurrency::Normal,
+        }
+    }
+}
+
+fn pacing_mode_catalog() -> Value {
+    ProviderPacingMode::ALL
+        .into_iter()
+        .map(|mode| json!({ "wire": mode.as_str(), "label": mode.label(), "hint": mode.hint() }))
+        .collect()
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -308,4 +433,33 @@ pub struct ProviderPacingRequest {
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct ProviderPacingResponse {
     pub provider_pacing_modes: BTreeMap<String, String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pacing_modes_round_trip_and_all_is_complete() {
+        for mode in ProviderPacingMode::ALL {
+            assert_eq!(serde_json::to_value(mode).unwrap(), json!(mode.as_str()));
+            assert_eq!(ProviderPacingMode::parse(mode.as_str()), Some(mode));
+            let shouted = format!(" {} ", mode.as_str().to_uppercase());
+            assert_eq!(ProviderPacingMode::parse(&shouted), Some(mode));
+        }
+        assert_eq!(ProviderPacingMode::parse("neverhold"), None);
+        // The schema lists every variant, so a variant missing from ALL fails here.
+        let schema = schemars::schema_for!(ProviderPacingMode).to_value();
+        let wires = ProviderPacingMode::ALL.map(ProviderPacingMode::as_str);
+        assert_eq!(schema["enum"], json!(wires));
+        assert_eq!(schema["x-orbis-modes"], pacing_mode_catalog());
+    }
+
+    #[test]
+    fn only_never_hold_modes_skip_meter_pacing() {
+        for mode in ProviderPacingMode::ALL {
+            let never_hold = mode.as_str().starts_with("never_hold");
+            assert_eq!(mode.skips_meter_pacing(), never_hold, "{mode:?}");
+        }
+    }
 }

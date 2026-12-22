@@ -194,6 +194,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/fleet_visualizer.js"),
     ),
     (
+        "generated/pacing-modes.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/generated/pacing-modes.js"),
+    ),
+    (
         "generated/v1-routes.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/generated/v1-routes.js"),

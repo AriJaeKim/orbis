@@ -1,4 +1,5 @@
 use super::*;
+use fw_contract::settings::ProviderPacingMode;
 
 #[test]
 fn pre_reset_burn_window_persists_per_provider_and_rejects_invalid_patches() {
@@ -296,6 +297,85 @@ fn toggle_patch_distinguishes_missing_and_explicitly_cleared_cap() {
     assert_eq!(json!(patch), json!({"burn_mode": false}));
     patch.daily_cu_cap = Some(None);
     assert_eq!(json!(patch), json!({"burn_mode": false, "daily_cu_cap": null}));
+}
+
+/// Applies each patch to one store and returns the saved state.
+fn applier(name: &str) -> (std::path::PathBuf, impl Fn(serde_json::Value) -> ToggleState) {
+    let dir = crate::storage::tests::temp_root(name);
+    let store = ToggleStore::new(&dir);
+    (dir, move |value: serde_json::Value| {
+        let patch = parse_toggle_patch(value.to_string().as_bytes()).unwrap();
+        store.apply_patch(&patch, 1).unwrap();
+        store.load().unwrap()
+    })
+}
+
+fn saved_mode<'a>(state: &'a ToggleState, provider: &str) -> Option<&'a str> {
+    state.provider_pacing.get(provider)?.mode.as_deref()
+}
+
+#[test]
+fn every_canonical_pacing_mode_saves_and_reloads() {
+    let (_, apply) = applier("pacing-all-modes");
+    for mode in ProviderPacingMode::ALL.map(|mode| mode.as_str()) {
+        let state = apply(json!({"provider_pacing":{"codex":{"mode":mode}}}));
+        assert_eq!(saved_mode(&state, "codex"), Some(mode));
+    }
+    for bad in ["Never_Hold_Auto", " burn", "never-hold", ""] {
+        let patch = json!({"provider_pacing":{"codex":{"mode":bad}}}).to_string();
+        assert!(parse_toggle_patch(patch.as_bytes()).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn alias_mode_write_replaces_sibling_modes_except_hold() {
+    for (key, sibling) in [
+        ("claude", "anthropic"), ("openai", "codex"), ("gemini", "antigravity"),
+        ("antigravity", "agy"), ("agy", "gemini"),
+    ] {
+        let (_, apply) = applier("pacing-alias-write");
+        for (saved, expected) in [
+            ("slow", "never_hold_auto"), ("burn", "never_hold_auto"),
+            ("never_hold", "never_hold_auto"), ("hold", "hold"),
+        ] {
+            apply(json!({"provider_pacing":{sibling:{"mode":saved}}}));
+            let state = apply(json!({"provider_pacing":{key:{"mode":"never_hold_auto"}}}));
+            assert_eq!(saved_mode(&state, sibling), Some(expected), "{key} over {sibling}={saved}");
+            assert_eq!(saved_mode(&state, key), Some("never_hold_auto"));
+            assert_eq!(crate::web_host_routes::never_hold(&json!({}), Some(&state), key), saved != "hold");
+        }
+        // Naming both in one request sets both.
+        let state = apply(json!({"provider_pacing":{key:{"mode":"burn"},sibling:{"mode":"slow"}}}));
+        assert_eq!((saved_mode(&state, key), saved_mode(&state, sibling)), (Some("burn"), Some("slow")));
+        // Clearing one alias keeps a sibling mode that is not a bypass.
+        let state = apply(json!({"provider_pacing":{key:null}}));
+        assert_eq!(saved_mode(&state, sibling), Some("slow"));
+    }
+}
+
+#[test]
+fn group_write_keeps_a_member_that_does_not_answer_to_the_group() {
+    let (_, apply) = applier("pacing-local-group");
+    apply(json!({"provider_pacing":{"bonsai":{"mode":"slow"}}}));
+    let state = apply(json!({"provider_pacing":{"local":{"mode":"burn"}}}));
+    assert_eq!(saved_mode(&state, "bonsai"), Some("slow"));
+}
+
+/// What an older binary sees when it meets a newer mode: the whole store is unavailable until
+/// the newer binary saves a mode both know. Rollback notes depend on this.
+#[test]
+fn older_mode_set_rejects_store_until_mode_is_reset() {
+    let (dir, apply) = applier("pacing-rollback");
+    apply(json!({"provider_pacing":{"codex":{"mode":"never_hold_auto"}}}));
+    let path = dir.join("toggles.json");
+    let newer = fs::read_to_string(&path).unwrap();
+    assert!(newer.contains("never_hold_auto"));
+    fs::write(&path, newer.replace("never_hold_auto", "never_hold_later")).unwrap();
+    assert_eq!(ToggleStore::new(&dir).load().unwrap_err(), ToggleError::StoreUnavailable);
+    fs::write(&path, newer).unwrap();
+    let state = apply(json!({"provider_pacing":{"codex":{"mode":"never_hold_slow"}}}));
+    assert_eq!(saved_mode(&state, "codex"), Some("never_hold_slow"));
+    assert!(!fs::read_to_string(&path).unwrap().contains("never_hold_auto"));
 }
 
 #[test]

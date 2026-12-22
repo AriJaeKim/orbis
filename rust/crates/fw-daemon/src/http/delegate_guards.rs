@@ -79,7 +79,10 @@ pub(super) fn reserve(
         .and_then(|l| l.max_open_prs)
         .and_then(|_| open_count(live?, now))
         .map(|n| n as usize);
-    let slow = crate::web_host_routes::never_hold_slow(&modes, None, provider);
+    // No RAM or CPU sample exists here, so pace alone decides an auto provider.
+    let slow = crate::slot_refill_concurrency::stream_concurrency(
+        status, &modes, &serde_json::Value::Null, Some(&state), provider, false, now,
+    ) == fw_core::pacing_concurrency::StreamConcurrency::Serial;
     let guard = limits
         .and_then(|l| l.max_concurrent_agents)
         .is_some() || slow;

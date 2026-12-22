@@ -1,8 +1,8 @@
 //! Advisory pacing projection. Use dispatch's verified windows, never heartbeat time.
 use super::*;
 use fw_core::maximize_usage::{
-    FiveHourWindowState, MaximizeSnapshot, MaximizeUsageConfig, SecondaryProviderTelemetry,
-    WindowTelemetry, evaluate_maximize_plan,
+    FiveHourWindowState, GlidePathPosture, LeverAction, MaximizeSnapshot, MaximizeUsageConfig,
+    SecondaryProviderTelemetry, WindowTelemetry, evaluate_maximize_plan,
 };
 use serde_json::json;
 
@@ -69,6 +69,58 @@ pub(crate) fn overlay(
         );
     }
     status["maximize_usage"] = Value::Object(plans);
+}
+
+/// Pace of one provider. A field is None when its telemetry is missing, stale or invalid.
+#[derive(Default)]
+pub(crate) struct ProviderPace {
+    pub reset_burn: Option<bool>,
+    pub weekly_posture: Option<GlidePathPosture>,
+}
+
+/// Reads the same windows and glide-path thresholds as Maximize Usage, even when that is off.
+pub(crate) fn provider_pace(
+    status: &Value,
+    providers: &Value,
+    provider: &str,
+    now: DateTime<Utc>,
+) -> ProviderPace {
+    let aliases = crate::web_host_routes::provider_name_aliases(provider);
+    let Some(kind) = ProviderKind::ALL
+        .into_iter()
+        .find(|kind| kind.has_weekly_quota() && aliases.contains(&kind.as_str()))
+    else {
+        return ProviderPace::default();
+    };
+    ProviderPace {
+        reset_burn: pre_reset_burn_active(status, kind, &read_cloud_meter(status, kind, now)),
+        weekly_posture: weekly_posture(status, providers, kind, now),
+    }
+}
+
+fn weekly_posture(
+    status: &Value,
+    providers: &Value,
+    provider: ProviderKind,
+    now: DateTime<Utc>,
+) -> Option<GlidePathPosture> {
+    let now_s = now.timestamp_millis() as f64 / MILLIS_PER_SECOND;
+    let pace = telemetry(status, providers, provider, now, now_s);
+    let snapshot = MaximizeSnapshot {
+        now_epoch_s: now_s,
+        primary_provider: pace.provider_id,
+        weekly: pace.weekly,
+        ..Default::default()
+    };
+    let mut config = MaximizeUsageConfig::all_disabled();
+    config.weekly_glide_path.enabled = true;
+    evaluate_maximize_plan(&snapshot, &config)
+        .levers
+        .into_iter()
+        .find_map(|lever| match lever.action {
+            LeverAction::WeeklyGlidePath { posture, .. } => Some(posture),
+            _ => None,
+        })
 }
 
 fn telemetry(

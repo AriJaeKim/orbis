@@ -22,7 +22,7 @@ flowchart TD
     Delegates --> Router
     RAG --> Router
     Meters --> Router
-    Router --> Pacing["Never hold / Never hold (slow) - slow admits one worker on an idle host"]
+    Router --> Pacing["Never hold / slow / auto - slow admits one worker on an idle host, auto follows pace and host load"]
     Router --> Providers["External / local providers · Claude / Codex / Gemini (AGY) / Qwen4 / Bonsai / Colab"]
     Bridge --> ClientCLI["T3 Code"]
 ```
@@ -38,8 +38,8 @@ Line counts include inline tests.
 | --- | --- | --- | --- |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 24 | `lib.rs (1141)`, `main.rs (15)`, `doctor.rs (2047)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
 | fw-contract | `lib fw_contract` | 19 | `lib.rs (296)`, `thread_api.rs (636)`, `work.rs (635)`, `delegation_contract.rs (545)` |
-| fw-core | `lib fw_core` | 84 | `lib.rs (61)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (1933)` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 878 | `lib.rs (174)`, `main.rs (450)`, `web_host_routes.rs (10355)`, `http.rs (9952)`, `rag_sqlite.rs (2932)` |
+| fw-core | `lib fw_core` | 86 | `lib.rs (62)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (1933)` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 880 | `lib.rs (175)`, `main.rs (450)`, `web_host_routes.rs (10355)`, `http.rs (9953)`, `rag_sqlite.rs (2932)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 37 | `lib.rs (30)`, `main.rs (130)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2147)`, `core_compat/storage.rs (1599)` |
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 64 | `lib.rs (47)`, `main.rs (293)`, `tools/team_gate.rs (1798)`, `tools/delegate_tools.rs (1544)`, `tools/usage_history.rs (1434)` |
 | fw-meters | `lib fw_meters` | 22 | `lib.rs (41)`, `process.rs (838)`, `ledger.rs (767)`, `meter.rs (647)` |
@@ -377,7 +377,7 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L15294`, `proj
 
 ### Dashboard assets in document order
 
-`assets/connect_guide.js`, `assets/peer_nodes.js`, `assets/pace_goal.js`, `assets/ai_routing.js`, `assets/backlog_panel.js`, `assets/oss_onboarding.js`, `assets/peer_failover.js`, `assets/connect_onboarding.js`, `assets/runtime_approvals.js`, `assets/pairing_approval.js`, `assets/onboarding_cards.js`, `assets/auth_init_card.js`, `assets/chat_execution.js`, `assets/thread_transcript.js`, `assets/subthreads_tray.js`, `assets/event_stream_cursor.js`, `assets/delegate_events.js`, `assets/schedule-compute.js`, `assets/dispatch_preview.js`, `assets/schedule-run.js`, `assets/thread_documents.js`, `assets/thread_media.js`, `assets/rich_text_markdown.js`, `assets/model_catalog_panel.js`, `assets/operator_panel.js`, `assets/model_drift_panel.js`, `assets/pr_watch_panel.js`, `assets/x_watch_panel.js`, `assets/turn_events_panel.js`, `assets/context_lifecycle_panel.js`, `assets/thread_main_model.js`, `assets/thread_mailbox_panel.js`, `assets/review_process_ui.js`, `assets/mcp_servers_panel.js`, `assets/fleet_graph.js`, `assets/fleet_visualizer.js`, `assets/notify_bubble_prefs.js`, `assets/project_memory_panel.js`, `assets/project_orchestrator.js`, `assets/model_sheet_catalog.js`, `assets/model_sheet_gestures.js`, `assets/model_sheet.js`, `assets/pinned_blocks.js`, `assets/clarify_flow.js`, `assets/project_overview.js`, `assets/project_create.js`, `assets/default_overview.js`, `assets/orbis_ux_fixes.js`, `assets/safe_attach_menu.js`, `assets/collapsible_bottom_nav.js`, `assets/webview_quick_wins.js`, `assets/orch_thinking_pipeline.js`, `assets/tools_mic_attach.js`, `assets/header_and_gestures_polish.js`, `assets/eight_item_polish.js`, `assets/settings_sections.js`, `assets/t3_visuals_and_secrets.js`, `assets/monitor_visibility_gate.js`, `assets/ops_panels.js`, `assets/safety_hooks_panel.js`, `assets/chats_delegate_recovery.js`, `assets/settings_persistence_bridge.js`, `assets/customizability_router.js`, `assets/hooks_loops_controller.js`, `assets/runtime_badges.js`, `assets/agent_rules_editor.js`, `assets/safety_guardrails_panel.js`, `assets/t3_text_threads.js`, `assets/ui_theme_sync.js`, `assets/remote_access_status.js`
+`assets/connect_guide.js`, `assets/peer_nodes.js`, `assets/pace_goal.js`, `assets/generated/pacing-modes.js`, `assets/ai_routing.js`, `assets/backlog_panel.js`, `assets/oss_onboarding.js`, `assets/peer_failover.js`, `assets/connect_onboarding.js`, `assets/runtime_approvals.js`, `assets/pairing_approval.js`, `assets/onboarding_cards.js`, `assets/auth_init_card.js`, `assets/chat_execution.js`, `assets/thread_transcript.js`, `assets/subthreads_tray.js`, `assets/event_stream_cursor.js`, `assets/delegate_events.js`, `assets/schedule-compute.js`, `assets/dispatch_preview.js`, `assets/schedule-run.js`, `assets/thread_documents.js`, `assets/thread_media.js`, `assets/rich_text_markdown.js`, `assets/model_catalog_panel.js`, `assets/operator_panel.js`, `assets/model_drift_panel.js`, `assets/pr_watch_panel.js`, `assets/x_watch_panel.js`, `assets/turn_events_panel.js`, `assets/context_lifecycle_panel.js`, `assets/thread_main_model.js`, `assets/thread_mailbox_panel.js`, `assets/review_process_ui.js`, `assets/mcp_servers_panel.js`, `assets/fleet_graph.js`, `assets/fleet_visualizer.js`, `assets/notify_bubble_prefs.js`, `assets/project_memory_panel.js`, `assets/project_orchestrator.js`, `assets/model_sheet_catalog.js`, `assets/model_sheet_gestures.js`, `assets/model_sheet.js`, `assets/pinned_blocks.js`, `assets/clarify_flow.js`, `assets/project_overview.js`, `assets/project_create.js`, `assets/default_overview.js`, `assets/orbis_ux_fixes.js`, `assets/safe_attach_menu.js`, `assets/collapsible_bottom_nav.js`, `assets/webview_quick_wins.js`, `assets/orch_thinking_pipeline.js`, `assets/tools_mic_attach.js`, `assets/header_and_gestures_polish.js`, `assets/eight_item_polish.js`, `assets/settings_sections.js`, `assets/t3_visuals_and_secrets.js`, `assets/monitor_visibility_gate.js`, `assets/ops_panels.js`, `assets/safety_hooks_panel.js`, `assets/chats_delegate_recovery.js`, `assets/settings_persistence_bridge.js`, `assets/customizability_router.js`, `assets/hooks_loops_controller.js`, `assets/runtime_badges.js`, `assets/agent_rules_editor.js`, `assets/safety_guardrails_panel.js`, `assets/t3_text_threads.js`, `assets/ui_theme_sync.js`, `assets/remote_access_status.js`
 
 ### Named scripts
 
@@ -390,74 +390,75 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L15294`, `proj
 | providerHelpScript | 15216–15258 | — |
 | chatContextScript | 15472–15514 | — |
 | paceGoalScript | 21635–21635 | — |
-| fwAiRoutingScript | 21636–21636 | `__fwAiRoutingNotify` |
-| fwReviewProcessScript | 21693–21693 | — |
-| fwMcpServersScript | 21694–21694 | — |
-| fwW4ControlsSuite | 45923–47404 | — |
-| fwTokenEconChartsScript | 47473–48056 | — |
-| fwUxW2Script | 48057–50028 | `__fwResetSection`, `__fwResetSectionKeys` |
-| fwUx5Script | 50029–50687 | — |
-| fwUxW3Script | 50800–50800 | — |
-| fwUxW4Script | 50803–52288 | `__fwRefreshScheduleModels`, `__fwRunNativeSchedule`, `__fwW4` |
-| fwRagVisualScript | 52925–54116 | `__fwLastLiveRag` |
-| fwW5Script | 54117–56392 | `__fw5PulseOn` |
-| fwNotifyBubblePrefs | 56394–56394 | — |
-| fwProjectsOverhaulScript | 56398–58412 | `__fwHasOpenOverlay`, `__fwPullToRefreshInstalled` |
-| fwUxPolishWaveScript | 58415–58927 | `__fwBuildSandboxedSrcdoc`, `__fwCreateSandboxedVisualCardEl`, `__fwExtractVisualSpec`, `__fwIsSafeMediaUrl`, `__fwIsValidThreadLinkId`, `__fwLoadSandboxedVisual`, `__fwMediaImageSource`, `__fwSyncGuideDismissState` |
-| fwSubThreadStatus | 58972–59107 | — |
-| fwThreadInspectorScript | 59108–61440 | `__fwAdhocFetchEpoch`, `__fwAllAdhocThreads`, `__fwAllDelegates`, `__fwColabRuntime`, `__fwFetchSubs`, `__fwHandleMenuBack`, `__fwLastCoachLoop`, `__fwOpenSubagentInspector`, `__fwOrchSubagents`, `__fwProviderCardHold`, `__fwRefreshOrchSubagentStrip`, `__fwSetOrchThreadsMinimized` |
-| fwImportExportScript | 61576–62182 | — |
-| fwTourScript | 62262–63253 | — |
-| fwScaleControls | 63254–63337 | — |
-| fwModelSheetScript | 63472–63472 | `__fwExplicitComposerTarget`, `__fwRefreshModelSheet` |
-| fwVizGuideAndPmFlowScript | 63477–63984 | — |
-| fwPinnedBlocksScript | 63987–63987 | — |
-| fwMainChatT3DrawersScript | 63990–64442 | `__fwLoadRightFiles`, `__fwLoadRightGit` |
-| fwClarifyFlowScript | 64445–64445 | — |
-| fwProjectCreateScript | 64473–64473 | `__fwPromptRouting` |
-| fwDefaultOverviewSpecScript | 64549–64549 | — |
-| fwOrbisUxFixesScript | 64667–64667 | — |
-| fwSafeAttachMenuScript | 64866–64866 | — |
-| fwModeTailoredComposerScript | 64867–64943 | — |
-| fwT3MarkdownRendererScript | 64948–65141 | — |
-| fwSteerQueueScript | 65143–65965 | `__fwSteerQueue`, `__fwSteerQueueMode`, `__fwSteerQueuePref` |
-| mainConsoleRouteScript | 65995–66071 | `__fwMainConsoleRoute` |
-| sideChatScript | 66073–66278 | `__fwSideChat` |
-| fwFleetMeshScript | 66283–66882 | — |
-| fwWebviewQuickWinsScript | 73000–73000 | `__fwLayerOccluded`, `__fwRenderDrawerButton`, `__fwSetDesktopSidebarCollapsed` |
-| fwOrchThinkingPipelineScript | 73005–73005 | `__fwRefreshOrchPipeline`, `__fwSyncFloatingAgentPill` |
-| fwServerOrigins | 73036–73056 | — |
-| fwWaveDEControlsScript | 73057–73544 | — |
-| fwWaveABCLogoScript | 73626–76908 | `__fwRefreshVectorCatalog` |
-| fwCustomConfigScript | 76948–78123 | `__fwOpenCustomConfigModal`, `__fwRenderCustomConfigs` |
-| fwAutoModePr4UiScript | 78212–78664 | `__fwAutoModePr4Wired`, `__fwRenderAdhocChips` |
-| fwUiPolishPass2Script | 79710–79787 | `__fwUiPolishPass2Wired` |
-| fwOrbisTraceOrbitScript | 79790–83406 | — |
-| fwPass3OrbitTimelineScript | 83409–84928 | `__fwFlushOfflinePrompts`, `__fwIsConnectionOffline`, `__fwPass3OrbitTimelineWired`, `__fwPendingOfflinePrompts`, `__fwQueueOfflinePrompt`, `__fwTailscaleOffline` |
-| fwPass4PhonePolishScript | 84930–85048 | — |
-| fwFinalBootRevealScript | 85049–85073 | — |
-| fwToolsMicAttach20261210Script | 85232–85232 | `__fwSaveBacklogOn` |
-| fwMessageBubbles | 85392–85526 | `__fwMessageBubblePoll` |
-| pqTlsSettings | 85527–85567 | — |
-| fwPhoneSettings20261210 | 85568–85685 | — |
-| fwDesktopDrawersResizerScript | 85744–85932 | `__fwResetDrawerWidths` |
-| fwPolishBatch10Items20261210Script | 85935–86026 | `__fwSyncScrollBottomBtn` |
-| fwHeaderAndGesturesPolish20261210Script | 86029–86029 | — |
-| fwFourItemMicropass20261210Script | 86138–86221 | — |
-| fwOrbisKpiCompactObserver20261210 | 86224–86244 | — |
-| fwEightItemPolish20261210Script | 86247–86247 | `__fwSyncCompactChatsBubble` |
-| fwSettingsSectionsScript | 86248–86248 | — |
-| studioWallpaperControls | 86480–86504 | — |
-| fwLiveWallpaper20261210Script | 86505–87250 | — |
-| fwAutoReloadWatcher | 87251–87322 | — |
-| fwT3VisualsAndSecretsScript | 87323–87323 | `__fwPollPendingSecrets` |
-| orchReplyDisclosure | 87394–87529 | — |
-| userCoreEditor | 87530–87655 | — |
-| environmentProfiles | 87882–88001 | — |
-| fwSettingsSearchScript | 88003–88051 | — |
-| fwParallelLanesScript | 88053–88214 | — |
-| fwAgentRulesEditorScript | 88223–88223 | — |
-| fwRemoteAccessStatusScript | 88228–88228 | — |
+| fwPacingModesScript | 21636–21636 | — |
+| fwAiRoutingScript | 21637–21637 | `__fwAiRoutingNotify` |
+| fwReviewProcessScript | 21694–21694 | — |
+| fwMcpServersScript | 21695–21695 | — |
+| fwW4ControlsSuite | 45919–47395 | — |
+| fwTokenEconChartsScript | 47464–48047 | — |
+| fwUxW2Script | 48048–50028 | `__fwResetSection`, `__fwResetSectionKeys` |
+| fwUx5Script | 50029–50683 | — |
+| fwUxW3Script | 50796–50796 | — |
+| fwUxW4Script | 50799–52284 | `__fwRefreshScheduleModels`, `__fwRunNativeSchedule`, `__fwW4` |
+| fwRagVisualScript | 52921–54112 | `__fwLastLiveRag` |
+| fwW5Script | 54113–56388 | `__fw5PulseOn` |
+| fwNotifyBubblePrefs | 56390–56390 | — |
+| fwProjectsOverhaulScript | 56394–58408 | `__fwHasOpenOverlay`, `__fwPullToRefreshInstalled` |
+| fwUxPolishWaveScript | 58411–58923 | `__fwBuildSandboxedSrcdoc`, `__fwCreateSandboxedVisualCardEl`, `__fwExtractVisualSpec`, `__fwIsSafeMediaUrl`, `__fwIsValidThreadLinkId`, `__fwLoadSandboxedVisual`, `__fwMediaImageSource`, `__fwSyncGuideDismissState` |
+| fwSubThreadStatus | 58968–59103 | — |
+| fwThreadInspectorScript | 59104–61436 | `__fwAdhocFetchEpoch`, `__fwAllAdhocThreads`, `__fwAllDelegates`, `__fwColabRuntime`, `__fwFetchSubs`, `__fwHandleMenuBack`, `__fwLastCoachLoop`, `__fwOpenSubagentInspector`, `__fwOrchSubagents`, `__fwProviderCardHold`, `__fwRefreshOrchSubagentStrip`, `__fwSetOrchThreadsMinimized` |
+| fwImportExportScript | 61572–62178 | — |
+| fwTourScript | 62258–63243 | — |
+| fwScaleControls | 63244–63327 | — |
+| fwModelSheetScript | 63462–63462 | `__fwExplicitComposerTarget`, `__fwRefreshModelSheet` |
+| fwVizGuideAndPmFlowScript | 63467–63974 | — |
+| fwPinnedBlocksScript | 63977–63977 | — |
+| fwMainChatT3DrawersScript | 63980–64432 | `__fwLoadRightFiles`, `__fwLoadRightGit` |
+| fwClarifyFlowScript | 64435–64435 | — |
+| fwProjectCreateScript | 64463–64463 | `__fwPromptRouting` |
+| fwDefaultOverviewSpecScript | 64539–64539 | — |
+| fwOrbisUxFixesScript | 64657–64657 | — |
+| fwSafeAttachMenuScript | 64856–64856 | — |
+| fwModeTailoredComposerScript | 64857–64933 | — |
+| fwT3MarkdownRendererScript | 64938–65131 | — |
+| fwSteerQueueScript | 65133–65955 | `__fwSteerQueue`, `__fwSteerQueueMode`, `__fwSteerQueuePref` |
+| mainConsoleRouteScript | 65985–66061 | `__fwMainConsoleRoute` |
+| sideChatScript | 66063–66268 | `__fwSideChat` |
+| fwFleetMeshScript | 66273–66872 | — |
+| fwWebviewQuickWinsScript | 72990–72990 | `__fwLayerOccluded`, `__fwRenderDrawerButton`, `__fwSetDesktopSidebarCollapsed` |
+| fwOrchThinkingPipelineScript | 72995–72995 | `__fwRefreshOrchPipeline`, `__fwSyncFloatingAgentPill` |
+| fwServerOrigins | 73026–73046 | — |
+| fwWaveDEControlsScript | 73047–73534 | — |
+| fwWaveABCLogoScript | 73616–76898 | `__fwRefreshVectorCatalog` |
+| fwCustomConfigScript | 76938–78113 | `__fwOpenCustomConfigModal`, `__fwRenderCustomConfigs` |
+| fwAutoModePr4UiScript | 78202–78654 | `__fwAutoModePr4Wired`, `__fwRenderAdhocChips` |
+| fwUiPolishPass2Script | 79700–79777 | `__fwUiPolishPass2Wired` |
+| fwOrbisTraceOrbitScript | 79780–83396 | — |
+| fwPass3OrbitTimelineScript | 83399–84918 | `__fwFlushOfflinePrompts`, `__fwIsConnectionOffline`, `__fwPass3OrbitTimelineWired`, `__fwPendingOfflinePrompts`, `__fwQueueOfflinePrompt`, `__fwTailscaleOffline` |
+| fwPass4PhonePolishScript | 84920–85038 | — |
+| fwFinalBootRevealScript | 85039–85063 | — |
+| fwToolsMicAttach20261210Script | 85222–85222 | `__fwSaveBacklogOn` |
+| fwMessageBubbles | 85382–85516 | `__fwMessageBubblePoll` |
+| pqTlsSettings | 85517–85557 | — |
+| fwPhoneSettings20261210 | 85558–85675 | — |
+| fwDesktopDrawersResizerScript | 85734–85922 | `__fwResetDrawerWidths` |
+| fwPolishBatch10Items20261210Script | 85925–86016 | `__fwSyncScrollBottomBtn` |
+| fwHeaderAndGesturesPolish20261210Script | 86019–86019 | — |
+| fwFourItemMicropass20261210Script | 86128–86211 | — |
+| fwOrbisKpiCompactObserver20261210 | 86214–86234 | — |
+| fwEightItemPolish20261210Script | 86237–86237 | `__fwSyncCompactChatsBubble` |
+| fwSettingsSectionsScript | 86238–86238 | — |
+| studioWallpaperControls | 86470–86494 | — |
+| fwLiveWallpaper20261210Script | 86495–87240 | — |
+| fwAutoReloadWatcher | 87241–87312 | — |
+| fwT3VisualsAndSecretsScript | 87313–87313 | `__fwPollPendingSecrets` |
+| orchReplyDisclosure | 87384–87519 | — |
+| userCoreEditor | 87520–87645 | — |
+| environmentProfiles | 87872–87991 | — |
+| fwSettingsSearchScript | 87993–88041 | — |
+| fwParallelLanesScript | 88043–88204 | — |
+| fwAgentRulesEditorScript | 88213–88213 | — |
+| fwRemoteAccessStatusScript | 88218–88218 | — |
 
 ### Settings groups
 
@@ -516,15 +517,15 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L15294`, `proj
 | Provider & Compute Blocks | 20156 |
 | Install / Connect Your Own Core | 20218 |
 | Quick Jump & Live Commands | 20265 |
-| Model + Effort Routing | 21636 |
-| Engine Limits & Refill | 49855 |
+| Model + Effort Routing | 21637 |
+| Engine Limits & Refill | 49851 |
 | Pro Routing Rules | 49879 |
-| Quick Connect | 50467 |
-| Per-Provider Granularity | 50472 |
-| Import & Export | 62159 |
-| Reset Layout (Per Page) | 72465 |
-| Drawer Swipes | 72604 |
-| Auto Mode Policy & Routing Matrix | 78338 |
+| Quick Connect | 50463 |
+| Per-Provider Granularity | 50468 |
+| Import & Export | 62155 |
+| Reset Layout (Per Page) | 72455 |
+| Drawer Swipes | 72594 |
+| Auto Mode Policy & Routing Matrix | 78328 |
 
 ### Global contracts
 

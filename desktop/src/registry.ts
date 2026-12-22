@@ -2,6 +2,7 @@
 // fields survive (a stray credential-looking property never reaches component state) and an unknown schema
 // version fails closed. Unit-tested in providersPacing.test.ts.
 
+import { PACING_MODE_CATALOG } from "./generated/pacing-modes";
 import {
   PROVIDERS_SCHEMA_VERSION,
   type BurnModelPolicy,
@@ -17,7 +18,7 @@ import {
   type ValidationErrorV1,
 } from "./types";
 
-export const PACING_MODES: PacingMode[] = ["auto", "normal", "catch_up", "slow", "burn", "hold", "never_hold", "never_hold_slow"];
+export const PACING_MODES: PacingMode[] = PACING_MODE_CATALOG.map((mode) => mode.wire);
 const aliasGroups = [["claude", "anthropic"], ["codex", "openai"], ["gemini", "antigravity", "agy"]];
 export function pacingAliases(id: string): readonly string[] {
   return aliasGroups.find(group => group.includes(id)) ?? [id];

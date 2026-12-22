@@ -250,6 +250,7 @@ mod tests {
                 active_heavy_local: 0,
                 provider_gates: [("codex".into(), ProviderGateDecision::Allow)].into(),
                 burn_mode_providers: ["codex".into()].into(),
+                serial_providers: Default::default(),
                 active_conflict_keys: Default::default(),
                 open_prs_count: None,
             },
@@ -270,7 +271,7 @@ mod tests {
     fn engine_limits_override_config_and_gate_burn_mode_advice() {
         let config = json!({"slot_refill":{"burn_mode_floor":3,"max_ram_pct":40}});
         let mut toggles = json!({"engine_settings":{"slot_refill":{
-            "enabled":true,"min_active_streams":2,"max_active_streams":3,"max_ram_pct":51
+            "enabled":true,"min_active_streams":2,"max_active_streams":3,"max_ram_pct":61
         }}});
         let advise = |t: &Value| render(&effective_policy(&config, t, None)?, observation());
         assert!(advise(&toggles).is_some());
@@ -409,6 +410,32 @@ mod tests {
         assert_eq!(context.lines().count(), 1 + MAX_ASSIGNMENTS);
         assert!(!context.contains("private"));
         assert!(context.ends_with("work-7 → writers (local)"));
+    }
+
+    #[test]
+    fn advice_uses_the_published_serial_and_burn_providers() {
+        let policy = SlotRefillPolicy { enabled: true, ..SlotRefillPolicy::default() };
+        let lines = |burn: &[&str], serial: &[&str], active: usize| {
+            let mut state = observation();
+            state.snapshot.active_slots_per_pool = [("writers".into(), active)].into();
+            state.snapshot.burn_mode_providers = burn.iter().map(|p| p.to_string()).collect();
+            state.snapshot.serial_providers = serial.iter().map(|p| p.to_string()).collect();
+            let candidate = state.candidates.remove(0);
+            state.candidates = (1..=4)
+                .map(|n| RefillCandidate { task_id: format!("work-{n}"), conflict_key: None, ..candidate.clone() })
+                .collect();
+            let plan = plan_refills(&policy, &state.snapshot, &state.candidates).assignments.len();
+            let shown = render(&policy, state).map_or(0, |v| {
+                v["hookSpecificOutput"]["additionalContext"].as_str().unwrap().lines().count() - 1
+            });
+            assert_eq!(shown, plan);
+            shown
+        };
+        assert_eq!(lines(&[], &[], 0), 1);
+        assert_eq!(lines(&["codex"], &[], 0), 2);
+        assert_eq!(lines(&[], &["codex"], 0), 1);
+        assert_eq!(lines(&[], &["codex"], 1), 0);
+        assert_eq!(lines(&["codex"], &["codex"], 0), 1, "serial wins");
     }
 
     #[test]

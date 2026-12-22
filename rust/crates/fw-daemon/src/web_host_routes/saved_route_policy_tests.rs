@@ -258,6 +258,12 @@ fn default_task_rules_keep_saved_models_on_auto() {
 
 #[test]
 fn saved_route_applies_persisted_pacing_before_task_selection() {
+    for mode in ["never_hold", "never_hold_slow", "never_hold_auto"] {
+        check_saved_route_pacing(mode);
+    }
+}
+
+fn check_saved_route_pacing(mode: &str) {
     let (root, store) = saved_chat("codex", "gpt-6.3-astra");
     let exec = Arc::new(StubPromptExecutor::new("ok"));
     let mut cfg = WebHostConfig::new()
@@ -265,7 +271,7 @@ fn saved_route_applies_persisted_pacing_before_task_selection() {
         .with_prompt_executor(exec.clone());
     let toggles = ToggleStore::new(&root);
     let patch = serde_json::from_value(json!({
-        "provider_pacing":{"codex":{"mode":"never_hold"}}
+        "provider_pacing":{"codex":{"mode":mode}}
     }))
     .unwrap();
     toggles

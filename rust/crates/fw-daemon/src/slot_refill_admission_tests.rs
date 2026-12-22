@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 #[test]
 fn never_hold_skips_only_meter_pacing_across_aliases() {
-    for mode in ["never_hold", "never_hold_slow"] {
-        check_meter_bypass(mode);
-    }
+    use fw_contract::settings::ProviderPacingMode;
+    let bypasses = ProviderPacingMode::ALL.iter().filter(|mode| mode.skips_meter_pacing());
+    assert_eq!(bypasses.map(|mode| check_meter_bypass(mode.as_str())).count(), 3);
 }
 
 fn check_meter_bypass(mode: &str) {
@@ -21,6 +21,9 @@ fn check_meter_bypass(mode: &str) {
     paced["meters"]["codex"]["hold"] = json!(true);
     assert_eq!(pacing_gate(&paced, &bypass, "codex"), ProviderGateDecision::Hold);
     assert_eq!(pacing_gate(&json!({}), &bypass, "codex"), ProviderGateDecision::Hold);
+    let mut capped = normal();
+    capped["meters"]["codex"]["weekly"]["pct"] = json!(85.0);
+    assert_eq!(pacing_gate(&capped, &bypass, "codex"), ProviderGateDecision::Hold);
     paced["meters"]["codex"]["hold"] = json!(false);
     paced["provider_pacing_modes"]["codex"] = json!("hold");
     assert_eq!(pacing_gate(&paced, &bypass, "codex"), ProviderGateDecision::Hold);

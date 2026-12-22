@@ -501,12 +501,12 @@ fn slot_refill_caps_burn_and_stops_claims_when_ram_rises() {
     assert_eq!(run(&[75.0])["dispatch_status"], "ram_guard");
     assert_eq!(run(&[74.0])["dispatch_status"], "ram_guard");
     assert!(runner.recorded_runs().is_empty());
-    let result = run(&[74.0, 74.0, 75.0]);
+    let result = run(&[60.0, 60.0, 75.0]);
     assert_eq!(result["planned_refills"], 2);
     assert_eq!(result["launched"], 1);
     assert_eq!(result["dispatch_status"], "ram_guard");
     assert!(fw_hooks::auto_refill::advisory(&root).is_none());
-    assert_eq!(run(&[74.0, 74.0])["launched"], 1);
+    assert_eq!(run(&[60.0, 60.0])["launched"], 1);
     assert_eq!(run(&[74.0])["open_slots"], 0);
     assert_eq!(runner.recorded_runs().len(), 2);
     assert!(fw_hooks::auto_refill::advisory(&root).is_none());

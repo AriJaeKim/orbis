@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
+const { ORBIS_PACING_MODES } = require("./pacing_modes_fixture.cjs");
 const path = require("node:path");
 const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
 const read = file => fs.readFileSync(path.join(__dirname, "../web", file), "utf8");
@@ -220,7 +221,7 @@ test("conflict copy preserves edits made while POST is outstanding", async () =>
 test("pace controls preserve fractional values, serialize field patches and invalidate obsolete saves", async t => {
   const w = dom(t), jobs = new Map(), writes = [], gate = Promise.withResolvers();
   let seq = 0;
-  const ctx = { root: w, isObj: v => !!v && typeof v === "object", isDemo: () => false, hashBase36: () => "id",
+  const ctx = { window: { ORBIS_PACING_MODES }, root: w, isObj: v => !!v && typeof v === "object", isDemo: () => false, hashBase36: () => "id",
     ensureStyle() {}, describeResult: () => "Saved", clearTimeout: id => jobs.delete(id),
     setTimeout: fn => { jobs.set(++seq, fn); return seq; },
     postToggles: async payload => {
@@ -255,7 +256,7 @@ test("pace controls preserve fractional values, serialize field patches and inva
 test("pace controls allow unrelated edits with a saved stream cap > 64 and render saved/registered custom keys", async t => {
   const w = dom(t), jobs = new Map(), writes = [];
   let seq = 0;
-  const ctx = { root: w, isObj: v => !!v && typeof v === "object" && !Array.isArray(v), isDemo: () => false, hashBase36: () => "id",
+  const ctx = { window: { ORBIS_PACING_MODES }, root: w, isObj: v => !!v && typeof v === "object" && !Array.isArray(v), isDemo: () => false, hashBase36: () => "id",
     ensureStyle() {}, describeResult: () => "Saved", clearTimeout: id => jobs.delete(id),
     setTimeout: fn => { jobs.set(++seq, fn); return seq; },
     postToggles: async payload => {

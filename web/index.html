@@ -21633,6 +21633,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 })();
 </script>
 <script id="paceGoalScript" src="assets/pace_goal.js"></script>
+<script id="fwPacingModesScript" src="assets/generated/pacing-modes.js"></script>
 <script id="fwAiRoutingScript" src="/assets/ai_routing.js" data-auth-url="/v1/providers/auth" data-prompt-url="/v1/prompt"></script>
 <style id="fwAiRoutingStyle">
   /* Default + Vibe Coders: Auto only. Engineer / Complex / Pro: per-task choice + Auto-Generate. */
@@ -21697,8 +21698,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
 (function () {
   "use strict";
 
-  const PACE_MODES = ["Auto", "Burn", "Catch-Up", "Slow", "Hold",
-    "Never hold", "Never hold (slow)"];
+  const PACE_MODES = window.ORBIS_PACING_MODES.filter((m) => m.wire !== "normal").map((m) => m.label);
+  const paceName = (pace) => pace === "Catch Up" || pace === "Catch-Up" ? "Catch-up" : pace === "Step Down" ? "Slow" : (pace || "Auto");
 
   const BUILTIN_COMPOSER_PROVIDERS = [
     "Claude",
@@ -26277,7 +26278,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
                 name: String(item.name || (builtin ? builtin.name : "Custom Provider")).slice(0, 40),
                 category: String(item.category || (builtin ? builtin.category : "Cloud")).slice(0, 20),
                 short: String(item.short || (builtin ? builtin.short : "Rolling")).slice(0, 28),
-                pace: PACE_MODES.includes(item.pace) ? item.pace : "Auto",
+                pace: PACE_MODES.includes(paceName(item.pace)) ? paceName(item.pace) : "Auto",
                 win5h: pct5,
                 expected5h: Math.max(0, Math.min(100, Number(item.expected5h) || (builtin ? builtin.expected5h : 40))),
                 win7d: pct7,
@@ -26336,7 +26337,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             name: String(item.name || "Custom Provider").slice(0, 40),
             category: String(item.category || "Cloud").slice(0, 20),
             short: String(item.short || "Rolling").slice(0, 28),
-            pace: PACE_MODES.includes(item.pace) ? item.pace : "Auto",
+            pace: PACE_MODES.includes(paceName(item.pace)) ? paceName(item.pace) : "Auto",
             win5h: pct5,
             expected5h: Math.max(0, Math.min(100, Number(item.expected5h) || 40)),
             win7d: pct7,
@@ -26507,14 +26508,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const tick1 = (isPro && has5 && exp5 != null) ? '<span class="meter-tick" style="left:' + escapeHtml(exp5) + '%" title="Expected remaining"></span>' : '';
       const tick2 = (isPro && has7 && exp7 != null) ? '<span class="meter-tick" style="left:' + escapeHtml(exp7) + '%" title="Expected weekly remaining"></span>' : '';
 
-      const curPace = (p.pace === "Catch Up") ? "Catch-Up" : (p.pace === "Step Down" ? "Slow" : (p.pace || "Auto"));
+      const curPace = paceName(p.pace);
       const isAutoPace = p.paceIsAuto === true || (p.paceIsAuto !== false && curPace === "Auto");
-      const paceOptionsHtml = PACE_MODES.map((m) => {
+      const paceOptionsHtml = (PACE_MODES.includes(curPace) ? PACE_MODES : [...PACE_MODES, curPace]).map((m) => {
         const isSel = curPace === m;
         const optLabel = (isAutoPace && isSel)
           ? (m === "Auto" ? "Normal (auto)" : (m + " (auto)"))
           : m;
-        return '<option value="' + m + '"' + (isSel ? " selected" : "") + '>' + optLabel + '</option>';
+        return '<option value="' + escapeHtml(m) + '"' + (isSel ? " selected" : "") + '>' + escapeHtml(optLabel) + '</option>';
       }).join("");
       const paceSelectHtml =
         '<select class="tool-select quota-pace-select overview-pace-select' + (isAutoPace ? " is-auto-mode" : "") + '" data-overview-pace-provider="' + escapeHtml(p.id) + '" aria-label="' + escapeHtml(p.name) + ' pace mode" style="min-height:24px;height:24px;padding:0 18px 0 8px;border-radius:999px;font-size:11px;font-family:var(--font-mono,monospace);line-height:1;">' +
@@ -26565,12 +26566,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         prov.pace = nextPace;
         prov.paceIsAuto = nextPace === "Auto";
         e.target.classList.toggle("is-auto-mode", prov.paceIsAuto);
-        const modeMap = {
-          Auto: "auto", Burn: "burn", "Catch-Up": "catch_up", "Catch Up": "catch_up", Slow: "slow", Hold: "hold",
-          "Never hold": "never_hold", "Never hold (slow)": "never_hold_slow"
-        };
         const burnKeyMap = { claude: "anthropic", codex: "openai", gemini: "gemini" };
-        const apiMode = modeMap[nextPace] || "auto";
+        const apiMode = window.ORBIS_PACING_MODES.find((m) => m.label === nextPace)?.wire || nextPace;
         const body = {};
         if (["claude", "codex", "gemini", "colab", "bonsai", "ollama"].includes(pid)) {
           body.provider_pacing = { [pid]: { mode: apiMode } };
@@ -26591,7 +26588,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           } else {
             prov.pace = prevPace;
             prov.paceIsAuto = prevIsAuto;
-            e.target.value = (prevPace === "Catch Up") ? "Catch-Up" : (prevPace === "Step Down" ? "Slow" : prevPace);
+            e.target.value = paceName(prevPace);
             e.target.classList.toggle("is-auto-mode", prevIsAuto === true || (prevIsAuto !== false && e.target.value === "Auto"));
             const err = data.error || ("HTTP " + res.status);
             showToast(err === "loopback_only"
@@ -26601,7 +26598,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         } catch (err) {
           prov.pace = prevPace;
           prov.paceIsAuto = prevIsAuto;
-          e.target.value = (prevPace === "Catch Up") ? "Catch-Up" : (prevPace === "Step Down" ? "Slow" : prevPace);
+          e.target.value = paceName(prevPace);
           e.target.classList.toggle("is-auto-mode", prevIsAuto === true || (prevIsAuto !== false && e.target.value === "Auto"));
           showToast("Could not reach /v1/toggles for " + prov.name);
         }
@@ -42940,7 +42937,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const g = Number(used) - Number(exp);
       if (g > 10) return "Hold";
       if (g > 1) return "Slow";
-      if (g <= -3) return "Catch-Up";
+      if (g <= -3) return "Catch-up";
       return "Auto";
     };
 
@@ -43186,7 +43183,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         : refillEnabled === true
         ? (refillSource === "external_input" ? "External input" : "Daemon") + " | " +
           refillActive + " active / " + refillTargetLabel + " | " +
-          refillOpen + " open | " + refillPlanned + " planned | " + refillDispatch
+          refillOpen + " open | " + refillPlanned + " planned | " + refillDispatch +
+          (refillSummary.burn_active === true ? " | burn: " + (refillEffective ?? "unknown") + " parallel (floor " +
+            (refillSummary.burn_mode_floor ?? "unknown") + ")" : "")
         : refillEnabled === false
         ? "Refill disabled"
         : "Refill status unknown";
@@ -43196,19 +43195,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const savedPacing = (data && data.toggles && data.toggles.provider_pacing && typeof data.toggles.provider_pacing === "object")
       ? data.toggles.provider_pacing
       : {};
-    const paceOverrideLabel = {
-      burn: "Burn", hold: "Hold",
-      never_hold: "Never hold", never_hold_slow: "Never hold (slow)", catch_up: "Catch-Up", slow: "Slow"
-    };
+    const paceOverrideLabel = Object.fromEntries(window.ORBIS_PACING_MODES.map((m) => [m.wire, m.label]));
     // Preserve user visibility & ordering from state.providers
     const prevById = {};
     state.providers.forEach((p, idx) => { prevById[p.id] = { enabled: p.enabledOnOverview, order: idx }; });
     const customProvs = state.providers.filter((p) => p.custom);
     const merged = freshList.map((fp, idx) => {
       const savedRow = savedPacing[fp.id];
-      const savedMode = savedRow && typeof savedRow.mode === "string" ? savedRow.mode.toLowerCase() : "";
-      if (paceOverrideLabel[savedMode]) {
-        fp.pace = paceOverrideLabel[savedMode];
+      const savedMode = savedRow && typeof savedRow.mode === "string" ? savedRow.mode.trim().toLowerCase() : "";
+      if (savedMode && savedMode !== "auto" && savedMode !== "normal") {
+        fp.pace = paceOverrideLabel[savedMode] || savedMode;
         fp.paceIsAuto = false;
       } else {
         fp.paceIsAuto = true;
@@ -45126,7 +45122,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     },
     liveQuota: {
       title: "How to Use Providers",
-      body: "1) Press & hold any provider card to view live work, turn on Always Active (auto-picks a project), or launch a task. 2) Use each card's pace dropdown (Auto / Hold / Slow / Normal / Catch-Up) to control burn rate. 3) Tap Customize to reorder, toggle, or add providers. Missing readings always show Unknown — never guessed as 0%."
+      body: "1) Press & hold any provider card to view live work, turn on Always Active (auto-picks a project), or launch a task. 2) Use each card's pace dropdown to control burn rate. 3) Tap Customize to reorder, toggle, or add providers. Missing readings always show Unknown — never guessed as 0%."
     },
     liveConsole: {
       title: "Live Execution Console",
@@ -46789,14 +46785,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   /* ═════════════════════════ 3. Provider quotas & pace ═════════════════════════ */
 
   var PACING_PROVIDERS = [["claude", "Claude"], ["codex", "Codex"], ["gemini", "Gemini"], ["bonsai", "Bonsai"], ["ollama", "Ollama"]];
-  var PACING_MODES = [["auto", "Auto"],
-    ["normal", "Normal"],
-    ["slow", "Slow"],
-    ["burn", "Burn"],
-    ["hold", "Hold"],
-    ["never_hold", "Never hold"],
-    ["never_hold_slow", "Never hold (slow)"],
-    ["catch_up", "Catch-up"]];
+  var PACING_MODES = window.ORBIS_PACING_MODES.map(function (m) { return [m.wire, m.label]; });
   var PACING_DEFAULT = { mode: "auto", reserve_5h_pct: 90, hard_cap_pct: 99, max_streams: null };
   var RESET_BURN_DISABLED_MINS = 0;
   var DEMO_RESET_BURN_MAX_MINS = 180;
@@ -46810,7 +46799,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     row = isObj(row) ? row : {};
     var mode = typeof row.mode === "string" ? row.mode.replace("-", "_").toLowerCase() : "";
     var out = {
-      mode: PACING_MODES.some(function (m) { return m[0] === mode; }) ? mode : PACING_DEFAULT.mode,
+      mode: mode || PACING_DEFAULT.mode,
       reserve_5h_pct: Number.isFinite(row.reserve_5h_pct) && row.reserve_5h_pct >= 0 && row.reserve_5h_pct <= 100 ? row.reserve_5h_pct : PACING_DEFAULT.reserve_5h_pct,
       hard_cap_pct: Number.isFinite(row.hard_cap_pct) && row.hard_cap_pct >= 0 && row.hard_cap_pct <= 100 ? row.hard_cap_pct : PACING_DEFAULT.hard_cap_pct,
       max_streams: isInt(row.max_streams) && row.max_streams >= 1 ? row.max_streams : null
@@ -46967,6 +46956,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     function paintMode(id) {
       var c = cards[id];
       PACING_MODES.forEach(function (m) { c.modeBtns[m[0]].setAttribute("aria-pressed", state[id].mode === m[0] ? "true" : "false"); });
+      c.modeLabel.textContent = "Pace Mode" + (c.modeBtns[state[id].mode] ? "" : ": " + state[id].mode + " (not supported here)");
     }
     function buildCard(id, label) {
       var st = state[id];
@@ -46994,11 +46984,12 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         on: { input: function () { schedule(id, "max_streams"); } } });
       c.errors = h("div", { class: "fw4-status fw4-bad", role: "alert" });
       c.status = h("div", { class: "fw4-status fw4-label", "aria-live": "polite" });
+      c.modeLabel = h("div", { class: "fw4-label" });
       cards[id] = c;
       paintMode(id);
       c.el = h("div", { class: "fw4-card fw4-stack", data: { provider: id } }, [
         h("strong", { text: label }),
-        h("div", { class: "fw4-label", text: "Pace Mode" }), seg,
+        c.modeLabel, seg,
         h("div", { class: "fw4-row" }, [
           h("label", { for: uid + "-r", class: "fw4-label", text: "5h Reserve %" }), c.reserve,
           h("label", { for: uid + "-c", class: "fw4-label", text: "Weekly Hard Cap %" }), c.cap
@@ -49778,6 +49769,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (min != null && $("fwxMinStreams") && accept({fwxMinStreams: String(min)})) $("fwxMinStreams").value = String(min);
       savedRefill = refill;
       const max = String(refill.max_active_streams ?? "");
+      const burn = String(refill.burn_min_streams ?? "");
+      if (accept({fwxBurnStreams: burn})) $("fwxBurnStreams").value = burn;
       const ram = String(refill.max_ram_pct ?? CFG.ramDefaultPct);
       if (accept({fwxMaxStreams: max})) $("fwxMaxStreams").value = max;
       if (accept({fwxMaxRamPct: ram})) $("fwxMaxRamPct").value = ram;
@@ -49805,13 +49798,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     LIMITS.forEach((spec) => { if (spec.key !== "parallel_streams") limits[spec.key] = limitValue(spec); });
     const minStreams = parsePositive($("fwxMinStreams").value);
     const maxInput = $("fwxMaxStreams"), maxStreams = parsePositive(maxInput.value);
+    const burnInput = $("fwxBurnStreams"), burnStreams = parsePositive(burnInput.value);
     const ram = parsePositive($("fwxMaxRamPct").value);
-    const refillInvalid = minStreams == null || maxInput.validity?.badInput ||
+    const refillInvalid = minStreams == null || maxInput.validity?.badInput || burnInput.validity?.badInput ||
+      (burnInput.value !== "" && (burnStreams == null || (maxStreams != null && burnStreams > maxStreams))) ||
       (maxInput.value !== "" && (maxStreams == null || maxStreams < minStreams)) ||
       ram == null || ram < CFG.ramMinPct || ram > CFG.ramMaxPct;
     const slot_refill = {
       enabled: isOn($("fwxRefillToggle")), min_active_streams: minStreams,
       ...(maxStreams !== null || savedRefill.max_active_streams != null ? {max_active_streams: maxStreams} : {}),
+      ...(burnStreams !== null || savedRefill.burn_min_streams != null ? {burn_min_streams: burnStreams} : {}),
       ...(ram !== CFG.ramDefaultPct || savedRefill.max_ram_pct != null ? {max_ram_pct: ram} : {})
     };
     return {
@@ -49860,6 +49856,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       'Target for automatic refill<div id="fwxRefillStatus" role="status"></div></div></div>' +
       '<div class="fwx-limit-ctl"><input class="num-stepper-input mono" id="fwxMinStreams" type="number" min="1" step="1" inputmode="numeric" ' +
       'value="' + CFG.minStreamsDefault + '" aria-label="Min Active Streams"></div></div>' +
+      '<div class="setting-row"><div><div class="setting-name">Min Streams During Burn</div>' +
+      '<div class="setting-desc">Leave blank to use config.json, or 2. Above 2 also needs a higher max_heavy_local.</div></div>' +
+      '<div class="fwx-limit-ctl"><input class="num-stepper-input mono" id="fwxBurnStreams" type="number" min="1" max="' + CFG.limitMax + '" ' +
+      'step="1" inputmode="numeric" placeholder="Default" value="" aria-label="Min Streams During Burn"></div></div>' +
       '<div class="setting-row"><div><div class="setting-name">Max Active Streams</div>' +
       '<div class="setting-desc">Leave blank for unlimited streams. The maximum must be at least the minimum.</div></div>' +
       '<div class="fwx-limit-ctl"><input class="num-stepper-input mono" id="fwxMaxStreams" type="number" min="1" max="' + CFG.limitMax + '" ' +
@@ -50103,8 +50103,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   };
   const METHOD_LABEL = { cli_oauth: "CLI OAuth", api_key_env: "API key env var", api_key_file: "API key file", none: "No credentials found" };
   const EFFORTS = ["low", "medium", "high", "xhigh"];
-  const PACING = ["auto", "catch_up", "burn", "hold",
-    "never_hold", "never_hold_slow"];
+  const PACING = window.ORBIS_PACING_MODES.filter((m) => m.wire !== "normal");
   const MAX_PARALLEL_STREAMS = 64;
   let authState = null;
   let authErr = null;
@@ -50357,8 +50356,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         '<input class="settings-input mono" type="number" min="1" max="' + MAX_PARALLEL_STREAMS + '" step="1" inputmode="numeric" ' +
         'placeholder="∞ Unlimited" data-fwx-adv="streams" value="' +
         esc(a.streams === "unlimited" || a.streams == null ? "" : a.streams) + '"></label>' +
-        '<div class="fwx-field"><span>Pacing override</span>' + seg("pacing", PACING, a.pacing, ["Auto", "Catch up", "Burn", "Hold",
-          "Never hold", "Never hold (slow)"]) + "</div>" +
+        '<div class="fwx-field"><span>Pacing override</span>' + seg("pacing", PACING.map((m) => m.wire), a.pacing, PACING.map((m) => m.label)) +
+          '<div class="setting-desc" data-fwx-unknown-pacing role="status"></div></div>' +
         "</div></div>";
     }).join("");
     list.querySelectorAll('[data-fwx-seg="pacing"]').forEach((group, index) => {
@@ -50366,14 +50365,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (typeof providerHelp === "function") group.previousElementSibling.append(providerHelp("Auto pacing", "pace" + index, auto));
     });
   }
-  const PACING_TO_DAEMON = {
-    auto: "normal", catch_up: "catch_up", burn: "burn", hold: "hold",
-    never_hold: "never_hold", never_hold_slow: "never_hold_slow"
-  };
-  const DAEMON_TO_PACING = {
-    normal: "auto", catch_up: "catch_up", burn: "burn", hold: "hold",
-    never_hold: "never_hold", never_hold_slow: "never_hold_slow" },
-    PACING_DEMO = "Demo only (not saved to daemon)";
+  const PACING_TO_DAEMON = Object.fromEntries(window.ORBIS_PACING_MODES.map((m) => [m.wire, m.wire === "auto" ? "normal" : m.wire]));
+  const PACING_DEMO = "Demo only (not saved to daemon)";
+  const pacingFromDaemon = (raw) => { const mode = String(raw ?? "").trim().toLowerCase(); return !mode || mode === "normal" ? "auto" : mode; };
   async function postPacing(id, value) {
     if (FWX_DEMO) return { ok: false, demo: true, msg: PACING_DEMO };
     try {
@@ -50386,6 +50380,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
   function showPacing(root, mode) {
     root.querySelectorAll('[data-fwx-seg="pacing"] .seg-btn').forEach((b) => { const on = b.dataset.value === mode; b.classList.toggle("is-active", on); b.setAttribute("aria-checked", String(on)); });
+    const unknown = root.querySelector("[data-fwx-unknown-pacing]");
+    if (unknown) unknown.textContent = PACING_TO_DAEMON[mode] ? "" : "Saved mode: " + mode;
   }
   const pacingSeq = {}, pacingDone = {}, pacingPend = {}; let pacingEpoch = 0, pacingSaves = 0;
   async function hydratePacing() {
@@ -50396,7 +50392,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const modes = status.provider_pacing_modes && typeof status.provider_pacing_modes === "object" ? status.provider_pacing_modes : {};
       let changed = false;
       PROVIDERS.forEach((p) => {
-        const raw = modes[p.id], web = DAEMON_TO_PACING[String(raw == null ? "normal" : raw).trim().toLowerCase()] || "auto";
+        const web = pacingFromDaemon(modes[p.id]);
         if (provAdv(p.id).pacing !== web) { adv[p.id] = Object.assign(provAdv(p.id), { pacing: web }); changed = true; }
       });
       if (changed) store.set(KEYS.adv, adv);
@@ -62292,13 +62288,7 @@ function subsCardPreview(item) {
     statusTone: { connected: "ok", auth_required: "warn", offline: "warn", not_installed: "bad" },
     statusText: { connected: "Connected", auth_required: "Sign-in needed", offline: "Not running", not_installed: "Not installed" },
     pacingProviders: [["claude", "Claude"], ["codex", "OpenAI (Codex)"], ["gemini", "Gemini"], ["colab", "Colab"], ["bonsai", "Bonsai (local)"], ["ollama", "Ollama (local)"]],
-    pacingModes: [["auto", "Auto"],
-      ["burn", "Burn (use it up)"],
-      ["hold", "Hold (pause)"],
-      ["never_hold", "Never hold"],
-      ["never_hold_slow", "Never hold (slow)"],
-      ["catch_up", "Catch up"],
-      ["slow", "Slow"]],
+    pacingModes: window.ORBIS_PACING_MODES.map((m) => [m.wire, m.label + ({ burn: " (use it up)", hold: " (pause)" }[m.wire] || "")]),
     expertPageSize: 6,
     swipeMinPx: 48,
     msPerSecond: 1000

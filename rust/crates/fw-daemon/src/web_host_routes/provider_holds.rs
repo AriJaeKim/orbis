@@ -1,6 +1,7 @@
 //! Feature-request sink and provider hold checks.
 
 use super::*;
+use fw_contract::settings::ProviderPacingMode;
 
 /// [`crate::feature_requests::DispatchSink`] backed by a [`PromptExecutor`] (such as
 /// [`HarnessPromptExecutor`]). Dispatches queued feature requests through `"auto"`
@@ -79,22 +80,38 @@ pub(crate) fn provider_name_aliases(provider: &str) -> &'static [&'static str] {
 
 /// Only an operator mode may override a meter's pacing recommendation.
 pub(crate) fn never_hold(status: &Value, toggles: Option<&ToggleState>, provider: &str) -> bool {
-    pacing_override(status, toggles, provider, &["never_hold", "never_hold_slow"])
-}
-
-pub(crate) fn never_hold_slow(status: &Value, toggles: Option<&ToggleState>, provider: &str) -> bool {
-    pacing_override(status, toggles, provider, &["never_hold_slow"])
-}
-
-fn pacing_override(status: &Value, toggles: Option<&ToggleState>, provider: &str, modes: &[&str]) -> bool {
-    let mut keys = std::iter::once(provider).chain(provider_name_aliases(provider).iter().copied());
-    if let Some(state) = toggles {
-        let mut explicit = keys.clone().filter_map(|key| state.provider_pacing.get(key)?.mode.as_deref()).peekable();
-        if explicit.peek().is_some() {
-            return explicit.all(|mode| modes.contains(&mode));
-        }
+    let explicit = explicit_pacing_modes(toggles, provider);
+    if explicit.is_empty() {
+        return pacing_modes_in_effect(status, None, provider).into_iter().any(ProviderPacingMode::skips_meter_pacing);
     }
-    keys.any(|key| status["provider_pacing_modes"][key].as_str().is_some_and(|mode| modes.contains(&mode)))
+    explicit.into_iter().all(|mode| mode.is_some_and(ProviderPacingMode::skips_meter_pacing))
+}
+
+/// Saved modes across the provider's aliases. A mode this build does not know stays as None.
+fn explicit_pacing_modes(toggles: Option<&ToggleState>, provider: &str) -> Vec<Option<ProviderPacingMode>> {
+    let Some(state) = toggles else { return Vec::new() };
+    std::iter::once(provider)
+        .chain(provider_name_aliases(provider).iter().copied())
+        .filter_map(|key| state.provider_pacing.get(key)?.mode.as_deref())
+        .map(ProviderPacingMode::parse)
+        .collect()
+}
+
+/// Saved alias modes win over the modes in `status`.
+pub(crate) fn pacing_modes_in_effect(
+    status: &Value,
+    toggles: Option<&ToggleState>,
+    provider: &str,
+) -> Vec<ProviderPacingMode> {
+    let explicit = explicit_pacing_modes(toggles, provider);
+    if !explicit.is_empty() {
+        return explicit.into_iter().flatten().collect();
+    }
+    std::iter::once(provider)
+        .chain(provider_name_aliases(provider).iter().copied())
+        .filter_map(|key| status["provider_pacing_modes"][key].as_str())
+        .filter_map(ProviderPacingMode::parse)
+        .collect()
 }
 
 pub(crate) fn endpoint_is_held(

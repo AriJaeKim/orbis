@@ -213,35 +213,48 @@ fn dispatch_eval_t3_journal_replay_and_verified_profile() {
 
 #[test]
 fn dispatch_eval_t3_concurrent_prepares_share_engine_limit() {
-    concurrent_prepares(false);
+    concurrent_prepares(None, None);
 }
 
 #[test]
 fn never_hold_slow_serializes_concurrent_prepares_until_completion() {
-    concurrent_prepares(true);
+    concurrent_prepares(Some("never_hold_slow"), None);
 }
 
-fn concurrent_prepares(slow: bool) {
+#[test]
+fn never_hold_auto_serializes_concurrent_prepares_only_when_over_pace() {
+    // 25% used with 1% of the week gone, then with 30% gone.
+    concurrent_prepares(Some("never_hold_auto"), Some("2026-12-12T19:00:00Z"));
+    concurrent_prepares(Some("never_hold_auto"), Some("2026-12-10T19:00:00Z"));
+}
+
+fn concurrent_prepares(mode: Option<&str>, weekly_reset: Option<&str>) {
+    let on_pace = weekly_reset == Some("2026-12-10T19:00:00Z");
+    let mut status = dispatch_status(50., 10., 70.);
+    if let Some(reset) = weekly_reset {
+        for (provider, window) in [("claude", "seven_day"), ("codex", "weekly"), ("gemini", "secondary")] {
+            status["meters"][provider][window]["resets_at"] = json!(reset);
+        }
+    }
     let (dir, svc, _) = session_harness();
     let toggles = ToggleStore::new(&dir);
-    if slow {
+    if let Some(mode) = mode {
         let patch = serde_json::from_value(json!({"provider_pacing":{
-            "codex":{"mode":"never_hold_slow"}, "claude":{"mode":"never_hold_slow"},
-            "gemini":{"mode":"never_hold_slow"}
+            "codex":{"mode":mode}, "claude":{"mode":mode}, "gemini":{"mode":mode}
         }})).unwrap();
         toggles.apply_patch(&patch, Utc::now().timestamp_millis()).unwrap();
     }
     let patch = serde_json::from_value(json!({"engine_settings":{
         "disk_free_gb":50,"tailscale_enabled":false,"tailscale_hosts":"","phone_https_bridge":false,
         "parallel_streams":null,"slot_refill":{"enabled":false,"min_active_streams":1},
-        "limits":{"max_concurrent_agents":if slow { 4 } else { 1 }}
+        "limits":{"max_concurrent_agents":if mode.is_some() { 4 } else { 1 }}
     }})).unwrap();
     toggles.apply_patch(&patch, Utc::now().timestamp_millis()).unwrap();
     let policy = AutoPolicyStore::new(&dir);
     let hdr = auth(&format!("Bearer {TOKEN}"));
     let send = |request: Value| body(&route_full(
         &post("/v1/dispatch/t3", &hdr, request.to_string().as_bytes()),
-        &Snapshot { status: &dispatch_status(50., 10., 70.), providers: &json!({}) },
+        &Snapshot { status: &status, providers: &json!({}) },
         RouteServices {
             sessions: Some(&svc),
             toggles: Some(&toggles),
@@ -265,6 +278,10 @@ fn concurrent_prepares(slow: bool) {
         let second = send(prepare("second"));
         (first.join().unwrap(), second)
     });
+    if on_pace {
+        assert_eq!((&first["launch"], &second["launch"]), (&json!(true), &json!(true)), "{first} {second}");
+        return;
+    }
     let (key, launch, held_key, hold) = if first["launch"] == true {
         ("first", first, "second", second)
     } else {

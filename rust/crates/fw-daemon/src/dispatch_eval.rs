@@ -1373,8 +1373,10 @@ mod tests {
         let mut snapshot = healthy_meters(20.0, 10.0, 10.0);
         snapshot["meters"]["claude"]["pacing_mode"] = json!("hold");
         assert_eq!(reason(&snapshot), "provider_pacing_hold");
-        snapshot["provider_pacing_modes"] = json!({"anthropic":"never_hold"});
-        assert_eq!(reason(&snapshot), "eligible");
+        for mode in ["never_hold", "never_hold_slow", "never_hold_auto"] {
+            snapshot["provider_pacing_modes"] = json!({"anthropic":mode});
+            assert_eq!(reason(&snapshot), "eligible", "{mode}");
+        }
         snapshot["meters"]["claude"]["hold"] = json!(true);
         assert_eq!(reason(&snapshot), "provider_pacing_hold");
         let mut capped = healthy_meters(85.0, 10.0, 10.0);

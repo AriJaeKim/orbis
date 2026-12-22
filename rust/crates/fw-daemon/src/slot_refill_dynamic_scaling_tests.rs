@@ -3,6 +3,8 @@ use crate::auto_policy::{AUTO_POLICY_FILE_NAME, AutoPolicy, AutoPolicyStore};
 use crate::runner::{SessionService, StubAgentRunner};
 use crate::threads::ThreadStore;
 use std::sync::Arc;
+#[path = "slot_refill_burn_parallel_tests.rs"]
+mod burn_parallel;
 
 fn seed_repos(dir: &Path, count: usize) {
     let mut ledger = crate::backlog::Ledger::open(dir).unwrap();
