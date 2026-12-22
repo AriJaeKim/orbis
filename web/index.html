@@ -21992,11 +21992,27 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const {data, providers, capabilities, custom, registry} = snapshot;
     if (!data) return;
     const catalog = Array.isArray(data.catalog) ? data.catalog.slice() : [];
+    const customRows = [];
     for (const m of registry?.models || []) {
-      if (m.source === "user_custom" && providers?.providers?.[m.provider_id]?.enabled !== false)
-        catalog.push({provider: m.provider_id, id: m.model_id});
+      if (m.source === "user_custom" && providers?.providers?.[m.provider_id]?.enabled !== false) {
+        const caps = m.capabilities && typeof m.capabilities === "object" ? m.capabilities : null;
+        const row = {provider: m.provider_id, id: m.model_id};
+        if (typeof m.label === "string" && m.label) row.label = m.label;
+        else if (typeof m.name === "string" && m.name) row.name = m.name;
+        if (caps) row.capabilities = caps;
+        if (typeof m.supports_reasoning_effort === "boolean") row.supports_reasoning_effort = m.supports_reasoning_effort;
+        else if (typeof caps?.supports_reasoning_effort === "boolean") row.supports_reasoning_effort = caps.supports_reasoning_effort;
+        if (Array.isArray(m.supported_effort_levels)) row.supported_effort_levels = m.supported_effort_levels;
+        else if (Array.isArray(caps?.supported_effort_levels)) row.supported_effort_levels = caps.supported_effort_levels;
+        if (Array.isArray(m.effort_levels)) row.effort_levels = m.effort_levels;
+        if (Array.isArray(m.efforts)) row.efforts = m.efforts;
+        if (typeof m.default_effort === "string" && m.default_effort) row.default_effort = m.default_effort;
+        if (typeof m.option_key === "string" && m.option_key) row.option_key = m.option_key;
+        if (Array.isArray(m.ultracode)) row.ultracode = m.ultracode;
+        customRows.push(row);
+      }
     }
-    mergeModelCatalog({...data, catalog}, providers || {}, capabilities || {}, custom || {});
+    mergeModelCatalog({...data, catalog: [...customRows, ...catalog]}, providers || {}, capabilities || {}, custom || {});
     syncComposerModelCascade(state.composer.provider, state.composer.model, state.composer.effort, {skipSave:true});
     window.FW_AI_ROUTING?.notify?.();
     if (typeof window.__fwRefreshModelSheet === "function") window.__fwRefreshModelSheet();

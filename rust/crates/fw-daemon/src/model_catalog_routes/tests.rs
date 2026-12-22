@@ -883,3 +883,96 @@ fn hintless_rediscovery_preserves_stored_caps_and_carbon_clamps_registry_efforts
         Some(vec!["low".into(), "medium".into(), "high".into()])
     );
 }
+
+#[test]
+fn hintless_rediscovery_preserves_disabled_reasoning_for_helium_and_carbon() {
+    struct GeminiProbe(bool);
+    impl ModelCatalogProbe for GeminiProbe {
+        fn providers(&self) -> Vec<String> { vec!["antigravity".into()] }
+        fn discover(&self, provider: &str, _refresh: bool) -> Option<ProviderDiscovery> {
+            if provider != "antigravity" { return None; }
+            let models = if self.0 {
+                json!([
+                    {"slug": "gemini-4-carbon", "capabilities": {
+                        "optionDescriptors": [{"id": "thought_level", "options": [{"id": "xhigh"}]}]
+                    }},
+                    {"slug": "gemini-helium", "capabilities": {
+                        "optionDescriptors": [{"id": "thought_level", "options": [{"id": "low"}, {"id": "high"}]}]
+                    }}
+                ])
+            } else {
+                json!([{"slug": "gemini-4-carbon"}, {"slug": "gemini-helium"}])
+            };
+            project_t3(provider, &json!({
+                "enabled": true, "installed": true, "status": "ready",
+                "checkedAt": "2026-12-07T10:00:00Z", "models": models
+            }))
+        }
+    }
+
+    for pinned in [false, true] {
+        let tag = if pinned { "gemini-pinned" } else { "gemini-unpinned" };
+        let store = crate::provider_ingest::CustomProviderStore::new(
+            crate::storage::tests::temp_root(tag),
+        );
+        let disabled = crate::model_registry::Capabilities {
+            supports_reasoning_effort: Some(false), ..Default::default()
+        };
+        store.registry.ingest_discovered_models(
+            "antigravity",
+            [("gemini-4-carbon", disabled.clone()), ("gemini-helium", disabled)],
+            Utc::now(),
+        ).unwrap();
+        if pinned {
+            let empty = json!({});
+            let snap = Snapshot { status: &empty, providers: &empty };
+            let token = BearerToken::new("test-secret-token-0123456789abcdef01").unwrap();
+            let body = r#"{"capabilities":{"supports_reasoning_effort":false},"pinned_by_user":true}"#;
+            for id in ["gemini-4-carbon", "gemini-helium"] {
+                let req = format!(
+                    "PUT /v1/models/registry/{id}?provider_id=antigravity HTTP/1.1\r\n\
+                     Host: 127.0.0.1\r\nAuthorization: Bearer test-secret-token-0123456789abcdef01\r\n\
+                     Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let res = crate::http::route_with_custom_providers(
+                    req.as_bytes(), &snap, Some(&store), None, None, Some(&token), Utc::now(),
+                );
+                assert_eq!(res.status, 200, "{id}");
+            }
+        }
+
+        let resp = discover(&GeminiProbe(false), false, b"", Some(&store.registry), Utc::now());
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        let ag_models = body["providers"].as_array().unwrap().iter()
+            .find(|p| p["provider"] == "antigravity").unwrap()["models"].as_array().unwrap();
+        let stored = store.registry.list().unwrap();
+        for (id, label) in [("gemini-4-carbon", "Gemini 4 Carbon"), ("gemini-helium", "Gemini Helium")] {
+            let cat = ag_models.iter().find(|m| m["id"] == id).unwrap();
+            assert_eq!(cat["label"], label, "pinned={pinned} {id}");
+            assert_eq!(cat["supports_reasoning_effort"], json!(false), "pinned={pinned} {id}");
+            assert_eq!(cat["supported_effort_levels"], json!([]), "pinned={pinned} {id}");
+            assert!(cat.get("default_effort").is_none() && cat.get("option_key").is_none());
+
+            let reg = stored.iter().find(|m| m.provider_id == "antigravity" && m.model_id == id).unwrap();
+            assert_eq!(reg.efficiency_profile.pinned_by_user, pinned);
+            assert_eq!(reg.capabilities.supports_reasoning_effort, Some(false));
+            assert_eq!(reg.capabilities.supported_effort_levels, None);
+            let view = reg.view();
+            assert!(view.get("default_effort").is_none() && view.get("option_key").is_none());
+        }
+
+        // Explicit upstream effort lists stay non-inferred and update unpinned rows only.
+        assert_eq!(discover(&GeminiProbe(true), false, b"", Some(&store.registry), Utc::now()).status, 200);
+        let after = store.registry.list().unwrap();
+        for (id, efforts) in [
+            ("gemini-4-carbon", vec!["low".into(), "medium".into(), "high".into()]),
+            ("gemini-helium", vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
+        ] {
+            let reg = after.iter().find(|m| m.provider_id == "antigravity" && m.model_id == id).unwrap();
+            assert_eq!(reg.capabilities.supports_reasoning_effort, Some(!pinned), "{id}");
+            assert_eq!(reg.capabilities.supported_effort_levels, (!pinned).then_some(efforts), "{id}");
+        }
+    }
+}

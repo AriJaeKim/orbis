@@ -196,11 +196,21 @@ fn build_model(
     let mut inferred_effort_defaults = false;
     let label = if id == "gemini-helium" {
         if capabilities.supports_reasoning_effort != Some(false) {
+            if supported_effort_levels.is_empty()
+                && capabilities.supports_reasoning_effort.is_none()
+            {
+                inferred_effort_defaults = true;
+            }
             supported_effort_levels = ["low", "medium", "high", "xhigh"].map(str::to_owned).to_vec();
         }
         "Gemini Helium"
     } else if fw_core::direct_cli_runner::is_carbon(id) {
         if capabilities.supports_reasoning_effort != Some(false) {
+            if supported_effort_levels.is_empty()
+                && capabilities.supports_reasoning_effort.is_none()
+            {
+                inferred_effort_defaults = true;
+            }
             supported_effort_levels = fw_core::direct_cli_runner::CARBON_EFFORTS.map(str::to_owned).to_vec();
         }
         "Gemini 4 Carbon"

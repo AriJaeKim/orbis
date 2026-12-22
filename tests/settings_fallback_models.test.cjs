@@ -325,3 +325,109 @@ test("Carbon, Helium, and custom ingested models with supports_reasoning_effort:
     }
   }
 });
+
+test("registry refresh callback preserves user_custom capabilities and does not restore efforts or Ultracode", () => {
+  const { ctx, document, state, window } = setup();
+  let onSnapshot = null;
+  let cascadeCalls = 0;
+  document.getElementById = id => ({ id });
+  state.composer = { provider: "Claude", model: "Auto", effort: "Auto" };
+  ctx.syncComposerModelCascade = () => { cascadeCalls += 1; };
+  window.FWModelPanel = {
+    mount(_el, cb) {
+      onSnapshot = cb;
+      return () => {};
+    },
+  };
+  vm.runInContext(
+    section("  window.__fwReloadModelCatalog =", "  function createDefaultEnabledProviders()"),
+    ctx
+  );
+  assert.equal(typeof onSnapshot, "function");
+
+  // Reproduce a user_custom Sonnet 5.6 entry with supports_reasoning_effort: false alongside
+  // provider/catalog rows, plus a restricted Opus 5.6 override and disabled Carbon override.
+  onSnapshot({
+    data: {
+      catalog: [
+        { provider: "claudeAgent", id: "claude-sonnet-5-6", supported_effort_levels: ["low", "medium", "high", "ultrathink"] },
+      ],
+      providers: [
+        {
+          provider: "claudeAgent",
+          available: true,
+          models: [
+            { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6", supported_effort_levels: [], supports_reasoning_effort: false },
+            { id: "claude-opus-5-6", label: "Claude Opus 5.6", supported_effort_levels: ["low", "medium", "high", "xhigh", "max", "ultrathink"] },
+          ],
+        },
+        {
+          provider: "antigravity",
+          available: true,
+          models: [
+            { id: "gemini-4-carbon", label: "Gemini 4 Carbon", supported_effort_levels: ["low", "medium", "high"] },
+          ],
+        },
+      ],
+    },
+    providers: {
+      providers: {
+        claudeAgent: { enabled: true },
+        antigravity: { enabled: true },
+      },
+    },
+    capabilities: {},
+    custom: {},
+    registry: {
+      models: [
+        {
+          source: "user_custom",
+          provider_id: "claudeAgent",
+          model_id: "claude-sonnet-5-6",
+          label: "Claude Sonnet 5.6",
+          capabilities: { supports_reasoning_effort: false },
+        },
+        {
+          source: "user_custom",
+          provider_id: "claudeAgent",
+          model_id: "claude-opus-5-6",
+          label: "Claude Opus 5.6",
+          capabilities: { supports_reasoning_effort: true, supported_effort_levels: ["low", "high"] },
+        },
+        {
+          source: "user_custom",
+          provider_id: "antigravity",
+          model_id: "gemini-4-carbon",
+          label: "Gemini 4 Carbon",
+          supports_reasoning_effort: false,
+          capabilities: { supports_reasoning_effort: false },
+        },
+      ],
+    },
+  });
+
+  assert.equal(cascadeCalls, 1);
+
+  const sonnet = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === "claude-sonnet-5-6");
+  assert.ok(sonnet);
+  assert.equal(sonnet.label, "Claude Sonnet 5.6");
+  assert.deepEqual([...sonnet.efforts], ["auto"]);
+  assert.equal(sonnet.default_effort, "auto");
+  assert.equal(sonnet.option_key, undefined);
+  assert.equal(sonnet.ultracode, undefined);
+  assert.deepEqual([...window.fwModelEfforts("Claude", "claude-sonnet-5-6")], ["Auto"]);
+
+  const opus = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === "claude-opus-5-6");
+  assert.ok(opus);
+  assert.deepEqual([...opus.efforts], ["low", "high"]);
+  assert.equal(opus.default_effort, "low");
+  assert.deepEqual([...window.fwModelEfforts("Claude", "claude-opus-5-6")], ["Low", "High"]);
+
+  const carbon = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Antigravity" && m.id === "gemini-4-carbon");
+  assert.ok(carbon);
+  assert.deepEqual([...carbon.efforts], ["auto"]);
+  assert.equal(carbon.default_effort, "auto");
+  assert.equal(carbon.option_key, undefined);
+  assert.deepEqual([...window.fwModelEfforts("Antigravity", "gemini-4-carbon")], ["Auto"]);
+  assert.deepEqual([...window.fwModelEfforts("Gemini", "gemini-4-carbon")], ["Auto"]);
+});
