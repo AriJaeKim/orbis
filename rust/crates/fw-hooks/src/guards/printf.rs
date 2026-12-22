@@ -196,17 +196,17 @@ fn fill(format: &str, operands: &[String]) -> Option<String> {
 pub(super) fn output(args: &[String]) -> String {
     let args = match args {
         [first, rest @ ..] if first == "--" => rest,
+        // `-v NAME` assigns the text to a variable.
+        [first, ..] if first.starts_with("-v") => return String::new(),
         _ => args,
     };
-    match args.split_first() {
-        // `-v NAME` assigns the text to a variable.
-        Some((format, operands)) if !format.starts_with("-v") => fill(format, operands)
-            .unwrap_or_else(|| {
-                let joined = format!("{}\n{}", args.join(" "), args.join("\n"));
-                decode_escapes(&joined, false).0
-            }),
-        _ => String::new(),
-    }
+    let Some((format, operands)) = args.split_first() else {
+        return String::new();
+    };
+    fill(format, operands).unwrap_or_else(|| {
+        let joined = format!("{}\n{}", args.join(" "), args.join("\n"));
+        decode_escapes(&joined, false).0
+    })
 }
 
 #[cfg(test)]
@@ -228,6 +228,11 @@ mod tests {
             (&["no operands", "x"], "no operands"),
             (&["\\q\\"], "\\q\\"),
             (&["-v", "name", "x"], ""),
+            (&["-vname", "x"], ""),
+            (&["-v", "name", "--", "x"], ""),
+            (&["--", "-v\\n%s", "x"], "-v\nx"),
+            (&["--", "-v", "x"], "-v"),
+            (&["--"], ""),
             (&["%s"], ""),
             (&[], ""),
             (&["%y", "a", "b"], "%y a b\n%y\na\nb"),

@@ -160,10 +160,12 @@ fn takes_expression(args: &[String]) -> bool {
         Some(option) => option,
         None => last,
     };
-    last.strip_prefix(win::PS_DASH_PREFIX).is_some_and(|name| {
-        let name = name.strip_suffix(':').unwrap_or(name);
-        !name.contains(':') && !is_web_switch(&name.to_ascii_lowercase())
-    })
+    // An array goes on after a comma, as in `-Body 'a',(...)`.
+    last.ends_with(',')
+        || last.strip_prefix(win::PS_DASH_PREFIX).is_some_and(|name| {
+            let name = name.strip_suffix(':').unwrap_or(name);
+            !name.contains(':') && !is_web_switch(&name.to_ascii_lowercase())
+        })
 }
 
 /// Whether a curl option reads its value, or a part of it, from a file.
@@ -564,6 +566,39 @@ fn deletes_unreviewed_tree(exe: &str, args: &[String], preview: bool) -> bool {
             && args.iter().any(|a| win::is_ps_force_flag(a)))
 }
 
+/// Whether an argument of `rm` makes it recursive.
+fn is_recursive_rm_flag(arg: &str) -> bool {
+    let low = arg.to_ascii_lowercase();
+    (low.starts_with("--r") && "--recursive".starts_with(&low))
+        || (low.starts_with('-') && !low.starts_with("--") && low[1..].contains('r'))
+        || win::is_ps_recurse_flag(&low)
+}
+
+/// Whether the script that `sh -c` or a similar command in `words` runs has a recursive `rm` of
+/// something that `placeholder` stands for.
+fn script_removes(words: &[String], placeholder: &str, depth: usize) -> bool {
+    let Some((program, args)) = super::wrappers::peel_wrappers(words) else {
+        return false;
+    };
+    let exe = normalize_exe(program);
+    if exe == "rm" {
+        return depth > 0
+            && args.iter().any(|a| is_recursive_rm_flag(a))
+            && args.iter().any(|a| a.contains(placeholder));
+    }
+    let carries = matches!(exe.as_str(), "env" | "eval") || super::fetch_exec::is_shell_sink(&exe);
+    if !carries || depth > 3 {
+        return false;
+    }
+    super::wrappers::shell_command(&exe, args)
+        .and_then(|script| super::shell::split_lenient(&script, false))
+        .is_ok_and(|commands| {
+            commands
+                .iter()
+                .any(|words| script_removes(words, placeholder, depth + 1))
+        })
+}
+
 /// Whether `xargs` or `parallel` passes its standard input to a recursive `rm`.
 fn feeds_recursive_rm(exe: &str, args: &[String]) -> bool {
     if !matches!(exe, "xargs" | "parallel") || args.iter().any(|a| a.starts_with(":::")) {
@@ -578,13 +613,16 @@ fn feeds_recursive_rm(exe: &str, args: &[String]) -> bool {
     let Some((program, rest)) = words.split_first() else {
         return false;
     };
-    normalize_exe(program) == "rm"
-        && rest.iter().take_while(|a| *a != "--").any(|arg| {
-            let low = arg.to_ascii_lowercase();
-            (low.starts_with("--r") && "--recursive".starts_with(&low))
-                || (low.starts_with('-') && !low.starts_with("--") && low[1..].contains('r'))
-                || win::is_ps_recurse_flag(&low)
-        })
+    if normalize_exe(program) == "rm" {
+        return rest
+            .iter()
+            .take_while(|a| *a != "--")
+            .any(|a| is_recursive_rm_flag(a));
+    }
+    let values = super::wrapper_options::wrapper_options(exe).1;
+    let placeholder = super::parallel::replace_str(args, values);
+    let placeholder = placeholder.or((exe == "parallel").then_some("{"));
+    placeholder.is_some_and(|p| !p.is_empty() && script_removes(&words, p, 0))
 }
 
 impl Policy {
@@ -655,7 +693,7 @@ impl Policy {
                 && !exe.contains('=')
                 && (!ps || !args.first().is_some_and(|a| is_ps_binary_op(a))))
             || (exe == "rm" && !(ps && preview) && rm_has_unknown_var_target(args))
-            || feeds_recursive_rm(exe, args)
+            || feeds_recursive_rm(exe, redirects::plain(raw_args))
         {
             return Some(Finding::Windows);
         }

@@ -102,7 +102,7 @@ pub(super) fn short_value<'a>(arg: &'a str, takes_value: &str) -> Option<(char, 
 }
 
 /// The starting points of `find`, which precede its expression.
-fn find_roots(args: &[String]) -> &[String] {
+pub(super) fn find_roots(args: &[String]) -> &[String] {
     let mut start = 0;
     while let Some(a) = args.get(start) {
         match a.as_str() {
@@ -513,8 +513,8 @@ pub(super) fn scope_args(exe: &str, args: &[String], cwd: Option<&str>) -> Vec<S
         }
     };
     let place_all = |text: &str| {
-        if text.contains(',') && !text.starts_with(['-', '/', '\\', '$', '~', ',']) {
-            // Scope every element of a PowerShell array operand.
+        if text.contains(',') && !text.starts_with('-') {
+            // Scope every element of a PowerShell array operand. An absolute one stays as it is.
             text.split(',').map(place).collect::<Vec<_>>().join(",")
         } else {
             place(text)

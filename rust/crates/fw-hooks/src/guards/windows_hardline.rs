@@ -342,7 +342,8 @@ pub(super) fn protected_root(arg: &str) -> bool {
     if !root.starts_with(['~', '$', '%', '/']) && !root.contains(":/") {
         return false;
     }
-    let tail = super::normalized_tail(root.split_once(":/").map_or(root, |(_, tail)| tail), true);
+    let on_drive = root.split_once(":/").map(|(_, tail)| tail);
+    let tail = super::normalized_tail(on_drive.unwrap_or(root), true);
     let mut parts: Vec<&str> = tail.split('/').filter(|s| !s.is_empty()).collect();
     while parts
         .last()
@@ -354,22 +355,23 @@ pub(super) fn protected_root(arg: &str) -> bool {
         return true;
     }
     let root = parts.join("/");
-    matches!(
-        root.as_str(),
-        "~" | "$home"
-            | "$env:userprofile"
-            | "%userprofile%"
-            | "%systemroot%"
-            | "$env:systemroot"
-            | "windows"
-            | "programdata"
-            | "$userprofile"
-            | "windows/system32"
-            | "users"
-            | "home"
-            | "program files"
-            | "program files (x86)"
-    )
+    // `/home` is a system directory, but `D:\home` is an ordinary one.
+    (root == "home" && on_drive.is_none())
+        || matches!(
+            root.as_str(),
+            "~" | "$home"
+                | "$env:userprofile"
+                | "%userprofile%"
+                | "%systemroot%"
+                | "$env:systemroot"
+                | "windows"
+                | "programdata"
+                | "$userprofile"
+                | "windows/system32"
+                | "users"
+                | "program files"
+                | "program files (x86)"
+        )
 }
 
 /// Check Windows/PowerShell destructive commands at command position.
