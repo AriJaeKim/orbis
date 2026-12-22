@@ -1,7 +1,10 @@
 //! Bounded POSIX brace expansion (comma lists, quoted items, and char/numeric sequences).
 #![forbid(unsafe_code)]
 
-use super::Failure;
+use super::{
+    command_context::is_interpreter_name, hardline::SHELL_CARRIERS,
+    windows_hardline::normalize_exe, wrappers::peel_wrappers, Failure,
+};
 
 fn is_brace_win_backslash(prefix: &str, next: Option<char>) -> bool {
     if super::lex_words::escapes_syntax(next) {
@@ -207,6 +210,24 @@ fn keeps_braces(word: &str) -> bool {
     outside && word.contains('{')
 }
 
+/// Whether a program in `words` reads the `next` word as command text or source code, which
+/// keeps its own braces when it was quoted: `sh -c '{rm,-rf,x}'`.
+fn carries_text(words: &[String], next: &str) -> bool {
+    let program = peel_wrappers(words).map(|(program, _)| normalize_exe(program));
+    if program.as_deref() == Some("git") {
+        // Only a `-c alias.NAME=!COMMAND` setting runs text.
+        return next.contains("=!");
+    }
+    program.as_deref() == Some(".")
+        || words.iter().filter(|w| *w != ".").any(|w| {
+            let exe = normalize_exe(w);
+            exe == "env" || SHELL_CARRIERS.contains(&exe.as_str()) || is_interpreter_name(&exe)
+        })
+}
+
+/// Brace words of one command that are also read as text of an earlier program.
+const TEXT_READINGS: usize = 4;
+
 /// The readings of a command: with its braces expanded, and as written when a word such as
 /// the script of `sh -c` was quoted and so reaches the command with its braces. `exhausted`
 /// is set when the expansion is too large, and then only the written words are returned.
@@ -214,14 +235,27 @@ pub(super) fn readings(words: Vec<String>, exhausted: &mut bool) -> Vec<Vec<Stri
     if !words.iter().any(|w| w.contains('{')) {
         return vec![words];
     }
-    match expand(&words) {
-        Ok(expanded) if words.iter().any(|w| keeps_braces(w)) => vec![expanded, words],
-        Ok(expanded) => vec![expanded],
-        Err(_) => {
-            *exhausted = true;
-            vec![words]
+    let Ok(expanded) = expand(&words) else {
+        *exhausted = true;
+        return vec![words];
+    };
+    let mut all = vec![expanded];
+    if words.iter().any(|w| keeps_braces(w)) {
+        all.push(words.clone());
+    }
+    let braced = words.iter().enumerate().filter(|(_, w)| w.contains('{'));
+    for (at, word) in braced.take(TEXT_READINGS) {
+        // `{sh,-c} 'script'` names the program itself with braces.
+        if let Ok(mut reading) = expand(&words[..at]) {
+            if carries_text(&reading, word) {
+                reading.extend_from_slice(&words[at..]);
+                if !all.contains(&reading) {
+                    all.push(reading);
+                }
+            }
         }
     }
+    all
 }
 
 pub(super) fn expand(words: &[String]) -> Result<Vec<String>, Failure> {

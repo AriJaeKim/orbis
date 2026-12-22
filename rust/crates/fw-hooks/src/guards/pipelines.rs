@@ -301,8 +301,7 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
     let mut data: Option<Rc<str>> = None;
     let mut objects = ObjectPipe::default();
     let mut group_depth = 0usize;
-    // The current directory is a protected root.
-    let mut at_root = false;
+    let mut dirs = super::directories::Tracker::default();
     let whatif_real = super::whatif::whatif_preview_is_real(text, ps);
     // Open parentheses since a shell took `<(...)` as its script.
     let mut process_sink = None::<i64>;
@@ -438,11 +437,8 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
                 objects.opaque = true;
                 data = None;
             }
-            if super::directories::is_change(&exe) {
-                at_root = win::ps_target_operands(operands)
-                    .iter()
-                    .any(|a| win::protected_root(a));
-            }
+            dirs.follow(&exe, operands);
+            let at_root = dirs.dir().is_some_and(win::protected_root);
             objects.protected |= produces_protected_root(&exe, p, operands, at_root);
             objects.recursive |= matches!(exe.as_str(), "get-childitem" | "gci" | "ls" | "dir")
                 && args.iter().any(|a| win::is_ps_recurse_flag(a));

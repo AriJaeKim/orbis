@@ -3,7 +3,7 @@
 use super::{
     ask, deobfuscate, envelope, guarded, Checked, Config,
     Failure::{Invalid, ParserBudgetExceeded},
-    ALLOW, COMMANDS,
+    ALLOW, COMMANDS, PREVIEW_POWERSHELL_TOOL,
 };
 use regex::Regex;
 use serde_json::Value;
@@ -164,6 +164,7 @@ pub(super) fn evaluate(
     cwd: Option<&str>,
 ) -> Checked<String> {
     let shell = matches!(tool, "Bash" | "PowerShell" | "Monitor");
+    let powershell = matches!(tool, "PowerShell" | PREVIEW_POWERSHELL_TOOL);
     let rules = cfg.opts["rules"].as_array().ok_or(Invalid)?;
     let applicable = |rule: &Value| {
         guarded(rule, tool)
@@ -175,7 +176,7 @@ pub(super) fn evaluate(
     }
     let cmd = input["command"].as_str().ok_or(Invalid)?;
     let finding = if shell {
-        super::shell::inspect(cmd, cwd, tool == "PowerShell")
+        super::shell::inspect(cmd, cwd, powershell)
     } else {
         None
     };
@@ -198,7 +199,7 @@ pub(super) fn evaluate(
     let deobf_variants = if finding == Some(super::shell::Finding::ParserBudgetExceeded) {
         Vec::new()
     } else {
-        match deobfuscate::deobfuscated_variants(cmd, tool == "PowerShell") {
+        match deobfuscate::deobfuscated_variants(cmd, powershell) {
             Ok(v) => v,
             Err(ParserBudgetExceeded) => {
                 deobf_budget_exceeded = true;

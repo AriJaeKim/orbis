@@ -79,6 +79,7 @@ pub(super) fn is_ps_non_path_value_flag(arg: &str) -> bool {
                 "include",
                 "filter",
                 "stream",
+                "stackname",
                 "credential",
                 "erroraction",
                 "warningaction",
@@ -104,7 +105,7 @@ pub(super) fn is_cmd_delete(exe: &str) -> bool {
     matches!(exe, "rd" | "rmdir" | "del" | "erase")
 }
 
-/// Separate cmd switches from the drive or UNC path written against them, so that
+/// Separate cmd switches from the drive, UNC, rooted, or `%VARIABLE%` path written against them, so that
 /// `/s/q"C:\"` reads as `/s /q C:\`.
 pub(super) fn split_cmd_switches(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
@@ -120,7 +121,9 @@ pub(super) fn split_cmd_switches(args: &[String]) -> Vec<String> {
         }
         let path = rest.trim_start_matches(['\'', '"']);
         let b = path.as_bytes();
-        let is_path = path.starts_with("\\\\")
+        // A leading `\` is a UNC path or the root of the current drive.
+        let is_path = path.starts_with('\\')
+            || (path.starts_with('%') && path[1..].contains('%'))
             || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
         if !switches.is_empty() && is_path {
             out.append(&mut switches);

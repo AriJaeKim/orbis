@@ -42,6 +42,8 @@ const WRAPPERS: &[&str] = &[
     "linux32",
     "linux64",
     "firejail",
+    "caffeinate",
+    "arch",
 ];
 
 /// Architecture names that `setarch` accepts before its options.
@@ -445,6 +447,15 @@ pub(super) fn wrapper_options(exe: &str) -> Options {
                 "--whole-seconds",
             ],
             &[],
+        ),
+        // macOS launchers.
+        "caffeinate" => (&["-d", "-i", "-m", "-s", "-u"], &["-t", "-w"]),
+        "arch" => (
+            &[
+                "-32", "-64", "-c", "-h", "-arm64", "-arm64e", "-i386", "-ppc", "-ppc64",
+                "-x86_64", "-x86_64h",
+            ],
+            &["-arch", "-d", "-e"],
         ),
         _ => (&[], &[]),
     }

@@ -441,4 +441,46 @@ mod desktop_settings_tests {
         bad_shell["examples"][0]["shell"] = json!("fish");
         send(&dir, "POST", PREVIEW, bad_shell, 400);
     }
+
+    #[test]
+    fn guard_preview_reads_custom_rules_in_the_dialect_of_the_example() {
+        let dir = TempDir::new("desktop-preview-dialect");
+        let example = |id: &str, tool: &str, shell: Option<&str>, command: &str| {
+            let mut value = json!({"id": id, "label": id, "tool": tool, "command": command});
+            if let Some(shell) = shell {
+                value["shell"] = json!(shell);
+            }
+            value
+        };
+        // PowerShell ends the first string at `\"`. Bash reads an escaped quote there, so the
+        // text after it is still quoted.
+        let command = r#"cd "C:\work\"; "deploy" prod"#;
+        let req = json!({
+            "matcherType": "command_regex",
+            "currentPolicy": [],
+            "draftRule": {
+                "id": "deploy-prod",
+                "action": "block",
+                "pattern": r";\s*deploy\s+prod$",
+                "tool": "any",
+                "matchType": "command_regex",
+                "title": "Dialect",
+                "failClosed": true
+            },
+            "examples": [
+                example("powershell", "powershell", None, command),
+                example("shell-powershell", "bash", Some("powershell"), command),
+                example("bash", "bash", None, command),
+                example("shell-bash", "powershell", Some("bash"), command),
+            ]
+        });
+        let reply = send(&dir, "POST", PREVIEW, req, 200);
+        let rows = reply["results"].as_array().unwrap();
+        let blocked: Vec<_> = rows
+            .iter()
+            .filter(|row| row["draftRuleId"] == "deploy-prod")
+            .map(|row| row["exampleId"].as_str().unwrap())
+            .collect();
+        assert_eq!(blocked, ["powershell", "shell-powershell"], "{rows:#?}");
+    }
 }
