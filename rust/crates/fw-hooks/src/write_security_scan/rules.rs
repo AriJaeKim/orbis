@@ -104,7 +104,8 @@ impl Rule {
                 | When::LineLacks(p)
                 | When::MatchLacks(p) => Some(regex(p)?),
             };
-            let end_of_line = |from: usize| text[from..].find('\n').map_or(text.len(), |i| from + i);
+            let end_of_line =
+                |from: usize| text[from..].find('\n').map_or(text.len(), |i| from + i);
             // Bounds of the current line, moved forward so the whole text is read once.
             let (mut line, mut line_start, mut line_end) = (1, 0, end_of_line(0));
             for hit in pattern.find_iter(text) {
@@ -138,7 +139,8 @@ impl Rule {
 
 const PICKLE: &str = "Loading pickled data runs code from it. Use JSON or a schema-checked format for data you do not control.";
 const YAML: &str = "This YAML loader can run Python code. Use yaml.safe_load().";
-const HTML: &str = "Writing HTML can run injected scripts. Use textContent, or clean the value with DOMPurify.";
+const HTML: &str =
+    "Writing HTML can run injected scripts. Use textContent, or clean the value with DOMPurify.";
 
 pub const RULE_COUNT: usize = 24;
 
@@ -149,7 +151,15 @@ pub const RULES: [Rule; RULE_COUNT] = [
         advice: "An outsider can control this value. Pass it through env and quote the variable in the script.",
         files: Files::Workflows,
         checks: &[Check(
-            r"\$\{\{[^}\n]*github\.(?:head_ref\b|event\.(?:(?:issue|discussion)\.(?:title|body)|pull_request\.(?:title|body|head\.(?:ref|label|repo\.default_branch))|(?:comment|review|review_comment)\.body|pages\b[^}\n]*page_name|commits\b[^}\n]*(?:message|author\.(?:email|name))|head_commit\.(?:message|author\.(?:email|name))|client_payload\b))",
+            concat!(
+                r"\$\{\{[^}\n]*github\.(?:head_ref\b|event\.",
+                r"(?:(?:issue|discussion)\.(?:title|body)|pull_request\.(?:title|body|head\.(?:ref|label|repo\.default_branch))|",
+                r"(?:comment|review|review_comment)\.body|",
+                r"pages\b[^}\n]*page_name|",
+                r"commits\b[^}\n]*(?:message|author\.(?:email|name))|",
+                r"head_commit\.(?:message|author\.(?:email|name))|",
+                r"client_payload\b))",
+            ),
             // An uppercase key is an environment variable, which is the safe way to pass it.
             When::LineLacks(r"^\s*(?:-\s+)?[A-Z_][A-Z0-9_]*\s*:"),
         )],

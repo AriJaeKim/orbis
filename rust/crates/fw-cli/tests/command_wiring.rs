@@ -365,7 +365,9 @@ mod hook_modes {
                 got.sort_unstable();
                 want_sorted.sort_unstable();
                 assert_eq!(got, want_sorted, "{client} {module}");
-                let guard = module.starts_with("guard_") || module.ends_with("_guard");
+                let guard = module.starts_with("guard_")
+                    || module.ends_with("_guard")
+                    || module == "write_security_scan";
                 let target = if guard {
                     skill.join(GUARD_CONFIG)
                 } else {
