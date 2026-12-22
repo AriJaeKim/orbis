@@ -151,7 +151,7 @@ Interactive Codex turns send queued text through `turn/steer`. Only a matching t
 
 Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. Pro rules can be saved and reloaded, but dispatch ignores those rows.
 
-**Never hold (Live & Wired).** Select Never hold per provider in pacing settings (`never_hold` via `POST /v1/providers/pacing-mode` or `provider_pacing` in `POST /v1/toggles`). Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. Both skip meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. Select Auto to return to automatic pacing.
+**Never hold (Live & Wired).** Select Never hold per provider in pacing settings (`never_hold` via `POST /v1/providers/pacing-mode` or `provider_pacing` in `POST /v1/toggles`). Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. Never hold (auto) (`never_hold_auto`) runs one worker over pace or near a host limit, several during burn or under pace. All skip meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. Select Auto to return to automatic pacing.
 
 **Shared skills (Live & Wired).** Fleet > Skills manages sharing via /v1/skills. Claude skips skills with ML markers in any staged file.
 
@@ -193,7 +193,7 @@ Source · [http/delegate_guards](../rust/crates/fw-daemon/src/http/delegate_guar
 
 **Token Efficiency (Live & Wired).** In Settings under Safety & Hooks, [Token Efficiency](../web/assets/token_efficiency.js) previews and applies editable Claude and Codex limits. Gemini and rtk are inspection only. [fleet-watch token-efficiency](../rust/crates/fw-cli/src/token_efficiency.rs) uses the same daemon routes. Run `apply --dry-run --provider codex` to preview defaults. Rollback requires one provider and restores the entire selected file from `~/.fleet-watch/backups/token-efficiency/`, or undoes creation of an unchanged file. Each restore saves the previous state. Orbis keeps the latest 20 backups per provider and destination. Claude launches default to `MAX_MCP_OUTPUT_TOKENS=12000` unless overridden.
 
-Provider pacing modes accepted by Desktop and the daemon write route · `auto`, `normal`, `catch_up`, `slow`, `burn`, `hold`, `never_hold`, `never_hold_slow`
+Provider pacing modes accepted by Desktop and the daemon write route · `auto`, `normal`, `catch_up`, `slow`, `burn`, `hold`, `never_hold`, `never_hold_slow`, `never_hold_auto`
 
 Source · [http/rw_options](../rust/crates/fw-daemon/src/http/rw_options.rs), [meters](../rust/crates/fw-daemon/src/meters.rs), [token_economics](../rust/crates/fw-daemon/src/token_economics.rs), [balance_input](../rust/crates/fw-daemon/src/balance_input.rs), [colab_pacing](../rust/crates/fw-daemon/src/colab_pacing.rs)
 

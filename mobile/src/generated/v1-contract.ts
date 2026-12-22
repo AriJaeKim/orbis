@@ -248,6 +248,7 @@ export type SafetyGuardrailsPatch = {
   signed_junit_merge_receipts?: boolean;
 };
 export type SlotRefill = {
+  burn_min_streams?: number | null;
   enabled: boolean;
   max_active_streams?: number | null;
   max_ram_pct?: number | null;

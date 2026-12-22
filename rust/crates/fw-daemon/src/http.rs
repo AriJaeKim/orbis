@@ -6565,7 +6565,8 @@ mod tests {
             assert_eq!(saved["provider_pacing_modes"]["gemini"], expected);
             assert_eq!(ToggleStore::new(&daemon).load().unwrap().provider_pacing["gemini"].mode.as_deref(), Some(expected));
         }
-        for mode in ["auto", "catch_up", "slow", "burn", "hold", "never_hold", "never_hold_slow", "normal"] {
+        let modes = fw_contract::settings::ProviderPacingMode::ALL.map(|mode| mode.as_str());
+        for mode in modes.into_iter().filter(|mode| *mode != "normal").chain(["normal"]) {
             if mode == "normal" {
                 let payload = r#"{"provider_pacing":{"anthropic":{"mode":"never_hold","max_streams":1},"claude":{"mode":"never_hold_slow"}}}"#;
                 let req = format!("POST /v1/toggles HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\nContent-Length: {}\r\n\r\n{payload}", payload.len());

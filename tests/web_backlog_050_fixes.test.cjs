@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { ORBIS_PACING_MODES } = require("./pacing_modes_fixture.cjs");
 
 const ROOT = path.join(__dirname, "..");
 const html = fs.readFileSync(path.join(ROOT, "web", "index.html"), "utf8").replace(/\r\n/g, "\n");
@@ -26,7 +27,7 @@ function runBuildLiveProviders(data, nowMs) {
     constructor(...args) { super(...(args.length ? args : [nowMs])); }
     static now() { return nowMs; }
   };
-  const win = { __fwColabControlsInit: true, __fwColabPacingFetching: true, __fwColabPacingCache: null };
+  const win = { ORBIS_PACING_MODES, __fwColabControlsInit: true, __fwColabPacingFetching: true, __fwColabPacingCache: null };
   const ctx = vm.createContext({
     window: win,
     state: { providers: [] },

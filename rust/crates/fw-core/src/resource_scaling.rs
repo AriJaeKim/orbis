@@ -33,6 +33,8 @@ pub const CPU_HEADROOM_STEP_PCT: f64 = 15.0;
 pub const MAX_DYNAMIC_SCALE_MULTIPLIER: usize = 3;
 /// Absolute upper bound on dynamic bonus slots added above `base_slots`.
 pub const MAX_DYNAMIC_BONUS_SLOTS: usize = 8;
+/// Headroom may raise a heavy-job base to this many jobs. A higher base is kept as is.
+pub const MAX_SCALED_HEAVY_JOBS: usize = 16;
 
 /// Input parameters for deterministic resource-aware slot scaling.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -94,6 +96,12 @@ pub fn valid_utilization_pct(pct: f64) -> bool {
 #[must_use]
 pub fn valid_gate_pct(pct: f64) -> bool {
     pct.is_finite() && pct > 0.0 && pct <= FULL_UTILIZATION_PCT
+}
+
+/// Returns `true` when a known reading is within the step-down margin of its gate, or past it.
+#[must_use]
+pub fn in_step_down_band(pct: Option<f64>, gate_pct: f64, margin_pct: f64) -> bool {
+    pct.is_some_and(|pct| pct.is_finite() && gate_pct - pct < margin_pct)
 }
 
 /// Combine two optional hard caps by taking the stricter (minimum) bound.

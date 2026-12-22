@@ -3923,6 +3923,7 @@
         "type": "object"
       },
       "ProviderPacingMode": {
+        "description": "The one list of pacing modes. Rust, web, desktop and mobile derive theirs from it.",
         "enum": [
           "auto",
           "normal",
@@ -3931,9 +3932,57 @@
           "burn",
           "hold",
           "never_hold",
-          "never_hold_slow"
+          "never_hold_slow",
+          "never_hold_auto"
         ],
-        "type": "string"
+        "type": "string",
+        "x-orbis-modes": [
+          {
+            "hint": "Let the daemon choose the pace.",
+            "label": "Auto",
+            "wire": "auto"
+          },
+          {
+            "hint": "Follow even pace for the week.",
+            "label": "Normal",
+            "wire": "normal"
+          },
+          {
+            "hint": "Spend faster until usage is back on pace.",
+            "label": "Catch-up",
+            "wire": "catch_up"
+          },
+          {
+            "hint": "Reduce spending to conserve quota.",
+            "label": "Slow",
+            "wire": "slow"
+          },
+          {
+            "hint": "Ignore over-pace holds under the hard cap.",
+            "label": "Burn",
+            "wire": "burn"
+          },
+          {
+            "hint": "Hold new work on this provider.",
+            "label": "Hold",
+            "wire": "hold"
+          },
+          {
+            "hint": "Skip pacing delays. Explicit holds and hard limits still apply.",
+            "label": "Never hold",
+            "wire": "never_hold"
+          },
+          {
+            "hint": "Skip pacing delays. Start one worker when the host is idle. Hard limits still apply.",
+            "label": "Never hold (slow)",
+            "wire": "never_hold_slow"
+          },
+          {
+            "hint": "Ignores pacing holds. Runs one worker when the host is idle and over pace, several when under.",
+            "label": "Never hold (auto)",
+            "wire": "never_hold_auto"
+          }
+        ]
       },
       "ProviderPacingRequest": {
         "additionalProperties": false,
@@ -5215,6 +5264,15 @@
       "SlotRefill": {
         "additionalProperties": false,
         "properties": {
+          "burn_min_streams": {
+            "description": "Streams for a burn-mode provider. Omitted when config.json or the default decides.",
+            "format": "uint32",
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "enabled": {
             "type": "boolean"
           },

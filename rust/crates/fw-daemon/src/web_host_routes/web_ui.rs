@@ -711,7 +711,7 @@ mod embedded_tests {
         assert!(cached.body.is_empty());
         assert_eq!(cfg.index_cache_stats(), (1, 1));
 
-        for name in ["peer_nodes.js", "generated/v1-routes.js", "styles/projects-overhaul.css"] {
+        for name in ["peer_nodes.js", "generated/pacing-modes.js", "generated/v1-routes.js", "styles/projects-overhaul.css"] {
             let asset = respond_web_ui_asset(name, None, Some(&cfg), None, None);
             assert_eq!(asset.status, 200, "{name}");
             assert!(!asset.body.is_empty());

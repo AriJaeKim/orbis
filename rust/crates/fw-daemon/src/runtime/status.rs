@@ -108,7 +108,7 @@ pub(crate) fn clear_cloud_aliases(modes: &mut serde_json::Map<String, Value>, ke
 
 #[test]
 fn pacing_toggle_supersedes_stale_holds() {
-    for mode in ["normal", "never_hold", "never_hold_slow", "hold"] {
+    for mode in fw_contract::settings::ProviderPacingMode::ALL.map(|mode| mode.as_str()) {
         let mut status = json!({"provider_pacing_modes":{"gemini":"hold","antigravity":"hold"}});
         let config = json!({"provider_pacing_modes":{"gemini":"hold","codex":"slow"}});
         let mut state = crate::toggles::ToggleState::default();

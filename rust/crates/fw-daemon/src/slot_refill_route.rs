@@ -19,12 +19,14 @@ pub(super) struct Routes<'a> {
     policy: Option<AutoPolicy>,
     toggles: &'a ToggleState,
     status: &'a Value,
-    providers: &'a Value,
+    pub providers: &'a Value,
     pub sample_heavy: fn() -> Option<usize>,
     pub rows_left: usize,
     sessions: Option<&'a SessionService>,
     pub checks: crate::worktrees::RefillChecks,
     pub selected: BTreeMap<String, Selection>,
+    /// Queued work goes to a burn provider, including work skipped because the pool is full.
+    pub burn_queued: bool,
 }
 
 impl<'a> Routes<'a> {
@@ -61,6 +63,7 @@ impl<'a> Routes<'a> {
             sessions,
             checks: Default::default(),
             selected: BTreeMap::new(),
+            burn_queued: false,
         }
     }
 

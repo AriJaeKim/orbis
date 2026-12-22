@@ -1,7 +1,7 @@
 """Generate the Orbis feature catalog from public source declarations."""
 from collections import defaultdict
 from pathlib import Path
-import re, sys
+import json, re, sys
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import catalog_notes, catalog_wiring, feature_reality, generate_architecture_map as atlas
@@ -96,10 +96,10 @@ def declarations():
     kinds = harness.split("pub enum HarnessKind {", 1)[1].split("}", 1)[0]
     packs = atlas.production(DAEMON / "packs.rs").split("const STARTERS:", 1)[1].split("];", 1)[0]
     pacing = atlas.production(DAEMON / "toggles/providers.rs")
-    choices = re.search(r'fn validate_pacing_mode\b[^\{]*\{\s*matches!\(\s*mode,([^)]*)\)', pacing)[1]
-    modes = re.findall(r'"([a-z_]+)"', choices)
-    desktop = re.search(r'const PACING_MODES: PacingMode\[\] = \[([^\]]+)\]', atlas.read(DESKTOP / "registry.ts"))[1]
-    if set(modes) != set(re.findall(r'"([a-z_]+)"', desktop)):
+    modes = json.loads(atlas.read(ROOT / "docs/openapi.v1.json"))["components"]["schemas"]["ProviderPacingMode"]["enum"]
+    daemon = re.search(r'fn validate_pacing_mode\b[^{]*\{([^}]*)', pacing)[1]
+    desktop = re.search(r'const PACING_MODES: PacingMode\[\] = ([^;]+);', atlas.read(DESKTOP / "registry.ts"))[1]
+    if "ProviderPacingMode" not in daemon or "PACING_MODE_CATALOG" not in desktop:
         raise ValueError("Desktop pacing choices differ from the daemon write route")
     return {
         "Built-in harness adapters": re.findall(r"(?m)^\s*(\w+),", kinds),
@@ -256,8 +256,8 @@ def evidence(settings, tools):
         "Pro rules can be saved and reloaded, but dispatch ignores those rows.",
         "**Never hold (Live & Wired).** Select Never hold per provider in pacing settings "
         "(`never_hold` via `POST /v1/providers/pacing-mode` or `provider_pacing` in `POST /v1/toggles`). "
-        "Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. "
-        "Both skip meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. "
+        "Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. Never hold (auto) (`never_hold_auto`) "
+        "runs one worker over pace or near a host limit, several during burn or under pace. All skip meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. "
         "Select Auto to return to automatic pacing.",
         "**Shared skills (Live & Wired).** Fleet > Skills manages sharing via /v1/skills. Claude skips skills with ML markers in any staged file.",
         "**Model discovery (Live & Wired).** Web and Desktop use the provider catalog. "

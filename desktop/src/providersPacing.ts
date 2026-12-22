@@ -2,6 +2,7 @@
 
 import { api } from "./api";
 import type { LoadState } from "./App";
+import { PACING_MODE_CATALOG } from "./generated/pacing-modes";
 import { BURN_LABEL, UNKNOWN, pct, saveErrorText } from "./format";
 import { PACING_MODES } from "./registry";
 import type {
@@ -27,27 +28,12 @@ export const UNKNOWN_PROVIDER: ShellError = {
   message: "That provider is not in the provider registry.",
 };
 
-export const PACING_LABEL: Record<PacingMode, string> = {
-  auto: "Auto",
-  slow: "Slow",
-  normal: "Normal",
-  catch_up: "Catch-up",
-  burn: "Burn",
-  hold: "Hold",
-  never_hold: "Never hold",
-  never_hold_slow: "Never hold (slow)",
-};
+const pacingText = (field: "label" | "hint") =>
+  Object.fromEntries(PACING_MODE_CATALOG.map((mode) => [mode.wire, mode[field]])) as Record<PacingMode, string>;
 
-export const PACING_HINT: Record<PacingMode, string> = {
-  auto: "Let the daemon choose the pace.",
-  slow: "Reduce spending to conserve quota.",
-  normal: "Follow even pace for the week.",
-  catch_up: "Spend faster until usage is back on pace.",
-  burn: "Ignore over-pace holds under the hard cap.",
-  hold: "Hold new work on this provider.",
-  never_hold_slow: "Skip pacing delays. Start one worker when the host is idle. Hard limits still apply.",
-  never_hold: "Skip pacing delays. Explicit holds and hard limits still apply.",
-};
+export const PACING_LABEL = pacingText("label");
+
+export const PACING_HINT = pacingText("hint");
 
 export const REGISTRY_AUTH_LABEL: Record<RegistryAuthMode, string> = {
   subscription: "Subscription",

@@ -199,7 +199,7 @@ export type ProviderAuthResponse = {
   providers: Record<string, ProviderAuth>;
   schema_version: number;
 };
-export type ProviderPacingMode = "auto" | "normal" | "catch_up" | "slow" | "burn" | "hold" | "never_hold" | "never_hold_slow";
+export type ProviderPacingMode = "auto" | "normal" | "catch_up" | "slow" | "burn" | "hold" | "never_hold" | "never_hold_slow" | "never_hold_auto";
 export type ProviderPacingRequest = {
   mode: ProviderPacingMode;
   provider_id: string;

@@ -1,3 +1,5 @@
+import { PACING_MODE_CATALOG, type PacingMode } from "../../generated/pacing-modes";
+
 export const MAX_PARALLEL_STREAMS = 64;
 
 export const providerNames = {
@@ -11,19 +13,12 @@ export const providerNames = {
 export type ProviderId = keyof typeof providerNames;
 export const providerIds = Object.keys(providerNames) as ProviderId[];
 
-export const paceModes = {
-  auto: "Auto",
-  normal: "Normal",
-  slow: "Slow",
-  burn: "Burn",
-  hold: "Hold",
-  never_hold: "Never hold",
-  never_hold_slow: "Never hold (slow)",
-  catch_up: "Catch up",
-} as const;
+export const paceModes = Object.fromEntries(
+  PACING_MODE_CATALOG.map((mode) => [mode.wire, mode.label]),
+) as Record<PacingMode, string>;
 
 export interface ProviderPacing {
-  mode: keyof typeof paceModes;
+  mode: PacingMode;
   reserve5hPct: number;
   hardCapPct: number;
   maxParallelStreams: number | null;

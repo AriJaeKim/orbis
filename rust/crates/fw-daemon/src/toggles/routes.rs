@@ -45,7 +45,13 @@ pub(super) fn parse_toggle_patch(body: &[u8]) -> Result<TogglePatch, Response> {
         return Err(error(400, "invalid_request"));
     }
     // Stored values tolerate future fields. Reject typos on the wire before deserializing.
-    let refill = ["enabled", "min_active_streams", "max_active_streams", "max_ram_pct"];
+    let refill = [
+        "enabled",
+        "min_active_streams",
+        "max_active_streams",
+        "burn_min_streams",
+        "max_ram_pct",
+    ];
     let quote = [
         "provider", "model", "next_turn_probability", "refresh_output_tokens",
         "input_usd_per_token", "cache_read_usd_per_token", "output_usd_per_token",

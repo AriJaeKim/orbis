@@ -1,24 +1,27 @@
+import pacingFixture from "./pacing_modes_fixture.cjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 
 const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+const { ORBIS_PACING_MODES } = pacingFixture;
+const MODES = Array.from(ORBIS_PACING_MODES, (m) => m.wire);
 const start = html.indexOf("const PACING_TO_DAEMON");
 const end = html.indexOf("function initProviders() {", start);
 assert.ok(start > 0 && end > start, "pacing block present");
 const block = html.slice(start, end);
 
 function card(id, mode) {
-  const btns = ["auto", "catch_up", "burn", "hold", "never_hold", "never_hold_slow"].map((v) => {
+  const btns = MODES.filter((m) => m !== "normal").map((v) => {
     const cls = new Set(mode === v ? ["is-active"] : []);
     const attrs = { "aria-checked": String(mode === v) };
     return { dataset: { value: v }, classList: { toggle: (c, on) => (on ? cls.add(c) : cls.delete(c)), has: (c) => cls.has(c) }, setAttribute: (k, val) => { attrs[k] = val; }, attrs, cls };
   });
-  const flag = { textContent: "" };
+  const flag = { textContent: "" }, unknown = { textContent: "" };
   const node = {
-    dataset: { prov: id }, btns, flag,
-    querySelector: (q) => (q === "[data-fwx-saved]" ? flag : null),
+    dataset: { prov: id }, btns, flag, unknown,
+    querySelector: (q) => (q === "[data-fwx-saved]" ? flag : q === "[data-fwx-unknown-pacing]" ? unknown : null),
     querySelectorAll: () => btns,
   };
   return node;
@@ -30,7 +33,7 @@ function harness({ demo = false, fetchImpl, stored = {} }) {
   const adv = JSON.parse(JSON.stringify(stored));
   const cards = { anthropic: card("anthropic", "auto"), codex: card("codex", "auto") };
   const ctx = {
-    FWX_DEMO: demo, adv, KEYS: { adv: "adv" }, store: { set: (k, v) => { writes.push(JSON.parse(JSON.stringify(v))); return true; } },
+    window: { ORBIS_PACING_MODES }, FWX_DEMO: demo, adv, KEYS: { adv: "adv" }, store: { set: (k, v) => { writes.push(JSON.parse(JSON.stringify(v))); return true; } },
     PROVIDERS: [{ id: "anthropic" }, { id: "codex" }], clock: () => "12:00",
     provAdv: (id) => Object.assign({ pacing: "auto" }, adv[id] || {}),
     $: () => ({ querySelector: (q) => cards[/data-prov="(\w+)"/.exec(q)[1]] }),
@@ -55,7 +58,7 @@ test("a rejected pacing write is not cached locally, reverts the selector and sh
   assert.doesNotMatch(c.flag.textContent, /saved on/i);
 });
 
-for (const mode of ["never_hold", "never_hold_slow"]) test(`${mode} persists for one provider, survives hydration and can be cleared`, async () => {
+for (const mode of MODES.filter((m) => m !== "auto" && m !== "normal")) test(`${mode} persists for one provider, survives hydration and can be cleared`, async () => {
   let saved;
   const h = harness({ fetchImpl: async (url, init) => {
     if (init.method === "POST") {
@@ -73,6 +76,58 @@ for (const mode of ["never_hold", "never_hold_slow"]) test(`${mode} persists for
   assert.equal(saved.mode, "normal");
   await h.ctx.hydratePacing();
   assert.deepEqual(active(h.cards.anthropic), ["auto"]);
+});
+
+test("a mode this page does not know shows its raw name instead of Auto", async () => {
+  const h = harness({ fetchImpl: async () => resp(200, { status: { provider_pacing_modes: { anthropic: "future_mode" } } }) });
+  await h.ctx.hydratePacing();
+  assert.deepEqual(active(h.cards.anthropic), []);
+  assert.equal(h.cards.anthropic.unknown.textContent, "Saved mode: future_mode");
+  assert.equal(h.cards.codex.unknown.textContent, "");
+});
+
+test("every pacing surface lists the generated modes and keeps no list of its own", () => {
+  assert.ok(MODES.includes("never_hold_auto"));
+  assert.doesNotMatch(html, /never_hold/, "modes come only from generated/pacing-modes.js");
+  assert.doesNotMatch(html, /Never hold/);
+  const load = html.indexOf('src="assets/generated/pacing-modes.js"');
+  assert.ok(load > 0 && load < html.indexOf("window.ORBIS_PACING_MODES"), "the list loads before its first reader");
+  const line = (text) => { const at = html.indexOf(text); assert.ok(at > 0, text); return html.slice(at, html.indexOf("\n", at)); };
+  const run = (source, name) => vm.runInNewContext(source + ";" + name, { window: { ORBIS_PACING_MODES } });
+  const others = MODES.filter((m) => m !== "normal");
+  const label = Object.fromEntries(Array.from(ORBIS_PACING_MODES, (m) => [m.wire, m.label]));
+  assert.deepEqual([...run(line("const PACE_MODES ="), "PACE_MODES")], others.map((m) => label[m]));
+  assert.deepEqual(Array.from(run(line("const PACING = "), "PACING"), (m) => m.wire), others);
+  assert.deepEqual({ ...run(line("const paceOverrideLabel ="), "paceOverrideLabel") }, label);
+  const tour = run("const CFG = {" + line("pacingModes: window.") + "}", "CFG").pacingModes;
+  assert.deepEqual(Array.from(tour, (m) => m[0]), MODES);
+  assert.ok(Array.from(tour).every(([wire, text]) => text.startsWith(label[wire])));
+  assert.deepEqual(Array.from(run(line("var PACING_MODES ="), "PACING_MODES"), (m) => [...m]), MODES.map((m) => [m, label[m]]));
+});
+
+test("the overview keeps old saved names, sends the wire mode and posts auto as auto", () => {
+  const names = html.slice(html.indexOf("const PACE_MODES ="), html.indexOf("const BUILTIN_COMPOSER_PROVIDERS"));
+  const ctx = vm.createContext({ window: { ORBIS_PACING_MODES } });
+  vm.runInContext(names + ";this.paceName = paceName;", ctx);
+  assert.deepEqual(["Catch Up", "Catch-Up", "Step Down", "Never hold (auto)", undefined].map(ctx.paceName),
+    ["Catch-up", "Catch-up", "Slow", "Never hold (auto)", "Auto"]);
+  const at = html.indexOf("const apiMode =");
+  const send = html.slice(at, html.indexOf("\n", at));
+  for (const { wire, label } of ORBIS_PACING_MODES)
+    assert.equal(vm.runInNewContext(send + "apiMode", { window: { ORBIS_PACING_MODES }, nextPace: label }), wire);
+});
+
+test("the refill line shows burn streams and says unknown instead of zero", () => {
+  const from = html.indexOf('const refillStatus = document.getElementById("fwxRefillStatus")');
+  const block = html.slice(from, html.indexOf("// Apply explicit persisted provider_pacing overrides", from));
+  const show = (summary) => {
+    const el = { textContent: "" };
+    vm.runInNewContext(block, { document: { getElementById: () => el }, Number, data: { slot_refill: { summary: { enabled: true, ...summary } } } });
+    return el.textContent;
+  };
+  assert.match(show({ burn_active: true, effective_slots: 3, burn_mode_floor: 2 }), / \| burn: 3 parallel \(floor 2\)$/);
+  assert.match(show({ burn_active: true, effective_slots: null, burn_mode_floor: 2 }), /burn: unknown parallel \(floor 2\)$/);
+  for (const burn_active of [false, null, undefined]) assert.doesNotMatch(show({ burn_active, burn_mode_floor: 2 }), /burn/);
 });
 
 test("a 2xx write is cached and reported as saved", async () => {
@@ -274,6 +329,7 @@ test("provider stream max aligns with desktop MAX_PARALLEL_STREAMS and preserves
       },
     }),
     window: {
+      ORBIS_PACING_MODES,
       fwUxW2: {
         serverToggles: async () => ({
           provider_granularity: {
@@ -305,6 +361,7 @@ test("provider stream max aligns with desktop MAX_PARALLEL_STREAMS and preserves
   const pEnd = html.indexOf("function mountProviderPacing(", pStart);
   assert.ok(pStart > 0 && pEnd > pStart, "pacing coercion block present");
   const pCtx = {
+    window: { ORBIS_PACING_MODES },
     isObj: (v) => !!v && typeof v === "object" && !Array.isArray(v),
     Number,
     Math,
@@ -313,9 +370,8 @@ test("provider stream max aligns with desktop MAX_PARALLEL_STREAMS and preserves
   vm.createContext(pCtx);
   vm.runInContext(html.slice(pStart, pEnd) + "\nthis.coercePacing = coercePacing; this.validatePacing = validatePacing; this.MAX_PARALLEL_STREAMS = MAX_PARALLEL_STREAMS;", pCtx);
   assert.equal(pCtx.MAX_PARALLEL_STREAMS, desktopMax);
-  assert.equal(pCtx.coercePacing({ mode: "never_hold" }).mode, "never_hold");
-  assert.equal(pCtx.coercePacing({ mode: "never_hold_slow" }).mode, "never_hold_slow");
-  assert.equal(pCtx.coercePacing({ mode: "neverhold" }).mode, "auto");
+  for (const mode of [...MODES, "future_mode"]) assert.equal(pCtx.coercePacing({ mode }).mode, mode);
+  assert.equal(pCtx.coercePacing({}).mode, "auto");
   assert.equal(pCtx.coercePacing({ max_streams: desktopMax + 32 }).max_streams, desktopMax + 32);
   assert.ok(pCtx.validatePacing({ reserve_5h_pct: 90, hard_cap_pct: 99, max_streams: desktopMax + 1 }).length > 0);
   assert.equal(pCtx.validatePacing({ reserve_5h_pct: 90, hard_cap_pct: 99, max_streams: desktopMax }).length, 0);

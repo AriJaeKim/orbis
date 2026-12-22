@@ -924,6 +924,7 @@ name = "fleet-watch-desktop"
 version = "0.5.0"
 dependencies = [
  "fw-cli",
+ "fw-contract",
  "serde",
  "serde_json",
  "tauri",

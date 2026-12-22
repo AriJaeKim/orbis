@@ -276,6 +276,30 @@ test("Engine refill limits hydrate, reject invalid drafts and save a cleared cap
   });
 });
 
+test("the burn stream floor stays unset until edited, saves, clears and cannot exceed the cap", async () => {
+  const h = engineHarness();
+  await h.hydrate(serverEngine());
+  const burn = h.$("fwxBurnStreams");
+  assert.equal(burn.value, "");
+  for (const bad of ["0", "1.5", "9"]) {
+    burn.edit(bad);
+    h.ap.click();
+    await flush();
+    assert.deepEqual(h.posts, [], bad);
+  }
+  for (const [value, sent] of [["4", 4], ["", null]]) {
+    burn.edit(value);
+    h.ap.click();
+    await flush();
+    assert.equal(h.posts.at(-1).engine_settings.slot_refill.burn_min_streams, sent);
+  }
+  const saved = serverEngine();
+  saved.engine_settings.slot_refill.burn_min_streams = 3;
+  const next = engineHarness();
+  await next.hydrate(saved);
+  assert.equal(next.$("fwxBurnStreams").value, "3");
+});
+
 test("unrelated Engine saves preserve legacy refill policy inheritance", async () => {
   const h = engineHarness();
   const saved = serverEngine();

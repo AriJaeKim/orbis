@@ -32,10 +32,12 @@ pub(super) fn open_count(services: &LiveServices, now: DateTime<Utc>) -> Option<
 }
 
 // Hold through the service's reservation so concurrent placements cannot take the last slot twice.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn reserve(
     store: Option<&crate::toggles::ToggleStore>,
     svc: &SessionService,
     live: Option<&LiveServices>,
+    telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
     status: &serde_json::Value,
     provider: &str,
     read_only: bool,
@@ -66,7 +68,7 @@ pub(super) fn reserve(
         }
     }
     if pacing == ProviderGateDecision::StepDown
-        && crate::web_host_routes::never_hold(&modes, None, provider)
+        && crate::web_host_routes::never_hold(&modes, Some(&state), provider)
     {
         pacing = ProviderGateDecision::Allow;
     }
@@ -79,7 +81,18 @@ pub(super) fn reserve(
         .and_then(|l| l.max_open_prs)
         .and_then(|_| open_count(live?, now))
         .map(|n| n as usize);
-    let slow = crate::web_host_routes::never_hold_slow(&modes, None, provider);
+    let hw = live
+        .and_then(|l| l.hardware_prober.as_ref())
+        .map(|p| p.probe_hardware());
+    let (tele_ram, tele_cpu) = telemetry.map_or((None, None), |t| t.host_load());
+    let ram_pct = hw.as_ref().and_then(|h| h.ram.used_pct).or(tele_ram);
+    let cpu_pct = tele_cpu.or_else(|| hw.as_ref().and_then(|h| h.cpu.used_pct.or(h.cpu_pct)));
+    let policy =
+        crate::slot_refill_publisher::live::effective_policy_for_state(store.state_dir(), &state);
+    let constrained = crate::slot_refill_concurrency::host_constrained(&policy, ram_pct, cpu_pct);
+    let slow = crate::slot_refill_concurrency::stream_concurrency(
+        status, &modes, &serde_json::Value::Null, Some(&state), provider, constrained, now,
+    ) == fw_core::pacing_concurrency::StreamConcurrency::Serial;
     let guard = limits
         .and_then(|l| l.max_concurrent_agents)
         .is_some() || slow;
@@ -301,4 +314,108 @@ fn admission_denied_during_merged_fetch_after_open_pr_failure() {
     let body: serde_json::Value = serde_json::from_slice(&denial.body).unwrap();
     assert_eq!(body["error"]["code"], "open_prs_unavailable");
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn never_hold_auto_steps_down_to_serial_under_near_limit_ram_in_reserve() {
+        use crate::dispatch_eval::{ProviderKind, TaskKind};
+        use crate::execution_journal::{
+            Admission, Ticket,
+            worker::{self, Assignment},
+        };
+        use fw_contract::settings::ProviderPacingMode;
+
+        let root = crate::storage::tests::temp_root("reserve-auto-ram");
+        let toggles = crate::toggles::ToggleStore::new(&root);
+        let now = Utc::now();
+        let patch = serde_json::from_value(serde_json::json!({
+            "provider_pacing": {"codex": {"mode": ProviderPacingMode::NeverHoldAuto.as_str()}},
+            "engine_settings": {
+                "disk_free_gb": 50, "tailscale_enabled": false, "tailscale_hosts": "",
+                "phone_https_bridge": false, "parallel_streams": null,
+                "slot_refill": {"enabled": false, "min_active_streams": 1, "max_ram_pct": 90},
+                "limits": {"max_concurrent_agents": 4, "max_open_prs": null, "max_backlog_items": null}
+            }
+        }))
+        .unwrap();
+        toggles.apply_patch(&patch, now.timestamp_millis()).unwrap();
+
+        // Seed one active worker in the execution journal so serial mode rejects a second stream.
+        let Admission::New(ticket) = Ticket::begin_submitted(
+            &root,
+            worker::SCOPE,
+            "active-worker-1",
+            &"test-request",
+            "run-1",
+            None,
+        )
+        .unwrap() else {
+            panic!("expected new ticket");
+        };
+        assert!(
+            ticket
+                .assign(Assignment {
+                    provider: ProviderKind::Codex,
+                    model: "gpt-6.3-astra".into(),
+                    task_kind: TaskKind::Implementation,
+                    worktree: false,
+                    probe: false,
+                    worker_id: None,
+                    outcome: None,
+                    projected: false,
+                })
+                .unwrap()
+        );
+
+        let store = crate::threads::ThreadStore::open(&root).unwrap();
+        let svc = SessionService::new(store, Arc::new(crate::runner::StubAgentRunner::new()));
+        let reset = (now + chrono::Duration::days(1)).to_rfc3339();
+        let status = serde_json::json!({
+            "meters": {
+                "codex": {
+                    "as_of": now.to_rfc3339(), "ok": true, "stale": false,
+                    "five_hour": {"pct": 15.0, "window_min": 300},
+                    "weekly": {"pct": 20.0, "window_min": 10_080, "resets_at": reset}
+                }
+            }
+        });
+
+        // Under pace + healthy RAM: allows parallel (second stream admitted).
+        let healthy_live = sample(Some(40.0), Some(100.0), Some(0));
+        assert!(
+            reserve(Some(&toggles), &svc, Some(&healthy_live), None, &status, "codex", false, now)
+                .is_ok()
+        );
+
+        // Under pace + near-limit RAM (86% vs 90% gate -> inside 10% step-down band): steps down to serial.
+        let pressured_live = sample(Some(86.0), Some(100.0), Some(0));
+        let denial = reserve(
+            Some(&toggles), &svc, Some(&pressured_live), None, &status, "codex", false, now,
+        )
+        .expect_err("near-limit RAM must step down never_hold_auto to serial");
+        assert_eq!(denial.status, 409);
+        let body: serde_json::Value = serde_json::from_slice(&denial.body).unwrap();
+        assert_eq!(body["error"]["code"], "engine_limit_reached");
+
+        // Under pace + healthy RAM + near-limit CPU telemetry (76% vs 85% default gate): steps down to serial.
+        let high_cpu =
+            crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(40.0, 76.0);
+        let cpu_denial = reserve(
+            Some(&toggles),
+            &svc,
+            Some(&healthy_live),
+            Some(&high_cpu),
+            &status,
+            "codex",
+            false,
+            now,
+        )
+        .expect_err("near-limit CPU telemetry must step down never_hold_auto to serial");
+        assert_eq!(cpu_denial.status, 409);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
