@@ -545,6 +545,12 @@ fn schedule_notes_are_read_written_and_removed_by_key() {
             notepad.clone(),
         ),
         exchange(
+            "PUT /v1/schedules/sch-1/notepad",
+            json!({"key":"k","value":""}),
+            200,
+            notepad.clone(),
+        ),
+        exchange(
             "DELETE /v1/schedules/sch-1/notepad?key=last%20seen%26x",
             Value::Null,
             200,
@@ -554,6 +560,7 @@ fn schedule_notes_are_read_written_and_removed_by_key() {
     for args in [
         json!({"id":"sch-1","action":"get"}),
         json!({"id":"sch-1","action":"set","key":"last seen","value":"v1"}),
+        json!({"id":"sch-1","action":"set","key":"k","value":""}),
         json!({"id":"sch-1","action":"delete","key":"last seen&x"}),
     ] {
         assert_eq!(assert_ok(skill.call("schedule_notepad", args)), notepad);

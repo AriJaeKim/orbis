@@ -139,25 +139,27 @@ fn pipe_reader_io_error_never_certifies_zero_tool_calls() {
 }
 
 #[test]
-fn fake_codex_completed_only_subagent_and_unknown_items_never_book_retry() {
+fn fake_cli_runs_with_uncertain_tool_use_never_book_retry() {
     use crate::schedules::{
         CreateScheduleRequest, ScheduleDispatcher, ScheduleService, ScheduleStore,
     };
 
     let dir = crate::storage::tests::TempDir::new("fake-codex-tool-evidence");
     let events_file = dir.path().join("events.jsonl");
-    #[cfg(windows)]
-    std::fs::write(
-        dir.path().join("codex.cmd"),
-        "@echo off\r\ntype \"%~dp0events.jsonl\"\r\nexit /b 1\r\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let cli = dir.path().join("codex");
-        std::fs::write(&cli, "#!/bin/sh\ncat \"$(dirname \"$0\")/events.jsonl\"\nexit 1\n").unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for provider in ["codex", "claude"] {
+        #[cfg(windows)]
+        std::fs::write(
+            dir.path().join(format!("{provider}.cmd")),
+            "@echo off\r\ntype \"%~dp0events.jsonl\"\r\nexit /b 1\r\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let cli = dir.path().join(provider);
+            std::fs::write(&cli, "#!/bin/sh\ncat \"$(dirname \"$0\")/events.jsonl\"\nexit 1\n").unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
     }
 
     let make_service = |store_name: &str| {
@@ -165,14 +167,16 @@ fn fake_codex_completed_only_subagent_and_unknown_items_never_book_retry() {
         let exec = HarnessPromptExecutor::unavailable().with_cli_runner(Arc::new(runner));
         let as_of = "2026-04-20T12:00:00Z";
         let reset = "2026-04-20T18:00:00Z";
+        let meter = json!({"ok": true, "as_of": as_of,
+            "five_hour": {"pct": 10.0, "resets_at": reset},
+            "weekly": {"pct": 20.0, "window_min": 10080, "resets_at": reset}});
         let status = json!({
             "ok": true, "stale": false, "snapshot_at": as_of, "ram_used_pct": 40.0,
             "provider_pacing_modes": {},
-            "meters": {"codex": {"ok": true, "as_of": as_of,
-                "five_hour": {"pct": 10.0, "resets_at": reset},
-                "weekly": {"pct": 20.0, "window_min": 10080, "resets_at": reset}}}
+            "meters": {"codex": meter, "claude": meter}
         });
-        let providers = json!({"codex": {"enabled": true, "available": true, "installed": true, "authenticated": true}});
+        let ready = json!({"enabled": true, "available": true, "installed": true, "authenticated": true});
+        let providers = json!({"codex": ready, "claude": ready});
         let mut dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(exec))
             .with_schedule_test_memory()
             .with_now_fn(|| "2026-04-20T12:00:00Z".parse().unwrap())
@@ -244,7 +248,49 @@ fn fake_codex_completed_only_subagent_and_unknown_items_never_book_retry() {
         ),
     ];
 
-    for (name, ndjson, should_retry) in cases {
+    let claude_cases: &[(&str, &str, bool)] = &[
+        (
+            "claude_server_tool_use",
+            r#"{"type":"assistant","message":{"content":[{"type":"server_tool_use","id":"s1","name":"web_search","input":{}}]}}"#,
+            false,
+        ),
+        (
+            "claude_streamed_mcp_tool_use",
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"mcp_tool_use","id":"m1","name":"write"}}}"#,
+            false,
+        ),
+        (
+            "claude_user_web_search_tool_result",
+            r#"{"type":"user","message":{"content":[{"type":"web_search_tool_result","tool_use_id":"s1","content":[]}]}}"#,
+            false,
+        ),
+        (
+            "claude_unknown_block",
+            r#"{"type":"assistant","message":{"content":[{"type":"future_tool_block"}]}}"#,
+            false,
+        ),
+        ("claude_unknown_event", r#"{"type":"future_event"}"#, false),
+        (
+            "claude_truncated_line",
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","na"#,
+            false,
+        ),
+        (
+            "claude_redacted_thinking_control",
+            r#"{"type":"assistant","message":{"content":[{"type":"redacted_thinking","data":"x"}]}}"#,
+            true,
+        ),
+    ];
+    const CLAUDE_FAILED: &str =
+        r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"failed"}"#;
+
+    let cases = cases
+        .iter()
+        .map(|(name, ndjson, retry)| ("codex", name, (*ndjson).to_owned(), retry))
+        .chain(claude_cases.iter().map(|(name, line, retry)| {
+            ("claude", name, format!("{line}\n{CLAUDE_FAILED}\n"), retry)
+        }));
+    for (provider, name, ndjson, should_retry) in cases {
         std::fs::write(&events_file, ndjson).unwrap();
         let service = make_service(name);
         let req: CreateScheduleRequest = serde_json::from_value(json!({
@@ -252,7 +298,7 @@ fn fake_codex_completed_only_subagent_and_unknown_items_never_book_retry() {
             "prompt": "Run check",
             "cadence": {"kind": "interval", "interval_secs": 6 * 3600},
             "execution_mode": "direct",
-            "provider": "codex"
+            "provider": provider
         }))
         .unwrap();
         // Keep logical clock ahead of wall-clock Utc::now() so retry_at_ms < next_run_at_ms.

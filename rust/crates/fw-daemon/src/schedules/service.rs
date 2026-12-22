@@ -46,6 +46,8 @@ pub(super) struct RetryState {
     pub(super) running: BTreeSet<String>,
     /// First refused admission, preserved across repeated busy responses.
     pub(super) busy_since: BTreeMap<String, i64>,
+    /// Monitor result of a run refused as busy, so the next try reuses it.
+    pub(super) monitor_seen: BTreeMap<String, super::prompt_context::Seen>,
     pub(super) recover_orphans: bool,
     orphan_retries: BTreeMap<String, RecoveredOrphan>,
     /// Occurrences that already used their retry.
@@ -58,6 +60,22 @@ pub(super) struct RetryState {
     pub(super) manual_occurrences: BTreeSet<String>,
     /// Pre-acquired `.started` locks held by this service for its own manual occurrences.
     pub(super) manual_claims: BTreeMap<String, crate::storage::FileLock>,
+}
+
+impl RetryState {
+    /// Keep `seen` until the busy run is tried again, and forget results of runs
+    /// that are no longer waiting for admission.
+    pub(super) fn keep_monitor_seen(
+        &mut self,
+        occurrence_id: &str,
+        seen: Option<super::prompt_context::Seen>,
+    ) {
+        if let Some(seen) = seen {
+            self.monitor_seen.insert(occurrence_id.to_owned(), seen);
+        }
+        let busy = &self.busy_since;
+        self.monitor_seen.retain(|id, _| busy.contains_key(id));
+    }
 }
 
 pub(super) struct RetryEntry {

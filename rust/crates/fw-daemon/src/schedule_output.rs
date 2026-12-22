@@ -387,8 +387,11 @@ impl ScheduleService {
                     }
                 }
             } else { None };
-            self.lock_retries().running.insert(run.occurrence_id.clone());
-            let attempt = prompt_context::Attempt::default();
+            let attempt = {
+                let mut retries = self.lock_retries();
+                retries.running.insert(run.occurrence_id.clone());
+                prompt_context::Attempt::resuming(retries.monitor_seen.remove(&run.occurrence_id))
+            };
             let dispatched = catch_unwind(AssertUnwindSafe(|| {
                 // Earlier runs and claim I/O can consume the remaining busy
                 // window after the tick's initial reconciliation; check before
@@ -534,6 +537,9 @@ impl ScheduleService {
                                             entry.finished_at_ms =
                                                 Some(Utc::now().timestamp_millis().max(now_ms));
                                             entry.summary = summary;
+                                            let (manual, run_number) =
+                                                (entry.manual, entry.run_number);
+                                            record.drop_retry_after(manual, run_number);
                                             return Ok((true, Some(err)));
                                         }
                                         return Ok((false, Some(err)));
@@ -574,6 +580,7 @@ impl ScheduleService {
                                 .busy_since
                                 .entry(run.occurrence_id.clone())
                                 .or_insert(failed_at_ms);
+                            state.keep_monitor_seen(&run.occurrence_id, attempt.take_seen());
                             // Busy console work is eligible on the very next tick, even
                             // when several admissions shared one logical tick time.
                             let ready_at_ms = if reason == STALE_TELEMETRY {

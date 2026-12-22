@@ -215,3 +215,98 @@ fn manual_run_now_completion_clears_booked_retry() {
     assert_eq!(completed.next_run_at_ms, None);
     assert_eq!(completed.retry, None, "completing via run_now clears booked retry");
 }
+
+#[test]
+fn a_quota_hold_drops_the_booked_retry() {
+    let (service, dispatcher) = service(ScheduleStore::in_memory());
+    let mut request = interval_req("ladder", SIX_HOURS_SECS);
+    request.target_thread_id = None;
+    let id = service.store().create(request, NOW_MS).unwrap().id;
+    dispatcher.then(REFUSED, Some(0));
+    service.tick(NOW_MS + SIX_HOURS_MS);
+    let retry = record(&service, &id).retry.expect("a retry is booked");
+    assert_eq!(retry.attempt, 1);
+
+    let reset_ms = retry.retry_at_ms + 60_000;
+    let quota = ScheduleQuotaWindows {
+        reset_by_provider_ms: BTreeMap::from([("gemini".into(), reset_ms)]),
+    };
+    let due = service
+        .store()
+        .tick_due_with_quota(retry.retry_at_ms, || &quota)
+        .unwrap();
+    assert!(due.is_empty());
+    let row = record(&service, &id);
+    let recovery_ms = reset_ms
+        + crate::schedules::quota::MAX_QUOTA_RECOVERY_DELAY_SECS
+            * crate::schedules::quota::MILLIS_PER_SECOND;
+    assert_eq!(row.next_run_at_ms, Some(recovery_ms));
+    assert_eq!(row.retry, None);
+}
+
+/// Fails once, then reports a busy console while its open handle keeps the
+/// `.started` marker from being deleted.
+#[cfg(windows)]
+struct MarkerHolder {
+    store: PathBuf,
+    refused: std::sync::atomic::AtomicBool,
+    handle: Mutex<Option<fs::File>>,
+}
+
+#[cfg(windows)]
+impl ScheduleDispatcher for MarkerHolder {
+    fn durable_claim(&self) -> bool {
+        true
+    }
+
+    fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+        self.dispatch_observed(run).result
+    }
+
+    fn dispatch_observed(&self, run: &DueScheduleRun) -> ObservedDispatch {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ_WRITE: u32 = 3;
+        let reason = if self.refused.swap(true, Ordering::SeqCst) {
+            let marker =
+                schedule_output::output_path(&self.store, &run.schedule_id, &run.occurrence_id)
+                    .unwrap()
+                    .with_extension("started");
+            let handle = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(SHARE_READ_WRITE)
+                .open(marker)
+                .unwrap();
+            self.handle.lock().unwrap().replace(handle);
+            CONSOLE_BUSY
+        } else {
+            "provider refused the run"
+        };
+        ObservedDispatch { result: Err(reason.into()), tool_calls_attempted: Some(0) }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_busy_run_whose_marker_cannot_be_removed_drops_the_booked_retry() {
+    let store = temp_test_dir("schedule-ladder-marker").join(SCHEDULES_FILE_NAME);
+    let holder = MarkerHolder {
+        store: store.clone(),
+        refused: Default::default(),
+        handle: Default::default(),
+    };
+    let service = ScheduleService::new(ScheduleStore::open(&store).unwrap(), Box::new(holder));
+    let mut request = interval_req("ladder", SIX_HOURS_SECS);
+    request.execution_mode = ExecutionMode::Console;
+    request.target_thread_id = Some(crate::threads::MAIN_CONSOLE_THREAD_ID.into());
+    let id = service.store().create(request, NOW_MS).unwrap().id;
+    assert_eq!(service.tick(NOW_MS + SIX_HOURS_MS).failed, 1);
+    let retry = record(&service, &id).retry.expect("a retry is booked");
+
+    let report = service.tick(retry.retry_at_ms);
+    assert_eq!((report.failed, report.deferred_busy), (1, 0), "{report:?}");
+    assert!(report.store_error.is_some());
+    let row = record(&service, &id);
+    let last = row.run_history.last().unwrap();
+    assert_eq!((last.run_number, last.status), (2, OccurrenceStatus::Failed));
+    assert_eq!(row.retry, None);
+}

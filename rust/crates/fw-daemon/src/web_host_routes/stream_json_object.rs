@@ -136,7 +136,7 @@ pub(super) fn parse_stream_json_object(
                     return out;
                 }
             }
-            "stream_event" if depth < 2 => {
+            "stream_event" if depth < MAX_STREAM_EVENT_DEPTH => {
                 if let Some(inner) = obj.get("event").and_then(Value::as_object) {
                     return parse_stream_json_object(inner, depth + 1);
                 }

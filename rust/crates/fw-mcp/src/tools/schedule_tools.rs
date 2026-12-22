@@ -1,6 +1,6 @@
 use super::daemon_client::{
     boolean, caller_requires_full_access, client_request_id, descriptor, id, integer, output,
-    string, validate, DaemonClient, PERMISSION_MODE_ENV,
+    string, text, validate, DaemonClient, PERMISSION_MODE_ENV,
 };
 use super::rag_search::percent_encode;
 use super::{BadArguments, ToolOutput};
@@ -97,7 +97,7 @@ pub(super) fn tool(name: &str) -> Value {
             json!({
                 "id": id(),
                 "action": {"type":"string","enum":["get","set","delete"]},
-                "key": string(MAX_NOTE_KEY_BYTES), "value": string(MAX_NOTE_VALUE_BYTES)
+                "key": string(MAX_NOTE_KEY_BYTES), "value": text(MAX_NOTE_VALUE_BYTES)
             }),
             &["id", "action"],
             false,
@@ -255,6 +255,19 @@ fn handle_call_with_permission(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_value_may_be_blank_and_keeps_its_other_bounds() {
+        let check = |key: &str, value: &str| {
+            let args = json!({"id":"sch-1","action":"set","key":key,"value":value});
+            validate(&tool("schedule_notepad"), args.as_object().unwrap()).is_ok()
+        };
+        assert!(check("k", "") && check("k", " \n"));
+        assert!(check("k", &"v".repeat(MAX_NOTE_VALUE_BYTES)));
+        assert!(!check("k", &"v".repeat(MAX_NOTE_VALUE_BYTES + 1)));
+        assert!(!check("k", "a\0b"));
+        assert!(!check("", "v") && !check(" ", "v"), "a key is still required");
+    }
 
     #[test]
     fn schedule_rejects_invalid_compute_before_connecting() {

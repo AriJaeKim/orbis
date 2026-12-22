@@ -318,14 +318,7 @@ impl ScheduleStore {
                     let is_manual = entry.manual;
                     let run_number = entry.run_number;
                     let summary = entry.summary.clone();
-                    if !is_manual
-                        && !record
-                            .run_history
-                            .iter()
-                            .any(|other| !other.manual && other.run_number > run_number)
-                    {
-                        record.retry = None;
-                    }
+                    record.drop_retry_after(is_manual, run_number);
                     if run_number == record.run_count {
                         record.last_outcome = summary;
                     }
@@ -371,14 +364,7 @@ impl ScheduleStore {
                 entry.summary = Some(reason.clone());
                 let is_manual = entry.manual;
                 let run_number = entry.run_number;
-                if !is_manual
-                    && !record
-                        .run_history
-                        .iter()
-                        .any(|other| !other.manual && other.run_number > run_number)
-                {
-                    record.retry = None;
-                }
+                record.drop_retry_after(is_manual, run_number);
                 if record.run_count == run_number {
                     record.last_outcome = Some(reason);
                 }
@@ -542,6 +528,8 @@ impl ScheduleStore {
                     record.execution_role(),
                 ) {
                     record.next_run_at_ms = Some(recovery_ms);
+                    // The booked rung no longer names the next fire.
+                    record.retry = None;
                     changed = true;
                     continue;
                 }

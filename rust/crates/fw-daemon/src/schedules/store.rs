@@ -100,7 +100,11 @@ impl ScheduleStore {
             ..Self::in_memory()
         };
         drop(store.snapshot(true)?);
-        store.prune_orphan_state()?;
+        // Leftover rows are only clutter. A database that cannot be read, or a
+        // writer that holds the lock, must not stop schedules that need neither.
+        if let Err(err) = store.prune_orphan_state() {
+            eprintln!("warning: stale schedule notes and monitor rows were not removed: {err}");
+        }
         Ok(store)
     }
 

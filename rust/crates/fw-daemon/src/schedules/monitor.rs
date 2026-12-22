@@ -71,7 +71,7 @@ impl StoredMonitor {
         })
     }
 
-    fn fingerprint(&self) -> String {
+    pub(super) fn fingerprint(&self) -> String {
         // The struct has a fixed field order, so equal configs hash equally.
         hex::encode(Sha256::digest(
             serde_json::to_vec(self).unwrap_or_default(),
@@ -130,6 +130,13 @@ pub(super) struct Observation {
     output_sha256: String,
     excerpt: String,
     observed_at_ms: i64,
+}
+
+impl Observation {
+    /// The output came from this exact monitor configuration.
+    pub(super) fn is_from(&self, monitor: &StoredMonitor) -> bool {
+        monitor.fingerprint() == self.config_sha256
+    }
 }
 
 pub(super) enum Verdict {
@@ -284,7 +291,7 @@ impl ScheduleStore {
             let current = staged
                 .get(&seen.schedule_id)
                 .and_then(|record| record.monitor.as_ref())
-                .is_some_and(|monitor| monitor.fingerprint() == seen.config_sha256);
+                .is_some_and(|monitor| seen.is_from(monitor));
             if current {
                 self.with_state_db(true, |conn| {
                     sql(conn.execute(

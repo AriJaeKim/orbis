@@ -8,6 +8,17 @@ use std::cell::{Cell, RefCell};
 /// it stays under the 28 KiB limit of CLIs that take the prompt as an argument.
 const MAX_NOTEPAD_PROMPT_BYTES: usize = 8 * 1024;
 
+/// Shown to the agent when the notes cannot be read.
+pub(super) const NOTEPAD_UNAVAILABLE: &str = "## Job notepad unavailable\n\nWarning: the notes \
+    of this schedule could not be read. Any saved notes are missing from this prompt. Say so in \
+    your reply.";
+
+/// A monitor result that let a run through.
+pub(super) struct Seen {
+    prompt_block: String,
+    observation: Observation,
+}
+
 /// What is known about one dispatch, readable even after it panicked.
 #[derive(Default)]
 pub(super) struct Attempt {
@@ -15,10 +26,22 @@ pub(super) struct Attempt {
     tool_calls: Cell<Option<u64>>,
     no_change: Cell<bool>,
     monitor_failed: Cell<bool>,
-    observation: RefCell<Option<Observation>>,
+    seen: RefCell<Option<Seen>>,
 }
 
 impl Attempt {
+    /// Try a run again with what its monitor already reported.
+    pub(super) fn resuming(seen: Option<Seen>) -> Self {
+        Self {
+            seen: RefCell::new(seen),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn take_seen(&self) -> Option<Seen> {
+        self.seen.take()
+    }
+
     pub(super) fn launch(
         &self,
         dispatch: impl FnOnce() -> ObservedDispatch,
@@ -49,14 +72,13 @@ impl Attempt {
 
     /// The monitor ran and let this run through.
     pub(super) fn monitored(&self) -> bool {
-        self.observation.borrow().is_some()
+        self.seen.borrow().is_some()
     }
 
     /// Store the output this run was dispatched for as the new baseline.
     pub(super) fn commit_baseline(&self, store: &ScheduleStore) -> Result<(), ScheduleError> {
-        self.observation
-            .take()
-            .map_or(Ok(()), |seen| store.commit_monitor(&seen))
+        self.take_seen()
+            .map_or(Ok(()), |seen| store.commit_monitor(&seen.observation))
     }
 }
 
@@ -119,23 +141,32 @@ impl ScheduleStore {
             .iter()
             .any(|entry| entry.manual && entry.occurrence_id == run.occurrence_id);
         let mut blocks = Vec::new();
+        let resumed = attempt.take_seen();
         // Someone who asks for a run now gets one, and the baseline stays put.
         if let Some(monitor) = record.monitor.as_ref().filter(|_| !manual) {
-            match self.check_monitor(&run.schedule_id, monitor, now_ms) {
-                Ok(Verdict::NoChange(receipt)) => {
-                    attempt.no_change.set(true);
-                    return Ok(Prepared::Suppressed(receipt));
-                }
-                Ok(Verdict::Changed {
-                    prompt_block,
-                    observation,
-                }) => {
-                    attempt.observation.replace(Some(observation));
-                    blocks.push(prompt_block);
-                }
-                Err(reason) => {
-                    attempt.monitor_failed.set(true);
-                    return Err(reason);
+            if let Some(seen) = resumed.filter(|seen| seen.observation.is_from(monitor)) {
+                blocks.push(seen.prompt_block.clone());
+                attempt.seen.replace(Some(seen));
+            } else {
+                match self.check_monitor(&run.schedule_id, monitor, now_ms) {
+                    Ok(Verdict::NoChange(receipt)) => {
+                        attempt.no_change.set(true);
+                        return Ok(Prepared::Suppressed(receipt));
+                    }
+                    Ok(Verdict::Changed {
+                        prompt_block,
+                        observation,
+                    }) => {
+                        blocks.push(prompt_block.clone());
+                        attempt.seen.replace(Some(Seen {
+                            prompt_block,
+                            observation,
+                        }));
+                    }
+                    Err(reason) => {
+                        attempt.monitor_failed.set(true);
+                        return Err(reason);
+                    }
                 }
             }
         }
@@ -146,11 +177,15 @@ impl ScheduleStore {
         {
             return Ok(Prepared::Dispatch(run));
         }
-        let notes = self
-            .notepad_entries(&run.schedule_id)
-            .map_err(|err| format!("schedule_state_unavailable: {err}"))?;
-        if !notes.is_empty() {
-            blocks.push(notepad_block(&run.schedule_id, &notes));
+        match self.notepad_entries(&run.schedule_id) {
+            Ok(notes) if notes.is_empty() => {}
+            Ok(notes) => blocks.push(notepad_block(&run.schedule_id, &notes)),
+            // Notes are optional context, but a monitored job depends on this state.
+            Err(err) if record.monitor.is_none() => {
+                eprintln!("warning: {} runs without its notes: {err}", run.schedule_id);
+                blocks.push(NOTEPAD_UNAVAILABLE.to_owned());
+            }
+            Err(err) => return Err(format!("schedule_state_unavailable: {err}")),
         }
         for block in blocks {
             run.prompt.push_str("\n\n");

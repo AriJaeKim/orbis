@@ -175,7 +175,8 @@ impl ScheduleStore {
     }
 
     /// Reconcile `schedule-state.sqlite3` against `schedules.json` on open,
-    /// removing any notepad or monitor rows whose schedule no longer exists.
+    /// removing rows whose schedule no longer exists and monitor baselines whose
+    /// schedule has no monitor or a different one.
     pub(super) fn prune_orphan_state(&self) -> Result<(), ScheduleError> {
         let Some(db_path) = self.state_db_path() else {
             return Ok(());
@@ -204,6 +205,23 @@ impl ScheduleStore {
                         for id in orphans {
                             sql(delete.execute([id]))?;
                         }
+                    }
+                }
+                let mut select =
+                    sql(conn.prepare("SELECT job_id, config_sha256 FROM schedule_monitor_state"))?;
+                let baselines: Vec<(String, String)> = sql(select
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .and_then(Iterator::collect))?;
+                for (id, config_sha256) in baselines {
+                    let current = live
+                        .get(&id)
+                        .and_then(|record| record.monitor.as_ref())
+                        .is_some_and(|monitor| monitor.fingerprint() == config_sha256);
+                    if !current {
+                        sql(conn.execute(
+                            "DELETE FROM schedule_monitor_state WHERE job_id = ?1",
+                            [&id],
+                        ))?;
                     }
                 }
                 Ok(())

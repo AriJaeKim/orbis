@@ -342,3 +342,67 @@ fn removing_and_readding_a_monitor_establishes_a_fresh_baseline() {
         f.dispatcher.prompts()[1]
     );
 }
+
+#[test]
+fn an_unreadable_state_database_fails_closed() {
+    let f = Fixture::new(|_| {});
+    let db = f.source.with_file_name("schedule-state.sqlite3");
+    fs::write(db, b"not a database".repeat(100)).unwrap();
+    assert_fails_closed(f, "monitor_state_unavailable:");
+}
+
+#[test]
+fn reopening_keeps_the_current_baseline_and_drops_one_of_another_monitor() {
+    let mut f = Fixture::new(|_| {});
+    f.fire();
+    let path = f.source.with_file_name(SCHEDULES_FILE_NAME);
+    let baselines = || -> i64 {
+        rusqlite::Connection::open(f.source.with_file_name("schedule-state.sqlite3"))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM schedule_monitor_state", [], |row| row.get(0))
+            .unwrap()
+    };
+    drop(ScheduleStore::open(&path).unwrap());
+    assert_eq!(baselines(), 1);
+
+    // An edit made outside the store does not reset the baseline.
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    saved["items"][0]["monitor"]["timeout_ms"] = 5_000.into();
+    fs::write(&path, saved.to_string()).unwrap();
+    drop(ScheduleStore::open(&path).unwrap());
+    assert_eq!(baselines(), 0);
+}
+
+#[test]
+fn a_busy_console_does_not_run_the_monitor_again() {
+    let mut f = Fixture::new(|request| {
+        // Each execution adds one line to the watched file.
+        let monitor = request.monitor.as_mut().unwrap();
+        monitor.args.truncate(3);
+        monitor.args.extend(["--add", "m.hit", "1"].map(Into::into));
+        request.execution_mode = ExecutionMode::Console;
+        request.target_thread_id = Some(crate::threads::MAIN_CONSOLE_THREAD_ID.into());
+    });
+    let source = f.source.clone();
+    let executions = || fs::read_to_string(&source).unwrap().matches("hit = 1").count();
+    for _ in 0..2 {
+        f.dispatcher.then(Err(CONSOLE_BUSY), Some(0));
+    }
+    assert_eq!(f.fire().deferred_busy, 1);
+    assert_eq!(f.service.tick(f.now_ms + 1_000).deferred_busy, 1);
+    assert_eq!(executions(), 1);
+
+    assert_eq!(f.service.tick(f.now_ms + 2_000).succeeded, 1);
+    assert_eq!(executions(), 1);
+    let prompts = f.dispatcher.prompts();
+    assert_eq!(prompts.len(), 3);
+    assert!(prompts[2].contains("## Monitor Baseline (first run)"), "{}", prompts[2]);
+    assert_eq!(prompts[0], prompts[2]);
+    assert!(f.service.lock_retries().monitor_seen.is_empty());
+
+    // The kept result became the baseline, and the next run checks again.
+    f.fire();
+    assert_eq!(executions(), 2);
+    assert_eq!(f.last_run().status, OccurrenceStatus::Skipped);
+}

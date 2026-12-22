@@ -124,6 +124,73 @@ mod tests {
         assert_eq!(evidence.tool_calls(ID, true), None);
     }
 
+    /// What one finished Claude or Codex run with this stdout is recorded as.
+    fn count_from_stream(lines: &[&str]) -> Option<u64> {
+        let evidence = ToolEvidence::default();
+        evidence.trace.push_event(ID, event("status"));
+        evidence.trace.cli_started(ID);
+        let saw_terminal = AtomicBool::new(false);
+        let started = Instant::now();
+        for line in lines {
+            cli_runner_io::emit_stream_line_to_trace(
+                line.as_bytes(),
+                ID,
+                &evidence.trace,
+                started,
+                &saw_terminal,
+            );
+        }
+        evidence.trace.cli_stream_complete(ID);
+        evidence.tool_calls(ID, true)
+    }
+
+    #[test]
+    fn uncertain_claude_output_never_yields_zero() {
+        const FAILED: &str = r#"{"type":"result","subtype":"error","is_error":true,"result":"boom"}"#;
+        for block in ["server_tool_use", "mcp_tool_use", "web_search_tool_result", "future_tool_block"] {
+            let content = format!(r#"{{"type":"{block}","id":"b1","name":"web_search"}}"#);
+            let start = format!(r#"{{"type":"content_block_start","index":0,"content_block":{content}}}"#);
+            for line in [
+                format!(r#"{{"type":"assistant","message":{{"content":[{{"type":"text","text":"hi"}},{content}]}}}}"#),
+                format!(r#"{{"type":"user","message":{{"content":[{content}]}}}}"#),
+                format!(r#"{{"type":"stream_event","event":{start}}}"#),
+                format!(r#"{{"type":"stream_event","event":{{"type":"stream_event","event":{start}}}}}"#),
+                start.clone(),
+            ] {
+                assert_eq!(count_from_stream(&[&line, FAILED]), None, "{line}");
+            }
+        }
+        for line in [
+            r#"{"type":"future_event","id":"x"}"#,
+            r#"{"type":"stream_event","event":{"type":"future_event"}}"#,
+            r#"{"type":"stream_event"}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_u"#,
+            r#"["tool_use"]"#,
+            "plain text",
+        ] {
+            assert_eq!(count_from_stream(&[line, FAILED]), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn known_claude_frames_without_tools_still_yield_zero() {
+        let lines = [
+            r#"{"type":"system","subtype":"init","model":"m"}"#,
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"content":[]}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"x"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"x"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_stop","index":0}}"#,
+            r#"{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"end_turn"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"message_stop"}}"#,
+            r#"{"type":"stream_event","event":{"type":"ping"}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"redacted_thinking","data":"x"}]}}"#,
+            r#"{"type":"user","message":{"content":"text"}}"#,
+            "",
+            r#"{"type":"result","subtype":"error","is_error":true,"result":"boom"}"#,
+        ];
+        assert_eq!(count_from_stream(&lines), Some(0));
+    }
+
     #[test]
     fn completed_only_subagent_and_unknown_codex_items_never_yield_zero() {
         let cases: &[(&str, &[&str], Option<u64>)] = &[
@@ -185,22 +252,7 @@ mod tests {
             ),
         ];
         for (name, lines, expected) in cases {
-            let evidence = ToolEvidence::default();
-            evidence.trace.push_event(ID, event("status"));
-            evidence.trace.cli_started(ID);
-            let saw_terminal = AtomicBool::new(false);
-            let started = Instant::now();
-            for line in *lines {
-                cli_runner_io::emit_stream_line_to_trace(
-                    line.as_bytes(),
-                    ID,
-                    &evidence.trace,
-                    started,
-                    &saw_terminal,
-                );
-            }
-            evidence.trace.cli_stream_complete(ID);
-            let count = evidence.tool_calls(ID, true);
+            let count = count_from_stream(lines);
             assert_ne!(count, Some(0), "{name} must never report Some(0)");
             assert_eq!(count, *expected, "{name}");
         }

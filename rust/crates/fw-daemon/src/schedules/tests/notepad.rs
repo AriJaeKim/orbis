@@ -153,7 +153,11 @@ fn reopen_prunes_orphaned_notepad_and_monitor_state_rows() {
     let reopened = ScheduleStore::open(&path).unwrap();
     assert_eq!(reopened.notepad(&kept).unwrap().entries.len(), 1);
     let conn = rusqlite::Connection::open(&db_path).unwrap();
-    for table in ["schedule_notepad", "schedule_monitor_state"] {
+    // `kept` has no monitor, so its baseline is stale too.
+    for (table, expected) in [
+        ("schedule_notepad", std::slice::from_ref(&kept)),
+        ("schedule_monitor_state", &[]),
+    ] {
         let rows: Vec<String> = conn
             .prepare(&format!("SELECT job_id FROM {table} ORDER BY job_id"))
             .unwrap()
@@ -161,6 +165,59 @@ fn reopen_prunes_orphaned_notepad_and_monitor_state_rows() {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(rows, std::slice::from_ref(&kept), "{table}");
+        assert_eq!(rows, expected, "{table}");
     }
+}
+
+/// A saved schedule with one note. Returns the store path, database path and ID.
+fn saved_with_note(prefix: &str) -> (PathBuf, PathBuf, String) {
+    let dir = temp_test_dir(prefix);
+    let path = dir.join(SCHEDULES_FILE_NAME);
+    let store = ScheduleStore::open(&path).unwrap();
+    let id = create(&store, "noted");
+    store.notepad_set(&id, "k", "v", NOW_MS).unwrap();
+    (path, dir.join("schedule-state.sqlite3"), id)
+}
+
+#[test]
+fn an_unreadable_state_database_does_not_stop_the_store_from_opening() {
+    for name in ["garbage", "newer"] {
+        let (path, db, id) = saved_with_note("schedule-state-unreadable");
+        if name == "garbage" {
+            fs::write(&db, b"not a database".repeat(100)).unwrap();
+        } else {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.pragma_update(None, "user_version", 99).unwrap();
+        }
+        let before = fs::read(&db).unwrap();
+        let store = ScheduleStore::open(&path).unwrap();
+        assert_eq!(store.list().unwrap()[0].id, id, "{name}");
+        assert!(store.notepad(&id).is_err(), "{name}: notes still report the error");
+        assert_eq!(fs::read(&db).unwrap(), before, "{name}: the file is left alone");
+    }
+}
+
+#[test]
+fn a_held_writer_lock_does_not_stop_the_store_from_opening() {
+    let (path, _, id) = saved_with_note("schedule-state-locked");
+    let held = crate::storage::lock(&path.with_extension("json.lock"))
+        .unwrap()
+        .expect("the lock is free");
+    let store = ScheduleStore::open(&path).unwrap();
+    assert_eq!(store.list().unwrap()[0].id, id);
+    assert_eq!(store.notepad(&id).unwrap().entries.len(), 1);
+    drop(held);
+}
+
+#[test]
+fn a_plain_schedule_runs_with_a_warning_when_its_notes_cannot_be_read() {
+    let (path, db, id) = saved_with_note("schedule-notes-unreadable");
+    let (service, dispatcher) = service(ScheduleStore::open(&path).unwrap());
+    fs::write(&db, b"not a database".repeat(100)).unwrap();
+    assert_eq!(service.tick(NOW_MS + SIX_HOURS_MS).succeeded, 1);
+    let prompt = dispatcher.prompts()[0].clone();
+    assert!(prompt.starts_with("Drain CORE"), "{prompt}");
+    assert!(prompt.contains("## Job notepad unavailable"), "{prompt}");
+    let row = service.store().get(&id).unwrap().unwrap();
+    assert_eq!(row.run_history[0].status, OccurrenceStatus::Succeeded);
 }

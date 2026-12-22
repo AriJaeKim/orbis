@@ -52,6 +52,19 @@ impl ScheduleRecord {
         }
         reopened
     }
+
+    /// Leave the ladder after a run that settled without tool-call evidence. A
+    /// manual run, or one that a newer cadence run replaced, leaves it alone.
+    pub(super) fn drop_retry_after(&mut self, manual: bool, run_number: u64) {
+        if !manual
+            && !self
+                .run_history
+                .iter()
+                .any(|other| !other.manual && other.run_number > run_number)
+        {
+            self.retry = None;
+        }
+    }
 }
 
 pub(super) fn terminal(record: &mut ScheduleRecord, run: Finished) {
