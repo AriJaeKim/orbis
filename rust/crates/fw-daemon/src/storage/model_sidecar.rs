@@ -20,7 +20,7 @@ pub(crate) fn staged_limit(limit: usize) -> usize {
 }
 
 pub(crate) fn select(mut value: Value, primary: &Path, limit: usize) -> io::Result<Value> {
-    if let Some(next) = value.get_mut("pending") {
+    if let Some(mut next) = value.as_object_mut().and_then(|obj| obj.remove("pending")) {
         let committed = regular_exists_no_follow(primary)?
             && next["primary_sha256"] == digest(&read(primary, limit)?);
         if committed {
