@@ -333,11 +333,13 @@ fn estop_blocks_background_hook_processes() {
     assert_eq!(service.tick(3_600_000).executed, 0);
     assert_eq!(service.pending_runs(), 1);
     assert!(service.run_timer_now(&timer.id, 3_600_000).is_err());
-    assert_eq!(service.drain_pending(3_600_000).errors, 1);
+    assert_eq!(service.drain_pending(3_600_000).executed, 0);
+    assert_eq!(service.pending_runs(), 1);
     let timer = service.store().get(&timer.id).unwrap().unwrap();
     assert_eq!(timer.run_count, 1);
-    assert_eq!(timer.last_error.as_deref(), Some(BLOCKED));
+    assert_eq!(timer.last_error, None);
     clear(tmp.path()).unwrap();
+    assert_eq!(service.drain_pending(3_600_000).executed, 1);
     let log = service.run_timer_now(&timer.id, 3_600_001).unwrap();
     assert_eq!(log.status, HookRunStatus::Succeeded, "{log:?}");
 }

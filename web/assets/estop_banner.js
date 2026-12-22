@@ -190,7 +190,7 @@
         state.active = true;
         state.unconfirmed = true;
         emit();
-        void refresh();
+        void refresh({ preserveError: true });
         return true;
       }
       if (isMarker || state.active === true || state.unconfirmed || state.active === null) {
@@ -200,7 +200,7 @@
           state.unconfirmed = true;
           emit();
         }
-        void refresh();
+        void refresh({ preserveError: true });
         return true;
       }
       return false;
@@ -208,7 +208,7 @@
 
     function handleHeartbeat() {
       if (state.unconfirmed && !inFlight) {
-        void refresh();
+        void refresh({ preserveError: true });
         return true;
       }
       return false;
@@ -461,8 +461,8 @@
     handleHeartbeat() {
       return api.activeController ? api.activeController.handleHeartbeat() : false;
     },
-    refresh() {
-      return api.activeController ? api.activeController.refresh() : Promise.resolve(null);
+    refresh(opts) {
+      return api.activeController ? api.activeController.refresh(opts) : Promise.resolve(null);
     },
   };
   root.fwEstopBanner = api;

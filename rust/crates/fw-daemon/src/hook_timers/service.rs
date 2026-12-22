@@ -129,7 +129,7 @@ impl HookTimerService {
     ) -> HookTimerTickReport {
         let mut report = HookTimerTickReport::default();
         loop {
-            if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) || self.store.paused() {
                 break;
             }
             let next = self
@@ -140,7 +140,13 @@ impl HookTimerService {
             let Some((record, run_number)) = next else {
                 break;
             };
-            let result = self.execute_guarded(&record, now_ms);
+            let Some(result) = self.execute_if_unpaused(&record, now_ms) else {
+                // ESTOP engaged after the pop: keep the claimed run at the head.
+                if let Ok(mut queue) = self.manual_queue.lock() {
+                    queue.push_front((record, run_number));
+                }
+                break;
+            };
             if result.status.is_error() {
                 report.errors += 1;
             }

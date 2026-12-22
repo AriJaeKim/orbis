@@ -571,3 +571,58 @@ fn estop_engaged_during_due_tick_preserves_remaining_one_shot_timer_for_resume()
         HookTimerStatus::Completed
     );
 }
+
+#[test]
+fn estop_engaged_mid_drain_keeps_remaining_manual_run_queued() {
+    struct EngageOnFirstExecutor {
+        dir: PathBuf,
+        ran: Arc<AtomicUsize>,
+    }
+    impl HookTimerExecutor for EngageOnFirstExecutor {
+        fn execute(&self, timer: &HookTimerRecord, started_at_ms: i64) -> HookExecutionResult {
+            if self.ran.fetch_add(1, Ordering::SeqCst) == 0 {
+                crate::estop::engage(&self.dir, Some("mid-drain".into()), Utc::now()).unwrap();
+            }
+            StaticExecutor::ok("ok").execute(timer, started_at_ms)
+        }
+    }
+
+    let tmp = crate::storage::tests::TempDir::new("fw-hook-timers-estop-drain");
+    let dir = tmp.path().join("daemon");
+    fs::create_dir(&dir).unwrap();
+    let store = HookTimerStore::open(dir.join(HOOK_TIMERS_FILE_NAME)).unwrap();
+    let first = store
+        .create(base_create_req("manual-first", "git"), TEST_NOW_MS)
+        .unwrap();
+    let mut second_req = base_create_req("manual-second", "git");
+    second_req.max_runs = Some(1);
+    let second = store.create(second_req, TEST_NOW_MS).unwrap();
+
+    let ran = Arc::new(AtomicUsize::new(0));
+    let service = HookTimerService::new(
+        store,
+        Box::new(EngageOnFirstExecutor {
+            dir: dir.clone(),
+            ran: Arc::clone(&ran),
+        }),
+    );
+    service.request_run(&first.id, TEST_NOW_MS).unwrap();
+    service.request_run(&second.id, TEST_NOW_MS).unwrap();
+
+    let report = service.drain_pending(TEST_NOW_MS);
+    assert_eq!((report.executed, report.errors), (1, 0));
+    assert_eq!(service.drain_pending(TEST_NOW_MS + 1).executed, 0);
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    assert_eq!(service.pending_runs(), 1);
+    let held = service.store().get(&second.id).unwrap().unwrap();
+    assert_eq!((held.error_count, held.last_error), (0, None));
+    assert_eq!(held.last_status, None);
+
+    crate::estop::clear(&dir).unwrap();
+    assert_eq!(service.drain_pending(TEST_NOW_MS + 2).executed, 1);
+    assert_eq!(service.drain_pending(TEST_NOW_MS + 3).executed, 0);
+    assert_eq!(ran.load(Ordering::SeqCst), 2);
+    assert_eq!(service.pending_runs(), 0);
+    let resumed = service.store().get(&second.id).unwrap().unwrap();
+    assert_eq!(resumed.last_status, Some(HookRunStatus::Succeeded));
+}

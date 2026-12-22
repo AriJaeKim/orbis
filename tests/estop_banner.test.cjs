@@ -579,3 +579,68 @@ test("inactive GET started during POST cannot clear the committed pause", async 
   assert.equal(controller.getState().active, true);
   assert.equal(banner.hidden, false);
 });
+
+test("passive SSE, heartbeat and resync refreshes keep a failed mutation error until an explicit refresh", async () => {
+  const routes = await loadRoutes();
+  const marker = { snapshot: { truncated: true, reason: "estop_changed", estop: { active: true } } };
+  const failure = () => jsonRes(503, { error: { code: "estop_store_error" } });
+  for (const mutation of [ctrl => ctrl.clear(), ctrl => ctrl.engage("incident")]) {
+    const dom = makeFakeDom();
+    const sandbox = loadEstopRuntime();
+    let heldGet = null;
+    let holdNextGet = false;
+    let getFails = false;
+    const mounted = sandbox.fwEstopBanner.mount({
+      document: dom.document, routes, autoRefresh: false,
+      fetch: async (_, opts) => {
+        if (opts.method !== "GET") return failure();
+        if (getFails) return failure();
+        const res = jsonRes(200, { active: true });
+        if (!holdNextGet) return res;
+        holdNextGet = false;
+        return new Promise(resolve => { heldGet = () => resolve(res); });
+      },
+    });
+    const ctrl = mounted.controller;
+    sandbox.fwEstopBanner.activeController = ctrl;
+    const assertErrorShown = label => {
+      assert.equal(ctrl.getState().error, "estop_store_error", label);
+      assert.match(dom.byId.get("fwEstopDetail").textContent, /estop_store_error/, label);
+    };
+    const settle = async () => { await flush(); await flush(); await flush(); };
+
+    // Marker arrives while the reconciliation GET is still in flight.
+    holdNextGet = true;
+    await mutation(ctrl);
+    assert.equal(ctrl.handleSseEvent(marker), true);
+    heldGet();
+    await settle();
+    assertErrorShown("marker during reconciliation");
+
+    // Marker arrives after reconciliation has resolved.
+    assert.equal(ctrl.handleSseEvent(marker), true);
+    await settle();
+    assertErrorShown("marker after reconciliation");
+    assert.equal(ctrl.handleSseEvent({ snapshot: { reason: "estop_changed" } }), true);
+    await settle();
+    assertErrorShown("marker without a flag");
+
+    // Heartbeat retry after a failed confirmation GET.
+    getFails = true;
+    ctrl.handleSseEvent(marker);
+    await settle();
+    getFails = false;
+    assert.equal(ctrl.handleHeartbeat(), true);
+    await settle();
+    assert.equal(ctrl.getState().unconfirmed, false);
+    assertErrorShown("heartbeat retry");
+
+    // Stream resync goes through the global entry point.
+    await sandbox.fwEstopBanner.refresh({ preserveError: true });
+    assertErrorShown("stream resync");
+
+    await ctrl.refresh();
+    assert.equal(ctrl.getState().error, null);
+  }
+  assert.match(INDEX_HTML, /fwEstopBanner\?\.refresh\?\.\(\{ preserveError: true \}\)\.catch/);
+});

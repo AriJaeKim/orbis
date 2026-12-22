@@ -70579,7 +70579,7 @@ function fwRecentWork(host, work) {
   // Events were lost. Re-read the canonical list, and reject when that fails so the
   // stream client retries instead of moving its cursor past the gap.
   async function onStreamResync(delegatesRoute) {
-    window.fwEstopBanner?.refresh?.().catch?.(() => {});
+    window.fwEstopBanner?.refresh?.({ preserveError: true }).catch?.(() => {});
     const url = delegatesRoute + "?limit=500";
     // A read that started before the gap was reported can be older than the gap.
     fwPanelReadsInvalidate(url);
