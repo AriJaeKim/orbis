@@ -51,6 +51,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::Healthz
         | Resource::PromptHistory
         | Resource::PromptTrace
+        | Resource::PromptBudget
         | Resource::TurnEvents
         | Resource::TurnSettlement
         | Resource::ThreadOutput
@@ -194,9 +195,10 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::WakePoll | Resource::WakeDelivery => "POST",
         Resource::T3Read(_) => ALLOW,
         Resource::T3Send(_) => "POST",
-        Resource::T3Threads | Resource::Schedules => "GET, HEAD, POST",
+        Resource::T3Threads | Resource::Schedules | Resource::ScheduleBlueprints => "GET, HEAD, POST",
         Resource::Schedule(_) => "GET, HEAD, PATCH, DELETE",
-        Resource::ScheduleRun(_) => "POST",
+        Resource::ScheduleRun(_) | Resource::ScheduleBlueprintInstantiate(_) => "POST",
+        Resource::ScheduleBlueprint(_) => "PUT, DELETE",
         Resource::Desktop(route) => route.methods(),
         Resource::HookTimers | Resource::HooksCustom => "GET, HEAD, POST",
         Resource::HookTimer(_) => "GET, HEAD, PATCH, DELETE",
@@ -239,7 +241,8 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::SafeConsoleCheck | Resource::WakePoll => 0,
         Resource::WakeDelivery => crate::wake_router::MAX_WAKE_DELIVERY_BODY_BYTES,
         Resource::SchedulePreview => MAX_SCHEDULE_PREVIEW_BODY_BYTES,
-        Resource::Schedules | Resource::Schedule(_) => MAX_SCHEDULE_WRITE_BODY_BYTES,
+        Resource::Schedules | Resource::Schedule(_) | Resource::ScheduleBlueprints => MAX_SCHEDULE_WRITE_BODY_BYTES,
+        Resource::ScheduleBlueprint(_) | Resource::ScheduleBlueprintInstantiate(_) => MAX_SCHEDULE_WRITE_BODY_BYTES,
         Resource::ScheduleRun(_) | Resource::CoachTick => MAX_SCHEDULE_RUN_BODY_BYTES,
         Resource::HookTimers | Resource::HookTimer(_) => MAX_HOOK_TIMER_WRITE_BODY_BYTES,
         Resource::HookTimerRun(_) => MAX_HOOK_TIMER_RUN_BODY_BYTES,

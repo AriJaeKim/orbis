@@ -74,6 +74,8 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         crate::clarify::CLARIFY_PATH => Some(Resource::Clarify),
         V1_PROMPT_HISTORY_PATH => Some(Resource::PromptHistory),
         V1_PROMPT_TRACE_PATH => Some(Resource::PromptTrace),
+        "/v1/prompt/budget" => Some(Resource::PromptBudget),
+        "/v1/schedules/blueprints" => Some(Resource::ScheduleBlueprints),
         V1_TURNS_EVENTS_PATH => Some(Resource::TurnEvents),
         V1_TURNS_SETTLEMENT_PATH => Some(Resource::TurnSettlement),
         V1_PROMPT_STEER_PATH => Some(Resource::PromptSteer),
@@ -413,6 +415,13 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
                     return Some(Resource::Project(rest));
                 }
                 return None;
+            }
+            if let Some(rest) = path.strip_prefix("/v1/schedules/blueprints/") {
+                let single_segment = |id: &str| !id.is_empty() && !id.contains('/');
+                if let Some(id) = rest.strip_suffix("/instantiate") {
+                    return single_segment(id).then_some(Resource::ScheduleBlueprintInstantiate(id));
+                }
+                return single_segment(rest).then_some(Resource::ScheduleBlueprint(rest));
             }
             // The preview route matched above, so preview is never parsed as an id.
             if let Some(rest) = path.strip_prefix(SCHEDULE_ITEM_PREFIX) {

@@ -117,6 +117,14 @@ pub(super) enum Resource<'a> {
     ScheduleRun(&'a str),
     /// `GET /v1/schedules/{id}/runs/{number}/artifact`.
     ScheduleArtifact(&'a str, u64),
+    /// `GET`/`POST /v1/schedules/blueprints`.
+    ScheduleBlueprints,
+    /// `PUT`/`DELETE /v1/schedules/blueprints/{id}`.
+    ScheduleBlueprint(&'a str),
+    /// `POST /v1/schedules/blueprints/{id}/instantiate`.
+    ScheduleBlueprintInstantiate(&'a str),
+    /// `GET /v1/prompt/budget`.
+    PromptBudget,
     /// `GET`/`POST /v1/hook-timers`.
     HookTimers,
     /// `GET`/`PATCH`/`DELETE /v1/hook-timers/{id}`.

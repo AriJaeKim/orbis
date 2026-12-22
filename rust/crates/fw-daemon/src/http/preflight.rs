@@ -199,6 +199,10 @@ pub(super) fn preflight_head<'a>(
                 | Resource::Schedule(_)
                 | Resource::ScheduleRun(_)
                 | Resource::ScheduleArtifact(..)
+                | Resource::ScheduleBlueprints
+                | Resource::ScheduleBlueprint(_)
+                | Resource::ScheduleBlueprintInstantiate(_)
+                | Resource::PromptBudget
                 | Resource::HookTimers
                 | Resource::HookTimer(_)
                 | Resource::HookTimerRun(_)

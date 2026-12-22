@@ -9,6 +9,9 @@ pub(super) fn is_schedule_resource(res: Resource<'_>) -> bool {
             | Resource::Schedule(_)
             | Resource::ScheduleRun(_)
             | Resource::ScheduleArtifact(..)
+            | Resource::ScheduleBlueprints
+            | Resource::ScheduleBlueprint(_)
+            | Resource::ScheduleBlueprintInstantiate(_)
     )
 }
 

@@ -19131,6 +19131,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <div class="setting-group" id="modelCatalogPanel"></div>
           <details class="setting-group fw-monitor" id="modelDriftPanel"><summary class="setting-group-label">Model Drift</summary></details>
           <details class="setting-group fw-monitor" id="prWatchPanel"><summary class="setting-group-label">PR Watch &amp; CI Logs</summary></details>
+          <details class="setting-group fw-monitor" id="promptBudgetPanel"><summary class="setting-group-label">Prompt Budget</summary></details>
+          <details class="setting-group fw-monitor" id="blueprintsPanel"><summary class="setting-group-label">Automation Blueprints</summary></details>
           <details class="setting-group fw-monitor" id="xWatchPanel"><summary class="setting-group-label">Account Watch</summary></details>
           <details class="setting-group fw-monitor" id="turnEventsPanel"><summary class="setting-group-label">Turn Events</summary></details>
           <details class="setting-group fw-monitor" id="contextLifecyclePanel"><summary class="setting-group-label">Context Lifecycle &amp; Clear/Restore</summary></details>
@@ -21686,6 +21688,9 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="/assets/operator_panel.js"></script>
 <script src="/assets/model_drift_panel.js"></script>
 <script src="/assets/pr_watch_panel.js"></script>
+<script src="/assets/prompt_budget_panel.js"></script>
+<script src="/assets/automation_blueprints.js"></script>
+<script src="/assets/memory_pressure_banner.js"></script>
 <script src="/assets/x_watch_panel.js"></script>
 <script src="/assets/turn_events_panel.js"></script>
 <script src="/assets/context_lifecycle_panel.js"></script>
@@ -73000,6 +73005,8 @@ function fwRecentWork(host, work) {
   href="assets/styles/webview-quick-wins.css">
 
 <script id="fwWebviewQuickWinsScript" src="assets/webview_quick_wins.js"></script>
+<script src="assets/slash_score.js"></script>
+<script src="assets/command_palette.js"></script>
 
 <link id="fwOrchThinkingPipelineCss" rel="stylesheet" href="assets/styles/orch-thinking-pipeline-a.css">
 <link id="fwOrchThinkingPipelineCssB" rel="stylesheet" href="assets/styles/orch-thinking-pipeline-b.css">

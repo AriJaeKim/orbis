@@ -1790,6 +1790,15 @@
             "description": "`ready`, `not_ready` or `unknown`.",
             "type": "string"
           },
+          "started_at_ms": {
+            "description": "When this daemon process started; `null` when the host could not report it.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "status": {
             "description": "`connected` whenever the daemon answers.",
             "type": "string"
@@ -1816,6 +1825,10 @@
               "null"
             ]
           },
+          "level": {
+            "description": "Pressure level: `ok`, `warning`, `critical` or `unknown`.",
+            "type": "string"
+          },
           "status": {
             "description": "`ok`, `low` or `unknown`.",
             "type": "string"
@@ -1838,7 +1851,8 @@
           }
         },
         "required": [
-          "status"
+          "status",
+          "level"
         ],
         "type": "object"
       },
@@ -9661,6 +9675,52 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/cores": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List Core instructions",
+        "x-audience": "Ui"
+      },
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create a Core",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/cores/template": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read the Core template",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/cores/verify": {
       "post": {
         "responses": {
@@ -9674,6 +9734,82 @@
           }
         ],
         "summary": "Verify a local core endpoint without executing it",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/cores/{id}": {
+      "delete": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete a Core",
+        "x-audience": "Ui"
+      },
+      "patch": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Edit a Core",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/cores/{id}/duplicate": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Duplicate a Core",
         "x-audience": "Ui"
       }
     },
@@ -11972,6 +12108,84 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/prompt/budget": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read the size of daemon-added prompt parts",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/prompt/history": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read recent prompt history",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/prompt/steer": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read pending prompt steering",
+        "x-audience": "Ui"
+      },
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Steer a running prompt",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/prompt/trace": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read prompt trace events",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/providers": {
       "get": {
         "responses": {
@@ -12967,6 +13181,186 @@
         "x-audience": "Ui"
       }
     },
+    "/v1/schedules/blueprints": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List automation blueprints",
+        "x-audience": "Ui"
+      },
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create a custom blueprint",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/schedules/blueprints/{id}": {
+      "delete": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete a custom blueprint",
+        "x-audience": "Ui"
+      },
+      "put": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Replace a custom blueprint",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/schedules/blueprints/{id}/instantiate": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create a schedule from a blueprint",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/schedules/{id}": {
+      "delete": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete a schedule",
+        "x-audience": "Ui"
+      },
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read a schedule",
+        "x-audience": "Ui"
+      },
+      "patch": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Edit a schedule",
+        "x-audience": "Ui"
+      }
+    },
     "/v1/schedules/{id}/run": {
       "post": {
         "parameters": [
@@ -13024,6 +13418,32 @@
         ],
         "summary": "Queue a manual schedule run",
         "x-audience": "Operator"
+      }
+    },
+    "/v1/schedules/{id}/runs/{run}/artifact": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Download a schedule run artifact",
+        "x-audience": "Ui"
       }
     },
     "/v1/secrets/pending": {

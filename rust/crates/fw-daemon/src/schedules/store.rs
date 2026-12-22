@@ -90,6 +90,11 @@ impl ScheduleStore {
         }
     }
 
+    /// The directory of a durable store, for files that live beside it.
+    pub(crate) fn state_dir(&self) -> Option<&Path> {
+        self.path.as_deref().and_then(Path::parent)
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ScheduleError> {
         let path = path.as_ref().to_path_buf();
         let store = Self {

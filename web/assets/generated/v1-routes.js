@@ -22,7 +22,13 @@ export const V1_ROUTES = Object.freeze({
   postCoachTick: "/v1/coach/tick",
   getColabPacing: "/v1/colab/pacing",
   getColabStatus: "/v1/colab/status",
+  getCores: "/v1/cores",
+  postCores: "/v1/cores",
+  getCoresTemplate: "/v1/cores/template",
   postCoresVerify: "/v1/cores/verify",
+  deleteCoresId: "/v1/cores/{id}",
+  patchCoresId: "/v1/cores/{id}",
+  postCoresIdDuplicate: "/v1/cores/{id}/duplicate",
   getCustomScripts: "/v1/custom-scripts",
   postCustomScripts: "/v1/custom-scripts",
   getCustomScriptsConfig: "/v1/custom-scripts/config",
@@ -99,6 +105,11 @@ export const V1_ROUTES = Object.freeze({
   deleteProjectsProjectIdMemoryId: "/v1/projects/{project_id}/memory/{id}",
   patchProjectsProjectIdMemoryId: "/v1/projects/{project_id}/memory/{id}",
   postPrompt: "/v1/prompt",
+  getPromptBudget: "/v1/prompt/budget",
+  getPromptHistory: "/v1/prompt/history",
+  getPromptSteer: "/v1/prompt/steer",
+  postPromptSteer: "/v1/prompt/steer",
+  getPromptTrace: "/v1/prompt/trace",
   getProviders: "/v1/providers",
   getProvidersAuth: "/v1/providers/auth",
   postProvidersPacingMode: "/v1/providers/pacing-mode",
@@ -133,7 +144,16 @@ export const V1_ROUTES = Object.freeze({
   postRuntimeRequestsIdConsume: "/v1/runtime-requests/{id}/consume",
   getSchedules: "/v1/schedules",
   postSchedules: "/v1/schedules",
+  getSchedulesBlueprints: "/v1/schedules/blueprints",
+  postSchedulesBlueprints: "/v1/schedules/blueprints",
+  deleteSchedulesBlueprintsId: "/v1/schedules/blueprints/{id}",
+  putSchedulesBlueprintsId: "/v1/schedules/blueprints/{id}",
+  postSchedulesBlueprintsIdInstantiate: "/v1/schedules/blueprints/{id}/instantiate",
+  deleteSchedulesId: "/v1/schedules/{id}",
+  getSchedulesId: "/v1/schedules/{id}",
+  patchSchedulesId: "/v1/schedules/{id}",
   postSchedulesIdRun: "/v1/schedules/{id}/run",
+  getSchedulesIdRunsRunArtifact: "/v1/schedules/{id}/runs/{run}/artifact",
   getSecretsPending: "/v1/secrets/pending",
   postSecretsIdCancel: "/v1/secrets/{id}/cancel",
   postSecretsIdSubmit: "/v1/secrets/{id}/submit",
@@ -242,5 +262,10 @@ export function v1Route(operation, id, itemId, query) {
   }
   if (!path.includes("{id}")) return withQuery(path, query);
   if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
-  return withQuery(path.replace("{id}", id), query);
+  path = path.replace("{id}", id);
+  if (path.includes("{run}")) {
+    if (!itemId || !/^[a-zA-Z0-9_-]+$/.test(itemId)) throw new Error("Invalid resource identifier");
+    path = path.replace("{run}", itemId);
+  }
+  return withQuery(path, query);
 }
