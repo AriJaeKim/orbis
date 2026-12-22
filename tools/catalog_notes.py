@@ -55,6 +55,14 @@ def process_tree_teardown(wiring_status):
     )
 
 
+def governance(wiring_status):
+    return [
+        redaction_and_spill(wiring_status),
+        preview_url_policy(wiring_status),
+        process_tree_teardown(wiring_status),
+    ]
+
+
 def tool_schema_sanitization(wiring_status):
     status = wiring_status((
         ("rust/crates/fw-core/src/schema_sanitizer.rs", "pub fn sanitize_parameter_schema("),
