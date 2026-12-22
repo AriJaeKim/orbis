@@ -790,11 +790,24 @@ fn custom_providers_cannot_override_live_native_withdrawals_or_leak_unscoped() {
             "schema_version": 1,
             "providers": [{
                 "id": "my-proxy",
+                "display_name": "My Proxy",
                 "kind": "anthropic_compatible",
+                "base_url": "https://proxy.example.com",
                 "ingested_models": [{
                     "id": "claude-opus-5-6",
-                    "effort_levels": ["high", "ultracode"]
-                }]
+                    "ttft_ms": null,
+                    "tokens_per_sec": null,
+                    "supports_tools": true,
+                    "supports_json_mode": false,
+                    "supports_vision": true,
+                    "supports_thinking": true,
+                    "context_window": 200000,
+                    "effort_levels": ["high", "ultracode"],
+                    "speed_probed": false,
+                    "ingested_at": "2026-12-21T10:00:00Z"
+                }],
+                "created_at": "2026-12-21T10:00:00Z",
+                "updated_at": "2026-12-21T10:00:00Z"
             }]
         }))
         .unwrap(),
@@ -855,3 +868,123 @@ fn custom_providers_cannot_override_live_native_withdrawals_or_leak_unscoped() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn newer_authoritative_cache_omitting_withdrawn_model_is_never_resurrected() {
+    let root = temp_dir("authoritative_model_omission");
+    let t3_caches = root.join("t3").join("caches");
+    let codex_home = root.join("codex");
+    let skill_dir = root.join("skill");
+    let daemon_dir = skill_dir.join("daemon");
+    fs::create_dir_all(&t3_caches).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    fs::create_dir_all(&daemon_dir).unwrap();
+
+    // Seed historical drift entry advertising `deepthink` for `gpt-6.4-nova`
+    // to also verify authoritative live omission prevents drift resurrection.
+    let sidecar = valid_sidecar(vec![valid_drift_entry(
+        1,
+        "codex",
+        "gpt-6.4-nova",
+        1000,
+        &["high", "deepthink"],
+    )]);
+    fs::write(
+        daemon_dir.join(CATALOG_DRIFT_FILE_NAME),
+        serde_json::to_vec(&sidecar).unwrap(),
+    )
+    .unwrap();
+
+    let env = make_env(&[
+        ("T3CODE_HOME", root.join("t3")),
+        ("CODEX_HOME", codex_home.clone()),
+        ("FW_SKILL_DIR", skill_dir),
+    ]);
+
+    // Direction 1: Newer Codex cache omits `gpt-6.4-nova`; older T3 cache still advertises `deepthink`.
+    fs::write(
+        t3_caches.join("codex.json"),
+        serde_json::to_vec(&json!({
+            "instanceId": "codex",
+            "enabled": true,
+            "installed": true,
+            "status": "ready",
+            "checkedAt": "2026-12-22T09:00:00Z",
+            "models": [{
+                "slug": "gpt-6.4-nova",
+                "capabilities": {
+                    "optionDescriptors": [{
+                        "id": "reasoningEffort",
+                        "options": [{"id": "high"}, {"id": "deepthink"}]
+                    }]
+                }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        codex_home.join("models_cache.json"),
+        serde_json::to_vec(&json!({
+            "fetched_at": "2026-12-22T10:00:00Z",
+            "models": [{
+                "slug": "gpt-6.3-astra",
+                "visibility": "list",
+                "supported_reasoning_levels": [{"effort": "high"}]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        build_request_with_env(Provider::Codex, "gpt-6.4-nova", Some("deepthink"), "hi", &env)
+            .is_err(),
+        "older T3 cache must not resurrect withdrawn model omitted by newer Codex cache"
+    );
+
+    // Direction 2: Newer T3 cache omits `gpt-6.4-nova`; older Codex cache still advertises `deepthink`.
+    fs::write(
+        t3_caches.join("codex.json"),
+        serde_json::to_vec(&json!({
+            "instanceId": "codex",
+            "enabled": true,
+            "installed": true,
+            "status": "ready",
+            "checkedAt": "2026-12-22T11:00:00Z",
+            "models": [{
+                "slug": "gpt-6.3-astra",
+                "capabilities": {
+                    "optionDescriptors": [{
+                        "id": "reasoningEffort",
+                        "options": [{"id": "high"}]
+                    }]
+                }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        codex_home.join("models_cache.json"),
+        serde_json::to_vec(&json!({
+            "fetched_at": "2026-12-22T10:00:00Z",
+            "models": [{
+                "slug": "gpt-6.4-nova",
+                "visibility": "list",
+                "supported_reasoning_levels": [{"effort": "high"}, {"effort": "deepthink"}]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        build_request_with_env(Provider::Codex, "gpt-6.4-nova", Some("deepthink"), "hi", &env)
+            .is_err(),
+        "older Codex cache must not resurrect withdrawn model omitted by newer T3 cache"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[path = "catalog_efforts_validation_tests.rs"]
+mod validation_tests;

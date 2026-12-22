@@ -1,5 +1,6 @@
 //! Connector metadata only. Tests inspect local configuration and never transmit credentials.
-use super::{desktop_settings::*, *};
+use super::{desktop_settings::*, hooks_config, *};
+use fw_core::catalog_drift_state::{ConnectorEventOptIn, connector_config_fingerprint};
 
 const MAX_CONNECTORS: usize = 32;
 const MAX_CONNECTOR_EVENTS: usize = 32;
@@ -183,27 +184,35 @@ fn valid_request_doc(doc: &Value) -> bool {
         })
 }
 
-fn strip_and_extract_events(doc: &Value) -> (Value, std::collections::BTreeMap<String, Vec<String>>) {
+fn strip_and_extract_events(
+    doc: &Value,
+) -> Option<(Value, std::collections::BTreeMap<String, ConnectorEventOptIn>)> {
     let mut base_doc = doc.clone();
     let mut events_map = std::collections::BTreeMap::new();
     if let Some(items) = base_doc[LIST.key].as_array_mut() {
         for item in items {
-            let Some(obj) = item.as_object_mut() else {
-                continue;
-            };
+            let obj = item.as_object_mut()?;
             let id = obj.get("id").and_then(Value::as_str).map(str::to_owned);
-            if let Some(raw_events) = obj.remove("events")
-                && let (Some(id), Some(arr)) = (id, raw_events.as_array())
-            {
+            let raw_events = obj.remove("events");
+            if let Some(raw_events) = raw_events {
+                let id = id?;
+                let arr = raw_events.as_array()?;
+                let config_fingerprint = connector_config_fingerprint(item)?;
                 let list: Vec<String> = arr
                     .iter()
                     .filter_map(|v| v.as_str().map(str::to_owned))
                     .collect();
-                events_map.insert(id, list);
+                events_map.insert(
+                    id,
+                    ConnectorEventOptIn {
+                        config_fingerprint,
+                        events: list,
+                    },
+                );
             }
         }
     }
-    (base_doc, events_map)
+    Some((base_doc, events_map))
 }
 
 pub(super) fn load_with_events(dir: &Path) -> io::Result<Value> {
@@ -215,15 +224,17 @@ pub(super) fn load_with_events(dir: &Path) -> io::Result<Value> {
         && let Some(items) = doc[LIST.key].as_array_mut()
     {
         for item in items {
+            let actual_fingerprint = connector_config_fingerprint(item);
             let Some(obj) = item.as_object_mut() else {
                 continue;
             };
-            if let Some(events) = obj
+            if let Some(opt_in) = obj
                 .get("id")
                 .and_then(Value::as_str)
                 .and_then(|id| catalog.connector_events.get(id))
+                && actual_fingerprint.as_deref() == Some(opt_in.config_fingerprint.as_str())
             {
-                obj.insert("events".to_owned(), json!(events));
+                obj.insert("events".to_owned(), json!(opt_in.events));
             }
         }
     }
@@ -234,15 +245,28 @@ pub(super) fn save_with_events(dir: &Path, body: &Value, now_ms: i64) -> Result<
     if !valid_request_doc(body) {
         return Err(bad_request());
     }
+    let Some((base_doc, events_map)) = strip_and_extract_events(body) else {
+        return Err(bad_request());
+    };
+    let connectors_path = dir.join(LIST.file);
+    // Lock order: connectors.json.lock -> catalog_drift_state.json.lock.
+    // Hold connectors.json.lock across BOTH sidecar update and connectors.json
+    // commit so sidecar failures return HTTP 503 without mutating connectors.json
+    // and concurrent PUT /v1/connectors calls cannot interleave stale allowlists.
+    let _lock = hooks_config::lock_for_edit(&connectors_path).map_err(|_| unavailable())?;
+    if regular_exists_no_follow(&connectors_path).is_err() {
+        return Err(unavailable());
+    }
     let drift = crate::model_drift::ModelDriftStore::new(dir);
-    if drift.load_catalog_drift().is_err() {
-        return Err(unavailable());
-    }
-    let (base_doc, events_map) = strip_and_extract_events(body);
-    if save(&dir.join(LIST.file), &base_doc).is_err() {
-        return Err(unavailable());
-    }
+    let prev_events = drift
+        .load_catalog_drift()
+        .map_err(|_| unavailable())?
+        .connector_events;
     if drift.set_connector_events(events_map, now_ms).is_err() {
+        return Err(unavailable());
+    }
+    if save_locked(&connectors_path, &base_doc).is_err() {
+        let _ = drift.set_connector_events(prev_events, now_ms);
         return Err(unavailable());
     }
     Ok(())

@@ -20,13 +20,13 @@ use crate::{
     web_host_routes::connectors_routes::safe_metadata,
 };
 pub use fw_core::catalog_drift_state::{
-    CATALOG_DRIFT_FILE_NAME, CATALOG_DRIFT_SCHEMA_VERSION, CatalogDriftFile,
+    CATALOG_DRIFT_FILE_NAME, CATALOG_DRIFT_SCHEMA_VERSION, CatalogDriftFile, ConnectorEventOptIn,
     MAX_CATALOG_DRIFT_FILE_BYTES,
 };
 use fw_core::{
     catalog_drift_state::{
-        MAX_CONNECTOR_EVENTS, MAX_CONNECTORS, is_valid_connector_event_name, is_valid_connector_id,
-        parse_catalog_drift_file,
+        MAX_CONNECTOR_EVENTS, MAX_CONNECTORS, is_valid_connector_event_name,
+        is_valid_connector_fingerprint, is_valid_connector_id, parse_catalog_drift_file,
     },
     storage::{SidecarLock, lock_sidecar},
 };
@@ -57,8 +57,8 @@ pub(super) fn validate_catalog_drift_file_daemon(file: &CatalogDriftFile) -> Res
     if let Some(ref url) = file.catalog_drift_webhook_url {
         validate_webhook_url(url).map_err(|_| DriftError::StoreUnavailable)?;
     }
-    for events in file.connector_events.values() {
-        for ev in events {
+    for opt_in in file.connector_events.values() {
+        for ev in &opt_in.events {
             if !safe_metadata(ev) {
                 return Err(DriftError::StoreUnavailable);
             }
@@ -68,17 +68,20 @@ pub(super) fn validate_catalog_drift_file_daemon(file: &CatalogDriftFile) -> Res
 }
 
 fn validate_incoming_connector_events(
-    events: &BTreeMap<String, Vec<String>>,
+    events: &BTreeMap<String, ConnectorEventOptIn>,
 ) -> Result<(), DriftError> {
     if events.len() > MAX_CONNECTORS {
         return Err(DriftError::InvalidInput("too_many_connectors"));
     }
-    for (id, list) in events {
-        if !is_valid_connector_id(id) || list.len() > MAX_CONNECTOR_EVENTS {
+    for (id, opt_in) in events {
+        if !is_valid_connector_id(id)
+            || !is_valid_connector_fingerprint(&opt_in.config_fingerprint)
+            || opt_in.events.len() > MAX_CONNECTOR_EVENTS
+        {
             return Err(DriftError::InvalidInput("invalid_connector_events"));
         }
-        let mut seen = HashSet::with_capacity(list.len());
-        for ev in list {
+        let mut seen = HashSet::with_capacity(opt_in.events.len());
+        for ev in &opt_in.events {
             if !is_valid_connector_event_name(ev)
                 || !safe_metadata(ev)
                 || !seen.insert(ev.as_str())
@@ -160,17 +163,42 @@ impl ModelDriftStore {
         atomic(&path, &bytes, None).map_err(|_| DriftError::StoreUnavailable)
     }
 
+    pub(in crate::model_drift) fn snapshot_catalog_bytes_unlocked(
+        &self,
+    ) -> Result<Option<Vec<u8>>, DriftError> {
+        verify_dir_no_reparse(self.state_dir()).map_err(|_| DriftError::StoreUnavailable)?;
+        let path = self.catalog_path();
+        if !regular_exists_no_follow(&path).map_err(|_| DriftError::StoreUnavailable)? {
+            return Ok(None);
+        }
+        read(&path, MAX_CATALOG_DRIFT_FILE_BYTES)
+            .map(Some)
+            .map_err(|_| DriftError::StoreUnavailable)
+    }
+
+    pub(in crate::model_drift) fn restore_catalog_bytes_unlocked(
+        &self,
+        prev_bytes: Option<&[u8]>,
+    ) {
+        let path = self.catalog_path();
+        if let Some(bytes) = prev_bytes {
+            let _ = atomic(&path, bytes, None);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
     /// Load the catalog drift sidecar state (defaults when absent).
     pub fn load_catalog_drift(&self) -> Result<CatalogDriftFile, DriftError> {
         let _g = self.catalog_read_guard();
         self.load_catalog_unlocked()
     }
 
-    /// Persist per-connector event opt-ins in `catalog_drift_state.json`,
+    /// Persist identity-bound per-connector event opt-ins in `catalog_drift_state.json`,
     /// avoiding creating the sidecar when no opt-ins exist and the file is absent.
     pub fn set_connector_events(
         &self,
-        events: BTreeMap<String, Vec<String>>,
+        events: BTreeMap<String, ConnectorEventOptIn>,
         now_ms: i64,
     ) -> Result<(), DriftError> {
         if !valid_timestamp_ms(now_ms) {

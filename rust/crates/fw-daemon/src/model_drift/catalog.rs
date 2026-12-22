@@ -43,7 +43,7 @@ pub use dedup::{
 pub(crate) use dedup::{SeenOverflowRing, fit_catalog_drift_within_budget};
 use dedup::{compute_snapshot_digest, make_catalog_room, record_seen_id, record_snapshot_digest};
 pub use fw_core::catalog_drift_state::{
-    CatalogDriftEntry, CatalogDriftKind, OPTION_SIGNATURE_HEX_LEN,
+    CatalogDriftEntry, CatalogDriftKind, ConnectorEventOptIn, OPTION_SIGNATURE_HEX_LEN,
 };
 pub(crate) use webhook::validate_webhook_url;
 #[cfg(test)]
@@ -575,7 +575,7 @@ impl ModelDriftStore {
         &self,
         entry: &CatalogDriftEntry,
         webhook_url: Option<&str>,
-        connector_events: &BTreeMap<String, Vec<String>>,
+        connector_events: &BTreeMap<String, ConnectorEventOptIn>,
         webhook_deadline: Instant,
     ) {
         if let Some(hook) = self.catalog_hook() {

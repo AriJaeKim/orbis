@@ -223,10 +223,7 @@ fn build_model(
 }
 
 pub(crate) fn ready(record: &Value) -> bool {
-    record["enabled"] == true
-        && record["installed"] == true
-        && record["status"] == "ready"
-        && record.pointer("/auth/status").and_then(Value::as_str) != Some("unauthenticated")
+    fw_core::t3_instances::t3_cache_ready(record)
 }
 
 fn project_t3(record: &Value) -> Option<ProviderDiscovery> {
@@ -503,11 +500,11 @@ impl ModelCatalogProbe for LocalProbe {
             _ => provider,
         };
         // Instance IDs are configuration values, never paths or alternate streams.
-        if cache_id.contains(['/', '\\', ':']) || cache_id.is_empty() {
+        if !fw_core::t3_instances::is_valid_t3_cache_instance_id(cache_id) {
             return None;
         }
         let record = read_json(&self.t3_home.join("caches").join(format!("{cache_id}.json")))?;
-        if record.get("instanceId").is_some_and(|id| id != cache_id) {
+        if !fw_core::t3_instances::t3_cache_record_matches_instance(&record, cache_id) {
             return None;
         }
         let cached = project_t3(&record)?;
