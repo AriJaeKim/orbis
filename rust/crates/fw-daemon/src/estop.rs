@@ -19,6 +19,7 @@ use std::{
 };
 
 pub(crate) mod audit;
+#[cfg(test)]
 pub(crate) use audit::{EstopAuditRecord, record_audit};
 
 pub(crate) const BLOCKED: &str = "estop_active";
@@ -208,7 +209,7 @@ fn check(dir: &Path) -> io::Result<bool> {
     }
     match state_vdir.regular_exists(NAME) {
         Ok(false)
-            if matches!(parent_vdir.regular_exists(&paths.latch_name), Ok(false))
+            if matches!(parent_vdir.estop_latch_present(&paths.latch_name), Ok(false))
                 && parent_vdir.verify_subdir(&paths.dir_name, &state_vdir).is_ok()
                 && VerifiedDir::strict(dir)
                     .and_then(|fresh| Ok(fresh.dir_id()? == state_vdir.dir_id()?))
@@ -282,7 +283,16 @@ pub(crate) fn status(dir: &Path) -> EstopStatus {
     status
 }
 
+#[cfg(test)]
 pub(crate) fn engage(dir: &Path, reason: Option<String>, now: DateTime<Utc>) -> io::Result<()> {
+    storage::ensure_dir_no_reparse(dir)?;
+    let lock = storage::store_lock(&resolve_siblings(dir)?.lock_path);
+    let result = engage_locked(dir, reason, now, lock.is_ok());
+    drop(lock?);
+    result
+}
+
+fn engage_locked(dir: &Path, reason: Option<String>, now: DateTime<Utc>, locked: bool) -> io::Result<()> {
     let bytes = serde_json::to_vec(&Sentinel {
         reason: reason.and_then(clean_text),
         activated_at: now,
@@ -294,10 +304,7 @@ pub(crate) fn engage(dir: &Path, reason: Option<String>, now: DateTime<Utc>) -> 
     let dir = paths.absolute.as_path();
     let key = pause_key(dir);
     storage::regular_exists_no_follow(&dir.join(NAME))?;
-    // Always acquire the cross-process lock before PAUSED so waiting for a
-    // sibling process never blocks local check() or bus.last_estop polling.
-    let lock = storage::store_lock(&paths.lock_path);
-    let outcome = {
+    {
         let mut paused = PAUSED
             .lock()
             .map_err(|_| storage::invalid("ESTOP lock poisoned"))?;
@@ -318,14 +325,15 @@ pub(crate) fn engage(dir: &Path, reason: Option<String>, now: DateTime<Utc>) -> 
         );
         // Write the durable pause first via handle-bound replace. Still block work
         // in the state directory if its parent is read-only, and surface the failure.
-        let latched = match &lock {
-            Ok(_) => parent_vdir
+        let latched = if locked {
+            parent_vdir
                 .atomic_replace_checked(&paths.latch_name, LATCH, || {
                     parent_vdir.verify_subdir(&paths.dir_name, &state_vdir)?;
                     verify_latch_in(&parent_vdir, &paths.latch_name)
                 })
-                .and_then(|()| sync_verified_dir(&parent_vdir)),
-            Err(_) => Ok(()),
+                .and_then(|()| sync_verified_dir(&parent_vdir))
+        } else {
+            Ok(())
         };
         let result = if bytes.len() > MAX_SENTINEL_BYTES {
             Err(storage::invalid("ESTOP too large"))
@@ -343,24 +351,27 @@ pub(crate) fn engage(dir: &Path, reason: Option<String>, now: DateTime<Utc>) -> 
             }
         }
         result.and(latched).and(gen_res.map(|_| ()))
-    };
-    drop(lock?);
-    outcome
+    }
 }
 
+#[cfg(test)]
 pub(crate) fn clear(dir: &Path) -> io::Result<()> {
     clear_with_hook(dir, || {})
 }
 
+#[cfg(test)]
 fn clear_with_hook(dir: &Path, after_sentinel_removed: impl FnOnce()) -> io::Result<()> {
+    let _lock = storage::store_lock(&resolve_siblings(dir)?.lock_path)?;
+    clear_locked(dir, after_sentinel_removed)
+}
+
+fn clear_locked(dir: &Path, after_sentinel_removed: impl FnOnce()) -> io::Result<()> {
     let paths = resolve_siblings(dir)?;
     let dir = paths.absolute.as_path();
     let key = pause_key(dir);
     if !dir.is_dir() {
         return Err(io::ErrorKind::NotFound.into());
     }
-    // Acquire cross-process lock before PAUSED; PAUSED drops before _lock.
-    let _lock = storage::store_lock(&paths.lock_path)?;
     let mut paused = PAUSED
         .lock()
         .map_err(|_| storage::invalid("ESTOP lock poisoned"))?;
@@ -373,7 +384,13 @@ fn clear_with_hook(dir: &Path, after_sentinel_removed: impl FnOnce()) -> io::Res
     parent_vdir.verify_subdir(&paths.dir_name, &state_vdir)?;
     // Validate sibling latch, clear-generation, and overflow BEFORE removing anything
     // so an overflow, unrelated colliding file, or redirect never unpauses the directory.
-    state_vdir.regular_exists(NAME)?;
+    let had_sentinel = state_vdir.regular_exists(NAME)?;
+    #[cfg(unix)]
+    let staged = format!("{}.removing", paths.latch_name);
+    #[cfg(unix)]
+    let interrupted = parent_vdir.regular_exists(&staged)?;
+    #[cfg(windows)]
+    let interrupted = false;
     let had_latch = parent_vdir.regular_exists(&paths.latch_name)?;
     verify_latch_in(&parent_vdir, &paths.latch_name)?;
     let current_gen = read_clear_gen(&parent_vdir, &paths.gen_name)?;
@@ -381,14 +398,29 @@ fn clear_with_hook(dir: &Path, after_sentinel_removed: impl FnOnce()) -> io::Res
         .checked_add(1)
         .ok_or_else(|| storage::invalid("ESTOP clear generation overflow"))?;
     let gen_bytes = format!("Orbis ESTOP gen {next_gen}\n");
-    if had_latch {
+    let guarded = had_latch || had_sentinel || interrupted;
+    if guarded && !had_latch {
+        parent_vdir.atomic_replace_checked(&paths.latch_name, LATCH, || {
+            parent_vdir.verify_subdir(&paths.dir_name, &state_vdir)?;
+            verify_latch_in(&parent_vdir, &paths.latch_name)
+        })?;
+        sync_verified_dir(&parent_vdir)?;
+    }
+    #[cfg(unix)]
+    if interrupted {
+        // A previous process exited during staged unlink. Only discard a validated
+        // stage after the primary latch is durable again.
+        parent_vdir.remove_if_present_checked(&staged, LATCH.len(), verify_latch_bytes)?;
+        sync_verified_dir(&parent_vdir)?;
+    }
+    if guarded {
         // Directory-handle-relative verified removal of ESTOP while latch still guards admission.
         state_vdir.remove_if_present_checked(NAME, 0, |_| Ok(()))?;
         sync_verified_dir(&state_vdir)?;
         after_sentinel_removed();
         // Re-verify directory identity and latch before advancing clear_gen or removing latch.
         parent_vdir.verify_subdir(&paths.dir_name, &state_vdir)?;
-        verify_latch_in(&parent_vdir, &paths.latch_name)?;
+        verify_latch_bytes(&parent_vdir.bounded_read(&paths.latch_name, LATCH.len())?)?;
         // Advance clear_gen BEFORE removing the latch so a failed generation write
         // leaves the durable latch intact and never reopens admission.
         parent_vdir.atomic_replace_checked(&paths.gen_name, gen_bytes.as_bytes(), || {
@@ -405,8 +437,7 @@ fn clear_with_hook(dir: &Path, after_sentinel_removed: impl FnOnce()) -> io::Res
         parent_vdir.remove_if_present_checked(&paths.latch_name, LATCH.len(), verify_latch_bytes)?;
         sync_verified_dir(&parent_vdir)?;
     } else {
-        // No durable latch exists (manual sentinel or post-replacement stale handle):
-        // advance clear_gen BEFORE removing ESTOP so a failed write never reopens admission.
+        // A stale handle alone needs only a generation update.
         parent_vdir.atomic_replace_checked(&paths.gen_name, gen_bytes.as_bytes(), || {
             parent_vdir.verify_subdir(&paths.dir_name, &state_vdir)?;
             if parent_vdir.regular_exists(&paths.latch_name)? {
@@ -418,10 +449,6 @@ fn clear_with_hook(dir: &Path, after_sentinel_removed: impl FnOnce()) -> io::Res
             Ok(())
         })?;
         sync_verified_dir(&parent_vdir)?;
-        state_vdir.remove_if_present_checked(NAME, 0, |_| Ok(()))?;
-        sync_verified_dir(&state_vdir)?;
-        after_sentinel_removed();
-        parent_vdir.verify_subdir(&paths.dir_name, &state_vdir)?;
     }
     paused.remove(&key);
     Ok(())

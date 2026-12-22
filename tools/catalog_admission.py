@@ -5,7 +5,7 @@ def notes(wiring_status):
     estop_status = wiring_status((
         ("rust/crates/fw-daemon/src/http/connection.rs", "res.estop_response("),
         ("rust/crates/fw-daemon/src/http/route_pipeline.rs", "res.estop_response("),
-        ("rust/crates/fw-daemon/src/http/resource.rs", "estop::engage("),
+        ("rust/crates/fw-daemon/src/http/resource.rs", "estop::audit::mutate("),
         ("rust/crates/fw-daemon/src/http/resource.rs", "estop::notify("),
         ("rust/crates/fw-daemon/src/estop.rs", "estop_changed"),
         ("rust/crates/fw-daemon/src/http/resource.rs", "Self::DeviceAction(_) | Self::DeviceScreenshot(_) | Self::PreviewScreenshot"),
@@ -14,7 +14,8 @@ def notes(wiring_status):
         ("rust/crates/fw-daemon/src/rag_rebuild.rs", "crate::estop::active"),
         ("rust/crates/fw-daemon/src/provider_eval.rs", "crate::estop::active"),
         ("rust/crates/fw-daemon/src/provider_ingest/ingest.rs", "crate::estop::active"),
-        ("rust/crates/fw-hooks/src/auto_refill.rs", 'join("ESTOP")'),
+        ("rust/crates/fw-hooks/src/auto_refill.rs", "dispatch_gate_hook::estop_active("),
+        ("rust/crates/fw-hooks/src/dispatch_gate_hook.rs", "if estop_active(skill)"),
         ("rust/crates/fw-daemon/src/http/peers.rs", "svc.check_estop()"),
         ("rust/crates/fw-daemon/src/http/server.rs", "sessions.check_estop()"),
         ("rust/crates/fw-daemon/src/x_watch/drain.rs", "Self::estopped("),

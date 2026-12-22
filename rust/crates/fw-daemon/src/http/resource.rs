@@ -361,63 +361,29 @@ impl Resource<'_> {
         if head.query.is_some() {
             return Some(error(400, "estop_query_not_allowed"));
         }
-        let mut requested_reason: Option<String> = None;
-        let prior = (head.method == "DELETE").then(|| estop::status(dir));
-        let result = match head.method {
-            "POST" => {
-                let input = if head.body.is_empty() {
-                    fw_contract::operations::EstopRequest::default()
-                } else {
-                    match serde_json::from_slice(head.body) {
-                        Ok(input) => input,
-                        Err(_) => return Some(error(400, "invalid_estop_request")),
-                    }
-                };
-                requested_reason = input.reason.clone();
-                estop::engage(dir, input.reason, now)
-            }
-            "DELETE" => estop::audit::preflight_audit(dir).and_then(|()| estop::clear(dir)),
-            _ => Ok(()),
-        };
-        let status = estop::status(dir);
-        // A failed write can still leave a fail-closed sentinel. Invalidate before
-        // publishing the refresh, including for in-process callers.
         let mutation = matches!(head.method, "POST" | "DELETE");
-        let audit_result = if mutation {
-            let res = estop::record_audit(
-                dir,
-                estop::EstopAuditRecord {
-                    timestamp: now.to_rfc3339(),
-                    action: if head.method == "POST" { "engage" } else { "clear" }.into(),
-                    actor: "local_api".into(),
-                    outcome: if result.is_ok() { "ok" } else { "error" }.into(),
-                    error: result.as_ref().err().map(|_| "estop_store_error".into()),
-                    active: status.active,
-                    corrupt: status.corrupt,
-                    reason: if head.method == "POST" {
-                        requested_reason
-                    } else {
-                        prior.as_ref().and_then(|p| p.reason.clone())
-                    },
-                    prior_activated_at: prior.as_ref().and_then(|p| p.activated_at.clone()),
-                    prior_activated_by: prior.as_ref().and_then(|p| p.activated_by.clone()),
-                },
-            );
-            if let Err(ref err) = res {
-                eprintln!("orbis: estop audit record failed: {err}");
+        let reason = if head.method == "POST" && !head.body.is_empty() {
+            match serde_json::from_slice::<fw_contract::operations::EstopRequest>(head.body) {
+                Ok(input) => input.reason,
+                Err(_) => return Some(error(400, "invalid_estop_request")),
             }
-            res
         } else {
-            Ok(())
+            None
         };
+        let result = if mutation {
+            estop::audit::mutate(dir, head.method == "POST", reason, now)
+        } else {
+            Ok(estop::status(dir))
+        };
+
         if mutation && let Some(live) = store.live {
             live.invalidate_live_cache();
         }
         if mutation && let Some(bus) = events {
-            estop::notify(bus, status.active);
+            estop::notify(bus, result.as_ref().map_or_else(|_| estop::active(dir), |s| s.active));
         }
-        Some(match result.and(audit_result) {
-            Ok(()) => json_response(200, &json!(status)),
+        Some(match result {
+            Ok(status) => json_response(200, &json!(status)),
             Err(_) => error(503, "estop_store_error"),
         })
     }
@@ -734,20 +700,27 @@ mod estop_tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(rows.len(), 4, "{rows:?}");
         assert_eq!((rows[0]["action"].as_str(), rows[0]["outcome"].as_str(), rows[0]["reason"].as_str()),
             (Some("engage"), Some("ok"), Some("incident42")));
-        assert_eq!((rows[1]["action"].as_str(), rows[1]["outcome"].as_str(), rows[1]["active"].as_bool()),
+        assert_eq!(rows[1]["outcome"], "intent");
+        assert_eq!((rows[2]["action"].as_str(), rows[2]["outcome"].as_str(), rows[2]["active"].as_bool()),
             (Some("clear"), Some("ok"), Some(false)));
-        assert_eq!(rows[1]["reason"].as_str(), Some("incident42"));
-        assert_eq!(rows[1]["prior_activated_by"].as_str(), Some("local_api"));
-        assert!(rows[1]["prior_activated_at"].is_string());
-        assert_eq!((rows[2]["action"].as_str(), rows[2]["outcome"].as_str(), rows[2]["error"].as_str()),
+        assert_eq!(rows[2]["reason"].as_str(), Some("incident42"));
+        assert_eq!(rows[2]["prior_activated_by"].as_str(), Some("local_api"));
+        assert!(rows[2]["prior_activated_at"].is_string());
+        assert_eq!((rows[3]["action"].as_str(), rows[3]["outcome"].as_str(), rows[3]["error"].as_str()),
             (Some("engage"), Some("error"), Some("estop_store_error")));
+
+        std::fs::remove_dir(dir.join("ESTOP")).unwrap();
+        assert_eq!(send("POST", "").status, 200);
+        crate::estop::audit::FAIL_APPEND.set(true);
+        assert_error(send("DELETE", ""), 503, "estop_store_error");
+        assert!(crate::estop::active(&dir));
+        assert!(!crate::estop::audit::FAIL_APPEND.get());
 
         // Audit write errors must not be silently swallowed: POST still engages fail-closed
         // while surfacing 503, and DELETE refuses to unpause while audit path is redirected.
-        std::fs::remove_dir(dir.join("ESTOP")).unwrap();
         std::fs::remove_file(dir.join(crate::estop::audit::AUDIT_FILE)).unwrap();
         std::fs::create_dir(dir.join(crate::estop::audit::AUDIT_FILE)).unwrap();
         assert_error(send("POST", r#"{"reason":"audit-blocked"}"#), 503, "estop_store_error");

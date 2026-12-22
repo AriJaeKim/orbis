@@ -358,6 +358,19 @@ impl VerifiedDir {
             Ok(())
         }
     }
+    pub fn estop_latch_present(&self, name: &str) -> io::Result<bool> {
+        if self.regular_exists(name)? {
+            return Ok(true);
+        }
+        #[cfg(unix)]
+        {
+            // Rollback may move the stage back between the two probes.
+            Ok(self.regular_exists(&format!("{name}.removing"))? || self.regular_exists(name)?)
+        }
+        #[cfg(windows)]
+        Ok(false)
+    }
+
     /// Probe `name` relative to this directory without following redirects.
     /// Returns `Ok(false)` only when the entry is absent, `Ok(true)` for a regular
     /// single-link file, and `Err` for symlinks, reparse points, directories, or hard links.
@@ -443,8 +456,20 @@ impl VerifiedDir {
         before: &std::fs::Metadata,
     ) -> io::Result<bool> {
         use std::os::unix::fs::MetadataExt;
-        let stage = format!(".{name}.{}.rm", unique_token()?);
-        match platform::rename(&self.handle, name, file, &stage) {
+        // A final latch stays visible to other processes throughout verification
+        // and unlink. Never overwrite a marker left by an interrupted clear.
+        let latch = name.ends_with(".estop-latch");
+        let stage = if latch {
+            format!("{name}.removing")
+        } else {
+            format!(".{name}.{}.rm", unique_token()?)
+        };
+        let staged = if latch {
+            platform::restore_staged(&self.handle, name, &stage)
+        } else {
+            platform::rename(&self.handle, name, file, &stage)
+        };
+        match staged {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if file.metadata()?.nlink() == 0 {
@@ -471,21 +496,14 @@ impl VerifiedDir {
             Ok(())
         })();
         if let Err(err) = verified {
-            // Do not destroy an unrelated entry swapped in before renameat:
-            // restore via atomic linkat (never overwrites an existing name).
-            if platform::restore_staged(&self.handle, &stage, name).is_ok() {
-                let _ = platform::remove(&self.handle, &stage, file);
-            }
+            let _ = platform::restore_staged(&self.handle, &stage, name);
             return Err(err);
         }
-        match platform::remove(&self.handle, &stage, file) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if file.metadata()?.nlink() != 0 {
-                    return Err(unsafe_path());
-                }
-            }
-            Err(e) => return Err(e),
+        if let Err(err) = platform::remove(&self.handle, &stage, file)
+            && (err.kind() != io::ErrorKind::NotFound || file.metadata()?.nlink() != 0)
+        {
+            let _ = platform::restore_staged(&self.handle, &stage, name);
+            return Err(err);
         }
         if file.metadata()?.nlink() != 0 {
             return Err(unsafe_path());

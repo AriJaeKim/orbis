@@ -270,7 +270,7 @@ pub(crate) fn estop_active(skill: &Path) -> bool {
         return true;
     };
     let latch_name = format!(".{DAEMON_DIR}.estop-latch");
-    if !matches!(skill_vdir.regular_exists(&latch_name), Ok(false)) {
+    if !matches!(skill_vdir.estop_latch_present(&latch_name), Ok(false)) {
         return true;
     }
     // Verify <skill>/daemon is a real directory (not a symlink or Windows reparse point)

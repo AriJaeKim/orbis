@@ -218,7 +218,10 @@
         const res = await requestJson(fetchFn, method, url, body);
         if (res.ok && typeof res.data.active === "boolean") {
           state.canControl = true;
-          if (stateSeq === opSeq) applyEstopStatus(res.data, true);
+          if (stateSeq === opSeq) {
+            stateSeq += 1;
+            applyEstopStatus(res.data, true);
+          }
           else needRefresh = true;
         } else {
           if (res.status === 401 || res.status === 403) state.canControl = false;

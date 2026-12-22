@@ -41,7 +41,7 @@ struct OwnedTempDir(PathBuf);
 impl OwnedTempDir {
     fn new(prefix: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!(
             "orbis-{prefix}-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)

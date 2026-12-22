@@ -47,9 +47,8 @@ fn sanitize_field(value: Option<String>) -> Option<String> {
 }
 
 /// Verify audit target and backup entries are not redirected before a destructive clear.
-pub(crate) fn preflight_audit(dir: &Path) -> io::Result<()> {
+fn preflight_audit(dir: &Path) -> io::Result<()> {
     let paths = super::resolve_siblings(dir)?;
-    let _lock = storage::store_lock(&paths.lock_path)?;
     storage::verify_dir_no_reparse(&paths.absolute)?;
     let parent_vdir = VerifiedDir::strict(&paths.parent)?;
     let state_vdir = VerifiedDir::strict(&paths.absolute)?;
@@ -59,9 +58,18 @@ pub(crate) fn preflight_audit(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) fn record_audit(dir: &Path, record: EstopAuditRecord) -> io::Result<()> {
+    let _lock = storage::store_lock(&super::resolve_siblings(dir)?.lock_path)?;
+    append_locked(dir, record)
+}
+
+#[cfg(test)]
+thread_local! { pub(crate) static FAIL_APPEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
 /// Append one sanitized ESTOP mutation record to `<state_dir>/estop-audit.jsonl`
 /// using directory-handle-relative rotating append serialized under the ESTOP lock.
-pub(crate) fn record_audit(dir: &Path, mut record: EstopAuditRecord) -> io::Result<()> {
+fn append_locked(dir: &Path, mut record: EstopAuditRecord) -> io::Result<()> {
     let paths = super::resolve_siblings(dir)?;
     record.actor = super::clean_text(record.actor).unwrap_or_else(|| "unknown".into());
     record.reason = sanitize_field(record.reason);
@@ -70,13 +78,14 @@ pub(crate) fn record_audit(dir: &Path, mut record: EstopAuditRecord) -> io::Resu
     let mut line = serde_json::to_string(&record)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     line.push('\n');
-    // Acquire the ESTOP sibling lock BEFORE VerifiedDir::strict so directory
-    // verification and append happen atomically against concurrent replacement.
-    let _lock = storage::store_lock(&paths.lock_path)?;
     storage::verify_dir_no_reparse(&paths.absolute)?;
     let parent_vdir = VerifiedDir::strict(&paths.parent)?;
     let state_vdir = VerifiedDir::strict(&paths.absolute)?;
     parent_vdir.verify_subdir(&paths.dir_name, &state_vdir)?;
+    #[cfg(test)]
+    if FAIL_APPEND.replace(false) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     state_vdir.rotating_append(
         AUDIT_FILE,
         AUDIT_BACKUP_FILE,
@@ -84,4 +93,60 @@ pub(crate) fn record_audit(dir: &Path, mut record: EstopAuditRecord) -> io::Resu
         line.as_bytes(),
     )?;
     super::sync_verified_dir(&state_vdir)
+}
+
+pub(crate) fn mutate(
+    dir: &Path,
+    engage: bool,
+    reason: Option<String>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> io::Result<super::EstopStatus> {
+    if engage {
+        storage::ensure_dir_no_reparse(dir)?;
+    }
+    let paths = super::resolve_siblings(dir)?;
+    let _lock = match storage::store_lock(&paths.lock_path) {
+        Ok(lock) => lock,
+        Err(err) => {
+            // Even when locking fails, POST must attempt the state-directory pause.
+            if engage {
+                super::engage_locked(dir, reason, now, false)?;
+            }
+            return Err(err);
+        }
+    };
+    let prior = super::status(dir);
+    let mut record = EstopAuditRecord {
+        timestamp: now.to_rfc3339(),
+        action: if engage { "engage" } else { "clear" }.into(),
+        actor: "local_api".into(),
+        outcome: "intent".into(),
+        error: None,
+        active: prior.active,
+        corrupt: prior.corrupt,
+        reason: if engage { reason.clone() } else { prior.reason },
+        prior_activated_at: prior.activated_at,
+        prior_activated_by: prior.activated_by,
+    };
+    let result = if engage {
+        super::engage_locked(dir, reason, now, true)
+    } else {
+        preflight_audit(dir)?;
+        append_locked(dir, record.clone())?;
+        super::clear_locked(dir, || {})
+    };
+    let status = super::status(dir);
+    record.active = status.active;
+    record.corrupt = status.corrupt;
+    record.outcome = if result.is_ok() { "ok" } else { "error" }.into();
+    record.error = result.as_ref().err().map(|_| "estop_store_error".into());
+    if let Err(err) = append_locked(dir, record) {
+        // A committed clear already has a durable intent. Never report it as refused.
+        eprintln!("orbis: estop audit completion failed: {err}");
+        if engage {
+            return Err(err);
+        }
+    }
+    result?;
+    Ok(status)
 }

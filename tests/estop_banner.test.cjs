@@ -433,3 +433,24 @@ test("transient 401 does not permanently latch canControl false and recovers on 
   await mounted.controller.engage("recovered");
   assert.equal(mounted.controller.getState().active, true);
 });
+
+test("inactive GET started during POST cannot clear the committed pause", async () => {
+  const routes = await loadRoutes();
+  const dom = makeFakeDom();
+  let resolvePost, resolveGet;
+  const { controller, banner } = loadEstopRuntime().fwEstopBanner.mount({
+    document: dom.document, routes, autoRefresh: false,
+    fetch: (_, opts) => new Promise(resolve => {
+      if (opts.method === "POST") resolvePost = resolve;
+      else resolveGet = resolve;
+    }),
+  });
+  const post = controller.engage("incident");
+  const get = controller.refresh();
+  resolvePost(jsonRes(200, { active: true, reason: "incident" }));
+  await post;
+  resolveGet(jsonRes(200, { active: false }));
+  await get;
+  assert.equal(controller.getState().active, true);
+  assert.equal(banner.hidden, false);
+});

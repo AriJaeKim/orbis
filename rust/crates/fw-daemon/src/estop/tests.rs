@@ -533,3 +533,83 @@ fn estop_unreadable_file_keeps_pause() {
     assert!(!status(dir).corrupt);
     clear(dir).unwrap();
 }
+
+#[test]
+fn estop_failed_removal_preserves_pause_after_replacement() {
+    for manual in [true, false] {
+        let tmp = storage::tests::TempDir::new("estop-unlink");
+        let dir = tmp.path().join("daemon");
+        fs::create_dir(&dir).unwrap();
+        if manual {
+            fs::write(dir.join(NAME), b"manual").unwrap();
+        } else {
+            engage(&dir, None, Utc::now()).unwrap();
+        }
+        assert!(active(&dir));
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new().read(true).share_mode(0).open(dir.join(NAME)).unwrap()
+        };
+        #[cfg(unix)]
+        let original = {
+            use std::os::unix::fs::PermissionsExt;
+            let original = fs::metadata(&dir).unwrap().permissions();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+            if fs::File::create(dir.join("privileged")).is_ok() {
+                fs::set_permissions(&dir, original).unwrap();
+                continue;
+            }
+            original
+        };
+        assert!(clear(&dir).is_err());
+        assert!(!estop_gen_path(&dir).unwrap().exists());
+        #[cfg(windows)]
+        drop(held);
+        #[cfg(unix)]
+        fs::set_permissions(&dir, original).unwrap();
+        fs::rename(&dir, tmp.path().join("old")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        assert!(active(&dir));
+        clear(&dir).unwrap();
+    }
+}
+
+#[test]
+fn estop_concurrent_post_delete_audit_order_matches_admission() {
+    let tmp = storage::tests::TempDir::new("estop-order");
+    let dir = tmp.path();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for post in [false, true] {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                audit::mutate(dir, post, None, Utc::now()).unwrap();
+            });
+        }
+    });
+    let raw = fs::read_to_string(dir.join(audit::AUDIT_FILE)).unwrap();
+    let rows: Vec<EstopAuditRecord> = raw.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+    assert_eq!(rows.len(), 3);
+    let intent = rows.iter().position(|r| r.outcome == "intent").unwrap();
+    assert_eq!(rows[intent + 1].action, "clear");
+    assert_eq!(rows[intent + 1].outcome, "ok");
+    assert_eq!(rows[intent].active, intent == 1);
+    assert_eq!(active(dir), rows[2].action == "engage");
+    clear(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn estop_interrupted_latch_unlink_blocks_until_explicit_retry() {
+    let tmp = storage::tests::TempDir::new("estop-staged");
+    let dir = tmp.path().join("daemon");
+    fs::create_dir(&dir).unwrap();
+    let staged = tmp.path().join(".daemon.estop-latch.removing");
+    fs::write(&staged, LATCH).unwrap();
+    assert!(active(&dir));
+    clear(&dir).unwrap();
+    assert!(!staged.exists());
+    assert!(!active(&dir));
+}
