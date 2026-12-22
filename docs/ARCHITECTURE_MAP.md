@@ -41,7 +41,7 @@ Line counts include inline tests.
 | fw-core | `lib fw_core` | 86 | `lib.rs (62)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (1933)` |
 | fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 905 | `lib.rs (176)`, `main.rs (450)`, `web_host_routes.rs (10421)`, `http.rs (9963)`, `rag_sqlite.rs (2932)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 37 | `lib.rs (30)`, `main.rs (130)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2147)`, `core_compat/storage.rs (1599)` |
-| fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 67 | `lib.rs (47)`, `main.rs (297)`, `tools/team_gate.rs (1798)`, `tools/delegate_tools.rs (1577)`, `tools/usage_history.rs (1434)` |
+| fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 67 | `lib.rs (47)`, `main.rs (297)`, `tools/team_gate.rs (1806)`, `tools/delegate_tools.rs (1577)`, `tools/usage_history.rs (1434)` |
 | fw-meters | `lib fw_meters` | 22 | `lib.rs (41)`, `process.rs (838)`, `ledger.rs (767)`, `meter.rs (647)` |
 
 ## Daemon HTTP API Surface

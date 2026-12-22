@@ -883,6 +883,34 @@ fn test_usage_history_paging_dst_ambiguity_and_malformed_fail_closed() {
 }
 
 #[test]
+fn test_team_gate_estop_holds_all_pools_until_clear() {
+    let tmp = TempDir::new("team_gate_estop");
+    write_fresh_usage_fixtures(&tmp, FIXED_NOW, 80.0, 35.0);
+    fs::create_dir_all(tmp.path.join("daemon")).unwrap();
+    let check = |args: Value| {
+        fw_mcp::tools::team_gate::handle_call(&tmp.path, args.as_object().unwrap(), FIXED_NOW)
+            .unwrap()
+            .payload
+    };
+    for marker in ["daemon/ESTOP", ".daemon.estop-latch"] {
+        let path = tmp.path.join(marker);
+        fs::write(&path, b"Orbis ESTOP\n").unwrap();
+        let result = check(json!({}));
+        assert_eq!(result["state"], "hold");
+        assert_eq!(result["reason"], "estop_active");
+        assert_eq!(result["admitted"], false);
+        let pools = result["pools"].as_array().unwrap();
+        assert!(!pools.is_empty());
+        for pool in pools {
+            assert_eq!(pool["state"], "hold");
+            assert_eq!(pool["reason"], "estop_active");
+        }
+        fs::remove_file(path).unwrap();
+        assert_eq!(check(json!({"pool":"local-workers"}))["state"], "open");
+    }
+}
+
+#[test]
 fn test_team_gate_decisions_latch_toggle_and_corrupt_config() {
     let tmp = TempDir::new("team_gate");
     // claude weekly at 80% with 3 days left (elapsed ~57.1%) -> over_pace (+22.9) -> step_down

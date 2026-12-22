@@ -15,6 +15,28 @@ pub fn estop_latch_path(dir: &Path) -> io::Result<std::path::PathBuf> {
     Ok(dir.with_file_name(name))
 }
 
+/// Check both pause markers under a resolved skill root. Unverified state means hold.
+pub fn estop_active(root: &Path, daemon_dir: &str) -> bool {
+    let Ok(skill_vdir) = VerifiedDir::strict(root) else {
+        return true;
+    };
+    let latch_name = format!(".{daemon_dir}.estop-latch");
+    if !matches!(skill_vdir.estop_latch_present(&latch_name), Ok(false)) {
+        return true;
+    }
+    // Verify <skill>/daemon is a real directory (not a symlink or Windows reparse point)
+    // before probing ESTOP relative to its open handle.
+    let daemon_vdir = match skill_vdir.open_subdir(daemon_dir) {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    if !matches!(daemon_vdir.regular_exists("ESTOP"), Ok(false)) {
+        return true;
+    }
+    skill_vdir.verify_subdir(daemon_dir, &daemon_vdir).is_err()
+}
+
 /// True only when the platform can positively establish process exit.
 pub fn process_dead(pid: u32) -> bool {
     pid != 0 && platform::dead(pid)

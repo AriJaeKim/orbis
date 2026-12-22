@@ -1442,6 +1442,8 @@ pub fn handle_call(
         _ => 3,
     };
 
+    let stopped = resolve_skill_root(skill_dir)
+        .is_none_or(|root| fw_core::storage::estop_active(&root, "daemon"));
     let mut evaluated_pools: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     for (name, spec) in &pools {
         let was = prior_pools
@@ -1597,6 +1599,10 @@ pub fn handle_call(
             }
         }
 
+        if stopped {
+            p.insert("state".to_owned(), json!(HOLD));
+            p.insert("reason".to_owned(), json!("estop_active"));
+        }
         let cur_state = p.get("state").and_then(Value::as_str).unwrap_or(HOLD);
         let since = was
             .filter(|w| w.state == cur_state)
@@ -1753,10 +1759,12 @@ pub fn handle_call(
         .and_then(Value::as_str)
         .unwrap_or(empty_reason)
         .to_owned();
-    if unreadable && pool_arg.is_none() && agent_arg.is_none() {
+    if stopped {
+        reason = "estop_active".to_owned();
+    } else if unreadable && pool_arg.is_none() && agent_arg.is_none() {
         reason = "input_unreadable".to_owned();
     }
-    let state = if !hard.is_empty() || unreadable {
+    let state = if stopped || !hard.is_empty() || unreadable {
         HOLD
     } else if !held.is_empty() {
         STEP_DOWN_STATE

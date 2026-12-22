@@ -104,22 +104,6 @@ pub(super) fn restore_staged(parent: &File, stage: &str, dst: &str) -> io::Resul
     ok(unsafe { libc::unlinkat(fd, src.as_ptr(), 0) })
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-#[test]
-fn estop_restore_staged_directory_never_overwrites() {
-    use std::fs;
-    let root = std::env::temp_dir().join(unique_token().unwrap());
-    fs::create_dir(&root).unwrap();
-    let parent = File::open(&root).unwrap();
-    fs::create_dir(root.join("stage")).unwrap();
-    fs::create_dir(root.join("dst")).unwrap();
-    assert_eq!(restore_staged(&parent, "stage", "dst").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
-    fs::remove_dir(root.join("dst")).unwrap();
-    restore_staged(&parent, "stage", "dst").unwrap();
-    assert!(!root.join("stage").exists());
-    fs::remove_dir(root.join("dst")).unwrap();
-    fs::remove_dir(root).unwrap();
-}
 pub(super) fn try_lock(file: &File) -> io::Result<()> {
     ok(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) })
 }
@@ -264,19 +248,41 @@ pub(super) fn local(_: &File, _: &Path) -> bool {
     false
 }
 
-#[test]
-fn estop_unlink_failure_restores_manual_and_latch_markers() {
-    use std::fs;
-    let root = fs::canonicalize(std::env::temp_dir()).unwrap().join(unique_token().unwrap());
-    fs::create_dir(&root).unwrap();
-    let dir = VerifiedDir::strict(&root).unwrap();
-    for marker in ["ESTOP", ".daemon.estop-latch"] {
-        fs::write(root.join(marker), b"paused").unwrap();
-        FAIL_UNLINK.set(true);
-        let result = dir.remove_if_present_checked(marker, 6, |_| Ok(()));
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(fs::read(root.join(marker)).unwrap(), b"paused");
-        fs::remove_file(root.join(marker)).unwrap();
+#[cfg(test)]
+mod estop_tests {
+    use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn estop_restore_staged_directory_never_overwrites() {
+        use std::fs;
+        let root = std::env::temp_dir().join(unique_token().unwrap());
+        fs::create_dir(&root).unwrap();
+        let parent = File::open(&root).unwrap();
+        fs::create_dir(root.join("stage")).unwrap();
+        fs::create_dir(root.join("dst")).unwrap();
+        assert_eq!(restore_staged(&parent, "stage", "dst").unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        fs::remove_dir(root.join("dst")).unwrap();
+        restore_staged(&parent, "stage", "dst").unwrap();
+        assert!(!root.join("stage").exists());
+        fs::remove_dir(root.join("dst")).unwrap();
+        fs::remove_dir(root).unwrap();
     }
-    fs::remove_dir(root).unwrap();
+
+    #[test]
+    fn estop_unlink_failure_restores_manual_and_latch_markers() {
+        use std::fs;
+        let root = fs::canonicalize(std::env::temp_dir()).unwrap().join(unique_token().unwrap());
+        fs::create_dir(&root).unwrap();
+        let dir = VerifiedDir::strict(&root).unwrap();
+        for marker in ["ESTOP", ".daemon.estop-latch"] {
+            fs::write(root.join(marker), b"paused").unwrap();
+            FAIL_UNLINK.set(true);
+            let result = dir.remove_if_present_checked(marker, 6, |_| Ok(()));
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(fs::read(root.join(marker)).unwrap(), b"paused");
+            fs::remove_file(root.join(marker)).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
 }

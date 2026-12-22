@@ -266,24 +266,7 @@ pub(crate) fn estop_active(skill: &Path) -> bool {
         }
         Err(_) => return true,
     };
-    let Ok(skill_vdir) = fw_core::storage::VerifiedDir::strict(&root) else {
-        return true;
-    };
-    let latch_name = format!(".{DAEMON_DIR}.estop-latch");
-    if !matches!(skill_vdir.estop_latch_present(&latch_name), Ok(false)) {
-        return true;
-    }
-    // Verify <skill>/daemon is a real directory (not a symlink or Windows reparse point)
-    // before probing ESTOP relative to its open handle.
-    let daemon_vdir = match skill_vdir.open_subdir(DAEMON_DIR) {
-        Ok(dir) => dir,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
-        Err(_) => return true,
-    };
-    if !matches!(daemon_vdir.regular_exists("ESTOP"), Ok(false)) {
-        return true;
-    }
-    skill_vdir.verify_subdir(DAEMON_DIR, &daemon_vdir).is_err()
+    fw_core::storage::estop_active(&root, DAEMON_DIR)
 }
 
 /// Evaluate one PreToolUse event and return `Some(deny_envelope)` or `None` (allow).
@@ -315,14 +298,14 @@ pub fn decide(
     if any_unreadable {
         return Some(unreadable_deny(skill, &s, tool));
     }
-    if !s.enforce || !s.enabled {
-        return None;
-    }
     if estop_active(skill) {
         log(skill, &s, &format!("deny {tool} (estop_active)"));
         return Some(deny(
             "Dispatch gate: global ESTOP active. Clear ESTOP before dispatching new work.",
         ));
+    }
+    if !s.enforce || !s.enabled {
+        return None;
     }
     if !destination.identified && destination.pools.is_empty() && destination.issue.is_none() {
         log(skill, &s, &format!("allow (unidentified) {tool}: {why}"));
@@ -541,6 +524,34 @@ mod tests {
                 "resolve={resolve_kind:?} cfg={cfg_kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn estop_overrides_disabled_and_advisory_dispatch_gate() {
+        let dir = std::env::temp_dir().join(format!("fw-estop-advisory-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("daemon")).unwrap();
+        let event = serde_json::json!({
+            "tool_name": "mcp__t3-code__delegate_task",
+            "tool_input": {"target": {"providerInstanceId": "codex"}, "task": "go"}
+        });
+        let check = || decide(&event, &dir, Some(1_700_000_000.0), Some(&[]));
+        for enabled in [false, true] {
+            let config = serde_json::json!({"dispatch_gate":{"enabled":enabled,"enforce":false}});
+            std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+            assert_eq!(check(), None);
+            for marker in ["daemon/ESTOP", ".daemon.estop-latch"] {
+                let path = dir.join(marker);
+                std::fs::write(&path, b"Orbis ESTOP\n").unwrap();
+                let denial = check().unwrap();
+                let output = &denial["hookSpecificOutput"];
+                assert_eq!(output["permissionDecision"], "deny");
+                assert!(output["permissionDecisionReason"].as_str().unwrap().contains("global ESTOP active"));
+                std::fs::remove_file(path).unwrap();
+                assert_eq!(check(), None);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
