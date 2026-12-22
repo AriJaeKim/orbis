@@ -339,13 +339,12 @@ fn webhook_and_connector_hooks_deliver_and_fail_safe() {
     }];
     let recorded = store.observe_catalog_models(&obs, now, None).unwrap();
     assert_eq!(recorded.len(), 1);
-    assert_eq!(ok_transport.calls(), 3);
+    assert_eq!(ok_transport.calls(), 2);
     let reqs = ok_transport.requests();
     let urls: Vec<String> = reqs.iter().map(|r| r.url.clone()).collect();
     assert!(urls.contains(&"http://127.0.0.1:18777/hook".to_owned()));
-    assert!(urls.contains(&"http://127.0.0.1:18778/notify".to_owned()));
     assert!(urls.contains(&"http://127.0.0.1:18781/events".to_owned()));
-    assert!(!urls.iter().any(|u| u.contains("18779") || u.contains("18782") || u.contains("18783") || u.contains("example.com")));
+    assert!(!urls.iter().any(|u| u.contains("18778") || u.contains("18779") || u.contains("18782") || u.contains("18783") || u.contains("example.com")));
     for req in &reqs {
         // LoopbackIngestTransport injects Content-Type itself; never duplicate it.
         assert!(
@@ -559,6 +558,7 @@ fn discovery_and_provider_ingest_trigger_catalog_drift_hook_end_to_end() {
                     tier: Some("flagship".into()),
                     capabilities: Default::default(),
                     option_keys: vec!["effort".into(), "ultracode_mode".into()],
+                    raw_observed_efforts: None,
                 }],
                 fetched_at: fixed_now(),
                 live: true,
@@ -743,6 +743,7 @@ fn webhook_fanout_caps_targets_per_notification() {
                 "enabled": true,
                 "requireHumanApproval": false,
                 "redactPayloads": true,
+                "events": ["model_catalog_drift"],
                 "credentialEnv": "HOOK_TOKEN",
                 "target": "ops",
                 "endpointUrl": format!("http://127.0.0.1:{}/hook", 18800 + i)

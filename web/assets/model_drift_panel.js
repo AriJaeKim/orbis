@@ -124,7 +124,7 @@
       return "Turn recorded";
     }));
     content.append(summary, catalogSection, config.details, outcome, probeResult, rows);
-    let previous, previousCatalog;
+    let previous, previousCatalog, lastCatalog = null;
     function catalogCard(item) {
       const card = el("article");
       const title = item.provider + " / " + item.model_id + " · " + item.kind;
@@ -170,19 +170,48 @@
       return card;
     }
     async function refresh() {
-      const [data, catalog] = await Promise.all([
+      const [data, catalogResult] = await Promise.all([
         request(V1_ROUTES.getModelsDrift),
-        request(V1_ROUTES.getModelsDriftCatalog).catch(() => ({unacknowledged: [], unacknowledged_count: 0}))
+        request(V1_ROUTES.getModelsDriftCatalog)
+          .then(res => {
+            if (!res || !Array.isArray(res.unacknowledged)) {
+              throw new Error("Invalid catalog drift report");
+            }
+            return {ok: true, unacknowledged: res.unacknowledged};
+          })
+          .catch(err => ({
+            ok: false,
+            error: err && err.message ? String(err.message) : "unavailable"
+          }))
       ]);
       if (!Array.isArray(data.models) || !data.config) throw new Error("Invalid drift report");
       config.update(data.config);
       outcome.hidden = !data.enabled;
-      const unack = Array.isArray(catalog.unacknowledged) ? catalog.unacknowledged : [];
+      if (catalogResult.ok) lastCatalog = catalogResult.unacknowledged;
+      const unack = Array.isArray(lastCatalog) ? lastCatalog : [];
+      const catalogSummary = catalogResult.ok
+        ? String(unack.length)
+        : unack.length
+          ? unack.length + " (stale, refresh unavailable)"
+          : "unavailable";
       summary.textContent = (data.enabled ? "Monitoring" : "Monitoring off") +
         " · Advisory only · Canary tokens spent " + (data.canary_tokens_spent_total ?? "unknown") +
-        " · Unacknowledged catalog drift " + unack.length;
-      const catalogSig = JSON.stringify(unack);
+        " · Unacknowledged catalog drift " + catalogSummary;
+      const catalogSig = JSON.stringify({
+        ok: catalogResult.ok,
+        error: catalogResult.ok ? null : catalogResult.error,
+        unack
+      });
       if (catalogSig !== previousCatalog) {
+        const nodes = [];
+        if (!catalogResult.ok) {
+          nodes.push(el(
+            "p",
+            unack.length
+              ? "Catalog drift refresh unavailable (" + catalogResult.error + "); showing last known alerts."
+              : "Catalog drift alerts unavailable (" + catalogResult.error + ")."
+          ));
+        }
         if (unack.length) {
           const header = el("div");
           header.append(
@@ -193,10 +222,9 @@
               return "All catalog drift alerts acknowledged";
             }))
           );
-          catalogSection.replaceChildren(header, ...unack.map(catalogCard));
-        } else {
-          catalogSection.replaceChildren();
+          nodes.push(header, ...unack.map(catalogCard));
         }
+        catalogSection.replaceChildren(...nodes);
         previousCatalog = catalogSig;
       }
       const signature = JSON.stringify(data.models);

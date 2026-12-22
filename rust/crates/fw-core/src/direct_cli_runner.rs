@@ -27,6 +27,7 @@ pub enum Provider {
 
 pub const CLI_TIMEOUT: Duration = Duration::from_secs(300);
 mod bonsai;
+mod catalog_efforts;
 mod efforts;
 pub use bonsai::DEFAULT_BONSAI_BASE_URL;
 pub use efforts::{
@@ -246,6 +247,7 @@ const BASELINE_ENV_KEYS: &[&str] = &[
     "SSL_CERT_DIR",
 ];
 
+#[cfg(test)]
 fn validate_model_and_effort(model: &str, effort: Option<&str>) -> io::Result<()> {
     efforts::validate_model_and_effort_with_catalog(model, effort, &[])
 }
@@ -315,7 +317,7 @@ pub fn build_request(
     effort: Option<&str>,
     prompt: &str,
 ) -> io::Result<DirectRequest> {
-    build_request_with_catalog(provider, model, effort, &[], prompt)
+    build_request_with_env(provider, model, effort, prompt, |key| env::var_os(key))
 }
 
 /// Build a headless invocation admitting live catalog-reported effort slugs
@@ -348,7 +350,6 @@ fn worker_prompt(provider: Provider, prompt: &str, effort: Option<&str>) -> Stri
     family.render(&packet, effort.and_then(Effort::parse), "plan").prompt
 }
 
-#[cfg(test)]
 fn build_request_with_env(
     provider: Provider,
     model: &str,
@@ -356,7 +357,9 @@ fn build_request_with_env(
     prompt: &str,
     env_lookup: impl Fn(&str) -> Option<OsString>,
 ) -> io::Result<DirectRequest> {
-    build_request_with_env_and_catalog(provider, model, effort, &[], prompt, env_lookup)
+    let discovered =
+        catalog_efforts::discover_catalog_efforts(provider, model, effort, &env_lookup);
+    build_request_with_env_and_catalog(provider, model, effort, &discovered, prompt, env_lookup)
 }
 
 fn build_request_with_env_and_catalog(
@@ -490,7 +493,9 @@ fn build_claude_resume_request_with_env(
     prompt: Option<&str>,
     env_lookup: impl Fn(&str) -> Option<OsString>,
 ) -> io::Result<DirectRequest> {
-    validate_model_and_effort(model, effort)?;
+    let discovered =
+        catalog_efforts::discover_catalog_efforts(Provider::Claude, model, effort, &env_lookup);
+    efforts::validate_model_and_effort_with_catalog(model, effort, &discovered)?;
     if let Some(id) = session_id
         && (id.is_empty()
             || id.len() > MAX_SESSION_ID_BYTES

@@ -26,10 +26,96 @@ fn carbon_catalog_and_registry_limit_thought_level() {
     let model = &discovery.models[0];
     assert_eq!(model.label, "Gemini 4 Carbon");
     assert_eq!(model.supported_effort_levels, ["low", "medium", "high"]);
+    assert_eq!(model.raw_observed_efforts, Some(vec!["xhigh".to_owned()]));
     let mut row = json!(model);
     crate::model_registry::apply_model_options(&model.id, &mut row);
     assert_eq!(row["default_effort"], "high");
     assert_eq!(row["option_key"], "thought_level");
+}
+
+#[test]
+fn helium_and_carbon_drift_uses_raw_observed_efforts_while_api_stays_capped() {
+    struct AntigravityRawProbe;
+    impl ModelCatalogProbe for AntigravityRawProbe {
+        fn providers(&self) -> Vec<String> {
+            vec!["antigravity".into()]
+        }
+        fn discover(&self, provider: &str, _refresh: bool) -> Option<ProviderDiscovery> {
+            if provider != "antigravity" {
+                return None;
+            }
+            project_t3(&json!({
+                "enabled": true,
+                "installed": true,
+                "status": "ready",
+                "checkedAt": "2026-12-21T10:00:00Z",
+                "models": [
+                    {
+                        "slug": "gemini-4-carbon",
+                        "name": "Gemini 4 Carbon",
+                        "capabilities": {
+                            "optionDescriptors": [{
+                                "id": "thought_level",
+                                "options": [
+                                    {"id": "low"},
+                                    {"id": "medium"},
+                                    {"id": "high"},
+                                    {"id": "xhigh"}
+                                ]
+                            }]
+                        }
+                    },
+                    {
+                        "slug": "gemini-helium",
+                        "name": "Gemini Helium",
+                        "capabilities": {
+                            "optionDescriptors": [{
+                                "id": "thought_level",
+                                "options": [
+                                    {"id": "low"},
+                                    {"id": "medium"},
+                                    {"id": "high"},
+                                    {"id": "xhigh"},
+                                    {"id": "ultracode"}
+                                ]
+                            }]
+                        }
+                    }
+                ]
+            }))
+        }
+    }
+
+    let root = crate::storage::tests::temp_root("catalog-raw-vs-capped");
+    let drift = crate::model_drift::ModelDriftStore::new(&root);
+    let resp = discover_with_drift(
+        &AntigravityRawProbe,
+        false,
+        b"",
+        None,
+        Some(&drift),
+        None,
+        Utc::now(),
+    );
+    assert_eq!(resp.status, 200);
+
+    // Public catalog response retains execution caps for both Carbon and Helium.
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    let models = body["providers"][0]["models"].as_array().unwrap();
+    let carbon_row = models.iter().find(|m| m["id"] == "gemini-4-carbon").unwrap();
+    assert_eq!(carbon_row["supported_effort_levels"], json!(["low", "medium", "high"]));
+    let helium_row = models.iter().find(|m| m["id"] == "gemini-helium").unwrap();
+    assert_eq!(helium_row["supported_effort_levels"], json!(["low", "medium", "high", "xhigh"]));
+
+    // Drift detection saw raw advertised tiers and flagged both newly advertised tiers.
+    let alerts = drift.unacknowledged_catalog_drift().unwrap();
+    assert_eq!(alerts.len(), 2);
+    let carbon_alert = alerts.iter().find(|a| a.model_id == "gemini-4-carbon").unwrap();
+    assert_eq!(carbon_alert.kind, crate::model_drift::CatalogDriftKind::SchemaChanged);
+    assert_eq!(carbon_alert.missing_efforts, vec!["xhigh"]);
+    let helium_alert = alerts.iter().find(|a| a.model_id == "gemini-helium").unwrap();
+    assert_eq!(helium_alert.kind, crate::model_drift::CatalogDriftKind::SchemaChanged);
+    assert_eq!(helium_alert.missing_efforts, vec!["ultracode"]);
 }
 
 #[derive(Default)]
@@ -171,6 +257,7 @@ fn denylist_enforced_even_if_custom_probe_returns_forbidden_model() {
                     DiscoveredModel {
                         capabilities: Default::default(),
                         option_keys: Vec::new(),
+                        raw_observed_efforts: None,
                         id: "gemini-4-blocked".to_owned(),
                         label: "Blocked".to_owned(),
                         supported_effort_levels: vec!["high".to_owned()],
@@ -179,6 +266,7 @@ fn denylist_enforced_even_if_custom_probe_returns_forbidden_model() {
                     DiscoveredModel {
                         capabilities: Default::default(),
                         option_keys: Vec::new(),
+                        raw_observed_efforts: None,
                         id: "gemini-4-neon".to_owned(),
                         label: "Allowed".to_owned(),
                         supported_effort_levels: vec!["medium".to_owned()],

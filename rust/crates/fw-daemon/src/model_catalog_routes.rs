@@ -63,6 +63,8 @@ pub struct DiscoveredModel {
     pub capabilities: crate::model_registry::Capabilities,
     #[serde(skip)]
     pub option_keys: Vec<String>,
+    #[serde(skip)]
+    pub raw_observed_efforts: Option<Vec<String>>,
 }
 
 /// Discovery output returned by a [`ModelCatalogProbe`] for one provider.
@@ -169,6 +171,7 @@ fn build_model(
             supported_effort_levels.push(trimmed.to_owned());
         }
     }
+    let raw_observed_efforts = Some(supported_effort_levels.clone());
     let label = if id == "gemini-helium" {
         supported_effort_levels = ["low", "medium", "high", "xhigh"].map(str::to_owned).to_vec();
         "Gemini Helium"
@@ -211,6 +214,7 @@ fn build_model(
         tier,
         capabilities: crate::provider_ingest::catalog_capabilities(item),
         option_keys,
+        raw_observed_efforts,
     })
 }
 
@@ -586,7 +590,10 @@ pub(crate) fn discover_with_drift(
                             crate::model_drift::CatalogObservation {
                                 provider: provider.clone(),
                                 model_id: m.id.clone(),
-                                observed_efforts: m.supported_effort_levels.clone(),
+                                observed_efforts: m
+                                    .raw_observed_efforts
+                                    .clone()
+                                    .unwrap_or_else(|| m.supported_effort_levels.clone()),
                                 observed_options: m.option_keys.clone(),
                             }
                         }));
