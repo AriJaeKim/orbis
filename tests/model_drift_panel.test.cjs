@@ -209,6 +209,38 @@ test("shows unavailable state and retains last alerts when catalog drift request
   assert.doesNotMatch(root.textContent, /unavailable/);
 });
 
+test("main drift failure settles independently and never leaves a stale 0 catalog count", async t => {
+  let mainReply = view();
+  let catalogReply = emptyCatalog();
+  const {root, tick} = await open(t, path =>
+    path === "/v1/models/drift/catalog" ? catalogReply : mainReply);
+
+  // Initial healthy poll shows 0.
+  assert.match(root.textContent, /Unacknowledged catalog drift 0/);
+
+  // Outage where both main drift and catalog fail must replace the stale 0 with unavailable.
+  mainReply = {error: {code: "drift_outage"}};
+  catalogReply = {error: {code: "catalog_outage"}};
+  await tick();
+  assert.match(root.textContent, /drift_outage/);
+  assert.match(root.textContent, /Unacknowledged catalog drift unavailable/);
+  assert.match(root.textContent, /Catalog drift alerts unavailable \([^)]*catalog_outage\)/);
+  assert.doesNotMatch(root.textContent, /Unacknowledged catalog drift 0/);
+
+  // Outage where main drift fails even while catalog responds 200 must also not leave a stale 0.
+  catalogReply = emptyCatalog();
+  await tick();
+  assert.match(root.textContent, /drift_outage/);
+  assert.match(root.textContent, /Unacknowledged catalog drift unavailable/);
+  assert.doesNotMatch(root.textContent, /Unacknowledged catalog drift 0/);
+
+  // Recovery restores normal summary and 0 count.
+  mainReply = view();
+  await tick();
+  assert.match(root.textContent, /Unacknowledged catalog drift 0/);
+  assert.doesNotMatch(root.textContent, /unavailable/);
+});
+
 test("window.fwPrivateFetch allows model drift and catalog routes and blocks unknown model paths", async () => {
   const html = fs.readFileSync("web/index.html", "utf8");
   const start = html.indexOf("window.fwPrivateFetch =");

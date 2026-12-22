@@ -473,20 +473,21 @@ fn http_catalog_drift_read_and_ack_routes_enforce_auth_and_validation() {
     assert_eq!(cat_json["unacknowledged_count"], 2);
 
     // Invalid ack payloads fail closed with 400.
-    assert_eq!(
-        send("POST", "/v1/models/drift/catalog/ack", Some("{}"), true).status,
-        400
-    );
-    assert_eq!(
-        send(
-            "POST",
-            "/v1/models/drift/catalog/ack",
-            Some(r#"{"provider":"codex"}"#),
-            true
-        )
-        .status,
-        400
-    );
+    for bad_ack in [
+        "{}",
+        r#"{"provider":"codex"}"#,
+        r#"{"id":""}"#,
+        r#"{"id":"not-a-drift-id"}"#,
+        r#"{"id":"mcd-0123456789ABCDEF"}"#,
+        r#"{"provider":"codex","model_id":"gpt-6.4-nova","option_signature":"short"}"#,
+        r#"{"provider":"codex","model_id":"gpt-6.4-nova","option_signature":"0123456789ABCDEF"}"#,
+    ] {
+        assert_eq!(
+            send("POST", "/v1/models/drift/catalog/ack", Some(bad_ack), true).status,
+            400,
+            "{bad_ack}"
+        );
+    }
 
     // Acknowledge one entry by ID.
     let first_id = &recorded[0].id;
@@ -519,17 +520,19 @@ fn http_catalog_drift_read_and_ack_routes_enforce_auth_and_validation() {
     assert_eq!(after["total_count"], 2);
     assert_eq!(after["unacknowledged_count"], 0);
 
-    // Invalid webhook URL in PATCH /v1/models/drift/config fails closed with 400.
-    assert_eq!(
-        send(
-            "PATCH",
-            "/v1/models/drift/config",
-            Some(r#"{"catalog_drift_webhook_url":"http://example.com/hook"}"#),
-            true
-        )
-        .status,
-        400
-    );
+    // Invalid webhook URLs in PATCH /v1/models/drift/config fail closed with 400
+    // (including URLs that outbound connector validation would drop).
+    for bad_url in [
+        r#"{"catalog_drift_webhook_url":"http://example.com/hook"}"#,
+        r#"{"catalog_drift_webhook_url":"http://127.0.0.1:18777/hook?token=abc"}"#,
+        r#"{"catalog_drift_webhook_url":"http://127.0.0.1:0/hook"}"#,
+    ] {
+        assert_eq!(
+            send("PATCH", "/v1/models/drift/config", Some(bad_url), true).status,
+            400,
+            "{bad_url}"
+        );
+    }
     let _ = CatalogDriftAckRequest::default();
 }
 
@@ -722,6 +725,10 @@ fn webhook_url_validation_blocks_ssrf_https_and_path_secrets() {
         "http://127.0.0.1:8080/bot12345:opaque/send",
         "http://127.0.0.1:8080/send/0123456789abcdefghij",
         "http://user:pass@127.0.0.1:8080/hook",
+        "http://127.0.0.1:8080/hook?foo=bar",
+        "http://127.0.0.1:8080/hook#frag",
+        "http://127.0.0.1:8080/hook%20space",
+        "http://127.0.0.1:0/hook",
     ] {
         assert!(super::catalog::validate_webhook_url(bad).is_err(), "{bad}");
     }

@@ -3,7 +3,8 @@
 
 use super::{
     CatalogDriftAckRequest, CatalogDriftEntry, CatalogDriftHook, CatalogObservation,
-    ModelDriftStore, catalog::MAX_CATALOG_DRIFT_ENTRIES,
+    ModelDriftStore,
+    catalog::{MAX_CATALOG_DRIFT_ENTRIES, MAX_CATALOG_DRIFT_SEEN_IDS},
 };
 use crate::{
     http::{BearerToken, Snapshot, route_with_modular_choices},
@@ -288,4 +289,83 @@ fn settings_api_persists_connector_events_and_webhook_delivers_only_to_opted_in(
         transport.urls(),
         vec!["http://127.0.0.1:18903/drift".to_owned()]
     );
+}
+
+#[test]
+fn snapshot_aware_dedup_prevents_replay_churn_beyond_4096_signatures() {
+    let dir = temp_root("catalog_drift_over_4096");
+    let hook = CountingHook::new();
+    let store = ModelDriftStore::new(&dir).with_catalog_hook(hook.clone());
+    let bus = EventBus::new();
+    let now = fixed_now();
+
+    let count = MAX_CATALOG_DRIFT_SEEN_IDS + 1;
+    let observations: Vec<CatalogObservation> = (0..count).map(unknown_model).collect();
+
+    // First pass records all 4,097 novel signatures and persists the snapshot digest.
+    let first = store
+        .observe_catalog_models(&observations, now, Some(&bus))
+        .unwrap();
+    assert_eq!(first.len(), count);
+    assert_eq!(hook.len(), count);
+
+    let persisted = store.load().unwrap();
+    assert_eq!(persisted.catalog_drift.len(), MAX_CATALOG_DRIFT_ENTRIES);
+    assert_eq!(persisted.catalog_drift_seen_ids.len(), MAX_CATALOG_DRIFT_SEEN_IDS);
+    assert_eq!(persisted.catalog_drift_snapshot_digests.len(), 1);
+
+    let mut sub = bus.subscribe(None).unwrap();
+
+    // Second identical pass must short-circuit with 0 new drift notifications,
+    // 0 SSE events, and 0 hook calls.
+    let second = store
+        .observe_catalog_models(&observations, now + Duration::seconds(30), Some(&bus))
+        .unwrap();
+    assert!(second.is_empty(), "identical 4,097-model replay must emit 0 alerts");
+    assert!(sub.try_recv().is_none());
+    assert_eq!(hook.len(), count);
+
+    // Order-independent identical replay also short-circuits cleanly.
+    let mut reversed = observations.clone();
+    reversed.reverse();
+    let second_reversed = store
+        .observe_catalog_models(&reversed, now + Duration::seconds(45), Some(&bus))
+        .unwrap();
+    assert!(second_reversed.is_empty());
+    assert!(sub.try_recv().is_none());
+    assert_eq!(hook.len(), count);
+
+    // Adding a genuinely new 4,098th model changes the snapshot digest, detects
+    // the new model, and avoids a full 4,098-entry FIFO eviction cascade.
+    let mut expanded = observations;
+    expanded.push(unknown_model(count));
+    let third = store
+        .observe_catalog_models(&expanded, now + Duration::seconds(60), Some(&bus))
+        .unwrap();
+    assert!(
+        third.iter().any(|e| e.model_id == format!("claude-opus-6-{count}")),
+        "new 4,098th signature must be detected when snapshot changes"
+    );
+    assert!(
+        third.len() <= 2,
+        "expanding a 4,097-model catalog by 1 must not cascade-replay all entries (got {})",
+        third.len()
+    );
+
+    // Replaying the expanded 4,098-model snapshot again emits 0 new alerts.
+    let hook_after_expand = hook.len();
+    while matches!(sub.try_recv(), Some(RecvOutcome::Event(_))) {}
+    let fourth = store
+        .observe_catalog_models(&expanded, now + Duration::seconds(90), Some(&bus))
+        .unwrap();
+    assert!(fourth.is_empty());
+    assert!(sub.try_recv().is_none());
+    assert_eq!(hook.len(), hook_after_expand);
+
+    // Corrupting a persisted snapshot digest fails closed with StoreUnavailable.
+    let state_path = dir.join("model_drift_state.json");
+    let mut raw: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    raw["catalog_drift_snapshot_digests"] = json!(["not-a-sha256"]);
+    std::fs::write(&state_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    assert!(store.load().is_err());
 }

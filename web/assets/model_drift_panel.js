@@ -169,47 +169,29 @@
       })), inspect);
       return card;
     }
-    async function refresh() {
-      const [data, catalogResult] = await Promise.all([
-        request(V1_ROUTES.getModelsDrift),
-        request(V1_ROUTES.getModelsDriftCatalog)
-          .then(res => {
-            if (!res || !Array.isArray(res.unacknowledged)) {
-              throw new Error("Invalid catalog drift report");
-            }
-            return {ok: true, unacknowledged: res.unacknowledged};
-          })
-          .catch(err => ({
-            ok: false,
-            error: err && err.message ? String(err.message) : "unavailable"
-          }))
-      ]);
-      if (!Array.isArray(data.models) || !data.config) throw new Error("Invalid drift report");
-      config.update(data.config);
-      outcome.hidden = !data.enabled;
+    function renderCatalog(catalogResult, outageError) {
       if (catalogResult.ok) lastCatalog = catalogResult.unacknowledged;
       const unack = Array.isArray(lastCatalog) ? lastCatalog : [];
-      const catalogSummary = catalogResult.ok
+      const unavailable = !catalogResult.ok || Boolean(outageError);
+      const reason = !catalogResult.ok ? catalogResult.error : outageError;
+      const catalogSummary = !unavailable
         ? String(unack.length)
         : unack.length
           ? unack.length + " (stale, refresh unavailable)"
           : "unavailable";
-      summary.textContent = (data.enabled ? "Monitoring" : "Monitoring off") +
-        " · Advisory only · Canary tokens spent " + (data.canary_tokens_spent_total ?? "unknown") +
-        " · Unacknowledged catalog drift " + catalogSummary;
       const catalogSig = JSON.stringify({
-        ok: catalogResult.ok,
-        error: catalogResult.ok ? null : catalogResult.error,
+        ok: !unavailable,
+        error: unavailable ? reason : null,
         unack
       });
       if (catalogSig !== previousCatalog) {
         const nodes = [];
-        if (!catalogResult.ok) {
+        if (unavailable) {
           nodes.push(el(
             "p",
             unack.length
-              ? "Catalog drift refresh unavailable (" + catalogResult.error + "); showing last known alerts."
-              : "Catalog drift alerts unavailable (" + catalogResult.error + ")."
+              ? "Catalog drift refresh unavailable (" + reason + "); showing last known alerts."
+              : "Catalog drift alerts unavailable (" + reason + ")."
           ));
         }
         if (unack.length) {
@@ -227,6 +209,46 @@
         catalogSection.replaceChildren(...nodes);
         previousCatalog = catalogSig;
       }
+      return catalogSummary;
+    }
+    async function refresh() {
+      const [driftOutcome, catalogOutcome] = await Promise.allSettled([
+        request(V1_ROUTES.getModelsDrift).then(res => {
+          if (!res || !Array.isArray(res.models) || !res.config) {
+            throw new Error("Invalid drift report");
+          }
+          return res;
+        }),
+        request(V1_ROUTES.getModelsDriftCatalog).then(res => {
+          if (!res || !Array.isArray(res.unacknowledged)) {
+            throw new Error("Invalid catalog drift report");
+          }
+          return res.unacknowledged;
+        })
+      ]);
+      const catalogResult = catalogOutcome.status === "fulfilled"
+        ? {ok: true, unacknowledged: catalogOutcome.value}
+        : {
+            ok: false,
+            error: catalogOutcome.reason && catalogOutcome.reason.message
+              ? String(catalogOutcome.reason.message)
+              : "unavailable"
+          };
+      if (driftOutcome.status !== "fulfilled") {
+        const mainErr = driftOutcome.reason instanceof Error
+          ? driftOutcome.reason
+          : new Error(driftOutcome.reason ? String(driftOutcome.reason) : "Drift refresh unavailable");
+        const catalogSummary = renderCatalog(catalogResult, mainErr.message);
+        summary.textContent = "Drift status unavailable · Unacknowledged catalog drift " + catalogSummary;
+        throw mainErr;
+      }
+      const data = driftOutcome.value;
+      config.update(data.config);
+      outcome.hidden = !data.enabled;
+      const catalogSummary = renderCatalog(catalogResult, null);
+      summary.textContent = (data.enabled ? "Monitoring" : "Monitoring off") +
+        " · Advisory only · Canary tokens spent " + (data.canary_tokens_spent_total ?? "unknown") +
+        " · Unacknowledged catalog drift " + catalogSummary;
       const signature = JSON.stringify(data.models);
       if (signature !== previous) {
         rows.replaceChildren(...data.models.map(modelCard));

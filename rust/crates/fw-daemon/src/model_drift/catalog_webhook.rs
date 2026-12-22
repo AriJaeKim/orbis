@@ -12,7 +12,10 @@ use crate::{
     web_host_routes::connectors_routes::safe_metadata,
 };
 use fw_core::{
-    connectors::{ConnectorConfig, ConnectorKind, OutboundNotification, prepare_outbound_notification},
+    connectors::{
+        ConnectorConfig, ConnectorKind, OutboundNotification, prepare_outbound_notification,
+        validate_connector_config,
+    },
     json::{Limits, parse_strict},
     redact::scrub_for_export,
 };
@@ -44,13 +47,28 @@ struct WebhookTarget {
     notification: OutboundNotification,
 }
 
+fn direct_webhook_config(url: String) -> ConnectorConfig {
+    ConnectorConfig {
+        id: "catalog_drift_webhook".to_owned(),
+        kind: ConnectorKind::Messaging,
+        adapter: "generic_webhook".to_owned(),
+        enabled: true,
+        require_human_approval: false,
+        endpoint_url: Some(url),
+        secret_env_var: None,
+        events: vec![CATALOG_DRIFT_EVENT.to_owned()],
+        redact_payloads: true,
+    }
+}
+
 /// Validate an optional `catalog_drift_webhook_url` or connector endpoint for
 /// catalog drift delivery.
 ///
-/// Reuses [`parse_validated_url`] and [`safe_metadata`] and restricts targets
-/// to canonical `http://` loopback endpoints (`127.0.0.1`, `localhost`, `[::1]`)
-/// until a validated TLS transport is wired so accepted URLs are never silently
-/// dropped and SSRF/path-secret targets fail closed.
+/// Reuses [`parse_validated_url`], [`safe_metadata`], and
+/// [`validate_connector_config`], restricting targets to canonical `http://`
+/// loopback endpoints (`127.0.0.1`, `localhost`, `[::1]`) until a validated TLS
+/// transport is wired so accepted URLs are never silently dropped by outbound
+/// dispatch and SSRF/path-secret targets fail closed.
 pub(crate) fn validate_webhook_url(raw: &str) -> Result<String, DriftError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_WEBHOOK_URL_BYTES {
@@ -64,6 +82,9 @@ pub(crate) fn validate_webhook_url(raw: &str) -> Result<String, DriftError> {
     if !safe_metadata(trimmed) {
         return Err(DriftError::InvalidInput("invalid_catalog_drift_webhook_url"));
     }
+    let cfg = direct_webhook_config(trimmed.to_owned());
+    validate_connector_config(&cfg)
+        .map_err(|_| DriftError::InvalidInput("invalid_catalog_drift_webhook_url"))?;
     Ok(trimmed.to_owned())
 }
 
@@ -176,17 +197,7 @@ fn direct_webhook_target(
 ) -> Option<WebhookTarget> {
     let url = validate_webhook_url(raw_url).ok()?;
     let (title, summary) = notification_texts(entry);
-    let cfg = ConnectorConfig {
-        id: "catalog_drift_webhook".to_owned(),
-        kind: ConnectorKind::Messaging,
-        adapter: "generic_webhook".to_owned(),
-        enabled: true,
-        require_human_approval: false,
-        endpoint_url: Some(url.clone()),
-        secret_env_var: None,
-        events: vec![CATALOG_DRIFT_EVENT.to_owned()],
-        redact_payloads: true,
-    };
+    let cfg = direct_webhook_config(url.clone());
     let notification =
         prepare_outbound_notification(&cfg, CATALOG_DRIFT_EVENT, &title, &summary, false, home)
             .ok()?;

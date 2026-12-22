@@ -16,7 +16,7 @@ pub(super) struct ModelDiscoveryHint {
     pub(super) supports_vision: Option<bool>,
     pub(super) supports_thinking: Option<bool>,
     pub(super) effort_levels: Option<Vec<String>>,
-    pub(super) observed_efforts: Vec<String>,
+    pub(super) raw_observed_efforts: Vec<String>,
     pub(super) observed_options: Vec<String>,
 }
 
@@ -233,7 +233,7 @@ fn extract_model_hint(id: &str, item: &Value) -> ModelDiscoveryHint {
         }
     }
     let effort_levels = admit_catalog_effort_levels(&raw_efforts);
-    let observed_efforts = effort_levels.clone().unwrap_or_default();
+    let raw_observed_efforts = effort_levels.clone().unwrap_or_default();
 
     ModelDiscoveryHint {
         id: id.to_owned(),
@@ -255,7 +255,7 @@ fn extract_model_hint(id: &str, item: &Value) -> ModelDiscoveryHint {
         supports_vision,
         supports_thinking,
         effort_levels,
-        observed_efforts,
+        raw_observed_efforts,
         observed_options,
     }
 }
@@ -391,7 +391,14 @@ pub(super) fn map_effort_levels(
     hinted: Option<Vec<String>>,
 ) -> Vec<String> {
     if fw_core::direct_cli_runner::is_carbon(model_id) {
-        return fw_core::direct_cli_runner::CARBON_EFFORTS.map(str::to_owned).to_vec();
+        return fw_core::direct_cli_runner::CARBON_EFFORTS
+            .map(str::to_owned)
+            .to_vec();
+    }
+    if fw_core::direct_cli_runner::is_helium(model_id) {
+        return fw_core::direct_cli_runner::HELIUM_EFFORTS
+            .map(str::to_owned)
+            .to_vec();
     }
     if let Some(levels) = hinted
         && !levels.is_empty()

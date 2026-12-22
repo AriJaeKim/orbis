@@ -15,51 +15,30 @@ use super::{
 use crate::{
     json::{Limits, parse_strict},
     skill_dir::{DAEMON_STATE_SUBDIR, HOME_ENV, resolve_default_skill_dir},
+    storage::VerifiedDir,
 };
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
     ffi::OsString,
-    fs,
-    io::Read as _,
     path::{Path, PathBuf},
 };
 
 /// Upper bound on any local provider catalog file read for effort discovery (4 MiB).
-const MAX_CATALOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CATALOG_FILE_BYTES: usize = 4 * 1024 * 1024;
 /// Upper bound on discovered effort slugs returned for a single model.
 const MAX_DISCOVERED_EFFORTS: usize = 32;
 
-fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
-}
-
 fn read_json_bounded(path: &Path) -> Option<Value> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if is_reparse_or_symlink(&meta) || !meta.is_file() || meta.len() > MAX_CATALOG_FILE_BYTES {
-        return None;
-    }
-    let file = fs::File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take(MAX_CATALOG_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_CATALOG_FILE_BYTES {
-        return None;
-    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())?;
+    let dir = VerifiedDir::strict(parent).ok()?;
+    let bytes = dir.bounded_read(file_name, MAX_CATALOG_FILE_BYTES).ok()?;
     let limits = Limits {
-        max_bytes: MAX_CATALOG_FILE_BYTES as usize,
+        max_bytes: MAX_CATALOG_FILE_BYTES,
         ..Limits::default()
     };
     parse_strict(&bytes, limits).ok()
@@ -309,6 +288,9 @@ pub(super) fn discover_catalog_efforts(
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        MAX_CATALOG_FILE_BYTES, discover_catalog_efforts, read_json_bounded,
+    };
     use super::super::{
         DirectRequest, Provider, build_claude_resume_request_with_env, build_request_with_env,
     };
@@ -317,20 +299,52 @@ mod tests {
         collections::HashMap,
         ffi::OsString,
         fs,
-        path::PathBuf,
+        path::{Path, PathBuf},
         sync::atomic::{AtomicU64, Ordering},
     };
 
     fn temp_dir(tag: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir());
+        #[cfg(windows)]
+        let base = base
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .filter(|s| !s.starts_with("UNC\\"))
+            .map(PathBuf::from)
+            .unwrap_or(base);
+        let dir = base.join(format!(
             "fw-direct-catalog-{tag}-{}-{n}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    fn link_dir(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    fn link_dir(target: &Path, link: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+    #[cfg(unix)]
+    fn link_file(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    fn link_file(target: &Path, link: &Path) -> bool {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
     }
 
     fn make_env(pairs: &[(&str, PathBuf)]) -> impl Fn(&str) -> Option<OsString> + use<> {
@@ -482,7 +496,7 @@ mod tests {
             .collect();
         assert!(agy_args.windows(2).any(|w| w == ["--effort", "hyperthink"]));
 
-        // Legacy model caps and hostile/unreported slugs stay rejected.
+        // Legacy model caps (including gemini-helium) and hostile/unreported slugs stay rejected.
         assert!(
             build_request_with_env(Provider::Claude, "claude-opus-4-6", Some("ultracode"), "hi", &env)
                 .is_err()
@@ -498,6 +512,168 @@ mod tests {
         assert!(
             build_request_with_env(Provider::Claude, "claude-opus-5-6", Some("ultracode"), "hi", |_| None)
                 .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_helium_novel_slugs_even_when_advertised_on_disk() {
+        let root = temp_dir("helium_cap");
+        let skill_dir = root.join("skill");
+        let daemon_dir = skill_dir.join("daemon");
+        fs::create_dir_all(&daemon_dir).unwrap();
+        fs::write(
+            daemon_dir.join("model_drift_state.json"),
+            serde_json::to_vec(&json!({
+                "catalog_drift": [{
+                    "provider": "antigravity",
+                    "model_id": "gemini-helium",
+                    "observed_efforts": ["low", "medium", "high", "xhigh", "max", "hyperthink"]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let env = make_env(&[("FW_SKILL_DIR", skill_dir)]);
+
+        let err = build_request_with_env(
+            Provider::Agy,
+            "gemini-helium",
+            Some("hyperthink"),
+            "hi",
+            &env,
+        )
+        .err()
+        .expect("expected helium novel effort rejection");
+        assert!(err.to_string().contains("unsupported reasoning effort"));
+
+        let DirectRequest::Cli { command, .. } =
+            build_request_with_env(Provider::Agy, "gemini-helium", Some("max"), "hi", &env)
+                .unwrap()
+        else {
+            panic!("expected CLI");
+        };
+        let args: Vec<_> = command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|w| w == ["--effort", "xhigh"]));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_leaf_symlink_reparse_parent_redirect_oversize_and_malformed_json() {
+        let root = temp_dir("neg_security");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let valid_t3 = serde_json::to_vec(&json!({
+            "enabled": true,
+            "installed": true,
+            "status": "ready",
+            "models": [{
+                "slug": "claude-opus-5-6",
+                "capabilities": {
+                    "optionDescriptors": [{
+                        "id": "effort",
+                        "options": [{"id": "high"}, {"id": "ultracode"}]
+                    }]
+                }
+            }]
+        }))
+        .unwrap();
+        let outside_file = outside.join("claudeAgent.json");
+        fs::write(&outside_file, &valid_t3).unwrap();
+
+        // 1. Parent directory symlink / junction must be rejected.
+        let t3_redirect = root.join("t3_redirect");
+        fs::create_dir_all(&t3_redirect).unwrap();
+        let caches_link = t3_redirect.join("caches");
+        assert!(link_dir(&outside, &caches_link), "create parent dir link/junction");
+        assert!(read_json_bounded(&caches_link.join("claudeAgent.json")).is_none());
+        let env_parent = make_env(&[("T3CODE_HOME", t3_redirect.clone())]);
+        assert!(
+            discover_catalog_efforts(
+                Provider::Claude,
+                "claude-opus-5-6",
+                Some("ultracode"),
+                &env_parent,
+            )
+            .is_empty()
+        );
+        let _ = fs::remove_dir(&caches_link);
+
+        // 2. Leaf symlink / reparse point / hard link must be rejected.
+        let leaf_dir = root.join("t3_leaf").join("caches");
+        fs::create_dir_all(&leaf_dir).unwrap();
+        let hard_linked = leaf_dir.join("hardlink.json");
+        fs::hard_link(&outside_file, &hard_linked).unwrap();
+        assert!(read_json_bounded(&hard_linked).is_none());
+        let leaf_symlink = leaf_dir.join("claudeAgent.json");
+        if link_file(&outside_file, &leaf_symlink) {
+            assert!(read_json_bounded(&leaf_symlink).is_none());
+            let env_leaf = make_env(&[("T3CODE_HOME", root.join("t3_leaf"))]);
+            assert!(
+                discover_catalog_efforts(
+                    Provider::Claude,
+                    "claude-opus-5-6",
+                    Some("ultracode"),
+                    &env_leaf,
+                )
+                .is_empty()
+            );
+            let _ = fs::remove_file(&leaf_symlink);
+        }
+        #[cfg(windows)]
+        {
+            let leaf_reparse = leaf_dir.join("reparse_leaf.json");
+            assert!(link_dir(&outside, &leaf_reparse), "create leaf reparse junction");
+            assert!(read_json_bounded(&leaf_reparse).is_none());
+            let _ = fs::remove_dir(&leaf_reparse);
+        }
+
+        // 3. >4 MiB file must be rejected.
+        let codex_dir = root.join("codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let oversize_path = codex_dir.join("models_cache.json");
+        let prefix = br#"{"models":[{"slug":"gpt-6.4-nova","visibility":"list","supported_reasoning_levels":[{"effort":"deepthink"}]}]}"#;
+        let mut oversized = Vec::with_capacity(MAX_CATALOG_FILE_BYTES + 1);
+        oversized.extend_from_slice(&prefix[..prefix.len() - 1]);
+        oversized.resize(MAX_CATALOG_FILE_BYTES, b' ');
+        oversized.push(b'}');
+        assert_eq!(oversized.len(), MAX_CATALOG_FILE_BYTES + 1);
+        fs::write(&oversize_path, &oversized).unwrap();
+        assert!(read_json_bounded(&oversize_path).is_none());
+        let env_codex = make_env(&[("CODEX_HOME", codex_dir.clone())]);
+        assert!(
+            discover_catalog_efforts(
+                Provider::Codex,
+                "gpt-6.4-nova",
+                Some("deepthink"),
+                &env_codex,
+            )
+            .is_empty()
+        );
+
+        // 4. Invalid JSON and duplicate-key JSON must be rejected by parse_strict.
+        fs::write(&oversize_path, b"{not valid json").unwrap();
+        assert!(read_json_bounded(&oversize_path).is_none());
+
+        fs::write(
+            &oversize_path,
+            br#"{"models":[],"models":[{"slug":"gpt-6.4-nova","visibility":"list","supported_reasoning_levels":[{"effort":"deepthink"}]}]}"#,
+        )
+        .unwrap();
+        assert!(read_json_bounded(&oversize_path).is_none());
+        assert!(
+            discover_catalog_efforts(
+                Provider::Codex,
+                "gpt-6.4-nova",
+                Some("deepthink"),
+                &env_codex,
+            )
+            .is_empty()
         );
 
         let _ = fs::remove_dir_all(&root);

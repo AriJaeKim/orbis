@@ -5,7 +5,7 @@
 //! `gemini-*`) and catalog-reported lowercase slug effort tiers (e.g.
 //! `ultracode`) without relaxing model or effort character validation.
 
-use super::{CARBON_EFFORTS, EFFORTS, MAX_MODEL_BYTES, invalid, is_carbon};
+use super::{CARBON_EFFORTS, EFFORTS, MAX_MODEL_BYTES, invalid, is_carbon, is_helium};
 use std::io;
 
 /// Maximum length of a valid effort slug token.
@@ -84,6 +84,9 @@ fn is_newer_gpt_minor(base: &str, min_minor: u32) -> bool {
 pub(super) fn legacy_effort_cap(model: &str) -> Option<&'static [&'static str]> {
     if is_carbon(model) {
         return Some(&CARBON_EFFORTS);
+    }
+    if is_helium(model) {
+        return Some(BASE_EFFORTS);
     }
     let base = normalized_model_base(model);
     if base == "gpt-6-luna" || base.starts_with("gpt-6-luna-") {
@@ -247,6 +250,37 @@ mod tests {
         assert!(effort_allowed_with_catalog("gemini-4-carbon", "high", &all_efforts));
         assert!(!effort_allowed_with_catalog("gemini-4-carbon", "xhigh", &all_efforts));
         assert!(!effort_allowed_with_catalog("antigravity/gemini-4-carbon:latest", "max", &all_efforts));
+
+        for allowed_helium in ["low", "medium", "high", "xhigh", "max"] {
+            assert!(
+                effort_allowed_with_catalog("gemini-helium", allowed_helium, &all_efforts),
+                "{allowed_helium}"
+            );
+        }
+        for rejected_helium in ["ultra", "persistent", "ultrathink", "ultracode"] {
+            assert!(
+                !effort_allowed_with_catalog("gemini-helium", rejected_helium, &all_efforts),
+                "{rejected_helium}"
+            );
+            assert!(
+                !effort_allowed_with_catalog(
+                    "antigravity/gemini-helium:latest",
+                    rejected_helium,
+                    &all_efforts,
+                ),
+                "{rejected_helium}"
+            );
+        }
+        assert!(
+            super::super::build_request_with_catalog(
+                super::super::Provider::Agy,
+                "gemini-helium",
+                Some("ultracode"),
+                &all_efforts,
+                "hi",
+            )
+            .is_err()
+        );
 
         for claude_legacy in [
             "claude-2.1",
