@@ -5,7 +5,12 @@
 //! `approval/detection/fetch_exec.py`.
 #![forbid(unsafe_code)]
 
-use super::{fetch_exec, windows_hardline as win};
+use super::{
+    fetch_exec,
+    redirects::{self, plain},
+    windows_hardline as win,
+    wrappers::shell_flags,
+};
 use std::collections::HashSet;
 
 pub(super) fn basename_clean(path: &str) -> String {
@@ -27,7 +32,7 @@ fn is_outfile_flag(lower: &str) -> bool {
 pub(super) fn record_downloads(exe: &str, args: &[String], targets: &mut HashSet<String>) {
     let mut explicit = false;
     let mut inferred = matches!(exe, "wget" | "aria2c");
-    let mut it = args.iter();
+    let mut it = plain(args).iter();
     while let Some(a) = it.next() {
         let lower = a.to_ascii_lowercase();
         if exe == "curl"
@@ -39,7 +44,7 @@ pub(super) fn record_downloads(exe: &str, args: &[String], targets: &mut HashSet
                 continue;
             }
         }
-        let path = if matches!(lower.as_str(), "--output-document" | "--output" | ">")
+        let path = if matches!(lower.as_str(), "--output-document" | "--output")
             || is_outfile_flag(&lower)
             || a == "-O"
             || (exe != "wget" && a == "-o")
@@ -72,6 +77,7 @@ pub(super) fn record_downloads(exe: &str, args: &[String], targets: &mut HashSet
             }
         }
     }
+    targets.extend(redirects::outputs(args).map(basename_clean));
     if inferred && !explicit {
         for url in args.iter().filter(|a| a.contains("://")) {
             targets.insert(basename_clean(url.split(['?', '#']).next().unwrap_or("")));
@@ -84,8 +90,8 @@ pub(super) fn record_downloads(exe: &str, args: &[String], targets: &mut HashSet
 pub(super) fn record_piped_writes(exe: &str, args: &[String], targets: &mut HashSet<String>) {
     if exe == "tee" {
         targets.extend(
-            args.iter()
-                .take_while(|a| *a != ">")
+            plain(args)
+                .iter()
                 .filter(|a| !a.starts_with('-'))
                 .map(|a| basename_clean(a)),
         );
@@ -95,16 +101,12 @@ pub(super) fn record_piped_writes(exe: &str, args: &[String], targets: &mut Hash
         "set-content" | "sc" | "add-content" | "ac" | "out-file" | "tee-object" | "tee"
     ) {
         targets.extend(
-            win::ps_target_operands(args)
+            win::ps_target_operands(plain(args))
                 .into_iter()
                 .map(basename_clean),
         );
     }
-    targets.extend(
-        args.windows(2)
-            .filter(|w| w[0] == ">")
-            .map(|w| basename_clean(&w[1])),
-    );
+    targets.extend(redirects::outputs(args).map(basename_clean));
     targets.remove("");
 }
 
@@ -119,9 +121,7 @@ pub(super) fn remote_installer(exe: &str, args: &[String]) -> bool {
 fn is_valid_var_name(name: &str) -> bool {
     !name.is_empty()
         && (name.as_bytes()[0].is_ascii_alphabetic() || name.as_bytes()[0] == b'_')
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Strip leading `export`/`local`/`declare`/`readonly`/`typeset` and their flags.
@@ -249,106 +249,61 @@ pub(super) fn extract_fetched_var_assignments(stage: &str) -> (Vec<String>, Opti
     (vars, open_var)
 }
 
+/// Operands and options, without the closing group characters of an enclosing command.
+fn clean_words<'a>(args: &'a [&'a str]) -> impl Iterator<Item = &'a str> {
+    plain(args)
+        .iter()
+        .map(|w| w.trim_end_matches([')', '}', ';']))
+        .filter(|w| !w.is_empty())
+}
+
+fn names_stdin(word: &str) -> bool {
+    word == "-" || redirects::is_stdin_path(word)
+}
+
 pub(super) fn shell_runs_piped_stdin(args: &[&str]) -> bool {
-    let mut i = 0;
-    let mut saw_s = false;
-    let mut saw_noexec = false;
-    while i < args.len() {
-        let tok = args[i].trim_end_matches([')', '}', ';']);
-        if tok.is_empty() {
-            i += 1;
-            continue;
+    if redirects::replaces_stdin(args) {
+        return false;
+    }
+    let mut it = clean_words(args);
+    let (mut stdin, mut noexec) = (false, false);
+    while let Some(tok) = it.next() {
+        if names_stdin(tok) {
+            return !noexec;
         }
-        // Output redirects leave stdin intact.
-        if tok.starts_with('>')
-            || tok.starts_with("2>")
-            || tok.starts_with("1>")
-            || tok.starts_with("&>")
-        {
-            i += if matches!(tok, ">" | ">>" | "2>" | "1>" | "&>" | "&>>") {
-                2
-            } else {
-                1
-            };
-            continue;
-        }
-        if tok.starts_with('<') || tok.starts_with("0<") {
-            return false;
-        }
-        if matches!(tok, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") {
-            return !saw_noexec;
-        }
-        if tok == "--" {
-            if saw_s {
-                return !saw_noexec;
+        match tok {
+            "--" => return !noexec && (stdin || it.next().is_none_or(names_stdin)),
+            "--rcfile" | "--init-file" => {
+                it.next();
             }
-            let next = args
-                .get(i + 1)
-                .map(|s| s.trim_end_matches([')', '}', ';']))
-                .unwrap_or("");
-            return !saw_noexec
-                && (next.is_empty()
-                    || matches!(next, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0"));
-        }
-        if matches!(tok, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file") {
-            i += 2;
-            continue;
-        }
-        if tok.starts_with('-') || tok.starts_with('+') {
-            if matches!(tok, "--version" | "--help" | "-V") {
-                return false;
-            }
-            if tok.starts_with('-') && !tok.starts_with("--") {
-                let flags = &tok[1..];
-                if flags.contains('c') {
+            "--version" | "--help" | "-V" => return false,
+            _ if tok.starts_with(['-', '+']) => {
+                let flags = shell_flags(tok);
+                if flags.command {
                     return false;
                 }
-                if flags.contains('n') && flags.bytes().all(|b| matches!(b, b'n' | b'v' | b'x')) {
-                    saw_noexec = true;
-                }
-                if flags.contains('s') {
-                    saw_s = true;
+                stdin |= flags.stdin;
+                noexec |= flags.noexec;
+                for _ in 0..flags.operands {
+                    it.next();
                 }
             }
-            if !tok.starts_with("--") && tok.ends_with(['o', 'O']) {
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
+            // Non-flag operand: script filename unless `-s` was specified.
+            _ => return stdin && !noexec,
         }
-        // Non-flag operand: script filename unless `-s` was specified.
-        return saw_s && !saw_noexec;
     }
-    !saw_noexec
+    !noexec
 }
 
 /// Whether a `pwsh` / `powershell` invocation executes piped stdin (`pwsh`, `pwsh -NonInteractive`,
 /// `pwsh -c -`, `pwsh -Command -`, `pwsh -c:-`, `pwsh -File -`).
 pub(super) fn ps_runs_piped_stdin(args: &[&str]) -> bool {
-    let mut i = 0;
-    while i < args.len() {
-        let tok = args[i].trim_end_matches([')', '}', ';']);
-        if tok.is_empty() {
-            i += 1;
-            continue;
-        }
-        if tok.starts_with('>')
-            || tok.starts_with("2>")
-            || tok.starts_with("1>")
-            || tok.starts_with("&>")
-        {
-            i += if matches!(tok, ">" | ">>" | "2>" | "1>" | "&>" | "&>>") {
-                2
-            } else {
-                1
-            };
-            continue;
-        }
-        if tok.starts_with('<') || tok.starts_with("0<") {
-            return false;
-        }
-        if matches!(tok, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") {
+    if redirects::replaces_stdin(args) {
+        return false;
+    }
+    let mut it = clean_words(args);
+    while let Some(tok) = it.next() {
+        if names_stdin(tok) {
             return true;
         }
         if matches!(
@@ -362,17 +317,16 @@ pub(super) fn ps_runs_piped_stdin(args: &[&str]) -> bool {
         };
         match kind {
             win::PsOption::Command | win::PsOption::File => {
-                let first = inline.filter(|s| !s.is_empty()).or_else(|| {
-                    args.get(i + 1)
-                        .map(|s| s.trim_end_matches([')', '}', ';']))
-                });
-                return first.is_some_and(|v| {
-                    matches!(v, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
-                });
+                let first = inline.filter(|s| !s.is_empty()).or_else(|| it.next());
+                return first.is_some_and(names_stdin);
             }
             win::PsOption::Encoded | win::PsOption::Unknown => return false,
-            win::PsOption::Switch => i += 1,
-            win::PsOption::Value => i += if inline.is_some() { 1 } else { 2 },
+            win::PsOption::Switch => {}
+            win::PsOption::Value => {
+                if inline.is_none() {
+                    it.next();
+                }
+            }
         }
     }
     true
@@ -380,38 +334,19 @@ pub(super) fn ps_runs_piped_stdin(args: &[&str]) -> bool {
 
 /// Files that a shell, interpreter, or `source` runs from its own arguments. Later flags
 /// and data paths belong to the script itself.
-pub(super) fn executed_files<'a>(exe: &str, args: &[&'a str]) -> Vec<&'a str> {
+pub(super) fn executed_files<'a>(exe: &str, args: &'a [&'a str]) -> Vec<&'a str> {
     if fetch_exec::is_shell_sink(exe) {
         return shell_files(args);
     }
-    let mut it = args.iter().copied().peekable();
+    let mut it = plain(args).iter().copied().peekable();
     if matches!(exe, "deno" | "bun") {
         it.next_if_eq(&"run");
     }
-    let mut stdin_file: Option<&'a str> = None;
     while let Some(word) = it.next() {
-        if word == ">" {
-            it.next();
+        if names_stdin(word) {
             continue;
         }
-        if matches!(word, "<" | "0<") {
-            if let Some(target) = it.next() {
-                stdin_file = Some(target);
-            }
-            continue;
-        }
-        if let Some(target) = word
-            .strip_prefix("0<")
-            .or_else(|| word.strip_prefix('<'))
-            .filter(|s| !s.is_empty() && !s.starts_with('<'))
-        {
-            stdin_file = Some(target);
-            continue;
-        }
-        if matches!(word, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") {
-            continue;
-        }
-        if word.starts_with('-') && word.len() > 1 {
+        if word.starts_with('-') {
             match fetch_exec::interpreter_flag(exe, word) {
                 fetch_exec::InterpreterFlag::OwnCode => return Vec::new(),
                 fetch_exec::InterpreterFlag::TakesNext => {
@@ -421,48 +356,39 @@ pub(super) fn executed_files<'a>(exe: &str, args: &[&'a str]) -> Vec<&'a str> {
             }
             continue;
         }
-        return vec![word.trim_start_matches('<')];
+        return vec![word];
     }
-    stdin_file.into_iter().collect()
+    redirects::stdin_file(args).into_iter().collect()
 }
 
-fn shell_files<'a>(args: &[&'a str]) -> Vec<&'a str> {
+fn shell_files<'a>(args: &'a [&'a str]) -> Vec<&'a str> {
     let mut files = Vec::new();
-    let mut noexec = false;
-    let mut options = true;
-    let mut it = args.iter().copied();
+    let mut script = None;
+    let (mut options, mut stdin) = (true, false);
+    let mut it = plain(args).iter().copied();
     while let Some(word) = it.next() {
-        if word == ">" || word == "<<<" {
-            it.next();
-        } else if matches!(word, "<" | "0<") {
-            files.extend(it.next());
-        } else if word.starts_with("<<") {
-            continue;
-        } else if let Some(file) = word.strip_prefix('<') {
-            files.push(file);
-        } else if options && matches!(word, "--" | "-") {
+        if options && matches!(word, "--" | "-") {
             options = false;
         } else if options && matches!(word, "--rcfile" | "--init-file") {
             files.extend(it.next());
         } else if options && word.starts_with(['-', '+']) {
-            if let Some(flags) = word.strip_prefix('-').filter(|f| !f.starts_with('-')) {
-                if flags.contains('c') {
-                    break;
-                }
-                noexec |=
-                    flags.contains('n') && flags.bytes().all(|b| matches!(b, b'n' | b'v' | b'x'));
+            let flags = shell_flags(word);
+            if flags.noexec {
+                return Vec::new();
             }
-            if !word.starts_with("--") && word.ends_with(['o', 'O']) {
+            if flags.command {
+                return files;
+            }
+            stdin |= flags.stdin;
+            for _ in 0..flags.operands {
                 it.next();
             }
         } else {
-            files.push(word);
+            script = Some(word).filter(|w| !stdin && !redirects::is_stdin_path(w));
             break;
         }
     }
-    if noexec {
-        files.clear();
-    }
+    files.extend(script.or_else(|| redirects::stdin_file(args)));
     files
 }
 

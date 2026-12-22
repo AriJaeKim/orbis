@@ -115,7 +115,7 @@ fn coach_owner_request(command: &str, depth: usize) -> bool {
                 | "pwsh.exe"
                 | "eval"
         ) {
-            return super::protected_branches::shell_command(&exe, args)
+            return super::wrappers::shell_command(&exe, args)
                 .map_or(literal, |body| coach_owner_request(&body, depth + 1));
         }
         if is_coach_program(program) {

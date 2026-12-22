@@ -1,0 +1,495 @@
+//! Commands that launch another command, and the command text that shells carry.
+//!
+//! Portions derived from NousResearch/hermes-agent
+//! (https://github.com/NousResearch/hermes-agent) under the MIT License:
+//! `approval/detection/wrappers.py`.
+#![forbid(unsafe_code)]
+
+pub(super) use super::wrapper_options::is_wrapper;
+use super::wrapper_options::{is_architecture, is_lookup_only, wrapper_options};
+use super::{command_context as context, redirects, windows_hardline, Checked, Failure::Invalid};
+
+pub(super) fn is_shell_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "coproc"
+    )
+}
+
+pub(super) fn is_env_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(k, _)| {
+        let k = k.trim_end_matches('+').split('[').next().unwrap_or("");
+        !k.is_empty()
+            && (k.as_bytes()[0].is_ascii_alphabetic() || k.as_bytes()[0] == b'_')
+            && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+/// An expansion in command position. When it is empty, the next word is the command.
+pub(super) fn may_expand_to_nothing(word: &str) -> bool {
+    word.is_empty() || (word.starts_with('$') && !word.contains(['/', '\\', '=', '.', '[']))
+}
+
+pub(super) fn peel_wrappers(mut parts: &[String]) -> Option<(&str, &[String])> {
+    while let Some((program, rest)) = parts.split_first() {
+        if redirects::is_operator(program) {
+            return None;
+        }
+        let lower = program.to_ascii_lowercase();
+        if is_shell_keyword(&lower) || is_env_assignment(program) {
+            parts = rest;
+            continue;
+        }
+        let exe = windows_hardline::normalize_exe(program);
+        if matches!(exe.as_str(), "busybox" | "toybox") {
+            if rest.first().is_some_and(|a| a.starts_with('-')) {
+                return None;
+            }
+            parts = rest;
+            continue;
+        }
+        if !is_wrapper(&exe) {
+            return Some((program.as_str(), rest));
+        }
+        if (exe == "env" && extract_env_split_payload(rest).is_some())
+            || is_command_carrier(&exe, rest)
+        {
+            return Some((program.as_str(), rest));
+        }
+        if exe == "start" {
+            // cmd's `start "title" /switches program` puts both before the program.
+            let skip = rest
+                .iter()
+                .position(|a| !a.is_empty() && !(a.starts_with('/') && !a[1..].contains('/')))
+                .unwrap_or(rest.len());
+            parts = &rest[skip..];
+            continue;
+        }
+        // A lookup option is meaningful only while parsing options, never
+        // as a prompt value or after the option terminator.
+        parts = wrapper_tail(&exe, rest);
+        if exe == "sudo" && parts.first().is_some_and(|a| a == "-l") {
+            parts = &parts[1..];
+        }
+    }
+    None
+}
+
+/// The command string of `env -S`. Option parsing stops at the first operand, and a value
+/// option such as `-uSHELL` or `-C/Shared` owns the rest of its cluster.
+pub(super) fn extract_env_split_payload(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        i += 1;
+        let split = if let Some(long) = arg.strip_prefix("--") {
+            let (name, value) = long
+                .split_once('=')
+                .map_or((long, None), |(n, v)| (n, Some(v)));
+            if name.is_empty() {
+                return None;
+            }
+            if !"split-string".starts_with(name) {
+                if value.is_none() && matches!(name, "unset" | "chdir" | "argv0") {
+                    i += 1;
+                }
+                continue;
+            }
+            value.unwrap_or("")
+        } else if arg == "-" {
+            continue;
+        } else if arg.starts_with('-') {
+            match context::short_value(arg, "SuCa") {
+                Some(('S', attached)) => attached,
+                Some((_, attached)) => {
+                    i += usize::from(attached.is_empty());
+                    continue;
+                }
+                None => continue,
+            }
+        } else {
+            return None;
+        };
+        // Later arguments are appended to the split command.
+        let mut payload = split.to_owned();
+        for word in &args[i..] {
+            if !payload.is_empty() {
+                payload.push(' ');
+            }
+            payload.push_str(word);
+        }
+        return (!payload.is_empty()).then_some(payload);
+    }
+    None
+}
+
+/// What one `-`/`+` option word tells a POSIX shell.
+pub(super) struct ShellFlags {
+    pub(super) command: bool,
+    pub(super) stdin: bool,
+    pub(super) noexec: bool,
+    /// Following arguments that `-o`/`-O` take, one for each letter.
+    pub(super) operands: usize,
+}
+
+/// Names that ksh and zsh accept attached to `-o`, as in `-opipefail`.
+const SHELL_OPTIONS: &[&str] = &[
+    "allexport",
+    "errexit",
+    "extglob",
+    "monitor",
+    "noclobber",
+    "noexec",
+    "noglob",
+    "nounset",
+    "pipefail",
+    "posix",
+    "verbose",
+    "xtrace",
+];
+
+pub(super) fn shell_flags(word: &str) -> ShellFlags {
+    let on = word.starts_with('-');
+    let mut letters = match word.get(1..) {
+        Some(rest) if !rest.starts_with('-') => rest,
+        _ => "",
+    };
+    if let Some(at) = letters.find(['o', 'O']) {
+        if SHELL_OPTIONS.contains(&&letters[at + 1..]) {
+            letters = &letters[..at];
+        }
+    }
+    ShellFlags {
+        command: on && letters.contains('c'),
+        stdin: on && letters.contains('s'),
+        noexec: on
+            && letters.contains('n')
+            && letters.bytes().all(|b| matches!(b, b'n' | b'v' | b'x')),
+        operands: letters.bytes().filter(|b| matches!(b, b'o' | b'O')).count(),
+    }
+}
+
+/// Whether a wrapper passes a command string to a shell instead of an argument vector.
+pub(super) fn is_command_carrier(exe: &str, args: &[String]) -> bool {
+    match exe {
+        "env" => extract_env_split_payload(args).is_some(),
+        "runuser" => command_option(exe, args).is_some(),
+        "flock" => flock_command(args).is_some(),
+        "parallel" => true,
+        "start" => context::is_start_process_alias(args),
+        _ => false,
+    }
+}
+
+/// `flock [options] FILE -c COMMAND`: the option follows the lock file.
+fn flock_command(args: &[String]) -> Option<String> {
+    let rest = wrapper_tail("flock", args);
+    let (first, tail) = rest.split_first()?;
+    if first == "--command" {
+        return tail.first().cloned();
+    }
+    if let Some(value) = first.strip_prefix("--command=") {
+        return Some(value.to_owned());
+    }
+    match first.strip_prefix("-c")? {
+        "" => tail.first().cloned(),
+        attached => Some(attached.to_owned()),
+    }
+}
+
+/// GNU parallel hands its template to a shell once per `:::` value, or runs the values
+/// themselves when there is no template.
+fn parallel_command(args: &[String]) -> String {
+    const MAX_BYTES: usize = 64 * 1024;
+    let rest = redirects::plain(wrapper_tail("parallel", args));
+    let split = rest.iter().position(|a| a.starts_with(":::"));
+    let (template, values) = rest.split_at(split.unwrap_or(rest.len()));
+    let template = template.join(" ");
+    let values: Vec<&str> = values
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !a.starts_with(":::"))
+        .collect();
+    if values.is_empty() {
+        return template;
+    }
+    if template.len().saturating_mul(values.len()) > MAX_BYTES {
+        return format!("{template} {}", values.join(" "));
+    }
+    let lines: Vec<String> = values
+        .into_iter()
+        .map(|value| {
+            if template.contains("{}") {
+                template.replace("{}", value)
+            } else {
+                format!("{template} {value}").trim_start().to_owned()
+            }
+        })
+        .collect();
+    lines.join("\n")
+}
+
+/// The commands that `parallel` builds from its standard input. It reads none with `:::`.
+pub(super) fn parallel_input(args: &[String], input: &str) -> Option<String> {
+    if args.iter().any(|a| a.starts_with(":::")) {
+        return None;
+    }
+    let template = redirects::plain(wrapper_tail("parallel", args)).join(" ");
+    let input = input.trim();
+    Some(if template.is_empty() {
+        input.to_owned()
+    } else if template.contains("{}") {
+        template.replace("{}", input)
+    } else {
+        format!("{template} {input}")
+    })
+}
+
+/// The `-c`/`--command` value of `su`, `runuser`, and `script`, including attached and
+/// bundled forms (`-lc'cmd'`).
+fn command_option(exe: &str, args: &[String]) -> Option<String> {
+    let takes_value = match exe {
+        "script" => "cEIOBTmo",
+        "forfiles" => "c",
+        _ => "cugGsw",
+    };
+    let mut vector_form = false;
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        i += 1;
+        if arg == "--" && vector_form {
+            // `runuser -u USER -- PROGRAM` runs its operands directly.
+            return None;
+        }
+        if let Some(value) = arg
+            .strip_prefix("--command=")
+            .or_else(|| arg.strip_prefix("--session-command="))
+        {
+            return Some(value.to_owned());
+        }
+        if matches!(arg.as_str(), "--command" | "--session-command")
+            || arg.eq_ignore_ascii_case("/c")
+        {
+            return args.get(i).cloned();
+        }
+        vector_form |= exe == "runuser" && (arg == "--user" || arg.starts_with("--user="));
+        if let Some((opt, attached)) = context::short_value(arg, takes_value) {
+            vector_form |= exe == "runuser" && opt == 'u';
+            let value = if attached.is_empty() {
+                i += 1;
+                args.get(i - 1).cloned()
+            } else {
+                Some(attached.to_owned())
+            };
+            if opt == 'c' {
+                return value;
+            }
+        }
+    }
+    None
+}
+
+/// The command a wrapper runs, read leniently when an option is not recognized.
+pub(super) fn wrapper_tail<'a>(exe: &str, args: &'a [String]) -> &'a [String] {
+    wrapper_args(exe, args).unwrap_or_else(|_| fallback_wrapper_tail(exe, args))
+}
+
+/// `setarch` takes an optional architecture before its options.
+fn skip_architecture<'a>(exe: &str, args: &'a [String]) -> &'a [String] {
+    match args.split_first() {
+        Some((first, rest)) if exe == "setarch" && is_architecture(first) => rest,
+        _ => args,
+    }
+}
+
+/// Options whose value is always attached, so the next word is never one.
+fn is_self_contained_option(exe: &str, arg: &str) -> bool {
+    match exe {
+        "sudo" => arg.starts_with("--preserve-env="),
+        "env" => !arg.starts_with('-') && arg.contains('='),
+        "firejail" => arg.starts_with('-'),
+        _ => false,
+    }
+}
+
+pub(super) fn wrapper_args<'a>(exe: &str, args: &'a [String]) -> Checked<&'a [String]> {
+    let mut args = skip_architecture(exe, args);
+    let (flags, values) = wrapper_options(exe);
+    while let Some((arg, tail)) = args.split_first() {
+        if arg == "--" {
+            args = tail;
+            break;
+        }
+        if is_lookup_only(exe, arg) {
+            return Ok(&[]);
+        }
+        if flags.contains(&arg.as_str()) || is_self_contained_option(exe, arg) {
+            args = tail;
+        } else if values.contains(&arg.as_str()) {
+            args = tail.get(1..).ok_or(Invalid)?;
+        } else if (exe == "prlimit" && arg.starts_with("--") && arg.contains('='))
+            || values.iter().any(|v| {
+                arg.strip_prefix(v).is_some_and(|suffix| {
+                    !suffix.is_empty() && (v.len() == 2 || suffix.starts_with('='))
+                })
+            })
+        {
+            args = tail;
+        } else if arg.starts_with('-') && !arg.starts_with("--") && arg.is_ascii() {
+            args = tail;
+            for (j, _) in arg[1..].char_indices() {
+                let key = &arg[j + 1..j + 2];
+                if values.iter().any(|v| v.len() == 2 && v.ends_with(key)) {
+                    if j + 2 == arg.len() {
+                        args = tail.get(1..).ok_or(Invalid)?;
+                    }
+                    break;
+                }
+                if !flags.iter().any(|v| v.len() == 2 && v.ends_with(key)) {
+                    return Err(Invalid);
+                }
+            }
+        } else if arg.starts_with('-') {
+            return Err(Invalid);
+        } else {
+            break;
+        }
+    }
+    if (matches!(exe, "wsl" | "wsl.exe") && args.first().is_some_and(|a| a == "~"))
+        || matches!(exe, "timeout" | "flock" | "chroot" | "taskset" | "chrt")
+    {
+        return args.get(1..).ok_or(Invalid);
+    }
+    Ok(args)
+}
+
+/// Best-effort fallback wrapper peeling when `wrapper_args` rejects an unknown flag:
+/// still consumes known value-taking options and positional wrapper args so hardline
+/// and self-repo checks inspect the wrapped command instead of downgrading to `ask`.
+pub(super) fn fallback_wrapper_tail<'a>(exe: &str, args: &'a [String]) -> &'a [String] {
+    let mut args = skip_architecture(exe, args);
+    let (flags, values) = wrapper_options(exe);
+    while let Some((arg, tail)) = args.split_first() {
+        if arg == "--" {
+            args = tail;
+            break;
+        }
+        if flags.contains(&arg.as_str()) || is_self_contained_option(exe, arg) {
+            args = tail;
+        } else if values.contains(&arg.as_str()) {
+            args = tail.get(1..).unwrap_or(&[]);
+        } else if arg.starts_with('-') {
+            args = tail;
+        } else {
+            break;
+        }
+    }
+    if (matches!(exe, "wsl" | "wsl.exe") && args.first().is_some_and(|a| a == "~"))
+        || matches!(exe, "timeout" | "flock" | "chroot" | "taskset" | "chrt")
+    {
+        return args.get(1..).unwrap_or(&[]);
+    }
+    args
+}
+
+/// The text a POSIX shell runs from `-c` or a here-string.
+fn posix_shell_command(args: &[String]) -> Checked<String> {
+    let mut it = redirects::plain(args).iter();
+    let (mut command, mut stdin) = (false, false);
+    let mut operand = None;
+    while let Some(word) = it.next() {
+        match word.as_str() {
+            path if redirects::is_stdin_path(path) => {}
+            "--rcfile" | "--init-file" => {
+                it.next().ok_or(Invalid)?;
+            }
+            "--" | "-" => {
+                operand = it.next();
+                break;
+            }
+            flag if flag.starts_with(['-', '+']) => {
+                let flags = shell_flags(flag);
+                command |= flags.command;
+                stdin |= flags.stdin;
+                for _ in 0..flags.operands {
+                    it.next().ok_or(Invalid)?;
+                }
+            }
+            _ => {
+                operand = Some(word);
+                break;
+            }
+        }
+    }
+    if command {
+        return operand.cloned().ok_or(Invalid);
+    }
+    // A script operand runs instead of standard input.
+    let text = redirects::here_string(args).filter(|_| stdin || operand.is_none());
+    Ok(text.unwrap_or_default().to_owned())
+}
+
+pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
+    if matches!(exe, "eval" | "iex" | "invoke-expression") {
+        return Ok(args.join(" "));
+    }
+    if exe == "env" {
+        return Ok(extract_env_split_payload(args).unwrap_or_default());
+    }
+    if exe == "watch" {
+        return context::parse_watch_command(args);
+    }
+    if exe == "tmux" {
+        return super::tmux::parse_tmux_command(redirects::plain(args));
+    }
+    if super::tmux::is_send_keys(exe) {
+        return Ok(super::tmux::typed_keys(redirects::plain(args)));
+    }
+    if exe == "flock" {
+        return Ok(flock_command(args).unwrap_or_default());
+    }
+    if exe == "parallel" {
+        return Ok(parallel_command(args));
+    }
+    if matches!(exe, "start-process" | "saps" | "start") {
+        return context::parse_start_process_command(redirects::plain(args));
+    }
+    if matches!(exe, "trap" | "script" | "su" | "runuser" | "forfiles") {
+        return Ok(match exe {
+            "trap" => args
+                .iter()
+                .find(|a| a.as_str() != "--")
+                .cloned()
+                .unwrap_or_default(),
+            _ => command_option(exe, args).unwrap_or_default(),
+        });
+    }
+    if matches!(
+        exe,
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish" | "ash" | "csh" | "tcsh" | "source" | "."
+    ) {
+        return posix_shell_command(args);
+    }
+    if matches!(exe, "cmd" | "cmd.exe") {
+        return Ok(windows_hardline::extract_windows_carrier_payload(exe, args).unwrap_or_default());
+    }
+    if matches!(exe, "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe") {
+        return match windows_hardline::ps_invocation(args)? {
+            windows_hardline::PsInvocation::Command(inline, body) => {
+                let mut parts: Vec<&str> = inline.into_iter().collect();
+                parts.extend(body.iter().map(String::as_str));
+                Ok(parts.join(" "))
+            }
+            windows_hardline::PsInvocation::Encoded => {
+                windows_hardline::extract_encoded_ps_payload(args).ok_or(Invalid)
+            }
+            windows_hardline::PsInvocation::File(_, _) => Ok(String::new()),
+        };
+    }
+    let i = args
+        .iter()
+        .position(|a| matches!(a.as_str(), "-c" | "--command"));
+    let Some(i) = i else {
+        return Ok(String::new());
+    };
+    args.get(i + 1).cloned().ok_or(Invalid)
+}

@@ -1,0 +1,297 @@
+//! PowerShell lexical rules: quote characters, here-strings, block comments, and .NET static
+//! call arguments. Text only. Nothing here evaluates PowerShell.
+#![forbid(unsafe_code)]
+
+use super::Failure;
+use regex::Regex;
+use std::borrow::Cow;
+use std::ops::Range;
+use std::sync::OnceLock;
+
+const MAX_NESTING: usize = 32;
+const MAX_CALLS: usize = 256;
+/// Unclosed strings to step over before the rest is read as plain code.
+const MAX_UNCLOSED: usize = 16;
+
+/// The ASCII quote that PowerShell reads `c` as.
+pub(super) fn quote_kind(c: char) -> Option<char> {
+    match c {
+        '\'' | '\u{2018}'..='\u{201b}' => Some('\''),
+        '"' | '\u{201c}'..='\u{201e}' => Some('"'),
+        _ => None,
+    }
+}
+
+pub(super) fn fold_quotes(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.chars()
+            .map(|c| quote_kind(c).unwrap_or(c))
+            .collect::<String>(),
+    )
+}
+
+/// Whether the text after `@"` or `@'` starts a here-string: only blanks may follow on the line.
+pub(super) fn opens_here_string(after_quote: &str) -> bool {
+    after_quote
+        .trim_start_matches([' ', '\t'])
+        .starts_with(['\r', '\n'])
+}
+
+fn starts_literal(text: &str) -> bool {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some('@') => {
+            chars.next().and_then(quote_kind).is_some() && opens_here_string(chars.as_str())
+        }
+        Some(c) => quote_kind(c).is_some(),
+        None => false,
+    }
+}
+
+/// End of the string literal or here-string at `start`, if one starts there and is closed.
+pub(super) fn string_end(text: &str, start: usize) -> Option<usize> {
+    literal_end(text, start, 0)
+}
+
+fn literal_end(text: &str, start: usize, depth: usize) -> Option<usize> {
+    if depth > MAX_NESTING {
+        return None;
+    }
+    let mut chars = text[start..].chars();
+    let first = chars.next()?;
+    if first == '@' {
+        let kind = quote_kind(chars.next()?)?;
+        let body = chars.as_str();
+        if !opens_here_string(body) {
+            return None;
+        }
+        let base = text.len() - body.len();
+        return body.match_indices(['\r', '\n']).find_map(|(at, _)| {
+            let mut line = body[at + 1..].chars();
+            (line.next().and_then(quote_kind) == Some(kind) && line.next() == Some('@'))
+                .then(|| base + body.len() - line.as_str().len())
+        });
+    }
+    let kind = quote_kind(first)?;
+    let mut i = start + first.len_utf8();
+    while let Some(c) = text[i..].chars().next() {
+        let next = i + c.len_utf8();
+        if quote_kind(c) == Some(kind) {
+            // A doubled quote is a literal quote character.
+            match text[next..].chars().next() {
+                Some(d) if quote_kind(d) == Some(kind) => i = next + d.len_utf8(),
+                _ => return Some(next),
+            }
+        } else if kind == '"' && c == '`' {
+            i = next + text[next..].chars().next().map_or(0, char::len_utf8);
+        } else if kind == '"' && text[i..].starts_with("$(") {
+            i = arguments(text, i + 2, depth + 1)?.1;
+        } else {
+            i = next;
+        }
+    }
+    None
+}
+
+/// Split the text after an opening parenthesis at its top-level commas. Also returns the offset
+/// after the matching `)`, or `None` when it never closes.
+fn arguments(text: &str, start: usize, depth: usize) -> Option<(Vec<&str>, usize)> {
+    if depth > MAX_NESTING {
+        return None;
+    }
+    let mut out = Vec::new();
+    let (mut open, mut from, mut i) = (0usize, start, start);
+    while let Some(c) = text[i..].chars().next() {
+        if starts_literal(&text[i..]) {
+            // An unclosed string leaves the whole list unclosed.
+            i = literal_end(text, i, depth)?;
+            continue;
+        }
+        match c {
+            '`' => i += text[i + 1..].chars().next().map_or(0, char::len_utf8),
+            '(' => open += 1,
+            ')' if open == 0 => {
+                out.push(&text[from..i]);
+                return Some((out, i + 1));
+            }
+            ')' => open -= 1,
+            ',' if open == 0 => {
+                out.push(&text[from..i]);
+                from = i + 1;
+            }
+            _ => {}
+        }
+        i += c.len_utf8();
+    }
+    None
+}
+
+fn starts_line_comment(text: &str, i: usize) -> bool {
+    text[i..].starts_with('#')
+        && text[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|p| p.is_whitespace() || ";|&(){}".contains(p))
+}
+
+/// Walk code and report each block comment and string literal that starts in it.
+fn walk(text: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let (mut comments, mut strings) = (Vec::new(), Vec::new());
+    let mut unclosed = 0;
+    let mut i = 0;
+    while let Some(c) = text[i..].chars().next() {
+        let rest = &text[i..];
+        if let Some(comment) = rest.strip_prefix("<#") {
+            let end = comment.find("#>").map_or(text.len(), |at| i + at + 4);
+            comments.push(i..end);
+            i = end;
+            continue;
+        }
+        if starts_line_comment(text, i) {
+            i += rest.find(['\r', '\n']).unwrap_or(rest.len());
+            continue;
+        }
+        if c == '`' {
+            i += 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
+            continue;
+        }
+        if unclosed < MAX_UNCLOSED && starts_literal(rest) {
+            if let Some(end) = string_end(text, i) {
+                strings.push(i..end);
+                i = end;
+                continue;
+            }
+            unclosed += 1;
+        }
+        i += c.len_utf8();
+    }
+    (comments, strings)
+}
+
+/// Replace every `<# ... #>` outside a string with a space.
+pub(super) fn strip_block_comments(text: &str) -> Cow<'_, str> {
+    if !text.contains("<#") {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for comment in walk(text).0 {
+        out.push_str(&text[from..comment.start]);
+        out.push(' ');
+        from = comment.end;
+    }
+    out.push_str(&text[from..]);
+    Cow::Owned(out)
+}
+
+/// One `[IO.File]::Name(...)` or `[IO.Directory]::Name(...)` call.
+pub(super) struct DotnetCall<'a> {
+    /// Lowercase and without the optional `System.` namespace: `[io.file]::copy`.
+    pub(super) name: String,
+    arguments: Vec<&'a str>,
+}
+
+impl DotnetCall<'_> {
+    /// The literal pieces of every argument, without parentheses and quotes.
+    pub(super) fn literals(&self) -> impl Iterator<Item = String> + '_ {
+        self.arguments
+            .iter()
+            .flat_map(|a| a.split(|c| matches!(c, '(' | ')' | ',') || quote_kind(c).is_some()))
+            .map(|piece| piece.trim().to_ascii_lowercase())
+            .filter(|piece| !piece.is_empty())
+    }
+
+    /// Whether `[IO.Directory]::Delete` removes children: any second argument that is not
+    /// literally false.
+    pub(super) fn deletes_tree(&self) -> bool {
+        self.name == "[io.directory]::delete"
+            && self.arguments.get(1).is_some_and(|flag| {
+                let flag = flag
+                    .trim_matches(|c: char| {
+                        c.is_whitespace() || matches!(c, '(' | ')') || quote_kind(c).is_some()
+                    })
+                    .to_ascii_lowercase();
+                !matches!(flag.as_str(), "" | "$false" | "0")
+            })
+    }
+}
+
+/// Every static file or directory call written outside a string.
+pub(super) fn dotnet_calls(text: &str) -> Result<Vec<DotnetCall<'_>>, Failure> {
+    static CALL: OnceLock<Regex> = OnceLock::new();
+    if !text.contains("::") {
+        return Ok(Vec::new());
+    }
+    let call = CALL.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)\[\s*(?:system\s*\.\s*)?io\s*\.\s*(file|directory)\s*\]\s*::\s*",
+            r#"["']?(\w+)["']?\s*\("#
+        ))
+        .unwrap()
+    });
+    let mut out = Vec::new();
+    let mut strings: Option<Vec<Range<usize>>> = None;
+    for cap in call.captures_iter(text) {
+        if out.len() >= MAX_CALLS {
+            return Err(Failure::ParserBudgetExceeded);
+        }
+        let found = cap.get(0).unwrap().range();
+        let strings = strings.get_or_insert_with(|| walk(text).1);
+        let before = strings.partition_point(|s| s.start <= found.start);
+        if before > 0 && strings[before - 1].end > found.start {
+            continue;
+        }
+        let arguments = arguments(text, found.end, 0)
+            .map_or_else(|| text[found.end..].split(',').collect(), |(args, _)| args);
+        out.push(DotnetCall {
+            name: format!("[io.{}]::{}", &cap[1], &cap[2]).to_ascii_lowercase(),
+            arguments,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comments_end_only_outside_strings() {
+        for (text, expected) in [
+            ("<# x #> rm", "  rm"),
+            ("a<#b#>c", "a c"),
+            ("'<#'; rm; '#>'", "'<#'; rm; '#>'"),
+            ("\"$('<#')\" <# ' #> rm", "\"$('<#')\"   rm"),
+            ("@'\n<# x #>\n'@ <#y#>", "@'\n<# x #>\n'@  "),
+            ("# <#\nrm", "# <#\nrm"),
+            ("rm <# open", "rm  "),
+        ] {
+            assert_eq!(strip_block_comments(text), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn unclosed_openers_have_bounded_cost() {
+        for unit in ["@'\n", "\"$(", "@\"\n$(", "<", "('"] {
+            let text = unit.repeat(65_536 / unit.len()) + "<#";
+            assert!(!strip_block_comments(&text).is_empty());
+        }
+        assert!(dotnet_calls(&"[io.file]::copy(".repeat(4096)).is_err());
+    }
+
+    #[test]
+    fn call_arguments_keep_nested_parentheses() {
+        let calls =
+            dotnet_calls("[System.IO.Directory]::Delete(('C:\\a, b'), ($true)); x").unwrap();
+        assert_eq!(calls[0].arguments, ["('C:\\a, b')", " ($true)"]);
+        assert!(calls[0].deletes_tree());
+        let calls = dotnet_calls("[IO.Directory]::Delete('C:\\a', $false)").unwrap();
+        assert!(!calls[0].deletes_tree());
+        assert!(dotnet_calls("echo '[IO.File]::Delete(x)'")
+            .unwrap()
+            .is_empty());
+    }
+}

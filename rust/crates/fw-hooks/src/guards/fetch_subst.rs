@@ -7,7 +7,9 @@
 #![forbid(unsafe_code)]
 
 use super::subst_state::SubstParenState;
-use super::{fetch_exec, hardline, protected_branches, shell, windows_hardline as win, Failure};
+use super::{
+    ansi_c, fetch_exec, redirects, shell, windows_hardline as win, wrappers::shell_flags, Failure,
+};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -106,6 +108,8 @@ fn outer_substitutions(text: &str) -> Vec<Substitution> {
             i += 2;
         } else if b == b'\'' && !double {
             i = skip_single_quote(bytes, i);
+        } else if b == b'#' && !double && ansi_c::is_shell_comment_start(text, i) {
+            i += text[i..].find('\n').unwrap_or(bytes.len() - i);
         } else if (b == b'$' && next == Some(b'(')) || process {
             let end = body_end(text, i + 2);
             out.push(Substitution {
@@ -136,8 +140,7 @@ fn outer_substitutions(text: &str) -> Vec<Substitution> {
                 let assignment = i > 0 && bytes[i - 1] == b'=';
                 if matches!(b, b';' | b'|' | b'\n' | b')')
                     || (b == b'&' && !redirect && next != Some(b'>'))
-                    || ((b == b'('
-                        || (b == b'{' && next.is_some_and(|n| n.is_ascii_whitespace())))
+                    || ((b == b'(' || (b == b'{' && next.is_some_and(|n| n.is_ascii_whitespace())))
                         && !assignment)
                 {
                     statement = i + 1;
@@ -157,8 +160,8 @@ fn at_command_start(code: &str) -> bool {
         .unwrap_or("");
     tail.split_whitespace().all(|w| {
         w.starts_with('-')
-            || hardline::is_env_assignment(w)
-            || hardline::is_wrapper(&win::normalize_exe(w))
+            || super::wrappers::is_env_assignment(w)
+            || super::wrappers::is_wrapper(&win::normalize_exe(w))
             || matches!(
                 w,
                 "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "eval"
@@ -214,28 +217,39 @@ fn runs_output(head: &str, process: bool) -> bool {
             w.clone()
         }
     });
-    let Some((program, args)) = expanded.as_deref().and_then(hardline::peel_wrappers) else {
+    let Some((program, args)) = expanded.as_deref().and_then(super::wrappers::peel_wrappers) else {
         return false;
     };
     if program == MARK.to_string() {
         return !process;
     }
     let exe = win::normalize_exe(program);
-    let Some((last, before)) = args.split_last() else {
-        return false;
+    let plain = redirects::plain(args);
+    let Some((last, before)) = plain.split_last().filter(|(w, _)| w.ends_with(MARK)) else {
+        // `<<< "code` and `< <(...)` feed standard input.
+        let Some(prefix) = redirects::here_string(args)
+            .or_else(|| redirects::stdin_file(args))
+            .and_then(|target| target.strip_suffix(MARK))
+        else {
+            return false;
+        };
+        let words: Vec<&str> = plain.iter().map(String::as_str).collect();
+        return (fetch_exec::is_shell_sink(&exe)
+            || fetch_exec::is_interpreter_sink(&exe)
+            || matches!(exe.as_str(), "source" | "."))
+            && fetch_exec::runs_stdin(&exe, &words)
+            && (process || at_command_start(prefix));
     };
-    let Some(prefix) = last.strip_suffix(MARK) else {
-        return false;
-    };
+    let prefix = last.strip_suffix(MARK).unwrap_or(last);
     if matches!(exe.as_str(), "eval" | "iex" | "invoke-expression") {
         let code = [before.join(" "), prefix.to_owned()].join(" ");
         return at_command_start(&code);
     }
     if matches!(exe.as_str(), "source" | ".") {
-        return prefix.trim_start_matches('<').is_empty() && before.iter().all(|a| a == "<");
+        return prefix.is_empty() && before.is_empty();
     }
     if matches!(exe.as_str(), "pwsh" | "powershell") {
-        return match win::ps_invocation(args) {
+        return match win::ps_invocation(plain) {
             Ok(win::PsInvocation::Command(inline, body)) => {
                 let mut parts: Vec<&str> = inline.into_iter().collect();
                 parts.extend(body.iter().map(String::as_str));
@@ -251,21 +265,7 @@ fn runs_output(head: &str, process: bool) -> bool {
     if !shell_sink && !fetch_exec::is_interpreter_sink(&exe) {
         return false;
     }
-    let mut before: Vec<&str> = before.iter().map(String::as_str).collect();
-    // `<<<"code` and `< <(...)` feed standard input.
-    let glued_redirect = prefix.trim_start_matches('0').trim_start_matches('<');
-    let mut stdin = glued_redirect.len() != prefix.len() && prefix.contains('<');
-    if before
-        .last()
-        .is_some_and(|w| matches!(*w, "<" | "<<<" | "0<" | "0<<<"))
-    {
-        before.pop();
-        stdin = true;
-    }
-    if stdin {
-        return fetch_exec::runs_stdin(&exe, &before)
-            && (process || at_command_start(glued_redirect));
-    }
+    let before: Vec<&str> = before.iter().map(String::as_str).collect();
     if shell_sink {
         if before
             .last()
@@ -295,20 +295,15 @@ fn code_flag_operand(before: &[&str]) -> Option<bool> {
         if matches!(*word, "--" | "-") {
             return saw_c.then(|| it.next().is_none());
         }
-        if matches!(*word, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file") {
+        if matches!(*word, "--rcfile" | "--init-file") {
             it.next()?;
-        } else if let Some(flags) = word.strip_prefix('-').filter(|f| !f.starts_with('-')) {
-            if flags.contains('c') {
-                saw_c = true;
-            }
-            if flags.ends_with(['o', 'O']) {
+        } else if word.starts_with(['-', '+']) {
+            let flags = shell_flags(word);
+            saw_c |= flags.command;
+            for _ in 0..flags.operands {
                 it.next()?;
             }
-        } else if word.starts_with('+') {
-            if word.ends_with(['o', 'O']) {
-                it.next()?;
-            }
-        } else if !word.starts_with("--") {
+        } else {
             return saw_c.then_some(false);
         }
     }
@@ -324,13 +319,13 @@ pub(super) fn fetches(body: &str, depth: usize) -> bool {
         for raw_words in &commands {
             let expanded;
             let words = if raw_words.iter().any(|tok| tok.contains('{')) {
-                expanded = super::command_context::expand(raw_words)
-                    .unwrap_or_else(|_| raw_words.clone());
+                expanded =
+                    super::command_context::expand(raw_words).unwrap_or_else(|_| raw_words.clone());
                 &expanded
             } else {
                 raw_words
             };
-            let Some((program, args)) = hardline::peel_wrappers(words) else {
+            let Some((program, args)) = super::wrappers::peel_wrappers(words) else {
                 continue;
             };
             let exe = win::normalize_exe(program);
@@ -338,9 +333,9 @@ pub(super) fn fetches(body: &str, depth: usize) -> bool {
                 return true;
             }
             let inner = if exe == "env" {
-                hardline::extract_env_split_payload(args)
+                super::wrappers::extract_env_split_payload(args)
             } else if exe == "eval" || fetch_exec::is_shell_sink(&exe) {
-                protected_branches::shell_command(&exe, args).ok()
+                super::wrappers::shell_command(&exe, args).ok()
             } else {
                 None
             };
