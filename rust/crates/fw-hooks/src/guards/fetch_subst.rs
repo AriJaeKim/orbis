@@ -58,7 +58,7 @@ fn skip_single_quote(bytes: &[u8], i: usize) -> usize {
 }
 
 /// End of the substitution body that starts at `start`: the offset of its closing `)`.
-fn body_end(text: &str, start: usize) -> usize {
+pub(super) fn body_end(text: &str, start: usize) -> usize {
     let bytes = text.as_bytes();
     let mut frames = vec![(SubstParenState::new(), false)];
     let mut i = start;
@@ -136,7 +136,9 @@ fn outer_substitutions(text: &str) -> Vec<Substitution> {
                 let assignment = i > 0 && bytes[i - 1] == b'=';
                 if matches!(b, b';' | b'|' | b'\n' | b')')
                     || (b == b'&' && !redirect && next != Some(b'>'))
-                    || (matches!(b, b'(' | b'{') && !assignment)
+                    || ((b == b'('
+                        || (b == b'{' && next.is_some_and(|n| n.is_ascii_whitespace())))
+                        && !assignment)
                 {
                     statement = i + 1;
                 }
@@ -164,12 +166,11 @@ fn at_command_start(code: &str) -> bool {
     })
 }
 
-/// Whether `prefix` inside an interpreter `-c`/`-e` string leaves the substitution at a
-/// statement boundary (empty or ending in `;`/`\n` outside inner quotes).
+/// Whether `prefix` inside an interpreter `-c`/`-e` string leaves the substitution outside
+/// inner string literals (where fetched output is parsed and executed as interpreter code).
 fn interpreter_code_boundary(prefix: &str) -> bool {
     let bytes = prefix.as_bytes();
     let mut quote: Option<u8> = None;
-    let mut last_non_ws: Option<u8> = None;
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
@@ -181,18 +182,12 @@ fn interpreter_code_boundary(prefix: &str) -> bool {
             if Some(b) == quote {
                 quote = None;
             }
-            last_non_ws = Some(b);
         } else if matches!(b, b'\'' | b'"' | b'`') {
             quote = Some(b);
-            last_non_ws = Some(b);
-        } else if b == b'\n' {
-            last_non_ws = Some(b'\n');
-        } else if !b.is_ascii_whitespace() {
-            last_non_ws = Some(b);
         }
         i += 1;
     }
-    quote.is_none() && matches!(last_non_ws, None | Some(b';' | b'\n' | b'{'))
+    quote.is_none()
 }
 
 fn strip_attached_code_flag<'a>(exe: &str, prefix: &'a str) -> Option<&'a str> {
@@ -212,7 +207,14 @@ fn runs_output(head: &str, process: bool) -> bool {
     let Ok(commands) = shell::split_lenient(&format!("{head}{MARK}"), false) else {
         return false;
     };
-    let Some((program, args)) = commands.last().and_then(|w| hardline::peel_wrappers(w)) else {
+    let expanded = commands.last().map(|w| {
+        if w.iter().any(|tok| tok.contains('{')) {
+            super::command_context::expand(w).unwrap_or_else(|_| w.clone())
+        } else {
+            w.clone()
+        }
+    });
+    let Some((program, args)) = expanded.as_deref().and_then(hardline::peel_wrappers) else {
         return false;
     };
     if program == MARK.to_string() {
@@ -234,10 +236,14 @@ fn runs_output(head: &str, process: bool) -> bool {
     }
     if matches!(exe.as_str(), "pwsh" | "powershell") {
         return match win::ps_invocation(args) {
-            Ok(win::PsInvocation::Command(body)) => {
-                at_command_start(body.join(" ").split(MARK).next().unwrap_or(""))
+            Ok(win::PsInvocation::Command(inline, body)) => {
+                let mut parts: Vec<&str> = inline.into_iter().collect();
+                parts.extend(body.iter().map(String::as_str));
+                at_command_start(parts.join(" ").split(MARK).next().unwrap_or(""))
             }
-            Ok(win::PsInvocation::File(files)) => files.first().is_some_and(|f| f == last),
+            Ok(win::PsInvocation::File(inline, files)) => inline
+                .or_else(|| files.first().map(String::as_str))
+                .is_some_and(|f| f == last || f.ends_with(MARK)),
             _ => false,
         };
     }
@@ -283,35 +289,47 @@ fn runs_output(head: &str, process: bool) -> bool {
 
 /// `Some(true)` when the next operand is the `-c` body, `Some(false)` when it follows one.
 fn code_flag_operand(before: &[&str]) -> Option<bool> {
+    let mut saw_c = false;
     let mut it = before.iter();
     while let Some(word) = it.next() {
-        if matches!(*word, "--rcfile" | "--init-file") {
-            it.next();
+        if matches!(*word, "--" | "-") {
+            return saw_c.then(|| it.next().is_none());
+        }
+        if matches!(*word, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file") {
+            it.next()?;
         } else if let Some(flags) = word.strip_prefix('-').filter(|f| !f.starts_with('-')) {
             if flags.contains('c') {
-                return Some(it.all(|w| w.starts_with(['-', '+'])));
+                saw_c = true;
             }
             if flags.ends_with(['o', 'O']) {
-                it.next();
+                it.next()?;
             }
         } else if word.starts_with('+') {
             if word.ends_with(['o', 'O']) {
-                it.next();
+                it.next()?;
             }
         } else if !word.starts_with("--") {
-            return None;
+            return saw_c.then_some(false);
         }
     }
-    None
+    saw_c.then_some(true)
 }
 
 /// Whether any stage of a substitution body fetches remote content.
-fn fetches(body: &str, depth: usize) -> bool {
+pub(super) fn fetches(body: &str, depth: usize) -> bool {
     if depth > MAX_DEPTH {
         return true;
     }
     if let Ok(commands) = shell::split_lenient(body, false) {
-        for words in &commands {
+        for raw_words in &commands {
+            let expanded;
+            let words = if raw_words.iter().any(|tok| tok.contains('{')) {
+                expanded = super::command_context::expand(raw_words)
+                    .unwrap_or_else(|_| raw_words.clone());
+                &expanded
+            } else {
+                raw_words
+            };
             let Some((program, args)) = hardline::peel_wrappers(words) else {
                 continue;
             };

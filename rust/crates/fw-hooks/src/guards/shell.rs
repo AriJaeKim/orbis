@@ -85,6 +85,36 @@ impl Default for Budget {
     }
 }
 
+fn is_windows_backslash(word: &str, next: Option<char>, after_next: Option<char>) -> bool {
+    let b = word.as_bytes();
+    if (b.len() >= 2 && b[b.len() - 1] == b':' && b[b.len() - 2].is_ascii_alphabetic())
+        || word.contains(":\\")
+        || word.starts_with("\\\\")
+        || word.starts_with(".\\")
+        || word.starts_with("..\\")
+        || ((word == "." || word == "..") && next != Some('/'))
+        || (word.is_empty()
+            && next == Some('\\')
+            && after_next.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '?' | '.')))
+    {
+        return true;
+    }
+    let head = word.split('\\').next().unwrap_or("");
+    matches!(
+        head.to_ascii_uppercase().as_str(),
+        "HKCU"
+            | "HKLM"
+            | "HKCR"
+            | "HKU"
+            | "HKCC"
+            | "HKEY_CURRENT_USER"
+            | "HKEY_LOCAL_MACHINE"
+            | "HKEY_CLASSES_ROOT"
+            | "HKEY_USERS"
+            | "HKEY_CURRENT_CONFIG"
+    )
+}
+
 // Keep the original word and separator semantics for branch and Coach callers.
 // Each input scalar costs one step and each word or operator costs one token.
 fn lex(
@@ -102,7 +132,7 @@ fn lex(
     let (mut quote, mut started, mut depth) = (None, false, 0usize);
     let mut chars = text.char_indices().peekable();
     let mut comment = false;
-    let mut here = false;
+    let mut here: Option<char> = None;
     let mut line_start = true;
     let mut escaped = false;
     let mut substitutions = 0usize;
@@ -120,11 +150,10 @@ fn lex(
             escaped = false;
             continue;
         }
-        if here {
-            if at_start && c == '\'' && next == Some('@') {
-                here = false;
-                quote = None;
-                escaped = true;
+        if let Some(hq) = here {
+            if at_start && c == hq && next == Some('@') {
+                here = None;
+                chars.next();
             } else {
                 word.push(c);
             }
@@ -138,22 +167,54 @@ fn lex(
             comment = true;
             continue;
         }
-        if c == '\\'
-            && !powershell
-            && quote != Some('\'')
-            && (matches!(next, Some('"' | '\\')) || (quote.is_none() && next == Some('\'')))
+        if scan
+            && c == '\\'
+            && matches!(next, Some('x' | 'u' | 'U' | '0'..='7'))
+            && chars
+                .clone()
+                .nth(1)
+                .is_some_and(|(_, v)| v.is_ascii_hexdigit())
+            && words.first().is_some_and(|v: &String| {
+                match v.rsplit(['/', '\\']).next() {
+                    Some("printf") => true,
+                    Some("echo") => words.get(1).is_some_and(|v| {
+                        v.strip_prefix('-').is_some_and(|f| {
+                            f.contains('e') && f.bytes().all(|b| matches!(b, b'e' | b'n' | b'E'))
+                        })
+                    }),
+                    _ => false,
+                }
+            })
         {
-            started = true;
-            escaped = true;
-            continue;
+            *review = Some(Finding::Escape);
         }
-        if c == '\''
+        if c == '\\' && !powershell && quote != Some('\'') {
+            if quote == Some('"') {
+                if matches!(next, Some('"' | '\\')) {
+                    started = true;
+                    escaped = true;
+                    continue;
+                }
+            } else if next == Some('\n') {
+                chars.next();
+                continue;
+            } else if next.is_some()
+                && !is_windows_backslash(&word, next, chars.clone().nth(1).map(|(_, ch)| ch))
+            {
+                started = true;
+                escaped = true;
+                continue;
+            }
+        }
+        if matches!(c, '\'' | '"')
             && quote.is_none()
             && powershell
-            && word == "@"
+            && word.ends_with('@')
             && matches!(next, Some('\r' | '\n'))
         {
-            here = true;
+            here = Some(c);
+            started = true;
+            continue;
         }
         if scan {
             if quote == Some('"') {
@@ -203,12 +264,28 @@ fn lex(
         }
         if quote.is_none() && c == '{' && (started || next.is_some_and(|v| !v.is_whitespace())) {
             let mut bdepth = 1usize;
+            let mut bquote: Option<char> = None;
+            let mut bescaped = false;
             let mut close = None;
             let mut count = 0usize;
             for (rel, ch) in text[index + 1..].char_indices() {
                 budget.steps = budget.steps.checked_sub(1).ok_or(Exhausted)?;
                 count += 1;
+                if bescaped {
+                    bescaped = false;
+                    continue;
+                }
+                if let Some(bq) = bquote {
+                    if bq == '"' && ch == '\\' && !powershell {
+                        bescaped = true;
+                    } else if ch == bq {
+                        bquote = None;
+                    }
+                    continue;
+                }
                 match ch {
+                    '\\' if !powershell => bescaped = true,
+                    '\'' | '"' => bquote = Some(ch),
                     '{' => {
                         bdepth += 1;
                         if bdepth > NESTING {
@@ -267,7 +344,13 @@ fn lex(
                     _ => {}
                 }
             }
-            if c == '>' {
+            if c == '&' && next == Some('>') {
+                chars.next();
+                if chars.peek().map(|&(_, ch)| ch) == Some('>') {
+                    chars.next();
+                }
+                words.push(">".into());
+            } else if c == '>' {
                 if matches!(next, Some('|' | '>' | '&')) {
                     chars.next();
                 }
@@ -281,7 +364,7 @@ fn lex(
             word.push(c);
         }
     }
-    if quote.is_some() {
+    if quote.is_some() || here.is_some() {
         if !scan {
             return Err(Finding::Syntax);
         }
@@ -340,6 +423,7 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
         Err(_) => text.to_owned(),
     };
     let mut policy = super::command_policy::Policy::default();
+    let mut det_policy = super::command_policy::Policy::default();
     let mut pending = Vec::new();
     if let Ok(variants) = super::deobfuscate::deobfuscated_variants(&lex_root) {
         pending.extend(
@@ -480,6 +564,13 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                     ) && args.iter().any(|a| protected(a, local))
                     {
                         review.get_or_insert(Finding::Syntax);
+                    }
+                } else if let Some(reason) = det_policy.inspect(program, exe, args, powershell) {
+                    if reason.is_deny() {
+                        return Some(reason);
+                    }
+                    if matches!(reason, Finding::SensitiveRead | Finding::Startup) {
+                        original_review.get_or_insert(reason);
                     }
                 }
                 if self_repo_guard(exe, args, local) {

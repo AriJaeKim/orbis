@@ -109,13 +109,16 @@ fn p1_1_brace_expansion_in_protected_branches_and_multi_brace_context() {
         "git push origin ma{in,}",
         "{git,push,origin,main}",
         "g{i,i}t push origin main",
+        "g{a..z}t push origin main",
+        "git push origin {a..z}ain",
+        "git push origin {m..m}ain",
     ] {
         assert_eq!(branch_decision("Bash", cmd), "deny", "{cmd}");
     }
     for cmd in [
-        "git push origin {a..z}",
-        "git {a..z} origin main",
-        "g{a..z}t push origin main",
+        "git push origin {1..5000}",
+        "git {foo} origin main",
+        "g{foo}t push origin main",
     ] {
         assert_eq!(branch_decision("Bash", cmd), "ask", "{cmd}");
     }

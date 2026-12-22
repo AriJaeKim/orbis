@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use super::fetch_download::{
-    basename_clean, executed_files, extract_fetched_var_assignment, record_downloads,
+    basename_clean, executed_files, extract_fetched_var_assignments, record_downloads,
     record_piped_writes, remote_installer,
 };
 use super::fetch_subst;
@@ -150,80 +150,6 @@ fn interpreter_runs_stdin(exe: &str, args: &[&str]) -> bool {
     true
 }
 
-fn shell_runs_piped_stdin(args: &[&str]) -> bool {
-    let mut i = 0;
-    let mut saw_s = false;
-    let mut saw_noexec = false;
-    while i < args.len() {
-        let tok = args[i].trim_end_matches([')', '}', ';']);
-        if tok.is_empty() {
-            i += 1;
-            continue;
-        }
-        // Output redirects leave stdin intact.
-        if tok.starts_with('>')
-            || tok.starts_with("2>")
-            || tok.starts_with("1>")
-            || tok.starts_with("&>")
-        {
-            i += if matches!(tok, ">" | ">>" | "2>" | "1>" | "&>" | "&>>") {
-                2
-            } else {
-                1
-            };
-            continue;
-        }
-        if tok.starts_with('<') || tok.starts_with("0<") {
-            return false;
-        }
-        if matches!(tok, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") {
-            return !saw_noexec;
-        }
-        if tok == "--" {
-            if saw_s {
-                return !saw_noexec;
-            }
-            let next = args
-                .get(i + 1)
-                .map(|s| s.trim_end_matches([')', '}', ';']))
-                .unwrap_or("");
-            return !saw_noexec
-                && (next.is_empty()
-                    || matches!(next, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0"));
-        }
-        if matches!(tok, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file") {
-            i += 2;
-            continue;
-        }
-        if tok.starts_with('-') || tok.starts_with('+') {
-            if matches!(tok, "--version" | "--help" | "-V") {
-                return false;
-            }
-            if tok.starts_with('-') && !tok.starts_with("--") {
-                let flags = &tok[1..];
-                if flags.contains('c') {
-                    return false;
-                }
-                if flags.contains('n') && flags.bytes().all(|b| matches!(b, b'n' | b'v' | b'x')) {
-                    saw_noexec = true;
-                }
-                if flags.contains('s') {
-                    saw_s = true;
-                }
-            }
-            if !tok.starts_with("--") && tok.ends_with(['o', 'O']) {
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        // Non-flag operand: script filename unless `-s` was specified.
-        return saw_s && !saw_noexec;
-    }
-    !saw_noexec
-}
-
 /// Split a segment on single pipe operators (`|`, `|&`) and output process substitution (`>(`)
 /// while emitting group markers `(`, `)` and command-boundary separators `;`, `||`.
 pub(super) fn split_pipe_stages(text: &str) -> Vec<&str> {
@@ -257,7 +183,7 @@ pub(super) fn split_pipe_stages(text: &str) -> Vec<&str> {
             start = i;
             continue;
         }
-        if matches!(b, b'(' | b'{') {
+        if b == b'(' || (b == b'{' && bytes.get(i + 1).is_some_and(u8::is_ascii_whitespace)) {
             if text[start..i].trim().is_empty() {
                 group_stack.push(true);
                 stages.push("(");
@@ -345,7 +271,11 @@ pub(super) fn runs_stdin(exe: &str, args: &[&str]) -> bool {
             .any(|a| matches!(*a, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")))
         || matches!(exe, "at" | "crontab" | "cmd" | "eval")
         || (exe == "deno" && args.starts_with(&["run", "-"]))
-        || (is_shell_sink(exe) && shell_runs_piped_stdin(args))
+        || (matches!(exe, "pwsh" | "powershell")
+            && super::fetch_download::ps_runs_piped_stdin(args))
+        || (is_shell_sink(exe)
+            && !matches!(exe, "pwsh" | "powershell")
+            && super::fetch_download::shell_runs_piped_stdin(args))
         || is_ps_iex_sink(exe)
         || (is_interpreter_sink(exe) && interpreter_runs_stdin(exe, args))
 }
@@ -574,6 +504,7 @@ fn has_fetch_chain_inner(
     let mut pipe_stack: Vec<(bool, bool)> = vec![(false, false)];
     let mut data_pipe = false;
     let mut loop_input = false;
+    let mut pending_var: Option<(String, i32)> = None;
     for stage in split_pipe_stages(text) {
         if stage == "(" {
             pipe_stack.push((data_pipe, false));
@@ -590,7 +521,14 @@ fn has_fetch_chain_inner(
         }
         if matches!(stage, "||" | ";") {
             data_pipe = pipe_stack.last().copied().is_some_and(|f| f.0);
+            pending_var = None;
             continue;
+        }
+        let (assigned_vars, opened_var) = extract_fetched_var_assignments(stage);
+        fetched_vars.extend(assigned_vars);
+        let opened_here = opened_var.is_some();
+        if let Some(var) = opened_var {
+            pending_var = Some(var);
         }
         let Ok(cmds) = super::shell::split_lenient(stage, false) else {
             continue;
@@ -598,6 +536,16 @@ fn has_fetch_chain_inner(
         if cmds.is_empty() {
             continue;
         }
+        let cmds: Vec<Vec<String>> = cmds
+            .into_iter()
+            .map(|w| {
+                if w.iter().any(|tok| tok.contains('{')) {
+                    super::command_context::expand(&w).unwrap_or(w)
+                } else {
+                    w
+                }
+            })
+            .collect();
         for (cmd_idx, tokens) in cmds.iter().enumerate() {
             // A compound command shares its standard input with every nested command.
             let (closed, opened) = compound_edges(tokens);
@@ -609,9 +557,6 @@ fn has_fetch_chain_inner(
             }
             pipe_stack.extend(std::iter::repeat_n((data_pipe, false), opened));
             let Some((program, args)) = super::hardline::peel_wrappers(tokens) else {
-                if let Some(var) = extract_fetched_var_assignment(stage) {
-                    fetched_vars.insert(var);
-                }
                 continue;
             };
             let exe = super::windows_hardline::normalize_exe(program);
@@ -637,6 +582,14 @@ fn has_fetch_chain_inner(
             {
                 return true;
             }
+            if matches!(exe.as_str(), "echo" | "printf")
+                && args.iter().any(|a| references_fetched_var(a, fetched_vars))
+            {
+                data_pipe = true;
+                if let Some(frame) = pipe_stack.last_mut() {
+                    frame.1 = true;
+                }
+            }
             if program == "$"
                 && cmds
                     .get(cmd_idx + 1)
@@ -649,6 +602,9 @@ fn has_fetch_chain_inner(
             }
             if FETCH_COMMANDS.contains(&exe.as_str()) {
                 data_pipe = true;
+                if let Some((var, _)) = &pending_var {
+                    fetched_vars.insert(var.clone());
+                }
                 if let Some(frame) = pipe_stack.last_mut() {
                     frame.1 = true;
                 }
@@ -688,10 +644,13 @@ fn has_fetch_chain_inner(
                 return true;
             }
             if matches!(exe.as_str(), "pwsh" | "powershell") {
-                if let Ok(super::windows_hardline::PsInvocation::File(files)) =
+                if let Ok(super::windows_hardline::PsInvocation::File(inline, files)) =
                     super::windows_hardline::ps_invocation(args)
                 {
-                    if files.first().is_some_and(|a| is_downloaded(targets, a)) {
+                    if inline
+                        .or_else(|| files.first().map(String::as_str))
+                        .is_some_and(|a| is_downloaded(targets, a))
+                    {
                         return true;
                     }
                     continue;
@@ -733,6 +692,20 @@ fn has_fetch_chain_inner(
                     .any(|file| is_downloaded(targets, file))
             {
                 return true;
+            }
+        }
+        if !opened_here {
+            if let Some((_, depth_ref)) = &mut pending_var {
+                for b in stage.bytes() {
+                    if b == b'(' {
+                        *depth_ref += 1;
+                    } else if b == b')' {
+                        *depth_ref -= 1;
+                    }
+                }
+                if *depth_ref <= 0 {
+                    pending_var = None;
+                }
             }
         }
     }

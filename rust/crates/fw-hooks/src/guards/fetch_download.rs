@@ -116,27 +116,266 @@ pub(super) fn remote_installer(exe: &str, args: &[String]) -> bool {
         })
 }
 
-pub(super) fn extract_fetched_var_assignment(stage: &str) -> Option<String> {
-    let trimmed = stage.trim();
-    let (name, rhs) = trimmed.split_once('=')?;
-    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        return None;
+fn is_valid_var_name(name: &str) -> bool {
+    !name.is_empty()
+        && (name.as_bytes()[0].is_ascii_alphabetic() || name.as_bytes()[0] == b'_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Strip leading `export`/`local`/`declare`/`readonly`/`typeset` and their flags.
+fn strip_decl_prefix(mut rest: &str) -> &str {
+    rest = rest.trim_start();
+    let mut words = rest.split_whitespace();
+    if let Some(first) = words.next() {
+        if matches!(
+            first,
+            "export" | "local" | "declare" | "readonly" | "typeset"
+        ) {
+            rest = rest[first.len()..].trim_start();
+            while let Some(tok) = rest.split_whitespace().next() {
+                if tok == "--" {
+                    rest = rest[2..].trim_start();
+                    break;
+                }
+                if tok.starts_with(['-', '+']) && tok.len() > 1 {
+                    rest = rest[tok.len()..].trim_start();
+                } else {
+                    break;
+                }
+            }
+        }
     }
-    let rhs = rhs.trim();
-    let inner = rhs
-        .strip_prefix("\"$(")
-        .and_then(|s| s.strip_suffix(")\""))
-        .or_else(|| rhs.strip_prefix("$(").and_then(|s| s.strip_suffix(')')))
-        .or_else(|| rhs.strip_prefix("\"`").and_then(|s| s.strip_suffix("`\"")))
-        .or_else(|| rhs.strip_prefix('`').and_then(|s| s.strip_suffix('`')))?;
-    let Ok(inner_cmds) = super::shell::split_lenient(inner, false) else {
-        return None;
-    };
-    let is_fetch = inner_cmds
-        .first()
-        .and_then(|w| super::hardline::peel_wrappers(w))
-        .is_some_and(|(p, _)| fetch_exec::is_fetch_command(&win::normalize_exe(p)));
-    is_fetch.then(|| format!("${name}"))
+    rest
+}
+
+/// Extract variable names (`$a`) assigned from a command substitution that fetches remote
+/// content (supporting bare assignments, `export`/`local`/`declare`/`readonly`, and piped
+/// command substitutions). Also returns any unclosed `name=$(...` assignment whose body
+/// continues into subsequent pipe stages.
+pub(super) fn extract_fetched_var_assignments(stage: &str) -> (Vec<String>, Option<(String, i32)>) {
+    let mut vars = Vec::new();
+    let mut open_var = None;
+    let mut rest = strip_decl_prefix(stage);
+    while !rest.is_empty() {
+        let Some(eq) = rest.find('=') else {
+            break;
+        };
+        let raw_name = rest[..eq].trim_end_matches('+');
+        if !is_valid_var_name(raw_name) {
+            // Advance past a non-assignment token if present (e.g. `export foo bar=$(curl ...)`).
+            let Some(ws) = rest.find(char::is_whitespace) else {
+                break;
+            };
+            rest = rest[ws..].trim_start();
+            continue;
+        }
+        let after_eq = &rest[eq + 1..];
+        let bytes = after_eq.as_bytes();
+        let (mut i, mut quote) = (0usize, None::<u8>);
+        let mut fetched = false;
+        let mut unclosed_depth = 0i32;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if quote != Some(b'\'') && b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if quote == Some(b'\'') {
+                if b == b'\'' {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\'' && quote.is_none() {
+                quote = Some(b'\'');
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                quote = if quote == Some(b'"') {
+                    None
+                } else {
+                    Some(b'"')
+                };
+                i += 1;
+                continue;
+            }
+            if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
+                let end = super::fetch_subst::body_end(after_eq, i + 2);
+                let body = &after_eq[i + 2..end];
+                if super::fetch_subst::fetches(body, 0) {
+                    fetched = true;
+                }
+                if end >= bytes.len() {
+                    unclosed_depth += 1;
+                    i = bytes.len();
+                    break;
+                }
+                i = end + 1;
+                continue;
+            }
+            if b == b'`' {
+                let mut end = i + 1;
+                while end < bytes.len() && bytes[end] != b'`' {
+                    end += if bytes[end] == b'\\' && end + 1 < bytes.len() {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                let body = &after_eq[i + 1..end.min(bytes.len())];
+                if super::fetch_subst::fetches(body, 0) {
+                    fetched = true;
+                }
+                i = (end + 1).min(bytes.len());
+                continue;
+            }
+            if quote.is_none() && b.is_ascii_whitespace() {
+                break;
+            }
+            i += 1;
+        }
+        if fetched {
+            vars.push(format!("${raw_name}"));
+        }
+        if unclosed_depth > 0 {
+            open_var = Some((format!("${raw_name}"), unclosed_depth));
+        }
+        rest = after_eq[i..].trim_start();
+    }
+    (vars, open_var)
+}
+
+pub(super) fn shell_runs_piped_stdin(args: &[&str]) -> bool {
+    let mut i = 0;
+    let mut saw_s = false;
+    let mut saw_noexec = false;
+    while i < args.len() {
+        let tok = args[i].trim_end_matches([')', '}', ';']);
+        if tok.is_empty() {
+            i += 1;
+            continue;
+        }
+        // Output redirects leave stdin intact.
+        if tok.starts_with('>')
+            || tok.starts_with("2>")
+            || tok.starts_with("1>")
+            || tok.starts_with("&>")
+        {
+            i += if matches!(tok, ">" | ">>" | "2>" | "1>" | "&>" | "&>>") {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if tok.starts_with('<') || tok.starts_with("0<") {
+            return false;
+        }
+        if matches!(tok, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") {
+            return !saw_noexec;
+        }
+        if tok == "--" {
+            if saw_s {
+                return !saw_noexec;
+            }
+            let next = args
+                .get(i + 1)
+                .map(|s| s.trim_end_matches([')', '}', ';']))
+                .unwrap_or("");
+            return !saw_noexec
+                && (next.is_empty()
+                    || matches!(next, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0"));
+        }
+        if matches!(tok, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file") {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') || tok.starts_with('+') {
+            if matches!(tok, "--version" | "--help" | "-V") {
+                return false;
+            }
+            if tok.starts_with('-') && !tok.starts_with("--") {
+                let flags = &tok[1..];
+                if flags.contains('c') {
+                    return false;
+                }
+                if flags.contains('n') && flags.bytes().all(|b| matches!(b, b'n' | b'v' | b'x')) {
+                    saw_noexec = true;
+                }
+                if flags.contains('s') {
+                    saw_s = true;
+                }
+            }
+            if !tok.starts_with("--") && tok.ends_with(['o', 'O']) {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        // Non-flag operand: script filename unless `-s` was specified.
+        return saw_s && !saw_noexec;
+    }
+    !saw_noexec
+}
+
+/// Whether a `pwsh` / `powershell` invocation executes piped stdin (`pwsh`, `pwsh -NonInteractive`,
+/// `pwsh -c -`, `pwsh -Command -`, `pwsh -c:-`, `pwsh -File -`).
+pub(super) fn ps_runs_piped_stdin(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].trim_end_matches([')', '}', ';']);
+        if tok.is_empty() {
+            i += 1;
+            continue;
+        }
+        if tok.starts_with('>')
+            || tok.starts_with("2>")
+            || tok.starts_with("1>")
+            || tok.starts_with("&>")
+        {
+            i += if matches!(tok, ">" | ">>" | "2>" | "1>" | "&>" | "&>>") {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if tok.starts_with('<') || tok.starts_with("0<") {
+            return false;
+        }
+        if matches!(tok, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") {
+            return true;
+        }
+        if matches!(
+            tok.to_ascii_lowercase().as_str(),
+            "-v" | "--version" | "-h" | "-?" | "--help"
+        ) {
+            return false;
+        }
+        let Some((kind, inline)) = win::ps_host_option(tok) else {
+            return false;
+        };
+        match kind {
+            win::PsOption::Command | win::PsOption::File => {
+                let first = inline.filter(|s| !s.is_empty()).or_else(|| {
+                    args.get(i + 1)
+                        .map(|s| s.trim_end_matches([')', '}', ';']))
+                });
+                return first.is_some_and(|v| {
+                    matches!(v, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
+                });
+            }
+            win::PsOption::Encoded | win::PsOption::Unknown => return false,
+            win::PsOption::Switch => i += 1,
+            win::PsOption::Value => i += if inline.is_some() { 1 } else { 2 },
+        }
+    }
+    true
 }
 
 /// Files that a shell, interpreter, or `source` runs from its own arguments. Later flags

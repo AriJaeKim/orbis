@@ -224,7 +224,14 @@ pub(super) fn wrapper_options(exe: &str) -> Options {
         ),
         "wsl" | "wsl.exe" => (
             &["-e", "--exec"],
-            &["-d", "--distribution", "-u", "--user", "--cd"],
+            &[
+                "-d",
+                "--distribution",
+                "-u",
+                "--user",
+                "--cd",
+                "--shell-type",
+            ],
         ),
         _ => (&[], &[]),
     }
@@ -346,7 +353,7 @@ pub(super) fn wrapper_args<'a>(exe: &str, mut args: &'a [String]) -> Checked<&'a
             break;
         }
     }
-    if (exe == "wsl" && args.first().is_some_and(|a| a == "~"))
+    if (matches!(exe, "wsl" | "wsl.exe") && args.first().is_some_and(|a| a == "~"))
         || matches!(exe, "timeout" | "flock" | "chroot" | "taskset" | "chrt")
     {
         return args.get(1..).ok_or(Invalid);
@@ -377,7 +384,7 @@ pub(super) fn fallback_wrapper_tail<'a>(exe: &str, mut args: &'a [String]) -> &'
             break;
         }
     }
-    if (exe == "wsl" && args.first().is_some_and(|a| a == "~"))
+    if (matches!(exe, "wsl" | "wsl.exe") && args.first().is_some_and(|a| a == "~"))
         || matches!(exe, "timeout" | "flock" | "chroot" | "taskset" | "chrt")
     {
         return args.get(1..).unwrap_or(&[]);
@@ -423,6 +430,8 @@ pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
     ) {
         let mut it = args.iter();
         let mut here_string = None;
+        let mut saw_c = false;
+        let mut first_operand: Option<String> = None;
         while let Some(option) = it.next() {
             match option
                 .strip_prefix("0<<<")
@@ -432,19 +441,28 @@ pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
                 "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file" => {
                     it.next().ok_or(Invalid)?;
                 }
-                "--" => break,
+                "--" | "-" => {
+                    first_operand = it.next().cloned();
+                    break;
+                }
                 "<<<" => here_string = Some(it.next().ok_or(Invalid)?.clone()),
                 arg if arg.starts_with("<<<") => here_string = Some(arg[3..].to_owned()),
-                flag if flag.starts_with('-') && !flag.starts_with("--") && flag.contains('c') => {
-                    let mut body = it.next().ok_or(Invalid)?;
-                    while body.starts_with('-') {
-                        body = it.next().ok_or(Invalid)?;
+                flag if flag.starts_with(['-', '+']) => {
+                    if flag.starts_with('-') && !flag.starts_with("--") && flag[1..].contains('c') {
+                        saw_c = true;
                     }
-                    return Ok(body.clone());
+                    if !flag.starts_with("--") && flag.ends_with(['o', 'O']) {
+                        it.next().ok_or(Invalid)?;
+                    }
                 }
-                flag if flag.starts_with(['-', '+']) => {}
-                _ => break,
+                operand => {
+                    first_operand = Some(operand.to_owned());
+                    break;
+                }
             }
+        }
+        if saw_c {
+            return first_operand.ok_or(Invalid);
         }
         return Ok(here_string.unwrap_or_default());
     }
@@ -455,11 +473,15 @@ pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
     }
     if matches!(exe, "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe") {
         return match super::windows_hardline::ps_invocation(args)? {
-            super::windows_hardline::PsInvocation::Command(body) => Ok(body.join(" ")),
+            super::windows_hardline::PsInvocation::Command(inline, body) => {
+                let mut parts: Vec<&str> = inline.into_iter().collect();
+                parts.extend(body.iter().map(String::as_str));
+                Ok(parts.join(" "))
+            }
             super::windows_hardline::PsInvocation::Encoded => {
                 super::windows_hardline::extract_encoded_ps_payload(args).ok_or(Invalid)
             }
-            super::windows_hardline::PsInvocation::File(_) => Ok(String::new()),
+            super::windows_hardline::PsInvocation::File(_, _) => Ok(String::new()),
         };
     }
     let i = args
@@ -474,8 +496,21 @@ pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
 impl Guard<'_> {
     fn inspect_words(&mut self, words: &[String], depth: usize, ps: bool) -> Checked<Option<&'static str>> {
         let mut args = words;
-        while args.first().is_some_and(|a| a == ">") {
-            args = args.get(2..).ok_or(Invalid)?;
+        while let Some((first, tail)) = args.split_first() {
+            if first == ">" {
+                args = tail.get(1..).ok_or(Invalid)?;
+            } else if let Some((before, after)) = first.split_once('<') {
+                if !before.bytes().all(|b| b.is_ascii_digit()) {
+                    break;
+                }
+                args = if after.trim_start_matches(['<', '>', '&']).is_empty() {
+                    tail.get(1..).ok_or(Invalid)?
+                } else {
+                    tail
+                };
+            } else {
+                break;
+            }
         }
         while let Some((program, tail)) = args.split_first() {
             args = tail;
@@ -544,7 +579,9 @@ impl Guard<'_> {
                     return Ok(Some("dynamic-git-command"));
                 }
                 "echo" | "printf" | "grep" | "rg" | "cat" => {}
-                _ if args.iter().any(|a| mentions_git(a)) => return Err(Invalid),
+                _ if args.iter().any(|a| super::git_branches::mentions_git(a)) => {
+                    return Err(Invalid);
+                }
                 _ => {}
             }
             args = &[];
@@ -575,6 +612,7 @@ impl Guard<'_> {
         } else {
             text
         };
+        let entry_current = self.current.clone();
         let mut sub_budget = deobfuscate::ScanBudget::default();
         for sub in deobfuscate::extract_double_quoted_substitutions(text, ps, &mut sub_budget)? {
             if let Some(rule) = self.inspect(&sub, depth + 1, ps)? {
@@ -583,7 +621,14 @@ impl Guard<'_> {
         }
         if !ps {
             for hidden in super::heredoc::hidden_commands(text, &mut sub_budget)? {
-                if let Some(rule) = self.inspect(&hidden, depth + 1, ps)? {
+                let mut sub_guard = Guard {
+                    opts: self.opts,
+                    current: entry_current.clone(),
+                    unqualified: false,
+                };
+                let res = sub_guard.inspect(&hidden, depth + 1, ps)?;
+                self.unqualified |= sub_guard.unqualified;
+                if let Some(rule) = res {
                     return Ok(Some(rule));
                 }
             }
@@ -600,21 +645,27 @@ impl Guard<'_> {
             } else {
                 raw_words.clone()
             };
-            if let Some(rule) = self.inspect_words(&expanded, depth, ps)? {
-                if !is_ask_rule(rule) {
-                    return Ok(Some(rule));
+            let before_cmd = self.current.clone();
+            let mut primary_err = None;
+            match self.inspect_words(&expanded, depth, ps) {
+                Ok(Some(rule)) if !is_ask_rule(rule) => return Ok(Some(rule)),
+                Ok(Some(rule)) => {
+                    ask_rule.get_or_insert(rule);
                 }
-                ask_rule.get_or_insert(rule);
+                Ok(None) => {}
+                Err(e) => primary_err = Some(e),
             }
             if raw_words.len() > 1 && raw_words[0].contains('{') {
                 let first_choices = super::command_context::expand(&raw_words[..1])?;
                 if first_choices.len() > 1 {
                     let rest_expanded = super::command_context::expand(&raw_words[1..])?;
                     let mut seen_first = std::collections::HashSet::new();
+                    let after_primary = self.current.clone();
                     for choice in first_choices {
                         if !seen_first.insert(choice.clone()) {
                             continue;
                         }
+                        self.current.clone_from(&before_cmd);
                         let mut alt = Vec::with_capacity(1 + rest_expanded.len());
                         alt.push(choice);
                         alt.extend(rest_expanded.iter().cloned());
@@ -625,20 +676,30 @@ impl Guard<'_> {
                             ask_rule.get_or_insert(rule);
                         }
                     }
+                    self.current = after_primary;
                 }
+            }
+            if let Some(e) = primary_err {
+                return Err(e);
             }
         }
         if text.contains("$(") || (!ps && text.contains('`')) {
             let collapsed = super::git_branches::collapse_subst_placeholders(text, ps);
             if collapsed != text {
+                let mut sub_guard = Guard {
+                    opts: self.opts,
+                    current: entry_current,
+                    unqualified: false,
+                };
                 for words in super::shell::split_dialect(&collapsed, ps)? {
-                    if let Some(rule) = self.inspect_words(&words, depth, ps)? {
+                    if let Some(rule) = sub_guard.inspect_words(&words, depth, ps)? {
                         if !is_ask_rule(rule) {
                             return Ok(Some(rule));
                         }
                         ask_rule.get_or_insert(rule);
                     }
                 }
+                self.unqualified |= sub_guard.unqualified;
             }
         }
         Ok(ask_rule)
@@ -650,52 +711,6 @@ fn is_ask_rule(rule: &str) -> bool {
         rule,
         "dynamic-git-alias" | "dynamic-refspec" | "dynamic-git-verb" | "dynamic-git-command"
     )
-}
-
-// Pre-filter wrapper parsing using complete executable names.
-fn mentions_git(text: &str) -> bool {
-    text.split(|c: char| c.is_whitespace() || ";|&(){}`'\"<".contains(c))
-        .any(|word| {
-            let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
-            base.eq_ignore_ascii_case("git") || base.eq_ignore_ascii_case("git.exe")
-        })
-}
-
-fn needs_branch_inspection(text: &str) -> bool {
-    if mentions_git(text)
-        || (text.contains(['\'', '"']) && mentions_git(&text.replace(['\'', '"'], "")))
-        || text.contains(['\0', '{', '|', '^', '`', '\\', '*', '?'])
-        || text.contains("$(")
-        || text.contains("<(")
-        || text.contains("${")
-    {
-        return true;
-    }
-    let low = text.to_ascii_lowercase();
-    [
-        "pwsh",
-        "powershell",
-        "cmd",
-        "tmux",
-        "send-keys",
-        "send",
-        "eval",
-        "xargs",
-        "env",
-        "push",
-        "branch",
-        "update-ref",
-        "send-pack",
-        "subtree",
-        "checkout",
-        "switch",
-        "fetch",
-        "commit",
-        "printf",
-        "base64",
-    ]
-    .iter()
-    .any(|kw| low.contains(kw))
 }
 
 pub(super) fn evaluate(text: &str, opts: &Value, ps: bool) -> Checked<String> {
@@ -710,8 +725,10 @@ pub(super) fn evaluate(text: &str, opts: &Value, ps: bool) -> Checked<String> {
     }
     if !masked.contains('\0')
         && !invisible
-        && !needs_branch_inspection(&masked)
-        && !deobf.iter().any(|v| needs_branch_inspection(v))
+        && !super::git_branches::needs_branch_inspection(&masked)
+        && !deobf
+            .iter()
+            .any(|v| super::git_branches::needs_branch_inspection(v))
     {
         return Ok(ALLOW.into());
     }
@@ -737,7 +754,7 @@ pub(super) fn evaluate(text: &str, opts: &Value, ps: bool) -> Checked<String> {
     let mut saw_invalid = false;
     let mut ask_rule: Option<&'static str> = None;
     for candidate in std::iter::once(masked.as_str()).chain(deobf.iter().map(String::as_str)) {
-        if !needs_branch_inspection(candidate) {
+        if !super::git_branches::needs_branch_inspection(candidate) {
             continue;
         }
         let mut guard = Guard {
