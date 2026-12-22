@@ -2,6 +2,23 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
+## [0.5.1] - 2026-12-22
+
+- **Background permissions now default to full access:** Scheduled, direct, ad hoc and interactive runs start Antigravity, Claude, Codex and Gemini CLIs with full access unless a managed limit, a permission you chose for the thread, Plan, read-only or calibration lowers it. X watch turns start with auto-accept edits. Scheduled Antigravity runs no longer stall on unanswerable tool prompts. `supervised` saved before 0.5.1 no longer limits these runs, even if you chose it. Select Supervised again on each thread you want limited.
+- **Limits now cover Orbis tools:** Below full access, Orbis MCP tools that change state are refused, custom harnesses do not start, and provider launches stop if a client config overrides the limit or cannot be read.
+- **Diagnostics redaction:** Diagnostics redaction fails closed, streamed output is scrubbed for exact secret values, and large hook output spills to a file.
+- **Tool schemas and arguments:** Sanitizes tool JSON schemas and coerces arguments to the schema type only when the conversion is safe.
+- **Slot scaling:** Effective slot counts follow live RAM and CPU headroom.
+- **Parallel burn and Never hold (auto):** Burn mode keeps at least two streams unless you set the floor explicitly. Never hold (auto) skips pacing holds and picks its own concurrency; explicit holds, stale meters, quota caps and host limits still apply.
+- **Preview URL blocking:** Preview open and screenshot refuse cloud metadata, link-local, credential-bearing, non-HTTP(S) and unparseable URLs. Loopback, LAN, Tailscale and public addresses still work.
+- **Cancel stops the whole process tree:** Delegate cancel, delegate and script timeouts, and preview capture stop child processes and report survivors.
+- **SSE replay:** Reconnecting clients receive retained missed events and are told when events were lost. Open approval and secret prompts are re-sent when authentication is required.
+- **Compaction hooks:** Writes a checksummed snapshot before compaction. Opt-in settings hold one proactive Claude Code compaction per session, ask for a clean stop near the clear threshold and restore only changed items.
+- **Clear before compact:** Automatic context management now clears first and keeps compaction as the fallback for small windows, blocked clears and handoffs that are missing or do not fit. The doctor adds a `context_precedence` check.
+- **Delegated-child checkpoints:** An opt-in hook checkpoints a delegated Claude or Codex child at 100K tokens, then starts a fresh child from the verified checkpoint, at most three times per task.
+- **Gemini Helium for ML work and the Claude ML isolation toggle:** ML work can now target `gemini-helium`. The `claude_ml_context_isolation` setting (on by default) now governs Claude's ML exclusion across routing, dispatch, mailbox, threads, schedules and shared skills; turning it off lets Claude receive ML context.
+- **Lexical cache test:** Isolates SQLite reader-pool reuse in the lexical cache WAL test, fixing a flaky failure.
+
 ## [0.5.0] - 2026-12-21
 
 - **Guided Onboarding & CLI Auth UX:** Adds guided first-run and remote onboarding flows, an interactive AI setup prompt, and streamlined provider CLI authentication checks.
