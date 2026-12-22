@@ -177,10 +177,10 @@ fn p1_3_system_io_dotnet_spellings_and_file_delete() {
     denied(
         &[
             r"[System.IO.Directory]::Delete('C:\',$true)",
-            r"[System.IO.File]::WriteAllText('C:\Users\x\.claude\settings.json','{}')",
-            r"[System.IO.File]::Delete('C:\Users\x\.claude\settings.json')",
+            r"[System.IO.File]::WriteAllText('C:\Users\example\.claude\settings.json','{}')",
+            r"[System.IO.File]::Delete('C:\Users\example\.claude\settings.json')",
             r"[IO.File]::Delete('grants_approved.sha256')",
-            r"[System.IO.Directory]::Delete('C:\Users\x\.fleet-watch',$true)",
+            r"[System.IO.Directory]::Delete('C:\Users\example\.fleet-watch',$true)",
         ],
         true,
     );
