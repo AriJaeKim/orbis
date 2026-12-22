@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 pub mod canary;
+pub mod catalog;
 pub mod config;
 pub mod routes;
 pub mod routing;
@@ -23,6 +24,8 @@ pub mod state;
 pub mod store;
 pub mod telemetry;
 
+#[cfg(test)]
+mod tests_catalog;
 #[cfg(test)]
 mod tests_engine;
 #[cfg(test)]
@@ -34,7 +37,14 @@ mod tests_routing;
 
 use std::fmt;
 
-pub use routes::{MODEL_DRIFT_CONFIG_PATH, MODEL_DRIFT_OUTCOME_PATH, MODEL_DRIFT_PATH};
+pub use catalog::{
+    CatalogDriftAckRequest, CatalogDriftAckResult, CatalogDriftEntry, CatalogDriftHook,
+    CatalogDriftKind, CatalogObservation,
+};
+pub use routes::{
+    MODEL_DRIFT_CATALOG_ACK_PATH, MODEL_DRIFT_CATALOG_PATH, MODEL_DRIFT_CONFIG_PATH,
+    MODEL_DRIFT_OUTCOME_PATH, MODEL_DRIFT_PATH,
+};
 pub use store::ModelDriftStore;
 
 /// Errors produced by the drift engine.

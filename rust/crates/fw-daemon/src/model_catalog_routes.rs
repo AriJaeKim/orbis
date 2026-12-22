@@ -65,6 +65,8 @@ pub struct DiscoveredModel {
     pub tier: Option<String>,
     #[serde(skip)]
     pub capabilities: crate::model_registry::Capabilities,
+    #[serde(skip)]
+    pub option_keys: Vec<String>,
 }
 
 /// Discovery output returned by a [`ModelCatalogProbe`] for one provider.
@@ -196,6 +198,28 @@ fn build_model(
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(str::to_owned);
+    let mut option_keys = Vec::new();
+    if let Some(descriptors) = item
+        .pointer("/capabilities/optionDescriptors")
+        .and_then(Value::as_array)
+    {
+        for desc in descriptors {
+            if let Some(opt_id) = desc["id"].as_str().map(str::trim)
+                && !opt_id.is_empty()
+                && !option_keys.iter().any(|existing| existing == opt_id)
+            {
+                option_keys.push(opt_id.to_owned());
+            }
+        }
+    }
+    if item
+        .get("supported_reasoning_levels")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+        && !option_keys.iter().any(|k| k == "reasoningEffort")
+    {
+        option_keys.push("reasoningEffort".to_owned());
+    }
     Some(DiscoveredModel {
         sundowned: false,
         superseded_by: None,
@@ -204,6 +228,7 @@ fn build_model(
         supported_effort_levels,
         tier,
         capabilities: crate::provider_ingest::catalog_capabilities(item),
+        option_keys,
     })
 }
 

@@ -172,6 +172,7 @@ fn denylist_enforced_even_if_custom_probe_returns_forbidden_model() {
                     DiscoveredModel {
                     sundowned: false, superseded_by: None,
                         capabilities: Default::default(),
+                        option_keys: Vec::new(),
                         id: "gemini-4-blocked".to_owned(),
                         label: "Blocked".to_owned(),
                         supported_effort_levels: vec!["high".to_owned()],
@@ -180,6 +181,7 @@ fn denylist_enforced_even_if_custom_probe_returns_forbidden_model() {
                     DiscoveredModel {
                     sundowned: false, superseded_by: None,
                         capabilities: Default::default(),
+                        option_keys: Vec::new(),
                         id: "gemini-4-neon".to_owned(),
                         label: "Allowed".to_owned(),
                         supported_effort_levels: vec!["medium".to_owned()],

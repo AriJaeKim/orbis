@@ -233,6 +233,8 @@ use server-sent events (SSE). WebSocket references in the web host concern upstr
 | /v1/messages | `/v1/messages/{id}/ack` | POST |
 | /v1/models | `/v1/models/catalog` | GET |
 | /v1/models | `/v1/models/drift` | GET |
+| /v1/models | `/v1/models/drift/catalog` | GET |
+| /v1/models | `/v1/models/drift/catalog/ack` | POST |
 | /v1/models | `/v1/models/drift/config` | PATCH |
 | /v1/models | `/v1/models/drift/outcome` | POST |
 | /v1/models | `/v1/models/probe` | POST |
