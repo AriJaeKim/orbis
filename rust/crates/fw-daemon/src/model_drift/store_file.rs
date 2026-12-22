@@ -10,7 +10,8 @@ use crate::model_drift::{
     canary::{CanaryBudget, NONCE_HEX_LEN},
     catalog::{
         CatalogDriftEntry, MAX_CATALOG_DRIFT_ENTRIES, MAX_CATALOG_DRIFT_SEEN_IDS,
-        MAX_CATALOG_DRIFT_SNAPSHOT_DIGESTS, is_valid_entry_id, is_valid_snapshot_digest,
+        MAX_CATALOG_DRIFT_SNAPSHOT_DIGESTS, is_valid_entry_id, is_valid_seen_overflow_hex,
+        is_valid_snapshot_digest,
     },
     config::{DriftConfig, MAX_CANARY_COOLDOWN_SECS, MS_PER_DAY},
     routing::LiveSnapshot,
@@ -57,6 +58,10 @@ pub struct DriftFile {
     /// so replaying >256-model catalogs never re-triggers alerts after rotation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub catalog_drift_seen_ids: Vec<String>,
+    /// Compact hex-encoded Bloom filter for drift entry IDs evicted beyond
+    /// [`MAX_CATALOG_DRIFT_SEEN_IDS`], preventing false re-alerts on >4,096 catalogs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_drift_seen_overflow: Option<String>,
     /// Bounded ring of recent catalog observation snapshot SHA-256 digests so
     /// unchanged replays of >4,096-signature catalogs short-circuit cleanly.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -122,6 +127,11 @@ impl DriftFile {
             if !is_valid_entry_id(id) || !dedup_seen.insert(id.as_str()) {
                 return Err(DriftError::StoreUnavailable);
             }
+        }
+        if let Some(ref overflow) = self.catalog_drift_seen_overflow
+            && !is_valid_seen_overflow_hex(overflow)
+        {
+            return Err(DriftError::StoreUnavailable);
         }
         let mut snap_seen = HashSet::with_capacity(self.catalog_drift_snapshot_digests.len());
         for digest in &self.catalog_drift_snapshot_digests {

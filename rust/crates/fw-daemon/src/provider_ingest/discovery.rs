@@ -50,18 +50,25 @@ fn canonicalize_effort_levels(raw: &[String]) -> Option<Vec<String>> {
 
 /// Preserve canonical efforts plus any novel lowercase effort slugs reported
 /// by a live provider catalog (e.g. `ultracode`), while dropping invalid tokens.
-fn admit_catalog_effort_levels(raw: &[String]) -> Option<Vec<String>> {
+/// Returns the full untruncated valid effort list so drift hashing never sees
+/// pre-truncated effort sets.
+fn collect_valid_catalog_efforts(raw: &[String]) -> Vec<String> {
     let mut found = canonicalize_effort_levels(raw).unwrap_or_default();
     for token in raw {
         let trimmed = token.trim().to_ascii_lowercase();
         let mapped = normalize_effort_token(&trimmed).unwrap_or(trimmed.as_str());
         if fw_core::direct_cli_runner::is_valid_effort_slug(mapped)
             && !found.iter().any(|existing| existing == mapped)
-            && found.len() < fw_core::provider_capabilities::MAX_EFFORT_LEVELS
         {
             found.push(mapped.to_owned());
         }
     }
+    found
+}
+
+fn admit_catalog_effort_levels(raw: &[String]) -> Option<Vec<String>> {
+    let mut found = collect_valid_catalog_efforts(raw);
+    found.truncate(fw_core::provider_capabilities::MAX_EFFORT_LEVELS);
     (!found.is_empty()).then_some(found)
 }
 
@@ -232,8 +239,8 @@ fn extract_model_hint(id: &str, item: &Value) -> ModelDiscoveryHint {
             }
         }
     }
+    let raw_observed_efforts = collect_valid_catalog_efforts(&raw_efforts);
     let effort_levels = admit_catalog_effort_levels(&raw_efforts);
-    let raw_observed_efforts = effort_levels.clone().unwrap_or_default();
 
     ModelDiscoveryHint {
         id: id.to_owned(),
