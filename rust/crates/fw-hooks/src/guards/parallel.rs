@@ -193,12 +193,19 @@ pub(super) fn input_command(args: &[String], input: &str) -> Option<String> {
         return None;
     }
     let template = redirects::plain(wrapper_tail("parallel", args)).join(" ");
+    let input = input.replace('\0', "\n");
     let input = input.trim();
     if template.is_empty() {
         return Some(input.to_owned());
     }
+    // Each line is one value, and an empty input still names the command.
+    let mut lines: Vec<&str> = input.lines().collect();
+    if lines.is_empty() || lines.len().saturating_mul(template.len()) > MAX_FALLBACK_WORK {
+        lines = vec![input];
+    }
     let Some(pattern) = placeholders(args) else {
-        return Some(format!("{template} {input}"));
+        let commands = lines.iter().map(|line| format!("{template} {line}"));
+        return Some(commands.collect::<Vec<_>>().join("\n"));
     };
     if pattern
         .find_iter(&template)
@@ -210,5 +217,6 @@ pub(super) fn input_command(args: &[String], input: &str) -> Option<String> {
     }
     // Columns are not split, so every numbered position may be any part of the input.
     let whole = Regex::new(r"\{-?\d+").ok()?.replace_all(&template, "{");
-    Some(fill(&whole, &pattern, &[input]))
+    let commands = lines.iter().map(|line| fill(&whole, &pattern, &[line]));
+    Some(commands.collect::<Vec<_>>().join("\n"))
 }

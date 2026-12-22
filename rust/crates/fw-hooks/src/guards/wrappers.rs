@@ -96,9 +96,17 @@ pub(super) fn wrapper_dir(words: &[String], current: Option<&str>) -> directorie
         let Some((name, flag, values)) = wrapper else {
             continue;
         };
+        if word == "--" {
+            // Another wrapper can follow.
+            wrapper = None;
+            continue;
+        }
         let (long, attached) = word
             .split_once('=')
             .map_or((word.as_str(), None), |(long, value)| (long, Some(value)));
+        if name == "env" && long.len() > 2 && "--split-string".starts_with(long) {
+            break;
+        }
         let value = if long.len() >= 5 && "--chdir".starts_with(long) {
             attached
         } else {
@@ -166,6 +174,10 @@ pub(super) fn extract_env_split_payload(args: &[String]) -> Option<String> {
                 payload.push(' ');
             }
             payload.push_str(word);
+        }
+        if payload.trim_start().starts_with('-') {
+            // The split words can start with more options of `env`.
+            payload.insert_str(0, "env ");
         }
         return (!payload.is_empty()).then_some(payload);
     }

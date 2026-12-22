@@ -170,7 +170,82 @@ pub(super) fn self_repo_guard(exe: &str, args: &[String], local: Option<&str>) -
     if matches!(exe, "stop-process" | "taskkill" | "killall") {
         return args.iter().any(|a| command_policy::process_name(a));
     }
-    writes_to(exe, args, &|path| protected(path, local))
+    writes_to(exe, args, &|path| protected(path, local)) || replaces_grants(exe, args, local)
+}
+
+/// Whether a path is the folder around the grants folder, or a pattern in it that can match the
+/// grants folder. The folder also holds ordinary notes.
+pub(super) fn holds_grants(path: &str, local: Option<&str>) -> bool {
+    let path = windows_hardline::ps_param_value(path).map_or(path, |(_, value)| value);
+    let path = directories::normalize(&directories::resolve(local, path)).to_ascii_lowercase();
+    let (dir, name) = split_name(path.trim_end_matches('/'));
+    let matches_ref = || {
+        let first = name.find(['*', '?', '[', '{'])?;
+        let last = name.rfind(['*', '?', ']', '}'])?;
+        Some("ref".starts_with(&name[..first]) && "ref".ends_with(name.get(last + 1..)?))
+    };
+    name.trim_end_matches(['.', ' ']) == ".collab"
+        || (split_name(dir).1 == ".collab" && matches_ref().unwrap_or(false))
+}
+
+fn split_name(path: &str) -> (&str, &str) {
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+/// The sources and the destination of a move, a copy, or a rename.
+fn transfer(args: &[String]) -> (Vec<&str>, Option<&str>) {
+    let mut sources = Vec::new();
+    let mut to = None;
+    let mut it = args.iter().map(String::as_str);
+    while let Some(arg) = it.next() {
+        if let Some((key, value)) = windows_hardline::ps_param_value(arg) {
+            if key.len() >= 3 && "destination".starts_with(&key) {
+                to = Some(value);
+            } else {
+                sources.push(value);
+            }
+        } else if matches!(arg, "-t" | "--target-directory")
+            || (arg.len() >= 4 && "-destination".starts_with(arg))
+        {
+            to = it.next();
+        } else if let Some(dir) = arg
+            .strip_prefix("--target-directory=")
+            .or_else(|| arg.strip_prefix("-t"))
+        {
+            to = Some(dir);
+        } else if !arg.starts_with('-') {
+            sources.push(arg);
+        }
+    }
+    if to.is_none() && sources.len() > 1 {
+        to = sources.pop();
+    }
+    (sources, to)
+}
+
+/// Whether a command deletes, moves, or replaces the grants folder through the folder around it.
+fn replaces_grants(exe: &str, args: &[String], local: Option<&str>) -> bool {
+    let holds = |arg: &str| windows_hardline::ps_array_items(arg).any(|p| holds_grants(p, local));
+    let any = || args.iter().any(|a| holds(a));
+    match exe {
+        "rm" | "rmdir" | "rd" | "unlink" | "del" | "erase" | "remove-item" | "ri" => any(),
+        "find" => args.iter().any(|a| a == "-delete") && any(),
+        "rsync" => {
+            args.iter().any(|a| a.starts_with("--del")) && args.last().is_some_and(|a| holds(a))
+        }
+        "mv" | "move" | "move-item" | "mi" | "ren" | "rename" | "rename-item" | "rni" | "cp"
+        | "copy" | "copy-item" | "cpi" => {
+            let (sources, to) = transfer(args);
+            let copies = matches!(exe, "cp" | "copy" | "copy-item" | "cpi");
+            let is_ref = |path: &str| {
+                let path = directories::normalize(path);
+                split_name(path.trim_end_matches('/')).1 == "ref"
+            };
+            (!copies && sources.iter().any(|path| holds(path)))
+                || (to.is_some_and(holds) && sources.into_iter().any(is_ref))
+        }
+        _ => is_dotnet_file_op(exe) && any(),
+    }
 }
 
 /// Whether a command can change a file that `selects` accepts. Arguments are already lowercase.

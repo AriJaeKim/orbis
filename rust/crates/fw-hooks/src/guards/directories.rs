@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
+    command_context::protected_path,
     self_repo,
     windows_hardline::{
         is_ps_non_path_value_flag, is_ps_path_param, protected_root, ps_param_value, PS_DASH_PREFIX,
@@ -131,7 +132,8 @@ pub(super) fn boundary(text: &str, index: usize) -> Option<Vec<String>> {
         b'(' => "(",
         b')' => ")",
         b'`' => "`",
-        b';' | b'\n' => ";",
+        b';' => ";",
+        b'\n' => "\n",
         // `||` ends a pipeline in the same way as `&&`.
         same @ (b'&' | b'|') if last == same => "&&",
         b'|' if next != b'|' => "|",
@@ -175,6 +177,8 @@ pub(super) struct Tracker {
     pipe_start: Option<State>,
     /// Open `case` commands, whose patterns end with a `)`.
     cases: usize,
+    /// The last operator still needs a command, which may follow on a later line.
+    open: bool,
     outer: Vec<Outer>,
 }
 
@@ -213,6 +217,7 @@ impl Tracker {
             return true;
         }
         self.before = self.state.clone();
+        self.open &= words.is_empty();
         match words
             .iter()
             .find(|w| !is_shell_keyword(w))
@@ -228,8 +233,12 @@ impl Tracker {
     /// Whether the directory is one that some shell stays in after a subshell of the others,
     /// and that is worth guarding.
     fn is_guarded(&self) -> bool {
-        self.dir()
-            .is_some_and(|dir| protected_root(dir) || self_repo::is_control_dir(dir))
+        self.dir().is_some_and(|dir| {
+            protected_root(dir)
+                || protected_path(dir)
+                || self_repo::is_control_dir(dir)
+                || self_repo::holds_grants(dir, None)
+        })
     }
 
     fn end_pipeline(&mut self) {
@@ -242,13 +251,17 @@ impl Tracker {
     }
 
     fn cross(&mut self, kind: &str) {
-        if !matches!(kind, "(" | "|") {
+        if kind == "\n" && self.open {
+            return;
+        }
+        self.open = matches!(kind, "|" | "&&");
+        let in_backticks = self.outer.last().is_some_and(|outer| outer.backtick);
+        let enters = kind == "(" || (kind == "`" && !in_backticks);
+        if !enters && kind != "|" {
             self.end_pipeline();
         }
-        let in_backticks = self.outer.last().is_some_and(|outer| outer.backtick);
         match kind {
-            "(" => self.enter(false),
-            "`" if !in_backticks => self.enter(true),
+            _ if enters => self.enter(kind == "`"),
             // A pattern of `case` ends here, not a subshell.
             ")" if self.cases > 0 => {}
             ")" | "`" => {
@@ -297,6 +310,15 @@ impl Tracker {
             return false;
         }
         let from = self.state.dir.clone();
+        // The directory that `+N` or `-N` counts from the start or the end of the stack.
+        let count = self.state.stack.len() + 1;
+        let nth = args.iter().find_map(|arg| {
+            let index = match arg.strip_prefix('+') {
+                Some(n) => n.parse::<usize>().ok()?,
+                None => (count - 1).checked_sub(arg.strip_prefix('-')?.parse().ok()?)?,
+            };
+            (index < count).then_some(index)
+        });
         // `-n` changes only the stack.
         if (pushes || pops) && args.iter().take_while(|a| *a != "--").any(|a| a == "-n") {
             let mut stack = self.state.stack.to_vec();
@@ -304,8 +326,11 @@ impl Tracker {
                 if let Some(to) = self.destination(args) {
                     stack.insert(0, to);
                 }
-            } else if !stack.is_empty() {
-                stack.remove(0);
+            } else {
+                let index = nth.unwrap_or(1).saturating_sub(1);
+                if index < stack.len() {
+                    stack.remove(index);
+                }
             }
             self.state.stack = Rc::new(stack);
             return true;
@@ -313,10 +338,6 @@ impl Tracker {
         if pushes || pops {
             let mut dirs = vec![from.clone()];
             dirs.extend(self.state.stack.iter().cloned());
-            let nth = args.iter().find_map(|arg| {
-                let index = arg.strip_prefix('+')?.parse::<usize>().ok()?;
-                (index < dirs.len()).then_some(index)
-            });
             if pops {
                 if dirs.len() > 1 {
                     dirs.remove(nth.unwrap_or(0));

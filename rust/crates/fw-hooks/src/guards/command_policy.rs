@@ -97,28 +97,34 @@ fn sends_stdin(exe: &str) -> bool {
     )
 }
 
+const WEB_SWITCHES: &[&str] = &[
+    "allowinsecureredirect",
+    "allowunencryptedauthentication",
+    "debug",
+    "disablekeepalive",
+    "followrellink",
+    "noproxy",
+    "passthru",
+    "preserveauthorizationonredirect",
+    "preservehttpmethodonredirect",
+    "proxyusedefaultcredentials",
+    "resume",
+    "skipcertificatecheck",
+    "skipheadervalidation",
+    "skiphttperrorcheck",
+    "usebasicparsing",
+    "usedefaultcredentials",
+    "verbose",
+];
+
+/// Whether `name` is a switch of a PowerShell web command, which takes no value.
+fn is_web_switch(name: &str) -> bool {
+    name != "proxy" && WEB_SWITCHES.iter().any(|switch| switch.starts_with(name))
+}
+
 /// Whether a PowerShell web command names its address. A word after an option other than a
 /// switch is the value of that option.
 fn names_address(words: &[String]) -> bool {
-    const SWITCHES: &[&str] = &[
-        "allowinsecureredirect",
-        "allowunencryptedauthentication",
-        "debug",
-        "disablekeepalive",
-        "followrellink",
-        "noproxy",
-        "passthru",
-        "preserveauthorizationonredirect",
-        "preservehttpmethodonredirect",
-        "proxyusedefaultcredentials",
-        "resume",
-        "skipcertificatecheck",
-        "skipheadervalidation",
-        "skiphttperrorcheck",
-        "usebasicparsing",
-        "usedefaultcredentials",
-        "verbose",
-    ];
     let mut it = words.iter();
     while let Some(word) = it.next() {
         let Some(option) = word.strip_prefix(win::PS_DASH_PREFIX) else {
@@ -126,7 +132,7 @@ fn names_address(words: &[String]) -> bool {
         };
         let option = option.to_ascii_lowercase();
         let (name, attached) = option.split_once(':').unwrap_or((&option, ""));
-        if name != "proxy" && SWITCHES.iter().any(|switch| switch.starts_with(name)) {
+        if is_web_switch(name) {
             continue;
         }
         let value = !attached.is_empty() || it.next().is_some();
@@ -148,18 +154,15 @@ fn takes_expression(args: &[String]) -> bool {
     let Some(last) = words.last() else {
         return true;
     };
-    let last = last.to_ascii_lowercase();
-    let option = match last.as_str() {
-        "@" => words
-            .len()
-            .checked_sub(2)
-            .map(|i| words[i].to_ascii_lowercase()),
-        _ => Some(last),
+    // The lexer leaves only the `@` of `@{...}`.
+    let last = match last.strip_suffix('@') {
+        Some("") => words.len().checked_sub(2).map_or("", |at| &words[at]),
+        Some(option) => option,
+        None => last,
     };
-    option.is_some_and(|name| {
-        ["-uri", "-headers", "-body", "-form"]
-            .iter()
-            .any(|full| name.len() >= 3 && full.starts_with(&name))
+    last.strip_prefix(win::PS_DASH_PREFIX).is_some_and(|name| {
+        let name = name.strip_suffix(':').unwrap_or(name);
+        !name.contains(':') && !is_web_switch(&name.to_ascii_lowercase())
     })
 }
 
@@ -311,10 +314,14 @@ pub(super) fn is_startup_path(path: &str, local: Option<&str>) -> bool {
             | ".bashrc"
             | ".bash_profile"
             | ".bash_login"
+            | ".bash_logout"
             | ".profile"
             | ".zshrc"
             | ".zshenv"
             | ".zprofile"
+            | ".zlogin"
+            | ".zlogout"
+            | "config.fish"
             | "$profile"
             | "authorized_keys"
     ) || name.starts_with("$profile.")

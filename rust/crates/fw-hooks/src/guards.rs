@@ -48,6 +48,8 @@ mod command_regressions_r6;
 mod command_regressions_r7;
 #[cfg(test)]
 mod command_regressions_r8;
+#[cfg(test)]
+mod command_regressions_r9;
 mod commands;
 mod deobfuscate;
 mod desktop;
@@ -65,6 +67,7 @@ mod lex_words;
 pub use desktop::valid_matcher;
 mod parallel;
 mod pipelines;
+mod printf;
 mod protected_branches;
 mod ps_parens;
 mod ps_text;
