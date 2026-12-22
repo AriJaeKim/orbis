@@ -2,6 +2,15 @@ use super::*;
 use crate::threads::{ThreadKey, ThreadStore};
 
 #[test]
+fn ambiguous_start_receipts_are_unconfirmed() {
+    for data in [json!({}), json!({"threadId":"../bad"}), json!({"threadId":"p"}),
+        json!({"threadId":"one","projectId":"other"}), json!({"threadId":"one","accepted":false})] {
+        assert!(matches!(started_thread(&data, "p"), Err(DeliveryError::Unconfirmed)));
+    }
+    assert_eq!(started_thread(&json!({"threadId":"new","projectId":"p"}), "p").ok(), Some("new"));
+}
+
+#[test]
 fn refused_runtime_and_missing_cli_release_the_same_mailbox_id_for_retry() {
     let dir = crate::storage::tests::TempDir::new("cli-spawn-retry");
     let opts = Delivery {

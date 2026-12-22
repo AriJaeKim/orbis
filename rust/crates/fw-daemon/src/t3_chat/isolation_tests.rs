@@ -49,7 +49,7 @@ fn with_bridge(
             |_, _, _, _, options| {
                 assert!(allowed, "restricted content reached transport");
                 assert!(options.recheck.unwrap()(true));
-                Ok(json!({"accepted":true}))
+                Ok(json!({"accepted":true, "threadId":"created"}))
             },
             &head,
             target,
@@ -324,6 +324,27 @@ fn receipt_only_lookup_never_restricts_the_thread() {
             let profile = profiles.lock().unwrap().thread_profile(&key).unwrap();
             assert_ne!(profile.bindings.ml_claude_excluded, Some(true));
         }
+    });
+}
+
+#[test]
+fn project_start_persists_ml_isolation_after_restart() {
+    with_bridge(|dir, _, db, check, profiles| {
+        let toggles = crate::toggles::ToggleStore::new(dir);
+        for enabled in [false, true] {
+            toggles.apply_patch(&serde_json::from_value(json!({
+                "safety_guardrails":{"claude_ml_context_isolation":enabled}
+            })).unwrap(), if enabled { 2 } else { 1 }).unwrap();
+            if !enabled {
+                check(Target::Threads, json!({"project_id":"p","message":"Review Qwen embeddings"}), "", true);
+                db.execute_batch(r#"INSERT INTO orchestration_v2_projection_threads VALUES('created','New','p',0,
+                    '{"modelSelection":{"instanceId":"claudeAgent","model":"claude-opus-5-5"}}',NULL,NULL);"#).unwrap();
+                *profiles.lock().unwrap() = ThreadStore::open(dir).unwrap();
+            }
+        }
+        let key = ThreadKey::parse("t3:created").unwrap();
+        assert_eq!(profiles.lock().unwrap().thread_profile(&key).unwrap().bindings.ml_claude_excluded, Some(true));
+        check(Target::Thread("created"), json!({"message":"continue"}), "", false);
     });
 }
 

@@ -280,12 +280,12 @@ fn interactive_pin_never_exempts_claude_model_on_agy_while_isolation_active() {
         status: &json!({}),
         providers: &json!({"antigravity": {"enabled": true, "models": ["claude-opus-5-5"]}}),
     };
-    let send = || {
+    let send = |model: &str| {
         let body = json!({
             "thread_id": "agy-claude",
             "record_in_thread": true,
             "provider": "agy",
-            "model": "claude-opus-5-5",
+            "model": model,
             "prompt": "Review Qwen embeddings"
         });
         let req = http_post("/v1/prompt", &serde_json::to_vec(&body).unwrap(), "");
@@ -293,7 +293,7 @@ fn interactive_pin_never_exempts_claude_model_on_agy_while_isolation_active() {
     };
 
     // Missing toggles.json (defaults true): must fail closed with claude_ml_context_excluded.
-    let blocked = send();
+    let blocked = send("claude-opus-5-5");
     assert_eq!(blocked.status, 409, "{}", parse_json_body(&blocked));
     assert_eq!(parse_json_body(&blocked)["error"]["code"], "claude_ml_context_excluded");
     assert!(exec.recorded.lock().unwrap().is_empty());
@@ -308,7 +308,7 @@ fn interactive_pin_never_exempts_claude_model_on_agy_while_isolation_active() {
             1,
         )
         .unwrap();
-    let allowed = send();
+    let allowed = send("claude-opus-5-5");
     assert_eq!(allowed.status, 200, "{}", parse_json_body(&allowed));
     assert_eq!(exec.recorded.lock().unwrap().len(), 1);
 
@@ -326,7 +326,12 @@ fn interactive_pin_never_exempts_claude_model_on_agy_while_isolation_active() {
         if phase == "corrupt" {
             fs::write(root.path().join(TOGGLES_FILE_NAME), b"{corrupt").unwrap();
         }
-        let resp = send();
+        for model in ["ClAuDe-OpUs-5-5", "OpUs", "SoNnEt", "HaIkU"] {
+            let resp = send(model);
+            assert_eq!(parse_json_body(&resp)["error"]["code"], "claude_ml_context_excluded");
+            assert_eq!(exec.recorded.lock().unwrap().len(), 1);
+        }
+        let resp = send("claude-opus-5-5");
         assert_eq!(resp.status, 409, "{phase}: {}", parse_json_body(&resp));
         assert_eq!(parse_json_body(&resp)["error"]["code"], "claude_ml_context_excluded");
     }
@@ -363,7 +368,7 @@ fn ml_isolation_explicit_ad_hoc_agy_claude_model_honors_toggle_and_retrieval() {
         .with_dynamic_rag(Arc::new(stage));
     cfg.task_routing_toggles = Some(toggles.clone());
 
-    let submit = |via_prompt: bool, model: &str, prompt: &str, path: &str| {
+    let submit_effort = |via_prompt: bool, model: &str, prompt: &str, path: &str, effort: Option<&str>| {
         let mut payload = json!({
             "provider": "agy",
             "model": model,
@@ -371,6 +376,7 @@ fn ml_isolation_explicit_ad_hoc_agy_claude_model_honors_toggle_and_retrieval() {
             "touched_paths": [path],
             "mode": "engineer"
         });
+        if let Some(e) = effort { payload["effort"] = json!(e); }
         if via_prompt {
             payload["ad_hoc"] = json!(true);
             respond_api_prompt_with_all_stores(
@@ -402,6 +408,7 @@ fn ml_isolation_explicit_ad_hoc_agy_claude_model_honors_toggle_and_retrieval() {
         store.get(id).unwrap()
     };
 
+    let submit = |via, model: &str, prompt: &str, path: &str| submit_effort(via, model, prompt, path, None);
     // 1. Default (true): agy + claude-opus-5-5 fails closed at admission and after RAG retrieval.
     for via_prompt in [false, true] {
         for (prompt, path) in [
@@ -424,6 +431,20 @@ fn ml_isolation_explicit_ad_hoc_agy_claude_model_honors_toggle_and_retrieval() {
     }
     assert!(exec.recorded.lock().unwrap().is_empty());
 
+    for via in [false, true] {
+        let send = |e| submit_effort(via, "gemini-helium", "Review embeddings", "src/view.rs", Some(e));
+        for e in ["ultra", "ultrathink"] {
+            let count = store.list(None, None).unwrap().0.len();
+            let r = send(e);
+            assert_eq!(store.list(None, None).unwrap().0.len(), count);
+            assert_eq!(r.status, 400, "{}", parse_json_body(&r));
+            assert!(exec.recorded.lock().unwrap().is_empty());
+        }
+        for e in ["low", "medium", "high", "xhigh"] {
+            assert_eq!(wait_for_result(send(e)).status, AdHocStatus::Completed);
+            assert_eq!(exec.recorded.lock().unwrap().pop().unwrap().effort.as_deref(), Some(e));
+        }
+    }
     // Sanity check: agy + gemini-helium is allowed with ML context while isolation is active.
     let helium = wait_for_result(submit(false, "gemini-helium", "Review Qwen embeddings", "src/view.rs"));
     assert_eq!(helium.status, AdHocStatus::Completed);

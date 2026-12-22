@@ -203,7 +203,7 @@ pub(crate) fn stop(live: &LiveServices, id: &str) -> Transfer<()> {
     stopped(dir, id).then_some(()).ok_or(STOP)
 }
 
-pub(crate) fn launch_args(project: &str, c: &Checkpoint, key: &str) -> Value {
+pub(crate) fn launch_args(project: &str, c: &Checkpoint, key: &str, ml_isolation: bool) -> Value {
     let context = json!({"branch":c.branch,"head":c.head_sha,"summary":c.handoff_summary,
         "bookmark_sha256":c.bookmark_sha256,"generation":c.generation});
     let message = format!(
@@ -211,14 +211,15 @@ pub(crate) fn launch_args(project: &str, c: &Checkpoint, key: &str) -> Value {
     );
     let mut args = json!({"projectId":project,"title":c.title,"clientRequestId":key,
         "message":message,"runtimeMode":"approval-required"});
-    if excluded(c) {
+    if ml_isolation && excluded(c) {
         args["modelSelection"] = json!({"instanceId":"codex","model":crate::dispatch_eval::ASTRA_MODEL});
     }
     args
 }
 
 pub(crate) fn launch(live: &LiveServices, project: &str, c: &Checkpoint, key: &str) -> Transfer<String> {
-    let result = call(live, "t3_thread_launch", launch_args(project, c, key))?;
+    let isolate = live.daemon_dir.as_deref().is_none_or(crate::toggles::ml_isolation_enabled);
+    let result = call(live, "t3_thread_launch", launch_args(project, c, key, isolate))?;
     if result["projectId"] != project || !result["runId"].as_str().is_some_and(identifier) {
         return Err(LAUNCH);
     }

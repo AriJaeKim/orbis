@@ -43,6 +43,10 @@ impl PromptExecutorScheduleDispatcher {
             &[],
             now,
         );
+        // Generated hex IDs can begin with "2fa". Classify only the name, task and rules.
+        if run.execution_mode != ExecutionMode::Direct {
+            crate::http::schedule_dispatch::append_occurrence(&mut request.prompt, &run.occurrence_id);
+        }
         let toggle_state = self.toggles.as_ref().and_then(|store| store.load().ok());
         if self.toggles.is_some() || toggle_state.is_some() {
             policy.sync_ml_isolation(toggle_state.as_ref());

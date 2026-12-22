@@ -521,6 +521,18 @@ fn delegate_schedule_effort_preserves_pinned_and_computed_effort() {
 }
 
 #[test]
+fn generated_occurrence_does_not_classify_console_work_as_account_security() {
+    let policy = crate::auto_policy::AutoPolicy::default();
+    let sensitive = |s: &str| policy.classify_prompt(s, &[]).matched_rules.iter()
+        .any(|r| r == "non_coder_pii_accounts");
+    let mut content = scheduled_content("Observe", "Summarize these notes");
+    assert!(!sensitive(&content));
+    assert!(sensitive(&scheduled_content("Observe", "Review 2fa settings")));
+    append_occurrence(&mut content, "occ:sched-2fa123456789abcd:1:1");
+    assert!(sensitive(&content), "the assembled transport text would trigger the 2fa rule");
+}
+
+#[test]
 fn scheduled_runs_share_a_stable_prefix_and_end_with_the_occurrence() {
     let prompt = "Summarize open pull requests.";
     let first = scheduled_text("Daily review", "occ-2026-12-18T09:00:00+09:00", prompt);

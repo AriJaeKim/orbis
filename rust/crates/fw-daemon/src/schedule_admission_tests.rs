@@ -64,6 +64,54 @@ mod schedule_admission_tests {
     }
 
     #[test]
+    fn ml_isolation_checks_all_schedule_pins() {
+        let dir = crate::storage::tests::TempDir::new("pin-ml");
+        let store = crate::toggles::ToggleStore::new(dir.path());
+        let exec = Arc::new(StubPromptExecutor::new("ok"));
+        let dispatcher = PromptExecutorScheduleDispatcher::new(exec.clone())
+            .with_toggle_store(store.clone()).with_schedule_test_memory()
+            .with_now_fn(fixed_now).with_cloud_fallback_snapshot(cloud_snapshot_for_test());
+        let mut run = schedule_run_for_fallback_test();
+        run.prompt = "Review Qwen embeddings".into();
+        let (status, mut providers) = cloud_snapshot_for_test()().unwrap();
+        providers["antigravity_claude"] = json!({"available":true});
+        for phase in ["default", "off", "corrupt"] {
+            if phase == "off" {
+                store.apply_patch(&serde_json::from_value(json!({
+                    "safety_guardrails":{"claude_ml_context_isolation":false}
+                })).unwrap(), 1).unwrap();
+            } else if phase == "corrupt" {
+                fs::write(dir.path().join(crate::toggles::TOGGLES_FILE_NAME), "{").unwrap();
+            }
+            let mut policy = AutoRoutePolicy::default();
+            policy.set_task_context(&run.prompt, &[]);
+            policy.sync_ml_isolation(store.load().ok().as_ref());
+            for name in ["qwen4", "colab", "bonsai"] {
+                run.provider = Some(name.into());
+                let result = dispatcher.dispatch(&run);
+                if phase == "off" {
+                    result.unwrap();
+                } else {
+                    assert_eq!(result.unwrap_err(), "ml_provider_excluded", "{phase} {name}");
+                }
+            }
+            for (name, model) in [("antigravity_claude", "claude-opus-5-5"),
+                ("agy", "claude-opus-5-5"), ("codex", "gpt-6.2-sol")] {
+                let result = schedule_runner::admission::admit_pin(
+                    &Snapshot { status: &status, providers: &providers }, name, Some(model),
+                    &policy, ComputeContext::default(), false, None, fixed_now());
+                if phase == "off" {
+                    result.unwrap();
+                } else {
+                    let code = if name == "codex" { "ml_provider_excluded" } else { "claude_ml_context_excluded" };
+                    assert_eq!(result.unwrap_err(), code, "{phase} {name}");
+                }
+            }
+        }
+        assert_eq!(exec.recorded.lock().unwrap().len(), 3);
+    }
+
+    #[test]
     fn pins_require_a_snapshot_before_any_execution_mode() {
         let exec = Arc::new(StubPromptExecutor::new("unexpected"));
         let dispatcher =

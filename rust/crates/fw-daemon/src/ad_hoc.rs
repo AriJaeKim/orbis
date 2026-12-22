@@ -897,6 +897,11 @@ impl AdHocStore {
             )
         };
 
+        if resolved_model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("gemini-helium"))
+            && effort.as_deref().is_some_and(|e| !matches!(e, "low" | "medium" | "high" | "xhigh"))
+        {
+            return Err(AdHocError::InvalidInput("invalid_effort"));
+        }
         if let Some(ref model) = resolved_model
             && is_forbidden_model(model)
         {

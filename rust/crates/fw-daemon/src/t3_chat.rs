@@ -390,13 +390,17 @@ pub(crate) fn respond(
     let marked = std::str::from_utf8(&input).map_or(true, |text| {
         crate::dispatch_eval::ml_isolation::packet_has_ml(text, clean_summary.as_deref())
     });
+    let profile_excluded = || address.as_deref().is_some_and(|key| {
+        profiles.is_none_or(|store| crate::wake_inbox::delivery_adapter::profile_excluded(store, key))
+    });
+    // A portable summary can omit the source thread's restricted history.
+    let restricted_start = id.is_none() && (marked || profile_excluded());
     let allowed = |persist: bool| {
-        let tainted = marked || restricted_uploads();
-        let restricted = ml_isolation() && (tainted || address.as_deref().is_some_and(|key| {
-            profiles.is_none_or(|store| crate::wake_inbox::delivery_adapter::profile_excluded(store, key))
-        }));
+        let tainted = marked || restricted_start || restricted_uploads();
+        let restricted = ml_isolation() && (tainted || profile_excluded());
         // Project starts use the CLI default and cannot pin a model.
         (!restricted || id.is_some_and(|t| thread_binding(dir, t, mode).is_some()))
+            && (!tainted || id.is_some() || profiles.is_some())
             && (!persist || !tainted || id.is_none_or(|t| {
                 profiles.is_some_and(|p| p.lock().is_ok_and(|s| s.reconcile_takeover(t, None, true).is_ok()))
             }))
@@ -423,7 +427,16 @@ pub(crate) fn respond(
         if !recheck(false) {
             return Err(DeliveryError::NotSendable);
         }
-        deliver(dir, verb, &target, bytes, options)
+        let receipt = deliver(dir, verb, &target, bytes, options)?;
+        if restricted_start || (id.is_none() && profile_excluded()) {
+            let created = started_thread(&receipt, &target)?;
+            if !profiles.is_some_and(|p| p.lock().is_ok_and(|s|
+                s.reconcile_takeover(created, None, true).is_ok()))
+            {
+                return Err(DeliveryError::Unconfirmed);
+            }
+        }
+        Ok(receipt)
     })
 }
 
@@ -524,7 +537,20 @@ fn deliver_with<C>(
     if verb == "send" {
         return mcp::cli_receipt(&stdout, target, options.waiting).ok_or(DeliveryError::Unconfirmed);
     }
-    Ok(json!({"accepted":true, "source":"t3", "delivery":"accepted"}))
+    let data: Value = serde_json::from_slice(&stdout).map_err(|_| DeliveryError::Unconfirmed)?;
+    let created = started_thread(&data, target)?;
+    Ok(json!({"accepted":true, "source":"t3", "delivery":"accepted", "threadId":created}))
+}
+
+fn started_thread<'a>(data: &'a Value, target: &str) -> Result<&'a str, DeliveryError> {
+    if data.get("accepted").is_some_and(|v| v != true)
+        || data.get("ok").is_some_and(|v| v != true) || !data["error"].is_null()
+        || (!data["projectId"].is_null() && data["projectId"] != target)
+    {
+        return Err(DeliveryError::Unconfirmed);
+    }
+    data["threadId"].as_str().filter(|t| valid(t) && !t.contains('%') && *t != target)
+        .ok_or(DeliveryError::Unconfirmed)
 }
 
 #[cfg(test)]

@@ -96,8 +96,9 @@ impl DispatchEvalRequest {
 }
 
 pub(crate) fn is_claude_identifier(text: &str) -> bool {
-    normalize_identifier(text)
-        .split(|c: char| !c.is_ascii_alphabetic())
+    [text.to_ascii_lowercase(), normalize_identifier(text)]
+        .iter()
+        .flat_map(|s| s.split(|c: char| !c.is_ascii_alphabetic()))
         .any(|word| {
             matches!(
                 word,

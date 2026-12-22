@@ -77,9 +77,10 @@ impl ThreadStore {
             })?),
             None => None,
         };
+        use crate::dispatch_eval::ml_isolation::is_claude_identifier;
         let routing = patch.provider.is_some() || patch.model.is_some();
         if routing
-            || (patch.title.is_some() && matches!(thread.provider.as_str(), "claude" | "anthropic"))
+            || (patch.title.is_some() && (is_claude_identifier(&thread.provider) || is_claude_identifier(&thread.model)))
         {
             project_assignment::NativeLeads::default().apply(self, &mut thread)?;
         }
@@ -124,7 +125,7 @@ impl ThreadStore {
             preferences.model = Some(thread.model.clone());
         }
         if (routing || patch.title.is_some())
-            && matches!(thread.provider.as_str(), "claude" | "anthropic")
+            && (is_claude_identifier(&thread.provider) || is_claude_identifier(&thread.model))
             && crate::toggles::ml_isolation_enabled(self.state_dir())
             && (patch.title.as_deref().is_some_and(marker)
                 || self.has_ml_context(&thread, &path).unwrap_or(true))
@@ -276,7 +277,7 @@ fn patch_thread_honors_claude_ml_context_isolation_toggle() {
             NewThread {
                 id: Some("claude-thread".into()),
                 title: "Plain title".into(),
-                provider: "claude".into(),
+                provider: "agy".into(),
                 model: "claude-opus-5-5".into(),
                 project_id: None,
             },
