@@ -31,6 +31,30 @@ def redaction_and_spill(wiring_status):
     )
 
 
+def process_tree_teardown(wiring_status):
+    status = wiring_status((
+        ("rust/crates/fw-meters/src/process/stop.rs", "job.members()?"),
+        ("rust/crates/fw-meters/src/process/stop.rs", "super::group::is_gone(pgid)"),
+        ("rust/crates/fw-daemon/src/subprocess_runner/lifecycle.rs", "stop_and_report("),
+        ("rust/crates/fw-daemon/src/subprocess_runner/lifecycle.rs", "kill_slot_and_report("),
+        ("rust/crates/fw-daemon/src/subprocess_runner/runner.rs", "with_survivor_note("),
+        ("rust/crates/fw-daemon/src/custom_scripts.rs", "child_guard.kill_and_report()"),
+        ("rust/crates/fw-daemon/src/preview_routes.rs", "run_browser_tree(&mut command, SCREENSHOT_TIMEOUT)"),
+        ("web/assets/safety_hooks_panel.js", "result?.survivors"),
+    ))
+    return (
+        f"**Process-tree cleanup** \u00b7 {status}. "
+        "Delegates, custom scripts and preview browsers share [stop.rs](../rust/crates/fw-meters/src/process/stop.rs). "
+        "On Unix, delegate cancel sends SIGTERM to the parent, waits up to 750 ms, then kills the process group. "
+        "Windows has no graceful step and kills the Job Object at once. "
+        "Timeouts, custom scripts and preview capture also kill at once on every platform. "
+        "The kill then waits up to 800 ms and reports what is left. "
+        "A delegate summary or script result names the count, or says the exit could not be verified. "
+        "Preview capture writes the same note to the daemon log. "
+        "On Unix, a process that starts its own session or group is not killed or counted."
+    )
+
+
 def tool_schema_sanitization(wiring_status):
     status = wiring_status((
         ("rust/crates/fw-core/src/schema_sanitizer.rs", "pub fn sanitize_parameter_schema("),

@@ -139,6 +139,32 @@ test("mounts into Safety tab, sends live /v1/* requests with safe fetch options,
   assert.match(safetyHost.textContent, /Add wave 3B/);
 });
 
+test("script Run status reports processes left after cleanup and never hides an unverified exit", async () => {
+  const { document, safetyHost } = createFakeDom();
+  let result;
+  const fetchFn = async (url) => {
+    if (url === "/v1/custom-scripts") {
+      return jsonRes(200, { scripts: [{ id: "sc-1", name: "Audit", permissions: { enabled: true } }] });
+    }
+    if (url === "/v1/custom-scripts/sc-1/run") return jsonRes(200, { result });
+    return jsonRes(200, {});
+  };
+  const api = panelMod.mount({ document, fetch: fetchFn, autoLoad: false });
+  await api.refreshAll();
+  api.selectTab("scripts");
+  const run = async (next) => {
+    result = next;
+    await safetyHost.findAll(n => n.textContent === "Run")[0].dispatch("click");
+    return safetyHost.textContent;
+  };
+  const clean = await run({ success: true, survivors: { status: "none" } });
+  assert.match(clean, /sc-1 ran successfully(\n|$)/);
+  assert.match(await run({ success: false, timed_out: true, survivors: { status: "some", count: 2 } }),
+    /sc-1 failed: timed out; processes still running after kill: 2/);
+  assert.match(await run({ success: true, survivors: { status: "unknown" } }),
+    /sc-1 ran successfully; process exit could not be verified/);
+});
+
 test("create/edit/delete forms submit expected POST/PATCH/PUT/DELETE payloads", async () => {
   const { document } = createFakeDom();
   const mutations = [];

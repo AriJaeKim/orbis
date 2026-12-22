@@ -184,7 +184,7 @@ fn mixed_pem_cert_begin_and_private_key_end_does_not_latch_private_key_mode() {
 }
 
 #[test]
-fn kill_and_reap_releases_child_mutex_before_waiting_and_cancel_completes_promptly() {
+fn slot_kill_releases_child_mutex_before_waiting_and_cancel_completes_promptly() {
     let plan = helper_plan("hang", "x");
     let resolved = canonicalize_allowed_executable(Path::new(&plan.program)).unwrap();
     let plan_env = normalized_plan_env(&plan.env).unwrap();
@@ -198,9 +198,9 @@ fn kill_and_reap_releases_child_mutex_before_waiting_and_cancel_completes_prompt
     let guard = ChildGuard::spawn_in_tree(&mut cmd).unwrap();
     let child_lock = Arc::new(Mutex::new(Some(guard)));
 
-    // Reaping takes the ChildGuard out of the mutex before kill_and_wait, leaving
+    // Reaping takes the ChildGuard out of the mutex before the kill, leaving
     // the slot empty and immediately lockable.
-    kill_and_reap(&child_lock);
+    assert_eq!(kill_slot_and_report(&child_lock), Some(Survivors::None));
     assert!(
         child_lock
             .try_lock()

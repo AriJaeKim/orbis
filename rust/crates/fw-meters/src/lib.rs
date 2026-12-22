@@ -31,6 +31,10 @@ pub use meter::{
     read_codex_rate_limits, read_codex_rate_limits_with_home,
 };
 pub use process::ChildGuard;
+pub use process::stop::{
+    STOP_GRACE_MS, STOP_POLL_MS, SURVIVOR_SETTLE_MS, StopRequest, Survivors, kill_slot_and_report,
+    stop_and_report,
+};
 pub use transcript_reader::{
     CacheLoad, GUARD_BYTES, IncrementalScan, MAX_CACHE_BYTES, MAX_CACHED_FILES,
     SCAN_CACHE_FILE_NAME, SCAN_CACHE_VERSION, ScanCache,

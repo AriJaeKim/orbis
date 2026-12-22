@@ -6,7 +6,7 @@ use crate::{
     runner::{AgentProvider, CommandPlan},
     threads::DelegateState,
 };
-use fw_meters::ChildGuard;
+use fw_meters::{ChildGuard, Survivors};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
@@ -155,6 +155,8 @@ pub struct RunOutput {
     pub stderr_truncated: bool,
     pub timed_out: bool,
     pub cancelled: bool,
+    /// What was left of the process tree after cleanup.
+    pub survivors: Survivors,
 }
 
 pub(super) struct ControlState {

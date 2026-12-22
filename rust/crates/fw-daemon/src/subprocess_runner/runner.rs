@@ -1,10 +1,11 @@
 use super::{
-    CANCEL_WAIT_DEADLINE_MS, MAX_CAPTURE_BYTES, OUTPUT_QUEUE_CHUNKS, PIPE_DRAIN_GRACE_MS,
-    build_std_command,
+    CANCEL_FORCE_AFTER_MS, CANCEL_WAIT_DEADLINE_MS, MAX_CAPTURE_BYTES, OUTPUT_QUEUE_CHUNKS,
+    PIPE_DRAIN_GRACE_MS, build_std_command,
     capture::{
         ExitReason, MonitorCompletionGuard, OutputDispatchGuard, ProviderSuccessOutcome,
         StreamCapture, StreamOutput, count_in_flight, extract_provider_success_output,
         format_failure_summary, format_timeout_summary, truncate_summary, truncate_utf8_str,
+        with_survivor_note,
     },
     config::{ActiveRun, ControlState, RunOutput, has_persisted_session_id},
     env::{effective_stdin_prompt, normalized_plan_env, validate_plan_for_spawn},
@@ -19,7 +20,7 @@ use crate::{
     threads::{DelegateState, validate_id},
 };
 use chrono::Utc;
-use fw_meters::ChildGuard;
+use fw_meters::{ChildGuard, kill_slot_and_report};
 use std::{
     io::Write,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -432,7 +433,7 @@ impl AgentRunner for SubprocessAgentRunner {
 
                 let deadline = (timeout_ms > 0)
                     .then(|| Instant::now() + Duration::from_millis(timeout_ms));
-                let reason = monitor_child(&monitor_entry, deadline);
+                let (reason, survivors) = monitor_child(&monitor_entry, deadline);
 
                 let drain_deadline = Instant::now() + Duration::from_millis(PIPE_DRAIN_GRACE_MS);
                 let (stdout, stdout_truncated) =
@@ -440,15 +441,14 @@ impl AgentRunner for SubprocessAgentRunner {
                 let (stderr, stderr_truncated) =
                     stderr_capture.wait_and_snapshot(drain_deadline, max_capture);
 
-                // Drop ChildGuard immediately on completion (releases handle and terminates
-                // any surviving grandchildren in the Windows Job Object / Unix process group).
-                // Drop the mutex guard before dropping ChildGuard (which runs kill_and_wait).
-                let guard = monitor_entry
-                    .child
-                    .lock()
-                    .ok()
-                    .and_then(|mut slot| slot.take());
-                drop(guard);
+                // After a normal exit the guard is still in its slot: kill any grandchildren left
+                // in the Windows Job Object / Unix process group, outside the child lock.
+                let survivors = survivors
+                    .or_else(|| kill_slot_and_report(&monitor_entry.child))
+                    .unwrap_or_default();
+                if let Some(note) = survivors.note() {
+                    eprintln!("delegate {run_id} cleanup: {note}");
+                }
                 drop(monitor_workspace);
 
                 let (state, exit_code, timed_out, cancelled, summary, reply_source) = match reason {
@@ -457,7 +457,7 @@ impl AgentRunner for SubprocessAgentRunner {
                         None,
                         false,
                         true,
-                        Some("cancelled".to_owned()),
+                        Some(with_survivor_note("cancelled", survivors)),
                         String::new(),
                     ),
                     ExitReason::IdleReaped(idle_secs) => (
@@ -465,11 +465,15 @@ impl AgentRunner for SubprocessAgentRunner {
                         None,
                         false,
                         true,
-                        Some(format!("idle reaped after {idle_secs}s")),
+                        Some(with_survivor_note(
+                            &format!("idle reaped after {idle_secs}s"),
+                            survivors,
+                        )),
                         String::new(),
                     ),
                     ExitReason::TimedOut => {
                         let detail = format_timeout_summary(timeout_ms, &stderr);
+                        let detail = with_survivor_note(&detail, survivors);
                         (DelegateState::Failed, None, true, false, Some(detail), String::new())
                     }
                     ExitReason::WaitError(err) => (
@@ -477,7 +481,10 @@ impl AgentRunner for SubprocessAgentRunner {
                         None,
                         false,
                         false,
-                        Some(truncate_summary(&format!("wait failed: {err}"))),
+                        Some(with_survivor_note(
+                            &truncate_summary(&format!("wait failed: {err}")),
+                            survivors,
+                        )),
                         String::new(),
                     ),
                     ExitReason::Exited(status) => {
@@ -535,6 +542,7 @@ impl AgentRunner for SubprocessAgentRunner {
                     stderr_truncated,
                     timed_out,
                     cancelled,
+                    survivors,
                 };
 
                 let event = CompletionEvent {
@@ -605,17 +613,11 @@ impl AgentRunner for SubprocessAgentRunner {
             return Ok(CancelOutcome::AlreadyTerminal(state));
         }
 
-        // Terminate the entire process tree immediately so child & grandchildren exit promptly;
-        // the monitor thread reaps via wait() and drops ChildGuard.
-        if let Ok(mut slot) = entry.child.lock()
-            && let Some(guard) = slot.as_mut()
-        {
-            guard.terminate_tree();
-        }
-
-        // Wait up to CANCEL_WAIT_DEADLINE_MS until the monitor thread has reaped the child and
-        // emitted the terminal event.
-        let deadline = Instant::now() + Duration::from_millis(CANCEL_WAIT_DEADLINE_MS);
+        // The monitor thread owns the stop: graceful request, grace period, tree kill, survivor
+        // check. Wait up to CANCEL_WAIT_DEADLINE_MS for its terminal event.
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(CANCEL_WAIT_DEADLINE_MS);
+        let mut force_at = Some(started + Duration::from_millis(CANCEL_FORCE_AFTER_MS));
         let mut ctrl = entry
             .control
             .lock()
@@ -625,7 +627,22 @@ impl AgentRunner for SubprocessAgentRunner {
             if now >= deadline {
                 break;
             }
-            let remaining = deadline.saturating_duration_since(now);
+            if force_at.is_some_and(|at| now >= at) {
+                force_at = None;
+                // Never hold the control lock while taking the child lock.
+                drop(ctrl);
+                if let Ok(mut slot) = entry.child.lock()
+                    && let Some(guard) = slot.as_mut()
+                {
+                    guard.terminate_tree();
+                }
+                ctrl = entry
+                    .control
+                    .lock()
+                    .map_err(|_| RunnerError::ExecutionFailed("control lock poisoned".into()))?;
+                continue;
+            }
+            let remaining = force_at.unwrap_or(deadline).saturating_duration_since(now);
             let (guard, _) = entry
                 .cvar
                 .wait_timeout(ctrl, remaining)

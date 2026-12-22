@@ -359,7 +359,7 @@ def evidence(settings, tools):
         )
     gates = sorted(p.stem for p in (ROOT / "tests").glob("test_oss_*.py"))
     if gates: details[GOVERNANCE].append("OSS and privacy gates · " + codes(gates))
-    details[GOVERNANCE] += [catalog_notes.redaction_and_spill(wiring_status), catalog_notes.preview_url_policy(wiring_status)]
+    details[GOVERNANCE] += [catalog_notes.redaction_and_spill(wiring_status), catalog_notes.preview_url_policy(wiring_status), catalog_notes.process_tree_teardown(wiring_status)]
     return details
 
 

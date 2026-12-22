@@ -39,10 +39,10 @@ Line counts include inline tests.
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 24 | `lib.rs (1141)`, `main.rs (15)`, `doctor.rs (2047)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
 | fw-contract | `lib fw_contract` | 19 | `lib.rs (296)`, `thread_api.rs (636)`, `work.rs (635)`, `delegation_contract.rs (545)` |
 | fw-core | `lib fw_core` | 84 | `lib.rs (61)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (1933)` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 873 | `lib.rs (174)`, `main.rs (450)`, `web_host_routes.rs (10355)`, `http.rs (9950)`, `rag_sqlite.rs (2932)` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 874 | `lib.rs (174)`, `main.rs (450)`, `web_host_routes.rs (10355)`, `http.rs (9950)`, `rag_sqlite.rs (2932)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 32 | `lib.rs (30)`, `main.rs (102)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2231)`, `core_compat/storage.rs (1599)` |
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 64 | `lib.rs (47)`, `main.rs (293)`, `tools/team_gate.rs (1798)`, `tools/delegate_tools.rs (1544)`, `tools/usage_history.rs (1434)` |
-| fw-meters | `lib fw_meters` | 19 | `lib.rs (37)`, `process.rs (821)`, `ledger.rs (767)`, `meter.rs (647)` |
+| fw-meters | `lib fw_meters` | 22 | `lib.rs (41)`, `process.rs (824)`, `ledger.rs (767)`, `meter.rs (647)` |
 
 ## Daemon HTTP API Surface
 

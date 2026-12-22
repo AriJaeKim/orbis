@@ -213,8 +213,11 @@ fn spawn(executable: &Path, args: &[&str], stdin: Stdio, codex_home: Option<&Pat
     ChildGuard::spawn_in_tree(&mut cmd).map_err(|_| MeterError::Unavailable)
 }
 
+#[cfg(unix)]
+mod group;
 #[cfg(windows)]
 mod job;
+pub mod stop;
 
 /// Owns a spawned child and reaps its process tree on explicit termination or drop.
 ///

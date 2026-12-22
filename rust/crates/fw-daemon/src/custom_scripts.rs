@@ -14,14 +14,14 @@ use crate::{
         atomic, ensure_dir_no_reparse, nonce, read, regular_exists_no_follow,
         verify_dir_no_reparse, verify_file_no_reparse, verify_parent_no_reparse,
     },
-    subprocess_runner::sanitize_stream_text,
+    subprocess_runner::{sanitize_stream_text, with_survivor_note},
 };
 use chrono::{DateTime, Utc};
 use fw_core::{
     json::{Limits, parse_strict},
     secrets,
 };
-use fw_meters::ChildGuard;
+use fw_meters::{ChildGuard, Survivors};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -399,6 +399,9 @@ pub struct CustomScriptRunResult {
     pub duration_ms: u64,
     pub started_at_ms: i64,
     pub finished_at_ms: i64,
+    /// What was left of the script's process tree after cleanup.
+    #[serde(default)]
+    pub survivors: Survivors,
 }
 
 /// Errors returned by [`CustomScriptsStore`].
@@ -827,28 +830,22 @@ impl CustomScriptsStore {
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         timed_out = true;
-                        child_guard.terminate_tree();
-                        child_guard.kill_and_wait();
                         break;
                     }
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     thread::sleep(poll_interval.min(remaining));
                 }
                 Err(err) => {
-                    child_guard.terminate_tree();
-                    child_guard.kill_and_wait();
+                    let detail = format!("wait failed: {err}");
                     return Err(CustomScriptsError::ExecutionFailed(sanitize_stream_text(
-                        &format!("wait failed: {err}"),
+                        &with_survivor_note(&detail, child_guard.kill_and_report()),
                     )));
                 }
             }
         }
 
-        // Ensure any surviving grandchildren are cleaned up after exit.
-        if !timed_out {
-            child_guard.terminate_tree();
-            child_guard.kill_and_wait();
-        }
+        // Kill the timed-out script, or any grandchildren left after a normal exit.
+        let survivors = child_guard.kill_and_report();
         drop(child_guard);
 
         let drain_deadline = Instant::now() + Duration::from_millis(SCRIPT_PIPE_DRAIN_GRACE_MS);
@@ -904,6 +901,7 @@ impl CustomScriptsStore {
             duration_ms,
             started_at_ms,
             finished_at_ms,
+            survivors,
         })
     }
 
@@ -2024,6 +2022,7 @@ mod tests {
         assert!(slow_res.timed_out);
         assert!(!slow_res.success);
         assert!(slow_res.duration_ms < TEST_MAX_TIMEOUT_ELAPSED_MS);
+        assert_eq!((res.survivors, slow_res.survivors), (Survivors::None, Survivors::None));
 
         // Secret env key/value rejected at registration time.
         let bad_env = store.create(

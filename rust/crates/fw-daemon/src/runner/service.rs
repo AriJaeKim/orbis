@@ -125,7 +125,10 @@ impl CompletionSink for CoordinatedSink {
             && let Ok(reasons) = self.cancel_reasons.lock()
             && let Some(reason) = reasons.get(&event.run_id).cloned()
         {
-            event.summary = Some(reason);
+            event.summary = Some(crate::subprocess_runner::carry_survivor_note(
+                &reason,
+                event.summary.as_deref(),
+            ));
         }
         if let Err(e) = self.attempt(event, reply) {
             self.request_retry();

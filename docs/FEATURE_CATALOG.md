@@ -246,6 +246,8 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 
 **Preview URL safety** · Live & Wired. Preview open and screenshot requests check the URL with [browser_url_policy.rs](../rust/crates/fw-daemon/src/browser_url_policy.rs) before a browser starts. Loopback, LAN, Tailscale and public addresses are allowed. Refusals return HTTP 400 without echoing the URL: `preview_url_metadata_blocked` (cloud metadata), `preview_url_link_local_blocked`, `preview_url_contains_secret` (userinfo or a key-shaped value) and `invalid_preview_url` (malformed, or not `http`/`https`). The check does not resolve hostnames or follow redirects, so a page that redirects to a blocked address, or a hostname that resolves to one, is not stopped.
 
+**Process-tree cleanup** · Live & Wired. Delegates, custom scripts and preview browsers share [stop.rs](../rust/crates/fw-meters/src/process/stop.rs). On Unix, delegate cancel sends SIGTERM to the parent, waits up to 750 ms, then kills the process group. Windows has no graceful step and kills the Job Object at once. Timeouts, custom scripts and preview capture also kill at once on every platform. The kill then waits up to 800 ms and reports what is left. A delegate summary or script result names the count, or says the exit could not be verified. Preview capture writes the same note to the daemon log. On Unix, a process that starts its own session or group is not killed or counted.
+
 ### Test suites
 
 | Suite | Files | Discovery |

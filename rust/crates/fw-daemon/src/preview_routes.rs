@@ -22,6 +22,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use fw_core::json::{Limits, parse_strict};
+use fw_meters::{ChildGuard, Survivors};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -53,6 +54,7 @@ const DEFAULT_VIEWPORT_HEIGHT: u32 = 800;
 const MIN_VIEWPORT_DIM: u32 = 160;
 const MAX_VIEWPORT_DIM: u32 = 3840;
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(20);
+const BROWSER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
 
 /// Active shared browser preview session state.
@@ -435,48 +437,45 @@ impl PreviewCaptureBackend for HeadlessBrowserBackend {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
 
-        let capture_result = match command.spawn() {
-            Ok(mut child) => {
-                let start = Instant::now();
-                let wait_res = loop {
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            if status.success() {
-                                break Ok(());
-                            }
-                            break Err(PreviewCaptureError::CaptureFailed);
-                        }
-                        Ok(None) if start.elapsed() < SCREENSHOT_TIMEOUT => {
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-                        _ => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break Err(PreviewCaptureError::Timeout);
-                        }
-                    }
-                };
-                match wait_res {
-                    Ok(()) => match crate::storage::read(&output_png, MAX_PNG_BYTES) {
-                        Ok(bytes) if is_valid_png(&bytes) => Ok(bytes),
-                        Ok(_) => Err(PreviewCaptureError::InvalidPng),
-                        Err(_) => Err(PreviewCaptureError::CaptureFailed),
-                    },
-                    Err(e) => Err(e),
-                }
+        let (outcome, survivors) = run_browser_tree(&mut command, SCREENSHOT_TIMEOUT);
+        if let Some(note) = survivors.note() {
+            eprintln!("preview browser cleanup: {note}");
+        }
+        let capture_result = outcome.and_then(|()| {
+            match crate::storage::read(&output_png, MAX_PNG_BYTES) {
+                Ok(bytes) if is_valid_png(&bytes) => Ok(bytes),
+                Ok(_) => Err(PreviewCaptureError::InvalidPng),
+                Err(_) => Err(PreviewCaptureError::CaptureFailed),
             }
-            Err(_) => Err(PreviewCaptureError::CaptureFailed),
-        };
+        });
 
         let _ = std::fs::remove_dir_all(&run_dir);
         capture_result
     }
+}
+
+/// Runs the browser to completion or `timeout`, then kills whatever is left of its tree.
+///
+/// Chromium starts GPU, renderer and network processes that outlive a killed parent and
+/// hold files in the profile directory, so every path cleans up the whole tree.
+fn run_browser_tree(
+    command: &mut Command,
+    timeout: Duration,
+) -> (Result<(), PreviewCaptureError>, Survivors) {
+    let Ok(mut guard) = ChildGuard::spawn_in_tree(command) else {
+        return (Err(PreviewCaptureError::CaptureFailed), Survivors::None);
+    };
+    let start = Instant::now();
+    let outcome = loop {
+        match guard.try_wait_exited() {
+            Ok(Some(status)) if status.success() => break Ok(()),
+            Ok(Some(_)) => break Err(PreviewCaptureError::CaptureFailed),
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(BROWSER_POLL_INTERVAL),
+            _ => break Err(PreviewCaptureError::Timeout),
+        }
+    };
+    (outcome, guard.kill_and_report())
 }
 
 fn parse_json_body<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Response> {
@@ -708,6 +707,54 @@ pub fn respond_screenshot_with_backend(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::tests::temp_root;
+    use crate::subprocess_runner::tests::{
+        GRANDCHILD_READY_ENV, assert_port_closed_promptly, helper_plan, wait_for_ready_port,
+    };
+
+    /// A stand-in browser that starts a child process holding a socket open.
+    fn fake_browser(mode: &str, ready_file: &Path) -> Command {
+        let plan = helper_plan(mode, "");
+        let mut command = Command::new(plan.program);
+        command
+            .args(plan.args)
+            .envs(plan.env)
+            .env(GRANDCHILD_READY_ENV, ready_file)
+            .current_dir(ready_file.parent().unwrap())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    #[test]
+    fn preview_timeout_kills_browser_tree() {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let root = temp_root("fw-preview-tree-timeout");
+        let ready_file = root.join("ready.txt");
+        let mut command = fake_browser("spawn_grandchild_and_hang", &ready_file);
+        let (outcome, survivors) = run_browser_tree(&mut command, TIMEOUT);
+
+        assert_eq!(outcome, Err(PreviewCaptureError::Timeout));
+        assert_eq!(survivors, Survivors::None);
+        let port = wait_for_ready_port(&ready_file, Duration::ZERO);
+        assert_port_closed_promptly(port, Duration::ZERO);
+        std::fs::remove_dir_all(&root).expect("no process may still use the run directory");
+    }
+
+    #[test]
+    fn preview_exit_kills_browser_children_left_behind() {
+        let root = temp_root("fw-preview-tree-exit");
+        let ready_file = root.join("ready.txt");
+        let mut command = fake_browser("spawn_grandchild_and_exit", &ready_file);
+        let (outcome, survivors) = run_browser_tree(&mut command, SCREENSHOT_TIMEOUT);
+
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(survivors, Survivors::None);
+        let port = wait_for_ready_port(&ready_file, Duration::ZERO);
+        assert_port_closed_promptly(port, Duration::ZERO);
+        std::fs::remove_dir_all(&root).expect("no process may still use the run directory");
+    }
 
     struct FakeBrowserBackend {
         available: bool,
