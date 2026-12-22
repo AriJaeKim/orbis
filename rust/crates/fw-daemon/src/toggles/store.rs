@@ -344,6 +344,9 @@ impl ToggleStore {
                             saved.mode = sibling_mode.clone();
                         }
                     }
+                    if mode.as_deref() != Some("burn") {
+                        super::providers::clear_provider_burn_mode(patch, key, &mut next.providers);
+                    }
                 }
                 match maybe_patch {
                     None => {

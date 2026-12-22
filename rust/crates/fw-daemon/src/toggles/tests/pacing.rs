@@ -440,3 +440,218 @@ fn provider_holds_clear_sibling_bypasses_and_override_snapshot() {
     assert!(crate::web_host_routes::never_hold(&status, None, "openai"));
     assert!(!crate::web_host_routes::never_hold(&status, Some(&state), "openai"));
 }
+
+#[test]
+fn overview_burn_then_pacing_mode_switch_clears_burn_mode_and_restores_limits() {
+    use crate::slot_refill_concurrency::{
+        burn_raises_quota_cap, burn_requests_parallel, stream_concurrency,
+    };
+    use crate::slot_refill_publisher::live::pacing_gate_with_toggles;
+    use fw_core::pacing_concurrency::StreamConcurrency;
+    use fw_core::slot_refill::ProviderGateDecision;
+
+    let root = temp_root("pacing-overview-burn-clear");
+    let daemon = root.join("daemon");
+    let skill = root.join("skill");
+    fs::create_dir_all(&daemon).unwrap();
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(
+        skill.join("config.json"),
+        json!({
+            "providers": {
+                "anthropic": {"auth_mode": "subscription", "protocol": "anthropic"}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (st, pr) = snap_values();
+    let snap = Snapshot {
+        status: &st,
+        providers: &pr,
+    };
+    let server = LoopbackServer::bind(0, Some(bearer()))
+        .unwrap()
+        .with_rw_options(daemon.clone(), skill.clone());
+
+    let post = |path: &str, payload: &Value| {
+        let bytes = payload.to_string();
+        let headers = format!("{}Content-Length: {}\r\n", auth_hdr(), bytes.len());
+        let request = req_bytes("POST", path, &headers, bytes.as_bytes());
+        let addr = server.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream.write_all(&request).unwrap();
+            let mut out = Vec::new();
+            stream.read_to_end(&mut out).unwrap();
+            out
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !client.is_finished() && Instant::now() < deadline {
+            server.serve_one(&snap).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let raw = String::from_utf8(client.join().unwrap()).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200"), "{path} -> {raw}");
+    };
+
+    let now = Utc::now();
+    let over_pace_status = |five_h_pct: f64| {
+        json!({
+            "meters": {
+                "claude": {
+                    "as_of": now.to_rfc3339(),
+                    "ok": true,
+                    "stale": false,
+                    "five_hour": {
+                        "pct": five_h_pct,
+                        "window_min": 300,
+                        "resets_at": (now + chrono::Duration::minutes(240)).to_rfc3339()
+                    },
+                    "seven_day": {
+                        "pct": 70.0,
+                        "window_min": 10_080,
+                        "resets_at": (now + chrono::Duration::days(6)).to_rfc3339()
+                    }
+                }
+            }
+        })
+    };
+    let load_effective = || {
+        let toggles = ToggleStore::new(&daemon).load().unwrap();
+        let config: Value =
+            serde_json::from_slice(&fs::read(skill.join("config.json")).unwrap()).unwrap();
+        let mut modes = json!({});
+        crate::runtime::overlay_persisted_pacing_modes(&mut modes, &config, Some(&toggles));
+        (toggles, modes)
+    };
+
+    // 1. Overview turns on Burn for claude (sets provider_pacing + legacy burn_mode alias)
+    //    with a 99% hard_cap_pct so Burn raises the effective cap above 85%.
+    post(
+        "/v1/toggles",
+        &json!({
+            "provider_pacing": {"claude": {"mode": "burn", "hard_cap_pct": 99}},
+            "burn_mode": {"anthropic": true}
+        }),
+    );
+    let (toggles, modes) = load_effective();
+    assert!(toggles.providers["claude"].burn_mode);
+    assert!(burn_raises_quota_cap(&modes, Some(&toggles), "claude"));
+    assert_eq!(
+        pacing_gate_with_toggles(&over_pace_status(85.0), &modes, Some(&toggles), "claude"),
+        ProviderGateDecision::Allow
+    );
+    assert_eq!(
+        stream_concurrency(
+            &over_pace_status(30.0),
+            &modes,
+            &Value::Null,
+            Some(&toggles),
+            "claude",
+            false,
+            now
+        ),
+        StreamConcurrency::Parallel
+    );
+
+    // 2. Switch to never_hold_auto via /v1/providers/pacing-mode: burn_mode clears,
+    //    85% cap is restored, and over-pace runs Serial.
+    post(
+        "/v1/providers/pacing-mode",
+        &json!({"provider_id": "anthropic", "mode": "never_hold_auto"}),
+    );
+    let (toggles, modes) = load_effective();
+    assert!(!toggles.providers["claude"].burn_mode);
+    assert!(!burn_raises_quota_cap(&modes, Some(&toggles), "claude"));
+    assert!(!burn_requests_parallel(&modes, Some(&toggles), "claude"));
+    assert_eq!(
+        pacing_gate_with_toggles(&over_pace_status(84.0), &modes, Some(&toggles), "claude"),
+        ProviderGateDecision::Allow
+    );
+    assert_eq!(
+        pacing_gate_with_toggles(&over_pace_status(85.0), &modes, Some(&toggles), "claude"),
+        ProviderGateDecision::Hold
+    );
+    assert_eq!(
+        stream_concurrency(
+            &over_pace_status(30.0),
+            &modes,
+            &Value::Null,
+            Some(&toggles),
+            "claude",
+            false,
+            now
+        ),
+        StreamConcurrency::Serial
+    );
+
+    // 3. Re-enable Overview burn, then switch to normal via /v1/providers/pacing-mode:
+    //    burn_mode clears and 85% cap + Normal concurrency are restored.
+    post(
+        "/v1/toggles",
+        &json!({
+            "provider_pacing": {"claude": {"mode": "burn"}},
+            "burn_mode": {"anthropic": true}
+        }),
+    );
+    assert!(ToggleStore::new(&daemon).load().unwrap().providers["claude"].burn_mode);
+    post(
+        "/v1/providers/pacing-mode",
+        &json!({"provider_id": "anthropic", "mode": "normal"}),
+    );
+    let (toggles, modes) = load_effective();
+    assert!(!toggles.providers["claude"].burn_mode);
+    assert!(!burn_raises_quota_cap(&modes, Some(&toggles), "claude"));
+    assert!(!burn_requests_parallel(&modes, Some(&toggles), "claude"));
+    assert_eq!(
+        pacing_gate_with_toggles(&over_pace_status(85.0), &modes, Some(&toggles), "claude"),
+        ProviderGateDecision::Hold
+    );
+    assert_eq!(
+        stream_concurrency(
+            &over_pace_status(30.0),
+            &modes,
+            &Value::Null,
+            Some(&toggles),
+            "claude",
+            false,
+            now
+        ),
+        StreamConcurrency::Normal
+    );
+
+    // 4. Respects same_provider (local never clears bonsai) and explicit burn_mode=true in same patch.
+    post(
+        "/v1/toggles",
+        &json!({"providers": {"bonsai": {"burn_mode": true}, "qwen4": {"burn_mode": true}}}),
+    );
+    post(
+        "/v1/toggles",
+        &json!({"provider_pacing": {"local": {"mode": "normal"}}}),
+    );
+    let after_local = ToggleStore::new(&daemon).load().unwrap();
+    assert!(after_local.providers["bonsai"].burn_mode);
+    assert!(!after_local.providers["qwen4"].burn_mode);
+
+    post(
+        "/v1/toggles",
+        &json!({
+            "provider_pacing": {"claude": {"mode": "normal"}},
+            "providers": {"claude": {"burn_mode": true}}
+        }),
+    );
+    assert!(ToggleStore::new(&daemon).load().unwrap().providers["claude"].burn_mode);
+
+    post(
+        "/v1/toggles",
+        &json!({"provider_pacing": {"claude": {"mode": null}}}),
+    );
+    assert!(!ToggleStore::new(&daemon).load().unwrap().providers["claude"].burn_mode);
+
+    let _ = fs::remove_dir_all(root);
+}

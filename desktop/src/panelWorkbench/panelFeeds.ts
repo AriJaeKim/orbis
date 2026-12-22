@@ -132,7 +132,7 @@ function airGapSetting(state: Json, requested?: boolean): Setting<boolean> {
 
 export const loadAirGap = async () => airGapSetting(await toggles());
 
-function engineSettings(state: Json) {
+function engineSettings(state: Json): Engine {
   if (state.engine_settings === undefined) return EMPTY_ENGINE;
   const engine = object(state.engine_settings);
   const slot = object(engine.slot_refill);
@@ -144,6 +144,9 @@ function engineSettings(state: Json) {
       !count(slot.min_active_streams) ||
       (slot.max_active_streams != null && (typeof slot.max_active_streams !== "number" ||
         !validateMaxActiveStreams(slot.max_active_streams, Number(slot.min_active_streams)).valid)) ||
+      (slot.burn_min_streams != null && (typeof slot.burn_min_streams !== "number" ||
+        !validateMaxActiveStreams(slot.burn_min_streams).valid ||
+        (slot.max_active_streams != null && slot.burn_min_streams > Number(slot.max_active_streams)))) ||
       (slot.max_ram_pct !== undefined && (typeof slot.max_ram_pct !== "number" || !validateRamCeilingPct(slot.max_ram_pct).valid)) ||
       optional.some((v) => v !== null && !count(v))) {
     throw new Error("Invalid engine settings");
@@ -177,11 +180,22 @@ type Refill = ReturnType<typeof fromSlotRefillConfig>;
 function refillSetting(state: Json): Setting<Refill> {
   const engine = engineSettings(state);
   const value = fromSlotRefillConfig(engine.slot_refill);
+  const burnMin = typeof engine.slot_refill.burn_min_streams === "number"
+    ? engine.slot_refill.burn_min_streams
+    : null;
   return {
     value,
+    ...(burnMin !== null ? {
+      note: `Saved burn_min_streams (${burnMin}) is preserved; Max Active Streams cannot be lower than ${burnMin}.`,
+    } : {}),
     async save(next) {
+      if (next.maxActiveStreams !== null && burnMin !== null && next.maxActiveStreams < burnMin) {
+        throw new Error(
+          `Max Active Streams (${next.maxActiveStreams}) cannot be less than burn_min_streams (${burnMin}).`,
+        );
+      }
       return refillSetting(
-        await patchEngine(state, { ...engine, slot_refill: { ...engine.slot_refill, ...toSlotRefillConfig(next) } }),
+        await patchEngine(state, { ...engine, slot_refill: toSlotRefillConfig(next, engine.slot_refill) }),
       );
     },
   };

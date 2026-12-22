@@ -30,6 +30,52 @@ pub(super) fn sibling_mode_follows(
         || (update.is_some() && saved != Some(ProviderPacingMode::Hold))
 }
 
+fn same_provider_keys(key: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(key).chain(
+        crate::web_host_routes::provider_name_aliases(key)
+            .iter()
+            .copied()
+            .filter(move |&alias| {
+                alias != key
+                    && crate::web_host_routes::provider_name_aliases(alias).contains(&key)
+            }),
+    )
+}
+
+fn explicit_burn_true(patch: &TogglePatch, key: &str) -> bool {
+    let matches_key = |candidate: &str| same_provider_keys(key).any(|alias| alias == candidate);
+    let in_providers = patch.providers.as_ref().is_some_and(|providers| {
+        providers.iter().any(|(provider, maybe_patch)| {
+            matches_key(provider)
+                && maybe_patch.as_ref().and_then(|p| p.burn_mode) == Some(true)
+        })
+    });
+    let in_burn_mode = patch.burn_mode.as_ref().is_some_and(|burn_mode| {
+        burn_mode.iter().any(|(raw_key, &enabled)| {
+            enabled
+                && (matches_key(raw_key) || matches_key(canonical_provider_key(raw_key.as_str())))
+        })
+    });
+    in_providers || in_burn_mode
+}
+
+/// Clear legacy `burn_mode` on `key` and its true same-provider aliases when a pacing-mode
+/// update leaves burn without explicitly setting `burn_mode = true` in the same patch.
+pub(super) fn clear_provider_burn_mode(
+    patch: &TogglePatch,
+    key: &str,
+    providers: &mut BTreeMap<String, ProviderToggleSettings>,
+) {
+    if explicit_burn_true(patch, key) {
+        return;
+    }
+    for alias in same_provider_keys(key) {
+        if let Some(saved) = providers.get_mut(alias) {
+            saved.burn_mode = false;
+        }
+    }
+}
+
 fn validate_pacing_pct(pct: f64) -> bool {
     pct.is_finite() && (0.0..=100.0).contains(&pct)
 }

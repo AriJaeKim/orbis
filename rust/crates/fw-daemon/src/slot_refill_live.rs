@@ -320,7 +320,7 @@ fn pacing_gate(status: &Value, modes: &Value, provider: &str) -> ProviderGateDec
     pacing_gate_with_toggles(status, modes, None, provider)
 }
 
-fn pacing_gate_with_toggles(
+pub(crate) fn pacing_gate_with_toggles(
     status: &Value,
     modes: &Value,
     toggles: Option<&ToggleState>,

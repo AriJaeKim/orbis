@@ -161,7 +161,7 @@ describe("pacing rules", () => {
     expect(PACING_LABEL.never_hold_slow).toBe("Never hold (slow)");
     expect(PACING_HINT.never_hold_slow).toContain("one worker");
     expect(PACING_LABEL.never_hold_auto).toBe("Never hold (auto)");
-    expect(PACING_HINT.never_hold_auto).toContain("one worker when over pace");
+    expect(PACING_HINT.never_hold_auto).toContain("one worker when the host is idle and over pace");
   });
 
   it("lists all daemon modes", () => {

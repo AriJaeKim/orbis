@@ -331,6 +331,21 @@ describe("live workbench writes", () => {
     }
   });
 
+  it("rejects lowering maxActiveStreams below preserved burn_min_streams with a clear error", async () => {
+    const slot = { ...engine.slot_refill, max_active_streams: 6, max_ram_pct: 88, burn_min_streams: 4 };
+    const patches = daemon({ engine_settings: { ...engine, slot_refill: slot } });
+    const refill = await loadRefill();
+    expect(refill.note).toContain("burn_min_streams");
+    await expect(refill.save({ ...refill.value, maxActiveStreams: 3 }))
+      .rejects.toThrow("Max Active Streams (3) cannot be less than burn_min_streams (4).");
+    expect(patches).toHaveLength(0);
+    const atFloor = await refill.save({ ...refill.value, maxActiveStreams: 4 });
+    expect(atFloor.value.maxActiveStreams).toBe(4);
+    expect(patches[0]).toMatchObject({
+      engine_settings: { slot_refill: { max_active_streams: 4, burn_min_streams: 4 } },
+    });
+  });
+
   it("rejects malformed refill limits before they can be replaced by defaults", async () => {
     const slot = { ...engine.slot_refill, max_active_streams: 1, max_ram_pct: 80 };
     const patches = daemon({ engine_settings: { ...engine, slot_refill: slot } });
