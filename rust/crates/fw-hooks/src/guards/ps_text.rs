@@ -213,27 +213,49 @@ pub(super) fn strip_glued_comments(text: &str) -> Option<String> {
 /// Another reading of the text: without glued comments, and with `./` before each quoted array
 /// element such as `'-Exclude:a',b`. The quotes make it a path, and they are lost with the words.
 pub(super) fn second_reading(text: &str) -> Option<String> {
-    static ELEMENT: OnceLock<Regex> = OnceLock::new();
+    static ESCAPED: OnceLock<Regex> = OnceLock::new();
     let stripped = strip_glued_comments(text);
     let current = stripped.as_deref().unwrap_or(text);
-    let element = ELEMENT.get_or_init(|| {
+    // A backtick before the dash has the same effect as quotes.
+    let escaped = ESCAPED.get_or_init(|| {
         let name = "[-\u{2013}-\u{2015}](?:exc|inc)[a-z]*:";
-        Regex::new(&format!(
-            r#"(?i)(['\u{{2018}}-\u{{201b}}"\u{{201c}}-\u{{201e}}]|(?P<tick>`))(?P<rest>{name}[^'"\u{{2018}}-\u{{201e}}\r\n]*['"\u{{2018}}-\u{{201e}}]?\s*,)"#
-        ))
-        .unwrap()
+        Regex::new(&format!("(?i)`({name}[^\\r\\n;|,]*,)")).unwrap()
     });
-    match element.replace_all(current, |cap: &regex::Captures<'_>| {
-        let quote = if cap.name("tick").is_some() {
-            ""
-        } else {
-            &cap[1]
-        };
-        format!("{quote}./{}", &cap["rest"])
-    }) {
+    let marked = escaped.replace_all(current, "./$1");
+    let mut out = String::new();
+    let mut from = 0;
+    for literal in walk(&marked, false).1 {
+        let body = literal.start
+            + marked[literal.start..]
+                .chars()
+                .next()
+                .map_or(0, char::len_utf8);
+        let next =
+            marked[literal.end..].trim_start_matches(|c: char| c.is_whitespace() || c == ')');
+        if next.starts_with(',') && is_filter_name(&marked[body..literal.end]) {
+            out.push_str(&marked[from..body]);
+            out.push_str("./");
+            from = body;
+        }
+    }
+    if from > 0 {
+        out.push_str(&marked[from..]);
+        return Some(out);
+    }
+    match marked {
         Cow::Owned(marked) => Some(marked),
         Cow::Borrowed(_) => stripped,
     }
+}
+
+/// Whether text starts with `-Exclude:` or `-Include:`, which can be cut short.
+fn is_filter_name(text: &str) -> bool {
+    text.strip_prefix(['-', '\u{2013}', '\u{2014}', '\u{2015}'])
+        .and_then(|name| name.split_once(':'))
+        .is_some_and(|(name, _)| {
+            let name = name.to_ascii_lowercase();
+            name.starts_with("exc") || name.starts_with("inc")
+        })
 }
 
 fn strip(text: &str, glued: bool) -> Cow<'_, str> {

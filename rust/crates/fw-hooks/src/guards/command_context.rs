@@ -1,6 +1,6 @@
 //! Bounded literal command context. Never reads the host environment or filesystem.
 #![forbid(unsafe_code)]
-use super::{normalized_tail, windows_hardline, Failure};
+use super::{file_removal, git_commands, normalized_tail, windows_hardline, wrappers, Failure};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -60,6 +60,12 @@ pub(super) fn protected_path(raw: &str) -> bool {
                         | "lib64"
                         | "opt"
                         | "srv"
+                        | "system"
+                        | "library"
+                        | "applications"
+                        | "dev"
+                        | "proc"
+                        | "sys"
                 ) || drive(first)))
             || (matches!(first, "mnt" | "cygdrive")
                 && second.is_some_and(drive)
@@ -101,32 +107,87 @@ pub(super) fn short_value<'a>(arg: &'a str, takes_value: &str) -> Option<(char, 
     Some((opt, &flags[at + opt.len_utf8()..]))
 }
 
-/// The starting points of `find`, which precede its expression.
-pub(super) fn find_roots(args: &[String]) -> &[String] {
+/// Options of GNU `find` in its expression that start like the `-f PATH` of BSD.
+const FIND_F_TESTS: &[&str] = &[
+    "-false",
+    "-files0-from",
+    "-flags",
+    "-fls",
+    "-follow",
+    "-fprint",
+    "-fprint0",
+    "-fprintf",
+    "-fstype",
+];
+
+/// The starting points of `find`, and the expression after them.
+fn find_parts(args: &[String]) -> (Vec<&str>, &[String]) {
+    let mut roots = Vec::new();
     let mut start = 0;
-    while let Some(a) = args.get(start) {
-        match a.as_str() {
-            "-H" | "-L" | "-P" => start += 1,
-            "-D" => start += 2,
-            _ if a.starts_with("-O") => start += 1,
-            // The options of BSD, where a path follows `-f`.
-            "-f" => start += 1,
-            _ if a.len() > 1 && a[1..].bytes().all(|b| b"EHLPXdsx".contains(&b)) => start += 1,
-            _ => break,
+    while let Some(flags) = args.get(start).and_then(|a| a.strip_prefix('-')) {
+        if flags == "D" {
+            start += 2;
+            continue;
+        }
+        if flags.starts_with('O') {
+            start += 1;
+            continue;
+        }
+        // The options of GNU and BSD, where a path follows `f`.
+        let (letters, path) = match flags.split_once('f') {
+            Some((letters, path)) => (letters, Some(path)),
+            None => (flags, None),
+        };
+        if flags.is_empty()
+            || !letters.bytes().all(|b| b"EHLPXdsx".contains(&b))
+            || FIND_F_TESTS.contains(&args[start].as_str())
+        {
+            break;
+        }
+        start += 1;
+        match path {
+            Some("") => {
+                roots.extend(args.get(start).map(String::as_str));
+                start += 1;
+            }
+            Some(path) => roots.push(path),
+            None => {}
         }
     }
     start += usize::from(args.get(start).is_some_and(|a| a == "--"));
-    let roots = args.get(start..).unwrap_or(&[]);
-    let len = roots
+    let rest = args.get(start..).unwrap_or(&[]);
+    let len = rest
         .iter()
         .position(|a| a.starts_with('-') || matches!(a.as_str(), "(" | "!" | "\\"))
-        .unwrap_or(roots.len());
-    &roots[..len]
+        .unwrap_or(rest.len());
+    roots.extend(rest[..len].iter().map(String::as_str));
+    (roots, &rest[len..])
+}
+
+/// Whether an argument of `find` is a test of the file name.
+pub(super) fn selects_names(arg: &str) -> bool {
+    arg.strip_prefix('-').is_some_and(|test| {
+        let test = test.strip_prefix('i').unwrap_or(test);
+        matches!(test, "name" | "path" | "regex" | "wholename")
+    })
+}
+
+/// The starting points of `find`, which precede its expression.
+pub(super) fn find_roots(args: &[String]) -> Vec<&str> {
+    find_parts(args).0
 }
 
 pub(super) fn destructive(exe: &str, args: &[String]) -> bool {
     let has = |value: &str| args.iter().any(|a| a.eq_ignore_ascii_case(value));
     let root = || args.iter().any(|a| protected_path(a));
+    // `find ~ -name '*.x' -exec mv {} dir` moves the files that a test selects.
+    let removes = |at: usize, command: &[String]| {
+        let program = wrappers::peel_wrappers(command)
+            .map(|(program, _)| windows_hardline::normalize_exe(program));
+        file_removal::removes_files(command)
+            && !(program.as_deref() == Some("mv")
+                && args[..at].iter().any(|arg| selects_names(arg)))
+    };
     match exe {
         "cp" => args.last().is_some_and(|p| device(p)),
         "dd" => args
@@ -141,21 +202,11 @@ pub(super) fn destructive(exe: &str, args: &[String]) -> bool {
                 && (has("--zap-all") || has("mklabel") || has("mkpart") || has("rm"))
         }
         "find" => {
-            find_roots(args).iter().any(|a| protected_path(a))
+            find_roots(args).into_iter().any(protected_path)
                 && (has("-delete")
-                    || args.iter().enumerate().any(|(i, a)| {
-                        matches!(a.as_str(), "-exec" | "-execdir")
-                            && args[i + 1..]
-                                .iter()
-                                .take_while(|t| !matches!(t.as_str(), ";" | "+" | "\\"))
-                                .any(|t| {
-                                    matches!(
-                                        windows_hardline::normalize_exe(t).as_str(),
-                                        "rm" | "shred" | "unlink"
-                                    )
-                                })
-                    }))
+                    || file_removal::find_commands(args).any(|(at, c)| removes(at, c)))
         }
+        "unlink" => root(),
         "mv" => {
             let mut has_target_dir = false;
             let mut end_opts = false;
@@ -327,36 +378,27 @@ fn extract_quoted_list(list_src: &str) -> String {
 
 pub(super) fn embedded(exe: &str, args: &[String]) -> Result<Vec<String>, ()> {
     if exe == "git" {
-        return Ok(args
-            .windows(2)
-            .filter(|a| {
-                // Git compares the section and key names without case.
-                a[0] == "-c"
-                    && a[1]
-                        .get(..6)
-                        .is_some_and(|key| key.eq_ignore_ascii_case("alias."))
-            })
+        let aliases = args.windows(2).filter(|a| {
+            // Git compares the section and key names without case.
+            a[0] == "-c"
+                && a[1]
+                    .get(..6)
+                    .is_some_and(|key| key.eq_ignore_ascii_case("alias."))
+        });
+        let mut out: Vec<String> = aliases
             .filter_map(|a| a[1].split_once("=!").map(|(_, v)| v.to_owned()))
-            .collect());
+            .collect();
+        out.extend(git_commands::carried(args));
+        return Ok(out);
     }
     if exe == "find" {
         let mut out = Vec::new();
-        for (i, a) in args.iter().enumerate() {
-            if matches!(a.as_str(), "-exec" | "-execdir") {
-                let slice: Vec<String> = args[i + 1..]
-                    .iter()
-                    .take_while(|t| !matches!(t.as_str(), ";" | "+" | "\\"))
-                    .cloned()
-                    .collect();
-                if let Some((prog, rest)) = super::wrappers::peel_wrappers(&slice) {
-                    let inner_exe = windows_hardline::normalize_exe(prog);
-                    if let Ok(cmd) = super::wrappers::shell_command(&inner_exe, rest) {
-                        if !cmd.is_empty() {
-                            out.push(cmd);
-                            continue;
-                        }
-                    }
-                    out.push(slice.join(" "));
+        for (_, slice) in file_removal::find_commands(args) {
+            if let Some((prog, rest)) = wrappers::peel_wrappers(slice) {
+                let inner_exe = windows_hardline::normalize_exe(prog);
+                match wrappers::shell_command(&inner_exe, rest) {
+                    Ok(cmd) if !cmd.is_empty() => out.push(cmd),
+                    _ => out.push(slice.join(" ")),
                 }
             }
         }
@@ -476,6 +518,15 @@ pub(super) fn scope_args(exe: &str, args: &[String], cwd: Option<&str>) -> Vec<S
                 .next()
                 .is_some_and(|head| head.contains('='))
     };
+    let ordered: Vec<String>;
+    let mut args = args;
+    if exe == "find" {
+        // The path in `-f/x` is a starting point, too.
+        let (roots, expression) = find_parts(args);
+        let roots = roots.into_iter().map(str::to_owned);
+        ordered = roots.chain(expression.iter().cloned()).collect();
+        args = &ordered;
+    }
     let implied =
         (at_root && exe == "find" && find_roots(args).is_empty()).then(|| format!("{root}/"));
     implied
@@ -551,104 +602,4 @@ pub(super) fn parse_watch_command(args: &[String]) -> super::Checked<String> {
         return Err(Failure::Invalid);
     }
     Ok(args[i..].join(" "))
-}
-
-pub(super) fn parse_start_process_command(args: &[String]) -> super::Checked<String> {
-    let mut filepath: Option<String> = None;
-    let mut arglist: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if let Some(stripped) = a.strip_prefix(['-', '\u{2013}', '\u{2014}', '\u{2015}']) {
-            let (key_raw, attached) = match stripped.split_once(':') {
-                Some((k, v)) => (k, Some(v)),
-                None => (stripped, None),
-            };
-            let key = key_raw.to_ascii_lowercase();
-            if key.is_empty() {
-                return Err(Failure::Invalid);
-            }
-            let take_val = |idx: &mut usize| -> super::Checked<String> {
-                if let Some(v) = attached {
-                    Ok(v.trim_matches(['\'', '"']).to_owned())
-                } else {
-                    *idx += 1;
-                    args.get(*idx).cloned().ok_or(Failure::Invalid)
-                }
-            };
-            if key == "fp" || "filepath".starts_with(&key) {
-                filepath = Some(take_val(&mut i)?);
-            } else if key == "args" || (!key.is_empty() && "argumentlist".starts_with(&key)) {
-                arglist.push(take_val(&mut i)?);
-                // An array value continues past each trailing comma.
-                while arglist.last().is_some_and(|v| v.ends_with(',')) && i + 1 < args.len() {
-                    i += 1;
-                    arglist.push(args[i].clone());
-                }
-            } else if matches!(key.as_str(), "verb" | "wd" | "ws")
-                || [
-                    "workingdirectory",
-                    "windowstyle",
-                    "redirectstandarderror",
-                    "redirectstandardinput",
-                    "redirectstandardoutput",
-                    "environment",
-                ]
-                .iter()
-                .any(|f| key.len() >= 3 && f.starts_with(&key))
-                || windows_hardline::is_ps_non_path_value_flag(&format!("-{key}"))
-            {
-                let _ = take_val(&mut i)?;
-            } else if matches!(key.as_str(), "vb" | "db")
-                || [
-                    "wait",
-                    "nonewwindow",
-                    "passthru",
-                    "useenvironment",
-                    "loaduserprofile",
-                    "whatif",
-                    "confirm",
-                    "verbose",
-                    "debug",
-                ]
-                .iter()
-                .any(|f| key.len() >= 2 && f.starts_with(&key))
-            {
-                // boolean switch
-            } else {
-                return Err(Failure::Invalid);
-            }
-        } else if filepath.is_none() {
-            filepath = Some(a.to_owned());
-        } else {
-            arglist.push(a.to_owned());
-        }
-        i += 1;
-    }
-    let mut parts = Vec::new();
-    if let Some(fp) = filepath {
-        parts.push(fp);
-    }
-    // The elements of an argument array are joined with spaces.
-    parts.extend(arglist.iter().map(|a| a.replace(',', " ")));
-    Ok(parts.join(" "))
-}
-
-/// Whether `start` is used as the PowerShell alias of `Start-Process` rather than the cmd
-/// builtin, which takes `/switches` and an optional title.
-pub(super) fn is_start_process_alias(args: &[String]) -> bool {
-    !args
-        .first()
-        .is_some_and(|a| a.starts_with('/') || a.is_empty())
-        && args.iter().any(|a| {
-            // Only the PowerShell alias takes an argument array.
-            (a.contains(',') && !a.contains("://"))
-                || a.strip_prefix(['-', '\u{2013}', '\u{2014}', '\u{2015}'])
-                    .is_some_and(|flag| {
-                        let key = flag.split(':').next().unwrap_or("").to_ascii_lowercase();
-                        key == "args"
-                            || (key.len() >= 2 && "argumentlist".starts_with(&key))
-                            || (key.len() >= 4 && "filepath".starts_with(&key))
-                    })
-        })
 }

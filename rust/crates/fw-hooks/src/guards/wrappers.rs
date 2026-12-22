@@ -8,7 +8,8 @@
 pub(super) use super::wrapper_options::is_wrapper;
 use super::wrapper_options::{is_architecture, is_lookup_only, wrapper_options};
 use super::{
-    command_context as context, directories, redirects, windows_hardline, Checked, Failure::Invalid,
+    command_context as context, directories, redirects, start_process, windows_hardline, Checked,
+    Failure::Invalid,
 };
 
 pub(super) fn is_shell_keyword(word: &str) -> bool {
@@ -368,7 +369,7 @@ pub(super) fn is_command_carrier(exe: &str, args: &[String]) -> bool {
         "runuser" => command_option(exe, args).is_some(),
         "flock" => flock_command(args).is_some(),
         "parallel" => true,
-        "start" => context::is_start_process_alias(args),
+        "start" => start_process::is_alias(args),
         _ => false,
     }
 }
@@ -617,7 +618,7 @@ pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
         return Ok(super::parallel::command(args));
     }
     if matches!(exe, "start-process" | "saps" | "start") {
-        return context::parse_start_process_command(redirects::plain(args));
+        return start_process::command(exe, args);
     }
     if matches!(exe, "trap" | "script" | "su" | "runuser" | "forfiles") {
         return Ok(match exe {

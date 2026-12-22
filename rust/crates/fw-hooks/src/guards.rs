@@ -35,6 +35,16 @@ mod command_policy;
 #[cfg(test)]
 mod command_regressions;
 #[cfg(test)]
+mod command_regressions_r10;
+#[cfg(test)]
+mod command_regressions_r11;
+#[cfg(test)]
+mod command_regressions_r12;
+#[cfg(test)]
+mod command_regressions_r13;
+#[cfg(test)]
+mod command_regressions_r14;
+#[cfg(test)]
 mod command_regressions_r2;
 #[cfg(test)]
 mod command_regressions_r3;
@@ -50,14 +60,6 @@ mod command_regressions_r7;
 mod command_regressions_r8;
 #[cfg(test)]
 mod command_regressions_r9;
-#[cfg(test)]
-mod command_regressions_r10;
-#[cfg(test)]
-mod command_regressions_r11;
-#[cfg(test)]
-mod command_regressions_r12;
-#[cfg(test)]
-mod command_regressions_r13;
 mod commands;
 mod deobfuscate;
 mod desktop;
@@ -65,8 +67,10 @@ mod directories;
 mod fetch_download;
 mod fetch_exec;
 mod fetch_subst;
+mod file_removal;
 mod finding;
 mod git_branches;
+mod git_commands;
 mod hardline;
 mod heredoc;
 mod heredoc_commit;
@@ -82,6 +86,7 @@ mod ps_text;
 mod redirects;
 mod self_repo;
 mod shell;
+mod start_process;
 mod subst_state;
 mod tmux;
 mod unicode;
@@ -115,7 +120,13 @@ pub fn preview_builtin_command_with_shell(
     command: &str,
     powershell: bool,
 ) -> Option<BuiltinPreviewVerdict> {
-    shell::inspect(command, None, powershell).map(|finding| BuiltinPreviewVerdict {
+    let Some(finding) = unwinding(|| shell::inspect(command, None, powershell)) else {
+        return Some(BuiltinPreviewVerdict {
+            decision: "require_approval",
+            rule_id: "guard_error",
+        });
+    };
+    finding.map(|finding| BuiltinPreviewVerdict {
         decision: if finding.is_deny() {
             "block"
         } else {
@@ -600,6 +611,11 @@ pub(crate) fn in_workspace(path: &str, cwd: &str) -> Checked<bool> {
     Ok(under_root(&target, &root))
 }
 
+/// `None` if the check panicked. A guard must not allow a call that it could not check.
+fn unwinding<T>(check: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).ok()
+}
+
 fn ask(module: &str) -> String {
     envelope(module, "ask", "guard_error", ERROR)
 }
@@ -831,7 +847,20 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
     let Some(event) = crate::event::normalize(event) else {
         return input_error((wire, false));
     };
-    let warning = match overlay.evaluate(&event) {
+    let checked = unwinding(|| {
+        (
+            overlay.evaluate(&event),
+            evaluate(&cli.module, &cfg, &event),
+        )
+    });
+    let Some((custom, verdict)) = checked else {
+        return wire.line(if advisory_only {
+            ALLOW.to_owned()
+        } else {
+            ask(&cli.module)
+        });
+    };
+    let warning = match custom {
         Ok(desktop::Verdict::Block(id)) => return wire.line(envelope(&cli.module, "deny", id, "")),
         Ok(desktop::Verdict::Warn(id)) => {
             Some(format!("Guard warning: {id}"))
@@ -839,7 +868,7 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
         Ok(desktop::Verdict::Allow) => None,
         Err(_) => return wire.line(ask(&cli.module)),
     };
-    let output = match evaluate(&cli.module, &cfg, &event) {
+    let output = match verdict {
         Err(_) if scanner => not_scanned("the hook input is not a valid tool call"),
         Err(_) if advisory_only || event["hook_event_name"] == "UserPromptSubmit" => {
             ALLOW.to_owned()

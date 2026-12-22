@@ -233,13 +233,9 @@ fn words_that_are_no_target_are_not_written() {
         false,
     );
     coded(
-        "shell-syntax",
-        &["rsync --log-file=.collab/ref/grants.md .collab/ref/"],
-        false,
-    );
-    coded(
         "self_repo_guard",
         &[
+            "rsync --log-file=.collab/ref/grants.md .collab/ref/",
             "rename 's/collab/x/' .collab",
             "rename 's/a/b/' .collab/ref/grants.md",
             "rsync -a other/ .collab/ref/",

@@ -1,7 +1,7 @@
 //! Inspect literal command text without opening a repository or executing a shell.
 #![forbid(unsafe_code)]
 use super::{
-    deobfuscate, envelope, git_branches, lex_words, ps_parens, ps_text,
+    deobfuscate, envelope, git_branches, git_commands, lex_words, ps_parens, ps_text,
     redirects::{self, plain},
     shell::Finding,
     unicode,
@@ -178,6 +178,15 @@ impl Guard<'_> {
                     .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(name)))
             })
         };
+        // Commands such as those of `git submodule foreach` start on the current branch.
+        for command in git_commands::carried(plain(args)) {
+            let current = self.current.clone();
+            let rule = self.inspect(&command, depth + 1, false);
+            self.current = current;
+            if let Some(rule) = rule? {
+                return Ok(Some(rule));
+            }
+        }
         let found = git_branches::check_git_invocation(
             plain(args),
             &protected,
