@@ -73,7 +73,7 @@ pub(super) fn valid_provider_name(provider: &str) -> bool {
 
 pub(super) fn model_effort(model: Option<&str>, effort: &str) -> bool {
     if model.is_some_and(fw_core::direct_cli_runner::is_helium) {
-        return matches!(effort, "low" | "medium" | "high" | "xhigh");
+        return matches!(effort, "auto" | "low" | "medium" | "high" | "xhigh");
     }
     let normalized = model.map(|m| m.trim().to_ascii_lowercase());
     valid_effort(effort)
@@ -129,6 +129,14 @@ pub(crate) fn infer_provider_from_model(model: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::model_effort;
+
+    #[test]
+    fn helium_auto_defers_effort_but_max_is_invalid() {
+        for model in ["gemini-helium", "google/gemini-helium", "gemini-helium:high"] {
+            assert!(model_effort(Some(model), "auto"));
+            assert!(!model_effort(Some(model), "max"));
+        }
+    }
 
     #[test]
     fn model_effort_matches_catalog_per_model_tiers() {

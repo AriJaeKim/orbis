@@ -703,6 +703,12 @@ fn ml_isolation_auto_saved_route_task_rule_and_fallback_preserve_gemini_helium()
     let call = exec.recorded.lock().unwrap().pop().unwrap();
     assert_eq!((call.provider.as_str(), call.model.as_deref()), ("antigravity", Some("gemini-helium")));
 
+    let invalid = json!({"provider":"auto", "ad_hoc":false, "effort":"max", "prompt":"Review Qwen embeddings"});
+    let resp = route_with_web_host(&http_post("/v1/prompt", &serde_json::to_vec(&invalid).unwrap(), ""), &snap, &cfg, None, fixed_now());
+    assert_eq!(resp.status, 400, "{}", parse_json_body(&resp));
+    assert_eq!(parse_json_body(&resp)["error"]["code"], "invalid_effort");
+    assert!(exec.recorded.lock().unwrap().is_empty());
+
     // 4. Auto fallback preserves task-rule gemini-helium when codex fails on ML context.
     let fb_exec = SequencedFallbackExecutor {
         outcomes: Mutex::new(BTreeMap::from([

@@ -444,14 +444,14 @@ fn ml_isolation_explicit_ad_hoc_agy_claude_model_honors_toggle_and_retrieval() {
             assert_eq!(r.status, 400, "{}", parse_json_body(&r));
             assert!(exec.recorded.lock().unwrap().is_empty());
         }
-        for e in ["low", "medium", "high", "xhigh"] {
+        for e in ["auto", "low", "medium", "high", "xhigh"] {
             let response = send(e);
             if via == Some(false) {
                 assert_eq!(response.status, 200, "{}", parse_json_body(&response));
             } else {
                 assert_eq!(wait_for_result(response).status, AdHocStatus::Completed);
             }
-            assert_eq!(exec.recorded.lock().unwrap().pop().unwrap().effort.as_deref(), Some(e));
+            assert_eq!(exec.recorded.lock().unwrap().pop().unwrap().effort.as_deref(), (e != "auto").then_some(e));
         }
     }
     }

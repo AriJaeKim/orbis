@@ -444,6 +444,12 @@ pub(super) fn select_provider(
         return Err(error(403, "runtime_mode_ceiling"));
     }
 
+    // Auto routing may select Helium after the initial request validation.
+    if resolved_model.as_deref().is_some_and(fw_core::direct_cli_runner::is_helium)
+        && effort.as_deref().is_some_and(|e| !matches!(e, "low" | "medium" | "high" | "xhigh"))
+    {
+        return Err(error(400, "invalid_effort"));
+    }
     let effort = match resolved_model.as_deref() {
         Some(model) if fw_core::direct_cli_runner::is_carbon(model) =>
             fw_core::direct_cli_runner::agy_effort(model, effort.as_deref()).map(str::to_owned),
