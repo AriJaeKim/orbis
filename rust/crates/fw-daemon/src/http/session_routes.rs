@@ -7,6 +7,8 @@ mod child_links;
 use child_links::{ThreadEntry, ThreadPage, child_links};
 
 #[cfg(test)]
+mod context_policy_tests;
+#[cfg(test)]
 mod delegate_tests;
 
 mod thread_summary;

@@ -384,12 +384,15 @@ pub fn compact_context(
     {
         return None;
     }
-    let trigger_tokens = policy.auto_compact_threshold_tokens.or_else(|| {
-        let window = policy.effective_window_tokens(input.model_max_tokens?)?;
-        let tokens = (u128::from(window) * u128::from(policy.auto_compact_threshold_pct))
-            .div_ceil(PERCENT_SCALE);
-        Some(tokens as u64)
-    })?;
+    let model_max = input.model_max_tokens.unwrap_or_default();
+    let trigger_tokens = policy
+        .token_thresholds_within(model_max)
+        .auto_compact_threshold_tokens
+        .or_else(|| {
+            policy
+                .effective_window_tokens(model_max)
+                .map(|window| policy.compact_pct_tokens(window))
+        })?;
     if used_tokens < trigger_tokens {
         return None;
     }

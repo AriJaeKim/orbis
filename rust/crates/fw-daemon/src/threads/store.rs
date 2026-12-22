@@ -7,7 +7,7 @@ use super::{
         MAIN_ORCHESTRATOR_PROVIDER, MAX_MESSAGE_CONTENT_BYTES, MAX_THREAD_LOG_BYTES, NewThread,
         PROJECT_FEED_MODEL, PROJECT_FEED_ROLE, SESSIONS_DIR, STORE_SCHEMA_VERSION, StoreError,
         StoredContextPolicy, THREADS_DIR, ThreadCeiling, ThreadMessage,
-        ThreadPreferences, ThreadRecord, is_main_console_id,
+        ThreadPreferences, ThreadRecord,
     },
     validation::{
         canonical_project_thread_id, generate_id, parse_strict_record, validate_id,
@@ -37,14 +37,11 @@ pub struct ThreadStore {
     pub(super) delegates_dir: PathBuf,
     pub(super) permission_ceilings_dir: PathBuf,
     pub(super) max_thread_log_bytes: u64,
-    #[cfg(test)]
-    pub(super) fail_metadata_write: bool,
-    #[cfg(test)]
-    pub(super) fail_profile_write: bool,
-    #[cfg(test)]
-    pub(crate) fail_preferences_write: bool,
-    #[cfg(test)]
-    pub(crate) fail_ceiling: (bool, bool),
+    #[cfg(test)] pub(super) fail_metadata_write: bool,
+    #[cfg(test)] pub(super) fail_profile_write: bool,
+    #[cfg(test)] pub(crate) fail_bookmark_write: bool,
+    #[cfg(test)] pub(crate) fail_preferences_write: bool,
+    #[cfg(test)] pub(crate) fail_ceiling: (bool, bool),
     pub(super) clear_events_dir: PathBuf,
     /// Legacy location, read only to import files left by older binaries.
     pub(super) restart_runs_dir: PathBuf,
@@ -82,14 +79,11 @@ impl ThreadStore {
             delegates_dir,
             permission_ceilings_dir,
             max_thread_log_bytes: MAX_THREAD_LOG_BYTES,
-            #[cfg(test)]
-            fail_metadata_write: false,
-            #[cfg(test)]
-            fail_profile_write: false,
-            #[cfg(test)]
-            fail_preferences_write: false,
-            #[cfg(test)]
-            fail_ceiling: (false, false),
+            #[cfg(test)] fail_metadata_write: false,
+            #[cfg(test)] fail_profile_write: false,
+            #[cfg(test)] fail_bookmark_write: false,
+            #[cfg(test)] fail_preferences_write: false,
+            #[cfg(test)] fail_ceiling: (false, false),
             clear_events_dir,
             restart_runs_dir: sessions.join("restart-runs"),
             lineage: Default::default(),
@@ -139,23 +133,19 @@ impl ThreadStore {
         Ok(record)
     }
 
-    /// Reject removal (delete/archive) of the permanent Main Console thread.
-    pub fn ensure_removable(id: &str) -> Result<(), StoreError> {
-        if is_main_console_id(id) {
-            return Err(StoreError::InvalidInput(
-                "the Main Console thread is permanent and cannot be deleted or archived".into(),
-            ));
-        }
-        Ok(())
-    }
-
     const MAX_CONTEXT_POLICY_BYTES: usize = 16_384;
 
     pub fn context_policy(&self) -> Result<ContextPolicy, StoreError> {
+        self.saved_context_policy().map(|(policy, _)| policy)
+    }
+
+    /// The effective global policy, and whether the saved one predates v3 or does not exist.
+    /// Thread overrides saved before v3 are only upgraded while that is the case.
+    pub(super) fn saved_context_policy(&self) -> Result<(ContextPolicy, bool), StoreError> {
         let bytes = match read(&self.context_policy_path, Self::MAX_CONTEXT_POLICY_BYTES) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok(ContextPolicy::default());
+                return Ok((ContextPolicy::default(), true));
             }
             Err(err) if err.kind() == io::ErrorKind::InvalidData => {
                 return Err(StoreError::Corrupt(err.to_string()));
@@ -170,26 +160,43 @@ impl ThreadStore {
                 stored.schema_version
             )));
         }
-        stored
-            .context_policy
+        let legacy = stored.context_policy.is_legacy_schema();
+        let policy = if legacy {
+            let (migrated, _) = stored.context_policy.migrate_legacy();
+            migrated
+        } else {
+            stored.context_policy
+        };
+        policy
             .validate_persisted()
             .map_err(|err| StoreError::Corrupt(err.into()))?;
-        Ok(stored.context_policy)
+        Ok((policy, legacy))
     }
 
     pub fn set_context_policy(&self, policy: ContextPolicy) -> Result<ContextPolicy, StoreError> {
-        policy
-            .validate()
-            .map_err(|err| StoreError::InvalidInput(err.into()))?;
-        let envelope = StoredContextPolicy {
-            schema_version: STORE_SCHEMA_VERSION,
-            context_policy: policy,
-        };
+        let (host_home, explicit_home) = crate::context_policy::resolve_policy_write_host_home();
+        self.set_context_policy_checked(policy, host_home.as_deref(), explicit_home)
+    }
+
+    pub fn set_context_policy_checked(
+        &self,
+        mut policy: ContextPolicy,
+        host_home: Option<&Path>,
+        explicit_home: bool,
+    ) -> Result<ContextPolicy, StoreError> {
+        crate::context_policy::validate_policy_write(&policy, Some(self.state_dir()), host_home, explicit_home, Utc::now())
+            .map_err(StoreError::InvalidInput)?;
+        policy.schema_version = crate::context_policy::POLICY_SCHEMA;
+        let envelope = StoredContextPolicy { schema_version: STORE_SCHEMA_VERSION, context_policy: policy };
         let bytes = serde_json::to_vec(&envelope).map_err(io::Error::other)?;
         if bytes.len() > Self::MAX_CONTEXT_POLICY_BYTES {
-            return Err(StoreError::InvalidInput(
-                "context policy exceeds maximum serialized size".into(),
-            ));
+            return Err(StoreError::InvalidInput("context policy exceeds maximum serialized size".into()));
+        }
+        let _guard = self.thread_lock()?;
+        // From here on, thread overrides are read exactly as saved. Upgrade the old ones first, so
+        // a failure leaves the previous policy in place and the upgrade runs again next time.
+        if self.saved_context_policy().map_or(true, |(_, legacy)| legacy) {
+            self.persist_legacy_override_migrations(&envelope.context_policy)?;
         }
         atomic(&self.context_policy_path, &bytes, None)?;
         Ok(envelope.context_policy)

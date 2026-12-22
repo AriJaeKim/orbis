@@ -69,6 +69,8 @@ pub(crate) enum Pending {
         defer_restore: bool,
         rearm: bool,
         compact: Option<crate::threads::profile::Projection>,
+        snapshot_alert: Option<String>,
+        compact_snapshot: Option<Box<crate::threads::profile::CompactSnapshotRequest>>,
         at: DateTime<Utc>,
     },
 }
@@ -133,9 +135,11 @@ impl Pending {
                 defer_restore,
                 rearm,
                 compact,
+                snapshot_alert,
+                compact_snapshot,
                 at,
             } => store
-                .commit_projection(
+                .commit_projection_with_alert(
                     &id,
                     revision,
                     &global,
@@ -145,6 +149,8 @@ impl Pending {
                     defer_restore,
                     rearm,
                     user,
+                    snapshot_alert,
+                    compact_snapshot.map(|req| *req),
                     at,
                 )
                 .map(|_| None)
@@ -171,11 +177,17 @@ pub(super) fn load(
 
 pub(super) struct Decision {
     pub action: ContextAction,
-    pub trigger: u64,
+    pub compact_trigger: u64,
     pub rearm: bool,
-    pub hard: u64,
+    pub clear_limit: u64,
+    pub require_bookmark_verified: bool,
+    pub backstop_snapshot_alert: bool,
 }
 
+/// `compact_enabled` is the thread's saved switch. A small selected window turns compaction
+/// off in `policy` because clearing owns it, but a blocked clear still needs the backstop.
+/// `has_reply` is whether a saved reply exists, even an interrupted one. `handoff_tokens` sizes
+/// the handoff a clear would restore, or `None` if none can be planned.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decide(
     input: &PromptBody,
@@ -188,7 +200,10 @@ pub(super) fn decide(
     mid_tool_chain: bool,
     store: &ThreadStore,
     thread: &ThreadRecord,
+    has_reply: bool,
     bookmark_available: bool,
+    compact_enabled: bool,
+    handoff_tokens: &dyn Fn() -> Option<u64>,
 ) -> Result<Decision, Response> {
     let runtime = &profile.runtime;
     let window = policy.effective_window_tokens(capacity).unwrap_or(capacity);
@@ -230,6 +245,10 @@ pub(super) fn decide(
         {
             return Err(error(409, "context_ceiling_blocked"));
         }
+        let backstop_snapshot_alert = result
+            .reason_codes
+            .iter()
+            .any(|s| s == "snapshot_failed_backstop_alert");
         let action = match result.decision {
             ThreadLifecycleDecision::ClearBookmarkRestore => ContextAction::ClearWithHandoff,
             ThreadLifecycleDecision::Compact => ContextAction::Compact,
@@ -237,9 +256,11 @@ pub(super) fn decide(
         };
         return Ok(Decision {
             action,
-            trigger: result.ideal_trigger_tokens,
-            hard: result.hard_clear_tokens,
+            compact_trigger: result.ideal_trigger_tokens,
+            clear_limit: result.hard_clear_tokens,
             rearm: result.next_armed && !runtime.hysteresis_armed,
+            require_bookmark_verified: result.require_bookmark_verified,
+            backstop_snapshot_alert,
         });
     }
 
@@ -248,41 +269,67 @@ pub(super) fn decide(
     if mid_tool_chain {
         return Ok(Decision {
             action: ContextAction::None,
-            trigger: 0,
-            hard: window,
+            compact_trigger: 0,
+            clear_limit: window,
             rearm: false,
+            require_bookmark_verified: false,
+            backstop_snapshot_alert: false,
         });
     }
-    let mut fallback = policy.clone();
-    fallback.auto_clear_enabled &= policy.auto_bookmark_enabled
+    let limits = policy.token_thresholds_within(capacity);
+    let compact_trigger = limits
+        .auto_compact_threshold_tokens
+        .unwrap_or_else(|| policy.compact_pct_tokens(window));
+    let clear_limit = limits.auto_clear_threshold_tokens.unwrap_or_else(|| {
+        policy.auto_clear_threshold_pct.map_or(window, |pct| {
+            (u128::from(window) * u128::from(pct) / 100) as u64
+        })
+    });
+    let evaluate = |policy: &ContextPolicy| {
+        let mut latch = CompactionHysteresis::from_runtime(runtime.hysteresis_armed);
+        let action = evaluate_context_action_for_tokens(
+            policy,
+            used,
+            capacity,
+            idle,
+            input.task_handoff_complete,
+            &mut latch,
+        );
+        (action, latch)
+    };
+    let can_clear = policy.auto_clear_enabled
+        && policy.auto_bookmark_enabled
         && policy.auto_restore_enabled
         && !matches!(policy.auto_clear_trigger, AutoClearTrigger::ManualOnly);
-    let mut latch = CompactionHysteresis::from_runtime(runtime.hysteresis_armed);
-    let action = evaluate_context_action_for_tokens(
-        &fallback,
-        used,
-        capacity,
-        idle,
-        input.task_handoff_complete,
-        &mut latch,
-    );
-    if action == ContextAction::ClearWithHandoff
-        && store.clear_blockers(thread, profile) != (false, false)
-    {
-        return Ok(Decision {
-            action: ContextAction::None,
-            trigger: 0,
-            hard: window,
-            rearm: false,
-        });
+    let compact_only = ContextPolicy {
+        auto_clear_enabled: false,
+        auto_compact_enabled: compact_enabled,
+        ..policy.clone()
+    };
+    let (mut action, mut latch) = evaluate(if can_clear { policy } else { &compact_only });
+    // A blocked clear waits, but must not remove the backstop that keeps the thread usable.
+    // The reviewed path above already budgets more than the largest planned handoff.
+    if action == ContextAction::ClearWithHandoff {
+        let handoff_blocked = match handoff_tokens() {
+            Some(tokens) => prefix_tokens + tokens >= clear_limit,
+            // An interrupted reply cannot be handed off, so wait for a complete one. A thread
+            // with no reply is reported to the caller until the backstop can take over.
+            None => has_reply || (compact_enabled && used >= compact_trigger),
+        };
+        if handoff_blocked || store.clear_blockers(thread, profile) != (false, false) {
+            (action, latch) = evaluate(&compact_only);
+        }
     }
-    let trigger = policy.auto_compact_threshold_tokens.unwrap_or_else(|| {
-        (u128::from(window) * u128::from(policy.auto_compact_threshold_pct)).div_ceil(100) as u64
-    });
     Ok(Decision {
         action,
-        trigger,
-        hard: policy.auto_clear_threshold_tokens.unwrap_or(window),
+        compact_trigger,
+        clear_limit,
         rearm: latch.is_armed() && !runtime.hysteresis_armed,
+        require_bookmark_verified: action == ContextAction::Compact
+            && policy.auto_bookmark_enabled
+            && bookmark_available,
+        backstop_snapshot_alert: action == ContextAction::Compact
+            && policy.auto_bookmark_enabled
+            && !bookmark_available,
     })
 }

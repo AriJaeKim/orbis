@@ -2628,7 +2628,7 @@ mod tests {
         );
 
         let mut policy = json!({
-            "schema_version": 2, "auto_bookmark_enabled": true, "auto_restore_enabled": true,
+            "schema_version": 3, "auto_bookmark_enabled": true, "auto_restore_enabled": true,
             "auto_compact_enabled": true,
             "auto_compact_threshold_pct": 92,
             "auto_clear_enabled": true,
@@ -2700,23 +2700,23 @@ mod tests {
         };
 
         let valid = json!({
-            "schema_version": 2, "auto_bookmark_enabled": true, "auto_restore_enabled": true,
+            "schema_version": 3, "auto_bookmark_enabled": true, "auto_restore_enabled": true,
             "auto_compact_enabled": true,
-            "auto_compact_threshold_pct": 80,
+            "auto_compact_threshold_pct": 85,
             "auto_clear_enabled": true,
             "auto_clear_trigger": "manual_only",
             "context_window_k_tokens": null,
-            "auto_compact_threshold_tokens": 80000,
-            "auto_clear_threshold_tokens": 120000,
-            "auto_clear_threshold_pct": 92,
+            "auto_compact_threshold_tokens": 160000,
+            "auto_clear_threshold_tokens": 100000,
+            "auto_clear_threshold_pct": 60,
             "auto_select_window": true,
             "threshold_overrides": [
                 {
-                    "model": "claude-opus-4-6",
+                    "model": "claude-opus-5-6",
                     "task": "deep_research",
                     "effort": "high",
-                    "auto_compact_threshold_tokens": 120000,
-                    "auto_clear_threshold_tokens": 170000
+                    "auto_compact_threshold_tokens": 175000,
+                    "auto_clear_threshold_tokens": 120000
                 }
             ]
         });
@@ -2726,11 +2726,11 @@ mod tests {
 
         // Fail-closed 400 when Auto-Clear <= Auto-Compact (global or per-override).
         let mut inverted_global = valid.clone();
-        inverted_global["auto_clear_threshold_tokens"] = json!(80000);
+        inverted_global["auto_clear_threshold_tokens"] = json!(150000);
         assert_eq!(send_session(Some(&svc), &put(&inverted_global)).status, 400);
 
         let mut inverted_override = valid.clone();
-        inverted_override["threshold_overrides"][0]["auto_clear_threshold_tokens"] = json!(100000);
+        inverted_override["threshold_overrides"][0]["auto_clear_threshold_tokens"] = json!(155000);
         assert_eq!(
             send_session(Some(&svc), &put(&inverted_override)).status,
             400
@@ -2738,8 +2738,8 @@ mod tests {
 
         let mut empty_selector = valid.clone();
         empty_selector["threshold_overrides"] = json!([{
-            "auto_compact_threshold_tokens": 60000,
-            "auto_clear_threshold_tokens": 90000
+            "auto_compact_threshold_tokens": 160000,
+            "auto_clear_threshold_tokens": 100000
         }]);
         assert_eq!(send_session(Some(&svc), &put(&empty_selector)).status, 400);
 

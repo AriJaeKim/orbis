@@ -16,7 +16,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 62 |
 | Desktop views | 8 |
 | Desktop panels | 33 |
-| Test suites (files) | 468 |
+| Test suites (files) | 469 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -230,6 +230,8 @@ In **Project Memory**, search, create, edit, pin or delete entries and attach ev
 
 **Context packets and routine memory (Live & Wired).** Authenticated browser prompts can save explicit formatting preferences. Project memory search includes archived task preferences. Supplemental limits are 22 KiB for orchestration, 16 KiB for delegates and 8 KiB for local text workers. Peer dispatch excludes local grounding.
 
+**Context precedence & doctor validation** · Live & Wired. Orbis enforces clear-before-compact precedence (`clear + 40,000 <= compact`) across [context_policy](../rust/crates/fw-daemon/src/context_policy/policy.rs) (Claude 120K/175K, Codex 100K/160K, Antigravity 150K/190K defaults, explicit validation errors without silent clamping, and deterministic v1/v2 legacy migration in [migration.rs](../rust/crates/fw-daemon/src/context_policy/migration.rs)), [verifier.rs](../rust/crates/fw-daemon/src/context_policy/verifier.rs) (deferring blocked clears below the compact backstop, requiring snapshot + SHA verification at clear and backstop compaction with emergency alert fallback, 3600s Claude cache TTL default, and `claude-opus-5-6`/`gpt-6.2-sol`/`gpt-6-luna` profiles), and the shared [context_precedence](../rust/crates/fw-core/src/context_precedence.rs) check wired into `fleet-watch doctor`, daemon startup diagnostics, and policy write validation.
+
 ## Governance, Safety & Review
 
 | Capability | API entry points |
@@ -261,7 +263,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Python | 75 | `tests/test_*.py` |
 | Web | 133 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
-| Rust integration | 54 | `rust/crates/*/tests/*.rs` |
+| Rust integration | 55 | `rust/crates/*/tests/*.rs` |
 | Desktop | 192 | `desktop/src/**/*.test.*` |
 | Mobile | 5 | `mobile/tests/*.test.*` |
 | Android Java | 7 | `android/*/test/**/*Test.java` |

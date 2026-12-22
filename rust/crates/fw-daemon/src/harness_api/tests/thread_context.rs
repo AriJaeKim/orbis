@@ -198,7 +198,7 @@ fn thread_context_excludes_other_threads_metadata_and_pre_clear_while_honoring_h
         auto_compact_enabled: true,
         threshold_overrides: serde_json::from_value(json!([{
             "task":"quick", "effort":"high", "model":DEFAULT_BONSAI_MODEL,
-            "auto_compact_threshold_tokens":4000,"auto_clear_threshold_tokens":8000
+            "auto_clear_threshold_tokens":8000,"auto_compact_threshold_tokens":48000
         }]))
         .unwrap(),
         ..Default::default()

@@ -828,6 +828,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "toml_edit",
  "windows-sys 0.61.2",
 ]
 

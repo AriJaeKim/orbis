@@ -1,6 +1,6 @@
 use super::{
     PROJECT_FEED_ROLE, StoreError, ThreadKey, ThreadPatch, ThreadRecord, ThreadStore,
-    project_assignment,
+    is_main_console_id, project_assignment,
     validation::{validate_model, validate_thread_provider_name, validate_title},
 };
 use crate::dispatch_eval::ml_isolation::marker;
@@ -222,4 +222,16 @@ fn denylist_overrides_registry_membership() {
             .validate_catalog_model("agy", model, |_| false)
             .is_err()
     );
+}
+
+impl ThreadStore {
+    /// Reject removal (delete/archive) of the permanent Main Console thread.
+    pub fn ensure_removable(id: &str) -> Result<(), StoreError> {
+        if is_main_console_id(id) {
+            return Err(StoreError::InvalidInput(
+                "the Main Console thread is permanent and cannot be deleted or archived".into(),
+            ));
+        }
+        Ok(())
+    }
 }

@@ -42,6 +42,8 @@ use crate::providers::{self, AuthMode};
 use crate::ready;
 use crate::redact;
 use crate::status::{self, MAX_SOURCE_BYTES};
+#[path = "doctor_context_precedence.rs"]
+mod context_precedence;
 
 pub const DOCTOR_SCHEMA: &str = "fleet-watch.doctor/1";
 pub const PLAN_SCHEMA: &str = "fleet-watch.setup-plan/1";
@@ -1196,6 +1198,7 @@ fn gather(inputs: &DoctorInputs, probe_writable: bool) -> (Vec<Check>, Facts, Op
     checks.push(check_providers(config.as_ref(), &mut facts));
     checks.push(check_daemon(root.as_deref(), inputs, &mut facts));
     checks.push(check_local_api(root.as_deref(), probe_writable));
+    checks.push(context_precedence::check_context_precedence(root.as_deref(), inputs));
     checks.extend(check_binaries(root.as_deref(), inputs, &mut facts));
     if probe_writable {
         checks.push(check_state_dir(root.as_deref()));

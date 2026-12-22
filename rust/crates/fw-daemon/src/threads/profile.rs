@@ -24,6 +24,11 @@ pub(crate) struct Projection {
     pub summarized: bool,
 }
 
+pub(crate) struct CompactSnapshotRequest {
+    pub require_verified: bool,
+    pub input: Option<super::bookmark::BookmarkInput>,
+}
+
 pub type ThreadRuntime = fw_contract::thread_profile::ThreadRuntime<DateTime<Utc>>;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -55,6 +60,14 @@ impl ThreadProfile {
             projection: None,
             projection_user: None,
         }
+    }
+
+    fn has_threshold_overrides(&self) -> bool {
+        let o = &self.overrides;
+        o.auto_compact_threshold_pct.is_some()
+            || o.auto_clear_threshold_pct.is_some()
+            || o.auto_compact_threshold_tokens.is_some()
+            || o.auto_clear_threshold_tokens.is_some()
     }
 
     pub fn reset_overrides(&mut self) {
@@ -137,13 +150,15 @@ pub fn effective_policy(
                 p.compact_rearm_pct = p.compact_rearm_pct.map(|n| n.min(pct.saturating_sub(1)));
             }
             if o.auto_clear_threshold_pct.is_none() {
-                p.auto_clear_threshold_pct = p.auto_clear_threshold_pct.filter(|&n| n > pct);
+                p.auto_clear_threshold_pct = p.auto_clear_threshold_pct.filter(|&n| n < pct);
             }
         }
         if let Some(tokens) = o.auto_compact_threshold_tokens
             && o.auto_clear_threshold_tokens.is_none()
         {
-            p.auto_clear_threshold_tokens = p.auto_clear_threshold_tokens.filter(|&n| n > tokens);
+            p.auto_clear_threshold_tokens = p.auto_clear_threshold_tokens.filter(|&n| {
+                n.saturating_add(crate::context_policy::MIN_CLEAR_COMPACT_HEADROOM_TOKENS) <= tokens
+            });
         }
     }
     EffectivePolicy {
@@ -235,10 +250,25 @@ impl ThreadStore {
         if !storage::regular_exists_no_follow(&path)? {
             return Ok(ThreadProfile::inherited(key));
         }
-        let bytes = storage::read(&path, MAX_PROFILE_BYTES)?;
+        let mut profile = Self::read_saved_profile(&path)?;
+        if profile.thread_key != key.as_str() {
+            return Err(StoreError::Corrupt("invalid thread profile envelope".into()));
+        }
+        if profile.has_threshold_overrides() {
+            let (global, legacy) = self
+                .saved_context_policy()
+                .unwrap_or_else(|_| (ContextPolicy::default(), true));
+            if legacy {
+                crate::context_policy::migrate_legacy_overrides(&mut profile.overrides, &global);
+            }
+        }
+        Ok(profile)
+    }
+
+    fn read_saved_profile(path: &Path) -> Result<ThreadProfile, StoreError> {
+        let bytes = storage::read(path, MAX_PROFILE_BYTES)?;
         let profile: ThreadProfile = parse_strict_record(&bytes, MAX_PROFILE_BYTES)?;
-        if profile.thread_key != key.as_str()
-            || profile.schema_version != SCHEMA_VERSION
+        if profile.schema_version != SCHEMA_VERSION
             || profile.revision == 0
             || profile.updated_at.is_none()
         {
@@ -250,6 +280,47 @@ impl ThreadStore {
             .validate()
             .map_err(|e| StoreError::Corrupt(e.to_string()))?;
         Ok(profile)
+    }
+
+    /// Upgrade every saved thread override against the first v3 global policy. Call with the
+    /// thread lock held. Unreadable profiles are left as they are and keep failing closed.
+    pub(super) fn persist_legacy_override_migrations(
+        &self,
+        global: &ContextPolicy,
+    ) -> Result<(), StoreError> {
+        let dir = self.state_dir().join(SESSIONS_DIR).join("profiles");
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        storage::verify_dir_no_reparse(&dir)?;
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let Ok(mut profile) = Self::read_saved_profile(&path) else {
+                continue;
+            };
+            if !ThreadKey::parse(&profile.thread_key)
+                .is_ok_and(|key| self.profile_path(&key) == path)
+                || !crate::context_policy::migrate_legacy_overrides(&mut profile.overrides, global)
+            {
+                continue;
+            }
+            // Keep `updated_at`: it dates the observed token count, which has not changed.
+            profile.revision = profile
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| StoreError::Corrupt("profile revision exhausted".into()))?;
+            let bytes = serde_json::to_vec(&profile).map_err(io::Error::other)?;
+            if bytes.len() > MAX_PROFILE_BYTES {
+                return Err(invalid("profile too large"));
+            }
+            storage::atomic_private(&path, &bytes)?;
+        }
+        Ok(())
     }
 
     fn edit_profile(
@@ -326,6 +397,7 @@ impl ThreadStore {
     }
 
     /// Commit a projection only against the same policy, generation and transcript.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_projection(
         &self,
@@ -338,6 +410,38 @@ impl ThreadStore {
         defer_restore: bool,
         rearm: bool,
         user_turn: Option<super::ThreadMessage>,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.commit_projection_with_alert(
+            id,
+            revision,
+            global,
+            tail,
+            compact,
+            restore_sha,
+            defer_restore,
+            rearm,
+            user_turn,
+            None,
+            None,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_projection_with_alert(
+        &self,
+        id: &str,
+        revision: u64,
+        global: &ContextPolicy,
+        tail: Option<&str>,
+        compact: Option<Projection>,
+        restore_sha: Option<String>,
+        defer_restore: bool,
+        rearm: bool,
+        user_turn: Option<super::ThreadMessage>,
+        mut snapshot_alert: Option<String>,
+        compact_snapshot: Option<CompactSnapshotRequest>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let key = ThreadKey::parse(id)?;
@@ -364,9 +468,70 @@ impl ThreadStore {
         let commit_sha = restore_sha.filter(|_| !defer_restore);
         // A native restore-only preflight validates the snapshot and pending
         // digest without advancing the profile revision before transport succeeds.
-        if user_turn.is_none() && compact.is_none() && !rearm && commit_sha.is_none() {
+        if user_turn.is_none()
+            && compact.is_none()
+            && snapshot_alert.is_none()
+            && !rearm
+            && commit_sha.is_none()
+        {
             return Ok(());
         }
+        let mut staged_bookmark = None;
+        let mut reused_snapshot: Option<(DateTime<Utc>, String)> = None;
+        if compact.is_some()
+            && let Some(req) = compact_snapshot
+            && req.require_verified
+        {
+            reused_snapshot = profile.runtime.last_bookmark.and_then(|bm_at| {
+                let sha = profile.runtime.last_bookmark_sha.as_deref()?;
+                let age = now.signed_duration_since(bm_at).num_seconds();
+                if !(0..=fw_core::context_precedence::SNAPSHOT_AND_RECEIPT_WINDOW_SECS)
+                    .contains(&age)
+                {
+                    return None;
+                }
+                let on_disk = self.load_bookmark_locked(&key).ok().flatten()?;
+                (on_disk.bookmark.content_sha256 == sha).then(|| (bm_at, sha.to_owned()))
+            });
+            if reused_snapshot.is_none() {
+                // A saved or clear-produced bookmark outranks a generated snapshot, which
+                // never replaces it. Its read-back at this time is the compaction receipt.
+                reused_snapshot = self
+                    .load_bookmark_locked(&key)
+                    .ok()
+                    .flatten()
+                    .filter(|v| v.bookmark.source != super::bookmark::BookmarkSource::AutoCompact)
+                    .map(|v| (now, v.bookmark.content_sha256));
+            }
+            if reused_snapshot.is_none() {
+                match req.input {
+                    Some(bm_input) => match self.stage_bookmark(
+                        &key,
+                        bm_input,
+                        now,
+                        true,
+                        super::bookmark::default_bookmark_writer,
+                    ) {
+                        Ok(tx) => staged_bookmark = Some(tx),
+                        Err(err) => {
+                            eprintln!(
+                                "warning: compacting thread {id} at backstop after snapshot verification failed ({err}); falling back with snapshot_failed_backstop_alert"
+                            );
+                            snapshot_alert = Some("snapshot_failed_backstop_alert".to_owned());
+                        }
+                    },
+                    None => {
+                        eprintln!(
+                            "warning: compacting thread {id} at backstop without snapshot source; falling back with snapshot_failed_backstop_alert"
+                        );
+                        snapshot_alert = Some("snapshot_failed_backstop_alert".to_owned());
+                    }
+                }
+            }
+        }
+        let staged_receipt = staged_bookmark
+            .as_ref()
+            .map(|tx| (tx.verified.bookmark.content_sha256.clone(), tx.warning.clone()));
         let user_id = user_turn.as_ref().map(|user| user.id.clone());
         let publish = || {
             self.edit_profile_locked(&key, now, |p| {
@@ -385,15 +550,41 @@ impl ThreadStore {
                     p.projection = Some(projection);
                     p.runtime.last_compact = Some(now);
                     p.runtime.prior_compactions = p.runtime.prior_compactions.saturating_add(1);
+                    if let Some((sha, warning)) = staged_receipt {
+                        p.runtime.last_bookmark = Some(now);
+                        p.runtime.last_bookmark_sha = Some(sha.clone());
+                        p.runtime.last_compact_snapshot = Some(now);
+                        p.runtime.last_compact_snapshot_sha = Some(sha);
+                        p.runtime.last_bookmark_warning = warning;
+                    } else if let Some((bm_at, bm_sha)) = reused_snapshot {
+                        p.runtime.last_compact_snapshot = Some(bm_at);
+                        p.runtime.last_compact_snapshot_sha = Some(bm_sha);
+                        if snapshot_alert.is_none() {
+                            p.runtime.last_bookmark_warning = None;
+                        }
+                    } else {
+                        p.runtime.last_compact_snapshot = None;
+                        p.runtime.last_compact_snapshot_sha = None;
+                    }
+                }
+                if let Some(alert) = snapshot_alert {
+                    p.runtime.last_bookmark_warning = Some(alert);
                 }
                 Ok(())
             })
             .map(|_| ())
         };
-        if let Some(user) = user_turn {
-            self.append_with_profile_locked(id, user, None, Some(publish))?;
+        let outcome = if let Some(user) = user_turn {
+            self.append_with_profile_locked(id, user, None, Some(publish))
+                .map(|_| ())
         } else {
-            publish()?;
+            publish()
+        };
+        if let Err(err) = outcome {
+            if let Some(tx) = staged_bookmark {
+                let _ = tx.rollback();
+            }
+            return Err(err);
         }
         Ok(())
     }
