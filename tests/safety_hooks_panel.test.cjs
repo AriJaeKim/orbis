@@ -173,6 +173,12 @@ test("script Run status reports processes left after cleanup and never hides an 
     /sc-1 failed: timed out; process exit could not be verified/);
   assert.match(await run({ success: false, timed_out: true, survivors: { status: "some", count: Number.NaN } }),
     /sc-1 failed: timed out; process exit could not be verified/);
+  assert.match(await run({ success: false, timed_out: true, survivors: { status: "some", count: 0 } }),
+    /sc-1 failed: timed out; process exit could not be verified/);
+  assert.match(await run({ success: false, timed_out: true, survivors: { status: "some", count: -1 } }),
+    /sc-1 failed: timed out; process exit could not be verified/);
+  assert.match(await run({ success: false, timed_out: true, survivors: { status: "some", count: 1.5 } }),
+    /sc-1 failed: timed out; process exit could not be verified/);
 
   runResponse = () => jsonRes(500, { error: { code: "script_execution_failed" } });
   await safetyHost.findAll(n => n.textContent === "Run")[0].dispatch("click");

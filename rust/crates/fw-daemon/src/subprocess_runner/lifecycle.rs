@@ -201,9 +201,6 @@ impl Drop for SubprocessAgentRunner {
             };
             while !ctrl.done {
                 let now = Instant::now();
-                if now >= deadline {
-                    break;
-                }
                 if !forced && now >= force_at {
                     forced = true;
                     drop(ctrl);
@@ -217,6 +214,9 @@ impl Drop for SubprocessAgentRunner {
                     };
                     ctrl = guard;
                     continue;
+                }
+                if now >= deadline {
+                    break;
                 }
                 let next_stop = if forced { deadline } else { force_at };
                 let remaining = next_stop.saturating_duration_since(now);

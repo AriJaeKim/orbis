@@ -66,7 +66,7 @@ pub(super) struct RetryEntry {
 }
 
 /// A CLI process failure worth one automatic retry (resource spike, not a bad prompt).
-pub(super) fn is_transient_cli_failure(reason: &str) -> bool {
+pub(crate) fn is_transient_cli_failure(reason: &str) -> bool {
     // The console adds an HTTP context before the same bounded CLI receipt as Direct.
     if let Some(start) = reason.find("cli_failed {") {
         return crate::web_host_routes::CliExit::parse(&reason[start..])
