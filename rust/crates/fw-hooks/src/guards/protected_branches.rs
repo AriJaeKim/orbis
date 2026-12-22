@@ -237,7 +237,7 @@ impl Guard<'_> {
                 }
             }
         }
-        let (bodies, finding) = super::pipelines::stdin_commands(text, ps);
+        let (bodies, finding) = super::pipelines::stdin_commands(text, ps, &None);
         match finding {
             Some(Finding::ParserBudgetExceeded) => pending.budget = true,
             // A shell runs input that could not be read.

@@ -11,9 +11,15 @@ const MAX_BYTES: usize = 64 * 1024;
 const MAX_FALLBACK_WORK: usize = 1 << 20;
 
 /// The word that `-I`, `-i`, or `--replace` of `xargs` or `parallel` puts in place of `{}`. BSD
-/// `xargs` also has `-J`. The last option counts, and in `xargs` a later number of lines or of more
-/// than one argument turns the replacement off.
+/// `xargs` also has `-J`. The last option counts.
 pub(super) fn replace_str<'a>(exe: &str, args: &'a [String]) -> Option<&'a str> {
+    replacement(exe, args).map(|(word, _)| word)
+}
+
+/// [`replace_str`], and whether some programs append the arguments instead. After `-I`, a number of
+/// lines or of more than one argument turns the replacement off in GNU `xargs`, but not in the ones
+/// of BSD, macOS, and BusyBox. Nothing turns `-J` off.
+pub(super) fn replacement<'a>(exe: &str, args: &'a [String]) -> Option<(&'a str, bool)> {
     let (flags, values) = wrapper_options(exe);
     let short = values.iter().filter_map(|v| v.strip_prefix('-'));
     // `-i`, `-e`, and `-l` take a value only from the same word.
@@ -22,6 +28,8 @@ pub(super) fn replace_str<'a>(exe: &str, args: &'a [String]) -> Option<&'a str> 
         exe == "xargs" && count.is_some_and(|n| n.trim().parse::<u64>().is_ok_and(|n| n != 1))
     };
     let mut found = None;
+    let mut appends = false;
+    let mut only_replaces = false;
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         if arg == "--" || !arg.starts_with('-') {
@@ -34,7 +42,7 @@ pub(super) fn replace_str<'a>(exe: &str, args: &'a [String]) -> Option<&'a str> 
                 .map_or((long, None), |(name, value)| (name, Some(value)));
             let next = args.get(i).map(String::as_str);
             if "replace".starts_with(name) {
-                found = Some(attached.unwrap_or(""));
+                (found, appends, only_replaces) = (Some(attached.unwrap_or("")), false, false);
             } else if !flags.contains(&arg.as_str()) && takes_next_word(exe, values, arg) {
                 i += 1;
             }
@@ -42,16 +50,19 @@ pub(super) fn replace_str<'a>(exe: &str, args: &'a [String]) -> Option<&'a str> 
             if (exe == "xargs" && names("max-lines"))
                 || (names("max-args") && several(attached.or(next)))
             {
-                found = None;
+                appends = true;
             }
             continue;
         }
         match short_value(arg, &takes_value) {
-            Some(('I' | 'J', "")) => {
-                found = args.get(i).map(String::as_str);
-                i += 1;
+            Some((option @ ('I' | 'J' | 'i'), value)) => {
+                (appends, only_replaces) = (false, option == 'J');
+                found = Some(value);
+                if value.is_empty() && option != 'i' {
+                    found = args.get(i).map(String::as_str);
+                    i += 1;
+                }
             }
-            Some(('I' | 'J' | 'i', value)) => found = Some(value),
             Some(('e', _)) | None => {}
             Some((option, value)) => {
                 let next = args.get(i).map(String::as_str);
@@ -60,12 +71,13 @@ pub(super) fn replace_str<'a>(exe: &str, args: &'a [String]) -> Option<&'a str> 
                 if (exe == "xargs" && matches!(option, 'l' | 'L'))
                     || (option == 'n' && several(count))
                 {
-                    found = None;
+                    appends = true;
                 }
             }
         }
     }
-    found.map(|value| if value.is_empty() { "{}" } else { value })
+    let word = found.map(|value| if value.is_empty() { "{}" } else { value });
+    word.map(|word| (word, appends && !only_replaces))
 }
 
 /// How many arguments one job takes: `-n`/`-N`, or all of them with `-X`/`-m`.

@@ -5,6 +5,7 @@
 use super::{
     brace_expand,
     command_policy::process_name,
+    directories::{Dir, Tracker},
     fetch_exec, hardline, printf, ps_text,
     redirects::{self, plain},
     self_repo,
@@ -192,11 +193,15 @@ fn xargs_commands(xargs_args: &[String], input: &str) -> Vec<String> {
     };
     let shell = fetch_exec::is_shell_sink(&normalize_exe(program));
     let mut out: Vec<String> = shell.then(|| input.to_owned()).into_iter().collect();
-    if let Some(repl) = super::parallel::replace_str("xargs", xargs_args) {
+    let replacement = super::parallel::replacement("xargs", xargs_args);
+    if let Some((repl, _)) = replacement {
         out.extend(replaced_words(tail, repl, input));
     }
     if !shell {
-        out.extend(expand_xargs_command(tail, xargs_args, input));
+        out.extend(replacement.and_then(|(repl, _)| expand_xargs_command(tail, Some(repl), input)));
+        if replacement.is_none_or(|(_, may_append)| may_append) {
+            out.extend(expand_xargs_command(tail, None, input));
+        }
     }
     out
 }
@@ -228,7 +233,7 @@ fn replaced_words(tail: &[String], repl: &str, input: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-fn expand_xargs_command(tail: &[String], xargs_args: &[String], body: &str) -> Option<String> {
+fn expand_xargs_command(tail: &[String], repl: Option<&str>, body: &str) -> Option<String> {
     let (prog, rest) = tail.split_first()?;
     // `xargs -0` splits its input at each NUL.
     let body = body.replace('\0', "\n");
@@ -236,7 +241,7 @@ fn expand_xargs_command(tail: &[String], xargs_args: &[String], body: &str) -> O
     if val.is_empty() {
         return None;
     }
-    if let Some(repl) = super::parallel::replace_str("xargs", xargs_args) {
+    if let Some(repl) = repl {
         // Each line is one value. The whole input comes first, in case there are too many.
         let mut out = String::new();
         for value in std::iter::once(val).chain(val.lines().filter(|_| val.contains('\n'))) {
@@ -280,18 +285,19 @@ fn produces_protected_root(exe: &str, program: &str, args: &[String], at_root: b
 
 // Only re-inspect literal producer arguments when a command consumes stdin.
 // Do not decode unknown pipelines or execute input to resolve them.
-pub(super) fn stdin_commands(text: &str, ps: bool) -> (Vec<String>, Option<Finding>) {
+// `dir` is the directory that the text starts in.
+pub(super) fn stdin_commands(text: &str, ps: bool, dir: &Dir) -> (Vec<String>, Option<Finding>) {
     let mut bodies: Vec<Rc<str>> = Vec::new();
     let text = if ps {
         ps_text::strip_block_comments(text)
     } else {
         text.into()
     };
-    let mut finding = scan_pipelines(&text, ps, &mut bodies);
+    let mut finding = scan_pipelines(&text, ps, dir, &mut bodies);
     if !finding.is_some_and(Finding::is_deny) && (ps || text.contains(['`', '^'])) {
         let win = super::command_context::windows_variant(&text);
         if win != text {
-            let win_finding = scan_pipelines(&win, true, &mut bodies);
+            let win_finding = scan_pipelines(&win, true, dir, &mut bodies);
             if win_finding.is_some_and(Finding::is_deny) {
                 finding = win_finding;
             }
@@ -307,7 +313,7 @@ pub(super) fn stdin_commands(text: &str, ps: bool) -> (Vec<String>, Option<Findi
     (out, finding)
 }
 
-fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Finding> {
+fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) -> Option<Finding> {
     let mut review = None;
     if !text.contains('|') && !text.contains("<(") {
         return None;
@@ -324,7 +330,7 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
     let mut data: Option<Rc<str>> = None;
     let mut objects = ObjectPipe::default();
     let mut group_depth = 0usize;
-    let mut dirs = super::directories::Tracker::default();
+    let mut dirs = Tracker::new(dir.clone());
     let whatif_real = super::whatif::whatif_preview_is_real(text, ps);
     // Open parentheses since a shell took `<(...)` as its script.
     let mut process_sink = None::<i64>;

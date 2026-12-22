@@ -157,13 +157,26 @@ pub(super) fn ps_target_operands(args: &[String]) -> Vec<&str> {
         .collect()
 }
 
-/// Whether a word is an array of paths, as in `'-a',b` or `'-a:b',c`. No parameter has a comma in
-/// its name, and the ones with a known name keep their value.
+/// Whether a word is an array of paths, as in `'-a',b` or `'-ea:x',c`. No parameter has a comma in
+/// its name, and only `-Exclude` and `-Include` take an array of names, which are not whole paths.
 pub(super) fn is_ps_array(word: &str) -> bool {
     let name = word.split(':').next().unwrap_or("");
+    let is_path = |item: &str| {
+        let item = item.trim().trim_matches(['\'', '"']);
+        item.starts_with(['/', '\\', '~', '$', '%'])
+            || item.as_bytes().get(1) == Some(&b':')
+            || matches!(item, "." | "*")
+            || item.split(['/', '\\']).any(|part| part == "..")
+            || item.starts_with("./")
+            || item.starts_with(".\\")
+    };
     name.contains(',')
         || ps_param_value(word).is_some_and(|(key, value)| {
-            value.contains(',') && !is_ps_path_param(&key) && !is_ps_non_path_value_flag(name)
+            let filters =
+                key.len() >= 3 && ["exclude", "include"].iter().any(|n| n.starts_with(&key));
+            value.contains(',')
+                && !is_ps_path_param(&key)
+                && (!filters || value.split(',').skip(1).any(is_path))
         })
 }
 
