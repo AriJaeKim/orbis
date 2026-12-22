@@ -192,11 +192,12 @@ class StoreRegistry(unittest.TestCase):
             ("model_registry_lock", "model_registry.lock", "LockOrLog", "model_registry"),
             ("custom_providers", "custom-providers.json", "CanonicalJson", "provider_ingest::store"),
             ("custom_providers_lock", "custom-providers.lock", "LockOrLog", "provider_ingest::store"),
-            ("model_registry_extensions", "model_registry_extensions.json", "CanonicalJson", "model_registry"),
-            ("custom_providers_extensions", "custom-providers-extensions.json", "CanonicalJson", "provider_ingest::store"),
+            ("model_registry_extensions", "model_registry_extensions.json", "CanonicalJson", "storage::model_sidecar"),
+            ("custom_providers_extensions", "custom-providers-extensions.json", "CanonicalJson", "storage::model_sidecar"),
         ):
             self.assertIn(entry, stores())
-            paths.remove(entry[1])
+            if entry[1] != "model_registry.lock":
+                paths.remove(entry[1])
         # The harness observes transient companions and a single built-in console.
         paths.remove("sessions/threads/*")
         paths.remove("sessions/permission-ceilings/*")
