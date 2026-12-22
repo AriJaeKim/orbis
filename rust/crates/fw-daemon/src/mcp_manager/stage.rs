@@ -420,12 +420,15 @@ pub(crate) fn validate_standalone_json_mcp(
     lookup: impl Fn(&str) -> Option<OsString>,
     effective_access: PermissionMode,
 ) -> Result<(), &'static str> {
-    if effective_access == PermissionMode::FullAccess {
+    if effective_access == PermissionMode::FullAccess
+        || !matches!(program_stem(program).as_str(), "claude" | "agy" | "antigravity" | "gemini")
+    {
         return Ok(());
     }
-    let cwd = cwd.and_then(launch_dir);
+    // Project files cannot be checked without the launch directory.
+    let cwd = cwd.and_then(launch_dir).ok_or("mcp_json_config_unreadable")?;
     let include_user_home = !matches!(auth, Some(Auth::T3 { .. }));
-    let mut paths = client_json_paths(program, auth, cwd.as_deref(), include_user_home, lookup);
+    let mut paths = client_json_paths(program, auth, Some(&cwd), include_user_home, lookup);
     paths.sort();
     paths.dedup();
     let is_claude = program_stem(program) == "claude";

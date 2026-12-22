@@ -135,6 +135,13 @@ fn merge_servers(base: &mut DocumentMut, layer: &DocumentMut) {
     merge_table(base.as_table_mut(), &servers);
 }
 
+/// Whether `dir` is a Git checkout: `.git` is a linked worktree's file, or a directory with a
+/// `HEAD`. An empty `.git` directory is not one.
+fn is_git_checkout(dir: &Path) -> bool {
+    let git = dir.join(".git");
+    git.is_file() || git.join("HEAD").is_file()
+}
+
 /// The nearest directory holding a project marker (`.git` unless configured), else `cwd`.
 fn project_root<'a>(cwd: &'a Path, user: &DocumentMut) -> &'a Path {
     let markers: Vec<&str> = match user.get("project_root_markers").and_then(Item::as_array) {
@@ -142,16 +149,21 @@ fn project_root<'a>(cwd: &'a Path, user: &DocumentMut) -> &'a Path {
         None => vec![".git"],
     };
     cwd.ancestors()
-        .find(|dir| markers.iter().any(|marker| dir.join(marker).exists()))
+        .find(|dir| {
+            markers.iter().any(|marker| match *marker {
+                ".git" => is_git_checkout(dir),
+                marker => dir.join(marker).exists(),
+            })
+        })
         .unwrap_or(cwd)
 }
 
-/// The main checkout of the linked Git worktree that contains `cwd`.
+/// The checkout that contains `cwd`, or the main checkout when that is a linked worktree.
 fn main_checkout(cwd: &Path) -> Option<PathBuf> {
-    let root = cwd.ancestors().find(|dir| dir.join(".git").exists())?;
+    let root = cwd.ancestors().find(|dir| is_git_checkout(dir))?;
     let git_file = root.join(".git");
     if !git_file.is_file() {
-        return None;
+        return Some(root.to_path_buf());
     }
     let bytes = storage::read_bounded(fs::File::open(git_file).ok()?, MAX_GIT_FILE_BYTES).ok()?;
     let git_dir = std::str::from_utf8(&bytes)
@@ -190,7 +202,10 @@ fn saved_trust(user: &DocumentMut, dir: &Path) -> Option<bool> {
     trust_keys(dir).iter().find_map(|wanted| {
         projects.iter().find_map(|(key, project)| {
             let matches = if cfg!(windows) {
-                key.to_ascii_lowercase() == *wanted
+                key.strip_prefix(r"\\?\")
+                    .unwrap_or(key)
+                    .to_ascii_lowercase()
+                    == *wanted
             } else {
                 key == wanted
             };

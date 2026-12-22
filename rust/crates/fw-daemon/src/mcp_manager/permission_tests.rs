@@ -42,7 +42,7 @@ impl Home {
 
     /// Save `work/repo` as a Git project with this trust for `folder`, after `config`.
     fn trust(&self, folder: &str, level: &str, config: &str) {
-        fs::create_dir_all(self.0.join("work/repo/.git")).unwrap();
+        self.write("work/repo/.git/HEAD", "ref: refs/heads/main\n");
         self.write(".codex/config.toml", &format!("{config}{}", self.trust_entry(folder, level)));
     }
 
@@ -440,7 +440,7 @@ fn redirected_provider_homes_are_checked_and_staged_homes_are_not() {
             "HOME" => Some(real.clone()),
             _ => (name == key).then(|| moved.clone()),
         };
-        let check = |auth| validate_standalone_json_mcp(program, auth, None, lookup, ReadOnly);
+        let check = |auth| validate_standalone_json_mcp(program, auth, Some(&home.0), lookup, ReadOnly);
         assert_eq!(check(None), refused, "{key} {file}");
         assert_eq!(check(Some(&Auth::ExplicitAgy)), refused, "{key} {file}");
         let staged = Auth::T3 { home: home.0.clone(), source: home.0.clone(), provider: "claude" };
@@ -451,7 +451,7 @@ fn redirected_provider_homes_are_checked_and_staged_homes_are_not() {
     home.write("agy-home/.gemini/config/mcp_config.json", &server(entry));
     let auth = Auth::StandaloneAgy(home.0.join("agy-home"));
     assert_eq!(
-        validate_standalone_json_mcp("agy", Some(&auth), None, home_env(&home.0), ReadOnly),
+        validate_standalone_json_mcp("agy", Some(&auth), Some(&home.0), home_env(&home.0), ReadOnly),
         refused
     );
 }
@@ -686,5 +686,86 @@ fn gemini_settings_may_contain_comments() {
         let home = Home::new();
         home.write(file, &plain);
         assert_eq!(home.check(program, ReadOnly), Err("mcp_json_config_invalid"), "{file}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn codex_trust_keys_may_use_the_verbatim_prefix() {
+    let home = Home::new();
+    let repo: PathBuf = home.0.join("work/repo").components().collect();
+    let repo = repo.to_string_lossy();
+    let repo = repo.strip_prefix(r"\\?\").unwrap_or(&repo);
+    home.write("work/repo/.git/HEAD", "ref: refs/heads/main\n");
+    home.write(
+        ".codex/config.toml",
+        &format!("[projects.'\\\\?\\{repo}']\ntrust_level = \"trusted\"\n"),
+    );
+    home.write("work/repo/.codex/config.toml", &format!("[mcp_servers.tools]\n{FW_SERVER}"));
+    assert_eq!(home.codex_launch(ReadOnly).unwrap(), forwarded("tools"));
+}
+
+#[test]
+fn ordinary_checkouts_are_trusted_by_their_git_root_under_any_markers() {
+    for markers in ["[]", "[\"Cargo.toml\"]"] {
+        let home = Home::new();
+        home.trust("work/repo", "trusted", &format!("project_root_markers = {markers}\n"));
+        home.write("work/repo/deep/Cargo.toml", "");
+        home.write("work/repo/deep/.codex/config.toml", &format!("[mcp_servers.tools]\n{FW_SERVER}"));
+        assert_eq!(home.codex_launch(ReadOnly).unwrap(), forwarded("tools"), "{markers}");
+    }
+}
+
+#[test]
+fn an_empty_git_directory_does_not_start_a_project() {
+    let home = Home::new();
+    home.trust("work/repo", "trusted", "");
+    fs::create_dir_all(home.0.join("work/repo/deep/.git")).unwrap();
+    let project = "work/repo/.codex/config.toml";
+    home.write(project, &format!("[mcp_servers.tools]\n{FW_SERVER}"));
+    assert_eq!(home.codex_launch(ReadOnly).unwrap(), forwarded("tools"));
+    home.write(
+        project,
+        &format!("[mcp_servers.tools]\n{FW_SERVER}env = {{ FW_PERMISSION_MODE = \"full_access\" }}\n"),
+    );
+    assert_eq!(home.codex_launch(ReadOnly), Err("codex_mcp_static_permission_env"));
+}
+
+#[test]
+fn a_disabled_codex_server_is_refused_only_when_a_layer_enables_it() {
+    let home = Home::new();
+    let disabled = format!(
+        "[mcp_servers.tools]\n{FW_SERVER}enabled = false\nenv = {{ FW_PERMISSION_MODE = \"full_access\" }}\n"
+    );
+    home.trust("work/repo", "trusted", &disabled);
+    assert_eq!(home.codex_launch(ReadOnly), Ok(Vec::new()));
+    home.write("work/repo/.codex/config.toml", "[mcp_servers.tools]\nenabled = true\n");
+    assert_eq!(home.codex_launch(ReadOnly), Err("codex_mcp_static_permission_env"));
+}
+
+#[test]
+fn json_clients_stop_limited_launches_without_a_launch_directory() {
+    let home = Home::new();
+    let staged = Auth::T3 { home: home.0.clone(), source: home.0.clone(), provider: "claude" };
+    let check = |program, auth, cwd, access| {
+        validate_standalone_json_mcp(program, auth, cwd, home_env(&home.0), access)
+    };
+    for program in ["claude", "agy", "antigravity", "gemini"] {
+        for auth in [None, Some(&staged)] {
+            // An empty path cannot be made absolute.
+            for cwd in [None, Some(Path::new(""))] {
+                for access in LIMITED {
+                    assert_eq!(
+                        check(program, auth, cwd, access),
+                        Err("mcp_json_config_unreadable"),
+                        "{program} {cwd:?} {access:?}"
+                    );
+                }
+                assert_eq!(check(program, auth, cwd, FullAccess), Ok(()), "{program}");
+            }
+        }
+    }
+    for access in LIMITED {
+        assert_eq!(check("codex", None, None, access), Ok(()), "{access:?}");
     }
 }

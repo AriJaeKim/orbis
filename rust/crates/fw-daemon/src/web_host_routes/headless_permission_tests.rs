@@ -493,6 +493,7 @@ mod headless_permission_tests {
         for dir in [home.join(".codex"), repo.join(".git"), repo.join(".codex"), deep.join(".codex")] {
             fs::create_dir_all(dir).unwrap();
         }
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::write(
             home.join(".codex/config.toml"),
             format!("[projects.'{}']\ntrust_level = \"trusted\"\n", repo.display()),

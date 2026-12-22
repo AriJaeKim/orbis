@@ -297,7 +297,8 @@ in three places:
 - **Your own provider home and the project.** Below full access, a Codex, Claude, Antigravity
   or Gemini CLI launch stops if an `fw-mcp` server sets either variable or `--tool-profile`,
   or if a config can't be read or parsed. Remove the setting to launch again. Disabled
-  servers count too. The errors start with `codex_mcp_` or `mcp_json_`. Orbis checks:
+  JSON servers count too (disabled Codex servers are exempt unless another layer re-enables
+  them). The errors start with `codex_mcp_` or `mcp_json_`. Orbis checks:
   - **Codex:** `config.toml` in `CODEX_HOME`, or in `.codex` under your home when that is
     unset, and `.codex/config.toml` in each folder from the project root to the launch
     folder. Both `USERPROFILE` and `HOME` are checked. Projects Codex doesn't trust count too.
