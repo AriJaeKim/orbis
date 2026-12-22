@@ -371,10 +371,10 @@ pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
         return super::command_context::parse_watch_command(args);
     }
     if exe == "tmux" {
-        return super::command_context::parse_tmux_command(args);
+        return super::tmux::parse_tmux_command(args);
     }
-    if super::command_context::is_send_keys(exe) {
-        return Ok(super::command_context::typed_keys(args));
+    if super::tmux::is_send_keys(exe) {
+        return Ok(super::tmux::typed_keys(args));
     }
     if exe == "flock" {
         return Ok(flock_command(args).unwrap_or_default());
