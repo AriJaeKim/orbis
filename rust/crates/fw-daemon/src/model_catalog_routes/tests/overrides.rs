@@ -503,7 +503,7 @@ fn unrelated_pin_or_user_custom_preserves_upstream_thinking_false() {
 
 #[test]
 fn hintless_rediscovery_preserves_disabled_reasoning_for_non_56_unpinned_models() {
-    struct HintlessOtherProbe;
+    struct HintlessOtherProbe(bool);
     impl ModelCatalogProbe for HintlessOtherProbe {
         fn providers(&self) -> Vec<String> {
             vec!["claudeAgent".into(), "codex".into()]
@@ -511,6 +511,7 @@ fn hintless_rediscovery_preserves_disabled_reasoning_for_non_56_unpinned_models(
         fn discover(&self, provider: &str, _refresh: bool) -> Option<ProviderDiscovery> {
             let models = match provider {
                 "claudeAgent" => json!([{ "slug": "claude-opus-5-5" }]),
+                "codex" if self.0 => json!([{"slug":"gpt-6.3-astra","capabilities":{"reasoning_effort":true}}]),
                 "codex" => json!([{ "slug": "gpt-6.3-astra" }]),
                 _ => return None,
             };
@@ -537,7 +538,7 @@ fn hintless_rediscovery_preserves_disabled_reasoning_for_non_56_unpinned_models(
         .ingest_discovered_models("codex", [("gpt-6.3-astra", disabled)], Utc::now())
         .unwrap();
 
-    let resp = discover(&HintlessOtherProbe, false, b"", Some(&registry), Utc::now());
+    let resp = discover(&HintlessOtherProbe(false), false, b"", Some(&registry), Utc::now());
     assert_eq!(resp.status, 200);
     let body: Value = serde_json::from_slice(&resp.body).unwrap();
     let providers = body["providers"].as_array().unwrap();
@@ -560,4 +561,16 @@ fn hintless_rediscovery_preserves_disabled_reasoning_for_non_56_unpinned_models(
         assert!(row.get("option_key").is_none(), "{prov}:{id}");
         assert!(row.get("ultracode").is_none(), "{prov}:{id}");
     }
+
+    let registry = crate::model_registry::ModelRegistry::new(crate::storage::tests::temp_root("astra-efforts"));
+    let caps = crate::model_registry::Capabilities {
+        supported_effort_levels: Some(vec!["low".into(), "medium".into()]),
+        ..Default::default()
+    };
+    registry.ingest_discovered_models("codex", [("gpt-6.3-astra", caps)], Utc::now()).unwrap();
+    let resp = discover(&HintlessOtherProbe(true), false, b"", Some(&registry), Utc::now());
+    assert_eq!(resp.status, 200);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    let codex = body["providers"].as_array().unwrap().iter().find(|p| p["provider"] == "codex").unwrap();
+    assert_eq!(codex["models"][0]["supported_effort_levels"], json!(["low", "medium"]));
 }

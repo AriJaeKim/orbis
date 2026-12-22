@@ -21850,7 +21850,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     return ["Auto", "Low", "Medium", "High", "XHigh"];
   };
   const modelAliases = new Map(Object.entries({
-      claudeAgent: "Claude", claude: "Claude", codex: "Codex", antigravity: "Antigravity",
+      claudeAgent: "Claude", claude: "Claude", anthropic: "Claude", codex: "Codex", antigravity: "Antigravity",
       gemini: "Antigravity", Gemini: "Antigravity", bonsai: "Bonsai (Local)",
       colab: "Colab", freehand: "Freehand", qwen4: "Local", ollama: "Ollama", codex_api: "Codex API Key"
   }));
@@ -21865,7 +21865,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     };
     if (Array.isArray(data?.providers)) {
       for (const p of data.providers) {
-        if (p?.provider && p.available === false) addBlocked(p.provider);
+        if (p?.provider && p.enabled === false) addBlocked(p.provider);
+        else if (p?.provider && p.available === false) blocked.add(p.provider);
       }
     }
     for (const [key, p] of Object.entries(providersData?.providers || {})) {
@@ -22070,9 +22071,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const caps = m.capabilities && typeof m.capabilities === "object" ? m.capabilities : null;
       const isCustom = m.source === "user_custom";
       const isPinned = m.efficiency_profile?.pinned_by_user === true || m.pinned_by_user === true;
-      const reasoningFlag = typeof m.supports_reasoning_effort === "boolean" ? m.supports_reasoning_effort
-        : (typeof caps?.supports_reasoning_effort === "boolean" ? caps.supports_reasoning_effort : undefined);
-      const hasEfforts = [m.supported_effort_levels, caps?.supported_effort_levels, m.effort_levels, m.efforts].some(a => Array.isArray(a) && a.length > 0);
+      const explicit = caps || m;
+      const reasoningFlag = typeof explicit.supports_reasoning_effort === "boolean" ? explicit.supports_reasoning_effort : undefined;
+      const levels = (caps ? [caps.supported_effort_levels] : [m.supported_effort_levels, m.effort_levels, m.efforts])
+        .find(a => Array.isArray(a) && a.length > 0);
+      const hasEfforts = Boolean(levels);
       const key = pid + "\0" + mid, upstream = active.get(key);
       const upstreamDisabled = upstream?.supports_reasoning_effort === false || upstream?.capabilities?.supports_reasoning_effort === false;
       if (!isCustom && !(isPinned && active.has(key) && (reasoningFlag === false || hasEfforts || (reasoningFlag === true && upstreamDisabled)))) continue;
@@ -22083,10 +22086,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       else if (typeof upstream?.name === "string" && upstream.name) row.name = upstream.name;
       if (caps) row.capabilities = caps;
       if (typeof reasoningFlag === "boolean") row.supports_reasoning_effort = reasoningFlag;
-      if (Array.isArray(m.supported_effort_levels) && m.supported_effort_levels.length > 0) row.supported_effort_levels = m.supported_effort_levels;
-      else if (Array.isArray(caps?.supported_effort_levels) && caps.supported_effort_levels.length > 0) row.supported_effort_levels = caps.supported_effort_levels;
-      if (Array.isArray(m.effort_levels) && m.effort_levels.length > 0) row.effort_levels = m.effort_levels;
-      if (Array.isArray(m.efforts) && m.efforts.length > 0) row.efforts = m.efforts;
+      if (levels) row.supported_effort_levels = levels;
       const upstreamEfforts = [
         upstream?.supported_effort_levels,
         upstream?.capabilities?.supported_effort_levels,
@@ -22100,8 +22100,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           row.supported_effort_levels = upstreamEfforts;
         }
       }
-      if (typeof m.default_effort === "string" && m.default_effort) row.default_effort = m.default_effort;
-      if (typeof m.option_key === "string" && m.option_key) row.option_key = m.option_key;
+      if (!caps || hasEfforts || reasoningFlag !== undefined) {
+        if (typeof m.default_effort === "string" && m.default_effort) row.default_effort = m.default_effort;
+        if (typeof m.option_key === "string" && m.option_key) row.option_key = m.option_key;
+      }
       overrideRows.push(row);
     }
     mergeModelCatalog({...data, catalog: [...overrideRows, ...catalog], providers: filteredProviders}, providers || {}, capabilities || {}, custom || {}, blocked);

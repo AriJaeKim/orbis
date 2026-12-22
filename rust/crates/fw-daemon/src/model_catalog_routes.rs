@@ -672,11 +672,11 @@ pub(crate) fn discover(
                 "fetched_at": fetched_at,
                 "models": allowed_models.iter().map(|model| {
                     let mut row = json!(model);
-                    let hintless = model.supported_effort_levels.is_empty()
-                        && model.capabilities.supports_reasoning_effort.is_none();
+                    let needs_stored_efforts = model.supported_effort_levels.is_empty()
+                        && model.capabilities.supports_reasoning_effort != Some(false);
                     let stored = stored_caps
                         .get(&(provider.to_owned(), model.id.clone()))
-                        .filter(|(_, locked)| *locked || model.inferred_effort_defaults || hintless);
+                        .filter(|(_, locked)| *locked || model.inferred_effort_defaults || needs_stored_efforts);
                     let effective_caps = match stored {
                         Some((caps, locked)) => {
                             let has_explicit_reasoning = caps.supports_reasoning_effort.is_some()

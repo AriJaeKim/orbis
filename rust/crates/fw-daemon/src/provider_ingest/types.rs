@@ -141,6 +141,22 @@ pub struct CustomProviderRecord {
 }
 
 impl CustomProviderRecord {
+    pub(super) fn validate_models(models: &[IngestedModelProfile]) -> Result<(), ProviderIngestError> {
+        if models.len() > MAX_INGESTED_MODELS_PER_PROVIDER {
+            return Err(ProviderIngestError::InvalidInput(
+                "too_many_ingested_models",
+            ));
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for model in models {
+            if !ids.insert(&model.id) {
+                return Err(ProviderIngestError::InvalidInput("duplicate_model_id"));
+            }
+            model.validate()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn validate(&self) -> Result<(), ProviderIngestError> {
         validate_custom_provider_id(&self.id)?;
         validate_display_name(&self.display_name)?;
@@ -151,14 +167,7 @@ impl CustomProviderRecord {
         if let Some(ref model) = self.default_model {
             validate_model_id(model)?;
         }
-        if self.ingested_models.len() > MAX_INGESTED_MODELS_PER_PROVIDER {
-            return Err(ProviderIngestError::InvalidInput(
-                "too_many_ingested_models",
-            ));
-        }
-        for model in &self.ingested_models {
-            model.validate()?;
-        }
+        Self::validate_models(&self.ingested_models)?;
         if DateTime::parse_from_rfc3339(&self.created_at).is_err()
             || DateTime::parse_from_rfc3339(&self.updated_at).is_err()
         {

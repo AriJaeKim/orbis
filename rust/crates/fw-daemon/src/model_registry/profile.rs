@@ -93,6 +93,8 @@ pub struct Observation {
 }
 impl Observation {
     pub(super) fn valid(&self) -> bool {
+        let mut persisted = self.capabilities.clone();
+        persisted.supported_effort_levels = None;
         self.capabilities.valid()
             && self
                 .cached_tokens
@@ -100,7 +102,7 @@ impl Observation {
             && (self.worker.is_some()
                 || self.ttft_ms.is_some()
                 || self.first_pass_accepted.is_some()
-                || self.capabilities != Capabilities::default()
+                || persisted != Capabilities::default()
                 || (self.input_tokens.is_some_and(|n| n > 0)
                     && (self.output_tokens.is_some() || self.cached_tokens.is_some())))
     }

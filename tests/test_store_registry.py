@@ -187,7 +187,11 @@ class StoreRegistry(unittest.TestCase):
             ("failover_leases_lock", "failover-leases.json.lock", "LockOrLog", "failover_leases"),
             # Written on the first outbound remote delegate claim only.
             ("delegation_placement_claims", "delegation-placement-claims.json", "CanonicalJson", "workload_balancer::claims"),
-            # Written only when model registry or custom provider extension metadata is persisted.
+            # Registry and custom provider stores, including locks and optional extension metadata.
+            ("model_registry", "model_registry.json", "CanonicalJson", "model_registry"),
+            ("model_registry_lock", "model_registry.lock", "LockOrLog", "model_registry"),
+            ("custom_providers", "custom-providers.json", "CanonicalJson", "provider_ingest::store"),
+            ("custom_providers_lock", "custom-providers.lock", "LockOrLog", "provider_ingest::store"),
             ("model_registry_extensions", "model_registry_extensions.json", "CanonicalJson", "model_registry"),
             ("custom_providers_extensions", "custom-providers-extensions.json", "CanonicalJson", "provider_ingest::store"),
         ):

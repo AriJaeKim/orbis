@@ -142,6 +142,17 @@ fn model_registry_on_disk_is_base_bb4a0497_rollback_compatible() {
         )
         .unwrap();
 
+    let effort_only = Observation {
+        capabilities: Capabilities {
+            supported_effort_levels: Some(vec!["low".into()]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let before = fs::read(root.join(FILE)).unwrap();
+    assert!(matches!(registry.record_live_observation("claude-opus-5-6", effort_only), Err(Error::Invalid)));
+    assert_eq!(before, fs::read(root.join(FILE)).unwrap());
+
     // 2. Record a live observation whose capabilities also carry supported_effort_levels.
     registry
         .record(
@@ -257,6 +268,18 @@ fn model_registry_on_disk_is_base_bb4a0497_rollback_compatible() {
     assert_eq!(opus_after.capabilities.supports_reasoning_effort, Some(false));
     assert_eq!(opus_after.capabilities.supported_effort_levels, None);
 
+    // A legacy delete and recreate leaves the old sidecar behind.
+    let mut recreated = disk_json.clone();
+    let models = recreated["models"].as_array_mut().unwrap();
+    let mut custom = models.remove(models.iter().position(|m| m["provider_id"] == "claude").unwrap());
+    fs::write(root.join(FILE), serde_json::to_vec(&recreated).unwrap()).unwrap();
+    custom["discovered_at"] = json!("2026-12-08T10:00:00Z");
+    recreated["models"].as_array_mut().unwrap().push(custom);
+    fs::write(root.join(FILE), serde_json::to_vec(&recreated).unwrap()).unwrap();
+    assert!(registry.list().unwrap().iter().find(|m| m.provider_id == "claude").unwrap()
+        .capabilities.supported_effort_levels.is_none());
+    fs::write(root.join(FILE), serde_json::to_vec(&disk_json).unwrap()).unwrap();
+
     // 7. Clearing remaining extension entries via PUT persists cleanly on reload.
     call(
         "PUT",
@@ -270,6 +293,23 @@ fn model_registry_on_disk_is_base_bb4a0497_rollback_compatible() {
         .unwrap();
     assert_eq!(custom_after.capabilities.supports_reasoning_effort, Some(false));
     assert_eq!(custom_after.capabilities.supported_effort_levels, None);
+
+    // Historical samples have their own extension fields, independent of the model.
+    registry.edit(|doc| {
+        for m in &mut doc.models {
+            for sample in &mut m.samples {
+                sample.capabilities.supported_effort_levels = None;
+            }
+        }
+        Ok(())
+    }).unwrap();
+    let path = root.join(EXTENSIONS_FILE);
+    let mut bytes = fs::read(&path).unwrap();
+    assert!(serde_json::from_slice::<ModelExtensionsDocument>(&bytes).unwrap().models.is_empty());
+    bytes.push(b' ');
+    fs::write(&path, &bytes).unwrap();
+    registry.ingest_discovered_models("codex", [("other", Capabilities::default())], fixed_now()).unwrap();
+    assert_eq!(fs::read(path).unwrap(), bytes);
 
     let _ = fs::remove_dir_all(&root);
 }

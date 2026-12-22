@@ -625,5 +625,38 @@ fn custom_providers_on_disk_is_base_bb4a0497_rollback_compatible() {
     assert_eq!(sonnet_after.supports_reasoning_effort, None);
     assert_eq!(sonnet_after.effort_levels, vec!["low", "medium", "high"]);
 
+    // A new sidecar alone cannot change a previous generation.
+    let primary = fs::read(store.path()).unwrap();
+    let mut profiles = after_rollback.ingested_models.clone();
+    let next = profiles.iter_mut().find(|m| m.id == "claude-sonnet-5-6").unwrap();
+    next.ingested_at = "2026-12-09T00:00:00Z".into();
+    next.supports_reasoning_effort = Some(false);
+    next.effort_levels.clear();
+    store.record_ingested_models("anthro-rollback", profiles.clone(), fixed_now()).unwrap();
+    fs::write(store.path(), &primary).unwrap();
+    assert_eq!(store.get("anthro-rollback").unwrap().unwrap(), after_rollback);
+
+    let empty = json!({});
+    let snap = Snapshot { status: &empty, providers: &empty };
+    for mut model in [opus.clone(), sonnet_after.clone()] {
+        model.id = "duplicate".into();
+        let payload = serde_json::to_vec(&json!({
+            "id":"groq-main", "display_name":"Groq", "kind":"groq",
+            "base_url":"https://api.groq.com/openai/v1/",
+            "ingested_models":[model,model]
+        })).unwrap();
+        let res = route_with_custom_providers(
+            &http_req("POST", CUSTOM_PROVIDERS_PATH, Some(&payload), Some(TEST_TOKEN)),
+            &snap, Some(&store), None, None, Some(&bearer()), fixed_now(),
+        );
+        assert_eq!(res.status, 400, "{}", String::from_utf8_lossy(&res.body));
+        assert!(String::from_utf8_lossy(&res.body).contains("duplicate_model_id"));
+    }
+
+    fs::remove_file(store.extensions_path()).unwrap();
+    fs::create_dir(store.extensions_path()).unwrap();
+    assert!(store.record_ingested_models("anthro-rollback", profiles, fixed_now()).is_err());
+    assert_eq!(fs::read(store.path()).unwrap(), primary);
+
     let _ = fs::remove_dir_all(&dir);
 }

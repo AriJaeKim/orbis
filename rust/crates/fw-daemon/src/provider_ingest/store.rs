@@ -197,10 +197,16 @@ impl CustomProviderStore {
         Ok((ext, true))
     }
 
+    fn file_lock(&self) -> Result<crate::storage::FileLock, ProviderIngestError> {
+        ensure_dir_no_reparse(&self.state_dir).map_err(|_| ProviderIngestError::StoreUnavailable)?;
+        crate::storage::lock(&self.state_dir.join("custom-providers.lock"))
+            .map_err(|_| ProviderIngestError::StoreUnavailable)?
+            .ok_or(ProviderIngestError::StoreUnavailable)
+    }
+
     fn load_unlocked(&self) -> Result<CustomProvidersDocument, ProviderIngestError> {
         verify_dir_no_reparse(&self.state_dir)
             .map_err(|_| ProviderIngestError::StoreUnavailable)?;
-        let (ext, _) = self.load_extensions_unlocked()?;
         let path = self.path();
         if !regular_exists_no_follow(&path).map_err(|_| ProviderIngestError::StoreUnavailable)? {
             return Ok(CustomProvidersDocument::default());
@@ -216,6 +222,7 @@ impl CustomProviderStore {
         reject_forbidden_secret_keys(&value).map_err(|_| ProviderIngestError::StoreUnavailable)?;
         let mut doc: CustomProvidersDocument =
             serde_json::from_value(value).map_err(|_| ProviderIngestError::StoreUnavailable)?;
+        let (ext, _) = self.load_extensions_unlocked()?;
         if !ext.models.is_empty() {
             let ext_map: std::collections::HashMap<_, _> = ext
                 .models
@@ -258,11 +265,9 @@ impl CustomProviderStore {
         if bytes.len() > MAX_CUSTOM_PROVIDERS_FILE_BYTES {
             return Err(ProviderIngestError::StoreUnavailable);
         }
-        atomic(&path, &bytes, None).map_err(|_| ProviderIngestError::StoreUnavailable)?;
         let ext_path = self.extensions_path();
-        let ext_exists = regular_exists_no_follow(&ext_path)
-            .map_err(|_| ProviderIngestError::StoreUnavailable)?;
-        if !ext_doc.models.is_empty() || ext_exists {
+        let (prior, ext_exists) = self.load_extensions_unlocked()?;
+        if prior != ext_doc {
             if ext_exists {
                 verify_file_no_reparse(&ext_path)
                     .map_err(|_| ProviderIngestError::StoreUnavailable)?;
@@ -275,7 +280,7 @@ impl CustomProviderStore {
             atomic(&ext_path, &ext_bytes, None)
                 .map_err(|_| ProviderIngestError::StoreUnavailable)?;
         }
-        Ok(())
+        atomic(&path, &bytes, None).map_err(|_| ProviderIngestError::StoreUnavailable)
     }
 
     /// List all persisted custom providers in deterministic ID order.
@@ -284,6 +289,7 @@ impl CustomProviderStore {
             .lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _file_lock = self.file_lock()?;
         let mut providers = self.load_unlocked()?.providers;
         providers.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(providers)
@@ -296,6 +302,7 @@ impl CustomProviderStore {
             .lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _file_lock = self.file_lock()?;
         Ok(self
             .load_unlocked()?
             .providers
@@ -332,14 +339,7 @@ impl CustomProviderStore {
             _ => None,
         };
         if let Some(ref models) = req.ingested_models {
-            if models.len() > MAX_INGESTED_MODELS_PER_PROVIDER {
-                return Err(ProviderIngestError::InvalidInput(
-                    "too_many_ingested_models",
-                ));
-            }
-            for model in models {
-                model.validate()?;
-            }
+            CustomProviderRecord::validate_models(models)?;
         }
 
         let now_str = now.to_rfc3339();
@@ -347,6 +347,7 @@ impl CustomProviderStore {
             .lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _file_lock = self.file_lock()?;
         let mut doc = self.load_unlocked()?;
         if let Some(existing) = doc.providers.iter_mut().find(|p| p.id == req.id) {
             let same_endpoint = existing.kind == req.kind && existing.base_url == canonical_url;
@@ -396,6 +397,7 @@ impl CustomProviderStore {
             .lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _file_lock = self.file_lock()?;
         let mut doc = self.load_unlocked()?;
         let Some(pos) = doc.providers.iter().position(|p| p.id == id) else {
             return Err(ProviderIngestError::NotFound);
@@ -413,19 +415,13 @@ impl CustomProviderStore {
         now: DateTime<Utc>,
     ) -> Result<CustomProviderRecord, ProviderIngestError> {
         validate_custom_provider_id(id)?;
-        if profiles.len() > MAX_INGESTED_MODELS_PER_PROVIDER {
-            return Err(ProviderIngestError::InvalidInput(
-                "too_many_ingested_models",
-            ));
-        }
-        for p in &profiles {
-            p.validate()?;
-        }
+        CustomProviderRecord::validate_models(&profiles)?;
         let now_str = now.to_rfc3339();
         let _guard = self
             .lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _file_lock = self.file_lock()?;
         let mut doc = self.load_unlocked()?;
         let Some(existing) = doc.providers.iter_mut().find(|p| p.id == id) else {
             return Err(ProviderIngestError::NotFound);

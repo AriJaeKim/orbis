@@ -83,6 +83,8 @@ struct Document {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct ModelExtensionEntry {
+    #[serde(default)]
+    discovered_at: Option<DateTime<Utc>>,
     provider_id: String,
     model_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,6 +157,7 @@ fn split_document_for_disk(doc: &Document) -> (Document, ModelExtensionsDocument
         }
         if supported_effort_levels.is_some() || !sample_effort_levels.is_empty() {
             ext_models.push(ModelExtensionEntry {
+                discovered_at: Some(m.discovered_at),
                 provider_id: m.provider_id.clone(),
                 model_id: m.model_id.clone(),
                 supported_effort_levels,
@@ -428,10 +431,10 @@ impl ModelRegistry {
         ext.validate()?;
         Ok((ext, true))
     }
-    fn load_with_meta(&self) -> Result<(Document, bool, bool)> {
+    fn load_with_meta(&self) -> Result<(Document, bool, ModelExtensionsDocument)> {
         let path = self.dir.join(FILE);
         storage::verify_dir_no_reparse(&self.dir).map_err(|_| Error::Unavailable)?;
-        let (ext, ext_exists) = self.load_extensions()?;
+        let (ext, _) = self.load_extensions()?;
         if !storage::regular_exists_no_follow(&path).map_err(|_| Error::Unavailable)? {
             return Ok((
                 Document {
@@ -440,7 +443,7 @@ impl ModelRegistry {
                     attempts: vec![],
                 },
                 false,
-                ext_exists,
+                ext,
             ));
         }
         let bytes = storage::read(&path, MAX_BYTES).map_err(|_| Error::Unavailable)?;
@@ -449,11 +452,14 @@ impl ModelRegistry {
         if !ext.models.is_empty() {
             let ext_map: std::collections::HashMap<_, _> = ext
                 .models
-                .into_iter()
+                .iter()
                 .map(|e| ((e.provider_id.clone(), e.model_id.clone()), e))
                 .collect();
             for m in &mut doc.models {
                 if let Some(entry) = ext_map.get(&(m.provider_id.clone(), m.model_id.clone())) {
+                    if entry.discovered_at != Some(m.discovered_at) {
+                        continue;
+                    }
                     if m.capabilities.supports_reasoning_effort != Some(false)
                         && entry.supported_effort_levels.is_some()
                     {
@@ -475,9 +481,13 @@ impl ModelRegistry {
             }
         }
         doc.validate()?;
-        Ok((doc, had_inline_extensions, ext_exists))
+        Ok((doc, had_inline_extensions, ext))
     }
     fn load(&self) -> Result<Document> {
+        storage::ensure_dir_no_reparse(&self.dir).map_err(|_| Error::Unavailable)?;
+        let _lock = storage::lock(&self.dir.join("model_registry.lock"))
+            .map_err(|_| Error::Unavailable)?
+            .ok_or(Error::Unavailable)?;
         Ok(self.load_with_meta()?.0)
     }
     fn edit<T>(&self, change: impl FnOnce(&mut Document) -> Result<T>) -> Result<T> {
@@ -485,11 +495,11 @@ impl ModelRegistry {
         let _lock = storage::lock(&self.dir.join("model_registry.lock"))
             .map_err(|_| Error::Unavailable)?
             .ok_or(Error::Unavailable)?;
-        let (mut doc, had_inline_extensions, ext_exists) = self.load_with_meta()?;
+        let (mut doc, had_inline_extensions, prior_ext_doc) = self.load_with_meta()?;
         let encode_doc = |d: &Document| serde_json::to_vec(d).map_err(|_| Error::Unavailable);
         let encode_ext =
             |e: &ModelExtensionsDocument| serde_json::to_vec(e).map_err(|_| Error::Unavailable);
-        let (prior_disk_doc, prior_ext_doc) = split_document_for_disk(&doc);
+        let (prior_disk_doc, _) = split_document_for_disk(&doc);
         let prior_disk = encode_doc(&prior_disk_doc)?;
         let prior_ext = encode_ext(&prior_ext_doc)?;
         let result = change(&mut doc)?;
@@ -502,21 +512,16 @@ impl ModelRegistry {
         if next_disk.len() > MAX_BYTES || next_ext.len() > MAX_BYTES {
             return Err(Error::Unavailable);
         }
-        if next_disk != prior_disk || had_inline_extensions {
-            storage::atomic(&self.dir.join(FILE), &next_disk, None)
-                .map_err(|_| Error::Unavailable)?;
-        }
-        let ext_path = self.dir.join(EXTENSIONS_FILE);
-        let ext_needs_write = if next_ext_doc.models.is_empty() {
-            ext_exists
-        } else {
-            !ext_exists || next_ext != prior_ext
-        };
-        if ext_needs_write {
-            if ext_exists {
+        if next_ext != prior_ext || (had_inline_extensions && !next_ext_doc.models.is_empty()) {
+            let ext_path = self.dir.join(EXTENSIONS_FILE);
+            if storage::regular_exists_no_follow(&ext_path).map_err(|_| Error::Unavailable)? {
                 storage::verify_file_no_reparse(&ext_path).map_err(|_| Error::Unavailable)?;
             }
             storage::atomic(&ext_path, &next_ext, None).map_err(|_| Error::Unavailable)?;
+        }
+        if next_disk != prior_disk || had_inline_extensions {
+            storage::atomic(&self.dir.join(FILE), &next_disk, None)
+                .map_err(|_| Error::Unavailable)?;
         }
         Ok(result)
     }

@@ -653,7 +653,7 @@ test("disabled providers with stale available discovery rows and built-in fallba
   assert.ok(window.FW_T3_MODEL_CATALOG.some(m => m.provider === "Codex" && m.id === "gpt-6.3-astra"));
 });
 
-test("user_custom registry rows without effort overrides preserve active upstream effort restrictions and disabled reasoning", () => {
+for (const pinned of [false, true]) test((pinned ? "pinned" : "user_custom") + " registry rows without effort overrides preserve active upstream effort restrictions and disabled reasoning", () => {
   const { ctx, document, state, window } = setup();
   let onSnapshot = null;
   document.getElementById = id => ({ id });
@@ -702,13 +702,19 @@ test("user_custom registry rows without effort overrides preserve active upstrea
     registry: {
       models: [
         {
-          source: "user_custom",
+          source: pinned ? "discovered" : "user_custom",
+          efficiency_profile: { pinned_by_user: pinned },
+          supported_effort_levels: ["low", "medium", "high", "xhigh", "max", "ultrathink"],
+          default_effort: "medium", option_key: "effort",
           provider_id: "claudeAgent",
           model_id: "claude-opus-5-6",
           capabilities: { supports_tools: true },
         },
         {
-          source: "user_custom",
+          source: pinned ? "discovered" : "user_custom",
+          efficiency_profile: { pinned_by_user: pinned },
+          supported_effort_levels: ["low", "medium", "high", "xhigh", "max", "ultrathink"],
+          default_effort: "medium", option_key: "effort",
           provider_id: "claudeAgent",
           model_id: "claude-sonnet-5-6",
           capabilities: { supports_tools: true },
@@ -729,4 +735,37 @@ test("user_custom registry rows without effort overrides preserve active upstrea
   assert.equal(sonnet.default_effort, "auto");
   assert.equal(sonnet.option_key, undefined);
   assert.deepEqual([...window.fwModelEfforts("Claude", "claude-sonnet-5-6")], ["Auto"]);
+});
+
+test("unavailable discovery preserves enabled siblings while disabled anthropic blocks Claude", () => {
+  const { ctx, document, state, window } = setup();
+  let onSnapshot = null;
+  document.getElementById = id => ({ id });
+  state.composer = { provider: "Claude", model: "Auto", effort: "Auto" };
+  ctx.syncComposerModelCascade = () => {};
+  window.FWModelPanel = {
+    mount(_el, cb) {
+      onSnapshot = cb;
+      return () => {};
+    },
+  };
+  vm.runInContext(
+    section("  window.__fwReloadModelCatalog =", "  function createDefaultEnabledProviders()"),
+    ctx
+  );
+
+  const snapshot = {
+    data: { providers: [{ provider: "claudeAgent", available: false }] },
+    providers: { providers: { claude: { enabled: true, models: ["claude-sonnet-5-6"] } } },
+    registry: { models: [{ source: "user_custom", provider_id: "claude", model_id: "claude-opus-5-6" }] },
+    capabilities: {}, custom: {},
+  };
+  onSnapshot(snapshot);
+  assert.deepEqual([...window.FW_MODEL_CATALOG.Claude].sort(), ["Auto", "claude-opus-5-6", "claude-sonnet-5-6"]);
+  snapshot.providers.providers.anthropic = { enabled: false };
+  snapshot.data.providers = [{ provider: "claudeAgent", available: true, models: ["stale"] }];
+  onSnapshot(snapshot);
+  assert.deepEqual([...window.FW_MODEL_CATALOG.Claude], ["Auto"]);
+  assert.equal(window.FW_T3_MODEL_CATALOG.some(m => m.provider === "Claude"), false);
+  assert.equal(window.fwScheduleModels("claude").size, 1);
 });
