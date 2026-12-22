@@ -619,8 +619,7 @@ fn feeds_recursive_rm(exe: &str, args: &[String]) -> bool {
             .take_while(|a| *a != "--")
             .any(|a| is_recursive_rm_flag(a));
     }
-    let values = super::wrapper_options::wrapper_options(exe).1;
-    let placeholder = super::parallel::replace_str(args, values);
+    let placeholder = super::parallel::replace_str(exe, args);
     let placeholder = placeholder.or((exe == "parallel").then_some("{"));
     placeholder.is_some_and(|p| !p.is_empty() && script_removes(&words, p, 0))
 }

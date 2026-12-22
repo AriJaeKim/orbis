@@ -86,10 +86,29 @@ fn env_option_takes_value(name: &str) -> bool {
             .any(|option| option.starts_with(name))
 }
 
+/// Whether a long option of `xargs`, without its `--`, takes a value. Any prefix of one name works.
+fn xargs_option_takes_value(name: &str) -> bool {
+    !name.is_empty()
+        && [
+            "arg-file",
+            "delimiter",
+            "max-args",
+            "max-chars",
+            "max-procs",
+            "process-slot-var",
+        ]
+        .iter()
+        .any(|option| option.starts_with(name))
+}
+
 /// Whether the next word is the value of the wrapper option `arg`.
-fn takes_next_word(exe: &str, values: &[&str], arg: &str) -> bool {
+pub(super) fn takes_next_word(exe: &str, values: &[&str], arg: &str) -> bool {
     values.contains(&arg)
-        || (exe == "env" && arg.strip_prefix("--").is_some_and(env_option_takes_value))
+        || arg.strip_prefix("--").is_some_and(|name| match exe {
+            "env" => env_option_takes_value(name),
+            "xargs" => xargs_option_takes_value(name),
+            _ => false,
+        })
 }
 
 /// A word that a POSIX shell reads back unchanged. Redirections keep their meaning.
@@ -160,6 +179,77 @@ pub(super) fn wrapper_dir(words: &[String], current: Option<&str>) -> directorie
     dir
 }
 
+/// The words that `env -S` makes of its text. An unquoted `\_` always ends a word. GNU `env` puts
+/// the other escaped blanks in the word, and `blanks_split` ends the word at them instead.
+fn env_split_words(text: &str, blanks_split: bool) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let c = match c {
+            '\'' | '"' if quote.is_none() => {
+                quote = Some(c);
+                word.get_or_insert_with(String::new);
+                continue;
+            }
+            _ if quote == Some(c) => {
+                quote = None;
+                continue;
+            }
+            // A comment ends this text, and not the arguments after it.
+            '#' if quote.is_none() && word.is_none() => break,
+            ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}' if quote.is_none() => {
+                words.extend(word.take());
+                continue;
+            }
+            '\\' if quote != Some('\'') || matches!(chars.peek(), Some('\\' | '\'')) => {
+                let Some(escaped) = chars.next() else { break };
+                let blank = match escaped {
+                    '_' => Some(' '),
+                    't' => Some('\t'),
+                    'n' => Some('\n'),
+                    'r' => Some('\r'),
+                    'f' => Some('\u{c}'),
+                    'v' => Some('\u{b}'),
+                    _ => None,
+                };
+                if quote.is_none() {
+                    if escaped == 'c' {
+                        break;
+                    }
+                    if escaped == '_' || (blanks_split && blank.is_some()) {
+                        words.extend(word.take());
+                        continue;
+                    }
+                }
+                blank.unwrap_or(escaped)
+            }
+            _ => c,
+        };
+        word.get_or_insert_with(String::new).push(c);
+    }
+    words.extend(word);
+    words
+}
+
+/// Characters that keep a word with an operator quoted.
+const QUOTED: [char; 9] = [' ', '\t', '\n', '\r', '\'', '"', '`', '#', '('];
+
+/// The text of a command that has these words, some already quoted. `None` when there are none.
+fn split_command(first: &str, words: &[std::borrow::Cow<'_, str>]) -> Option<String> {
+    if words.is_empty() {
+        return None;
+    }
+    // The split words can start with more options and variables of `env`.
+    let env = if first.starts_with('-') || first.contains('=') {
+        "env "
+    } else {
+        ""
+    };
+    Some(format!("{env}{}", words.join(" ")))
+}
+
 /// The command string of `env -S`. Option parsing stops at the first operand, and a value
 /// option such as `-uSHELL` or `-C/Shared` owns the rest of its cluster.
 pub(super) fn extract_env_split_payload(args: &[String]) -> Option<String> {
@@ -177,12 +267,12 @@ pub(super) fn extract_env_split_payload(args: &[String]) -> Option<String> {
                 i += usize::from(value.is_none() && env_option_takes_value(name));
                 continue;
             }
-            value.unwrap_or("")
+            value
         } else if arg == "-" {
             continue;
         } else if arg.starts_with('-') {
             match context::short_value(arg, "SuCa") {
-                Some(('S', attached)) => attached,
+                Some(('S', attached)) => (!attached.is_empty()).then_some(attached),
                 Some((_, attached)) => {
                     i += usize::from(attached.is_empty());
                     continue;
@@ -192,26 +282,27 @@ pub(super) fn extract_env_split_payload(args: &[String]) -> Option<String> {
         } else {
             return None;
         };
-        let split = if split.is_empty() {
+        let split = split.unwrap_or_else(|| {
             i += 1;
             args.get(i - 1).map_or("", String::as_str)
-        } else {
-            split
-        };
-        // `\_` separates words. Each later argument is one more word of the split command.
-        let mut payload = split.replace(r"\_", " ");
-        for word in args.iter().skip(i) {
-            if !payload.is_empty() {
-                payload.push(' ');
-            }
-            payload.push_str(&quote_word(word));
+        });
+        // Each later argument is one more word of the split command.
+        let later = args.get(i..).unwrap_or(&[]);
+        // `env` passes on `;` and `|` as text. They are also read as the operators that the author
+        // of the command can have meant.
+        let operator = |word: &str| word.contains([';', '|', '&']) && !word.contains(QUOTED);
+        let mut readings: Vec<String> = Vec::new();
+        for (blanks_split, operators) in [(false, false), (true, false), (false, true)] {
+            let words = env_split_words(split, blanks_split);
+            let quoted = words.iter().map(|word| match word.as_str() {
+                word if operators && operator(word) => word.into(),
+                word => quote_word(word),
+            });
+            let quoted: Vec<_> = quoted.chain(later.iter().map(|w| quote_word(w))).collect();
+            let first = words.first().or(later.first()).map_or("", String::as_str);
+            readings.extend(split_command(first, &quoted).filter(|text| !readings.contains(text)));
         }
-        let first = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '\\');
-        if payload.trim_start_matches(first).starts_with('-') {
-            // The split words can start with more options of `env`.
-            payload.insert_str(0, "env ");
-        }
-        return (!payload.is_empty()).then_some(payload);
+        return (!readings.is_empty()).then(|| readings.join("\n"));
     }
     None
 }
@@ -381,6 +472,9 @@ pub(super) fn wrapper_args<'a>(exe: &str, args: &'a [String]) -> Checked<&'a [St
         } else if takes_next_word(exe, values, arg) {
             args = tail.get(1..).ok_or(Invalid)?;
         } else if (exe == "prlimit" && arg.starts_with("--") && arg.contains('='))
+            || arg
+                .split_once('=')
+                .is_some_and(|(name, _)| name.len() > 2 && takes_next_word(exe, &[], name))
             || values.iter().any(|v| {
                 arg.strip_prefix(v).is_some_and(|suffix| {
                     !suffix.is_empty() && (v.len() == 2 || suffix.starts_with('='))
@@ -392,6 +486,10 @@ pub(super) fn wrapper_args<'a>(exe: &str, args: &'a [String]) -> Checked<&'a [St
             args = tail;
             for (j, _) in arg[1..].char_indices() {
                 let key = &arg[j + 1..j + 2];
+                if exe == "xargs" && "iel".contains(key) {
+                    // The rest of the word is the value.
+                    break;
+                }
                 if values.iter().any(|v| v.len() == 2 && v.ends_with(key)) {
                     if j + 2 == arg.len() {
                         args = tail.get(1..).ok_or(Invalid)?;

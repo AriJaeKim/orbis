@@ -273,7 +273,8 @@ fn ps_transfer<'a>(exe: &str, args: &'a [String]) -> Transfer<'a> {
     let mut to = None;
     let mut it = args.iter().map(String::as_str);
     while let Some(arg) = it.next() {
-        let Some(option) = arg.strip_prefix(windows_hardline::PS_DASH_PREFIX) else {
+        let option = arg.strip_prefix(windows_hardline::PS_DASH_PREFIX);
+        let Some(option) = option.filter(|_| !windows_hardline::is_ps_array(arg)) else {
             operands.push(arg);
             continue;
         };
@@ -300,55 +301,77 @@ fn ps_transfer<'a>(exe: &str, args: &'a [String]) -> Transfer<'a> {
     (named, to)
 }
 
-/// The folder that `rsync` writes to: its last operand, wherever its options are.
-fn rsync_destination(args: &[String]) -> Option<&str> {
+/// The operands of `rsync`, wherever its options are. It writes to the last one.
+pub(super) fn rsync_operands(args: &[String]) -> Vec<&str> {
     const VALUES: &[&str] = &[
         "address",
         "backup-dir",
         "block-size",
         "bwlimit",
+        "cc",
+        "checksum-choice",
+        "checksum-seed",
         "chmod",
         "chown",
         "compare-dest",
         "compress-choice",
         "compress-level",
+        "compress-threads",
         "contimeout",
+        "copy-as",
         "copy-dest",
         "debug",
+        "early-input",
         "exclude",
         "exclude-from",
         "files-from",
         "filter",
         "groupmap",
+        "iconv",
         "include",
         "include-from",
         "info",
         "link-dest",
         "log-file",
         "log-file-format",
+        "log-format",
+        "max-alloc",
         "max-delete",
         "max-size",
         "min-size",
         "modify-window",
+        "only-write-batch",
         "out-format",
+        "outbuf",
         "partial-dir",
         "password-file",
         "port",
+        "protocol",
+        "read-batch",
         "remote-option",
         "rsh",
         "rsync-path",
         "skip-compress",
         "sockopts",
+        "stderr",
+        "stop-after",
+        "stop-at",
         "suffix",
         "temp-dir",
+        "time-limit",
         "timeout",
         "usermap",
+        "write-batch",
+        "zc",
+        "zl",
+        "zt",
     ];
-    let mut last = None;
+    let mut operands = Vec::new();
     let mut it = args.iter().map(String::as_str);
     while let Some(arg) = it.next() {
         if arg == "--" {
-            return it.next_back().or(last);
+            operands.extend(it);
+            break;
         }
         if let Some(long) = arg.strip_prefix("--") {
             if VALUES.contains(&long) {
@@ -359,15 +382,39 @@ fn rsync_destination(args: &[String]) -> Option<&str> {
                 it.next();
             }
         } else {
-            last = Some(arg);
+            operands.push(arg);
         }
     }
-    last
+    operands
+}
+
+/// Whether a command removes or empties the files that `find` or `xargs` gives it.
+pub(super) fn removes_files(command: &[String]) -> bool {
+    const REMOVES: &[&str] = &["rm", "rmdir", "unlink", "shred", "mv", "truncate"];
+    let Some((program, rest)) = wrappers::peel_wrappers(command) else {
+        return false;
+    };
+    let exe = windows_hardline::normalize_exe(program);
+    // The script of a shell and the text of `env -S` have the command in one word.
+    REMOVES.contains(&exe.as_str())
+        || ((fetch_exec::is_shell_sink(&exe) || wrappers::is_command_carrier(&exe, rest))
+            && rest.iter().any(|word| {
+                word.to_ascii_lowercase()
+                    .replace(r"\_", " ")
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c)))
+                    .any(|name| REMOVES.contains(&name))
+            }))
+}
+
+/// Whether `find` starts at a folder that holds the grants, or at the current one, `local`.
+pub(super) fn finds_grants(args: &[String], local: Option<&str>) -> bool {
+    let roots = command_context::find_roots(args);
+    roots.iter().any(|root| holds_grants(root, local))
+        || (roots.is_empty() && holds_grants(".", local))
 }
 
 /// Whether `find` runs a command that removes what it finds in the grants folder.
 fn find_removes(args: &[String], holds: &dyn Fn(&str) -> bool) -> bool {
-    const REMOVES: &[&str] = &["rm", "rmdir", "unlink", "shred", "mv"];
     args.iter().enumerate().any(|(at, arg)| {
         if !matches!(arg.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
             return false;
@@ -376,18 +423,8 @@ fn find_removes(args: &[String], holds: &dyn Fn(&str) -> bool) -> bool {
             .split(|word| matches!(word.as_str(), ";" | "+" | "\\"))
             .next()
             .unwrap_or(&[]);
-        let Some((program, rest)) = wrappers::peel_wrappers(command) else {
-            return false;
-        };
-        let exe = windows_hardline::normalize_exe(program);
-        let removes = REMOVES.contains(&exe.as_str())
-            || (fetch_exec::is_shell_sink(&exe)
-                && rest.iter().any(|word| {
-                    word.split(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c)))
-                        .any(|name| REMOVES.contains(&name))
-                }));
         // Without a starting point, `find` starts in the current directory.
-        removes
+        removes_files(command)
             && (args[..at].iter().any(|a| holds(a))
                 || (command_context::find_roots(args).is_empty() && holds(".")))
     })
@@ -398,26 +435,46 @@ fn find_removes(args: &[String], holds: &dyn Fn(&str) -> bool) -> bool {
 fn replaces_grants(exe: &str, args: &[String], raw_args: &[String], local: Option<&str>) -> bool {
     let holds = |arg: &str| windows_hardline::ps_array_items(arg).any(|p| holds_grants(p, local));
     let any = || args.iter().any(|a| holds(a));
+    let is_ref = |path: &str| {
+        windows_hardline::ps_array_items(path).any(|item| {
+            let item = directories::normalize(item);
+            split_name(item.trim_end_matches('/'))
+                .1
+                .eq_ignore_ascii_case("ref")
+        })
+    };
     match exe {
         "rm" | "rmdir" | "rd" | "unlink" | "del" | "erase" | "remove-item" | "ri" => any(),
-        "find" => (args.iter().any(|a| a == "-delete") && any()) || find_removes(args, &holds),
+        "find" => (args.iter().any(|a| a == "-delete") && any()) || find_removes(raw_args, &holds),
         "rsync" => {
-            args.iter()
-                .any(|a| a.starts_with("--del") && !a.starts_with("--dela"))
-                && rsync_destination(raw_args).is_some_and(holds)
+            let operands = rsync_operands(raw_args);
+            let Some((to, sources)) = operands.split_last() else {
+                return false;
+            };
+            let deletes = |a: &String| a.starts_with("--del") && !a.starts_with("--dela");
+            let moves =
+                |a: &String| matches!(&**a, "--remove-source-files" | "--remove-sent-files");
+            (args.iter().any(deletes) && holds(to))
+                || (args.iter().any(moves) && sources.iter().any(|path| holds(path)))
+                || (holds(to)
+                    && sources
+                        .iter()
+                        .any(|path| !path.ends_with('/') && is_ref(path)))
         }
+        // The operands can be a pattern and any number of names.
+        "rename" if any() => true,
         "mv" | "move" | "move-item" | "mi" | "ren" | "rename" | "rename-item" | "rni" | "cp"
         | "copy" | "copy-item" | "cpi" => {
             let (sources, to) =
                 posix_transfer(exe, raw_args).unwrap_or_else(|| ps_transfer(exe, raw_args));
             let copies = matches!(exe, "cp" | "copy" | "copy-item" | "cpi");
-            let is_ref = |path: &str| {
-                let path = directories::normalize(path);
-                split_name(path.trim_end_matches('/'))
-                    .1
-                    .eq_ignore_ascii_case("ref")
-            };
+            // `mv --exchange` moves each of its operands to the other one.
+            let exchanges = exe == "mv"
+                && args
+                    .iter()
+                    .any(|a| a.len() > 2 && "--exchange".starts_with(a.as_str()));
             (!copies && sources.iter().any(|path| holds(path)))
+                || (exchanges && to.is_some_and(holds))
                 || (to.is_some_and(holds) && sources.into_iter().any(is_ref))
         }
         _ => is_dotnet_folder_op(exe) && any(),

@@ -196,61 +196,9 @@ pub(super) fn destructive(exe: &str, args: &[String]) -> bool {
             if !has_delete {
                 return false;
             }
-            let mut end_opts = false;
-            let mut dest = None;
-            let mut it = args.iter();
-            while let Some(a) = it.next() {
-                if !end_opts && a == "--" {
-                    end_opts = true;
-                } else if !end_opts
-                    && matches!(
-                        a.as_str(),
-                        "--rsh"
-                            | "--rsync-path"
-                            | "--remote-option"
-                            | "--block-size"
-                            | "--partial-dir"
-                            | "--max-delete"
-                            | "--exclude"
-                            | "--exclude-from"
-                            | "--include"
-                            | "--include-from"
-                            | "--files-from"
-                            | "--filter"
-                            | "--max-size"
-                            | "--min-size"
-                            | "--bwlimit"
-                            | "--chmod"
-                            | "--chown"
-                            | "--backup-dir"
-                            | "--suffix"
-                            | "--temp-dir"
-                            | "--compare-dest"
-                            | "--copy-dest"
-                            | "--link-dest"
-                            | "--log-file"
-                            | "--out-format"
-                            | "--port"
-                            | "--timeout"
-                            | "--address"
-                            | "--password-file"
-                            | "--iconv"
-                            | "--usermap"
-                            | "--groupmap"
-                    )
-                {
-                    it.next();
-                } else if let Some((_, attached)) = short_value(a, "eTfMB@").filter(|_| !end_opts) {
-                    if attached.is_empty() {
-                        it.next();
-                    }
-                } else if !end_opts && a.starts_with('-') && a.len() > 1 {
-                    continue;
-                } else {
-                    dest = Some(a.as_str());
-                }
-            }
-            dest.is_some_and(protected_path)
+            super::self_repo::rsync_operands(args)
+                .last()
+                .is_some_and(|dest| protected_path(dest))
         }
         "kill" => {
             let mut end_opts = false;
@@ -512,13 +460,15 @@ pub(super) fn scope_args(exe: &str, args: &[String], cwd: Option<&str>) -> Vec<S
             item.to_owned()
         }
     };
-    let place_all = |text: &str| {
-        if text.contains(',') && !text.starts_with('-') {
-            // Scope every element of a PowerShell array operand. An absolute one stays as it is.
-            text.split(',').map(place).collect::<Vec<_>>().join(",")
-        } else {
-            place(text)
-        }
+    // An absolute element of a PowerShell array stays as it is.
+    let place_all = |text: &str| text.split(',').map(place).collect::<Vec<_>>().join(",");
+    // A comma in `--exclude=a,b` separates no paths.
+    let is_option = |text: &str| {
+        text.starts_with('-')
+            && text
+                .split(',')
+                .next()
+                .is_some_and(|head| head.contains('='))
     };
     let implied =
         (at_root && exe == "find" && find_roots(args).is_empty()).then(|| format!("{root}/"));
@@ -530,6 +480,7 @@ pub(super) fn scope_args(exe: &str, args: &[String], cwd: Option<&str>) -> Vec<S
                     Some((key, value)) if windows_hardline::is_ps_path_param(&key) => {
                         format!("-{key}:{}", place_all(value))
                     }
+                    _ if is_option(arg) => arg.clone(),
                     _ => place_all(arg),
                 }),
         )
