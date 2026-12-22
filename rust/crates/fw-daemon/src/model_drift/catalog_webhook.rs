@@ -21,7 +21,7 @@ use fw_core::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     time::{Duration, Instant},
 };
@@ -99,23 +99,19 @@ fn notification_texts(entry: &CatalogDriftEntry) -> (String, String) {
     (title, summary)
 }
 
-fn connector_events(item: &Value) -> Option<Vec<String>> {
-    item.get("events")?
-        .as_array()?
-        .iter()
-        .map(|v| v.as_str().map(str::to_owned))
-        .collect()
-}
-
 /// Read `<state_dir>/connectors.json` for enabled `notification_sink` entries
 /// with `requireHumanApproval == false`, explicit `redactPayloads == true`,
-/// and an explicit `events` allowlist opting into `model_catalog_drift`,
-/// returning scrubbed [`OutboundNotification`] payloads.
+/// and an explicit `events` allowlist in `catalog_drift_state.json` opting into
+/// `model_catalog_drift`, returning scrubbed [`OutboundNotification`] payloads.
 fn load_auto_connector_targets(
     state_dir: &Path,
+    connector_events: &BTreeMap<String, Vec<String>>,
     entry: &CatalogDriftEntry,
     home: Option<&str>,
 ) -> Vec<WebhookTarget> {
+    if connector_events.is_empty() {
+        return Vec::new();
+    }
     if verify_dir_no_reparse(state_dir).is_err() {
         return Vec::new();
     }
@@ -159,7 +155,7 @@ fn load_auto_connector_targets(
         let Some(adapter) = item["providerId"].as_str() else {
             continue;
         };
-        let Some(events) = connector_events(item) else {
+        let Some(events) = connector_events.get(id).cloned() else {
             continue;
         };
         let cfg = ConnectorConfig {
@@ -230,12 +226,14 @@ fn build_scrubbed_webhook_body(
 }
 
 /// Fail-safe, deadline- and target-bounded delivery of a catalog drift alert to
-/// configured webhook endpoints (`DriftConfig.catalog_drift_webhook_url` and
-/// enabled, non-approval-gated, redacting notification connectors in
-/// `<state_dir>/connectors.json`).
+/// configured webhook endpoints (`catalog_drift_webhook_url` and enabled,
+/// non-approval-gated, redacting notification connectors in
+/// `<state_dir>/connectors.json` whose `catalog_drift_state.json` allowlist
+/// opts into `model_catalog_drift`).
 pub(super) fn dispatch_configured_webhooks(
     state_dir: &Path,
     configured_url: Option<&str>,
+    connector_events: &BTreeMap<String, Vec<String>>,
     entry: &CatalogDriftEntry,
     transport: &dyn ProviderIngestTransport,
     deadline: Instant,
@@ -252,7 +250,12 @@ pub(super) fn dispatch_configured_webhooks(
     {
         targets.push(target);
     }
-    targets.extend(load_auto_connector_targets(state_dir, entry, home));
+    targets.extend(load_auto_connector_targets(
+        state_dir,
+        connector_events,
+        entry,
+        home,
+    ));
     if targets.is_empty() {
         return;
     }

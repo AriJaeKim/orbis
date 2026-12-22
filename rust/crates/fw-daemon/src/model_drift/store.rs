@@ -183,6 +183,7 @@ pub fn task_kind_from_category(category: Option<&str>) -> Option<String> {
 pub struct ModelDriftStore {
     state_dir: PathBuf,
     lock: Arc<Mutex<()>>,
+    catalog_lock: Arc<Mutex<()>>,
     runner: Arc<dyn CanaryRunner>,
     catalog_hook: Option<Arc<dyn CatalogDriftHook>>,
     webhook_transport: Option<Arc<dyn ProviderIngestTransport>>,
@@ -215,6 +216,7 @@ impl ModelDriftStore {
         Self {
             state_dir: state_dir.into(),
             lock: Arc::new(Mutex::new(())),
+            catalog_lock: Arc::new(Mutex::new(())),
             runner,
             catalog_hook: None,
             webhook_transport: None,
@@ -244,6 +246,10 @@ impl ModelDriftStore {
 
     pub(super) fn webhook_transport(&self) -> Option<&dyn ProviderIngestTransport> {
         self.webhook_transport.as_deref()
+    }
+
+    pub(in crate::model_drift) fn catalog_lock(&self) -> &Arc<Mutex<()>> {
+        &self.catalog_lock
     }
 
     /// `<state_dir>/model_drift_state.json`.
@@ -301,18 +307,77 @@ impl ModelDriftStore {
         self.load_unlocked()
     }
 
-    /// Validate and apply a partial config update atomically.
+    /// Validate and apply a partial config update atomically, persisting base
+    /// `DriftConfig` fields in `model_drift_state.json` and any
+    /// `catalog_drift_webhook_url` update in `catalog_drift_state.json`.
     pub fn patch_config(
         &self,
         patch: &DriftConfigPatch,
         now_ms: i64,
     ) -> Result<DriftConfig, DriftError> {
+        let (cfg, _) = self.patch_config_with_webhook(patch, now_ms)?;
+        Ok(cfg)
+    }
+
+    /// Like [`Self::patch_config`], also returning the resulting
+    /// `catalog_drift_webhook_url` from `catalog_drift_state.json`.
+    pub(crate) fn patch_config_with_webhook(
+        &self,
+        patch: &DriftConfigPatch,
+        now_ms: i64,
+    ) -> Result<(DriftConfig, Option<String>), DriftError> {
         require_timestamp(now_ms)?;
-        let _g = self.guard()?;
-        let mut file = self.load_unlocked()?;
-        file.config = file.config.patched(patch)?;
-        self.save_unlocked(&mut file, now_ms)?;
-        Ok(file.config)
+        if patch.is_empty() {
+            return Err(DriftError::InvalidInput("empty_patch"));
+        }
+        let webhook_update = patch.parsed_webhook_url()?;
+        let has_base = patch.has_base_fields();
+        match (has_base, webhook_update) {
+            (true, None) => {
+                let _g = self.guard()?;
+                let mut file = self.load_unlocked()?;
+                file.config = file.config.patched(patch)?;
+                let webhook_url = {
+                    let _cg = self.catalog_read_guard();
+                    self.load_catalog_unlocked()?.catalog_drift_webhook_url
+                };
+                self.save_unlocked(&mut file, now_ms)?;
+                Ok((file.config, webhook_url))
+            }
+            (false, Some(new_url)) => {
+                let base_cfg = {
+                    let _rg = self.read_guard();
+                    self.load_unlocked()?.config
+                };
+                let _cg = self.catalog_guard()?;
+                let mut catalog = self.load_catalog_unlocked()?;
+                catalog.catalog_drift_webhook_url.clone_from(&new_url);
+                let mut overflow = super::catalog::SeenOverflowRing::from_hex(
+                    catalog.catalog_drift_seen_overflow.as_deref(),
+                )?;
+                super::catalog::fit_catalog_drift_within_budget(&mut catalog, now_ms, &mut overflow);
+                self.save_catalog_unlocked(&mut catalog, now_ms)?;
+                Ok((base_cfg, new_url))
+            }
+            (true, Some(new_url)) => {
+                // Lock order: base drift guard first, then catalog sidecar guard.
+                let _g = self.guard()?;
+                let _cg = self.catalog_guard()?;
+                let mut file = self.load_unlocked()?;
+                let mut catalog = self.load_catalog_unlocked()?;
+                let next_cfg = file.config.patched(patch)?;
+                catalog.catalog_drift_webhook_url.clone_from(&new_url);
+                let mut overflow = super::catalog::SeenOverflowRing::from_hex(
+                    catalog.catalog_drift_seen_overflow.as_deref(),
+                )?;
+                super::catalog::fit_catalog_drift_within_budget(&mut catalog, now_ms, &mut overflow);
+                self.save_catalog_unlocked(&mut catalog, now_ms)?;
+                file.config = next_cfg;
+                self.save_unlocked(&mut file, now_ms)?;
+                Ok((file.config, new_url))
+            }
+            (false, None) => Err(DriftError::InvalidInput("empty_patch")),
+        }
     }
 
     /// Record one passive turn outcome (zero tokens). Runs at most one

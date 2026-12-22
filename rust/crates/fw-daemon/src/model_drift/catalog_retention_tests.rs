@@ -150,7 +150,7 @@ fn large_catalog_replay_over_256_models_evicts_acked_first_and_never_retriggers(
         .observe_catalog_models(&expanded_two, now + Duration::seconds(20), Some(&bus))
         .unwrap();
     assert_eq!(second.len(), 2);
-    let persisted_two = store.load().unwrap();
+    let persisted_two = store.load_catalog_drift().unwrap();
     assert_eq!(persisted_two.catalog_drift.len(), MAX_CATALOG_DRIFT_ENTRIES);
     assert_eq!(
         persisted_two
@@ -184,7 +184,7 @@ fn large_catalog_replay_over_256_models_evicts_acked_first_and_never_retriggers(
     }
     assert_eq!(second_sse, 4);
 
-    let persisted = store.load().unwrap();
+    let persisted = store.load_catalog_drift().unwrap();
     assert_eq!(persisted.catalog_drift.len(), MAX_CATALOG_DRIFT_ENTRIES);
     assert_eq!(
         persisted
@@ -343,7 +343,7 @@ fn snapshot_aware_dedup_prevents_replay_churn_beyond_4096_signatures() {
     assert_eq!(first.len(), count);
     assert_eq!(hook.len(), count);
 
-    let persisted = store.load().unwrap();
+    let persisted = store.load_catalog_drift().unwrap();
     assert_eq!(persisted.catalog_drift.len(), MAX_CATALOG_DRIFT_ENTRIES);
     assert_eq!(persisted.catalog_drift_seen_ids.len(), MAX_CATALOG_DRIFT_SEEN_IDS);
     assert_eq!(persisted.catalog_drift_snapshot_digests.len(), 1);
@@ -415,18 +415,18 @@ fn snapshot_aware_dedup_prevents_replay_churn_beyond_4096_signatures() {
     assert!(sub.try_recv().is_none());
     assert_eq!(hook.len(), hook_after_expand);
 
-    // Corrupting a persisted snapshot digest or overflow filter fails closed.
-    let state_path = dir.join("model_drift_state.json");
+    // Corrupting a persisted snapshot digest or overflow ring fails closed.
+    let state_path = store.catalog_path();
     let orig_bytes = std::fs::read(&state_path).unwrap();
     let mut raw: Value = serde_json::from_slice(&orig_bytes).unwrap();
     raw["catalog_drift_snapshot_digests"] = json!(["not-a-sha256"]);
     std::fs::write(&state_path, serde_json::to_vec(&raw).unwrap()).unwrap();
-    assert_eq!(store.load(), Err(DriftError::StoreUnavailable));
+    assert_eq!(store.load_catalog_drift(), Err(DriftError::StoreUnavailable));
 
     let mut raw_overflow: Value = serde_json::from_slice(&orig_bytes).unwrap();
     raw_overflow["catalog_drift_seen_overflow"] = json!("deadbeef");
     std::fs::write(&state_path, serde_json::to_vec(&raw_overflow).unwrap()).unwrap();
-    assert_eq!(store.load(), Err(DriftError::StoreUnavailable));
+    assert_eq!(store.load_catalog_drift(), Err(DriftError::StoreUnavailable));
 }
 
 #[test]
@@ -520,7 +520,7 @@ fn stale_withdrawn_efforts_are_pruned_and_re_added_accurately() {
         )
         .unwrap();
     assert!(after_withdraw_known.is_empty());
-    let persisted = store.load().unwrap();
+    let persisted = store.load_catalog_drift().unwrap();
     let astra = persisted
         .catalog_drift
         .iter()
@@ -542,7 +542,7 @@ fn stale_withdrawn_efforts_are_pruned_and_re_added_accurately() {
         )
         .unwrap();
     assert_eq!(after_withdraw_new.len(), 1);
-    let persisted = store.load().unwrap();
+    let persisted = store.load_catalog_drift().unwrap();
     for entry in persisted
         .catalog_drift
         .iter()
@@ -567,7 +567,7 @@ fn stale_withdrawn_efforts_are_pruned_and_re_added_accurately() {
             None,
         )
         .unwrap();
-    let persisted = store.load().unwrap();
+    let persisted = store.load_catalog_drift().unwrap();
     let astra = persisted
         .catalog_drift
         .iter()
@@ -603,27 +603,27 @@ fn drift_store_enforces_max_drift_file_bytes_on_write_and_read() {
 
     let recorded = store.observe_catalog_models(&batch, now, None).unwrap();
     assert_eq!(recorded.len(), 300);
-    let on_disk_len = std::fs::metadata(store.path()).unwrap().len() as usize;
+    let on_disk_len = std::fs::metadata(store.catalog_path()).unwrap().len() as usize;
     assert!(
         on_disk_len <= MAX_DRIFT_FILE_BYTES,
-        "persisted drift file ({on_disk_len} bytes) must stay <= MAX_DRIFT_FILE_BYTES"
+        "persisted catalog drift file ({on_disk_len} bytes) must stay <= MAX_DRIFT_FILE_BYTES"
     );
-    assert!(store.load().is_ok());
+    assert!(store.load_catalog_drift().is_ok());
 
-    // Replaying the same batch remains deduplicated via seen_ids / overflow filter.
+    // Replaying the same batch remains deduplicated via seen_ids / overflow ring.
     let replay = store
         .observe_catalog_models(&batch, now + Duration::seconds(30), None)
         .unwrap();
     assert!(replay.is_empty());
 
     // A hand-crafted file exceeding MAX_DRIFT_FILE_BYTES on disk fails closed on read.
-    let mut oversized = std::fs::read(store.path()).unwrap();
+    let mut oversized = std::fs::read(store.catalog_path()).unwrap();
     let last = oversized.pop().unwrap();
     oversized.resize(MAX_DRIFT_FILE_BYTES, b' ');
     oversized.push(last);
     assert_eq!(oversized.len(), MAX_DRIFT_FILE_BYTES + 1);
-    std::fs::write(store.path(), &oversized).unwrap();
-    assert_eq!(store.load(), Err(DriftError::StoreUnavailable));
+    std::fs::write(store.catalog_path(), &oversized).unwrap();
+    assert_eq!(store.load_catalog_drift(), Err(DriftError::StoreUnavailable));
 }
 
 #[test]

@@ -1,118 +1,110 @@
-//! Deduplication, retention eviction, overflow membership tracking, and
-//! byte-budget enforcement for catalog drift records.
+//! Deduplication, retention eviction, bounded exact overflow tracking, and
+//! byte-budget enforcement for catalog drift records in `catalog_drift_state.json`.
 #![forbid(unsafe_code)]
 
-use super::CatalogDriftEntry;
-use crate::model_drift::{
-    DriftError,
-    store::{DriftFile, MAX_DRIFT_FILE_BYTES, MODEL_DRIFT_SCHEMA_VERSION},
+use crate::model_drift::DriftError;
+pub use fw_core::catalog_drift_state::{
+    CATALOG_DRIFT_SCHEMA_VERSION, CatalogDriftEntry, CatalogDriftFile, MAX_CATALOG_DRIFT_ENTRIES,
+    MAX_CATALOG_DRIFT_FILE_BYTES, MAX_CATALOG_DRIFT_OVERFLOW_IDS, MAX_CATALOG_DRIFT_SEEN_IDS,
+    MAX_CATALOG_DRIFT_SNAPSHOT_DIGESTS, OVERFLOW_ENTRY_HEX_LEN, SNAPSHOT_DIGEST_HEX_LEN,
+    decode_hex_8, is_valid_seen_overflow_hex, parse_entry_id_bytes, push_hex_8,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
 
-/// Maximum persisted catalog drift records retained in `model_drift_state.json`.
-pub const MAX_CATALOG_DRIFT_ENTRIES: usize = 256;
-/// Maximum persisted exact deduplication IDs retained across catalog rotations
-/// before overflow IDs fold into the compact Bloom membership filter.
-pub const MAX_CATALOG_DRIFT_SEEN_IDS: usize = 4096;
-/// Maximum persisted catalog observation snapshot SHA-256 digests retained so
-/// unchanged replays of large catalogs short-circuit before diffing.
-pub const MAX_CATALOG_DRIFT_SNAPSHOT_DIGESTS: usize = 64;
-/// Length of a full SHA-256 snapshot digest (64 lowercase hex chars).
-pub const SNAPSHOT_DIGEST_HEX_LEN: usize = 64;
-
-/// Raw byte size of the overflow Bloom membership filter (16 KiB = 131,072 bits).
-const SEEN_OVERFLOW_BYTES: usize = 16 * 1024;
-const SEEN_OVERFLOW_BITS: usize = SEEN_OVERFLOW_BYTES * 8;
-/// Hex-encoded length of the persisted overflow membership filter (32 KiB).
-pub const SEEN_OVERFLOW_HEX_LEN: usize = SEEN_OVERFLOW_BYTES * 2;
-/// Number of bit probes per ID via Kirsch-Mitzenmacher double hashing.
-const SEEN_OVERFLOW_HASHES: usize = 8;
-/// Chunk size when folding exact `seen_ids` into the overflow filter to fit
-/// within [`MAX_DRIFT_FILE_BYTES`].
+/// Chunk size when compacting or trimming deduplication IDs to fit within
+/// [`MAX_CATALOG_DRIFT_FILE_BYTES`].
 const SEEN_ID_FOLD_CHUNK: usize = 256;
 
-/// Compact Bloom membership filter for drift entry IDs evicted beyond
-/// [`MAX_CATALOG_DRIFT_SEEN_IDS`], preventing false re-alerts when >4,096
-/// catalog signatures expand, shrink, or rotate.
+/// Exact bounded FIFO ring of 8-byte entry-ID suffixes evicted beyond
+/// [`MAX_CATALOG_DRIFT_SEEN_IDS`].
 ///
-/// Remains unpopulated (`None` on disk, 0 bytes) until `seen_ids` overflows.
-#[derive(Debug, Clone)]
-pub(super) struct SeenOverflowFilter {
-    bits: Option<Vec<u8>>,
+/// Unlike a fixed-size Bloom filter, this exact ring has zero false positives
+/// and never saturates past 50,000+ signatures: genuinely new drift alerts
+/// remain 100% observable, and serialized size grows proportionally (16 hex
+/// bytes per ID, `None` / 0 bytes when empty).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SeenOverflowRing {
+    queue: VecDeque<[u8; 8]>,
+    set: HashSet<[u8; 8]>,
 }
 
-impl SeenOverflowFilter {
-    pub(super) fn from_hex(raw: Option<&str>) -> Result<Self, DriftError> {
+impl SeenOverflowRing {
+    pub(crate) fn from_hex(raw: Option<&str>) -> Result<Self, DriftError> {
         let Some(encoded) = raw else {
-            return Ok(Self { bits: None });
+            return Ok(Self::default());
         };
         if !is_valid_seen_overflow_hex(encoded) {
             return Err(DriftError::StoreUnavailable);
         }
-        let decoded = hex::decode(encoded).map_err(|_| DriftError::StoreUnavailable)?;
-        if decoded.len() != SEEN_OVERFLOW_BYTES {
-            return Err(DriftError::StoreUnavailable);
+        let count = encoded.len() / OVERFLOW_ENTRY_HEX_LEN;
+        let mut queue = VecDeque::with_capacity(count);
+        let mut set = HashSet::with_capacity(count);
+        for chunk in encoded.as_bytes().as_chunks::<OVERFLOW_ENTRY_HEX_LEN>().0 {
+            let slice = std::str::from_utf8(chunk).map_err(|_| DriftError::StoreUnavailable)?;
+            let bytes = decode_hex_8(slice).ok_or(DriftError::StoreUnavailable)?;
+            if !set.insert(bytes) {
+                return Err(DriftError::StoreUnavailable);
+            }
+            queue.push_back(bytes);
         }
-        Ok(Self {
-            bits: Some(decoded),
-        })
+        Ok(Self { queue, set })
     }
 
-    fn bit_positions(id: &str) -> [usize; SEEN_OVERFLOW_HASHES] {
-        let mut hasher = Sha256::new();
-        hasher.update(b"orbis-drift-seen-bloom-v1\0");
-        hasher.update(id.as_bytes());
-        let digest = hasher.finalize();
-        let h1 = u64::from_le_bytes(digest[0..8].try_into().expect("8 bytes"));
-        // Force odd stride so it is coprime to the power-of-two bit table.
-        let h2 = u64::from_le_bytes(digest[8..16].try_into().expect("8 bytes")) | 1;
-        let mask = (SEEN_OVERFLOW_BITS - 1) as u64;
-        let mut out = [0usize; SEEN_OVERFLOW_HASHES];
-        for (i, slot) in out.iter_mut().enumerate() {
-            let pos = h1.wrapping_add((i as u64).wrapping_mul(h2)) & mask;
-            *slot = pos as usize;
-        }
-        out
-    }
-
-    pub(super) fn insert(&mut self, id: &str) {
-        let bits = self
-            .bits
-            .get_or_insert_with(|| vec![0u8; SEEN_OVERFLOW_BYTES]);
-        for pos in Self::bit_positions(id) {
-            bits[pos >> 3] |= 1u8 << (pos & 7);
-        }
-    }
-
-    #[must_use]
-    pub(super) fn contains(&self, id: &str) -> bool {
-        let Some(bits) = self.bits.as_deref() else {
-            return false;
+    pub(crate) fn insert(&mut self, id: &str) {
+        let Some(bytes) = parse_entry_id_bytes(id) else {
+            return;
         };
-        Self::bit_positions(id)
-            .into_iter()
-            .all(|pos| (bits[pos >> 3] & (1u8 << (pos & 7))) != 0)
+        if self.set.contains(&bytes) {
+            return;
+        }
+        if self.queue.len() >= MAX_CATALOG_DRIFT_OVERFLOW_IDS
+            && let Some(evicted) = self.queue.pop_front()
+        {
+            self.set.remove(&evicted);
+        }
+        self.set.insert(bytes);
+        self.queue.push_back(bytes);
     }
 
     #[must_use]
-    pub(super) fn to_hex(&self) -> Option<String> {
-        self.bits.as_deref().map(hex::encode)
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        parse_entry_id_bytes(id).is_some_and(|bytes| self.set.contains(&bytes))
     }
-}
 
-pub(crate) fn is_valid_snapshot_digest(digest: &str) -> bool {
-    digest.len() == SNAPSHOT_DIGEST_HEX_LEN
-        && digest
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
 
-pub(crate) fn is_valid_seen_overflow_hex(raw: &str) -> bool {
-    raw.len() == SEEN_OVERFLOW_HEX_LEN
-        && raw
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub(crate) fn evict_oldest(&mut self, count: usize) -> usize {
+        let mut removed = 0usize;
+        while removed < count
+            && let Some(old) = self.queue.pop_front()
+        {
+            self.set.remove(&old);
+            removed += 1;
+        }
+        removed
+    }
+
+    #[must_use]
+    pub(crate) fn to_hex(&self) -> Option<String> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        let mut out = String::with_capacity(self.queue.len() * OVERFLOW_ENTRY_HEX_LEN);
+        for bytes in &self.queue {
+            push_hex_8(&mut out, bytes);
+        }
+        Some(out)
+    }
 }
 
 pub(super) fn compute_snapshot_digest(keys: &[(&str, &str, &str)]) -> String {
@@ -144,7 +136,7 @@ pub(super) fn record_snapshot_digest(digests: &mut Vec<String>, digest: &str) {
 pub(super) fn record_seen_id(
     seen_ids: &mut VecDeque<String>,
     seen_set: &mut HashSet<String>,
-    overflow: &mut SeenOverflowFilter,
+    overflow: &mut SeenOverflowRing,
     id: &str,
 ) {
     if seen_set.contains(id) {
@@ -178,7 +170,7 @@ pub(super) fn make_catalog_room(
     entries: &mut Vec<CatalogDriftEntry>,
     seen_ids: &mut VecDeque<String>,
     seen_set: &mut HashSet<String>,
-    overflow: &mut SeenOverflowFilter,
+    overflow: &mut SeenOverflowRing,
 ) {
     while entries.len() >= MAX_CATALOG_DRIFT_ENTRIES {
         match evict_one_entry(entries) {
@@ -188,25 +180,49 @@ pub(super) fn make_catalog_room(
     }
 }
 
-/// Ensure the persisted `DriftFile` stays within [`MAX_DRIFT_FILE_BYTES`]
-/// before writing by trimming optional catalog drift history in priority order:
-/// 1. Old snapshot digests (keeping the most recent digest),
-/// 2. Oldest acknowledged catalog drift entries (folding IDs into overflow),
-/// 3. Oldest exact `catalog_drift_seen_ids` (folded into overflow filter),
-/// 4. Oldest unacknowledged catalog drift entries as a last resort.
-pub(super) fn fit_catalog_drift_within_budget(
-    file: &mut DriftFile,
-    now_ms: i64,
-    overflow: &mut SeenOverflowFilter,
+fn serialized_len(doc: &CatalogDriftFile) -> usize {
+    serde_json::to_vec(doc).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+/// Record an evicted entry's ID only when it is not already tracked, keeping
+/// small states inside `seen_ids` rather than allocating overflow unnecessarily.
+fn remember_evicted_without_bloat(
+    file: &mut CatalogDriftFile,
+    overflow: &mut SeenOverflowRing,
+    id: &str,
 ) {
-    file.schema_version = MODEL_DRIFT_SCHEMA_VERSION;
+    if file.catalog_drift_seen_ids.iter().any(|s| s == id) || overflow.contains(id) {
+        return;
+    }
+    if file.catalog_drift_seen_ids.len() < MAX_CATALOG_DRIFT_SEEN_IDS {
+        file.catalog_drift_seen_ids.push(id.to_owned());
+        return;
+    }
+    overflow.insert(id);
+    file.catalog_drift_seen_overflow = overflow.to_hex();
+}
+
+/// Ensure the persisted `CatalogDriftFile` stays within
+/// [`MAX_CATALOG_DRIFT_FILE_BYTES`] before writing by trimming optional history
+/// in priority order without introducing serialization bloat:
+/// 1. Old snapshot digests (keeping the most recent digest),
+/// 2. Oldest acknowledged catalog drift entries (reusing existing `seen_ids`
+///    before touching overflow),
+/// 3. Compaction of exact `catalog_drift_seen_ids` into packed
+///    `catalog_drift_seen_overflow` ONLY when doing so strictly shrinks size,
+/// 4. Oldest overflow IDs in chunks,
+/// 5. Oldest unacknowledged catalog drift entries as a last resort,
+/// 6. Oldest `catalog_drift_seen_ids` if still over budget.
+pub(crate) fn fit_catalog_drift_within_budget(
+    file: &mut CatalogDriftFile,
+    now_ms: i64,
+    overflow: &mut SeenOverflowRing,
+) {
+    file.schema_version = CATALOG_DRIFT_SCHEMA_VERSION;
     file.updated_at_ms = now_ms;
     file.catalog_drift_seen_overflow = overflow.to_hex();
 
-    let exceeds = |doc: &DriftFile| {
-        serde_json::to_vec(doc).is_ok_and(|bytes| bytes.len() > MAX_DRIFT_FILE_BYTES)
-    };
-    if !exceeds(file) {
+    if serialized_len(file) <= MAX_CATALOG_DRIFT_FILE_BYTES {
         return;
     }
 
@@ -215,13 +231,13 @@ pub(super) fn fit_catalog_drift_within_budget(
         let keep = file.catalog_drift_snapshot_digests.pop().expect("non-empty");
         file.catalog_drift_snapshot_digests.clear();
         file.catalog_drift_snapshot_digests.push(keep);
-        if !exceeds(file) {
+        if serialized_len(file) <= MAX_CATALOG_DRIFT_FILE_BYTES {
             return;
         }
     }
 
     // 2. Evict oldest acknowledged catalog drift entries first.
-    while exceeds(file) {
+    while serialized_len(file) > MAX_CATALOG_DRIFT_FILE_BYTES {
         let ack_idx = file
             .catalog_drift
             .iter()
@@ -233,32 +249,64 @@ pub(super) fn fit_catalog_drift_within_budget(
             break;
         };
         let evicted = file.catalog_drift.remove(idx);
-        overflow.insert(&evicted.id);
-        file.catalog_drift_seen_overflow = overflow.to_hex();
+        remember_evicted_without_bloat(file, overflow, &evicted.id);
     }
-    if !exceeds(file) {
+    if serialized_len(file) <= MAX_CATALOG_DRIFT_FILE_BYTES {
         return;
     }
 
-    // 3. Fold exact `seen_ids` into the fixed-size overflow filter to reclaim up
-    //    to ~94 KiB while preserving deduplication membership.
-    while exceeds(file) && !file.catalog_drift_seen_ids.is_empty() {
+    // 3. Compact exact `seen_ids` into packed `seen_overflow` ONLY when doing
+    //    so strictly decreases serialized byte length (zero bloat on small sets).
+    while serialized_len(file) > MAX_CATALOG_DRIFT_FILE_BYTES
+        && !file.catalog_drift_seen_ids.is_empty()
+    {
+        let before_len = serialized_len(file);
         let take = file.catalog_drift_seen_ids.len().min(SEEN_ID_FOLD_CHUNK);
-        for evicted in file.catalog_drift_seen_ids.drain(..take) {
-            overflow.insert(&evicted);
+        let mut candidate_overflow = overflow.clone();
+        for id in &file.catalog_drift_seen_ids[..take] {
+            candidate_overflow.insert(id);
         }
-        file.catalog_drift_seen_overflow = overflow.to_hex();
+        let saved_seen = file.catalog_drift_seen_ids.clone();
+        let saved_overflow_hex = file.catalog_drift_seen_overflow.clone();
+        file.catalog_drift_seen_ids.drain(..take);
+        file.catalog_drift_seen_overflow = candidate_overflow.to_hex();
+        if serialized_len(file) < before_len {
+            *overflow = candidate_overflow;
+        } else {
+            file.catalog_drift_seen_ids = saved_seen;
+            file.catalog_drift_seen_overflow = saved_overflow_hex;
+            break;
+        }
     }
-    if !exceeds(file) {
+    if serialized_len(file) <= MAX_CATALOG_DRIFT_FILE_BYTES {
         return;
     }
 
-    // 4. Last resort: evict oldest unacknowledged catalog drift entries.
-    while exceeds(file) {
+    // 4. Trim oldest overflow ring entries in chunks to preserve active alerts.
+    while serialized_len(file) > MAX_CATALOG_DRIFT_FILE_BYTES && !overflow.is_empty() {
+        overflow.evict_oldest(SEEN_ID_FOLD_CHUNK);
+        file.catalog_drift_seen_overflow = overflow.to_hex();
+    }
+    if serialized_len(file) <= MAX_CATALOG_DRIFT_FILE_BYTES {
+        return;
+    }
+
+    // 5. Last resort: evict oldest unacknowledged catalog drift entries.
+    while serialized_len(file) > MAX_CATALOG_DRIFT_FILE_BYTES {
         let Some(evicted) = evict_one_entry(&mut file.catalog_drift) else {
             break;
         };
-        overflow.insert(&evicted.id);
-        file.catalog_drift_seen_overflow = overflow.to_hex();
+        remember_evicted_without_bloat(file, overflow, &evicted.id);
+    }
+    if serialized_len(file) <= MAX_CATALOG_DRIFT_FILE_BYTES {
+        return;
+    }
+
+    // 6. Extreme fallback: trim oldest exact `seen_ids`.
+    while serialized_len(file) > MAX_CATALOG_DRIFT_FILE_BYTES
+        && !file.catalog_drift_seen_ids.is_empty()
+    {
+        let take = file.catalog_drift_seen_ids.len().min(SEEN_ID_FOLD_CHUNK);
+        file.catalog_drift_seen_ids.drain(..take);
     }
 }
