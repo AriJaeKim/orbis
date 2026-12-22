@@ -29,13 +29,16 @@ pub(super) fn start(
 
 pub(crate) fn project_export(
     thread: &crate::threads::ThreadRecord,
+    ml_isolation: bool,
     build: impl FnOnce() -> Result<Vec<u8>, Response>,
 ) -> Result<Export, Response> {
     let denied = || error(409, "claude_ml_context_excluded");
     let (history, active) = thread.verified_history().map_err(|_| denied())?;
-    for (index, message) in thread.messages.iter().enumerate() {
-        if handoff_has_ml(&message.content, thread.audited_snapshot(index)) {
-            return Err(denied());
+    if ml_isolation {
+        for (index, message) in thread.messages.iter().enumerate() {
+            if handoff_has_ml(&message.content, thread.audited_snapshot(index)) {
+                return Err(denied());
+            }
         }
     }
     let bytes = build()?;
@@ -46,9 +49,12 @@ pub(crate) fn project_export(
         let packet: Value = serde_json::from_slice(&bytes).map_err(|_| denied())?;
         let summary = packet["summary"].as_str().ok_or_else(denied)?;
         if handoff_has_ml(summary, true) {
-            return Err(denied());
+            if ml_isolation {
+                return Err(denied());
+            }
+        } else {
+            clean_summary = Some(format!(r#""summary":{}"#, packet["summary"]));
         }
-        clean_summary = Some(format!(r#""summary":{}"#, packet["summary"]));
     }
     Ok(Export { bytes, clean_summary })
 }

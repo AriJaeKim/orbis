@@ -450,7 +450,16 @@ pub(super) fn respond_preflighted(
             validate_id(source).map_err(|_| error(400, "invalid_id"))?;
             let svc = sessions.ok_or_else(|| error(503, "sessions_unavailable"))?;
             let thread = svc.get_thread(source).map_err(map_service_error)?;
-            crate::t3_chat::project_export(&thread, || {
+            let ml_isolation = toggles
+                .map(|store| {
+                    store
+                        .load()
+                        .ok()
+                        .is_none_or(|state| state.safety_guardrails.claude_ml_context_isolation)
+                })
+                .or_else(|| effective_daemon_dir.map(crate::toggles::ml_isolation_enabled))
+                .unwrap_or_else(|| svc.ml_isolation_enabled());
+            crate::t3_chat::project_export(&thread, ml_isolation, || {
                 crate::portable_handoff::Export::default()
                     .build(&thread, &svc.context_policy().map_err(map_service_error)?)
                     .map_err(|err| map_service_error(err.into()))

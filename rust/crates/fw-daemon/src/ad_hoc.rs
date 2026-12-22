@@ -930,8 +930,8 @@ impl AdHocStore {
             let mut explicit = AutoRoutePolicy::default();
             explicit.sync_ml_isolation(toggle_state.as_ref());
             explicit.set_task_context(&prompt, &req.touched_paths);
-            if explicit.excludes_ml_target(&provider, resolved_model.as_deref()) {
-                return Err(AdHocError::ManagedPolicy(409, "claude_ml_context_excluded"));
+            if let Some(code) = explicit.explicit_ml_exclusion(&provider, resolved_model.as_deref()) {
+                return Err(AdHocError::ManagedPolicy(409, code));
             }
             DetachedRoute::Explicit(Box::new(explicit))
         };
@@ -1137,8 +1137,8 @@ fn run_detached_worker(
         DetachedRoute::Explicit(mut policy) => {
             // Retrieval and workspace grounding can introduce ML context after admission.
             resolved.inspect_outbound(&mut policy);
-            if policy.excludes_ml_target(&resolved.provider, resolved.model.as_deref()) {
-                return Err(PromptError::Unavailable("claude_ml_context_excluded".into()));
+            if let Some(code) = policy.explicit_ml_exclusion(&resolved.provider, resolved.model.as_deref()) {
+                return Err(PromptError::Unavailable(code.into()));
             }
             executor.execute_with_handoff(resolved, trace_store, None, handoff)
         }

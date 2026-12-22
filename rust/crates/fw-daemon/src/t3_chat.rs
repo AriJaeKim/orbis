@@ -398,21 +398,21 @@ pub(crate) fn respond(
         let restricted = ml_isolation() && (tainted || address.as_deref().is_some_and(|key| {
             profiles.is_none_or(|store| crate::wake_inbox::delivery_adapter::profile_excluded(store, key))
         }));
-        let taint_ok = !persist || !tainted || id.is_none_or(|t| {
-            profiles.is_some_and(|p| p.lock().is_ok_and(|s| s.reconcile_takeover(t, None, true).is_ok()))
-        });
         // Project starts use the CLI default and cannot pin a model.
-        (!restricted || id.is_some_and(|t| thread_binding(dir, t, mode).is_some())) && taint_ok
+        (!restricted || id.is_some_and(|t| thread_binding(dir, t, mode).is_some()))
+            && (!persist || !tainted || id.is_none_or(|t| {
+                profiles.is_some_and(|p| p.lock().is_ok_and(|s| s.reconcile_takeover(t, None, true).is_ok()))
+            }))
     };
     if !allowed(false) {
         return error(409, "claude_ml_context_excluded");
     }
     let recheck = || {
-        allowed(true) && id.is_none_or(|thread| {
+        id.is_none_or(|thread| {
             (mode == DeliveryMode::Steer || waiting || open(dir)
                 .is_ok_and(|db| matches!(active_question(&db, thread), Ok(false))))
                 && state.is_none_or(|root| sendable(root, thread))
-        })
+        }) && allowed(true)
     };
     let options = Delivery {
         port: service.port, mode, request_id, retry_only: push.retry_only, waiting,

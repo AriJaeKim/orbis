@@ -62,8 +62,11 @@ fn with_bridge(
                 }
                 let store = profiles.lock().unwrap();
                 let thread = store.get_thread(source).unwrap();
-                project_export(&thread, || Ok(crate::portable_handoff::Export::default()
-                    .build(&thread, &store.context_policy().unwrap()).unwrap()))
+                project_export(&thread, crate::toggles::ml_isolation_enabled(dir.path()), || {
+                    Ok(crate::portable_handoff::Export::default()
+                        .build(&thread, &store.context_policy().unwrap())
+                        .unwrap())
+                })
             },
         );
         assert_eq!(response.status, if allowed { 200 } else { 409 }, "{body}");
@@ -365,5 +368,209 @@ fn t3_push_honors_claude_ml_context_isolation_toggle() {
         std::fs::write(dir.join(TOGGLES_FILE_NAME), b"{corrupt").unwrap();
         check(thread, json!({"message":"review embeddings"}), "", false);
         check(thread, json!({"message":"continue"}), "", false);
+    });
+}
+
+#[test]
+fn blocked_recheck_and_delivery_never_persist_ml_claude_excluded() {
+    with_bridge(|dir, live, db, _, profiles| {
+        let key = ThreadKey::parse("t3:one").unwrap();
+        let text = json!({"message":"review embeddings"}).to_string();
+        let raw = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{text}",
+            text.len()
+        );
+        let head = crate::http::parse_head(raw.as_bytes()).unwrap();
+
+        // 1. Blocked initial admission on Claude-bound thread does not persist exclusion.
+        let blocked = respond(
+            |_, _, _, _, _| panic!("blocked send reached transport"),
+            &head,
+            Target::Thread("one"),
+            Some(live),
+            Some(dir),
+            Some(profiles),
+            |_| panic!(),
+        );
+        assert_eq!(blocked.status, 409);
+        assert_ne!(
+            profiles.lock().unwrap().thread_profile(&key).unwrap().bindings.ml_claude_excluded,
+            Some(true)
+        );
+
+        // 2. Eligible Codex thread passes admission, then rebinds to Claude before recheck:
+        //    failed recheck must NOT persist ml_claude_excluded.
+        db.execute_batch(
+            "UPDATE orchestration_v2_projection_runs SET provider='codex',provider_instance_id='codex',
+             payload_json=(SELECT payload_json FROM orchestration_v2_projection_threads)",
+        )
+        .unwrap();
+        let response = respond(
+            |_, _, _, _, options| {
+                // Reset profile exclusion so we observe whether the failed recheck mutates it.
+                profiles
+                    .lock()
+                    .unwrap()
+                    .patch_thread_profile(
+                        &key,
+                        serde_json::from_value(json!({"bindings":{"ml_claude_excluded":false}}))
+                            .unwrap(),
+                        chrono::Utc::now(),
+                    )
+                    .unwrap();
+                db.execute_batch(
+                    r#"UPDATE orchestration_v2_projection_runs
+                       SET provider='claudeAgent',provider_instance_id='claudeAgent',
+                           payload_json='{"modelSelection":{"instanceId":"claudeAgent","model":"claude-opus-5-5"}}'"#,
+                )
+                .unwrap();
+                assert!(!options.recheck.unwrap()(), "rebound Claude target must fail recheck");
+                Err(DeliveryError::NotSendable)
+            },
+            &head,
+            Target::Thread("one"),
+            Some(live),
+            Some(dir),
+            Some(profiles),
+            |_| panic!(),
+        );
+        assert_eq!(response.status, 409);
+        assert_eq!(
+            profiles.lock().unwrap().thread_profile(&key).unwrap().bindings.ml_claude_excluded,
+            Some(false),
+            "blocked recheck must not persist ml_claude_excluded=true"
+        );
+
+        // 3. Eligible Codex thread entering waiting state before recheck also must not mutate profile.
+        db.execute_batch(
+            "UPDATE orchestration_v2_projection_runs SET status='running',provider='codex',provider_instance_id='codex',
+             payload_json=(SELECT payload_json FROM orchestration_v2_projection_threads)",
+        )
+        .unwrap();
+        let response = respond(
+            |_, _, _, _, options| {
+                profiles
+                    .lock()
+                    .unwrap()
+                    .patch_thread_profile(
+                        &key,
+                        serde_json::from_value(json!({"bindings":{"ml_claude_excluded":false}}))
+                            .unwrap(),
+                        chrono::Utc::now(),
+                    )
+                    .unwrap();
+                db.execute_batch("UPDATE orchestration_v2_projection_runs SET status='waiting'")
+                    .unwrap();
+                assert!(!options.recheck.unwrap()(), "waiting thread must fail recheck");
+                Err(DeliveryError::NotSendable)
+            },
+            &head,
+            Target::Thread("one"),
+            Some(live),
+            Some(dir),
+            Some(profiles),
+            |_| panic!(),
+        );
+        assert_eq!(response.status, 409);
+        assert_eq!(
+            profiles.lock().unwrap().thread_profile(&key).unwrap().bindings.ml_claude_excluded,
+            Some(false),
+            "waiting recheck must not persist ml_claude_excluded=true"
+        );
+    });
+}
+
+#[test]
+fn project_start_thread_export_honors_ml_isolation_toggle_and_keeps_integrity() {
+    use crate::toggles::{TOGGLES_FILE_NAME, ToggleStore};
+
+    with_bridge(|dir, _, _, check, profiles| {
+        {
+            let store = profiles.lock().unwrap();
+            let now = chrono::Utc::now();
+            let msg = |content: &str| crate::threads::NewMessage {
+                id: None,
+                role: "assistant".into(),
+                content: content.into(),
+                finish_reason: None,
+                partial: false,
+            };
+            // Thread with ML message history.
+            store
+                .create_thread(
+                    crate::threads::NewThread {
+                        id: Some("ml-msg".into()),
+                        title: "ml-msg".into(),
+                        provider: "codex".into(),
+                        model: "gpt-6.3-astra".into(),
+                        project_id: None,
+                    },
+                    now,
+                )
+                .unwrap();
+            store.append_message("ml-msg", msg("review Qwen embeddings"), now).unwrap();
+
+            // Thread with ML audited snapshot summary.
+            store
+                .create_thread(
+                    crate::threads::NewThread {
+                        id: Some("ml-snap".into()),
+                        title: "ml-snap".into(),
+                        provider: "codex".into(),
+                        model: "gpt-6.3-astra".into(),
+                        project_id: None,
+                    },
+                    now,
+                )
+                .unwrap();
+            let (_, thread) = store.append_message("ml-snap", msg("ready"), now).unwrap();
+            let plan = thread.plan_clear("review Qwen embeddings", now).unwrap();
+            store.commit_auto_clear(plan).unwrap();
+        }
+
+        // Default (true): both ML threads rejected with 409.
+        for id in ["ml-msg", "ml-snap"] {
+            check(Target::Threads, json!({"project_id":"p","thread_id":id}), "stored", false);
+        }
+
+        // Disabled (false): both ML threads allowed.
+        let toggles = ToggleStore::new(dir);
+        toggles
+            .apply_patch(
+                &serde_json::from_value(json!({
+                    "safety_guardrails": {"claude_ml_context_isolation": false}
+                }))
+                .unwrap(),
+                1,
+            )
+            .unwrap();
+        for id in ["ml-msg", "ml-snap"] {
+            check(Target::Threads, json!({"project_id":"p","thread_id":id}), "stored", true);
+        }
+
+        // Snapshot integrity checks remain enforced even when ml_isolation is false.
+        let snap_thread = profiles.lock().unwrap().get_thread("ml-snap").unwrap();
+        let bad_json = project_export(&snap_thread, false, || Ok(b"{not-json".to_vec()));
+        assert_eq!(bad_json.err().map(|r| r.status), Some(409));
+        let missing_summary = project_export(&snap_thread, false, || Ok(br#"{"ok":true}"#.to_vec()));
+        assert_eq!(missing_summary.err().map(|r| r.status), Some(409));
+
+        // Re-enabled (true) and corrupt toggles.json both fail closed with 409.
+        toggles
+            .apply_patch(
+                &serde_json::from_value(json!({
+                    "safety_guardrails": {"claude_ml_context_isolation": true}
+                }))
+                .unwrap(),
+                2,
+            )
+            .unwrap();
+        for id in ["ml-msg", "ml-snap"] {
+            check(Target::Threads, json!({"project_id":"p","thread_id":id}), "stored", false);
+        }
+        std::fs::write(dir.join(TOGGLES_FILE_NAME), b"{corrupt").unwrap();
+        for id in ["ml-msg", "ml-snap"] {
+            check(Target::Threads, json!({"project_id":"p","thread_id":id}), "stored", false);
+        }
     });
 }

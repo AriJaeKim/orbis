@@ -470,3 +470,174 @@ fn ml_isolation_explicit_ad_hoc_agy_claude_model_honors_toggle_and_retrieval() {
     }
     assert!(exec.recorded.lock().unwrap().is_empty());
 }
+
+#[test]
+fn ml_isolation_explicit_ad_hoc_rejects_unapproved_ml_targets_at_admission_and_retrieval() {
+    use crate::ad_hoc::{AdHocStatus, AdHocStore, respond_adhoc_collection};
+    use crate::dynamic_rag::{DynamicRagStage, RagHitItem, RagPolicyConfig};
+    use crate::toggles::TOGGLES_FILE_NAME;
+
+    let root = crate::storage::tests::TempDir::new("adhoc-unapproved-ml-targets");
+    let store = AdHocStore::new(root.path());
+    let toggles = ToggleStore::new(root.path());
+    let status = quota_status_with_meters(5.0, 5.0, 20.0, 20.0, 40.0, 40.0, json!({}));
+    let providers = json!({
+        "antigravity": {"enabled": true, "models": ["gemini-4-carbon", "gemini-helium", "gemini-4-neon"]},
+        "codex": {"enabled": true, "models": ["gpt-6.2-sol", "gpt-6.3-astra"]}
+    });
+    let snap = Snapshot { status: &status, providers: &providers };
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let retriever = StubRagRetrieverForTrace {
+        hits: vec![RagHitItem {
+            source: "symbol_index".into(),
+            path_or_id: "src/view.rs".into(),
+            kind: "fn".into(),
+            score: 0.94,
+            snippet: "Review Qwen embeddings".into(),
+        }],
+    };
+    let stage = DynamicRagStage::with_static_policy(
+        RagPolicyConfig { rag_auto_inject: true, ..Default::default() },
+        Some(Arc::new(retriever)),
+    );
+    let mut cfg = WebHostConfig::new()
+        .with_prompt_executor(exec.clone())
+        .with_dynamic_rag(Arc::new(stage));
+    cfg.task_routing_toggles = Some(toggles.clone());
+
+    let submit = |via_prompt: bool, provider: &str, model: &str, prompt: &str, path: &str| {
+        let mut payload = json!({
+            "provider": provider,
+            "model": model,
+            "prompt": prompt,
+            "touched_paths": [path],
+            "mode": "engineer"
+        });
+        if via_prompt {
+            payload["ad_hoc"] = json!(true);
+            respond_api_prompt_with_all_stores(
+                None,
+                &serde_json::to_vec(&payload).unwrap(),
+                &snap,
+                Some(&cfg),
+                None,
+                None,
+                Some(&store),
+                None,
+                fixed_now(),
+            )
+        } else {
+            let req = http_post("/v1/adhoc", &serde_json::to_vec(&payload).unwrap(), "");
+            let head = crate::http::parse_head(&req).unwrap();
+            respond_adhoc_collection(&head, &snap, Some(&store), Some(&cfg), None, None, fixed_now())
+        }
+    };
+    let wait_for_result = |resp: Response| {
+        let body = parse_json_body(&resp);
+        assert_eq!(resp.status, 202, "{body}");
+        let id = body["thread"]["id"].as_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while store.active_workers() > 0 {
+            assert!(Instant::now() < deadline, "worker did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+        store.get(id).unwrap()
+    };
+
+    let unapproved = [("agy", "gemini-4-carbon"), ("codex", "gpt-6.2-sol")];
+    let retrieval_prompt = "Explain the architecture spec for web_host_routes.rs";
+
+    // 1. Default (true): both unapproved targets fail closed at admission and after RAG retrieval.
+    for (provider, model) in unapproved {
+        for via_prompt in [false, true] {
+            for (prompt, path) in [
+                ("Review Qwen embeddings", "src/view.rs"),
+                ("Format the file", "src/dynamic_rag/index.rs"),
+            ] {
+                let resp = submit(via_prompt, provider, model, prompt, path);
+                assert_eq!(
+                    resp.status, 409,
+                    "{provider}/{model} via_prompt={via_prompt}: {}",
+                    parse_json_body(&resp)
+                );
+                assert_eq!(parse_json_body(&resp)["error"]["code"], "ml_provider_excluded");
+            }
+        }
+    }
+    assert_eq!(store.active_workers(), 0);
+    assert!(store.list(None, None).unwrap().0.is_empty());
+
+    for (provider, model) in unapproved {
+        for via_prompt in [false, true] {
+            let record = wait_for_result(submit(via_prompt, provider, model, retrieval_prompt, "src/view.rs"));
+            assert_eq!(record.status, AdHocStatus::Failed, "{provider}/{model}");
+            assert!(
+                record.error.as_deref().is_some_and(|e| e.contains("ml_provider_excluded")),
+                "{provider}/{model}: {:?}",
+                record.error
+            );
+        }
+    }
+    assert!(exec.recorded.lock().unwrap().is_empty());
+
+    // Approved ML targets remain permitted for both direct ML and retrieval-only ML context.
+    for (provider, model) in [("agy", "gemini-helium"), ("agy", "gemini-4-neon"), ("codex", "gpt-6.3-astra")] {
+        let rec = wait_for_result(submit(false, provider, model, retrieval_prompt, "src/view.rs"));
+        assert_eq!(rec.status, AdHocStatus::Completed, "{provider}/{model}");
+        let call = exec.recorded.lock().unwrap().pop().unwrap();
+        assert_eq!((call.provider.as_str(), call.model.as_deref()), (provider, Some(model)));
+        assert!(call.prompt.contains("Review Qwen embeddings"));
+    }
+
+    // 2. Disabled (false): both unapproved targets succeed with direct and retrieved ML context.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "safety_guardrails": {"claude_ml_context_isolation": false}
+            }))
+            .unwrap(),
+            1,
+        )
+        .unwrap();
+    for (provider, model) in unapproved {
+        let rec = wait_for_result(submit(false, provider, model, retrieval_prompt, "src/dynamic_rag/index.rs"));
+        assert_eq!(rec.status, AdHocStatus::Completed, "{provider}/{model}");
+        let call = exec.recorded.lock().unwrap().pop().unwrap();
+        assert_eq!((call.provider.as_str(), call.model.as_deref()), (provider, Some(model)));
+        assert!(call.prompt.contains("Review Qwen embeddings"));
+    }
+
+    // 3. Re-enabled (true) and corrupt toggles.json both fail closed again.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "safety_guardrails": {"claude_ml_context_isolation": true}
+            }))
+            .unwrap(),
+            2,
+        )
+        .unwrap();
+    for phase in ["re-enabled", "corrupt"] {
+        if phase == "corrupt" {
+            fs::write(root.path().join(TOGGLES_FILE_NAME), b"{corrupt").unwrap();
+        }
+        for (provider, model) in unapproved {
+            let admitted = submit(true, provider, model, "Review Qwen embeddings", "src/view.rs");
+            assert_eq!(
+                admitted.status, 409,
+                "{phase} {provider}/{model}: {}",
+                parse_json_body(&admitted)
+            );
+            assert_eq!(parse_json_body(&admitted)["error"]["code"], "ml_provider_excluded");
+
+            let retrieved = wait_for_result(submit(false, provider, model, retrieval_prompt, "src/view.rs"));
+            assert_eq!(retrieved.status, AdHocStatus::Failed, "{phase} {provider}/{model}");
+            assert!(
+                retrieved.error.as_deref().is_some_and(|e| e.contains("ml_provider_excluded")),
+                "{phase} {provider}/{model}: {:?}",
+                retrieved.error
+            );
+        }
+    }
+    assert!(exec.recorded.lock().unwrap().is_empty());
+}

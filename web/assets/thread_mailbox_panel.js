@@ -173,7 +173,7 @@
       dirSeq++; directoryVerified = false; mlIsolationEnabled = true;
     }
     function invalidateInbox(summary, resetDir) {
-      if (resetDir || currentActiveThreadId() !== lastActiveThreadId) resetIsolationState();
+      if (resetDir || currentActiveThreadId() !== lastActiveThreadId) { resetIsolationState(); syncRecipientRestrictions(); }
       viewGen++; renderedClaudeView = true; cursor = 0; lastDiscarded = 0; lastLatest = 0; lastActiveThreadId = currentActiveThreadId();
       inboxList.replaceChildren(); messageById.clear();
       nextBtn.disabled = true; discardedNotice.hidden = true;

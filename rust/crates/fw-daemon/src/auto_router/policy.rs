@@ -210,6 +210,23 @@ impl AutoRoutePolicy {
                 && model.is_some_and(crate::dispatch_eval::ml_isolation::is_claude_identifier))
     }
 
+    pub(crate) fn explicit_ml_exclusion(
+        &self,
+        provider: &str,
+        model: Option<&str>,
+    ) -> Option<&'static str> {
+        if self.excludes_ml_target(provider, model) {
+            Some("claude_ml_context_excluded")
+        } else if self.claude_ml_context_isolation
+            && self.ml_isolation()
+            && !crate::runner::targets::ml_target(provider, model.unwrap_or_default())
+        {
+            Some("ml_provider_excluded")
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn set_task_context(&mut self, prompt: &str, touched_paths: &[String]) {
         let mut task = crate::dispatch_eval::DispatchEvalRequest::inferred(&self.category, touched_paths);
         task.inspect_prompt(prompt);
