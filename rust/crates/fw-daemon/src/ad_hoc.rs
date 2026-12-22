@@ -187,6 +187,9 @@ pub struct AdHocCreateRequest {
     pub mode: Option<String>,
     #[serde(default)]
     pub device_tier: Option<String>,
+    /// Limit of the thread this run was started from. Callers cannot set it.
+    #[serde(skip)]
+    pub thread_limit: Option<crate::runner::PermissionMode>,
 }
 
 /// Errors produced by [`AdHocStore`].
@@ -986,9 +989,10 @@ impl AdHocStore {
             history: Vec::new(),
             prompt_id: Some(prompt_id),
             permission_mode: None,
-            agy_mode: crate::web_host_routes::AgyPromptMode::resolve(
-                mode.as_deref(), false, managed.as_ref().and_then(|p| p.limits.max_runtime_mode), false,
-            ),
+            agy_mode: crate::web_host_routes::HeadlessMode::resolve(
+                mode.as_deref(), false, managed.as_ref().and_then(|p| p.limits.max_runtime_mode),
+            )
+            .limit(req.thread_limit.unwrap_or(crate::runner::PermissionMode::FullAccess)),
         };
 
         let store_clone = self.clone();
@@ -1506,6 +1510,7 @@ mod tests {
         let rec = store
             .spawn_detached(
                 AdHocCreateRequest {
+                    thread_limit: None,
                     prompt: "summarize release notes".to_owned(),
                     provider: Some("qwen4_local".to_owned()),
                     model: Some("qwen4-local".to_owned()),
@@ -1567,6 +1572,7 @@ mod tests {
         let err = store
             .spawn_detached(
                 AdHocCreateRequest {
+                    thread_limit: None,
                     prompt: "hello".to_owned(),
                     provider: Some("antigravity".to_owned()),
                     model: Some("gemini-4-blocked".to_owned()),
@@ -1591,6 +1597,7 @@ mod tests {
         let rec = store
             .spawn_detached(
                 AdHocCreateRequest {
+                    thread_limit: None,
                     prompt: "background task".to_owned(),
                     provider: Some("qwen4_local".to_owned()),
                     model: None,
@@ -1739,6 +1746,7 @@ mod tests {
         let rec = store
             .spawn_detached(
                 AdHocCreateRequest {
+                    thread_limit: None,
                     prompt: "detached fallback test".into(),
                     provider: Some("auto".into()),
                     model: None,
@@ -1787,6 +1795,7 @@ mod tests {
         let explicit_rec = store
             .spawn_detached(
                 AdHocCreateRequest {
+                    thread_limit: None,
                     prompt: "explicit claude".into(),
                     provider: Some("claude".into()),
                     model: None,

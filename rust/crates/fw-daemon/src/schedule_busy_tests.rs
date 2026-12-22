@@ -62,7 +62,7 @@
         impl PromptExecutor for Modes {
             fn execute(&self, req: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
                 assert_eq!(req.provider, "antigravity");
-                self.0.lock().unwrap().push((req.agy_mode.mode, req.agy_mode.skip_permissions));
+                self.0.lock().unwrap().push((req.agy_mode.mode, req.agy_mode.skip_permissions()));
                 RouteReply.execute(req)
             }
         }
@@ -88,6 +88,7 @@
             (1, None),
             (2, Some(PermissionMode::FullAccess)),
             (3, Some(PermissionMode::AutoAcceptEdits)),
+            (4, Some(PermissionMode::Supervised)),
         ] {
             if let Some(ceiling) = ceiling {
                 svc.thread_store().lock().unwrap().set_permission_ceiling(&thread, ceiling).unwrap();
@@ -96,9 +97,10 @@
             assert_eq!(service.drain_pending(tick).succeeded, 1);
         }
         assert_eq!(*exec.0.lock().unwrap(), [
-            (AgyMode::Plan, false),
+            (AgyMode::AcceptEdits, true),
             (AgyMode::AcceptEdits, true),
             (AgyMode::AcceptEdits, false),
+            (AgyMode::Plan, false),
         ]);
     }
 

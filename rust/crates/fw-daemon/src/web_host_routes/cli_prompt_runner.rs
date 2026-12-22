@@ -54,6 +54,8 @@ impl CliPromptRunner for StdCliPromptRunner {
         trace_store: Option<&PromptTraceStore>,
         handoff: &mut dyn FnMut(),
     ) -> Result<PromptExecutionOutput, PromptError> {
+        let launch = self.launch_request(request)?;
+        let request = &launch;
         let path_var = self
             .path_override
             .clone()
@@ -133,7 +135,8 @@ impl CliPromptRunner for StdCliPromptRunner {
                 .as_ref()
                 .and_then(|_| find_agy_executable(path_var.as_deref(), self.path_override.is_none()));
             if let (Some(exe), Some(home_dir)) = (agy_exe, agy_home) {
-                let (agy_args, agy_model) = self.agy_launch_args(request, stream_json)?;
+                let (agy_args, agy_model) =
+                    build_agy_command_args_for_mode(request, self.agy_timeout, stream_json)?;
                 program = "agy";
                 is_agy_json = true;
                 resolved_model_override = Some(agy_model);
@@ -177,15 +180,6 @@ impl CliPromptRunner for StdCliPromptRunner {
             if live.is_some() {
                 direct_args = vec!["app-server".to_owned()];
             }
-            let scheduled_claude = self.scheduled && program == "claude";
-            if scheduled_claude {
-                // Check once before selecting direct, Node, or Windows stdin shim arguments.
-                let policy = fw_core::managed_policy::read_managed_policy_file(&self.managed_policy_path)
-                    .map_err(|_| PromptError::Unavailable(crate::managed::UNAVAILABLE.into()))?;
-                schedule_runner::admission::check_scheduled_mode(program, policy.as_ref())
-                    .map_err(|code| PromptError::Unavailable(code.into()))?;
-                direct_args.splice(..0, SCHEDULED_CLAUDE_ARGS.map(str::to_owned));
-            }
             let Some(target) = resolve_cli_target(program, path_var.as_deref()) else {
                 return Err(PromptError::Unavailable("cli_not_found".into()));
             };
@@ -207,9 +201,6 @@ impl CliPromptRunner for StdCliPromptRunner {
                         build_cli_stdin_command_spec_for_mode(request, stream_json)?;
                     if live.is_some() {
                         stdin_args = direct_args;
-                    }
-                    if scheduled_claude {
-                        stdin_args.splice(..0, SCHEDULED_CLAUDE_ARGS.map(str::to_owned));
                     }
                     let mut cmd = cmd_shim_command(&cmd_path, &stdin_args)?;
                     cmd.stdin(Stdio::piped());

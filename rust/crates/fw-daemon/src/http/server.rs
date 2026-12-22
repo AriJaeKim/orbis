@@ -532,7 +532,7 @@ impl LoopbackServer {
         let config = self
             .web_host
             .clone()
-            .for_schedule()
+            .for_account_watch()
             .with_prompt_threads(Arc::clone(&store))
             .with_prompt_wake_inbox(Arc::clone(&inbox));
         let ctx = crate::x_watch::DrainContext {

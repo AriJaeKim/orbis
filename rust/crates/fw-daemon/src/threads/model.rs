@@ -463,6 +463,10 @@ pub(super) struct StoredThread {
 pub(super) struct StoredPermissionCeiling {
     pub(super) schema_version: u8,
     pub(super) permission_ceiling: String,
+    /// Set when a user chose `supervised`, which is also the value every new thread
+    /// starts with. Other values can only come from a choice, so they need no marker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) user_selected: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -266,6 +266,16 @@ impl ThreadStore {
         id: &str,
         mode: crate::runner::PermissionMode,
     ) -> Result<(), StoreError> {
+        let user_selected = mode == crate::runner::PermissionMode::Supervised;
+        self.write_ceiling_record_locked(id, mode, user_selected)
+    }
+
+    fn write_ceiling_record_locked(
+        &self,
+        id: &str,
+        mode: crate::runner::PermissionMode,
+        user_selected: bool,
+    ) -> Result<(), StoreError> {
         #[cfg(test)]
         if self.fail_ceiling.0 {
             return Err(io::Error::other("injected ceiling write failure").into());
@@ -274,6 +284,7 @@ impl ThreadStore {
         let bytes = serde_json::to_vec(&StoredPermissionCeiling {
             schema_version: STORE_SCHEMA_VERSION,
             permission_ceiling: mode.as_str().to_owned(),
+            user_selected,
         })
         .map_err(io::Error::other)?;
         atomic(&path, &bytes, None)?;
@@ -281,7 +292,7 @@ impl ThreadStore {
     }
 
     pub(super) fn write_default_permission_ceiling(&self, id: &str) -> Result<(), StoreError> {
-        self.write_permission_ceiling_locked(id, crate::runner::PermissionMode::Supervised)
+        self.write_ceiling_record_locked(id, crate::runner::PermissionMode::Supervised, false)
     }
 
     pub(super) fn rollback_file_locked(path: &Path, previous: Option<&[u8]>) -> Result<(), StoreError> {
@@ -663,6 +674,24 @@ impl ThreadStore {
         self.locked_permission_ceiling(id).map(|(_, mode)| mode)
     }
 
+    /// The limit this thread puts on a headless provider CLI, which cannot show an
+    /// approval prompt. The `supervised` every thread starts with is not a user's
+    /// choice, so it sets no limit. Missing or malformed state is an error.
+    pub(crate) fn headless_permission_limit(
+        &self,
+        id: &str,
+    ) -> Result<crate::runner::PermissionMode, StoreError> {
+        use crate::runner::PermissionMode;
+        let (_, stored) = self.locked_ceiling_record(id)?;
+        let mode = PermissionMode::parse(&stored.permission_ceiling)
+            .map_err(|error| StoreError::Corrupt(error.to_string()))?;
+        Ok(if mode == PermissionMode::Supervised && !stored.user_selected {
+            PermissionMode::FullAccess
+        } else {
+            mode
+        })
+    }
+
     /// Atomically persist the server-owned permission ceiling for an existing thread.
     pub fn set_permission_ceiling(
         &self,
@@ -676,6 +705,13 @@ impl ThreadStore {
     }
 
     pub(crate) fn locked_permission_ceiling(&self, id: &str) -> Result<(File, String), StoreError> {
+        self.locked_ceiling_record(id).map(|(guard, stored)| (guard, stored.permission_ceiling))
+    }
+
+    fn locked_ceiling_record(
+        &self,
+        id: &str,
+    ) -> Result<(File, StoredPermissionCeiling), StoreError> {
         let guard = self.thread_lock()?;
         self.load_thread(id, &self.thread_path(id)?)?;
         let path = self.permission_ceiling_path(id)?;
@@ -693,7 +729,7 @@ impl ThreadStore {
                 stored.schema_version
             )));
         }
-        Ok((guard, stored.permission_ceiling))
+        Ok((guard, stored))
     }
 
     /// Fetch one persisted thread by ID. Fails closed on malformed JSON or unsafe IDs.

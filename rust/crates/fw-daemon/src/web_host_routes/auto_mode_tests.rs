@@ -29,7 +29,9 @@ mod auto_mode_tests {
             providers: &providers,
         };
         let exec = Arc::new(StubPromptExecutor::new("ok"));
-        let cfg = WebHostConfig::new().with_prompt_executor(exec.clone());
+        let cfg = WebHostConfig::new()
+            .with_managed_policy_path(unique_temp_policy_path("agy-no-policy"))
+            .with_prompt_executor(exec.clone());
         for (provider, mode, expected) in [
             ("auto", None, "accept-edits"),
             ("antigravity", Some("standard"), "accept-edits"),
@@ -55,26 +57,12 @@ mod auto_mode_tests {
                     .map(|p| p[1].as_str())
                     .collect();
                 assert_eq!(modes, [expected]);
-                assert!(!args.iter().any(|arg| arg == "--dangerously-skip-permissions"));
+                assert_eq!(
+                    args.iter().any(|arg| arg == "--dangerously-skip-permissions"),
+                    expected != "plan",
+                );
             }
         }
-    }
-
-    #[test]
-    fn agy_unthreaded_without_managed_policy_keeps_provider_checks() {
-        let exec = Arc::new(StubPromptExecutor::new("ok"));
-        let cfg = WebHostConfig::new()
-            .with_managed_policy_path(unique_temp_policy_path("agy-no-policy"))
-            .with_prompt_executor(exec.clone());
-        let (status, providers) = cloud_snapshot_for_test()().unwrap();
-        let snap = Snapshot { status: &status, providers: &providers };
-        let body = json!({"prompt":"Summarize changes","provider":"antigravity"});
-        let raw = http_post("/v1/prompt", body.to_string().as_bytes(), "");
-        let response = route_with_web_host(&raw, &snap, &cfg, None, fixed_now());
-        assert_eq!(response.status, 200);
-        let req = exec.recorded.lock().unwrap().pop().unwrap();
-        assert_no_agy_skip(&req);
-        assert!(!req.agy_mode.clamp(Some(RuntimeMode::FullAccess)).skip_permissions);
     }
 
     #[test]
@@ -128,7 +116,8 @@ mod auto_mode_tests {
         let (status, providers) = cloud_snapshot_for_test()().unwrap();
         let snap = Snapshot { status: &status, providers: &providers };
         for (limit, read_only, expected, skip) in [
-            ("supervised", false, AgyMode::Plan, false),
+            // The value every thread starts with is not a user's choice.
+            ("supervised", false, AgyMode::Auto, true),
             ("read_only", false, AgyMode::Plan, false),
             ("unknown", false, AgyMode::Plan, false),
             ("auto_accept_edits", false, AgyMode::AcceptEdits, false),
@@ -154,11 +143,11 @@ mod auto_mode_tests {
             assert_eq!(response.status, 200, "{:?}", parse_json_body(&response));
             let mut req = exec.recorded.lock().unwrap().pop().unwrap();
             assert_eq!(req.agy_mode.mode, expected, "{limit}");
-            assert_eq!(req.agy_mode.skip_permissions, skip, "{limit}");
-            assert_eq!(req.agy_mode.clamp(None).skip_permissions, skip);
+            assert_eq!(req.agy_mode.skip_permissions(), skip, "{limit}");
+            assert_eq!(req.agy_mode.clamp(None), req.agy_mode);
             if skip {
                 let mut read_only_req = req.clone();
-                read_only_req.agy_mode = AgyPromptMode::resolve(Some("auto"), true, None, true);
+                read_only_req.agy_mode = HeadlessMode::resolve(Some("auto"), true, None);
                 assert_eq!(read_only_req.agy_mode.mode, AgyMode::Plan);
                 assert_no_agy_skip(&read_only_req);
                 req.agy_mode = req.agy_mode.clamp(Some(RuntimeMode::AutoAcceptEdits));
@@ -170,8 +159,10 @@ mod auto_mode_tests {
     }
 
     fn agy_skips(runner: &StdCliPromptRunner, req: &ResolvedPromptRequest) -> bool {
+        let launch = runner.launch_request(req).unwrap();
         let skips = [false, true].map(|stream| {
-            let (args, _) = runner.agy_launch_args(req, stream).unwrap();
+            let (args, _) =
+                build_agy_command_args_for_mode(&launch, Duration::from_secs(60), stream).unwrap();
             args.iter().any(|arg| arg == "--dangerously-skip-permissions")
         });
         assert_eq!(skips[0], skips[1]);
@@ -184,7 +175,7 @@ mod auto_mode_tests {
         let policy = unique_temp_policy_path("agy-scheduled");
         let mut runner = StdCliPromptRunner::for_scheduled();
         runner.managed_policy_path = policy.clone();
-        let mut req = schedule_agy_request(AgyPromptMode::unattended());
+        let mut req = schedule_agy_request(HeadlessMode::resolve(None, false, None));
         assert_eq!(req.agy_mode.mode, AgyMode::AcceptEdits);
         assert!(agy_skips(&runner, &req), "no managed policy");
         for (limit, skip) in [
@@ -197,18 +188,18 @@ mod auto_mode_tests {
             assert_eq!(agy_skips(&runner, &req), skip, "{limit}");
         }
         fs::write(&policy, "not json").unwrap();
-        assert!(matches!(runner.agy_launch_args(&req, false), Err(PromptError::Unavailable(_))));
+        assert!(matches!(runner.launch_request(&req), Err(PromptError::Unavailable(_))));
         fs::remove_file(&policy).unwrap();
         req.agy_mode.mode = AgyMode::Plan;
         assert!(!agy_skips(&runner, &req), "plan");
-        // Without an explicit grant, even a full-access policy adds nothing at launch.
-        req.agy_mode = AgyPromptMode::default();
+        // Launch can only lower access, so a full-access policy adds nothing to a limited run.
+        req.agy_mode = HeadlessMode::default();
         assert!(!agy_skips(&runner, &req));
         write_ceiling_policy(&policy, "full-access");
         assert!(!agy_skips(&runner, &req));
     }
 
-    fn schedule_agy_request(agy_mode: AgyPromptMode) -> ResolvedPromptRequest {
+    fn schedule_agy_request(agy_mode: HeadlessMode) -> ResolvedPromptRequest {
         ResolvedPromptRequest {
             prompt: "Check links".into(), provider: "antigravity".into(),
             model: Some("gemini-4-neon".into()), effort: None, project: None,
@@ -247,8 +238,8 @@ mod auto_mode_tests {
             (true, Auto, None, None, AgyMode::AcceptEdits, false),
             (true, Supervised, None, None, AgyMode::Plan, false),
             (true, Supervised, Some("full-access"), None, AgyMode::Plan, false),
-            // X watch uses `for_schedule` without the dispatcher's grant.
-            (false, FullAccess, None, None, AgyMode::AcceptEdits, false),
+            // A read-only schedule stays in Plan even on a full-access thread.
+            (false, FullAccess, None, None, AgyMode::Plan, false),
         ] {
             let case = format!("{unattended} {thread:?} {managed:?} {mode:?}");
             cfg.schedule_unattended = unattended;
@@ -623,7 +614,8 @@ mod auto_replay {
             assert_eq!(success.attempts.len(), 2);
             assert_eq!(success.output.provider, "codex");
             let calls = exec.calls.lock().unwrap();
-            assert_eq!(calls[1].permission_mode, None);
+            // The limit survives a fallback in case a later attempt is Claude.
+            assert_eq!(calls[1].permission_mode, Some(ClaudePermissionMode::AcceptEdits));
             assert_eq!(calls[1].effort, None);
         }
     }
@@ -723,7 +715,7 @@ mod auto_replay {
             assert_eq!(resp.status, 200, "{:?}", parse_json_body(&resp));
             let req = exec.recorded.lock().unwrap().pop().unwrap();
             assert_eq!(req.agy_mode.mode, expected_agy, "{mode:?}");
-            assert_eq!(req.agy_mode.skip_permissions, expected_skip, "{mode:?}");
+            assert_eq!(req.agy_mode.skip_permissions(), expected_skip, "{mode:?}");
             let (args, _) = build_agy_command_args_for_mode(&req, Duration::from_secs(60), false).unwrap();
             assert_eq!(args.iter().any(|a| a == "--dangerously-skip-permissions"), expected_skip, "{mode:?}");
         }
@@ -742,6 +734,6 @@ mod auto_replay {
         assert_eq!(resp.status, 200);
         let req = exec.recorded.lock().unwrap().pop().unwrap();
         assert_eq!(req.agy_mode.mode, AgyMode::Plan);
-        assert!(!req.agy_mode.skip_permissions);
+        assert!(!req.agy_mode.skip_permissions());
     }
 }

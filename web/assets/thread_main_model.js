@@ -19,7 +19,7 @@
   const permSelect = document.createElement("select");
   permSelect.className = "tool-select";
   permSelect.setAttribute("aria-label", "Permission ceiling for this thread");
-  permSelect.title = "Change the saved permission ceiling for tools and delegates in this thread";
+  permSelect.title = "Limits tools and delegates in this thread. The starting Supervised value does not limit background CLI runs. To apply it, select another mode, then Supervised.";
   for (const [value, label] of permissions) {
     permSelect.add(new Option("Permission: " + label, value));
   }

@@ -223,28 +223,44 @@ For clients using `mcpServers`, replace both example paths with your executable 
 
 For Gemini on Windows, add `"gemini"` to `meters`. The daemon uses `AGY_BIN` exclusively when set. Otherwise it checks `%LOCALAPPDATA%\agy\bin\agy.exe` and then searches its PATH for `agy.exe`. Restart the daemon after changing its environment.
 
-### Antigravity tool permissions
+### Provider tool permissions
 
-Android and web prompts use `agy --print`, which cannot ask for tool approval.
-For direct `/v1/prompt` requests, the stricter of the stored thread ceiling and
-managed runtime limit applies, including when automatic routing falls back to Gemini.
-The Claude-only `permission_mode` field has no effect on Antigravity.
+Orbis runs provider CLIs headlessly, so nobody can answer an approval prompt.
+Antigravity, Claude, Codex and the older Gemini CLI start with full access in every
+task type: interactive prompts, ad hoc jobs, scheduled Console and Direct runs, and
+X watch turns. Full access runs commands, edits files and uses the network without
+asking. X watch turns read posts written by other people, so set a limit on that
+thread if its workspace holds anything sensitive.
 
-- `read_only: true`, plan mode, an approval-required policy, or a `read_only` or
-  `supervised` thread selects `plan`. New threads default to `supervised`.
-  An unreadable or invalid thread ceiling also selects `plan`.
-- Other requests default to `accept-edits`. An explicit `mode: "auto"` selects
-  `auto` if the ceiling permits it. Selecting the Auto provider does not select this mode.
-- For an interactive prompt in either editing mode, Orbis adds
-  `--dangerously-skip-permissions` only with an explicit full-access thread or managed
-  ceiling and no stricter limit. Unthreaded requests without a managed ceiling
-  retain provider checks. Ad hoc jobs and X watch turns always retain them.
-- Scheduled console runs follow the same limits, using the ceiling of the thread
-  they run in. A schedule that targets Main Console runs in its own work thread,
-  which starts as `supervised`. Set that thread to full access if the task needs
-  tools, or it stays in `plan`.
-- Scheduled direct runs have no thread. They add the flag unless the run is
-  read-only, is a calibration run or a managed limit is below full access.
+The strictest of these limits applies to every provider, including after a fallback:
+
+- **Managed policy.** `limits.max_runtime_mode` is read again at each launch. If the
+  policy file can't be read, the provider does not start. Scheduled Claude runs need
+  `auto` or higher.
+- **Plan and read-only.** `mode: "plan"`, `read_only: true`, read-only schedules and
+  calibration runs never get full access.
+- **Thread permission.** A mode you choose for a thread applies to its prompts,
+  ad hoc jobs, scheduled Console runs and X watch turns. The `supervised` value that
+  every new thread starts with is not a choice and sets no limit. To limit a thread
+  to `supervised`, select another mode and then select Supervised. An unreadable or
+  invalid value means read-only.
+
+`supervised` choices saved before this version can't be told apart from the starting
+value. Select them again. A schedule that targets Main Console runs in its own work
+thread, so set the limit on that thread.
+
+| Limit | Antigravity | Claude | Codex | Gemini CLI |
+| --- | --- | --- | --- | --- |
+| Full access | `--dangerously-skip-permissions` | `bypassPermissions` | `--dangerously-bypass-approvals-and-sandbox` | `--yolo` |
+| Auto | `--mode accept-edits` | `dontAsk` | `--sandbox workspace-write` | `auto_edit` |
+| Auto-accept edits | `--mode accept-edits` | `acceptEdits` | `--sandbox workspace-write` | `auto_edit` |
+| Supervised | `--mode plan` | `manual` | `--sandbox read-only` | `plan` |
+| Read-only or Plan | `--mode plan` | `plan` | `--sandbox read-only` | `plan` |
+
+Claude values are for `--permission-mode` and Gemini values are for `--approval-mode`.
+Antigravity uses `--mode auto` when the request asks for `mode: "auto"` and the limit
+allows it. The Claude `permission_mode` field and `FW_CLAUDE_PERMISSION_MODE` can only
+lower Claude's access.
 
 If Antigravity reports denied tools without a reply, Orbis returns
 `agy_status_needs_permission`. Use an interactive provider session to approve the tool.

@@ -144,12 +144,8 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             prompt_id: Some(crate::execution_journal::schedule_root(&run.occurrence_id)),
             permission_mode: None,
             // Only Direct runs execute this request's mode. Console runs resolve theirs
-            // from the target thread. Calibration and read-only runs need no tool grant.
-            agy_mode: if calibration || run.routing.read_only {
-                Default::default()
-            } else {
-                AgyPromptMode::unattended()
-            },
+            // from the target thread. The CLI runner applies managed policy at launch.
+            agy_mode: HeadlessMode::resolve(None, calibration || run.routing.read_only, None),
         };
         let is_auto = req.provider == "auto";
         // A schedule pinned to an ML-capable provider (e.g. `codex` or `agy`) without
@@ -412,7 +408,8 @@ mod tests {
     }
 
     #[test]
-    fn schedule_dispatch_direct_agy_gets_an_unattended_grant_unless_read_only() {
+    fn schedule_dispatch_direct_gives_every_provider_full_access_except_read_only_and_calibration() {
+        use crate::runner::PermissionMode::{FullAccess, ReadOnly};
         let exec = Arc::new(QuotaFallbackExecutor {
             fail_provider: None,
             recorded: Mutex::new(Vec::new()),
@@ -422,13 +419,26 @@ mod tests {
             .with_schedule_test_memory()
             .with_now_fn(test_now)
             .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), providers.clone()))));
-        let mut run = test_run("antigravity", "Summarize today's commits");
-        dispatcher.dispatch(&run).unwrap();
-        run.routing.read_only = true;
-        dispatcher.dispatch(&run).unwrap();
-        let calls = exec.recorded.lock().unwrap();
-        assert_eq!(calls[0].agy_mode, AgyPromptMode::unattended());
-        assert!(!calls[1].agy_mode.skip_permissions);
+        for provider in ["antigravity", "claude", "codex", "gemini"] {
+            let mut run = test_run(provider, "Summarize today's commits");
+            dispatcher.dispatch(&run).unwrap();
+            run.routing.read_only = true;
+            dispatcher.dispatch(&run).unwrap();
+            run.routing.read_only = false;
+            run.category = crate::schedules::ScheduleCategory::ModelCalibration;
+            // Claude never runs calibration. The others run, then fail to save their
+            // report because this fixture has no store.
+            let (error, expected): (_, &[_]) = if provider == "claude" {
+                ("claude_ml_context_excluded", &[FullAccess, ReadOnly])
+            } else {
+                ("calibration_store_unavailable", &[FullAccess, ReadOnly, ReadOnly])
+            };
+            assert_eq!(dispatcher.dispatch(&run).unwrap_err(), error);
+            let calls = std::mem::take(&mut *exec.recorded.lock().unwrap());
+            assert_eq!(calls[0].provider, provider);
+            let access: Vec<_> = calls.iter().map(|call| call.agy_mode.access).collect();
+            assert_eq!(access, expected, "{provider}");
+        }
     }
 
     #[test]

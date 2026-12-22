@@ -7,8 +7,6 @@ mod exit;
 pub(super) use exit::{agy_exit_error, agy_result_error, known_agy_status};
 pub(crate) use exit::{CliExit, cli_exit_failure, stderr_indicates_auth_prompt};
 
-pub(super) const SCHEDULED_CLAUDE_ARGS: [&str; 2] = ["--permission-mode", "dontAsk"];
-
 /// Use the operator-selected workspace or Documents for scheduled Claude runs.
 /// Do not silently promote the entire profile (or the daemon's cwd) to a
 /// Claude working directory. Other approved roots can be configured through
@@ -105,19 +103,21 @@ impl StdCliPromptRunner {
         self
     }
 
-    /// Build agy's argv after re-reading managed policy, so a limit added since
-    /// admission still applies. The request carries its own authority: scheduled
-    /// and interactive runs are clamped the same way.
-    pub(super) fn agy_launch_args(
+    /// Re-read managed policy before any provider starts, so a limit added since
+    /// admission still applies. Every task type and launch path uses this request.
+    pub(super) fn launch_request(
         &self,
         request: &ResolvedPromptRequest,
-        stream_json: bool,
-    ) -> Result<(Vec<String>, String), PromptError> {
+    ) -> Result<ResolvedPromptRequest, PromptError> {
         let policy = fw_core::managed_policy::read_managed_policy_file(&self.managed_policy_path)
             .map_err(|_| PromptError::Unavailable(crate::managed::UNAVAILABLE.into()))?;
-        let mut agy = request.clone();
-        agy.agy_mode = request.agy_mode.clamp(policy.and_then(|p| p.limits.max_runtime_mode));
-        build_agy_command_args_for_mode(&agy, self.agy_timeout, stream_json)
+        if self.scheduled && request.provider == "claude" {
+            schedule_runner::admission::check_scheduled_mode("claude", policy.as_ref())
+                .map_err(|code| PromptError::Unavailable(code.into()))?;
+        }
+        let mut launch = request.clone();
+        launch.agy_mode = launch.agy_mode.clamp(policy.and_then(|p| p.limits.max_runtime_mode));
+        Ok(launch)
     }
 
     /// Construct a CLI prompt runner sized for multi-step scheduled autopilot turns using

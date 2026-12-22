@@ -456,8 +456,6 @@ pub(crate) fn dispatch_auto(
                         provider: next_provider,
                         model: next_model,
                         effort,
-                        // Claude permissions are scoped to the selected provider.
-                        permission_mode: None,
                         ..initial_request.clone()
                     };
                 } else {

@@ -1,0 +1,282 @@
+mod headless_permission_tests {
+    use super::*;
+    use crate::runner::PermissionMode::{self, Auto, AutoAcceptEdits, FullAccess, ReadOnly, Supervised};
+
+    const PROVIDERS: [&str; 4] = ["antigravity", "claude", "codex", "gemini"];
+
+    fn expected_flags(provider: &str, access: PermissionMode) -> &'static str {
+        match (provider, access) {
+            ("antigravity", FullAccess) => "--dangerously-skip-permissions --mode accept-edits",
+            ("antigravity", Auto | AutoAcceptEdits) => "--mode accept-edits",
+            ("antigravity", _) => "--mode plan",
+            ("claude", FullAccess) => "--permission-mode bypassPermissions",
+            ("claude", Auto) => "--permission-mode dontAsk",
+            ("claude", AutoAcceptEdits) => "--permission-mode acceptEdits",
+            ("claude", Supervised) => "--permission-mode manual",
+            ("claude", ReadOnly) => "--permission-mode plan",
+            ("codex", FullAccess) => "--dangerously-bypass-approvals-and-sandbox",
+            ("codex", Auto | AutoAcceptEdits) => "--sandbox workspace-write",
+            ("codex", _) => "--sandbox read-only",
+            ("gemini", FullAccess) => "--yolo",
+            ("gemini", Auto | AutoAcceptEdits) => "--approval-mode auto_edit",
+            ("gemini", _) => "--approval-mode plan",
+            _ => unreachable!("{provider}"),
+        }
+    }
+
+    /// Every permission flag in `args`, so an extra or conflicting one fails the comparison.
+    fn permission_flags(args: &[String]) -> String {
+        let mut found = Vec::new();
+        for (i, arg) in args.iter().enumerate() {
+            match arg.as_str() {
+                "--mode" | "--permission-mode" | "--sandbox" | "--approval-mode" => {
+                    found.push(format!("{arg} {}", args[i + 1]));
+                }
+                "--yolo" | "--dangerously-skip-permissions" | "--full-auto"
+                | "--dangerously-bypass-approvals-and-sandbox" => found.push(arg.clone()),
+                _ => {}
+            }
+        }
+        found.sort();
+        found.join(" ")
+    }
+
+    /// Checks direct argv and stdin launches, with and without streaming.
+    fn assert_launch(runner: &StdCliPromptRunner, req: &ResolvedPromptRequest, access: PermissionMode, case: &str) {
+        let launch = runner.launch_request(req).unwrap();
+        for stream in [false, true] {
+            let commands = if launch.provider == "antigravity" {
+                vec![build_agy_command_args_for_mode(&launch, Duration::from_secs(60), stream).unwrap().0]
+            } else {
+                vec![
+                    build_cli_command_spec_for_mode(&launch, stream).unwrap().1,
+                    build_cli_stdin_command_spec_for_mode(&launch, stream).unwrap().1,
+                ]
+            };
+            for args in commands {
+                assert_eq!(permission_flags(&args), expected_flags(&launch.provider, access), "{case}: {args:?}");
+            }
+        }
+    }
+
+    fn request(provider: &str, agy_mode: HeadlessMode) -> ResolvedPromptRequest {
+        ResolvedPromptRequest {
+            prompt: "Check links".into(), provider: provider.into(), model: None, effort: None,
+            project: None, attachments: Vec::new(), history: Vec::new(), prompt_id: None,
+            permission_mode: None, agy_mode,
+        }
+    }
+
+    const CEILINGS: [(Option<&str>, PermissionMode); 5] = [
+        (None, FullAccess),
+        (Some("full-access"), FullAccess),
+        (Some("auto"), Auto),
+        (Some("auto-accept-edits"), AutoAcceptEdits),
+        (Some("approval-required"), Supervised),
+    ];
+
+    fn set_policy(path: &Path, limit: Option<&str>) {
+        let _ = fs::remove_file(path);
+        if let Some(limit) = limit {
+            write_ceiling_policy(path, limit);
+        }
+    }
+
+    #[test]
+    fn every_provider_launch_follows_the_managed_ceiling_and_plan_never_bypasses() {
+        let policy = unique_temp_policy_path("headless-launch");
+        for scheduled in [false, true] {
+            let mut runner =
+                if scheduled { StdCliPromptRunner::for_scheduled() } else { StdCliPromptRunner::new() };
+            runner.managed_policy_path = policy.clone();
+            for provider in PROVIDERS {
+                for (limit, access) in CEILINGS {
+                    set_policy(&policy, limit);
+                    let case = format!("{provider} scheduled={scheduled} {limit:?}");
+                    let full = request(provider, HeadlessMode::resolve(None, false, None));
+                    if scheduled && provider == "claude" && access < Auto {
+                        // Scheduled Claude is refused below Auto instead of starting and stalling.
+                        assert!(matches!(runner.launch_request(&full),
+                            Err(PromptError::Unavailable(code)) if code == "runtime_mode_ceiling"), "{case}");
+                        continue;
+                    }
+                    assert_launch(&runner, &full, access, &case);
+                    for plan in [
+                        HeadlessMode::resolve(Some("plan"), false, None),
+                        HeadlessMode::resolve(Some("read_only"), false, None),
+                        HeadlessMode::resolve(Some("auto"), true, None),
+                    ] {
+                        assert_launch(&runner, &request(provider, plan), ReadOnly, &case);
+                    }
+                }
+                // Launch must stop if the limit cannot be read.
+                fs::write(&policy, "not json").unwrap();
+                let full = request(provider, HeadlessMode::resolve(None, false, None));
+                assert!(matches!(runner.launch_request(&full), Err(PromptError::Unavailable(_))), "{provider}");
+            }
+        }
+    }
+
+    #[test]
+    fn interactive_prompts_default_to_full_access_and_keep_every_limit() {
+        let root = temp_dir("headless-interactive");
+        let store = ThreadStore::open(&root).unwrap();
+        store.create_thread(crate::threads::NewThread {
+            id: Some("chat".into()), title: "Chat".into(), provider: "codex".into(),
+            model: "gpt-6-luna".into(), project_id: None,
+        }, fixed_now()).unwrap();
+        let scheduled = crate::threads::ensure_scheduled_work_thread(
+            &store, "links", "Links", None, None, fixed_now(),
+        ).unwrap();
+        for id in ["chat", scheduled.as_str()] {
+            // The exact file older versions wrote for every thread.
+            fs::write(
+                root.join(format!("sessions/permission-ceilings/{id}.json")),
+                r#"{"schema_version":1,"permission_ceiling":"supervised"}"#,
+            ).unwrap();
+        }
+        let store = Arc::new(Mutex::new(store));
+        let policy = root.join("policy.json");
+        let exec = Arc::new(StubPromptExecutor::new("ok"));
+        let interactive = WebHostConfig::new()
+            .with_managed_policy_path(policy.clone())
+            .with_prompt_threads(store.clone())
+            .with_prompt_executor(exec.clone());
+        let mut console = interactive.clone().for_schedule();
+        console.schedule_unattended = true;
+        let mut runner = StdCliPromptRunner::new();
+        runner.managed_policy_path = policy.clone();
+        let (status, providers) = cloud_snapshot_for_test()().unwrap();
+        let snap = Snapshot { status: &status, providers: &providers };
+        let check = |cfg: &WebHostConfig, thread: Option<&str>, provider: &str, mode: Option<&str>,
+                     expected: PermissionMode, case: &str| {
+            let mut body = json!({"prompt": "Check links", "provider": provider, "mode": mode});
+            if let Some(id) = thread {
+                body["thread_id"] = json!(id);
+                body["record_in_thread"] = json!(true);
+            }
+            let raw = http_post("/v1/prompt", body.to_string().as_bytes(), "");
+            let response = route_with_web_host(&raw, &snap, cfg, None, fixed_now());
+            assert_eq!(response.status, 200, "{case}: {:?}", parse_json_body(&response));
+            let mut req = exec.recorded.lock().unwrap().pop().unwrap();
+            assert_eq!(req.agy_mode.access, expected, "{case}");
+            // The old Gemini CLI runs only when Antigravity is missing, so name it directly.
+            req.provider = provider.into();
+            assert_launch(&runner, &req, expected, case);
+        };
+        for provider in PROVIDERS {
+            for (cfg, thread) in [
+                (&interactive, None),
+                (&interactive, Some("chat")),
+                (&console, Some(scheduled.as_str())),
+            ] {
+                for (limit, access) in CEILINGS {
+                    set_policy(&policy, limit);
+                    let case = format!("{provider} {thread:?} {limit:?}");
+                    if thread != Some(scheduled.as_str()) || provider != "claude" || access >= Auto {
+                        check(cfg, thread, provider, None, access, &case);
+                    }
+                }
+                set_policy(&policy, None);
+                check(cfg, thread, provider, Some("plan"), ReadOnly, &format!("{provider} {thread:?} plan"));
+            }
+        }
+        // Choosing a mode on a thread is a limit, including choosing Supervised itself.
+        for provider in PROVIDERS {
+            for (cfg, id) in [(&interactive, "chat"), (&console, scheduled.as_str())] {
+                for limit in [ReadOnly, Supervised, AutoAcceptEdits, Auto, FullAccess] {
+                    store.lock().unwrap().set_permission_ceiling(id, limit).unwrap();
+                    check(cfg, Some(id), provider, None, limit, &format!("{provider} {id} {limit:?}"));
+                }
+            }
+        }
+        console.schedule_unattended = false;
+        for provider in PROVIDERS {
+            check(&console, Some(&scheduled), provider, None, ReadOnly, &format!("{provider} read-only"));
+        }
+    }
+
+    #[test]
+    fn ad_hoc_prompts_default_to_full_access_and_keep_the_source_threads_limit() {
+        let root = temp_dir("headless-ad-hoc");
+        let store = ThreadStore::open(&root).unwrap();
+        store.create_thread(crate::threads::NewThread {
+            id: Some("chat".into()), title: "Chat".into(), provider: "codex".into(),
+            model: "gpt-6-luna".into(), project_id: None,
+        }, fixed_now()).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let policy = root.join("policy.json");
+        let exec = Arc::new(StubPromptExecutor::new("ok"));
+        let cfg = WebHostConfig::new()
+            .with_managed_policy_path(policy.clone())
+            .with_prompt_threads(store.clone())
+            .with_prompt_executor(exec.clone());
+        let ad_hoc = crate::ad_hoc::AdHocStore::new(root.join("ad-hoc"));
+        let (status, providers) = cloud_snapshot_for_test()().unwrap();
+        let snap = Snapshot { status: &status, providers: &providers };
+        for provider in PROVIDERS {
+            for (thread_limit, managed, mode, expected) in [
+                (None, None, None, FullAccess),
+                (None, Some("auto"), None, Auto),
+                (None, Some("approval-required"), None, Supervised),
+                (None, None, Some("plan"), ReadOnly),
+                (Some(Supervised), None, None, Supervised),
+                (Some(ReadOnly), None, None, ReadOnly),
+            ] {
+                let case = format!("{provider} {thread_limit:?} {managed:?} {mode:?}");
+                set_policy(&policy, managed);
+                let mut body = json!({"prompt": "Check links", "provider": provider, "ad_hoc": true, "mode": mode});
+                if let Some(limit) = thread_limit {
+                    store.lock().unwrap().set_permission_ceiling("chat", limit).unwrap();
+                    body["thread_id"] = json!("chat");
+                }
+                let response = respond_api_prompt_with_all_stores(
+                    None, body.to_string().as_bytes(), &snap, Some(&cfg), None, None,
+                    Some(&ad_hoc), None, fixed_now(),
+                );
+                assert_eq!(response.status, 202, "{case}: {:?}", parse_json_body(&response));
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let req = loop {
+                    if let Some(req) = exec.recorded.lock().unwrap().pop() {
+                        break req;
+                    }
+                    assert!(Instant::now() < deadline, "{case}: worker did not run");
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                assert_eq!(req.agy_mode.access, expected, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn installed_cli_processes_receive_the_clamped_flags() {
+        let root = temp_dir("headless-process");
+        for name in ["claude", "codex", "gemini"] {
+            #[cfg(windows)]
+            fs::write(root.join(format!("{name}.cmd")), "@echo off\r\necho %*>\"%~dp0argv\"\r\necho ok\r\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let script = root.join(name);
+                fs::write(&script, "#!/bin/sh\necho \"$*\" > \"$(dirname \"$0\")/argv\"\necho ok\n").unwrap();
+                fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let mut runner = StdCliPromptRunner::new()
+            .with_path_override(root.clone().into_os_string())
+            .with_workspace_dir(&root);
+        runner.managed_policy_path = root.join("policy.json");
+        for provider in ["claude", "codex", "gemini"] {
+            for (limit, access) in CEILINGS {
+                set_policy(&runner.managed_policy_path, limit);
+                let req = request(provider, HeadlessMode::resolve(None, false, None));
+                runner.run_prompt(&req).unwrap();
+                let argv = fs::read_to_string(root.join("argv")).unwrap();
+                // The Windows shim launch quotes every argument.
+                let args: Vec<String> = argv.replace('"', "").split_whitespace().map(str::to_owned).collect();
+                assert_eq!(permission_flags(&args), expected_flags(provider, access), "{limit:?}: {argv}");
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}

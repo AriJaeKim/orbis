@@ -1,99 +1,96 @@
-//! Claude CLI permission-mode allow-list, resolution, and managed ceiling.
+//! Permission flags for each provider CLI, and the Claude permission-mode allow-list.
 
 use super::*;
 
 /// Optional daemon-wide default for native `claude -p` turns served by synchronous
-/// `/v1/prompt` (`FW_CLAUDE_PERMISSION_MODE`). It does not apply to ad-hoc, backlog or
-/// delegated runs, which never receive a `--permission-mode` flag from this path.
-/// Unset or not an exact allow-list value means no `--permission-mode` flag (fail closed), and a
-/// default above the managed policy's `limits.max_runtime_mode` is dropped (also no flag).
+/// `/v1/prompt` (`FW_CLAUDE_PERMISSION_MODE`). It can only lower the access the turn already
+/// has. It does not apply to ad-hoc, backlog, direct scheduled or delegated runs.
+/// Unset or not an exact allow-list value sets no extra limit.
 pub const CLAUDE_PERMISSION_MODE_ENV: &str = "FW_CLAUDE_PERMISSION_MODE";
 /// Error code returned with HTTP 400 for a `permission_mode` outside the allow-list.
 pub(super) const INVALID_PERMISSION_MODE_ERROR: &str = "invalid_permission_mode";
 
 /// Allow-listed Claude CLI permission modes for non-interactive native `claude -p` turns.
-/// `default` is the CLI's own behavior and never adds a flag.
+/// `default` is the CLI's own ask-first behavior, which denies anything that would prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaudePermissionMode {
+    Default,
     AcceptEdits,
     DontAsk,
     BypassPermissions,
 }
 
 impl ClaudePermissionMode {
-    /// Exact CLI spelling passed to `--permission-mode`.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    /// Access level this mode allows.
+    pub(super) const fn access(self) -> PermissionMode {
         match self {
-            Self::AcceptEdits => "acceptEdits",
-            Self::DontAsk => "dontAsk",
-            Self::BypassPermissions => "bypassPermissions",
+            Self::Default => PermissionMode::Supervised,
+            Self::AcceptEdits => PermissionMode::AutoAcceptEdits,
+            Self::DontAsk => PermissionMode::Auto,
+            Self::BypassPermissions => PermissionMode::FullAccess,
         }
     }
 
-    /// Exact (case-sensitive, trimmed) parse. `Ok(None)` is the explicit `default` mode and
-    /// anything outside the allow-list is `Err`.
-    pub(super) fn parse(raw: &str) -> Result<Option<Self>, ()> {
+    /// Exact (case-sensitive, trimmed) parse. Anything outside the allow-list is `Err`.
+    pub(super) fn parse(raw: &str) -> Result<Self, ()> {
         match raw.trim() {
-            "default" => Ok(None),
-            "acceptEdits" => Ok(Some(Self::AcceptEdits)),
-            "dontAsk" => Ok(Some(Self::DontAsk)),
-            "bypassPermissions" => Ok(Some(Self::BypassPermissions)),
+            "default" => Ok(Self::Default),
+            "acceptEdits" => Ok(Self::AcceptEdits),
+            "dontAsk" => Ok(Self::DontAsk),
+            "bypassPermissions" => Ok(Self::BypassPermissions),
             _ => Err(()),
         }
     }
 }
 
-/// Resolve the effective mode: an explicit request value wins (invalid is an error, `default`
-/// clears any daemon default); otherwise the daemon default applies only when it is valid.
+/// Resolve the effective mode: an explicit request value wins (invalid is an error); otherwise the daemon default applies only when it is valid.
 pub(super) fn resolve_claude_permission_mode(
     requested: Option<&str>,
     env_default: Option<&str>,
 ) -> Result<Option<ClaudePermissionMode>, ()> {
     if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
-        return ClaudePermissionMode::parse(raw);
+        return ClaudePermissionMode::parse(raw).map(Some);
     }
-    Ok(env_default
-        .and_then(|raw| ClaudePermissionMode::parse(raw).ok())
-        .flatten())
+    Ok(env_default.and_then(|raw| ClaudePermissionMode::parse(raw).ok()))
 }
 
-/// The runtime mode a Claude CLI permission mode grants; `None` (CLI default) is the narrowest.
-pub(super) fn claude_permission_runtime_mode(mode: Option<ClaudePermissionMode>) -> RuntimeMode {
-    match mode {
-        None => RuntimeMode::ApprovalRequired,
-        Some(ClaudePermissionMode::AcceptEdits) => RuntimeMode::AutoAcceptEdits,
-        Some(ClaudePermissionMode::DontAsk) => RuntimeMode::Auto,
-        Some(ClaudePermissionMode::BypassPermissions) => RuntimeMode::FullAccess,
-    }
-}
-
-/// How the managed policy's `limits.max_runtime_mode` ceiling treats a resolved Claude mode.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum ClaudeModeCeiling {
-    Allowed(Option<ClaudePermissionMode>),
-    /// An explicit request mode above the ceiling.
-    Refused,
-}
-
-/// Clamp environment defaults but refuse explicit requests over the managed ceiling.
-pub(super) fn enforce_claude_mode_ceiling(
+/// Whether an explicit Claude mode asks for more than managed policy allows. Such a
+/// request is refused rather than lowered, so the caller learns about the limit.
+pub(super) fn exceeds_managed_ceiling(
     mode: Option<ClaudePermissionMode>,
-    explicit: bool,
     ceiling: Option<RuntimeMode>,
-) -> ClaudeModeCeiling {
-    if !claude_permission_runtime_mode(mode).is_above(ceiling) {
-        ClaudeModeCeiling::Allowed(mode)
-    } else if explicit {
-        ClaudeModeCeiling::Refused
-    } else {
-        ClaudeModeCeiling::Allowed(None)
+) -> bool {
+    mode.is_some_and(|mode| mode.access() > PermissionMode::from_ceiling(ceiling))
+}
+
+/// Always name the mode, so the user's own Claude settings cannot widen a limited run.
+pub(super) fn push_claude_permission_mode(request: &ResolvedPromptRequest, args: &mut Vec<String>) {
+    let access = request.agy_mode.access;
+    let access = request.permission_mode.map_or(access, |mode| access.min(mode.access()));
+    args.extend(["--permission-mode".to_owned(), access.claude_mode().to_owned()]);
+}
+
+pub(super) fn push_codex_permission(access: PermissionMode, args: &mut Vec<String>) {
+    match access.codex_sandbox() {
+        Some(sandbox) => args.extend(["--sandbox".to_owned(), sandbox.to_owned()]),
+        None => args.push("--dangerously-bypass-approvals-and-sandbox".to_owned()),
     }
 }
 
-pub(super) fn push_claude_permission_mode(request: &ResolvedPromptRequest, args: &mut Vec<String>) {
-    if let Some(mode) = request.permission_mode {
-        args.push("--permission-mode".to_owned());
-        args.push(mode.as_str().to_owned());
-    }
+/// Sandbox name for `codex app-server`, which has no command-line permission flags.
+pub(super) fn codex_app_server_sandbox(access: PermissionMode) -> &'static str {
+    access.codex_sandbox().unwrap_or("danger-full-access")
+}
+
+/// Flags for the older Gemini CLI, used only when Antigravity is not installed.
+pub(super) fn push_gemini_permission(access: PermissionMode, args: &mut Vec<String>) {
+    let mode = match access {
+        PermissionMode::ReadOnly | PermissionMode::Supervised => "plan",
+        PermissionMode::AutoAcceptEdits | PermissionMode::Auto => "auto_edit",
+        PermissionMode::FullAccess => {
+            args.push("--yolo".to_owned());
+            return;
+        }
+    };
+    args.extend(["--approval-mode".to_owned(), mode.to_owned()]);
 }

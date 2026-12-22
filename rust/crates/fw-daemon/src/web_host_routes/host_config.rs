@@ -289,6 +289,11 @@ impl WebHostConfig {
         self
     }
 
+    /// An account-watch turn is a scheduled turn with no read-only option of its own.
+    pub(crate) fn for_account_watch(self) -> Self {
+        Self { schedule_unattended: true, ..self.for_schedule() }
+    }
+
     pub(crate) fn with_prompt_threads(mut self, store: Arc<Mutex<ThreadStore>>) -> Self {
         self.prompt_threads = Some(store);
         self

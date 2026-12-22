@@ -73,50 +73,52 @@ pub struct PromptRequest {
     pub max_agents: Option<String>,
 }
 
-/// A mode alone cannot grant blanket tool permission. Internal requests default
-/// to ordinary provider checks, even in accept-edits mode. Skipping them takes an
-/// explicit full-access grant from a thread, managed policy or [`Self::unattended`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AgyPromptMode {
-    pub(crate) mode: crate::runner::AgyMode,
-    pub(crate) skip_permissions: bool,
-    /// An explicit grant that stands when no managed limit exists.
-    pub(super) full_access_grant: bool,
+/// Permission a provider CLI gets when nobody can answer an approval prompt.
+///
+/// Every task type and provider starts at full access. A thread or managed limit
+/// lowers it, and an explicit Plan or read-only request always wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadlessMode {
+    /// Antigravity's own `--mode`, which stays separate from the access level.
+    pub(crate) mode: AgyMode,
+    pub(crate) access: PermissionMode,
 }
 
-impl AgyPromptMode {
+impl Default for HeadlessMode {
+    /// For requests that never start a provider CLI. It can edit files but not
+    /// skip permission checks.
+    fn default() -> Self {
+        Self::resolve(None, false, Some(RuntimeMode::AutoAcceptEdits))
+    }
+}
+
+impl HeadlessMode {
     pub(crate) fn resolve(
         requested: Option<&str>,
         read_only: bool,
         ceiling: Option<RuntimeMode>,
-        allow_skip: bool,
     ) -> Self {
-        use crate::runner::AgyMode;
-        let mode = AgyMode::resolve(requested, read_only, ceiling);
+        let plan = AgyMode::resolve(requested, read_only, None) == AgyMode::Plan;
         Self {
-            mode,
-            skip_permissions: allow_skip
-                && mode != AgyMode::Plan
-                && ceiling == Some(RuntimeMode::FullAccess),
-            full_access_grant: false,
+            mode: AgyMode::resolve(requested, read_only, ceiling),
+            access: if plan { PermissionMode::ReadOnly } else { PermissionMode::from_ceiling(ceiling) },
         }
     }
 
-    /// Authority for a schedule that runs without a thread. Nobody can
-    /// answer a tool prompt there, so managed policy is the only remaining limit.
-    pub(crate) fn unattended() -> Self {
-        let ceiling = Some(RuntimeMode::FullAccess);
-        Self { full_access_grant: true, ..Self::resolve(None, false, ceiling, true) }
+    /// Lower this to `limit`. It can never raise access.
+    pub(crate) fn limit(self, limit: PermissionMode) -> Self {
+        let access = self.access.min(limit);
+        let ceiling = Some(access.dispatch_modes().runtime_mode);
+        Self { mode: AgyMode::resolve(Some(self.mode.as_str()), false, ceiling), access }
     }
 
-    /// Re-reading managed policy at launch may narrow but never widen admission.
+    /// Apply managed policy as it reads at launch.
     pub(super) fn clamp(self, ceiling: Option<RuntimeMode>) -> Self {
-        // A missing managed limit can only preserve an explicit grant.
-        let ceiling = ceiling.or(self.full_access_grant.then_some(RuntimeMode::FullAccess));
-        Self {
-            full_access_grant: self.full_access_grant,
-            ..Self::resolve(Some(self.mode.as_str()), false, ceiling, self.skip_permissions)
-        }
+        self.limit(PermissionMode::from_ceiling(ceiling))
+    }
+
+    pub(crate) fn skip_permissions(self) -> bool {
+        self.access == PermissionMode::FullAccess && self.mode != AgyMode::Plan
     }
 }
 
@@ -131,10 +133,12 @@ pub struct ResolvedPromptRequest {
     pub attachments: Vec<Value>,
     pub history: Vec<ChatMessage>,
     pub prompt_id: Option<String>,
-    /// Validated non-default Claude permission mode; `None` adds no CLI flag.
+    /// Extra limit for Claude only, from the request or [`CLAUDE_PERMISSION_MODE_ENV`].
+    /// It is kept across fallbacks and can lower [`Self::agy_mode`] but not raise it.
     pub permission_mode: Option<ClaudePermissionMode>,
-    /// Kept across provider fallbacks, independent of Claude's permission flags.
-    pub agy_mode: AgyPromptMode,
+    /// Permission for whichever provider runs, including after a fallback. The field
+    /// keeps its original name although it now covers every provider.
+    pub agy_mode: HeadlessMode,
 }
 
 /// Result returned by a [`PromptExecutor`] implementation.

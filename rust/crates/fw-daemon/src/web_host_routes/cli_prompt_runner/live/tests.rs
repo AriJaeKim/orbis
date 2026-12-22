@@ -40,6 +40,7 @@ fn app_server_steers_a_started_turn_without_replaying_it_in_the_reply() {
         let start = receive();
         assert_eq!(start["method"], "thread/start");
         assert_eq!(start["params"]["model"], "gpt-6.3-astra");
+        assert_eq!(start["params"]["sandbox"], "workspace-write");
         reply(json!({"id":2,"result":{"thread":{"id":"t"}}}));
         let turn = receive();
         assert_eq!(turn["method"], "turn/start");

@@ -214,6 +214,7 @@ pub(super) fn validate_prompt(
     }
     if wants_adhoc {
         let adhoc_req = crate::ad_hoc::AdHocCreateRequest {
+            thread_limit: Some(thread_permission_limit(req.thread_id.as_deref(), config)),
             prompt: req.prompt,
             provider: req.provider,
             model: req.model.or(req.resolved_model),
