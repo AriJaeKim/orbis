@@ -336,6 +336,7 @@ impl WebHostConfig {
             schedule_orchestrator: false,
             schedule_unattended: false,
             account_watch: false,
+            schedule_target_limit: None,
             schedule_auto: false,
             schedule_pinned_quota_fallback: false,
             scheduled_compute: None,

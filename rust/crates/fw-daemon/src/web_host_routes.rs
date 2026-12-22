@@ -441,6 +441,7 @@ pub struct WebHostConfig {
     pub(crate) schedule_unattended: bool,
     /// Set for a turn that reads X posts, whose text anybody can write.
     account_watch: bool,
+    pub(crate) schedule_target_limit: Option<PermissionMode>,
     pub(crate) schedule_auto: bool,
     pub(crate) schedule_pinned_quota_fallback: bool,
     pub(crate) scheduled_compute: Option<Arc<crate::http::schedule_dispatch::ScheduledConsole>>,

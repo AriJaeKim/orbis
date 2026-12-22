@@ -112,15 +112,11 @@ pub(super) struct ProviderContext<'a> {
 
 /// The limit a prompt's thread sets, whichever provider ends up running it.
 /// Missing or invalid state cannot authorize unattended tools.
-pub(crate) fn thread_permission_limit(
+pub(super) fn thread_permission_limit_with_unset(
     thread_id: Option<&str>,
     config: Option<&WebHostConfig>,
+    unset: PermissionMode,
 ) -> PermissionMode {
-    let unset = if config.is_some_and(|cfg| cfg.account_watch) {
-        PermissionMode::AutoAcceptEdits
-    } else {
-        PermissionMode::FullAccess
-    };
     let Some(id) = thread_id.map(str::trim).filter(|id| !id.is_empty()) else {
         return unset;
     };
@@ -130,6 +126,20 @@ pub(crate) fn thread_permission_limit(
         .unwrap_or(PermissionMode::ReadOnly)
 }
 
+/// The limit a prompt's thread sets, whichever provider ends up running it.
+/// Missing or invalid state cannot authorize unattended tools.
+pub(crate) fn thread_permission_limit(
+    thread_id: Option<&str>,
+    config: Option<&WebHostConfig>,
+) -> PermissionMode {
+    let unset = if config.is_some_and(|cfg| cfg.account_watch) {
+        PermissionMode::AutoAcceptEdits
+    } else {
+        PermissionMode::FullAccess
+    };
+    thread_permission_limit_with_unset(thread_id, config, unset)
+}
+
 fn headless_mode(
     req: &PromptRequest,
     config: Option<&WebHostConfig>,
@@ -137,8 +147,12 @@ fn headless_mode(
 ) -> HeadlessMode {
     let read_only = req.read_only == Some(true)
         || config.is_some_and(|cfg| cfg.scheduled_turn && !cfg.schedule_unattended);
-    HeadlessMode::resolve(req.mode.as_deref(), read_only, managed)
-        .limit(thread_permission_limit(req.thread_id.as_deref(), config))
+    let mode = HeadlessMode::resolve(req.mode.as_deref(), read_only, managed)
+        .limit(thread_permission_limit(req.thread_id.as_deref(), config));
+    match config.and_then(|cfg| cfg.schedule_target_limit) {
+        Some(limit) => mode.limit(limit),
+        None => mode,
+    }
 }
 
 pub(super) fn effective_auto_policy(

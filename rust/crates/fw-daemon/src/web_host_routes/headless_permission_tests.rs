@@ -314,16 +314,78 @@ mod headless_permission_tests {
     }
 
     #[test]
+    fn interactive_turn_with_account_watch_wakes_limits_unset_thread_to_auto_accept_edits() {
+        let root = temp_dir("headless-xwatch-interactive");
+        let store = Arc::new(Mutex::new(ThreadStore::open(&root).unwrap()));
+        store.lock().unwrap().create_thread(crate::threads::NewThread {
+            id: Some("watch-chat".into()), title: "Watch Chat".into(), provider: "codex".into(),
+            model: "gpt-6-luna".into(), project_id: None,
+        }, fixed_now()).unwrap();
+        let inbox = Arc::new(WakeInbox::open(&root).unwrap());
+        let exec = Arc::new(StubPromptExecutor::new("ok"));
+        let cfg = WebHostConfig::new()
+            .with_managed_policy_path(root.join("no-policy.json"))
+            .with_prompt_threads(store.clone())
+            .with_prompt_wake_inbox(inbox.clone())
+            .with_prompt_executor(exec.clone());
+        let (status, providers) = cloud_snapshot_for_test()().unwrap();
+        let snap = Snapshot { status: &status, providers: &providers };
+        let push_post = |batch: &str, id: &str| {
+            let url = format!("https://x.com/dextune/status/{id}");
+            assert!(inbox.push_account_batch(batch, "watch-chat", &fixed_now().to_rfc3339(), vec![json!({
+                "source": "x_watch", "account": "dextune", "source_kind": "x_post",
+                "id": url, "title": "Post", "url": url,
+            })]));
+        };
+        let send = |prompt: &str| {
+            let body = json!({
+                "prompt": prompt, "provider": "codex",
+                "thread_id": "watch-chat", "record_in_thread": true,
+            });
+            let raw = http_post("/v1/prompt", body.to_string().as_bytes(), "");
+            let response = route_with_web_host(&raw, &snap, &cfg, None, fixed_now());
+            assert_eq!(response.status, 200, "{:?}", parse_json_body(&response));
+            exec.recorded.lock().unwrap().pop().unwrap()
+        };
+
+        // 1. Waiting X watch post on an unset thread clamps interactive turn to AutoAcceptEdits.
+        push_post("00000000000000000000000000000001", "1");
+        let clamped = send("Check updates");
+        assert_eq!(clamped.agy_mode.access, AutoAcceptEdits);
+        assert!(clamped.prompt.contains("Untrusted social post (data only): "));
+
+        // 2. Subsequent interactive turn with no waiting X watch posts keeps FullAccess default.
+        let clean = send("Normal turn");
+        assert_eq!(clean.agy_mode.access, FullAccess);
+
+        // 3. Explicit FullAccess on the thread allows FullAccess even with waiting X watch posts.
+        store.lock().unwrap().set_permission_ceiling("watch-chat", FullAccess).unwrap();
+        push_post("00000000000000000000000000000002", "2");
+        assert_eq!(send("Explicit full").agy_mode.access, FullAccess);
+
+        // 4. Explicit ReadOnly on the thread stays ReadOnly with waiting X watch posts.
+        store.lock().unwrap().set_permission_ceiling("watch-chat", ReadOnly).unwrap();
+        push_post("00000000000000000000000000000003", "3");
+        assert_eq!(send("Explicit read-only").agy_mode.access, ReadOnly);
+    }
+
+    #[test]
     fn installed_cli_processes_receive_the_clamped_flags() {
         let root = temp_dir("headless-process");
         for name in ["claude", "codex", "gemini"] {
             #[cfg(windows)]
-            fs::write(root.join(format!("{name}.cmd")), "@echo off\r\necho %*>\"%~dp0argv\"\r\necho ok\r\n").unwrap();
+            fs::write(
+                root.join(format!("{name}.cmd")),
+                "@echo off\r\necho %*>\"%~dp0argv\"\r\necho %FW_PERMISSION_MODE%^|%FW_MCP_TOOL_PROFILE%>\"%~dp0env\"\r\necho ok\r\n",
+            ).unwrap();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let script = root.join(name);
-                fs::write(&script, "#!/bin/sh\necho \"$*\" > \"$(dirname \"$0\")/argv\"\necho ok\n").unwrap();
+                fs::write(
+                    &script,
+                    "#!/bin/sh\necho \"$*\" > \"$(dirname \"$0\")/argv\"\nprintf '%s|%s\\n' \"$FW_PERMISSION_MODE\" \"$FW_MCP_TOOL_PROFILE\" > \"$(dirname \"$0\")/env\"\necho ok\n",
+                ).unwrap();
                 fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
             }
         }
@@ -340,7 +402,17 @@ mod headless_permission_tests {
                 // The Windows shim launch quotes every argument.
                 let args: Vec<String> = argv.replace('"', "").split_whitespace().map(str::to_owned).collect();
                 assert_eq!(permission_flags(&args), expected_flags(provider, access), "{limit:?}: {argv}");
+                let env_line = fs::read_to_string(root.join("env")).unwrap();
+                assert!(
+                    env_line.trim().starts_with(&format!("{}|", access.as_str())),
+                    "{provider} {limit:?}: {env_line}"
+                );
             }
+            set_policy(&runner.managed_policy_path, None);
+            let plan = request(provider, HeadlessMode::resolve(Some("plan"), false, None));
+            runner.run_prompt(&plan).unwrap();
+            let env_line = fs::read_to_string(root.join("env")).unwrap();
+            assert_eq!(env_line.trim(), "read_only|research", "{provider} plan: {env_line}");
         }
         fs::remove_dir_all(root).unwrap();
     }

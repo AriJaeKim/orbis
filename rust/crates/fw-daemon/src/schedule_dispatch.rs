@@ -410,6 +410,14 @@ impl ScheduleRoutes {
                 let mut configured = self.web.clone();
                 configured.schedule_orchestrator = is_orchestrator;
                 configured.schedule_unattended = !run.routing.read_only;
+                configured.schedule_target_limit = run
+                    .target_thread_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(|orig| {
+                        crate::web_host_routes::thread_permission_limit(Some(orig), Some(&self.web))
+                    });
                 let blind_review = run.compute.is_some_and(|c| c.blind_review);
                 let ml_auto_fallback =
                     requested_auto && run.use_schedule_provider && req.provider == "auto" && !computed;

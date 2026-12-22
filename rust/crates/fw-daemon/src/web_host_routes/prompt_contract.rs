@@ -196,6 +196,11 @@ impl std::error::Error for PromptError {}
 pub(super) fn retry_trace_detail(err: &PromptError) -> String {
     match err {
         PromptError::InvalidInput(msg) if msg == "protected_context_too_large" => msg.clone(),
+        PromptError::InvalidInput(msg)
+            if msg == crate::custom_harnesses::CUSTOM_HARNESS_PERMISSION_ERROR =>
+        {
+            "custom_harness_requires_full_access: Custom harnesses cannot enforce permission limits below full_access or plan mode.".to_owned()
+        }
         PromptError::InvalidInput(msg) if msg == "prompt_interrupted" => {
             "prompt_interrupted: The prompt was interrupted.".to_owned()
         }

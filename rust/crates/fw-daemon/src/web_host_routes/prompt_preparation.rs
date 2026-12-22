@@ -57,7 +57,7 @@ pub(super) fn prepare_prompt(
     options: &PromptOptions,
     auto_route_policy: Option<&AutoRoutePolicy>,
     settings: Option<&ToggleState>,
-    target: PromptTarget,
+    mut target: PromptTarget,
     history: Vec<ChatMessage>,
 ) -> Result<(ResolvedPromptRequest, PromptAugmentation), Response> {
     let PromptServices {
@@ -101,12 +101,22 @@ pub(super) fn prepare_prompt(
     }
 
     let (reservation, applied_wakes) = if let Some((tid, cfg)) = thread_id.zip(config) {
-        let (batch, wakes) = cfg.prompt_steer_queue
+        let (batch, wakes, applied_account_watch) = cfg.prompt_steer_queue
             .try_apply_to_prompt(
                 tid, &cfg.prompt_wake_inbox, &mut prompt_text,
                 &target.provider, target.resolved_model.as_deref(),
             )
             .map_err(|(status, code)| error(status, code))?;
+        if applied_account_watch {
+            // Untrusted social posts entered this prompt; apply the X watch unset
+            // default (`AutoAcceptEdits`) unless the thread has an explicit choice.
+            let limit = super::prompt_provider_selection::thread_permission_limit_with_unset(
+                Some(tid),
+                Some(cfg),
+                PermissionMode::AutoAcceptEdits,
+            );
+            target.agy_mode = target.agy_mode.limit(limit);
+        }
         if let Some(journal) = cfg.journal.as_deref() && !wakes.is_empty() {
             let events = cfg.prompt_wake_inbox.events_for(tid);
             let children = super::durable_turn::completed_children(

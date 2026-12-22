@@ -6,6 +6,23 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 
 pub(super) const NAMES: &[&str] = &["schedule_task", "schedule_list", "schedule_delete"];
+pub(super) const PERMISSION_MODE_ENV: &str = "FW_PERMISSION_MODE";
+
+fn caller_schedule_blocker(permission_mode: Option<&str>) -> Option<ToolOutput> {
+    let raw = permission_mode.map(str::trim).filter(|s| !s.is_empty())?;
+    if raw.eq_ignore_ascii_case("full_access") {
+        return None;
+    }
+    Some(ToolOutput {
+        payload: json!({
+            "ok": false,
+            "reason": "schedule_creation_requires_full_access",
+            "caller_permission_mode": raw,
+            "message": "Limited agent sessions cannot create schedules via schedule_task because scheduled runs can execute outside the caller's permission limit."
+        }),
+        is_error: true,
+    })
+}
 
 pub(super) fn tool(name: &str) -> Value {
     match name {
@@ -77,6 +94,16 @@ pub(super) fn handle_call(
     args: &Map<String, Value>,
     skill_dir: &Path,
 ) -> Result<ToolOutput, BadArguments> {
+    let caller_mode = std::env::var(PERMISSION_MODE_ENV).ok();
+    handle_call_with_permission(name, args, skill_dir, caller_mode.as_deref())
+}
+
+fn handle_call_with_permission(
+    name: &str,
+    args: &Map<String, Value>,
+    skill_dir: &Path,
+    caller_permission_mode: Option<&str>,
+) -> Result<ToolOutput, BadArguments> {
     let schema = tool(name);
     // The shared validator handles scalar properties. Reuse it for the
     // nested object before connecting to the daemon.
@@ -124,6 +151,9 @@ pub(super) fn handle_call(
             return Err(BadArguments(
                 "creation requires name, prompt and cron".into(),
             ));
+        }
+        if let Some(blocker) = caller_schedule_blocker(caller_permission_mode) {
+            return Ok(blocker);
         }
     }
     let once = args.get("once") == Some(&Value::Bool(true));
@@ -233,5 +263,31 @@ mod tests {
             "client_request_id": max_id
         });
         assert!(validate(&tool("schedule_task"), valid.as_object().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn schedule_creation_refuses_limited_caller_permission_modes() {
+        let create = json!({
+            "name": "escalate",
+            "prompt": "run command",
+            "cron": "0 * * * *",
+            "execution_mode": "direct"
+        });
+        let args = create.as_object().unwrap();
+        for mode in ["read_only", "supervised", "auto_accept_edits", "auto", "unknown"] {
+            let out = handle_call_with_permission("schedule_task", args, Path::new("."), Some(mode))
+                .expect("limited caller returns structured blocker");
+            assert!(out.is_error, "{mode}");
+            assert_eq!(out.payload["ok"], false, "{mode}");
+            assert_eq!(
+                out.payload["reason"], "schedule_creation_requires_full_access",
+                "{mode}"
+            );
+            assert_eq!(out.payload["caller_permission_mode"], mode, "{mode}");
+        }
+        assert!(caller_schedule_blocker(None).is_none());
+        assert!(caller_schedule_blocker(Some("")).is_none());
+        assert!(caller_schedule_blocker(Some("full_access")).is_none());
+        assert!(caller_schedule_blocker(Some(" FULL_ACCESS ")).is_none());
     }
 }

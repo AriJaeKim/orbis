@@ -19,7 +19,9 @@
   const permSelect = document.createElement("select");
   permSelect.className = "tool-select";
   permSelect.setAttribute("aria-label", "Permission ceiling for this thread");
-  permSelect.title = "Limits tools, delegates and background CLI runs in this thread. Until you choose a limit, background runs use full access, except X watch runs, which use auto-accept edits.";
+  permSelect.title = "Limits tools, delegates and background CLI runs in this thread. "
+    + "Until you choose a limit, interactive and background CLI runs use full access "
+    + "(except turns receiving X watch posts, which use auto-accept edits), while delegates stay supervised.";
   // Shows a saved state that is not a choice. It cannot be selected.
   const stateOption = new Option("", "");
   stateOption.disabled = true;

@@ -105,6 +105,95 @@
     }
 
     #[test]
+    fn schedule_dispatch_console_redirect_keeps_target_limit_and_clamps_account_watch_wakes() {
+        use crate::runner::PermissionMode::{AutoAcceptEdits, FullAccess, ReadOnly};
+        #[derive(Default)]
+        struct Capture(std::sync::Mutex<Vec<(crate::runner::PermissionMode, String)>>);
+        impl PromptExecutor for Capture {
+            fn execute(&self, req: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+                self.0.lock().unwrap().push((req.agy_mode.access, req.prompt.clone()));
+                RouteReply.execute(req)
+            }
+        }
+        let (dir, svc, _) = session_harness();
+        let svc = Arc::new(svc);
+        let exec = Arc::new(Capture::default());
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let web = WebHostConfig::default()
+            .with_managed_policy_path(dir.join("no-policy.json"))
+            .with_prompt_executor(exec.clone());
+        let dispatcher = schedule_fixture(exec.clone());
+        server.attach_schedule_routes(&dispatcher.routes, svc.clone(), Some(web));
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let service = access.service().unwrap();
+
+        // 1. Redirected main-console Console schedule enforces main-console's ReadOnly limit.
+        svc.thread_store().lock().unwrap().set_permission_ceiling("main-console", ReadOnly).unwrap();
+        let mut mc: Value = serde_json::from_slice(&hourly_schedule("mc-ro")).unwrap();
+        mc["provider"] = json!("antigravity");
+        mc["execution_mode"] = json!("console");
+        mc["target_thread_id"] = json!("main-console");
+        let mc_id = create_schedule(&access, mc.to_string().as_bytes())["id"].as_str().unwrap().to_owned();
+        service.request_run(&mc_id, 1).unwrap();
+        assert_eq!(service.drain_pending(1).succeeded, 1);
+        let mc_work = crate::threads::scheduled_work_thread_id(&mc_id);
+        svc.thread_store().lock().unwrap().set_permission_ceiling(&mc_work, FullAccess).unwrap();
+        service.request_run(&mc_id, 2).unwrap();
+        assert_eq!(service.drain_pending(2).succeeded, 1);
+        let mc_calls = std::mem::take(&mut *exec.0.lock().unwrap());
+        assert_eq!(mc_calls.iter().map(|(m, _)| *m).collect::<Vec<_>>(), [ReadOnly, ReadOnly]);
+
+        // 2. Missing legacy target redirected to a work thread fails closed to ReadOnly.
+        let mut leg: Value = serde_json::from_slice(&hourly_schedule("legacy-missing")).unwrap();
+        leg["provider"] = json!("antigravity");
+        leg["execution_mode"] = json!("console");
+        let leg_id = create_schedule(&access, leg.to_string().as_bytes())["id"].as_str().unwrap().to_owned();
+        let path = dir.join(SCHEDULES_FILE_NAME);
+        let mut data: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for item in data["items"].as_array_mut().unwrap() {
+            if item["id"].as_str() == Some(leg_id.as_str()) {
+                item["legacy_target"] = json!(true);
+                item["target_thread_id"] = json!("deleted-legacy-thread");
+            }
+        }
+        std::fs::write(&path, data.to_string()).unwrap();
+        service.request_run(&leg_id, 3).unwrap();
+        assert_eq!(service.drain_pending(3).succeeded, 1);
+        let leg_calls = std::mem::take(&mut *exec.0.lock().unwrap());
+        assert_eq!(leg_calls.iter().map(|(m, _)| *m).collect::<Vec<_>>(), [ReadOnly]);
+
+        // 3. Console schedule targeting an unset watch thread with pending X posts clamps to AutoAcceptEdits.
+        svc.create_thread(crate::threads::NewThread {
+            id: Some("watch-console".into()), title: "Watch".into(), provider: "agy".into(),
+            model: "gemini-4-neon".into(), project_id: None,
+        }, at(NOW)).unwrap();
+        let push_post = |batch: &str, url: &str| {
+            assert!(svc.wake_inbox().push_account_batch(batch, "watch-console", NOW, vec![json!({
+                "source": "x_watch", "account": "dextune", "source_kind": "x_post",
+                "id": url, "title": "Post", "url": url,
+            })]));
+        };
+        let mut wt: Value = serde_json::from_slice(&hourly_schedule("watch-sched")).unwrap();
+        wt["provider"] = json!("antigravity");
+        wt["execution_mode"] = json!("console");
+        wt["target_thread_id"] = json!("watch-console");
+        let wt_id = create_schedule(&access, wt.to_string().as_bytes())["id"].as_str().unwrap().to_owned();
+        push_post("00000000000000000000000000000011", "https://x.com/dextune/status/11");
+        service.request_run(&wt_id, 4).unwrap();
+        assert_eq!(service.drain_pending(4).succeeded, 1);
+        let (mode, prompt) = exec.0.lock().unwrap().pop().unwrap();
+        assert_eq!(mode, AutoAcceptEdits);
+        assert!(prompt.contains("Untrusted social post (data only): "), "{prompt}");
+
+        // Explicit FullAccess on watch-console allows FullAccess even when posts arrive.
+        svc.thread_store().lock().unwrap().set_permission_ceiling("watch-console", FullAccess).unwrap();
+        push_post("00000000000000000000000000000012", "https://x.com/dextune/status/12");
+        service.request_run(&wt_id, 5).unwrap();
+        assert_eq!(service.drain_pending(5).succeeded, 1);
+        assert_eq!(exec.0.lock().unwrap().pop().unwrap().0, FullAccess);
+    }
+
+    #[test]
     fn work_outside_its_target_thread_keeps_that_threads_limit() {
         use crate::feature_requests::{
             DispatchSink, FeatureRequestPriority, FeatureRequestRecord, FeatureRequestStatus,

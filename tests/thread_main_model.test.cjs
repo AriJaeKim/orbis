@@ -66,6 +66,8 @@ test("native header saves a catalog pair and updates the composer and cached thr
   assert.equal(ui.field.hidden, false);
   assert.match(ui.select["aria-label"], /Main model/);
   assert.match(ui.permSelect["aria-label"], /Permission ceiling/);
+  assert.match(ui.permSelect.title, /delegates stay supervised/i);
+  assert.match(ui.permSelect.title, /X watch posts.*auto-accept edits/i);
   assert.equal(ui.permLabel(), "Permission: Full Access (default)");
   await ui.pick("gpt-6.3-astra");
   assert.deepEqual(ui.requests, [["/v1/threads/links", "PATCH", { provider: "codex", model: "gpt-6.3-astra" }]]);

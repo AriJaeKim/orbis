@@ -258,6 +258,20 @@ pub(super) fn execution_response(
         Err(PromptError::InvalidInput(code)) if code == "protected_context_too_large" => {
             error(413, "protected_context_too_large")
         }
+        Err(PromptError::InvalidInput(code))
+            if code == crate::custom_harnesses::CUSTOM_HARNESS_PERMISSION_ERROR =>
+        {
+            json_response(
+                403,
+                &json!({
+                    "schema_version": SCHEMA_VERSION,
+                    "error": {
+                        "code": crate::custom_harnesses::CUSTOM_HARNESS_PERMISSION_ERROR,
+                        "message": "Custom harnesses cannot enforce permission limits below full_access or plan mode."
+                    }
+                }),
+            )
+        }
         Err(PromptError::InvalidInput(_)) => error(400, "invalid_request"),
         Err(PromptError::ForbiddenModel(_)) => error(400, "forbidden_model"),
         Err(PromptError::QuotaExhausted(raw)) => {

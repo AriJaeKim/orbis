@@ -248,6 +248,15 @@ impl CliPromptRunner for StdCliPromptRunner {
             cmd.current_dir(working_dir);
         }
 
+        let effective_mode = request.agy_mode.access;
+        cmd.env("FW_PERMISSION_MODE", effective_mode.as_str());
+        if effective_mode == PermissionMode::ReadOnly {
+            debug_assert_eq!(
+                fw_contract::tool_profile::TOOL_PROFILE_ENV,
+                "FW_MCP_TOOL_PROFILE"
+            );
+            cmd.env("FW_MCP_TOOL_PROFILE", fw_contract::tool_profile::RESEARCH);
+        }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
