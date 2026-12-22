@@ -253,7 +253,7 @@ pub(super) fn save_with_events(dir: &Path, body: &Value, now_ms: i64) -> Result<
     // Hold connectors.json.lock across BOTH sidecar update and connectors.json
     // commit so sidecar failures return HTTP 503 without mutating connectors.json
     // and concurrent PUT /v1/connectors calls cannot interleave stale allowlists.
-    let _lock = hooks_config::lock_for_edit(&connectors_path).map_err(|_| unavailable())?;
+    let lock = hooks_config::lock_for_edit(&connectors_path).map_err(|_| unavailable())?;
     if regular_exists_no_follow(&connectors_path).is_err() {
         return Err(unavailable());
     }
@@ -265,11 +265,53 @@ pub(super) fn save_with_events(dir: &Path, body: &Value, now_ms: i64) -> Result<
     if drift.set_connector_events(events_map, now_ms).is_err() {
         return Err(unavailable());
     }
-    if save_locked(&connectors_path, &base_doc).is_err() {
-        let _ = drift.set_connector_events(prev_events, now_ms);
-        return Err(unavailable());
+    commit_with_recovery(
+        lock,
+        || save_locked(&connectors_path, &base_doc),
+        || drift.set_connector_events(prev_events, now_ms),
+    )
+}
+
+fn commit_with_recovery(
+    _lock: fw_core::storage::SidecarLock,
+    commit: impl FnOnce() -> io::Result<()>,
+    rollback: impl FnOnce() -> Result<(), crate::model_drift::DriftError>,
+) -> Result<(), Response> {
+    if commit().is_err() {
+        return match rollback() {
+            Ok(()) => Err(unavailable()),
+            Err(_) => Err(crate::http::error(503, "connector_events_rollback_failed")),
+        };
     }
     Ok(())
+}
+
+#[test]
+fn rollback_failure_is_visible_and_keeps_connector_lock() {
+    use std::time::Duration;
+    let dir = crate::storage::tests::TempDir::new("connector-recovery");
+    let path = dir.path().join(LIST.file);
+    let lock = hooks_config::lock_for_edit(&path).unwrap();
+    let response = commit_with_recovery(
+        lock,
+        || Err(io::Error::other("base write failed")),
+        || {
+            let wait = Duration::from_millis(5);
+            assert!(
+                fw_core::storage::lock_sidecar(&path.with_extension("json.lock"), wait, wait)
+                    .is_err()
+            );
+            Err(crate::model_drift::DriftError::StoreUnavailable)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(response.status, 503);
+    assert!(
+        String::from_utf8(response.body)
+            .unwrap()
+            .contains("connector_events_rollback_failed")
+    );
+    let _released = hooks_config::lock_for_edit(&path).unwrap();
 }
 
 pub(super) fn test(dir: &Path, id: &str) -> Response {

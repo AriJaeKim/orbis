@@ -387,8 +387,15 @@ impl ModelDriftStore {
                 file.config = next_cfg;
                 if let Err(err) = save_base(&mut file, now_ms) {
                     // Roll back the catalog sidecar while still holding both locks so
-                    // a failed combined patch never leaves a new webhook active.
-                    self.restore_catalog_bytes_unlocked(prev_catalog_bytes.as_deref());
+                    // a second writer cannot race recovery.
+                    if let Err(restore) =
+                        self.restore_catalog_bytes_unlocked(prev_catalog_bytes.as_deref())
+                    {
+                        eprintln!(
+                            "model drift base save failed ({err}), catalog rollback failed ({restore})"
+                        );
+                        return Err(DriftError::StoreUnavailable);
+                    }
                     return Err(err);
                 }
                 Ok((file.config, new_url))

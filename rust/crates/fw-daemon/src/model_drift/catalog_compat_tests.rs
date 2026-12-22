@@ -848,3 +848,28 @@ fn combined_drift_config_patch_rolls_back_sidecar_webhook_on_base_write_failure(
     );
     assert_eq!(restored.catalog_drift.len(), 1);
 }
+
+#[test]
+fn combined_patch_surfaces_failed_catalog_restore() {
+    let dir = crate::storage::tests::TempDir::new("catalog-restore-error");
+    let store = ModelDriftStore::new(dir.path());
+    let patch = DriftConfigPatch {
+        enabled: Some(true),
+        catalog_drift_webhook_url: Some("http://127.0.0.1:18960/hook".into()),
+        ..DriftConfigPatch::default()
+    };
+    let path = store.catalog_path();
+    let err = store
+        .patch_config_with_webhook_using(&patch, fixed_now().timestamp_millis(), |_, _| {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            Err(super::DriftError::InvalidInput("injected_base_failure"))
+        })
+        .unwrap_err();
+    assert_eq!(err, super::DriftError::StoreUnavailable);
+    assert!(
+        store
+            .restore_catalog_bytes_unlocked(Some(b"previous"))
+            .is_err()
+    );
+}

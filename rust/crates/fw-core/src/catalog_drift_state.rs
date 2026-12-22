@@ -9,7 +9,7 @@
 use crate::{
     direct_cli_runner::is_valid_effort_slug,
     json::{Limits, parse_strict},
-    secrets::{has_url_credentials, looks_like_raw_secret},
+    secrets::looks_like_raw_secret,
 };
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
@@ -374,54 +374,12 @@ pub fn is_valid_connector_event_name(name: &str) -> bool {
 
 #[must_use]
 pub fn is_valid_webhook_url_syntax(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() != raw.len()
-        || trimmed.len() > MAX_WEBHOOK_URL_BYTES
-        || trimmed.contains(['?', '#', '@', '\\'])
-        || trimmed
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-        || has_url_credentials(trimmed)
-        || looks_like_raw_secret(trimmed, false)
-    {
-        return false;
-    }
-    let Some(rest) = trimmed.strip_prefix("http://") else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
-        let Some((v6, after_close)) = after_open.split_once(']') else {
-            return false;
-        };
-        let port = if after_close.is_empty() {
-            None
-        } else {
-            let Some(p) = after_close.strip_prefix(':') else {
-                return false;
-            };
-            Some(p)
-        };
-        (v6, port)
-    } else {
-        match authority.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (authority, None),
-        }
-    };
-    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
-        return false;
-    }
-    if let Some(p) = port_opt {
-        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        if p.parse::<u16>().ok().is_none_or(|port| port == 0) {
-            return false;
-        }
-    }
-    true
+    use crate::custom_providers_state::{UrlScheme, parse_validated_url};
+    raw.len() <= MAX_WEBHOOK_URL_BYTES
+        && !looks_like_raw_secret(raw, false)
+        && parse_validated_url(raw).is_ok_and(|parsed| {
+            parsed.scheme == UrlScheme::Http && parsed.is_loopback && parsed.canonical_url() == raw
+        })
 }
 
 impl CatalogDriftEntry {
@@ -537,4 +495,24 @@ pub fn parse_catalog_drift_file(bytes: &[u8]) -> Result<CatalogDriftFile, Catalo
         serde_json::from_value(value).map_err(|_| CatalogDriftDecodeError::InvalidState)?;
     file.validate()?;
     Ok(file)
+}
+
+#[test]
+fn catalog_drift_webhook_requires_canonical_loopback_path() {
+    for (url, valid) in [
+        ("http://127.0.0.1:8080/a/../b", false),
+        ("http://127.0.0.1:8080/%ZZ", false),
+        ("http://127.0.0.1:8080/hook", true),
+        ("http://[::1]:8080/", true),
+    ] {
+        let doc = CatalogDriftFile {
+            catalog_drift_webhook_url: Some(url.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_catalog_drift_file(&serde_json::to_vec(&doc).unwrap()).is_ok(),
+            valid,
+            "{url}"
+        );
+    }
 }
