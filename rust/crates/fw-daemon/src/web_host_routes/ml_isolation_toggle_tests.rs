@@ -672,3 +672,54 @@ fn ml_isolation_explicit_ad_hoc_rejects_unapproved_ml_targets_at_admission_and_r
     }
     assert!(exec.recorded.lock().unwrap().is_empty());
 }
+
+fn assert_helium_rule_effort(
+    root: &std::path::Path,
+    snap: &Snapshot<'_>,
+    cfg: &WebHostConfig,
+    exec: &StubPromptExecutor,
+) {
+    use crate::ad_hoc::{AdHocStatus, AdHocStore, respond_adhoc_collection};
+    let adhoc = AdHocStore::new(root);
+    let submit = |via: Option<bool>, effort: &str| {
+        let mut body = json!({"provider":"auto", "effort":effort, "prompt":"Review Qwen embeddings"});
+        if let Some(detached) = via {
+            body["ad_hoc"] = json!(detached);
+            respond_api_prompt_with_all_stores(
+                None, &serde_json::to_vec(&body).unwrap(), snap, Some(cfg), None, None,
+                Some(&adhoc), None, fixed_now(),
+            )
+        } else {
+            let req = http_post("/v1/adhoc", &serde_json::to_vec(&body).unwrap(), "");
+            let head = crate::http::parse_head(&req).unwrap();
+            respond_adhoc_collection(&head, snap, Some(&adhoc), Some(cfg), None, None, fixed_now())
+        }
+    };
+    let endpoints = [Some(false), Some(true), None];
+    for via in endpoints {
+        let resp = submit(via, "max");
+        assert_eq!(resp.status, 400, "{via:?}: {}", parse_json_body(&resp));
+        assert_eq!(parse_json_body(&resp)["error"]["code"], "invalid_effort");
+        assert!(adhoc.list(None, None).unwrap().0.is_empty());
+        assert!(exec.recorded.lock().unwrap().is_empty());
+    }
+    for via in endpoints {
+        let resp = submit(via, "auto");
+        let body = parse_json_body(&resp);
+        if via == Some(false) {
+            assert_eq!(resp.status, 200, "{body}");
+        } else {
+            assert_eq!(resp.status, 202, "{body}");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while adhoc.active_workers() > 0 {
+                assert!(Instant::now() < deadline, "worker did not finish");
+                thread::sleep(Duration::from_millis(10));
+            }
+            let record = adhoc.get(body["thread"]["id"].as_str().unwrap()).unwrap();
+            assert_eq!(record.status, AdHocStatus::Completed);
+        }
+        let call = exec.recorded.lock().unwrap().pop().unwrap();
+        assert_eq!(call.model.as_deref(), Some("gemini-helium"));
+        assert_eq!(call.effort.as_deref(), Some("low"), "{via:?}");
+    }
+}

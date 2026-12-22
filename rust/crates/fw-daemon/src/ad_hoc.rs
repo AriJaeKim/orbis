@@ -823,10 +823,11 @@ impl AdHocStore {
         } else {
             (None, None)
         };
-        let effort = configured_route
-            .as_ref()
-            .map(|route| route.effort.as_str().to_owned())
-            .or(effort);
+        let effort = effort.or_else(|| {
+            configured_route
+                .as_ref()
+                .map(|route| route.effort.as_str().to_owned())
+        });
         let (provider, resolved_model) = if is_auto && has_image {
             select_vision_candidate_from_map(
                 snap.status,
