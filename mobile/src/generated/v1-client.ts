@@ -349,14 +349,6 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getModelsRegistry); },
   async getPacing<T>(request: Request<"GET", typeof V1_ROUTES.getPacing, T>) {
     return request("GET", V1_ROUTES.getPacing); },
-  async getPackRemovals<T>(request: Request<"GET", typeof V1_ROUTES.getPackRemovals, T>) {
-    return request("GET", V1_ROUTES.getPackRemovals); },
-  async postPackRemovals<T>(request: Request<"POST", typeof V1_ROUTES.postPackRemovals, T>) {
-    return request("POST", V1_ROUTES.postPackRemovals); },
-  async deletePackRemovalsId<T>(request: Request<"DELETE", string, T>, id: string) {
-    return request("DELETE", bind(V1_ROUTES.deletePackRemovalsId, id)); },
-  async putPacksIdWaivers<T>(request: Request<"PUT", string, T>, id: string) {
-    return request("PUT", bind(V1_ROUTES.putPacksIdWaivers, id)); },
   async getPeers<T>(request: Request<"GET", typeof V1_ROUTES.getPeers, T>) {
     return request("GET", V1_ROUTES.getPeers); },
   async postPeers<T>(request: Request<"POST", typeof V1_ROUTES.postPeers, T>) {

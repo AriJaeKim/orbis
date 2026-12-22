@@ -442,6 +442,14 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
       return request("POST", V1_ROUTES.postMessages); },
     async postMessagesIdAck<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", bind(V1_ROUTES.postMessagesIdAck, id)); },
+    async getPackRemovals<T>(request: Request<"GET", typeof V1_ROUTES.getPackRemovals, T>) {
+      return request("GET", V1_ROUTES.getPackRemovals); },
+    async postPackRemovals<T>(request: Request<"POST", typeof V1_ROUTES.postPackRemovals, T>) {
+      return request("POST", V1_ROUTES.postPackRemovals); },
+    async deletePackRemovalsId<T>(request: Request<"DELETE", string, T>, id: string) {
+      return request("DELETE", bind(V1_ROUTES.deletePackRemovalsId, id)); },
+    async putPacksIdWaivers<T>(request: Request<"PUT", string, T>, id: string) {
+      return request("PUT", bind(V1_ROUTES.putPacksIdWaivers, id)); },
     async getThreadOutput<T>(request: Request<"GET", string, T>, id: string) {
       return request("GET", threadOutputPath(V1_ROUTES.getThreadOutput, id)); },
     async getThreads<T>(...args: [request: Request<"GET", typeof V1_ROUTES.getThreads, T>] |
