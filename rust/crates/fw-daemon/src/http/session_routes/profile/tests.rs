@@ -149,7 +149,7 @@ fn profile_patch_reconciles_inherited_watermarks() {
         let p = &profile["effective_policy"];
         assert_eq!(p["auto_compact_threshold_pct"], pct);
         assert!(p["compact_rearm_pct"].as_u64().unwrap() < pct);
-        assert!(p["auto_clear_threshold_pct"].as_u64().is_none_or(|n| n > pct));
+        assert!(p["auto_clear_threshold_pct"].as_u64().is_none_or(|n| n < pct));
     }
 }
 

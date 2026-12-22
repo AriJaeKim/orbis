@@ -27,13 +27,20 @@ fn context_policy_native_web_compacts_once_across_restart_then_clears() {
         .set_context_policy(ContextPolicy {
             custom_bookmark_md_path: Some(mirror.to_string_lossy().into_owned()),
             auto_compact_threshold_tokens: Some(4000),
-            auto_clear_threshold_tokens: Some(12000),
             ..Default::default()
         })
         .unwrap();
     let set_clear = |enabled| {
-        let patch =
-            serde_json::from_value(json!({"overrides":{"auto_clear_enabled":enabled}})).unwrap();
+        let patch = if enabled {
+            json!({"overrides":{
+                "auto_clear_enabled": true,
+                "auto_clear_threshold_tokens": 12000,
+                "auto_compact_threshold_tokens": 52000
+            }})
+        } else {
+            json!({"overrides":{"auto_clear_enabled": false}})
+        };
+        let patch = serde_json::from_value(patch).unwrap();
         store.patch_thread_profile(&key, patch, Utc::now()).unwrap();
     };
     set_clear(false);
@@ -81,7 +88,10 @@ fn context_policy_native_web_compacts_once_across_restart_then_clears() {
     assert_eq!(second.last_compact, first.last_compact);
     assert_eq!(second.prior_compactions, 1);
     set_clear(true);
-    // A previously valid optional mirror may be offline when the prompt arrives.
+    // A previously valid optional mirror (written by backstop compaction's verified snapshot)
+    // may be offline when the clear prompt arrives.
+    assert!(mirror.is_file());
+    fs::remove_file(&mirror).unwrap();
     fs::create_dir(&mirror).unwrap();
     append("expanded ".repeat(3500));
     append("ready for the next stage".into());

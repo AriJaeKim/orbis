@@ -173,6 +173,7 @@ pub struct SessionService {
     pr_watcher: std::sync::OnceLock<Arc<crate::pr_watch::PrWatcher>>,
     pub(crate) pr_watch_config: Option<PathBuf>,
     pub(crate) pr_watch_enabled: std::sync::atomic::AtomicBool,
+    policy_host_home: Option<PathBuf>,
 }
 
 impl SessionService {
@@ -229,6 +230,7 @@ impl SessionService {
             pr_watcher: Default::default(),
             pr_watch_config: None,
             pr_watch_enabled: Default::default(),
+            policy_host_home: None,
         };
         let sink = service.coordinated_sink();
         service.retry.start(requests, sink);
@@ -515,12 +517,21 @@ impl SessionService {
         Ok(store.context_policy()?)
     }
 
+    pub fn with_policy_host_home(mut self, host_home: PathBuf) -> Self {
+        self.policy_host_home = Some(host_home);
+        self
+    }
+
     pub fn set_context_policy(&self, policy: ContextPolicy) -> Result<ContextPolicy, ServiceError> {
+        let (host_home, explicit_home) = match &self.policy_host_home {
+            Some(home) => (Some(home.clone()), true),
+            None => crate::context_policy::resolve_policy_write_host_home(),
+        };
         let store = self
             .store
             .lock()
             .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
-        Ok(store.set_context_policy(policy)?)
+        Ok(store.set_context_policy_checked(policy, host_home.as_deref(), explicit_home)?)
     }
 
     pub fn clear_with_handoff(

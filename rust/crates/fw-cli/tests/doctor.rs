@@ -141,6 +141,7 @@ impl Fixture {
     fn run(&self, extra: &[&str], key: Option<&str>) -> Output {
         let mut cmd = Command::new(BIN);
         cmd.args(self.base_args()).args(extra);
+        cmd.env("FW_DOCTOR_HOST_HOME", self.root.join("isolated-home"));
         cmd.env_remove("FW_COMPACT_CLI");
         match key {
             Some(v) => cmd.env(KEY_ENV, v),

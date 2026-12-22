@@ -142,12 +142,14 @@ pub fn evaluate_context_action_with_hysteresis(
     ContextAction::None
 }
 
-/// Token-aware context action evaluation with strict `Auto-Clear > Auto-Compact` precedence.
+/// Token-aware context action evaluation in which clearing always runs before compaction.
 ///
 /// Evaluates configurable token thresholds (`auto_clear_threshold_tokens`,
 /// `auto_compact_threshold_tokens`) alongside percentage thresholds (`auto_clear_threshold_pct`,
 /// `auto_compact_threshold_pct`) and trigger conditions. Explicit token thresholds still work when
 /// `model_max_tokens` is unknown (`0`), while percentage thresholds safely skip when unknown.
+/// In a known window, the clear limit is first bounded below the compaction backstop, whether
+/// each side was saved as tokens or as a percentage.
 pub fn evaluate_context_action_for_tokens(
     policy: &ContextPolicy,
     used_tokens: u64,
@@ -160,8 +162,9 @@ pub fn evaluate_context_action_for_tokens(
         return ContextAction::None;
     }
     let usage_pct = policy.usage_pct(used_tokens, model_max_tokens);
+    let limits = policy.token_thresholds_within(model_max_tokens);
     if let Some(rearm_pct) = policy.compact_rearm_pct {
-        let should_rearm = if let Some(limit) = policy.auto_compact_threshold_tokens {
+        let should_rearm = if let Some(limit) = limits.auto_compact_threshold_tokens {
             // Never rearm while still at/above the token compact threshold; rearm once
             // usage drops to or below `rearm_pct`% of the compact token threshold.
             used_tokens < limit
@@ -180,12 +183,13 @@ pub fn evaluate_context_action_for_tokens(
         }
     }
     if policy.auto_clear_enabled {
-        let token_clear = policy
-            .auto_clear_threshold_tokens
-            .is_some_and(|limit| used_tokens >= limit);
-        let pct_clear = policy
-            .auto_clear_threshold_pct
-            .is_some_and(|limit| usage_pct.is_some_and(|u| u >= limit));
+        let threshold_clear = if let Some(limit) = limits.auto_clear_threshold_tokens {
+            used_tokens >= limit
+        } else {
+            policy
+                .auto_clear_threshold_pct
+                .is_some_and(|limit| usage_pct.is_some_and(|u| u >= limit))
+        };
         let trigger_clear = match policy.auto_clear_trigger {
             AutoClearTrigger::AfterTaskHandoff => task_handoff_complete,
             AutoClearTrigger::At95PctFull => {
@@ -194,13 +198,13 @@ pub fn evaluate_context_action_for_tokens(
             AutoClearTrigger::AfterIdleMinutes(minutes) => idle_minutes >= minutes,
             AutoClearTrigger::ManualOnly => false,
         };
-        if token_clear || pct_clear || trigger_clear {
+        if threshold_clear || trigger_clear {
             hysteresis.armed = true;
             return ContextAction::ClearWithHandoff;
         }
     }
     if policy.auto_compact_enabled {
-        let compact_hit = if let Some(limit) = policy.auto_compact_threshold_tokens {
+        let compact_hit = if let Some(limit) = limits.auto_compact_threshold_tokens {
             used_tokens >= limit
         } else {
             usage_pct.is_some_and(|u| u >= policy.auto_compact_threshold_pct)
@@ -220,8 +224,7 @@ pub fn evaluate_context_action_for_tokens(
 }
 
 /// Context-aware evaluation that resolves per-model/per-task/per-effort token threshold overrides
-/// and optional auto-selected context windows before evaluating with strict
-/// `Auto-Clear > Auto-Compact` precedence.
+/// and optional auto-selected context windows before evaluating. Clearing runs before compaction.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_context_action_for_context(
     policy: &ContextPolicy,
@@ -249,6 +252,8 @@ pub fn evaluate_context_action_for_context(
 }
 
 /// Editable starting points, derived from the same sizing rules as automatic selection.
+/// Every preset satisfies `clear + MIN_CLEAR_COMPACT_HEADROOM_TOKENS <= compact` (disabling
+/// explicit token compact when the task window is too small for 40K headroom).
 pub(crate) fn window_presets() -> Vec<ContextThresholdOverride> {
     use ContextTaskKind::*;
     [Quick, Standard, DeepResearch, LongSession]
@@ -262,18 +267,28 @@ pub(crate) fn window_presets() -> Vec<ContextThresholdOverride> {
                 )
                 .expect("default capacity supports all task presets"),
             ) * TOKENS_PER_K;
+            let compact_target = window * u64::from(DEFAULT_AUTO_COMPACT_THRESHOLD_PCT)
+                / RECOMMENDED_WINDOW_PCT_DENOMINATOR;
+            let clear_target = (window * u64::from(DEFAULT_AUTO_CLEAR_THRESHOLD_PCT)
+                / RECOMMENDED_WINDOW_PCT_DENOMINATOR)
+                .max(MIN_THRESHOLD_TOKENS);
+            let (auto_clear, auto_compact) =
+                if compact_target >= MIN_THRESHOLD_TOKENS + MIN_CLEAR_COMPACT_HEADROOM_TOKENS
+                    && compact_target < window
+                {
+                    let clear = clear_target
+                        .min(compact_target - MIN_CLEAR_COMPACT_HEADROOM_TOKENS)
+                        .max(MIN_THRESHOLD_TOKENS);
+                    (clear, Some(compact_target))
+                } else {
+                    (clear_target, None)
+                };
             ContextThresholdOverride {
                 task: Some(task),
                 model: None,
                 effort: None,
-                auto_compact_threshold_tokens: Some(
-                    window * u64::from(DEFAULT_AUTO_COMPACT_THRESHOLD_PCT)
-                        / RECOMMENDED_WINDOW_PCT_DENOMINATOR,
-                ),
-                auto_clear_threshold_tokens: Some(
-                    window * u64::from(AUTO_CLEAR_AT_95_THRESHOLD_PCT)
-                        / RECOMMENDED_WINDOW_PCT_DENOMINATOR,
-                ),
+                auto_compact_threshold_tokens: auto_compact,
+                auto_clear_threshold_tokens: Some(auto_clear),
             }
         })
         .collect()

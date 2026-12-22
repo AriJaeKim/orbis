@@ -140,9 +140,10 @@ fn lifecycle_evaluation_is_read_only_and_respects_native_and_t3_profiles() {
         "current_tokens":160000,"context_window":200000,"cache_state":"warm","bookmark_unavailable":false});
     for id in ["main-console", "t3%3Athread%3Aone"] {
         let result = request(root, "POST", id, route, &observation.to_string(), 200);
-        assert_eq!(result["decision"], "compact");
-        assert_eq!(result["ideal_trigger_tokens"], 155000);
-        assert_eq!(result["next_armed"], false);
+        assert_eq!(result["decision"], "clear_bookmark_restore");
+        assert_eq!(result["ideal_trigger_tokens"], 175000);
+        assert_eq!(result["hard_clear_tokens"], 120000);
+        assert_eq!(result["next_armed"], true);
         assert_eq!(request(root, "GET", id, "profile", "", 200)["revision"], 0);
         request(
             root,

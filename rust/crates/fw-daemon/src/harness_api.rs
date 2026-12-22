@@ -120,7 +120,7 @@ struct PromptBody {
 
 mod context;
 use context::assemble_thread_messages;
-pub(crate) use context::{Pending, recorded_history, recorded_ml_context};
+pub(crate) use context::{Pending, recorded_history, recorded_ml_context, resolve_model_policy};
 
 /// A validated prompt ready to execute. Its `Debug` output carries no prompt text.
 pub struct PreparedPrompt {

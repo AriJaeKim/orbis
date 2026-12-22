@@ -1815,7 +1815,7 @@
           "claude": {
             "$ref": "#/components/schemas/EfficiencyClaude",
             "default": {
-              "auto_compact_window": 155000,
+              "auto_compact_window": 175000,
               "enable_tool_search": true,
               "max_mcp_output_tokens": 12000
             }
@@ -1875,7 +1875,7 @@
         "additionalProperties": false,
         "properties": {
           "auto_compact_window": {
-            "default": 155000,
+            "default": 175000,
             "format": "uint32",
             "maximum": 500000,
             "minimum": 50000,
@@ -8219,6 +8219,18 @@
             ]
           },
           "last_compact": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_compact_snapshot": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_compact_snapshot_sha": {
             "type": [
               "string",
               "null"

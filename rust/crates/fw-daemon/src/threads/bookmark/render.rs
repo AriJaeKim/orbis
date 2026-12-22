@@ -2,8 +2,9 @@
 #![forbid(unsafe_code)]
 
 use crate::threads::{
-    MAX_BOOKMARK_ITEM_BYTES, MAX_BOOKMARK_LIST_ITEMS, MAX_BOOKMARK_NEXT_STEP_BYTES, StoreError,
-    handoff::{redact_portable, sanitize_handoff},
+    MAX_BOOKMARK_ITEM_BYTES, MAX_BOOKMARK_LIST_ITEMS, MAX_BOOKMARK_NEXT_STEP_BYTES,
+    MAX_MESSAGE_CONTENT_BYTES, MAX_SUMMARY_BYTES, StoreError,
+    handoff::{redact_portable, require_safe_text, sanitize_handoff},
 };
 use fw_contract::thread_bookmark::{
     BookmarkPaths, BookmarkSource, MANAGED_SECTION_END, MANAGED_SECTION_START, ThreadBookmark,
@@ -67,12 +68,53 @@ fn reject_markers(text: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn bound_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 pub(crate) fn sanitize_summary(raw: &str) -> Result<String, StoreError> {
     reject_markers(raw)?;
     let redacted = crate::harness_api::redact_text(raw);
     let clean = sanitize_handoff(&redacted)?;
     reject_markers(&clean)?;
     Ok(clean)
+}
+
+/// Bound already redacted text, dropping a trailing partial line. When that would discard
+/// more than half of the budget (one very long line), keep the bytes up to the limit.
+fn bound_redacted_lines(text: &str, max_bytes: usize) -> &str {
+    let bounded = bound_utf8_bytes(text, max_bytes);
+    if bounded.len() == text.len() || text.as_bytes()[bounded.len()] == b'\n' {
+        return bounded;
+    }
+    match bounded.rfind('\n') {
+        Some(end) if end >= max_bytes / 2 => &bounded[..end],
+        _ => bounded,
+    }
+}
+
+/// Escape managed markers, redact secrets, then bound to `MAX_SUMMARY_BYTES` (32 KiB) so
+/// backstop `AutoCompact` snapshots succeed on long or marker-containing messages.
+///
+/// Redaction can lengthen the text, so it runs without an output limit on input already
+/// capped at `MAX_MESSAGE_CONTENT_BYTES`. The final cut happens once, after every secret is
+/// gone, and is not redacted again: that could push the text back over the limit.
+pub(crate) fn sanitize_auto_compact_summary(raw: &str) -> Result<String, StoreError> {
+    let pre_bounded = bound_utf8_bytes(raw, MAX_MESSAGE_CONTENT_BYTES);
+    let escaped = escape_markers(pre_bounded);
+    let redacted = crate::harness_api::redact_text(&escaped);
+    let portable = redact_portable(&redacted, usize::MAX)?;
+    let bounded = bound_redacted_lines(&portable, MAX_SUMMARY_BYTES).trim_end();
+    require_safe_text(bounded)?;
+    reject_markers(bounded)?;
+    Ok(bounded.to_owned())
 }
 
 pub(crate) fn sanitize_next_step(raw: Option<&str>) -> Result<Option<String>, StoreError> {

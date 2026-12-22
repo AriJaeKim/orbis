@@ -38,6 +38,7 @@ fn with_recent(history: CompactionTurn) -> Vec<CompactionTurn> {
 fn compaction_policy() -> ContextPolicy {
     ContextPolicy {
         auto_compact_enabled: true,
+        auto_clear_enabled: false,
         auto_compact_threshold_tokens: Some(TEST_COMPACTION_TRIGGER_TOKENS),
         ..ContextPolicy::default()
     }
@@ -57,8 +58,8 @@ fn compaction_input(turns: &[CompactionTurn]) -> CompactionInput<'_> {
 #[test]
 fn window_profiles_validate_resolve_and_suppress_compaction_at_clear() {
     let mut rules = window_presets();
-    rules[0].model = Some(TEST_MAIN_MODEL.into());
-    rules[0].effort = Some(ContextEffort::High);
+    rules[3].model = Some(TEST_MAIN_MODEL.into());
+    rules[3].effort = Some(ContextEffort::High);
     let mut policy = ContextPolicy {
         auto_clear_enabled: true,
         auto_compact_enabled: true,
@@ -69,16 +70,20 @@ fn window_profiles_validate_resolve_and_suppress_compaction_at_clear() {
     let resolve = |p: &ContextPolicy| {
         p.effective_for_context(
             Some(TEST_MAIN_MODEL),
-            Some(ContextTaskKind::Quick),
+            Some(ContextTaskKind::LongSession),
             Some(ContextEffort::High),
             MAX_THRESHOLD_TOKENS,
         )
     };
     let effective = resolve(&policy);
     let clear = effective.auto_clear_threshold_tokens.unwrap();
+    let compact = effective.auto_compact_threshold_tokens.unwrap();
+    assert!(clear + MIN_CLEAR_COMPACT_HEADROOM_TOKENS <= compact);
+    // Below clear limit (and below compact backstop) -> no compaction.
     let mut input = compaction_input(&[]);
     input.used_tokens = Some(clear - 1);
-    assert!(compact_context(&effective, input, |_| None).is_some());
+    assert!(compact_context(&effective, input, |_| panic!()).is_none());
+    // At clear limit -> clear suppresses compaction.
     let mut input = compaction_input(&[]);
     input.used_tokens = Some(clear);
     assert!(compact_context(&effective, input, |_| panic!()).is_none());
@@ -88,9 +93,17 @@ fn window_profiles_validate_resolve_and_suppress_compaction_at_clear() {
         clear,
         &effective
     ));
+    // With auto_clear disabled, compaction fires at the compact backstop.
+    let compact_only = ContextPolicy {
+        auto_clear_enabled: false,
+        ..effective.clone()
+    };
+    let mut input = compaction_input(&[]);
+    input.used_tokens = Some(compact);
+    assert!(compact_context(&compact_only, input, |_| None).is_some());
     policy.auto_select_window = Some(false);
     assert_eq!(resolve(&policy).auto_clear_threshold_tokens, None);
-    policy.threshold_overrides[0].auto_clear_threshold_tokens = Some(MAX_THRESHOLD_TOKENS + 1);
+    policy.threshold_overrides[3].auto_clear_threshold_tokens = Some(MAX_THRESHOLD_TOKENS + 1);
     assert!(policy.validate().is_err());
 }
 

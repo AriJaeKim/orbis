@@ -716,7 +716,7 @@ test("default lifecycle evaluator submits supported codex/gpt-6.3-astra payload"
     auto_compact_threshold_pct: ["50", "95"],
     auto_compact_threshold_tokens: ["4000", "2000000"],
     compact_rearm_pct: ["30", "94"],
-    auto_clear_threshold_pct: ["55", "99"],
+    auto_clear_threshold_pct: ["25", "94"],
     auto_clear_threshold_tokens: ["4000", "2000000"],
   };
   for (const [name, pair] of Object.entries(expectedBounds)) {

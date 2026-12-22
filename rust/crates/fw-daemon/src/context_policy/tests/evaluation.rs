@@ -4,9 +4,16 @@ use crate::context_policy::*;
 fn policy_defaults_and_range_boundaries() {
     let default = ContextPolicy::default();
     assert_eq!(default.auto_compact_threshold_pct, 85);
-    for (model, tokens) in [("claude-opus-5-5", 155_000), ("gemini-4-neon", 250_000)] {
+    assert_eq!(default.auto_clear_threshold_pct, Some(60));
+    for (model, clear, compact) in [
+        ("claude-opus-5-6", 120_000, 175_000),
+        ("gpt-6.2-sol", 100_000, 160_000),
+        ("gemini-4-neon", 150_000, 190_000),
+    ] {
         let p = default.effective_for_context(Some(model), None, None, 400_000);
-        assert_eq!(p.auto_compact_threshold_tokens, Some(tokens));
+        assert_eq!(p.auto_clear_threshold_tokens, Some(clear), "{model}");
+        assert_eq!(p.auto_compact_threshold_tokens, Some(compact), "{model}");
+        assert!(clear + MIN_CLEAR_COMPACT_HEADROOM_TOKENS <= compact);
         assert_eq!(
             serde_json::from_value::<ContextPolicy>(serde_json::to_value(&p).unwrap()).unwrap(),
             p
@@ -14,7 +21,6 @@ fn policy_defaults_and_range_boundaries() {
     }
     assert_eq!(default.context_window_k_tokens, None);
     assert_eq!(default.compact_rearm_pct, Some(60));
-    assert_eq!(default.auto_clear_threshold_pct, Some(95));
     assert!(default.auto_compact_enabled && default.auto_clear_enabled);
     assert!(default.auto_bookmark_enabled && default.auto_restore_enabled);
     assert_eq!(default.compaction_model, None);
@@ -25,6 +31,7 @@ fn policy_defaults_and_range_boundaries() {
     {
         let policy = ContextPolicy {
             auto_compact_threshold_pct: threshold,
+            auto_clear_threshold_pct: Some(40),
             context_window_k_tokens: Some(window),
             ..default.clone()
         };
@@ -65,17 +72,19 @@ fn evaluates_clear_triggers_and_compact_precedence() {
     let enabled = ContextPolicy {
         auto_clear_enabled: true,
         auto_compact_enabled: true,
+        auto_clear_threshold_pct: Some(60),
+        auto_compact_threshold_pct: 85,
         ..ContextPolicy::default()
     };
     for (trigger, usage, idle, handoff, expected) in [
-        (AfterTaskHandoff, 100, 60, false, ClearWithHandoff),
+        (AfterTaskHandoff, 60, 0, false, ClearWithHandoff),
         (AfterTaskHandoff, 10, 0, true, ClearWithHandoff),
-        (At95PctFull, 94, 60, true, Compact),
-        (At95PctFull, 95, 0, false, ClearWithHandoff),
-        (AfterIdleMinutes(30), 84, 29, true, None),
-        (AfterIdleMinutes(30), 95, 30, false, ClearWithHandoff),
-        (ManualOnly, 84, 60, true, None),
-        (ManualOnly, 85, 60, true, Compact),
+        (At95PctFull, 59, 60, true, None),
+        (At95PctFull, 60, 0, false, ClearWithHandoff),
+        (AfterIdleMinutes(30), 59, 29, true, None),
+        (AfterIdleMinutes(30), 10, 30, false, ClearWithHandoff),
+        (ManualOnly, 59, 60, true, None),
+        (ManualOnly, 60, 60, true, ClearWithHandoff),
     ] {
         let policy = ContextPolicy {
             auto_clear_trigger: trigger,
@@ -134,6 +143,7 @@ fn hysteresis_deadband_prevents_repeated_compaction_until_rearmed() {
     let policy = ContextPolicy {
         auto_compact_enabled: true,
         auto_compact_threshold_pct: 85,
+        auto_clear_enabled: false,
         compact_rearm_pct: Some(65),
         ..ContextPolicy::default()
     };
@@ -284,66 +294,63 @@ fn clamp_max_output_tokens_respects_window_headroom_and_bounds() {
 }
 
 #[test]
-fn token_and_clear_pct_thresholds_validate_and_clamp() {
+fn token_and_clear_pct_thresholds_validate_and_reject_invalid_explicit_configs() {
     let base = ContextPolicy::default();
 
-    // Valid token thresholds with Auto-Clear > Auto-Compact.
-    let valid = ContextPolicy {
-        auto_compact_threshold_tokens: Some(80_000),
-        auto_clear_threshold_tokens: Some(120_000),
-        auto_clear_threshold_pct: Some(92),
-        auto_select_window: Some(true),
-        ..base.clone()
-    };
-    assert_eq!(valid.validate(), Ok(()));
+    // Valid token thresholds with clear + 40_000 <= compact (Claude 120K/175K, Codex 100K/160K).
+    for (clear, compact) in [(120_000, 175_000), (100_000, 160_000), (150_000, 190_000)] {
+        let valid = ContextPolicy {
+            auto_clear_threshold_tokens: Some(clear),
+            auto_compact_threshold_tokens: Some(compact),
+            auto_clear_threshold_pct: Some(60),
+            auto_select_window: Some(true),
+            ..base.clone()
+        };
+        assert_eq!(valid.validate(), Ok(()), "clear={clear} compact={compact}");
+    }
 
-    // Out-of-bounds token thresholds rejected, clamped restores validity.
+    // Out-of-bounds token thresholds rejected (not silently rewritten).
     for bad in [0, 3_999, 2_000_001, u64::MAX] {
         let p1 = ContextPolicy {
             auto_compact_threshold_tokens: Some(bad),
             ..base.clone()
         };
         assert!(p1.validate().is_err(), "compact_tokens={bad}");
-        assert_eq!(p1.clamped().validate(), Ok(()));
+        assert!(p1.clamped().validate().is_err(), "explicit invalid compact must not be silently rewritten");
 
         let p2 = ContextPolicy {
             auto_clear_threshold_tokens: Some(bad),
             ..base.clone()
         };
         assert!(p2.validate().is_err(), "clear_tokens={bad}");
-        assert_eq!(p2.clamped().validate(), Ok(()));
+        assert!(p2.clamped().validate().is_err(), "explicit invalid clear must not be silently rewritten");
     }
 
-    // Auto-Clear <= Auto-Compact token threshold rejected; clamped enforces strict >.
-    for (compact, clear) in [
+    // clear + 40_000 > compact rejected with clear error; clamped() does NOT silently rewrite them.
+    for (clear, compact) in [
+        (150_000, 155_000), // legacy Claude (5K gap < 40K)
+        (180_000, 150_000), // legacy Antigravity (clear > compact)
+        (100_000, 139_999), // 1 token short of 40K headroom
         (100_000, 100_000),
-        (120_000, 80_000),
-        (2_000_000, 2_000_000),
     ] {
         let p = ContextPolicy {
-            auto_compact_threshold_tokens: Some(compact),
             auto_clear_threshold_tokens: Some(clear),
+            auto_compact_threshold_tokens: Some(compact),
             ..base.clone()
         };
-        assert!(p.validate().is_err());
-        let clamped = p.clamped();
-        assert_eq!(clamped.validate(), Ok(()));
-        assert!(
-            clamped.auto_clear_threshold_tokens.unwrap()
-                > clamped.auto_compact_threshold_tokens.unwrap()
-        );
+        let err = p.validate().unwrap_err();
+        assert!(err.contains("40000"), "{err}");
+        assert!(p.clamped().validate().is_err());
     }
 
-    // auto_clear_threshold_pct must be 55..=99 and > auto_compact_threshold_pct (85).
-    for bad_pct in [0, 54, 85, 100, 255] {
+    // auto_clear_threshold_pct must be 25..=94 and < auto_compact_threshold_pct (85).
+    for bad_pct in [0, 24, 85, 95, 100, 255] {
         let p = ContextPolicy {
             auto_clear_threshold_pct: Some(bad_pct),
             ..base.clone()
         };
         assert!(p.validate().is_err(), "clear_pct={bad_pct}");
-        let clamped = p.clamped();
-        assert_eq!(clamped.validate(), Ok(()));
-        assert!(clamped.auto_clear_threshold_pct.unwrap() > clamped.auto_compact_threshold_pct);
+        assert!(p.clamped().validate().is_err());
     }
 
     // Legacy JSON still defaults new fields to None.
@@ -363,8 +370,8 @@ fn auto_clear_and_compact_survive_offline_bookmark_mirror() {
         custom_bookmark_md_path: Some(path.to_string_lossy().into_owned()),
         auto_compact_enabled: true,
         auto_clear_enabled: true,
-        auto_compact_threshold_tokens: Some(60_000),
         auto_clear_threshold_tokens: Some(100_000),
+        auto_compact_threshold_tokens: Some(160_000),
         ..Default::default()
     };
     policy.validate().unwrap();
@@ -372,54 +379,41 @@ fn auto_clear_and_compact_survive_offline_bookmark_mirror() {
     assert!(policy.validate().is_err());
     let mut hyst = CompactionHysteresis::armed();
     assert_eq!(
-        evaluate_context_action_for_tokens(&policy, 60_000, 200_000, 0, false, &mut hyst),
-        ContextAction::Compact
-    );
-    assert_eq!(
         evaluate_context_action_for_tokens(&policy, 100_000, 200_000, 0, false, &mut hyst),
         ContextAction::ClearWithHandoff
+    );
+    let compact_only = ContextPolicy {
+        auto_clear_enabled: false,
+        ..policy
+    };
+    assert_eq!(
+        evaluate_context_action_for_tokens(&compact_only, 160_000, 200_000, 0, false, &mut hyst),
+        ContextAction::Compact
     );
 }
 
 #[test]
-fn evaluate_context_action_for_tokens_enforces_clear_over_compact_precedence() {
+fn evaluate_context_action_for_tokens_enforces_clear_before_compact_precedence() {
     let policy = ContextPolicy {
         auto_compact_enabled: true,
-        auto_compact_threshold_pct: 80,
+        auto_compact_threshold_pct: 85,
         auto_clear_enabled: true,
         auto_clear_trigger: AutoClearTrigger::ManualOnly,
-        auto_compact_threshold_tokens: Some(60_000),
         auto_clear_threshold_tokens: Some(100_000),
+        auto_compact_threshold_tokens: Some(160_000),
+        auto_clear_threshold_pct: Some(50),
         compact_rearm_pct: Some(50),
         ..ContextPolicy::default()
     };
     let mut hyst = CompactionHysteresis::armed();
 
-    // Below both thresholds -> None.
+    // Below clear threshold -> None.
     assert_eq!(
-        evaluate_context_action_for_tokens(&policy, 50_000, 200_000, 0, false, &mut hyst),
+        evaluate_context_action_for_tokens(&policy, 99_999, 200_000, 0, false, &mut hyst),
         ContextAction::None
     );
 
-    // At compact threshold -> Compact, disarms hysteresis.
-    assert_eq!(
-        evaluate_context_action_for_tokens(&policy, 60_000, 200_000, 0, false, &mut hyst),
-        ContextAction::Compact
-    );
-    assert!(!hyst.is_armed());
-    assert_eq!(
-        evaluate_context_action_for_tokens(&policy, 80_000, 200_000, 0, false, &mut hyst),
-        ContextAction::None
-    );
-
-    // Dropping to <= 50% of compact token threshold (30_000) rearms hysteresis.
-    assert_eq!(
-        evaluate_context_action_for_tokens(&policy, 30_000, 200_000, 0, false, &mut hyst),
-        ContextAction::None
-    );
-    assert!(hyst.is_armed());
-
-    // At clear threshold -> ClearWithHandoff overrides compact and rearms hysteresis.
+    // At clear threshold (before compact backstop) -> ClearWithHandoff.
     assert_eq!(
         evaluate_context_action_for_tokens(&policy, 100_000, 200_000, 0, false, &mut hyst),
         ContextAction::ClearWithHandoff
@@ -431,31 +425,191 @@ fn evaluate_context_action_for_tokens_enforces_clear_over_compact_precedence() {
         evaluate_context_action_for_tokens(&policy, 105_000, 0, 0, false, &mut hyst),
         ContextAction::ClearWithHandoff
     );
+
+    // When auto_clear is disabled, compact backstop fires at 160K and respects hysteresis.
+    let compact_only = ContextPolicy {
+        auto_clear_enabled: false,
+        ..policy
+    };
     assert_eq!(
-        evaluate_context_action_for_tokens(&policy, 65_000, 0, 0, false, &mut hyst),
+        evaluate_context_action_for_tokens(&compact_only, 159_999, 200_000, 0, false, &mut hyst),
+        ContextAction::None
+    );
+    assert_eq!(
+        evaluate_context_action_for_tokens(&compact_only, 160_000, 200_000, 0, false, &mut hyst),
+        ContextAction::Compact
+    );
+    assert!(!hyst.is_armed());
+    assert_eq!(
+        evaluate_context_action_for_tokens(&compact_only, 160_000, 200_000, 0, false, &mut hyst),
+        ContextAction::None
+    );
+    // Dropping to <= 50% of compact token threshold (80_000) rearms hysteresis.
+    assert_eq!(
+        evaluate_context_action_for_tokens(&compact_only, 80_000, 200_000, 0, false, &mut hyst),
+        ContextAction::None
+    );
+    assert!(hyst.is_armed());
+    assert_eq!(
+        evaluate_context_action_for_tokens(&compact_only, 165_000, 0, 0, false, &mut hyst),
         ContextAction::Compact
     );
 
-    // Configurable auto_clear_threshold_pct overrides compact in both evaluators.
+    // Configurable auto_clear_threshold_pct fires before compact in both evaluators.
     let pct_policy = ContextPolicy {
         auto_compact_enabled: true,
-        auto_compact_threshold_pct: 80,
+        auto_compact_threshold_pct: 85,
         auto_clear_enabled: true,
         auto_clear_trigger: AutoClearTrigger::ManualOnly,
-        auto_clear_threshold_pct: Some(90),
+        auto_clear_threshold_pct: Some(60),
         ..ContextPolicy::default()
     };
     let mut pct_hyst = CompactionHysteresis::armed();
     assert_eq!(
-        evaluate_context_action_with_hysteresis(&pct_policy, Some(85), 0, false, &mut pct_hyst),
-        ContextAction::Compact
+        evaluate_context_action_with_hysteresis(&pct_policy, Some(59), 0, false, &mut pct_hyst),
+        ContextAction::None
     );
     assert_eq!(
-        evaluate_context_action_with_hysteresis(&pct_policy, Some(90), 0, false, &mut pct_hyst),
+        evaluate_context_action_with_hysteresis(&pct_policy, Some(60), 0, false, &mut pct_hyst),
         ContextAction::ClearWithHandoff
     );
     assert_eq!(
-        evaluate_context_action_for_tokens(&pct_policy, 90_000, 100_000, 0, false, &mut pct_hyst),
+        evaluate_context_action_for_tokens(&pct_policy, 60_000, 100_000, 0, false, &mut pct_hyst),
         ContextAction::ClearWithHandoff
     );
+}
+
+#[test]
+fn small_selected_window_clears_and_never_compacts_first() {
+    // Quick + Low selects 30K of a 200K model, too small for 40K of clear/compact headroom.
+    for clear_pct in [Some(60), None] {
+        let policy = ContextPolicy {
+            auto_select_window: Some(true),
+            auto_clear_threshold_tokens: Some(120_000),
+            auto_compact_threshold_tokens: Some(175_000),
+            auto_clear_threshold_pct: clear_pct,
+            ..ContextPolicy::default()
+        };
+        let act = |policy: &ContextPolicy, used| {
+            evaluate_context_action_for_context(
+                policy,
+                Some("claude-opus-5-6"),
+                Some(ContextTaskKind::Quick),
+                Some(ContextEffort::Low),
+                used,
+                200_000,
+                0,
+                false,
+                &mut CompactionHysteresis::armed(),
+            )
+        };
+        let effective = policy.effective_for_context(
+            Some("claude-opus-5-6"),
+            Some(ContextTaskKind::Quick),
+            Some(ContextEffort::Low),
+            200_000,
+        );
+        assert_eq!(effective.context_window_k_tokens, Some(30));
+        assert!(!effective.auto_compact_enabled);
+        assert_eq!(effective.auto_compact_threshold_tokens, None);
+        assert_eq!(effective.validate_persisted(), Ok(()));
+        assert_eq!(act(&policy, 17_999), ContextAction::None);
+        for used in [18_000, 26_000, 29_999, 40_000] {
+            assert_eq!(act(&policy, used), ContextAction::ClearWithHandoff, "{used}");
+        }
+
+        // With clearing off, compaction is the only backstop and must survive.
+        let compact_only = ContextPolicy {
+            auto_clear_enabled: false,
+            ..policy
+        };
+        assert_eq!(act(&compact_only, 25_499), ContextAction::None);
+        assert_eq!(act(&compact_only, 25_500), ContextAction::Compact);
+        let explicit = ContextPolicy {
+            auto_clear_threshold_tokens: None,
+            auto_compact_threshold_tokens: Some(20_000),
+            ..compact_only
+        };
+        assert_eq!(act(&explicit, 20_000), ContextAction::Compact);
+    }
+}
+
+#[test]
+fn out_of_window_token_limits_never_let_percentage_compaction_run_first() {
+    let policy = ContextPolicy {
+        auto_clear_threshold_tokens: Some(120_000),
+        auto_compact_threshold_tokens: Some(175_000),
+        ..ContextPolicy::default()
+    };
+    // (window, first token count that clears). 85% compaction would run at 108.8K, 85K and 34K.
+    for (window, first_clear) in [(128_000, 68_800), (100_000, 45_000), (40_000, 24_000)] {
+        let act = |used| {
+            let mut latch = CompactionHysteresis::armed();
+            evaluate_context_action_for_tokens(&policy, used, window, 0, false, &mut latch)
+        };
+        assert_eq!(act(first_clear - 1), ContextAction::None, "window={window}");
+        for used in [first_clear, window * 85 / 100, window] {
+            assert_eq!(act(used), ContextAction::ClearWithHandoff, "{window}/{used}");
+        }
+    }
+    // Limits that fit, or a window that is unknown, are used exactly as saved.
+    for window in [200_000, 0] {
+        let limits = policy.token_thresholds_within(window);
+        assert_eq!(limits.auto_clear_threshold_tokens, Some(120_000));
+        assert_eq!(limits.auto_compact_threshold_tokens, Some(175_000));
+    }
+}
+
+#[test]
+fn mixed_token_and_percentage_limits_always_clear_before_compacting() {
+    let base = ContextPolicy::default;
+    let clear_tokens = |clear| ContextPolicy {
+        auto_clear_threshold_tokens: Some(clear),
+        ..base()
+    };
+    let compact_tokens = |compact, clear_pct| ContextPolicy {
+        auto_compact_threshold_tokens: Some(compact),
+        auto_clear_threshold_pct: clear_pct,
+        ..base()
+    };
+    // (policy, window, first token count that clears, compaction backstop).
+    for (policy, window, first_clear, backstop) in [
+        (clear_tokens(120_000), 128_000, 68_800, 108_800),
+        (clear_tokens(120_000), 130_000, 70_500, 110_500),
+        (clear_tokens(190_000), 200_000, 130_000, 170_000),
+        (compact_tokens(100_000, Some(60)), 200_000, 60_000, 100_000),
+        // Percentages alone also need the headroom, not just the right order.
+        (base(), 128_000, 68_800, 108_800),
+        // Too small for headroom: a 60% clear of 24K would run after a 20K compact limit.
+        (compact_tokens(20_000, Some(60)), 40_000, 20_000, 20_000),
+    ] {
+        let act = |policy: &ContextPolicy, used| {
+            let mut latch = CompactionHysteresis::armed();
+            evaluate_context_action_for_tokens(policy, used, window, 0, false, &mut latch)
+        };
+        let label = format!("{window}/{first_clear}: {policy:?}");
+        assert_eq!(act(&policy, first_clear - 1), ContextAction::None, "{label}");
+        for used in [first_clear, backstop, window] {
+            assert_eq!(act(&policy, used), ContextAction::ClearWithHandoff, "{label}");
+        }
+        // The cap moves only the clear limit. Compaction alone still starts at its own backstop.
+        let no_clear = ContextPolicy {
+            auto_clear_enabled: false,
+            ..policy.clone()
+        };
+        assert_eq!(act(&no_clear, backstop - 1), ContextAction::None, "{label}");
+        assert_eq!(act(&no_clear, backstop), ContextAction::Compact, "{label}");
+        // With compaction off there is nothing to stay ahead of.
+        let no_compact = ContextPolicy {
+            auto_compact_enabled: false,
+            ..policy.clone()
+        };
+        assert_eq!(
+            no_compact
+                .token_thresholds_within(window)
+                .auto_clear_threshold_tokens,
+            policy.auto_clear_threshold_tokens,
+            "{label}"
+        );
+    }
 }

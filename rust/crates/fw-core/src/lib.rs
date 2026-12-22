@@ -3,6 +3,7 @@ pub mod arg_coercion;
 pub mod cache_warming;
 pub mod compact_log;
 pub mod connectors;
+pub mod context_precedence;
 pub mod file_policy;
 pub mod curated_memory;
 pub mod diagnostics;

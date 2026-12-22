@@ -154,3 +154,74 @@ def handoff_lifecycle(wiring_status):
         "and restore only changed items after compaction (at most 2,500 tokens). "
         "See [Snapshot around compaction](hooks.md)."
     )
+
+
+def context_precedence(wiring_status):
+    checks = (
+        (
+            "rust/crates/fw-daemon/src/context_policy/policy.rs",
+            "MIN_CLEAR_COMPACT_HEADROOM_TOKENS",
+        ),
+        (
+            "rust/crates/fw-daemon/src/context_policy/migration.rs",
+            "pub fn migrate_legacy_policy(",
+        ),
+        (
+            "rust/crates/fw-daemon/src/context_policy/verifier.rs",
+            "snapshot_failed_backstop_alert",
+        ),
+        (
+            "rust/crates/fw-daemon/src/context_policy/verifier.rs",
+            '"claude-opus-5-6"',
+        ),
+        (
+            "rust/crates/fw-core/src/context_precedence.rs",
+            "pub fn evaluate_from_paths(",
+        ),
+        (
+            "rust/crates/fw-cli/src/doctor_context_precedence.rs",
+            "check_context_precedence(",
+        ),
+        (
+            "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+            "record_startup_context_precedence(",
+        ),
+        (
+            "rust/crates/fw-daemon/src/threads/store.rs",
+            "validate_policy_write(",
+        ),
+    )
+    status = wiring_status(checks)
+    return (
+        f"**Context precedence & doctor validation** \u00b7 {status}. "
+        "Orbis enforces clear-before-compact precedence "
+        "(`clear + 40,000 <= compact`) across "
+        "[context_policy](../rust/crates/fw-daemon/src/context_policy/policy.rs) "
+        "(Claude 120K/175K, Codex 100K/160K, Antigravity 150K/190K defaults, "
+        "explicit validation errors without silent clamping, and deterministic "
+        "v1/v2 legacy migration in "
+        "[migration.rs](../rust/crates/fw-daemon/src/context_policy/migration.rs)), "
+        "[verifier.rs](../rust/crates/fw-daemon/src/context_policy/verifier.rs) "
+        "(deferring blocked clears below the compact backstop, requiring "
+        "snapshot + SHA verification at clear and backstop compaction with "
+        "emergency alert fallback, 3600s Claude cache TTL default, and "
+        "`claude-opus-5-6`/`gpt-6.2-sol`/`gpt-6-luna` profiles), and the "
+        "shared [context_precedence](../rust/crates/fw-core/src/context_precedence.rs) "
+        "check wired into `fleet-watch doctor`, daemon startup diagnostics, "
+        "and policy write validation."
+    )
+
+
+def knowledge_notes(root, wiring_status):
+    notes = []
+    if (root / "rust/crates/fw-daemon/src/context_packet.rs").is_file():
+        notes.append(
+            "**Context packets and routine memory (Live & Wired).** "
+            "Authenticated browser prompts can save explicit formatting "
+            "preferences. Project memory search includes archived task "
+            "preferences. Supplemental limits are 22 KiB for orchestration, "
+            "16 KiB for delegates and 8 KiB for local text workers. Peer "
+            "dispatch excludes local grounding."
+        )
+    notes.append(context_precedence(wiring_status))
+    return notes
