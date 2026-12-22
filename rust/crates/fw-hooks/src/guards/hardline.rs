@@ -285,7 +285,7 @@ fn check_simple_command(
             }
             i += 1;
         }
-        if has_rec && !whatif_ok {
+        if has_rec && !(whatif_ok && ps) {
             let narrowed = windows_hardline::has_narrowing_ps_include(args);
             if ps {
                 operands = operands
@@ -432,7 +432,7 @@ pub(super) fn inspect_hardline(
     deobfuscate::check_substitution_depth(raw_command, &mut budget)?;
 
     let whatif_ok = raw_command.to_ascii_lowercase().contains("whatif")
-        && windows_hardline::whatif_preview_is_real(raw_command);
+        && windows_hardline::whatif_preview_is_real(raw_command, powershell);
 
     let mut queue = vec![(raw_command.to_owned(), 0usize, powershell, whatif_ok)];
     if raw_command.contains('\x1b') {
@@ -603,8 +603,9 @@ pub(super) fn inspect_hardline(
                     .find_map(|w| w.strip_prefix("--chdir="))
                     .or(dir.as_deref());
                 let scoped = context::scope_args(&exe, args, local);
-                let preview =
-                    stmt_whatif_ok && args.iter().any(|a| a.eq_ignore_ascii_case("-whatif"));
+                let preview = stmt_whatif_ok
+                    && (is_ps || !matches!(exe.as_str(), "rm" | "rd" | "rmdir"))
+                    && args.iter().any(|a| a.eq_ignore_ascii_case("-whatif"));
                 if let Some(kind) = check_simple_command(program, &scoped, preview, is_ps) {
                     return Ok(Some(kind));
                 }
@@ -630,7 +631,7 @@ pub(super) fn inspect_hardline(
                 if matches!(exe.as_str(), "pwsh" | "powershell") {
                     if let Some(decoded) = windows_hardline::extract_encoded_ps_payload(args) {
                         let inner_whatif = decoded.to_ascii_lowercase().contains("whatif")
-                            && windows_hardline::whatif_preview_is_real(&decoded);
+                            && windows_hardline::whatif_preview_is_real(&decoded, true);
                         queue.push((decoded, depth + 1, true, inner_whatif));
                     }
                 }
@@ -647,7 +648,7 @@ pub(super) fn inspect_hardline(
                         if inner != current && payloads.insert(inner.clone()) {
                             let inner_ps = matches!(exe.as_str(), "pwsh" | "powershell") || is_ps;
                             let inner_whatif = inner.to_ascii_lowercase().contains("whatif")
-                                && windows_hardline::whatif_preview_is_real(&inner);
+                                && windows_hardline::whatif_preview_is_real(&inner, inner_ps);
                             queue.push((inner, depth + 1, inner_ps, inner_whatif));
                         }
                     }

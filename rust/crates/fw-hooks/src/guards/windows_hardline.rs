@@ -220,52 +220,22 @@ pub(super) fn is_drive_root(raw: &str) -> bool {
         .all(|seg| matches!(seg, "" | "." | ".."))
 }
 
-fn is_whatif_guarded_verb(verb: &str) -> bool {
-    matches!(
-        verb,
-        "clear-disk"
-            | "remove-partition"
-            | "initialize-disk"
-            | "format-volume"
-            | "restart-computer"
-            | "stop-computer"
-            | "remove-item"
-            | "remove-ciminstance"
-            | "ri"
-            | "rm"
-            | "rd"
-            | "rmdir"
-    )
+fn is_whatif_guarded_verb(verb: &str, ps: bool) -> bool {
+    const CMDLETS: &[&str] = &[
+        "clear-disk", "remove-partition", "initialize-disk", "format-volume",
+        "restart-computer", "stop-computer", "remove-item", "remove-ciminstance", "ri",
+    ];
+    CMDLETS.contains(&verb) || (ps && matches!(verb, "rm" | "rd" | "rmdir"))
 }
 
 fn is_other_hardline_verb(verb: &str) -> bool {
-    matches!(
-        verb,
-        "format"
-            | "format.com"
-            | "del"
-            | "erase"
-            | "mkfs"
-            | "dd"
-            | "kill"
-            | "shutdown"
-            | "reboot"
-            | "halt"
-            | "poweroff"
-            | "init"
-            | "telinit"
-            | "systemctl"
-            | "diskpart"
-            | "bcdedit"
-            | "vssadmin"
-            | "wbadmin"
-            | "wmic"
-            | "cipher"
-            | "robocopy"
-            | "reagentc"
-            | "wevtutil"
-            | "diskshadow"
-    ) || verb.starts_with("mkfs.")
+    const OTHER: &[&str] = &[
+        "format", "format.com", "del", "erase", "mkfs", "dd", "kill", "shutdown",
+        "reboot", "halt", "poweroff", "init", "telinit", "systemctl", "diskpart",
+        "bcdedit", "vssadmin", "wbadmin", "wmic", "cipher", "robocopy", "reagentc",
+        "wevtutil", "diskshadow",
+    ];
+    OTHER.contains(&verb) || verb.starts_with("mkfs.")
 }
 
 struct PsToken {
@@ -274,27 +244,50 @@ struct PsToken {
 }
 
 /// Split PowerShell text into statements of quote-aware tokens. Comments are dropped.
-/// Returns `None` for an unterminated quote.
+/// Tracks PowerShell here-strings (`@'...'@` and `@"..."@`, including attached to named
+/// params like `-Exclude:@'\n...\n'@`) and returns `None` for any unterminated quote.
 fn ps_statements(raw: &str) -> Option<Vec<Vec<PsToken>>> {
     let mut statements = Vec::new();
     let mut tokens: Vec<PsToken> = Vec::new();
     let mut token: Option<PsToken> = None;
     let mut quote = None;
+    let mut here: Option<char> = None;
     let mut comment = false;
-    for c in raw.chars() {
-        let newline = matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}');
+    let mut line_start = true;
+    let is_nl = |c: char| matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}');
+    let quote_kind = |c: char| match c {
+        '\'' | '\u{2018}'..='\u{201b}' => Some('\''),
+        '"' | '\u{201c}'..='\u{201e}' => Some('"'),
+        _ => None,
+    };
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        let newline = is_nl(c);
+        let at_start = line_start;
+        line_start = newline;
         if comment && !newline {
             continue;
         }
         comment = false;
-        // PowerShell accepts typographic quotes wherever it accepts ASCII ones.
-        let kind = match c {
-            '\'' | '\u{2018}'..='\u{201b}' => Some('\''),
-            '"' | '\u{201c}'..='\u{201e}' => Some('"'),
-            _ => None,
-        };
+        let kind = quote_kind(c);
+        if let Some(hq) = here {
+            if at_start && kind == Some(hq) && chars.peek() == Some(&'@') {
+                here = None;
+                chars.next();
+            } else if let Some(t) = &mut token {
+                t.text.push(c);
+            }
+            continue;
+        }
         if quote.is_some() {
-            if kind == quote {
+            if quote == Some('"') && c == '`' {
+                if let Some(esc) = chars.next() {
+                    if let Some(t) = &mut token {
+                        t.text.push(c);
+                        t.text.push(esc);
+                    }
+                }
+            } else if kind == quote {
                 quote = None;
             } else if let Some(t) = &mut token {
                 t.text.push(c);
@@ -312,6 +305,21 @@ fn ps_statements(raw: &str) -> Option<Vec<Vec<PsToken>>> {
             }
             continue;
         }
+        if c == '@' {
+            let mut look = chars.clone();
+            if let (Some(q), Some(after)) = (look.next().and_then(quote_kind), look.next()) {
+                if is_nl(after) {
+                    chars.next();
+                    let current = token.get_or_insert_with(|| PsToken {
+                        text: String::new(),
+                        quoted: false,
+                    });
+                    current.quoted = true;
+                    here = Some(q);
+                    continue;
+                }
+            }
+        }
         let current = token.get_or_insert_with(|| PsToken {
             text: String::new(),
             quoted: false,
@@ -323,7 +331,7 @@ fn ps_statements(raw: &str) -> Option<Vec<Vec<PsToken>>> {
             current.text.push(c);
         }
     }
-    if quote.is_some() {
+    if quote.is_some() || here.is_some() {
         return None;
     }
     tokens.extend(token);
@@ -336,7 +344,7 @@ fn ps_statements(raw: &str) -> Option<Vec<Vec<PsToken>>> {
 /// Verify per raw PowerShell statement that `-WhatIf` genuinely previews every guarded
 /// destructive cmdlet and never exempts any other destructive statement in a chained command.
 /// Text inside quotes is a value, so a quoted `-WhatIf` previews nothing.
-pub(super) fn whatif_preview_is_real(raw_command: &str) -> bool {
+pub(super) fn whatif_preview_is_real(raw_command: &str, ps: bool) -> bool {
     let Some(statements) = ps_statements(raw_command) else {
         return false;
     };
@@ -349,7 +357,7 @@ pub(super) fn whatif_preview_is_real(raw_command: &str) -> bool {
         let mut guarded = tokens
             .iter()
             .enumerate()
-            .filter(|(_, t)| is_whatif_guarded_verb(&verb(t)))
+            .filter(|(_, t)| is_whatif_guarded_verb(&verb(t), ps))
             .map(|(i, _)| i);
         let Some(first) = guarded.next() else {
             continue;
@@ -371,6 +379,12 @@ pub(super) fn whatif_preview_is_real(raw_command: &str) -> bool {
         else {
             return false;
         };
+        if tail[..pos]
+            .iter()
+            .any(|t| !t.quoted && matches!(t.text.as_str(), "--" | "--%"))
+        {
+            return false;
+        }
         if pos > 0 {
             let before = tail[pos - 1].text.as_str();
             if before.ends_with(',')
@@ -448,20 +462,27 @@ pub(super) fn protected_root(arg: &str) -> bool {
     if is_drive_root(&path) {
         return true;
     }
-    let root = path.trim_end_matches(['/', '*']);
+    let root = path.trim_end_matches('/');
     if root.is_empty() && path.starts_with('/') {
         return true;
     }
     if !root.starts_with(['~', '$', '%', '/']) && !root.contains(":/") {
         return false;
     }
-    let root = super::normalized_tail(root.split_once(":/").map_or(root, |(_, tail)| tail), true);
-    let root = root.as_str();
-    if root.is_empty() {
+    let tail = super::normalized_tail(root.split_once(":/").map_or(root, |(_, tail)| tail), true);
+    let mut parts: Vec<&str> = tail.split('/').filter(|s| !s.is_empty()).collect();
+    while parts
+        .last()
+        .is_some_and(|seg| !seg.starts_with('$') && seg.contains(['*', '?', '[']))
+    {
+        parts.pop();
+    }
+    if parts.is_empty() {
         return true;
     }
+    let root = parts.join("/");
     matches!(
-        root,
+        root.as_str(),
         "~" | "$home"
             | "$env:userprofile"
             | "%userprofile%"
@@ -485,7 +506,7 @@ pub(super) fn check_windows_command(
     whatif_ok: bool,
 ) -> Option<HardlineKind> {
     if whatif_ok
-        && is_whatif_guarded_verb(exe)
+        && is_whatif_guarded_verb(exe, true)
         && !lower_args
             .iter()
             .any(|a| a.starts_with('/') && a.split('/').any(|f| f == "s"))
@@ -605,7 +626,7 @@ pub(super) fn check_windows_command(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PsOption {
+pub(super) enum PsOption {
     Encoded,
     Command,
     File,
@@ -616,7 +637,7 @@ enum PsOption {
 
 /// Classify one PowerShell host option and return any value attached with `:` or `=`.
 /// Returns `None` for a positional argument and for the `-`/`--` option terminators.
-fn ps_host_option(arg: &str) -> Option<(PsOption, Option<&str>)> {
+pub(super) fn ps_host_option(arg: &str) -> Option<(PsOption, Option<&str>)> {
     let flag = arg.strip_prefix(shell::PARAM_PREFIX)?;
     // The host ignores a second dash.
     let flag = flag.strip_prefix(PS_DASH_PREFIX).unwrap_or(flag);
@@ -724,20 +745,27 @@ pub(super) fn extract_windows_carrier_payload(exe: &str, args: &[String]) -> Opt
 }
 
 pub(super) enum PsInvocation<'a> {
-    Command(&'a [String]),
-    File(&'a [String]),
+    Command(Option<&'a str>, &'a [String]),
+    File(Option<&'a str>, &'a [String]),
     Encoded,
 }
 pub(super) fn ps_invocation(mut rest: &[String]) -> super::Checked<PsInvocation<'_>> {
     use super::Failure::Invalid;
     while let Some((arg, tail)) = rest.split_first() {
         if !arg.starts_with(shell::PARAM_PREFIX) {
-            return Ok(PsInvocation::Command(rest));
+            return Ok(PsInvocation::Command(None, rest));
         }
         let (kind, inline) = ps_host_option(arg).ok_or(Invalid)?;
         rest = match kind {
-            PsOption::File => return Ok(PsInvocation::File(tail)),
-            PsOption::Command => return Ok(PsInvocation::Command(tail)),
+            PsOption::File => {
+                return Ok(PsInvocation::File(inline.filter(|s| !s.is_empty()), tail));
+            }
+            PsOption::Command => {
+                return Ok(PsInvocation::Command(
+                    inline.filter(|s| !s.is_empty()),
+                    tail,
+                ));
+            }
             PsOption::Encoded => return Ok(PsInvocation::Encoded),
             PsOption::Switch => tail,
             PsOption::Value if inline.is_some() => tail,

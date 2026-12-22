@@ -655,7 +655,15 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
         let Ok(commands) = shell::split_lenient(stage, ps) else {
             continue;
         };
-        for words in commands {
+        for raw_words in commands {
+            let words = if raw_words.iter().any(|w| w.contains('{')) {
+                match super::command_context::expand(&raw_words) {
+                    Ok(v) => v,
+                    Err(_) => return Some(Finding::ParserBudgetExceeded),
+                }
+            } else {
+                raw_words
+            };
             let (closed, opened) = fetch_exec::compound_edges(&words);
             for _ in 0..closed {
                 data = close_group(&mut frames, data);
@@ -678,9 +686,7 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
                         process_sink = Some(0);
                     }
                 }
-                if matches!(exe.as_str(), "pwsh" | "powershell")
-                    || fetch_exec::executes_stdin(&exe, args, 0)
-                {
+                if fetch_exec::executes_stdin(&exe, args, 0) {
                     if objects.decoder || (objects.opaque && data.is_none()) {
                         review = Some(Finding::Escape);
                     } else if let Some(body) = data.take() {
@@ -726,7 +732,7 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
             if objects.daemon && exe == "stop-process" {
                 return Some(Finding::SelfRepo);
             }
-            let sink_whatif = win::whatif_preview_is_real(text)
+            let sink_whatif = win::whatif_preview_is_real(text, ps)
                 && args.iter().any(|a| a.eq_ignore_ascii_case("-whatif"));
             if ((objects.recursive
                 && matches!(

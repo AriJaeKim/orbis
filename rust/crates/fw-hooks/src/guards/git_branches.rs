@@ -7,6 +7,78 @@ pub(super) fn strip_input_redirect(word: &str) -> &str {
     word.split('<').next().unwrap_or(word)
 }
 
+/// Remove shell redirection operators (`>`, `2>&1`, `>log`, `<x`, `< x`, `0<x`) and empty
+/// words from a command argument slice before Git option/verb parsing.
+pub(super) fn strip_redirects(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == ">" {
+            let _ = it.next();
+            continue;
+        }
+        if let Some((before, after)) = arg.split_once('<') {
+            let before_is_fd = before.bytes().all(|b| b.is_ascii_digit());
+            if !before.is_empty() && !before_is_fd {
+                out.push(before.to_owned());
+            }
+            if after.trim_start_matches(['<', '>', '&']).is_empty() {
+                let _ = it.next();
+            }
+            continue;
+        }
+        if !arg.is_empty() {
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
+pub(super) fn mentions_git(text: &str) -> bool {
+    text.split(|c: char| c.is_whitespace() || ";|&(){}`'\"<".contains(c))
+        .any(|word| {
+            let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+            base.eq_ignore_ascii_case("git") || base.eq_ignore_ascii_case("git.exe")
+        })
+}
+
+pub(super) fn needs_branch_inspection(text: &str) -> bool {
+    if mentions_git(text)
+        || (text.contains(['\'', '"']) && mentions_git(&text.replace(['\'', '"'], "")))
+        || text.contains(['\0', '{', '|', '^', '`', '\\', '*', '?'])
+        || text.contains("$(")
+        || text.contains("<(")
+        || text.contains("${")
+    {
+        return true;
+    }
+    let low = text.to_ascii_lowercase();
+    [
+        "pwsh",
+        "powershell",
+        "cmd",
+        "tmux",
+        "send-keys",
+        "send",
+        "eval",
+        "xargs",
+        "env",
+        "push",
+        "branch",
+        "update-ref",
+        "send-pack",
+        "subtree",
+        "checkout",
+        "switch",
+        "fetch",
+        "commit",
+        "printf",
+        "base64",
+    ]
+    .iter()
+    .any(|kw| low.contains(kw))
+}
+
 fn normalize_ref(raw: &str) -> &str {
     let spec = strip_input_redirect(raw);
     let target = spec
@@ -160,11 +232,15 @@ fn check_push(
     Ok(None)
 }
 
-fn check_branch(args: &[String], protected: &dyn Fn(&str) -> bool) -> Option<&'static str> {
-    let (mut delete, mut force, mut force_move, mut rename) = (false, false, false, false);
+fn check_branch(
+    args: &[String],
+    protected: &dyn Fn(&str) -> bool,
+    current: &str,
+) -> Option<&'static str> {
+    let (mut delete, mut force, mut rename, mut copy) = (false, false, false, false);
     let mut operands = Vec::new();
     let mut options = true;
-    let mut it = args.iter();
+    let mut it = args.iter().peekable();
     while let Some(a) = it.next() {
         let clean = strip_input_redirect(a);
         if options && clean == "--" {
@@ -172,32 +248,27 @@ fn check_branch(args: &[String], protected: &dyn Fn(&str) -> bool) -> Option<&'s
             continue;
         }
         if options && clean.starts_with('-') && clean.len() > 1 {
-            if matches!(
-                clean,
-                "-u" | "--set-upstream-to"
-                    | "--format"
-                    | "--sort"
-                    | "--contains"
-                    | "--no-contains"
-                    | "--merged"
-                    | "--no-merged"
-                    | "--points-at"
-                    | "--column"
-                    | "--abbrev"
-            ) {
+            if matches!(clean, "-u" | "--set-upstream-to" | "--format" | "--sort" | "--points-at") {
                 it.next();
+                continue;
+            }
+            if matches!(clean, "--contains" | "--no-contains" | "--merged" | "--no-merged") {
+                if it.peek().is_some_and(|n| !strip_input_redirect(n).starts_with('-')) {
+                    it.next();
+                }
                 continue;
             }
             match clean {
                 "--delete" => delete = true,
                 "--force" => force = true,
                 "--move" => rename = true,
+                "--copy" => copy = true,
                 flag if !flag.starts_with("--") => {
                     let chars = &flag[1..];
                     delete |= chars.contains(['d', 'D']);
                     force |= chars.contains('f');
-                    force_move |= chars.contains('M');
-                    rename |= chars.contains('m');
+                    rename |= chars.contains(['m', 'M']);
+                    copy |= chars.contains(['c', 'C']);
                 }
                 _ => {}
             }
@@ -205,15 +276,15 @@ fn check_branch(args: &[String], protected: &dyn Fn(&str) -> bool) -> Option<&'s
             operands.push(normalize_ref(clean));
         }
     }
-    if !(delete || force || force_move || rename) {
+    if !(delete || force || rename || copy) {
         return None;
     }
-    let targets: &[&str] = if delete || force_move {
+    let targets: &[&str] = if delete || rename {
         &operands
-    } else if force {
-        &operands[..operands.len().min(1)]
-    } else {
+    } else if copy {
         operands.last().map_or(&[], std::slice::from_ref)
+    } else {
+        &operands[..operands.len().min(1)]
     };
     for &target in targets {
         if target.contains(['$', '{']) {
@@ -222,6 +293,9 @@ fn check_branch(args: &[String], protected: &dyn Fn(&str) -> bool) -> Option<&'s
         if protected(target) {
             return Some("protected-branch");
         }
+    }
+    if rename && operands.len() == 1 && !current.is_empty() && protected(current) {
+        return Some("protected-branch");
     }
     None
 }
@@ -339,12 +413,43 @@ fn check_subtree(
     check_push(&filtered, protected, unqualified)
 }
 
+fn force_create_target<'a>(verb: &str, rest: &'a [String]) -> Option<&'a str> {
+    let force_short = if verb == "checkout" { 'B' } else { 'C' };
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        if a == "--" {
+            break;
+        }
+        if verb == "switch" {
+            if a == "--force-create" {
+                return it.next().map(String::as_str);
+            }
+            if let Some(val) = a.strip_prefix("--force-create=") {
+                return Some(val);
+            }
+        }
+        if let Some(flags) = a.strip_prefix('-').filter(|f| !f.starts_with('-')) {
+            if let Some(idx) = flags.find(force_short) {
+                let attached = &flags[idx + 1..];
+                return if attached.is_empty() {
+                    it.next().map(String::as_str)
+                } else {
+                    Some(attached)
+                };
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn check_git_invocation(
-    mut args: &[String],
+    raw_args: &[String],
     protected: &dyn Fn(&str) -> bool,
     current: &mut String,
     unqualified: &mut bool,
 ) -> Checked<Option<&'static str>> {
+    let cleaned = strip_redirects(raw_args);
+    let mut args = cleaned.as_slice();
     while let Some((a, tail)) = args.split_first() {
         let clean = strip_input_redirect(a);
         if !clean.starts_with('-') {
@@ -387,27 +492,42 @@ pub(super) fn check_git_invocation(
     if verb.contains(['$', '{', '*', '?', '[']) {
         return Ok(Some("dynamic-git-verb"));
     }
-    match verb.to_ascii_lowercase().as_str() {
+    let verb_low = verb.to_ascii_lowercase();
+    match verb_low.as_str() {
         "push" | "send-pack" => check_push(rest, protected, unqualified),
-        "branch" => Ok(check_branch(rest, protected)),
+        "branch" => Ok(check_branch(rest, protected, current)),
         "update-ref" => Ok(check_update_ref(rest, protected)),
         "fetch" => Ok(check_fetch(rest, protected)),
         "subtree" => check_subtree(rest, protected, unqualified),
         "commit" if protected(current) => Ok(Some("protected-commit")),
-        "checkout" | "switch" if !rest.iter().any(|a| a == "--") => {
-            let i = rest.iter().position(|a| {
-                matches!(
-                    a.as_str(),
-                    "-b" | "-B" | "-c" | "-C" | "--orphan" | "--create" | "--force-create"
-                )
-            });
-            let target = if let Some(i) = i {
-                rest.get(i + 1)
-            } else {
-                rest.iter().find(|a| !a.starts_with('-') || *a == "-")
-            };
-            if let Some(target) = target {
-                current.clone_from(target);
+        "checkout" | "switch" => {
+            if let Some(raw_target) = force_create_target(&verb_low, rest) {
+                let target = normalize_ref(raw_target);
+                if target.contains(['$', '{']) {
+                    return Ok(Some("dynamic-refspec"));
+                }
+                if protected(target) {
+                    return Ok(Some("protected-branch"));
+                }
+                current.clear();
+                current.push_str(target);
+                return Ok(None);
+            }
+            if !rest.iter().any(|a| a == "--") {
+                let i = rest.iter().position(|a| {
+                    matches!(
+                        a.as_str(),
+                        "-b" | "-B" | "-c" | "-C" | "--orphan" | "--create" | "--force-create"
+                    )
+                });
+                let target = if let Some(i) = i {
+                    rest.get(i + 1)
+                } else {
+                    rest.iter().find(|a| !a.starts_with('-') || *a == "-")
+                };
+                if let Some(target) = target {
+                    current.clone_from(target);
+                }
             }
             Ok(None)
         }

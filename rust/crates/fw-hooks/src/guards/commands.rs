@@ -250,6 +250,9 @@ pub(super) fn evaluate(
             }
             for &(window, len) in &windows {
                 let Some(remaining) = budget.checked_sub(len) else {
+                    if let Some(reason) = finding.filter(|f| f.is_deny()) {
+                        return Ok(reason.response());
+                    }
                     return Ok(ask(COMMANDS));
                 };
                 budget = remaining;
@@ -264,7 +267,7 @@ pub(super) fn evaluate(
             }
         }
         if action == "deny" {
-            if let Some(reason @ super::shell::Finding::Hardline(_)) = finding {
+            if let Some(reason) = finding.filter(|f| f.is_deny()) {
                 return Ok(reason.response());
             }
         }

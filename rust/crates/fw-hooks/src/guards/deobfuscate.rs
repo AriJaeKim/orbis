@@ -626,7 +626,7 @@ pub(super) fn unquote_simple_words(
                 break;
             } else {
                 let ch = command[i..].chars().next().unwrap();
-                if is_simple_unquote_char(ch) {
+                if is_simple_unquote_char(ch) || matches!(ch, '{' | '}') {
                     unquoted.push(ch);
                 } else {
                     plain = false;

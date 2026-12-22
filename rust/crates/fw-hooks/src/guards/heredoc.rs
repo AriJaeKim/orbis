@@ -107,7 +107,7 @@ pub(super) fn parse_heredoc_operator(command: &str, index: usize) -> Option<Here
     })
 }
 
-fn is_fd_redirect_ampersand(bytes: &[u8], index: usize) -> bool {
+pub(super) fn is_fd_redirect_ampersand(bytes: &[u8], index: usize) -> bool {
     let before = index.checked_sub(1).and_then(|i| bytes.get(i)).copied();
     let after = bytes.get(index + 1).copied();
     matches!(before, Some(b'<' | b'>')) || after == Some(b'>')
@@ -356,6 +356,14 @@ fn is_strict_inert_consumer(segment: &str) -> bool {
     let tokens: Vec<&str> = segment.split_whitespace().collect();
     let mut i = 0;
     while i < tokens.len() && is_env_assignment_word(tokens[i]) {
+        if tokens[i].split_once('=').is_some_and(|(k, _)| {
+            matches!(
+                k.trim_end_matches('+'),
+                "PATH" | "LD_PRELOAD" | "LD_LIBRARY_PATH" | "DYLD_INSERT_LIBRARIES"
+            )
+        }) {
+            return false;
+        }
         i += 1;
     }
     if tokens.get(i).copied() == Some("env") {
@@ -463,82 +471,6 @@ fn heredoc_feeds_only_inert_owner(
     true
 }
 
-/// Mask a quoted-delimiter heredoc body inside an inert message argument such as
-/// `git commit -m "$(cat <<'EOF'\n...\nEOF\n)"` so prose/apostrophes do not false-prompt.
-fn mask_inert_commit_heredocs(command: &str) -> Result<String, Failure> {
-    if !command.contains("\"$(") || !command.contains("<<") {
-        return Ok(command.to_owned());
-    }
-    let mut ranges: Vec<Range<usize>> = Vec::new();
-    let mut cursor = 0usize;
-    while let Some(rel) = command[cursor..].find("\"$(") {
-        let subst_start = cursor + rel;
-        let prefix = command[..subst_start]
-            .rsplit([';', '|', '&', '\n'])
-            .next()
-            .unwrap_or("");
-        let tokens: Vec<&str> = prefix.split_whitespace().collect();
-        let inert_msg = (matches!(tokens.first().copied(), Some("git" | "/usr/bin/git"))
-            && tokens.contains(&"commit")
-            && matches!(tokens.last().copied(), Some("-m" | "--message")))
-            || (matches!(tokens.first().copied(), Some("gh"))
-                && matches!(tokens.get(1).copied(), Some("pr" | "issue"))
-                && matches!(tokens.last().copied(), Some("--body" | "-b")));
-        cursor = subst_start + 3;
-        if !inert_msg {
-            continue;
-        }
-        let line_end = match command[cursor..].find('\n') {
-            Some(o) => cursor + o,
-            None => break,
-        };
-        let header = &command[cursor..line_end];
-        let Some(op_rel) = header.find("<<") else {
-            continue;
-        };
-        let Some(op) = parse_heredoc_operator(command, cursor + op_rel) else {
-            continue;
-        };
-        if !op.quoted || op.end > line_end {
-            continue;
-        }
-        let before_op = header[..op_rel].trim();
-        let after_op = command[op.end..line_end].trim();
-        if !matches!(before_op, "cat" | "/bin/cat" | "/usr/bin/cat") || !after_op.is_empty() {
-            continue;
-        }
-        let body_start = line_end + 1;
-        let Some(close_end) =
-            find_heredoc_close(command, body_start, &op.delimiter, op.strip_tabs, false, None)?
-        else {
-            continue;
-        };
-        let rest_after = command[close_end..].trim_start();
-        if !rest_after.starts_with(")\"") {
-            continue;
-        }
-        let body_and_term = &command[body_start..close_end];
-        let term_start = body_and_term
-            .strip_suffix('\n')
-            .unwrap_or(body_and_term)
-            .rfind('\n')
-            .map_or(body_start, |r| body_start + r + 1);
-        ranges.push(body_start..term_start);
-        cursor = close_end;
-    }
-    if ranges.is_empty() {
-        return Ok(command.to_owned());
-    }
-    let mut out = String::with_capacity(command.len());
-    let mut prev = 0;
-    for r in ranges {
-        out.push_str(&command[prev..r.start]);
-        prev = r.end;
-    }
-    out.push_str(&command[prev..]);
-    Ok(out)
-}
-
 /// Remove provably inert quoted-delimiter data heredoc bodies (keeping each terminator line so
 /// later heredocs cannot pair with earlier openers and hide commands in between).
 pub(super) fn mask_inert_heredoc_bodies(command: &str) -> Result<String, Failure> {
@@ -548,14 +480,18 @@ pub(super) fn mask_inert_heredoc_bodies(command: &str) -> Result<String, Failure
     static SHADOW: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     if SHADOW
         .get_or_init(|| {
-            regex::Regex::new(r#"\b(?:function\s+cat\b|cat\s*\(\s*\)|alias\s+(?:--\s+)?['"]?cat\b)"#)
-                .unwrap()
+            regex::Regex::new(concat!(
+                r#"\b(?:function\s+cat\b|cat\s*\(\s*\)"#,
+                r#"|alias\b[^\n;&|]*\bcat['"]?\s*="#,
+                r#"|PATH\+?=\S*)"#,
+            ))
+            .unwrap()
         })
         .is_match(command)
     {
         return Ok(command.to_owned());
     }
-    let command_owned = mask_inert_commit_heredocs(command)?;
+    let command_owned = super::heredoc_commit::mask_inert_commit_heredocs(command)?;
     let command = command_owned.as_str();
     let last_opener = command.rfind("<<").unwrap_or(0);
     let mut ranges: Vec<Range<usize>> = Vec::new();

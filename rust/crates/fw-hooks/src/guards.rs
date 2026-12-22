@@ -27,6 +27,7 @@ pub enum Failure {
 }
 use Failure::Invalid;
 mod ansi_c;
+mod brace_expand;
 mod command_context;
 mod command_policy;
 #[cfg(test)]
@@ -35,6 +36,8 @@ mod command_regressions;
 mod command_regressions_r2;
 #[cfg(test)]
 mod command_regressions_r3;
+#[cfg(test)]
+mod command_regressions_r4;
 mod commands;
 mod deobfuscate;
 mod desktop;
@@ -44,6 +47,7 @@ mod fetch_subst;
 mod git_branches;
 mod hardline;
 mod heredoc;
+mod heredoc_commit;
 pub use desktop::valid_matcher;
 mod protected_branches;
 mod self_repo;
