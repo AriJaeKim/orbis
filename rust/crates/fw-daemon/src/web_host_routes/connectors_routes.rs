@@ -242,6 +242,15 @@ pub(super) fn load_with_events(dir: &Path) -> io::Result<Value> {
 }
 
 pub(super) fn save_with_events(dir: &Path, body: &Value, now_ms: i64) -> Result<(), Response> {
+    save_with_events_using(dir, body, now_ms, save_locked)
+}
+
+pub(crate) fn save_with_events_using(
+    dir: &Path,
+    body: &Value,
+    now_ms: i64,
+    save_base: impl FnOnce(&Path, &Value) -> io::Result<()>,
+) -> Result<(), Response> {
     if !valid_request_doc(body) {
         return Err(bad_request());
     }
@@ -258,24 +267,28 @@ pub(super) fn save_with_events(dir: &Path, body: &Value, now_ms: i64) -> Result<
         return Err(unavailable());
     }
     let drift = crate::model_drift::ModelDriftStore::new(dir);
-    let prev_events = drift
-        .load_catalog_drift()
-        .map_err(|_| unavailable())?
-        .connector_events;
-    if drift.set_connector_events(events_map, now_ms).is_err() {
-        return Err(unavailable());
-    }
+    // Observations take this same sidecar lock before selecting delivery targets.
+    let guard = drift.catalog_guard().map_err(|_| unavailable())?;
+    let snapshot = drift.snapshot_catalog_bytes_unlocked().map_err(|_| unavailable())?;
+    let changed = drift
+        .set_connector_events_unlocked(&guard, events_map, now_ms)
+        .map_err(|_| unavailable())?;
     commit_with_recovery(
         lock,
-        || save_locked(&connectors_path, &base_doc),
-        || drift.set_connector_events(prev_events, now_ms),
+        || save_base(&connectors_path, &base_doc),
+        || {
+            if changed {
+                drift.restore_catalog_bytes_unlocked(snapshot.as_deref())?;
+            }
+            Ok(())
+        },
     )
 }
 
 fn commit_with_recovery(
     _lock: fw_core::storage::SidecarLock,
     commit: impl FnOnce() -> io::Result<()>,
-    rollback: impl FnOnce() -> Result<(), crate::model_drift::DriftError>,
+    rollback: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), Response> {
     if commit().is_err() {
         return match rollback() {
@@ -301,7 +314,7 @@ fn rollback_failure_is_visible_and_keeps_connector_lock() {
                 fw_core::storage::lock_sidecar(&path.with_extension("json.lock"), wait, wait)
                     .is_err()
             );
-            Err(crate::model_drift::DriftError::StoreUnavailable)
+            Err(io::Error::other("rollback failed"))
         },
     )
     .unwrap_err();

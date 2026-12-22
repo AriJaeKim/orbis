@@ -416,6 +416,12 @@ fn malformed_instance_map_blocks_drift_and_codex_cache() {
         None,
         Some(r#"{"t3_provider_instance_ids":{"claude":""}}"#),
         Some("{"),
+        Some("[]"),
+        Some("null"),
+        Some("false"),
+        Some(r#"{"daemon_http":[]}"#),
+        Some(r#"{"t3_quota_source":"invalid"}"#),
+        Some(r#"{"t3_provider_instance_ids":{"claude":"a/b","codex":"../evil"}}"#),
     ] {
         if let Some(raw) = config {
             fs::write(root.join("config.json"), raw).unwrap();
@@ -461,6 +467,32 @@ fn custom_catalog_withdrawal_overrides_history() {
         .is_ok()
     };
     assert!(allowed());
+    let path = daemon.join("custom-providers.json");
+    for raw in ["{", r#"{"schema_version":2,"providers":[]}"#] {
+        fs::write(&path, raw).unwrap();
+        assert!(!allowed());
+    }
+    let limit = crate::custom_providers_state::MAX_CUSTOM_PROVIDERS_FILE_BYTES;
+    fs::write(&path, vec![b' '; limit + 1]).unwrap();
+    assert!(!allowed());
+    fs::remove_file(&path).unwrap();
+    #[cfg(any(unix, windows))]
+    {
+        let target = root.join("outside.json");
+        fs::write(&target, json!({
+            "schema_version":1, "providers":[valid_custom_provider_record("my-proxy")]
+        }).to_string()).unwrap();
+        if super::link_file(&target, &path) {
+            assert!(!allowed());
+            fs::remove_file(&path).unwrap();
+        } else {
+            let outside = root.join("outside");
+            fs::create_dir(&outside).unwrap();
+            assert!(super::link_dir(&outside, &path));
+            assert!(!allowed());
+            fs::remove_dir(&path).unwrap();
+        }
+    }
     let mut record = valid_custom_provider_record("my-proxy");
     record["ingested_models"][0]["effort_levels"] = json!(["high"]);
     for models in [record["ingested_models"].clone(), json!([])] {

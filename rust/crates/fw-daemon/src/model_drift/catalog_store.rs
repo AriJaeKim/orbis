@@ -43,7 +43,7 @@ const LOCK_SUFFIX: &str = ".lock";
 
 /// Held for one load-modify-save transaction on `catalog_drift_state.json`.
 #[must_use = "keep the guard for the whole transaction"]
-pub(in crate::model_drift) struct CatalogStoreGuard<'a> {
+pub(crate) struct CatalogStoreGuard<'a> {
     _sidecar: Option<SidecarLock>,
     _mutex: MutexGuard<'a, ()>,
 }
@@ -110,7 +110,7 @@ impl ModelDriftStore {
         }
     }
 
-    pub(in crate::model_drift) fn catalog_guard(&self) -> Result<CatalogStoreGuard<'_>, DriftError> {
+    pub(crate) fn catalog_guard(&self) -> Result<CatalogStoreGuard<'_>, DriftError> {
         let mutex = self
             .catalog_lock()
             .lock()
@@ -163,7 +163,7 @@ impl ModelDriftStore {
         atomic(&path, &bytes, None).map_err(|_| DriftError::StoreUnavailable)
     }
 
-    pub(in crate::model_drift) fn snapshot_catalog_bytes_unlocked(
+    pub(crate) fn snapshot_catalog_bytes_unlocked(
         &self,
     ) -> Result<Option<Vec<u8>>, DriftError> {
         verify_dir_no_reparse(self.state_dir()).map_err(|_| DriftError::StoreUnavailable)?;
@@ -176,7 +176,7 @@ impl ModelDriftStore {
             .map_err(|_| DriftError::StoreUnavailable)
     }
 
-    pub(in crate::model_drift) fn restore_catalog_bytes_unlocked(
+    pub(crate) fn restore_catalog_bytes_unlocked(
         &self,
         prev_bytes: Option<&[u8]>,
     ) -> std::io::Result<()> {
@@ -184,6 +184,7 @@ impl ModelDriftStore {
         if let Some(bytes) = prev_bytes {
             atomic(&path, bytes, None)
         } else {
+            verify_dir_no_reparse(self.state_dir())?;
             std::fs::remove_file(&path)
         }
     }
@@ -201,24 +202,35 @@ impl ModelDriftStore {
         events: BTreeMap<String, ConnectorEventOptIn>,
         now_ms: i64,
     ) -> Result<(), DriftError> {
+        let guard = self.catalog_guard()?;
+        self.set_connector_events_unlocked(&guard, events, now_ms).map(|_| ())
+    }
+
+    /// Returns whether the sidecar changed and needs recovery on base save failure.
+    pub(crate) fn set_connector_events_unlocked(
+        &self,
+        _guard: &CatalogStoreGuard<'_>,
+        events: BTreeMap<String, ConnectorEventOptIn>,
+        now_ms: i64,
+    ) -> Result<bool, DriftError> {
         if !valid_timestamp_ms(now_ms) {
             return Err(DriftError::InvalidInput("invalid_timestamp"));
         }
         validate_incoming_connector_events(&events)?;
-        let _g = self.catalog_guard()?;
         let path = self.catalog_path();
         let exists = regular_exists_no_follow(&path).map_err(|_| DriftError::StoreUnavailable)?;
         if !exists && events.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let mut file = self.load_catalog_unlocked()?;
         if file.connector_events == events {
-            return Ok(());
+            return Ok(false);
         }
         file.connector_events = events;
         let mut overflow =
             SeenOverflowRing::from_hex(file.catalog_drift_seen_overflow.as_deref())?;
         fit_catalog_drift_within_budget(&mut file, now_ms, &mut overflow);
-        self.save_catalog_unlocked(&mut file, now_ms)
+        self.save_catalog_unlocked(&mut file, now_ms)?;
+        Ok(true)
     }
 }
