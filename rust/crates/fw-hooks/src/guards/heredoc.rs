@@ -5,6 +5,8 @@
 //! `approval/detection/shell_heredoc.py` and `approval/detection/parser_budget.py`.
 #![forbid(unsafe_code)]
 
+use super::deobfuscate::{self, ScanBudget};
+use super::subst_state::QuoteCtx;
 use super::Failure;
 use std::ops::Range;
 
@@ -536,4 +538,109 @@ pub(super) fn mask_inert_heredoc_bodies(command: &str) -> Result<String, Failure
     }
     out.push_str(&command[prev..]);
     Ok(out)
+}
+
+/// Step over a heredoc written inside a double-quoted `$(...)`. Its body can hold a stray `)`
+/// or quote that would otherwise end the substitution early and hide the commands after it.
+/// The enclosing substitution is reinspected on its own, where the heredoc is at top level.
+pub(super) fn skip_nested(
+    command: &str,
+    i: usize,
+    stack: &[QuoteCtx],
+    pending: &mut Vec<HeredocOp>,
+    budget: &mut ScanBudget,
+) -> Result<Option<usize>, Failure> {
+    if !matches!(stack.last(), Some(QuoteCtx::SubstParen(_))) || !stack.contains(&QuoteCtx::Double)
+    {
+        return Ok(None);
+    }
+    let rest = &command[i..];
+    if rest.starts_with("<<<") {
+        return Ok(Some(i + 3));
+    }
+    if rest.starts_with("<<") {
+        return Ok(parse_heredoc_operator(command, i).map(|op| {
+            let end = op.end;
+            pending.push(op);
+            end
+        }));
+    }
+    if !rest.starts_with('\n') || pending.is_empty() {
+        return Ok(None);
+    }
+    budget.spend(rest.len())?;
+    let mut cursor = i + 1;
+    for op in pending.drain(..) {
+        match find_heredoc_close(command, cursor, &op.delimiter, op.strip_tabs, !op.quoted) {
+            Some(end) => cursor = end,
+            None => return Ok(None),
+        }
+    }
+    // Leave the final newline so the next command starts after a separator.
+    if command.as_bytes()[cursor - 1] == b'\n' {
+        cursor -= 1;
+    }
+    Ok(Some(cursor).filter(|&end| end > i))
+}
+
+/// Text that heredoc quoting hides from a word-level scan: each substitution in an unquoted
+/// body, where `'` and `"` are data, and the commands around bodies that contain quotes.
+pub(super) fn hidden_commands(
+    command: &str,
+    budget: &mut ScanBudget,
+) -> Result<Vec<String>, Failure> {
+    let mut out = Vec::new();
+    if !command.contains("<<") {
+        return Ok(out);
+    }
+    collect_hidden(command, budget, &mut out)?;
+    if command.contains('`') {
+        // The unit scanner reads backticks as quotes, so also look inside them.
+        collect_hidden(&command.replace('`', "\n"), budget, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn collect_hidden(
+    command: &str,
+    budget: &mut ScanBudget,
+    out: &mut Vec<String>,
+) -> Result<(), Failure> {
+    budget.spend(command.len())?;
+    let mut outside = String::new();
+    let mut quotes_in_body = false;
+    let mut start = 0;
+    while start < command.len() {
+        let unit = scan_heredoc_command_unit(command, start);
+        let mut cursor = (unit.end + 1).min(command.len());
+        outside.push_str(&command[start..cursor]);
+        let mut bodies = Vec::new();
+        for op in &unit.specs {
+            let close =
+                find_heredoc_close(command, cursor, &op.delimiter, op.strip_tabs, !op.quoted);
+            let end = close.unwrap_or(command.len());
+            bodies.push((cursor..end, op.quoted));
+            cursor = end;
+        }
+        if unit.unknown_operator {
+            // An unparsed delimiter leaves the body extent unknown, so read the rest as one.
+            bodies.push((cursor..command.len(), false));
+        }
+        for (range, quoted) in bodies {
+            let body = &command[range];
+            quotes_in_body |= body.contains(['\'', '"', '`']);
+            if !quoted {
+                out.extend(deobfuscate::heredoc_substitutions(body, budget)?);
+            }
+        }
+        start = cursor.max(start + 1);
+        while !command.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    if quotes_in_body {
+        // Drop the operators so the remaining text is not parsed as a heredoc again.
+        out.push(outside.replace("<<", " "));
+    }
+    Ok(())
 }

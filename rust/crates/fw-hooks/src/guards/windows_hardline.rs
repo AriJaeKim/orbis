@@ -46,7 +46,7 @@ pub(super) fn ps_param_value(arg: &str) -> Option<(String, &str)> {
 pub(super) fn is_ps_path_param(key: &str) -> bool {
     key == "lp"
         || "path".starts_with(key)
-        || (key.len() >= 3 && "literalpath".starts_with(key))
+        || (!key.is_empty() && "literalpath".starts_with(key))
         || (key.len() >= 3 && "pspath".starts_with(key))
         || (key.len() >= 3 && "destination".starts_with(key))
         || (key.len() >= 4 && "filepath".starts_with(key))
@@ -89,7 +89,21 @@ fn is_cmd_slash_switch(arg: &str) -> bool {
 
 /// Extract target path operands from PowerShell/cmd delete commands, unwrapping `-Path:val` /
 /// `-LiteralPath:val` and skipping values belonging to non-path flags like `-Exclude x`.
+/// Array operands (`a,b`) yield each element, since a comma never joins one unquoted path.
 pub(super) fn ps_target_operands(args: &[String]) -> Vec<&str> {
+    ps_raw_operands(args)
+        .into_iter()
+        .flat_map(ps_array_items)
+        .collect()
+}
+
+pub(super) fn ps_array_items(word: &str) -> impl Iterator<Item = &str> {
+    word.split(',')
+        .map(|item| item.trim().trim_matches(['\'', '"']))
+        .filter(|item| !item.is_empty())
+}
+
+fn ps_raw_operands(args: &[String]) -> Vec<&str> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -102,7 +116,12 @@ pub(super) fn ps_target_operands(args: &[String]) -> Vec<&str> {
             continue;
         }
         if is_ps_non_path_value_flag(arg) {
-            i += 2;
+            i += 1;
+            // An array value continues past each trailing comma.
+            while args.get(i).is_some_and(|v| v.ends_with(',')) {
+                i += 1;
+            }
+            i += 1;
             continue;
         }
         if let Some(stripped) = arg.strip_prefix(PS_DASH_PREFIX) {
@@ -127,8 +146,8 @@ pub(super) fn ps_target_operands(args: &[String]) -> Vec<&str> {
     out
 }
 
-/// Check whether a PowerShell command carries a literal narrowing `-Include` (e.g. `-Include *.tmp`
-/// or a concrete filename without wildcards/character classes).
+/// Check whether a PowerShell command carries a narrowing `-Include` extension (`-Include *.tmp`).
+/// A name such as `-Include Windows` selects a whole protected directory, so it never narrows.
 pub(super) fn has_narrowing_ps_include(args: &[String]) -> bool {
     if args
         .iter()
@@ -162,9 +181,7 @@ pub(super) fn has_narrowing_ps_include(args: &[String]) -> bool {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
             });
-            let literal_name =
-                !v.contains('*') && v.bytes().any(|b| b.is_ascii_alphanumeric());
-            if literal_ext || literal_name {
+            if literal_ext {
                 return true;
             }
         }
@@ -231,86 +248,123 @@ fn is_other_hardline_verb(verb: &str) -> bool {
     ) || verb.starts_with("mkfs.")
 }
 
-fn strip_ps_comment(stmt: &str) -> &str {
-    let bytes = stmt.as_bytes();
-    let mut quote: Option<u8> = None;
-    for (i, &b) in bytes.iter().enumerate() {
-        if let Some(q) = quote {
-            if b == q {
+struct PsToken {
+    text: String,
+    quoted: bool,
+}
+
+/// Split PowerShell text into statements of quote-aware tokens. Comments are dropped.
+/// Returns `None` for an unterminated quote.
+fn ps_statements(raw: &str) -> Option<Vec<Vec<PsToken>>> {
+    let mut statements = Vec::new();
+    let mut tokens: Vec<PsToken> = Vec::new();
+    let mut token: Option<PsToken> = None;
+    let mut quote = None;
+    let mut comment = false;
+    for c in raw.chars() {
+        let newline = matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}');
+        if comment && !newline {
+            continue;
+        }
+        comment = false;
+        // PowerShell accepts typographic quotes wherever it accepts ASCII ones.
+        let kind = match c {
+            '\'' | '\u{2018}'..='\u{201b}' => Some('\''),
+            '"' | '\u{201c}'..='\u{201e}' => Some('"'),
+            _ => None,
+        };
+        if quote.is_some() {
+            if kind == quote {
                 quote = None;
+            } else if let Some(t) = &mut token {
+                t.text.push(c);
             }
-        } else if matches!(b, b'\'' | b'"') {
-            quote = Some(b);
-        } else if b == b'#' {
-            return &stmt[..i];
+            continue;
+        }
+        let separator = newline || matches!(c, ';' | '&' | '|');
+        if c == '#' {
+            comment = true;
+        }
+        if separator || comment || c.is_whitespace() {
+            tokens.extend(token.take());
+            if separator && !tokens.is_empty() {
+                statements.push(std::mem::take(&mut tokens));
+            }
+            continue;
+        }
+        let current = token.get_or_insert_with(|| PsToken {
+            text: String::new(),
+            quoted: false,
+        });
+        if kind.is_some() {
+            current.quoted = true;
+            quote = kind;
+        } else {
+            current.text.push(c);
         }
     }
-    stmt
+    if quote.is_some() {
+        return None;
+    }
+    tokens.extend(token);
+    if !tokens.is_empty() {
+        statements.push(tokens);
+    }
+    Some(statements)
 }
 
 /// Verify per raw PowerShell statement that `-WhatIf` genuinely previews every guarded
 /// destructive cmdlet and never exempts any other destructive statement in a chained command.
+/// Text inside quotes is a value, so a quoted `-WhatIf` previews nothing.
 pub(super) fn whatif_preview_is_real(raw_command: &str) -> bool {
+    let Some(statements) = ps_statements(raw_command) else {
+        return false;
+    };
     let mut saw_guarded = false;
-    for stmt in raw_command.split([
-        '\r', '\n', '\u{0085}', '\u{2028}', '\u{2029}', ';', '&', '|',
-    ]) {
-        let trimmed = stmt.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let active = strip_ps_comment(trimmed);
-        let tokens: Vec<&str> = active.split_whitespace().collect();
-        if tokens.is_empty() {
-            continue;
-        }
-        if tokens.iter().any(|t| {
-            let v = normalize_exe(t.trim_matches(['"', '\'', '(', ')']));
-            is_other_hardline_verb(&v)
-        }) {
+    for tokens in &statements {
+        let verb = |t: &PsToken| normalize_exe(t.text.trim_matches(['(', ')']));
+        if tokens.iter().any(|t| is_other_hardline_verb(&verb(t))) {
             return false;
         }
-        let guarded_indices: Vec<usize> = tokens
+        let mut guarded = tokens
             .iter()
             .enumerate()
-            .filter_map(|(idx, t)| {
-                let v = normalize_exe(t.trim_matches(['"', '\'', '(', ')']));
-                is_whatif_guarded_verb(&v).then_some(idx)
-            })
-            .collect();
-        if guarded_indices.is_empty() {
+            .filter(|(_, t)| is_whatif_guarded_verb(&verb(t)))
+            .map(|(i, _)| i);
+        let Some(first) = guarded.next() else {
             continue;
-        }
-        saw_guarded = true;
-        if guarded_indices.len() > 1 {
-            return false;
-        }
-        let tail = &tokens[guarded_indices[0] + 1..];
-        if tail.iter().any(|t| {
-            t.trim_matches(['"', '\''])
-                .to_ascii_lowercase()
-                .starts_with("-whatif:")
-        }) {
-            return false;
-        }
-        let Some(pos) = tail.iter().position(|t| {
-            t.trim_end_matches(['"', '\''])
-                .eq_ignore_ascii_case("-whatif")
-        }) else {
-            return false;
         };
-        if pos > 0
-            && (tail[pos - 1].ends_with(',')
-                || is_ps_non_path_value_flag(tail[pos - 1])
-                || tail[pos - 1]
-                    .strip_prefix(PS_DASH_PREFIX)
-                    .is_some_and(|k| !k.is_empty() && is_ps_path_param(&k.to_ascii_lowercase())))
+        saw_guarded = true;
+        if guarded.next().is_some() {
+            return false;
+        }
+        let tail = &tokens[first + 1..];
+        if tail
+            .iter()
+            .any(|t| t.text.to_ascii_lowercase().starts_with("-whatif:"))
         {
             return false;
         }
+        let Some(pos) = tail
+            .iter()
+            .position(|t| !t.quoted && t.text.eq_ignore_ascii_case("-whatif"))
+        else {
+            return false;
+        };
+        if pos > 0 {
+            let before = tail[pos - 1].text.as_str();
+            if before.ends_with(',')
+                || is_ps_non_path_value_flag(before)
+                || before
+                    .strip_prefix(PS_DASH_PREFIX)
+                    .is_some_and(|k| !k.is_empty() && is_ps_path_param(&k.to_ascii_lowercase()))
+            {
+                return false;
+            }
+        }
         if tail
             .iter()
-            .any(|t| t.contains("$(") || t.contains('`') || t.starts_with('@'))
+            .any(|t| t.text.contains("$(") || t.text.contains('`') || t.text.starts_with('@'))
         {
             return false;
         }
@@ -328,7 +382,7 @@ pub(super) fn relative_targets(args: &[String]) -> bool {
             .replace('\\', "/")
             .to_ascii_lowercase();
         if path.starts_with('/')
-            || path.contains([':', '$', '%', '~', '`', ',', '*', '?'])
+            || path.contains([':', '$', '%', '~', '`', '*', '?'])
             || path.split('/').any(|part| part == "..")
             || path.split('/').all(|part| matches!(part, "" | "."))
         {
@@ -420,9 +474,7 @@ pub(super) fn check_windows_command(
         let has_force = args.iter().any(|a| is_ps_force_flag(a));
         if has_rec
             && !has_narrowing_ps_include(args)
-            && ps_target_operands(args)
-                .iter()
-                .any(|a| protected_root(a))
+            && ps_target_operands(args).iter().any(|a| protected_root(a))
         {
             return Some(HardlineKind::WindowsDestructive);
         }
@@ -445,9 +497,7 @@ pub(super) fn check_windows_command(
         let has_force = args.iter().any(|a| is_ps_force_flag(a));
         if has_rec
             && !has_narrowing_ps_include(args)
-            && ps_target_operands(args)
-                .iter()
-                .any(|a| protected_root(a))
+            && ps_target_operands(args).iter().any(|a| protected_root(a))
         {
             return Some(HardlineKind::WindowsDestructive);
         }
@@ -535,26 +585,94 @@ pub(super) fn check_windows_command(
     }
 }
 
-/// Inspect args for a PowerShell `-EncodedCommand` / `-ec` / `-enc` flag (inline after `:`/`=`
-/// or as the next argument). Returns `None` if no encoded flag is present, `Some(Some(decoded))`
-/// if present and validly decoded, or `Some(None)` if present with a missing/undecodable payload.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PsOption {
+    Encoded,
+    Command,
+    File,
+    Switch,
+    Value,
+    Unknown,
+}
+
+/// Classify one PowerShell host option and return any value attached with `:` or `=`.
+/// Returns `None` for a positional argument and for the `-`/`--` option terminators.
+fn ps_host_option(arg: &str) -> Option<(PsOption, Option<&str>)> {
+    let flag = arg.strip_prefix(shell::PARAM_PREFIX)?;
+    // The host ignores a second dash.
+    let flag = flag.strip_prefix(PS_DASH_PREFIX).unwrap_or(flag);
+    let (key, inline) = match flag.split_once([':', '=']) {
+        Some((k, v)) => (k, Some(v)),
+        None => (flag, None),
+    };
+    let key = key.to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    let any = |names: &[&str]| names.iter().any(|name| name.starts_with(&key));
+    let kind = if any(&["file"]) {
+        PsOption::File
+    } else if any(&["command", "commandwithargs"]) || key == "cwa" {
+        PsOption::Command
+    } else if key == "ec" || any(&["encodedcommand"]) {
+        PsOption::Encoded
+    } else if any(&[
+        "noprofile",
+        "nologo",
+        "noninteractive",
+        "noexit",
+        "sta",
+        "mta",
+        "interactive",
+        "login",
+    ]) {
+        PsOption::Switch
+    } else if key == "ep"
+        || any(&[
+            "executionpolicy",
+            "windowstyle",
+            "inputformat",
+            "outputformat",
+            "workingdirectory",
+            "version",
+            "configurationname",
+            "configurationfile",
+            "custompipename",
+            "settingsfile",
+            "psconsolefile",
+        ])
+    {
+        PsOption::Value
+    } else {
+        PsOption::Unknown
+    };
+    Some((kind, inline))
+}
+
+/// Find a PowerShell `-EncodedCommand` / `-ec` / `-enc` host option (inline after `:`/`=`
+/// or as the next argument). Host options end at `-Command`, `-File`, `--`, or a positional,
+/// and later flags belong to the command being run. Returns `None` if no encoded flag is
+/// present, `Some(Some(decoded))` if present and validly decoded, or `Some(None)` if present
+/// with a missing/undecodable payload.
 pub(super) fn find_encoded_ps_arg(args: &[String]) -> Option<Option<String>> {
-    for (i, a) in args.iter().enumerate() {
-        let Some(stripped) = a.strip_prefix(shell::PARAM_PREFIX) else {
-            continue;
-        };
-        let (key, inline) = match stripped.split_once([':', '=']) {
-            Some((k, v)) => (k, Some(v)),
-            None => (stripped, None),
-        };
-        let flag = key.to_ascii_lowercase();
-        if !flag.is_empty() && (flag == "ec" || "encodedcommand".starts_with(&flag)) {
-            let raw_val = match inline {
-                Some(v) if !v.is_empty() => Some(v),
-                Some(_) => None,
-                None => args.get(i + 1).map(String::as_str),
-            };
-            return Some(raw_val.and_then(ansi_c::decode_powershell_base64));
+    let mut i = 0;
+    while let Some((kind, inline)) = args.get(i).and_then(|a| ps_host_option(a)) {
+        i += 1;
+        match kind {
+            PsOption::Command | PsOption::File => return None,
+            PsOption::Encoded => {
+                let value = match inline {
+                    Some(v) => (!v.is_empty()).then_some(v),
+                    None => args.get(i).map(String::as_str),
+                };
+                return Some(value.and_then(ansi_c::decode_powershell_base64));
+            }
+            PsOption::Switch => {}
+            PsOption::Value => i += usize::from(inline.is_none()),
+            // The arity is unknown, so step over a possible value and keep looking.
+            PsOption::Unknown => {
+                i += usize::from(args.get(i).is_some_and(|a| ps_host_option(a).is_none()));
+            }
         }
     }
     None
@@ -594,55 +712,19 @@ pub(super) enum PsInvocation<'a> {
 pub(super) fn ps_invocation(mut rest: &[String]) -> super::Checked<PsInvocation<'_>> {
     use super::Failure::Invalid;
     while let Some((arg, tail)) = rest.split_first() {
-        let Some(flag) = arg.strip_prefix(shell::PARAM_PREFIX) else {
+        if !arg.starts_with(shell::PARAM_PREFIX) {
             return Ok(PsInvocation::Command(rest));
+        }
+        let (kind, inline) = ps_host_option(arg).ok_or(Invalid)?;
+        rest = match kind {
+            PsOption::File => return Ok(PsInvocation::File(tail)),
+            PsOption::Command => return Ok(PsInvocation::Command(tail)),
+            PsOption::Encoded => return Ok(PsInvocation::Encoded),
+            PsOption::Switch => tail,
+            PsOption::Value if inline.is_some() => tail,
+            PsOption::Value => tail.get(1..).ok_or(Invalid)?,
+            PsOption::Unknown => return Err(Invalid),
         };
-        let low = flag.to_ascii_lowercase();
-        let key = low.split([':', '=']).next().ok_or(Invalid)?;
-        if key.is_empty() {
-            return Err(Invalid);
-        }
-        if "file".starts_with(key) {
-            return Ok(PsInvocation::File(tail));
-        }
-        if "command".starts_with(key) || key == "cwa" || key == "commandwithargs" {
-            return Ok(PsInvocation::Command(tail));
-        }
-        if key == "ec" || "encodedcommand".starts_with(key) {
-            return Ok(PsInvocation::Encoded);
-        }
-        if [
-            "noprofile",
-            "nologo",
-            "noninteractive",
-            "noexit",
-            "sta",
-            "mta",
-        ]
-        .iter()
-        .any(|s| s.starts_with(key))
-        {
-            rest = tail;
-        } else if key == "ep"
-            || [
-                "executionpolicy",
-                "windowstyle",
-                "inputformat",
-                "outputformat",
-                "workingdirectory",
-                "version",
-            ]
-            .iter()
-            .any(|s| s.starts_with(key))
-        {
-            rest = if key.len() == low.len() {
-                tail.get(1..).ok_or(Invalid)?
-            } else {
-                tail
-            };
-        } else {
-            return Err(Invalid);
-        }
     }
     Err(Invalid)
 }

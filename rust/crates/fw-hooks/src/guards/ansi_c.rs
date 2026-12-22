@@ -5,8 +5,9 @@
 //! `approval/detection/ansi_c.py`.
 #![forbid(unsafe_code)]
 
-use super::deobfuscate::{bare_keyword_at, ScanBudget, SubstParenState, MAX_SUBSTITUTION_DEPTH};
-use super::Failure;
+use super::deobfuscate::{ScanBudget, MAX_SUBSTITUTION_DEPTH};
+use super::subst_state::{QuoteCtx, SubstParenState};
+use super::{heredoc, Failure};
 
 /// Whether `#` at `index` starts a shell comment (must begin a word and not follow an odd
 /// number of backslashes).
@@ -184,14 +185,6 @@ fn find_ansi_c_span_end(command: &str, quote_pos: usize) -> Option<usize> {
     None
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum QuoteCtx {
-    Unquoted,
-    Double,
-    SubstParen(SubstParenState),
-    SubstBacktick,
-}
-
 /// Rewrite shell-recognized ANSI-C `$'...'` spans into plain single-quoted decoded literals
 /// (and drop the `$` of `$"..."`). Non-executing and strictly budgeted.
 pub(super) fn expand_ansi_c_quotes(
@@ -201,9 +194,23 @@ pub(super) fn expand_ansi_c_quotes(
     if !command.contains('$') {
         return Ok(command.to_owned());
     }
+    let (out, balanced) = expand_spans(command, budget, true)?;
+    if balanced {
+        return Ok(out);
+    }
+    // An unmatched `${` is not an expansion. Read it as text.
+    Ok(expand_spans(command, budget, false)?.0)
+}
+
+fn expand_spans(
+    command: &str,
+    budget: &mut ScanBudget,
+    braces: bool,
+) -> Result<(String, bool), Failure> {
     let bytes = command.as_bytes();
     let mut out = String::with_capacity(command.len());
     let mut stack = vec![QuoteCtx::Unquoted];
+    let mut heredocs = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         budget.spend(1)?;
@@ -216,6 +223,12 @@ pub(super) fn expand_ansi_c_quotes(
             continue;
         }
         let b = bytes[i];
+        let ctx = *stack.last().unwrap();
+        if matches!(b, b'\\' | b'$' | b'"' | b'\'' | b'`') {
+            if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
+                st.note_word_at(command, i);
+            }
+        }
         if b == b'\\' && i + 1 < bytes.len() {
             let next = command[i + 1..].chars().next().unwrap();
             let end = i + 1 + next.len_utf8();
@@ -234,109 +247,119 @@ pub(super) fn expand_ansi_c_quotes(
             i = after_dollar + 1;
             continue;
         }
-        match *stack.last().unwrap() {
-            QuoteCtx::Double => {
-                if b == b'"' {
+        if b == b'$' && following == Some(b'(') {
+            // Top-level parentheses need no tracking, but nested quoting does.
+            stack.push(QuoteCtx::SubstParen(SubstParenState::new()));
+            out.push_str("$(");
+            i = after_dollar + 1;
+            continue;
+        }
+        let quoted = matches!(ctx, QuoteCtx::Double | QuoteCtx::Brace { quoted: true });
+        if braces && b == b'$' && following == Some(b'{') && stack.len() > 1 {
+            stack.push(QuoteCtx::Brace { quoted });
+            out.push_str("${");
+            i = after_dollar + 1;
+            continue;
+        }
+        if b == b'}' && matches!(ctx, QuoteCtx::Brace { .. }) {
+            stack.pop();
+            out.push('}');
+            i += 1;
+            continue;
+        }
+        if quoted {
+            if b == b'"' {
+                if ctx == QuoteCtx::Double {
                     stack.pop();
-                    out.push('"');
-                    i += 1;
-                } else if b == b'$' && following == Some(b'(') {
-                    stack.push(QuoteCtx::SubstParen(SubstParenState::new()));
-                    out.push_str("$(");
-                    i = after_dollar + 1;
-                } else if b == b'`' {
-                    stack.push(QuoteCtx::SubstBacktick);
-                    out.push('`');
-                    i += 1;
                 } else {
-                    let ch = command[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            }
-            _ => {
-                if b == b'$' && following == Some(b'\'') {
-                    if let Some(end) = find_ansi_c_span_end(command, after_dollar) {
-                        let decoded =
-                            decode_ansi_c_body(&command[after_dollar + 1..end - 1], budget)?;
-                        out.push('\'');
-                        for ch in decoded.chars() {
-                            if ch == '\'' {
-                                out.push_str("'\"'\"'");
-                            } else {
-                                out.push(ch);
-                            }
-                        }
-                        out.push('\'');
-                        i = end;
-                        continue;
-                    }
-                    // No closing delimiter exists. Never restart the scan inside this span.
-                    budget.spend(bytes.len() - i)?;
-                    out.push_str(&command[i..]);
-                    break;
-                }
-                if b == b'$' && following == Some(b'"') {
-                    i = after_dollar;
-                    continue;
-                }
-                if b == b'\'' {
-                    let end = command[i + 1..]
-                        .find('\'')
-                        .map_or(bytes.len(), |rel| i + rel + 2);
-                    out.push_str(&command[i..end]);
-                    i = end;
-                    continue;
-                }
-                if b == b'#' && is_shell_comment_start(command, i) {
-                    let end = command[i..].find('\n').map_or(bytes.len(), |rel| i + rel);
-                    out.push_str(&command[i..end]);
-                    i = end;
-                    continue;
-                }
-                if b == b'"' {
-                    if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
-                        st.cmd_pos = false;
-                    }
                     stack.push(QuoteCtx::Double);
-                } else if b == b'$' && following == Some(b'(') {
-                    stack.push(QuoteCtx::SubstParen(SubstParenState::new()));
-                    out.push_str("$(");
-                    i = after_dollar + 1;
-                    continue;
-                } else if b == b'`' && *stack.last().unwrap() == QuoteCtx::SubstBacktick {
-                    stack.pop();
-                } else if b == b'(' {
-                    if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
-                        st.paren_depth += 1;
-                        st.cmd_pos = true;
-                    }
-                } else if b == b')' {
-                    let pop = if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
-                        st.close_paren()
+                }
+            } else if b == b'`' {
+                stack.push(QuoteCtx::SubstBacktick);
+            } else if b == b'\'' && ctx != QuoteCtx::Double {
+                let end = quoted_brace_apostrophe(command, i)?;
+                out.push_str(&command[i..end]);
+                i = end;
+                continue;
+            }
+            let ch = command[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'$' && following == Some(b'\'') {
+            if let Some(end) = find_ansi_c_span_end(command, after_dollar) {
+                let decoded = decode_ansi_c_body(&command[after_dollar + 1..end - 1], budget)?;
+                out.push('\'');
+                for ch in decoded.chars() {
+                    if ch == '\'' {
+                        out.push_str("'\"'\"'");
                     } else {
-                        false
-                    };
-                    if pop {
-                        stack.pop();
-                    }
-                } else if matches!(b, b';' | b'|' | b'&' | b'\n' | b'\r' | b'{') {
-                    if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
-                        st.observe_sep(b);
-                    }
-                } else if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
-                    if let Some(word) = bare_keyword_at(command, i) {
-                        st.observe_word(word);
+                        out.push(ch);
                     }
                 }
-                let ch = command[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
+                out.push('\'');
+                i = end;
+                continue;
+            }
+            // No closing delimiter exists. Never restart the scan inside this span.
+            budget.spend(bytes.len() - i)?;
+            out.push_str(&command[i..]);
+            break;
+        }
+        if b == b'$' && following == Some(b'"') {
+            i = after_dollar;
+            continue;
+        }
+        if b == b'\'' {
+            let end = command[i + 1..]
+                .find('\'')
+                .map_or(bytes.len(), |rel| i + rel + 2);
+            out.push_str(&command[i..end]);
+            i = end;
+            continue;
+        }
+        if b == b'#' && !matches!(ctx, QuoteCtx::Brace { .. }) && is_shell_comment_start(command, i)
+        {
+            let end = command[i..].find('\n').map_or(bytes.len(), |rel| i + rel);
+            out.push_str(&command[i..end]);
+            i = end;
+            continue;
+        }
+        if let Some(end) = heredoc::skip_nested(command, i, &stack, &mut heredocs, budget)? {
+            out.push_str(&command[i..end]);
+            i = end;
+            continue;
+        }
+        if b == b'"' {
+            stack.push(QuoteCtx::Double);
+        } else if b == b'`' && ctx == QuoteCtx::SubstBacktick {
+            stack.pop();
+        } else if b == b'`' && stack.len() > 1 {
+            stack.push(QuoteCtx::SubstBacktick);
+        } else if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
+            if st.observe(command, i) {
+                stack.pop();
             }
         }
+        let ch = command[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     budget.spend_expansion(out.len())?;
-    Ok(out)
+    let balanced = !stack.iter().any(|c| matches!(c, QuoteCtx::Brace { .. }));
+    Ok((out, balanced))
+}
+
+/// Shells disagree on whether `'` quotes inside `"${x:-'...'}"`. Return the end of a span
+/// that reads the same either way, and request review for any other.
+pub(super) fn quoted_brace_apostrophe(command: &str, i: usize) -> Result<usize, Failure> {
+    let rest = &command[i + 1..];
+    let close = rest.find('\'').ok_or(Failure::ParserBudgetExceeded)?;
+    if rest[..close].contains(['}', '"', '$', '`', '\\', '\n']) {
+        return Err(Failure::ParserBudgetExceeded);
+    }
+    Ok(i + close + 2)
 }
 
 /// Decode a PowerShell `-EncodedCommand` Base64 UTF-16LE payload, ignoring embedded ASCII whitespace.

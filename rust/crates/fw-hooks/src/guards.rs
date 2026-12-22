@@ -31,15 +31,20 @@ mod command_context;
 mod command_policy;
 #[cfg(test)]
 mod command_regressions;
+#[cfg(test)]
+mod command_regressions_r2;
 mod commands;
 mod deobfuscate;
 mod desktop;
+mod fetch_download;
 mod fetch_exec;
+mod fetch_subst;
 mod hardline;
 mod heredoc;
 pub use desktop::valid_matcher;
 mod protected_branches;
 mod shell;
+mod subst_state;
 mod unicode;
 mod windows_hardline;
 pub type Checked<T> = Result<T, Failure>;

@@ -197,6 +197,8 @@ COMMAND_GUARD_WIRING = (
     ("rust/crates/fw-hooks/src/guards/shell.rs", "hardline::inspect_hardline("),
     ("rust/crates/fw-hooks/src/guards/hardline.rs", "windows_hardline::whatif_preview_is_real("),
     ("rust/crates/fw-hooks/src/guards/hardline.rs", "fetch_exec::detect_fetch_exec("),
+    ("rust/crates/fw-hooks/src/guards/hardline.rs", "fetch_subst::runs_fetched_substitution("),
+    ("rust/crates/fw-hooks/src/guards/hardline.rs", "heredoc::hidden_commands("),
     ("rust/crates/fw-daemon/src/web_host_routes/guard_preview.rs", "guards::preview_builtin_command"),
 )
 
@@ -211,6 +213,7 @@ def command_guards(wiring_status):
         "See [hardline](../rust/crates/fw-hooks/src/guards/hardline.rs), "
         "[windows_hardline](../rust/crates/fw-hooks/src/guards/windows_hardline.rs), "
         "[fetch_exec](../rust/crates/fw-hooks/src/guards/fetch_exec.rs), "
+        "[fetch_subst](../rust/crates/fw-hooks/src/guards/fetch_subst.rs), "
         "[guard_preview](../rust/crates/fw-daemon/src/web_host_routes/guard_preview.rs). "
         "Checks cover fail-closed parser budget overflow, ANSI-C and quote/escape/`$IFS` "
         "deobfuscation, conservative inert heredoc masking, invisible/variation-selector/bidi "

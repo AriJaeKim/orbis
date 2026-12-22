@@ -349,17 +349,74 @@ fn protected(path: &str, local: Location) -> bool {
         || (glob && name.starts_with("grant"))
 }
 
+/// Files a download command writes. Arguments are already lowercase.
+fn download_outputs<'a>(exe: &str, args: &'a [String]) -> Vec<&'a str> {
+    if matches!(exe, "certutil" | "bitsadmin" | "start-bitstransfer") {
+        return args.iter().map(String::as_str).collect();
+    }
+    let mut out = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let Some(flag) = arg.strip_prefix(PARAM_PREFIX) else {
+            continue;
+        };
+        if let Some(long) = flag.strip_prefix('-') {
+            let (name, value) = long
+                .split_once('=')
+                .map_or((long, None), |(n, v)| (n, Some(v)));
+            if matches!(
+                name,
+                "output"
+                    | "output-document"
+                    | "output-dir"
+                    | "output-file"
+                    | "directory-prefix"
+                    | "out"
+                    | "dir"
+            ) {
+                out.extend(value.or_else(|| it.next().map(String::as_str)));
+            }
+            continue;
+        }
+        let (name, value) = flag
+            .split_once(':')
+            .map_or((flag, None), |(n, v)| (n, Some(v)));
+        if name.len() >= 4 && "outfile".starts_with(name) {
+            out.extend(value.or_else(|| it.next().map(String::as_str)));
+            continue;
+        }
+        // `-o` may follow bundled switches and carry its value (`-fsslofile`).
+        let takes_path: &[char] = if exe == "wget" {
+            &['o', 'p', 'a']
+        } else {
+            &['o']
+        };
+        let switches = "fsslkgijnvaq0123456#rpbchx";
+        if let Some(at) = flag.find(takes_path) {
+            if flag[..at].chars().all(|c| switches.contains(c)) {
+                match &flag[at + 1..] {
+                    "" => out.extend(it.next().map(String::as_str)),
+                    attached => out.push(attached),
+                }
+            }
+        }
+    }
+    out
+}
+
 fn self_repo_guard(exe: &str, args: &[String], local: Location) -> bool {
-    if matches!(exe, "stop-process" | "taskkill" | "pkill" | "killall") {
+    if exe == "pkill" {
+        return args
+            .iter()
+            .any(|a| super::command_policy::process_pattern(a));
+    }
+    if matches!(exe, "stop-process" | "taskkill" | "killall") {
         return args.iter().any(|a| super::command_policy::process_name(a));
     }
-    if matches!(exe, "curl" | "wget" | "iwr" | "invoke-webrequest") {
-        return args.windows(2).any(|a| {
-            matches!(
-                a[0].as_str(),
-                "-o" | "-outfile" | "--output" | "--output-document"
-            ) && protected(&a[1], local)
-        });
+    if super::fetch_exec::is_fetch_command(exe) {
+        return download_outputs(exe, args)
+            .iter()
+            .any(|p| protected(p, local));
     }
     if matches!(exe, "python" | "python3" | "py" | "[io.file]::writealltext") {
         return args.iter().any(|a| {
@@ -416,7 +473,13 @@ fn self_repo_guard(exe: &str, args: &[String], local: Location) -> bool {
                     || a.strip_prefix('-')
                         .is_some_and(|flags| !flags.starts_with('-') && flags.contains('i'))
             }));
-    write && args.iter().any(|p| protected(p, local))
+    write
+        && args.iter().any(|p| {
+            protected(p, local)
+                || (p.contains(',')
+                    && super::windows_hardline::ps_array_items(p)
+                        .any(|item| protected(item, local)))
+        })
 }
 
 fn budget_or_hardline(text: &str) -> Finding {
@@ -492,6 +555,16 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
             }
             Err(Failure::ParserBudgetExceeded) => return Some(budget_or_hardline(text)),
             Err(_) => {}
+        }
+        if !powershell {
+            match heredoc::hidden_commands(&body, &mut sub_budget) {
+                Ok(hidden) => pending.extend(
+                    hidden
+                        .into_iter()
+                        .map(|v| (v, depth + 1, local, powershell, true)),
+                ),
+                Err(_) => return Some(budget_or_hardline(text)),
+            }
         }
         let commands = match lex(&body, &mut budget, &mut review, true, powershell) {
             Ok(commands) => commands,
@@ -587,8 +660,8 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                     {
                         review = Some(Finding::Windows);
                     }
-                    "runuser" if super::protected_branches::is_runuser_carrier(args) => {
-                        match shell_command("runuser", args) {
+                    e if super::protected_branches::is_command_carrier(e, args) => {
+                        match shell_command(e, args) {
                             Ok(inner) if !inner.is_empty() => {
                                 pending.push((inner, depth + 1, local, false, detection_only));
                             }
@@ -599,8 +672,8 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                         }
                     }
                     "pwsh" | "powershell" | "sh" | "trap" | "watch" | "tmux" | "script"
-                    | "fish" | "ash" | "csh" | "tcsh" | "bash" | "dash" | "zsh" | "eval"
-                    | "su" | "start-process" | "saps" => {
+                    | "fish" | "ash" | "csh" | "tcsh" | "bash" | "dash" | "zsh" | "eval" | "su"
+                    | "start-process" | "saps" | "send-keys" => {
                         if matches!(exe, "pwsh" | "powershell")
                             && super::windows_hardline::find_encoded_ps_arg(args).is_some()
                         {
@@ -631,8 +704,7 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                             Ok(rest) => parts = rest,
                             Err(_) => {
                                 review.get_or_insert(Finding::Syntax);
-                                parts =
-                                    super::protected_branches::fallback_wrapper_tail(exe, args);
+                                parts = super::protected_branches::fallback_wrapper_tail(exe, args);
                             }
                         }
                         continue;

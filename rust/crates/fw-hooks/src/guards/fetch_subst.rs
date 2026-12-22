@@ -1,0 +1,327 @@
+//! Remote code reached through process or command substitution
+//! (`sh <(curl ...)`, `eval "$(curl ...)"`, `iex (irm ...)`).
+//!
+//! Portions derived from NousResearch/hermes-agent
+//! (https://github.com/NousResearch/hermes-agent) under the MIT License:
+//! `approval/detection/fetch_exec.py` and `approval/detection/patterns.py`.
+#![forbid(unsafe_code)]
+
+use super::subst_state::SubstParenState;
+use super::{fetch_exec, hardline, protected_branches, shell, windows_hardline as win, Failure};
+use regex::Regex;
+use std::sync::OnceLock;
+
+/// Statement text read while checking which command receives each fetched substitution.
+const MAX_STATEMENT_BYTES: usize = 2 << 20;
+const MAX_DEPTH: usize = 8;
+/// Stands for the substitution in the text before it. Not a shell word character.
+const MARK: char = '\u{1}';
+
+/// Adjacent forms, matched on a variant whose quoted prose is blanked.
+pub(super) fn adjacent_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?is)",
+            // sh/bash/zsh/dash/ksh/interpreters/source/. [<] <(curl|wget ...)
+            r#"(?:^|[\s;&|(])(?:(?:[\w./\\-]*[/\\])?(?:bash|sh|zsh|ksh|dash|ash|fish|csh|tcsh|python[0-9.]*|node|py|bun|deno|perl|ruby|php|pwsh|powershell)|source|\.)\s+"#,
+            r#"(?:-[\w-]*\s+)*(?:(?:<\s*)?<\s*\(|(?:<<<\s*)?["']?(?:\$\(|`))\s*"#,
+            r#"(?:(?:command|sudo|env|nohup|nice|timeout|time|doas|exec|setsid|stdbuf|busybox|toybox|wsl(?:\.exe)?)"#,
+            r#"\s+(?:-[\w=-]+\s+|[a-z_]\w*=\S*\s+)*)*(?:[\w./\\-]*[/\\])?(?:curl|wget|aria2c)\b"#,
+            // eval/source/. "$(curl|wget ...)" or backtick (including wrappers & paths)
+            r"|(?:^|[\s;&|(])(?:eval|source|\.)\s+",
+            r#"["']?(?:\$\(\s*|`\s*)(?:(?:command|sudo|env|nohup|nice|timeout|time|doas|exec|setsid|stdbuf|busybox|toybox|wsl(?:\.exe)?)"#,
+            r#"\s+(?:-[\w=-]+\s+|[a-z_]\w*=\S*\s+)*)*(?:[\w./\\-]*[/\\])?(?:curl|wget|aria2c)\b"#,
+            // PowerShell: iex/Invoke-Expression (irm|iwr|Invoke-WebRequest|Invoke-RestMethod|New-Object ...WebClient)
+            r"|\b(?:iex|invoke-expression)\b(?:\s+-(?:c|command)\b)?\s*[$\(\s]*(?:(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b|(?:new-object\s+|\[)(?:system\.)?net\.webclient\b)",
+            r"|\bwebclient\b[^;\n|]*\.downloadstring\s*\([^;\n|]*\|\s*(?:iex|invoke-expression)\b",
+            // PowerShell: [scriptblock]::Create((irm|iwr|New-Object Net.WebClient ...))
+            r"|\[scriptblock\]::create\s*\([\s(]*(?:(?:iwr|irm|invoke-webrequest|invoke-restmethod)\b|(?:new-object\s+|\[)(?:system\.)?net\.webclient\b)"
+        ))
+        .unwrap()
+    })
+}
+
+struct Substitution {
+    /// Start of the simple command that contains it.
+    statement: usize,
+    open: usize,
+    body: std::ops::Range<usize>,
+    process: bool,
+}
+
+fn skip_single_quote(bytes: &[u8], i: usize) -> usize {
+    bytes[i + 1..]
+        .iter()
+        .position(|&b| b == b'\'')
+        .map_or(bytes.len(), |rel| i + rel + 2)
+}
+
+/// End of the substitution body that starts at `start`: the offset of its closing `)`.
+fn body_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut frames = vec![(SubstParenState::new(), false)];
+    let mut i = start;
+    while i < bytes.len() {
+        let (state, double) = frames.last_mut().unwrap();
+        let b = bytes[i];
+        if matches!(b, b'\\' | b'\'' | b'"') && !*double {
+            state.note_word_at(text, i);
+        }
+        if b == b'\\' {
+            i += 2;
+        } else if b == b'"' {
+            *double = !*double;
+            i += 1;
+        } else if b == b'\'' && !*double {
+            i = skip_single_quote(bytes, i);
+        } else if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
+            if !*double {
+                state.note_word_at(text, i);
+            }
+            frames.push((SubstParenState::new(), false));
+            i += 2;
+        } else {
+            if !*double && state.observe(text, i) {
+                frames.pop();
+                if frames.is_empty() {
+                    return i;
+                }
+            }
+            i += 1;
+        }
+    }
+    bytes.len()
+}
+
+fn outer_substitutions(text: &str) -> Vec<Substitution> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let (mut i, mut statement, mut double) = (0, 0, false);
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        let process = b == b'<' && next == Some(b'(') && !double;
+        if b == b'\\' {
+            i += 2;
+        } else if b == b'\'' && !double {
+            i = skip_single_quote(bytes, i);
+        } else if (b == b'$' && next == Some(b'(')) || process {
+            let end = body_end(text, i + 2);
+            out.push(Substitution {
+                statement,
+                open: i,
+                body: i + 2..end,
+                process,
+            });
+            i = end + 1;
+        } else if b == b'`' {
+            let mut end = i + 1;
+            while end < bytes.len() && bytes[end] != b'`' {
+                end += if bytes[end] == b'\\' { 2 } else { 1 };
+            }
+            let end = end.min(bytes.len());
+            out.push(Substitution {
+                statement,
+                open: i,
+                body: i + 1..end,
+                process,
+            });
+            i = end + 1;
+        } else {
+            if b == b'"' {
+                double = !double;
+            } else if !double {
+                let redirect = i > 0 && matches!(bytes[i - 1], b'<' | b'>');
+                let assignment = i > 0 && bytes[i - 1] == b'=';
+                if matches!(b, b';' | b'|' | b'\n' | b')')
+                    || (b == b'&' && !redirect && next != Some(b'>'))
+                    || (matches!(b, b'(' | b'{') && !assignment)
+                {
+                    statement = i + 1;
+                }
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Whether text that follows `code` would be read as the start of a command.
+fn at_command_start(code: &str) -> bool {
+    let tail = code
+        .rsplit([';', '|', '&', '\n', '(', '{'])
+        .next()
+        .unwrap_or("");
+    tail.split_whitespace().all(|w| {
+        w.starts_with('-')
+            || hardline::is_env_assignment(w)
+            || hardline::is_wrapper(&win::normalize_exe(w))
+            || matches!(
+                w,
+                "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "eval"
+            )
+    })
+}
+
+/// Decide whether a command runs the output of the substitution marked in its last word.
+fn runs_output(head: &str, process: bool) -> bool {
+    let Ok(commands) = shell::split_lenient(&format!("{head}{MARK}"), false) else {
+        return false;
+    };
+    let Some((program, args)) = commands.last().and_then(|w| hardline::peel_wrappers(w)) else {
+        return false;
+    };
+    if program == MARK.to_string() {
+        return !process;
+    }
+    let exe = win::normalize_exe(program);
+    let Some((last, before)) = args.split_last() else {
+        return false;
+    };
+    let Some(prefix) = last.strip_suffix(MARK) else {
+        return false;
+    };
+    if matches!(exe.as_str(), "eval" | "iex" | "invoke-expression") {
+        let code = [before.join(" "), prefix.to_owned()].join(" ");
+        return at_command_start(&code);
+    }
+    if matches!(exe.as_str(), "source" | ".") {
+        return prefix.trim_start_matches('<').is_empty() && before.iter().all(|a| a == "<");
+    }
+    if matches!(exe.as_str(), "pwsh" | "powershell") {
+        return match win::ps_invocation(args) {
+            Ok(win::PsInvocation::Command(body)) => {
+                at_command_start(body.join(" ").split(MARK).next().unwrap_or(""))
+            }
+            Ok(win::PsInvocation::File(files)) => files.first().is_some_and(|f| f == last),
+            _ => false,
+        };
+    }
+    let shell_sink = fetch_exec::is_shell_sink(&exe);
+    if !shell_sink && !fetch_exec::is_interpreter_sink(&exe) {
+        return false;
+    }
+    let mut before: Vec<&str> = before.iter().map(String::as_str).collect();
+    // `<<<"code` and `< <(...)` feed standard input.
+    let glued_redirect = prefix.trim_start_matches('0').trim_start_matches('<');
+    let mut stdin = glued_redirect.len() != prefix.len() && prefix.contains('<');
+    if before
+        .last()
+        .is_some_and(|w| matches!(*w, "<" | "<<<" | "0<" | "0<<<"))
+    {
+        before.pop();
+        stdin = true;
+    }
+    if stdin {
+        return fetch_exec::runs_stdin(&exe, &before)
+            && (process || at_command_start(glued_redirect));
+    }
+    if shell_sink {
+        if before
+            .last()
+            .is_some_and(|w| matches!(*w, "--rcfile" | "--init-file"))
+        {
+            return true;
+        }
+        if let Some(code) = code_flag_operand(&before) {
+            return code && at_command_start(prefix);
+        }
+    } else if before.last().is_some_and(|w| {
+        w.starts_with('-')
+            && fetch_exec::interpreter_flag(&exe, w) == fetch_exec::InterpreterFlag::OwnCode
+    }) {
+        return prefix.trim().is_empty();
+    }
+    prefix.trim().is_empty() && fetch_exec::runs_stdin(&exe, &before)
+}
+
+/// `Some(true)` when the next operand is the `-c` body, `Some(false)` when it follows one.
+fn code_flag_operand(before: &[&str]) -> Option<bool> {
+    let mut it = before.iter();
+    while let Some(word) = it.next() {
+        if matches!(*word, "--rcfile" | "--init-file") {
+            it.next();
+        } else if let Some(flags) = word.strip_prefix('-').filter(|f| !f.starts_with('-')) {
+            if flags.contains('c') {
+                return Some(it.all(|w| w.starts_with(['-', '+'])));
+            }
+            if flags.ends_with(['o', 'O']) {
+                it.next();
+            }
+        } else if word.starts_with('+') {
+            if word.ends_with(['o', 'O']) {
+                it.next();
+            }
+        } else if !word.starts_with("--") {
+            return None;
+        }
+    }
+    None
+}
+
+/// Whether any stage of a substitution body fetches remote content.
+fn fetches(body: &str, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return true;
+    }
+    if let Ok(commands) = shell::split_lenient(body, false) {
+        for words in &commands {
+            let Some((program, args)) = hardline::peel_wrappers(words) else {
+                continue;
+            };
+            let exe = win::normalize_exe(program);
+            if fetch_exec::is_fetch_command(&exe) {
+                return true;
+            }
+            let inner = if exe == "env" {
+                hardline::extract_env_split_payload(args)
+            } else if exe == "eval" || fetch_exec::is_shell_sink(&exe) {
+                protected_branches::shell_command(&exe, args).ok()
+            } else {
+                None
+            };
+            if inner.is_some_and(|code| !code.is_empty() && fetches(&code, depth + 1)) {
+                return true;
+            }
+        }
+    }
+    outer_substitutions(body)
+        .iter()
+        .any(|s| fetches(&body[s.body.clone()], depth + 1))
+}
+
+pub(super) fn runs_fetched_substitution(text: &str) -> Result<bool, Failure> {
+    let mut remaining = MAX_STATEMENT_BYTES;
+    scan(text, 0, &mut remaining)
+}
+
+fn scan(text: &str, depth: usize, remaining: &mut usize) -> Result<bool, Failure> {
+    if !text.contains("$(") && !text.contains("<(") && !text.contains('`') {
+        return Ok(false);
+    }
+    for s in outer_substitutions(text) {
+        let body = &text[s.body.clone()];
+        let fetched = fetches(body, if depth > MAX_DEPTH { depth } else { 0 });
+        if depth > MAX_DEPTH {
+            if fetched {
+                return Ok(true);
+            }
+            continue;
+        }
+        if fetched {
+            // Each check reads its statement from the start, so bound the total.
+            let statement = &text[s.statement..s.open];
+            *remaining = remaining
+                .checked_sub(statement.len())
+                .ok_or(Failure::ParserBudgetExceeded)?;
+            if runs_output(statement, s.process) {
+                return Ok(true);
+            }
+        }
+        if scan(body, depth + 1, remaining)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}

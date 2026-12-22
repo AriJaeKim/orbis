@@ -7,8 +7,8 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    ansi_c, command_context as context, deobfuscate, fetch_exec, heredoc, protected_branches,
-    windows_hardline, Failure,
+    ansi_c, command_context as context, deobfuscate, fetch_exec, fetch_subst, heredoc,
+    protected_branches, windows_hardline, Failure,
 };
 use regex::Regex;
 use std::sync::OnceLock;
@@ -45,6 +45,10 @@ const SHELL_CARRIERS: &[&str] = &[
     "script",
     "watch",
     "tmux",
+    "send",
+    "send-keys",
+    "flock",
+    "start",
     "fish",
     "ash",
     "csh",
@@ -141,15 +145,19 @@ pub(super) fn peel_wrappers(mut parts: &[String]) -> Option<(&str, &[String])> {
         if !is_wrapper(&exe) {
             return Some((program.as_str(), rest));
         }
-        if exe == "env"
-            && rest.iter().take_while(|a| a.starts_with('-')).any(|f| {
-                (!f.starts_with("--") && f.contains('S')) || f.starts_with("--split-string")
-            })
+        if (exe == "env" && extract_env_split_payload(rest).is_some())
+            || protected_branches::is_command_carrier(&exe, rest)
         {
             return Some((program.as_str(), rest));
         }
-        if exe == "runuser" && protected_branches::is_runuser_carrier(rest) {
-            return Some((program.as_str(), rest));
+        if exe == "start" {
+            // cmd's `start "title" /switches program` puts both before the program.
+            let skip = rest
+                .iter()
+                .position(|a| !a.is_empty() && !(a.starts_with('/') && !a[1..].contains('/')))
+                .unwrap_or(rest.len());
+            parts = &rest[skip..];
+            continue;
         }
         let next = match protected_branches::wrapper_args(&exe, rest) {
             Ok(next) => next,
@@ -165,7 +173,53 @@ pub(super) fn peel_wrappers(mut parts: &[String]) -> Option<(&str, &[String])> {
     None
 }
 
-fn check_simple_command(program: &str, args: &[String], whatif_ok: bool) -> Option<HardlineKind> {
+/// Marks a substitution whose output may name a protected path. Not a shell character.
+const RISKY: char = '\u{1}';
+
+/// Replace each command substitution with `$`, marking those whose text names a protected
+/// path. `rm -rf "$(mktemp -d)"` is reviewed, while `rm -rf $(echo /)` is destructive.
+fn collapse_substitutions(text: &str, ps: bool) -> String {
+    static PARENS: OnceLock<Regex> = OnceLock::new();
+    static ALL: OnceLock<Regex> = OnceLock::new();
+    let re = if ps {
+        PARENS.get_or_init(|| Regex::new(r"\$\(([^()]*)\)").unwrap())
+    } else {
+        ALL.get_or_init(|| Regex::new(r"\$\(([^()`]*)\)|`([^`]*)`").unwrap())
+    };
+    let mut current = text.to_owned();
+    // Innermost first. The caller has already bounded substitution depth.
+    for _ in 0..=deobfuscate::MAX_SUBSTITUTION_DEPTH {
+        let next = re.replace_all(&current, |cap: &regex::Captures<'_>| {
+            let body = cap.get(1).or_else(|| cap.get(2)).map_or("", |m| m.as_str());
+            if names_protected_path(body) {
+                format!("${RISKY}")
+            } else {
+                "$".to_owned()
+            }
+        });
+        if next == current {
+            break;
+        }
+        current = next.into_owned();
+    }
+    // Anything left could not be resolved.
+    current.replace("$(", &format!("${RISKY}("))
+}
+
+fn names_protected_path(body: &str) -> bool {
+    body.contains(RISKY)
+        || (body.contains('\\') && (body.contains("echo") || body.contains("printf")))
+        || body
+            .split(|c: char| c.is_whitespace() || "'\";|&<>{},=".contains(c))
+            .any(|word| !word.is_empty() && context::protected_path(word))
+}
+
+fn check_simple_command(
+    program: &str,
+    args: &[String],
+    whatif_ok: bool,
+    ps: bool,
+) -> Option<HardlineKind> {
     let exe = windows_hardline::normalize_exe(program);
     if context::destructive(&exe, args) {
         return Some(HardlineKind::Destructive);
@@ -202,9 +256,9 @@ fn check_simple_command(program: &str, args: &[String], whatif_ok: bool) -> Opti
                 let low = a.to_ascii_lowercase();
                 let posix_rec = !low.starts_with("--")
                     && low[1..].contains('r')
-                    && low[1..]
-                        .bytes()
-                        .all(|b| matches!(b, b'r' | b'f' | b'i' | b'd' | b'v' | b'p' | b'w' | b'x'));
+                    && low[1..].bytes().all(|b| {
+                        matches!(b, b'r' | b'f' | b'i' | b'd' | b'v' | b'p' | b'w' | b'x')
+                    });
                 if (low.starts_with("--r") && "--recursive".starts_with(&low))
                     || posix_rec
                     || windows_hardline::is_ps_recurse_flag(&low)
@@ -235,12 +289,18 @@ fn check_simple_command(program: &str, args: &[String], whatif_ok: bool) -> Opti
         }
         if has_rec {
             let narrowed = windows_hardline::has_narrowing_ps_include(args);
+            if ps {
+                operands = operands
+                    .into_iter()
+                    .flat_map(windows_hardline::ps_array_items)
+                    .collect();
+            }
             for op in &operands {
                 if (context::protected_path(op)
                     && !(windows_hardline::is_drive_root(op) && narrowed))
-                    || op == &"$"
-                    || op.contains("$(")
-                    || op.contains('`')
+                    || op.contains(RISKY)
+                    // Climbing out of a substituted directory can reach the root.
+                    || (op.starts_with("$/") && op.ends_with("/.."))
                 {
                     return Some(HardlineKind::Destructive);
                 }
@@ -300,23 +360,49 @@ fn positionless_hardline_re() -> &'static Regex {
     })
 }
 
-fn extract_env_split_payload(args: &[String]) -> Option<String> {
-    for (i, arg) in args.iter().enumerate() {
-        if let Some(rest) = arg.strip_prefix("--split-string=") {
-            return Some(rest.to_owned());
-        }
-        if arg.starts_with('-') && !arg.starts_with("--") {
-            if let Some((_, body)) = arg.split_once('S') {
-                return if body.is_empty() {
-                    args.get(i + 1).cloned()
-                } else {
-                    Some(body.to_owned())
-                };
+/// The command string of `env -S`. Option parsing stops at the first operand, and a value
+/// option such as `-uSHELL` or `-C/Shared` owns the rest of its cluster.
+pub(super) fn extract_env_split_payload(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        i += 1;
+        let split = if let Some(long) = arg.strip_prefix("--") {
+            let (name, value) = long
+                .split_once('=')
+                .map_or((long, None), |(n, v)| (n, Some(v)));
+            if name.is_empty() {
+                return None;
             }
+            if !"split-string".starts_with(name) {
+                if value.is_none() && matches!(name, "unset" | "chdir" | "argv0") {
+                    i += 1;
+                }
+                continue;
+            }
+            value.unwrap_or("")
+        } else if arg == "-" {
+            continue;
+        } else if arg.starts_with('-') {
+            match context::short_value(arg, "SuCa") {
+                Some(('S', attached)) => attached,
+                Some((_, attached)) => {
+                    i += usize::from(attached.is_empty());
+                    continue;
+                }
+                None => continue,
+            }
+        } else {
+            return None;
+        };
+        // Later arguments are appended to the split command.
+        let mut payload = split.to_owned();
+        for word in &args[i..] {
+            if !payload.is_empty() {
+                payload.push(' ');
+            }
+            payload.push_str(word);
         }
-        if arg == "--split-string" {
-            return args.get(i + 1).cloned();
-        }
+        return (!payload.is_empty()).then_some(payload);
     }
     None
 }
@@ -354,15 +440,33 @@ pub(super) fn inspect_hardline(
         && windows_hardline::whatif_preview_is_real(raw_command);
 
     let mut queue = vec![(raw_command.to_owned(), 0usize, powershell, whatif_ok)];
+    if raw_command.contains('\x1b') {
+        // The shell parses the bytes of an escape sequence that a terminal would hide.
+        queue.push((raw_command.replace('\x1b', ""), 0, powershell, whatif_ok));
+    }
+    let mut inspected = std::collections::HashMap::new();
     while let Some((current, depth, is_ps, stmt_whatif_ok)) = queue.pop() {
         if depth > 4 {
             return Err(Failure::ParserBudgetExceeded);
         }
+        // Repeated bodies add nothing unless they are seen again at a shallower depth.
+        let seen = inspected
+            .entry((current.clone(), is_ps, stmt_whatif_ok))
+            .or_insert(usize::MAX);
+        if *seen <= depth {
+            continue;
+        }
+        *seen = depth;
         let mixed_preview = !stmt_whatif_ok && current.to_ascii_lowercase().contains("-whatif");
         let heredoc_masked = heredoc::mask_inert_heredoc_bodies(&current)?;
         let (bodies, _) = super::command_policy::stdin_commands(&heredoc_masked);
         for literal in bodies {
             queue.push((literal, depth + 1, is_ps, false));
+        }
+        if !is_ps {
+            for hidden in heredoc::hidden_commands(&heredoc_masked, &mut budget)? {
+                queue.push((hidden, depth + 1, is_ps, false));
+            }
         }
         let expanded = ansi_c::expand_ansi_c_quotes(&heredoc_masked, &mut budget)?;
         let newline_masked = deobfuscate::mask_quoted_newlines(&expanded, &mut budget)?;
@@ -373,7 +477,11 @@ pub(super) fn inspect_hardline(
         if positionless_hardline_re().is_match(&original) || context::fork_loop(&original) {
             return Ok(Some(HardlineKind::Destructive));
         }
-        if fetch_exec::detect_fetch_exec(&original) || fetch_exec::has_fetch_chain(&expanded) {
+        if fetch_exec::detect_fetch_exec(&original)
+            || fetch_exec::has_fetch_chain(&expanded)
+            || fetch_subst::runs_fetched_substitution(&expanded)?
+            || fetch_subst::runs_fetched_substitution(&unquoted)?
+        {
             return Ok(Some(HardlineKind::FetchExec));
         }
         let fetch_surface =
@@ -392,14 +500,13 @@ pub(super) fn inspect_hardline(
 
         let mut seen_variants = Vec::new();
         // Inspect the outer invocation as well as each command substitution.
-        static SUBST: OnceLock<Regex> = OnceLock::new();
-        if expanded.contains("$(") {
-            seen_variants.push(
-                SUBST
-                    .get_or_init(|| Regex::new(r"\$\([^()]*\)").unwrap())
-                    .replace_all(&expanded, regex::NoExpand("$"))
-                    .into_owned(),
-            );
+        for text in [&expanded, &normalized, &unquoted] {
+            if text.contains("$(") || (!is_ps && text.contains('`')) {
+                let collapsed = collapse_substitutions(text, is_ps);
+                if !seen_variants.contains(&collapsed) {
+                    seen_variants.push(collapsed);
+                }
+            }
         }
         let mut payloads = std::collections::HashSet::new();
         let windows = context::windows_variant(&expanded);
@@ -423,6 +530,7 @@ pub(super) fn inspect_hardline(
         }
         for variant in &seen_variants {
             let mut dir = cwd.map(str::to_owned);
+            let mut previous_dir = None;
             let mut vars = std::collections::HashMap::new();
             let mut scriptblock = false;
             let mut directory_delete = false;
@@ -453,19 +561,18 @@ pub(super) fn inspect_hardline(
                     if let Some((k, v)) = words[0].split_once('=') {
                         let name = k.trim_start_matches('$');
                         if !name.is_empty()
-                            && name
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                         {
-                            vars.insert(k.to_ascii_lowercase(), v.trim_matches(['\'', '"']).to_owned());
+                            vars.insert(
+                                k.to_ascii_lowercase(),
+                                v.trim_matches(['\'', '"']).to_owned(),
+                            );
                         }
                     }
                 } else if words.len() == 3 && words[1] == "=" && words[0].starts_with('$') {
                     let name = words[0].trim_start_matches('$');
                     if !name.is_empty()
-                        && name
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                     {
                         vars.insert(
                             words[0].to_ascii_lowercase(),
@@ -488,8 +595,13 @@ pub(super) fn inspect_hardline(
                 };
                 let exe = windows_hardline::normalize_exe(program);
                 if matches!(exe.as_str(), "cd" | "pushd" | "set-location") {
-                    let target = args.iter().rfind(|a| !a.starts_with('-'));
-                    dir = Some(target.cloned().unwrap_or_else(|| "~".to_owned()));
+                    if args.iter().any(|a| a == "-") {
+                        std::mem::swap(&mut dir, &mut previous_dir);
+                    } else {
+                        let target = args.iter().rfind(|a| !a.starts_with('-'));
+                        let target = target.cloned().unwrap_or_else(|| "~".to_owned());
+                        previous_dir = dir.replace(target);
+                    }
                 }
                 let local = words
                     .iter()
@@ -498,7 +610,7 @@ pub(super) fn inspect_hardline(
                 let scoped = context::scope_args(&exe, args, local);
                 let preview =
                     stmt_whatif_ok && args.iter().any(|a| a.eq_ignore_ascii_case("-whatif"));
-                if let Some(kind) = check_simple_command(program, &scoped, preview) {
+                if let Some(kind) = check_simple_command(program, &scoped, preview, is_ps) {
                     return Ok(Some(kind));
                 }
                 let Ok(embedded) = context::embedded(&exe, args) else {
@@ -575,7 +687,7 @@ pub(super) fn fallback_inspect(raw_command: &str) -> Option<HardlineKind> {
         if let Ok(commands) = tokenize_for_hardline(trimmed, false) {
             for words in commands {
                 if let Some((program, args)) = peel_wrappers(&words) {
-                    if let Some(kind) = check_simple_command(program, args, false) {
+                    if let Some(kind) = check_simple_command(program, args, false, false) {
                         return Some(kind);
                     }
                 }

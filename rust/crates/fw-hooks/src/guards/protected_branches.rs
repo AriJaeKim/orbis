@@ -33,7 +33,14 @@ type Options = (&'static [&'static str], &'static [&'static str]);
 pub(super) fn wrapper_options(exe: &str) -> Options {
     match exe {
         "env" => (
-            &["-i", "-v", "-0", "--ignore-environment", "--debug", "--null"],
+            &[
+                "-i",
+                "-v",
+                "-0",
+                "--ignore-environment",
+                "--debug",
+                "--null",
+            ],
             &["-u", "-C", "-a", "--unset", "--chdir", "--argv0"],
         ),
         "time" => (&["-p"], &["-f", "-o", "--format", "--output"]),
@@ -94,20 +101,56 @@ pub(super) fn wrapper_options(exe: &str) -> Options {
         ),
         "stdbuf" => (&[], &["-i", "-o", "-e", "--input", "--output", "--error"]),
         "flock" => (
-            &["-n", "-s", "-x", "-o", "-F", "--nonblock", "--exclusive"],
-            &["-w", "--timeout", "-E"],
+            &[
+                "-n",
+                "-s",
+                "-x",
+                "-e",
+                "-u",
+                "-o",
+                "-F",
+                "--nb",
+                "--nonblock",
+                "--shared",
+                "--exclusive",
+                "--unlock",
+                "--close",
+                "--no-fork",
+                "--verbose",
+            ],
+            &["-w", "-E", "--wait", "--timeout", "--conflict-exit-code"],
         ),
         "prlimit" => (&["--verbose"], &["-p", "--pid"]),
         "command" => (&["-p"], &[]),
         "nsenter" => (&["-m", "-u", "-i", "-n", "-p", "-a"], &["-t", "--target"]),
         "runuser" => (
-            &["-l", "-m", "-p", "-P", "--login", "--preserve-environment", "--pty"],
-            &["-u", "-g", "-G", "-s", "--user", "--group", "--supp-group", "--shell"],
+            &[
+                "-l",
+                "-m",
+                "-p",
+                "-P",
+                "--login",
+                "--preserve-environment",
+                "--pty",
+            ],
+            &[
+                "-u",
+                "-g",
+                "-G",
+                "-s",
+                "--user",
+                "--group",
+                "--supp-group",
+                "--shell",
+            ],
         ),
         "pkexec" => (&["--disable-internal-agent"], &["--user"]),
         "screen" => (&["-d", "-m"], &["-S"]),
         "strace" => (&["-f", "-q"], &["-o", "-e"]),
-        "taskset" => (&["-a", "-c", "-p", "--all-tasks", "--cpu-list", "--pid"], &[]),
+        "taskset" => (
+            &["-a", "-c", "-p", "--all-tasks", "--cpu-list", "--pid"],
+            &[],
+        ),
         "chrt" => (
             &[
                 "-a",
@@ -166,22 +209,74 @@ pub(super) fn wrapper_options(exe: &str) -> Options {
     }
 }
 
-pub(super) fn is_runuser_carrier(args: &[String]) -> bool {
-    for a in args {
-        if a == "--" {
-            return false;
+/// Whether a wrapper passes a command string to a shell instead of an argument vector.
+pub(super) fn is_command_carrier(exe: &str, args: &[String]) -> bool {
+    match exe {
+        "runuser" => command_option(exe, args).is_some(),
+        "flock" => flock_command(args).is_some(),
+        "start" => super::command_context::is_start_process_alias(args),
+        _ => false,
+    }
+}
+
+/// `flock [options] FILE -c COMMAND`: the option follows the lock file.
+fn flock_command(args: &[String]) -> Option<String> {
+    let rest = wrapper_args("flock", args).unwrap_or_else(|_| fallback_wrapper_tail("flock", args));
+    let (first, tail) = rest.split_first()?;
+    if first == "--command" {
+        return tail.first().cloned();
+    }
+    if let Some(value) = first.strip_prefix("--command=") {
+        return Some(value.to_owned());
+    }
+    match first.strip_prefix("-c")? {
+        "" => tail.first().cloned(),
+        attached => Some(attached.to_owned()),
+    }
+}
+
+/// The `-c`/`--command` value of `su`, `runuser`, and `script`, including attached and
+/// bundled forms (`-lc'cmd'`).
+fn command_option(exe: &str, args: &[String]) -> Option<String> {
+    let takes_value = match exe {
+        "script" => "cEIOBTmo",
+        "forfiles" => "c",
+        _ => "cugGsw",
+    };
+    let mut vector_form = false;
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        i += 1;
+        if arg == "--" && vector_form {
+            // `runuser -u USER -- PROGRAM` runs its operands directly.
+            return None;
         }
-        if a == "-c"
-            || a == "--command"
-            || a.starts_with("--command=")
-            || a == "--session-command"
-            || a.starts_with("--session-command=")
-            || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c'))
+        if let Some(value) = arg
+            .strip_prefix("--command=")
+            .or_else(|| arg.strip_prefix("--session-command="))
         {
-            return true;
+            return Some(value.to_owned());
+        }
+        if matches!(arg.as_str(), "--command" | "--session-command")
+            || arg.eq_ignore_ascii_case("/c")
+        {
+            return args.get(i).cloned();
+        }
+        vector_form |= exe == "runuser" && (arg == "--user" || arg.starts_with("--user="));
+        if let Some((opt, attached)) = super::command_context::short_value(arg, takes_value) {
+            vector_form |= exe == "runuser" && opt == 'u';
+            let value = if attached.is_empty() {
+                i += 1;
+                args.get(i - 1).cloned()
+            } else {
+                Some(attached.to_owned())
+            };
+            if opt == 'c' {
+                return value;
+            }
         }
     }
-    false
+    None
 }
 
 pub(super) fn wrapper_args<'a>(exe: &str, mut args: &'a [String]) -> Checked<&'a [String]> {
@@ -278,7 +373,13 @@ pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
     if exe == "tmux" {
         return super::command_context::parse_tmux_command(args);
     }
-    if matches!(exe, "start-process" | "saps") {
+    if super::command_context::is_send_keys(exe) {
+        return Ok(super::command_context::typed_keys(args));
+    }
+    if exe == "flock" {
+        return Ok(flock_command(args).unwrap_or_default());
+    }
+    if matches!(exe, "start-process" | "saps" | "start") {
         return super::command_context::parse_start_process_command(args);
     }
     if matches!(exe, "trap" | "script" | "su" | "runuser" | "forfiles") {
@@ -288,24 +389,7 @@ pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
                 .find(|a| a.as_str() != "--")
                 .cloned()
                 .unwrap_or_default(),
-            _ => args
-                .iter()
-                .enumerate()
-                .find_map(|(i, a)| {
-                    if let Some(v) = a
-                        .strip_prefix("--command=")
-                        .or_else(|| a.strip_prefix("--session-command="))
-                    {
-                        return Some(v.to_owned());
-                    }
-                    (a == "--command"
-                        || a == "--session-command"
-                        || a.eq_ignore_ascii_case("/c")
-                        || (a.starts_with('-') && !a.starts_with("--") && a.contains('c')))
-                    .then(|| args.get(i + 1).cloned())
-                    .flatten()
-                })
-                .unwrap_or_default(),
+            _ => command_option(exe, args).unwrap_or_default(),
         });
     }
     if matches!(
@@ -423,6 +507,13 @@ impl Guard<'_> {
                 return Ok(Some(rule));
             }
         }
+        if !ps {
+            for hidden in super::heredoc::hidden_commands(text, &mut sub_budget)? {
+                if let Some(rule) = self.inspect(&hidden, depth + 1, ps)? {
+                    return Ok(Some(rule));
+                }
+            }
+        }
         for body in super::command_policy::stdin_commands(text).0 {
             if let Some(rule) = self.inspect(&body, depth + 1, ps)? {
                 return Ok(Some(rule));
@@ -443,8 +534,8 @@ impl Guard<'_> {
                 match exe.as_str() {
                     "git" | "git.exe" => break,
                     "then" | "else" | "elif" | "do" | "!" | "time" => continue,
-                    "runuser" if is_runuser_carrier(args) => {
-                        let command = shell_command("runuser", args)?;
+                    e if is_command_carrier(e, args) => {
+                        let command = shell_command(e, args)?;
                         if let Some(rule) = self.inspect(&command, depth + 1, false)? {
                             return Ok(Some(rule));
                         }
@@ -458,14 +549,17 @@ impl Guard<'_> {
                         continue;
                     }
                     "sh" | "bash" | "dash" | "zsh" | "su" | "fish" | "ash" | "tcsh" | "csh"
-                    | "iex" | "watch" | "trap" | "tmux" | "script" | "su.exe" | "cmd"
-                    | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe"
+                    | "send-keys" | "iex" | "watch" | "trap" | "tmux" | "script" | "su.exe"
+                    | "cmd" | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe"
                     | "start-process" | "saps" | "eval" => {
                         let command = shell_command(&exe, args)?;
                         if let Some(rule) = self.inspect(
                             &command,
                             depth + 1,
-                            matches!(exe.as_str(), "pwsh" | "powershell" | "pwsh.exe" | "powershell.exe"),
+                            matches!(
+                                exe.as_str(),
+                                "pwsh" | "powershell" | "pwsh.exe" | "powershell.exe"
+                            ),
                         )? {
                             return Ok(Some(rule));
                         }
