@@ -127,6 +127,17 @@ pub enum LiveEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         total_tokens: Option<u64>,
     },
+    /// A live provider catalog exposed a new model ID or changed effort/option schema.
+    ModelCatalogDrift {
+        provider: String,
+        model_id: String,
+        kind: String,
+        #[serde(default)]
+        missing_efforts: Vec<String>,
+        #[serde(default)]
+        new_options: Vec<String>,
+        detected_at: String,
+    },
 }
 
 /// A validated daemon status snapshot retained for display during recovery.
@@ -377,16 +388,19 @@ pub enum DeltaKey {
     LocalReading,
     /// Native harness prompt lifecycle (`harness:<request_id>`).
     HarnessRequest(String),
+    /// Live provider model catalog drift (`model_catalog:<provider>:<model_id>`).
+    ModelCatalog(String),
 }
 
 impl DeltaKey {
-    /// Canonical string representation (`thread:<id>`, `delegate:<id>`, `reading:local`, `harness:<id>`).
+    /// Canonical string representation (`thread:<id>`, `delegate:<id>`, `reading:local`, `harness:<id>`, `model_catalog:<id>`).
     pub fn as_key_string(&self) -> String {
         match self {
             Self::Thread(id) => format!("thread:{id}"),
             Self::Delegate(id) => format!("delegate:{id}"),
             Self::LocalReading => "reading:local".to_owned(),
             Self::HarnessRequest(id) => format!("harness:{id}"),
+            Self::ModelCatalog(id) => format!("model_catalog:{id}"),
         }
     }
 }
@@ -403,6 +417,9 @@ impl LiveEvent {
             | Self::HarnessPromptFinished { request_id, .. } => {
                 Some(DeltaKey::HarnessRequest(request_id.clone()))
             }
+            Self::ModelCatalogDrift {
+                provider, model_id, ..
+            } => Some(DeltaKey::ModelCatalog(format!("{provider}:{model_id}"))),
         }
     }
 
@@ -414,6 +431,7 @@ impl LiveEvent {
             Self::DaemonDraining { .. } => "daemon",
             Self::Heartbeat { .. } => "heartbeat",
             Self::HarnessPromptStarted { .. } | Self::HarnessPromptFinished { .. } => "harness",
+            Self::ModelCatalogDrift { .. } => "model_catalog",
         }
     }
 
@@ -427,6 +445,7 @@ impl LiveEvent {
             Self::DaemonDraining { .. } => "daemon_draining",
             Self::HarnessPromptStarted { .. } => "harness_prompt_started",
             Self::HarnessPromptFinished { .. } => "harness_prompt_finished",
+            Self::ModelCatalogDrift { .. } => "model_catalog_drift",
         }
     }
 
@@ -480,6 +499,34 @@ impl LiveEvent {
                     .filter(|p| p.starts_with("https://") && crate::pairing::valid_origin(p))
                     .take(8)
                     .collect(),
+            },
+            Self::ModelCatalogDrift {
+                provider,
+                model_id,
+                kind,
+                missing_efforts,
+                new_options,
+                detected_at,
+            } => Self::ModelCatalogDrift {
+                provider: truncate_utf8(&sanitize_sse_field(&provider), TRUNCATED_SHORT_FIELD_MAX_BYTES),
+                model_id: truncate_utf8(&sanitize_sse_field(&model_id), TRUNCATED_FIELD_MAX_BYTES),
+                kind: match kind.as_str() {
+                    "new_model" | "schema_changed" => kind,
+                    _ => "schema_changed".into(),
+                },
+                missing_efforts: missing_efforts
+                    .into_iter()
+                    .take(16)
+                    .map(|s| truncate_utf8(&sanitize_sse_field(&s), TRUNCATED_SHORT_FIELD_MAX_BYTES))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                new_options: new_options
+                    .into_iter()
+                    .take(32)
+                    .map(|s| truncate_utf8(&sanitize_sse_field(&s), TRUNCATED_SHORT_FIELD_MAX_BYTES))
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                detected_at: truncate_utf8(&sanitize_sse_field(&detected_at), TRUNCATED_SHORT_FIELD_MAX_BYTES),
             },
             other => other,
         }
@@ -894,6 +941,21 @@ fn truncate_oversized_event(event: LiveEvent, max_bytes: usize) -> LiveEvent {
             prompt_tokens,
             completion_tokens,
             total_tokens,
+        },
+        LiveEvent::ModelCatalogDrift {
+            provider,
+            model_id,
+            kind,
+            missing_efforts,
+            new_options,
+            detected_at,
+        } => LiveEvent::ModelCatalogDrift {
+            provider: truncate_utf8(&provider, TRUNCATED_SHORT_FIELD_MAX_BYTES),
+            model_id: truncate_utf8(&model_id, TRUNCATED_FIELD_MAX_BYTES),
+            kind: truncate_utf8(&kind, TRUNCATED_SHORT_FIELD_MAX_BYTES),
+            missing_efforts: missing_efforts.into_iter().take(8).map(|s| truncate_utf8(&s, 32)).collect(),
+            new_options: new_options.into_iter().take(8).map(|s| truncate_utf8(&s, 32)).collect(),
+            detected_at: truncate_utf8(&detected_at, TRUNCATED_SHORT_FIELD_MAX_BYTES),
         },
     };
     #[cfg(debug_assertions)]
@@ -2733,115 +2795,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn idle_only_heartbeats_suppress_keepalive_during_event_flow_and_emit_when_idle() {
-        const {
-            assert!(SSE_HEARTBEAT_IDLE_SECS == 20);
-        }
-        assert_eq!(
-            DEFAULT_HEARTBEAT_INTERVAL,
-            Duration::from_secs(SSE_HEARTBEAT_IDLE_SECS)
-        );
-
-        let t0 = Instant::now();
-        let window = Some(Duration::from_secs(SSE_HEARTBEAT_IDLE_SECS));
-        assert!(!should_emit_idle_heartbeat(
-            t0,
-            t0 + Duration::from_secs(SSE_HEARTBEAT_IDLE_SECS - 1),
-            window
-        ));
-        assert!(should_emit_idle_heartbeat(
-            t0,
-            t0 + Duration::from_secs(SSE_HEARTBEAT_IDLE_SECS),
-            window
-        ));
-        assert!(!should_emit_idle_heartbeat(
-            t0,
-            t0 + Duration::from_secs(SSE_HEARTBEAT_IDLE_SECS * 2),
-            None
-        ));
-        assert_eq!(
-            next_stream_wait(t0, t0 + Duration::from_secs(5), window),
-            Duration::from_secs(SSE_HEARTBEAT_IDLE_SECS - 5)
-        );
-        assert_eq!(
-            next_stream_wait(t0, t0, None),
-            Duration::from_millis(SHUTDOWN_POLL_INTERVAL_MS)
-        );
-
-        // 1. Real events flowing faster than the idle window suppress all heartbeats.
-        // Keep the idle window generous relative to event cadence so shared CI scheduler
-        // jitter does not fire a spurious heartbeat between rapid deltas.
-        const ACTIVE_EVENT_INTERVAL: Duration = Duration::from_millis(15);
-        const ACTIVE_CLOSE_GRACE: Duration = Duration::from_millis(15);
-        const ACTIVE_HEARTBEAT_IDLE_WINDOW: Duration = Duration::from_millis(300);
-        let active_bus = EventBus::new();
-        let mut active_sub = active_bus.subscribe(None).unwrap();
-        let producer_bus = active_bus.clone();
-        let producer = thread::spawn(move || {
-            for i in 1..=6 {
-                producer_bus.publish(LiveEvent::ThreadMessageDelta {
-                    thread_id: "thr-active".into(),
-                    message_id: "msg-active".into(),
-                    delta: format!("tok-{i}"),
-                    done: i == 6,
-                });
-                thread::sleep(ACTIVE_EVENT_INTERVAL);
-            }
-            thread::sleep(ACTIVE_CLOSE_GRACE);
-            producer_bus.close();
-        });
-        let mut active_out = Vec::new();
-        let active_exit = stream_to_writer(
-            &mut active_out,
-            &mut active_sub,
-            StreamConfig {
-                heartbeat_interval: Some(ACTIVE_HEARTBEAT_IDLE_WINDOW),
-                write_timeout: Duration::from_secs(1),
-            },
-            None,
-        );
-        producer.join().unwrap();
-        assert_eq!(active_exit, StreamExit::BusClosed);
-        let active_text = String::from_utf8(active_out).unwrap();
-        assert_eq!(
-            active_text.matches("event: thread_message_delta\n").count(),
-            6,
-            "{active_text:?}"
-        );
-        assert!(
-            !active_text.contains("event: heartbeat\n"),
-            "active event stream must suppress redundant heartbeats: {active_text:?}"
-        );
-
-        // 2. Truly idle stream emits unsequenced keepalive heartbeats after idle window.
-        let idle_bus = EventBus::new();
-        let mut idle_sub = idle_bus.subscribe(None).unwrap();
-        let closer_bus = idle_bus.clone();
-        let closer = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(130));
-            closer_bus.close();
-        });
-        let mut idle_out = Vec::new();
-        let idle_exit = stream_to_writer(
-            &mut idle_out,
-            &mut idle_sub,
-            StreamConfig {
-                heartbeat_interval: Some(Duration::from_millis(40)),
-                write_timeout: Duration::from_secs(1),
-            },
-            None,
-        );
-        closer.join().unwrap();
-        assert_eq!(idle_exit, StreamExit::BusClosed);
-        let idle_text = String::from_utf8(idle_out).unwrap();
-        assert!(
-            idle_text.contains("event: heartbeat\ndata: "),
-            "idle stream must emit heartbeat after idle window: {idle_text:?}"
-        );
-        assert!(
-            !idle_text.contains("\nid: "),
-            "idle heartbeat must remain unsequenced: {idle_text:?}"
-        );
-    }
 }

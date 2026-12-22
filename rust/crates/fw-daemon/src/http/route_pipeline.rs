@@ -131,6 +131,7 @@ pub(super) fn route_full(
                     services.host_memory,
                     services.resource_telemetry,
                     services.workload_balancer,
+                    services.event_bus,
                 )
             }
         }

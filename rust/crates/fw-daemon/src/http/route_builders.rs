@@ -83,6 +83,7 @@ pub(super) struct RouteServices<'a> {
     pub(super) repo_updater: Option<&'a Arc<RepoUpdater>>,
     pub(super) secrets_prompt: Option<&'a SecretPromptStore>,
     pub(super) preview_sessions: Option<&'a PreviewSessionStore>,
+    pub(super) event_bus: Option<&'a crate::sse::EventBus>,
 }
 
 /// Route one complete HTTP/1.1 request with optional [`SessionService`] backing the

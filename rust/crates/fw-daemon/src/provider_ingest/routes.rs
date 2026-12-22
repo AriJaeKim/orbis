@@ -114,6 +114,8 @@ pub(crate) fn respond_provider_ingest(
     store: Option<&CustomProviderStore>,
     transport: Option<&dyn ProviderIngestTransport>,
     secrets: Option<&dyn SecretLookup>,
+    drift: Option<&crate::model_drift::ModelDriftStore>,
+    events: Option<&crate::sse::EventBus>,
     now: DateTime<Utc>,
 ) -> Response {
     if head.method != "POST" {
@@ -132,11 +134,21 @@ pub(crate) fn respond_provider_ingest(
         };
     let default_transport = LoopbackIngestTransport;
     let default_secrets = EnvSecretLookup;
-    match ingest_provider_models(
+    let fallback_drift;
+    let effective_drift = match drift {
+        Some(d) => Some(d),
+        None => {
+            fallback_drift = crate::model_drift::ModelDriftStore::new(store.state_dir());
+            Some(&fallback_drift)
+        }
+    };
+    match ingest::ingest_provider_models_with_drift(
         store,
         input,
         transport.unwrap_or(&default_transport),
         secrets.unwrap_or(&default_secrets),
+        effective_drift,
+        events,
         now,
     ) {
         Ok(report) => match serde_json::to_value(&report) {

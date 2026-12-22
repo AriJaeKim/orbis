@@ -305,6 +305,8 @@ fn refresh_auto_profiles_once_but_cache_reads_do_not() {
                 live: refresh,
                 models: vec![DiscoveredModel {
                     capabilities: Default::default(),
+                    option_keys: Vec::new(),
+                    raw_observed_efforts: None,
                     id: ID.into(),
                     label: ID.into(),
                     supported_effort_levels: vec![],

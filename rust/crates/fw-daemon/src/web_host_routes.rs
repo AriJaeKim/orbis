@@ -562,7 +562,7 @@ pub use trace_steer_output::*;
 mod prompt_history;
 pub use prompt_history::*;
 
-mod connectors_routes;
+pub(crate) mod connectors_routes;
 mod desktop_hooks_routes;
 mod desktop_settings;
 pub(crate) use desktop_settings::DesktopRoute;

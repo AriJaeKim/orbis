@@ -8,8 +8,8 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | --- | --- |
 | Workspace crates | 7 |
 | API route families | 66 |
-| API paths | 255 |
-| API operations (excluding HEAD) | 331 |
+| API paths | 257 |
+| API operations (excluding HEAD) | 333 |
 | MCP tools | 68 |
 | CLI commands | 16 |
 | Web tabs | 5 |
@@ -26,7 +26,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **216 of 222** distinct literals or dynamic prefixes across the full API. **33 of 33** desktop panels have reachable mounts before behavioral overrides. Static checks determine **342** entries. Manifest overrides determine **9** entries.
+Found client requests for **218 of 224** distinct literals or dynamic prefixes across the full API. **33 of 33** desktop panels have reachable mounts before behavioral overrides. Static checks determine **342** entries. Manifest overrides determine **9** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -124,7 +124,7 @@ Source · [auth_store](../rust/crates/fw-daemon/src/auth_store.rs), [tailscale](
 | Dispatch evaluation & ledger | `/v1/dispatch/evaluate`, `/v1/dispatch/ledger`, `/v1/dispatch/t3` |
 | Experiments | `/v1/experiments`, `/v1/experiments/settings`, `/v1/experiments/{id}`, `/v1/experiments/{id}/record-epoch` |
 | MCP servers | `/v1/mcp`, `/v1/mcp/servers`, `/v1/mcp/servers/{id}` |
-| Model drift | `/v1/models/drift`, `/v1/models/drift/config`, `/v1/models/drift/outcome` |
+| Model drift | `/v1/models/drift`, `/v1/models/drift/catalog`, `/v1/models/drift/catalog/ack`, `/v1/models/drift/config`, `/v1/models/drift/outcome` |
 | Multi-provider adapters & models | `/v1/local-llm/config`, `/v1/local-llm/start`, `/v1/local-llm/status`, `/v1/local-llm/stop`, `/v1/models`, `/v1/models/catalog`, `/v1/models/probe`, `/v1/models/refresh`, `/v1/models/registry`, `/v1/models/registry/probe`, `/v1/models/registry/{id}`, `/v1/providers`, `/v1/providers/auth`, `/v1/providers/capabilities`, `/v1/providers/codex-api`, `/v1/providers/custom`, `/v1/providers/custom/{id}`, `/v1/providers/eval`, `/v1/providers/ingest`, `/v1/providers/outcome`, `/v1/providers/script`, `/v1/providers/test` |
 | Polymath Packs | `/v1/packs`, `/v1/packs/{id}`, `/v1/packs/{id}/export` |
 | Prompt router, steering & queue | `/v1/adhoc`, `/v1/adhoc/{id}`, `/v1/clarify`, `/v1/prompt`, `/v1/prompt/history`, `/v1/prompt/steer`, `/v1/prompt/trace` |

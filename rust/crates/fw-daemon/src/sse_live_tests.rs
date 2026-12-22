@@ -245,3 +245,137 @@ fn crlf_and_control_char_injection_is_strictly_sanitized() {
     assert!(comment.starts_with(':'));
     assert!(comment.ends_with("\n\n"));
 }
+
+#[test]
+fn model_catalog_drift_event_serializes_and_sanitizes_deterministically() {
+    let bus = EventBus::new();
+    let published = bus.publish(LiveEvent::ModelCatalogDrift {
+        provider: "claudeAgent\r\nevent: forged".into(),
+        model_id: "claude-opus-5-6".into(),
+        kind: "new_model".into(),
+        missing_efforts: vec!["ultracode".into()],
+        new_options: vec!["service_tier".into()],
+        detected_at: "2026-12-21T10:00:00+00:00".into(),
+    });
+    assert_eq!(published.event.event_name(), "model_catalog_drift");
+    let frame = published.to_sse_frame();
+    assert!(frame.contains("event: model_catalog_drift\n"));
+    let (_, data) = frame.split_once("data: ").unwrap();
+    let value: Value = serde_json::from_str(data.trim()).unwrap();
+    assert_eq!(value["type"], "model_catalog_drift");
+    assert_eq!(value["provider"], "claudeAgentevent: forged");
+    assert_eq!(value["model_id"], "claude-opus-5-6");
+    assert_eq!(value["kind"], "new_model");
+    assert_eq!(value["missing_efforts"], json!(["ultracode"]));
+    assert_eq!(value["new_options"], json!(["service_tier"]));
+    assert_eq!(value["detected_at"], "2026-12-21T10:00:00+00:00");
+    assert_eq!(value["transport"]["domain"], "model_catalog");
+}
+
+#[test]
+fn idle_only_heartbeats_suppress_keepalive_during_event_flow_and_emit_when_idle() {
+    const {
+        assert!(SSE_HEARTBEAT_IDLE_SECS == 20);
+    }
+    assert_eq!(
+        DEFAULT_HEARTBEAT_INTERVAL,
+        Duration::from_secs(SSE_HEARTBEAT_IDLE_SECS)
+    );
+
+    let t0 = Instant::now();
+    let window = Some(Duration::from_secs(SSE_HEARTBEAT_IDLE_SECS));
+    assert!(!should_emit_idle_heartbeat(
+        t0,
+        t0 + Duration::from_secs(SSE_HEARTBEAT_IDLE_SECS - 1),
+        window
+    ));
+    assert!(should_emit_idle_heartbeat(
+        t0,
+        t0 + Duration::from_secs(SSE_HEARTBEAT_IDLE_SECS),
+        window
+    ));
+    assert!(!should_emit_idle_heartbeat(
+        t0,
+        t0 + Duration::from_secs(SSE_HEARTBEAT_IDLE_SECS * 2),
+        None
+    ));
+    assert_eq!(
+        next_stream_wait(t0, t0 + Duration::from_secs(5), window),
+        Duration::from_secs(SSE_HEARTBEAT_IDLE_SECS - 5)
+    );
+    assert_eq!(
+        next_stream_wait(t0, t0, None),
+        Duration::from_millis(SHUTDOWN_POLL_INTERVAL_MS)
+    );
+
+    const ACTIVE_EVENT_INTERVAL: Duration = Duration::from_millis(15);
+    const ACTIVE_CLOSE_GRACE: Duration = Duration::from_millis(15);
+    const ACTIVE_HEARTBEAT_IDLE_WINDOW: Duration = Duration::from_millis(300);
+    let active_bus = EventBus::new();
+    let mut active_sub = active_bus.subscribe(None).unwrap();
+    let producer_bus = active_bus.clone();
+    let producer = std::thread::spawn(move || {
+        for i in 1..=6 {
+            producer_bus.publish(LiveEvent::ThreadMessageDelta {
+                thread_id: "thr-active".into(),
+                message_id: "msg-active".into(),
+                delta: format!("tok-{i}"),
+                done: i == 6,
+            });
+            std::thread::sleep(ACTIVE_EVENT_INTERVAL);
+        }
+        std::thread::sleep(ACTIVE_CLOSE_GRACE);
+        producer_bus.close();
+    });
+    let mut active_out = Vec::new();
+    let active_exit = stream_to_writer(
+        &mut active_out,
+        &mut active_sub,
+        StreamConfig {
+            heartbeat_interval: Some(ACTIVE_HEARTBEAT_IDLE_WINDOW),
+            write_timeout: Duration::from_secs(1),
+        },
+        None,
+    );
+    producer.join().unwrap();
+    assert_eq!(active_exit, StreamExit::BusClosed);
+    let active_text = String::from_utf8(active_out).unwrap();
+    assert_eq!(
+        active_text.matches("event: thread_message_delta\n").count(),
+        6,
+        "{active_text:?}"
+    );
+    assert!(
+        !active_text.contains("event: heartbeat\n"),
+        "active event stream must suppress redundant heartbeats: {active_text:?}"
+    );
+
+    let idle_bus = EventBus::new();
+    let mut idle_sub = idle_bus.subscribe(None).unwrap();
+    let closer_bus = idle_bus.clone();
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(130));
+        closer_bus.close();
+    });
+    let mut idle_out = Vec::new();
+    let idle_exit = stream_to_writer(
+        &mut idle_out,
+        &mut idle_sub,
+        StreamConfig {
+            heartbeat_interval: Some(Duration::from_millis(40)),
+            write_timeout: Duration::from_secs(1),
+        },
+        None,
+    );
+    closer.join().unwrap();
+    assert_eq!(idle_exit, StreamExit::BusClosed);
+    let idle_text = String::from_utf8(idle_out).unwrap();
+    assert!(
+        idle_text.contains("event: heartbeat\ndata: "),
+        "idle stream must emit heartbeat after idle window: {idle_text:?}"
+    );
+    assert!(
+        !idle_text.contains("\nid: "),
+        "idle heartbeat must remain unsequenced: {idle_text:?}"
+    );
+}

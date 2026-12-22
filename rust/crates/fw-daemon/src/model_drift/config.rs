@@ -142,22 +142,41 @@ pub struct DriftConfigPatch {
     pub throttled_exit_error_rate: Option<f64>,
     pub recovery_confirm_samples: Option<u32>,
     pub min_state_dwell_secs: Option<u64>,
+    #[serde(default)]
+    pub catalog_drift_webhook_url: Option<String>,
 }
 
 impl DriftConfigPatch {
+    /// True when the patch modifies at least one base `DriftConfig` field.
+    #[must_use]
+    pub fn has_base_fields(&self) -> bool {
+        self.enabled.is_some()
+            || self.canaries_enabled.is_some()
+            || self.canary_cooldown_secs.is_some()
+            || self.max_canaries_per_day.is_some()
+            || self.degraded_enter_health.is_some()
+            || self.degraded_exit_health.is_some()
+            || self.throttled_enter_error_rate.is_some()
+            || self.throttled_exit_error_rate.is_some()
+            || self.recovery_confirm_samples.is_some()
+            || self.min_state_dwell_secs.is_some()
+    }
+
     /// True when the patch changes nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.enabled.is_none()
-            && self.canaries_enabled.is_none()
-            && self.canary_cooldown_secs.is_none()
-            && self.max_canaries_per_day.is_none()
-            && self.degraded_enter_health.is_none()
-            && self.degraded_exit_health.is_none()
-            && self.throttled_enter_error_rate.is_none()
-            && self.throttled_exit_error_rate.is_none()
-            && self.recovery_confirm_samples.is_none()
-            && self.min_state_dwell_secs.is_none()
+        !self.has_base_fields() && self.catalog_drift_webhook_url.is_none()
+    }
+
+    /// Validate and normalize any `catalog_drift_webhook_url` update in this patch.
+    /// Returns `Ok(None)` when untouched, `Ok(Some(None))` when cleared, or
+    /// `Ok(Some(Some(url)))` when set to a validated loopback webhook URL.
+    pub(crate) fn parsed_webhook_url(&self) -> Result<Option<Option<String>>, DriftError> {
+        match self.catalog_drift_webhook_url.as_deref() {
+            None => Ok(None),
+            Some(raw) if raw.trim().is_empty() => Ok(Some(None)),
+            Some(raw) => Ok(Some(Some(super::catalog::validate_webhook_url(raw)?))),
+        }
     }
 }
 

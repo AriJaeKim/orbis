@@ -1,7 +1,10 @@
 //! Connector metadata only. Tests inspect local configuration and never transmit credentials.
-use super::{desktop_settings::*, *};
+use super::{desktop_settings::*, hooks_config, *};
+use fw_core::catalog_drift_state::{ConnectorEventOptIn, connector_config_fingerprint};
 
 const MAX_CONNECTORS: usize = 32;
+const MAX_CONNECTOR_EVENTS: usize = 32;
+const MAX_EVENT_NAME_BYTES: usize = 64;
 const MAX_LABEL_CHARS: usize = 80;
 const MAX_TARGET_CHARS: usize = 120;
 const MAX_ENDPOINT_BYTES: usize = 240;
@@ -63,7 +66,7 @@ fn endpoint_url(url: &str) -> bool {
 
 // The credential is supplied by environment variable. Webhook tokens can also
 // be path components with no recognizable API-key prefix.
-fn safe_metadata(value: &str) -> bool {
+pub(crate) fn safe_metadata(value: &str) -> bool {
     use fw_core::secrets::{has_url_credentials, looks_like_raw_secret};
     const MIN_OPAQUE_LEN: usize = 20;
     let sensitive = |text: &str| {
@@ -98,13 +101,40 @@ fn safe_metadata(value: &str) -> bool {
             .is_ok_and(|decoded| !decoded.contains('%') && !sensitive(&decoded))
 }
 
-fn valid(item: &Value) -> bool {
-    const FIELD_COUNT: usize = 11;
+fn valid_event_name(name: &str) -> bool {
+    (1..=MAX_EVENT_NAME_BYTES).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        && !name.contains("..")
+        && !fw_core::secrets::looks_like_raw_secret(name, true)
+        && safe_metadata(name)
+}
+
+fn valid_events(obj: &serde_json::Map<String, Value>) -> bool {
+    let Some(raw) = obj.get("events") else {
+        return true;
+    };
+    let Some(items) = raw.as_array() else {
+        return false;
+    };
+    if items.len() > MAX_CONNECTOR_EVENTS {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    items.iter().all(|entry| {
+        entry
+            .as_str()
+            .is_some_and(|name| valid_event_name(name) && seen.insert(name))
+    })
+}
+
+fn valid_base_fields(item: &Value) -> bool {
     let Some(id) = item["id"].as_str() else {
         return false;
     };
-    item.as_object().is_some_and(|o| o.len() == FIELD_COUNT)
-        && connector_id(id)
+    connector_id(id)
         && PROVIDERS.iter().any(|&(provider, kind)| {
             item["providerId"] == provider
                 && item["kind"] == kind
@@ -123,6 +153,185 @@ fn valid(item: &Value) -> bool {
         && ["endpointUrl", "target", "label"]
             .iter()
             .all(|k| item[*k].as_str().is_some_and(safe_metadata))
+}
+
+/// Strict 11-field validator for persisted `connectors.json` (100% rollback-compatible).
+fn valid(item: &Value) -> bool {
+    const FIELD_COUNT: usize = 11;
+    item.as_object().is_some_and(|o| o.len() == FIELD_COUNT) && valid_base_fields(item)
+}
+
+/// Request validator for `PUT /v1/connectors`, allowing optional `events`
+/// opt-ins which are persisted in `catalog_drift_state.json`.
+fn valid_request_item(item: &Value) -> bool {
+    const REQUIRED_FIELD_COUNT: usize = 11;
+    let Some(obj) = item.as_object() else {
+        return false;
+    };
+    let expected_fields = REQUIRED_FIELD_COUNT + usize::from(obj.contains_key("events"));
+    obj.len() == expected_fields && valid_base_fields(item) && valid_events(obj)
+}
+
+fn valid_request_doc(doc: &Value) -> bool {
+    let Some(items) = doc[LIST.key].as_array() else {
+        return false;
+    };
+    let mut ids = std::collections::HashSet::new();
+    doc.as_object().is_some_and(|o| o.len() == 1)
+        && items.len() <= MAX_CONNECTORS
+        && items.iter().all(|item| {
+            valid_request_item(item) && item["id"].as_str().is_some_and(|id| ids.insert(id))
+        })
+}
+
+fn strip_and_extract_events(
+    doc: &Value,
+) -> Option<(Value, std::collections::BTreeMap<String, ConnectorEventOptIn>)> {
+    let mut base_doc = doc.clone();
+    let mut events_map = std::collections::BTreeMap::new();
+    if let Some(items) = base_doc[LIST.key].as_array_mut() {
+        for item in items {
+            let obj = item.as_object_mut()?;
+            let id = obj.get("id").and_then(Value::as_str).map(str::to_owned);
+            let raw_events = obj.remove("events");
+            if let Some(raw_events) = raw_events {
+                let id = id?;
+                let arr = raw_events.as_array()?;
+                let config_fingerprint = connector_config_fingerprint(item)?;
+                let list: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                events_map.insert(
+                    id,
+                    ConnectorEventOptIn {
+                        config_fingerprint,
+                        events: list,
+                    },
+                );
+            }
+        }
+    }
+    Some((base_doc, events_map))
+}
+
+pub(super) fn load_with_events(dir: &Path) -> io::Result<Value> {
+    let path = dir.join(LIST.file);
+    // An absent base has no opt-ins. Avoid creating a lock in an empty state directory.
+    if !regular_exists_no_follow(&path)? {
+        return Ok(json!({(LIST.key): []}));
+    }
+    // Match PUT's lock order and wait for commit or rollback before either read.
+    let _lock = hooks_config::lock_for_edit(&path)?;
+    let mut doc = LIST.load(dir)?;
+    let catalog = crate::model_drift::ModelDriftStore::new(dir)
+        .load_catalog_drift()
+        .map_err(|_| invalid("invalid catalog drift state"))?;
+    if !catalog.connector_events.is_empty()
+        && let Some(items) = doc[LIST.key].as_array_mut()
+    {
+        for item in items {
+            let actual_fingerprint = connector_config_fingerprint(item);
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            if let Some(opt_in) = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| catalog.connector_events.get(id))
+                && actual_fingerprint.as_deref() == Some(opt_in.config_fingerprint.as_str())
+            {
+                obj.insert("events".to_owned(), json!(opt_in.events));
+            }
+        }
+    }
+    Ok(doc)
+}
+
+pub(super) fn save_with_events(dir: &Path, body: &Value, now_ms: i64) -> Result<(), Response> {
+    save_with_events_using(dir, body, now_ms, save_locked)
+}
+
+pub(crate) fn save_with_events_using(
+    dir: &Path,
+    body: &Value,
+    now_ms: i64,
+    save_base: impl FnOnce(&Path, &Value) -> io::Result<()>,
+) -> Result<(), Response> {
+    if !valid_request_doc(body) {
+        return Err(bad_request());
+    }
+    let Some((base_doc, events_map)) = strip_and_extract_events(body) else {
+        return Err(bad_request());
+    };
+    let connectors_path = dir.join(LIST.file);
+    // Lock order: connectors.json.lock -> catalog_drift_state.json.lock.
+    // Hold connectors.json.lock across BOTH sidecar update and connectors.json
+    // commit so sidecar failures return HTTP 503 without mutating connectors.json
+    // and concurrent PUT /v1/connectors calls cannot interleave stale allowlists.
+    let lock = hooks_config::lock_for_edit(&connectors_path).map_err(|_| unavailable())?;
+    if regular_exists_no_follow(&connectors_path).is_err() {
+        return Err(unavailable());
+    }
+    let drift = crate::model_drift::ModelDriftStore::new(dir);
+    // Observations take this same sidecar lock before selecting delivery targets.
+    let guard = drift.catalog_guard().map_err(|_| unavailable())?;
+    let snapshot = drift.snapshot_catalog_bytes_unlocked().map_err(|_| unavailable())?;
+    let changed = drift
+        .set_connector_events_unlocked(&guard, events_map, now_ms)
+        .map_err(|_| unavailable())?;
+    commit_with_recovery(
+        lock,
+        || save_base(&connectors_path, &base_doc),
+        || {
+            if changed {
+                drift.restore_catalog_bytes_unlocked(snapshot.as_deref())?;
+            }
+            Ok(())
+        },
+    )
+}
+
+fn commit_with_recovery(
+    _lock: fw_core::storage::SidecarLock,
+    commit: impl FnOnce() -> io::Result<()>,
+    rollback: impl FnOnce() -> io::Result<()>,
+) -> Result<(), Response> {
+    if commit().is_err() {
+        return match rollback() {
+            Ok(()) => Err(unavailable()),
+            Err(_) => Err(crate::http::error(503, "connector_events_rollback_failed")),
+        };
+    }
+    Ok(())
+}
+
+#[test]
+fn rollback_failure_is_visible_and_keeps_connector_lock() {
+    use std::time::Duration;
+    let dir = crate::storage::tests::TempDir::new("connector-recovery");
+    let path = dir.path().join(LIST.file);
+    let lock = hooks_config::lock_for_edit(&path).unwrap();
+    let response = commit_with_recovery(
+        lock,
+        || Err(io::Error::other("base write failed")),
+        || {
+            let wait = Duration::from_millis(5);
+            assert!(
+                fw_core::storage::lock_sidecar(&path.with_extension("json.lock"), wait, wait)
+                    .is_err()
+            );
+            Err(io::Error::other("rollback failed"))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(response.status, 503);
+    assert!(
+        String::from_utf8(response.body)
+            .unwrap()
+            .contains("connector_events_rollback_failed")
+    );
+    let _released = hooks_config::lock_for_edit(&path).unwrap();
 }
 
 pub(super) fn test(dir: &Path, id: &str) -> Response {

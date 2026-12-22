@@ -79,6 +79,8 @@ pub const STORES: &[StoreSpec] = &[
     store!("steer_queue", "steer_queue.json", CanonicalJson, "web_host_routes::steer_journal", None),
     store!("failover_leases", "failover-leases.json", CanonicalJson, "failover_leases", None),
     store!("failover_leases_lock", "failover-leases.json.lock", LockOrLog, "failover_leases", None),
+    store!("catalog_drift_state", "catalog_drift_state.json", CanonicalJson, "model_drift::catalog_store", None),
+    store!("catalog_drift_state_lock", "catalog_drift_state.json.lock", LockOrLog, "model_drift::catalog_store", None),
     store!("delegation_placement_claims", "delegation-placement-claims.json", CanonicalJson, "workload_balancer::claims", None),
     store!("balance_input", "balance_input.json", ProjectionReadOnly, "balance_input", None),
     store!("local_api", "local-api.json", ProjectionReadOnly, "api", None),

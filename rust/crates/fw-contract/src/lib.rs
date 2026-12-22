@@ -188,6 +188,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", "/v1/models/drift", Operator, "Read model drift telemetry", true),
     route("PATCH", "/v1/models/drift/config", Operator, "Update drift thresholds", true),
     route("POST", "/v1/models/drift/outcome", Operator, "Record an observed turn", true),
+    route("GET", "/v1/models/drift/catalog", Operator, "Read catalog new-model and schema drift alerts", true),
+    route("POST", "/v1/models/drift/catalog/ack", Operator, "Acknowledge catalog drift alerts", true),
     route("GET", "/v1/colab/status", Ui, "Read Colab status", true),
     route("GET", "/v1/colab/pacing", Operator, "Read Colab usage pacing", true),
     route("GET", "/v1/threads", Ui, "List threads", true),

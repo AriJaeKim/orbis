@@ -124,6 +124,12 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         crate::model_drift::MODEL_DRIFT_CONFIG_PATH => Some(Resource::ModelDrift(
             crate::model_drift::routes::DriftRoute::Config,
         )),
+        crate::model_drift::MODEL_DRIFT_CATALOG_PATH => Some(Resource::ModelDrift(
+            crate::model_drift::routes::DriftRoute::Catalog,
+        )),
+        crate::model_drift::MODEL_DRIFT_CATALOG_ACK_PATH => Some(Resource::ModelDrift(
+            crate::model_drift::routes::DriftRoute::CatalogAck,
+        )),
         crate::export_import_routes::EXPORT_CONFIGS_MD_PATH => Some(Resource::ExportConfigsMd),
         crate::export_import_routes::EXPORT_INFO_PATH => Some(Resource::ExportInfo),
         crate::export_import_routes::IMPORT_SERVICE_PATH => Some(Resource::ImportService),

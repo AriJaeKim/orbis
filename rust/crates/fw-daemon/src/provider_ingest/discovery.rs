@@ -16,6 +16,8 @@ pub(super) struct ModelDiscoveryHint {
     pub(super) supports_vision: Option<bool>,
     pub(super) supports_thinking: Option<bool>,
     pub(super) effort_levels: Option<Vec<String>>,
+    pub(super) raw_observed_efforts: Vec<String>,
+    pub(super) observed_options: Vec<String>,
 }
 
 fn normalize_effort_token(raw: &str) -> Option<&'static str> {
@@ -43,6 +45,30 @@ fn canonicalize_effort_levels(raw: &[String]) -> Option<Vec<String>> {
             found.push(canonical.to_owned());
         }
     }
+    (!found.is_empty()).then_some(found)
+}
+
+/// Preserve canonical efforts plus any novel lowercase effort slugs reported
+/// by a live provider catalog (e.g. `ultracode`), while dropping invalid tokens.
+/// Returns the full untruncated valid effort list so drift hashing never sees
+/// pre-truncated effort sets.
+fn collect_valid_catalog_efforts(raw: &[String]) -> Vec<String> {
+    let mut found = canonicalize_effort_levels(raw).unwrap_or_default();
+    for token in raw {
+        let trimmed = token.trim().to_ascii_lowercase();
+        let mapped = normalize_effort_token(&trimmed).unwrap_or(trimmed.as_str());
+        if fw_core::direct_cli_runner::is_valid_effort_slug(mapped)
+            && !found.iter().any(|existing| existing == mapped)
+        {
+            found.push(mapped.to_owned());
+        }
+    }
+    found
+}
+
+fn admit_catalog_effort_levels(raw: &[String]) -> Option<Vec<String>> {
+    let mut found = collect_valid_catalog_efforts(raw);
+    found.truncate(fw_core::provider_capabilities::MAX_EFFORT_LEVELS);
     (!found.is_empty()).then_some(found)
 }
 
@@ -163,7 +189,7 @@ fn extract_model_hint(id: &str, item: &Value) -> ModelDiscoveryHint {
             .then_some(true)
         });
 
-    let raw_efforts: Vec<String> = item
+    let mut raw_efforts: Vec<String> = item
         .get("effort_levels")
         .or_else(|| item.get("supported_effort_levels"))
         .or_else(|| item.get("supported_reasoning_levels"))
@@ -177,7 +203,44 @@ fn extract_model_hint(id: &str, item: &Value) -> ModelDiscoveryHint {
                 .map(str::to_owned)
         })
         .collect();
-    let effort_levels = canonicalize_effort_levels(&raw_efforts);
+    let mut observed_options: Vec<String> = Vec::new();
+    if let Some(descriptors) = item
+        .pointer("/capabilities/optionDescriptors")
+        .and_then(Value::as_array)
+    {
+        for desc in descriptors {
+            if let Some(opt_id) = desc.get("id").and_then(Value::as_str).map(str::trim)
+                && !opt_id.is_empty()
+            {
+                if !observed_options.iter().any(|existing| existing == opt_id) {
+                    observed_options.push(opt_id.to_owned());
+                }
+                if matches!(opt_id, "effort" | "reasoningEffort" | "thought_level")
+                    && let Some(opts) = desc.get("options").and_then(Value::as_array)
+                {
+                    for opt in opts {
+                        if let Some(level) = opt.get("id").and_then(Value::as_str) {
+                            raw_efforts.push(level.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for key in ["option_keys", "supported_options"] {
+        if let Some(arr) = item.get(key).and_then(Value::as_array) {
+            for val in arr {
+                if let Some(opt_id) = val.as_str().map(str::trim)
+                    && !opt_id.is_empty()
+                    && !observed_options.iter().any(|existing| existing == opt_id)
+                {
+                    observed_options.push(opt_id.to_owned());
+                }
+            }
+        }
+    }
+    let raw_observed_efforts = collect_valid_catalog_efforts(&raw_efforts);
+    let effort_levels = admit_catalog_effort_levels(&raw_efforts);
 
     ModelDiscoveryHint {
         id: id.to_owned(),
@@ -199,6 +262,8 @@ fn extract_model_hint(id: &str, item: &Value) -> ModelDiscoveryHint {
         supports_vision,
         supports_thinking,
         effort_levels,
+        raw_observed_efforts,
+        observed_options,
     }
 }
 
@@ -208,11 +273,17 @@ pub(super) fn infer_supports_vision(model_id: &str) -> bool {
         "gpt-4o",
         "gpt-4.1",
         "gpt-5",
+        "gpt-6",
+        "gpt-7",
         "claude-3",
         "claude-4",
+        "claude-5",
+        "claude-6",
         "claude-sonnet",
         "claude-opus",
         "claude-haiku-4",
+        "claude-haiku-5",
+        "claude-fable",
         "gemini-",
         "-vl",
         "_vl",
@@ -239,14 +310,26 @@ pub(super) fn infer_supports_thinking(model_id: &str) -> bool {
         "thinking",
         "qwq",
         "gpt-5",
+        "gpt-6",
+        "gpt-7",
         "claude-3-7",
         "claude-3.7",
         "claude-4",
+        "claude-5",
+        "claude-6",
         "claude-opus-4",
+        "claude-opus-5",
+        "claude-opus-6",
         "claude-sonnet-4",
+        "claude-sonnet-5",
+        "claude-sonnet-6",
+        "claude-haiku-5",
+        "claude-fable",
         "gemini-2.5",
         "gemini-3",
         "gemini-4",
+        "gemini-5",
+        "gemini-helium",
         "qwen3",
         "qwen4",
     ]
@@ -287,7 +370,7 @@ pub(super) fn infer_context_window(model_id: &str) -> Option<u64> {
         Some(1_000_000)
     } else if tail.contains("gpt-4.1") {
         Some(1_047_576)
-    } else if tail.contains("gpt-5") {
+    } else if tail.contains("gpt-5") || tail.contains("gpt-6") || tail.contains("gpt-7") {
         Some(400_000)
     } else if tail.contains("claude-") {
         Some(200_000)
@@ -315,24 +398,63 @@ pub(super) fn map_effort_levels(
     hinted: Option<Vec<String>>,
 ) -> Vec<String> {
     if fw_core::direct_cli_runner::is_carbon(model_id) {
-        return fw_core::direct_cli_runner::CARBON_EFFORTS.map(str::to_owned).to_vec();
+        return fw_core::direct_cli_runner::CARBON_EFFORTS
+            .map(str::to_owned)
+            .to_vec();
+    }
+    if fw_core::direct_cli_runner::is_helium(model_id) {
+        return fw_core::direct_cli_runner::HELIUM_EFFORTS
+            .map(str::to_owned)
+            .to_vec();
     }
     if let Some(levels) = hinted
         && !levels.is_empty()
     {
-        return levels;
+        let filtered: Vec<String> = levels
+            .iter()
+            .filter(|lvl| {
+                fw_core::direct_cli_runner::effort_allowed_with_catalog(model_id, lvl, &levels)
+            })
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            return filtered;
+        }
     }
     if supports_thinking {
         let lower = model_id.to_ascii_lowercase();
+        let tail = lower.rsplit('/').next().unwrap_or(&lower);
+        let is_claude_5_plus = [
+            "claude-opus-5",
+            "claude-opus-6",
+            "claude-sonnet-5",
+            "claude-sonnet-6",
+            "claude-haiku-5",
+            "claude-haiku-6",
+            "claude-fable-",
+            "claude-5",
+            "claude-6",
+        ]
+        .iter()
+        .any(|marker| tail.contains(marker));
+        if is_claude_5_plus {
+            return ["low", "medium", "high", "xhigh", "max", "ultrathink"]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+        }
         let is_full_scale = [
             "opus",
             "sonnet-4",
             "claude-4",
             "gpt-5",
+            "gpt-6",
+            "gpt-7",
             "o3",
             "o4",
             "gemini-3",
             "gemini-4",
+            "gemini-5",
             "deepseek-r1",
             "reasoner",
             "thinking",

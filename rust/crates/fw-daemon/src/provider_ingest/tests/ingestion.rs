@@ -398,3 +398,75 @@ fn anthropic_compatible_uses_x_api_key_and_messages_endpoint() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn custom_provider_helium_caps_public_efforts_while_preserving_raw_drift_observations() {
+    let dir = temp_root("fw-provider-ingest-helium");
+    let store = CustomProviderStore::new(&dir);
+    let secrets: Arc<dyn SecretLookup> = Arc::new(MapSecretLookup::default());
+
+    store
+        .upsert(
+            UpsertCustomProviderRequest {
+                id: "helium-custom".into(),
+                display_name: "Helium Custom".into(),
+                kind: CustomProviderKind::CustomCli,
+                base_url: "http://127.0.0.1:18099".into(),
+                api_key_env: None,
+                default_model: None,
+                ingested_models: None,
+            },
+            fixed_now(),
+        )
+        .unwrap();
+
+    let mock = Arc::new(MockTransport::new(|req| {
+        assert_eq!(req.method, HttpMethod::Get);
+        Ok(TransportResponse {
+            status: 200,
+            body: serde_json::to_vec(&json!({
+                "data": [{
+                    "id": "gemini-helium",
+                    "effort_levels": ["low", "medium", "high", "xhigh", "max", "hyperthink"]
+                }]
+            }))
+            .unwrap(),
+            ttft_ms: 5.0,
+            total_ms: 10.0,
+        })
+    }));
+
+    let report = ingest_provider_models(
+        &store,
+        ProviderIngestRequest {
+            provider_id: "helium-custom".into(),
+            sample_models: Some(SampleModelsSpec::Limit(5)),
+            model_ids: None,
+            run_speed_probe: false,
+        },
+        mock.as_ref(),
+        secrets.as_ref(),
+        fixed_now(),
+    )
+    .unwrap();
+
+    assert_eq!(report.ingested_count, 1);
+    assert_eq!(report.ingested_models[0].id, "gemini-helium");
+    // Public catalog / API stays capped to Helium's 4 executable levels.
+    assert_eq!(
+        report.ingested_models[0].effort_levels,
+        vec!["low", "medium", "high", "xhigh"]
+    );
+
+    // Drift store still receives raw advertised observations so novel tiers trigger SchemaChanged.
+    let drift = crate::model_drift::ModelDriftStore::new(&dir)
+        .unacknowledged_catalog_drift()
+        .unwrap();
+    assert_eq!(drift.len(), 1);
+    assert_eq!(drift[0].provider, "helium-custom");
+    assert_eq!(drift[0].model_id, "gemini-helium");
+    assert_eq!(drift[0].kind, crate::model_drift::CatalogDriftKind::SchemaChanged);
+    assert_eq!(drift[0].missing_efforts, vec!["hyperthink", "max"]);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -132,6 +132,40 @@ mod desktop_settings_tests {
             send(&dir, "PUT", CONNECTORS, doc.clone(), 200),
             json!({"schema_version":1,"ok":true,"connectors":[entry]})
         );
+        // Optional `events` allowlist persists cleanly alongside existing 11-field entries.
+        let mut with_events = entry.clone();
+        with_events["events"] = json!(["gate.failed", "model_catalog_drift"]);
+        let events_doc = json!({"connectors":[with_events]});
+        assert_eq!(
+            send(&dir, "PUT", CONNECTORS, events_doc.clone(), 200),
+            json!({"schema_version":1,"ok":true,"connectors":[events_doc["connectors"][0]]})
+        );
+        assert_eq!(
+            send(&dir, "GET", CONNECTORS, Value::Null, 200)["connectors"],
+            events_doc["connectors"]
+        );
+        let mut empty_events = entry.clone();
+        empty_events["events"] = json!([]);
+        send(&dir, "PUT", CONNECTORS, json!({"connectors":[empty_events]}), 200);
+        for bad_events in [
+            json!("model_catalog_drift"),
+            json!([""]),
+            json!(["gate.*"]),
+            json!(["../bad"]),
+            json!(["model_catalog_drift", "model_catalog_drift"]),
+            json!(["sk-abcdefghijklmnop"]),
+            json!((0..33).map(|i| format!("ev_{i}")).collect::<Vec<_>>()),
+        ] {
+            let mut bad = doc.clone();
+            bad["connectors"][0]["events"] = bad_events;
+            send(&dir, "PUT", CONNECTORS, bad, 400);
+        }
+        // Extra unknown field alongside `events` is still rejected.
+        let mut extra_with_events = events_doc.clone();
+        extra_with_events["connectors"][0]["extra"] = json!(true);
+        send(&dir, "PUT", CONNECTORS, extra_with_events, 400);
+        // Restore baseline 11-field entry for subsequent checks.
+        send(&dir, "PUT", CONNECTORS, doc.clone(), 200);
         let result = send(&dir, "POST", TEST, json!({}), 200);
         assert_eq!(result["ok"], true);
         assert_eq!(result["id"], "builtin-slack");

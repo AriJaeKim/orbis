@@ -54,6 +54,8 @@ AUDITED_ROUTES = {
     "/v1/projects/{project_id}/memory": {"GET", "POST"},
     "/v1/projects/{project_id}/memory/{id}": {"PATCH", "DELETE"},
     "/v1/models/drift": {"GET"},
+    "/v1/models/drift/catalog": {"GET"},
+    "/v1/models/drift/catalog/ack": {"POST"},
     "/v1/models/drift/config": {"PATCH"},
     "/v1/models/drift/outcome": {"POST"},
     "/v1/models/probe": {"POST"},

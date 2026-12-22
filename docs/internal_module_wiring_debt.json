@@ -10,7 +10,6 @@
   },
   "Rust internal modules (fw-core)": {
     "Built / Unwired": [
-      "connectors",
       "curated_memory",
       "diagnostics",
       "diff_helpers",
