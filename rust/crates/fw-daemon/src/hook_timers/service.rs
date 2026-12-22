@@ -79,7 +79,7 @@ impl HookTimerService {
         if self.store.paused() {
             return HookTimerTickReport::default();
         }
-        let mut report = self.drain_pending_with_stop(now_ms, stop);
+        let mut report = self.drain_pending_with_stop(now_ms, stop, HookTimerStore::exists_on_disk);
         if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return report;
         }
@@ -120,29 +120,30 @@ impl HookTimerService {
 
     /// Drain all queued manual runs without claiming scheduled timers.
     pub fn drain_pending(&self, now_ms: i64) -> HookTimerTickReport {
-        self.drain_pending_with_stop(now_ms, None)
+        self.drain_pending_with_stop(now_ms, None, HookTimerStore::exists_on_disk)
     }
 
-    fn drain_pending_with_stop(
+    pub(super) fn drain_pending_with_stop(
         &self,
         now_ms: i64,
         stop: Option<&AtomicBool>,
+        exists: impl Fn(&HookTimerStore, &str) -> Result<bool, HookTimerError>,
     ) -> HookTimerTickReport {
         let mut report = HookTimerTickReport::default();
         loop {
             if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) || self.store.paused() {
                 break;
             }
-            let next = self
-                .manual_queue
-                .lock()
-                .ok()
-                .and_then(|mut q| q.pop_front());
-            let Some((record, run_number)) = next else {
+            let next = self.manual_queue.lock().ok().and_then(|mut queue| {
+                // Include the run we may restore, but exclude arrivals during the disk read.
+                let baseline = queue.len();
+                queue.pop_front().map(|run| (run, baseline))
+            });
+            let Some(((record, run_number), baseline)) = next else {
                 break;
             };
             // A queued run can outlive its timer while ESTOP holds it; deletion cancels it.
-            match self.store.exists_on_disk(&record.id) {
+            match exists(&self.store, &record.id) {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(err) => {
@@ -150,8 +151,7 @@ impl HookTimerService {
                     report.store_error = Some(err.to_string());
                     if let Ok(mut queue) = self.manual_queue.lock() {
                         queue.push_front((record, run_number));
-                        // Later requests must wake the worker even before it starts waiting.
-                        report.retry_queue_len = Some(queue.len());
+                        report.retry_queue_len = Some(baseline);
                     }
                     break;
                 }

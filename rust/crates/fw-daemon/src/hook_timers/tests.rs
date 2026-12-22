@@ -759,6 +759,29 @@ fn missing_store_file_keeps_manual_run_queued_until_restored() {
 }
 
 #[test]
+fn run_queued_during_failed_store_read_skips_backoff() {
+    let tmp = crate::storage::tests::TempDir::new("fw-hook-timers-inflight");
+    let path = tmp.path().join(HOOK_TIMERS_FILE_NAME);
+    let store = HookTimerStore::open(&path).unwrap();
+    let created = store
+        .create(base_create_req("inflight", "git"), TEST_NOW_MS)
+        .unwrap();
+    let service = HookTimerService::new(store, Box::new(StaticExecutor::ok("ok")));
+    service.request_run(&created.id, TEST_NOW_MS).unwrap();
+
+    let report = service.drain_pending_with_stop(TEST_NOW_MS + 1, None, |_, id| {
+        assert_eq!(service.pending_runs(), 0);
+        service.request_run(id, TEST_NOW_MS + 2).unwrap();
+        Err(HookTimerError::Io("read failed".into()))
+    });
+
+    assert!(report.store_error.is_some());
+    assert_eq!(report.retry_queue_len, Some(1));
+    assert_eq!(service.pending_runs(), 2);
+    assert_eq!(service.drain_pending(TEST_NOW_MS + 3).executed, 2);
+}
+
+#[test]
 fn run_queued_after_failed_tick_skips_backoff() {
     let tmp = crate::storage::tests::TempDir::new("fw-hook-timers-backoff-new-run");
     let dir = tmp.path().join("daemon");
