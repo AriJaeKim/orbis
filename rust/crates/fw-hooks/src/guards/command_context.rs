@@ -1,6 +1,8 @@
 //! Bounded literal command context. Never reads the host environment or filesystem.
 #![forbid(unsafe_code)]
-use super::{file_removal, git_commands, normalized_tail, windows_hardline, wrappers, Failure};
+use super::{
+    file_removal, git_commands, listings, normalized_tail, windows_hardline, wrappers, Failure,
+};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -38,6 +40,11 @@ pub(super) fn protected_path(raw: &str) -> bool {
         }
     }
     let tail = normalized_tail(&path, false);
+    // macOS keeps `/etc`, `/var`, and `/tmp` in `/private`.
+    let tail = match tail.strip_prefix("private/") {
+        Some(rest) if path.starts_with('/') => rest,
+        _ => tail.as_ref(),
+    };
     let mut parts = tail.split('/');
     let first = parts.next().unwrap_or("");
     let second = parts.next();
@@ -65,6 +72,7 @@ pub(super) fn protected_path(raw: &str) -> bool {
                         | "applications"
                         | "dev"
                         | "proc"
+                        | "private"
                         | "sys"
                 ) || drive(first)))
             || (matches!(first, "mnt" | "cygdrive")
@@ -121,7 +129,7 @@ const FIND_F_TESTS: &[&str] = &[
 ];
 
 /// The starting points of `find`, and the expression after them.
-fn find_parts(args: &[String]) -> (Vec<&str>, &[String]) {
+pub(super) fn find_parts(args: &[String]) -> (Vec<&str>, &[String]) {
     let mut roots = Vec::new();
     let mut start = 0;
     while let Some(flags) = args.get(start).and_then(|a| a.strip_prefix('-')) {
@@ -164,14 +172,6 @@ fn find_parts(args: &[String]) -> (Vec<&str>, &[String]) {
     (roots, &rest[len..])
 }
 
-/// Whether an argument of `find` is a test of the file name.
-pub(super) fn selects_names(arg: &str) -> bool {
-    arg.strip_prefix('-').is_some_and(|test| {
-        let test = test.strip_prefix('i').unwrap_or(test);
-        matches!(test, "name" | "path" | "regex" | "wholename")
-    })
-}
-
 /// The starting points of `find`, which precede its expression.
 pub(super) fn find_roots(args: &[String]) -> Vec<&str> {
     find_parts(args).0
@@ -184,9 +184,9 @@ pub(super) fn destructive(exe: &str, args: &[String]) -> bool {
     let removes = |at: usize, command: &[String]| {
         let program = wrappers::peel_wrappers(command)
             .map(|(program, _)| windows_hardline::normalize_exe(program));
-        file_removal::removes_files(command)
+        file_removal::removes_files(command, &file_removal::Given::default())
             && !(program.as_deref() == Some("mv")
-                && args[..at].iter().any(|arg| selects_names(arg)))
+                && listings::selects_names(find_parts(&args[..at]).1, false))
     };
     match exe {
         "cp" => args.last().is_some_and(|p| device(p)),
@@ -388,8 +388,11 @@ pub(super) fn embedded(exe: &str, args: &[String]) -> Result<Vec<String>, ()> {
         let mut out: Vec<String> = aliases
             .filter_map(|a| a[1].split_once("=!").map(|(_, v)| v.to_owned()))
             .collect();
-        out.extend(git_commands::carried(args));
+        out.extend(git_commands::carried(exe, args));
         return Ok(out);
+    }
+    if exe.starts_with("git-") {
+        return Ok(git_commands::carried(exe, args));
     }
     if exe == "find" {
         let mut out = Vec::new();
@@ -523,8 +526,14 @@ pub(super) fn scope_args(exe: &str, args: &[String], cwd: Option<&str>) -> Vec<S
     if exe == "find" {
         // The path in `-f/x` is a starting point, too.
         let (roots, expression) = find_parts(args);
-        let roots = roots.into_iter().map(str::to_owned);
-        ordered = roots.chain(expression.iter().cloned()).collect();
+        // A root such as `-a` needs the option again, to be no part of the expression.
+        let is_named = |root: &str| root.starts_with('-') || matches!(root, "(" | "!" | "\\");
+        ordered = roots
+            .into_iter()
+            .flat_map(|root| is_named(root).then_some("-f").into_iter().chain([root]))
+            .map(str::to_owned)
+            .chain(expression.iter().cloned())
+            .collect();
         args = &ordered;
     }
     let implied =

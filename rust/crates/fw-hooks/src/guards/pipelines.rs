@@ -6,14 +6,15 @@ use super::{
     brace_expand, command_context,
     command_policy::process_name,
     directories::{Dir, Tracker},
-    fetch_exec, file_removal, hardline, printf, ps_text,
+    fetch_exec, file_removal, hardline,
+    listings::{self, Listing, Variables},
+    printf, ps_text,
     redirects::{self, plain},
-    self_repo,
     shell::{self, Finding},
     windows_hardline::{self as win, normalize_exe},
 };
 use regex::Regex;
-use std::{rc::Rc, sync::OnceLock};
+use std::{collections::HashSet, rc::Rc, sync::OnceLock};
 
 /// Words with braces that are read as the end of what the shell expands for a producer.
 const MAX_BRACED_PREFIX: usize = 32;
@@ -153,12 +154,7 @@ struct ObjectPipe {
     recursive: bool,
     /// The objects include a protected root or everything directly under one.
     protected: bool,
-    /// The paths include the files of the grants folder.
-    grants: bool,
-    /// The paths are the files under a protected root.
-    root: bool,
-    /// A test of `find` selects the files by name.
-    selected: bool,
+    listed: Listing,
     shadow: bool,
     daemon: bool,
     decoder: bool,
@@ -169,98 +165,12 @@ impl ObjectPipe {
     fn add(&mut self, other: ObjectPipe) {
         self.recursive |= other.recursive;
         self.protected |= other.protected;
-        self.grants |= other.grants;
-        self.root |= other.root;
-        self.selected |= other.selected;
+        self.listed.add(other.listed);
         self.shadow |= other.shadow;
         self.daemon |= other.daemon;
         self.decoder |= other.decoder;
         self.opaque |= other.opaque;
     }
-
-    /// Record the paths that a command lists.
-    fn list(&mut self, exe: &str, args: &[String], ps: bool, dir: Option<&str>) {
-        let operands = match exe {
-            "find" => {
-                self.grants |= self_repo::finds_grants(args, dir);
-                let args = command_context::scope_args(exe, args, dir);
-                let roots = command_context::find_roots(&args);
-                self.root |= roots.into_iter().any(command_context::protected_path);
-                self.selected |= args.iter().any(|arg| command_context::selects_names(arg));
-                return;
-            }
-            "get-childitem" | "gci" | "get-item" | "gi" | "resolve-path" | "rvpa"
-            | "convert-path" | "cvpa" => win::ps_target_operands(args),
-            "ls" | "dir" if ps => win::ps_target_operands(args),
-            "ls" | "dir" | "fd" | "fdfind" | "rg" | "grep" => listed_operands(args),
-            "git" => match args.iter().position(|arg| arg == "ls-files") {
-                Some(at) => listed_operands(&args[at + 1..]),
-                None => return,
-            },
-            _ => return,
-        };
-        self.grants |= operands.iter().any(|path| reaches(path, dir))
-            || (operands.is_empty() && reaches(".", dir));
-        if matches!(exe, "fd" | "fdfind" | "rg") {
-            self.root |= operands.into_iter().any(command_context::protected_path);
-        }
-    }
-}
-
-fn reaches(path: &str, dir: Option<&str>) -> bool {
-    self_repo::reaches_grants(path, dir)
-}
-
-/// Whether any word of literal text is a path of the grants folder.
-fn names_grants(text: &str, dir: Option<&str>) -> bool {
-    text.split(|c: char| c.is_whitespace() || "'\"\0".contains(c))
-        .any(|path| !path.is_empty() && reaches(path, dir))
-}
-
-/// The operands of a command that lists files, without the patterns that leave out some of them.
-fn listed_operands(args: &[String]) -> Vec<&str> {
-    let mut operands = Vec::new();
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        if matches!(
-            arg.as_str(),
-            "-E" | "--exclude" | "-I" | "--ignore" | "-g" | "--glob" | "--iglob" | "-x"
-        ) {
-            it.next();
-        } else if !arg.starts_with('-') {
-            operands.push(arg.as_str());
-        }
-    }
-    operands
-}
-
-/// The names of the shell variables that `read` or `mapfile` fills.
-fn read_names<'a>(exe: &str, args: &'a [String]) -> &'a str {
-    let names = matches!(exe, "read" | "mapfile" | "readarray")
-        .then(|| args.last())
-        .flatten();
-    names.map_or("", String::as_str)
-}
-
-/// Whether a word has the value of a shell variable, in a place where it can name a file of the
-/// grants folder. `build/$name` names a file of another folder.
-fn expands(word: &str, name: &str, dir: Option<&str>) -> bool {
-    word.match_indices('$').any(|(at, _)| {
-        let named = word[at + 1..]
-            .trim_start_matches('{')
-            .strip_prefix(name)
-            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
-        let before = word[..at]
-            .rsplit(|c: char| c.is_whitespace() || "'\"=".contains(c))
-            .next()
-            .unwrap_or("");
-        let folder = before.rsplit_once('/').map_or("", |(folder, _)| folder);
-        let elsewhere = folder.starts_with(|c: char| c.is_alphanumeric())
-            && !folder.contains(['$', '`'])
-            && !folder.contains("..")
-            && !reaches(folder, dir);
-        named && !elsewhere
-    })
 }
 
 fn is_pipe_decoder(exe: &str) -> bool {
@@ -343,7 +253,8 @@ fn script_commands(tail: &[String], repl: Option<&str>, input: &str) -> Option<S
         if repl.is_none() {
             words.push(value.to_owned());
         }
-        let command = positional.replace_all(script, |found: &regex::Captures| {
+        let command = with_loop_values(script, &words, value);
+        let command = positional.replace_all(&command, |found: &regex::Captures| {
             let name = found
                 .get(1)
                 .or(found.get(2))
@@ -360,6 +271,30 @@ fn script_commands(tail: &[String], repl: Option<&str>, input: &str) -> Option<S
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// A script, followed by its text for each value of a `for` loop over its arguments.
+fn with_loop_values(script: &str, words: &[String], value: &str) -> String {
+    static LOOP: OnceLock<Regex> = OnceLock::new();
+    let loops = LOOP.get_or_init(|| {
+        Regex::new(r#"\bfor\s+([A-Za-z_]\w*)\s*(?:[;\n]|do\b|in\s+"?\$\{?[@*])"#).unwrap()
+    });
+    let mut out = script.to_owned();
+    for found in loops.captures_iter(script) {
+        let name = &found[1];
+        let Ok(uses) = Regex::new(&format!(r"\$(?:{name}\b|\{{{name}\b[^}}]*\}})")) else {
+            continue;
+        };
+        let given = words.iter().skip(1).map(String::as_str);
+        for word in given.chain([value]) {
+            out.push('\n');
+            out.push_str(&uses.replace_all(script, regex::NoExpand(word)));
+            if out.len() > MAX_PIPED_TEXT {
+                return out;
+            }
+        }
+    }
+    out
 }
 
 /// The command of `xargs -I` for each input line, with every word quoted, so that the script in
@@ -471,7 +406,7 @@ pub(super) fn stdin_commands(text: &str, ps: bool, dir: &Dir) -> (Vec<String>, O
 
 fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) -> Option<Finding> {
     let mut review = None;
-    if !text.contains('|') && !text.contains("<(") {
+    if !["|", "<(", "<<<"].iter().any(|mark| text.contains(mark)) {
         return None;
     }
     let mut ran = false;
@@ -492,8 +427,7 @@ fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) ->
             objects.add(written);
         }
     };
-    // Shell variables with paths of the grants folder.
-    let mut variables: Vec<String> = Vec::new();
+    let mut variables = Variables::default();
     let mut dirs = Tracker::new(dir.clone());
     let whatif_real = super::whatif::whatif_preview_is_real(text, ps);
     // Open parentheses since a shell took `<(...)` as its script.
@@ -565,15 +499,27 @@ fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) ->
                     ..PipeFrame::default()
                 });
             }
+            variables.follow(&words, dirs.dir());
             let Some((p, args)) = super::wrappers::peel_wrappers(&words) else {
                 continue;
             };
+            let exe = normalize_exe(p);
+            let ends = matches!(p, "fi" | "done" | "esac");
+            let reads = matches!(exe.as_str(), "read" | "mapfile" | "readarray");
+            let mut input = objects.listed;
+            // `done 3< <(...)` gives the files to `read -u 3`.
+            let substituted = args.iter().any(|arg| arg.ends_with(redirects::PROCESS));
+            if (ends && substituted) || ((ends || reads) && redirects::replaces_stdin(args)) {
+                input = Listing::substituted(stage, ps, dirs.dir());
+            }
             // The end of a compound command passes on what its commands wrote.
-            if matches!(p, "fi" | "done" | "esac") {
+            if ends {
+                if let Some(finding) = variables.close(input, groups.len(), dirs.dir()) {
+                    return Some(finding);
+                }
                 objects.opaque |= data.is_none();
                 continue;
             }
-            let exe = normalize_exe(p);
             let sourced = matches!(exe.as_str(), "source" | ".");
             if fetch_exec::is_shell_sink(&exe)
                 || matches!(
@@ -605,32 +551,24 @@ fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) ->
             }
             // `xargs` turns piped literal input into command arguments or shell code.
             let xargs = words.iter().position(|w| normalize_exe(w) == "xargs");
-            if xargs.is_some() {
+            if let Some(text) = data.as_ref().filter(|_| xargs.is_some() || reads) {
                 // The names can be meant for a directory that was entered after they were written.
-                objects.grants |= data
-                    .as_ref()
-                    .is_some_and(|text| names_grants(text, dirs.dir()));
+                let named = Listing::text(text, dirs.dir());
+                objects.listed.grants |= named.grants;
+                input.add(named);
             }
-            if (objects.grants || objects.root) && file_removal::removes_input(plain(&words)) {
-                if objects.grants {
-                    return Some(Finding::SelfRepo);
-                }
-                // `find ~ -name '*.x' | xargs mv -t dir` moves the files that a test selects.
-                let moves = words.iter().any(|word| normalize_exe(word) == "mv");
-                if !(objects.selected && moves) {
-                    return Some(Finding::Hardline(hardline::HardlineKind::Destructive));
-                }
-            }
-            if objects.grants {
-                let name = read_names(&exe, plain(args));
-                variables.extend((!name.is_empty()).then(|| name.to_owned()));
-            }
-            if variables
-                .iter()
-                .any(|name| words.iter().any(|word| expands(word, name, dirs.dir())))
-                && file_removal::removes_files(&words)
+            let listed = objects.listed;
+            if (listed.grants || listed.root)
+                && file_removal::removes_input(plain(&words), &listed.given(HashSet::new()))
             {
-                return Some(Finding::SelfRepo);
+                if let Some(finding) = listed.removed(&words) {
+                    return Some(finding);
+                }
+            }
+            if reads {
+                variables.read(&exe, plain(args), input, groups.len());
+            } else if let Some(finding) = variables.removed(&words, groups.len(), dirs.dir()) {
+                return Some(finding);
             }
             if let Some(at) = xargs {
                 if let Some(body) = data.take() {
@@ -660,7 +598,7 @@ fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) ->
             }
             dirs.follow(&exe, operands);
             if let Some(produced) = produced {
-                objects.grants |= names_grants(&produced, dirs.dir());
+                objects.listed.grants |= Listing::text(&produced, dirs.dir()).grants;
                 let produced: Rc<str> = produced.into();
                 if process_sink.is_some() {
                     run(produced);
@@ -684,7 +622,9 @@ fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) ->
             objects.protected |= produces_protected_root(&exe, p, operands, at_root);
             objects.recursive |= matches!(exe.as_str(), "get-childitem" | "gci" | "ls" | "dir")
                 && args.iter().any(|a| win::is_ps_recurse_flag(a));
-            objects.list(&exe, operands, ps, dirs.dir());
+            objects
+                .listed
+                .add(Listing::of(&exe, operands, ps, piped, dirs.dir()));
             objects.shadow |= exe == "get-ciminstance"
                 && args
                     .iter()
@@ -708,7 +648,10 @@ fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) ->
                     "clear-content" | "clc" | "move-item" | "mi" | "rename-item" | "rni"
                 )
                 || (ps && matches!(exe.as_str(), "mv" | "move" | "ren"));
-            if piped && objects.grants && changes {
+            if piped
+                && objects.listed.grants
+                && (changes || (ps && listings::changes_objects(&exe, &words)))
+            {
                 return Some(Finding::SelfRepo);
             }
             let recursive =

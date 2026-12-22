@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    command_context, command_policy, directories, fetch_exec, file_removal, shell::PARAM_PREFIX,
-    windows_hardline,
+    command_context, command_policy, directories, fetch_exec, file_removal, git_commands,
+    shell::PARAM_PREFIX, windows_hardline,
 };
 
 enum Location {
@@ -190,8 +190,40 @@ pub(super) fn self_repo_guard(
     if matches!(exe, "stop-process" | "taskkill" | "killall") {
         return args.iter().any(|a| command_policy::process_name(a));
     }
+    if let Some(git) = git_commands::invocation(exe, raw_args) {
+        return git.removes() && git_removes_grants(&git, local);
+    }
     writes_to(exe, args, &|path| protected(path, local))
         || replaces_grants(exe, args, raw_args, local)
+}
+
+/// Whether `git rm`, `git mv`, or `git clean` changes a protected file.
+fn git_removes_grants(git: &git_commands::Invocation, local: Option<&str>) -> bool {
+    let dir = git.dir(local);
+    let cleans = git.verb.eq_ignore_ascii_case("clean");
+    let mut paths = Vec::new();
+    let mut it = git.rest.iter();
+    while let Some(arg) = it.next() {
+        // These options name what `git clean` keeps.
+        let pattern = command_context::short_value(arg, "e").filter(|_| cleans);
+        if cleans
+            && (arg == "--exclude" || pattern.is_some_and(|(_, attached)| attached.is_empty()))
+        {
+            it.next();
+        } else if !cleans || !arg.starts_with('-') {
+            paths.push(arg.clone());
+        }
+    }
+    if cleans && paths.is_empty() {
+        return dir.is_some() && reaches_grants(".", dir.as_deref());
+    }
+    let lower: Vec<String> = paths.iter().map(|path| path.to_ascii_lowercase()).collect();
+    let program = if git.verb.eq_ignore_ascii_case("mv") {
+        "mv"
+    } else {
+        "rm"
+    };
+    self_repo_guard(program, &lower, &paths, dir.as_deref())
 }
 
 /// Whether a path is the folder around the grants folder, or a pattern in it that can match the
@@ -402,13 +434,23 @@ pub(super) fn reaches_grants(path: &str, local: Option<&str>) -> bool {
 pub(super) fn finds_grants(args: &[String], local: Option<&str>) -> bool {
     let roots = command_context::find_roots(args);
     let named = |at: usize| {
-        let test = args[at].trim_start_matches('-');
+        let Some(test) = args[at].strip_prefix('-') else {
+            return false;
+        };
         let test = test.strip_prefix('i').unwrap_or(test);
-        matches!(test, "name" | "path" | "wholename")
+        let selects = |value: &String| {
+            if test == "regex" {
+                let glob = value.replace(".*", "*").replace(".+", "*");
+                names_grants(&glob.replace(['\\', '^', '$'], ""))
+            } else {
+                names_grants(value)
+            }
+        };
+        matches!(test, "name" | "path" | "wholename" | "regex")
             && !at
                 .checked_sub(1)
                 .is_some_and(|before| matches!(args[before].as_str(), "!" | "-not"))
-            && args.get(at + 1).is_some_and(|value| names_grants(value))
+            && args.get(at + 1).is_some_and(selects)
     };
     roots.iter().any(|root| reaches_grants(root, local))
         || (roots.is_empty() && reaches_grants(".", local))
@@ -421,7 +463,12 @@ fn names_grants(pattern: &str) -> bool {
     let start = name.split(['*', '?', '[']).next().unwrap_or("");
     let end = name.rsplit(['*', '?', ']']).next().unwrap_or("");
     let whole = start.len() == name.len();
+    // `*grants.md` and `*/grants.md*` keep the whole name.
+    let literal = name
+        .find("grants.md")
+        .is_some_and(|at| name[..at].ends_with(['*', '?', ']']));
     (whole && name == "grants.md")
+        || literal
         || (!whole
             && start.starts_with("grant")
             && "grants.md".starts_with(start)
@@ -438,8 +485,9 @@ fn is_remote(path: &str) -> bool {
 
 /// Whether `find` runs a command that removes what it finds in the grants folder.
 fn find_removes(args: &[String], found: &dyn Fn(&[String]) -> bool) -> bool {
+    let given = file_removal::Given::grants(Default::default());
     file_removal::find_commands(args)
-        .any(|(at, command)| file_removal::removes_files(command) && found(&args[..at]))
+        .any(|(at, command)| file_removal::removes_files(command, &given) && found(&args[..at]))
 }
 
 /// The expression of a Perl `rename`, such as `s/a/b/`. It is no path. An option such as `-e` can
@@ -642,7 +690,7 @@ pub(super) fn writes_to(exe: &str, args: &[String], selects: &dyn Fn(&str) -> bo
             | "ni"
             | "si"
     ) || (exe == "find" && args.iter().any(|a| a == "-delete"))
-        || (matches!(exe, "sed" | "perl") && args.iter().any(|a| file_removal::edits_in_place(a)));
+        || file_removal::edits_in_place(exe, args);
     // The expression of a Perl `rename` is no path.
     let expression = unwritten(exe, args);
     write
