@@ -1026,7 +1026,7 @@ pub(crate) fn evaluate_for_tier(
     let mut ranked = Vec::new();
 
     for provider in ProviderKind::ALL {
-        let model_pair = worker_model(provider, tier, req, selection.rule, ml);
+        let model_pair = worker_model(provider, tier, req, selection.rule, exclude_claude);
         let (model_name, effort) = match model_pair {
             Some((m, e)) => (Some(m.to_owned()), Some(e)),
             None => (None, None),

@@ -123,7 +123,10 @@ impl RestoreSource {
             // Only an overflowing endpoint needs the bookmark. An ineligible
             // bookmark must not disqualify a larger endpoint that fits as-is.
             verified.as_ref().map(|v| replacement(history, v))
-                .filter(|required| !required.iter().any(ChatMessage::has_ml_context))
+                .filter(|required| {
+                    !policy.claude_ml_context_isolation
+                        || !required.iter().any(ChatMessage::has_ml_context)
+                })
                 .map_or(LoopbackHistory::Unavailable, LoopbackHistory::Verified)
         };
         if matches!(req.provider.as_str(), "auto" | "local" | "colab") {

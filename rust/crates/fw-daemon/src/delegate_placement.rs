@@ -269,10 +269,18 @@ fn place_admitted_delegate(
     }
     task.inspect_recorded_prompt(&input.prompt, if include_history { balance.recorded.history } else { &[] });
     let ml = task.has_ml_context();
-    let ml_isolation = if ml {
+    let toggle_state = if ml || input.provider == "auto" {
         toggles.map(ToggleStore::load).transpose().map_err(|_| error(503, "auto_routing_unavailable"))?
-            .map_or_else(|| svc.ml_isolation_enabled(), |s| s.safety_guardrails.claude_ml_context_isolation)
-    } else { true };
+    } else {
+        None
+    };
+    let ml_isolation = if let Some(state) = &toggle_state {
+        state.safety_guardrails.claude_ml_context_isolation
+    } else if ml || input.provider == "auto" {
+        svc.ml_isolation_enabled()
+    } else {
+        true
+    };
     if ml_isolation && task.excludes_claude_endpoint(&input.provider) { return Err(error(409, "claude_ml_context_excluded")); }
     let mut build = input.task_kind.is_some_and(|kind| kind.requires_worktree(false));
     let mut pinned = None;
@@ -399,14 +407,12 @@ fn place_admitted_delegate(
         }
         (provider.to_owned(), input.model.clone().unwrap_or_else(|| "auto".into()), None)
     } else if let Some(mut route_policy) = routing.filter(|_| input.provider == "auto") {
-        let rules = match toggles.map(ToggleStore::load).transpose() {
-            Ok(Some(state)) => {
-                route_policy.claude_ml_context_isolation = state.safety_guardrails.claude_ml_context_isolation;
-                prefer = state.prefer_local_colab_mesh_delegates;
-                state.auto_routing_rules
-            }
-            Ok(None) => crate::auto_task_routing::default_rules(),
-            Err(_) => return Err(error(503, "auto_routing_unavailable")),
+        route_policy.claude_ml_context_isolation = ml_isolation;
+        let rules = if let Some(state) = toggle_state {
+            prefer = state.prefer_local_colab_mesh_delegates;
+            state.auto_routing_rules
+        } else {
+            crate::auto_task_routing::default_rules()
         };
         let rule = crate::auto_task_routing::resolve_task(&rules, &input.prompt, &route_policy);
         // Cloud admission supplies the provider capability for peer placement. A

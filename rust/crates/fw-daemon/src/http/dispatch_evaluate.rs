@@ -454,6 +454,6 @@ fn dispatch_evaluate_http_enforces_stall_limit_and_ml_isolation() {
             now.timestamp_millis(),
         )
         .unwrap();
-    // The optional Claude guard cannot disable the worker model allowlist.
-    assert_eq!(evaluate(r#""touches_ml":true"#), "tier_mismatch");
+    // Disabling safety_guardrails.claude_ml_context_isolation restores Claude eligibility.
+    assert_eq!(evaluate(r#""touches_ml":true"#), "eligible");
 }

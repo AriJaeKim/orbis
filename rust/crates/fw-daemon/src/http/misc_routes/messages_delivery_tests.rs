@@ -318,3 +318,94 @@ fn urgent_wakes_verified_recipients_once_without_copying_contents() {
     assert_eq!(resp.status, 201);
     assert_eq!(svc.wake_inbox().pending_t3_deliveries(0).len(), 1);
 }
+
+#[test]
+fn mailbox_admission_honors_ml_isolation_toggle_while_preserving_taint() {
+    use crate::toggles::{TOGGLES_FILE_NAME, ToggleStore};
+
+    let tmp = TempDir::new("fw-msg-ml-toggle");
+    let svc = SessionService::with_optional_runner(ThreadStore::open(tmp.path()).unwrap(), None);
+    let now = Utc::now();
+    create_thread(&svc, "claude-t", "claude", "claude-opus-5-5");
+    create_delegate(&svc, "claude-d", "parent", "claude", "claude-opus-5-5");
+    let toggles = ToggleStore::new(tmp.path());
+
+    let ml_to = |to: &str| {
+        json!({"to": to, "kind": "note", "subject": "ML", "body": "Review Qwen embeddings"})
+            .to_string()
+    };
+
+    // Default (true): Claude thread refused with 409; Claude delegate refused with 403 on send.
+    let refused = console_http(&svc, "POST", "/v1/messages", &ml_to("orbis:claude-t"), now);
+    assert_eq!(refused.status, 409);
+    let forbidden = send_http(
+        &svc,
+        "POST",
+        "/v1/messages",
+        &ml_to("orbis:claude-t"),
+        &[("X-FW-Run-Id", "claude-d")],
+        now,
+    );
+    assert_eq!(forbidden.status, 403);
+
+    // Disabled (false): admits Claude recipient/sender while preserving ml_tainted = true.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "safety_guardrails": {"claude_ml_context_isolation": false}
+            }))
+            .unwrap(),
+            1,
+        )
+        .unwrap();
+    let sent_thread = console_http(&svc, "POST", "/v1/messages", &ml_to("orbis:claude-t"), now);
+    assert_eq!(sent_thread.status, 201, "{}", String::from_utf8_lossy(&sent_thread.body));
+    let thread_msg: SendMessageResponse = serde_json::from_slice(&sent_thread.body).unwrap();
+    assert!(thread_msg.message.ml_tainted);
+
+    let sent_del = console_http(&svc, "POST", "/v1/messages", &ml_to("delegate:claude-d"), now);
+    assert_eq!(sent_del.status, 201, "{}", String::from_utf8_lossy(&sent_del.body));
+    let del_msg: SendMessageResponse = serde_json::from_slice(&sent_del.body).unwrap();
+    assert!(del_msg.message.ml_tainted);
+
+    let polled = send_http(
+        &svc,
+        "GET",
+        "/v1/messages",
+        "",
+        &[("X-FW-Run-Id", "claude-d")],
+        now,
+    );
+    assert_eq!(polled.status, 200);
+    let page: PollMessagesResponse = serde_json::from_slice(&polled.body).unwrap();
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].id, del_msg.message.id);
+
+    // Re-enabled (true) and corrupt toggles.json fail closed and honor persisted taint metadata.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "safety_guardrails": {"claude_ml_context_isolation": true}
+            }))
+            .unwrap(),
+            2,
+        )
+        .unwrap();
+    for phase in ["re-enabled", "corrupt"] {
+        if phase == "corrupt" {
+            std::fs::write(tmp.path().join(TOGGLES_FILE_NAME), b"{corrupt").unwrap();
+        }
+        let blocked = console_http(&svc, "POST", "/v1/messages", &ml_to("orbis:claude-t"), now);
+        assert_eq!(blocked.status, 409, "{phase}");
+        let hidden = send_http(
+            &svc,
+            "GET",
+            "/v1/messages",
+            "",
+            &[("X-FW-Run-Id", "claude-d")],
+            now,
+        );
+        let page: PollMessagesResponse = serde_json::from_slice(&hidden.body).unwrap();
+        assert!(page.messages.is_empty(), "{phase}: tainted message must be hidden once isolated");
+    }
+}

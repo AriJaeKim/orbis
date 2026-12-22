@@ -779,3 +779,5 @@ fn ml_isolation_auto_saved_route_task_rule_and_fallback_preserve_gemini_helium()
     .unwrap_or_else(|e| panic!("disabled fallback failed: {:?}", e.error));
     assert_eq!(*disabled_exec.calls.lock().unwrap(), vec![("codex".into(), Some("gpt-6.2-sol".into()))]);
 }
+
+include!("ml_isolation_toggle_tests.rs");

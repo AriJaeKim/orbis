@@ -219,7 +219,8 @@ fn read_only_console<'a>(
         options, Some(&policy), state, selection.target, context.history_messages,
     )?;
     let user_message = prompt_recording::record_prompt(
-        admission, None, &context.raw_prompt, &mut resolved, context.core, false, false, config,
+        admission, None, &context.raw_prompt, &mut resolved, context.core, false, false,
+        state.map(|s| s.safety_guardrails.claude_ml_context_isolation), config,
         services.now, None, turn, None, None,
     )?;
     if resolved.provider != "auto" || !resolved.attachments.is_empty() {
@@ -253,6 +254,7 @@ pub(super) fn delegate_turn<'a>(
     req: PromptRequest,
     options: &PromptOptions,
     admission: &prompt_thread_admission::ThreadAdmission<'_>,
+    ml_isolation: Option<bool>,
     config: Option<&'a WebHostConfig>,
     services: PromptServices<'_>,
     snap: &Snapshot<'_>,
@@ -295,6 +297,7 @@ pub(super) fn delegate_turn<'a>(
         Default::default(),
         false,
         false,
+        ml_isolation,
         config,
         now,
         None,

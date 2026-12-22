@@ -52,11 +52,14 @@ mod schedule_admission_tests {
         dispatcher.dispatch(&run).unwrap();
         let calls = exec.recorded.lock().unwrap();
         assert_eq!(calls.len(), 3);
-        assert_ne!(calls[0].provider, "claude");
-        assert_ne!(calls[1].provider, "claude");
-        for call in calls.iter() {
-            assert!(crate::runner::targets::ml_target(&call.provider, call.model.as_deref().unwrap_or_default()));
+        for call in &calls[..2] {
+            assert_ne!(call.provider, "claude");
+            assert!(crate::runner::targets::ml_target(
+                &call.provider,
+                call.model.as_deref().unwrap_or_default()
+            ));
         }
+        assert_eq!(calls[2].provider, "claude");
         let _ = fs::remove_dir_all(root);
     }
 

@@ -257,6 +257,17 @@ fn ml_refused_response(receipt: MessageEnvelope) -> Response {
     json_response(409, &json!(body))
 }
 
+fn effective_ml_isolation(svc: &SessionService, web: Option<&WebHostConfig>) -> bool {
+    web.and_then(|cfg| cfg.task_routing_toggles.as_ref())
+        .map(|store| {
+            store
+                .load()
+                .ok()
+                .is_none_or(|state| state.safety_guardrails.claude_ml_context_isolation)
+        })
+        .unwrap_or_else(|| svc.ml_isolation_enabled())
+}
+
 fn handle_send(
     head: &Head<'_>,
     svc: &SessionService,
@@ -304,13 +315,15 @@ fn handle_send(
 
     let from = caller.canonical();
     req.to = canonical_recipient(svc, req.to);
+    let ml_isolation = effective_ml_isolation(svc, web);
     let ml_tainted = is_ml_tainted(svc, &caller, &req);
-    if ml_tainted && !caller.allow_ml() {
+    if ml_isolation && ml_tainted && !caller.allow_ml() {
         return error(403, "send_forbidden");
     }
     let t3_dir = live.and_then(|l| l.bridge_userdata.as_deref());
-    let restricted = ml_tainted
-        || (!req.to.starts_with("delegate:") && thread_profile_ml_excluded(svc, &req.to));
+    let restricted = ml_isolation
+        && (ml_tainted
+            || (!req.to.starts_with("delegate:") && thread_profile_ml_excluded(svc, &req.to)));
     if restricted && !recipient_verified_non_claude(svc, &req.to, t3_dir, req.urgency) {
         return match svc.wake_inbox().record_refused_message(
             &from,
@@ -351,7 +364,7 @@ fn handle_send(
     };
     match svc.wake_inbox().send_message(new_msg, now) {
         // A clean retry may resolve to a restricted envelope from an earlier binding.
-        Ok(outcome) if outcome.message.ml_tainted && !caller.allow_ml() => {
+        Ok(outcome) if ml_isolation && outcome.message.ml_tainted && !caller.allow_ml() => {
             error(403, "send_forbidden")
         }
         Ok(outcome) => {
@@ -376,7 +389,12 @@ fn handle_send(
     }
 }
 
-fn handle_poll(head: &Head<'_>, svc: &SessionService, token: Option<&BearerToken>) -> Response {
+fn handle_poll(
+    head: &Head<'_>,
+    svc: &SessionService,
+    token: Option<&BearerToken>,
+    web: Option<&WebHostConfig>,
+) -> Response {
     let caller = match derive_caller_identity(head, svc, token) {
         Ok(c) => c,
         Err(resp) => return resp,
@@ -396,12 +414,13 @@ fn handle_poll(head: &Head<'_>, svc: &SessionService, token: Option<&BearerToken
         (CallerIdentity::Delegate { id: run_id, .. }, None) => Some(format!("delegate:{run_id}")),
         (_, requested) => requested,
     };
+    let allow_ml = caller.allow_ml() || !effective_ml_isolation(svc, web);
     let page = match svc.wake_inbox().poll_messages(
         effective_to.as_deref(),
         query.since,
         query.limit,
         query.include_refused,
-        caller.allow_ml(),
+        allow_ml,
     ) {
         Ok(page) => page,
         Err(err) => return map_mailbox_error(err),
@@ -422,6 +441,7 @@ fn handle_ack(
     head: &Head<'_>,
     svc: &SessionService,
     token: Option<&BearerToken>,
+    web: Option<&WebHostConfig>,
 ) -> Response {
     if head.query.is_some_and(|q| !q.is_empty()) {
         return error(400, "unknown_query_parameter");
@@ -440,9 +460,10 @@ fn handle_ack(
         Err(resp) => return resp,
     };
     let allowed = caller.ack_restriction();
+    let allow_ml = caller.allow_ml() || !effective_ml_isolation(svc, web);
     match svc
         .wake_inbox()
-        .ack_message(id, allowed.as_deref(), caller.allow_ml())
+        .ack_message(id, allowed.as_deref(), allow_ml)
     {
         Ok(outcome) => {
             let body = AckMessageResponse {
@@ -470,8 +491,8 @@ pub(in crate::http) fn respond_messages(
     };
     match (res, head.method) {
         (Resource::Messages, "POST") => handle_send(head, svc, token, live, web, now),
-        (Resource::Messages, "GET" | "HEAD") => handle_poll(head, svc, token),
-        (Resource::MessageAck(id), "POST") => handle_ack(id, head, svc, token),
+        (Resource::Messages, "GET" | "HEAD") => handle_poll(head, svc, token, web),
+        (Resource::MessageAck(id), "POST") => handle_ack(id, head, svc, token, web),
         _ => error_with_allow(405, "method_not_allowed", Some(allowed_methods(res))),
     }
 }

@@ -117,3 +117,72 @@ fn delegate_placement_allows_gemini_helium_and_honors_ml_isolation_toggle() {
     assert_eq!(status_code, 400, "{body}");
     assert_eq!(body["error"]["code"], "ml_provider_excluded", "{body}");
 }
+
+#[test]
+fn auto_delegate_placement_honors_disabled_ml_isolation_even_without_toggle_arg() {
+    let dir = TempDir::new("delegate-auto-ml-off");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let stub = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(store, stub.clone());
+    let toggles = ToggleStore::new(dir.path());
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "safety_guardrails": {"claude_ml_context_isolation": false}
+            }))
+            .unwrap(),
+            1,
+        )
+        .unwrap();
+    let policy = crate::auto_policy::AutoPolicy {
+        auto_delegate_mode: crate::auto_policy::AutoDelegateMode::Smart,
+        ..Default::default()
+    };
+    std::fs::write(
+        dir.path().join(crate::auto_policy::AUTO_POLICY_FILE_NAME),
+        serde_json::to_vec(&policy).unwrap(),
+    )
+    .unwrap();
+    let auto_policy = crate::auto_policy::AutoPolicyStore::new(dir.path());
+    let now = Utc::now();
+    let ts = now.to_rfc3339();
+    let status = json!({
+        "snapshot_at": ts,
+        "meters": {
+            "claude": { "ok": true, "stale": false, "as_of": ts, "five_hour": { "pct": 5.0 }, "seven_day": { "pct": 10.0 } }
+        }
+    });
+    let providers = json!({
+        "claude": {"enabled": true},
+        "codex": {"enabled": false},
+        "antigravity": {"enabled": false}
+    });
+    let snap = Snapshot { status: &status, providers: &providers };
+    let raw = serde_json::to_vec(&json!({
+        "parent_thread_id": "main-console",
+        "provider": "auto",
+        "prompt": "Review Qwen embeddings and vector search"
+    }))
+    .unwrap();
+    let live = crate::http::delegate_guards::healthy();
+    // Pass toggles = None to verify route_policy.claude_ml_context_isolation uses svc.ml_isolation_enabled().
+    let placed = place_delegate(
+        &raw,
+        &svc,
+        &snap,
+        None,
+        Some(&auto_policy),
+        BalanceContext {
+            live: Some(&live),
+            ..Default::default()
+        },
+        now,
+    )
+    .expect("auto delegate should admit claude when persisted isolation is false");
+    let DelegatePlacement::Local(resp) = placed else {
+        panic!("expected local placement");
+    };
+    assert_eq!(resp.status, 201, "{}", String::from_utf8_lossy(&resp.body));
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["delegate"]["provider"], "claude");
+}

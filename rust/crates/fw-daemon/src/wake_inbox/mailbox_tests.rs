@@ -577,3 +577,38 @@ fn verified_binding_allows_gemini_helium_and_excludes_claude() {
         assert!(!mailbox::verified_binding(provider, model), "{provider}/{model}");
     }
 }
+
+#[test]
+fn pending_for_target_delivers_ml_tainted_mail_to_gemini_helium_and_blocks_claude() {
+    let inbox = WakeInbox::new();
+    let mut msg = sample_msg(
+        "orbis:main-console",
+        "orbis:worker-1",
+        MessageKind::Handoff,
+        "review Qwen embeddings",
+    );
+    msg.ml_tainted = true;
+    inbox.send_message(msg, Utc::now()).unwrap();
+
+    for (provider, model) in [
+        ("agy", Some("gemini-helium")),
+        ("antigravity", Some("gemini-helium")),
+        ("gemini", Some("gemini-helium")),
+    ] {
+        let pending = inbox.pending_for_target("worker-1", provider, model);
+        assert_eq!(pending.len(), 1, "{provider}/{model:?}");
+        assert_eq!(pending[0].payload["ml_tainted"], json!(true));
+        assert_eq!(pending[0].payload["body"], "review Qwen embeddings");
+    }
+
+    for (provider, model) in [
+        ("claude", Some("claude-opus-5-5")),
+        ("agy", Some("gemini-4-carbon")),
+        ("agy", None),
+    ] {
+        assert!(
+            inbox.pending_for_target("worker-1", provider, model).is_empty(),
+            "{provider}/{model:?}"
+        );
+    }
+}

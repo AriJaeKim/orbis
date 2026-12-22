@@ -67,8 +67,8 @@ pub(super) fn binding(raw: &str) -> Option<(String, String)> {
     .into_iter()
     .flatten()
     {
-        // Each verified family has exactly one distinct allowed model. This accepts
-        // aliases (e.g. codex_2 and codex) but rejects any contradictory field.
+        // Allowed ML models are disjoint across provider families. This accepts
+        // provider aliases (e.g. codex_2 and codex) while rejecting contradictory fields.
         let value = field.as_str()?;
         if !verified_binding(value, model) {
             return None;
