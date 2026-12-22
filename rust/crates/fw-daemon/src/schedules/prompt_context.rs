@@ -19,6 +19,22 @@ pub(super) struct Seen {
     observation: Observation,
 }
 
+impl super::service::RetryState {
+    /// Keep `seen` until the busy run is tried again, and forget results of runs
+    /// that are no longer waiting for admission.
+    pub(super) fn keep_monitor_seen(
+        &mut self,
+        occurrence_id: &str,
+        seen: Option<Seen>,
+    ) {
+        if let Some(seen) = seen {
+            self.monitor_seen.insert(occurrence_id.to_owned(), seen);
+        }
+        let busy = &self.busy_since;
+        self.monitor_seen.retain(|id, _| busy.contains_key(id));
+    }
+}
+
 /// What is known about one dispatch, readable even after it panicked.
 #[derive(Default)]
 pub(super) struct Attempt {

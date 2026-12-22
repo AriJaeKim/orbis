@@ -62,22 +62,6 @@ pub(super) struct RetryState {
     pub(super) manual_claims: BTreeMap<String, crate::storage::FileLock>,
 }
 
-impl RetryState {
-    /// Keep `seen` until the busy run is tried again, and forget results of runs
-    /// that are no longer waiting for admission.
-    pub(super) fn keep_monitor_seen(
-        &mut self,
-        occurrence_id: &str,
-        seen: Option<super::prompt_context::Seen>,
-    ) {
-        if let Some(seen) = seen {
-            self.monitor_seen.insert(occurrence_id.to_owned(), seen);
-        }
-        let busy = &self.busy_since;
-        self.monitor_seen.retain(|id, _| busy.contains_key(id));
-    }
-}
-
 pub(super) struct RetryEntry {
     pub(super) run: DueScheduleRun,
     pub(super) ready_at_ms: i64,
