@@ -133,15 +133,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 .as_ref()
                 .and_then(|_| find_agy_executable(path_var.as_deref(), self.path_override.is_none()));
             if let (Some(exe), Some(home_dir)) = (agy_exe, agy_home) {
-                let policy = fw_core::managed_policy::read_managed_policy_file(&self.managed_policy_path)
-                    .map_err(|_| PromptError::Unavailable(crate::managed::UNAVAILABLE.into()))?;
-                let mut agy = request.clone();
-                agy.agy_mode = request.agy_mode.clamp(policy.and_then(|p| p.limits.max_runtime_mode));
-                if self.scheduled {
-                    agy.agy_mode.skip_permissions = false;
-                }
-                let (agy_args, agy_model) =
-                    build_agy_command_args_for_mode(&agy, self.agy_timeout, stream_json)?;
+                let (agy_args, agy_model) = self.agy_launch_args(request, stream_json)?;
                 program = "agy";
                 is_agy_json = true;
                 resolved_model_override = Some(agy_model);

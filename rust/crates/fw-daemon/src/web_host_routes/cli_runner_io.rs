@@ -105,6 +105,21 @@ impl StdCliPromptRunner {
         self
     }
 
+    /// Build agy's argv after re-reading managed policy, so a limit added since
+    /// admission still applies. The request carries its own authority: scheduled
+    /// and interactive runs are clamped the same way.
+    pub(super) fn agy_launch_args(
+        &self,
+        request: &ResolvedPromptRequest,
+        stream_json: bool,
+    ) -> Result<(Vec<String>, String), PromptError> {
+        let policy = fw_core::managed_policy::read_managed_policy_file(&self.managed_policy_path)
+            .map_err(|_| PromptError::Unavailable(crate::managed::UNAVAILABLE.into()))?;
+        let mut agy = request.clone();
+        agy.agy_mode = request.agy_mode.clamp(policy.and_then(|p| p.limits.max_runtime_mode));
+        build_agy_command_args_for_mode(&agy, self.agy_timeout, stream_json)
+    }
+
     /// Construct a CLI prompt runner sized for multi-step scheduled autopilot turns using
     /// [`SCHEDULED_CLI_PROMPT_TIMEOUT`] (still honoring bounded [`CLI_PROMPT_TIMEOUT_ENV`]).
     #[must_use]

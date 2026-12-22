@@ -169,6 +169,105 @@ mod auto_mode_tests {
         }
     }
 
+    fn agy_skips(runner: &StdCliPromptRunner, req: &ResolvedPromptRequest) -> bool {
+        let skips = [false, true].map(|stream| {
+            let (args, _) = runner.agy_launch_args(req, stream).unwrap();
+            args.iter().any(|arg| arg == "--dangerously-skip-permissions")
+        });
+        assert_eq!(skips[0], skips[1]);
+        skips[0]
+    }
+
+    #[test]
+    fn scheduled_agy_grant_reaches_the_cli_and_managed_policy_strips_it() {
+        use crate::runner::AgyMode;
+        let policy = unique_temp_policy_path("agy-scheduled");
+        let mut runner = StdCliPromptRunner::for_scheduled();
+        runner.managed_policy_path = policy.clone();
+        let mut req = schedule_agy_request(AgyPromptMode::unattended());
+        assert_eq!(req.agy_mode.mode, AgyMode::AcceptEdits);
+        assert!(agy_skips(&runner, &req), "no managed policy");
+        for (limit, skip) in [
+            ("full-access", true),
+            ("auto", false),
+            ("auto-accept-edits", false),
+            ("approval-required", false),
+        ] {
+            write_ceiling_policy(&policy, limit);
+            assert_eq!(agy_skips(&runner, &req), skip, "{limit}");
+        }
+        fs::write(&policy, "not json").unwrap();
+        assert!(matches!(runner.agy_launch_args(&req, false), Err(PromptError::Unavailable(_))));
+        fs::remove_file(&policy).unwrap();
+        req.agy_mode.mode = AgyMode::Plan;
+        assert!(!agy_skips(&runner, &req), "plan");
+        // Without an explicit grant, even a full-access policy adds nothing at launch.
+        req.agy_mode = AgyPromptMode::default();
+        assert!(!agy_skips(&runner, &req));
+        write_ceiling_policy(&policy, "full-access");
+        assert!(!agy_skips(&runner, &req));
+    }
+
+    fn schedule_agy_request(agy_mode: AgyPromptMode) -> ResolvedPromptRequest {
+        ResolvedPromptRequest {
+            prompt: "Check links".into(), provider: "antigravity".into(),
+            model: Some("gemini-4-neon".into()), effort: None, project: None,
+            attachments: Vec::new(), history: Vec::new(), prompt_id: None,
+            permission_mode: None, agy_mode,
+        }
+    }
+
+    #[test]
+    fn scheduled_console_agy_follows_the_strictest_thread_or_managed_limit() {
+        use crate::runner::{AgyMode, PermissionMode};
+        let root = temp_dir("agy-scheduled-console");
+        let store = ThreadStore::open(&root).unwrap();
+        let id = crate::threads::ensure_scheduled_work_thread(
+            &store, "links", "Links", Some("antigravity"), Some("gemini-4-neon"), fixed_now(),
+        ).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let policy = root.join("policy.json");
+        let exec = Arc::new(StubPromptExecutor::new("ok"));
+        let mut cfg = WebHostConfig::new()
+            .with_managed_policy_path(policy.clone())
+            .with_prompt_threads(store.clone())
+            .with_prompt_executor(exec.clone())
+            .for_schedule();
+        let mut runner = StdCliPromptRunner::new();
+        runner.managed_policy_path = policy.clone();
+        let (status, providers) = cloud_snapshot_for_test()().unwrap();
+        let snap = Snapshot { status: &status, providers: &providers };
+        use PermissionMode::{Auto, FullAccess, Supervised};
+        for (unattended, thread, managed, mode, expected, skip) in [
+            (true, FullAccess, None, None, AgyMode::AcceptEdits, true),
+            (true, FullAccess, Some("full-access"), None, AgyMode::AcceptEdits, true),
+            (true, FullAccess, Some("auto"), None, AgyMode::AcceptEdits, false),
+            (true, FullAccess, Some("approval-required"), None, AgyMode::Plan, false),
+            (true, FullAccess, None, Some("plan"), AgyMode::Plan, false),
+            (true, Auto, None, None, AgyMode::AcceptEdits, false),
+            (true, Supervised, None, None, AgyMode::Plan, false),
+            (true, Supervised, Some("full-access"), None, AgyMode::Plan, false),
+            // X watch uses `for_schedule` without the dispatcher's grant.
+            (false, FullAccess, None, None, AgyMode::AcceptEdits, false),
+        ] {
+            let case = format!("{unattended} {thread:?} {managed:?} {mode:?}");
+            cfg.schedule_unattended = unattended;
+            store.lock().unwrap().set_permission_ceiling(&id, thread).unwrap();
+            let _ = fs::remove_file(&policy);
+            if let Some(limit) = managed {
+                write_ceiling_policy(&policy, limit);
+            }
+            let body = json!({"thread_id": id, "record_in_thread": true, "provider": "antigravity",
+                "prompt": "Check links", "mode": mode});
+            let raw = http_post("/v1/prompt", body.to_string().as_bytes(), "");
+            let response = route_with_web_host(&raw, &snap, &cfg, None, fixed_now());
+            assert_eq!(response.status, 200, "{case}: {:?}", parse_json_body(&response));
+            let req = exec.recorded.lock().unwrap().pop().unwrap();
+            assert_eq!(req.agy_mode.mode, expected, "{case}");
+            assert_eq!(agy_skips(&runner, &req), skip, "{case}");
+        }
+    }
+
     #[test]
     fn scheduled_auto_ignores_legacy_work_thread_route_and_keeps_history() {
         for (provider, model) in [("bonsai", "bonsai-2.5-27b"), ("freehand", "legacy-model")] {

@@ -130,9 +130,9 @@ fn agy_prompt_mode(
         req.mode.as_deref(),
         req.read_only == Some(true),
         ceiling,
-        config.is_some_and(|cfg| !cfg.scheduled_turn),
+        config.is_some_and(|cfg| !cfg.scheduled_turn || cfg.schedule_unattended),
     );
-    mode.thread_full_access = thread == Some(RuntimeMode::FullAccess);
+    mode.full_access_grant = thread == Some(RuntimeMode::FullAccess);
     mode
 }
 

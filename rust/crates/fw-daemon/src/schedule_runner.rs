@@ -143,7 +143,13 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             history: Vec::new(),
             prompt_id: Some(crate::execution_journal::schedule_root(&run.occurrence_id)),
             permission_mode: None,
-            agy_mode: Default::default(),
+            // Only Direct runs execute this request's mode. Console runs resolve theirs
+            // from the target thread. Calibration and read-only runs need no tool grant.
+            agy_mode: if calibration || run.routing.read_only {
+                Default::default()
+            } else {
+                AgyPromptMode::unattended()
+            },
         };
         let is_auto = req.provider == "auto";
         // A schedule pinned to an ML-capable provider (e.g. `codex` or `agy`) without
@@ -403,6 +409,26 @@ mod tests {
                 latency_ms: Some(1),
             })
         }
+    }
+
+    #[test]
+    fn schedule_dispatch_direct_agy_gets_an_unattended_grant_unless_read_only() {
+        let exec = Arc::new(QuotaFallbackExecutor {
+            fail_provider: None,
+            recorded: Mutex::new(Vec::new()),
+        });
+        let (status, providers) = test_snapshot();
+        let dispatcher = PromptExecutorScheduleDispatcher::new(exec.clone())
+            .with_schedule_test_memory()
+            .with_now_fn(test_now)
+            .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), providers.clone()))));
+        let mut run = test_run("antigravity", "Summarize today's commits");
+        dispatcher.dispatch(&run).unwrap();
+        run.routing.read_only = true;
+        dispatcher.dispatch(&run).unwrap();
+        let calls = exec.recorded.lock().unwrap();
+        assert_eq!(calls[0].agy_mode, AgyPromptMode::unattended());
+        assert!(!calls[1].agy_mode.skip_permissions);
     }
 
     #[test]

@@ -238,8 +238,13 @@ The Claude-only `permission_mode` field has no effect on Antigravity.
 - For an interactive prompt in either editing mode, Orbis adds
   `--dangerously-skip-permissions` only with an explicit full-access thread or managed
   ceiling and no stricter limit. Unthreaded requests without a managed ceiling
-  retain provider checks.
-  Scheduled and ad hoc jobs retain provider checks.
+  retain provider checks. Ad hoc jobs and X watch turns always retain them.
+- Scheduled console runs follow the same limits, using the ceiling of the thread
+  they run in. A schedule that targets Main Console runs in its own work thread,
+  which starts as `supervised`. Set that thread to full access if the task needs
+  tools, or it stays in `plan`.
+- Scheduled direct runs have no thread. They add the flag unless the run is
+  read-only, is a calibration run or a managed limit is below full access.
 
 If Antigravity reports denied tools without a reply, Orbis returns
 `agy_status_needs_permission`. Use an interactive provider session to approve the tool.

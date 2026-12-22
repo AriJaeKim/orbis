@@ -327,6 +327,7 @@ impl WebHostConfig {
             interactive_browser: false,
             scheduled_turn: false,
             schedule_orchestrator: false,
+            schedule_unattended: false,
             schedule_auto: false,
             schedule_pinned_quota_fallback: false,
             scheduled_compute: None,

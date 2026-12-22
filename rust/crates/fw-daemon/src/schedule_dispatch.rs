@@ -399,6 +399,7 @@ impl ScheduleRoutes {
                     "prompt_id":id,"rag_auto_inject":true,"ad_hoc":false,"effort":req.effort});
                 let mut configured = self.web.clone();
                 configured.schedule_orchestrator = is_orchestrator;
+                configured.schedule_unattended = !run.routing.read_only;
                 let blind_review = run.compute.is_some_and(|c| c.blind_review);
                 let ml_auto_fallback =
                     requested_auto && run.use_schedule_provider && req.provider == "auto" && !computed;

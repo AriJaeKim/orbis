@@ -73,13 +73,15 @@ pub struct PromptRequest {
     pub max_agents: Option<String>,
 }
 
-/// A mode alone cannot grant blanket tool permission. Internal and scheduled
-/// requests default to ordinary provider checks, even in accept-edits mode.
+/// A mode alone cannot grant blanket tool permission. Internal requests default
+/// to ordinary provider checks, even in accept-edits mode. Skipping them takes an
+/// explicit full-access grant from a thread, managed policy or [`Self::unattended`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AgyPromptMode {
     pub(crate) mode: crate::runner::AgyMode,
     pub(crate) skip_permissions: bool,
-    pub(super) thread_full_access: bool,
+    /// An explicit grant that stands when no managed limit exists.
+    pub(super) full_access_grant: bool,
 }
 
 impl AgyPromptMode {
@@ -96,16 +98,23 @@ impl AgyPromptMode {
             skip_permissions: allow_skip
                 && mode != AgyMode::Plan
                 && ceiling == Some(RuntimeMode::FullAccess),
-            thread_full_access: false,
+            full_access_grant: false,
         }
+    }
+
+    /// Authority for a schedule that runs without a thread. Nobody can
+    /// answer a tool prompt there, so managed policy is the only remaining limit.
+    pub(crate) fn unattended() -> Self {
+        let ceiling = Some(RuntimeMode::FullAccess);
+        Self { full_access_grant: true, ..Self::resolve(None, false, ceiling, true) }
     }
 
     /// Re-reading managed policy at launch may narrow but never widen admission.
     pub(super) fn clamp(self, ceiling: Option<RuntimeMode>) -> Self {
-        // A missing managed limit can only preserve an explicit thread grant.
-        let ceiling = ceiling.or(self.thread_full_access.then_some(RuntimeMode::FullAccess));
+        // A missing managed limit can only preserve an explicit grant.
+        let ceiling = ceiling.or(self.full_access_grant.then_some(RuntimeMode::FullAccess));
         Self {
-            thread_full_access: self.thread_full_access,
+            full_access_grant: self.full_access_grant,
             ..Self::resolve(Some(self.mode.as_str()), false, ceiling, self.skip_permissions)
         }
     }

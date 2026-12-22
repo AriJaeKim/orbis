@@ -55,6 +55,54 @@
     }
 
     #[test]
+    fn schedule_dispatch_console_agy_uses_the_work_thread_permission_ceiling() {
+        use crate::runner::{AgyMode, PermissionMode};
+        #[derive(Default)]
+        struct Modes(std::sync::Mutex<Vec<(AgyMode, bool)>>);
+        impl PromptExecutor for Modes {
+            fn execute(&self, req: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+                assert_eq!(req.provider, "antigravity");
+                self.0.lock().unwrap().push((req.agy_mode.mode, req.agy_mode.skip_permissions));
+                RouteReply.execute(req)
+            }
+        }
+        let (dir, svc, _) = session_harness();
+        let svc = Arc::new(svc);
+        let exec = Arc::new(Modes::default());
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let web = WebHostConfig::default()
+            .with_managed_policy_path(dir.join("no-policy.json"))
+            .with_prompt_executor(exec.clone());
+        let dispatcher = schedule_fixture(exec.clone());
+        server.attach_schedule_routes(&dispatcher.routes, svc.clone(), Some(web));
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let service = access.service().unwrap();
+        let mut input: Value = serde_json::from_slice(&hourly_schedule("links")).unwrap();
+        input["provider"] = json!("antigravity");
+        input["execution_mode"] = json!("console");
+        input["target_thread_id"] = json!("main-console");
+        let row = create_schedule(&access, input.to_string().as_bytes());
+        let id = row["id"].as_str().unwrap();
+        let thread = crate::threads::scheduled_work_thread_id(id);
+        for (tick, ceiling) in [
+            (1, None),
+            (2, Some(PermissionMode::FullAccess)),
+            (3, Some(PermissionMode::AutoAcceptEdits)),
+        ] {
+            if let Some(ceiling) = ceiling {
+                svc.thread_store().lock().unwrap().set_permission_ceiling(&thread, ceiling).unwrap();
+            }
+            service.request_run(id, tick).unwrap();
+            assert_eq!(service.drain_pending(tick).succeeded, 1);
+        }
+        assert_eq!(*exec.0.lock().unwrap(), [
+            (AgyMode::Plan, false),
+            (AgyMode::AcceptEdits, true),
+            (AgyMode::AcceptEdits, false),
+        ]);
+    }
+
+    #[test]
     fn scheduled_console_can_pin_a_provider_and_keep_the_same_thread() {
         let (dir, svc, _) = session_harness();
         let svc = Arc::new(svc);

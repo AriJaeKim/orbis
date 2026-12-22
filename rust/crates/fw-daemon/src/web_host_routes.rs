@@ -435,6 +435,9 @@ pub struct WebHostConfig {
     pub(crate) interactive_browser: bool,
     scheduled_turn: bool,
     pub(crate) schedule_orchestrator: bool,
+    /// Set only by the schedule dispatcher. Other `scheduled_turn` callers, such as
+    /// X watch, carry outside text and keep provider checks.
+    pub(crate) schedule_unattended: bool,
     pub(crate) schedule_auto: bool,
     pub(crate) schedule_pinned_quota_fallback: bool,
     pub(crate) scheduled_compute: Option<Arc<crate::http::schedule_dispatch::ScheduledConsole>>,
