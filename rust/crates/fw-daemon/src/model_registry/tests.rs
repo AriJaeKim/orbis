@@ -412,6 +412,7 @@ fn refresh_auto_profiles_once_but_cache_reads_do_not() {
                     label: ID.into(),
                     supported_effort_levels: vec![],
                     tier: None,
+                    supports_reasoning_effort: None,
                 }],
             })
         }
@@ -664,4 +665,141 @@ fn batch_keys_include_provider_and_merge_duplicate_discoveries() {
     for row in rows {
         assert_eq!(row.capabilities.supports_tools, (row.provider_id == "first").then_some(true));
     }
+}
+
+#[test]
+fn rediscovery_narrows_unpinned_capabilities_and_preserves_pinned() {
+    let s = store();
+    let r = &s.registry;
+    let full_efforts: Vec<String> = fw_core::direct_cli_runner::CLAUDE_56_EFFORTS
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    r.ingest_discovered_models(
+        "claudeAgent_2",
+        [
+            (
+                "claude-opus-5-6",
+                Capabilities {
+                    supports_tools: Some(true),
+                    supports_reasoning_effort: Some(true),
+                    supported_effort_levels: Some(full_efforts.clone()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "claude-sonnet-5-6",
+                Capabilities {
+                    supports_tools: Some(true),
+                    supports_reasoning_effort: Some(true),
+                    supported_effort_levels: Some(full_efforts.clone()),
+                    ..Default::default()
+                },
+            ),
+        ],
+        now(),
+    )
+    .unwrap();
+    // Seed a third model and pin it via PUT so rediscovery must not overwrite it.
+    r.ingest_discovered_models(
+        "claudeAgent",
+        [(
+            "claude-opus-5-6",
+            Capabilities {
+                supports_reasoning_effort: Some(true),
+                supported_effort_levels: Some(full_efforts.clone()),
+                ..Default::default()
+            },
+        )],
+        now(),
+    )
+    .unwrap();
+    request(
+        &s,
+        "PUT",
+        &format!("{ROOT}/claude-opus-5-6?provider_id=claudeAgent"),
+        r#"{"pinned_by_user":true}"#,
+        200,
+    );
+
+    // Rediscover with narrowed effort list on opus, disabled reasoning on sonnet, and disabled on pinned.
+    r.ingest_discovered_models(
+        "claudeAgent_2",
+        [
+            (
+                "claude-opus-5-6",
+                Capabilities {
+                    supports_reasoning_effort: Some(true),
+                    supported_effort_levels: Some(vec!["low".into(), "medium".into(), "high".into()]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "claude-sonnet-5-6",
+                Capabilities {
+                    supports_reasoning_effort: Some(false),
+                    supported_effort_levels: Some(vec!["high".into()]),
+                    ..Default::default()
+                },
+            ),
+        ],
+        now(),
+    )
+    .unwrap();
+    r.ingest_discovered_models(
+        "claudeAgent",
+        [(
+            "claude-opus-5-6",
+            Capabilities {
+                supports_reasoning_effort: Some(false),
+                ..Default::default()
+            },
+        )],
+        now(),
+    )
+    .unwrap();
+
+    let rows = r.list().unwrap();
+    let opus = rows
+        .iter()
+        .find(|m| m.provider_id == "claudeAgent_2" && m.model_id == "claude-opus-5-6")
+        .unwrap();
+    assert_eq!(opus.capabilities.supports_tools, Some(true));
+    assert_eq!(
+        opus.capabilities.supported_effort_levels,
+        Some(vec!["low".into(), "medium".into(), "high".into()])
+    );
+    let opus_view = opus.view();
+    assert_eq!(opus_view["label"], "Claude Opus 5.6");
+    assert_eq!(
+        opus_view["supported_effort_levels"],
+        json!(["low", "medium", "high"])
+    );
+
+    let sonnet = rows
+        .iter()
+        .find(|m| m.provider_id == "claudeAgent_2" && m.model_id == "claude-sonnet-5-6")
+        .unwrap();
+    assert_eq!(sonnet.capabilities.supports_tools, Some(true));
+    assert_eq!(sonnet.capabilities.supports_reasoning_effort, Some(false));
+    assert_eq!(sonnet.capabilities.supported_effort_levels, None);
+    let sonnet_view = sonnet.view();
+    assert_eq!(sonnet_view["label"], "Claude Sonnet 5.6");
+    assert!(sonnet_view.get("supported_effort_levels").is_none());
+    assert!(sonnet_view.get("option_key").is_none());
+    assert!(sonnet_view.get("ultracode").is_none());
+    assert!(sonnet_view["capabilities"].get("supported_effort_levels").is_none());
+
+    let pinned = rows
+        .iter()
+        .find(|m| m.provider_id == "claudeAgent" && m.model_id == "claude-opus-5-6")
+        .unwrap();
+    assert!(pinned.efficiency_profile.pinned_by_user);
+    assert_eq!(pinned.capabilities.supports_reasoning_effort, Some(true));
+    assert_eq!(pinned.capabilities.supported_effort_levels, Some(full_efforts));
+
+    assert!(is_claude_provider("claudeAgent_2"));
+    assert!(is_claude_provider("claudeagent_work"));
+    assert!(!is_claude_provider("claudeAgent_"));
+    assert!(!is_claude_provider("openrouter"));
 }

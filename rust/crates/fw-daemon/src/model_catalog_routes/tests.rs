@@ -142,8 +142,35 @@ fn claude_56_catalog_and_registry_preserve_restrictions_and_scope_to_claude_prov
         .unwrap();
     assert_eq!(ca_sonnet["label"], "Claude Sonnet 5.6");
     assert_eq!(ca_sonnet["supported_effort_levels"], json!([]));
+    assert_eq!(ca_sonnet["supports_reasoning_effort"], json!(false));
     assert!(ca_sonnet.get("option_key").is_none());
     assert!(ca_sonnet.get("ultracode").is_none());
+
+    // Contradictory thinking:false + explicit optionDescriptors must still clear efforts and emit supports_reasoning_effort:false
+    let contradictory = project_t3(
+        "claudeAgent_2",
+        &json!({
+            "enabled": true,
+            "installed": true,
+            "status": "ready",
+            "checkedAt": "2026-12-07T10:00:00Z",
+            "models": [{
+                "slug": "claude-opus-5-6",
+                "capabilities": {
+                    "thinking": false,
+                    "optionDescriptors": [{
+                        "id": "effort",
+                        "options": [{"id": "low"}, {"id": "high"}]
+                    }]
+                }
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(contradictory.models[0].label, "Claude Opus 5.6");
+    assert!(contradictory.models[0].supported_effort_levels.is_empty());
+    assert_eq!(contradictory.models[0].supports_reasoning_effort, Some(false));
+    assert_eq!(contradictory.models[0].capabilities.supported_effort_levels, None);
 
     // (b) Absent capability info on Claude provider gets full CLAUDE_56_EFFORTS + options
     let claude = providers.iter().find(|p| p["provider"] == "claude").unwrap();
@@ -395,6 +422,7 @@ fn denylist_enforced_even_if_custom_probe_returns_forbidden_model() {
                         label: "Blocked".to_owned(),
                         supported_effort_levels: vec!["high".to_owned()],
                         tier: Some("flagship".to_owned()),
+                        supports_reasoning_effort: None,
                     },
                     DiscoveredModel {
                         capabilities: Default::default(),
@@ -402,6 +430,7 @@ fn denylist_enforced_even_if_custom_probe_returns_forbidden_model() {
                         label: "Allowed".to_owned(),
                         supported_effort_levels: vec!["medium".to_owned()],
                         tier: Some("standard".to_owned()),
+                        supports_reasoning_effort: None,
                     },
                 ],
                 fetched_at: "2026-12-07T10:00:00Z".parse().unwrap(),

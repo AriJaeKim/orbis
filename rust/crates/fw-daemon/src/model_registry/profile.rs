@@ -36,7 +36,9 @@ impl Capabilities {
             .supports_reasoning_effort
             .or(c.supports_reasoning_effort);
         self.supports_prompt_cache = self.supports_prompt_cache.or(c.supports_prompt_cache);
-        if self.supported_effort_levels.is_none() {
+        if self.supports_reasoning_effort == Some(false) {
+            self.supported_effort_levels = None;
+        } else if self.supported_effort_levels.is_none() {
             self.supported_effort_levels = c.supported_effort_levels;
         }
     }

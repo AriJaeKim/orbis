@@ -59,6 +59,8 @@ pub struct DiscoveredModel {
     pub label: String,
     pub supported_effort_levels: Vec<String>,
     pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning_effort: Option<bool>,
     #[serde(skip)]
     pub capabilities: crate::model_registry::Capabilities,
 }
@@ -161,21 +163,25 @@ fn build_model(
     }
     let label = label.trim();
     let label = if label.is_empty() { id } else { label };
-    let capabilities = crate::provider_ingest::catalog_capabilities(item);
+    let mut capabilities = crate::provider_ingest::catalog_capabilities(item);
     let mut supported_effort_levels = Vec::new();
-    for level in efforts {
-        let trimmed = level.trim();
-        if !trimmed.is_empty() && !supported_effort_levels.iter().any(|e| e == trimmed) {
-            supported_effort_levels.push(trimmed.to_owned());
-        }
-    }
-    if supported_effort_levels.is_empty()
-        && let Some(ref hinted) = capabilities.supported_effort_levels
-    {
-        for level in hinted {
+    if capabilities.supports_reasoning_effort == Some(false) {
+        capabilities.supported_effort_levels = None;
+    } else {
+        for level in efforts {
             let trimmed = level.trim();
             if !trimmed.is_empty() && !supported_effort_levels.iter().any(|e| e == trimmed) {
                 supported_effort_levels.push(trimmed.to_owned());
+            }
+        }
+        if supported_effort_levels.is_empty()
+            && let Some(ref hinted) = capabilities.supported_effort_levels
+        {
+            for level in hinted {
+                let trimmed = level.trim();
+                if !trimmed.is_empty() && !supported_effort_levels.iter().any(|e| e == trimmed) {
+                    supported_effort_levels.push(trimmed.to_owned());
+                }
             }
         }
     }
@@ -203,11 +209,14 @@ fn build_model(
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(str::to_owned);
+    let supports_reasoning_effort =
+        (capabilities.supports_reasoning_effort == Some(false)).then_some(false);
     Some(DiscoveredModel {
         id: id.to_owned(),
         label: label.to_owned(),
         supported_effort_levels,
         tier,
+        supports_reasoning_effort,
         capabilities,
     })
 }
@@ -579,7 +588,9 @@ pub(crate) fn discover(
                                     caps.max_output_tokens.get_or_insert(65_536);
                                     caps.supports_vision.get_or_insert(true);
                                 }
-                                if !m.supported_effort_levels.is_empty() {
+                                if caps.supports_reasoning_effort == Some(false) {
+                                    caps.supported_effort_levels = None;
+                                } else if !m.supported_effort_levels.is_empty() {
                                     caps.supports_reasoning_effort.get_or_insert(true);
                                     caps.supported_effort_levels
                                         .get_or_insert_with(|| m.supported_effort_levels.clone());

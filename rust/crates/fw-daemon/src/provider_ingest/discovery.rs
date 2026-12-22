@@ -318,10 +318,18 @@ pub(super) fn infer_context_window(model_id: &str) -> Option<u64> {
 pub(super) fn map_effort_levels(
     model_id: &str,
     supports_thinking: bool,
+    supports_reasoning_effort: Option<bool>,
+    is_claude_provider: bool,
     hinted: Option<Vec<String>>,
 ) -> Vec<String> {
     if fw_core::direct_cli_runner::is_carbon(model_id) {
         return fw_core::direct_cli_runner::CARBON_EFFORTS.map(str::to_owned).to_vec();
+    }
+    if supports_reasoning_effort == Some(false) {
+        return ["low", "medium", "high"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
     }
     if let Some(levels) = hinted
         && !levels.is_empty()
@@ -330,8 +338,9 @@ pub(super) fn map_effort_levels(
     }
     if supports_thinking {
         let trimmed_id = model_id.trim();
-        if trimmed_id.eq_ignore_ascii_case("claude-opus-5-6")
-            || trimmed_id.eq_ignore_ascii_case("claude-sonnet-5-6")
+        if is_claude_provider
+            && (trimmed_id.eq_ignore_ascii_case("claude-opus-5-6")
+                || trimmed_id.eq_ignore_ascii_case("claude-sonnet-5-6"))
         {
             return fw_core::direct_cli_runner::CLAUDE_56_EFFORTS
                 .map(str::to_owned)
@@ -394,6 +403,11 @@ mod tests {
             .map(str::to_owned)
             .collect();
 
+        let expected_non_claude_full: Vec<String> = ["low", "medium", "high", "xhigh", "max"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
         for model_id in ["claude-opus-5-6", "claude-sonnet-5-6"] {
             // Explicit thinking: false without hinted effort list must not synthesize CLAUDE_56_EFFORTS.
             let body_false = serde_json::to_vec(&json!({
@@ -409,11 +423,41 @@ mod tests {
                 .unwrap_or_else(|| infer_supports_thinking(&hint_false.id));
             assert!(!supports_false);
             assert_eq!(
-                map_effort_levels(&hint_false.id, supports_false, hint_false.effort_levels.clone()),
+                map_effort_levels(
+                    &hint_false.id,
+                    supports_false,
+                    hint_false.supports_reasoning_effort,
+                    true,
+                    hint_false.effort_levels.clone(),
+                ),
                 expected_non_thinking
             );
 
-            // Explicit thinking: true without hinted effort list synthesizes CLAUDE_56_EFFORTS.
+            // Explicit reasoning_effort: false must also suppress CLAUDE_56_EFFORTS even on Claude providers.
+            let body_no_reasoning = serde_json::to_vec(&json!({
+                "data": [{ "id": model_id, "capabilities": { "reasoning_effort": false } }]
+            }))
+            .unwrap();
+            let (hints_no_reasoning, _) =
+                extract_models_from_response(&body_no_reasoning).unwrap();
+            let hint_no_reasoning = &hints_no_reasoning[0];
+            assert_eq!(hint_no_reasoning.supports_reasoning_effort, Some(false));
+            let supports_inferred = hint_no_reasoning
+                .supports_thinking
+                .unwrap_or_else(|| infer_supports_thinking(&hint_no_reasoning.id));
+            assert!(supports_inferred);
+            assert_eq!(
+                map_effort_levels(
+                    &hint_no_reasoning.id,
+                    supports_inferred,
+                    hint_no_reasoning.supports_reasoning_effort,
+                    true,
+                    hint_no_reasoning.effort_levels.clone(),
+                ),
+                expected_non_thinking
+            );
+
+            // Explicit thinking: true without hinted effort list synthesizes CLAUDE_56_EFFORTS for Claude providers only.
             let body_true = serde_json::to_vec(&json!({
                 "data": [{ "id": model_id, "capabilities": { "thinking": true } }]
             }))
@@ -426,11 +470,27 @@ mod tests {
                 .unwrap_or_else(|| infer_supports_thinking(&hint_true.id));
             assert!(supports_true);
             assert_eq!(
-                map_effort_levels(&hint_true.id, supports_true, hint_true.effort_levels.clone()),
+                map_effort_levels(
+                    &hint_true.id,
+                    supports_true,
+                    hint_true.supports_reasoning_effort,
+                    true,
+                    hint_true.effort_levels.clone(),
+                ),
                 expected_thinking
             );
+            assert_eq!(
+                map_effort_levels(
+                    &hint_true.id,
+                    supports_true,
+                    hint_true.supports_reasoning_effort,
+                    false,
+                    hint_true.effort_levels.clone(),
+                ),
+                expected_non_claude_full
+            );
 
-            // Omitted thinking infers supports_thinking = true and synthesizes CLAUDE_56_EFFORTS.
+            // Omitted thinking infers supports_thinking = true and synthesizes CLAUDE_56_EFFORTS for Claude providers.
             let body_omitted = serde_json::to_vec(&json!({
                 "data": [{ "id": model_id }]
             }))
@@ -446,7 +506,9 @@ mod tests {
                 map_effort_levels(
                     &hint_omitted.id,
                     supports_omitted,
-                    hint_omitted.effort_levels.clone()
+                    hint_omitted.supports_reasoning_effort,
+                    true,
+                    hint_omitted.effort_levels.clone(),
                 ),
                 expected_thinking
             );

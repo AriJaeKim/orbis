@@ -112,9 +112,11 @@ fn family(provider: &str, id: &str) -> String {
 }
 
 pub(crate) fn is_claude_provider(provider: &str) -> bool {
-    provider.eq_ignore_ascii_case("claudeAgent")
-        || provider.eq_ignore_ascii_case("claude")
-        || provider.eq_ignore_ascii_case("anthropic")
+    let lower = provider.to_ascii_lowercase();
+    matches!(lower.as_str(), "claudeagent" | "claude" | "anthropic")
+        || lower
+            .strip_prefix("claudeagent_")
+            .is_some_and(|suffix| !suffix.is_empty())
 }
 
 pub(crate) fn claude_56_label(id: &str) -> Option<&'static str> {
@@ -151,6 +153,7 @@ pub(crate) fn apply_model_options(
     {
         row["label"] = json!(label);
         if capabilities.supports_reasoning_effort == Some(false) {
+            clear_reasoning_options(row);
             return;
         }
         let existing_efforts = row
@@ -187,6 +190,22 @@ pub(crate) fn apply_model_options(
         row["default_effort"] = json!(default_effort);
         row["option_key"] = json!("effort");
         row["ultracode"] = json!([false, true]);
+    } else if capabilities.supports_reasoning_effort == Some(false) {
+        clear_reasoning_options(row);
+    }
+}
+
+fn clear_reasoning_options(row: &mut Value) {
+    if let Some(obj) = row.as_object_mut() {
+        if obj.contains_key("supported_effort_levels") {
+            obj.insert("supported_effort_levels".to_owned(), json!([]));
+        }
+        obj.remove("default_effort");
+        obj.remove("option_key");
+        obj.remove("ultracode");
+        if let Some(caps) = obj.get_mut("capabilities").and_then(Value::as_object_mut) {
+            caps.remove("supported_effort_levels");
+        }
     }
 }
 
@@ -371,7 +390,9 @@ impl ModelRegistry {
                         // Catalog evidence is not a usage sample.
                         m.probe_status = Status::Observed;
                     }
-                    m.capabilities.fill(caps);
+                    let mut updated = caps;
+                    updated.fill(m.capabilities.clone());
+                    m.capabilities = updated;
                     m.refresh();
                 }
             }

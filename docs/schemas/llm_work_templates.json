@@ -99,7 +99,8 @@
             "supports_tools",
             "supports_vision",
             "supports_reasoning_effort",
-            "supports_prompt_cache"
+            "supports_prompt_cache",
+            "supported_effort_levels"
           ],
           "properties": {
             "context_window_tokens": {"$ref": "#/$defs/tokenLimit"},
@@ -107,7 +108,8 @@
             "supports_tools": {"type": ["boolean", "null"]},
             "supports_vision": {"type": ["boolean", "null"]},
             "supports_reasoning_effort": {"type": ["boolean", "null"]},
-            "supports_prompt_cache": {"type": ["boolean", "null"]}
+            "supports_prompt_cache": {"type": ["boolean", "null"]},
+            "supported_effort_levels": {"type": ["array", "null"], "items": {"$ref": "#/$defs/line"}}
           }
         },
         "efficiency_profile": {
@@ -198,7 +200,8 @@
                   "supports_tools": null,
                   "supports_vision": null,
                   "supports_reasoning_effort": null,
-                  "supports_prompt_cache": null
+                  "supports_prompt_cache": null,
+                  "supported_effort_levels": null
                 }
               },
               "efficiency_profile": {

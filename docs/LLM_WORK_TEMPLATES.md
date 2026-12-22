@@ -28,7 +28,7 @@ packet is advisory. Auto Policy still decides admission.
 | `provider_id`, `model_id`, `family` | Pair the provider and model IDs. Preserve the registry family, including a provider fallback. Apply the daemon's secret and denied-model checks before export. |
 | `source`, `discovered_at` | `auto_ingested`, `user_custom` or `builtin`, with UTC discovery time (fractional seconds allowed). |
 | `provenance`, `probe_status` | `observed` requires an observation. `inferred_from_family` is pending. `unknown` can also follow a manual edit to a previously observed row. |
-| `capabilities` | Positive token limits and four nullable support flags as shown below. A measured `false` differs from `null`. |
+| `capabilities` | Positive token limits, four nullable support flags, and nullable `supported_effort_levels` list as shown below. A measured `false` differs from `null`. |
 | `efficiency_profile` | Keep every field below. Count the last 0-32 valid samples. With no samples all seven metrics are null. Without worker outcomes, leave the worker success rate, median latency in milliseconds and HTTP 502 count null. Rates range from 0 to 1. Output/input can exceed 1. |
 | `billing_class` | Provider billing evidence gives `api`, `subscription` or `local`. Use `null` when unknown. |
 | `concurrency_cap` | Copy the provider report's `concurrency.max_concurrent_tasks` (1-1024) or `null` if unavailable. A missing cap blocks dispatch. |
@@ -40,7 +40,7 @@ family or invent a local preset.
 
 The registry can hold advertised capabilities while pending, and manual
 edits can leave claims on an `unknown` row. For **unknown provenance**,
-mask all six capabilities, compact threshold and effort to `null` and send
+mask all seven capabilities, compact threshold and effort to `null` and send
 `recommended_roles` as `[]`. Preserve measured history. Zero is valid only
 for a known count or measurement. Family inference alone proves no capability.
 One observation does not verify every field.
@@ -68,7 +68,8 @@ context window when both are known.
     "supports_tools": true,
     "supports_vision": null,
     "supports_reasoning_effort": true,
-    "supports_prompt_cache": null
+    "supports_prompt_cache": null,
+    "supported_effort_levels": ["low", "medium"]
   },
   "efficiency_profile": {
     "cache_hit_rate": null,

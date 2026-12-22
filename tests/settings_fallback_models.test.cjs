@@ -251,4 +251,16 @@ test("Claude 5.6 models keep medium default effort, ultrathink support and 5.5 c
     assert.deepEqual([...merged.ultracode], [false, true], id);
     assert.deepEqual([...window.fwModelEfforts("Claude", id)], ["Low", "Medium", "High", "XHigh", "Max", "Ultrathink"]);
   }
+
+  // Explicit supports_reasoning_effort: false must not backfill fallback efforts, option_key, or ultracode.
+  ctx.mergeModelCatalog({providers:[{provider:"claudeAgent",available:true,models:[
+    {id:"claude-sonnet-5-6",label:"Claude Sonnet 5.6",supported_effort_levels:[],supports_reasoning_effort:false}
+  ]}]});
+  const disabled = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === "claude-sonnet-5-6");
+  assert.equal(disabled.label, "Claude Sonnet 5.6");
+  assert.deepEqual([...disabled.efforts], ["auto"]);
+  assert.equal(disabled.default_effort, "auto");
+  assert.equal(disabled.option_key, undefined);
+  assert.equal(disabled.ultracode, undefined);
+  assert.deepEqual([...window.fwModelEfforts("Claude", "claude-sonnet-5-6")], ["Auto"]);
 });

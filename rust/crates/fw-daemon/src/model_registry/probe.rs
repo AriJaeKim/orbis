@@ -90,7 +90,11 @@ impl ModelRegistry {
                 return Err(Error::Conflict);
             }
             if catalog_only {
-                m.capabilities.fill(obs.capabilities);
+                if !m.efficiency_profile.pinned_by_user && m.source != Source::UserCustom {
+                    let mut caps = obs.capabilities;
+                    caps.fill(m.capabilities.clone());
+                    m.capabilities = caps;
+                }
                 m.probe_status = Status::Observed;
             } else {
                 m.observe(obs);

@@ -167,7 +167,15 @@ pub(super) fn probe_single_model(
         }
     }
 
-    let effort_levels = map_effort_levels(&hint.id, supports_thinking, hint.effort_levels.clone());
+    let is_claude = matches!(record.kind, CustomProviderKind::AnthropicCompatible)
+        || crate::model_registry::is_claude_provider(&record.id);
+    let effort_levels = map_effort_levels(
+        &hint.id,
+        supports_thinking,
+        hint.supports_reasoning_effort,
+        is_claude,
+        hint.effort_levels.clone(),
+    );
 
     Ok(IngestedModelProfile {
         id: hint.id.clone(),
