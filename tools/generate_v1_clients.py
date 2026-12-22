@@ -38,7 +38,7 @@ def operations(spec):
 
 def ts_type(schema):
     """Translate the JSON Schema subset emitted by fw-contract, failing on new constructs."""
-    if schema is True or schema == {}:
+    if schema is True or (isinstance(schema, dict) and schema.keys() <= {"description"}):
         return "unknown"
     if schema is False:
         return "never"

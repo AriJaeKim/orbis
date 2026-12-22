@@ -208,6 +208,18 @@ test("nested-array delegate items are malformed and never replace stale data or 
   r.dispose();
 });
 
+test("an outage shows its retries, and an unread count is unknown rather than 0", () => {
+  const at = Date.UTC(2026, 0, 2, 3, 4, 5);
+  const view = { state: "waiting", attempts_used: 2, max_attempts: 7, next_attempt_at_ms: at, parked: false };
+  assert.equal(recovery.outageText(view),
+    "Provider outage: waiting to retry at " + new Date(at).toLocaleTimeString() + " · retries used: 2 of 7");
+  assert.match(recovery.outageText({ ...view, state: "retrying" }), /retrying now · retries used: 2 of 7$/);
+  assert.match(recovery.outageText({ ...view, state: "parked", attempts_used: 7 }), /stopped · retries used: 7 of 7$/);
+  const unread = recovery.outageText({ state: "unknown", attempts_used: null, max_attempts: 7, next_attempt_at_ms: null, parked: null });
+  assert.equal(unread, "Provider outage: status unknown · retries used: unknown of 7");
+  assert.equal(recovery.outageText(undefined), "");
+});
+
 test("monitor consumers are reference-counted per acquisition", () => {
   const g = gate.createMonitorVisibilityGate({ document: { hidden: false }, setInterval: () => 1, clearInterval() {} });
   const a = g.acquire(gate.CONSUMER_CONSOLE), b = g.acquire(gate.CONSUMER_CONSOLE);

@@ -147,6 +147,7 @@ export type EngineSettings = {
   limits: EngineLimits;
   parallel_streams?: number | null;
   phone_https_bridge: boolean;
+  prefix_stagger_ms?: number | null;
   slot_refill: SlotRefill;
   tailscale_enabled: boolean;
   tailscale_hosts: string;

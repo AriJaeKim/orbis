@@ -296,6 +296,7 @@ fn receive(
         .ok_or_else(|| error(400, "missing_delegate_id"))?;
     validate_id(&id).map_err(|_| error(400, "invalid_delegate_id"))?;
     validate_id(&input.parent_thread_id).map_err(|_| error(400, "invalid_parent_thread_id"))?;
+    delegate_schema::refuse_peer(&input)?;
     peer_export::filter(&mut input)?;
     let project_id = input.remote_project_id.take();
     let original = input.parent_thread_id;

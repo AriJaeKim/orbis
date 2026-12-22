@@ -446,6 +446,7 @@ pub struct WebHostConfig {
     pub(crate) schedule_pinned_quota_fallback: bool,
     pub(crate) scheduled_compute: Option<Arc<crate::http::schedule_dispatch::ScheduledConsole>>,
     held_prompts: Option<Arc<Mutex<BTreeMap<String, HeldPrompt>>>>,
+    pub(crate) outages: Option<Arc<crate::provider_outage::ProviderOutages>>,
     prompt_threads: Option<Arc<Mutex<ThreadStore>>>,
     prompt_wake_inbox: Arc<WakeInbox>,
     pub dynamic_rag: Option<Arc<DynamicRagStage>>,
@@ -455,8 +456,7 @@ pub struct WebHostConfig {
     pub(crate) cache_monitor: Arc<crate::cache_advice::Monitor>,
     pub(crate) local_llm: Arc<crate::local_llm::LocalLlm>,
     index_cache: Arc<Mutex<WebUiIndexCacheState>>,
-    /// Managed policy file read for the `limits.max_runtime_mode` ceiling on Claude permission
-    /// modes; injectable for tests.
+    /// Managed policy file with the `limits.max_runtime_mode` ceiling. Tests inject their own.
     pub(crate) managed_policy_path: PathBuf,
 }
 

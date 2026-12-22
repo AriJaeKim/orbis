@@ -31,6 +31,7 @@ mod restart_lineage;
 mod scheduled;
 mod permission_ceiling;
 mod store;
+pub(crate) mod structured_output;
 mod patch;
 mod tail;
 mod validation;

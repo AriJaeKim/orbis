@@ -2,6 +2,7 @@
 
 use super::*;
 
+use super::held_prompt::FailedTurn;
 use super::prompt_preparation::PromptAugmentation;
 
 pub(super) struct PromptExecution {
@@ -164,6 +165,14 @@ pub(super) fn execution_response(
                     execution.get("usage"), now,
                 );
             }
+            if let Some(outages) = config.and_then(|cfg| cfg.outages.as_ref()) {
+                let route = resolved.model.as_deref().filter(|_| out.provider == resolved.provider)
+                    .map(|model| crate::provider_outage::route_key(&resolved.provider, model));
+                outages.succeeded(
+                    route.as_deref(),
+                    recording.map(|(_, id)| crate::provider_outage::Owner::Thread(id)),
+                );
+            }
             let latency_ms = out.latency_ms.unwrap_or_else(|| {
                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
             });
@@ -275,63 +284,60 @@ pub(super) fn execution_response(
         Err(PromptError::InvalidInput(_)) => error(400, "invalid_request"),
         Err(PromptError::ForbiddenModel(_)) => error(400, "forbidden_model"),
         Err(PromptError::QuotaExhausted(raw)) => {
-            use crate::usage_limit_recovery::{
-                LimitRecoveryCandidate, LimitRecoveryCommand, LimitRecoveryState,
-                USAGE_LIMIT_ERROR_CLASS, limit_recovery_command,
-            };
-
             let failed_at = now + chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
+            let mut body = json!({"code":"quota_exhausted"});
             if recovery.is_none()
                 && let Some(cfg) = config.filter(|cfg| !cfg.scheduled_turn && cfg.held_prompts.is_some())
                 && let Some((_, id)) = recording
                 && let Some(message) = user_message
-                && let Some(model) = resolved.model
-                && let Some(reset_at_ms) = crate::dispatch_eval::exhausted_reset_ms(
+                && let Some(due_ms) = crate::dispatch_eval::exhausted_reset_ms(
                     snap.status,
                     &resolved.provider,
                     failed_at,
                 )
+                && let Some(prompt) = HeldPrompt::arm(
+                    FailedTurn {
+                        class: crate::usage_limit_recovery::USAGE_LIMIT_ERROR_CLASS,
+                        thread_id: id,
+                        message_id: message.id,
+                        failed_ms: failed_at.timestamp_millis(),
+                        due_ms,
+                        outage_scope: None,
+                    },
+                    resolved,
+                    options,
+                )
+                && let Err(code) = cfg.restore_held_prompt(prompt)
             {
-                let failed_ms = failed_at.timestamp_millis();
-                let mut candidate = LimitRecoveryCandidate {
-                    id: id.to_owned(),
-                    status: "failed".into(),
-                    last_error_class: Some(USAGE_LIMIT_ERROR_CLASS.into()),
-                    usage_limit_reset_at_ms: Some(reset_at_ms),
-                    latest_run_id: Some(message.id),
-                    latest_run_completed_at_ms: Some(failed_ms),
-                    updated_at_ms: failed_ms,
-                    archived: false,
-                    settled_override: None,
-                    has_pending_runtime_request: false,
-                    limit_recovery: None,
-                    snoozed_until_ms: None,
+                body["recovery_error"] = json!(code);
+            }
+            cli_error_response(503, body, &raw)
+        }
+        Err(PromptError::ProviderOutage(raw)) => {
+            let failed_at = now + chrono::Duration::from_std(started.elapsed()).unwrap_or_default();
+            let mut body = json!({"code":"provider_outage","next_retry_at_ms":null});
+            // An earlier attempt on another route may have done work, so only a turn with a
+            // single attempt can be replayed.
+            if exec_attempts.len() <= 1
+                && let Some(exit) = CliExit::parse(&raw).filter(CliExit::replay_safe_outage)
+                && let Some(cfg) = config.filter(|cfg| !cfg.scheduled_turn && cfg.held_prompts.is_some())
+                && let Some((_, id)) = recording
+                && let Some(message) = user_message
+            {
+                let failed = FailedTurn {
+                    class: crate::usage_limit_recovery::PROVIDER_OUTAGE_ERROR_CLASS,
+                    thread_id: id,
+                    message_id: message.id,
+                    failed_ms: failed_at.timestamp_millis(),
+                    due_ms: 0,
+                    outage_scope: recovery.and_then(|held| held.outage_scope.clone()),
                 };
-                if let Some(LimitRecoveryCommand::Arm { limit_recovery, .. }) =
-                    limit_recovery_command(&candidate, true, failed_ms, false)
-                {
-                    candidate.limit_recovery = Some(LimitRecoveryState {
-                        run_id: limit_recovery.run_id,
-                        reset_at_ms: limit_recovery.reset_at_ms,
-                        auto_resume: limit_recovery.auto_resume,
-                        snooze: limit_recovery.snooze,
-                        request_id: None,
-                    });
-                    cfg.restore_held_prompt(HeldPrompt {
-                        candidate,
-                        provider: resolved.provider,
-                        model,
-                        project: resolved.project,
-                        effort: resolved.effort,
-                        delegate_mode: options.delegate_mode,
-                        max_agents: options.max_agents.clone(),
-                        agy_mode: resolved.agy_mode,
-                        permission_mode: resolved.permission_mode,
-                        in_flight_gen: None,
-                    });
+                match cfg.hold_outage(failed, exit.retry_after_ms, resolved, options) {
+                    Ok(next) => body["next_retry_at_ms"] = json!(next),
+                    Err(code) => body["recovery_error"] = json!(code),
                 }
             }
-            cli_error_response(503, json!({"code":"quota_exhausted"}), &raw)
+            cli_error_response(503, body, &raw)
         }
         Err(PromptError::Busy(msg)) => {
             let safe_msg = if msg == LOCAL_PROVIDER_BUSY_MESSAGE {

@@ -37,11 +37,11 @@ Line counts include inline tests.
 | Crate | Targets | Module files | Entry points and largest sources (lines) |
 | --- | --- | --- | --- |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 25 | `lib.rs (1141)`, `main.rs (15)`, `doctor.rs (2050)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
-| fw-contract | `lib fw_contract` | 19 | `lib.rs (296)`, `work.rs (662)`, `thread_api.rs (640)`, `delegation_contract.rs (545)` |
-| fw-core | `lib fw_core` | 95 | `lib.rs (64)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (1933)` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 896 | `lib.rs (175)`, `main.rs (450)`, `web_host_routes.rs (10401)`, `http.rs (9953)`, `rag_sqlite.rs (2932)` |
+| fw-contract | `lib fw_contract` | 19 | `lib.rs (296)`, `work.rs (665)`, `thread_api.rs (640)`, `delegation_contract.rs (545)` |
+| fw-core | `lib fw_core` | 97 | `lib.rs (65)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (1933)` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 914 | `lib.rs (177)`, `main.rs (450)`, `web_host_routes.rs (10401)`, `http.rs (9954)`, `rag_sqlite.rs (2932)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 38 | `lib.rs (31)`, `main.rs (135)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2155)`, `core_compat/storage.rs (1599)` |
-| fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 67 | `lib.rs (47)`, `main.rs (297)`, `tools/team_gate.rs (1798)`, `tools/delegate_tools.rs (1577)`, `tools/usage_history.rs (1434)` |
+| fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 67 | `lib.rs (47)`, `main.rs (297)`, `tools/team_gate.rs (1798)`, `tools/delegate_tools.rs (1578)`, `tools/usage_history.rs (1434)` |
 | fw-meters | `lib fw_meters` | 22 | `lib.rs (41)`, `process.rs (838)`, `ledger.rs (767)`, `meter.rs (647)` |
 
 ## Daemon HTTP API Surface
@@ -518,7 +518,7 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L15294`, `proj
 | Install / Connect Your Own Core | 20218 |
 | Quick Jump & Live Commands | 20265 |
 | Model + Effort Routing | 21637 |
-| Engine Limits & Refill | 49859 |
+| Engine Limits & Refill | 49863 |
 | Pro Routing Rules | 49887 |
 | Quick Connect | 50475 |
 | Per-Provider Granularity | 50480 |

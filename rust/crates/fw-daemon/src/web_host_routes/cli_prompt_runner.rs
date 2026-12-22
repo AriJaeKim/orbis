@@ -631,7 +631,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             if let Some(input) = input
                 && let Err(err) = confirm_input(input, remaining_wait, timeout_err)
             {
-                if matches!(err, PromptError::Backend(_)) {
+                if matches!(err, PromptError::Backend(_) | PromptError::ProviderOutage(_)) {
                     push_trace(PromptTraceEvent::new(
                         "error",
                         "CLI input incomplete",

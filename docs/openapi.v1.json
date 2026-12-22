@@ -1468,6 +1468,9 @@
               "null"
             ]
           },
+          "output_schema": {
+            "description": "JSON Schema for the final reply. One read-only repair attempt when it does not match."
+          },
           "parent_run_id": {
             "description": "Run that asked for this delegate; refused past `MAX_DELEGATION_DEPTH`.",
             "type": [
@@ -2195,6 +2198,14 @@
           },
           "phone_https_bridge": {
             "type": "boolean"
+          },
+          "prefix_stagger_ms": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "slot_refill": {
             "$ref": "#/components/schemas/SlotRefill"

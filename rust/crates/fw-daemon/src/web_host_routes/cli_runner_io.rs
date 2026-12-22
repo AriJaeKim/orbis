@@ -4,6 +4,7 @@ use super::*;
 use fw_core::repetition_guard::RepetitionGuard;
 
 mod exit;
+mod outage;
 pub(super) use exit::{agy_exit_error, agy_result_error, known_agy_status};
 pub(crate) use exit::{CliExit, cli_exit_failure, stderr_indicates_auth_prompt};
 

@@ -295,6 +295,24 @@ test("blocked and no_change delegates are terminal and cannot be cancelled", asy
   assert.doesNotMatch(allText(panel), /Cancel/);
 });
 
+test("Inspect shows the provider outage and the structured result", async () => {
+  const outage = { state: "waiting", attempts_used: null, max_attempts: 7, next_attempt_at_ms: null, parked: null };
+  let extra = { provider_outage: outage, structured_output: { status: "invalid", schema_valid: false, attempts: 2 } };
+  const { win, monitor, api } = mountPanels(url => ({ status: 200, body: url === "/v1/delegates"
+    ? { delegates: [{ id: "del_1", provider: "claude", state: "working" }] }
+    : { delegate: { id: "del_1" }, ...extra } }));
+  win.FwChatsDelegateRecovery = require("../web/assets/chats_delegate_recovery.js");
+  await api.refreshAll();
+  const inspect = () => findNode(monitor, n => n.textContent === "Inspect" && n.parent?.parent?.parent?.id === "fwOpsDelegatesList").click();
+  const detail = () => findNode(monitor, n => n.id === "fwOpsDelegateDetail").textContent;
+  await inspect();
+  assert.match(detail(), /^Provider outage: waiting to retry at unknown · retries used: unknown of 7\n/);
+  assert.match(detail(), /"schema_valid": false/);
+  extra = {};
+  await inspect();
+  assert.equal(detail(), JSON.stringify({ id: "del_1" }, null, 2));
+});
+
 test("error and unavailable states never render unknown as 0", async () => {
   const { monitor, api } = mountPanels((url) => {
     if (url === "/v1/telemetry/resources") {

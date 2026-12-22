@@ -48067,7 +48067,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     zoomMax: 2,
     zoomStep: 0.1,
     fitStep: 0.05,
-    limitMax: 100000,
+    limitMax: 100000, staggerMaxMs: 30000,
     gridMax: 40,
     rulesMax: 50,
     fallbacksMax: 8,
@@ -49616,7 +49616,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   /* ---------- (2) Engine limits, refill hook, routing ---------- */
   let rules = DEFAULT_RULES.map((r) => JSON.parse(JSON.stringify(r)));
   let routingSaved = false;
-  let savedRefill = {};
+  let savedRefill = {}, savedStagger = null;
   function setSwitch(el, on) { el.setAttribute("aria-checked", on ? "true" : "false"); }
   function isOn(el) { return el && el.getAttribute("aria-checked") === "true"; }
   function parsePositive(value) {
@@ -49770,18 +49770,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const v = spec.key === "parallel_streams" ? state.parallel_streams : limits[spec.key];
       if (v === null || parsePositive(v) != null) setLimitUI(spec, v === null ? null : parsePositive(v), accept);
     });
-    const refill = state.slot_refill;
+    const refill = state.slot_refill, stagger = state.prefix_stagger_ms;
+    const sync = (id, value) => { if (accept({[id]: value})) $(id).value = value; };
+    if (stagger !== undefined) sync("fwxPrefixStagger", String((savedStagger = stagger) ?? ""));
     if (refill && typeof refill === "object") {
       if (typeof refill.enabled === "boolean" && $("fwxRefillToggle") && accept({fwxRefillToggle: refill.enabled})) setSwitch($("fwxRefillToggle"), refill.enabled);
-      const min = parsePositive(refill.min_active_streams);
-      if (min != null && $("fwxMinStreams") && accept({fwxMinStreams: String(min)})) $("fwxMinStreams").value = String(min);
-      savedRefill = refill;
-      const max = String(refill.max_active_streams ?? "");
-      const burn = String(refill.burn_min_streams ?? "");
-      if (accept({fwxBurnStreams: burn})) $("fwxBurnStreams").value = burn;
-      const ram = String(refill.max_ram_pct ?? CFG.ramDefaultPct);
-      if (accept({fwxMaxStreams: max})) $("fwxMaxStreams").value = max;
-      if (accept({fwxMaxRamPct: ram})) $("fwxMaxRamPct").value = ram;
+      const min = parsePositive((savedRefill = refill).min_active_streams);
+      if (min != null) sync("fwxMinStreams", String(min));
+      sync("fwxBurnStreams", String(refill.burn_min_streams ?? ""));
+      sync("fwxMaxStreams", String(refill.max_active_streams ?? ""));
+      sync("fwxMaxRamPct", String(refill.max_ram_pct ?? CFG.ramDefaultPct));
     }
     const r = sanitizeRules(state.routing_rules);
     if (r && accept({fwxRoutingJson: JSON.stringify(r)})) { rules = r; writeRulesHidden(); renderRules(); }
@@ -49808,18 +49806,19 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const maxInput = $("fwxMaxStreams"), maxStreams = parsePositive(maxInput.value);
     const burnInput = $("fwxBurnStreams"), burnStreams = parsePositive(burnInput.value);
     const ram = parsePositive($("fwxMaxRamPct").value);
-    const refillInvalid = minStreams == null || maxInput.validity?.badInput || burnInput.validity?.badInput ||
+    const gap = $("fwxPrefixStagger"), stagger = gap.value === "" ? null : Number(gap.value);
+    const gapInvalid = gap.validity?.badInput || stagger % 1 !== 0 || stagger < 0 || stagger > CFG.staggerMaxMs;
+    const refillInvalid = gapInvalid || minStreams == null || maxInput.validity?.badInput || burnInput.validity?.badInput ||
       (burnInput.value !== "" && (burnStreams == null || (maxStreams != null && burnStreams > maxStreams))) ||
       (maxInput.value !== "" && (maxStreams == null || maxStreams < minStreams)) ||
       ram == null || ram < CFG.ramMinPct || ram > CFG.ramMaxPct;
-    const slot_refill = {
-      enabled: isOn($("fwxRefillToggle")), min_active_streams: minStreams,
+    const slot_refill = { enabled: isOn($("fwxRefillToggle")), min_active_streams: minStreams,
       ...(maxStreams !== null || savedRefill.max_active_streams != null ? {max_active_streams: maxStreams} : {}),
       ...(burnStreams !== null || savedRefill.burn_min_streams != null ? {burn_min_streams: burnStreams} : {}),
-      ...(ram !== CFG.ramDefaultPct || savedRefill.max_ram_pct != null ? {max_ram_pct: ram} : {})
-    };
+      ...(ram !== CFG.ramDefaultPct || savedRefill.max_ram_pct != null ? {max_ram_pct: ram} : {}) };
     return {
-      engine_settings: { parallel_streams: limitValue(LIMITS[0]), slot_refill }, refillInvalid,
+      engine_settings: { parallel_streams: limitValue(LIMITS[0]), slot_refill,
+        ...(stagger !== null || savedStagger != null ? {prefix_stagger_ms: stagger} : {}) }, refillInvalid,
       limits, routing_rules: wireRules(), routingInvalid: !validRules()
     };
   }
@@ -49840,7 +49839,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (!c._routeEditedDuringSave) { rules = sanitizeRules(pro); writeRulesHidden(); }
       routingSaved = rules.length > 0; renderRules();
     }
-    if (result?.ok) savedRefill = c.engine_settings.slot_refill;
+    if (result?.ok) ({slot_refill: savedRefill, prefix_stagger_ms: savedStagger} = c.engine_settings);
     const settings = result?.ok ? { ...c.engine_settings, limits: c.limits } : store.get(CFG.engineKey);
     store.set(CFG.engineKey, { ...settings, saved_at: new Date().toISOString() });
     return { ok: true };
@@ -49851,6 +49850,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const limitsGroup = document.createElement("div");
     limitsGroup.className = "setting-group";
     limitsGroup.id = "fwxLimitsGroup";
+    const numberBox = (id, label, attrs) => '<div class="fwx-limit-ctl"><input class="num-stepper-input mono" id="' + id +
+      '" type="number" inputmode="numeric" aria-label="' + label + '" ' + attrs + '></div></div>';
+    const numberRow = (id, name, desc, attrs) =>
+      '<div class="setting-row"><div><div class="setting-name">' + name + '</div>' +
+      '<div class="setting-desc">' + desc + '</div></div>' + numberBox(id, name, attrs);
     const rows = LIMITS.map((spec) =>
       '<div class="setting-row"><div><div class="setting-name">' + spec.name + '</div><div class="setting-desc">' + spec.desc + '</div></div>' +
       '<div class="fwx-limit-ctl"><input class="num-stepper-input mono" id="' + spec.id + '" type="number" min="1" step="1" inputmode="numeric" placeholder="∞" aria-label="' + spec.name + '" disabled>' +
@@ -49862,20 +49866,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       '<button class="hw-toggle" id="fwxRefillToggle" type="button" role="switch" aria-checked="' + (CFG.refillDefault ? "true" : "false") + '" aria-label="Enable Refill Hook"></button></div>' +
       '<div class="setting-row"><div><div class="setting-name">Min Active Streams</div><div class="fwx-refill-copy">' +
       'Target for automatic refill<div id="fwxRefillStatus" role="status"></div></div></div>' +
-      '<div class="fwx-limit-ctl"><input class="num-stepper-input mono" id="fwxMinStreams" type="number" min="1" step="1" inputmode="numeric" ' +
-      'value="' + CFG.minStreamsDefault + '" aria-label="Min Active Streams"></div></div>' +
-      '<div class="setting-row"><div><div class="setting-name">Min Streams During Burn</div>' +
-      '<div class="setting-desc">Leave blank to use config.json, or 2. Above 2 also needs a higher max_heavy_local.</div></div>' +
-      '<div class="fwx-limit-ctl"><input class="num-stepper-input mono" id="fwxBurnStreams" type="number" min="1" max="' + CFG.limitMax + '" ' +
-      'step="1" inputmode="numeric" placeholder="Default" value="" aria-label="Min Streams During Burn"></div></div>' +
-      '<div class="setting-row"><div><div class="setting-name">Max Active Streams</div>' +
-      '<div class="setting-desc">Leave blank for unlimited streams. The maximum must be at least the minimum.</div></div>' +
-      '<div class="fwx-limit-ctl"><input class="num-stepper-input mono" id="fwxMaxStreams" type="number" min="1" max="' + CFG.limitMax + '" ' +
-      'step="1" inputmode="numeric" placeholder="Unlimited" value="" aria-label="Max Active Streams"></div></div>' +
-      '<div class="setting-row"><div><div class="setting-name">RAM Ceiling (%)</div>' +
-      '<div class="setting-desc">Refill pauses at or above this percentage of host RAM.</div></div>' +
-      '<div class="fwx-limit-ctl"><input class="num-stepper-input mono" id="fwxMaxRamPct" type="number" step="1" inputmode="numeric" ' +
-      'min="' + CFG.ramMinPct + '" max="' + CFG.ramMaxPct + '" value="' + CFG.ramDefaultPct + '" aria-label="RAM Ceiling (%)"></div></div>';
+      numberBox("fwxMinStreams", "Min Active Streams", 'min="1" value="' + CFG.minStreamsDefault + '"') +
+      numberRow("fwxBurnStreams", "Min Streams During Burn", "Leave blank to use config.json, or 2. Above 2 also needs a higher max_heavy_local.",
+        'min="1" max="' + CFG.limitMax + '" placeholder="Default"') +
+      numberRow("fwxMaxStreams", "Max Active Streams", "Leave blank for unlimited streams. The maximum must be at least the minimum.",
+        'min="1" max="' + CFG.limitMax + '" placeholder="Unlimited"') +
+      numberRow("fwxMaxRamPct", "RAM Ceiling (%)", "Refill pauses at or above this percentage of host RAM.",
+        'min="' + CFG.ramMinPct + '" max="' + CFG.ramMaxPct + '" value="' + CFG.ramDefaultPct + '"') +
+      numberRow("fwxPrefixStagger", "Gap Between Similar Launches (ms)",
+        "Space out agents on one model to reuse its cache. Blank uses config.json, or no gap.",
+        'min="0" max="' + CFG.staggerMaxMs + '" step="100" placeholder="Default"');
     const routing = document.createElement("div");
     routing.className = "setting-group";
     routing.id = "fwxRoutingGroup";
@@ -49948,7 +49948,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (!t) return false;
       const engine = window.fwUx5Engine, es = t.engine_settings;
       if (es && typeof es === "object") window.fwEngineEnv.restore(es, engine?.accept);
-      applyEngineState({limits: es?.limits || t.limits, parallel_streams: es?.parallel_streams, slot_refill: es?.slot_refill}, engine?.accept);
+      applyEngineState({...es, limits: es?.limits || t.limits, routing_rules: null}, engine?.accept);
       hydrateRouting(t.auto_routing_rules, engine?.accept);
       return true;
     });
@@ -50635,7 +50635,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         return refresh(routeEdited ? "" : "✓ Routing rules saved to the daemon", routeEdited ? "" : "ok");
       }
       if (!hydrated || $("settingsDiskGateInput")?.reportValidity?.() === false) return;
-      if (draft.refillInvalid) return refresh("Check the stream minimum, maximum and RAM ceiling before applying.", "bad");
+      if (draft.refillInvalid) return refresh("Check the stream limits, RAM ceiling and launch gap before applying.", "bad");
       const now = snapshot(), w2 = window.fwUxW2.collectEngine();
       const payload = { engine_settings: {
         disk_free_gb: now["#settingsDiskGateInput"] ? Number(now["#settingsDiskGateInput"]) : null,

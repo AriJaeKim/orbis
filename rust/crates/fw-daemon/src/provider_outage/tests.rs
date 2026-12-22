@@ -1,0 +1,103 @@
+use super::*;
+use crate::provider_outage_budget::{
+    DELEGATE_OUTAGE_MAX_WAIT_MS, OUTAGE_BACKOFF_MS, OUTAGE_WINDOW_MS, PROBE_LEASE_MS,
+};
+use crate::storage::tests::temp_root;
+
+const NOW: i64 = 1_792_411_200_000;
+const ROUTE: &str = "claude|sonnet";
+
+fn outage<'a>(scope_id: &'a str, thread: &'a str) -> Outage<'a> {
+    Outage {
+        scope_id, owner: Owner::Thread(thread), route: ROUTE, retry_after_ms: None,
+        max_wait_ms: OUTAGE_WINDOW_MS,
+    }
+}
+
+#[test]
+fn a_restart_keeps_the_budget_and_the_breaker() {
+    let dir = temp_root("outages-restart");
+    let (first, _) = ProviderOutages::open(&dir, NOW);
+    let next = first.failed(outage("s", "t"), NOW).unwrap();
+    first.save_held("t", "provider_outage", "{}", next);
+    first.failed(outage("other", "u"), NOW).unwrap();
+    drop(first);
+
+    let (second, _) = ProviderOutages::open(&dir, NOW + 1);
+    assert_eq!(
+        second.view(Owner::Thread("t"), NOW + 1),
+        Some(View {
+            state: "waiting", attempts_used: Some(1), max_attempts: 7,
+            next_attempt_at_ms: Some(next), parked: Some(false),
+        })
+    );
+    // Nothing resumes a turn without a held prompt, so its budget is given up.
+    assert_eq!(second.view(Owner::Thread("u"), NOW + 1).unwrap().parked, Some(true));
+    assert_eq!(second.admit(ROUTE, "s", NOW + 1), Admission::Wait(next));
+    let open_until = NOW + OUTAGE_BACKOFF_MS[1];
+    assert_eq!(second.admit(ROUTE, "s", next), Admission::Wait(open_until));
+    assert!(!second.degraded());
+}
+
+#[test]
+fn an_open_breaker_admits_one_probe_and_success_clears_everything() {
+    let dir = temp_root("outages-probe");
+    let (outages, _) = ProviderOutages::open(&dir, NOW);
+    outages.failed(outage("a", "ta"), NOW).unwrap();
+    outages.failed(outage("b", "tb"), NOW).unwrap();
+    let due = NOW + 2 * OUTAGE_BACKOFF_MS[1];
+    assert_eq!(outages.admit(ROUTE, "a", due), Admission::Allow);
+    assert_eq!(outages.admit(ROUTE, "b", due), Admission::Wait(due + PROBE_LEASE_MS));
+    outages.release_probe(ROUTE);
+    assert_eq!(outages.admit(ROUTE, "b", due), Admission::Allow);
+    outages.succeeded(Some(ROUTE), Some(Owner::Thread("tb")));
+    assert_eq!(outages.view(Owner::Thread("tb"), due), None);
+    assert_eq!(outages.admit(ROUTE, "a", due), Admission::Allow);
+    // Another route never waited.
+    outages.failed(Outage { route: "codex|x", ..outage("c", "tc") }, NOW).unwrap();
+    assert_eq!(outages.admit("codex|x", "c", due), Admission::Allow);
+}
+
+#[test]
+fn an_unknown_or_expired_budget_is_never_replayed() {
+    let dir = temp_root("outages-parked");
+    let (outages, _) = ProviderOutages::open(&dir, NOW);
+    assert_eq!(outages.admit(ROUTE, "missing", NOW), Admission::Parked);
+    let delegate = Outage {
+        owner: Owner::Delegate("d"), max_wait_ms: DELEGATE_OUTAGE_MAX_WAIT_MS, ..outage("d", "")
+    };
+    outages.failed(delegate, NOW).unwrap();
+    let late = NOW + DELEGATE_OUTAGE_MAX_WAIT_MS + 1;
+    assert_eq!(outages.admit(ROUTE, "d", late), Admission::Parked);
+    assert_eq!(outages.failed(delegate, late), None);
+    let view = outages.view(Owner::Delegate("d"), late).unwrap();
+    assert_eq!((view.state, view.attempts_used, view.parked), ("parked", Some(1), Some(true)));
+    assert_eq!(outages.view(Owner::Thread("d"), late), None);
+}
+
+#[test]
+fn a_broken_store_degrades_to_memory_and_reports_unknown() {
+    let dir = temp_root("outages-broken");
+    std::fs::create_dir(dir.join("provider-outages.sqlite3")).unwrap();
+    let (outages, held) = ProviderOutages::open(&dir, NOW);
+    assert!(held.is_empty() && outages.degraded());
+    let unknown = outages.view(Owner::Thread("t"), NOW).unwrap();
+    assert_eq!((unknown.state, unknown.attempts_used, unknown.parked), ("unknown", None, None));
+    assert!(outages.failed(outage("s", "t"), NOW).is_some());
+    assert_eq!(outages.view(Owner::Thread("t"), NOW).unwrap().attempts_used, Some(1));
+    assert!(outages.failed(outage("s", "t"), NOW).is_some());
+    assert_eq!(outages.view(Owner::Thread("t"), NOW).unwrap().attempts_used, Some(2));
+    outages.save_held("t", "provider_outage", "{}", NOW);
+    assert_eq!(outages.claim_held("t"), Claim::Taken);
+}
+
+#[test]
+fn only_one_daemon_claims_a_saved_prompt() {
+    let dir = temp_root("outages-claim");
+    let (first, _) = ProviderOutages::open(&dir, NOW);
+    first.save_held("t", "provider_outage", "{}", NOW);
+    let (second, held) = ProviderOutages::open(&dir, NOW);
+    assert_eq!(held.len(), 1);
+    assert_eq!(first.claim_held("t"), Claim::Taken);
+    assert_eq!(second.claim_held("t"), Claim::Gone);
+}

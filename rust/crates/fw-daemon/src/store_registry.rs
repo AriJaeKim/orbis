@@ -67,6 +67,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("projects_lock", "projects.json.lock", LockOrLog, "http::projects", None),
     store!("project_delete_intent", "projects.json.deleting", LockOrLog, "http::projects", None),
     store!("project_memory", "index/docs.sqlite3", CanonicalSqlite, "project_memory", None),
+    store!("provider_outages", "provider-outages.sqlite3", CanonicalSqlite, "provider_outage::store", None),
     store!("backlog", "backlog.sqlite3", CanonicalSqlite, "backlog", None),
     store!("blind_review_receipts", "blind-review-receipts.json", CanonicalJson, "review_process_routes::receipts", None),
     store!("toggles", "toggles.json", CanonicalJson, "toggles::store", None),
@@ -86,6 +87,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("daemon_lock", "daemon.lock", LockOrLog, "runtime::daemon_loop", None),
     store!("daemon_log", "daemon.log", LockOrLog, "runtime::daemon_loop", None),
     store!("delegates", "sessions/delegates/*", CanonicalJson, "threads::store", None),
+    store!("delegate_structured", "sessions/delegates/*.structured", CanonicalJson, "threads::structured_output", None),
     store!("child_checkpoints", "child-checkpoints/*", CanonicalJson, "runner::service::checkpoint", None),
     // Import source only since 0.4.0. Lineage lives in prompt-turns.sqlite3. A file left by an
     // older binary wins over the database row, is imported and then removed.

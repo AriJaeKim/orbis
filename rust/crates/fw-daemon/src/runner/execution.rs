@@ -76,6 +76,19 @@ pub trait CompletionSink: Send + Sync {
         self.emit(event);
     }
 
+    /// Ask the runner for the whole captured reply, and for the run's slot to stay
+    /// reserved until [`Self::keep_slot`] hands it over.
+    fn wants_full_reply(&self) -> bool {
+        false
+    }
+
+    /// The provider was down before this run did anything. Called before the run's
+    /// terminal event, with the wait in milliseconds the provider asked for.
+    fn provider_outage(&self, _retry_after_ms: Option<i64>) {}
+
+    /// Receives the finished run's execution slot. Dropping the permit frees it.
+    fn keep_slot(&self, _permit: RunnerPermit) {}
+
     /// Best-effort live output. Implementations must be non-blocking (or offload
     /// slow I/O to their own bounded queue). Slow or blocking consumers can lose
     /// chunks under backpressure, and a callback may overlap terminal delivery if
@@ -251,6 +264,11 @@ pub trait AgentRunner: Send + Sync {
         None
     }
 
+    /// Gap between launches that share a provider route, in milliseconds. `0` is off.
+    fn prefix_stagger_ms(&self) -> u64 {
+        0
+    }
+
     /// Context tokens at which a child hands over to a fresh one. `None` turns that off.
     fn child_checkpoint_tokens(&self) -> Option<u64> {
         None
@@ -313,6 +331,11 @@ pub trait AgentRunner: Send + Sync {
     ) -> Result<RunHandle, RunnerError> {
         drop(permit);
         self.start(request, plan, sink)
+    }
+
+    /// Wall-clock limit of one run. `None` means unlimited.
+    fn run_timeout(&self) -> Option<std::time::Duration> {
+        None
     }
 
     /// Request cancellation of an active delegate run.

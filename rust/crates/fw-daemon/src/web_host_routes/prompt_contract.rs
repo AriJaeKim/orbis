@@ -173,6 +173,8 @@ pub enum PromptError {
     Busy(String),
     Unavailable(String),
     Timeout(String),
+    /// The provider answered with an HTTP 5xx/529 or reported that it is overloaded.
+    ProviderOutage(String),
     Backend(String),
 }
 
@@ -185,6 +187,7 @@ impl fmt::Display for PromptError {
             | Self::Busy(msg)
             | Self::Unavailable(msg)
             | Self::Timeout(msg)
+            | Self::ProviderOutage(msg)
             | Self::Backend(msg) => f.write_str(msg),
         }
     }
@@ -224,6 +227,9 @@ pub(super) fn retry_trace_detail(err: &PromptError) -> String {
         }
         PromptError::Busy(_) => "busy: The provider is busy.".to_owned(),
         PromptError::Timeout(_) => "timeout: The provider timed out.".to_owned(),
+        PromptError::ProviderOutage(_) => {
+            "provider_outage: The provider is temporarily unavailable.".to_owned()
+        }
         _ => "error: The provider returned an error.".to_owned(),
     }
 }
@@ -233,7 +239,7 @@ impl PromptError {
         match self {
             Self::Unavailable(_) => true,
             Self::Busy(_) => is_auto,
-            Self::Timeout(_) => primary_is_cloud,
+            Self::Timeout(_) | Self::ProviderOutage(_) => primary_is_cloud,
             Self::Backend(reason) => {
                 primary_is_cloud
                     && BackendFailure::classify(reason).permits_cloud_to_loopback_retry()

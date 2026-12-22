@@ -6,13 +6,13 @@ fn only_scheduled_reports_retain_full_stdout() {
     let full = "reply".repeat(10_000);
     for state in [Completed, NoChange, Blocked] {
         assert_eq!(
-            scheduled_reply("sched-run", state, &full).as_deref(),
+            scheduled_reply("sched-run", state, &full, false).as_deref(),
             Some(full.as_str())
         );
-        assert_eq!(scheduled_reply("del-run", state, &full), None);
+        assert_eq!(scheduled_reply("del-run", state, &full, false), None);
     }
     for state in [Failed, Cancelled, Starting, Working] {
-        assert_eq!(scheduled_reply("sched-run", state, &full), None);
+        assert_eq!(scheduled_reply("sched-run", state, &full, false), None);
     }
 }
 
@@ -44,6 +44,7 @@ fn exited_outcome_appends_survivor_note_without_mutating_reply_source() {
             code: Some(0),
             stdout: "all good",
             stdout_truncated: false,
+            stderr_truncated: false,
             stderr: "",
             survivors: fw_meters::Survivors::Some(2),
         },
@@ -57,7 +58,7 @@ fn exited_outcome_appends_survivor_note_without_mutating_reply_source() {
     );
     assert_eq!(reply_source, "all good");
     assert_eq!(
-        scheduled_reply("sched-1", state, &reply_source).as_deref(),
+        scheduled_reply("sched-1", state, &reply_source, false).as_deref(),
         Some("all good")
     );
 
@@ -69,6 +70,7 @@ fn exited_outcome_appends_survivor_note_without_mutating_reply_source() {
             code: Some(0),
             stdout: "   \n",
             stdout_truncated: false,
+            stderr_truncated: false,
             stderr: "",
             survivors: fw_meters::Survivors::Unknown,
         },
@@ -89,6 +91,7 @@ fn exited_outcome_appends_survivor_note_without_mutating_reply_source() {
             code: Some(2),
             stdout: "",
             stdout_truncated: false,
+            stderr_truncated: false,
             stderr: "boom",
             survivors: fw_meters::Survivors::Some(1),
         },
@@ -119,6 +122,7 @@ fn scheduled_nonzero_exit_preserves_cli_failed_receipt_with_survivors() {
                 code: Some(1),
                 stdout: "",
                 stdout_truncated: false,
+                stderr_truncated: false,
                 stderr: "authentication required",
                 survivors,
             },
@@ -142,6 +146,7 @@ fn scheduled_nonzero_exit_preserves_cli_failed_receipt_with_survivors() {
                 code: Some(101),
                 stdout: "",
                 stdout_truncated: false,
+                stderr_truncated: false,
                 stderr: "connection reset",
                 survivors,
             },
@@ -156,5 +161,45 @@ fn scheduled_nonzero_exit_preserves_cli_failed_receipt_with_survivors() {
             .expect("CliExit::parse must accept scheduled receipt");
         assert!(parsed.retryable());
         assert!(crate::schedules::is_transient_cli_failure(&summary));
+    }
+}
+
+#[test]
+fn only_an_untouched_provider_outage_is_reported_for_a_retry() {
+    #[derive(Default)]
+    struct Outages(std::sync::Mutex<usize>);
+    impl CompletionSink for Outages {
+        fn emit(&self, _: CompletionEvent) {}
+        fn provider_outage(&self, _: Option<i64>) {
+            *self.0.lock().unwrap() += 1;
+        }
+    }
+    let overloaded = r#"API Error: 529 {"type":"error","error":{"type":"overloaded_error"}}"#;
+    for (stdout, stderr, stdout_truncated, stderr_truncated, expected) in [
+        ("", overloaded, false, false, 1),
+        ("", overloaded, true, false, 0),
+        ("", overloaded, false, true, 0),
+        ("I changed 529 lines.", overloaded, false, false, 0),
+        ("", "boom", false, false, 0),
+        ("", "connection refused", false, false, 0),
+        ("API Error: 529 overloaded_error", "", false, false, 0),
+    ] {
+        let sink = Outages::default();
+        let (state, ..) = resolve_exited_outcome(
+            ExitedContext {
+                run_id: "del-outage",
+                program: "claude",
+                success: false,
+                code: Some(1),
+                stdout,
+                stdout_truncated,
+                stderr_truncated,
+                stderr,
+                survivors: fw_meters::Survivors::Some(0),
+            },
+            &sink,
+        );
+        assert_eq!(state, DelegateState::Failed);
+        assert_eq!(*sink.0.lock().unwrap(), expected, "{stdout:?} {stderr:?}");
     }
 }

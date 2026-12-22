@@ -561,6 +561,10 @@ fn peer_http_routes_accept_scoped_work_but_reject_relay_and_arbitrary_projects()
     input["task_kind"] = json!("fix");
     assert_eq!(submit(&input).0, 403);
     input["task_kind"] = json!("research");
+    input["output_schema"] = json!({"type": "object"});
+    let (status, refused) = submit(&input);
+    assert_eq!((status, &refused["error"]["code"]), (409, &json!("peer_output_schema_unsupported")));
+    input["output_schema"] = Value::Null;
     let (status, result) = submit(&input);
     assert_eq!(status, 201, "{result}");
     assert_eq!(result["delegate"]["parent_thread_id"], "new_on_sender");

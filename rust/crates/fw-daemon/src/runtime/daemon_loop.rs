@@ -350,7 +350,9 @@ where
         }
         let web_host_config = web_host_config.map(configure).map(|web| {
             if options.usage_limit_recovery {
-                web.with_usage_limit_recovery()
+                let web = web.with_usage_limit_recovery();
+                // Only the primary sweeps held prompts, so only it may own the saved ones.
+                if options.shared_state { web } else { web.with_outage_recovery(dir) }
             } else {
                 web
             }
@@ -497,6 +499,7 @@ where
             SessionService::for_daemon(store, runner, options.shared_state, delivered);
         sessions.project_rules = Some(rules);
         sessions.loopback_executor = shared_harness;
+        sessions.outages = refill_web.as_ref().and_then(|web| web.outages.clone());
         sessions.delegate_logs_enabled = options.delegate_logs_enabled;
         sessions.verify_endpoint_enabled = options.verify_endpoint_enabled;
         // `isolation: "worktree"` delegates reuse the configured worktree manager.

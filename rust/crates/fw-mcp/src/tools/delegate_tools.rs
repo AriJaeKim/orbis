@@ -354,6 +354,7 @@ fn delegate_task_descriptor() -> Value {
     }
     let mut properties = super::dispatch_evaluate::task_properties();
     properties["isolation"] = json!({"type":"string","enum":["worktree","none"]});
+    properties["output_schema"] = json!({"type":"object","description":"JSON Schema for the final reply. A reply that does not match gets one read-only repair attempt. Local placement only."});
     descriptor["inputSchema"]["properties"].as_object_mut().unwrap()
         .append(properties.as_object_mut().unwrap());
     descriptor
@@ -577,7 +578,7 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
             }
             let mut task = Map::new();
             for key in ["task_kind", "risk_level", "scope_size", "author_provider", "reviewer_family", "touched_paths",
-                "touches_ml", "prompt_context", "text_only", "isolation"] {
+                "touches_ml", "prompt_context", "text_only", "isolation", "output_schema"] {
                 if let Some(value) = args.get(key) {
                     task.insert(key.into(), value.clone());
                 }
