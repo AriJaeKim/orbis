@@ -376,15 +376,15 @@ impl Resource<'_> {
                 requested_reason = input.reason.clone();
                 estop::engage(dir, input.reason, now)
             }
-            "DELETE" => estop::clear(dir),
+            "DELETE" => estop::audit::preflight_audit(dir).and_then(|()| estop::clear(dir)),
             _ => Ok(()),
         };
         let status = estop::status(dir);
         // A failed write can still leave a fail-closed sentinel. Invalidate before
         // publishing the refresh, including for in-process callers.
         let mutation = matches!(head.method, "POST" | "DELETE");
-        if mutation {
-            let _ = estop::record_audit(
+        let audit_result = if mutation {
+            let res = estop::record_audit(
                 dir,
                 estop::EstopAuditRecord {
                     timestamp: now.to_rfc3339(),
@@ -403,14 +403,20 @@ impl Resource<'_> {
                     prior_activated_by: prior.as_ref().and_then(|p| p.activated_by.clone()),
                 },
             );
-        }
+            if let Err(ref err) = res {
+                eprintln!("orbis: estop audit record failed: {err}");
+            }
+            res
+        } else {
+            Ok(())
+        };
         if mutation && let Some(live) = store.live {
             live.invalidate_live_cache();
         }
         if mutation && let Some(bus) = events {
             estop::notify(bus, status.active);
         }
-        Some(match result {
+        Some(match result.and(audit_result) {
             Ok(()) => json_response(200, &json!(status)),
             Err(_) => error(503, "estop_store_error"),
         })
@@ -738,5 +744,18 @@ mod estop_tests {
         assert!(rows[1]["prior_activated_at"].is_string());
         assert_eq!((rows[2]["action"].as_str(), rows[2]["outcome"].as_str(), rows[2]["error"].as_str()),
             (Some("engage"), Some("error"), Some("estop_store_error")));
+
+        // Audit write errors must not be silently swallowed: POST still engages fail-closed
+        // while surfacing 503, and DELETE refuses to unpause while audit path is redirected.
+        std::fs::remove_dir(dir.join("ESTOP")).unwrap();
+        std::fs::remove_file(dir.join(crate::estop::audit::AUDIT_FILE)).unwrap();
+        std::fs::create_dir(dir.join(crate::estop::audit::AUDIT_FILE)).unwrap();
+        assert_error(send("POST", r#"{"reason":"audit-blocked"}"#), 503, "estop_store_error");
+        assert!(crate::estop::active(&dir), "POST must still engage fail-closed on audit error");
+        assert_error(send("DELETE", ""), 503, "estop_store_error");
+        assert!(crate::estop::active(&dir), "DELETE must stay fail-closed when audit path is invalid");
+        std::fs::remove_dir(dir.join(crate::estop::audit::AUDIT_FILE)).unwrap();
+        assert_eq!(send("DELETE", "").status, 200);
+        assert!(!crate::estop::active(&dir));
     }
 }

@@ -309,3 +309,127 @@ test("operator Engage and Resume buttons call POST and DELETE on V1_ROUTES.postE
     ["DELETE", routes.deleteEstop, null],
   ]);
 });
+
+test("stale in-flight GET arriving after SSE estop_changed never hides active ESTOP banner", async () => {
+  const routes = await loadRoutes();
+  const sandbox = loadEstopRuntime();
+  const dom = makeFakeDom();
+
+  let resolveFirstGet = null;
+  let getCount = 0;
+  const fetchFn = async (url) => {
+    if (url === routes.getEstop) {
+      getCount += 1;
+      if (getCount === 1) {
+        return new Promise((resolve) => {
+          resolveFirstGet = () => resolve(jsonRes(200, { active: false, corrupt: false, scope: "global" }));
+        });
+      }
+      if (getCount === 2) {
+        return jsonRes(503, { error: { code: "estop_store_error" } });
+      }
+      return jsonRes(200, {
+        active: true,
+        corrupt: false,
+        reason: "confirmed after sse",
+        activated_by: "local_api",
+        scope: "global",
+      });
+    }
+    return jsonRes(404, { error: { code: "not_found" } });
+  };
+
+  const mounted = sandbox.fwEstopBanner.mount({
+    document: dom.document,
+    routes,
+    fetch: fetchFn,
+    autoRefresh: false,
+  });
+
+  // Start initial GET (in-flight, will eventually return active=false).
+  const firstRefresh = mounted.controller.refresh();
+  await flush();
+  assert.equal(getCount, 1);
+
+  // Newer SSE engage marker arrives while GET #1 is still in flight.
+  mounted.controller.handleSseEvent({
+    snapshot: { truncated: true, reason: "estop_changed", estop: { active: true } },
+    updated_at: null,
+  });
+  assert.equal(mounted.controller.getState().active, true);
+  assert.equal(mounted.controller.getState().unconfirmed, true);
+  assert.equal(mounted.banner.hidden, false);
+
+  // Stale GET #1 resolves with active=false; queued GET #2 fails 503.
+  // Banner MUST remain visible fail-closed throughout.
+  resolveFirstGet();
+  await firstRefresh;
+  assert.equal(getCount, 2);
+  assert.equal(mounted.controller.getState().active, true, "stale GET must not clear active ESTOP");
+  assert.equal(mounted.controller.getState().unconfirmed, true);
+  assert.equal(mounted.banner.hidden, false);
+
+  // Heartbeat retries confirmation GET #3 and confirms active metadata.
+  assert.equal(mounted.controller.handleHeartbeat(), true);
+  await flush();
+  await flush();
+  assert.equal(getCount, 3);
+  assert.equal(mounted.controller.getState().active, true);
+  assert.equal(mounted.controller.getState().unconfirmed, false);
+  assert.equal(mounted.controller.getState().reason, "confirmed after sse");
+  assert.equal(mounted.banner.hidden, false);
+});
+
+test("transient 401 does not permanently latch canControl false and recovers on refresh", async () => {
+  const routes = await loadRoutes();
+  const sandbox = loadEstopRuntime();
+  const dom = makeFakeDom();
+  let authorized = false;
+
+  const fetchFn = async (url, opts) => {
+    if (opts.method === "GET" && url === routes.getEstop) {
+      if (!authorized) return jsonRes(401, { error: { code: "unauthorized" } });
+      return jsonRes(200, { active: false, corrupt: false, scope: "global" });
+    }
+    if (opts.method === "POST" && url === routes.postEstop) {
+      if (!authorized) return jsonRes(401, { error: { code: "unauthorized" } });
+      return jsonRes(200, { active: true, corrupt: false, reason: "recovered", scope: "global" });
+    }
+    if (opts.method === "GET" && url === routes.getStatus) {
+      return jsonRes(200, { schema_version: 1, status: {}, estop: { active: false } });
+    }
+    return jsonRes(404, { error: { code: "not_found" } });
+  };
+
+  const mounted = sandbox.fwEstopBanner.mount({
+    document: dom.document,
+    routes,
+    fetch: fetchFn,
+    confirm: () => true,
+    autoRefresh: false,
+  });
+
+  // 1. Initial GET gets 401 -> falls back to /v1/status and disables controls.
+  await mounted.controller.refresh();
+  assert.equal(mounted.controller.getState().canControl, false);
+  assert.equal(dom.byId.get("fwEstopEngageBtn").disabled, true);
+  assert.equal(dom.byId.get("fwEstopRefreshBtn").disabled, false);
+
+  // 2. Bearer auth becomes available -> clicking Refresh re-probes GET /v1/estop and recovers controls.
+  authorized = true;
+  dom.byId.get("fwEstopRefreshBtn").click();
+  await flush();
+  await flush();
+  assert.equal(mounted.controller.getState().canControl, true);
+  assert.equal(dom.byId.get("fwEstopEngageBtn").disabled, false);
+
+  // 3. Transient 401 on POST disables controls, then refresh recovers again.
+  authorized = false;
+  await mounted.controller.engage("transient");
+  assert.equal(mounted.controller.getState().canControl, false);
+  authorized = true;
+  await mounted.controller.refresh();
+  assert.equal(mounted.controller.getState().canControl, true);
+  await mounted.controller.engage("recovered");
+  assert.equal(mounted.controller.getState().active, true);
+});

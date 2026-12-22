@@ -16,16 +16,20 @@ use cached::allowed_providers;
 const MAX_SCAN_ROWS: usize = 256;
 const LOCAL_POOL: &str = "local";
 
-fn settings(dir: &Path) -> Option<(ToggleState, SlotRefillPolicy, Value)> {
-    let t = ToggleStore::new(dir).load().ok()?;
+fn read_config(dir: &Path) -> Option<Value> {
     let root = dir.parent()?;
     verify_dir_no_reparse(root).ok()?;
     let limits = fw_core::json::Limits::default();
-    let config = match read(&root.join("config.json"), limits.max_bytes) {
-        Ok(bytes) => fw_core::json::parse_strict(&bytes, limits).ok()?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
-        Err(_) => return None,
-    };
+    match read(&root.join("config.json"), limits.max_bytes) {
+        Ok(bytes) => fw_core::json::parse_strict(&bytes, limits).ok(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(json!({})),
+        Err(_) => None,
+    }
+}
+
+fn settings(dir: &Path) -> Option<(ToggleState, SlotRefillPolicy, Value)> {
+    let t = ToggleStore::new(dir).load().ok()?;
+    let config = read_config(dir)?;
     let policy = effective_policy(dir, &t, &config)?;
     Some((t, policy, config))
 }
@@ -47,17 +51,8 @@ fn effective_policy(dir: &Path, t: &ToggleState, config: &Value) -> Option<SlotR
 /// Resolve the effective `SlotRefillPolicy` for `dir` and `t`, falling back to defaults plus
 /// `t.engine_settings` when `config.json` is absent or unreadable.
 pub(crate) fn effective_policy_for_state(dir: &Path, t: &ToggleState) -> SlotRefillPolicy {
-    dir.parent()
-        .and_then(|root| {
-            verify_dir_no_reparse(root).ok()?;
-            let limits = fw_core::json::Limits::default();
-            let config = match read(&root.join("config.json"), limits.max_bytes) {
-                Ok(bytes) => fw_core::json::parse_strict(&bytes, limits).ok()?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
-                Err(_) => return None,
-            };
-            effective_policy(dir, t, &config)
-        })
+    read_config(dir)
+        .and_then(|config| effective_policy(dir, t, &config))
         .unwrap_or_else(|| {
             let mut policy = SlotRefillPolicy::default();
             if let Some(engine) = &t.engine_settings {
@@ -777,12 +772,8 @@ pub(crate) fn tick(
     } else {
         (dispatch_status, candidates, planned)
     };
-    let burn_active = !estop_blocked
-        && automatic
-        && (routes.burn_queued
-            || candidates
-                .iter()
-                .any(|c| snapshot.burn_mode_providers.contains(&c.provider)));
+    let burn_active = !estop_blocked && automatic
+        && (routes.burn_queued || candidates.iter().any(|c| snapshot.burn_mode_providers.contains(&c.provider)));
     let final_scaling = crate::engine_limits_gate::refill_capacity_details(
         &t, &policy, burn_active, snapshot.current_ram_pct, snapshot.current_cpu_pct,
     );

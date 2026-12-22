@@ -37,6 +37,7 @@ pub use platform::{file_link_count, file_path_matches};
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Directory,
+    DirPin,
     Read,
     Probe,
     Append,
@@ -288,6 +289,37 @@ impl VerifiedDir {
     pub fn dir_id(&self) -> io::Result<(u64, u64)> {
         platform::id(&self.handle, true)
     }
+    /// Open immediate subdirectory `name` relative to this directory handle without
+    /// following symlinks or reparse points.
+    pub fn open_subdir(&self, name: &str) -> io::Result<Self> {
+        component(name)?;
+        let handle = platform::open(&self.handle, name, Mode::Directory)?;
+        platform::id(&handle, true)?;
+        #[cfg(windows)]
+        let ancestors = {
+            let mut list = Vec::with_capacity(self._ancestors.len() + 1);
+            for ancestor in &self._ancestors {
+                list.push(ancestor.try_clone()?);
+            }
+            list.push(self.handle.try_clone()?);
+            list
+        };
+        Ok(Self {
+            handle,
+            #[cfg(windows)]
+            _ancestors: ancestors,
+        })
+    }
+    /// Open a delete-shareable pin handle for immediate subdirectory `name` relative
+    /// to this directory without following redirects, and verify it matches `expected`.
+    pub fn pin_subdir(&self, name: &str, expected: &Self) -> io::Result<File> {
+        component(name)?;
+        let pin = platform::open(&self.handle, name, Mode::DirPin)?;
+        if platform::id(&pin, true)? != platform::id(&expected.handle, true)? {
+            return Err(unsafe_path());
+        }
+        Ok(pin)
+    }
     /// Confirm that `name` inside this directory still resolves without redirects
     /// to the exact directory object held by `expected`.
     pub fn verify_subdir(&self, name: &str, expected: &Self) -> io::Result<()> {
@@ -297,6 +329,23 @@ impl VerifiedDir {
             return Err(unsafe_path());
         }
         Ok(())
+    }
+    /// Create an empty private regular file `name` inside this directory only if absent.
+    /// Never follows redirects or overwrites/truncates an existing regular file.
+    pub fn create_empty_if_absent(&self, name: &str) -> io::Result<bool> {
+        component(name)?;
+        match platform::open(&self.handle, name, Mode::Stage) {
+            Ok(file) => {
+                platform::id(&file, false)?;
+                file.sync_all()?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                self.leaf(name)?;
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
     }
     /// Flush directory entries on Unix. No-op on platforms without directory fsync.
     pub fn sync(&self) -> io::Result<()> {
@@ -331,6 +380,7 @@ impl VerifiedDir {
             Err(e) => return Err(e),
         };
         let file_id = platform::id(&file, false)?;
+        let before = file.metadata()?;
         if max_bytes > 0 {
             let mut data = Vec::new();
             (&file)
@@ -343,12 +393,103 @@ impl VerifiedDir {
                 ));
             }
             validate(&data)?;
+            let after = file.metadata()?;
+            if before.len() != after.len()
+                || before.modified()? != after.modified()?
+                || after.len() != data.len() as u64
+                || platform::id(&file, false)? != file_id
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "file changed during read",
+                ));
+            }
         }
-        let probe = platform::open(&self.handle, name, Mode::Probe)?;
-        if platform::id(&probe, false)? != file_id {
+        match platform::open(&self.handle, name, Mode::Probe) {
+            Ok(probe) => {
+                if platform::id(&probe, false)? != file_id {
+                    return Err(unsafe_path());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if file.metadata()?.nlink() == 0 {
+                        return Ok(false);
+                    }
+                }
+                return Err(unsafe_path());
+            }
+            Err(e) => return Err(e),
+        }
+        #[cfg(windows)]
+        {
+            platform::remove(&self.handle, name, &file)?;
+            Ok(true)
+        }
+        #[cfg(unix)]
+        {
+            self.remove_verified_unix(name, &file, file_id, max_bytes > 0, &before)
+        }
+    }
+    #[cfg(unix)]
+    fn remove_verified_unix(
+        &self,
+        name: &str,
+        file: &File,
+        file_id: (u64, u64),
+        check_unchanged: bool,
+        before: &std::fs::Metadata,
+    ) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let stage = format!(".{name}.{}.rm", unique_token()?);
+        match platform::rename(&self.handle, name, file, &stage) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if file.metadata()?.nlink() == 0 {
+                    return Ok(false);
+                }
+                return Err(unsafe_path());
+            }
+            Err(e) => return Err(e),
+        }
+        let verified = (|| -> io::Result<()> {
+            let staged = platform::open(&self.handle, &stage, Mode::Probe)?;
+            if platform::id(&staged, false)? != file_id {
+                return Err(unsafe_path());
+            }
+            if check_unchanged {
+                let after = file.metadata()?;
+                if before.len() != after.len() || before.modified()? != after.modified()? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "file changed during read",
+                    ));
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = verified {
+            // Do not destroy an unrelated entry swapped in before renameat:
+            // restore via atomic linkat (never overwrites an existing name).
+            if platform::restore_staged(&self.handle, &stage, name).is_ok() {
+                let _ = platform::remove(&self.handle, &stage, file);
+            }
+            return Err(err);
+        }
+        match platform::remove(&self.handle, &stage, file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if file.metadata()?.nlink() != 0 {
+                    return Err(unsafe_path());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        if file.metadata()?.nlink() != 0 {
             return Err(unsafe_path());
         }
-        platform::remove(&self.handle, name, &file)?;
         Ok(true)
     }
     pub fn atomic_replace(&self, name: &str, data: &[u8]) -> io::Result<()> {
@@ -420,7 +561,10 @@ impl VerifiedDir {
             let mut file = self.open_file(name, Mode::Append)?;
             if rotated || file.metadata()?.len() <= limit {
                 self.verify(name, &file)?;
-                return file.write_all(data);
+                file.write_all(data)?;
+                file.flush()?;
+                file.sync_all()?;
+                return Ok(());
             }
             let prior = platform::id(&file, false)?;
             // Windows append handles deny delete sharing. Recheck identity after reopening.

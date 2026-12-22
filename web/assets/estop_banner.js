@@ -69,6 +69,9 @@
 
     let inFlight = null;
     let refetchQueued = false;
+    // Monotonic sequence incremented on every SSE ESTOP transition or operator
+    // mutation so an older in-flight GET can never overwrite newer state.
+    let stateSeq = 0;
 
     const snapshot = () => Object.assign({}, state);
     const emit = () => {
@@ -91,14 +94,20 @@
     }
 
     async function fetchOnce() {
+      const reqSeq = stateSeq;
       if (!fetchFn || !routes.getStatus) {
         state.stale = true;
         state.error = "routes_unavailable";
         emit();
         return snapshot();
       }
-      if (routes.getEstop && state.canControl !== false) {
+      let unauthorized = false;
+      if (routes.getEstop) {
         const res = await requestJson(fetchFn, "GET", routes.getEstop);
+        if (reqSeq !== stateSeq) {
+          // A newer SSE event or operator mutation arrived while this GET was in flight.
+          return snapshot();
+        }
         if (res.ok && typeof res.data.active === "boolean") {
           state.canControl = true;
           applyEstopStatus(res.data, !refetchQueued);
@@ -106,7 +115,7 @@
           return snapshot();
         }
         if (res.status === 401 || res.status === 403) {
-          state.canControl = false;
+          unauthorized = true;
         } else {
           // Fail closed: keep pause indicator visible if active or unconfirmed.
           state.stale = true;
@@ -116,6 +125,12 @@
         }
       }
       const statusRes = await requestJson(fetchFn, "GET", routes.getStatus);
+      if (reqSeq !== stateSeq) {
+        return snapshot();
+      }
+      if (unauthorized || !routes.getEstop) {
+        state.canControl = false;
+      }
       if (statusRes.ok && typeof statusRes.data?.estop?.active === "boolean") {
         state.active = statusRes.data.estop.active;
         state.corrupt = false;
@@ -163,7 +178,8 @@
       if (!isMarker && !hasFlag) return false;
 
       if (hasFlag && snap.estop.active === true) {
-        // Engage fail-closed immediately, then confirm metadata via GET.
+        // Engage fail-closed immediately, invalidating any earlier in-flight GET.
+        stateSeq += 1;
         state.active = true;
         state.unconfirmed = true;
         emit();
@@ -172,6 +188,7 @@
       }
       if (isMarker || state.active === true || state.unconfirmed || state.active === null) {
         // Never release a pause from an unconfirmed SSE marker alone.
+        stateSeq += 1;
         if (state.active === true || isMarker) {
           state.unconfirmed = true;
           emit();
@@ -190,18 +207,19 @@
       return false;
     }
 
-    async function engage(reason) {
-      if (!fetchFn || !routes.postEstop || state.busy) return snapshot();
+    async function mutate(method, url, body) {
+      if (!fetchFn || !url || state.busy) return snapshot();
+      const opSeq = ++stateSeq;
       state.busy = true;
       state.error = null;
       emit();
+      let needRefresh = false;
       try {
-        const cleaned = cleanText(reason);
-        const body = cleaned ? { reason: cleaned } : {};
-        const res = await requestJson(fetchFn, "POST", routes.postEstop, body);
+        const res = await requestJson(fetchFn, method, url, body);
         if (res.ok && typeof res.data.active === "boolean") {
           state.canControl = true;
-          applyEstopStatus(res.data, true);
+          if (stateSeq === opSeq) applyEstopStatus(res.data, true);
+          else needRefresh = true;
         } else {
           if (res.status === 401 || res.status === 403) state.canControl = false;
           state.error = res.error;
@@ -209,29 +227,18 @@
       } finally {
         state.busy = false;
         emit();
+        if (needRefresh) void refresh();
       }
       return snapshot();
     }
 
-    async function clear() {
-      if (!fetchFn || !routes.deleteEstop || state.busy) return snapshot();
-      state.busy = true;
-      state.error = null;
-      emit();
-      try {
-        const res = await requestJson(fetchFn, "DELETE", routes.deleteEstop);
-        if (res.ok && typeof res.data.active === "boolean") {
-          state.canControl = true;
-          applyEstopStatus(res.data, true);
-        } else {
-          if (res.status === 401 || res.status === 403) state.canControl = false;
-          state.error = res.error;
-        }
-      } finally {
-        state.busy = false;
-        emit();
-      }
-      return snapshot();
+    function engage(reason) {
+      const cleaned = cleanText(reason);
+      return mutate("POST", routes.postEstop, cleaned ? { reason: cleaned } : {});
+    }
+
+    function clear() {
+      return mutate("DELETE", routes.deleteEstop);
     }
 
     return {

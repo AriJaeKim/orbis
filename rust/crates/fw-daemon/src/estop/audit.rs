@@ -46,12 +46,23 @@ fn sanitize_field(value: Option<String>) -> Option<String> {
         .map(|s| bound_utf8(s, MAX_AUDIT_REASON_BYTES))
 }
 
+/// Verify audit target and backup entries are not redirected before a destructive clear.
+pub(crate) fn preflight_audit(dir: &Path) -> io::Result<()> {
+    let paths = super::resolve_siblings(dir)?;
+    let _lock = storage::store_lock(&paths.lock_path)?;
+    storage::verify_dir_no_reparse(&paths.absolute)?;
+    let parent_vdir = VerifiedDir::strict(&paths.parent)?;
+    let state_vdir = VerifiedDir::strict(&paths.absolute)?;
+    parent_vdir.verify_subdir(&paths.dir_name, &state_vdir)?;
+    state_vdir.regular_exists(AUDIT_FILE)?;
+    state_vdir.regular_exists(AUDIT_BACKUP_FILE)?;
+    Ok(())
+}
+
 /// Append one sanitized ESTOP mutation record to `<state_dir>/estop-audit.jsonl`
 /// using directory-handle-relative rotating append serialized under the ESTOP lock.
 pub(crate) fn record_audit(dir: &Path, mut record: EstopAuditRecord) -> io::Result<()> {
-    storage::verify_dir_no_reparse(dir)?;
-    let absolute = std::path::absolute(dir)?;
-    let state_vdir = VerifiedDir::strict(&absolute)?;
+    let paths = super::resolve_siblings(dir)?;
     record.actor = super::clean_text(record.actor).unwrap_or_else(|| "unknown".into());
     record.reason = sanitize_field(record.reason);
     record.prior_activated_by = sanitize_field(record.prior_activated_by);
@@ -59,12 +70,18 @@ pub(crate) fn record_audit(dir: &Path, mut record: EstopAuditRecord) -> io::Resu
     let mut line = serde_json::to_string(&record)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     line.push('\n');
-    let lock_path = super::estop_lock_path(&absolute)?;
-    let _lock = storage::store_lock(&lock_path)?;
+    // Acquire the ESTOP sibling lock BEFORE VerifiedDir::strict so directory
+    // verification and append happen atomically against concurrent replacement.
+    let _lock = storage::store_lock(&paths.lock_path)?;
+    storage::verify_dir_no_reparse(&paths.absolute)?;
+    let parent_vdir = VerifiedDir::strict(&paths.parent)?;
+    let state_vdir = VerifiedDir::strict(&paths.absolute)?;
+    parent_vdir.verify_subdir(&paths.dir_name, &state_vdir)?;
     state_vdir.rotating_append(
         AUDIT_FILE,
         AUDIT_BACKUP_FILE,
         MAX_AUDIT_FILE_BYTES,
         line.as_bytes(),
-    )
+    )?;
+    super::sync_verified_dir(&state_vdir)
 }

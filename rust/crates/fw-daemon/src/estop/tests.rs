@@ -409,8 +409,62 @@ fn estop_audit_records_sanitized_mutations_and_rejects_redirects() {
     let target = tmp.path().join("victim");
     fs::write(&target, b"keep").unwrap();
     let _guard = storage::tests::RedirectGuard::new(dir.join(audit::AUDIT_FILE), &target);
-    assert!(record_audit(&dir, entry).is_err());
+    assert!(record_audit(&dir, entry.clone()).is_err());
     assert_eq!(fs::read(&target).unwrap(), b"keep");
+    drop(_guard);
+
+    // Lock must be acquired BEFORE VerifiedDir::strict so a directory replacement
+    // occurring while waiting on the lock writes the audit record to the new dir.
+    let lock_path = estop_lock_path(&dir).unwrap();
+    let guard = storage::store_lock(&lock_path).unwrap();
+    let audit_dir = dir.clone();
+    let writer = std::thread::spawn(move || record_audit(&audit_dir, entry));
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    assert!(!writer.is_finished(), "record_audit must wait on ESTOP lock");
+    let moved = tmp.path().join("daemon-old");
+    fs::rename(&dir, &moved).unwrap();
+    fs::create_dir(&dir).unwrap();
+    drop(guard);
+    writer.join().unwrap().unwrap();
+    assert!(!moved.join(audit::AUDIT_FILE).exists());
+    assert!(dir.join(audit::AUDIT_FILE).is_file());
+}
+
+#[test]
+fn estop_clear_generation_overflow_and_failed_gen_write_never_reopen() {
+    let tmp = storage::tests::TempDir::new("estop-gen-overflow");
+    let dir = tmp.path().join("daemon");
+    let latch = estop_latch_path(&dir).unwrap();
+    let gen_file = estop_gen_path(&dir).unwrap();
+
+    // 1. u64::MAX generation overflow must fail BEFORE removing ESTOP or latch.
+    engage(&dir, Some("keep-on-overflow".into()), Utc::now()).unwrap();
+    fs::write(&gen_file, format!("Orbis ESTOP gen {}\n", u64::MAX)).unwrap();
+    assert!(clear(&dir).is_err());
+    assert!(dir.join(NAME).is_file(), "ESTOP must remain intact on gen overflow");
+    assert!(latch.is_file(), "latch must remain intact on gen overflow");
+    let st = status(&dir);
+    assert!(st.active && !st.corrupt);
+    assert_eq!(st.reason.as_deref(), Some("keep-on-overflow"));
+
+    // 2. Manual ESTOP (no latch) at u64::MAX also fails before removing ESTOP.
+    fs::remove_file(&latch).unwrap();
+    assert!(clear(&dir).is_err());
+    assert!(dir.join(NAME).is_file(), "manual ESTOP must remain intact on gen overflow");
+    assert!(active(&dir));
+
+    // 3. Failed clear_gen write mid-clear (with latch) must keep latch intact so admission stays closed.
+    fs::remove_file(&gen_file).unwrap();
+    engage(&dir, Some("keep-on-gen-fail".into()), Utc::now()).unwrap();
+    let res = clear_with_hook(&dir, || {
+        fs::write(&gen_file, b"corrupt-gen").unwrap();
+    });
+    assert!(res.is_err(), "corrupted gen file mid-clear must fail");
+    assert!(latch.is_file(), "latch must survive failed gen write");
+    assert!(active(&dir), "failed DELETE must never reopen admission");
+    fs::remove_file(&gen_file).unwrap();
+    clear(&dir).unwrap();
+    assert!(!active(&dir));
 }
 
 #[test]

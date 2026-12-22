@@ -253,18 +253,37 @@ fn load_config(skill: &Path) -> (Map<String, Value>, Vec<String>) {
     (Map::new(), vec![format!("{UNREADABLE}:{}", state.as_str())])
 }
 
-fn estop_active(skill: &Path) -> bool {
-    let daemon = skill.join("daemon");
-    let Ok(latch) = fw_core::storage::estop_latch_path(&daemon) else {
+pub(crate) fn estop_active(skill: &Path) -> bool {
+    let root = match resolve_path(skill) {
+        Ok(root) => root,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // Only treat as inactive when the skill directory itself is genuinely absent
+            // (not a dangling symlink or unreadable ancestor).
+            return !matches!(
+                fs::symlink_metadata(skill),
+                Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound
+            );
+        }
+        Err(_) => return true,
+    };
+    let Ok(skill_vdir) = fw_core::storage::VerifiedDir::strict(&root) else {
         return true;
     };
-    for path in [daemon.join("ESTOP"), latch] {
-        match std::fs::symlink_metadata(path) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            _ => return true,
-        }
+    let latch_name = format!(".{DAEMON_DIR}.estop-latch");
+    if !matches!(skill_vdir.regular_exists(&latch_name), Ok(false)) {
+        return true;
     }
-    false
+    // Verify <skill>/daemon is a real directory (not a symlink or Windows reparse point)
+    // before probing ESTOP relative to its open handle.
+    let daemon_vdir = match skill_vdir.open_subdir(DAEMON_DIR) {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    if !matches!(daemon_vdir.regular_exists("ESTOP"), Ok(false)) {
+        return true;
+    }
+    skill_vdir.verify_subdir(DAEMON_DIR, &daemon_vdir).is_err()
 }
 
 /// Evaluate one PreToolUse event and return `Some(deny_envelope)` or `None` (allow).
@@ -564,6 +583,40 @@ mod tests {
 
         std::fs::remove_file(&latch).unwrap();
         assert!(!estop_active(&dir));
+
+        // Replacing <skill>/daemon with a symlink/junction pointing to an empty
+        // directory must fail closed.
+        let decoy = dir.join("decoy-empty");
+        std::fs::create_dir_all(&decoy).unwrap();
+        std::fs::remove_dir_all(&daemon).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&decoy, &daemon).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let status = std::process::Command::new("cmd")
+                .creation_flags(0x08000000)
+                .args(["/C", "mklink", "/J"])
+                .arg(&daemon)
+                .arg(&decoy)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        assert!(estop_active(&dir), "redirected <skill>/daemon must fail closed");
+        let denied_link = decide(&event, &dir, Some(1_700_000_000.0), Some(&[])).unwrap();
+        assert!(
+            denied_link["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap()
+                .contains("global ESTOP active")
+        );
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&daemon);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&daemon);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

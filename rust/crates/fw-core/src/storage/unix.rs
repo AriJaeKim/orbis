@@ -18,7 +18,7 @@ pub(super) fn root(p: &Path) -> io::Result<File> {
 }
 pub(super) fn open(parent: &File, leaf: &str, mode: Mode) -> io::Result<File> {
     let flags = match mode {
-        Mode::Directory => libc::O_RDONLY | libc::O_DIRECTORY,
+        Mode::Directory | Mode::DirPin => libc::O_RDONLY | libc::O_DIRECTORY,
         Mode::Read | Mode::Probe | Mode::Cleanup | Mode::Rotate => libc::O_RDONLY,
         Mode::Append => libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT,
         Mode::Stage | Mode::Legacy => libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
@@ -75,6 +75,17 @@ pub(super) fn rename(parent: &File, src: &str, _: &File, dst: &str) -> io::Resul
 }
 pub(super) fn remove(parent: &File, src: &str, _: &File) -> io::Result<()> {
     ok(unsafe { libc::unlinkat(parent.as_raw_fd(), name(src)?.as_ptr(), 0) })
+}
+pub(super) fn restore_staged(parent: &File, stage: &str, dst: &str) -> io::Result<()> {
+    ok(unsafe {
+        libc::linkat(
+            parent.as_raw_fd(),
+            name(stage)?.as_ptr(),
+            parent.as_raw_fd(),
+            name(dst)?.as_ptr(),
+            0,
+        )
+    })
 }
 pub(super) fn try_lock(file: &File) -> io::Result<()> {
     ok(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) })
