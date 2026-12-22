@@ -140,6 +140,15 @@ impl HookTimerService {
             let Some((record, run_number)) = next else {
                 break;
             };
+            // A queued run can outlive its timer while ESTOP holds it; deletion cancels it.
+            match self.store.get(&record.id) {
+                Ok(Some(_)) => {}
+                Ok(None) => continue,
+                Err(err) => {
+                    report.store_error = Some(err.to_string());
+                    continue;
+                }
+            }
             let Some(result) = self.execute_if_unpaused(&record, now_ms) else {
                 // ESTOP engaged after the pop: keep the claimed run at the head.
                 if let Ok(mut queue) = self.manual_queue.lock() {

@@ -626,3 +626,39 @@ fn estop_engaged_mid_drain_keeps_remaining_manual_run_queued() {
     let resumed = service.store().get(&second.id).unwrap().unwrap();
     assert_eq!(resumed.last_status, Some(HookRunStatus::Succeeded));
 }
+
+#[test]
+fn timer_deleted_during_estop_never_runs_after_resume() {
+    let tmp = crate::storage::tests::TempDir::new("fw-hook-timers-estop-delete");
+    let dir = tmp.path().join("daemon");
+    fs::create_dir(&dir).unwrap();
+    let store = HookTimerStore::open(dir.join(HOOK_TIMERS_FILE_NAME)).unwrap();
+    let created = store
+        .create(base_create_req("manual-deleted", "git"), TEST_NOW_MS)
+        .unwrap();
+
+    struct CountingExecutor(Arc<AtomicUsize>);
+    impl HookTimerExecutor for CountingExecutor {
+        fn execute(&self, timer: &HookTimerRecord, started_at_ms: i64) -> HookExecutionResult {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            StaticExecutor::ok("ok").execute(timer, started_at_ms)
+        }
+    }
+    let ran = Arc::new(AtomicUsize::new(0));
+    let service = HookTimerService::new(store, Box::new(CountingExecutor(Arc::clone(&ran))));
+    service.request_run(&created.id, TEST_NOW_MS).unwrap();
+
+    crate::estop::engage(&dir, None, Utc::now()).unwrap();
+    assert_eq!(service.drain_pending(TEST_NOW_MS).executed, 0);
+    assert_eq!(service.pending_runs(), 1);
+    service.store().delete(&created.id).unwrap();
+    crate::estop::clear(&dir).unwrap();
+
+    let report = service.drain_pending(TEST_NOW_MS + 1);
+    assert_eq!(
+        (report.executed, report.errors, report.store_error),
+        (0, 0, None)
+    );
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    assert_eq!(service.pending_runs(), 0);
+}

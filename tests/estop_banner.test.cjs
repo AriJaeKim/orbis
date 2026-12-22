@@ -644,3 +644,65 @@ test("passive SSE, heartbeat and resync refreshes keep a failed mutation error u
   }
   assert.match(INDEX_HTML, /fwEstopBanner\?\.refresh\?\.\(\{ preserveError: true \}\)\.catch/);
 });
+
+test("a GET issued before a mutation failed is discarded and its errors never replace the mutation error", async () => {
+  const routes = await loadRoutes();
+  const unavailable = () => jsonRes(503, { error: { code: "estop_store_error" } });
+  for (const [name, wasActive] of [["engage", false], ["clear", true]]) {
+    for (const status of [401, 503]) {
+      const label = `${name} ${status}`;
+      const code = status === 401 ? "unauthorized" : "estop_store_error";
+      let settleMutation = null;
+      let settleGet = null;
+      let holdNextGet = false;
+      let reconciliationGets = null;
+      const { controller: ctrl } = loadEstopRuntime().fwEstopBanner.mount({
+        document: makeFakeDom().document, routes, autoRefresh: false,
+        fetch: (url, opts) => {
+          if (opts.method !== "GET") return new Promise(resolve => { settleMutation = resolve; });
+          if (reconciliationGets) {
+            reconciliationGets.push(url);
+            return Promise.resolve(unavailable());
+          }
+          if (holdNextGet) return new Promise(resolve => { settleGet = resolve; });
+          return Promise.resolve(jsonRes(200, { active: wasActive }));
+        },
+      });
+      await ctrl.refresh();
+      const mutation = ctrl[name]();
+      holdNextGet = true;
+      const concurrent = ctrl.refresh();
+      settleMutation(jsonRes(status, { error: { code } }));
+      await mutation;
+      reconciliationGets = [];
+      settleGet(jsonRes(200, { active: !wasActive }));
+      await concurrent;
+      const st = ctrl.getState();
+      assert.deepEqual(reconciliationGets, [routes.getEstop], label);
+      assert.equal(st.active, wasActive, label);
+      assert.equal(st.canControl, status !== 401, label);
+      assert.equal(st.stale, true, label);
+      assert.equal(st.error, code, label);
+    }
+  }
+});
+
+test("failed /v1/status fallback and missing routes keep the mutation error during passive refreshes", async () => {
+  const routes = await loadRoutes();
+  for (const overrides of [{}, { getStatus: undefined }]) {
+    const { controller: ctrl } = loadEstopRuntime().fwEstopBanner.mount({
+      document: makeFakeDom().document, routes: { ...routes, ...overrides }, autoRefresh: false,
+      fetch: async (url, opts) => {
+        if (opts.method !== "GET") return jsonRes(503, { error: { code: "estop_store_error" } });
+        if (url === routes.getEstop) return jsonRes(401, { error: { code: "unauthorized" } });
+        return jsonRes(502, { error: { code: "status_unavailable" } });
+      },
+    });
+    await ctrl.engage("incident");
+    await ctrl.refresh({ preserveError: true });
+    assert.equal(ctrl.getState().stale, true);
+    assert.equal(ctrl.getState().error, "estop_store_error");
+    await ctrl.refresh();
+    assert.equal(ctrl.getState().error, overrides.hasOwnProperty("getStatus") ? "routes_unavailable" : "status_unavailable");
+  }
+});

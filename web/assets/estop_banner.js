@@ -99,7 +99,7 @@
       const reqSeq = stateSeq;
       if (!fetchFn || !routes.getStatus) {
         state.stale = true;
-        state.error = "routes_unavailable";
+        state.error = mutationError || "routes_unavailable";
         emit();
         return snapshot();
       }
@@ -121,7 +121,7 @@
         } else {
           // Fail closed: keep pause indicator visible if active or unconfirmed.
           state.stale = true;
-          state.error = res.error;
+          state.error = mutationError || res.error;
           emit();
           return snapshot();
         }
@@ -150,7 +150,7 @@
         return snapshot();
       }
       state.stale = true;
-      state.error = statusRes.error || "invalid_status_response";
+      state.error = mutationError || statusRes.error || "invalid_status_response";
       emit();
       return snapshot();
     }
@@ -232,6 +232,8 @@
           else needRefresh = true;
         } else {
           needRefresh = true;
+          // A GET issued before this failure settled describes pre-mutation state.
+          stateSeq += 1;
           if (res.status === 401 || res.status === 403) state.canControl = false;
           state.error = mutationError = res.error;
         }
