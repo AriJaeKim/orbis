@@ -157,6 +157,7 @@ impl CompletionSink for CoordinatedSink {
 pub(super) struct RelaunchContext {
     pub(super) providers: serde_json::Value,
     pub(super) live: Option<crate::live_routes::LiveServices>,
+    pub(super) telemetry: Option<Arc<crate::resource_telemetry::ResourceTelemetry>>,
 }
 
 /// Coordinates the persistent [`ThreadStore`], the active [`AgentRunner`], and
@@ -574,9 +575,10 @@ impl SessionService {
         &self,
         providers: serde_json::Value,
         live: Option<crate::live_routes::LiveServices>,
+        telemetry: Option<Arc<crate::resource_telemetry::ResourceTelemetry>>,
     ) {
         if let Ok(mut ctx) = self.relaunch_context.lock() {
-            *ctx = RelaunchContext { providers, live };
+            *ctx = RelaunchContext { providers, live, telemetry };
         }
     }
 

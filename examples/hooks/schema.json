@@ -1054,18 +1054,18 @@
         "child_checkpoint": {
           "type": "object",
           "additionalProperties": false,
-          "description": "Asks a delegated child to hand over to a fresh one when its context reaches a threshold. PostToolUse only; inert outside delegated children.",
+          "description": "Asks a delegated child to hand over to a fresh one when its context reaches a threshold. Checkpoints on PostToolUse; SessionStart and UserPromptSubmit only record the owning session. Inert outside delegated children.",
           "properties": {
             "enabled": {
               "type": "boolean",
               "default": false
             },
             "threshold_tokens": {
-              "type": "integer",
+              "type": ["integer", "null"],
               "minimum": 10000,
               "maximum": 1000000,
               "default": 100000,
-              "description": "Context tokens at which a child checkpoints. A child started by the daemon uses delegate_runner.child_checkpoint_tokens instead."
+              "description": "Context tokens at which a child checkpoints. A child started by the daemon uses delegate_runner.child_checkpoint_tokens instead when that is set."
             }
           }
         },

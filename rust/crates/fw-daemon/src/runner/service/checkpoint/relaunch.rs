@@ -2,17 +2,21 @@
 
 use super::super::super::completion::truncate_at_char_boundary;
 use super::super::*;
+use super::super::cancel_intent::cancel_summary;
 use super::{
-    CAP_REACHED, Launch, MAX_HANDOVER_REPORT_BYTES, RELAUNCH_AT_CAPACITY, RELAUNCH_CAPACITY_WAIT,
+    Launch, MAX_HANDOVER_REPORT_BYTES, RELAUNCH_AT_CAPACITY, RELAUNCH_CAPACITY_WAIT,
     RELAUNCH_FAILED, RELAUNCH_INTERRUPTED, RELAUNCH_POLL, RELAUNCH_QUOTA_HELD, Stop,
-    cancel_continued_run, prune_checkpoint_files,
+    cancel_continued_run,
 };
 use crate::http::delegate_guards::{LaunchGateDenial, admit_delegate_launch};
 use crate::runner::{RunnerError, StartDelegateRequest};
-use crate::threads::{DelegateLineage, MAX_SUMMARY_BYTES, StoreError};
+use crate::threads::{DelegateLineage, StoreError};
 use fw_contract::work::DelegateCheckpoint;
 use std::sync::Weak;
 use std::time::Instant;
+
+/// The only refusal that means the finished run itself moved on.
+const PREDECESSOR_CHANGED: &str = "finished child no longer continued";
 
 enum GateDenial {
     QuotaHeld(String),
@@ -53,18 +57,9 @@ impl SessionService {
         current: DelegateRun,
         reason: Option<String>,
         now: DateTime<Utc>,
+        hops: u32,
     ) -> Result<DelegateRun, ServiceError> {
-        if let Some(ref text) = reason
-            && text.len() > MAX_SUMMARY_BYTES
-        {
-            return Err(ServiceError::InvalidInput(
-                "cancel reason exceeds maximum size".into(),
-            ));
-        }
-        let summary = reason
-            .map(|r| r.trim().to_owned())
-            .filter(|r| !r.is_empty())
-            .unwrap_or_else(|| "cancelled".into());
+        let summary = cancel_summary(reason)?;
         let Some(next) = current
             .checkpoint
             .as_ref()
@@ -76,31 +71,24 @@ impl SessionService {
             )));
         };
         match self.get_delegate(&next) {
-            Ok(_) => return self.cancel_delegate(&next, Some(summary), now),
+            Ok(_) => return self.cancel_hop(&next, Some(summary), now, hops + 1),
             Err(ServiceError::NotFound(_)) => {}
             Err(err) => return Err(err),
         }
         let (recorded, summary) = match self.record_cancel_intent(&current.id, &summary, now) {
             Ok(pair) => pair,
             Err(ServiceError::Conflict(_)) if self.get_delegate(&next).is_ok() => {
-                return self.cancel_delegate(&next, Some(summary), now);
+                return self.cancel_hop(&next, Some(summary), now, hops + 1);
             }
             Err(err) => return Err(err),
         };
         if recorded.state == DelegateState::Cancelled {
             return Ok(recorded);
         }
-        if let Ok(mut reasons) = self.cancel_reasons.lock() {
-            reasons.insert(current.id.clone(), summary.clone());
-        }
-        let clear_reason = || {
-            if let Ok(mut reasons) = self.cancel_reasons.lock() {
-                reasons.remove(&current.id);
-            }
-        };
+        let held = self.hold_cancel_reason(&current.id, &summary);
         if self.get_delegate(&next).is_ok() {
-            clear_reason();
-            return self.cancel_delegate(&next, Some(summary), now);
+            drop(held);
+            return self.cancel_hop(&next, Some(summary), now, hops + 1);
         }
         let handover_lock = {
             let store = self
@@ -112,20 +100,16 @@ impl SessionService {
         };
         if handover_lock.is_none() {
             // The handover owner holds the lock and honors the durable intent on disk.
-            clear_reason();
             return self.get_delegate(&current.id);
         }
         match self.get_delegate(&next) {
             Ok(_) => {
                 drop(handover_lock);
-                clear_reason();
-                return self.cancel_delegate(&next, Some(summary), now);
+                drop(held);
+                return self.cancel_hop(&next, Some(summary), now, hops + 1);
             }
             Err(ServiceError::NotFound(_)) => {}
-            Err(err) => {
-                clear_reason();
-                return Err(err);
-            }
+            Err(err) => return Err(err),
         }
         let cancelled = {
             let store = self
@@ -136,11 +120,8 @@ impl SessionService {
             if latest.state == DelegateState::Cancelled {
                 latest
             } else if latest.state == DelegateState::Continued {
-                let run = cancel_continued_run(&store, latest, &summary, now)?;
-                prune_checkpoint_files(&store, &run.id);
-                run
+                cancel_continued_run(&store, latest, &summary, now)?
             } else {
-                clear_reason();
                 return Err(ServiceError::Conflict(format!(
                     "delegate {} is already {}",
                     latest.id, latest.state
@@ -152,7 +133,6 @@ impl SessionService {
             sink.request_retry();
             eprintln!("completion pending retry: {err}");
         }
-        clear_reason();
         self.get_delegate(&current.id)
     }
 
@@ -182,7 +162,7 @@ impl SessionService {
             Some(&toggles),
             self,
             ctx.live.as_ref(),
-            None,
+            ctx.telemetry.as_deref(),
             &status,
             &ctx.providers,
             &run.provider,
@@ -242,7 +222,6 @@ impl SessionService {
         next: &str,
         _handover_lock: &crate::storage::FileLock,
     ) -> Result<(), Stop> {
-        let _ = CAP_REACHED;
         let deadline = Instant::now() + RELAUNCH_CAPACITY_WAIT;
         loop {
             if crate::runtime::shutdown_requested() {
@@ -318,9 +297,7 @@ impl SessionService {
             let mut verify_handover = |store: &ThreadStore| -> Result<(), ServiceError> {
                 let pred = store.get_delegate(&pred_id)?;
                 if pred.state != DelegateState::Continued {
-                    return Err(ServiceError::Conflict(
-                        "finished child no longer continued".into(),
-                    ));
+                    return Err(ServiceError::Conflict(PREDECESSOR_CHANGED.into()));
                 }
                 let reasons = cancel_reasons
                     .lock()
@@ -367,12 +344,17 @@ impl SessionService {
                                 ));
                             }
                         }
-                        ServiceError::Conflict(_) => {
+                        ServiceError::Conflict(detail) => {
                             if let Ok(Some(reason)) = service.relaunch_cancel_reason(&run.id, next)
                             {
                                 return Err(Stop::cancelled(reason));
                             }
-                            return Err(Stop::blocked(RELAUNCH_INTERRUPTED, err.to_string()));
+                            let reason = if detail == PREDECESSOR_CHANGED {
+                                RELAUNCH_INTERRUPTED
+                            } else {
+                                RELAUNCH_FAILED
+                            };
+                            return Err(Stop::blocked(reason, detail));
                         }
                         other => return Err(Stop::blocked(RELAUNCH_FAILED, other.to_string())),
                     },
@@ -407,6 +389,8 @@ fn next_lineage(run: &DelegateRun) -> DelegateLineage {
             continued_from: Some(run.id.clone()),
             relaunched_as: None,
             terminal_reason: None,
+            // The finished run's file goes once this run exists. Its text is in the prompt.
+            latest_checkpoint_path: None,
             ..checkpoint
         }),
     }

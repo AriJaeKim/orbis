@@ -522,7 +522,8 @@ where
             }
         }
         let sessions = sessions.into_shared();
-        sessions.set_relaunch_context(options.providers.clone(), mailbox_live.clone());
+        let telemetry = refill.telemetry.clone();
+        sessions.set_relaunch_context(options.providers.clone(), mailbox_live.clone(), telemetry);
         crate::wake_inbox::delivery_adapter::dispatch(&sessions, mailbox_live.as_ref());
         if let Some(service) = &worktrees {
             if !options.shared_state {

@@ -10,7 +10,7 @@ use super::hooks_config::{
 };
 use super::hooks_custom::CustomHooksStore;
 use super::*;
-use fw_core::child_checkpoint::valid_threshold;
+use fw_core::child_checkpoint::module_threshold;
 use fw_hooks::registry::{self as hook_registry, Client, ConfigSource, HookKind, HookMode};
 use std::collections::BTreeSet;
 
@@ -562,9 +562,7 @@ pub(crate) fn respond_hooks_config(
     }
     // The hook turns itself off on a bad threshold, so refuse to save one.
     if req.hook == fw_hooks::child_checkpoint::MODULE_NAME
-        && doc["modules"][&req.hook]
-            .get("threshold_tokens")
-            .is_some_and(|v| !v.as_u64().is_some_and(valid_threshold))
+        && module_threshold(&doc["modules"][&req.hook]).is_none()
     {
         return error(400, "invalid_hook_config");
     }

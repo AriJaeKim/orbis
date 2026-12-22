@@ -183,6 +183,7 @@ mod tests {
             input_tokens: 145_000,
             unsent_bytes: 10_000,
             claude: true,
+            attributed: true,
             after_error: false,
             partial_tail: false,
             model: Some("claude-opus-4-6".to_owned()),

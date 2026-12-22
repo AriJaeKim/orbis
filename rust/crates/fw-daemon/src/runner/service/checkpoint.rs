@@ -11,21 +11,24 @@ use super::*;
 use crate::dispatch_eval::EffortLevel;
 use crate::runner::{AgentProvider, CommandPlan, RunRequest};
 use crate::subprocess_runner::carry_survivor_note;
-use crate::threads::{MAX_SUMMARY_BYTES, StoreError, validate_id};
+use crate::threads::{MAX_SUMMARY_BYTES, StoreError};
 use fw_contract::work::DelegateCheckpoint;
 use fw_core::child_checkpoint::{
     CHECKPOINT_DIR_ENV, CHECKPOINT_SEQUENCE_ENV, CHECKPOINT_TOKENS_ENV, CONTINUE_OUTCOME,
     CheckpointError, ChildCheckpoint, MAX_CHILD_CHECKPOINT_RELAUNCHES, reports_continue,
 };
 use std::collections::hash_map::Entry;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{OnceLock, Weak};
 use std::time::Duration;
 
+mod files;
 mod relaunch;
 
-/// Managed checkpoints, one file per run id, inside the daemon state directory.
-const CHECKPOINT_DIR: &str = "child-checkpoints";
+use files::{checkpoint_dir, without_path};
+pub(super) use files::retire;
+
 /// How long a fresh child may wait for a free runner slot or quota gate.
 const RELAUNCH_CAPACITY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 120 });
 const RELAUNCH_POLL: Duration = Duration::from_millis(if cfg!(test) { 25 } else { 100 });
@@ -58,6 +61,9 @@ struct Launch {
 pub(super) struct Checkpoints {
     service: OnceLock<Weak<SessionService>>,
     launches: Mutex<HashMap<String, Launch>>,
+    /// Runs in the middle of a handover, right before its outcome is stored.
+    #[cfg(test)]
+    pub(super) before_settle: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl Checkpoints {
@@ -69,6 +75,11 @@ impl Checkpoints {
 
     pub(super) fn has_active_handover(&self) -> bool {
         self.launches().values().any(|launch| launch.handing_over)
+    }
+
+    /// Whether a tracked run is being handed over. `None` for a run that is not tracked.
+    pub(super) fn is_handing_over(&self, id: &str) -> Option<bool> {
+        self.launches().get(id).map(|launch| launch.handing_over)
     }
 
     /// Tracks a run when it reports `CONTINUE`, marking it as being handed over.
@@ -199,25 +210,26 @@ impl CoordinatedSink {
     }
 
     fn begin_relaunch(&self, event: &mut CompletionEvent, mut launch: Launch) -> bool {
-        let stored = self
-            .store
-            .lock()
-            .map_err(|_| "the run store is unavailable".to_owned())
-            .map(|store| store.clone())
-            .and_then(|store| {
-                let run = store
-                    .get_delegate(&event.run_id)
-                    .map_err(|e| e.to_string())?;
-                Ok((store, run))
-            });
-        let (store, run) = match stored {
-            Ok(stored) => stored,
-            Err(detail) => return self.refuse(None, None, event, detail),
+        let store = match self.store.lock() {
+            Ok(store) => store.clone(),
+            Err(_) => {
+                return self.refuse(None, None, event, "the run store is unavailable".into());
+            }
+        };
+        let run = match store.get_delegate(&event.run_id) {
+            Ok(run) => run,
+            Err(err) => return self.refuse(Some(&store), None, event, err.to_string()),
         };
         match self.requested_cancel(&store, &run.id) {
             Ok(Some(reason)) => {
                 event.state = DelegateState::Cancelled;
                 event.summary = Some(carry_survivor_note(&reason, event.summary.as_deref()));
+                // Stored before the claim ends, so the cancel that waits on it sees the result.
+                let view = run.checkpoint.unwrap_or_default();
+                let summary = event.summary.clone().unwrap_or_default();
+                if let Err(err) = self.settle(&store, &run.id, event.state, summary, view) {
+                    eprintln!("cancel of {} not recorded yet: {err}", run.id);
+                }
                 return false;
             }
             Ok(None) => {}
@@ -226,16 +238,7 @@ impl CoordinatedSink {
             }
         }
         let mut view = run.checkpoint.clone().unwrap_or_default();
-        if let Some(survivors) = event.survivors
-            && survivors != fw_meters::Survivors::None
-        {
-            let detail = survivors
-                .note()
-                .unwrap_or_else(|| "child process cleanup incomplete".into());
-            let stop = Stop::blocked(SURVIVORS_PRESENT, detail);
-            self.stop_chain(&store, event, view, &stop);
-            return false;
-        }
+        view.latest_checkpoint_path = None;
         let base = view.checkpoint_sequence.unwrap_or(0);
         let loaded = checkpoint_dir(&store)
             .ok_or(CheckpointError::Missing)
@@ -249,6 +252,21 @@ impl CoordinatedSink {
                     checkpoint,
                 ))
             });
+        if let Ok((outcome, _)) = &loaded {
+            view.latest_checkpoint_path = Some(outcome.checkpoint_path.clone());
+            view.checkpoint_sequence = Some(outcome.sequence);
+            view.checkpoint_tokens = Some(outcome.tokens);
+        }
+        if let Some(survivors) = event.survivors
+            && survivors != fw_meters::Survivors::None
+        {
+            let detail = survivors
+                .note()
+                .unwrap_or_else(|| "child process cleanup incomplete".into());
+            let stop = Stop::blocked(SURVIVORS_PRESENT, detail);
+            self.stop_chain(&store, event, view, &stop);
+            return false;
+        }
         let (outcome, checkpoint) = match loaded {
             Ok(loaded) => loaded,
             Err(err) => {
@@ -261,9 +279,6 @@ impl CoordinatedSink {
                 return false;
             }
         };
-        view.latest_checkpoint_path = Some(outcome.checkpoint_path.clone());
-        view.checkpoint_sequence = Some(outcome.sequence);
-        view.checkpoint_tokens = Some(outcome.tokens);
         if view.relaunch_count >= MAX_CHILD_CHECKPOINT_RELAUNCHES {
             let stop = Stop::blocked(
                 CAP_REACHED,
@@ -300,31 +315,29 @@ impl CoordinatedSink {
             )
         });
         view.relaunched_as = Some(next.clone());
-        let report = event.summary.clone().unwrap_or_default();
+        // The summary and the prompt outlive the file, so only `latest_checkpoint_path` names it.
+        let raw = event.summary.clone().unwrap_or_default();
+        let report = without_path(strip_survivor_note(&raw), &run.id, &outcome.checkpoint_path);
         let summary = format!(
-            "{CONTINUE_OUTCOME}: checkpoint {} written at {} tokens. Fresh child {next} carries the task on.\ncheckpoint: {}\n\n{}",
-            outcome.sequence,
-            outcome.tokens,
-            outcome.checkpoint_path,
-            strip_survivor_note(&report),
+            "{CONTINUE_OUTCOME}: checkpoint {} written at {} tokens. Fresh child {next} carries the task on.\n\n{report}",
+            outcome.sequence, outcome.tokens,
         );
-        let summary = bounded_summary(carry_survivor_note(&summary, Some(&report)));
+        let summary = bounded_summary(carry_survivor_note(&summary, Some(&raw)));
         // Persist first. The run then counts as ended, which frees its stream slot.
-        let continued = match store.transition_with_checkpoint(
-            &run.id,
-            DelegateState::Continued,
-            Some(summary),
-            Some(view.clone()),
-            Utc::now(),
-        ) {
-            Ok(run) => run,
-            Err(err) => return self.refuse(Some(&store), Some(view), event, err.to_string()),
-        };
+        let continued =
+            match self.settle(&store, &run.id, DelegateState::Continued, summary, view.clone()) {
+                Ok(run) if run.state == DelegateState::Continued => run,
+                Ok(cancelled) => {
+                    event.state = cancelled.state;
+                    event.summary = cancelled.summary;
+                    return false;
+                }
+                Err(err) => return self.refuse(Some(&store), Some(view), event, err.to_string()),
+            };
         launch.trail.push(format!(
-            "Checkpoint {} ({}):\n{}",
+            "Checkpoint {}:\n{}",
             outcome.sequence,
-            outcome.checkpoint_path,
-            checkpoint.render()
+            without_path(&checkpoint.render(), &run.id, &outcome.checkpoint_path)
         ));
         launch.handing_over = false;
         self.checkpoints
@@ -342,10 +355,15 @@ impl CoordinatedSink {
                         summary: Some(report),
                         ..continued
                     };
-                    let result =
-                        SessionService::relaunch(&service, &run, &launch, &next, &_handover_lock);
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        SessionService::relaunch(&service, &run, &launch, &next, &_handover_lock)
+                    }));
                     drop(workspace_lease);
-                    sink.finish_handover(&run.id, &next, result.err());
+                    let stop = result.unwrap_or_else(|_| {
+                        sink.fail_unowned(&next);
+                        Err(Stop::blocked(RELAUNCH_FAILED, "the relaunch panicked".into()))
+                    });
+                    sink.finish_handover(&run.id, &next, stop.err());
                 })
                 .is_ok()
         });
@@ -370,8 +388,14 @@ impl CoordinatedSink {
             .map_err(|_| StoreError::Corrupt("store poisoned".into()))
             .and_then(|store| {
                 let run = store.get_delegate(id)?;
-                let final_run = match stop {
-                    Some(stop) if run.state == DelegateState::Continued => {
+                // A replacement that exists reports for itself, however the launch ended.
+                let replaced = match store.get_delegate(next) {
+                    Ok(_) => true,
+                    Err(StoreError::NotFound(_)) => false,
+                    Err(err) => return Err(err),
+                };
+                Ok(match stop {
+                    Some(stop) if run.state == DelegateState::Continued && !replaced => {
                         if stop.state == DelegateState::Cancelled {
                             cancel_continued_run(&store, run, &stop.detail, Utc::now())?
                         } else {
@@ -379,9 +403,7 @@ impl CoordinatedSink {
                         }
                     }
                     _ => run,
-                };
-                prune_checkpoint_files(&store, id);
-                Ok(final_run)
+                })
             });
         {
             let mut launches = self.checkpoints.launches();
@@ -397,6 +419,24 @@ impl CoordinatedSink {
         if let Err(err) = result.and_then(|run| self.attempt(delivery::from_run(&run), None)) {
             self.request_retry();
             eprintln!("completion pending retry: {err}");
+        }
+    }
+
+    /// Fails a replacement whose launch panicked before any process owned it. Its live lease
+    /// is held from the launch on, so a run that did start is left to its monitor.
+    fn fail_unowned(&self, id: &str) {
+        let unowned = self.store.lock().ok().and_then(|store| {
+            let run = store.get_delegate(id).ok()?;
+            let lease = crate::storage::lock(&store.delegate_live_path(id).ok()?).ok()??;
+            (!run.state.is_terminal()).then_some((run, lease))
+        });
+        if let Some((run, _lease)) = unowned {
+            self.emit(CompletionEvent {
+                state: DelegateState::Failed,
+                summary: Some("the relaunch panicked".into()),
+                emitted_at: Utc::now().to_rfc3339(),
+                ..delivery::from_run(&run)
+            });
         }
     }
 
@@ -435,17 +475,29 @@ impl CoordinatedSink {
             Err(StoreError::NotFound(_)) => {}
             Err(err) => return Err(err),
         }
-        let updated = if let Some(intent) = store.delegate_cancel_intent(&run.id)? {
-            cancel_continued_run(&store, run, &intent.reason, Utc::now())?
-        } else {
-            let stop = Stop::blocked(
-                RELAUNCH_INTERRUPTED,
-                "the daemon stopped before the fresh child started".into(),
-            );
-            block_run(&store, run, &stop)?
-        };
-        prune_checkpoint_files(&store, &updated.id);
-        Ok(Some(updated))
+        let stop = Stop::blocked(
+            RELAUNCH_INTERRUPTED,
+            "the daemon stopped before the fresh child started".into(),
+        );
+        block_run(&store, run, &stop).map(Some)
+    }
+
+    fn settle(
+        &self,
+        store: &ThreadStore,
+        id: &str,
+        next: DelegateState,
+        summary: String,
+        view: DelegateCheckpoint,
+    ) -> Result<DelegateRun, StoreError> {
+        #[cfg(test)]
+        {
+            let hook = self.checkpoints.before_settle.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        store.settle_handover(id, next, summary, view, Utc::now())
     }
 
     fn requested_cancel(&self, store: &ThreadStore, id: &str) -> Result<Option<String>, StoreError> {
@@ -460,7 +512,7 @@ impl CoordinatedSink {
         Ok(store.delegate_cancel_intent(id)?.map(|intent| intent.reason))
     }
 
-    /// Records why the chain ended. Delivery then follows the ordinary path.
+    /// Records why the chain ended, or that a cancel came first. Delivery then follows the ordinary path.
     fn stop_chain(
         &self,
         store: &ThreadStore,
@@ -470,19 +522,22 @@ impl CoordinatedSink {
     ) {
         view.relaunched_as = None;
         view.terminal_reason = Some(stop.reason.into());
+        let path = checkpoint_dir(store).map(|dir| dir.join(format!("{}.json", event.run_id)));
+        let path = path.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let report = event.summary.as_deref();
+        let clean = report.map(|r| without_path(strip_survivor_note(r), &event.run_id, &path));
+        let summary = carry_survivor_note(&stop_summary(stop, clean.as_deref()), report);
         event.state = stop.state;
-        event.summary = Some(stop_summary(stop, event.summary.as_deref()));
-        if let Err(err) = store.transition_with_checkpoint(
-            &event.run_id,
-            stop.state,
-            event.summary.clone(),
-            Some(view),
-            Utc::now(),
-        ) {
-            eprintln!(
+        event.summary = Some(summary.clone());
+        match self.settle(store, &event.run_id, stop.state, summary, view) {
+            Ok(run) => {
+                event.state = run.state;
+                event.summary = run.summary;
+            }
+            Err(err) => eprintln!(
                 "child checkpoint outcome for {} not recorded: {err}",
                 event.run_id
-            );
+            ),
         }
     }
 
@@ -505,19 +560,18 @@ impl CoordinatedSink {
     }
 }
 
-/// Remove completed or superseded managed checkpoint files for `run_id`.
-pub(super) fn prune_checkpoint_files(store: &ThreadStore, run_id: &str) {
-    if validate_id(run_id).is_err() {
-        return;
+#[cfg(test)]
+impl SessionService {
+    pub(crate) fn before_handover_write(&self, hook: impl Fn() + Send + 'static) {
+        *self.checkpoints.before_settle.lock().unwrap() = Some(Box::new(hook));
     }
-    let Some(dir) = checkpoint_dir(store) else {
-        return;
-    };
-    if crate::storage::verify_dir_no_reparse(&dir).is_err() {
-        return;
+
+    pub(crate) fn tracked_launches(&self) -> usize {
+        self.checkpoints.launches().len()
     }
-    for ext in ["json", "session"] {
-        let _ = crate::storage::remove_if_present(&dir.join(format!("{run_id}.{ext}")));
+
+    pub(crate) fn held_cancels(&self) -> usize {
+        self.cancel_reasons.lock().unwrap().len()
     }
 }
 
@@ -531,6 +585,7 @@ fn cancel_continued_run(
     let mut view = run.checkpoint.unwrap_or_default();
     view.relaunched_as = None;
     view.terminal_reason = None;
+    view.latest_checkpoint_path = None;
     let summary = carry_survivor_note(reason, run.summary.as_deref());
     store.transition_with_checkpoint(
         &run.id,
@@ -541,7 +596,8 @@ fn cancel_continued_run(
     )
 }
 
-/// Turns a `continued` run whose replacement never started into a blocked one.
+/// Turns a `continued` run whose replacement never started into a blocked one, or into a
+/// cancelled one when that was requested first.
 fn block_run(store: &ThreadStore, run: DelegateRun, stop: &Stop) -> Result<DelegateRun, StoreError> {
     let mut view = run.checkpoint.unwrap_or_default();
     view.relaunched_as = None;
@@ -552,13 +608,7 @@ fn block_run(store: &ThreadStore, run: DelegateRun, stop: &Stop) -> Result<Deleg
         .and_then(|s| s.split_once("\n\n"))
         .map(|(_, report)| report)
         .or(run.summary.as_deref());
-    store.transition_with_checkpoint(
-        &run.id,
-        stop.state,
-        Some(stop_summary(stop, report)),
-        Some(view),
-        Utc::now(),
-    )
+    store.settle_handover(&run.id, stop.state, stop_summary(stop, report), view, Utc::now())
 }
 
 fn strip_survivor_note(text: &str) -> &str {
@@ -581,8 +631,4 @@ fn bounded_summary(text: String) -> String {
     truncate_at_char_boundary(text.trim_end(), MAX_SUMMARY_BYTES)
         .0
         .to_owned()
-}
-
-fn checkpoint_dir(store: &ThreadStore) -> Option<PathBuf> {
-    std::path::absolute(store.state_dir().join(CHECKPOINT_DIR)).ok()
 }

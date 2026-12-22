@@ -10,12 +10,18 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod cancel;
+mod ends;
+
 const THRESHOLD: u64 = 100_000;
 
 struct CheckpointRunner {
     inner: StubAgentRunner,
     tokens: Option<u64>,
     full: AtomicBool,
+    panic_on_reserve: AtomicBool,
+    panic_on_start: AtomicBool,
+    fail_cancel: AtomicBool,
 }
 
 impl AgentRunner for CheckpointRunner {
@@ -32,6 +38,7 @@ impl AgentRunner for CheckpointRunner {
         if self.full.load(Ordering::SeqCst) {
             return Err(RunnerError::AtCapacity { limit: 1 });
         }
+        assert!(!self.panic_on_reserve.load(Ordering::SeqCst), "reserve panic for the test");
         Ok(RunnerPermit::unlimited())
     }
     fn start(
@@ -40,9 +47,13 @@ impl AgentRunner for CheckpointRunner {
         plan: &CommandPlan,
         sink: Arc<dyn CompletionSink>,
     ) -> Result<RunHandle, RunnerError> {
+        assert!(!self.panic_on_start.load(Ordering::SeqCst), "start panic for the test");
         self.inner.start(request, plan, sink)
     }
     fn cancel(&self, run_id: &str) -> Result<CancelOutcome, RunnerError> {
+        if self.fail_cancel.load(Ordering::SeqCst) {
+            return Err(RunnerError::ExecutionFailed("no signal".into()));
+        }
         self.inner.cancel(run_id)
     }
 }
@@ -84,6 +95,9 @@ fn fixture(label: &str, tokens: Option<u64>) -> Fixture {
         inner: StubAgentRunner::new(),
         tokens,
         full: AtomicBool::new(false),
+        panic_on_reserve: AtomicBool::new(false),
+        panic_on_start: AtomicBool::new(false),
+        fail_cancel: AtomicBool::new(false),
     });
     let svc = SessionService::new(ThreadStore::open(&root).unwrap(), runner.clone()).into_shared();
     parent_thread(&svc, "parent");
@@ -172,13 +186,13 @@ fn a_checkpointed_child_is_replaced_with_its_task_scope_and_checkpoint() {
     let env = f.plan("first").env;
     assert_eq!(env[CHECKPOINT_TOKENS_ENV], "100000");
     assert_eq!(env[CHECKPOINT_SEQUENCE_ENV], "0");
-    let path = f.checkpoint("first", 1);
+    f.checkpoint("first", 1);
 
     let first = f.hand_over("first");
     assert_eq!(first.state, DelegateState::Continued);
     let view = first.checkpoint.clone().unwrap();
     assert_eq!(view.relaunch_count, 0);
-    assert_eq!(view.latest_checkpoint_path.as_deref(), path.to_str());
+    assert_eq!(view.latest_checkpoint_path, None, "its file is gone");
     assert_eq!(
         (view.checkpoint_sequence, view.checkpoint_tokens),
         (Some(1), Some(104_233))
@@ -206,7 +220,6 @@ fn a_checkpointed_child_is_replaced_with_its_task_scope_and_checkpoint() {
     let prompt = plan.stdin_prompt.unwrap();
     for part in [
         "Port the parser. Only touch src/parser.",
-        path.to_str().unwrap(),
         "Finished stage 1",
         "- Port the error type",
         "- src/parser.rs",

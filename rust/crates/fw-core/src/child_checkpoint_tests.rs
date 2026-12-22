@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::json;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 struct TempDir(PathBuf);
@@ -164,6 +165,33 @@ fn write_refuses_a_count_below_the_threshold_and_unsafe_targets() {
     assert!(key.write(&dir.0).is_err());
     assert!(checkpoint(&draft()).write(Path::new("relative")).is_err());
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+}
+
+#[test]
+fn hook_threshold_reads_every_setting_the_same_way() {
+    let read = |config: Value| hook_threshold(&config);
+    let module = |module: Value| json!({"enabled": true, "modules": {"child_checkpoint": module}});
+    for (setting, expected) in [
+        (json!({"enabled": true}), Some(DEFAULT_CHILD_CHECKPOINT_TOKENS)),
+        (
+            json!({"enabled": true, "threshold_tokens": null}),
+            Some(DEFAULT_CHILD_CHECKPOINT_TOKENS),
+        ),
+        (json!({"enabled": true, "threshold_tokens": 80_000}), Some(80_000)),
+        (json!({"enabled": true, "threshold_tokens": 9_999}), None),
+        (json!({"enabled": true, "threshold_tokens": 1_000_001}), None),
+        (json!({"enabled": true, "threshold_tokens": "80000"}), None),
+        (json!({"enabled": false, "threshold_tokens": 80_000}), None),
+        (json!({"enabled": "true"}), None),
+        (json!({}), None),
+        (json!(null), None),
+    ] {
+        assert_eq!(read(module(setting.clone())), expected, "{setting}");
+    }
+    let mut off = module(json!({"enabled": true}));
+    off["enabled"] = json!(false);
+    assert_eq!(read(off), None);
+    assert_eq!(read(json!([])), None);
 }
 
 #[test]

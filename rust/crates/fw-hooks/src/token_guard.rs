@@ -94,15 +94,11 @@ impl<'a> History<'a> {
     /// Fails closed (`None`) on corrupt lines or a foreign `session_meta`.
     pub(crate) fn session_tail_records(&self) -> Option<Vec<Value>> {
         let mut rows = Vec::new();
-        for (index, line) in self.bytes[self.start..].rsplit(|b| *b == b'\n').enumerate() {
+        for line in self.bytes[self.start..].rsplit(|b| *b == b'\n') {
             if line.is_empty() {
                 continue;
             }
-            let row = match parse(line) {
-                Ok(row) => row,
-                Err(_) if index == 0 => return None,
-                Err(_) => return None,
-            };
+            let row = parse(line).ok()?;
             if row["type"] == "session_meta" {
                 if Self::session_meta_id(&row).is_some_and(|id| id != self.session) {
                     return None;
@@ -127,20 +123,26 @@ impl<'a> History<'a> {
         if sample.after_error || sample.partial_tail {
             return None;
         }
-        if !sample.claude && !self.codex_session_matches()? {
-            return None;
-        }
-        Some(sample.input_tokens)
+        // A foreign `session_meta` always disqualifies the count. A row that names no session
+        // of its own also needs one that names this session.
+        let owned = sample.claude
+            || match self.codex_session()? {
+                Some(id) => id == self.session,
+                None => sample.attributed,
+            };
+        owned.then_some(sample.input_tokens)
     }
 
-    fn codex_session_matches(&self) -> Option<bool> {
+    /// The session named by the newest `session_meta` row: `Some(None)` when there is no such
+    /// row or it has no id, `None` when the transcript cannot be read.
+    fn codex_session(&self) -> Option<Option<String>> {
         for line in self.bytes[self.start..].rsplit(|b| *b == b'\n') {
             if line.is_empty() {
                 continue;
             }
             let row = parse(line).ok()?;
             if row["type"] == "session_meta" {
-                return Some(Self::session_meta_id(&row).is_none_or(|id| id == self.session));
+                return Some(Self::session_meta_id(&row).map(str::to_owned));
             }
         }
         let dir = VerifiedDir::strict(self.path.parent()?).ok()?;
@@ -150,17 +152,17 @@ impl<'a> History<'a> {
         if head.len() == HEAD_BYTES {
             head.truncate(head.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1));
         }
-        let mut matched: Option<bool> = None;
+        let mut session = None;
         for line in head.split(|b| *b == b'\n') {
             if line.is_empty() {
                 continue;
             }
             let row = parse(line).ok()?;
             if row["type"] == "session_meta" {
-                matched = Some(Self::session_meta_id(&row).is_none_or(|id| id == self.session));
+                session = Self::session_meta_id(&row).map(str::to_owned);
             }
         }
-        Some(matched.unwrap_or(true))
+        Some(session)
     }
 
     fn session_meta_id(row: &Value) -> Option<&str> {
@@ -240,6 +242,7 @@ impl<'a> History<'a> {
                     tokens,
                     input_tokens,
                     claude,
+                    attributed,
                     id,
                     model,
                 } => {
@@ -248,6 +251,7 @@ impl<'a> History<'a> {
                         input_tokens,
                         unsent_bytes,
                         claude,
+                        attributed,
                         after_error,
                         partial_tail,
                         model,
@@ -421,6 +425,8 @@ impl<'a> History<'a> {
             tokens,
             input_tokens: usage.input_tokens,
             claude,
+            // Only a `token_count` event leaves its session out.
+            attributed: row["type"] != "event_msg",
             id,
             model,
         }
@@ -521,6 +527,7 @@ enum UsageRow {
         tokens: u64,
         input_tokens: u64,
         claude: bool,
+        attributed: bool,
         id: Option<String>,
         model: Option<String>,
     },
@@ -540,6 +547,8 @@ pub(crate) struct ContextSample {
     pub(crate) unsent_bytes: u64,
     /// Measured from Claude Code rows.
     pub(crate) claude: bool,
+    /// The usage row itself names the active session.
+    pub(crate) attributed: bool,
     /// An API error followed the response.
     pub(crate) after_error: bool,
     /// The transcript ended with an unparseable/mid-flush partial line.

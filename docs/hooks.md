@@ -121,13 +121,13 @@ The delta stays within `delta_max_tokens` (at most 2,500, counted at one token p
 
 ## Delegated child checkpoints
 
-`child_checkpoint` stops a delegated child from compacting again and again. It is opt-in and runs on `PostToolUse` for Claude Code and Codex. Set the top-level switch and `modules.child_checkpoint.enabled` to `true` in `hooks-config.json`, then register it with `fleet-watch hooks install --module child_checkpoint --skill-dir DIR`.
+`child_checkpoint` stops a delegated child from compacting again and again. It is opt-in and runs on `SessionStart`, `UserPromptSubmit` and `PostToolUse` for Claude Code and Codex. The first two only record which session belongs to the child, so a CLI that the child starts itself cannot take over its checkpoint. Set the top-level switch and `modules.child_checkpoint.enabled` to `true` in `hooks-config.json`, then register it with `fleet-watch hooks install --module child_checkpoint --skill-dir DIR`. If you installed it when it ran on `PostToolUse` alone, run that command again.
 
 When the child's context reaches the threshold (100,000 tokens by default), the hook writes a redacted checkpoint of at most 10,000 bytes, about 2,500 tokens. It holds the goal, progress, open items, modified files and branch. The hook then asks the child to end its turn with a `CONTINUE` report.
 
 The daemon verifies the checkpoint of a child it started, ends that run as `continued`, and starts a fresh child in the same worktree with the original task and the checkpoint. The parent thread is told once the fresh child exists, and gets that child's result separately. In a delegate batch, the `continued` run counts as finished, so the fresh child's result arrives outside the batch.
 
-A task may use three fresh children. The `checkpoint` field on `GET /v1/delegates` shows `relaunch_count`, `continued_from`, `relaunched_as`, `latest_checkpoint_path` and, when a chain stops early, `terminal_reason`:
+A task may use three fresh children. The `checkpoint` field on `GET /v1/delegates` shows `relaunch_count`, `continued_from`, `relaunched_as` and, when a chain stops early, `terminal_reason`:
 
 | `terminal_reason` | Meaning |
 | --- | --- |
@@ -137,7 +137,13 @@ A task may use three fresh children. The `checkpoint` field on `GET /v1/delegate
 | `relaunch_quota_held` | Provider pacing hold, the 85% worker quota cap, or an unreadable quota meter held relaunch for two minutes. The run is `blocked`. |
 | `survivors_present` | Child processes remained running (or exit could not be verified) after teardown, so no successor started. The run is `blocked`. |
 | `checkpoint_relaunch_failed` | The fresh child was refused (for example by managed policy, a missing parent ceiling, or an oversized prompt). A lowered parent permission ceiling instead clamps the fresh child's permission mode monotonically across hops. The run is `blocked`. |
-| `checkpoint_relaunch_interrupted` | The daemon stopped before the fresh child started. The run is `blocked`. |
+| `checkpoint_relaunch_interrupted` | The daemon stopped, or the finished run changed, before the fresh child started. The run is `blocked`. |
+
+A `blocked` run with a usable checkpoint keeps it, and `latest_checkpoint_path` says where it is, so you can resume by hand. The daemon keeps 64 checkpoints and removes the oldest ones beyond that. In every other case it deletes the file when the run ends and clears `latest_checkpoint_path`. After a handover, the text is already in the fresh child's prompt.
+
+Cancelling a run during its handover ends the chain. The request is recorded and accepted, and the run ends `cancelled`.
+
+The daemon reads the hook setting each time it starts a child, so a change applies to the next child without a restart. A missing or `null` `threshold_tokens` means 100,000, and an invalid one turns the feature off. `delegate_runner.child_checkpoint_tokens` is read at startup and wins over the hook setting.
 
 Daemon checkpoint tracking defaults to off unless `modules.child_checkpoint.enabled` is turned on in `hooks-config.json` (with top-level `enabled: true`) or `delegate_runner.child_checkpoint_tokens` is set in `config.json` (10,000 to 1,000,000, or `0` to keep relaunches off even when the hook is enabled). Other delegated children, recognized by a `%` in the thread ID or a `thread:subagent:` prefix, use `modules.child_checkpoint.threshold_tokens`. They get a checkpoint under `child-checkpoints` in the skill directory, and their own parent decides what to do with it. Scheduled, refill, peer-owned, Antigravity and local model runs do not take part.
 

@@ -52,12 +52,12 @@ pub(super) fn validate_stored(run: &DelegateRun) -> Result<(), StoreError> {
         validate_result_receipt(receipt, run.task_packet.as_ref()).map_err(corrupt)?;
     }
     if let Some(checkpoint) = &run.checkpoint {
-        validate_checkpoint(checkpoint)?;
+        validate_checkpoint(&run.id, checkpoint)?;
     }
     Ok(())
 }
 
-fn validate_checkpoint(checkpoint: &DelegateCheckpoint) -> Result<(), StoreError> {
+fn validate_checkpoint(run_id: &str, checkpoint: &DelegateCheckpoint) -> Result<(), StoreError> {
     let bounded = |text: &Option<String>, max| text.as_ref().is_none_or(|t| t.len() <= max);
     if checkpoint.relaunch_count > MAX_CHILD_CHECKPOINT_RELAUNCHES
         || !bounded(&checkpoint.latest_checkpoint_path, MAX_CHECKPOINT_PATH_BYTES)
@@ -67,6 +67,9 @@ fn validate_checkpoint(checkpoint: &DelegateCheckpoint) -> Result<(), StoreError
     }
     for id in [&checkpoint.continued_from, &checkpoint.relaunched_as].into_iter().flatten() {
         validate_id(id).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        if id == run_id {
+            return Err(StoreError::Corrupt("delegate checkpoint names its own run".into()));
+        }
     }
     Ok(())
 }
@@ -87,6 +90,19 @@ pub(super) fn apply_lineage(run: &mut DelegateRun, lineage: DelegateLineage) -> 
 }
 
 impl ThreadStore {
+    /// Forgets where a run's checkpoint was, before the file is deleted. The run's own
+    /// timestamps stay as they are.
+    pub(crate) fn clear_checkpoint_path(&self, id: &str) -> Result<DelegateRun, StoreError> {
+        let _guard = self.thread_lock()?;
+        let mut run = self.get_delegate(id)?;
+        if let Some(checkpoint) = &mut run.checkpoint
+            && checkpoint.latest_checkpoint_path.take().is_some()
+        {
+            self.write_delegate(&run, self.delivery_pending(id)?)?;
+        }
+        Ok(run)
+    }
+
     /// Stores a worker's receipt after checking it against the run's packet.
     /// The host, not the worker, fills in provider and model.
     pub fn attach_result_receipt(

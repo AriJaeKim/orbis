@@ -248,7 +248,7 @@ EVENTS = {
     "dispatch_gate_hook": "PreToolUse", "auto_refill": "PreToolUse", "rag_inject": "UserPromptSubmit",
     "lesson_prompt_inject": "UserPromptSubmit",
     "handoff_snapshot": "Stop UserPromptSubmit PreCompact PostToolUse SessionStart",
-    "child_checkpoint": "PostToolUse",
+    "child_checkpoint": "SessionStart UserPromptSubmit PostToolUse",
 }
 
 

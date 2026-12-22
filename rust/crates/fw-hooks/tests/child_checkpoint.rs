@@ -157,6 +157,8 @@ fn daemon_threshold_wins_over_the_module_and_the_default() {
     let mut child = Child::managed("override");
     child.reply(60_000, json!([]));
     assert!(!child.fires());
+    child.config(json!({"enabled": true, "threshold_tokens": null}));
+    assert!(!child.fires(), "null means the default threshold");
     child.config(json!({"enabled": true, "threshold_tokens": 50_000}));
     child.env.insert(CHECKPOINT_TOKENS_ENV, "70000".into());
     assert!(!child.fires());
@@ -185,6 +187,7 @@ fn only_delegated_children_of_an_enabled_module_are_touched() {
         json!({}),
         json!({"enabled": false}),
         json!({"enabled": true, "threshold_tokens": 5}),
+        json!({"enabled": true, "threshold_tokens": "100000"}),
     ] {
         child.config(config);
         assert!(!child.fires());
@@ -330,6 +333,64 @@ fn corrupt_lines_foreign_sessions_and_error_rows_fail_closed() {
             "last_token_usage":{"input_tokens":LIMIT,"cached_input_tokens":0}}}}),
     ];
     assert!(!codex.fires(), "foreign Codex session_meta must fail closed");
+}
+
+#[test]
+fn codex_token_counts_need_a_session_meta_that_names_this_session() {
+    let count = json!({"type":"event_msg","payload":{"type":"token_count","info":{
+        "last_token_usage":{"input_tokens":LIMIT,"cached_input_tokens":0}}}});
+    let mut codex = Child::managed("codex-unattributed");
+    for (label, meta) in [
+        ("no session_meta", None),
+        ("empty id", Some(json!({"type":"session_meta","payload":{"id":""}}))),
+        ("missing id", Some(json!({"type":"session_meta","payload":{}}))),
+    ] {
+        codex.rows = meta.into_iter().chain([count.clone()]).collect();
+        assert_eq!(codex.fire(), json!({}), "{label}");
+        assert!(!codex.checkpoints().join("del_1.json").exists(), "{label}");
+    }
+
+    // A usage record names its own session, so it needs no session_meta.
+    codex.rows = vec![json!({"type":"token_usage_record","payload":{"session_id":"s1",
+        "usage":{"input_tokens":LIMIT,"cached_input_tokens":0}}})];
+    assert!(codex.fires());
+}
+
+#[test]
+fn a_nested_cli_that_runs_a_tool_first_cannot_take_the_run() {
+    for start in ["SessionStart", "UserPromptSubmit"] {
+        let mut outer = Child::managed(&format!("nested-first-{start}"));
+        outer.reply(LIMIT, json!([{"type":"text","text":"Outer work"}]));
+        outer.event["hook_event_name"] = json!(start);
+        assert_eq!(outer.fire(), json!({}), "{start} only records the owner");
+        assert!(!outer.checkpoints().join("del_1.json").exists());
+        outer.event["hook_event_name"] = json!("PostToolUse");
+
+        // The nested CLI finishes a tool call before the outer call that started it returns.
+        let transcript = outer.root.join("nested.jsonl");
+        let row = json!({"type":"assistant","sessionId":"nested","message":{
+            "role":"assistant","id":"n1","model":"claude-test",
+            "content":[{"type":"text","text":"Nested work"}],
+            "usage":{"input_tokens":LIMIT,"cache_creation_input_tokens":0,
+                "cache_read_input_tokens":0,"output_tokens":1}}});
+        fs::write(&transcript, format!("{row}\n")).unwrap();
+        for event in ["SessionStart", "UserPromptSubmit", "PostToolUse"] {
+            let mut nested = outer.event.clone();
+            nested["hook_event_name"] = json!(event);
+            nested["session_id"] = json!("nested");
+            nested["transcript_path"] = json!(transcript);
+            let out = run_io(nested.to_string().as_bytes(), None, Some(&outer.root), &|key| {
+                outer.env.get(key).cloned()
+            });
+            assert_eq!(out, json!({}), "{start} {event}");
+        }
+        assert!(!outer.checkpoints().join("del_1.json").exists());
+
+        let owner = fs::read_to_string(outer.checkpoints().join("del_1.session")).unwrap();
+        assert_eq!(owner, "s1");
+        assert!(outer.fires());
+        assert_eq!(outer.load().progress, "Outer work");
+    }
 }
 
 #[test]

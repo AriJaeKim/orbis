@@ -76,7 +76,7 @@
     { key: "prompt_cache_guard", label: "Prompt Cache Guard", event: "PreToolUse", capability: CAP_DAEMON_TOGGLE },
     { key: "surgical_read_guard", label: "Surgical Read Guard", event: "PreToolUse", capability: CAP_DAEMON_TOGGLE },
     { key: "handoff_snapshot", label: "Handoff Snapshot", event: "Stop, PreCompact, PostToolUse, SessionStart", capability: CAP_SELF_OPT_IN },
-    { key: "child_checkpoint", label: "Child Checkpoint", event: "PostToolUse", capability: CAP_SELF_OPT_IN },
+    { key: "child_checkpoint", label: "Child Checkpoint", event: "SessionStart, UserPromptSubmit, PostToolUse", capability: CAP_SELF_OPT_IN },
     { key: "lesson_prompt_inject", label: "Lesson Prompt Inject", event: "UserPromptSubmit", capability: CAP_SELF_OPT_IN },
     { key: "usage_hook", label: "Usage Hook", event: "UserPromptSubmit", capability: CAP_CLIENT_INSTALL },
     { key: "rag_inject", label: "RAG Inject", event: "UserPromptSubmit", capability: CAP_CLIENT_INSTALL },

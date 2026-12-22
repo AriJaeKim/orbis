@@ -431,6 +431,10 @@ fn invalid_edits_and_unreadable_state_leave_files_untouched() {
         assert_eq!(response.status, 400, "{bad_module}");
     }
     assert!(!dir.join("hooks-config.json").exists());
+    // `null` means the default threshold to the hook, the daemon and this check alike.
+    let reset = r#"{"hook":"child_checkpoint","config":{"threshold_tokens":null}}"#;
+    assert_eq!(post(&services, API_HOOKS_CONFIG_PATH, reset).status, 200);
+    fs::remove_file(dir.join("hooks-config.json")).unwrap();
     let edit = r#"{"hook":"rag_inject","config":{"enabled":true}}"#;
     let file = dir.join("hooks-config.json");
     for invalid in [

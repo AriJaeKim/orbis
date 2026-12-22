@@ -11,8 +11,9 @@ use super::{
     store::ThreadStore,
     validation::validate_id,
 };
-use crate::storage::verify_dir_no_reparse;
+use crate::{storage::verify_dir_no_reparse, subprocess_runner::carry_survivor_note};
 use chrono::{DateTime, Utc};
+use fw_contract::work::DelegateCheckpoint;
 use std::{collections::BTreeSet, fs, time::SystemTime};
 
 /// Runs to honor, then the ids of delegate files to read again on the next pass.
@@ -63,6 +64,30 @@ impl ThreadStore {
 
     pub(crate) fn delegate_cancel_intent(&self, id: &str) -> Result<Option<CancelIntent>, StoreError> {
         Ok(self.read_delegate_file(id, &self.delegate_path(id)?)?.cancel_intent)
+    }
+
+    /// Store how a checkpoint handover moved on, unless a cancel was requested first. The
+    /// request is read under the lock that writes the outcome, so it cannot fall between
+    /// the two: the run then ends `cancelled` with that reason instead of `next`.
+    pub(crate) fn settle_handover(
+        &self,
+        id: &str,
+        next: DelegateState,
+        summary: String,
+        checkpoint: DelegateCheckpoint,
+        now: DateTime<Utc>,
+    ) -> Result<DelegateRun, StoreError> {
+        let _guard = self.thread_lock()?;
+        let Some(intent) = self.delegate_cancel_intent(id)? else {
+            return self.transition_locked(id, next, Some(summary), Some(checkpoint), now);
+        };
+        let summary = carry_survivor_note(&intent.reason, Some(&summary));
+        let checkpoint = DelegateCheckpoint {
+            relaunched_as: None,
+            terminal_reason: None,
+            ..checkpoint
+        };
+        self.transition_locked(id, DelegateState::Cancelled, Some(summary), Some(checkpoint), now)
     }
 
     /// Non-terminal runs with a recorded intent, for the owner's honoring pass.

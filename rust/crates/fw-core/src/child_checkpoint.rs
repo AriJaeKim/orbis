@@ -9,12 +9,15 @@
 use crate::redact::scrub_for_export;
 use crate::storage::open_verified_dir;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
 };
 
+/// The key of the hook module under `modules` in `hooks-config.json`.
+const HOOK_MODULE: &str = "child_checkpoint";
 /// Context occupancy, in tokens, at which a delegated child checkpoints.
 pub const DEFAULT_CHILD_CHECKPOINT_TOKENS: u64 = 100_000;
 /// Smallest configurable threshold: below this a child would checkpoint on its own prompt.
@@ -59,6 +62,26 @@ const MIN_FILES_BEFORE_TEXT_SHRINKS: usize = 10;
 #[must_use]
 pub fn valid_threshold(tokens: u64) -> bool {
     (MIN_CHILD_CHECKPOINT_TOKENS..=MAX_CHILD_CHECKPOINT_TOKENS).contains(&tokens)
+}
+
+/// The threshold a `modules.child_checkpoint` section sets: the default when
+/// `threshold_tokens` is missing or null, `None` when it is not a valid threshold.
+#[must_use]
+pub fn module_threshold(module: &Value) -> Option<u64> {
+    match module.get("threshold_tokens") {
+        None | Some(Value::Null) => Some(DEFAULT_CHILD_CHECKPOINT_TOKENS),
+        Some(raw) => raw.as_u64().filter(|n| valid_threshold(*n)),
+    }
+}
+
+/// The threshold of the hook that `hooks-config.json` enables, or `None` when it is off.
+/// The hook and the daemon both read it here, so they always agree.
+#[must_use]
+pub fn hook_threshold(config: &Value) -> Option<u64> {
+    let module = &config["modules"][HOOK_MODULE];
+    (config["enabled"] == true && module["enabled"] == true)
+        .then(|| module_threshold(module))
+        .flatten()
 }
 
 /// True when the final reply opens with a standalone `CONTINUE`.

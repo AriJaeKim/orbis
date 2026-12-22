@@ -439,6 +439,19 @@ impl ThreadStore {
         checkpoint: Option<fw_contract::work::DelegateCheckpoint>,
         now: DateTime<Utc>,
     ) -> Result<DelegateRun, StoreError> {
+        let _guard = self.thread_lock()?;
+        self.transition_locked(id, next, summary, checkpoint, now)
+    }
+
+    /// [`Self::transition_with_checkpoint`] for a caller that already holds `thread_lock`.
+    pub(super) fn transition_locked(
+        &self,
+        id: &str,
+        next: DelegateState,
+        summary: Option<String>,
+        checkpoint: Option<fw_contract::work::DelegateCheckpoint>,
+        now: DateTime<Utc>,
+    ) -> Result<DelegateRun, StoreError> {
         if let Some(ref s) = summary
             && s.len() > MAX_SUMMARY_BYTES
         {
@@ -446,7 +459,6 @@ impl ThreadStore {
                 "summary exceeds maximum size".into(),
             ));
         }
-        let _guard = self.thread_lock()?;
         let mut run = self.get_delegate(id)?;
         if !run.state.can_transition_to(next) {
             return Err(StoreError::InvalidTransition {

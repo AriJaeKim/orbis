@@ -126,7 +126,7 @@ impl AgentRunner for SubprocessAgentRunner {
     }
 
     fn child_checkpoint_tokens(&self) -> Option<u64> {
-        self.config.child_checkpoint_tokens
+        self.config.child_checkpoint_tokens.or_else(|| self.config.hook_checkpoint_tokens())
     }
 
     fn refill_occupancy(&self, persisted: usize, own_permit: bool) -> Option<usize> {

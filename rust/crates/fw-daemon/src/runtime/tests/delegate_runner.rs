@@ -25,41 +25,47 @@ fn child_checkpoint_threshold_defaults_off_and_follows_hook_or_explicit_setting(
         let runner = config.build_runner().unwrap().unwrap();
         assert_eq!(runner.child_checkpoint_tokens(), expected, "{section}");
     }
+}
 
-    // Load ties daemon tracking to an enabled child_checkpoint hook when omitted from config.json.
+#[test]
+fn a_running_daemon_follows_the_checkpoint_hook_setting() {
     let skill = temp_root("fw-delegate-runner-hook-tie");
-    fs::write(
-        skill.join(CONFIG_FILE),
-        serde_json::to_vec(&json!({"delegate_runner": {"enabled": true}})).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        DelegateRunnerConfig::load(&skill).unwrap().runner.child_checkpoint_tokens,
-        None
-    );
-    fs::write(
-        skill.join("hooks-config.json"),
-        serde_json::to_vec(&json!({
-            "enabled": true,
-            "modules": {"child_checkpoint": {"enabled": true, "threshold_tokens": 80_000}}
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        DelegateRunnerConfig::load(&skill).unwrap().runner.child_checkpoint_tokens,
-        Some(80_000)
-    );
-    // Explicit 0 in config.json overrides the enabled hook.
-    fs::write(
-        skill.join(CONFIG_FILE),
-        serde_json::to_vec(&json!({"delegate_runner": {"enabled": true, "child_checkpoint_tokens": 0}})).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        DelegateRunnerConfig::load(&skill).unwrap().runner.child_checkpoint_tokens,
-        None
-    );
+    let write = |file: &str, value: &serde_json::Value| {
+        fs::write(skill.join(file), serde_json::to_vec(value).unwrap()).unwrap();
+    };
+    let runner = |section: serde_json::Value| {
+        write(CONFIG_FILE, &json!({"delegate_runner": section}));
+        DelegateRunnerConfig::load(&skill).unwrap().build_runner().unwrap().unwrap()
+    };
+    // One runner for the whole table, as in a daemon that was started once.
+    let live = runner(json!({"enabled": true}));
+    let explicit = runner(json!({"enabled": true, "child_checkpoint_tokens": 60_000}));
+    let off = runner(json!({"enabled": true, "child_checkpoint_tokens": 0}));
+    assert_eq!(live.child_checkpoint_tokens(), None, "no hook settings yet");
+
+    let default = Some(fw_core::child_checkpoint::DEFAULT_CHILD_CHECKPOINT_TOKENS);
+    for (module, expected) in [
+        (json!({"enabled": true}), default),
+        (json!({"enabled": true, "threshold_tokens": null}), default),
+        (json!({"enabled": true, "threshold_tokens": 80_000}), Some(80_000)),
+        (json!({"enabled": false, "threshold_tokens": 80_000}), None),
+        (json!({"enabled": true, "threshold_tokens": 9_999}), None),
+        (json!({"enabled": true, "threshold_tokens": "80000"}), None),
+        (json!({"enabled": true}), default),
+        (json!(null), None),
+    ] {
+        write("hooks-config.json", &json!({"enabled": true, "modules": {"child_checkpoint": &module}}));
+        assert_eq!(live.child_checkpoint_tokens(), expected, "daemon: {module}");
+        assert_eq!(
+            fw_hooks::child_checkpoint::load_config(None, Some(&skill)),
+            expected,
+            "hook: {module}"
+        );
+        assert_eq!(explicit.child_checkpoint_tokens(), Some(60_000));
+        assert_eq!(off.child_checkpoint_tokens(), None);
+    }
+    write("hooks-config.json", &json!({"modules": {"child_checkpoint": {"enabled": true}}}));
+    assert_eq!(live.child_checkpoint_tokens(), None, "the top-level switch is off");
     let _ = fs::remove_dir_all(&skill);
 }
 

@@ -1,7 +1,7 @@
 use super::super::command::build_command_plan_with_effort;
 use super::super::completion::truncate_at_char_boundary;
 use super::super::{
-    CancelOutcome, CommandPlan, CompletionEvent, CompletionSink, MAX_PROMPT_BYTES, PermissionMode,
+    CommandPlan, CompletionEvent, CompletionSink, MAX_PROMPT_BYTES, PermissionMode,
     ProvisionedWorktree, RunRequest, ServiceError, StartDelegateRequest, WorktreeIsolation,
     validate_delegate_fields,
 };
@@ -592,123 +592,6 @@ impl SessionService {
             emitted_at: now.to_rfc3339(),
             survivors: None,
         });
-    }
-
-    fn cancellation_pending(&self, id: &str) -> bool {
-        self.cancel_reasons.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(id)
-    }
-
-    /// Cancel an active delegate run, persisting `cancelled` and emitting a parent wakeup
-    /// completion event at most once. Already-cancelled runs return idempotently; completed
-    /// or failed runs return [`ServiceError::Conflict`].
-    pub fn cancel_delegate(
-        &self,
-        id: &str,
-        reason: Option<String>,
-        now: DateTime<Utc>,
-    ) -> Result<DelegateRun, ServiceError> {
-        let current = match self.get_delegate(id) {
-            Ok(run) => run,
-            Err(ServiceError::NotFound(_)) => {
-                if let Some(pred) = self.find_handover_predecessor(id)? {
-                    return self.cancel_delegate(&pred, reason, now);
-                }
-                return Err(ServiceError::NotFound(format!("delegate {id}")));
-            }
-            Err(err) => return Err(err),
-        };
-        match current.state {
-            DelegateState::Cancelled => return Ok(current),
-            DelegateState::Continued => return self.cancel_continued_delegate(current, reason, now),
-            DelegateState::Completed | DelegateState::Blocked | DelegateState::NoChange
-            | DelegateState::Failed => {
-                return Err(ServiceError::Conflict(format!(
-                    "delegate {id} is already {}",
-                    current.state
-                )));
-            }
-            DelegateState::Starting | DelegateState::Working => {}
-        }
-
-        if let Some(ref text) = reason
-            && text.len() > MAX_SUMMARY_BYTES
-        {
-            return Err(ServiceError::InvalidInput(
-                "cancel reason exceeds maximum size".into(),
-            ));
-        }
-
-        let summary = reason
-            .map(|r| r.trim().to_owned())
-            .filter(|r| !r.is_empty())
-            .unwrap_or_else(|| "cancelled".into());
-
-        // Durable before any signal: a crash or a peer-owned child still ends cancelled.
-        let (current, summary) = self.record_cancel_intent(id, &summary, now)?;
-        if current.state == DelegateState::Cancelled {
-            return Ok(current);
-        }
-        if let Ok(mut reasons) = self.cancel_reasons.lock() {
-            reasons.insert(id.to_owned(), summary.clone());
-        }
-
-        // Fence a concurrent launch through terminal persistence when no local
-        // handle exists. A peer holding the lease honors the recorded intent itself.
-        let outcome = if let Some(cancelled) = self.loopback_cancels.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner).remove(id)
-        {
-            cancelled.store(true, std::sync::atomic::Ordering::Release);
-            Ok(CancelOutcome::Cancelled)
-        } else {
-            self.runner.as_ref().map_or(Ok(CancelOutcome::NotFound), |r| r.cancel(id))
-        };
-        let reservation = match outcome {
-            Ok(CancelOutcome::NotFound) => self.reserve_orphan_cancel(id).map(Some),
-            Ok(CancelOutcome::Cancelled | CancelOutcome::AlreadyTerminal(DelegateState::Cancelled)) => Ok(None),
-            Ok(CancelOutcome::AlreadyTerminal(other)) => Err(ServiceError::Conflict(format!(
-                "delegate {id} is already {other}"
-            ))),
-            Err(err) => Err(ServiceError::Runner(err)),
-        };
-        let live = reservation.inspect_err(|_| {
-            if let Ok(mut reasons) = self.cancel_reasons.lock() {
-                reasons.remove(id);
-            }
-        })?;
-        if matches!(live, Some(None)) {
-            // Only the lease owner may signal the child. The intent stays recorded for it.
-            if let Ok(mut reasons) = self.cancel_reasons.lock() {
-                reasons.remove(id);
-            }
-            return self.get_delegate(id);
-        }
-
-        let sink = self.coordinated_sink();
-        sink.emit(CompletionEvent {
-            run_id: current.id.clone(),
-            parent_thread_id: current.parent_thread_id.clone(),
-            provider: current.provider.clone(),
-            model: current.model.clone(),
-            state: DelegateState::Cancelled,
-            summary: Some(summary),
-            emitted_at: now.to_rfc3339(),
-            survivors: None,
-        });
-
-        let persisted = self.get_delegate(id)?;
-        if !persisted.state.is_terminal() {
-            return Err(ServiceError::Internal("cancellation persistence failed".into()));
-        }
-        if let Ok(mut reasons) = self.cancel_reasons.lock() {
-            reasons.remove(id);
-        }
-        Ok(persisted)
-    }
-
-    /// `None` means another holder owns the live lease.
-    fn reserve_orphan_cancel(&self, id: &str) -> Result<Option<crate::storage::FileLock>, ServiceError> {
-        let store = self.store.lock().map_err(|_| ServiceError::Internal("store poisoned".into()))?;
-        Ok(crate::storage::lock(&store.delegate_live_path(id)?).map_err(crate::threads::StoreError::Io)?)
     }
 }
 

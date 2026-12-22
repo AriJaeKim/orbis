@@ -83,6 +83,8 @@ impl CoordinatedSink {
         if !store.delivery_pending(&run.id)? {
             return Ok(Delivery::Duplicate);
         }
+        // Before the parent hears about the run, so it is never sent a path that is gone.
+        run = checkpoint::retire(&store, run);
         *event = from_run(&run);
         let at = DateTime::parse_from_rfc3339(&run.updated_at)
             .map_err(|_| StoreError::Corrupt("invalid completion timestamp".into()))?
@@ -138,9 +140,6 @@ impl CoordinatedSink {
                 }
                 store.acknowledge_delivery(&run)
             });
-        if saved.is_ok() && run.state != DelegateState::Continued {
-            checkpoint::prune_checkpoint_files(&store, &run.id);
-        }
         Ok(match saved {
             Ok(()) => Delivery::Saved,
             Err(e) => Delivery::Pending(e),
