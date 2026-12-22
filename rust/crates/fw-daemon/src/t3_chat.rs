@@ -9,10 +9,7 @@ use fw_core::storage::VerifiedDir;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    path::Path,
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
 
 mod cli;
 use cli::{client, run};
@@ -409,7 +406,7 @@ pub(crate) fn respond(
     }
     let eligible = || {
         !(waiting && mode == DeliveryMode::Steer) && id.is_none_or(|thread| {
-            (mode == DeliveryMode::Steer || waiting || open(dir)
+            (waiting || open(dir)
                 .is_ok_and(|db| matches!(active_question(&db, thread), Ok(false))))
                 && state.is_none_or(|root| sendable(root, thread))
         })
@@ -438,17 +435,25 @@ fn sendable(root: &Path, id: &str) -> bool {
 
 pub(crate) fn mailbox_send(
     live: &LiveServices, id: &str, request_id: &str, input: Vec<u8>,
-    mode: DeliveryMode, authorized: &dyn Fn() -> bool,
+    mode: DeliveryMode, authorized: &dyn Fn(bool) -> bool,
+) -> bool {
+    mailbox_send_with(live, id, request_id, input, mode, authorized, deliver)
+}
+
+fn mailbox_send_with(
+    live: &LiveServices, id: &str, request_id: &str, input: Vec<u8>,
+    mode: DeliveryMode, authorized: &dyn Fn(bool) -> bool,
+    deliver: impl FnOnce(&Path, &str, &str, Vec<u8>, Delivery<'_>) -> Result<Value, DeliveryError>,
 ) -> bool {
     let (Some(dir), Some(root)) = (live.bridge_userdata.as_deref(), live.daemon_dir.as_deref()) else { return false };
     let Some(service) = bridge(Some(live)).filter(|s| s.up) else { return false };
-    let recheck = |_| {
+    let recheck = |persist| {
         valid(id) && sendable(root, id)
             && open(dir).is_ok_and(|db| {
                 db.prepare(&format!("SELECT 1{ACTIVE} AND t.thread_id=?1"))
                     .and_then(|mut stmt| stmt.exists([id])).unwrap_or(false)
                     && matches!(active_question(&db, id), Ok(false))
-            }) && authorized()
+            }) && authorized(persist)
     };
     let options = Delivery {
         port: service.port, mode, request_id: Some(request_id),
@@ -487,7 +492,7 @@ pub(crate) fn deliver(
         let mut cmd = client(dir).map_err(|_| DeliveryError::Unavailable)?;
         cmd.args(["thread", verb, target, "-", "--json"]);
         Ok(cmd)
-    }, |mut cmd, input| run(&mut cmd, input))
+    }, |mut cmd, input| run(&mut cmd, input, options.recheck))
 }
 
 fn deliver_with<C>(
@@ -515,7 +520,6 @@ fn deliver_with<C>(
     }
     if options.recheck.is_some_and(|check| !check(false)) { return Err(DeliveryError::NotSendable); }
     let cmd = prepare()?;
-    if options.recheck.is_some_and(|check| !check(true)) { return Err(DeliveryError::NotSendable); }
     let stdout = cli(cmd, input)?;
     if verb == "send" {
         return mcp::cli_receipt(&stdout, target, options.waiting).ok_or(DeliveryError::Unconfirmed);
@@ -774,11 +778,7 @@ mod tests {
         assert_eq!(
             respond(
                 |_, _, _, _, _| panic!(),
-                &send,
-                id,
-                Some(&live),
-                None,
-                Some(&profiles),
+                &send, id, Some(&live), None, Some(&profiles),
                 |_| panic!()
             )
             .status,

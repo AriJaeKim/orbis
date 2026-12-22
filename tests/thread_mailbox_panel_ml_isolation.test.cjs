@@ -160,8 +160,15 @@ test("switching to a different active thread ID restores fail-closed recipient r
   assert.match(panel.findAll(() => true).map(n => n.textContent).join("\n"), /Switch ML Secret/);
   assert.ok(select.children.filter(o => o.dataset?.claudeBound === "true").every(o => o.disabled === false));
 
-  // Switch active thread ID to a different thread and emit fw:active-thread-changed (hits invalidateInbox).
+  // Submit before the thread-change event reaches the panel.
   panel.window.__fwActiveChatThreadId = "opus-review";
+  panel.findAll(n => n.name === "subject")[0].value = "ML note";
+  panel.findAll(n => n.name === "body")[0].value = "Weights";
+  panel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.match(panel.status(), /Claude-bound recipient is disabled/);
+  assert.equal(sent.length, 0);
+
   panel.emit("fw:active-thread-changed", {detail: {threadKey: "opus-review"}});
 
   // Immediately restores fail-closed restrictions: clears inbox, disables/clears Claude recipients, and blocks send.

@@ -453,11 +453,12 @@
         if (utf8Bytes(bodyInput.value) > MAX_BODY_BYTES) throw new Error("Body exceeds 4096 UTF-8 byte cap");
         syncReplyTaint();
         const tainted = effectiveMlTainted(), known = resolveRecipient(target);
-        const restrict = mlIsolationEnabled && tainted;
+        const drifted = currentActiveThreadId() !== lastActiveThreadId;
+        const restrict = (mlIsolationEnabled || drifted) && tainted;
         if (restrict && ((known && isClaudeRecipient(known)) || isClaudeText(target))) {
           throw new Error("Claude-bound recipient is disabled for ML-tainted messages");
         }
-        if (restrict && !directoryVerified && !target.includes(":")) {
+        if (restrict && (!directoryVerified || drifted) && !target.includes(":")) {
           throw new Error("Directory incomplete; use an explicit recipient address for ML-tainted messages");
         }
         const payload = {
