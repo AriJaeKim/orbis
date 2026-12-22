@@ -22042,8 +22042,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (!prov || !id) return;
       const row = typeof item === "object" && item ? item : null;
       const key = prov + "\0" + id, family = familyKey(prov, id);
-      if (!active.has(key)) active.set(key, row);
-      if (!activeByFamily.has(family)) activeByFamily.set(family, row);
+      if (!active.has(key) || (row && !active.get(key))) active.set(key, row);
+      if (!activeByFamily.has(family) || (row && !activeByFamily.get(family))) activeByFamily.set(family, row);
     };
     if (Array.isArray(filteredProviders)) {
       for (const p of filteredProviders) {
@@ -22055,7 +22055,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       for (const [prov, models] of Object.entries(filteredProviders)) {
         if (isProviderBlocked(blocked, prov)) continue;
         enabledProviders.add(prov);
-        for (const id of Object.keys(models || {})) mark(prov, id);
+        for (const [id, efforts] of Object.entries(models || {})) mark(prov, { id, efforts });
       }
     }
     for (const [key, p] of Object.entries(providers?.providers || {})) {

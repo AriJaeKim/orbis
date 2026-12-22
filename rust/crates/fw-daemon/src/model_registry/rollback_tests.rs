@@ -343,20 +343,31 @@ fn rotation_binds_sample_efforts_to_record() {
         },
         ..Default::default()
     };
+    let reopen = |count| {
+        let models = ModelRegistry::new(&root).list().unwrap();
+        let expected = Some(vec![String::from("high")]);
+        assert_eq!(models[0].capabilities.supported_effort_levels, expected);
+        assert_eq!(models[0].samples.len(), count);
+        for sample in &models[0].samples {
+            assert_eq!(sample.capabilities.supported_effort_levels, expected);
+        }
+        models
+    };
+    reg.record("test", None, observe(11)).unwrap();
+    reopen(1);
     reg.edit(|doc| {
-        for n in 1..=32 {
+        for n in 1..=31 {
             doc.models[0].observe(observe(n));
         }
         Ok(())
     }).unwrap();
-    let before = reg.list().unwrap();
-    assert_eq!(before[0].samples.len(), 32);
+    let before = reopen(32);
     let primary = root.join(FILE);
     let sidecar = root.join(EXTENSIONS_FILE);
     let old = fs::read(&primary).unwrap();
     let ext = fs::read(&sidecar).unwrap();
     reg.record("test", None, observe(33)).unwrap();
-    let after = reg.list().unwrap();
+    let after = reopen(32);
     let new = fs::read(&primary).unwrap();
     let union = storage::model_sidecar::stage(&ext, &new, &fs::read(&sidecar).unwrap()).unwrap();
     fs::write(&sidecar, union).unwrap();

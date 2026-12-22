@@ -186,10 +186,11 @@ impl CustomProviderStore {
         if !regular_exists_no_follow(&ext_path).map_err(|_| ProviderIngestError::StoreUnavailable)? {
             return Ok((CustomProvidersExtensionsDocument::default(), false));
         }
-        let bytes = read(&ext_path, MAX_CUSTOM_PROVIDERS_FILE_BYTES)
+        let staged_bytes = model_sidecar::staged_limit(MAX_CUSTOM_PROVIDERS_FILE_BYTES);
+        let bytes = read(&ext_path, staged_bytes)
             .map_err(|_| ProviderIngestError::StoreUnavailable)?;
         let limits = Limits {
-            max_bytes: MAX_CUSTOM_PROVIDERS_FILE_BYTES,
+            max_bytes: staged_bytes,
             ..Limits::default()
         };
         let value =

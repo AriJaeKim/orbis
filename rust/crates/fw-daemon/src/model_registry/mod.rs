@@ -428,7 +428,8 @@ impl ModelRegistry {
         if !storage::regular_exists_no_follow(&ext_path).map_err(|_| Error::Unavailable)? {
             return Ok((ModelExtensionsDocument::default(), false));
         }
-        let bytes = storage::read(&ext_path, MAX_BYTES).map_err(|_| Error::Unavailable)?;
+        let bytes = storage::read(&ext_path, storage::model_sidecar::staged_limit(MAX_BYTES))
+            .map_err(|_| Error::Unavailable)?;
         let ext: ModelExtensionsDocument =
             serde_json::from_value(storage::model_sidecar::select(
                 serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?,

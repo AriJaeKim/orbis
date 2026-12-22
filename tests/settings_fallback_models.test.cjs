@@ -739,6 +739,40 @@ for (const [pinned, aliases] of [[false, false], [true, false], [false, true]])
   assert.deepEqual([...window.fwModelEfforts("Claude", "claude-sonnet-5-6")], ["Auto"]);
 });
 
+for (const source of ["object", "custom", "catalog"]) {
+  for (const alias of ["claude", "anthropic"]) {
+    test(`${source} discovery preserves effort limits for bare ${alias} overrides`, () => {
+      const { ctx, document, state, window } = setup();
+      let onSnapshot;
+      document.getElementById = id => ({ id });
+      state.composer = { provider: "Claude", model: "Auto", effort: "Auto" };
+      ctx.syncComposerModelCascade = () => {};
+      window.FWModelPanel = { mount(_el, cb) { onSnapshot = cb; return () => {}; } };
+      vm.runInContext(
+        section("  window.__fwReloadModelCatalog =", "  function createDefaultEnabledProviders()"),
+        ctx
+      );
+      const id = "claude-opus-5-6";
+      const efforts = ["low", "high"];
+      const objectForm = source === "object";
+      onSnapshot({
+        data: {
+          providers: objectForm ? { claudeAgent: { [id]: efforts } } : [],
+          catalog: source === "catalog" ? [{ provider: "claudeAgent", id, supported_effort_levels: efforts }] : [],
+        },
+        providers: { providers: { claudeAgent: { enabled: true, models: objectForm ? [] : [id] } } },
+        capabilities: {},
+        custom: { providers: source === "custom" ? [{
+          id: "claudeAgent", enabled: true, ingested_models: [{ id, supports_reasoning_effort: false }],
+        }] : [] },
+        registry: { models: [{ source: "user_custom", provider_id: alias, model_id: id }] },
+      });
+      const model = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === id);
+      assert.deepEqual([...model.efforts], source === "custom" ? ["auto"] : efforts);
+    });
+  }
+}
+
 test("unavailable discovery preserves enabled siblings while disabled anthropic blocks Claude", () => {
   const { ctx, document, state, window } = setup();
   let onSnapshot = null;
