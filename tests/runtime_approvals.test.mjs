@@ -165,17 +165,21 @@ test("stream references update the badge, and reload only an open panel that is 
   await bound.sync(refs([item]));
   assert.deepEqual([calls.length, ids(list)], [1, 1]);
   await bound.sync(refs([item]));
+  // A truncated list left requests out, so a panel that shows only the listed ones is behind.
+  const more = { ...item, id: "apr-2" };
+  requests = [item, more];
   await bound.sync(refs([item], { truncated: true }));
-  assert.equal(calls.length, 1);
-  assert.equal(count.textContent, "1+");
+  assert.deepEqual([calls.length, ids(list), count.textContent], [2, 2, "2"]);
+  await bound.sync(refs([item], { truncated: true }));
+  assert.deepEqual([calls.length, count.textContent], [2, "1+"], "a panel that shows more than the truncated list is current");
   await bound.sync({ status: "unavailable", truncated: false, items: [] });
-  assert.deepEqual([calls.length, ids(list), count.textContent], [1, 1, "1+"], "an unreadable inbox changes nothing");
+  assert.deepEqual([calls.length, ids(list), count.textContent], [2, 2, "1+"], "an unreadable inbox changes nothing");
   requests = [{ ...item, revision: "r2" }];
   await bound.sync(refs(requests));
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
   requests = [];
   await bound.sync(refs([]));
-  assert.deepEqual([calls.length, ids(list), count.hidden], [3, 0, true]);
+  assert.deepEqual([calls.length, ids(list), count.hidden], [4, 0, true]);
 });
 
 test("a stream change never interrupts typing or a decision in flight", async t => {

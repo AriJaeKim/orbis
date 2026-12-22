@@ -1,4 +1,4 @@
-//! Event replay (T1-T9) and open-request re-delivery (O1-O13) on `/v1/events/stream`.
+//! Event replay (T1-T9) and open-request re-delivery (O1-O14) on `/v1/events/stream`.
 use fw_daemon::{
     approval_inbox::{
         APPROVAL_INBOX_FILE_NAME, ApprovalCategory, ApprovalInboxStore, ApprovalRisk,
@@ -50,6 +50,14 @@ impl Daemon {
     }
 
     fn with_dir(config: BusConfig, attach: fn(LoopbackServer, &Path) -> LoopbackServer) -> Self {
+        Self::with_token(config, Some(BearerToken::new(TOKEN).unwrap()), attach)
+    }
+
+    fn with_token(
+        config: BusConfig,
+        token: Option<BearerToken>,
+        attach: fn(LoopbackServer, &Path) -> LoopbackServer,
+    ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "fw-sse-replay-{}-{}",
@@ -62,8 +70,7 @@ impl Daemon {
             heartbeat_interval: None,
             write_timeout: Duration::from_secs(2),
         };
-        let token = BearerToken::new(TOKEN).unwrap();
-        let server = LoopbackServer::bind_with_events(0, Some(token), bus.clone(), stream).unwrap();
+        let server = LoopbackServer::bind_with_events(0, token, bus.clone(), stream).unwrap();
         let server = attach(server, &dir);
         let addr = server.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -651,4 +658,22 @@ fn o13_references_match_the_canonical_routes() {
     let payload = bare.open("", None).open_requests();
     assert_eq!(payload["approvals"]["status"], "unavailable");
     assert_eq!(payload["secrets"]["status"], "ok");
+}
+
+#[test]
+fn o14_a_server_without_a_bearer_never_sends_references() {
+    let daemon = Daemon::with_token(BusConfig::default(), None, |server, dir| {
+        server.with_modular_choices(ModularChoicesStore::new(dir))
+    });
+    daemon.approve("before", now_ms());
+    let mut frames = daemon.open("", None);
+    delegate(&daemon.bus, "live");
+    // References would come first on a new connection.
+    let first = frames.next();
+    assert!(first.contains("event: delegate_state_changed\n"), "{first}");
+    // A change would follow within one refresh.
+    daemon.approve("after", now_ms());
+    let quiet = OPEN_REQUESTS_REFRESH + Duration::from_millis(500);
+    frames.0.get_ref().set_read_timeout(Some(quiet)).unwrap();
+    assert_eq!(frames.until("\n"), None);
 }

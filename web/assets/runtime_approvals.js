@@ -86,7 +86,7 @@ function bindInbox(panel, refresh, status, list, count) {
   function reconcile() {
     if (busy || !panel.open || !latest || latest === covered) return;
     const same = latest.items.every(entry => shown.has(refKey(entry)))
-      && (latest.truncated || latest.items.length === shown.size);
+      && (latest.truncated ? shown.size > latest.items.length : latest.items.length === shown.size);
     if (same) covered = latest;
     else if (list.contains(document.activeElement)) status.textContent = "Requests changed. Refresh to view.";
     else return update();

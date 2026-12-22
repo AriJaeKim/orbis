@@ -124,7 +124,8 @@ test("W7 every sequenced event moves the cursor and an idle heartbeat does not",
   const names = ["thread_message_delta", "local_reading_updated", "heartbeat", "daemon_draining",
     "harness_prompt_started", "harness_prompt_finished"];
   for (const [i, name] of names.entries()) {
-    c.sources[0].send(name, {}, "a-" + (i + 1));
+    const id = "a-" + (i + 1);
+    c.sources[0].send(name, { transport: { cursor: id } }, id);
     await c.run();
     assert.equal(c.storage.map.get(KEY), "a-" + (i + 1), name);
   }
@@ -136,6 +137,36 @@ test("W7 every sequenced event moves the cursor and an idle heartbeat does not",
   const sse = fs.readFileSync(path.join(__dirname, "../rust/crates/fw-daemon/src/sse.rs"), "utf8");
   const wire = [...sse.matchAll(/^\s+Self::\w+ \{ \.\. \} => "([a-z]+_[a-z_]+|heartbeat)",$/gm)].map(m => m[1]);
   assert.deepEqual([...new Set(wire)].sort(), [...names, "delegate_state_changed"].sort());
+});
+
+// An idle keepalive as the browser delivers it: no transport, and the last ID it saw.
+const keepalive = (source, staleId) =>
+  source.send("heartbeat", { type: "heartbeat", timestamp: "2026-12-22T00:00:00Z" }, staleId);
+
+test("W7a an idle heartbeat after an epoch reset does not bring the old epoch back", async () => {
+  const c = client({ storage: tab({ [KEY]: "old-7" }), onResync: async () => {} });
+  reset(c.sources[0], "new-3", "epoch_mismatch");
+  keepalive(c.sources[0], "old-7");
+  await c.run();
+  assert.equal(c.storage.map.get(KEY), "new-3");
+  keepalive(c.sources[0], "old-7");
+  assert.equal(c.timers.length, 0);
+  c.change("run-1", "new-4");
+  await c.run();
+  assert.deepEqual(c.batches.map(b => b[0].task_id), ["run-1"]);
+  assert.equal(c.storage.map.get(KEY), "new-4");
+});
+
+test("W7b an idle heartbeat after a sequence_ahead reset does not hide later events", async () => {
+  const c = client({ storage: tab({ [KEY]: "ep1-99" }), onResync: async () => {} });
+  reset(c.sources[0], "ep1-5", "sequence_ahead");
+  await c.run();
+  assert.equal(c.storage.map.get(KEY), "ep1-5");
+  keepalive(c.sources[0], "ep1-99");
+  c.change("run-1", "ep1-6");
+  await c.run();
+  assert.deepEqual(c.batches.map(b => b[0].task_id), ["run-1"]);
+  assert.equal(c.storage.map.get(KEY), "ep1-6");
 });
 
 test("W8 a reset runs one resync and moves the cursor only after it succeeded", async () => {

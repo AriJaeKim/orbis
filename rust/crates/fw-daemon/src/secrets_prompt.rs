@@ -492,12 +492,14 @@ pub(crate) fn respond_request(
             Some(EntryState::Pending) => None,
             Some(_) => guard.entries.remove(&request_id),
             None => {
+                // Any other request can sweep the expired entry before this waiter wakes.
+                let expired = Instant::now() >= deadline;
                 return json_response(
                     200,
                     &json!({
                         "schema_version": SCHEMA_VERSION,
                         "ok": false,
-                        "status": "cancelled",
+                        "status": if expired { "timed_out" } else { "cancelled" },
                         "request_id": request_id,
                     }),
                 );
@@ -1020,6 +1022,37 @@ mod tests {
         let cc: Value = serde_json::from_slice(&consumed_cancel.body).unwrap();
         assert_eq!(cc["ok"], false);
         assert_eq!(cc["status"], "cancelled");
+    }
+
+    #[test]
+    fn an_expired_wait_swept_by_another_reader_reports_timed_out() {
+        let store = Arc::new(SecretPromptStore::new());
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Listing sweeps expired entries, so this usually removes the entry first.
+        let sweeper = std::thread::spawn({
+            let (store, done) = (Arc::clone(&store), Arc::clone(&done));
+            move || {
+                while !done.load(Ordering::Acquire) {
+                    store.list_pending();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        let empty = json!({});
+        let response = route_with_secrets_prompt(
+            &auth_post(
+                SECRETS_REQUEST_PATH,
+                r#"{"label":"PIN","delivery":"token","timeout_secs":1,"wait":true}"#,
+            ),
+            &Snapshot { status: &empty, providers: &empty },
+            &store,
+            Some(&BearerToken::new(TEST_TOKEN).unwrap()),
+            Utc::now(),
+        );
+        done.store(true, Ordering::Release);
+        sweeper.join().unwrap();
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!((&body["ok"], &body["status"]), (&json!(false), &json!("timed_out")));
     }
 
     #[test]

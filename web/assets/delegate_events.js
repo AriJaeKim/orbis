@@ -8,8 +8,8 @@
   const EVENT_NAME = "delegate_state_changed";
   // Bursts (a batch spawn, a cancel cascade) collapse into one refresh.
   const COALESCE_MS = 250;
-  // Every event with an ID moves the cursor, also those nothing here reacts to.
-  const CURSOR_ONLY = ["thread_message_delta", "local_reading_updated", "heartbeat",
+  // Every sequenced event moves the cursor, also those nothing here reacts to.
+  const CURSOR_ONLY = ["thread_message_delta", "local_reading_updated",
     "harness_prompt_started", "harness_prompt_finished"];
   const RETRY_MIN_MS = 5000;
   const RETRY_MAX_MS = 60000;
@@ -113,6 +113,12 @@
       source = new EventSource(cursor.urlFor());
       source.addEventListener(EVENT_NAME, onEvent);
       for (const name of CURSOR_ONLY) source.addEventListener(name, fresh);
+      // An idle keepalive has no ID of its own, so the browser repeats the last one it
+      // saw. After a reset that ID is stale. Only a sequenced payload names its cursor.
+      source.addEventListener("heartbeat", message => {
+        const info = parseObject(message.data);
+        if (info?.transport?.cursor && info.transport.cursor === message.lastEventId) fresh(message);
+      });
       source.addEventListener("daemon_draining", message => {
         if (!fresh(message)) return;
         try {

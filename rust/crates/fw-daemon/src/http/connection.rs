@@ -148,7 +148,10 @@ impl LoopbackServer {
                         match self.events.subscribe(last_event_id) {
                             Ok(mut subscription) => {
                                 subscription.session = stream_session();
-                                subscription.open_requests = Some(self.open_request_feed());
+                                // The routes that list these requests need a bearer, so their
+                                // references are never sent by a server without one.
+                                subscription.open_requests =
+                                    self.token.is_some().then(|| self.open_request_feed());
                                 let config = self.sse_config;
                                 let shutdown = Arc::clone(&self.shutdown);
                                 let _ = std::thread::Builder::new()

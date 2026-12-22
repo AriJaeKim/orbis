@@ -281,7 +281,8 @@ fn main() {
                     concat!(
                         "Resume after an event ID with Last-Event-ID or since. The header wins. ",
                         "A cursor that cannot be resumed gets stream_reset and resnapshot_required ",
-                        "before live events. Each connection also gets an open_requests event, ",
+                        "before live events. When the daemon requires a bearer token, each connection ",
+                        "also gets an open_requests event, ",
                         "repeated on change, with references to open approvals and secret requests. ",
                         "It has no ID and is never replayed."
                     ).into(),
