@@ -281,8 +281,11 @@ fn skipped_bounded_text_run_does_not_commit_monitor_baseline() {
         request.provider = Some("qwen4".into());
         request.model = Some("qwen4-35b-a3b-colibri".into());
     });
+    let saved = record(&f.service, &f.id).prompt;
+    f.service.store().notepad_set(&f.id, "cursor", "row 42", NOW_MS).unwrap();
     f.dispatcher.then(Ok("bounded_skip:busy"), None);
     let report = f.fire();
+    assert_eq!(f.dispatcher.prompts()[0], saved, "a fixed prompt is never extended");
     assert_eq!((report.succeeded, report.failed), (0, 0));
     assert_eq!(f.last_run().status, OccurrenceStatus::Skipped);
     assert_eq!(f.dispatcher.launches(), 1);
@@ -405,4 +408,86 @@ fn a_busy_console_does_not_run_the_monitor_again() {
     f.fire();
     assert_eq!(executions(), 2);
     assert_eq!(f.last_run().status, OccurrenceStatus::Skipped);
+}
+
+#[test]
+fn a_backlog_run_is_gated_by_its_monitor_but_keeps_the_saved_prompt() {
+    use crate::schedules::prompt_context::{Attempt, Prepared};
+    let f = Fixture::new(|_| {});
+    let store = f.service.store();
+    store.notepad_set(&f.id, "cursor", "row 42", NOW_MS).unwrap();
+    let saved = record(&f.service, &f.id).prompt;
+    let mut run = store.tick_due(NOW_MS + SIX_HOURS_MS).unwrap().remove(0);
+    let prepare = |run: &DueScheduleRun| {
+        let attempt = Attempt::default();
+        let prepared = store.prepare_dispatch(run, NOW_MS, &attempt).unwrap();
+        (prepared, attempt)
+    };
+    let (Prepared::Dispatch(direct), _) = prepare(&run) else { panic!("first run") };
+    assert!(direct.prompt.contains("## Monitor Baseline") && direct.prompt.contains("row 42"));
+
+    run.routing.route = RunRoute::Backlog;
+    let (Prepared::Dispatch(backlog), attempt) = prepare(&run) else { panic!("first run") };
+    assert_eq!(backlog.prompt, saved);
+    attempt.commit_baseline(store).unwrap();
+    assert!(matches!(prepare(&run).0, Prepared::Suppressed(_)), "unchanged output is skipped");
+}
+
+#[test]
+fn a_run_stopped_by_unreadable_state_leaves_no_unknown_receipt() {
+    struct Durable(Arc<Observed>);
+    impl ScheduleDispatcher for Durable {
+        fn durable_claim(&self) -> bool {
+            true
+        }
+        fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+            self.0.dispatch(run)
+        }
+    }
+    let f = Fixture::new(|_| {});
+    let path = f.source.with_file_name(SCHEDULES_FILE_NAME);
+    let service = ScheduleService::new(
+        ScheduleStore::open(&path).unwrap(),
+        Box::new(Durable(Arc::clone(&f.dispatcher))),
+    );
+    fs::write(path.with_file_name("schedule-state.sqlite3"), b"not a database".repeat(100)).unwrap();
+    // "Run now" skips the monitor and stops at the notes.
+    service.request_run(&f.id, NOW_MS + 1).unwrap();
+    assert_eq!(service.tick(NOW_MS + 1).failed, 1);
+    let summary = record(&service, &f.id).run_history[0].summary.clone().unwrap();
+    assert!(summary.contains("schedule_state_unavailable"), "{summary}");
+    assert_eq!(f.dispatcher.launches(), 0);
+    let unknown: Vec<_> = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("execution-unknown-"))
+        .collect();
+    assert_eq!(unknown, Vec::<String>::new());
+}
+
+#[test]
+fn a_kept_monitor_result_goes_when_its_busy_run_expires_or_is_deleted() {
+    for delete in [false, true] {
+        let mut f = Fixture::new(|request| {
+            request.execution_mode = ExecutionMode::Console;
+            request.target_thread_id = Some(crate::threads::MAIN_CONSOLE_THREAD_ID.into());
+        });
+        f.dispatcher.then(Err(CONSOLE_BUSY), Some(0));
+        assert_eq!(f.fire().deferred_busy, 1);
+        let since = {
+            let retries = f.service.lock_retries();
+            assert_eq!(retries.monitor_seen.len(), 1);
+            *retries.busy_since.values().next().unwrap()
+        };
+        if delete {
+            f.service.store().delete(&f.id).unwrap();
+            f.service.tick(f.now_ms + 1);
+        } else {
+            let timeout = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
+            assert_eq!(f.service.tick(since + timeout).failed, 1);
+        }
+        let retries = f.service.lock_retries();
+        assert!(retries.busy_since.is_empty(), "delete: {delete}");
+        assert!(retries.monitor_seen.is_empty(), "delete: {delete}");
+    }
 }

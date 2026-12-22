@@ -146,6 +146,12 @@ impl PromptTraceStore {
         self.with_entry(id, |entry| entry.cli_started = entry.cli_started.saturating_add(1));
     }
 
+    /// CLI processes started so far under `id`.
+    pub(super) fn cli_starts(&self, id: &str) -> usize {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.entries.get(id).map_or(0, |entry| entry.cli_started as usize)
+    }
+
     pub(super) fn cli_stream_complete(&self, id: &str) {
         self.with_entry(id, |entry| entry.cli_complete = entry.cli_complete.saturating_add(1));
     }

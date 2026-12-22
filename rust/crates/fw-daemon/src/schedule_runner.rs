@@ -676,4 +676,89 @@ mod tests {
             .expect_err("corrupt toggles must fail closed");
         assert!(err.contains("claude_ml_context_excluded"), "got: {err}");
     }
+
+    /// Takes the prompt, then answers HTTP 503.
+    struct Overloaded(std::sync::atomic::AtomicUsize);
+
+    impl crate::native_harness::ChatTransport for Overloaded {
+        fn post_chat_completions(
+            &self,
+            _: &crate::native_harness::ChatTransportRequest,
+        ) -> Result<crate::native_harness::ChatTransportResponse, crate::native_harness::NativeHarnessError>
+        {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(crate::native_harness::ChatTransportResponse {
+                status: 503,
+                body: br#"{"error":{"message":"overloaded"}}"#.to_vec(),
+            })
+        }
+    }
+
+    /// Reports `Unavailable` after taking the prompt, or before when `refuse` is set.
+    struct Unavailable {
+        refuse: bool,
+    }
+
+    impl PromptExecutor for Unavailable {
+        fn execute(&self, _: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+            Err(PromptError::Unavailable("overloaded".into()))
+        }
+
+        fn execute_with_handoff(
+            &self,
+            request: &ResolvedPromptRequest,
+            _: Option<&PromptTraceStore>,
+            _: Option<&AutoRoutePolicy>,
+            handoff: &mut dyn FnMut(),
+        ) -> Result<PromptExecutionOutput, PromptError> {
+            if !self.refuse {
+                handoff();
+            }
+            self.execute(request)
+        }
+    }
+
+    #[test]
+    fn a_failure_after_delivery_is_unknown_and_books_no_retry() {
+        use crate::schedules::{OccurrenceStatus, ScheduleService, ScheduleStore};
+        const SIX_HOURS_SECS: i64 = 6 * 60 * 60;
+        // In the future, so the real finish time cannot pass the next cadence run.
+        const START_MS: i64 = 4_000_000_000_000;
+        let transport = Arc::new(Overloaded(Default::default()));
+        let harness = HarnessPromptExecutor::loopback_only(
+            default_loopback_prompt_endpoints(),
+            Arc::new(NativeHarnessRunner::new(
+                transport.clone(),
+                Arc::new(crate::native_harness::MapSecretProvider::new()),
+            )),
+        );
+        let custom = |refuse| SchedulePromptExecutor::Custom(Arc::new(Unavailable { refuse }));
+        for (name, executor, expected) in [
+            ("harness", SchedulePromptExecutor::Harness(harness), None),
+            ("custom", custom(false), None),
+            ("refused", custom(true), Some(0)),
+        ] {
+            let (status, providers) = test_snapshot();
+            let mut dispatcher = PromptExecutorScheduleDispatcher::new(Arc::new(Unavailable { refuse: true }))
+                .with_schedule_test_memory()
+                .with_now_fn(test_now)
+                .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), providers.clone()))));
+            dispatcher.executor = executor;
+            let service = ScheduleService::new(ScheduleStore::in_memory(), Box::new(dispatcher));
+            let request = serde_json::from_value(json!({
+                "name": name, "prompt": "Summarize today's commits", "provider": "qwen4",
+                "execution_mode": "direct",
+                "cadence": {"kind": "interval", "interval_secs": SIX_HOURS_SECS},
+            }))
+            .unwrap();
+            let id = service.store().create(request, START_MS).unwrap().id;
+            assert_eq!(service.tick(START_MS + SIX_HOURS_SECS * 1_000).failed, 1, "{name}");
+            let row = service.store().get(&id).unwrap().unwrap();
+            let run = row.run_history.last().unwrap();
+            assert_eq!(run.status, OccurrenceStatus::Failed, "{name}");
+            assert_eq!(run.tool_calls_attempted, expected, "{name}: {:?}", run.summary);
+            assert_eq!(row.retry.is_some(), expected.is_some(), "{name}");
+        }
+        assert_eq!(transport.0.load(Ordering::SeqCst), 1, "the harness reached its server");
+    }
 }

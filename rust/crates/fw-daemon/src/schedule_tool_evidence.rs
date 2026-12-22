@@ -6,28 +6,19 @@
 use super::*;
 use std::cell::Cell;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Reached {
-    /// Refused before any executor or route was called.
-    #[default]
-    Nothing,
-    /// Every executor call was refused before a provider took the prompt.
-    Refused,
-    /// A provider may have taken the prompt outside an observed CLI stream.
-    Provider,
-}
-
 /// Private per-run trace. It is never published, stored or shared with other runs.
 #[derive(Default)]
 pub(in crate::web_host_routes) struct ToolEvidence {
     trace: PromptTraceStore,
-    reached: Cell<Reached>,
+    /// A provider may have taken the prompt outside a traced CLI process. No later
+    /// attempt of the same run can take that back.
+    unobserved: Cell<bool>,
 }
 
 impl ToolEvidence {
     /// Mark a hand-off whose tool use this process cannot see.
     pub(super) fn opaque(&self) {
-        self.reached.set(Reached::Provider);
+        self.unobserved.set(true);
     }
 
     pub(in crate::web_host_routes) fn execute(
@@ -35,29 +26,28 @@ impl ToolEvidence {
         executor: &SchedulePromptExecutor,
         request: &ResolvedPromptRequest,
     ) -> Result<PromptExecutionOutput, PromptError> {
-        let result = executor.execute_with_trace(request, &self.trace);
-        let refused = matches!(
-            &result,
-            Err(PromptError::InvalidInput(_)
-                | PromptError::ForbiddenModel(_)
-                | PromptError::QuotaExhausted(_)
-                | PromptError::Busy(_)
-                | PromptError::Unavailable(_))
-        );
-        if refused && self.reached.get() == Reached::Nothing {
-            self.reached.set(Reached::Refused);
-        } else if !refused {
-            self.reached.set(Reached::Provider);
+        let id = request.prompt_id.as_deref().unwrap_or_default();
+        let started_before = self.trace.cli_starts(id);
+        let mut delivered = false;
+        let result = executor.execute_with_trace_and_handoff(request, &self.trace, &mut || {
+            delivered = true;
+        });
+        // The error alone cannot tell a refusal from a failure after delivery.
+        if (delivered || result.is_ok()) && self.trace.cli_starts(id) == started_before {
+            self.opaque();
         }
         result
     }
 
     /// Tool calls attempted under `prompt_id`, or `None` when they cannot be proven.
     pub(super) fn tool_calls(&self, prompt_id: &str, failed: bool) -> Option<u64> {
-        self.trace.cli_tool_calls(prompt_id).unwrap_or_else(|| {
-            // No CLI started, so only a refusal proves that no tool ran.
-            (failed && self.reached.get() != Reached::Provider).then_some(0)
-        })
+        if self.unobserved.get() {
+            return None;
+        }
+        // Without a CLI or a hand-off, a failure was a refusal and no tool ran.
+        self.trace
+            .cli_tool_calls(prompt_id)
+            .unwrap_or_else(|| failed.then_some(0))
     }
 }
 
@@ -83,7 +73,6 @@ mod tests {
     #[test]
     fn a_complete_cli_stream_reports_its_exact_count() {
         let evidence = ToolEvidence::default();
-        evidence.reached.set(Reached::Provider);
         evidence.trace.push_event(ID, event("status"));
         evidence.trace.cli_started(ID);
         assert_eq!(evidence.tool_calls(ID, true), None, "open stream is unknown");
@@ -92,6 +81,8 @@ mod tests {
         evidence.trace.push_event(ID, event("tool_call"));
         evidence.trace.push_event(ID, event("tool_result"));
         assert_eq!(evidence.tool_calls(ID, true), Some(1));
+        evidence.opaque();
+        assert_eq!(evidence.tool_calls(ID, true), None, "another attempt went unseen");
     }
 
     #[test]
@@ -144,9 +135,43 @@ mod tests {
         evidence.tool_calls(ID, true)
     }
 
+    const FAILED: &str = r#"{"type":"result","subtype":"error","is_error":true,"result":"boom"}"#;
+
+    #[test]
+    fn frames_whose_tool_use_is_not_traced_never_yield_zero() {
+        let block = |ty: &str| format!(r#"{{"type":"{ty}","id":"b1","name":"Bash"}}"#);
+        let mut lines = vec![
+            // Tool blocks in a frame that does not trace them.
+            format!(r#"{{"type":"assistant","message":{{"content":[{}]}}}}"#, block("tool_result")),
+            format!(r#"{{"type":"content_block_start","content_block":{}}}"#, block("tool_result")),
+            format!(r#"{{"type":"user","message":{{"content":[{}]}}}}"#, block("tool_use")),
+            // Content that is neither text nor a list.
+            r#"{"type":"message","content":{"type":"tool_use"}}"#.to_owned(),
+            r#"{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{"}}"#.to_owned(),
+            r#"{"type":"content_block_delta"}"#.to_owned(),
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#.to_owned(),
+            // Frames without a type.
+            r#"{"status":"ERROR","error":"boom"}"#.to_owned(),
+            r#"{"event":"step_update","step_type":"browser_action"}"#.to_owned(),
+            r#"{"event":"step_update","step_update":{"step_type":"browser_action"}}"#.to_owned(),
+            r#"{"event":"step_update"}"#.to_owned(),
+        ];
+        for ty in ["message", "message_start"] {
+            for tool in ["tool_use", "tool_result"] {
+                lines.push(format!(r#"{{"type":"{ty}","message":{{"content":[{}]}}}}"#, block(tool)));
+            }
+        }
+        for line in &lines {
+            assert_eq!(count_from_stream(&[line, FAILED]), None, "{line}");
+            let wrapped = format!(r#"{{"type":"stream_event","event":{line}}}"#);
+            assert_eq!(count_from_stream(&[&wrapped, FAILED]), None, "{wrapped}");
+        }
+        let text = r#"{"event":"step_update","step_type":"agent_response","text_delta":"hi"}"#;
+        assert_eq!(count_from_stream(&[text, FAILED]), Some(0));
+    }
+
     #[test]
     fn uncertain_claude_output_never_yields_zero() {
-        const FAILED: &str = r#"{"type":"result","subtype":"error","is_error":true,"result":"boom"}"#;
         for block in ["server_tool_use", "mcp_tool_use", "web_search_tool_result", "future_tool_block"] {
             let content = format!(r#"{{"type":"{block}","id":"b1","name":"web_search"}}"#);
             let start = format!(r#"{{"type":"content_block_start","index":0,"content_block":{content}}}"#);

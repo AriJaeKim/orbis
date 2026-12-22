@@ -2,7 +2,7 @@
 //!
 //! Limits and semantics adapted from NousResearch/hermes-agent
 //! (cron/notepad.py), MIT. See NOTICE.
-use super::state_db::sql;
+use super::state_db::{Access, sql};
 use super::*;
 
 /// Largest value, in UTF-8 bytes.
@@ -68,7 +68,7 @@ impl ScheduleStore {
     /// Entries of `id`, without checking that the schedule exists.
     pub(super) fn notepad_entries(&self, id: &str) -> Result<Vec<NotepadEntry>, ScheduleError> {
         Ok(self
-            .with_state_db(false, |conn| read_entries(conn, id))?
+            .with_state_db(Access::Read, |conn| read_entries(conn, id))?
             .unwrap_or_default())
     }
 
@@ -83,7 +83,7 @@ impl ScheduleStore {
     fn edit_notepad(
         &self,
         id: &str,
-        create: bool,
+        access: Access,
         edit: impl FnOnce(&rusqlite::Connection) -> Result<(), ScheduleError>,
     ) -> Result<ScheduleNotepad, ScheduleError> {
         self.mutate_and_persist(|staged| {
@@ -91,7 +91,7 @@ impl ScheduleStore {
                 return Err(ScheduleError::NotFound(id.to_owned()));
             }
             let entries = self
-                .with_state_db(create, |conn| {
+                .with_state_db(access, |conn| {
                     edit(conn)?;
                     read_entries(conn, id)
                 })?
@@ -110,7 +110,7 @@ impl ScheduleStore {
     ) -> Result<ScheduleNotepad, ScheduleError> {
         let key = validate_key(key)?;
         validate_value(value)?;
-        self.edit_notepad(id, true, |conn| {
+        self.edit_notepad(id, Access::Create, |conn| {
             let others: usize = read_entries(conn, id)?
                 .iter()
                 .filter(|entry| entry.key != key)
@@ -139,7 +139,7 @@ impl ScheduleStore {
         key: Option<&str>,
     ) -> Result<ScheduleNotepad, ScheduleError> {
         let key = key.map(validate_key).transpose()?;
-        self.edit_notepad(id, false, |conn| {
+        self.edit_notepad(id, Access::Edit, |conn| {
             sql(conn.execute(
                 "DELETE FROM schedule_notepad WHERE job_id = ?1 AND (?2 IS NULL OR key = ?2)",
                 rusqlite::params![id, key],

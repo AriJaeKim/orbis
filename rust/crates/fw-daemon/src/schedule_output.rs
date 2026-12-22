@@ -175,7 +175,7 @@ impl ScheduleService {
                     for item in &outcomes {
                         retries.manual_occurrences.remove(&item.occurrence_id);
                         retries.manual_claims.remove(&item.occurrence_id);
-                        retries.busy_since.remove(&item.occurrence_id);
+                        retries.forget_busy(&item.occurrence_id);
                     }
                     retries.pending_outputs.extend(failed_outputs);
                 }
@@ -284,7 +284,7 @@ impl ScheduleService {
                             let mut retries = self.lock_retries();
                             retries.manual_occurrences.remove(&run.occurrence_id);
                             retries.attempted.remove(&run.occurrence_id);
-                            retries.busy_since.remove(&run.occurrence_id);
+                            retries.forget_busy(&run.occurrence_id);
                             continue;
                         }
                         Err(err) => Err((err, Some(lock))),
@@ -294,7 +294,7 @@ impl ScheduleService {
                         Ok(Some(lock)) => Ok(Some(lock)),
                         Ok(None) => {
                             let mut retries = self.lock_retries();
-                            retries.busy_since.remove(&run.occurrence_id);
+                            retries.forget_busy(&run.occurrence_id);
                             retries.recover_orphans = true;
                             continue;
                         }
@@ -311,7 +311,7 @@ impl ScheduleService {
                     report.failed += 1;
                     let mut retries = self.lock_retries();
                     retries.attempted.remove(&run.occurrence_id);
-                    retries.busy_since.remove(&run.occurrence_id);
+                    retries.forget_busy(&run.occurrence_id);
                     drop(retries);
                     let outcome = DispatchedOccurrenceOutcome {
                         schedule_id: run.schedule_id.clone(),
@@ -372,7 +372,7 @@ impl ScheduleService {
                     Ok(None) => {
                         let mut retries = self.lock_retries();
                         retries.attempted.remove(&run.occurrence_id);
-                        retries.busy_since.remove(&run.occurrence_id);
+                        retries.forget_busy(&run.occurrence_id);
                         retries.recover_orphans = true;
                         continue;
                     }
@@ -381,7 +381,7 @@ impl ScheduleService {
                         report.store_error = Some(format_error_outcome(&e));
                         let mut retries = self.lock_retries();
                         retries.attempted.remove(&run.occurrence_id);
-                        retries.busy_since.remove(&run.occurrence_id);
+                        retries.forget_busy(&run.occurrence_id);
                         retries.recover_orphans = true;
                         continue;
                     }
@@ -559,7 +559,7 @@ impl ScheduleService {
                                     report.failed += 1;
                                     let mut retries = self.lock_retries();
                                     retries.attempted.remove(&run.occurrence_id);
-                                    retries.busy_since.remove(&run.occurrence_id);
+                                    retries.forget_busy(&run.occurrence_id);
                                     settled_in_place = true;
                                 }
                                 Err(err) => {
@@ -626,7 +626,7 @@ impl ScheduleService {
             {
                 let mut retries = self.lock_retries();
                 retries.attempted.remove(&run.occurrence_id);
-                retries.busy_since.remove(&run.occurrence_id);
+                retries.forget_busy(&run.occurrence_id);
             }
             if let Some(lock) = run_claim {
                 commit_claims.push((run.occurrence_id.clone(), lock));

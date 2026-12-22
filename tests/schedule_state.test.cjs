@@ -68,6 +68,12 @@ test("a monitor is sent when it is added, changed or removed, and only then", as
   assert.equal(cleared.monitor, null);
 });
 
+test("the hints name the runs whose prompt gets no change or notes", () => {
+  const hints = fixture().ui.element.all().filter(node => node.className === "fws-hint" &&
+    node.textContent.includes("except for backlog schedules and fixed-prompt local jobs"));
+  assert.equal(hints.length, 2);
+});
+
 test("arguments with line breaks survive an edit unchanged", async () => {
   const { ui, args, timeout } = fixture();
   const monitor = { command: "node", args: ["-e", "a\nb", ""] };

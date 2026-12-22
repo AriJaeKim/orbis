@@ -22,14 +22,20 @@ impl SchedulePromptExecutor {
         }
     }
 
-    pub(super) fn execute_with_trace(
+    /// `handoff` is called when a provider may have taken the prompt.
+    pub(super) fn execute_with_trace_and_handoff(
         &self,
         request: &ResolvedPromptRequest,
         trace: &PromptTraceStore,
+        handoff: &mut dyn FnMut(),
     ) -> Result<PromptExecutionOutput, PromptError> {
         match self {
-            Self::Custom(executor) => executor.execute_with_trace(request, Some(trace)),
-            Self::Harness(executor) => executor.execute_with_trace(request, Some(trace)),
+            Self::Custom(executor) => {
+                executor.execute_with_handoff(request, Some(trace), None, handoff)
+            }
+            Self::Harness(executor) => {
+                executor.execute_with_handoff(request, Some(trace), None, handoff)
+            }
         }
     }
 }

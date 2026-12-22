@@ -238,7 +238,7 @@ impl ScheduleService {
                     .filter(|item| !retry || (item.enabled && item.opted_in))
                 else {
                     state.attempted.remove(&run.occurrence_id);
-                    state.busy_since.remove(&run.occurrence_id);
+                    state.forget_busy(&run.occurrence_id);
                     continue;
                 };
                 // Use the queued provider, even if routing has changed since submission.
@@ -255,7 +255,7 @@ impl ScheduleService {
                 }
             } else if matches!(self.store.get(&run.schedule_id), Ok(None)) {
                 state.attempted.remove(&run.occurrence_id);
-                state.busy_since.remove(&run.occurrence_id);
+                state.forget_busy(&run.occurrence_id);
                 state.manual_claims.remove(&run.occurrence_id);
                 state.manual_occurrences.remove(&run.occurrence_id);
                 continue;
@@ -597,13 +597,7 @@ impl ScheduleService {
             return;
         }
         let timeout = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
-        let RetryState {
-            waiting,
-            busy_since,
-            ..
-        } = &mut *state;
-        let queued: BTreeSet<_> = waiting.iter().map(|e| &e.run.occurrence_id).collect();
-        busy_since.retain(|id, _| queued.contains(id));
+        state.forget_unqueued_busy();
         let mut expired: BTreeSet<_> = state
             .busy_since
             .iter()
@@ -642,7 +636,7 @@ impl ScheduleService {
                 report.failed += failed;
                 state.waiting.retain(|e| !expired.contains(&e.run.occurrence_id));
                 for id in &expired {
-                    state.busy_since.remove(id);
+                    state.forget_busy(id);
                 }
                 state.recover_orphans = active;
                 recovered.extend(settled);

@@ -241,10 +241,34 @@ fn is_unrecognized_codex_item(obj: &Map<String, Value>) -> bool {
 /// `stream_event` envelopes that are opened before the frame counts as unreadable.
 pub(super) const MAX_STREAM_EVENT_DEPTH: u8 = 2;
 
-/// Content blocks that are either plain text or traced as a tool event. Tools that
-/// run on the provider's side (`server_tool_use`, `mcp_tool_use`, ...) are neither.
-const KNOWN_CONTENT_BLOCK_TYPES: &[&str] =
-    &["text", "thinking", "redacted_thinking", "tool_use", "tool_result"];
+/// Content blocks of `frame` that are either plain text or traced as a tool event
+/// there. Tools that run on the provider's side (`server_tool_use`, `mcp_tool_use`,
+/// ...) are neither, and a tool block in any other frame is not traced.
+fn known_content_blocks(frame: &str) -> &'static [&'static str] {
+    match frame {
+        "assistant" | "content_block_start" => {
+            &["text", "thinking", "redacted_thinking", "tool_use"]
+        }
+        "user" => &["text", "thinking", "redacted_thinking", "tool_result"],
+        _ => &["text", "thinking", "redacted_thinking"],
+    }
+}
+
+/// Deltas that never carry tool input.
+const KNOWN_DELTA_TYPES: &[&str] = &["text_delta", "thinking_delta", "signature_delta"];
+
+/// `step_type` values of an agy `step_update` that are traced.
+const KNOWN_AGY_STEPS: &[&str] = &[
+    "agent_response",
+    "thinking",
+    "thought",
+    "planner_thought",
+    "tool",
+    "tool_call",
+    "tool_use",
+    "run_command",
+    "tool_result",
+];
 
 /// Frame types that carry no tool activity, or that are traced as a tool event.
 const KNOWN_FRAME_TYPES: &[&str] = &[
@@ -319,9 +343,16 @@ fn is_unrecognized_activity(obj: &Map<String, Value>) -> bool {
     }
     let Some(ty) = frame.get("type").and_then(Value::as_str) else {
         return match frame.get("event").and_then(Value::as_str) {
+            Some("step_update") => {
+                let step = frame.get("step_update").and_then(Value::as_object).unwrap_or(frame);
+                !step
+                    .get("step_type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|step| KNOWN_AGY_STEPS.contains(&step))
+            }
             Some(event) => !KNOWN_AGY_EVENTS.contains(&event),
-            // The one-object reply of a CLI in plain JSON mode.
-            None => !frame.get("status").is_some_and(Value::is_string),
+            // The one-object reply of a CLI in plain JSON mode lists no tool calls.
+            None => true,
         };
     };
     let unknown_content = match ty {
@@ -333,14 +364,23 @@ fn is_unrecognized_activity(obj: &Map<String, Value>) -> bool {
             match content {
                 Some(Value::Array(blocks)) => blocks
                     .iter()
-                    .any(|block| !has_known_type(block, KNOWN_CONTENT_BLOCK_TYPES)),
+                    .any(|block| !has_known_type(block, known_content_blocks(ty))),
                 Some(Value::String(_)) => false,
-                _ => matches!(ty, "assistant" | "user"),
+                None | Some(Value::Null) => matches!(ty, "assistant" | "user"),
+                Some(_) => true,
             }
         }
         "content_block_start" => !frame
             .get("content_block")
-            .is_some_and(|block| has_known_type(block, KNOWN_CONTENT_BLOCK_TYPES)),
+            .is_some_and(|block| has_known_type(block, known_content_blocks(ty))),
+        "content_block_delta" => !frame
+            .get("delta")
+            .is_some_and(|delta| has_known_type(delta, KNOWN_DELTA_TYPES)),
+        "message_delta" => frame
+            .get("delta")
+            .and_then(|delta| delta.get("stop_reason"))
+            .and_then(Value::as_str)
+            == Some("tool_use"),
         _ => false,
     };
     unknown_content || !KNOWN_FRAME_TYPES.contains(&ty) || is_unrecognized_codex_item(frame)

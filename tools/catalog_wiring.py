@@ -168,7 +168,7 @@ def scheduler(daemon):
         and "ScheduleDispatcher for PromptExecutorScheduleDispatcher" in runner
         and "self.run_schedule(run, &evidence)" in fn(runner, "dispatch_observed")
         and has(fn(runner, "run_schedule"), "run.prompt.clone()", "evidence.execute(&self.executor, &req)")
-        and "executor.execute_with_trace(request, &self.trace)" in daemon("schedule_tool_evidence")
+        and "executor.execute_with_trace_and_handoff(request, &self.trace," in daemon("schedule_tool_evidence")
     )
     return {"scheduler attachment": attached, "opted-in due collection and prompt delivery": collected,
             "executing prompt dispatcher": executing}

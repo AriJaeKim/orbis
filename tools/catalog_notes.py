@@ -109,6 +109,8 @@ def schedule_state(wiring_status):
         "A run that failed with a proven zero tool calls retries after 5, 15, then 30 minutes. Unknown tool counts never retry. "
         "Each schedule keeps notes through the notepad route or the `schedule_notepad` MCP tool: 16 KiB per value, "
         "64 KiB in total, deleted with the schedule. Up to 8 KiB of them join each run's prompt. "
+        "Backlog schedules and fixed-prompt local jobs keep their saved prompt: a monitor still decides whether they run, "
+        "but its change and the notes are not added. "
         "Edit monitors and notes in the schedule editor. Monitors cannot be set over MCP."
     )
 

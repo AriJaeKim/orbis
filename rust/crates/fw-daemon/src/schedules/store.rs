@@ -308,18 +308,7 @@ impl ScheduleStore {
         let mut staged = map.clone();
         let (changed, result) = f(&mut staged)?;
         if changed {
-            let removed = map.records.keys().filter(|id| !staged.records.contains_key(*id));
-            let reset_monitors = map
-                .records
-                .iter()
-                .filter(|(id, old)| {
-                    staged
-                        .records
-                        .get(*id)
-                        .is_some_and(|new| new.monitor != old.monitor)
-                })
-                .map(|(id, _)| id);
-            self.cascade_state(removed, reset_monitors, || self.persist_locked(&staged))?;
+            self.cascade_state(&map.records, &staged.records, || self.persist_locked(&staged))?;
             // The next read must apply the same load-time normalization as a restart.
             *self.revision.lock().unwrap_or_else(|e| e.into_inner()) = None;
             self.prune_outputs(&map.records, &staged.records);

@@ -3,6 +3,7 @@
 use super::monitor::{Observation, Verdict};
 use super::*;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 
 /// Notepad text added to a prompt. With an 8 KiB prompt and the monitor block
 /// it stays under the 28 KiB limit of CLIs that take the prompt as an argument.
@@ -20,18 +21,25 @@ pub(super) struct Seen {
 }
 
 impl super::service::RetryState {
-    /// Keep `seen` until the busy run is tried again, and forget results of runs
-    /// that are no longer waiting for admission.
-    pub(super) fn keep_monitor_seen(
-        &mut self,
-        occurrence_id: &str,
-        seen: Option<Seen>,
-    ) {
+    /// Keep `seen` until the busy run is tried again.
+    pub(super) fn keep_monitor_seen(&mut self, occurrence_id: &str, seen: Option<Seen>) {
         if let Some(seen) = seen {
             self.monitor_seen.insert(occurrence_id.to_owned(), seen);
         }
-        let busy = &self.busy_since;
-        self.monitor_seen.retain(|id, _| busy.contains_key(id));
+    }
+
+    /// Drop everything kept for a run that no longer waits for admission.
+    pub(super) fn forget_busy(&mut self, occurrence_id: &str) {
+        self.busy_since.remove(occurrence_id);
+        self.monitor_seen.remove(occurrence_id);
+    }
+
+    /// [`Self::forget_busy`] for every run that is not queued.
+    pub(super) fn forget_unqueued_busy(&mut self) {
+        let queued: BTreeSet<&String> =
+            self.waiting.iter().map(|entry| &entry.run.occurrence_id).collect();
+        self.busy_since.retain(|id, _| queued.contains(id));
+        self.monitor_seen.retain(|id, _| queued.contains(id));
     }
 }
 
@@ -41,7 +49,7 @@ pub(super) struct Attempt {
     launched: Cell<bool>,
     tool_calls: Cell<Option<u64>>,
     no_change: Cell<bool>,
-    monitor_failed: Cell<bool>,
+    refused: Cell<bool>,
     seen: RefCell<Option<Seen>>,
 }
 
@@ -81,9 +89,9 @@ impl Attempt {
         self.no_change.get()
     }
 
-    /// The monitor stopped this run, so no turn was submitted.
+    /// Preparation stopped this run, so no turn was submitted.
     pub(super) fn withheld(&self) -> bool {
-        self.no_change.get() || self.monitor_failed.get()
+        self.no_change.get() || self.refused.get()
     }
 
     /// The monitor ran and let this run through.
@@ -142,6 +150,16 @@ impl ScheduleStore {
         now_ms: i64,
         attempt: &Attempt,
     ) -> Result<Prepared, String> {
+        self.build_dispatch(run, now_ms, attempt)
+            .inspect_err(|_| attempt.refused.set(true))
+    }
+
+    fn build_dispatch(
+        &self,
+        run: &DueScheduleRun,
+        now_ms: i64,
+        attempt: &Attempt,
+    ) -> Result<Prepared, String> {
         let mut run = Box::new(run.clone());
         if run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX) {
             return Ok(Prepared::Dispatch(run));
@@ -164,30 +182,27 @@ impl ScheduleStore {
                 blocks.push(seen.prompt_block.clone());
                 attempt.seen.replace(Some(seen));
             } else {
-                match self.check_monitor(&run.schedule_id, monitor, now_ms) {
-                    Ok(Verdict::NoChange(receipt)) => {
+                match self.check_monitor(&run.schedule_id, monitor, now_ms)? {
+                    Verdict::NoChange(receipt) => {
                         attempt.no_change.set(true);
                         return Ok(Prepared::Suppressed(receipt));
                     }
-                    Ok(Verdict::Changed {
+                    Verdict::Changed {
                         prompt_block,
                         observation,
-                    }) => {
+                    } => {
                         blocks.push(prompt_block.clone());
                         attempt.seen.replace(Some(Seen {
                             prompt_block,
                             observation,
                         }));
                     }
-                    Err(reason) => {
-                        attempt.monitor_failed.set(true);
-                        return Err(reason);
-                    }
                 }
             }
         }
         // A backlog item stores the prompt itself, and fixed-prompt local jobs
-        // are recognised by it. Both keep the saved text.
+        // are recognised by it. Both keep the saved text, so the monitor still
+        // decides whether they run but its change and the notes are left out.
         if run.routing.route == RunRoute::Backlog
             || crate::web_host_routes::schedule_runner::bounded_text::claims(&run)
         {

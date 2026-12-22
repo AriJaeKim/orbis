@@ -179,16 +179,23 @@ fn saved_with_note(prefix: &str) -> (PathBuf, PathBuf, String) {
     (path, dir.join("schedule-state.sqlite3"), id)
 }
 
+const UNREADABLE: [&str; 2] = ["garbage", "newer"];
+
+/// Replace the database with garbage, or mark it as written by a newer build.
+fn make_unreadable(db: &std::path::Path, how: &str) {
+    if how == "garbage" {
+        fs::write(db, b"not a database".repeat(100)).unwrap();
+    } else {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.pragma_update(None, "user_version", 99).unwrap();
+    }
+}
+
 #[test]
 fn an_unreadable_state_database_does_not_stop_the_store_from_opening() {
-    for name in ["garbage", "newer"] {
+    for name in UNREADABLE {
         let (path, db, id) = saved_with_note("schedule-state-unreadable");
-        if name == "garbage" {
-            fs::write(&db, b"not a database".repeat(100)).unwrap();
-        } else {
-            let conn = rusqlite::Connection::open(&db).unwrap();
-            conn.pragma_update(None, "user_version", 99).unwrap();
-        }
+        make_unreadable(&db, name);
         let before = fs::read(&db).unwrap();
         let store = ScheduleStore::open(&path).unwrap();
         assert_eq!(store.list().unwrap()[0].id, id, "{name}");
@@ -220,4 +227,90 @@ fn a_plain_schedule_runs_with_a_warning_when_its_notes_cannot_be_read() {
     assert!(prompt.contains("## Job notepad unavailable"), "{prompt}");
     let row = service.store().get(&id).unwrap().unwrap();
     assert_eq!(row.run_history[0].status, OccurrenceStatus::Succeeded);
+}
+
+#[test]
+fn an_unreadable_state_database_does_not_trap_schedules_or_monitors() {
+    for how in UNREADABLE {
+        let (path, db, plain) = saved_with_note("schedule-state-trapped");
+        let store = ScheduleStore::open(&path).unwrap();
+        let monitor = |command: &str| ScheduleMonitor {
+            command: command.into(),
+            args: Vec::new(),
+            working_dir: None,
+            timeout_ms: None,
+        };
+        let mut request = interval_req("monitored", SIX_HOURS_SECS);
+        request.monitor = Some(monitor("git"));
+        let monitored = store.create(request, NOW_MS).unwrap().id;
+        let one_shot = |name: &str| {
+            let mut schedule = interval_req(name, SIX_HOURS_SECS);
+            schedule.status = Some(ScheduleStatus::Paused);
+            schedule.max_iterations = Some(1);
+            let body = CreateScheduleBody { client_request_id: None, auto_retire: true, schedule };
+            store.submit(body, NOW_MS).unwrap().id
+        };
+        let retired = one_shot("retired by a tick");
+        make_unreadable(&db, how);
+        let before = fs::read(&db).unwrap();
+        let set = |monitor| UpdateScheduleRequest { monitor: Some(monitor), ..Default::default() };
+
+        // A different monitor still needs its old baseline gone.
+        assert!(store.update(&monitored, set(Some(monitor("gh"))), NOW_MS).is_err(), "{how}");
+        assert_eq!(store.update(&monitored, set(None), NOW_MS).unwrap().monitor, None);
+        store.delete(&plain).unwrap();
+        let later = NOW_MS + SIX_HOURS_MS;
+        store.retire_one_shots(later).unwrap();
+        assert_eq!(store.get(&retired).unwrap(), None, "{how}");
+        let expired = one_shot("retired by a create");
+        let created = store.create(interval_req("new", SIX_HOURS_SECS), later).unwrap().id;
+        assert_eq!(store.get(&expired).unwrap(), None, "{how}");
+        assert_eq!(fs::read(&db).unwrap(), before, "{how}: the file is left alone");
+
+        let reopened = ScheduleStore::open(&path).unwrap();
+        let ids: Vec<_> = reopened.list().unwrap().into_iter().map(|row| row.id).collect();
+        assert_eq!(ids.len(), 2, "{how}: {ids:?}");
+        assert!(ids.contains(&monitored) && ids.contains(&created), "{how}");
+        assert_eq!(reopened.get(&monitored).unwrap().unwrap().monitor, None);
+    }
+}
+
+#[test]
+fn a_busy_state_database_still_stops_a_delete() {
+    let (path, db, id) = saved_with_note("schedule-state-busy");
+    let store = ScheduleStore::open(&path).unwrap();
+    let held = rusqlite::Connection::open(&db).unwrap();
+    held.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(store.delete(&id).is_err());
+    // Reading takes no write lock.
+    assert_eq!(store.notepad(&id).unwrap().entries.len(), 1);
+    held.execute_batch("ROLLBACK").unwrap();
+    store.delete(&id).unwrap();
+}
+
+#[test]
+fn reads_leave_an_empty_state_database_empty() {
+    let (path, db, id) = saved_with_note("schedule-state-empty");
+    fs::write(&db, b"").unwrap();
+    let store = ScheduleStore::open(&path).unwrap();
+    assert!(store.notepad(&id).is_err());
+    let (service, dispatcher) = service(store);
+    assert_eq!(service.tick(NOW_MS + SIX_HOURS_MS).succeeded, 1);
+    let prompt = dispatcher.prompts()[0].clone();
+    assert!(prompt.contains(crate::schedules::prompt_context::NOTEPAD_UNAVAILABLE), "{prompt}");
+    assert_eq!(fs::metadata(&db).unwrap().len(), 0);
+    // The next write sets it up again.
+    service.store().notepad_set(&id, "k", "v", NOW_MS).unwrap();
+    assert_eq!(service.store().notepad(&id).unwrap().entries.len(), 1);
+}
+
+#[test]
+fn a_missing_schedules_file_does_not_delete_saved_notes() {
+    let (path, _, id) = saved_with_note("schedule-file-missing");
+    let backup = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert!(ScheduleStore::open(&path).unwrap().list().unwrap().is_empty());
+    fs::write(&path, backup).unwrap();
+    let restored = ScheduleStore::open(&path).unwrap();
+    assert_eq!(restored.notepad(&id).unwrap().entries.len(), 1);
 }

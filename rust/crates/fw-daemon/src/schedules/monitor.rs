@@ -3,7 +3,7 @@
 //!
 //! Semantics adapted from NousResearch/hermes-agent (cron/monitor.py), MIT.
 //! See NOTICE.
-use super::state_db::sql;
+use super::state_db::{Access, sql};
 use super::*;
 use crate::hook_timers::{self, bounded_command};
 use sha2::{Digest, Sha256};
@@ -227,7 +227,7 @@ impl ScheduleStore {
     ) -> Result<Option<Baseline>, ScheduleError> {
         use rusqlite::OptionalExtension;
         Ok(self
-            .with_state_db(false, |conn| {
+            .with_state_db(Access::Read, |conn| {
                 sql(conn
                     .query_row(
                         "SELECT output_sha256, excerpt FROM schedule_monitor_state
@@ -293,7 +293,7 @@ impl ScheduleStore {
                 .and_then(|record| record.monitor.as_ref())
                 .is_some_and(|monitor| seen.is_from(monitor));
             if current {
-                self.with_state_db(true, |conn| {
+                self.with_state_db(Access::Create, |conn| {
                     sql(conn.execute(
                         "INSERT INTO schedule_monitor_state
                             (job_id, config_sha256, output_sha256, excerpt, updated_at_ms)
