@@ -88,10 +88,18 @@ impl HookTimerStore {
     }
 
     /// Re-read the persisted file under its sidecar lock, so a delete made by another
-    /// daemon sharing this state is seen.
+    /// daemon sharing this state is seen. A missing file is an error, not a delete: a
+    /// queued run was persisted by its claim, and deleting a timer keeps the file.
     pub(super) fn exists_on_disk(&self, id: &str) -> Result<bool, HookTimerError> {
         validate_hook_timer_id(id)?;
-        self.mutate_and_persist(|staged| Ok((false, staged.contains_key(id))))
+        self.mutate_and_persist(|staged| {
+            if let Some(path) = &self.path
+                && !regular_exists_no_follow(path)?
+            {
+                return Err(HookTimerError::Io("hook timers file is missing".into()));
+            }
+            Ok((false, staged.contains_key(id)))
+        })
     }
 
     /// Edit an existing hook timer in place.

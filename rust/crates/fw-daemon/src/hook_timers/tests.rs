@@ -714,7 +714,7 @@ fn unreadable_store_keeps_manual_run_queued_until_it_recovers() {
     service.wait_for_work(
         Duration::from_millis(TEST_SHORT_TIMEOUT_MS),
         &AtomicBool::new(false),
-        true,
+        Some(service.pending_runs()),
     );
     assert!(started.elapsed() >= Duration::from_millis(TEST_SHORT_TIMEOUT_MS / 2));
 
@@ -726,4 +726,61 @@ fn unreadable_store_keeps_manual_run_queued_until_it_recovers() {
         service.store().get(&created.id).unwrap().unwrap().last_status,
         Some(HookRunStatus::Succeeded)
     );
+}
+
+#[test]
+fn missing_store_file_keeps_manual_run_queued_until_restored() {
+    let tmp = crate::storage::tests::TempDir::new("fw-hook-timers-drain-missing");
+    let dir = tmp.path().join("daemon");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join(HOOK_TIMERS_FILE_NAME);
+    let store = HookTimerStore::open(&path).unwrap();
+    let created = store
+        .create(base_create_req("manual-missing", "git"), TEST_NOW_MS)
+        .unwrap();
+    let service = HookTimerService::new(store, Box::new(StaticExecutor::ok("ok")));
+    service.request_run(&created.id, TEST_NOW_MS).unwrap();
+    let saved = fs::read(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+
+    // The full tick also reloads the store for due timers, which must not turn the
+    // missing file into a delete on the next pass.
+    for now_ms in [TEST_NOW_MS + 1, TEST_NOW_MS + 2] {
+        let report = service.tick(now_ms);
+        assert_eq!(report.executed, 0);
+        assert!(report.store_error.is_some());
+        assert_eq!(service.pending_runs(), 1);
+    }
+
+    fs::write(&path, saved).unwrap();
+    let report = service.drain_pending(TEST_NOW_MS + 3);
+    assert_eq!((report.executed, report.store_error), (1, None));
+    assert_eq!(service.pending_runs(), 0);
+}
+
+#[test]
+fn run_queued_after_failed_tick_skips_backoff() {
+    let tmp = crate::storage::tests::TempDir::new("fw-hook-timers-backoff-new-run");
+    let dir = tmp.path().join("daemon");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join(HOOK_TIMERS_FILE_NAME);
+    let store = HookTimerStore::open(&path).unwrap();
+    let created = store
+        .create(base_create_req("manual-backoff", "git"), TEST_NOW_MS)
+        .unwrap();
+    let service = HookTimerService::new(store, Box::new(StaticExecutor::ok("ok")));
+    service.request_run(&created.id, TEST_NOW_MS).unwrap();
+    let saved = fs::read(&path).unwrap();
+    fs::write(&path, b"not json").unwrap();
+    assert!(service.tick(TEST_NOW_MS + 1).store_error.is_some());
+    let queued_at_failure = service.pending_runs();
+
+    // Queued between the failed tick and the wait, so its wakeup is already gone.
+    fs::write(&path, saved).unwrap();
+    service.request_run(&created.id, TEST_NOW_MS + 2).unwrap();
+
+    let timeout = Duration::from_millis(TEST_SHORT_TIMEOUT_MS * 20);
+    let started = std::time::Instant::now();
+    service.wait_for_work(timeout, &AtomicBool::new(false), Some(queued_at_failure));
+    assert!(started.elapsed() < timeout / 2);
 }

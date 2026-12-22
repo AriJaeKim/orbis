@@ -197,10 +197,16 @@ impl HookTimerService {
             .unwrap_or_else(|| executor::spawn_error_result(now_ms, crate::estop::BLOCKED.into()))
     }
 
-    /// `backoff` waits out the interval even with runs queued, so a failing store is
-    /// not retried in a tight loop.
-    pub(super) fn wait_for_work(&self, timeout: Duration, stop: &AtomicBool, backoff: bool) {
-        let ready = || !backoff && self.pending_runs() > 0 && !self.store.paused();
+    /// `backoff` is the queue length left by a failed tick: those runs wait out the
+    /// interval so a failing store is not retried in a tight loop, but a run queued
+    /// since then is picked up at once.
+    pub(super) fn wait_for_work(
+        &self,
+        timeout: Duration,
+        stop: &AtomicBool,
+        backoff: Option<usize>,
+    ) {
+        let ready = || self.pending_runs() > backoff.unwrap_or(0) && !self.store.paused();
         if stop.load(Ordering::Relaxed) || ready() {
             return;
         }
@@ -278,11 +284,11 @@ impl HookTimerWorker {
                     if let Some(err) = &report.store_error {
                         eprintln!("fw-daemon: hook timer tick store error: {err}");
                     }
-                    worker_service.wait_for_work(
-                        interval,
-                        &worker_stop,
-                        report.store_error.is_some(),
-                    );
+                    let backoff = report
+                        .store_error
+                        .is_some()
+                        .then(|| worker_service.pending_runs());
+                    worker_service.wait_for_work(interval, &worker_stop, backoff);
                 }
             })?;
         Ok(Self {
