@@ -63,8 +63,11 @@ impl SourceRepo {
         if parts.next().is_some() || !host_ok || !name(owner) || !name(repo) || !name(bare) {
             return None;
         }
-        let match_key =
-            format!("https://{}/{}/{bare}", host.to_ascii_lowercase(), owner.to_ascii_lowercase());
+        let host = match host.to_ascii_lowercase() {
+            alias if alias == "www.github.com" => "github.com".to_owned(),
+            host => host,
+        };
+        let match_key = format!("https://{host}/{}/{bare}", owner.to_ascii_lowercase());
         Some(Self { url: value.to_owned(), match_key })
     }
 
@@ -74,18 +77,20 @@ impl SourceRepo {
         &self.url
     }
 
-    /// Comparison key: lowercase, without a trailing `/` or `.git`.
+    /// Comparison key: lowercase, without a trailing `/` or `.git`, and with
+    /// `www.github.com` read as `github.com`.
     #[must_use]
     pub fn match_key(&self) -> &str {
         &self.match_key
     }
 }
 
-/// True for a relative, `/`-separated folder that cannot leave the repository.
+/// True for a relative, `/`-separated folder that cannot leave the repository. Only
+/// printable ASCII is accepted, so the path shown is the path stored.
 #[must_use]
 pub fn valid_subdir(value: &str) -> bool {
     (1..=MAX_SUBDIR_BYTES).contains(&value.len())
-        && !value.chars().any(|c| c.is_control() || matches!(c, '\\' | ':'))
+        && value.bytes().all(|b| matches!(b, b' '..=b'~') && !matches!(b, b'\\' | b':'))
         && value.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
@@ -118,6 +123,8 @@ mod tests {
             ("https://github.com/Owner/Repo", "https://github.com/owner/repo"),
             ("https://GitHub.com/owner/repo.git", "https://github.com/owner/repo"),
             ("https://github.com/owner/Repo.GIT/", "https://github.com/owner/repo"),
+            ("https://WWW.github.com/owner/repo", "https://github.com/owner/repo"),
+            ("https://www.example.com/owner/repo", "https://www.example.com/owner/repo"),
             ("https://git.example.co.uk/a_b/c.d-e", "https://git.example.co.uk/a_b/c.d-e"),
         ] {
             let repo = SourceRepo::parse(url).unwrap();
@@ -157,6 +164,7 @@ mod tests {
     #[test]
     fn subdir_stays_inside_the_repository() {
         assert!(valid_subdir("packs/music"));
+        assert!(valid_subdir("My packs/v1.0_a-b"));
         assert!(valid_subdir(&"a".repeat(MAX_SUBDIR_BYTES)));
         for bad in [
             "",
@@ -168,6 +176,11 @@ mod tests {
             "a\\b",
             "C:/a",
             "a\nb",
+            "a\u{202e}b",
+            "a\u{200b}b",
+            "a\u{feff}",
+            "a\u{e0041}",
+            "caf\u{e9}",
             &"a".repeat(MAX_SUBDIR_BYTES + 1),
         ] {
             assert!(!valid_subdir(bad), "{bad}");

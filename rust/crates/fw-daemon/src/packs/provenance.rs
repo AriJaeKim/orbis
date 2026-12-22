@@ -28,7 +28,7 @@ impl Source {
             && self.content_sha256.as_deref().is_none_or(is_sha256)
     }
 
-    fn same_pin(&self, other: &Self) -> bool {
+    pub(super) fn same_pin(&self, other: &Self) -> bool {
         self.sha == other.sha
             && self.subdir == other.subdir
             && repo_key(&self.repo) == repo_key(&other.repo)
@@ -83,8 +83,14 @@ pub(super) fn pin_content(pack: &mut Pack, old: Option<&Pack>) -> Result<(), Res
     };
     let recorded = match old.and_then(|p| p.source.as_ref()) {
         Some(stored) if stored.same_pin(source) => stored.content_sha256.as_ref(),
-        // An update to another commit still carries the digest of the last one.
-        Some(_) => None,
+        // An update to another commit may still carry the digest of the last one.
+        Some(stored) => {
+            let incoming = source.content_sha256.as_ref();
+            if incoming.is_some_and(|d| *d != digest && Some(d) != stored.content_sha256.as_ref()) {
+                return Err(error(400, "content_digest_mismatch"));
+            }
+            None
+        }
         // An exported pack carries its digest. Edited copies must drop the pin or digest.
         None => source.content_sha256.as_ref(),
     };
@@ -96,7 +102,7 @@ pub(super) fn pin_content(pack: &mut Pack, old: Option<&Pack>) -> Result<(), Res
 }
 
 /// A pinned pack whose stored content no longer matches its recorded digest.
-fn is_modified(pack: &Pack) -> bool {
+pub(super) fn is_modified(pack: &Pack) -> bool {
     pack.source
         .as_ref()
         .is_some_and(|s| s.content_sha256.as_deref() != Some(content_sha256(pack).as_str()))
@@ -104,21 +110,27 @@ fn is_modified(pack: &Pack) -> bool {
 
 /// Whether a pack may reach the loop prompt.
 pub(super) fn usable(pack: &Pack, removals: &Removals) -> bool {
-    (pack.built_in || removals.available()) && !removals.matches(pack) && !is_modified(pack)
+    (pack.built_in || removals.available())
+        && !removals.matches(pack)
+        && !is_modified(pack)
+        && !admission::blocked(pack, &admission::findings(pack))
 }
 
 /// State shown beside a pack, or `None` for a starter with nothing to report.
 pub(super) fn describe(pack: &Pack, removals: &Removals) -> Option<Value> {
     let removal = removals.find(pack);
+    let findings = admission::findings(pack);
     let state = if removal.is_some() {
         "removed"
     } else if !pack.built_in && !removals.available() {
         "removals_unavailable"
     } else if is_modified(pack) {
         "modified"
+    } else if admission::blocked(pack, &findings) {
+        "blocked"
     } else if pack.source.is_some() {
         "pinned"
-    } else if pack.built_in {
+    } else if pack.built_in && findings.is_empty() && pack.waivers.is_empty() {
         return None;
     } else {
         "local"
@@ -126,7 +138,7 @@ pub(super) fn describe(pack: &Pack, removals: &Removals) -> Option<Value> {
     Some(json!({
         "state": state,
         "removal_reason": removal.map(|r| r.reason.as_str()),
-        "findings": admission::findings(pack),
+        "findings": findings,
         "waivers": pack.waivers,
     }))
 }

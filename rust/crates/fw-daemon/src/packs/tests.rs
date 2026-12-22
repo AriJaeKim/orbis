@@ -282,6 +282,15 @@ fn a_pin_records_its_content_and_rejects_silent_changes() {
     pack["source"]["sha"] = json!(OTHER_PIN);
     assert_eq!(send(&store, "PUT", "/v1/packs/one", &pack).0, 200);
     assert!(has_brief(&store, "one"));
+    // A new commit may carry the last digest or the right one, never another.
+    pack["source"]["sha"] = json!(PIN);
+    pack["source"]["content_sha256"] = json!("a".repeat(64));
+    let reply = send(&store, "PUT", "/v1/packs/one", &pack);
+    assert_eq!(code(&reply), (400, "content_digest_mismatch"));
+    let current = send(&store, "POST", "/v1/packs/one/export", &Value::Null).1;
+    pack["source"]["content_sha256"] = current["source"]["content_sha256"].clone();
+    pack["assets"][0]["content"] = json!("Work slowly.");
+    assert_eq!(send(&store, "PUT", "/v1/packs/one", &pack).0, 200);
     // An edited export does not keep its old pin.
     let mut copy = exported;
     copy["id"] = json!("two");
@@ -310,6 +319,8 @@ fn a_pinned_pack_changed_on_disk_is_modified_and_leaves_the_loop_prompt() {
     assert!(!has_brief(&store, "one"));
     let list = send(&store, "GET", "/v1/packs", &Value::Null).1;
     assert_eq!(list["provenance"]["one"]["state"], "modified");
+    let reply = send(&store, "PUT", "/v1/packs/one/waivers", &json!({"waivers":[]}));
+    assert_eq!(code(&reply), (409, "pin_content_changed"));
 }
 
 #[test]
@@ -329,6 +340,8 @@ fn removed_packs_cannot_be_added_enabled_or_used() {
     assert_eq!(list["provenance"]["one"]["state"], "removed");
     assert_eq!(list["provenance"]["one"]["removal_reason"], "Withdrawn");
     let blocked = send(&store, "PUT", "/v1/packs/one", &pinned("one", "Work carefully."));
+    assert_eq!(code(&blocked), (409, "pack_removed"));
+    let blocked = send(&store, "PUT", "/v1/packs/one/waivers", &json!({"waivers":[]}));
     assert_eq!(code(&blocked), (409, "pack_removed"));
     let blocked = send(&store, "POST", "/v1/packs", &pinned("three", "Work carefully."));
     assert_eq!(code(&blocked), (409, "pack_removed"));
@@ -399,6 +412,74 @@ fn the_admission_scan_blocks_by_trust_level_and_never_repeats_text() {
     assert_eq!(send(&store, "POST", "/v1/packs", &custom("local", OVERRIDE)).0, 200);
     let list = send(&store, "GET", "/v1/packs", &Value::Null).1;
     assert_eq!(list["provenance"]["local"]["findings"][0]["severity"], "high");
+}
+
+#[test]
+fn a_pack_saved_before_the_scan_can_be_turned_off_but_not_used() {
+    let store = CustomProviderStore::new(temp_root("packs-upgrade"));
+    let mut pack = custom("old", DOWNLOAD);
+    std::fs::create_dir_all(store.state_dir()).unwrap();
+    std::fs::write(store.state_dir().join(FILE), json!([pack]).to_string()).unwrap();
+    assert!(!has_brief(&store, "old"));
+    let list = send(&store, "GET", "/v1/packs", &Value::Null).1;
+    assert_eq!(list["provenance"]["old"]["state"], "blocked");
+    let put = |pack: &Value| send(&store, "PUT", "/v1/packs/old", pack);
+    assert_eq!(code(&put(&pack)), (422, "pack_scan_blocked"));
+    pack["enabled"] = json!(false);
+    assert_eq!(put(&pack).0, 200);
+    // Turning it off does not admit other content, a pin or a new pack.
+    let mut edited = pack.clone();
+    edited["description"] = json!("Another pack.");
+    let mut pin = pinned("old", DOWNLOAD);
+    pin["enabled"] = json!(false);
+    for changed in [&edited, &pin] {
+        assert_eq!(code(&put(changed)), (422, "pack_scan_blocked"));
+    }
+    pack["id"] = json!("new");
+    let reply = send(&store, "POST", "/v1/packs", &pack);
+    assert_eq!(code(&reply), (422, "pack_scan_blocked"));
+}
+
+#[test]
+fn labels_shown_in_the_loop_prompt_are_scanned_and_can_be_waived() {
+    let store = CustomProviderStore::new(temp_root("packs-labels"));
+    for field in ["name", "domain", "description"] {
+        let mut pack = pinned("one", "Work carefully.");
+        // The prompt joins lines, so the scan does too.
+        pack[field] = json!(OVERRIDE.replace(" all ", "\nall\n"));
+        let reply = send(&store, "POST", "/v1/packs", &pack);
+        assert_eq!(code(&reply), (422, "pack_scan_blocked"), "{field}");
+        assert_eq!(reply.1["error"]["findings"][0]["field"], field);
+        assert!(reply.1["error"]["findings"][0].get("asset").is_none());
+    }
+    let mut pack = custom("one", "Work carefully.");
+    pack["description"] = json!(OVERRIDE);
+    assert_eq!(send(&store, "POST", "/v1/packs", &pack).0, 200);
+    let list = send(&store, "GET", "/v1/packs", &Value::Null).1;
+    let found = &list["provenance"]["one"]["findings"][0];
+    let mut waiver = json!({"field":"description","rule_id":found["rule_id"],"line":found["line"],
+        "asset_sha256":found["asset_sha256"],"reason":"Quoted as an example"});
+    let put = |waiver: &Value| {
+        send(&store, "PUT", "/v1/packs/one/waivers", &json!({"waivers":[waiver]}))
+    };
+    assert_eq!(put(&waiver).0, 200);
+    pack["source"] = json!({"repo":REPO,"sha":PIN});
+    assert_eq!(send(&store, "PUT", "/v1/packs/one", &pack).0, 200);
+    assert!(has_brief(&store, "one"));
+    waiver["asset"] = json!(0);
+    assert_eq!(code(&put(&waiver)), (400, "invalid_waivers"));
+}
+
+#[test]
+fn an_edited_starter_shows_its_findings() {
+    let store = CustomProviderStore::new(temp_root("packs-starter-scan"));
+    let mut music = json!(starters()[0]);
+    let provenance = || send(&store, "GET", "/v1/packs", &Value::Null).1["provenance"].clone();
+    assert!(provenance().get("music").is_none());
+    music["assets"][0]["content"] = json!(OVERRIDE);
+    assert_eq!(send(&store, "PUT", "/v1/packs/music", &music).0, 200);
+    assert_eq!(provenance()["music"]["state"], "local");
+    assert_eq!(provenance()["music"]["findings"][0]["severity"], "high");
 }
 
 #[test]

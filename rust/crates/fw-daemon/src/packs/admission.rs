@@ -1,36 +1,50 @@
-//! Threat screening of pack assets before they are saved, and the exact-line waivers
-//! that accept a single finding. Matched text is never returned or stored.
-use super::{MAX_BODY_BYTES, Pack, provenance, text};
+//! Threat screening of pack text before it is saved, and the exact-line waivers that
+//! accept a single finding. It covers the assets and the labels used in loop prompts. Matched text is never returned or stored.
+use super::{MAX_BODY_BYTES, Pack, one_line, provenance, text};
 use crate::http::{Response, error, json_response, parse_json_body_with_limit};
 use fw_core::skills_guard::{
     SkillGuardCategory, SkillGuardFinding, SkillGuardSeverity, SkillTrustTier, scan_skill,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::borrow::Cow;
 
 pub(super) const MAX_WAIVERS: usize = 32;
 const MAX_REASON_BYTES: usize = 512;
 /// Every string in a waiver at its limit, with each reason byte escaped as `\u00xx`.
-pub(super) const MAX_WAIVER_BYTES: usize = MAX_WAIVERS * (MAX_REASON_BYTES * 6 + 512);
+pub(super) const MAX_WAIVER_BYTES: usize = MAX_WAIVERS * (MAX_REASON_BYTES * 6 + 640);
 /// Matching lines listed for one rule in one asset. The last one cannot be waived, so
 /// an asset with more matches than this stays blocked.
 const MAX_LINES_PER_RULE: usize = 32;
 
+/// A pack label that the loop prompt shows.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Field {
+    Name,
+    Domain,
+    Description,
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Waiver {
-    /// Position of the asset in the pack.
-    asset: usize,
+    /// Position of the asset in the pack. A waiver names an asset or a field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asset: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    field: Option<Field>,
     rule_id: String,
     line: usize,
-    /// Digest of the whole asset, so any edit to it ends the waiver.
+    /// Digest of the whole asset or field, so any edit to it ends the waiver.
     asset_sha256: String,
     reason: String,
 }
 
 impl Waiver {
     pub(super) fn valid(&self) -> bool {
-        self.asset < super::MAX_ITEMS
+        self.asset.is_some() != self.field.is_some()
+            && self.asset.is_none_or(|n| n < super::MAX_ITEMS)
             && self.line > 0
             && text(&self.rule_id, 64)
             && provenance::is_sha256(&self.asset_sha256)
@@ -38,8 +52,11 @@ impl Waiver {
     }
 
     fn covers(&self, finding: &Finding) -> bool {
-        finding.waivable
-            && self.asset == finding.asset
+        finding.waivable && self.names(finding)
+    }
+
+    fn names(&self, finding: &Finding) -> bool {
+        (self.asset, self.field) == (finding.asset, finding.field)
             && self.rule_id == finding.rule_id
             && Some(self.line) == finding.line
             && self.asset_sha256 == finding.asset_sha256
@@ -48,7 +65,10 @@ impl Waiver {
 
 #[derive(Serialize)]
 pub(super) struct Finding {
-    asset: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<Field>,
     rule_id: &'static str,
     severity: &'static str,
     line: Option<usize>,
@@ -63,11 +83,12 @@ pub(super) struct Finding {
 }
 
 impl Finding {
-    fn new(asset: usize, digest: &str, found: &SkillGuardFinding) -> Self {
+    fn new(part: &Part, found: &SkillGuardFinding) -> Self {
         use SkillGuardSeverity::{Critical, High, Low, Medium};
         let coverage = found.category == SkillGuardCategory::ScanCoverage;
         Self {
-            asset,
+            asset: part.asset,
+            field: part.field,
             rule_id: found.rule_id,
             severity: match found.severity {
                 Low => "low",
@@ -77,7 +98,7 @@ impl Finding {
             },
             line: found.line,
             message: found.message,
-            asset_sha256: digest.to_owned(),
+            asset_sha256: part.digest.clone(),
             waivable: !coverage && found.severity != Critical && found.line.is_some(),
             waived: false,
             level: found.severity,
@@ -102,19 +123,48 @@ fn tier(pack: &Pack) -> SkillTrustTier {
     }
 }
 
-/// Every matching line in the pack's assets. The scanner reports the first match of a
-/// rule, so each reported line is blanked and the asset scanned again for that rule.
+/// One scanned text of a pack.
+struct Part<'a> {
+    asset: Option<usize>,
+    field: Option<Field>,
+    digest: String,
+    text: Cow<'a, str>,
+}
+
+/// Every asset, then the labels. A label is scanned as the single line that the loop
+/// prompt shows, so a line break cannot split a match.
+fn parts(pack: &Pack) -> impl Iterator<Item = Part<'_>> {
+    let assets = pack.assets.iter().enumerate().map(|(index, asset)| Part {
+        asset: Some(index),
+        field: None,
+        digest: provenance::sha256(asset.content.as_bytes()),
+        text: Cow::Borrowed(asset.content.as_str()),
+    });
+    let labels = [
+        (Field::Name, &pack.name),
+        (Field::Domain, &pack.domain),
+        (Field::Description, &pack.description),
+    ];
+    assets.chain(labels.into_iter().map(|(field, text)| Part {
+        asset: None,
+        field: Some(field),
+        digest: provenance::sha256(text.as_bytes()),
+        text: Cow::Owned(one_line(text, usize::MAX)),
+    }))
+}
+
+/// Every matching line in the pack's assets and labels. The scanner reports the first match of a
+/// rule, so each reported line is blanked and the text scanned again for that rule.
 pub(super) fn findings(pack: &Pack) -> Vec<Finding> {
     let tier = tier(pack);
     let mut out = Vec::new();
-    for (index, asset) in pack.assets.iter().enumerate() {
-        let digest = provenance::sha256(asset.content.as_bytes());
-        for first in scan_skill(asset.content.as_bytes(), tier).findings {
-            let mut lines: Vec<&str> = asset.content.split('\n').collect();
+    for part in parts(pack) {
+        for first in scan_skill(part.text.as_bytes(), tier).findings {
+            let mut lines: Vec<&str> = part.text.split('\n').collect();
             let mut next = Some(first);
             for left in (0..MAX_LINES_PER_RULE).rev() {
                 let Some(found) = next.take() else { break };
-                let mut finding = Finding::new(index, &digest, &found);
+                let mut finding = Finding::new(&part, &found);
                 let line = found.line.and_then(|n| lines.get_mut(n - 1));
                 // A line that is already blank cannot be told apart from the last match.
                 let line = line.filter(|text| left > 0 && !text.is_empty());
@@ -134,15 +184,23 @@ pub(super) fn findings(pack: &Pack) -> Vec<Finding> {
     out
 }
 
-/// Refuse a pack with a blocking finding. Waivers already stored for the pack still
-/// apply when the asset they name is unchanged, and the others are dropped.
+/// Whether any of the pack's findings keeps it from being used.
+pub(super) fn blocked(pack: &Pack, findings: &[Finding]) -> bool {
+    let tier = tier(pack);
+    findings.iter().any(|f| f.blocks(tier))
+}
+
+/// Refuse a pack with a blocking finding, unless the save only turns off a stored pack.
+/// Waivers already stored for the pack still apply when the text they name is unchanged,
+/// and the others are dropped.
 pub(super) fn admit(pack: &mut Pack, old: Option<&Pack>) -> Result<(), Response> {
     pack.waivers = old.map(|p| p.waivers.clone()).unwrap_or_default();
     let found = findings(pack);
     pack.waivers.retain(|w| found.iter().any(|f| w.covers(f)));
     let tier = tier(pack);
     let blocking: Vec<_> = found.iter().filter(|f| f.blocks(tier)).collect();
-    if blocking.is_empty() {
+    let turned_off = !pack.enabled && old.is_some_and(|old| same_content(pack, old));
+    if blocking.is_empty() || turned_off {
         return Ok(());
     }
     Err(json_response(
@@ -152,6 +210,16 @@ pub(super) fn admit(pack: &mut Pack, old: Option<&Pack>) -> Result<(), Response>
             "error": {"code": "pack_scan_blocked", "findings": blocking},
         }),
     ))
+}
+
+/// The same content under the same pin, or under none.
+fn same_content(pack: &Pack, old: &Pack) -> bool {
+    let same_source = match (&pack.source, &old.source) {
+        (None, None) => true,
+        (Some(new), Some(old)) => new.same_pin(old),
+        _ => false,
+    };
+    same_source && provenance::content_sha256(pack) == provenance::content_sha256(old)
 }
 
 #[derive(Deserialize)]
@@ -165,7 +233,7 @@ pub(super) fn parse_waivers(body: &[u8]) -> Result<Vec<Waiver>, Response> {
     let repeated = |i: usize, w: &Waiver| {
         req.waivers[..i]
             .iter()
-            .any(|o| (o.asset, o.line, &o.rule_id) == (w.asset, w.line, &w.rule_id))
+            .any(|o| (o.asset, o.field, o.line, &o.rule_id) == (w.asset, w.field, w.line, &w.rule_id))
     };
     if req.waivers.len() > MAX_WAIVERS
         || req.waivers.iter().enumerate().any(|(i, w)| !w.valid() || repeated(i, w))
@@ -180,21 +248,14 @@ pub(super) fn parse_waivers(body: &[u8]) -> Result<Vec<Waiver>, Response> {
 pub(super) fn set_waivers(pack: &mut Pack, next: Vec<Waiver>) -> Result<(), Response> {
     let found = findings(pack);
     for waiver in &next {
-        let same_place = |f: &&Finding| {
-            f.asset == waiver.asset
-                && f.rule_id == waiver.rule_id
-                && f.line == Some(waiver.line)
-                && f.asset_sha256 == waiver.asset_sha256
-        };
-        match found.iter().find(same_place) {
+        match found.iter().find(|f| waiver.names(f)) {
             None => return Err(error(400, "waiver_not_matched")),
             Some(f) if !f.waivable => return Err(error(400, "waiver_not_allowed")),
             Some(_) => {}
         }
     }
     pack.waivers = next;
-    let tier = tier(pack);
-    if findings(pack).iter().any(|f| f.blocks(tier)) {
+    if blocked(pack, &findings(pack)) {
         pack.enabled = false;
     }
     Ok(())

@@ -6,8 +6,10 @@
     modified: "Modified since it was pinned. Not used in loops.",
     removed: "Removed. Not used in loops.",
     removals_unavailable: "The removed-pack list could not be read. Not used in loops.",
+    blocked: "Blocked by the scan. Not used in loops.",
     local: "Local",
   };
+  const FIELDS = { name: "Name", domain: "Domain", description: "Description" };
   const REASON_PROMPT = "Why is this line safe? The reason is saved with the waiver.";
 
   function el(tag, text, className) {
@@ -22,7 +24,8 @@
     node.addEventListener("click", action);
     return node;
   }
-  const sameLine = (waiver, finding) => waiver.asset === finding.asset && waiver.rule_id === finding.rule_id &&
+  const sameLine = (waiver, finding) => waiver.asset === finding.asset &&
+    waiver.field === finding.field && waiver.rule_id === finding.rule_id &&
     waiver.line === finding.line && waiver.asset_sha256 === finding.asset_sha256;
 
   /** Send one change, then reload the pack list. `context` comes from the packs panel. */
@@ -55,8 +58,10 @@
   }
 
   function findingRow(context, pack, info, finding) {
-    const row = el("li", "Asset " + (finding.asset + 1) + (finding.line ? ", line " + finding.line : "") + " · " +
-      finding.severity + " · " + finding.message + (finding.waived ? " · Waived" : ""));
+    const place = finding.field ? FIELDS[finding.field] || finding.field
+      : "Asset " + (finding.asset + 1) + (finding.line ? ", line " + finding.line : "");
+    const row = el("li", place + " · " + finding.severity + " · " + finding.message +
+      (finding.waived ? " · Waived" : ""));
     if (finding.waived) {
       row.append(button("Remove waiver", perform(context, () =>
         saveWaivers(context, pack.id, info.waivers.filter(w => !sameLine(w, finding))))));
@@ -64,14 +69,14 @@
       row.append(button("Waive line", perform(context, () => {
         const reason = prompt(REASON_PROMPT)?.trim();
         if (!reason) return false;
-        const { asset, rule_id, line, asset_sha256 } = finding;
-        return saveWaivers(context, pack.id, [...info.waivers, { asset, rule_id, line, asset_sha256, reason }]);
+        const { asset, field, rule_id, line, asset_sha256 } = finding;
+        return saveWaivers(context, pack.id, [...info.waivers, { asset, field, rule_id, line, asset_sha256, reason }]);
       })));
     }
     return row;
   }
 
-  /** Details shown under one pack. Unmodified built-in packs have none. */
+  /** Details shown under one pack. Built-in packs have none unless there is something to report. */
   function details(context, pack, info) {
     if (!info) return null;
     const node = el("details", null, "setting-desc");

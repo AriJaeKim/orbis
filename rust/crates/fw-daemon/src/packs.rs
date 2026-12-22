@@ -253,6 +253,12 @@ fn registry(
                 .iter_mut()
                 .find(|p| p.id == key)
                 .ok_or_else(|| error(400, "waiver_not_matched"))?;
+            if removals.matches(pack) {
+                return Err(error(409, "pack_removed"));
+            }
+            if provenance::is_modified(pack) {
+                return Err(error(409, "pin_content_changed"));
+            }
             admission::set_waivers(pack, next)?;
         }
         ("POST", None) | ("PUT", Some(_)) => {
@@ -370,7 +376,8 @@ fn one_line(s: &str, max_chars: usize) -> String {
 
 /// Enabled packs (starters plus saved) in registry order. A missing, corrupt, or
 /// unreadable store yields an empty list so the loop falls back to the default set.
-/// Removed packs and pinned packs whose stored content changed are left out.
+/// Removed packs, pinned packs whose stored content changed and packs that the scan
+/// blocks are left out.
 pub(crate) fn enabled_pack_briefs(dir: &std::path::Path) -> Vec<PackBrief> {
     let Ok(_guard) = LOCK.lock() else {
         return vec![];

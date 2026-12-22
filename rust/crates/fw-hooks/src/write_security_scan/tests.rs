@@ -129,6 +129,63 @@ fn unknown_shapes_and_large_writes_are_not_scanned() {
 }
 
 #[test]
+fn patch_markers_are_read_the_way_codex_reads_them() {
+    let deny = config(json!({"action":"deny"}));
+    for (file, patch) in [
+        // An indented marker in an updated file is a context line.
+        ("a.js", "*** Update File: a.js\n@@\n *** End Patch\n+eval(x)\n*** End Patch"),
+        // Anywhere else it is a marker.
+        ("x.js", "*** Add File: notes.md\n+ok\n  *** Add File: x.js\n+eval(x)\n*** End Patch"),
+        ("b.js", "*** Add File: a.js\n+ok\n*** End Patch\n\n*** Begin Patch\n*** Add File: b.js\n+eval(x)\n*** End Patch"),
+        ("a.js", "*** Update File: a.js\n@@\n+eval(x)\n *** End Patch\n"),
+        ("a.js", "*** Environment ID: one\n*** Add File: a.js\n+eval(x)\n*** End Patch\nEOF"),
+    ] {
+        let output = check("apply_patch", json!({"command":format!("*** Begin Patch\n{patch}")}), &deny);
+        let decision = &output["hookSpecificOutput"];
+        assert_eq!(decision["permissionDecision"], "deny", "{patch}");
+        let reason = decision["permissionDecisionReason"].as_str().unwrap();
+        assert!(reason.contains(&format!("eval_injection in {file}, written line 1:")), "{reason}");
+    }
+    for patch in [
+        "*** Begin Patch\n*** Add File: a.js\n+x\n*** End Patch\n*** Add File: b.js\n+eval(x)",
+        "*** Begin Patch\n*** Add File: a.js\n+x\n*** End Patch\n*** Begin Patch\n*** Add File: b.js\n+x",
+    ] {
+        let output = check("apply_patch", json!({"command":patch}), &deny);
+        assert!(context(&output).contains("not scanned"), "{output}");
+    }
+}
+
+#[test]
+fn brackets_inside_strings_do_not_end_or_extend_a_call() {
+    let lines = |id: &str, path: &str, code: &str| {
+        let rule = RULES.iter().find(|r| r.id == id).unwrap();
+        rule.lines(path, code).ok().unwrap()
+    };
+    for (id, path, code) in [
+        ("python_subprocess_shell", "a.py", r#"subprocess.run("echo ) ; id", shell=True)"#),
+        ("python_subprocess_shell", "a.py", r#"subprocess.run('a\') b', shell=True)"#),
+        ("python_subprocess_shell", "a.py", "subprocess.run(\"\"\"a \" )\nb\"\"\", shell=True)"),
+        ("python_subprocess_shell", "a.py", "subprocess.run(cmd, # don't\n  shell=True)"),
+        ("child_process_exec", "a.js", r#"execFile("foo)", { shell: true })"#),
+        ("child_process_exec", "a.js", "execFile(`a\n)`, { shell: true })"),
+        ("unsafe_yaml_load", "a.py", "yaml.load(\"(\" + raw)\nyaml.load(other, Loader=yaml.SafeLoader)"),
+    ] {
+        assert_eq!(lines(id, path, code), [1], "{code}");
+    }
+    for (id, code) in [
+        ("python_subprocess_shell", "subprocess.run(\"(\")\nother(shell=True)"),
+        ("unsafe_yaml_load", "yaml.load(\")\" + raw, Loader=yaml.SafeLoader)"),
+    ] {
+        assert!(lines(id, "a.py", code).is_empty(), "{code}");
+    }
+    // The byte limit can fall inside a character.
+    let long = format!("subprocess.run('{}', shell=True)", "\u{e9}".repeat(MAX_SCAN_BYTES / 4));
+    assert!(lines("python_subprocess_shell", "a.py", &long).is_empty());
+    let long = format!("subprocess.run('a{}', shell=True)", "\u{e9}".repeat(MAX_SCAN_BYTES / 4));
+    assert!(lines("python_subprocess_shell", "a.py", &long).is_empty());
+}
+
+#[test]
 fn action_sets_the_decision_and_reports_stay_bounded() {
     for action in ["ask", "deny"] {
         let output = write("a.py", "eval(x)", &config(json!({"action":action})));

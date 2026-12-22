@@ -61,6 +61,22 @@ test("a finding can be waived and restored, and its text is not markup", async t
   assert.equal(node.querySelector("button"), null);
 });
 
+test("a finding in a pack label names the field and keeps other waivers", async t => {
+  const {ui, context, calls, click} = await mount(t);
+  const {asset, ...rest} = finding;
+  const label = {...rest, field: "description"};
+  const pick = ({rule_id, line, asset_sha256}) => ({rule_id, line, asset_sha256, reason: "Quoted example"});
+  const other = {asset, ...pick(finding)}, own = {field: "description", ...pick(label)};
+  let node = ui.details(context, pack, {state: "blocked", findings: [label], waivers: [other]});
+  assert.match(node.querySelector("summary").textContent, /^Blocked by the scan/);
+  assert.match(node.querySelector("li").textContent, /^Description · high/);
+  await click(node, "Waive line");
+  assert.deepEqual(calls[0][2], {waivers: [other, own]});
+  node = ui.details(context, pack, {state: "pinned", findings: [{...label, waived: true}], waivers: [other, own]});
+  await click(node, "Remove waiver");
+  assert.deepEqual(calls[1][2], {waivers: [other]});
+});
+
 test("local removals can be undone and built-in ones cannot", async t => {
   const {ui, win, context, calls, click, root} = await mount(t, () => ({removals: [
     {id: "old", match: "id_only", reason: "Withdrawn", built_in: true},

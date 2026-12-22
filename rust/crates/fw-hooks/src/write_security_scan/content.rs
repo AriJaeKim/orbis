@@ -38,44 +38,77 @@ fn edit_list(input: &Value) -> Option<String> {
     parts.filter(|p| !p.is_empty()).map(|p| p.join("\n"))
 }
 
+const BEGIN_PATCH: &str = "*** Begin Patch";
+const END_PATCH: &str = "*** End Patch";
+
+/// Part of a patch that a line belongs to.
+#[derive(Clone, Copy, PartialEq)]
+enum Section {
+    /// Before, between or after patches.
+    Outside,
+    /// In a patch with no file open, or after a deleted file.
+    NoFile,
+    Add,
+    Update,
+}
+
+/// Added text per file, read the way Codex reads a patch. An indented marker is a context
+/// line inside an updated file and a real marker everywhere else.
 fn patch(input: &Value) -> Option<Vec<Target>> {
-    let body = one(input, PATCH_KEYS)?.as_str()?;
-    let mut lines = body
-        .lines()
-        .skip_while(|line| line.trim() != "*** Begin Patch");
-    lines.next()?;
+    let body = one(input, PATCH_KEYS)?.as_str()?.trim();
     let mut targets: Vec<Target> = Vec::new();
-    let mut in_file = false;
-    let mut ended = false;
-    for line in lines {
-        if line.trim() == "*** End Patch" {
-            ended = true;
-            break;
+    let mut section = Section::Outside;
+    let mut found = false;
+    let mut lines = body.lines().peekable();
+    while let Some(line) = lines.next() {
+        // Codex also accepts an indented end marker on the last line of the text.
+        let last = lines.peek().is_none();
+        let marker = if section == Section::Update && !(last && line.trim() == END_PATCH) {
+            line.trim_end()
+        } else {
+            line.trim()
+        };
+        if section == Section::Outside {
+            if marker == BEGIN_PATCH {
+                section = Section::NoFile;
+                found = true;
+            } else if marker.starts_with("*** ") {
+                return None;
+            }
+            continue;
         }
+        let in_file = matches!(section, Section::Add | Section::Update);
         let header = |name: &str| {
-            line.strip_prefix(name)
+            marker
+                .strip_prefix(name)
                 .map(str::trim)
                 .filter(|path| !path.is_empty())
         };
-        if let Some(path) = header("*** Add File: ").or_else(|| header("*** Update File: ")) {
+        let add = header("*** Add File: ");
+        if marker == END_PATCH {
+            section = Section::Outside;
+        } else if let Some(path) = add.or_else(|| header("*** Update File: ")) {
             targets.push(Target {
                 path: path.to_owned(),
                 text: String::new(),
             });
-            in_file = true;
+            section = if add.is_some() { Section::Add } else { Section::Update };
         } else if header("*** Delete File: ").is_some() {
-            in_file = false;
+            section = Section::NoFile;
         } else if let Some(path) = header("*** Move to: ") {
             targets.last_mut().filter(|_| in_file)?.path = path.to_owned();
         } else if let Some(added) = line.strip_prefix('+') {
             let target = targets.last_mut().filter(|_| in_file)?;
             target.text.push_str(added);
             target.text.push('\n');
-        } else if line.starts_with("***") && line.trim() != "*** End of File" {
+        } else if marker.starts_with("***")
+            && marker != "*** End of File"
+            && header("*** Environment ID:").is_none()
+        {
             return None;
         }
     }
-    ended.then_some(targets)
+    (found && section == Section::Outside).then_some(targets)
 }
 
 pub(super) fn extract(tool: &str, input: &Value) -> Extracted {

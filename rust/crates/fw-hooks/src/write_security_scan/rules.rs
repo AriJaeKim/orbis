@@ -68,23 +68,51 @@ fn regex(pattern: &str) -> Checked<Regex> {
 }
 
 /// Text from the last `(` of a match to its closing bracket, within a byte limit.
+/// Brackets inside quoted strings do not count.
 fn call(text: &str, open: usize) -> &str {
+    let bytes = &text.as_bytes()[open..];
+    let limit = bytes.len().min(MAX_CALL_BYTES);
     let mut depth = 0usize;
-    for (i, b) in text.as_bytes()[open..].iter().enumerate() {
+    // The open quote mark, and whether it is a Python triple quote.
+    let mut quote: Option<(u8, bool)> = None;
+    let mut i = 0;
+    while i < limit {
+        let b = bytes[i];
+        let triple = bytes[i..].starts_with(&[b; 3]);
+        i += 1;
+        if let Some((mark, long)) = quote {
+            if b == b'\\' {
+                i += 1;
+            } else if b == mark && (triple || !long) {
+                i += if long { 2 } else { 0 };
+                quote = None;
+            } else if b == b'\n' && mark != b'`' && !long {
+                // Not a string after all, such as an apostrophe in a comment.
+                quote = None;
+            }
+            continue;
+        }
         match b {
+            b'\'' | b'"' | b'`' => {
+                let long = triple && b != b'`';
+                i += if long { 2 } else { 0 };
+                quote = Some((b, long));
+            }
             b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return &text[open..open + i];
+                }
+            }
             _ => {}
         }
-        if depth == 0 || i >= MAX_CALL_BYTES {
-            let mut end = open + i;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            return &text[open..end];
-        }
     }
-    &text[open..]
+    let mut end = open + limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[open..end]
 }
 
 impl Rule {
