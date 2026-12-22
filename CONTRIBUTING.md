@@ -31,6 +31,10 @@ Run `python -I -B -X utf8 tools/verify.py --suite core` on the commit proposed f
 
 The doctor's `--json` report replaces home directory prefixes with `~`. Use `--show-local-paths` only for local troubleshooting. Review reports for private information before sharing them.
 
+## Security scanning
+
+CI scans the committed Cargo and npm lockfiles with OSV-Scanner and analyzes JavaScript, TypeScript, Python and Rust with CodeQL. A pull request that changes dependencies fails only on advisories it adds. Pushes to `dev` and `main` record all advisories as code scanning alerts, and the weekly and manual runs fail while any remain. Add each new lockfile to every scan step in [the OSV-Scanner workflow](.github/workflows/osv-scanner.yml).
+
 ## Auditable release builds
 
 From the repository root with Node.js 22 and stable Rust, run
