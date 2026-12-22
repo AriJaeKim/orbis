@@ -58,6 +58,76 @@ fn claude_56_view_after_discovery() {
     }
 }
 
+#[test]
+fn claude_56_view_respects_capability_restrictions_and_provider_scope() {
+    let r = store().registry;
+    r.ingest_discovered_models(
+        "claudeAgent",
+        [
+            (
+                "claude-opus-5-6",
+                Capabilities {
+                    supported_effort_levels: Some(vec![
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                    ]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "claude-sonnet-5-6",
+                Capabilities {
+                    supports_reasoning_effort: Some(false),
+                    ..Default::default()
+                },
+            ),
+        ],
+        now(),
+    )
+    .unwrap();
+    r.ingest_discovered_models(
+        "openrouter",
+        [("claude-opus-5-6", Capabilities::default())],
+        now(),
+    )
+    .unwrap();
+
+    let rows = r.list().unwrap();
+    let restricted = rows
+        .iter()
+        .find(|m| m.provider_id == "claudeAgent" && m.model_id == "claude-opus-5-6")
+        .unwrap()
+        .view();
+    assert_eq!(
+        restricted["supported_effort_levels"],
+        json!(["low", "medium", "high"])
+    );
+    assert_eq!(restricted["default_effort"], "medium");
+    assert_eq!(restricted["option_key"], "effort");
+    assert_eq!(restricted["ultracode"], json!([false, true]));
+
+    let disabled = rows
+        .iter()
+        .find(|m| m.provider_id == "claudeAgent" && m.model_id == "claude-sonnet-5-6")
+        .unwrap()
+        .view();
+    assert_eq!(disabled["label"], "Claude Sonnet 5.6");
+    assert!(disabled.get("supported_effort_levels").is_none());
+    assert!(disabled.get("option_key").is_none());
+    assert!(disabled.get("ultracode").is_none());
+
+    let third_party = rows
+        .iter()
+        .find(|m| m.provider_id == "openrouter" && m.model_id == "claude-opus-5-6")
+        .unwrap()
+        .view();
+    assert!(third_party.get("supported_effort_levels").is_none());
+    assert!(third_party.get("default_effort").is_none());
+    assert!(third_party.get("option_key").is_none());
+    assert!(third_party.get("ultracode").is_none());
+}
+
 fn seed_astra(r: &ModelRegistry) -> usize {
     r.ingest_discovered_models(PROVIDER, [(ID, Capabilities::default())], now())
         .unwrap()

@@ -15,10 +15,17 @@ pub struct Capabilities {
     pub supports_vision: Option<bool>,
     pub supports_reasoning_effort: Option<bool>,
     pub supports_prompt_cache: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_effort_levels: Option<Vec<String>>,
 }
 impl Capabilities {
     pub(super) fn valid(&self) -> bool {
-        self.context_window_tokens != Some(0) && self.max_output_tokens != Some(0)
+        self.context_window_tokens != Some(0)
+            && self.max_output_tokens != Some(0)
+            && self
+                .supported_effort_levels
+                .as_ref()
+                .is_none_or(|levels| levels.iter().all(|s| !s.trim().is_empty()))
     }
     pub(super) fn fill(&mut self, c: Self) {
         self.context_window_tokens = self.context_window_tokens.or(c.context_window_tokens);
@@ -29,6 +36,9 @@ impl Capabilities {
             .supports_reasoning_effort
             .or(c.supports_reasoning_effort);
         self.supports_prompt_cache = self.supports_prompt_cache.or(c.supports_prompt_cache);
+        if self.supported_effort_levels.is_none() {
+            self.supported_effort_levels = c.supported_effort_levels;
+        }
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

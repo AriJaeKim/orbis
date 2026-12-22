@@ -285,9 +285,12 @@ pub fn ingest_provider_models(
                         context_window_tokens: h.context_window,
                         supports_tools: h.supports_tools,
                         supports_vision: h.supports_vision,
-                        supports_reasoning_effort: h.supports_reasoning_effort,
+                        supports_reasoning_effort: h
+                            .supports_reasoning_effort
+                            .or_else(|| (h.supports_thinking == Some(false)).then_some(false)),
                         max_output_tokens: h.max_output_tokens,
                         supports_prompt_cache: h.supports_prompt_cache,
+                        supported_effort_levels: h.effort_levels.clone(),
                     },
                 )
             }),

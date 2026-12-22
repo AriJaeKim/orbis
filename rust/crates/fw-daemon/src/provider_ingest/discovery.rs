@@ -101,8 +101,11 @@ pub(crate) fn catalog_capabilities(item: &Value) -> crate::model_registry::Capab
         max_output_tokens: hint.max_output_tokens.or_else(|| positive(&caps["maxOutputTokens"])),
         supports_tools: hint.supports_tools.or_else(|| caps["supportsTools"].as_bool()),
         supports_vision: hint.supports_vision.or_else(|| caps["supportsVision"].as_bool()),
-        supports_reasoning_effort: hint.supports_reasoning_effort,
+        supports_reasoning_effort: hint
+            .supports_reasoning_effort
+            .or_else(|| (hint.supports_thinking == Some(false)).then_some(false)),
         supports_prompt_cache: hint.supports_prompt_cache.or_else(|| caps["supportsPromptCache"].as_bool()),
+        supported_effort_levels: hint.effort_levels,
     }
 }
 

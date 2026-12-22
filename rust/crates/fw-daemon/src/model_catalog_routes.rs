@@ -148,6 +148,7 @@ pub fn is_denied_model(id: &str) -> bool {
 }
 
 fn build_model(
+    provider: &str,
     item: &Value,
     id: &str,
     label: &str,
@@ -160,11 +161,22 @@ fn build_model(
     }
     let label = label.trim();
     let label = if label.is_empty() { id } else { label };
+    let capabilities = crate::provider_ingest::catalog_capabilities(item);
     let mut supported_effort_levels = Vec::new();
     for level in efforts {
         let trimmed = level.trim();
         if !trimmed.is_empty() && !supported_effort_levels.iter().any(|e| e == trimmed) {
             supported_effort_levels.push(trimmed.to_owned());
+        }
+    }
+    if supported_effort_levels.is_empty()
+        && let Some(ref hinted) = capabilities.supported_effort_levels
+    {
+        for level in hinted {
+            let trimmed = level.trim();
+            if !trimmed.is_empty() && !supported_effort_levels.iter().any(|e| e == trimmed) {
+                supported_effort_levels.push(trimmed.to_owned());
+            }
         }
     }
     let label = if id == "gemini-helium" {
@@ -173,16 +185,17 @@ fn build_model(
     } else if fw_core::direct_cli_runner::is_carbon(id) {
         supported_effort_levels = fw_core::direct_cli_runner::CARBON_EFFORTS.map(str::to_owned).to_vec();
         "Gemini 4 Carbon"
-    } else if id.eq_ignore_ascii_case("claude-opus-5-6") {
-        supported_effort_levels = fw_core::direct_cli_runner::CLAUDE_56_EFFORTS
-            .map(str::to_owned)
-            .to_vec();
-        "Claude Opus 5.6"
-    } else if id.eq_ignore_ascii_case("claude-sonnet-5-6") {
-        supported_effort_levels = fw_core::direct_cli_runner::CLAUDE_56_EFFORTS
-            .map(str::to_owned)
-            .to_vec();
-        "Claude Sonnet 5.6"
+    } else if let Some(claude_label) = crate::model_registry::claude_56_label(id)
+        && crate::model_registry::is_claude_provider(provider)
+    {
+        if supported_effort_levels.is_empty()
+            && capabilities.supports_reasoning_effort != Some(false)
+        {
+            supported_effort_levels = fw_core::direct_cli_runner::CLAUDE_56_EFFORTS
+                .map(str::to_owned)
+                .to_vec();
+        }
+        claude_label
     } else {
         label
     };
@@ -195,7 +208,7 @@ fn build_model(
         label: label.to_owned(),
         supported_effort_levels,
         tier,
-        capabilities: crate::provider_ingest::catalog_capabilities(item),
+        capabilities,
     })
 }
 
@@ -206,7 +219,7 @@ pub(crate) fn ready(record: &Value) -> bool {
         && record.pointer("/auth/status").and_then(Value::as_str) != Some("unauthenticated")
 }
 
-fn project_t3(record: &Value) -> Option<ProviderDiscovery> {
+fn project_t3(provider: &str, record: &Value) -> Option<ProviderDiscovery> {
     if !ready(record) {
         return None;
     }
@@ -232,6 +245,7 @@ fn project_t3(record: &Value) -> Option<ProviderDiscovery> {
                 .filter_map(|o| o["id"].as_str())
                 .map(str::to_owned);
             build_model(
+                provider,
                 m,
                 id,
                 m["name"].as_str().unwrap_or(id),
@@ -332,6 +346,7 @@ fn codex_catalog(path: &Path) -> Option<ProviderDiscovery> {
                 .filter_map(|e| e["effort"].as_str())
                 .map(str::to_owned);
             build_model(
+                "codex",
                 m,
                 id,
                 m["display_name"].as_str().unwrap_or(id),
@@ -384,7 +399,7 @@ fn runtime_urls(registry: &Value) -> std::collections::BTreeMap<String, String> 
     urls
 }
 
-fn runtime_models(data: &Value) -> Vec<DiscoveredModel> {
+fn runtime_models(provider: &str, data: &Value) -> Vec<DiscoveredModel> {
     data["data"]
         .as_array()
         .or_else(|| data["models"].as_array())
@@ -392,12 +407,12 @@ fn runtime_models(data: &Value) -> Vec<DiscoveredModel> {
         .flatten()
         .filter_map(|m| {
             let id = m["id"].as_str().or_else(|| m["name"].as_str())?;
-            build_model(m, id, id, [], None)
+            build_model(provider, m, id, id, [], None)
         })
         .collect()
 }
 
-fn local_catalog(url: &str) -> Option<ProviderDiscovery> {
+fn local_catalog(provider: &str, url: &str) -> Option<ProviderDiscovery> {
     use crate::provider_ingest::{
         HttpMethod, LoopbackIngestTransport, ProviderIngestTransport, TransportRequest,
     };
@@ -414,7 +429,7 @@ fn local_catalog(url: &str) -> Option<ProviderDiscovery> {
     if response.status != 200 {
         return None;
     }
-    let models = runtime_models(&serde_json::from_slice(&response.body).ok()?);
+    let models = runtime_models(provider, &serde_json::from_slice(&response.body).ok()?);
     (!models.is_empty()).then(|| ProviderDiscovery {
         models,
         fetched_at: Utc::now(),
@@ -458,7 +473,7 @@ impl ModelCatalogProbe for LocalProbe {
             }
             if let Some(record) = read_json(&path)
                 && record["instanceId"] == id
-                && project_t3(&record).is_some()
+                && project_t3(id, &record).is_some()
             {
                 extra.push(id.to_owned());
             }
@@ -470,7 +485,7 @@ impl ModelCatalogProbe for LocalProbe {
 
     fn discover(&self, provider: &str, refresh: bool) -> Option<ProviderDiscovery> {
         if let Some(url) = self.runtimes.get(provider) {
-            return local_catalog(url);
+            return local_catalog(provider, url);
         }
         let cache_id = match provider {
             fw_core::providers::CODEX_API => self.t3_quota.codex_api_instance_id()?,
@@ -487,7 +502,7 @@ impl ModelCatalogProbe for LocalProbe {
         if record.get("instanceId").is_some_and(|id| id != cache_id) {
             return None;
         }
-        let cached = project_t3(&record)?;
+        let cached = project_t3(provider, &record)?;
         if provider != "codex" {
             return Some(cached);
         }
@@ -566,6 +581,8 @@ pub(crate) fn discover(
                                 }
                                 if !m.supported_effort_levels.is_empty() {
                                     caps.supports_reasoning_effort.get_or_insert(true);
+                                    caps.supported_effort_levels
+                                        .get_or_insert_with(|| m.supported_effort_levels.clone());
                                 }
                                 (provider.as_str(), m.id.clone(), caps)
                             }));
@@ -578,7 +595,12 @@ pub(crate) fn discover(
                         "fetched_at": d.fetched_at,
                         "models": allowed_models.iter().map(|model| {
                             let mut row = json!(model);
-                            crate::model_registry::apply_model_options(&model.id, &mut row);
+                            crate::model_registry::apply_model_options(
+                                provider,
+                                &model.id,
+                                &model.capabilities,
+                                &mut row,
+                            );
                             row
                         }).collect::<Vec<_>>(),
                     })

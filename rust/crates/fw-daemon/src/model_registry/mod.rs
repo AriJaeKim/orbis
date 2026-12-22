@@ -111,7 +111,28 @@ fn family(provider: &str, id: &str) -> String {
     .into()
 }
 
-pub(crate) fn apply_model_options(id: &str, row: &mut Value) {
+pub(crate) fn is_claude_provider(provider: &str) -> bool {
+    provider.eq_ignore_ascii_case("claudeAgent")
+        || provider.eq_ignore_ascii_case("claude")
+        || provider.eq_ignore_ascii_case("anthropic")
+}
+
+pub(crate) fn claude_56_label(id: &str) -> Option<&'static str> {
+    if id.eq_ignore_ascii_case("claude-opus-5-6") {
+        Some("Claude Opus 5.6")
+    } else if id.eq_ignore_ascii_case("claude-sonnet-5-6") {
+        Some("Claude Sonnet 5.6")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn apply_model_options(
+    provider: &str,
+    id: &str,
+    capabilities: &Capabilities,
+    row: &mut Value,
+) {
     use fw_core::direct_cli_runner::{
         CARBON_DEFAULT, CARBON_EFFORTS, CLAUDE_56_DEFAULT, CLAUDE_56_EFFORTS, is_carbon,
     };
@@ -125,16 +146,45 @@ pub(crate) fn apply_model_options(id: &str, row: &mut Value) {
         row["supported_effort_levels"] = json!(CARBON_EFFORTS);
         row["default_effort"] = json!(CARBON_DEFAULT);
         row["option_key"] = json!("thought_level");
-    } else if id.eq_ignore_ascii_case("claude-opus-5-6")
-        || id.eq_ignore_ascii_case("claude-sonnet-5-6")
+    } else if let Some(label) = claude_56_label(id)
+        && is_claude_provider(provider)
     {
-        row["label"] = json!(if id.eq_ignore_ascii_case("claude-opus-5-6") {
-            "Claude Opus 5.6"
+        row["label"] = json!(label);
+        if capabilities.supports_reasoning_effort == Some(false) {
+            return;
+        }
+        let existing_efforts = row
+            .get("supported_effort_levels")
+            .and_then(Value::as_array)
+            .filter(|arr| !arr.is_empty())
+            .cloned()
+            .or_else(|| {
+                capabilities
+                    .supported_effort_levels
+                    .as_ref()
+                    .filter(|levels| !levels.is_empty())
+                    .map(|levels| levels.iter().map(|s| json!(s)).collect())
+            });
+        let efforts = match existing_efforts {
+            Some(explicit) => {
+                row["supported_effort_levels"] = Value::Array(explicit.clone());
+                explicit
+            }
+            None => {
+                let defaults: Vec<Value> = CLAUDE_56_EFFORTS.iter().map(|s| json!(s)).collect();
+                row["supported_effort_levels"] = Value::Array(defaults.clone());
+                defaults
+            }
+        };
+        let default_effort = if efforts.iter().any(|v| v.as_str() == Some(CLAUDE_56_DEFAULT)) {
+            CLAUDE_56_DEFAULT
         } else {
-            "Claude Sonnet 5.6"
-        });
-        row["supported_effort_levels"] = json!(CLAUDE_56_EFFORTS);
-        row["default_effort"] = json!(CLAUDE_56_DEFAULT);
+            efforts
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or(CLAUDE_56_DEFAULT)
+        };
+        row["default_effort"] = json!(default_effort);
         row["option_key"] = json!("effort");
         row["ultracode"] = json!([false, true]);
     }
@@ -174,10 +224,10 @@ impl Model {
             && self.efficiency_profile.valid(&self.capabilities)
             && self.efficiency_profile.sample_count == self.samples.len()
     }
-    fn view(&self) -> Value {
+    pub(crate) fn view(&self) -> Value {
         let mut v = json!(self);
         v.as_object_mut().unwrap().remove("samples");
-        apply_model_options(&self.model_id, &mut v);
+        apply_model_options(&self.provider_id, &self.model_id, &self.capabilities, &mut v);
         v
     }
 }

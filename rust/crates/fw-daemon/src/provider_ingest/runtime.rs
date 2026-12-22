@@ -146,8 +146,11 @@ impl ModelProbeRunner for CatalogProbe {
                 max_output_tokens: hint.max_output_tokens,
                 supports_tools: hint.supports_tools,
                 supports_vision: hint.supports_vision,
-                supports_reasoning_effort: hint.supports_reasoning_effort,
+                supports_reasoning_effort: hint
+                    .supports_reasoning_effort
+                    .or_else(|| (hint.supports_thinking == Some(false)).then_some(false)),
                 supports_prompt_cache: hint.supports_prompt_cache,
+                supported_effort_levels: hint.effort_levels,
             },
             ..Default::default()
         })
