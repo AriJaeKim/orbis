@@ -109,9 +109,13 @@ pub(super) fn find_roots(args: &[String]) -> &[String] {
             "-H" | "-L" | "-P" => start += 1,
             "-D" => start += 2,
             _ if a.starts_with("-O") => start += 1,
+            // The options of BSD, where a path follows `-f`.
+            "-f" => start += 1,
+            _ if a.len() > 1 && a[1..].bytes().all(|b| b"EHLPXdsx".contains(&b)) => start += 1,
             _ => break,
         }
     }
+    start += usize::from(args.get(start).is_some_and(|a| a == "--"));
     let roots = args.get(start..).unwrap_or(&[]);
     let len = roots
         .iter()
@@ -482,6 +486,7 @@ pub(super) fn scope_args(exe: &str, args: &[String], cwd: Option<&str>) -> Vec<S
                     Some((key, value)) if windows_hardline::is_ps_path_param(&key) => {
                         format!("-{key}:{}", place_all(value))
                     }
+                    Some(_) if !windows_hardline::is_ps_array(arg) => arg.clone(),
                     _ if is_option(arg) => arg.clone(),
                     _ => place_all(arg),
                 }),
@@ -571,7 +576,7 @@ pub(super) fn parse_start_process_command(args: &[String]) -> super::Checked<Str
                     args.get(*idx).cloned().ok_or(Failure::Invalid)
                 }
             };
-            if key == "fp" || (key.len() >= 4 && "filepath".starts_with(&key)) {
+            if key == "fp" || "filepath".starts_with(&key) {
                 filepath = Some(take_val(&mut i)?);
             } else if key == "args" || (!key.is_empty() && "argumentlist".starts_with(&key)) {
                 arglist.push(take_val(&mut i)?);
@@ -580,24 +585,18 @@ pub(super) fn parse_start_process_command(args: &[String]) -> super::Checked<Str
                     i += 1;
                     arglist.push(args[i].clone());
                 }
-            } else if matches!(
-                key.as_str(),
-                "verb" | "wd" | "ws" | "ea" | "wa" | "ov" | "ev"
-            ) || [
-                "workingdirectory",
-                "windowstyle",
-                "credential",
-                "redirectstandarderror",
-                "redirectstandardinput",
-                "redirectstandardoutput",
-                "environment",
-                "erroraction",
-                "warningaction",
-                "outvariable",
-                "errorvariable",
-            ]
-            .iter()
-            .any(|f| key.len() >= 3 && f.starts_with(&key))
+            } else if matches!(key.as_str(), "verb" | "wd" | "ws")
+                || [
+                    "workingdirectory",
+                    "windowstyle",
+                    "redirectstandarderror",
+                    "redirectstandardinput",
+                    "redirectstandardoutput",
+                    "environment",
+                ]
+                .iter()
+                .any(|f| key.len() >= 3 && f.starts_with(&key))
+                || windows_hardline::is_ps_non_path_value_flag(&format!("-{key}"))
             {
                 let _ = take_val(&mut i)?;
             } else if matches!(key.as_str(), "vb" | "db")

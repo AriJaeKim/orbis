@@ -339,10 +339,7 @@ pub(super) fn inspect_hardline(
         if let Some(flat) = is_ps.then(|| ps_parens::flatten(&current)).flatten() {
             queue.push((flat, depth, is_ps, stmt_whatif_ok, dir.clone()));
         }
-        if let Some(stripped) = is_ps
-            .then(|| ps_text::strip_glued_comments(&current))
-            .flatten()
-        {
+        if let Some(stripped) = is_ps.then(|| ps_text::second_reading(&current)).flatten() {
             queue.push((stripped, depth, is_ps, stmt_whatif_ok, dir.clone()));
         }
         if let Some(paths) = (!is_ps)
@@ -357,7 +354,7 @@ pub(super) fn inspect_hardline(
         } else {
             heredoc::mask_nested_heredoc_bodies(&current, shadowed)?.into_owned()
         };
-        let (bodies, finding) = super::pipelines::stdin_commands(&heredoc_masked, is_ps);
+        let (bodies, finding) = super::pipelines::stdin_commands(&heredoc_masked, is_ps, &dir);
         match finding {
             Some(super::shell::Finding::Hardline(kind)) => return Ok(Some(kind)),
             Some(super::shell::Finding::ParserBudgetExceeded) => budget_hit = true,

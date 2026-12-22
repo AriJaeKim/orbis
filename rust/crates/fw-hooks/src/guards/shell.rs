@@ -480,10 +480,7 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
             Ok(None) => {}
             Err(_) => budget_hit = true,
         }
-        if let Some(stripped) = powershell
-            .then(|| ps_text::strip_glued_comments(&body))
-            .flatten()
-        {
+        if let Some(stripped) = powershell.then(|| ps_text::second_reading(&body)).flatten() {
             pending.push((stripped, depth, local.clone(), powershell, true));
         }
         // Detection-only text has lost the quotes that tell a value from a command.
@@ -513,7 +510,7 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
             return Some(Finding::SelfRepo);
         }
         if !detection_only {
-            let (literal, reason) = super::pipelines::stdin_commands(&body, powershell);
+            let (literal, reason) = super::pipelines::stdin_commands(&body, powershell, &local);
             if let Some(reason) = reason {
                 if reason.is_deny() {
                     return Some(reason);

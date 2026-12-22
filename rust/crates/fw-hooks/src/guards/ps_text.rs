@@ -210,6 +210,32 @@ pub(super) fn strip_glued_comments(text: &str) -> Option<String> {
     (stripped != strip(text, false)).then(|| stripped.into_owned())
 }
 
+/// Another reading of the text: without glued comments, and with `./` before each quoted array
+/// element such as `'-Exclude:a',b`. The quotes make it a path, and they are lost with the words.
+pub(super) fn second_reading(text: &str) -> Option<String> {
+    static ELEMENT: OnceLock<Regex> = OnceLock::new();
+    let stripped = strip_glued_comments(text);
+    let current = stripped.as_deref().unwrap_or(text);
+    let element = ELEMENT.get_or_init(|| {
+        let name = "[-\u{2013}-\u{2015}](?:exc|inc)[a-z]*:";
+        Regex::new(&format!(
+            r#"(?i)(['\u{{2018}}-\u{{201b}}"\u{{201c}}-\u{{201e}}]|(?P<tick>`))(?P<rest>{name}[^'"\u{{2018}}-\u{{201e}}\r\n]*['"\u{{2018}}-\u{{201e}}]?\s*,)"#
+        ))
+        .unwrap()
+    });
+    match element.replace_all(current, |cap: &regex::Captures<'_>| {
+        let quote = if cap.name("tick").is_some() {
+            ""
+        } else {
+            &cap[1]
+        };
+        format!("{quote}./{}", &cap["rest"])
+    }) {
+        Cow::Owned(marked) => Some(marked),
+        Cow::Borrowed(_) => stripped,
+    }
+}
+
 fn strip(text: &str, glued: bool) -> Cow<'_, str> {
     if !text.contains("<#") {
         return Cow::Borrowed(text);

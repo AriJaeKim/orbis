@@ -87,10 +87,14 @@ pub(super) fn protected(path: &str, local: Option<&str>) -> bool {
 pub(super) fn names_controls(exe: &str, args: &[String], local: Option<&str>) -> bool {
     // The grants folder also holds ordinary notes, and later commands are read in it.
     let enters = directories::is_change(exe);
+    let unwritten = unwritten(exe, args);
     !matches!(
         exe,
         "cat" | "get-content" | "gc" | "echo" | "printf" | "rg" | "grep" | "ls" | "git"
     ) && args.iter().any(|arg| {
+        if unwritten.is_some_and(|word| std::ptr::eq(word, arg)) {
+            return false;
+        }
         let folder = directories::resolve(local, arg);
         let grants = matches!(location(folder.trim_end_matches('/')), Location::Grants);
         protected(arg, local) && !(enters && grants)
@@ -392,14 +396,46 @@ pub(super) fn rsync_operands(args: &[String]) -> Vec<&str> {
 /// How many commands inside another one are read, as in `sh -c "env -S 'rm x'"`.
 const MAX_CARRIED: usize = 2;
 
-const REMOVES: &[&str] = &["rm", "rmdir", "unlink", "shred", "mv", "truncate"];
+const REMOVES: &[&str] = &[
+    "rm",
+    "rmdir",
+    "unlink",
+    "shred",
+    "mv",
+    "truncate",
+    "del",
+    "erase",
+    "rd",
+    "remove-item",
+    "ri",
+    "move-item",
+    "clear-content",
+];
+
+/// Commands that run no other command and change no file.
+const READERS: &[&str] = &[
+    "echo", "printf", "cat", "grep", "egrep", "fgrep", "rg", "head", "tail", "wc", "sort", "uniq",
+    "cut", "ls", "stat", "file", "du", "diff", "cmp", "basename", "dirname", "realpath",
+    "readlink", "test", "[", ":", "true", "false", "cd", "pwd", "exit",
+];
 
 /// The text that a shell, or a program such as `env -S`, runs as commands.
 fn carried_text(exe: &str, args: &[String]) -> Option<String> {
     let carries = fetch_exec::is_shell_sink(exe)
-        || matches!(exe, "eval" | "su" | "script" | "watch")
+        || matches!(exe, "eval" | "su" | "script" | "watch" | "trap" | "cmd")
         || wrappers::is_command_carrier(exe, args);
     carries.then(|| wrappers::shell_command(exe, args).unwrap_or_else(|_| args.join(" ")))
+}
+
+fn is_find_exec(arg: &str) -> bool {
+    matches!(arg, "-exec" | "-execdir" | "-ok" | "-okdir")
+}
+
+/// Whether any word of the text is the name of a program that removes files.
+fn names_remover(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .split(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c)))
+        .any(|name| REMOVES.contains(&name.strip_suffix(".exe").unwrap_or(name)))
 }
 
 /// Whether a command removes or empties the files that `find` or `xargs` gives it.
@@ -415,60 +451,68 @@ fn removes(command: &[String], depth: usize) -> bool {
     if REMOVES.contains(&exe.as_str()) {
         return true;
     }
+    if exe == "find" {
+        return rest.iter().any(|a| a == "-delete")
+            || (rest.iter().any(|a| is_find_exec(a)) && names_remover(&rest.join(" ")));
+    }
     let Some(text) = carried_text(&exe, rest) else {
         return false;
     };
     // `sh -c '"$@"' _ rm` has the program in an argument of the script.
-    if fetch_exec::is_shell_sink(&exe)
+    let positional = fetch_exec::is_shell_sink(&exe)
         && rest
             .iter()
-            .any(|word| REMOVES.contains(&windows_hardline::normalize_exe(word).as_str()))
-    {
-        return true;
-    }
-    let commands = Some(&text)
+            .any(|word| REMOVES.contains(&windows_hardline::normalize_exe(word).as_str()));
+    positional || text_removes(&text, depth)
+}
+
+/// Whether text that a shell reads has a command that removes files.
+fn text_removes(text: &str, depth: usize) -> bool {
+    let commands = Some(text)
         .filter(|text| depth < MAX_CARRIED && !text.contains(['`', '(']))
         .and_then(|text| shell::split_lenient(text, false).ok());
     if let Some(commands) = commands {
-        let variable = |command: &Vec<String>| {
-            wrappers::peel_wrappers(command).is_some_and(|(program, _)| program.contains('$'))
-        };
         if commands.iter().any(|command| removes(command, depth + 1)) {
             return true;
         }
-        if !commands.iter().any(variable) {
+        // The text of a carrier was read above. Without any, it runs its input.
+        let known = |command: &Vec<String>| {
+            wrappers::peel_wrappers(command).is_none_or(|(program, args)| {
+                let exe = windows_hardline::normalize_exe(program);
+                READERS.contains(&exe.as_str())
+                    || exe == "find"
+                    || carried_text(&exe, args).is_some_and(|text| !text.is_empty())
+            })
+        };
+        if commands.iter().all(known) {
             return false;
         }
     }
-    // The program is not known, so any word can be its name.
-    text.to_ascii_lowercase()
-        .split(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c)))
-        .any(|name| REMOVES.contains(&name))
+    // Another program can run any word of the text.
+    names_remover(text)
 }
 
 /// Whether a command gives the file names that it reads to one that removes the files.
 pub(super) fn removes_input(words: &[String]) -> bool {
-    fn read(words: &[String], depth: usize) -> bool {
-        let is_xargs = |word: &String| windows_hardline::normalize_exe(word) == "xargs";
-        if let Some(at) = words.iter().position(is_xargs) {
-            return removes_files(wrappers::wrapper_tail("xargs", &words[at + 1..]));
-        }
-        let Some((program, args)) = wrappers::peel_wrappers(words) else {
-            return false;
-        };
-        let exe = windows_hardline::normalize_exe(program);
-        if exe == "parallel" {
-            // A shell reads the template, which can be one word.
-            let template = wrappers::wrapper_tail(&exe, args).join(" ");
-            return shell::split_lenient(&template, false)
-                .is_ok_and(|commands| commands.iter().any(|command| removes_files(command)));
-        }
-        depth < MAX_CARRIED
-            && carried_text(&exe, args)
-                .and_then(|text| shell::split_lenient(&text, false).ok())
-                .is_some_and(|commands| commands.iter().any(|command| read(command, depth + 1)))
+    let is_xargs = |word: &String| windows_hardline::normalize_exe(word) == "xargs";
+    if let Some(at) = words.iter().position(is_xargs) {
+        return removes_files(wrappers::wrapper_tail("xargs", &words[at + 1..]));
     }
-    read(words, 0)
+    let Some((program, args)) = wrappers::peel_wrappers(words) else {
+        return false;
+    };
+    let exe = windows_hardline::normalize_exe(program);
+    if exe == "parallel" {
+        // A shell reads the template, which can be one word.
+        return text_removes(&wrappers::wrapper_tail(&exe, args).join(" "), 0);
+    }
+    // `sh -c 'rm x; cat'` removes nothing that it reads.
+    let reads_names = |text: &str| {
+        ["xargs", "parallel", "read", "mapfile", "$input", "(", "`"]
+            .iter()
+            .any(|name| text.to_ascii_lowercase().contains(name))
+    };
+    carried_text(&exe, args).is_some_and(|text| reads_names(&text) && text_removes(&text, 0))
 }
 
 /// Whether a path is a protected folder, or the one around the grants folder.
@@ -495,7 +539,7 @@ fn is_remote(path: &str) -> bool {
 /// Whether `find` runs a command that removes what it finds in the grants folder.
 fn find_removes(args: &[String], found: &dyn Fn(&[String]) -> bool) -> bool {
     args.iter().enumerate().any(|(at, arg)| {
-        if !matches!(arg.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+        if !is_find_exec(arg) {
             return false;
         }
         let command = args[at + 1..]
@@ -515,6 +559,21 @@ fn is_perl_rename(args: &[String]) -> bool {
                 .iter()
                 .any(|start| arg.starts_with(start))
         })
+}
+
+/// The expression of a Perl `rename`, or the only path of `rsync`, which it then lists.
+fn unwritten<'a>(exe: &str, args: &'a [String]) -> Option<&'a String> {
+    match exe {
+        "rename" if is_perl_rename(args) => args.iter().find(|arg| !arg.starts_with('-')),
+        // An option such as `--log-file` can name a file to write.
+        "rsync" => match rsync_operands(args)[..] {
+            [path] if args.iter().filter(|a| a.contains(['/', '\\'])).count() == 1 => {
+                args.iter().find(|arg| std::ptr::eq(arg.as_str(), path))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Whether a command deletes, moves, or replaces the grants folder through the folder around it.
@@ -549,7 +608,8 @@ fn replaces_grants(exe: &str, args: &[String], raw_args: &[String], local: Optio
                 |a: &String| matches!(&**a, "--remove-source-files" | "--remove-sent-files");
             let here = |path: &str| !is_remote(path);
             let into = here(to) && holds(to);
-            (here(to) && protected(&to.to_ascii_lowercase(), local))
+            // A single path is only listed.
+            (!sources.is_empty() && here(to) && protected(&to.to_ascii_lowercase(), local))
                 || (args.iter().any(deletes) && into)
                 || (args.iter().any(moves)
                     && sources
@@ -651,8 +711,13 @@ pub(super) fn writes_to(exe: &str, args: &[String], selects: &dyn Fn(&str) -> bo
                     || a.strip_prefix('-')
                         .is_some_and(|flags| !flags.starts_with('-') && flags.contains('i'))
             }));
+    // The expression of a Perl `rename` is no path.
+    let expression = unwritten(exe, args);
     write
         && args.iter().any(|p| {
+            if expression.is_some_and(|word| std::ptr::eq(word, p)) {
+                return false;
+            }
             selects(p) || (p.contains(',') && windows_hardline::ps_array_items(p).any(selects))
         })
 }
