@@ -462,9 +462,11 @@ pub(super) fn scope_args(exe: &str, args: &[String], cwd: Option<&str>) -> Vec<S
     };
     // An absolute element of a PowerShell array stays as it is.
     let place_all = |text: &str| text.split(',').map(place).collect::<Vec<_>>().join(",");
-    // A comma in `--exclude=a,b` separates no paths.
+    // A comma in `--exclude=a,b` separates no paths. PowerShell commands have no such options.
+    let posix = matches!(exe, "find" | "chmod" | "chown" | "mv" | "rsync");
     let is_option = |text: &str| {
-        text.starts_with('-')
+        posix
+            && text.starts_with("--")
             && text
                 .split(',')
                 .next()

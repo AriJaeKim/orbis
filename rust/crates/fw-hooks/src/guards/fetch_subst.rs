@@ -206,7 +206,10 @@ fn strip_attached_code_flag<'a>(exe: &str, prefix: &'a str) -> Option<&'a str> {
     let idx = flags.find(|c| code_flags.contains(c))?;
     Some(&flags[idx + 1..])
 }
-fn runs_output(head: &str, process: bool) -> bool {
+fn runs_output(head: &str, process: bool, depth: usize) -> bool {
+    if depth > MAX_DEPTH {
+        return true;
+    }
     let Ok(commands) = shell::split_lenient(&format!("{head}{MARK}"), false) else {
         return false;
     };
@@ -225,6 +228,13 @@ fn runs_output(head: &str, process: bool) -> bool {
     }
     let exe = win::normalize_exe(program);
     let plain = redirects::plain(args);
+    if exe == "env" {
+        // `env -S` reads the output as a command, or as a part of one.
+        return super::wrappers::extract_env_split_payload(plain).is_some_and(|text| {
+            text.split_once(MARK)
+                .is_some_and(|(head, _)| runs_output(head, process, depth + 1))
+        });
+    }
     let Some((last, before)) = plain.split_last().filter(|(w, _)| w.ends_with(MARK)) else {
         // `<<< "code` and `< <(...)` feed standard input.
         let Some(prefix) = redirects::here_string(args)
@@ -373,7 +383,7 @@ fn scan(text: &str, depth: usize, remaining: &mut usize) -> Result<bool, Failure
             *remaining = remaining
                 .checked_sub(statement.len())
                 .ok_or(Failure::ParserBudgetExceeded)?;
-            if runs_output(statement, s.process) {
+            if runs_output(statement, s.process, 0) {
                 return Ok(true);
             }
         }

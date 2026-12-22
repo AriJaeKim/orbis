@@ -456,6 +456,27 @@ fn is_self_contained_option(exe: &str, arg: &str) -> bool {
     }
 }
 
+/// Whether the next word is the value of the last letter in bundled options such as `-0I`. `None`
+/// when the wrapper does not have one of the letters.
+fn cluster_takes_next_word(exe: &str, arg: &str) -> Option<bool> {
+    let (flags, values) = wrapper_options(exe);
+    let has = |names: &[&str], key: &str| names.iter().any(|v| v.len() == 2 && v.ends_with(key));
+    for (at, _) in arg.char_indices().skip(1) {
+        let key = &arg[at..at + 1];
+        if exe == "xargs" && "iel".contains(key) {
+            // The rest of the word is the value.
+            return Some(false);
+        }
+        if has(values, key) {
+            return Some(at + 1 == arg.len());
+        }
+        if !has(flags, key) {
+            return None;
+        }
+    }
+    Some(false)
+}
+
 pub(super) fn wrapper_args<'a>(exe: &str, args: &'a [String]) -> Checked<&'a [String]> {
     let mut args = skip_architecture(exe, args);
     let (flags, values) = wrapper_options(exe);
@@ -483,23 +504,11 @@ pub(super) fn wrapper_args<'a>(exe: &str, args: &'a [String]) -> Checked<&'a [St
         {
             args = tail;
         } else if arg.starts_with('-') && !arg.starts_with("--") && arg.is_ascii() {
-            args = tail;
-            for (j, _) in arg[1..].char_indices() {
-                let key = &arg[j + 1..j + 2];
-                if exe == "xargs" && "iel".contains(key) {
-                    // The rest of the word is the value.
-                    break;
-                }
-                if values.iter().any(|v| v.len() == 2 && v.ends_with(key)) {
-                    if j + 2 == arg.len() {
-                        args = tail.get(1..).ok_or(Invalid)?;
-                    }
-                    break;
-                }
-                if !flags.iter().any(|v| v.len() == 2 && v.ends_with(key)) {
-                    return Err(Invalid);
-                }
-            }
+            args = if cluster_takes_next_word(exe, arg).ok_or(Invalid)? {
+                tail.get(1..).ok_or(Invalid)?
+            } else {
+                tail
+            };
         } else if arg.starts_with('-') {
             return Err(Invalid);
         } else {
@@ -527,7 +536,12 @@ pub(super) fn fallback_wrapper_tail<'a>(exe: &str, args: &'a [String]) -> &'a [S
         }
         if flags.contains(&arg.as_str()) || is_self_contained_option(exe, arg) {
             args = tail;
-        } else if takes_next_word(exe, values, arg) {
+        } else if takes_next_word(exe, values, arg)
+            || (arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg.is_ascii()
+                && cluster_takes_next_word(exe, arg) == Some(true))
+        {
             args = tail.get(1..).unwrap_or(&[]);
         } else if arg.starts_with('-') {
             args = tail;
