@@ -246,9 +246,9 @@ The strictest of these limits applies to every provider, including after a fallb
   calibration runs never get full access.
 - **Thread permission.** A mode you choose for a thread applies to its prompts,
   ad hoc jobs, scheduled Console runs and X watch turns. Direct schedules and feature
-  requests with a target thread use that thread's limit. A Console schedule redirected
-  from Main Console or a missing legacy target applies the stricter of the target
-  thread's limit and its work thread's limit. A thread created to recover an
+  requests with a target thread use that thread's limit. A Console or Delegate schedule
+  redirected from Main Console or a missing legacy target applies the stricter of the
+  target thread's limit and its work thread's limit. A thread created to recover an
   interrupted delegate copies its parent's limit. An unreadable or invalid value,
   or a target thread that can't be found, means read-only.
 - **Custom harnesses.** User-defined local harnesses cannot enforce sandboxes or
@@ -270,25 +270,40 @@ thread's limit is lower by then, the lower one applies.
 Orbis passes `FW_PERMISSION_MODE` (and `FW_MCP_TOOL_PROFILE=research` in read-only/Plan
 mode) to spawned CLI turns and delegates. For Claude, an explicit `permission_mode` or
 `FW_CLAUDE_PERMISSION_MODE` clamp also lowers the exported `FW_PERMISSION_MODE`. `fw-mcp`
-refuses `schedule_task` creation and prompt dispatch via `thread_send`, `thread_launch`
+refuses `delegate_task` (single and batched), mutating `schedule_task` (creation and
+compute edits) and `schedule_delete`, `message_send`, mutating `mcp_server_update` actions
+(`upsert`, `toggle`, `remove`), and prompt dispatch via `thread_send`, `thread_launch`
 (when `prompt` is provided), and `create_threads` (when any thread carries `prompt`) when
-`FW_PERMISSION_MODE` is set below `full_access` or to an unrecognized value.
+`FW_PERMISSION_MODE` is set below `full_access` or to an unrecognized value. Read-only
+queries (`schedule_list`, `message_poll`, `message_ack`, `mcp_server_update` `list`,
+`task_status`, `task_list`, `rules`, `thread_list`, and `thread_read`) remain available.
 
 Because Codex filters environment variables before spawning stdio MCP servers, Orbis adds
 `env_vars = ["FW_PERMISSION_MODE", "FW_MCP_TOOL_PROFILE"]` when registering or staging
-`fw-mcp` / `orbis` / `fleet-watch` entries in Codex `config.toml`, and passes matching
+`fw-mcp` / `orbis` / `fleet-watch` entries in Codex `config.toml`, strips any static
+`FW_PERMISSION_MODE` or `FW_MCP_TOOL_PROFILE` keys from staged `fw-mcp` `env` tables
+(across Codex, Claude, and Antigravity), and passes matching
 `-c mcp_servers.<name>.env_vars=[...]` overrides at launch for standalone Codex configs
-that omit them. If you maintain a standalone Codex `config.toml` entry with a dotted server
-name (which Codex `-c` cannot address) or run Codex outside Orbis, include
-`env_vars = ["FW_PERMISSION_MODE", "FW_MCP_TOOL_PROFILE"]` on that server entry. Claude,
-Antigravity, and the older Gemini CLI inherit the spawned process environment for stdio
-MCP servers unless their own client config overrides those variables. External MCP clients
-that connect to a standalone `fw-mcp` process do not send a per-session thread or
-permission limit over MCP; set `--tool-profile` or `FW_PERMISSION_MODE` on `fw-mcp` if
-that client should be limited.
+that omit them. When effective access is below full access, a standalone Codex launch
+fails closed if `config.toml` is unreadable, symlinked/redirected, or corrupt, if a
+matching `fw-mcp` entry statically sets `FW_PERMISSION_MODE` or `FW_MCP_TOOL_PROFILE` in
+`env`, or if a matching `fw-mcp` / `orbis` / `fleet-watch` server uses a dotted name
+(which Codex `-c` cannot address) without `env_vars = ["FW_PERMISSION_MODE",
+"FW_MCP_TOOL_PROFILE"]` already configured in `config.toml`. Claude, Antigravity, and the
+older Gemini CLI inherit the spawned process environment for stdio MCP servers unless their
+own client config overrides those variables. External MCP clients that connect to a
+standalone `fw-mcp` process do not send a per-session thread or permission limit over MCP;
+set `--tool-profile` or `FW_PERMISSION_MODE` on `fw-mcp` if that client should be limited.
 
 `supervised` choices saved before this version can't be told apart from the starting
 value. Select them again.
+
+**Rollback note:** Threads explicitly set to **Supervised** on this version save
+`"user_selected": true` in their permission-ceiling record. Older builds enforce
+`deny_unknown_fields` on that record, so after rolling back to an older version those
+threads fail closed as unreadable/read-only until you re-select their thread permission.
+Threads left on the default starting value or set to another mode do not write
+`user_selected` and remain readable after rollback.
 
 | Limit | Antigravity | Claude | Codex | Gemini CLI |
 | --- | --- | --- | --- | --- |

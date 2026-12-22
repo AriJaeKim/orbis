@@ -182,7 +182,11 @@ impl CliPromptRunner for StdCliPromptRunner {
                 direct_args = vec!["app-server".to_owned()];
             }
             let codex_mcp_args = if program == "codex" && auth.is_none() {
-                crate::mcp_manager::codex_fw_mcp_env_var_args_from_env(|key| std::env::var_os(key))
+                crate::mcp_manager::codex_fw_mcp_env_var_args_from_env(
+                    |key| std::env::var_os(key),
+                    effective_cli_permission_mode(program, request),
+                )
+                .map_err(|code| PromptError::Unavailable(code.into()))?
             } else {
                 Vec::new()
             };

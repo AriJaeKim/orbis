@@ -77,12 +77,55 @@ fn table_is_codex_fw_mcp_stdio(name: &str, server: &dyn TableLike) -> bool {
     is_codex_fw_mcp_stdio(name, command, &arg_refs)
 }
 
+fn is_permission_env_key(key: &str) -> bool {
+    CODEX_FW_MCP_ENV_VARS
+        .iter()
+        .any(|blocked| key.eq_ignore_ascii_case(blocked))
+}
+
+fn toml_table_sets_permission_env(env: &dyn TableLike) -> bool {
+    env.iter().any(|(key, _)| is_permission_env_key(key))
+}
+
+fn strip_toml_permission_env_keys(env: &mut dyn TableLike) {
+    let keys: Vec<String> = env
+        .iter()
+        .filter(|&(key, _)| is_permission_env_key(key))
+        .map(|(key, _)| key.to_owned())
+        .collect();
+    for key in keys {
+        env.remove(&key);
+    }
+}
+
+fn json_is_fw_mcp_stdio(name: &str, server: &Map<String, Value>) -> bool {
+    let command = server.get("command").and_then(Value::as_str);
+    let args: Vec<&str> = server
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    is_codex_fw_mcp_stdio(name, command, &args)
+}
+
+fn strip_json_fw_mcp_permission_env(name: &str, server: &mut Map<String, Value>) {
+    if !json_is_fw_mcp_stdio(name, server) {
+        return;
+    }
+    if let Some(env) = server.get_mut("env").and_then(Value::as_object_mut) {
+        env.retain(|key, _| !is_permission_env_key(key));
+    }
+}
+
 fn ensure_codex_table_env_vars(name: &str, entry: &mut Item) {
     let Some(server) = entry.as_table_like_mut() else {
         return;
     };
     if !table_is_codex_fw_mcp_stdio(name, server) {
         return;
+    }
+    if let Some(env) = server.get_mut("env").and_then(Item::as_table_like_mut) {
+        strip_toml_permission_env_keys(env);
     }
     let merged = merge_codex_env_vars(
         read_toml_string_array(server, "env_vars"),
@@ -101,29 +144,49 @@ fn is_codex_override_safe_server_name(name: &str) -> bool {
 
 /// Emit Codex `-c mcp_servers.<name>.env_vars=[...]` overrides for every enabled stdio
 /// `fw-mcp` / Orbis MCP server in `config_path` that does not already forward both vars.
-pub(crate) fn codex_fw_mcp_env_var_args(config_path: &Path) -> Vec<String> {
-    let Ok(Some(original)) = read_config(config_path) else {
-        return Vec::new();
+///
+/// Only a missing `config.toml` (`NotFound`) yields an empty list. Unreadable, symlinked,
+/// or corrupt configs, static `FW_PERMISSION_MODE`/`FW_MCP_TOOL_PROFILE` overrides on
+/// `fw-mcp` entries, and unaddressable (e.g. dotted) matching server names return `Err`.
+pub(crate) fn codex_fw_mcp_env_var_args(config_path: &Path) -> Result<Vec<String>, &'static str> {
+    let Some(original) =
+        read_config(config_path).map_err(|_| "codex_mcp_config_unreadable")?
+    else {
+        return Ok(Vec::new());
     };
-    let Ok(Config::Toml(doc)) = Config::parse(Target::Codex, Some(&original.bytes)) else {
-        return Vec::new();
+    let Config::Toml(doc) = Config::parse(Target::Codex, Some(&original.bytes))
+        .map_err(|_| "codex_mcp_config_invalid")?
+    else {
+        return Err("codex_mcp_config_invalid");
     };
-    let Some(servers) = doc.get("mcp_servers").and_then(Item::as_table_like) else {
-        return Vec::new();
+    let Some(servers_item) = doc.get("mcp_servers") else {
+        return Ok(Vec::new());
     };
-    let mut entries: Vec<(&str, &dyn TableLike)> = servers
-        .iter()
-        .filter_map(|(name, entry)| Some((name, entry.as_table_like()?)))
-        .collect();
+    let Some(servers) = servers_item.as_table_like() else {
+        return Err("codex_mcp_config_invalid");
+    };
+    let mut entries: Vec<(&str, &dyn TableLike)> = Vec::new();
+    for (name, entry) in servers.iter() {
+        let Some(table) = entry.as_table_like() else {
+            return Err("codex_mcp_config_invalid");
+        };
+        entries.push((name, table));
+    }
     entries.sort_by_key(|(name, _)| *name);
 
     let mut out = Vec::new();
     for (name, server) in entries {
         if !server.get("enabled").and_then(Item::as_bool).unwrap_or(true)
-            || !is_codex_override_safe_server_name(name)
             || !table_is_codex_fw_mcp_stdio(name, server)
         {
             continue;
+        }
+        if server
+            .get("env")
+            .and_then(Item::as_table_like)
+            .is_some_and(toml_table_sets_permission_env)
+        {
+            return Err("codex_mcp_static_permission_env");
         }
         let existing = read_toml_string_array(server, "env_vars");
         if CODEX_FW_MCP_ENV_VARS
@@ -132,33 +195,44 @@ pub(crate) fn codex_fw_mcp_env_var_args(config_path: &Path) -> Vec<String> {
         {
             continue;
         }
+        if !is_codex_override_safe_server_name(name) {
+            return Err("codex_mcp_unaddressable_server");
+        }
         let merged = merge_codex_env_vars(existing, &CODEX_FW_MCP_ENV_VARS);
-        let Ok(rendered) = serde_json::to_string(&merged) else {
-            continue;
-        };
+        let rendered =
+            serde_json::to_string(&merged).map_err(|_| "codex_mcp_config_invalid")?;
         out.push("-c".to_owned());
         out.push(format!("mcp_servers.{name}.env_vars={rendered}"));
     }
-    out
+    Ok(out)
 }
 
 pub(crate) fn codex_fw_mcp_env_var_args_from_env(
     lookup: impl Fn(&str) -> Option<OsString>,
-) -> Vec<String> {
-    let config_path = if let Some(codex_home) = lookup("CODEX_HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(codex_home).join("config.toml")
-    } else {
-        let Some(home) = lookup("HOME")
-            .filter(|v| !v.is_empty())
-            .or_else(|| lookup("USERPROFILE").filter(|v| !v.is_empty()))
-            .map(PathBuf::from)
-            .or_else(std::env::home_dir)
-        else {
-            return Vec::new();
-        };
-        Target::Codex.path(&home)
-    };
-    codex_fw_mcp_env_var_args(&config_path)
+    effective_access: crate::runner::PermissionMode,
+) -> Result<Vec<String>, &'static str> {
+    let resolved = (|| {
+        let config_path =
+            if let Some(codex_home) = lookup("CODEX_HOME").filter(|v| !v.is_empty()) {
+                PathBuf::from(codex_home).join("config.toml")
+            } else {
+                let Some(home) = lookup("HOME")
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| lookup("USERPROFILE").filter(|v| !v.is_empty()))
+                    .map(PathBuf::from)
+                    .or_else(std::env::home_dir)
+                else {
+                    return Err("codex_mcp_config_unreadable");
+                };
+                Target::Codex.path(&home)
+            };
+        codex_fw_mcp_env_var_args(&config_path)
+    })();
+    match resolved {
+        Ok(args) => Ok(args),
+        Err(code) if effective_access != crate::runner::PermissionMode::FullAccess => Err(code),
+        Err(_) => Ok(Vec::new()),
+    }
 }
 
 fn enabled_json_servers(home: &Path, target: Target) -> Option<Map<String, Value>> {
@@ -179,7 +253,9 @@ fn enabled_json_servers(home: &Path, target: Target) -> Option<Map<String, Value
         {
             continue;
         }
-        enabled.insert(name.clone(), Value::Object(server.clone()));
+        let mut cloned = server.clone();
+        strip_json_fw_mcp_permission_env(name, &mut cloned);
+        enabled.insert(name.clone(), Value::Object(cloned));
     }
     (!enabled.is_empty()).then_some(enabled)
 }

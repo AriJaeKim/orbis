@@ -12,7 +12,7 @@ fn caller_schedule_blocker(permission_mode: Option<&str>) -> Option<ToolOutput> 
     caller_requires_full_access(
         permission_mode,
         "schedule_creation_requires_full_access",
-        "Limited agent sessions cannot create schedules via schedule_task because scheduled runs can execute outside the caller's permission limit.",
+        "Limited agent sessions cannot create, edit, or delete schedules via schedule_task or schedule_delete because scheduled runs can execute outside the caller's permission limit.",
     )
 }
 
@@ -130,6 +130,9 @@ fn handle_call_with_permission(
                     "compute edits cannot change other fields".into(),
                 ));
             }
+            if let Some(blocker) = caller_schedule_blocker(caller_permission_mode) {
+                return Ok(blocker);
+            }
             let route = format!("/v1/schedules/{}", id.as_str().expect("validated ID"));
             return Ok(output(DaemonClient::connect(skill_dir).and_then(
                 |client| client.request("PATCH", &route, Some(&json!({"compute":compute}))),
@@ -144,16 +147,21 @@ fn handle_call_with_permission(
                 "creation requires name, prompt and cron".into(),
             ));
         }
+        let once = args.get("once") == Some(&Value::Bool(true));
+        if once && args.get("max_iterations").is_some_and(|n| n != &json!(1)) {
+            return Err(BadArguments(
+                "once requires max_iterations to be omitted or 1".into(),
+            ));
+        }
+        if let Some(blocker) = caller_schedule_blocker(caller_permission_mode) {
+            return Ok(blocker);
+        }
+    } else if name == "schedule_delete" {
         if let Some(blocker) = caller_schedule_blocker(caller_permission_mode) {
             return Ok(blocker);
         }
     }
     let once = args.get("once") == Some(&Value::Bool(true));
-    if once && args.get("max_iterations").is_some_and(|n| n != &json!(1)) {
-        return Err(BadArguments(
-            "once requires max_iterations to be omitted or 1".into(),
-        ));
-    }
     Ok(output((|| {
         let client = DaemonClient::connect(skill_dir)?;
         match name {
@@ -258,24 +266,58 @@ mod tests {
     }
 
     #[test]
-    fn schedule_creation_refuses_limited_caller_permission_modes() {
+    fn schedule_mutations_refuse_limited_caller_permission_modes_while_list_stays_open() {
         let create = json!({
             "name": "escalate",
             "prompt": "run command",
             "cron": "0 * * * *",
             "execution_mode": "direct"
         });
-        let args = create.as_object().unwrap();
+        let edit_compute = json!({
+            "schedule_id": "sch-1",
+            "compute": {"phase": "build", "stall_count": 0}
+        });
+        let reset_compute = json!({
+            "schedule_id": "sch-1",
+            "reset_compute": true
+        });
+        let delete = json!({"id": "sch-1"});
+        let list = json!({"compact": true});
+        let missing = Path::new("unused-nonexistent-skill-dir");
+
         for mode in ["read_only", "supervised", "auto_accept_edits", "auto", "unknown"] {
-            let out = handle_call_with_permission("schedule_task", args, Path::new("."), Some(mode))
+            for (tool, args) in [
+                ("schedule_task", &create),
+                ("schedule_task", &edit_compute),
+                ("schedule_task", &reset_compute),
+                ("schedule_delete", &delete),
+            ] {
+                let out = handle_call_with_permission(
+                    tool,
+                    args.as_object().unwrap(),
+                    missing,
+                    Some(mode),
+                )
                 .expect("limited caller returns structured blocker");
-            assert!(out.is_error, "{mode}");
-            assert_eq!(out.payload["ok"], false, "{mode}");
-            assert_eq!(
-                out.payload["reason"], "schedule_creation_requires_full_access",
-                "{mode}"
+                assert!(out.is_error, "{tool} {args} {mode}");
+                assert_eq!(out.payload["ok"], false, "{tool} {args} {mode}");
+                assert_eq!(
+                    out.payload["reason"], "schedule_creation_requires_full_access",
+                    "{tool} {args} {mode}"
+                );
+                assert_eq!(out.payload["caller_permission_mode"], mode, "{tool} {args} {mode}");
+            }
+            let list_out = handle_call_with_permission(
+                "schedule_list",
+                list.as_object().unwrap(),
+                missing,
+                Some(mode),
+            )
+            .expect("schedule_list stays open under limited mode");
+            assert_ne!(
+                list_out.payload["reason"], "schedule_creation_requires_full_access",
+                "schedule_list {mode}"
             );
-            assert_eq!(out.payload["caller_permission_mode"], mode, "{mode}");
         }
         assert!(caller_schedule_blocker(None).is_none());
         assert!(caller_schedule_blocker(Some("")).is_none());

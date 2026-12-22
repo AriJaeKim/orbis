@@ -206,12 +206,35 @@ fn request(
     Err(out)
 }
 
+fn caller_message_send_blocker(permission_mode: Option<&str>) -> Option<ToolOutput> {
+    super::daemon_client::caller_requires_full_access(
+        permission_mode,
+        "message_send_requires_full_access",
+        "Limited agent sessions cannot send cross-thread messages via message_send because recipient threads can execute outside the caller's permission limit.",
+    )
+}
+
 pub(super) fn handle_call(
     name: &str,
     args: &Map<String, Value>,
     skill_dir: &Path,
 ) -> Result<ToolOutput, BadArguments> {
+    let caller_mode = std::env::var(super::daemon_client::PERMISSION_MODE_ENV).ok();
+    handle_call_with_permission(name, args, skill_dir, caller_mode.as_deref())
+}
+
+fn handle_call_with_permission(
+    name: &str,
+    args: &Map<String, Value>,
+    skill_dir: &Path,
+    caller_permission_mode: Option<&str>,
+) -> Result<ToolOutput, BadArguments> {
     validate_call(name, args)?;
+    if name == "message_send" {
+        if let Some(blocker) = caller_message_send_blocker(caller_permission_mode) {
+            return Ok(blocker);
+        }
+    }
     Ok(output((|| {
         let endpoint = Endpoint::load(skill_dir).map_err(tool_error)?;
         match name {
@@ -527,5 +550,59 @@ mod tests {
 
         let bad_ack = json!({"id": "../bad"}).as_object().cloned().unwrap();
         assert!(handle_call("message_ack", &bad_ack, dir).is_err());
+    }
+
+    #[test]
+    fn message_send_refuses_limited_caller_permission_modes_while_poll_and_ack_stay_open() {
+        let send = json!({"to": "orbis:main-console", "kind": "note", "subject": "s", "body": "b"});
+        let poll = json!({"since": 0, "limit": 5});
+        let ack = json!({"id": "msg_1"});
+        let missing = Path::new("unused-nonexistent-skill-dir");
+
+        for mode in ["read_only", "supervised", "auto_accept_edits", "auto", "unknown"] {
+            let out = handle_call_with_permission(
+                "message_send",
+                send.as_object().unwrap(),
+                missing,
+                Some(mode),
+            )
+            .expect("limited caller returns structured blocker");
+            assert!(out.is_error, "{mode}");
+            assert_eq!(out.payload["ok"], false, "{mode}");
+            assert_eq!(
+                out.payload["reason"], "message_send_requires_full_access",
+                "{mode}"
+            );
+            assert_eq!(out.payload["caller_permission_mode"], mode, "{mode}");
+
+            for (tool, args) in [("message_poll", &poll), ("message_ack", &ack)] {
+                let allowed = handle_call_with_permission(
+                    tool,
+                    args.as_object().unwrap(),
+                    missing,
+                    Some(mode),
+                )
+                .expect("poll/ack stays open");
+                assert_ne!(
+                    allowed.payload["reason"], "message_send_requires_full_access",
+                    "{tool} {mode}"
+                );
+            }
+        }
+
+        for allowed in [None, Some(""), Some("full_access"), Some(" FULL_ACCESS ")] {
+            assert!(caller_message_send_blocker(allowed).is_none(), "{allowed:?}");
+            let out = handle_call_with_permission(
+                "message_send",
+                send.as_object().unwrap(),
+                missing,
+                allowed,
+            )
+            .expect("allowed caller proceeds past permission gate");
+            assert_ne!(
+                out.payload["reason"], "message_send_requires_full_access",
+                "{allowed:?}"
+            );
+        }
     }
 }

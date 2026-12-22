@@ -297,9 +297,14 @@ impl AgentRunner for SubprocessAgentRunner {
             && plan.program == "codex"
             && auth.is_none()
         {
-            crate::mcp_manager::codex_fw_mcp_env_var_args_from_env(|key| {
-                child_env.get(std::ffi::OsStr::new(key)).cloned()
-            })
+            crate::mcp_manager::codex_fw_mcp_env_var_args_from_env(
+                |key| child_env.get(std::ffi::OsStr::new(key)).cloned(),
+                request.permission_mode,
+            )
+            .map_err(|code| {
+                abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
+                RunnerError::ExecutionFailed(code.into())
+            })?
         } else {
             Vec::new()
         };
