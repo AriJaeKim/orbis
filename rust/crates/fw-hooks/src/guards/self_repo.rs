@@ -45,6 +45,7 @@ fn names_control(path: &str) -> bool {
         name,
         ".fleet-watch" | ".orbis" | "c-watchdog" | ".claude" | "grants_approved.sha256"
     ) || (glob && name.starts_with("grant"))
+        || matches!(location(path), Location::Grants)
         || match location(dir) {
             Location::Controls => true,
             Location::Claude => matches!(name, "settings.json" | "settings.local.json") || glob,
@@ -71,11 +72,25 @@ pub(super) fn protected(path: &str, local: Option<&str>) -> bool {
     };
     let local = directories::normalize(local);
     matches!(location(local.trim_end_matches('/')), Location::Controls)
-        || (!matches!(path, "" | ".")
+        || (!path.is_empty()
             && !path.starts_with(['~', '$', '%'])
             && names_control(
                 directories::normalize(&format!("{local}/{path}")).trim_end_matches('/'),
             ))
+}
+
+/// Whether a command that can do more than read names a protected file or folder.
+pub(super) fn names_controls(exe: &str, args: &[String], local: Option<&str>) -> bool {
+    // The grants folder also holds ordinary notes, and later commands are read in it.
+    let enters = directories::is_change(exe);
+    !matches!(
+        exe,
+        "cat" | "get-content" | "gc" | "echo" | "printf" | "rg" | "grep" | "ls" | "git"
+    ) && args.iter().any(|arg| {
+        let folder = directories::resolve(local, arg);
+        let grants = matches!(location(folder.trim_end_matches('/')), Location::Grants);
+        protected(arg, local) && !(enters && grants)
+    })
 }
 
 /// Files a download command writes. Arguments are already lowercase.
@@ -186,6 +201,7 @@ pub(super) fn writes_to(exe: &str, args: &[String], selects: &dyn Fn(&str) -> bo
         exe,
         "rm" | "rmdir"
             | "rd"
+            | "unlink"
             | "del"
             | "erase"
             | "mv"

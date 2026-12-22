@@ -142,6 +142,15 @@ fn literal_output(exe: &str, all_args: &[String], ps: bool) -> Option<String> {
     }
 }
 
+/// The literal text that one command of a pipeline stage writes.
+fn stage_output(stage: &str, words: &[String], ps: bool) -> Option<String> {
+    let (program, args) = super::wrappers::peel_wrappers(words)?;
+    if ps && plain(args).is_empty() && stage.trim_start().starts_with(['\'', '"', '@']) {
+        return Some(program.to_owned());
+    }
+    literal_output(&normalize_exe(program), args, ps)
+}
+
 /// Literal data flowing through one group or compound command.
 #[derive(Default)]
 struct PipeFrame {
@@ -343,9 +352,12 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
         for raw_words in commands {
             let mut exhausted = false;
             // A quoted script keeps its braces for the shell that reads it.
-            let words = super::command_context::readings(raw_words, &mut exhausted)
-                .pop()
-                .unwrap_or_default();
+            let written = raw_words
+                .iter()
+                .any(|w| w.contains('{'))
+                .then(|| raw_words.clone());
+            let mut readings = super::command_context::readings(raw_words, &mut exhausted);
+            let words = readings.pop().unwrap_or_default();
             if exhausted {
                 // Later statements can still decide the command.
                 review = Some(Finding::ParserBudgetExceeded);
@@ -410,13 +422,16 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
                 }
             }
             let operands = plain(args);
-            let literal_stage =
-                ps && operands.is_empty() && stage.trim_start().starts_with(['\'', '"', '@']);
-            let produced = if literal_stage {
-                Some(p.to_owned())
-            } else {
-                literal_output(&exe, args, ps)
-            };
+            // The shell may expand the braces, or pass on the ones that were quoted.
+            let expanded = readings.first().unwrap_or(&words);
+            let mut produced = stage_output(stage, expanded, ps);
+            if let Some(written) = written {
+                let literal = stage_output(stage, &written, ps).filter(|t| !t.is_empty());
+                produced = match (literal, produced) {
+                    (Some(a), Some(b)) if a != b => Some(format!("{a}\n{b}")),
+                    (a, b) => a.or(b),
+                };
+            }
             if let Some(produced) = produced {
                 let produced: Rc<str> = produced.into();
                 if process_sink.is_some() {

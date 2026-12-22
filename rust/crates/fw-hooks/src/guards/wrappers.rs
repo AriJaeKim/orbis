@@ -7,7 +7,9 @@
 
 pub(super) use super::wrapper_options::is_wrapper;
 use super::wrapper_options::{is_architecture, is_lookup_only, wrapper_options};
-use super::{command_context as context, redirects, windows_hardline, Checked, Failure::Invalid};
+use super::{
+    command_context as context, directories, redirects, windows_hardline, Checked, Failure::Invalid,
+};
 
 pub(super) fn is_shell_keyword(word: &str) -> bool {
     matches!(
@@ -73,6 +75,54 @@ pub(super) fn peel_wrappers(mut parts: &[String]) -> Option<(&str, &[String])> {
         }
     }
     None
+}
+
+/// The directory that `env -C DIR` or `sudo -D DIR` in `words` starts its command in.
+/// `words` holds the wrapper and its options, and may go on with the command of `env -S`.
+pub(super) fn wrapper_dir(words: &[String], current: Option<&str>) -> directories::Dir {
+    let mut dir: directories::Dir = None;
+    let mut wrapper = None;
+    let mut it = words.iter();
+    while let Some(word) = it.next() {
+        if !word.starts_with('-') {
+            wrapper = match windows_hardline::normalize_exe(word).as_str() {
+                // `S` ends the options.
+                "env" => Some(("env", 'C', "SuCa")),
+                "sudo" => Some(("sudo", 'D', "ugpUCDhRrtT")),
+                _ => None,
+            };
+            continue;
+        }
+        let Some((name, flag, values)) = wrapper else {
+            continue;
+        };
+        let (long, attached) = word
+            .split_once('=')
+            .map_or((word.as_str(), None), |(long, value)| (long, Some(value)));
+        let value = if long.len() >= 5 && "--chdir".starts_with(long) {
+            attached
+        } else {
+            match context::short_value(word, values) {
+                Some(('S', _)) => break,
+                Some((option, value)) if option == flag => Some(value).filter(|v| !v.is_empty()),
+                Some((_, "")) => {
+                    it.next();
+                    continue;
+                }
+                _ => {
+                    if attached.is_none() && wrapper_options(name).1.contains(&long) {
+                        it.next();
+                    }
+                    continue;
+                }
+            }
+        };
+        if let Some(to) = value.or_else(|| it.next().map(String::as_str)) {
+            let from = dir.as_deref().or(current);
+            dir = Some(directories::resolve(from, to).into());
+        }
+    }
+    dir
 }
 
 /// The command string of `env -S`. Option parsing stops at the first operand, and a value

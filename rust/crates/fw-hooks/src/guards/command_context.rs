@@ -485,6 +485,13 @@ pub(super) fn scope_args(exe: &str, args: &[String], cwd: Option<&str>) -> Vec<S
     ) {
         return args.to_vec();
     }
+    let split;
+    let args = if windows_hardline::is_cmd_delete(exe) {
+        split = windows_hardline::split_cmd_switches(args);
+        &split
+    } else {
+        args
+    };
     let root = cwd.trim_end_matches(['/', '\\']);
     let implied = (exe == "find" && find_roots(args).is_empty()).then(|| format!("{root}/"));
     implied

@@ -77,14 +77,17 @@ pub(super) fn normalize(path: &str) -> String {
 }
 
 fn collapse(full: &str) -> String {
-    let rooted = full.starts_with('/');
+    let mut rooted = full.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for part in full.split('/') {
         match part {
             "" | "." => {}
             ".." => match parts.last() {
                 Some(last) if parts.len() == 1 && last.ends_with(':') => {}
-                Some(last) if parts.len() == 1 && is_home(last) => return "/home".to_owned(),
+                Some(last) if parts.len() == 1 && is_home(last) => {
+                    rooted = true;
+                    parts[0] = "home";
+                }
                 Some(last) if last.starts_with(['$', '%', '~']) || *last == ".." => {
                     parts.push(part);
                 }
@@ -125,12 +128,14 @@ pub(super) fn boundary(text: &str, index: usize) -> Option<Vec<String>> {
         bytes.get(index + 1).copied().unwrap_or(b' '),
     );
     let kind = match bytes[index] {
-        b'(' => '(',
-        b')' => ')',
-        b'`' => '`',
-        b';' | b'\n' => ';',
-        b'|' if last != b'|' && next != b'|' => '|',
-        b'&' if !matches!(last, b'&' | b'|' | b';') && next != b'&' => '&',
+        b'(' => "(",
+        b')' => ")",
+        b'`' => "`",
+        b';' | b'\n' => ";",
+        // `||` ends a pipeline in the same way as `&&`.
+        same @ (b'&' | b'|') if last == same => "&&",
+        b'|' if next != b'|' => "|",
+        b'&' if !matches!(last, b'|' | b';') && next != b'&' => "&",
         _ => return None,
     };
     Some(vec![format!("{BOUNDARY}{kind}")])
@@ -153,6 +158,7 @@ struct State {
 struct Outer {
     state: State,
     statement: State,
+    pipe_start: Option<State>,
     cases: usize,
     backtick: bool,
 }
@@ -165,6 +171,8 @@ pub(super) struct Tracker {
     before: State,
     /// The state before the current statement, which `&` runs in a subshell.
     statement: State,
+    /// The state before the current pipeline, whose commands each run in a subshell.
+    pipe_start: Option<State>,
     /// Open `case` commands, whose patterns end with a `)`.
     cases: usize,
     outer: Vec<Outer>,
@@ -217,7 +225,26 @@ impl Tracker {
         false
     }
 
+    /// Whether the directory is one that some shell stays in after a subshell of the others,
+    /// and that is worth guarding.
+    fn is_guarded(&self) -> bool {
+        self.dir()
+            .is_some_and(|dir| protected_root(dir) || self_repo::is_control_dir(dir))
+    }
+
+    fn end_pipeline(&mut self) {
+        if let Some(start) = self.pipe_start.take() {
+            // zsh and ksh run the last command in the current shell.
+            if !self.is_guarded() {
+                self.state = start;
+            }
+        }
+    }
+
     fn cross(&mut self, kind: &str) {
+        if !matches!(kind, "(" | "|") {
+            self.end_pipeline();
+        }
         let in_backticks = self.outer.last().is_some_and(|outer| outer.backtick);
         match kind {
             "(" => self.enter(false),
@@ -227,17 +254,20 @@ impl Tracker {
             ")" | "`" => {
                 if let Some(outer) = self.outer.pop() {
                     // cmd also groups with parentheses, but stays in the new directory.
-                    let stays = self.dir().is_some_and(|dir| {
-                        is_windows(dir) && (protected_root(dir) || self_repo::is_control_dir(dir))
-                    });
-                    if !stays {
+                    if !(self.is_guarded() && self.dir().is_some_and(is_windows)) {
                         self.state = outer.state;
                     }
                     self.statement = outer.statement;
                     self.cases = outer.cases;
+                    self.pipe_start = outer.pipe_start;
                 }
             }
-            "|" => self.state = self.before.clone(),
+            "|" => {
+                let start = self.pipe_start.get_or_insert_with(|| self.before.clone());
+                self.state = start.clone();
+            }
+            // The statement that a later `&` runs in a subshell goes on.
+            "&&" => {}
             "&" => {
                 // For cmd this only separates two commands.
                 if !self.dir().is_some_and(is_windows) {
@@ -253,6 +283,7 @@ impl Tracker {
         self.outer.push(Outer {
             state: self.state.clone(),
             statement: std::mem::replace(&mut self.statement, self.state.clone()),
+            pipe_start: self.pipe_start.take(),
             cases: std::mem::take(&mut self.cases),
             backtick,
         });
@@ -266,6 +297,19 @@ impl Tracker {
             return false;
         }
         let from = self.state.dir.clone();
+        // `-n` changes only the stack.
+        if (pushes || pops) && args.iter().take_while(|a| *a != "--").any(|a| a == "-n") {
+            let mut stack = self.state.stack.to_vec();
+            if pushes {
+                if let Some(to) = self.destination(args) {
+                    stack.insert(0, to);
+                }
+            } else if !stack.is_empty() {
+                stack.remove(0);
+            }
+            self.state.stack = Rc::new(stack);
+            return true;
+        }
         if pushes || pops {
             let mut dirs = vec![from.clone()];
             dirs.extend(self.state.stack.iter().cloned());
@@ -331,6 +375,8 @@ mod tests {
             (Some(".collab"), "ref", ".collab/ref"),
             (Some("a"), "..", "."),
             (Some("a"), "../..", ".."),
+            (Some("~"), "../..", "/"),
+            (Some("~"), "../project", "/home/project"),
         ] {
             assert_eq!(resolve(current, target), expected, "{current:?} {target:?}");
         }
@@ -350,6 +396,11 @@ mod tests {
             ("a//b/.", "a/b/"),
             ("../a/../b", "../b"),
             ("$X/../a", "$X/../a"),
+            ("~/../example/.ssh/id_rsa", "/home/example/.ssh/id_rsa"),
+            ("$HOME/../example/a", "/home/example/a"),
+            ("%USERPROFILE%/../example/a", "/home/example/a"),
+            ("$env:USERPROFILE/../example/a", "/home/example/a"),
+            ("~/x/../../example/", "/home/example/"),
         ] {
             assert_eq!(normalize(path), expected, "{path:?}");
         }
@@ -390,6 +441,12 @@ mod tests {
             ("popd +1", "/src"),
             ("popd", "/a"),
             ("cd -", "/src"),
+            ("pushd -n /c", "/src"),
+            ("popd", "/c"),
+            ("pushd /d", "/d"),
+            ("pushd /e", "/e"),
+            ("popd -n", "/e"),
+            ("popd", "/c"),
             ("cd", "~"),
             ("ls /", "~"),
         ] {
