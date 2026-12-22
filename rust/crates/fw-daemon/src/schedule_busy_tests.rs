@@ -105,6 +105,71 @@
     }
 
     #[test]
+    fn work_outside_its_target_thread_keeps_that_threads_limit() {
+        use crate::feature_requests::{
+            DispatchSink, FeatureRequestPriority, FeatureRequestRecord, FeatureRequestStatus,
+        };
+        use crate::runner::PermissionMode::{self, FullAccess, ReadOnly, Supervised};
+        #[derive(Default)]
+        struct Access(std::sync::Mutex<Vec<PermissionMode>>);
+        impl PromptExecutor for Access {
+            fn execute(&self, req: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+                self.0.lock().unwrap().push(req.agy_mode.access);
+                RouteReply.execute(req)
+            }
+        }
+        let (dir, svc, _) = session_harness();
+        let svc = Arc::new(svc);
+        let exec = Arc::new(Access::default());
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let web = WebHostConfig::default()
+            .with_managed_policy_path(dir.join("no-policy.json"))
+            .with_prompt_executor(exec.clone());
+        let dispatcher = schedule_fixture(exec.clone());
+        let routes = dispatcher.routes.clone();
+        let sink = crate::web_host_routes::PromptExecutorFeatureRequestSink::new(exec.clone())
+            .with_routes(routes.clone());
+        let request = |target: Option<&str>| FeatureRequestRecord {
+            id: "request".into(), project_id: "demo".into(), prompt: "Check links".into(),
+            status: FeatureRequestStatus::Queued, priority: FeatureRequestPriority::default(),
+            source: None, target_thread_id: target.map(str::to_owned), depends_on: Vec::new(),
+            created_at_ms: 0, updated_at_ms: 0,
+        };
+        // Without a session store the target's limit is unknown.
+        sink.dispatch(&request(Some("main-console"))).unwrap();
+        assert_eq!(std::mem::take(&mut *exec.0.lock().unwrap()), [ReadOnly]);
+
+        server.attach_schedule_routes(&routes, svc.clone(), Some(web));
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let service = access.service().unwrap();
+        let mut input: Value = serde_json::from_slice(&hourly_schedule("links")).unwrap();
+        input["provider"] = json!("antigravity");
+        input["execution_mode"] = json!("direct");
+        let id = create_schedule(&access, input.to_string().as_bytes())["id"].as_str().unwrap().to_owned();
+        for (tick, target, limit, expected) in [
+            (1, None, None, FullAccess),
+            (2, Some("main-console"), None, FullAccess),
+            (3, Some("main-console"), Some(ReadOnly), ReadOnly),
+            (4, Some("main-console"), Some(Supervised), Supervised),
+            (5, Some("main-console"), Some(FullAccess), FullAccess),
+            (6, Some("deleted-thread"), None, ReadOnly),
+        ] {
+            if let Some(limit) = limit {
+                svc.thread_store().lock().unwrap().set_permission_ceiling("main-console", limit).unwrap();
+            }
+            if let Some(target) = target {
+                assert_eq!(patch(&access, &id, json!({"target_thread_id": target})).status, 200);
+            }
+            service.request_run(&id, tick).unwrap();
+            assert_eq!(service.drain_pending(tick).succeeded, 1, "{target:?} {limit:?}");
+            sink.dispatch(&request(target)).unwrap();
+            assert_eq!(
+                std::mem::take(&mut *exec.0.lock().unwrap()), [expected, expected], "{target:?} {limit:?}",
+            );
+        }
+    }
+
+    #[test]
     fn scheduled_console_can_pin_a_provider_and_keep_the_same_thread() {
         let (dir, svc, _) = session_harness();
         let svc = Arc::new(svc);

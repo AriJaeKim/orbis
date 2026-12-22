@@ -277,6 +277,16 @@ fn scheduled_text(name: &str, occurrence_id: &str, prompt: &str) -> String {
     format!("[Scheduled: {name}]\n{prompt}\n\n[Scheduled occurrence: {occurrence_id}]")
 }
 
+/// The limit an explicit target thread sets on work that runs outside that thread,
+/// such as a Direct schedule or a queued feature request. No target sets no limit.
+/// A target that cannot be read gives read only.
+pub(crate) fn target_thread_limit(
+    routes: &Routes,
+    target: Option<&str>,
+) -> crate::runner::PermissionMode {
+    crate::web_host_routes::thread_permission_limit(target, routes.get().map(|routes| &routes.web))
+}
+
 impl ScheduleRoutes {
     fn ensure_work_thread(&self, run: &DueScheduleRun) -> Result<String, String> {
         let threads = self.sessions.thread_store();

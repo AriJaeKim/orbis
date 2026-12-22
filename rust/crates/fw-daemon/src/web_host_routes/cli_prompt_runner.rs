@@ -98,8 +98,9 @@ impl CliPromptRunner for StdCliPromptRunner {
             // never be parsed as an override of the endpoint or auth mode.
             // Place overrides immediately after "exec". Pin both HTTP and WebSocket
             // Responses to the selected endpoint, even when the CLI ignores the env URL.
-            const AFTER_EXEC: usize = 1;
-            args.splice(AFTER_EXEC..AFTER_EXEC, [
+            let after_exec = args.iter().position(|arg| arg == "exec").map(|exec| exec + 1)
+                .ok_or_else(|| PromptError::Backend("codex_exec_missing".into()))?;
+            args.splice(after_exec..after_exec, [
                 "--ephemeral".into(), "--ignore-user-config".into(),
                 "-c".into(), "forced_login_method=api".into(),
                 "-c".into(), "cli_auth_credentials_store=file".into(),

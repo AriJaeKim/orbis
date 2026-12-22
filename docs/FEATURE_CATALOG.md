@@ -242,7 +242,7 @@ Source · [file_policy](../rust/crates/fw-daemon/src/file_policy.rs), [hook_time
 
 OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 
-**Provider tool permissions** · Live & Wired. Interactive, ad hoc, scheduled and X watch prompts start Antigravity, Claude, Codex and Gemini CLIs with full access. Managed policy, a chosen thread permission, Plan and read-only lower it for every provider. Calibration runs are read-only. See [SETUP](SETUP.md), Provider tool permissions.
+**Provider tool permissions** · Live & Wired. Interactive, ad hoc, scheduled and feature-request prompts start Antigravity, Claude, Codex and Gemini CLIs with full access. X watch turns start with auto-accept edits. Managed policy, a chosen thread permission, Plan and read-only lower it for every provider. Calibration runs are read-only. See [SETUP](SETUP.md), Provider tool permissions.
 
 **Redaction hardening & hook output spill** · Live & Wired. Diagnostics export and feedback scrubbing fail closed with `[REDACTED_UNAVAILABLE]` on redaction or serialization failure. Labelled field dumps (`field password: CONCEALED = ...`, `db field ...`), exact-value streaming secrets on delegated subprocess output, and URL `sk-` path slug filtering share [fw-core redact](../rust/crates/fw-core/src/redact.rs). Hook `additionalContext` above `hooks.output_spill.max_chars` (default 10,000) is redacted before [output_spill](../rust/crates/fw-hooks/src/output_spill.rs) writes it for `usage_hook`, `rag_inject`, `lesson_prompt_inject`, and `auto_refill`. Spill files use exclusive creation. Unix requests owner-only mode `0600` and `O_NOFOLLOW`. Windows uses `FILE_FLAG_OPEN_REPARSE_POINT` for no-follow creation and inherits permissions without enforcing an owner-only DACL.
 

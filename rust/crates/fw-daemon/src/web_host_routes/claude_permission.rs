@@ -77,6 +77,17 @@ pub(super) fn push_codex_permission(access: PermissionMode, args: &mut Vec<Strin
     }
 }
 
+/// Start of every `codex exec` command. Approval is a global Codex option, so it goes
+/// before `exec`. Without it a limited run could stop at a prompt nobody can answer.
+pub(super) fn codex_exec_args(access: PermissionMode) -> Vec<String> {
+    let mut args = Vec::new();
+    if access.codex_sandbox().is_some() {
+        args.extend(["--ask-for-approval".to_owned(), "never".to_owned()]);
+    }
+    args.extend(["exec".to_owned(), "--skip-git-repo-check".to_owned()]);
+    args
+}
+
 /// Sandbox name for `codex app-server`, which has no command-line permission flags.
 pub(super) fn codex_app_server_sandbox(access: PermissionMode) -> &'static str {
     access.codex_sandbox().unwrap_or("danger-full-access")

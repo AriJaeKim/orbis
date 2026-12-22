@@ -112,16 +112,21 @@ pub(super) struct ProviderContext<'a> {
 
 /// The limit a prompt's thread sets, whichever provider ends up running it.
 /// Missing or invalid state cannot authorize unattended tools.
-pub(super) fn thread_permission_limit(
+pub(crate) fn thread_permission_limit(
     thread_id: Option<&str>,
     config: Option<&WebHostConfig>,
 ) -> PermissionMode {
+    let unset = if config.is_some_and(|cfg| cfg.account_watch) {
+        PermissionMode::AutoAcceptEdits
+    } else {
+        PermissionMode::FullAccess
+    };
     let Some(id) = thread_id.map(str::trim).filter(|id| !id.is_empty()) else {
-        return PermissionMode::FullAccess;
+        return unset;
     };
     config
         .and_then(|cfg| cfg.prompt_threads.as_ref())
-        .and_then(|store| store.lock().ok()?.headless_permission_limit(id).ok())
+        .and_then(|store| store.lock().ok()?.headless_permission_limit(id, unset).ok())
         .unwrap_or(PermissionMode::ReadOnly)
 }
 

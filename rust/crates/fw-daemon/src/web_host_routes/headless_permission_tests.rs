@@ -54,6 +54,10 @@ mod headless_permission_tests {
                 ]
             };
             for args in commands {
+                // A limited Codex run must not wait for an approval nobody can give.
+                let limited_codex = launch.provider == "codex" && access != FullAccess;
+                let never_ask = args.starts_with(&["--ask-for-approval", "never", "exec"].map(String::from));
+                assert_eq!(never_ask, limited_codex, "{case}: {args:?}");
                 assert_eq!(permission_flags(&args), expected_flags(&launch.provider, access), "{case}: {args:?}");
             }
         }
@@ -245,6 +249,67 @@ mod headless_permission_tests {
                 };
                 assert_eq!(req.agy_mode.access, expected, "{case}");
             }
+        }
+    }
+
+    #[test]
+    fn turn_resumed_after_a_usage_limit_never_gets_more_access() {
+        struct Exhausted;
+        impl PromptExecutor for Exhausted {
+            fn execute(&self, _: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+                Err(PromptError::QuotaExhausted("quota".into()))
+            }
+        }
+        use ClaudePermissionMode::AcceptEdits;
+        let now = fixed_now();
+        let reset = now + chrono::Duration::minutes(2);
+        let status = json!({"meters":{"claude":{"ok":true, "as_of":now.timestamp(),
+            "five_hour":{"pct":100,"resets_at_epoch":reset.timestamp()}}}});
+        let providers = json!({"claude":{"enabled":true}});
+        let snap = Snapshot { status: &status, providers: &providers };
+        // (request, thread limit before, thread limit before the resume, access, Claude mode)
+        for (extra, before, after, access, claude) in [
+            (json!({}), None, None, FullAccess, None),
+            (json!({"mode": "plan"}), None, None, ReadOnly, None),
+            (json!({"mode": "plan"}), None, Some(FullAccess), ReadOnly, None),
+            (json!({"permission_mode": "acceptEdits"}), None, None, FullAccess, Some(AcceptEdits)),
+            (json!({}), Some(AutoAcceptEdits), Some(FullAccess), AutoAcceptEdits, None),
+            (json!({}), Some(FullAccess), Some(ReadOnly), ReadOnly, None),
+        ] {
+            let case = format!("{extra} {before:?} {after:?}");
+            let root = temp_dir("headless-resume");
+            let store = ThreadStore::open(&root).unwrap();
+            store.create_thread(crate::threads::NewThread {
+                id: Some("chat".into()), title: "Chat".into(), provider: "claude".into(),
+                model: "claude-opus-5-5".into(), project_id: None,
+            }, now).unwrap();
+            let store = Arc::new(Mutex::new(store));
+            let limit = |mode: Option<PermissionMode>| {
+                if let Some(mode) = mode {
+                    store.lock().unwrap().set_permission_ceiling("chat", mode).unwrap();
+                }
+            };
+            let mut cfg = WebHostConfig::new()
+                .with_managed_policy_path(root.join("no-policy.json"))
+                .with_usage_limit_recovery()
+                .with_prompt_threads(store.clone())
+                .with_prompt_executor(Arc::new(Exhausted));
+            let mut body = json!({"thread_id": "chat", "record_in_thread": true, "prompt": "Continue"});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            limit(before);
+            let response = route_with_web_host(
+                &http_post("/v1/prompt", body.to_string().as_bytes(), ""), &snap, &cfg, None, now,
+            );
+            assert_eq!(parse_json_body(&response)["error"]["code"], "quota_exhausted", "{case}");
+            limit(after);
+            let (held, lock) = cfg.take_due_prompt(&store, &status, reset).unwrap();
+            let exec = Arc::new(StubPromptExecutor::new("resumed"));
+            cfg = cfg.with_prompt_executor(exec.clone());
+            held.resume_with_lock(&snap, &cfg, reset, Some(lock));
+            let calls = exec.recorded.lock().unwrap();
+            assert_eq!(calls.len(), 1, "{case}");
+            assert_eq!(calls[0].agy_mode.access, access, "{case}");
+            assert_eq!(calls[0].permission_mode, claude, "{case}");
         }
     }
 

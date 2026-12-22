@@ -439,6 +439,8 @@ pub struct WebHostConfig {
     /// Set by every `scheduled_turn` caller that may use tools. A scheduled turn
     /// without it, such as a read-only schedule, runs in Plan mode.
     pub(crate) schedule_unattended: bool,
+    /// Set for a turn that reads X posts, whose text anybody can write.
+    account_watch: bool,
     pub(crate) schedule_auto: bool,
     pub(crate) schedule_pinned_quota_fallback: bool,
     pub(crate) scheduled_compute: Option<Arc<crate::http::schedule_dispatch::ScheduledConsole>>,
@@ -557,8 +559,9 @@ mod prompt_execution_response;
 
 use prompt_request_validation::{PromptOptions, ValidatedPrompt, validate_prompt};
 use prompt_provider_selection::{
-    ProviderContext, SelectedProvider, model_preferences, select_provider, thread_permission_limit,
+    ProviderContext, SelectedProvider, model_preferences, select_provider,
 };
+pub(crate) use prompt_provider_selection::thread_permission_limit;
 use prompt_preparation::prepare_prompt;
 use prompt_execution_response::{PromptExecution, execution_response};
 
@@ -2102,12 +2105,15 @@ pub(crate) mod tests {
             assert_eq!(resp.status, 400, "{flag}");
             assert_eq!(parse_json_body(&resp)["error"]["code"], "invalid_permission_mode", "{flag}");
         }
-        let resp = post(json!({ "ad_hoc": true, "permission_mode": "bypassPermissions" }));
-        assert_eq!(resp.status, 400);
-        assert_eq!(
-            parse_json_body(&resp)["error"]["code"],
-            "permission_mode_unsupported_for_ad_hoc"
-        );
+        for mode in ["default", "bypassPermissions"] {
+            let resp = post(json!({ "ad_hoc": true, "permission_mode": mode }));
+            assert_eq!(resp.status, 400, "{mode}");
+            assert_eq!(
+                parse_json_body(&resp)["error"]["code"],
+                "permission_mode_unsupported_for_ad_hoc",
+                "{mode}"
+            );
+        }
         assert!(executor.recorded.lock().unwrap().is_empty());
     }
 
@@ -4648,6 +4654,8 @@ pub(crate) mod tests {
         assert_eq!(
             args,
             vec![
+                "--ask-for-approval",
+                "never",
                 "exec",
                 "--skip-git-repo-check",
                 "--model",
@@ -4973,6 +4981,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         let args = fs::read_to_string(dir.join("codex-api-home/codex_api/argv")).unwrap();
         assert!(args.contains("forced_login_method=api") && args.contains("test-model"));
         assert!(args.contains("openai_base_url=https://example.org/v1"));
+        // The overrides must follow `exec`, wherever the approval option puts it.
+        assert!(args.replace('"', "").contains("--ask-for-approval never exec --ephemeral"), "{args}");
         assert!(!args.contains(key) && !args.contains("stdin-only"));
         #[cfg(windows)]
         fs::write(dir.join("codex.cmd"), "@echo off\r\necho %OPENAI_API_KEY% 1>&2\r\nexit /b 1\r\n").unwrap();
@@ -4994,6 +5004,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             (
                 "codex",
                 vec![
+                    "--ask-for-approval",
+                    "never",
                     "exec",
                     "--skip-git-repo-check",
                     "--model",

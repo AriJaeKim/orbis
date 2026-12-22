@@ -57,7 +57,7 @@ pub use model::{
     MAX_MODEL_LEN, MAX_OUTPUT_KIND_LEN, MAX_PROJECT_ID_LEN, MAX_SUMMARY_BYTES,
     MAX_THREAD_FILE_BYTES, MAX_THREAD_LOG_BYTES, MAX_TITLE_LEN, NewDelegate, NewMessage, NewThread,
     PROJECT_FEED_MODEL, PROJECT_FEED_ROLE, SETTLED_PREVIEW_MAX_CHARS, STORE_SCHEMA_VERSION,
-    StoreError, TAIL_SEEK_CHUNK_BYTES, ThreadClearEvent, ThreadMessage, ThreadPatch, ThreadRecord,
+    StoreError, TAIL_SEEK_CHUNK_BYTES, ThreadCeiling, ThreadClearEvent, ThreadMessage, ThreadPatch, ThreadRecord,
     ThreadTailPage, VALID_MESSAGE_ROLES, is_main_console, is_main_console_id,
 };
 pub use scheduled::{

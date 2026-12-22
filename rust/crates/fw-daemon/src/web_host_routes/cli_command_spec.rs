@@ -258,7 +258,7 @@ pub(crate) fn build_cli_command_spec_for_mode(
             Ok(("claude", args))
         }
         "codex" => {
-            let mut args = vec!["exec".to_owned(), "--skip-git-repo-check".to_owned()];
+            let mut args = codex_exec_args(request.agy_mode.access);
             if stream_json {
                 args.push("--json".to_owned());
             }
@@ -329,7 +329,7 @@ pub(crate) fn build_cli_stdin_command_spec_for_mode(
             Ok(("claude", args, stdin_prompt))
         }
         "codex" => {
-            let mut args = vec!["exec".to_owned(), "--skip-git-repo-check".to_owned()];
+            let mut args = codex_exec_args(request.agy_mode.access);
             if stream_json {
                 args.push("--json".to_owned());
             }

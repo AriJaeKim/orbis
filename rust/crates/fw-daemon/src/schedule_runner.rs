@@ -145,7 +145,11 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             permission_mode: None,
             // Only Direct runs execute this request's mode. Console runs resolve theirs
             // from the target thread. The CLI runner applies managed policy at launch.
-            agy_mode: HeadlessMode::resolve(None, calibration || run.routing.read_only, None),
+            agy_mode: HeadlessMode::resolve(None, calibration || run.routing.read_only, None)
+                .limit(crate::http::schedule_dispatch::target_thread_limit(
+                    &self.routes,
+                    run.target_thread_id.as_deref(),
+                )),
         };
         let is_auto = req.provider == "auto";
         // A schedule pinned to an ML-capable provider (e.g. `codex` or `agy`) without

@@ -467,6 +467,9 @@ impl PromptSteerQueue {
                 }
                 prompt.push_str(&wake.kind);
                 prompt.push_str("): ");
+                if wake.kind == crate::wake_inbox::KIND_ACCOUNT_WATCH_ITEM {
+                    prompt.push_str(super::batch_wake_notice::ACCOUNT_WATCH_NOTICE_PREFIX);
+                }
                 prompt.push_str(truncate_utf8_bytes(&notice_body, notice_limit));
                 prompt.push('\n');
                 applied_wakes.insert(wake.sequence);

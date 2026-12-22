@@ -25,6 +25,18 @@ fn session() -> Session {
 }
 
 #[test]
+fn app_server_sandbox_follows_every_access_level() {
+    let sandboxes = PermissionMode::ALL.map(|access| (access.as_str(), codex_app_server_sandbox(access)));
+    assert_eq!(sandboxes, [
+        ("read_only", "read-only"),
+        ("supervised", "read-only"),
+        ("auto_accept_edits", "workspace-write"),
+        ("auto", "workspace-write"),
+        ("full_access", "danger-full-access"),
+    ]);
+}
+
+#[test]
 fn app_server_steers_a_started_turn_without_replaying_it_in_the_reply() {
     let session = session();
     let queue = Arc::clone(&session.queue);

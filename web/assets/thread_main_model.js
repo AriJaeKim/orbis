@@ -19,7 +19,11 @@
   const permSelect = document.createElement("select");
   permSelect.className = "tool-select";
   permSelect.setAttribute("aria-label", "Permission ceiling for this thread");
-  permSelect.title = "Limits tools and delegates in this thread. The starting Supervised value does not limit background CLI runs. To apply it, select another mode, then Supervised.";
+  permSelect.title = "Limits tools, delegates and background CLI runs in this thread. Until you choose a limit, background runs use full access, except X watch runs, which use auto-accept edits.";
+  // Shows a saved state that is not a choice. It cannot be selected.
+  const stateOption = new Option("", "");
+  stateOption.disabled = true;
+  permSelect.add(stateOption);
   for (const [value, label] of permissions) {
     permSelect.add(new Option("Permission: " + label, value));
   }
@@ -41,8 +45,20 @@
   let modelError = "";
   let permError = "";
   let current;
-  function currentCeiling(thread) {
-    return validPermissions.has(thread?.permission_ceiling) ? thread.permission_ceiling : "supervised";
+  function ceilingState(thread) {
+    const ceiling = thread?.permission_ceiling;
+    const selected = thread?.permission_ceiling_user_selected;
+    if (ceiling == null) return "Not reported";
+    if (!validPermissions.has(ceiling)) return "Unrecognized: " + ceiling + " (runs Read only)";
+    if (ceiling === "supervised" && selected !== true) return "Full Access (default)";
+    if (ceiling === "read_only" && selected === false) return "Read only (saved value missing or invalid)";
+    return "";
+  }
+  function renderCeiling(thread) {
+    const state = ceilingState(thread);
+    stateOption.hidden = !state;
+    stateOption.text = state && "Permission: " + state;
+    permSelect.value = state ? "" : thread.permission_ceiling;
   }
   function activeError() {
     if (modelError && permError) return modelError + " " + permError;
@@ -110,7 +126,7 @@
     if (!busyPerm) {
       ++permGen;
       permSelect.disabled = false;
-      permSelect.value = currentCeiling(current);
+      renderCeiling(current);
     }
     field.hidden = false;
     if (field.style) field.style.display = "inline-flex";
@@ -159,7 +175,6 @@
     const id = thread?.id || thread?.thread_id;
     const nextCeiling = permSelect.value;
     if (!id || id !== window.__fwActiveChatThreadId || id.includes(":") || !validPermissions.has(nextCeiling)) return;
-    const previousCeiling = currentCeiling(thread);
     const request = ++permGen;
     permError = "";
     permSelect.disabled = true;
@@ -177,15 +192,19 @@
       if (saved?.id !== id || saved.permission_ceiling !== nextCeiling)
         throw new Error("Unexpected thread response");
       const row = window.__fwAllThreads?.find(t => (t.thread_id || t.id) === id);
-      if (row) Object.assign(row, { permission_ceiling: saved.permission_ceiling });
+      const ceiling = {
+        permission_ceiling: saved.permission_ceiling,
+        permission_ceiling_user_selected: saved.permission_ceiling_user_selected,
+      };
+      if (row) Object.assign(row, ceiling);
       permError = "";
       permSelect.disabled = false;
-      show({ ...current, id, permission_ceiling: saved.permission_ceiling });
+      show({ ...current, id, ...ceiling });
       renderStatus(true);
     } catch (error) {
       if (request !== permGen || window.__fwActiveChatThreadId !== id) return;
       permSelect.disabled = false;
-      permSelect.value = previousCeiling;
+      renderCeiling(current);
       permError = error.message === "runtime_mode_ceiling_exceeded"
         ? "Blocked by managed policy ceiling (runtime_mode_ceiling_exceeded)."
         : "Could not save permission: " + error.message;

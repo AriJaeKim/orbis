@@ -311,6 +311,8 @@ pub(super) fn execution_response(
                         effort: resolved.effort,
                         delegate_mode: options.delegate_mode,
                         max_agents: options.max_agents.clone(),
+                        agy_mode: resolved.agy_mode,
+                        permission_mode: resolved.permission_mode,
                         in_flight_gen: None,
                     });
                 }

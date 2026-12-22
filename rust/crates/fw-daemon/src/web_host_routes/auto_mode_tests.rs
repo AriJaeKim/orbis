@@ -549,6 +549,23 @@ mod auto_replay {
     }
 
     #[test]
+    fn fallback_provider_keeps_the_turns_permission() {
+        let exec = Runner {
+            tool: false,
+            failure: PromptError::Backend(CLI_EMPTY_OUTPUT.into()),
+            calls: Mutex::default(),
+        };
+        let mut req = request();
+        req.agy_mode = HeadlessMode::resolve(Some("plan"), false, None);
+        dispatch_auto(&exec, &req, None, context(true), &mut || {}).ok().unwrap();
+        let calls = exec.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_ne!(calls[1].provider, req.provider);
+        assert_eq!(calls[1].agy_mode, req.agy_mode);
+        assert_eq!(calls[1].permission_mode, req.permission_mode);
+    }
+
+    #[test]
     fn agy_denial_stops_auto_even_without_a_streamed_tool_call() {
         let exec = Runner {
             tool: false,

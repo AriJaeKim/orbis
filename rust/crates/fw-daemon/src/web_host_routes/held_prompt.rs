@@ -1,6 +1,6 @@
 //! Prompts held for usage-limit recovery and their resume path.
 
-use super::*;
+use super::{prompt_provider_selection::PromptTarget, *};
 
 pub(super) const MAX_HELD_PROMPTS: usize = 256;
 
@@ -19,6 +19,9 @@ pub(crate) struct HeldPrompt {
     pub(super) effort: Option<String>,
     pub(super) delegate_mode: Option<&'static str>,
     pub(super) max_agents: Option<String>,
+    /// Permission the interrupted turn ran with. The resumed turn never gets more.
+    pub(super) agy_mode: HeadlessMode,
+    pub(super) permission_mode: Option<ClaudePermissionMode>,
     pub(super) in_flight_gen: Option<u64>,
 }
 
@@ -43,6 +46,13 @@ impl Drop for InFlightHeldGuard<'_> {
 }
 
 impl HeldPrompt {
+    /// Give the resumed turn the interrupted turn's permission. A limit set on the
+    /// thread or by managed policy since then can only lower it.
+    pub(super) fn restore_permission(&self, target: &mut PromptTarget) {
+        target.agy_mode = self.agy_mode.limit(target.agy_mode.access);
+        target.permission_mode = self.permission_mode.or(target.permission_mode);
+    }
+
     pub(super) fn matches_thread(&self, thread: &ThreadRecord) -> bool {
         !thread.archived
             && thread.messages.last().map(|message| &message.id) == self.candidate.latest_run_id.as_ref()
@@ -142,6 +152,8 @@ mod tests {
             effort: None,
             delegate_mode: None,
             max_agents: None,
+            agy_mode: HeadlessMode::resolve(None, false, None),
+            permission_mode: None,
             in_flight_gen: None,
         }
     }
