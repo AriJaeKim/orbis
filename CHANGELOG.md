@@ -15,6 +15,8 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 - **Compaction hooks:** Writes a checksummed snapshot before compaction. Opt-in settings hold one proactive Claude Code compaction per session, ask for a clean stop near the clear threshold and restore only changed items.
 - **Clear before compact:** Automatic context management now clears first and keeps compaction as the fallback for small windows, blocked clears and handoffs that are missing or do not fit. The doctor adds a `context_precedence` check.
 - **Delegated-child checkpoints:** An opt-in hook checkpoints a delegated Claude or Codex child at 100K tokens, then starts a fresh child from the verified checkpoint, at most three times per task.
+- **Gemini Helium for ML work and the Claude ML isolation toggle:** ML work can now target `gemini-helium`. The `claude_ml_context_isolation` setting (on by default) now governs Claude's ML exclusion across routing, dispatch, mailbox, threads, schedules and shared skills; turning it off lets Claude receive ML context.
+- **Lexical cache test:** Isolates SQLite reader-pool reuse in the lexical cache WAL test, fixing a flaky failure.
 
 ## [0.5.0] - 2026-12-21
 
