@@ -2258,6 +2258,67 @@
         ],
         "type": "object"
       },
+      "EstopRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "EstopStatus": {
+        "properties": {
+          "activated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "activated_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "corrupt": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "active",
+          "corrupt",
+          "scope"
+        ],
+        "type": "object"
+      },
+      "EstopSummary": {
+        "description": "Status intentionally omits the operator metadata returned by /v1/estop.",
+        "properties": {
+          "active": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "active"
+        ],
+        "type": "object"
+      },
       "ExecutionMode": {
         "enum": [
           "console",
@@ -5379,6 +5440,16 @@
         "properties": {
           "environment": {
             "type": "string"
+          },
+          "estop": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EstopSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "schema_version": {
             "format": "uint8",
@@ -9969,6 +10040,111 @@
         ],
         "summary": "Check provider CLIs, memory, disk and daemon readiness on this computer",
         "x-audience": "Ui"
+      }
+    },
+    "/v1/estop": {
+      "delete": {
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EstopStatus"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Resume admission of new work",
+        "x-audience": "Operator"
+      },
+      "get": {
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EstopStatus"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read the global emergency stop",
+        "x-audience": "Operator"
+      },
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EstopRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EstopStatus"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Pause new work without interrupting existing runs",
+        "x-audience": "Operator"
       }
     },
     "/v1/events/stream": {

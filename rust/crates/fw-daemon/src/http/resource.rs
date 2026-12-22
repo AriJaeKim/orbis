@@ -361,6 +361,8 @@ impl Resource<'_> {
         if head.query.is_some() {
             return Some(error(400, "estop_query_not_allowed"));
         }
+        let mut requested_reason: Option<String> = None;
+        let prior = (head.method == "DELETE").then(|| estop::status(dir));
         let result = match head.method {
             "POST" => {
                 let input = if head.body.is_empty() {
@@ -371,6 +373,7 @@ impl Resource<'_> {
                         Err(_) => return Some(error(400, "invalid_estop_request")),
                     }
                 };
+                requested_reason = input.reason.clone();
                 estop::engage(dir, input.reason, now)
             }
             "DELETE" => estop::clear(dir),
@@ -380,6 +383,27 @@ impl Resource<'_> {
         // A failed write can still leave a fail-closed sentinel. Invalidate before
         // publishing the refresh, including for in-process callers.
         let mutation = matches!(head.method, "POST" | "DELETE");
+        if mutation {
+            let _ = estop::record_audit(
+                dir,
+                estop::EstopAuditRecord {
+                    timestamp: now.to_rfc3339(),
+                    action: if head.method == "POST" { "engage" } else { "clear" }.into(),
+                    actor: "local_api".into(),
+                    outcome: if result.is_ok() { "ok" } else { "error" }.into(),
+                    error: result.as_ref().err().map(|_| "estop_store_error".into()),
+                    active: status.active,
+                    corrupt: status.corrupt,
+                    reason: if head.method == "POST" {
+                        requested_reason
+                    } else {
+                        prior.as_ref().and_then(|p| p.reason.clone())
+                    },
+                    prior_activated_at: prior.as_ref().and_then(|p| p.activated_at.clone()),
+                    prior_activated_by: prior.as_ref().and_then(|p| p.activated_by.clone()),
+                },
+            );
+        }
         if mutation && let Some(live) = store.live {
             live.invalidate_live_cache();
         }
@@ -672,5 +696,47 @@ mod estop_tests {
             let res = worktree_routes::request_resource(&head).unwrap();
             assert!(res.estop_response(&head, store, None, Utc::now()).is_none(), "{path}");
         }
+    }
+
+    #[test]
+    fn estop_audit_trail_survives_clear_and_records_failures() {
+        let tmp = crate::storage::tests::TempDir::new("estop-http-audit");
+        let dir = tmp.path().join("daemon");
+        let live = crate::live_routes::LiveServices::new().with_daemon_dir(&dir);
+        let token = "0123456789abcdef0123456789abcdef";
+        let send = |method: &str, body: &str| {
+            let raw = format!(
+                "{method} /v1/estop HTTP/1.1\r\nHost: 127.0.0.1:7777\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            route_with_live_services(
+                raw.as_bytes(),
+                &Snapshot { status: &json!({}), providers: &json!({}) },
+                Some(&live),
+                Some(&BearerToken::new(token).unwrap()),
+                Utc::now(),
+            )
+        };
+        assert_eq!(send("POST", r#"{"reason":"incident\n42"}"#).status, 200);
+        assert_eq!(send("DELETE", "").status, 200);
+        // Simulate a failed engage when ESTOP is replaced by a directory.
+        std::fs::create_dir(dir.join("ESTOP")).unwrap();
+        assert_error(send("POST", r#"{"reason":"blocked"}"#), 503, "estop_store_error");
+
+        let raw_log = std::fs::read_to_string(dir.join(crate::estop::audit::AUDIT_FILE)).unwrap();
+        let rows: Vec<Value> = raw_log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!((rows[0]["action"].as_str(), rows[0]["outcome"].as_str(), rows[0]["reason"].as_str()),
+            (Some("engage"), Some("ok"), Some("incident42")));
+        assert_eq!((rows[1]["action"].as_str(), rows[1]["outcome"].as_str(), rows[1]["active"].as_bool()),
+            (Some("clear"), Some("ok"), Some(false)));
+        assert_eq!(rows[1]["reason"].as_str(), Some("incident42"));
+        assert_eq!(rows[1]["prior_activated_by"].as_str(), Some("local_api"));
+        assert!(rows[1]["prior_activated_at"].is_string());
+        assert_eq!((rows[2]["action"].as_str(), rows[2]["outcome"].as_str(), rows[2]["error"].as_str()),
+            (Some("engage"), Some("error"), Some("estop_store_error")));
     }
 }

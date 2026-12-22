@@ -98,6 +98,14 @@ impl SseStatusRecovery {
             .filter(|body| body["schema_version"].as_u64() == Some(u64::from(http::SCHEMA_VERSION)))
             .and_then(|mut body| {
                 let mut snapshot = body["status"].take();
+                if snapshot.is_null() {
+                    let active = body["estop"]["active"].as_bool()?;
+                    return Some(RecoveredStatus {
+                        snapshot: serde_json::json!({"estop": {"active": active}}),
+                        stale: false,
+                        updated_at: None,
+                    });
+                }
                 let fields = snapshot.as_object_mut()?;
                 fields.remove("estop");
                 if let Some(active) = body["estop"]["active"].as_bool() {
@@ -505,5 +513,53 @@ mod status_recovery_tests {
         recovery.finish_fetch(Some(&response(&full)));
         assert_eq!(recovery.reading().unwrap().snapshot, full);
         assert!(!recovery.reading().unwrap().stale);
+    }
+
+    #[test]
+    fn estop_null_status_body_confirms_release_and_updates_reading() {
+        let mut recovery = SseStatusRecovery::default();
+        assert_eq!(
+            recovery.on_event(LiveEvent::LocalReadingUpdated {
+                snapshot: json!({"truncated": true, "reason": "estop_changed", "estop": {"active": true}}),
+                updated_at: None,
+            }),
+            Some("/v1/status")
+        );
+        let null_status_paused = Response {
+            status: 200,
+            headers: vec![],
+            body: serde_json::to_vec(&json!({
+                "schema_version": http::SCHEMA_VERSION,
+                "status": null,
+                "estop": {"active": true}
+            }))
+            .unwrap(),
+        };
+        assert_eq!(recovery.finish_fetch(Some(&null_status_paused)), None);
+        let reading = recovery.reading().unwrap();
+        assert!(!reading.stale);
+        assert_eq!(reading.snapshot["estop"]["active"], true);
+
+        assert_eq!(
+            recovery.on_event(LiveEvent::LocalReadingUpdated {
+                snapshot: json!({"truncated": true, "reason": "estop_changed", "estop": {"active": false}}),
+                updated_at: None,
+            }),
+            Some("/v1/status")
+        );
+        let null_status_clear = Response {
+            status: 200,
+            headers: vec![],
+            body: serde_json::to_vec(&json!({
+                "schema_version": http::SCHEMA_VERSION,
+                "status": null,
+                "estop": {"active": false}
+            }))
+            .unwrap(),
+        };
+        assert_eq!(recovery.finish_fetch(Some(&null_status_clear)), None);
+        let reading = recovery.reading().unwrap();
+        assert!(!reading.stale);
+        assert_eq!(reading.snapshot["estop"]["active"], false);
     }
 }

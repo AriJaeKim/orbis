@@ -394,13 +394,13 @@ impl ScheduleService {
                     return Err("lease_fenced".into());
                 }
                 if backlog {
-                    let dir = self.store.path.as_deref().and_then(Path::parent);
+                    let dir = self.store.state_dir();
                     return crate::backlog::enqueue_scheduled(dir, run);
                 }
                 if let Some(id) = run.core_id.as_deref() {
                     let mut task = run.clone();
                     task.execution_mode = ExecutionMode::Direct;
-                    let dir = self.store.path.as_deref().and_then(Path::parent);
+                    let dir = self.store.state_dir();
                     let evidence = crate::cores::apply(
                         dir,
                         id,

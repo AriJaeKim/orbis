@@ -285,6 +285,72 @@ impl VerifiedDir {
         }
         Ok((data, before.len()))
     }
+    pub fn dir_id(&self) -> io::Result<(u64, u64)> {
+        platform::id(&self.handle, true)
+    }
+    /// Confirm that `name` inside this directory still resolves without redirects
+    /// to the exact directory object held by `expected`.
+    pub fn verify_subdir(&self, name: &str, expected: &Self) -> io::Result<()> {
+        component(name)?;
+        let current = platform::open(&self.handle, name, Mode::Directory)?;
+        if platform::id(&current, true)? != platform::id(&expected.handle, true)? {
+            return Err(unsafe_path());
+        }
+        Ok(())
+    }
+    /// Flush directory entries on Unix. No-op on platforms without directory fsync.
+    pub fn sync(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            self.handle.sync_all()
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(())
+        }
+    }
+    /// Probe `name` relative to this directory without following redirects.
+    /// Returns `Ok(false)` only when the entry is absent, `Ok(true)` for a regular
+    /// single-link file, and `Err` for symlinks, reparse points, directories, or hard links.
+    pub fn regular_exists(&self, name: &str) -> io::Result<bool> {
+        Ok(self.leaf(name)?.is_some())
+    }
+    /// Remove a regular single-link file relative to this directory handle after
+    /// verifying its content (when `max_bytes > 0`) and filesystem identity on the
+    /// open handle. Returns `Ok(false)` when absent.
+    pub fn remove_if_present_checked(
+        &self,
+        name: &str,
+        max_bytes: usize,
+        validate: impl FnOnce(&[u8]) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        component(name)?;
+        let file = match platform::open(&self.handle, name, Mode::Cleanup) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let file_id = platform::id(&file, false)?;
+        if max_bytes > 0 {
+            let mut data = Vec::new();
+            (&file)
+                .take((max_bytes as u64).saturating_add(1))
+                .read_to_end(&mut data)?;
+            if data.len() > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "file exceeds byte limit",
+                ));
+            }
+            validate(&data)?;
+        }
+        let probe = platform::open(&self.handle, name, Mode::Probe)?;
+        if platform::id(&probe, false)? != file_id {
+            return Err(unsafe_path());
+        }
+        platform::remove(&self.handle, name, &file)?;
+        Ok(true)
+    }
     pub fn atomic_replace(&self, name: &str, data: &[u8]) -> io::Result<()> {
         self.atomic_replace_checked(name, data, || Ok(()))
     }
@@ -304,7 +370,7 @@ impl VerifiedDir {
 
     /// Recheck the caller's precondition after syncing and before each rename.
     /// The caller must serialize writers through the entire operation.
-    pub(crate) fn atomic_replace_checked<E: From<io::Error>>(
+    pub fn atomic_replace_checked<E: From<io::Error>>(
         &self,
         name: &str,
         data: &[u8],

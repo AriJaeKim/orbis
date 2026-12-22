@@ -413,6 +413,31 @@ impl LoopbackServer {
         self.colab = Some(colab);
         self
     }
+    pub(super) fn estop_store<'a>(
+        &'a self,
+        sessions: Option<&'a SessionService>,
+    ) -> resource::EstopStore<'a> {
+        RouteServices {
+            wake_router: self.wake_router.as_ref(),
+            web_host: Some(&self.web_host),
+            live_services: self.live_services.as_ref(),
+            rag_policy: self.rag_policy.as_ref(),
+            modular_choices: self.modular_choices.as_ref(),
+            toggles: self.toggles.as_ref(),
+            auto_policy: self.auto_policy.as_ref(),
+            schedules: Some(&self.schedules),
+            custom_providers: self.custom_providers.as_ref(),
+            provider_eval: self.provider_eval.as_ref(),
+            hook_timers: Some(&self.hook_timers),
+            custom_scripts: self.custom_scripts.as_ref(),
+            ad_hoc: self.ad_hoc.as_ref(),
+            colab: self.colab.as_ref(),
+            sessions,
+            ..Default::default()
+        }
+        .estop_store(self.rw_options.as_ref())
+    }
+
     /// The attached Colab controller, if configured.
     pub fn colab_controller(&self) -> Option<&Arc<dyn ColabController>> {
         self.colab.as_ref()

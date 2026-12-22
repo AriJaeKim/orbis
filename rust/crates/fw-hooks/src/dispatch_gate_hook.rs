@@ -253,6 +253,20 @@ fn load_config(skill: &Path) -> (Map<String, Value>, Vec<String>) {
     (Map::new(), vec![format!("{UNREADABLE}:{}", state.as_str())])
 }
 
+fn estop_active(skill: &Path) -> bool {
+    let daemon = skill.join("daemon");
+    let Ok(latch) = fw_core::storage::estop_latch_path(&daemon) else {
+        return true;
+    };
+    for path in [daemon.join("ESTOP"), latch] {
+        match std::fs::symlink_metadata(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// Evaluate one PreToolUse event and return `Some(deny_envelope)` or `None` (allow).
 pub fn decide(
     event: &Value,
@@ -284,6 +298,12 @@ pub fn decide(
     }
     if !s.enforce || !s.enabled {
         return None;
+    }
+    if estop_active(skill) {
+        log(skill, &s, &format!("deny {tool} (estop_active)"));
+        return Some(deny(
+            "Dispatch gate: global ESTOP active. Clear ESTOP before dispatching new work.",
+        ));
     }
     if !destination.identified && destination.pools.is_empty() && destination.issue.is_none() {
         log(skill, &s, &format!("allow (unidentified) {tool}: {why}"));
@@ -502,5 +522,48 @@ mod tests {
                 "resolve={resolve_kind:?} cfg={cfg_kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn estop_sentinel_and_latch_deny_dispatch_gate_when_enforced() {
+        let dir = std::env::temp_dir().join(format!(
+            "fw-dispatch-gate-estop-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = dir.join("daemon");
+        std::fs::create_dir_all(&daemon).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"team_gate":{"enabled":true,"enforce":true,"pools":{"claude":{"providers":["claude"]}}}}"#,
+        )
+        .unwrap();
+        let event = serde_json::json!({
+            "tool_name": "mcp__t3-code__delegate_task",
+            "tool_input": {"target": {"providerInstanceId": "claude", "model": "claude-opus-5-6"}, "task": "go"}
+        });
+        assert!(!estop_active(&dir));
+
+        std::fs::write(daemon.join("ESTOP"), b"{}").unwrap();
+        let denied = decide(&event, &dir, Some(1_700_000_000.0), Some(&[])).unwrap();
+        let reason = denied["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap();
+        assert!(reason.contains("global ESTOP active"), "{denied}");
+
+        std::fs::remove_file(daemon.join("ESTOP")).unwrap();
+        let latch = fw_core::storage::estop_latch_path(&daemon).unwrap();
+        std::fs::write(&latch, b"Orbis ESTOP\n").unwrap();
+        let denied_latch = decide(&event, &dir, Some(1_700_000_000.0), Some(&[])).unwrap();
+        assert!(
+            denied_latch["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap()
+                .contains("global ESTOP active")
+        );
+
+        std::fs::remove_file(&latch).unwrap();
+        assert!(!estop_active(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

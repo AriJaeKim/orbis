@@ -70579,6 +70579,7 @@ function fwRecentWork(host, work) {
   // Events were lost. Re-read the canonical list, and reject when that fails so the
   // stream client retries instead of moving its cursor past the gap.
   async function onStreamResync(delegatesRoute) {
+    window.fwEstopBanner?.refresh?.().catch?.(() => {});
     const url = delegatesRoute + "?limit=500";
     // A read that started before the gap was reported can be older than the gap.
     fwPanelReadsInvalidate(url);
@@ -70608,6 +70609,15 @@ function fwRecentWork(host, work) {
     window.__fwOpenRequestsPayload = payload;
     window.fwOpenRequests?.apply(payload);
   }
+  function onLocalReading(payload) {
+    if (payload?.snapshot?.estop || payload?.snapshot?.reason === "estop_changed") {
+      window.__fwLastEstopEvent = payload;
+      window.fwEstopBanner?.handleSseEvent?.(payload);
+    }
+  }
+  function onStreamHeartbeat() {
+    window.fwEstopBanner?.handleHeartbeat?.();
+  }
   if (!window.FW_DEMO && window.fwDelegateEvents) {
     (async () => {
       const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
@@ -70616,6 +70626,8 @@ function fwRecentWork(host, work) {
         onChange: onDelegateEvents,
         onResync: () => onStreamResync(V1_ROUTES.getDelegates),
         onOpenRequests,
+        onLocalReading,
+        onHeartbeat: onStreamHeartbeat,
       });
     })().catch(() => {});
   }
@@ -88217,6 +88229,7 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
 <script defer src="assets/monitor_visibility_gate.js"></script>
 <script defer src="assets/ops_panels.js"></script>
 <script defer src="assets/safety_hooks_panel.js"></script>
+<script defer src="assets/estop_banner.js"></script>
 <script defer src="assets/chats_delegate_recovery.js"></script>
 <script defer src="assets/settings_persistence_bridge.js"></script>
 <script defer src="assets/customizability_router.js"></script>

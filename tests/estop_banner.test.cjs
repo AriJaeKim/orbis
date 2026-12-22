@@ -1,0 +1,311 @@
+"use strict";
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const ESTOP_SCRIPT = fs.readFileSync(
+  path.join(__dirname, "../web/assets/estop_banner.js"),
+  "utf8"
+);
+const DELEGATE_SCRIPT = fs.readFileSync(
+  path.join(__dirname, "../web/assets/delegate_events.js"),
+  "utf8"
+);
+const INDEX_HTML = fs.readFileSync(
+  path.join(__dirname, "../web/index.html"),
+  "utf8"
+);
+
+async function loadRoutes() {
+  const mod = await import("../web/assets/generated/v1-routes.js");
+  return mod.V1_ROUTES;
+}
+
+function makeFakeDom() {
+  const byId = new Map();
+  class FakeEl {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase();
+      this.children = [];
+      this.listeners = new Map();
+      this.attributes = new Map();
+      this.style = { cssText: "", display: "" };
+      this.className = "";
+      this.textContent = "";
+      this.value = "";
+      this.hidden = false;
+      this.disabled = false;
+      this._id = "";
+    }
+    get id() { return this._id; }
+    set id(v) {
+      if (this._id) byId.delete(this._id);
+      this._id = String(v || "");
+      if (this._id) byId.set(this._id, this);
+    }
+    setAttribute(k, v) { this.attributes.set(k, String(v)); }
+    getAttribute(k) { return this.attributes.get(k) ?? null; }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    click() {
+      for (const fn of this.listeners.get("click") || []) fn();
+    }
+    append(...nodes) { this.children.push(...nodes); }
+    prepend(...nodes) { this.children.unshift(...nodes); }
+    remove() {
+      if (this._id) byId.delete(this._id);
+    }
+  }
+  const body = new FakeEl("body");
+  const safety = new FakeEl("section");
+  safety.id = "fleetSafetyProSection";
+  body.append(safety);
+  return {
+    body,
+    safety,
+    byId,
+    document: {
+      body,
+      readyState: "complete",
+      createElement: (tag) => new FakeEl(tag),
+      getElementById: (id) => byId.get(id) || null,
+      addEventListener() {},
+    },
+  };
+}
+
+function loadEstopRuntime() {
+  const sandbox = {
+    __fwEstopNoAutoInit: true,
+    setTimeout,
+    clearTimeout,
+    URL,
+    Promise,
+    Map,
+    Set,
+    Object,
+    Array,
+    String,
+    Boolean,
+    JSON,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(DELEGATE_SCRIPT, sandbox);
+  vm.runInNewContext(ESTOP_SCRIPT, sandbox);
+  return sandbox;
+}
+
+const jsonRes = (status, body) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  json: async () => body,
+});
+const flush = () => new Promise((r) => setImmediate(r));
+
+test("estop_banner.js uses V1_ROUTES exclusively and is wired into web/index.html", () => {
+  assert.doesNotMatch(ESTOP_SCRIPT, /["'`]\/v1\//, "estop_banner.js must not hardcode /v1/ paths");
+  assert.match(INDEX_HTML, /<script defer src="assets\/estop_banner\.js"><\/script>/);
+  assert.match(INDEX_HTML, /onLocalReading/);
+  assert.match(INDEX_HTML, /fwEstopBanner/);
+});
+
+test("SSE local_reading_updated estop_changed triggers fail-closed refresh and clears only on confirmed GET", async () => {
+  const routes = await loadRoutes();
+  const sandbox = loadEstopRuntime();
+  const dom = makeFakeDom();
+  const calls = [];
+  let serverState = { active: false, corrupt: false, reason: null, scope: "global" };
+  let failNextGet = false;
+
+  const fetchFn = async (url, opts) => {
+    calls.push([opts.method, url]);
+    if (url === routes.getEstop) {
+      if (failNextGet) {
+        failNextGet = false;
+        return jsonRes(503, { error: { code: "estop_store_error" } });
+      }
+      return jsonRes(200, serverState);
+    }
+    return jsonRes(404, { error: { code: "not_found" } });
+  };
+
+  const mounted = sandbox.fwEstopBanner.mount({
+    document: dom.document,
+    routes,
+    fetch: fetchFn,
+    confirm: () => true,
+    autoRefresh: false,
+  });
+
+  // Connect real delegate_events SSE listener to Estop controller.
+  let sseInstance = null;
+  class FakeEventSource {
+    constructor(url) {
+      this.url = url;
+      this.listeners = new Map();
+      this.readyState = 1;
+      sseInstance = this;
+    }
+    addEventListener(type, fn) {
+      const list = this.listeners.get(type) || [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+    emit(type, data, lastEventId = "") {
+      for (const fn of this.listeners.get(type) || []) {
+        fn({ data: JSON.stringify(data), lastEventId });
+      }
+    }
+    close() { this.readyState = 2; }
+  }
+  FakeEventSource.CLOSED = 2;
+
+  const stream = sandbox.fwDelegateEvents.connect({
+    url: routes.getEventsStream,
+    EventSource: FakeEventSource,
+    onChange() {},
+    onLocalReading: (payload) => mounted.controller.handleSseEvent(payload),
+    onHeartbeat: () => mounted.controller.handleHeartbeat(),
+  });
+
+  // Initial GET confirms inactive.
+  await mounted.controller.refresh();
+  assert.equal(mounted.controller.getState().active, false);
+  assert.equal(mounted.banner.hidden, true);
+
+  // 1. SSE estop_changed active=true immediately shows pause banner and confirms via GET /v1/estop.
+  serverState = {
+    active: true,
+    corrupt: false,
+    reason: "<script>alert(1)</script> maintenance",
+    activated_at: "2026-12-22T05:00:00Z",
+    activated_by: "local_api",
+    scope: "global",
+  };
+  sseInstance.emit("local_reading_updated", {
+    snapshot: { truncated: true, reason: "estop_changed", estop: { active: true } },
+    updated_at: null,
+  }, "ep1-1");
+  assert.equal(mounted.banner.hidden, false, "banner must show immediately on engage marker");
+  await flush();
+  await flush();
+  assert.equal(mounted.controller.getState().active, true);
+  assert.equal(mounted.controller.getState().unconfirmed, false);
+  assert.match(dom.byId.get("fwEstopBannerText").textContent, /<script>alert\(1\)<\/script> maintenance/);
+
+  // 2. SSE estop_changed active=false when GET fails MUST keep banner visible fail-closed.
+  serverState = { active: false, corrupt: false, reason: null, scope: "global" };
+  failNextGet = true;
+  sseInstance.emit("local_reading_updated", {
+    snapshot: { truncated: true, reason: "estop_changed", estop: { active: false } },
+    updated_at: null,
+  }, "ep1-2");
+  await flush();
+  await flush();
+  assert.equal(mounted.controller.getState().active, true, "failed GET must stay fail-closed");
+  assert.equal(mounted.controller.getState().unconfirmed, true);
+  assert.equal(mounted.banner.hidden, false);
+
+  // 3. Subsequent heartbeat retries confirmation GET and releases banner once confirmed.
+  sseInstance.emit("heartbeat", { timestamp: "2026-12-22T05:00:20Z" });
+  await flush();
+  await flush();
+  assert.equal(mounted.controller.getState().active, false);
+  assert.equal(mounted.controller.getState().unconfirmed, false);
+  assert.equal(mounted.banner.hidden, true);
+  assert.ok(calls.some(([m, u]) => m === "GET" && u === routes.getEstop));
+
+  stream.close();
+});
+
+test("cookie-only browser falls back to GET /v1/status while keeping pause banner live", async () => {
+  const routes = await loadRoutes();
+  const sandbox = loadEstopRuntime();
+  const dom = makeFakeDom();
+  const seen = [];
+
+  const fetchFn = async (url, opts) => {
+    seen.push([opts.method, url]);
+    if (url === routes.getEstop) return jsonRes(401, { error: { code: "unauthorized" } });
+    if (url === routes.getStatus) {
+      return jsonRes(200, { schema_version: 1, status: {}, estop: { active: true } });
+    }
+    return jsonRes(404, { error: { code: "not_found" } });
+  };
+
+  const mounted = sandbox.fwEstopBanner.mount({
+    document: dom.document,
+    routes,
+    fetch: fetchFn,
+    autoRefresh: false,
+  });
+  await mounted.controller.refresh();
+  const st = mounted.controller.getState();
+  assert.equal(st.canControl, false);
+  assert.equal(st.active, true);
+  assert.equal(mounted.banner.hidden, false);
+  assert.equal(dom.byId.get("fwEstopEngageBtn").disabled, true);
+  assert.equal(dom.byId.get("fwEstopBannerResumeBtn").hidden, true);
+  assert.deepEqual(seen, [["GET", routes.getEstop], ["GET", routes.getStatus]]);
+});
+
+test("operator Engage and Resume buttons call POST and DELETE on V1_ROUTES.postEstop / deleteEstop", async () => {
+  const routes = await loadRoutes();
+  const sandbox = loadEstopRuntime();
+  const dom = makeFakeDom();
+  const calls = [];
+
+  const fetchFn = async (url, opts) => {
+    calls.push([opts.method, url, opts.body || null]);
+    if (opts.method === "GET" && url === routes.getEstop) {
+      return jsonRes(200, { active: false, corrupt: false, scope: "global" });
+    }
+    if (opts.method === "POST" && url === routes.postEstop) {
+      const parsed = JSON.parse(opts.body);
+      return jsonRes(200, {
+        active: true,
+        corrupt: false,
+        reason: parsed.reason,
+        activated_by: "local_api",
+        activated_at: "2026-12-22T05:10:00Z",
+        scope: "global",
+      });
+    }
+    if (opts.method === "DELETE" && url === routes.deleteEstop) {
+      return jsonRes(200, { active: false, corrupt: false, scope: "global" });
+    }
+    return jsonRes(404, { error: { code: "not_found" } });
+  };
+
+  const mounted = sandbox.fwEstopBanner.mount({
+    document: dom.document,
+    routes,
+    fetch: fetchFn,
+    confirm: () => true,
+    autoRefresh: false,
+  });
+  await mounted.controller.refresh();
+  dom.byId.get("fwEstopReasonInput").value = "planned deploy";
+  dom.byId.get("fwEstopEngageBtn").click();
+  await flush();
+  await flush();
+  assert.equal(mounted.controller.getState().active, true);
+  assert.equal(mounted.controller.getState().reason, "planned deploy");
+  assert.equal(mounted.banner.hidden, false);
+
+  dom.byId.get("fwEstopResumeBtn").click();
+  await flush();
+  await flush();
+  assert.equal(mounted.controller.getState().active, false);
+  assert.equal(mounted.banner.hidden, true);
+  assert.deepEqual(calls, [
+    ["GET", routes.getEstop, null],
+    ["POST", routes.postEstop, JSON.stringify({ reason: "planned deploy" })],
+    ["DELETE", routes.deleteEstop, null],
+  ]);
+});

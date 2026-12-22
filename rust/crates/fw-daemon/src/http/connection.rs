@@ -269,24 +269,7 @@ impl LoopbackServer {
         {
             head.tls_group = stream.group;
             head.secure_cookie |= secure;
-            let estop_store = RouteServices {
-                wake_router: self.wake_router.as_ref(),
-                web_host: Some(&self.web_host),
-                live_services: self.live_services.as_ref(),
-                rag_policy: self.rag_policy.as_ref(),
-                modular_choices: self.modular_choices.as_ref(),
-                toggles: self.toggles.as_ref(),
-                auto_policy: self.auto_policy.as_ref(),
-                schedules: Some(&self.schedules),
-                custom_providers: self.custom_providers.as_ref(),
-                provider_eval: self.provider_eval.as_ref(),
-                hook_timers: Some(&self.hook_timers),
-                custom_scripts: self.custom_scripts.as_ref(),
-                ad_hoc: self.ad_hoc.as_ref(),
-                colab: self.colab.as_ref(),
-                sessions,
-                ..Default::default()
-            }.estop_store(self.rw_options.as_ref());
+            let estop_store = self.estop_store(sessions);
             if let Some(mut response) = res.estop_response(&head, estop_store, Some(&self.events), Utc::now()) {
                 encode_api_json(&head, &mut response);
                 if is_head {

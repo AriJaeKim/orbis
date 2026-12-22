@@ -151,6 +151,7 @@ class StoreRegistry(unittest.TestCase):
         self.assertIn(("x_watch_config", "<fw>/x-watch-config.json", "ExternalJson", "x_watch"), stores())
         for entry in (
             ("estop", "ESTOP", "CanonicalJson", "estop"),
+            ("estop_audit", "estop-audit.jsonl", "LockOrLog", "estop"),
             ("execution_unknown", "execution-unknown-*.json", "CanonicalJson", "execution_journal"),
             ("delegates", "sessions/delegates/*", "CanonicalJson", "threads::store"),
             ("child_checkpoints", "child-checkpoints/*", "CanonicalJson", "runner::service::checkpoint"),
