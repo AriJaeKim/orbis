@@ -11,6 +11,7 @@ use super::{
         CanaryLedger, CanaryResult, CanaryRunner, CanarySkip, UnconfiguredCanaryRunner,
         effective_cooldown_ms,
     },
+    catalog::CatalogDriftHook,
     config::{DriftConfig, DriftConfigPatch},
     routing::{Candidate, LiveSnapshot, RankedCandidate, rank_eligible_candidates},
     state::{LoadState, LoadTracker},
@@ -18,6 +19,7 @@ use super::{
 };
 use crate::{
     provider_eval::{validate_model_id, validate_provider_id},
+    provider_ingest::ProviderIngestTransport,
     storage::{
         atomic, ensure_dir_no_reparse, read, regular_exists_no_follow, verify_dir_no_reparse,
     },
@@ -182,6 +184,8 @@ pub struct ModelDriftStore {
     state_dir: PathBuf,
     lock: Arc<Mutex<()>>,
     runner: Arc<dyn CanaryRunner>,
+    catalog_hook: Option<Arc<dyn CatalogDriftHook>>,
+    webhook_transport: Option<Arc<dyn ProviderIngestTransport>>,
 }
 
 impl fmt::Debug for ModelDriftStore {
@@ -212,7 +216,34 @@ impl ModelDriftStore {
             state_dir: state_dir.into(),
             lock: Arc::new(Mutex::new(())),
             runner,
+            catalog_hook: None,
+            webhook_transport: None,
         }
+    }
+
+    /// Attach an injectable [`CatalogDriftHook`] invoked once per newly detected model/schema drift.
+    #[must_use]
+    pub fn with_catalog_hook(mut self, hook: Arc<dyn CatalogDriftHook>) -> Self {
+        self.catalog_hook = Some(hook);
+        self
+    }
+
+    /// Attach an injectable [`ProviderIngestTransport`] for catalog drift webhook delivery.
+    #[must_use]
+    pub fn with_webhook_transport(
+        mut self,
+        transport: Arc<dyn ProviderIngestTransport>,
+    ) -> Self {
+        self.webhook_transport = Some(transport);
+        self
+    }
+
+    pub(super) fn catalog_hook(&self) -> Option<&dyn CatalogDriftHook> {
+        self.catalog_hook.as_deref()
+    }
+
+    pub(super) fn webhook_transport(&self) -> Option<&dyn ProviderIngestTransport> {
+        self.webhook_transport.as_deref()
     }
 
     /// `<state_dir>/model_drift_state.json`.
@@ -226,7 +257,7 @@ impl ModelDriftStore {
         &self.state_dir
     }
 
-    fn load_unlocked(&self) -> Result<DriftFile, DriftError> {
+    pub(super) fn load_unlocked(&self) -> Result<DriftFile, DriftError> {
         verify_dir_no_reparse(&self.state_dir).map_err(|_| DriftError::StoreUnavailable)?;
         let path = self.path();
         if !regular_exists_no_follow(&path).map_err(|_| DriftError::StoreUnavailable)? {
@@ -250,7 +281,7 @@ impl ModelDriftStore {
         Ok(file)
     }
 
-    fn save_unlocked(&self, file: &mut DriftFile, now_ms: i64) -> Result<(), DriftError> {
+    pub(super) fn save_unlocked(&self, file: &mut DriftFile, now_ms: i64) -> Result<(), DriftError> {
         file.schema_version = MODEL_DRIFT_SCHEMA_VERSION;
         file.updated_at_ms = now_ms;
         file.validate()?;

@@ -172,6 +172,29 @@ pub fn ingest_provider_models(
     secrets: &dyn SecretLookup,
     now: DateTime<Utc>,
 ) -> Result<ProviderIngestReport, ProviderIngestError> {
+    let default_drift = crate::model_drift::ModelDriftStore::new(store.state_dir());
+    ingest_provider_models_with_drift(
+        store,
+        req,
+        transport,
+        secrets,
+        Some(&default_drift),
+        None,
+        now,
+    )
+}
+
+/// Same as [`ingest_provider_models`], wired to an explicit [`crate::model_drift::ModelDriftStore`]
+/// and [`crate::sse::EventBus`] so live discovery emits deduplicated catalog drift notifications.
+pub(crate) fn ingest_provider_models_with_drift(
+    store: &CustomProviderStore,
+    req: ProviderIngestRequest,
+    transport: &dyn ProviderIngestTransport,
+    secrets: &dyn SecretLookup,
+    drift: Option<&crate::model_drift::ModelDriftStore>,
+    events: Option<&crate::sse::EventBus>,
+    now: DateTime<Utc>,
+) -> Result<ProviderIngestReport, ProviderIngestError> {
     validate_custom_provider_id(&req.provider_id)?;
 
     let (cap, provided_models) = match (req.sample_models, req.model_ids) {
@@ -312,6 +335,19 @@ pub fn ingest_provider_models(
         .collect::<Result<_, _>>()?;
 
     let updated = store.record_ingested_models(&record.id, profiles.clone(), now)?;
+    if let Some(drift_store) = drift {
+        let observations: Vec<crate::model_drift::CatalogObservation> = hints
+            .iter()
+            .map(|h| crate::model_drift::CatalogObservation {
+                provider: record.id.clone(),
+                model_id: h.id.clone(),
+                observed_efforts: h.observed_efforts.clone(),
+                observed_options: h.observed_options.clone(),
+            })
+            .collect();
+        // Fail-safe: catalog drift persistence or hook delivery must never break ingestion.
+        let _ = drift_store.observe_catalog_models(&observations, now, events);
+    }
     let view = updated.to_view(secrets);
 
     Ok(ProviderIngestReport {

@@ -81,6 +81,8 @@ export const V1_ROUTES = Object.freeze({
   postMessagesIdAck: "/v1/messages/{id}/ack",
   getModelsCatalog: "/v1/models/catalog",
   getModelsDrift: "/v1/models/drift",
+  getModelsDriftCatalog: "/v1/models/drift/catalog",
+  postModelsDriftCatalogAck: "/v1/models/drift/catalog/ack",
   patchModelsDriftConfig: "/v1/models/drift/config",
   postModelsDriftOutcome: "/v1/models/drift/outcome",
   postModelsProbe: "/v1/models/probe",

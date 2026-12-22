@@ -11294,6 +11294,38 @@
         "x-audience": "Operator"
       }
     },
+    "/v1/models/drift/catalog": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read catalog new-model and schema drift alerts",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/models/drift/catalog/ack": {
+      "post": {
+        "responses": {
+          "2XX": {
+            "description": "Successful operation"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Acknowledge catalog drift alerts",
+        "x-audience": "Operator"
+      }
+    },
     "/v1/models/drift/config": {
       "patch": {
         "responses": {

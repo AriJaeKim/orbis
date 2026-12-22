@@ -109,6 +109,9 @@ pub struct DriftConfig {
     pub throttled_exit_error_rate: f64,
     pub recovery_confirm_samples: u32,
     pub min_state_dwell_secs: u64,
+    /// Optional fail-safe webhook URL notified once per newly detected model/schema drift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_drift_webhook_url: Option<String>,
 }
 
 impl Default for DriftConfig {
@@ -124,6 +127,7 @@ impl Default for DriftConfig {
             throttled_exit_error_rate: DEFAULT_THROTTLED_EXIT_ERROR_RATE,
             recovery_confirm_samples: DEFAULT_RECOVERY_CONFIRM_SAMPLES,
             min_state_dwell_secs: DEFAULT_MIN_STATE_DWELL_SECS,
+            catalog_drift_webhook_url: None,
         }
     }
 }
@@ -142,6 +146,8 @@ pub struct DriftConfigPatch {
     pub throttled_exit_error_rate: Option<f64>,
     pub recovery_confirm_samples: Option<u32>,
     pub min_state_dwell_secs: Option<u64>,
+    #[serde(default)]
+    pub catalog_drift_webhook_url: Option<String>,
 }
 
 impl DriftConfigPatch {
@@ -158,6 +164,7 @@ impl DriftConfigPatch {
             && self.throttled_exit_error_rate.is_none()
             && self.recovery_confirm_samples.is_none()
             && self.min_state_dwell_secs.is_none()
+            && self.catalog_drift_webhook_url.is_none()
     }
 }
 
@@ -183,6 +190,13 @@ impl DriftConfig {
             recovery_confirm_samples,
             min_state_dwell_secs
         );
+        if let Some(ref raw_url) = patch.catalog_drift_webhook_url {
+            next.catalog_drift_webhook_url = if raw_url.trim().is_empty() {
+                None
+            } else {
+                Some(super::catalog::validate_webhook_url(raw_url)?)
+            };
+        }
         next.validate()?;
         Ok(next)
     }
@@ -215,6 +229,9 @@ impl DriftConfig {
         }
         if self.min_state_dwell_secs > MAX_STATE_DWELL_SECS {
             return Err(DriftError::InvalidInput("invalid_min_state_dwell_secs"));
+        }
+        if let Some(ref url) = self.catalog_drift_webhook_url {
+            super::catalog::validate_webhook_url(url)?;
         }
         Ok(())
     }

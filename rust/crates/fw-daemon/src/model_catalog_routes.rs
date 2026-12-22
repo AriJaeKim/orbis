@@ -61,6 +61,8 @@ pub struct DiscoveredModel {
     pub tier: Option<String>,
     #[serde(skip)]
     pub capabilities: crate::model_registry::Capabilities,
+    #[serde(skip)]
+    pub option_keys: Vec<String>,
 }
 
 /// Discovery output returned by a [`ModelCatalogProbe`] for one provider.
@@ -180,12 +182,35 @@ fn build_model(
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(str::to_owned);
+    let mut option_keys = Vec::new();
+    if let Some(descriptors) = item
+        .pointer("/capabilities/optionDescriptors")
+        .and_then(Value::as_array)
+    {
+        for desc in descriptors {
+            if let Some(opt_id) = desc["id"].as_str().map(str::trim)
+                && !opt_id.is_empty()
+                && !option_keys.iter().any(|existing| existing == opt_id)
+            {
+                option_keys.push(opt_id.to_owned());
+            }
+        }
+    }
+    if item
+        .get("supported_reasoning_levels")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+        && !option_keys.iter().any(|k| k == "reasoningEffort")
+    {
+        option_keys.push("reasoningEffort".to_owned());
+    }
     Some(DiscoveredModel {
         id: id.to_owned(),
         label: label.to_owned(),
         supported_effort_levels,
         tier,
         capabilities: crate::provider_ingest::catalog_capabilities(item),
+        option_keys,
     })
 }
 
@@ -513,6 +538,18 @@ pub(crate) fn discover(
     models: Option<&crate::model_registry::ModelRegistry>,
     now: DateTime<Utc>,
 ) -> Response {
+    discover_with_drift(probe, refresh, body, models, None, None, now)
+}
+
+pub(crate) fn discover_with_drift(
+    probe: &impl ModelCatalogProbe,
+    refresh: bool,
+    body: &[u8],
+    models: Option<&crate::model_registry::ModelRegistry>,
+    drift: Option<&crate::model_drift::ModelDriftStore>,
+    events: Option<&crate::sse::EventBus>,
+    now: DateTime<Utc>,
+) -> Response {
     let ids = probe.providers();
     let mut selected = None;
     if refresh && !body.is_empty() {
@@ -531,6 +568,7 @@ pub(crate) fn discover(
         }
     }
     let mut discovered = Vec::new();
+    let mut drift_observations = Vec::new();
     let mut invalid_provider = false;
     let providers: Vec<Value> = ids
         .iter()
@@ -543,6 +581,16 @@ pub(crate) fn discover(
                         .into_iter()
                         .filter(|m| !is_denied_model(&m.id))
                         .collect();
+                    if drift.is_some() {
+                        drift_observations.extend(allowed_models.iter().map(|m| {
+                            crate::model_drift::CatalogObservation {
+                                provider: provider.clone(),
+                                model_id: m.id.clone(),
+                                observed_efforts: m.supported_effort_levels.clone(),
+                                observed_options: m.option_keys.clone(),
+                            }
+                        }));
+                    }
                     if models.is_some() && !allowed_models.is_empty() {
                         if !crate::model_registry::valid_id(provider) {
                             invalid_provider = true;
@@ -589,6 +637,13 @@ pub(crate) fn discover(
     if failed || invalid_provider {
         return error(503, "model_registry_unavailable");
     }
+    // Fail-safe: catalog drift detection, SSE emission, and webhook triggers
+    // never fail the catalog response.
+    if let Some(drift_store) = drift
+        && !drift_observations.is_empty()
+    {
+        let _ = drift_store.observe_catalog_models(&drift_observations, now, events);
+    }
     // Refresh can spend at most one registry probe. Cached GETs never invoke
     // a runner. Probe failures leave evidence pending and the catalog usable.
     if refresh && let Some(store) = models {
@@ -603,12 +658,15 @@ pub(crate) fn discover(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn respond(
     refresh: bool,
     body: &[u8],
     t3_quota: &T3QuotaConfig,
     registry: &Value,
     models: Option<&crate::model_registry::ModelRegistry>,
+    drift: Option<&crate::model_drift::ModelDriftStore>,
+    events: Option<&crate::sse::EventBus>,
     now: DateTime<Utc>,
 ) -> Response {
     let Some(mut probe) = LocalProbe::from_env() else {
@@ -616,7 +674,7 @@ pub(crate) fn respond(
     };
     probe.t3_quota = t3_quota.clone();
     probe.runtimes = runtime_urls(registry);
-    discover(&probe, refresh, body, models, now)
+    discover_with_drift(&probe, refresh, body, models, drift, events, now)
 }
 
 #[cfg(test)]

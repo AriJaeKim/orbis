@@ -91,11 +91,11 @@ impl IngestedModelProfile {
             return Err(ProviderIngestError::InvalidInput("invalid_context_window"));
         }
         if self.effort_levels.is_empty()
-            || self.effort_levels.len() > CANONICAL_EFFORT_LEVELS.len()
+            || self.effort_levels.len() > fw_core::provider_capabilities::MAX_EFFORT_LEVELS
             || !self
                 .effort_levels
                 .iter()
-                .all(|lvl| CANONICAL_EFFORT_LEVELS.contains(&lvl.as_str()))
+                .all(|lvl| fw_core::direct_cli_runner::is_valid_effort_slug(lvl))
         {
             return Err(ProviderIngestError::InvalidInput("invalid_effort_levels"));
         }

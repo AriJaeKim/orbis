@@ -1,12 +1,15 @@
 //! HTTP surface of the drift engine.
 //!
 //! - `GET` / `HEAD /v1/models/drift`: live per-model health, load state,
-//!   drift reasons, config and `canary_tokens_spent_total`.
+//!   drift reasons, config, `canary_tokens_spent_total`, and catalog drift alerts.
 //! - `POST /v1/models/drift/outcome`: record one passive turn outcome.
 //! - `PATCH /v1/models/drift/config`: strict partial config update.
+//! - `GET` / `HEAD /v1/models/drift/catalog`: live catalog new-model / schema-drift alerts.
+//! - `POST /v1/models/drift/catalog/ack`: acknowledge catalog drift alerts.
 
 use super::{
     DriftError,
+    catalog::{CatalogDriftAckRequest, MAX_CATALOG_ACK_BODY_BYTES},
     config::{DriftConfigPatch, MAX_CANARY_TOKENS, MAX_CONFIG_BODY_BYTES, MAX_OUTCOME_BODY_BYTES},
     store::{DriftFile, ModelDriftStore, ModelEntry, budget_key},
     telemetry::{Ewma, ModelTelemetry, Tracked, TurnOutcome},
@@ -22,6 +25,10 @@ pub const MODEL_DRIFT_PATH: &str = "/v1/models/drift";
 pub const MODEL_DRIFT_OUTCOME_PATH: &str = "/v1/models/drift/outcome";
 /// User-editable thresholds.
 pub const MODEL_DRIFT_CONFIG_PATH: &str = "/v1/models/drift/config";
+/// Live catalog new-model / schema-drift notifications view.
+pub const MODEL_DRIFT_CATALOG_PATH: &str = "/v1/models/drift/catalog";
+/// Acknowledge newly discovered models or schema-drift entries.
+pub const MODEL_DRIFT_CATALOG_ACK_PATH: &str = "/v1/models/drift/catalog/ack";
 
 /// Which drift route a request hit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +36,8 @@ pub enum DriftRoute {
     View,
     Outcome,
     Config,
+    Catalog,
+    CatalogAck,
 }
 
 impl DriftRoute {
@@ -36,8 +45,8 @@ impl DriftRoute {
     #[must_use]
     pub fn allow(self) -> &'static str {
         match self {
-            Self::View => "GET, HEAD",
-            Self::Outcome => "POST",
+            Self::View | Self::Catalog => "GET, HEAD",
+            Self::Outcome | Self::CatalogAck => "POST",
             Self::Config => "PATCH",
         }
     }
@@ -46,8 +55,8 @@ impl DriftRoute {
     #[must_use]
     pub fn accepts(self, method: &str) -> bool {
         match self {
-            Self::View => matches!(method, "GET" | "HEAD"),
-            Self::Outcome => method == "POST",
+            Self::View | Self::Catalog => matches!(method, "GET" | "HEAD"),
+            Self::Outcome | Self::CatalogAck => method == "POST",
             Self::Config => method == "PATCH",
         }
     }
@@ -56,9 +65,10 @@ impl DriftRoute {
     #[must_use]
     pub fn max_body_bytes(self) -> usize {
         match self {
-            Self::View => 0,
+            Self::View | Self::Catalog => 0,
             Self::Outcome => MAX_OUTCOME_BODY_BYTES,
             Self::Config => MAX_CONFIG_BODY_BYTES,
+            Self::CatalogAck => MAX_CATALOG_ACK_BODY_BYTES,
         }
     }
 }
@@ -141,6 +151,11 @@ pub fn drift_view(file: &DriftFile, now_ms: i64) -> Value {
         .values()
         .map(|e| entry_view(e, file, now_ms))
         .collect();
+    let unacknowledged: Vec<_> = file
+        .catalog_drift
+        .iter()
+        .filter(|e| !e.acknowledged)
+        .collect();
     json!({
         "schema_version": SCHEMA_VERSION,
         "enabled": file.config.enabled,
@@ -150,6 +165,26 @@ pub fn drift_view(file: &DriftFile, now_ms: i64) -> Value {
         "canary_tokens_spent_total": file.canary_tokens_spent_total,
         "models": models,
         "history": file.history,
+        "catalog_drift": file.catalog_drift,
+        "unacknowledged_catalog_drift": unacknowledged,
+        "unacknowledged_catalog_drift_count": unacknowledged.len(),
+    })
+}
+
+/// JSON view served by `GET /v1/models/drift/catalog`.
+#[must_use]
+pub fn catalog_drift_view(file: &DriftFile) -> Value {
+    let unacknowledged: Vec<_> = file
+        .catalog_drift
+        .iter()
+        .filter(|e| !e.acknowledged)
+        .collect();
+    json!({
+        "schema_version": SCHEMA_VERSION,
+        "total_count": file.catalog_drift.len(),
+        "unacknowledged_count": unacknowledged.len(),
+        "unacknowledged": unacknowledged,
+        "items": file.catalog_drift,
     })
 }
 
@@ -203,6 +238,29 @@ pub(crate) fn respond(
                 Ok(config) => json_response(
                     200,
                     &json!({"schema_version": SCHEMA_VERSION, "ok": true, "config": config}),
+                ),
+                Err(err) => map_error(err),
+            }
+        }
+        DriftRoute::Catalog => match store.load() {
+            Ok(file) => json_response(200, &catalog_drift_view(&file)),
+            Err(err) => map_error(err),
+        },
+        DriftRoute::CatalogAck => {
+            let req: CatalogDriftAckRequest =
+                match parse_body(head.body, MAX_CATALOG_ACK_BODY_BYTES) {
+                    Ok(r) => r,
+                    Err(resp) => return resp,
+                };
+            match store.acknowledge_catalog_drift(&req, now) {
+                Ok(result) => json_response(
+                    200,
+                    &json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "ok": true,
+                        "acknowledged_count": result.acknowledged_count,
+                        "unacknowledged_count": result.unacknowledged_count,
+                    }),
                 ),
                 Err(err) => map_error(err),
             }

@@ -27,7 +27,12 @@ pub enum Provider {
 
 pub const CLI_TIMEOUT: Duration = Duration::from_secs(300);
 mod bonsai;
+mod efforts;
 pub use bonsai::DEFAULT_BONSAI_BASE_URL;
+pub use efforts::{
+    MAX_EFFORT_SLUG_BYTES, effort_allowed_with_catalog, is_valid_effort_slug,
+    validate_model_and_effort_with_catalog,
+};
 pub const BONSAI_TIMEOUT: Duration = Duration::from_secs(75);
 pub const MAX_MODEL_BYTES: usize = 256;
 pub const MAX_PROMPT_BYTES: usize = 128 * 1024;
@@ -241,39 +246,9 @@ const BASELINE_ENV_KEYS: &[&str] = &[
     "SSL_CERT_DIR",
 ];
 
-fn effort_allowed_for_model(model: &str, effort: &str) -> bool {
-    if !EFFORTS.contains(&effort) {
-        return false;
-    }
-    let lower = model.to_ascii_lowercase();
-    match effort {
-        "ultra" => matches!(
-            lower.as_str(),
-            "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6.1-terra"
-        ),
-        "persistent" => lower == "gpt-6.3-astra",
-        "ultrathink" => matches!(
-            lower.as_str(),
-            "claude-opus-5-5"
-                | "claude-sonnet-5-5"
-                | "claude-haiku-5-5"
-                | "claude-fable-5-2"
-        ),
-        _ => true,
-    }
-}
-
 fn validate_model_and_effort(model: &str, effort: Option<&str>) -> io::Result<()> {
-    if model.is_empty()
-        || model.len() > MAX_MODEL_BYTES
-        || !model.as_bytes()[0].is_ascii_alphanumeric()
-        || !model
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b))
-    {
-        return Err(invalid("invalid provider model identifier"));
-    }
-    if effort.is_some_and(|level| !effort_allowed_for_model(model, level)) {
+    efforts::validate_model_identifier(model)?;
+    if effort.is_some_and(|level| !efforts::effort_allowed_for_model(model, level)) {
         return Err(invalid("unsupported reasoning effort"));
     }
     Ok(())

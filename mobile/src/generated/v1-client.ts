@@ -84,6 +84,8 @@ export const V1_ROUTES = Object.freeze({
   postMessagesIdAck: "/v1/messages/{id}/ack",
   getModelsCatalog: "/v1/models/catalog",
   getModelsDrift: "/v1/models/drift",
+  getModelsDriftCatalog: "/v1/models/drift/catalog",
+  postModelsDriftCatalogAck: "/v1/models/drift/catalog/ack",
   patchModelsDriftConfig: "/v1/models/drift/config",
   postModelsDriftOutcome: "/v1/models/drift/outcome",
   postModelsProbe: "/v1/models/probe",
@@ -333,6 +335,10 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getModelsCatalog); },
   async getModelsDrift<T>(request: Request<"GET", typeof V1_ROUTES.getModelsDrift, T>) {
     return request("GET", V1_ROUTES.getModelsDrift); },
+  async getModelsDriftCatalog<T>(request: Request<"GET", typeof V1_ROUTES.getModelsDriftCatalog, T>) {
+    return request("GET", V1_ROUTES.getModelsDriftCatalog); },
+  async postModelsDriftCatalogAck<T>(request: Request<"POST", typeof V1_ROUTES.postModelsDriftCatalogAck, T>) {
+    return request("POST", V1_ROUTES.postModelsDriftCatalogAck); },
   async patchModelsDriftConfig<T>(request: Request<"PATCH", typeof V1_ROUTES.patchModelsDriftConfig, T>) {
     return request("PATCH", V1_ROUTES.patchModelsDriftConfig); },
   async postModelsDriftOutcome<T>(request: Request<"POST", typeof V1_ROUTES.postModelsDriftOutcome, T>) {

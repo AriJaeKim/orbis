@@ -46,6 +46,7 @@ pub(super) fn respond_preflighted(
     host_memory: Option<MemorySnapshot>,
     resource_telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
     workload_balancer: Option<&crate::workload_balancer::WorkloadBalancer>,
+    event_bus: Option<&crate::sse::EventBus>,
 ) -> Response {
     // The startup snapshot predates Settings edits. Overlay only the public API
     // profiles here so an explicit billing choice is never added to Auto routing.
@@ -226,8 +227,26 @@ pub(super) fn respond_preflighted(
     if matches!(res, Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe) {
         return crate::model_registry::respond(head, registry().as_ref(), now);
     }
+    let drift_store = || {
+        provider_eval
+            .map(|store| store.drift().clone())
+            .or_else(|| {
+                effective_daemon_dir
+                    .or_else(|| custom_providers.map(CustomProviderStore::state_dir))
+                    .map(crate::model_drift::ModelDriftStore::new)
+            })
+    };
     if matches!(res, Resource::ModelCatalog | Resource::ModelRefresh) {
-        return crate::model_catalog_routes::respond(res == Resource::ModelRefresh, head.body, t3_quota, snap.providers, registry().as_ref(), now);
+        return crate::model_catalog_routes::respond(
+            res == Resource::ModelRefresh,
+            head.body,
+            t3_quota,
+            snap.providers,
+            registry().as_ref(),
+            drift_store().as_ref(),
+            event_bus,
+            now,
+        );
     }
     if matches!(res, Resource::DispatchEvaluate | Resource::DispatchT3) {
         return respond_dispatch_evaluate(head, snap, now, host_memory, auto_policy, toggles, sessions, live_services, workload_balancer, resource_telemetry);
@@ -294,6 +313,8 @@ pub(super) fn respond_preflighted(
             custom_providers,
             provider_ingest_transport,
             provider_secret_lookup,
+            drift_store().as_ref(),
+            event_bus,
             now,
         );
     }
