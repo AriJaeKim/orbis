@@ -1134,7 +1134,7 @@
               "minimum": 0,
               "maximum": 10000000,
               "default": 0,
-              "description": "Native shim. Fallback context window for pre_compact_block_once when the event omits context_window.context_window_size. Zero means unknown. Values above 200000 are capped to 200000 for 200K models and never authorize a block for unrecognized models."
+              "description": "Native shim. Fallback context window for pre_compact_block_once when the event omits context_window.context_window_size. Zero means unknown. Values above 200000 are capped to 200000 for 200K models (including plain 4.6 IDs without [1m]) and whenever CLAUDE_CODE_DISABLE_1M_CONTEXT is enabled, allow up to 1000000 only for native 1M or [1m] models, and never authorize a block for unrecognized models."
             },
             "soft_stop_nudge": {
               "type": "boolean",

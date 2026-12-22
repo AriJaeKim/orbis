@@ -74,6 +74,16 @@ impl Host {
     }
 
     fn send_at(&self, now: &str, name: &str, extra: Value) -> Output {
+        self.send_at_with_env(now, name, extra, &[])
+    }
+
+    fn send_at_with_env(
+        &self,
+        now: &str,
+        name: &str,
+        extra: Value,
+        extra_env: &[(&str, &str)],
+    ) -> Output {
         let mut event = json!({
             "hook_event_name": name,
             "session_id": "s-1",
@@ -83,15 +93,24 @@ impl Host {
         for (key, value) in extra.as_object().unwrap() {
             event[key] = value.clone();
         }
-        self.send_raw(now, event.to_string().as_bytes())
+        self.send_raw_with_env(now, event.to_string().as_bytes(), extra_env)
     }
 
     fn send_raw(&self, now: &str, stdin: &[u8]) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_fw-hook-shim"))
-            .args(["--module", "handoff_snapshot", "--skill-dir"])
+        self.send_raw_with_env(now, stdin, &[])
+    }
+
+    fn send_raw_with_env(&self, now: &str, stdin: &[u8], extra_env: &[(&str, &str)]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_fw-hook-shim"));
+        cmd.args(["--module", "handoff_snapshot", "--skill-dir"])
             .arg(&self.0)
             .env("FLEET_WATCH_TEST_NOW", now)
             .env_remove("T3CODE_THREAD_ID")
+            .env_remove("CLAUDE_CODE_DISABLE_1M_CONTEXT");
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -107,6 +126,10 @@ impl Host {
 
     fn compact(&self, trigger: &str) -> Output {
         self.send("PreCompact", json!({"trigger": trigger}))
+    }
+
+    fn compact_with_env(&self, trigger: &str, extra_env: &[(&str, &str)]) -> Output {
+        self.send_at_with_env(NOW, "PreCompact", json!({"trigger": trigger}), extra_env)
     }
 
     fn snapshot(&self) -> Option<String> {
@@ -289,7 +312,17 @@ fn compaction_is_never_blocked_without_proof_of_headroom() {
         // Tail buffer truncated before response start (no prior assistant or boundary in tail).
         ("truncated-start", on.clone(), vec![huge_padding, reply(100_000)]),
         ("missing-output", on.clone(), vec![missing_output]),
-        // 1M fallback must cap 200K models and refuse unknown models.
+        // 1M fallback must cap 200K models (including plain 4.6) and refuse unknown models.
+        (
+            "1m-on-plain-opus-4-6",
+            on_1m.clone(),
+            vec![reply_for("m", "claude-opus-4-6", 190_000)],
+        ),
+        (
+            "1m-on-plain-sonnet-4-6",
+            on_1m.clone(),
+            vec![reply_for("m", "claude-sonnet-4-6", 190_000)],
+        ),
         (
             "1m-on-200k-model",
             on_1m.clone(),
@@ -333,9 +366,15 @@ fn compaction_is_never_blocked_without_proof_of_headroom() {
         assert!(host.snapshot().is_some(), "{tag}");
     }
 
-    // Known 1M model with 1M fallback setting still blocks once when well within headroom.
+    // CLAUDE_CODE_DISABLE_1M_CONTEXT caps even native-1M models to 200K in fallback mode.
+    let host_disabled = Host::new("proof-1m-disabled", on_1m.clone());
+    host_disabled.transcript(&[reply_for("m", "claude-opus-5-6", 190_000)]);
+    assert_silent(&host_disabled.compact_with_env("auto", &[("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1")]));
+    assert!(host_disabled.snapshot().is_some());
+
+    // Native-1M model with 1M fallback setting still blocks once when well within headroom.
     let host_1m = Host::new("proof-1m-known-ok", on_1m);
-    host_1m.transcript(&[reply_for("m", "claude-opus-4-6", 500_000)]);
+    host_1m.transcript(&[reply_for("m", "claude-opus-5-6", 500_000)]);
     assert_eq!(host_1m.compact("auto").status.code(), Some(2));
 }
 

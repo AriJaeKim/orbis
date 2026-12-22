@@ -15,6 +15,7 @@ const BLOCK_MAX_WINDOW_PCT: u128 = 90;
 const STANDARD_CLAUDE_WINDOW: u64 = 200_000;
 /// Extended 1M Claude context window ceiling.
 const EXTENDED_CLAUDE_WINDOW: u64 = 1_000_000;
+const DISABLE_1M_CONTEXT_ENV: &str = "CLAUDE_CODE_DISABLE_1M_CONTEXT";
 const BLOCKED: &str = "compact_blocked";
 
 pub(super) fn evaluate(ctx: &Context<'_>) -> Option<Reply> {
@@ -56,21 +57,40 @@ fn may_block(ctx: &Context<'_>) -> bool {
         event_window,
         ctx.options.context_window_tokens as u64,
         sample.model.as_deref(),
+        disable_1m_context(),
     ) else {
         return false;
     };
     has_headroom(&sample, window)
 }
 
+/// True when Claude Code's 1M context opt-out env var is active.
+fn disable_1m_context() -> bool {
+    let Some(raw) = std::env::var_os(DISABLE_1M_CONTEXT_ENV) else {
+        return false;
+    };
+    match raw.to_str() {
+        Some(value) => is_env_flag_enabled(value),
+        None => !raw.is_empty(),
+    }
+}
+
+fn is_env_flag_enabled(value: &str) -> bool {
+    let trimmed = value.trim();
+    !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
+}
+
 /// Resolve the context window to test headroom against.
 ///
 /// An explicit event window is authoritative. When falling back to `context_window_tokens`
-/// above 200K, bound the window by the sampled model so a global 1M setting never authorizes
+/// above 200K, bound the window by the sampled model (and cap at 200K whenever
+/// `CLAUDE_CODE_DISABLE_1M_CONTEXT` is active) so a global 1M setting never authorizes
 /// blocking a 200K session or an unrecognized model.
 fn effective_window(
     event_window: Option<u64>,
     config_window: u64,
     model: Option<&str>,
+    disable_1m: bool,
 ) -> Option<u64> {
     if let Some(window) = event_window.filter(|&w| w > 0) {
         return Some(window);
@@ -82,10 +102,18 @@ fn effective_window(
         return Some(config_window);
     }
     let model_cap = known_claude_model_window(model?)?;
-    Some(config_window.min(model_cap))
+    let cap = if disable_1m {
+        model_cap.min(STANDARD_CLAUDE_WINDOW)
+    } else {
+        model_cap
+    };
+    Some(config_window.min(cap))
 }
 
 /// Known context-window ceiling for a Claude model ID, or `None` if unrecognized.
+///
+/// Plain 4.6 model IDs (without `[1m]`) compact at 200K in Claude Code, so only explicit
+/// `[1m]` tags and native-1M model families grant a 1M ceiling.
 fn known_claude_model_window(model: &str) -> Option<u64> {
     let lower = model.trim().to_ascii_lowercase();
     let tail = lower.rsplit('/').next().unwrap_or(&lower);
@@ -102,33 +130,28 @@ fn known_claude_model_window(model: &str) -> Option<u64> {
     if name.ends_with("[1m]") {
         return Some(EXTENDED_CLAUDE_WINDOW);
     }
-    if name.contains("haiku") {
-        return Some(STANDARD_CLAUDE_WINDOW);
-    }
     for prefix in [
-        "claude-opus-4-6",
-        "claude-opus-4.6",
-        "claude-sonnet-4-6",
-        "claude-sonnet-4.6",
         "claude-opus-4-7",
         "claude-opus-4.7",
         "claude-sonnet-4-7",
         "claude-sonnet-4.7",
-        "claude-opus-5-",
-        "claude-opus-5.",
-        "claude-sonnet-5-",
-        "claude-sonnet-5.",
+        "claude-opus-4-8",
+        "claude-opus-4.8",
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-haiku-5-5",
+        "claude-haiku-5.5",
+        "claude-fable-5-2",
+        "claude-fable-5.2",
     ] {
         if let Some(rest) = name.strip_prefix(prefix) {
-            if rest.is_empty()
-                || prefix.ends_with(['-', '.'])
-                || rest.starts_with(['-', '@', ':'])
-            {
+            if rest.is_empty() || rest.starts_with(['-', '.', '@', ':']) {
                 return Some(EXTENDED_CLAUDE_WINDOW);
             }
         }
     }
-    if name.starts_with("claude-3-")
+    if name.contains("haiku")
+        || name.starts_with("claude-3-")
         || name.starts_with("claude-3.")
         || name.starts_with("claude-opus-4")
         || name.starts_with("claude-sonnet-4")
@@ -190,34 +213,73 @@ mod tests {
 
     #[test]
     fn fallback_window_bounds_large_config_by_model() {
-        // Explicit event window always wins.
-        assert_eq!(effective_window(Some(1_000_000), 200_000, Some("model")), Some(1_000_000));
-        assert_eq!(effective_window(Some(200_000), 1_000_000, Some("claude-opus-4-6")), Some(200_000));
+        // Explicit event window always wins, even when 1M fallback is disabled.
+        assert_eq!(
+            effective_window(Some(1_000_000), 200_000, Some("model"), true),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            effective_window(Some(200_000), 1_000_000, Some("claude-opus-5-6"), false),
+            Some(200_000)
+        );
         // 200K or lower config works without recognizing the model name.
-        assert_eq!(effective_window(None, 200_000, Some("model")), Some(200_000));
-        // >200K config is capped to 200K for 200K models and rejected for unknown models.
         assert_eq!(
-            effective_window(None, 1_000_000, Some("claude-sonnet-4-5-20250929")),
+            effective_window(None, 200_000, Some("model"), false),
             Some(200_000)
         );
-        assert_eq!(
-            effective_window(None, 1_000_000, Some("claude-haiku-4-5-20251001")),
-            Some(200_000)
-        );
-        assert_eq!(effective_window(None, 1_000_000, Some("model")), None);
-        assert_eq!(effective_window(None, 1_000_000, None), None);
-        // Known 1M models and explicit [1m] tags allow up to 1M.
-        assert_eq!(
-            effective_window(None, 1_000_000, Some("claude-opus-4-6")),
-            Some(1_000_000)
-        );
-        assert_eq!(
-            effective_window(None, 1_000_000, Some("claude-sonnet-4-5-20250929[1m]")),
-            Some(1_000_000)
-        );
-        assert_eq!(
-            effective_window(None, 2_000_000, Some("claude-opus-5-6")),
-            Some(1_000_000)
-        );
+        // >200K config is capped to 200K for 200K models (including plain 4.6) and rejected for unknown models.
+        for model in [
+            "claude-opus-4-6",
+            "claude-opus-4.6",
+            "claude-sonnet-4-6",
+            "claude-sonnet-4.6",
+            "claude-sonnet-4-5-20250929",
+            "claude-haiku-4-5-20251001",
+        ] {
+            assert_eq!(
+                effective_window(None, 1_000_000, Some(model), false),
+                Some(200_000),
+                "{model}"
+            );
+        }
+        assert_eq!(effective_window(None, 1_000_000, Some("model"), false), None);
+        assert_eq!(effective_window(None, 1_000_000, None, false), None);
+        // Native-1M models and explicit [1m] tags allow up to 1M unless disabled via env.
+        for model in [
+            "claude-opus-4-6[1m]",
+            "claude-sonnet-4-6[1m]",
+            "claude-sonnet-4-5-20250929[1m]",
+            "claude-opus-4-7",
+            "claude-sonnet-4-7",
+            "claude-opus-4-8",
+            "claude-opus-5",
+            "claude-sonnet-5",
+            "claude-opus-5-5",
+            "claude-opus-5-6",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+        ] {
+            assert_eq!(
+                effective_window(None, 2_000_000, Some(model), false),
+                Some(1_000_000),
+                "enabled: {model}"
+            );
+            assert_eq!(
+                effective_window(None, 1_000_000, Some(model), true),
+                Some(200_000),
+                "disabled: {model}"
+            );
+        }
+        assert_eq!(effective_window(None, 1_000_000, Some("model"), true), None);
+    }
+
+    #[test]
+    fn disable_1m_env_flag_treats_blank_zero_and_false_as_inactive() {
+        for off in ["", "   ", "0", " 0 ", "false", "FALSE", "False"] {
+            assert!(!is_env_flag_enabled(off), "{off:?}");
+        }
+        for on in ["1", "true", "TRUE", "yes"] {
+            assert!(is_env_flag_enabled(on), "{on:?}");
+        }
     }
 }
