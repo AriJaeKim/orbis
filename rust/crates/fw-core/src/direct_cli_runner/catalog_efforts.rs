@@ -8,9 +8,7 @@
 
 use super::{
     Provider,
-    efforts::{
-        effort_allowed_for_model, is_valid_effort_slug, legacy_effort_cap, normalized_model_base,
-    },
+    efforts::{effort_allowed_for_model, is_valid_effort_slug, legacy_effort_cap},
 };
 use crate::{
     catalog_drift_state::{
@@ -25,8 +23,8 @@ use crate::{
     storage::VerifiedDir,
     t3_instances::{
         default_provider_instance_ids, is_valid_t3_cache_instance_id, load_provider_instance_ids,
-        resolve_codex_api_instance_id, resolve_provider_instance_id,
-        t3_cache_record_matches_instance, t3_cache_ready,
+        resolve_codex_api_instance_id, resolve_provider_instance_id, t3_cache_ready,
+        t3_cache_record_matches_instance,
     },
 };
 use chrono::{DateTime, FixedOffset};
@@ -89,13 +87,14 @@ struct LiveCacheSnapshot {
 fn read_t3_cache_snapshot(
     path: &Path,
     expected_instance_id: &str,
-    target_base: &str,
+    target_id: &str,
 ) -> Option<LiveCacheSnapshot> {
     if !is_valid_t3_cache_instance_id(expected_instance_id) {
         return None;
     }
     let record = read_json_bounded(path, MAX_CATALOG_FILE_BYTES)?;
-    if !t3_cache_ready(&record) || !t3_cache_record_matches_instance(&record, expected_instance_id) {
+    if !t3_cache_ready(&record) || !t3_cache_record_matches_instance(&record, expected_instance_id)
+    {
         return None;
     }
     let models = record["models"].as_array()?;
@@ -108,7 +107,7 @@ fn read_t3_cache_snapshot(
         let Some(slug) = model["slug"].as_str() else {
             continue;
         };
-        if normalized_model_base(slug) != target_base {
+        if slug != target_id {
             continue;
         }
         found = true;
@@ -137,7 +136,7 @@ fn read_t3_cache_snapshot(
     })
 }
 
-fn read_codex_cache_snapshot(path: &Path, target_base: &str) -> Option<LiveCacheSnapshot> {
+fn read_codex_cache_snapshot(path: &Path, target_id: &str) -> Option<LiveCacheSnapshot> {
     let doc = read_json_bounded(path, MAX_CATALOG_FILE_BYTES)?;
     let models = doc["models"].as_array()?;
     let fetched_at = doc["fetched_at"]
@@ -152,7 +151,7 @@ fn read_codex_cache_snapshot(path: &Path, target_base: &str) -> Option<LiveCache
         let Some(slug) = model["slug"].as_str() else {
             continue;
         };
-        if normalized_model_base(slug) != target_base {
+        if slug != target_id {
             continue;
         }
         found = true;
@@ -194,14 +193,14 @@ fn collect_drift_state_efforts(
     path: &Path,
     provider: Provider,
     model_prefix: Option<&str>,
-    target_base: &str,
+    target_id: &str,
     out: &mut BTreeSet<String>,
-) {
+) -> bool {
     let Some(bytes) = read_bytes_bounded(path, MAX_CATALOG_DRIFT_FILE_BYTES) else {
-        return;
+        return false;
     };
     let Ok(doc) = parse_catalog_drift_file(&bytes) else {
-        return;
+        return false;
     };
     let latest = doc
         .catalog_drift
@@ -212,7 +211,7 @@ fn collect_drift_state_efforts(
                 None if provider == Provider::Codex => entry.provider == "codex",
                 None => drift_provider_matches(provider, &entry.provider),
             };
-            scoped && normalized_model_base(&entry.model_id) == target_base
+            scoped && entry.model_id == target_id
         })
         .max_by_key(|entry| entry.detected_at_ms);
     if let Some(entry) = latest {
@@ -220,6 +219,7 @@ fn collect_drift_state_efforts(
             insert_valid_effort(out, slug);
         }
     }
+    latest.is_some()
 }
 
 fn custom_provider_kind_matches(provider: Provider, kind: CustomProviderKind) -> bool {
@@ -261,24 +261,36 @@ fn custom_provider_record_scoped(
     }
 }
 
+enum CustomScope {
+    MissingCatalog,
+    Unlisted,
+    Owned,
+}
+
 fn collect_custom_provider_efforts(
     state_dir: &Path,
     provider: Provider,
     model_prefix: Option<&str>,
-    target_base: &str,
+    target_id: &str,
     out: &mut BTreeSet<String>,
-) -> io::Result<bool> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid custom provider catalog");
-    let bytes = match VerifiedDir::strict(state_dir)
-        .and_then(|dir| dir.bounded_read(CUSTOM_PROVIDERS_FILE_NAME, MAX_CUSTOM_PROVIDERS_FILE_BYTES))
-    {
+) -> io::Result<CustomScope> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid custom provider catalog",
+        )
+    };
+    let bytes = match VerifiedDir::strict(state_dir).and_then(|dir| {
+        dir.bounded_read(CUSTOM_PROVIDERS_FILE_NAME, MAX_CUSTOM_PROVIDERS_FILE_BYTES)
+    }) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(CustomScope::MissingCatalog);
+        }
         Err(_) => return Err(invalid()),
     };
     let doc = parse_custom_providers_document(&bytes).map_err(|_| invalid())?;
-    // An explicit custom catalog also owns withdrawals of entire records.
-    let mut found = model_prefix.is_some_and(|id| !drift_provider_matches(provider, id));
+    let mut found = false;
     for record in &doc.providers {
         if !custom_provider_kind_matches(provider, record.kind)
             || !custom_provider_record_scoped(provider, model_prefix, &record.id)
@@ -287,7 +299,7 @@ fn collect_custom_provider_efforts(
         }
         found = true;
         for model in &record.ingested_models {
-            if normalized_model_base(&model.id) != target_base {
+            if model.id != target_id {
                 continue;
             }
             for slug in &model.effort_levels {
@@ -295,7 +307,11 @@ fn collect_custom_provider_efforts(
             }
         }
     }
-    Ok(found)
+    Ok(if found {
+        CustomScope::Owned
+    } else {
+        CustomScope::Unlisted
+    })
 }
 
 /// Select the authoritative valid live catalog snapshot by timestamp BEFORE
@@ -331,7 +347,7 @@ fn select_authoritative_live_cache(
 fn read_provider_t3_snapshot(
     provider: Provider,
     model_prefix: Option<&str>,
-    target_base: &str,
+    target_id: &str,
     skill_dir: Option<&Path>,
     home: Option<&Path>,
     env_lookup: &impl Fn(&str) -> Option<OsString>,
@@ -356,7 +372,10 @@ fn read_provider_t3_snapshot(
         Provider::Bonsai => return Ok(None),
     };
     if !is_valid_t3_cache_instance_id(cache_id) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid t3 cache instance id"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid t3 cache instance id",
+        ));
     }
     let Some(t3_home) = env_lookup("T3CODE_HOME")
         .filter(|v| !v.is_empty())
@@ -368,7 +387,7 @@ fn read_provider_t3_snapshot(
     Ok(read_t3_cache_snapshot(
         &t3_home.join("caches").join(format!("{cache_id}.json")),
         cache_id,
-        target_base,
+        target_id,
     ))
 }
 
@@ -401,79 +420,102 @@ pub(super) fn discover_catalog_efforts(
         return Vec::new();
     }
 
-    let target_base = normalized_model_base(model);
+    // Catalog IDs are opaque. Only the routing prefix is outside the model ID.
+    // A custom prefix is checked against the provider record or drift entry below.
+    let model = model.trim();
     let model_prefix = model_provider_prefix(model);
+    let scoped_id = model.split_once('/').map_or(model, |(_, id)| id);
     let home = resolve_home(env_lookup);
     let skill_dir = resolve_default_skill_dir(env_lookup, Path::is_dir);
     let mut found = BTreeSet::new();
-    let mut has_authoritative_live_cache = false;
 
-    // Only consult native live caches when the model is not explicitly scoped
-    // to an unrelated custom provider prefix, or when the prefix matches the
-    // native provider. Gate disk reads BEFORE touching native cache files.
-    let allow_native_caches = model_prefix
+    let state_dir = skill_dir.as_ref().map(|dir| dir.join(DAEMON_STATE_SUBDIR));
+    let custom_scope = model_prefix
         .as_deref()
-        .is_none_or(|prefix| drift_provider_matches(provider, prefix));
-
-    if allow_native_caches {
-        let Ok(t3_snapshot) = read_provider_t3_snapshot(
+        .is_some_and(|id| !drift_provider_matches(provider, id));
+    // Resolve a possible custom provider first. If no record owns this prefix,
+    // a native cache can match only the complete namespaced slug.
+    if custom_scope && let Some(dir) = &state_dir {
+        match collect_custom_provider_efforts(
+            dir,
             provider,
             model_prefix.as_deref(),
-            &target_base,
-            skill_dir.as_deref(),
-            home.as_deref(),
-            env_lookup,
-        ) else {
-            return Vec::new();
-        };
-        let codex_snapshot = if provider == Provider::Codex
-            && !matches!(model_prefix.as_deref(), Some("codex_api" | "codex_2"))
-        {
-            let codex_home = env_lookup("CODEX_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| home.as_ref().map(|h| h.join(".codex")));
-            codex_home.and_then(|root| {
-                read_codex_cache_snapshot(&root.join("models_cache.json"), &target_base)
-            })
-        } else {
-            None
-        };
-
-        if let Some(authoritative) = select_authoritative_live_cache(t3_snapshot, codex_snapshot) {
-            has_authoritative_live_cache = true;
-            if let Some(live_efforts) = authoritative.model_efforts {
-                for slug in live_efforts {
-                    insert_valid_effort(&mut found, &slug);
-                }
+            scoped_id,
+            &mut found,
+        ) {
+            Err(_) => return Vec::new(),
+            Ok(CustomScope::Owned) => return found.into_iter().collect(),
+            // Only a missing catalog permits custom history. A deleted provider
+            // in a present catalog must not be resurrected.
+            Ok(CustomScope::MissingCatalog)
+                if collect_drift_state_efforts(
+                    &dir.join(CATALOG_DRIFT_FILE_NAME),
+                    provider,
+                    model_prefix.as_deref(),
+                    scoped_id,
+                    &mut found,
+                ) =>
+            {
+                return found.into_iter().collect();
             }
+            _ => {}
         }
     }
-
-    if !has_authoritative_live_cache
-        && let Some(state_dir) = skill_dir.map(|dir| dir.join(DAEMON_STATE_SUBDIR))
+    let native_prefix = model_prefix.as_deref().filter(|_| !custom_scope);
+    let target_id = if custom_scope { model } else { scoped_id };
+    let Ok(t3_snapshot) = read_provider_t3_snapshot(
+        provider,
+        native_prefix,
+        target_id,
+        skill_dir.as_deref(),
+        home.as_deref(),
+        env_lookup,
+    ) else {
+        return Vec::new();
+    };
+    let codex_snapshot = if provider == Provider::Codex
+        && !matches!(native_prefix, Some("codex_api" | "codex_2"))
     {
-        let Ok(custom_authoritative) = collect_custom_provider_efforts(
-            &state_dir,
-            provider,
-            model_prefix.as_deref(),
-            &target_base,
-            &mut found,
-        ) else {
-            return Vec::new();
-        };
-        // Only fall back to historical drift state when no live provider cache
-        // currently covers this provider/model, preventing stale drift entries
-        // from resurrecting models or efforts a live catalog already withdrew.
-        if !custom_authoritative {
-            collect_drift_state_efforts(
-                &state_dir.join(CATALOG_DRIFT_FILE_NAME),
-                provider,
-                model_prefix.as_deref(),
-                &target_base,
-                &mut found,
-            );
+        let codex_home = env_lookup("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".codex")));
+        codex_home
+            .and_then(|root| read_codex_cache_snapshot(&root.join("models_cache.json"), target_id))
+    } else {
+        None
+    };
+
+    if let Some(authoritative) = select_authoritative_live_cache(t3_snapshot, codex_snapshot) {
+        return authoritative
+            .model_efforts
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    }
+
+    if let Some(dir) = state_dir {
+        if !custom_scope
+            && matches!(
+                collect_custom_provider_efforts(
+                    &dir,
+                    provider,
+                    native_prefix,
+                    target_id,
+                    &mut found
+                ),
+                Ok(CustomScope::Owned) | Err(_)
+            )
+        {
+            return found.into_iter().collect();
         }
+        collect_drift_state_efforts(
+            &dir.join(CATALOG_DRIFT_FILE_NAME),
+            provider,
+            native_prefix,
+            target_id,
+            &mut found,
+        );
     }
 
     found.into_iter().collect()

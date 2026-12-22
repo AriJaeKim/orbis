@@ -216,6 +216,13 @@ fn strip_and_extract_events(
 }
 
 pub(super) fn load_with_events(dir: &Path) -> io::Result<Value> {
+    let path = dir.join(LIST.file);
+    // An absent base has no opt-ins. Avoid creating a lock in an empty state directory.
+    if !regular_exists_no_follow(&path)? {
+        return Ok(json!({(LIST.key): []}));
+    }
+    // Match PUT's lock order and wait for commit or rollback before either read.
+    let _lock = hooks_config::lock_for_edit(&path)?;
     let mut doc = LIST.load(dir)?;
     let catalog = crate::model_drift::ModelDriftStore::new(dir)
         .load_catalog_drift()
