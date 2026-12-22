@@ -328,11 +328,11 @@ fn lex(
             let fd = fd.unwrap_or_default();
             if c == '&' && next == Some('>') {
                 chars.next();
-                chars.next_if(|&(_, ch)| ch == '>');
-                words.push(Redirect::Output.word(&fd));
+                let appends = chars.next_if(|&(_, ch)| ch == '>').is_some();
+                words.push(Redirect::output(appends).word(&fd));
             } else if c == '>' {
-                chars.next_if(|&(_, ch)| matches!(ch, '|' | '>' | '&'));
-                words.push(Redirect::Output.word(&fd));
+                let mark = chars.next_if(|&(_, ch)| matches!(ch, '|' | '>' | '&'));
+                words.push(Redirect::output(mark.is_some_and(|(_, ch)| ch == '>')).word(&fd));
             } else if c == '<' {
                 let kind = match next {
                     Some('>') => Redirect::ReadWrite,

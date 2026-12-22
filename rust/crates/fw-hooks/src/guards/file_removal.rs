@@ -2,9 +2,10 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    command_context, fetch_exec, parallel, redirects, shell, windows_hardline::normalize_exe,
-    wrappers,
+    command_context, fetch_exec, git_commands, listings, parallel, redirects, shell,
+    windows_hardline::normalize_exe, wrappers,
 };
+use std::collections::HashSet;
 
 /// How many commands inside another one are read, as in `sh -c "env -S 'rm x'"`.
 const MAX_CARRIED: usize = 2;
@@ -117,67 +118,210 @@ pub(super) fn is_remover(exe: &str) -> bool {
     REMOVES.contains(&exe)
 }
 
-/// A word that stands for one of the given files.
-fn is_given(word: &str) -> bool {
-    matches!(word, "{}" | "$0" | "$1" | "${1}" | "$@" | "$_" | "%1")
+/// How a command refers to the files that it is given.
+#[derive(Clone, Default)]
+pub(super) struct Given {
+    /// Shell variables with their names.
+    names: HashSet<String>,
+    /// Text that is added to a file changes it, too.
+    appends: bool,
+}
+
+impl Given {
+    pub(super) fn new(names: HashSet<String>) -> Self {
+        Self {
+            names,
+            appends: false,
+        }
+    }
+
+    /// Files that no command may change.
+    pub(super) fn grants(names: HashSet<String>) -> Self {
+        Self {
+            names,
+            appends: true,
+        }
+    }
+
+    /// Whether a word is exactly one of the files, and no name made from it such as `$1.bak`.
+    fn stands(&self, word: &str) -> bool {
+        let word = word.strip_prefix("./").unwrap_or(word);
+        if matches!(word, "{}" | "%1") {
+            return true;
+        }
+        let output = word
+            .strip_prefix("$(")
+            .and_then(|text| text.strip_suffix(')'))
+            .or_else(|| word.strip_prefix('`')?.strip_suffix('`'));
+        if let Some(text) = output {
+            let mut words = text.split_whitespace().map(|w| w.trim_matches(['\'', '"']));
+            return matches!(words.next(), Some("readlink" | "realpath" | "echo"))
+                && words.any(|word| self.stands(word));
+        }
+        let Some(name) = word.strip_prefix('$') else {
+            return false;
+        };
+        let (name, change) = match name.strip_prefix('{') {
+            Some(inner) => {
+                let Some(inner) = inner.strip_suffix('}') else {
+                    return false;
+                };
+                let len = inner
+                    .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .unwrap_or(inner.len());
+                inner.split_at(len.max(usize::from(inner.starts_with(['@', '*']))))
+            }
+            None => (name, ""),
+        };
+        if name.starts_with('_')
+            || name
+                .get(..6)
+                .is_some_and(|n| n.eq_ignore_ascii_case("psitem"))
+        {
+            let (object, property) = name.split_once('.').unwrap_or((name, "path"));
+            let is_path = ["fullname", "pspath", "path", "name"]
+                .iter()
+                .any(|path| property.eq_ignore_ascii_case(path));
+            if is_path && (object == "_" || object.eq_ignore_ascii_case("psitem")) {
+                return true;
+            }
+        }
+        // `${1%/}`, `${1:-x}`, and `${files[0]}` keep the whole name.
+        let fallback = change.strip_prefix(':').unwrap_or(change);
+        let keeps = change.is_empty()
+            || matches!(change, "%/" | "%%/" | "#./" | "##./" | "@Q")
+            || fallback.starts_with(['-', '=', '?'])
+            || change.starts_with('[');
+        keeps
+            && (matches!(name, "@" | "*")
+                || (!name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
+                || self.names.contains(name))
+    }
+
+    /// Record the variables that a command of a script fills with the files.
+    fn learn(&mut self, command: &[String]) {
+        let words = redirects::plain(command);
+        for word in words {
+            let Some((name, value)) = word.split_once('=') else {
+                continue;
+            };
+            if wrappers::is_env_assignment(word) && self.stands(value) {
+                self.names.insert(name.to_owned());
+            }
+        }
+        if let Some((name, values)) = listings::loop_values(words) {
+            if values.is_none_or(|values| values.iter().any(|value| self.stands(value))) {
+                self.names.insert(name.to_owned());
+            }
+        }
+        if let Some((program, args)) = wrappers::peel_wrappers(words) {
+            self.names
+                .extend(listings::read_names(&normalize_exe(program), args));
+        }
+    }
 }
 
 /// Whether a program that also has other uses writes to the files that it is given.
-fn overwrites(exe: &str, args: &[String]) -> bool {
+fn overwrites(exe: &str, args: &[String], given: &Given) -> bool {
+    let forces =
+        |arg: &String| arg.starts_with("--f") || command_context::short_value(arg, "f").is_some();
     match exe {
         "dd" => args
             .iter()
             .filter_map(|arg| arg.strip_prefix("of="))
-            .any(|path| path.contains(['$', '{', '%'])),
+            .any(|path| given.stands(path)),
         "tee" => {
             let mut files = args.iter().filter(|arg| !arg.starts_with('-')).peekable();
-            files.peek().is_none() || files.any(|path| path.contains(['$', '{', '%']))
+            files.peek().is_none() || files.any(|path| given.stands(path))
         }
-        "sed" | "perl" => args.iter().any(|arg| edits_in_place(arg)),
-        "cp" | "install" => {
+        "ln" if !args.iter().any(forces) => false,
+        "cp" | "install" | "ln" => {
             let into = |arg: &String| {
                 arg.starts_with("--t") || command_context::short_value(arg, "t").is_some()
             };
             let mut operands = args.iter().filter(|arg| !arg.starts_with('-'));
             let (first, last) = (operands.next(), operands.next_back());
+            let copies_over = first.is_some_and(|word| !given.stands(word));
             // The names that `xargs` adds come last, where the target is.
-            !args.iter().any(into)
-                && last.map_or(first.is_some_and(|word| !is_given(word)), |word| {
-                    is_given(word)
-                })
+            !args.iter().any(into) && copies_over && last.is_none_or(|word| given.stands(word))
         }
-        _ => false,
+        _ => edits_in_place(exe, args),
     }
 }
 
-/// Whether an option of `sed` or `perl` edits files in place.
-pub(super) fn edits_in_place(arg: &str) -> bool {
-    arg.starts_with("--in-place")
-        || arg
-            .strip_prefix('-')
-            .is_some_and(|flags| !flags.starts_with('-') && flags.contains('i'))
+/// Whether options make an editor or an interpreter write to the files that it reads. Arguments
+/// can be lowercase.
+pub(super) fn edits_in_place(exe: &str, args: &[String]) -> bool {
+    // The options that take no value, and those whose value can be the next word.
+    let (flags, values) = match exe {
+        "sed" => ("nErsuz", ""),
+        "perl" => ("01234567lnpaswWtTuUcXSfgdh", "eEI"),
+        "ruby" => ("01234567lnpaswWvScyhU", "eErIC"),
+        "awk" | "gawk" => {
+            let includes = |arg: &String| {
+                arg == "--include" || arg.starts_with("--include=") || arg.starts_with("-i")
+            };
+            return args.iter().enumerate().any(|(at, arg)| {
+                let value = args.get(at + 1).filter(|_| !arg.contains("inplace"));
+                includes(arg) && value.unwrap_or(arg).contains("inplace")
+            });
+        }
+        _ => return false,
+    };
+    let mut it = args.iter().take_while(|arg| *arg != "--");
+    while let Some(arg) = it.next() {
+        if exe == "sed"
+            && arg.len() > 2
+            && "--in-place".starts_with(arg.split('=').next().unwrap_or(""))
+        {
+            return true;
+        }
+        let Some(cluster) = arg.strip_prefix('-').filter(|text| !text.is_empty()) else {
+            // GNU `sed` takes options after its operands.
+            if exe == "sed" {
+                continue;
+            }
+            return false;
+        };
+        let rest = cluster.trim_start_matches(|c| flags.contains(c));
+        // `sed -I` is the option of BSD, and `-ei` can be a lowercase `-Ei`.
+        let sed =
+            exe == "sed" && (rest.starts_with('I') || rest == "ei" || rest.starts_with("ei."));
+        if rest.starts_with('i') || sed {
+            return true;
+        }
+        if rest.len() == 1 && values.contains(rest) {
+            it.next();
+        }
+    }
+    false
 }
 
 /// Whether a redirection writes to a file whose name comes from the input. The redirections to a
 /// written name are checked where all commands are.
-fn writes_given(command: &[String]) -> bool {
-    redirects::outputs(command).any(|target| target.contains(['$', '{', '%', '`']))
+fn writes_given(command: &[String], given: &Given) -> bool {
+    let writes = |target: &str| given.stands(target);
+    redirects::overwrites(command).any(writes)
+        || (given.appends && redirects::outputs(command).any(writes))
 }
 
 /// Whether a command removes or empties the files that `find` or `xargs` gives it.
-pub(super) fn removes_files(command: &[String]) -> bool {
-    removes(command, 0)
+pub(super) fn removes_files(command: &[String], given: &Given) -> bool {
+    removes(command, 0, given)
 }
 
-fn removes(command: &[String], depth: usize) -> bool {
-    if writes_given(command) {
+fn removes(command: &[String], depth: usize, given: &Given) -> bool {
+    if writes_given(command, given) {
         return true;
     }
     let Some((program, rest)) = wrappers::peel_wrappers(command) else {
         return false;
     };
     let exe = normalize_exe(program);
-    if is_remover(&exe) || overwrites(&exe, redirects::plain(rest)) {
+    if is_remover(&exe)
+        || overwrites(&exe, redirects::plain(rest), given)
+        || git_commands::invocation(&exe, redirects::plain(rest)).is_some_and(|git| git.removes())
+    {
         return true;
     }
     if exe == "find" {
@@ -190,16 +334,23 @@ fn removes(command: &[String], depth: usize) -> bool {
     // `sh -c '"$@"' _ rm` has the program in an argument of the script.
     let positional =
         fetch_exec::is_shell_sink(&exe) && rest.iter().any(|word| is_remover(&normalize_exe(word)));
-    positional || text_removes(&text, depth)
+    positional || text_removes(&text, depth, given)
 }
 
 /// Whether text that a shell reads has a command that removes files.
-fn text_removes(text: &str, depth: usize) -> bool {
+fn text_removes(text: &str, depth: usize, given: &Given) -> bool {
     let commands = (depth < MAX_CARRIED)
         .then_some(text)
         .and_then(|text| shell::split_lenient(text, false).ok());
     if let Some(commands) = commands {
-        if commands.iter().any(|command| removes(command, depth + 1)) {
+        let mut given = given.clone();
+        for command in &commands {
+            given.learn(command);
+        }
+        if commands
+            .iter()
+            .any(|command| removes(command, depth + 1, &given))
+        {
             return true;
         }
         // The text of a carrier was read above. Without any, it runs its input.
@@ -237,7 +388,7 @@ const INPUT_NAMES: &[&str] = &[
 ];
 
 /// Whether a command gives the file names that it reads to one that removes the files.
-pub(super) fn removes_input(words: &[String]) -> bool {
+pub(super) fn removes_input(words: &[String], files: &Given) -> bool {
     // The word that `-I` names stands for a file in the same way as `{}`.
     let given = |exe: &str, args: &[String]| -> Vec<String> {
         let tail = wrappers::wrapper_tail(exe, args);
@@ -250,7 +401,7 @@ pub(super) fn removes_input(words: &[String]) -> bool {
     };
     let is_xargs = |word: &String| normalize_exe(word) == "xargs";
     if let Some(at) = words.iter().position(is_xargs) {
-        return removes_files(&given("xargs", &words[at + 1..]));
+        return removes_files(&given("xargs", &words[at + 1..]), files);
     }
     let Some((program, args)) = wrappers::peel_wrappers(words) else {
         return false;
@@ -258,12 +409,12 @@ pub(super) fn removes_input(words: &[String]) -> bool {
     let exe = normalize_exe(program);
     if exe == "parallel" {
         // A shell reads the template, which can be one word.
-        return text_removes(&given(&exe, args).join(" "), 0);
+        return text_removes(&given(&exe, args).join(" "), 0, files);
     }
     // `sh -c 'rm x; cat'` removes nothing that it reads.
     let reads_names = |text: &str| {
         let text = text.to_ascii_lowercase();
         INPUT_NAMES.iter().any(|name| text.contains(name))
     };
-    carried_text(&exe, args).is_some_and(|text| reads_names(&text) && text_removes(&text, 0))
+    carried_text(&exe, args).is_some_and(|text| reads_names(&text) && text_removes(&text, 0, files))
 }

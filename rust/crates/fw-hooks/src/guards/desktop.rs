@@ -295,6 +295,31 @@ impl Overlay {
     }
 }
 
+/// Run the configured rules, then the check of a module, so that a panic in the check keeps what a
+/// rule decided. Gives a warning with the result of the check, or the final response.
+pub(super) fn decide<'a>(
+    module: &str,
+    advisory_only: bool,
+    custom: impl FnOnce() -> Checked<Verdict<'a>>,
+    check: impl FnOnce() -> Checked<String>,
+) -> Result<(Option<String>, Checked<String>), String> {
+    let stopped = || {
+        if advisory_only {
+            ALLOW.to_owned()
+        } else {
+            ask(module)
+        }
+    };
+    let warning = match unwinding(custom).ok_or_else(stopped)? {
+        Ok(Verdict::Block(id)) => return Err(envelope(module, "deny", id, "")),
+        Ok(Verdict::Warn(id)) => Some(format!("Guard warning: {id}")),
+        Ok(Verdict::Allow) => None,
+        Err(_) => return Err(ask(module)),
+    };
+    let verdict = unwinding(check).ok_or_else(stopped)?;
+    Ok((warning, verdict))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +361,27 @@ mod tests {
             "tool_name":tool,"tool_input":input}))
         .unwrap();
         run_with_reader(cli, bytes.as_slice())
+    }
+
+    #[test]
+    fn a_panic_in_the_check_keeps_what_a_rule_decided() {
+        let panics = || -> Checked<String> { panic!("expected in this test") };
+        let denied = decide(COMMANDS, false, || Ok(Verdict::Block("local")), panics).unwrap_err();
+        assert!(denied.contains("deny") && denied.contains("local"));
+        let asked = Err(ask(COMMANDS));
+        assert_eq!(
+            decide(COMMANDS, false, || Ok(Verdict::Allow), panics),
+            asked
+        );
+        assert_eq!(
+            decide(COMMANDS, false, || panic!("expected in this test"), panics),
+            asked
+        );
+        let allowed = Err(ALLOW.to_owned());
+        assert_eq!(
+            decide(COMMANDS, true, || Ok(Verdict::Allow), panics),
+            allowed
+        );
     }
 
     #[test]

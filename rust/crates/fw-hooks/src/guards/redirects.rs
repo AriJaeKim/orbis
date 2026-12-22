@@ -15,6 +15,7 @@ pub(super) const PROCESS: &str = "\u{2}(";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Redirect {
     Output,
+    Append,
     Input,
     ReadWrite,
     Duplicate,
@@ -23,14 +24,23 @@ pub(super) enum Redirect {
 }
 
 impl Redirect {
-    const ALL: [(Self, &'static str); 6] = [
+    const ALL: [(Self, &'static str); 7] = [
         (Self::Output, ">"),
+        (Self::Append, ">>"),
         (Self::HereString, "<<<"),
         (Self::HereDoc, "<<"),
         (Self::ReadWrite, "<>"),
         (Self::Duplicate, "<&"),
         (Self::Input, "<"),
     ];
+
+    pub(super) fn output(appends: bool) -> Self {
+        if appends {
+            Self::Append
+        } else {
+            Self::Output
+        }
+    }
 
     pub(super) fn word(self, fd: &str) -> String {
         let text = Self::ALL
@@ -41,7 +51,7 @@ impl Redirect {
     }
 
     pub(super) fn writes(self) -> bool {
-        matches!(self, Self::Output | Self::ReadWrite)
+        matches!(self, Self::Output | Self::Append | Self::ReadWrite)
     }
 
     pub(super) fn reads_file(self) -> bool {
@@ -110,6 +120,13 @@ pub(super) fn outputs<S: AsRef<str>>(words: &[S]) -> impl Iterator<Item = &str> 
         .map(|(_, _, target)| target)
 }
 
+/// Files that a command opens for writing and does not append to.
+pub(super) fn overwrites<S: AsRef<str>>(words: &[S]) -> impl Iterator<Item = &str> {
+    all(words)
+        .filter(|(_, kind, _)| kind.writes() && *kind != Redirect::Append)
+        .map(|(_, _, target)| target)
+}
+
 /// The file that a command reads as standard input.
 pub(super) fn stdin_file<S: AsRef<str>>(words: &[S]) -> Option<&str> {
     all(words)
@@ -136,7 +153,10 @@ pub(super) fn replaces_stdin<S: AsRef<str>>(words: &[S]) -> bool {
     words.iter().enumerate().any(|(i, word)| {
         parse(word.as_ref()).is_some_and(|(fd, kind)| {
             on_stdin(fd)
-                && !matches!(kind, Redirect::Output | Redirect::Duplicate)
+                && !matches!(
+                    kind,
+                    Redirect::Output | Redirect::Append | Redirect::Duplicate
+                )
                 && !words.get(i + 1).is_some_and(|t| is_stdin_path(t.as_ref()))
         })
     })

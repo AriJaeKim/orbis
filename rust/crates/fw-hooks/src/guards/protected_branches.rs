@@ -179,7 +179,7 @@ impl Guard<'_> {
             })
         };
         // Commands such as those of `git submodule foreach` start on the current branch.
-        for command in git_commands::carried(plain(args)) {
+        for command in git_commands::carried("git", plain(args)) {
             let current = self.current.clone();
             let rule = self.inspect(&command, depth + 1, false);
             self.current = current;

@@ -1,4 +1,4 @@
-//! Parenthesized arguments of PowerShell delete commands and Git.
+//! Parenthesized arguments of PowerShell delete commands, `Start-Process`, and Git.
 //!
 //! `Remove-Item ('C:\')` and `Remove-Item (Get-Item C:\)` pass the value inside the
 //! parentheses. The shell lexer treats parentheses as separators, so this rewrites each one
@@ -15,7 +15,17 @@ const MAX_DEPTH: usize = 8;
 fn takes_operands(program: &str) -> bool {
     matches!(
         win::normalize_exe(program).as_str(),
-        "remove-item" | "ri" | "rm" | "del" | "erase" | "rd" | "rmdir" | "git"
+        "remove-item"
+            | "ri"
+            | "rm"
+            | "del"
+            | "erase"
+            | "rd"
+            | "rmdir"
+            | "git"
+            | "start-process"
+            | "saps"
+            | "start"
     )
 }
 

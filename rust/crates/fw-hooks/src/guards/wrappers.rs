@@ -43,6 +43,11 @@ pub(super) fn peel_wrappers(mut parts: &[String]) -> Option<(&str, &[String])> {
             parts = rest;
             continue;
         }
+        // `for name do command` loops over the arguments of the script.
+        if program == "for" && rest.get(1).is_some_and(|word| word == "do") {
+            parts = &rest[2..];
+            continue;
+        }
         let exe = windows_hardline::normalize_exe(program);
         if matches!(exe.as_str(), "busybox" | "toybox") {
             if rest.first().is_some_and(|a| a.starts_with('-')) {

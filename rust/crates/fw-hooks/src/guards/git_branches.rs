@@ -14,12 +14,20 @@ pub(super) fn is_long(arg: &str, name: &str, min: usize) -> bool {
 }
 
 pub(super) fn mentions_git(text: &str) -> bool {
+    any_word(text, is_git_program)
+}
+
+fn any_word(text: &str, accepts: impl Fn(&str) -> bool) -> bool {
     text.split(|c: char| c.is_whitespace() || ";|&(){}`'\"<".contains(c))
-        .any(is_git_program)
+        .any(accepts)
+}
+
+fn base_name(word: &str) -> &str {
+    word.rsplit(['/', '\\']).next().unwrap_or(word)
 }
 
 pub(super) fn is_git_program(word: &str) -> bool {
-    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let base = base_name(word);
     base.eq_ignore_ascii_case("git") || base.eq_ignore_ascii_case("git.exe")
 }
 
@@ -34,6 +42,11 @@ pub(super) fn needs_branch_inspection(text: &str) -> bool {
         return true;
     }
     let low = text.to_ascii_lowercase();
+    // The quotes are gone, since `git-"rebase"` is the same program.
+    let bare = low.replace(['\'', '"'], "");
+    if any_word(&bare, |word| dashed_verb(base_name(word)).is_some()) {
+        return true;
+    }
     [
         "pwsh",
         "powershell",
@@ -101,7 +114,15 @@ pub(super) fn dashed_verb(exe: &str) -> Option<&str> {
         .strip_prefix("git-")?;
     let moves = matches!(
         verb,
-        "merge" | "cherry-pick" | "revert" | "am" | "rebase" | "reset"
+        "merge"
+            | "cherry-pick"
+            | "revert"
+            | "am"
+            | "rebase"
+            | "reset"
+            | "submodule"
+            | "bisect"
+            | "filter-branch"
     );
     (moves || is_git_write_verb(verb)).then_some(verb)
 }

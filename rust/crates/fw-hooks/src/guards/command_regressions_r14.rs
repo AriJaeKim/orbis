@@ -11,7 +11,7 @@ use super::{
 };
 use serde_json::{json, Value};
 
-fn results_in(cwd: &str, items: &[&str], ps: bool, expected: Option<&str>) {
+pub(super) fn results_in(cwd: &str, items: &[&str], ps: bool, expected: Option<&str>) {
     let wrong: Vec<String> = items
         .iter()
         .map(|text| (text, inspect(text, Some(cwd), ps).map(Finding::code)))
@@ -25,15 +25,15 @@ fn results_in(cwd: &str, items: &[&str], ps: bool, expected: Option<&str>) {
     );
 }
 
-fn coded(code: &str, items: &[&str], ps: bool) {
+pub(super) fn coded(code: &str, items: &[&str], ps: bool) {
     results_in("/src/example", items, ps, Some(code));
 }
 
-fn allowed(items: &[&str], ps: bool) {
+pub(super) fn allowed(items: &[&str], ps: bool) {
     results_in("/src/example", items, ps, None);
 }
 
-fn denied(items: &[&str], ps: bool) {
+pub(super) fn denied(items: &[&str], ps: bool) {
     let wrong: Vec<String> = items
         .iter()
         .map(|text| (text, inspect(text, Some("/src/example"), ps)))
@@ -48,7 +48,11 @@ fn denied(items: &[&str], ps: bool) {
 }
 
 /// The decision of `protected_branches` for each command.
-fn branches(expected: &str, items: &[&str]) {
+pub(super) fn branches(expected: &str, items: &[&str]) {
+    branches_with("Bash", expected, items);
+}
+
+pub(super) fn branches_with(tool: &str, expected: &str, items: &[&str]) {
     let cfg = config(
         &json!({
             "enabled": true,
@@ -68,7 +72,7 @@ fn branches(expected: &str, items: &[&str]) {
     for command in items {
         let event = json!({
             "hook_event_name": "PreToolUse",
-            "tool_name": "Bash",
+            "tool_name": tool,
             "tool_input": { "command": command }
         });
         let got = match evaluate(BRANCHES, &cfg, &event) {

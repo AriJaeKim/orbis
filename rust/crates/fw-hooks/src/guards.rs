@@ -43,6 +43,8 @@ mod command_regressions_r13;
 #[cfg(test)]
 mod command_regressions_r14;
 #[cfg(test)]
+mod command_regressions_r15;
+#[cfg(test)]
 mod command_regressions_r2;
 #[cfg(test)]
 mod command_regressions_r3;
@@ -74,6 +76,7 @@ mod heredoc;
 mod heredoc_commit;
 mod heredoc_shadow;
 mod lex_words;
+mod listings;
 pub use desktop::valid_matcher;
 mod parallel;
 mod pipelines;
@@ -786,26 +789,15 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
             input_error(&data)
         };
     };
-    let checked = unwinding(|| {
-        (
-            overlay.evaluate(&event),
-            evaluate(&cli.module, &cfg, &event),
-        )
-    });
-    let Some((custom, verdict)) = checked else {
-        return if advisory_only {
-            ALLOW.to_owned()
-        } else {
-            ask(&cli.module)
-        };
-    };
-    let warning = match custom {
-        Ok(desktop::Verdict::Block(id)) => return envelope(&cli.module, "deny", id, ""),
-        Ok(desktop::Verdict::Warn(id)) => {
-            Some(format!("Guard warning: {id}"))
-        }
-        Ok(desktop::Verdict::Allow) => None,
-        Err(_) => return ask(&cli.module),
+    let checked = desktop::decide(
+        &cli.module,
+        advisory_only,
+        || overlay.evaluate(&event),
+        || evaluate(&cli.module, &cfg, &event),
+    );
+    let (warning, verdict) = match checked {
+        Ok(pair) => pair,
+        Err(response) => return response,
     };
     let output = match verdict {
         Err(_) if scanner => not_scanned("the hook input is not a valid tool call"),
