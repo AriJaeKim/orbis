@@ -1,0 +1,69 @@
+#[test]
+fn preview_url_policy_applies_over_http_to_open_and_screenshot() {
+    let snapshot = Snapshot {
+        status: &status(),
+        providers: &providers(),
+    };
+    let store = PreviewSessionStore::new();
+    let hdr = auth(&format!("Bearer {TOKEN}"));
+    let send = |path: &str, headers: &str, payload: &Value| {
+        let raw = post(path, headers, &serde_json::to_vec(payload).unwrap());
+        route_full(
+            &raw,
+            &snapshot,
+            RouteServices {
+                preview_sessions: Some(&store),
+                ..RouteServices::default()
+            },
+            Some(&bearer()),
+            &T3QuotaConfig::default(),
+            Utc::now(),
+        )
+    };
+    let key = ["sk-", "proj-", "Zx9Qm2Lp7Wv4Rt8Yb3Nc6"].concat();
+    let secret_url = format!("https://example.com/?q={}", key.replace('-', "%2D"));
+
+    for (url, expected) in [
+        ("http://169.254.169.254/latest/meta-data/", "preview_url_metadata_blocked"),
+        ("http://2852039166/", "preview_url_metadata_blocked"),
+        ("http://[::ffff:169.254.169.254]/", "preview_url_metadata_blocked"),
+        ("http://[fd00:ec2::254]/", "preview_url_metadata_blocked"),
+        ("http://metadata.goog/", "preview_url_metadata_blocked"),
+        ("http://169.254.7.7/", "preview_url_link_local_blocked"),
+        ("http://[fe80::1]/", "preview_url_link_local_blocked"),
+        ("https://user:pass@example.com/", "preview_url_contains_secret"),
+        (secret_url.as_str(), "preview_url_contains_secret"),
+        ("file:///etc/passwd", "invalid_preview_url"),
+        ("javascript:alert(1)", "invalid_preview_url"),
+        ("data:text/html,hi", "invalid_preview_url"),
+        ("chrome://settings", "invalid_preview_url"),
+        ("http://[::1/", "invalid_preview_url"),
+    ] {
+        // Width 1 is refused after the URL check, so a policy regression fails the code
+        // assertion instead of starting a real browser from this test.
+        let payload = json!({"url": url, "width": 1});
+        for path in ["/v1/preview/open", "/v1/preview/screenshot"] {
+            assert_unauthorized(&send(path, "", &payload), path);
+            let response = send(path, &hdr, &payload);
+            assert_eq!(response.status, 400, "{path} {url}");
+            assert_eq!(
+                body(&response),
+                json!({"schema_version": 1, "error": {"code": expected}}),
+                "{path} {url}"
+            );
+        }
+        assert!(!store.snapshot().active, "{url}");
+    }
+
+    for url in [
+        "http://localhost:3000/",
+        "http://127.0.0.1:8447/",
+        "http://192.168.1.10/",
+        "http://100.100.1.1:8444/",
+        "https://example.com/?token=abc",
+    ] {
+        let response = send("/v1/preview/open", &hdr, &json!({"url": url}));
+        assert_eq!(response.status, 200, "{url}");
+        assert_eq!(body(&response)["url"], url);
+    }
+}

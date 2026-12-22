@@ -235,6 +235,7 @@ pub(crate) fn respond_html_validate(query: Option<&str>, body: &[u8]) -> Respons
 
 /// Strictly validate a preview URL: must be `http://` or `https://` with a valid host,
 /// optional non-zero port, no userinfo (`@`), and no whitespace, backslashes, or control characters.
+/// [`crate::browser_url_policy`] also refuses cloud metadata, link-local and secret-bearing URLs.
 pub fn validate_preview_url(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_PREVIEW_URL_LEN {
@@ -246,6 +247,7 @@ pub fn validate_preview_url(raw: &str) -> Result<String, &'static str> {
     {
         return Err("invalid_preview_url");
     }
+    crate::browser_url_policy::check_preview_url(trimmed).map_err(|block| block.code())?;
     let (scheme, rest) = if let Some((s, r)) = trimmed.split_once("://") {
         let lower = s.to_ascii_lowercase();
         if lower != "http" && lower != "https" {
@@ -633,15 +635,13 @@ pub fn respond_screenshot_with_backend(
         Err(resp) => return resp,
     };
     let current = store.snapshot();
-    let target_url = match req.as_ref().and_then(|r| r.url.as_deref()) {
-        Some(raw) => match validate_preview_url(raw) {
-            Ok(u) => u,
-            Err(code) => return error(400, code),
-        },
-        None => match current.url {
-            Some(u) => u,
-            None => return error(400, "no_active_preview_url"),
-        },
+    let requested = req.as_ref().and_then(|r| r.url.as_deref());
+    let Some(raw_url) = requested.or(current.url.as_deref()) else {
+        return error(400, "no_active_preview_url");
+    };
+    let target_url = match validate_preview_url(raw_url) {
+        Ok(u) => u,
+        Err(code) => return error(400, code),
     };
     let width = match validate_viewport_dim(req.as_ref().and_then(|r| r.width)) {
         Ok(Some(w)) => w,

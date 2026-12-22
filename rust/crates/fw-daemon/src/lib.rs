@@ -8,6 +8,7 @@ pub mod auto_router;
 pub mod backlog;
 pub mod backlog_bookmarks;
 mod balance_input;
+pub mod browser_url_policy;
 mod calibration;
 pub mod attachments_routes;
 mod auto_task_routing;

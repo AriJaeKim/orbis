@@ -56,3 +56,25 @@ def tool_schema_sanitization(wiring_status):
         "exactly as strings, and rejects NULs revealed by that parsing. Keys declared only under `contains`, `not`, `propertyNames` or `contentSchema` are not "
         "unrenamed."
     )
+
+
+def preview_url_policy(wiring_status):
+    status = wiring_status((
+        ("rust/crates/fw-daemon/src/browser_url_policy.rs", "pub fn check_preview_url("),
+        ("rust/crates/fw-daemon/src/preview_routes.rs", "browser_url_policy::check_preview_url(trimmed)"),
+        ("rust/crates/fw-daemon/src/preview_routes.rs", "validate_preview_url(&req.url)"),
+        ("rust/crates/fw-daemon/src/preview_routes.rs", "validate_preview_url(raw_url)"),
+        ("rust/crates/fw-daemon/src/http/interaction_routes.rs", "preview_routes::respond_open("),
+        ("rust/crates/fw-daemon/src/http/connection.rs", "preview_routes::respond_screenshot("),
+    ))
+    return (
+        f"**Preview URL safety** \u00b7 {status}. "
+        "Preview open and screenshot requests check the URL with "
+        "[browser_url_policy.rs](../rust/crates/fw-daemon/src/browser_url_policy.rs) before a browser starts. "
+        "Loopback, LAN, Tailscale and public addresses are allowed. Refusals return HTTP 400 without echoing the URL: "
+        "`preview_url_metadata_blocked` (cloud metadata), `preview_url_link_local_blocked`, "
+        "`preview_url_contains_secret` (userinfo or a key-shaped value) and `invalid_preview_url` "
+        "(malformed, or not `http`/`https`). "
+        "The check does not resolve hostnames or follow redirects, so a page that redirects to a blocked address, "
+        "or a hostname that resolves to one, is not stopped."
+    )
