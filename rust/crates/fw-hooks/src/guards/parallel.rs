@@ -11,12 +11,16 @@ const MAX_BYTES: usize = 64 * 1024;
 const MAX_FALLBACK_WORK: usize = 1 << 20;
 
 /// The word that `-I`, `-i`, or `--replace` of `xargs` or `parallel` puts in place of `{}`. BSD
-/// `xargs` also has `-J`. The last option counts.
+/// `xargs` also has `-J`. The last option counts, and in `xargs` a later number of lines or of more
+/// than one argument turns the replacement off.
 pub(super) fn replace_str<'a>(exe: &str, args: &'a [String]) -> Option<&'a str> {
     let (flags, values) = wrapper_options(exe);
     let short = values.iter().filter_map(|v| v.strip_prefix('-'));
     // `-i`, `-e`, and `-l` take a value only from the same word.
     let takes_value: String = short.filter(|v| v.len() == 1).chain(["iel"]).collect();
+    let several = |count: Option<&str>| {
+        exe == "xargs" && count.is_some_and(|n| n.trim().parse::<u64>().is_ok_and(|n| n != 1))
+    };
     let mut found = None;
     let mut i = 0;
     while let Some(arg) = args.get(i) {
@@ -25,11 +29,20 @@ pub(super) fn replace_str<'a>(exe: &str, args: &'a [String]) -> Option<&'a str> 
         }
         i += 1;
         if let Some(long) = arg.strip_prefix("--") {
-            let (name, value) = long.split_once('=').unwrap_or((long, ""));
+            let (name, attached) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
+            let next = args.get(i).map(String::as_str);
             if "replace".starts_with(name) {
-                found = Some(value);
+                found = Some(attached.unwrap_or(""));
             } else if !flags.contains(&arg.as_str()) && takes_next_word(exe, values, arg) {
                 i += 1;
+            }
+            let names = |option: &str| name.len() > 4 && option.starts_with(name);
+            if (exe == "xargs" && names("max-lines"))
+                || (names("max-args") && several(attached.or(next)))
+            {
+                found = None;
             }
             continue;
         }
@@ -39,8 +52,17 @@ pub(super) fn replace_str<'a>(exe: &str, args: &'a [String]) -> Option<&'a str> 
                 i += 1;
             }
             Some(('I' | 'J' | 'i', value)) => found = Some(value),
-            Some(('e' | 'l', _)) | None => {}
-            Some((_, value)) => i += usize::from(value.is_empty()),
+            Some(('e', _)) | None => {}
+            Some((option, value)) => {
+                let next = args.get(i).map(String::as_str);
+                i += usize::from(value.is_empty() && option != 'l');
+                let count = Some(value).filter(|v| !v.is_empty()).or(next);
+                if (exe == "xargs" && matches!(option, 'l' | 'L'))
+                    || (option == 'n' && several(count))
+                {
+                    found = None;
+                }
+            }
         }
     }
     found.map(|value| if value.is_empty() { "{}" } else { value })

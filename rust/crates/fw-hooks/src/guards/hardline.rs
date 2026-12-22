@@ -196,6 +196,8 @@ fn check_simple_command(
         if has_rec && !(whatif_ok && ps) {
             let narrowed = windows_hardline::has_narrowing_ps_include(args);
             if ps {
+                // The alias of `Remove-Item` also has its short names and arrays.
+                operands.extend(windows_hardline::ps_target_operands(args));
                 operands = operands
                     .into_iter()
                     .flat_map(windows_hardline::ps_array_items)

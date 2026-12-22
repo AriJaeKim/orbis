@@ -52,6 +52,8 @@ mod command_regressions_r9;
 mod command_regressions_r10;
 #[cfg(test)]
 mod command_regressions_r11;
+#[cfg(test)]
+mod command_regressions_r12;
 mod commands;
 mod deobfuscate;
 mod desktop;

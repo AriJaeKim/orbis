@@ -74,7 +74,7 @@ pub(super) fn is_ps_non_path_value_flag(arg: &str) -> bool {
     let key = stripped.to_ascii_lowercase();
     matches!(
         key.as_str(),
-        "ea" | "wa" | "ia" | "ov" | "ev" | "pv" | "ob" | "wv" | "iv"
+        "ea" | "wa" | "ia" | "ov" | "ev" | "pv" | "ob" | "wv" | "iv" | "infa" | "proga"
     ) || (key.len() >= 3
         && [
             "exclude",
@@ -157,11 +157,14 @@ pub(super) fn ps_target_operands(args: &[String]) -> Vec<&str> {
         .collect()
 }
 
-/// Whether a word is an array of paths, as in `'-a',b`. No parameter has a comma in its name.
+/// Whether a word is an array of paths, as in `'-a',b` or `'-a:b',c`. No parameter has a comma in
+/// its name, and the ones with a known name keep their value.
 pub(super) fn is_ps_array(word: &str) -> bool {
-    word.split(':')
-        .next()
-        .is_some_and(|name| name.contains(','))
+    let name = word.split(':').next().unwrap_or("");
+    name.contains(',')
+        || ps_param_value(word).is_some_and(|(key, value)| {
+            value.contains(',') && !is_ps_path_param(&key) && !is_ps_non_path_value_flag(name)
+        })
 }
 
 pub(super) fn ps_array_items(word: &str) -> impl Iterator<Item = &str> {
@@ -175,15 +178,15 @@ fn ps_raw_operands(args: &[String]) -> Vec<&str> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
+        if is_ps_array(arg) {
+            out.push(arg);
+            i += 1;
+            continue;
+        }
         if let Some((key, val)) = ps_param_value(arg) {
             if is_ps_path_param(&key) && !val.is_empty() {
                 out.push(val);
             }
-            i += 1;
-            continue;
-        }
-        if is_ps_array(arg) {
-            out.push(arg);
             i += 1;
             continue;
         }
@@ -626,13 +629,18 @@ pub(super) fn cmd_literal_paths(text: &str) -> Option<String> {
     static ROOT: OnceLock<Regex> = OnceLock::new();
     match ROOT
         .get_or_init(|| {
-            Regex::new(
-                r#"((?:[A-Za-z]:|%[A-Za-z0-9_()]+%)(?:[^\s"'&|<>;()]*[^\s"'&|<>;()\\])?)\\(["&|<>;)])"#,
-            )
+            Regex::new(concat!(
+                // A quoted path can have spaces and parentheses.
+                r#"("(?:[A-Za-z]:|%[A-Za-z0-9_()]+%)[^"&|<>;\r\n]*[^"&|<>;\r\n\\])\\""#,
+                r#"|((?:[A-Za-z]:|%[A-Za-z0-9_()]+%)(?:[^\s"'&|<>;()]*[^\s"'&|<>;()\\])?)"#,
+                r#"\\(["&|<>;)])"#
+            ))
             .unwrap()
         })
-        .replace_all(text, "$1/$2")
-    {
+        .replace_all(text, |cap: &regex::Captures<'_>| match cap.get(1) {
+            Some(quoted) => format!("{}/\"", quoted.as_str()),
+            None => format!("{}/{}", &cap[2], &cap[3]),
+        }) {
         std::borrow::Cow::Owned(text) => Some(text),
         std::borrow::Cow::Borrowed(_) => None,
     }

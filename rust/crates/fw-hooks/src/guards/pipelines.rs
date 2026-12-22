@@ -428,15 +428,8 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
             }
             // `xargs` turns piped literal input into command arguments or shell code.
             let xargs = words.iter().position(|w| normalize_exe(w) == "xargs");
-            if objects.grants {
-                let command = match xargs {
-                    Some(at) => super::wrappers::wrapper_tail("xargs", plain(&words[at + 1..])),
-                    None if exe == "parallel" => super::wrappers::wrapper_tail(&exe, plain(args)),
-                    None => &[],
-                };
-                if self_repo::removes_files(command) {
-                    return Some(Finding::SelfRepo);
-                }
+            if objects.grants && self_repo::removes_input(plain(&words)) {
+                return Some(Finding::SelfRepo);
             }
             if let Some(at) = xargs {
                 if let Some(body) = data.take() {
