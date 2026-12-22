@@ -10,6 +10,7 @@ use crate::{
     storage::{atomic, read, regular, remove_if_present, verify_dir_no_reparse},
 };
 use fw_core::{
+    resource_scaling::valid_utilization_pct,
     secrets::looks_like_raw_secret,
     slot_refill::{RefillCandidate, SlotSnapshot},
 };
@@ -127,6 +128,10 @@ fn sanitize(input: Input) -> Option<(SlotSnapshot, Vec<RefillCandidate>)> {
     snapshot.current_ram_pct = snapshot
         .current_ram_pct
         .filter(|pct| pct.is_finite() && (0.0..=100.0).contains(pct));
+    // Unknown CPU passes the CPU gate, so an invalid reading must not become unknown.
+    if snapshot.current_cpu_pct.is_some_and(|pct| !valid_utilization_pct(pct)) {
+        return None;
+    }
     let candidates = candidates
         .into_iter()
         .filter(|c| {
@@ -142,14 +147,13 @@ fn sanitize(input: Input) -> Option<(SlotSnapshot, Vec<RefillCandidate>)> {
     Some((snapshot, candidates))
 }
 
-/// Wrong-typed RAM (string, bool, object, ...) becomes unknown instead of
-/// failing the whole observation.
+/// Wrong-typed RAM (string, bool, object, ...) becomes unknown, which blocks refills,
+/// instead of failing the whole observation. Wrong-typed CPU still fails it.
 fn sanitize_ram_type(value: &mut Value) {
-    if let Some(ram) = value
-        .get_mut("snapshot")
-        .and_then(|snapshot| snapshot.get_mut("current_ram_pct"))
-        .filter(|ram| !ram.is_number())
-    {
+    let Some(snapshot) = value.get_mut("snapshot") else {
+        return;
+    };
+    if let Some(ram) = snapshot.get_mut("current_ram_pct").filter(|v| !v.is_number()) {
         *ram = Value::Null;
     }
 }

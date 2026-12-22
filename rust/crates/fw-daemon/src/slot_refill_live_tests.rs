@@ -17,6 +17,8 @@ mod admission;
 mod worktree;
 #[path = "slot_refill_live_open_prs_tests.rs"]
 mod open_prs_tests;
+#[path = "slot_refill_dynamic_scaling_tests.rs"]
+mod dynamic_scaling_tests;
 fn normal() -> Value {
     json!({"provider_pacing_modes":{"codex":"normal"}, "meters":{"codex":{
         "as_of":chrono::Utc::now().to_rfc3339(), "ok":true,"stale":false,
@@ -38,7 +40,7 @@ fn slot_refill_burn_floor_is_reserved_for_burn_candidates() {
     let mut launched = Vec::new();
     for provider in ["normal", "normal", "burn"] {
         let cap = candidate_capacity(&t, &policy, &snapshot, provider);
-        if crate::engine_limits_gate::admit_refill(&policy, cap, Some(launched.len()), Some(40.)).is_ok() {
+        if crate::engine_limits_gate::admit_refill(&policy, cap, Some(launched.len()), Some(40.), None).is_ok() {
             launched.push(provider);
         }
     }
@@ -60,7 +62,7 @@ fn slot_refill_evaluates_pinned_model_with_its_own_effort() {
     ] {
         t.default_schedule_model = Some(model.into());
         let mut routes = Routes::new(&dir, &t, &status, None);
-        let snapshot = local(&dir, &t, &json!({}), &status, Some(0), Some(40.), None, &mut routes).unwrap().snapshot;
+        let snapshot = local(&dir, &t, &json!({}), &status, Some(0), Some(40.), None, None, &mut routes).unwrap().snapshot;
         let provider = routes.select("id", "Improve documentation", String::new(), Default::default(), &snapshot);
         assert_eq!(provider.as_deref(), expected.map(|_| "codex"));
         assert_eq!(routes.selected.get("id").map(|r| (r.model.as_str(), r.effort)), expected.map(|e| (model, Some(e))));
@@ -248,7 +250,7 @@ fn slot_refill_skips_nested_workspace_conflict_for_last_slot() {
     let t = ToggleStore::new(&dir).load().unwrap();
     let status = normal();
     let mut routes = Routes::new(&dir, &t, &status, None);
-    let input = local(&dir, &t, &json!({}), &status, Some(1), Some(40.), None, &mut routes).unwrap();
+    let input = local(&dir, &t, &json!({}), &status, Some(1), Some(40.), None, None, &mut routes).unwrap();
     assert_eq!(input.candidates.len(), 1);
     assert_eq!(input.candidates[0].task_id, free);
     assert!(input.candidates[0].is_heavy_local);
@@ -861,7 +863,7 @@ fn scan_past_limit(invalid_checkout: bool) {
     let t = ToggleStore::new(&dir).load().unwrap();
     let status = normal();
     let mut routes = Routes::new(&dir, &t, &status, None);
-    let input = local(&dir, &t, &json!({}), &status, Some(0), Some(40.), None, &mut routes).unwrap();
+    let input = local(&dir, &t, &json!({}), &status, Some(0), Some(40.), None, None, &mut routes).unwrap();
     assert_eq!(input.candidates.len(), 1);
     assert_eq!(input.candidates[0].task_id, eligible);
 }

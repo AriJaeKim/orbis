@@ -415,6 +415,7 @@ where
     }
     refill.queue.root = Some(fw_dir.clone());
     refill.pr_snapshot = Some(pr_snapshot);
+    refill.telemetry = http.as_ref().and_then(|server| server.resource_telemetry());
     let mut phone_pwa_worker = phone_pwa.map(PhonePwaWorker::spawn).transpose()?;
     let mut hook_timer_worker = hook_timer_access
         .service()

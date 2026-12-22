@@ -116,10 +116,11 @@ fn effective_policy_combines_config_and_engine_max_open_prs() {
         t
     };
 
+    let dir = crate::storage::tests::temp_root("refill-open-prs-policy");
     let cfg_10 = json!({"slot_refill": {"max_open_prs": 10}});
-    assert_eq!(effective_policy(&make_toggles(Some(5)), &cfg_10).unwrap().max_open_prs, Some(5));
-    assert_eq!(effective_policy(&make_toggles(Some(20)), &cfg_10).unwrap().max_open_prs, Some(10));
-    assert_eq!(effective_policy(&make_toggles(None), &cfg_10).unwrap().max_open_prs, Some(10));
-    assert_eq!(effective_policy(&make_toggles(Some(7)), &json!({})).unwrap().max_open_prs, Some(7));
-    assert_eq!(effective_policy(&make_toggles(None), &json!({})).unwrap().max_open_prs, None);
+    assert_eq!(effective_policy(&dir, &make_toggles(Some(5)), &cfg_10).unwrap().max_open_prs, Some(5));
+    assert_eq!(effective_policy(&dir, &make_toggles(Some(20)), &cfg_10).unwrap().max_open_prs, Some(10));
+    assert_eq!(effective_policy(&dir, &make_toggles(None), &cfg_10).unwrap().max_open_prs, Some(10));
+    assert_eq!(effective_policy(&dir, &make_toggles(Some(7)), &json!({})).unwrap().max_open_prs, Some(7));
+    assert_eq!(effective_policy(&dir, &make_toggles(None), &json!({})).unwrap().max_open_prs, None);
 }

@@ -166,6 +166,10 @@ impl LoopbackServer {
         self.workload_balancer.clone()
     }
 
+    pub(crate) fn resource_telemetry(&self) -> Option<Arc<crate::resource_telemetry::ResourceTelemetry>> {
+        self.resource_telemetry.clone()
+    }
+
     pub(crate) fn with_resource_telemetry(mut self) -> Self {
         if self.token.is_some() {
             self.resource_telemetry = Some(Arc::new(crate::resource_telemetry::ResourceTelemetry::spawn()));
