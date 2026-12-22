@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-watch-desktop"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fw-cli",
  "fw-contract",
@@ -1052,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "fw-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "caseless",
  "chrono",
@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "fw-contract"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "schemars 1.2.3",
  "serde",
@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "fw-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.23.1",
  "caseless",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "fw-hooks"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "caseless",
  "chrono",
