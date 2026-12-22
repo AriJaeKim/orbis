@@ -3,6 +3,7 @@ use super::{
     paths::{default_runtime_fw_dir, default_skills_dirs, detect_local_rag_index},
     phone_pwa::PhonePwaWorker,
     resolve_skill_dir_for_state_dir,
+    signals::stop_check_due,
     status::{empty_status, schedule_cloud_snapshot},
 };
 use crate::{
@@ -783,20 +784,4 @@ where
         let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     }
     Ok(RunOutcome::Finished)
-}
-
-fn stop_check_due(deadline: &mut Instant, now: Instant) -> bool {
-    if now < *deadline {
-        return false;
-    }
-    *deadline = now + Duration::from_millis(250);
-    true
-}
-
-#[test]
-fn stop_checks_are_throttled_independently_of_api_ticks() {
-    let start = Instant::now();
-    let mut deadline = start;
-    let ticks = (0..50).map(|i| start + Duration::from_millis(i * 20));
-    assert_eq!(ticks.filter(|&at| stop_check_due(&mut deadline, at)).count(), 4);
 }
