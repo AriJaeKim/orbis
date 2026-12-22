@@ -653,7 +653,8 @@ test("disabled providers with stale available discovery rows and built-in fallba
   assert.ok(window.FW_T3_MODEL_CATALOG.some(m => m.provider === "Codex" && m.id === "gpt-6.3-astra"));
 });
 
-for (const [pinned, aliases] of [[false, false], [true, false], [false, true]]) test((pinned ? "pinned" : aliases ? "alias user_custom" : "user_custom") + " registry rows without effort overrides preserve active upstream effort restrictions and disabled reasoning", () => {
+for (const [pinned, aliases] of [[false, false], [true, false], [false, true]])
+  test((pinned ? "pinned" : aliases ? "alias user_custom" : "user_custom") + " registry rows without effort overrides preserve active upstream effort restrictions and disabled reasoning", () => {
   const { ctx, document, state, window } = setup();
   let onSnapshot = null;
   document.getElementById = id => ({ id });
