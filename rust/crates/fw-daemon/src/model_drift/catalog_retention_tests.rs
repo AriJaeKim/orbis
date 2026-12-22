@@ -2,9 +2,13 @@
 //! (including acknowledgment preservation) and `/v1/connectors` -> webhook opt-in.
 
 use super::{
-    CatalogDriftAckRequest, CatalogDriftEntry, CatalogDriftHook, CatalogObservation,
-    ModelDriftStore,
-    catalog::{MAX_CATALOG_DRIFT_ENTRIES, MAX_CATALOG_DRIFT_SEEN_IDS},
+    CatalogDriftAckRequest, CatalogDriftEntry, CatalogDriftHook, CatalogDriftKind,
+    CatalogObservation, DriftError, ModelDriftStore,
+    catalog::{
+        MAX_CATALOG_DRIFT_ENTRIES, MAX_CATALOG_DRIFT_SEEN_IDS, compute_option_signature,
+        evaluate_observation,
+    },
+    store::MAX_DRIFT_FILE_BYTES,
 };
 use crate::{
     http::{BearerToken, Snapshot, route_with_modular_choices},
@@ -98,7 +102,7 @@ fn unknown_model(i: usize) -> CatalogObservation {
 }
 
 #[test]
-fn large_catalog_replay_over_256_models_never_retriggers_and_preserves_acks() {
+fn large_catalog_replay_over_256_models_evicts_acked_first_and_never_retriggers() {
     let dir = temp_root("catalog_drift_over_256");
     let hook = CountingHook::new();
     let store = ModelDriftStore::new(&dir).with_catalog_hook(hook.clone());
@@ -119,9 +123,10 @@ fn large_catalog_replay_over_256_models_never_retriggers_and_preserves_acks() {
     // per-subscriber queue cap) to verify exact SSE emission on expansion and replay.
     let mut sub = bus.subscribe(None).unwrap();
 
-    // Acknowledge the very first (oldest) entries — previously these were
-    // preferentially evicted as soon as the 257th model appeared.
+    // Acknowledge 3 entries; when new models arrive, acknowledged entries must
+    // be evicted BEFORE any unacknowledged drift alert is dropped.
     let acked_ids: Vec<String> = first.iter().take(3).map(|e| e.id.clone()).collect();
+    let unacked_ids: Vec<String> = first.iter().skip(3).map(|e| e.id.clone()).collect();
     for id in &acked_ids {
         let res = store
             .acknowledge_catalog_drift(
@@ -136,14 +141,42 @@ fn large_catalog_replay_over_256_models_never_retriggers_and_preserves_acks() {
         assert_eq!(res.acknowledged_count, 1);
     }
 
-    // Refresh with 260 ordered unknown models (the original 256 + 4 brand-new models).
-    let expanded: Vec<CatalogObservation> = (0..(MAX_CATALOG_DRIFT_ENTRIES + 4))
+    // Add 2 brand-new models (fewer than the 3 acknowledged entries): 2 of the
+    // acknowledged entries must be evicted and ZERO unacknowledged entries dropped.
+    let expanded_two: Vec<CatalogObservation> = (0..(MAX_CATALOG_DRIFT_ENTRIES + 2))
         .map(unknown_model)
         .collect();
     let second = store
+        .observe_catalog_models(&expanded_two, now + Duration::seconds(20), Some(&bus))
+        .unwrap();
+    assert_eq!(second.len(), 2);
+    let persisted_two = store.load().unwrap();
+    assert_eq!(persisted_two.catalog_drift.len(), MAX_CATALOG_DRIFT_ENTRIES);
+    assert_eq!(
+        persisted_two
+            .catalog_drift
+            .iter()
+            .filter(|e| e.acknowledged)
+            .count(),
+        1,
+        "2 acknowledged entries must have been evicted first"
+    );
+    for id in &unacked_ids {
+        assert!(
+            persisted_two.catalog_drift.iter().any(|e| &e.id == id),
+            "unacknowledged entry {id} must never be dropped while acknowledged entries remain"
+        );
+    }
+
+    // Add 2 more new models (total +4): evicts the last acknowledged entry and
+    // only then the oldest unacknowledged entry.
+    let expanded: Vec<CatalogObservation> = (0..(MAX_CATALOG_DRIFT_ENTRIES + 4))
+        .map(unknown_model)
+        .collect();
+    let second_more = store
         .observe_catalog_models(&expanded, now + Duration::seconds(30), Some(&bus))
         .unwrap();
-    assert_eq!(second.len(), 4);
+    assert_eq!(second_more.len(), 2);
     assert_eq!(hook.len(), MAX_CATALOG_DRIFT_ENTRIES + 4);
     let mut second_sse = 0usize;
     while matches!(sub.try_recv(), Some(RecvOutcome::Event(_))) {
@@ -151,20 +184,21 @@ fn large_catalog_replay_over_256_models_never_retriggers_and_preserves_acks() {
     }
     assert_eq!(second_sse, 4);
 
-    // Acknowledged entries must NOT have been preferentially evicted.
     let persisted = store.load().unwrap();
     assert_eq!(persisted.catalog_drift.len(), MAX_CATALOG_DRIFT_ENTRIES);
-    for id in &acked_ids {
-        let retained = persisted
+    assert_eq!(
+        persisted
             .catalog_drift
             .iter()
-            .find(|e| &e.id == id)
-            .expect("acknowledged entry must not be preferentially evicted");
-        assert!(retained.acknowledged);
-    }
+            .filter(|e| e.acknowledged)
+            .count(),
+        0,
+        "all acknowledged entries must be evicted before dropping any unacknowledged entry"
+    );
 
     // Replaying the exact same >256-model ordered catalog multiple times must NOT
-    // re-trigger duplicate alerts, SSE events, or hook notifications.
+    // re-trigger duplicate alerts, SSE events, or hook notifications even though
+    // the acknowledged entries were evicted from `catalog_drift`.
     for step in 1..=3 {
         let replay = store
             .observe_catalog_models(
@@ -335,37 +369,350 @@ fn snapshot_aware_dedup_prevents_replay_churn_beyond_4096_signatures() {
     assert!(sub.try_recv().is_none());
     assert_eq!(hook.len(), count);
 
-    // Adding a genuinely new 4,098th model changes the snapshot digest, detects
-    // the new model, and avoids a full 4,098-entry FIFO eviction cascade.
+    // Adding a genuinely new 4,098th model must emit EXACTLY 1 alert (zero
+    // false re-alert on model 0 evicted past MAX_CATALOG_DRIFT_SEEN_IDS).
     let mut expanded = observations;
     expanded.push(unknown_model(count));
     let third = store
         .observe_catalog_models(&expanded, now + Duration::seconds(60), Some(&bus))
         .unwrap();
-    assert!(
-        third.iter().any(|e| e.model_id == format!("claude-opus-6-{count}")),
-        "new 4,098th signature must be detected when snapshot changes"
-    );
-    assert!(
-        third.len() <= 2,
-        "expanding a 4,097-model catalog by 1 must not cascade-replay all entries (got {})",
-        third.len()
-    );
+    assert_eq!(third.len(), 1);
+    assert_eq!(third[0].model_id, format!("claude-opus-6-{count}"));
 
-    // Replaying the expanded 4,098-model snapshot again emits 0 new alerts.
+    // Expanding far beyond 4,096 (5,000 -> 5,001), shrinking, or polling a
+    // single evicted model must never silently lose membership or re-alert.
+    let five_k: Vec<CatalogObservation> = (0..5000).map(unknown_model).collect();
+    let batch_5k = store
+        .observe_catalog_models(&five_k, now + Duration::seconds(75), Some(&bus))
+        .unwrap();
+    assert_eq!(batch_5k.len(), 5000 - (count + 1));
+
+    let mut five_k_plus_one = five_k.clone();
+    five_k_plus_one.push(unknown_model(5000));
+    let one_new = store
+        .observe_catalog_models(&five_k_plus_one, now + Duration::seconds(85), Some(&bus))
+        .unwrap();
+    assert_eq!(one_new.len(), 1);
+    assert_eq!(one_new[0].model_id, "claude-opus-6-5000");
+
+    let shrunk = store
+        .observe_catalog_models(&five_k[..4999], now + Duration::seconds(90), Some(&bus))
+        .unwrap();
+    assert!(shrunk.is_empty(), "shrinking >4096 catalog must emit 0 alerts");
+
+    let evicted_single = store
+        .observe_catalog_models(&[unknown_model(0)], now + Duration::seconds(95), Some(&bus))
+        .unwrap();
+    assert!(evicted_single.is_empty(), "evicted >4096 ID must remain seen");
+
+    // Replaying the expanded 5,001-model snapshot again emits 0 new alerts.
     let hook_after_expand = hook.len();
-    while matches!(sub.try_recv(), Some(RecvOutcome::Event(_))) {}
+    let mut sub = bus.subscribe(None).unwrap();
     let fourth = store
-        .observe_catalog_models(&expanded, now + Duration::seconds(90), Some(&bus))
+        .observe_catalog_models(&five_k_plus_one, now + Duration::seconds(105), Some(&bus))
         .unwrap();
     assert!(fourth.is_empty());
     assert!(sub.try_recv().is_none());
     assert_eq!(hook.len(), hook_after_expand);
 
-    // Corrupting a persisted snapshot digest fails closed with StoreUnavailable.
+    // Corrupting a persisted snapshot digest or overflow filter fails closed.
     let state_path = dir.join("model_drift_state.json");
-    let mut raw: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    let orig_bytes = std::fs::read(&state_path).unwrap();
+    let mut raw: Value = serde_json::from_slice(&orig_bytes).unwrap();
     raw["catalog_drift_snapshot_digests"] = json!(["not-a-sha256"]);
     std::fs::write(&state_path, serde_json::to_vec(&raw).unwrap()).unwrap();
-    assert!(store.load().is_err());
+    assert_eq!(store.load(), Err(DriftError::StoreUnavailable));
+
+    let mut raw_overflow: Value = serde_json::from_slice(&orig_bytes).unwrap();
+    raw_overflow["catalog_drift_seen_overflow"] = json!("deadbeef");
+    std::fs::write(&state_path, serde_json::to_vec(&raw_overflow).unwrap()).unwrap();
+    assert_eq!(store.load(), Err(DriftError::StoreUnavailable));
+}
+
+#[test]
+fn option_signature_and_diff_do_not_truncate_before_hashing() {
+    let base_efforts: Vec<String> = (1..=16).map(|i| format!("a{i:02}")).collect();
+    let mut efforts_a = base_efforts.clone();
+    efforts_a.push("z-alpha".into());
+    let mut efforts_b = base_efforts.clone();
+    efforts_b.push("z-beta".into());
+
+    let sig_base = compute_option_signature(&base_efforts, &[]);
+    let sig_a = compute_option_signature(&efforts_a, &[]);
+    let sig_b = compute_option_signature(&efforts_b, &[]);
+    assert_ne!(sig_base, sig_a);
+    assert_ne!(sig_a, sig_b);
+
+    let base_options: Vec<String> = (1..=32).map(|i| format!("opt_{i:02}")).collect();
+    let mut opts_a = base_options.clone();
+    opts_a.push("z_opt_a".into());
+    let mut opts_b = base_options.clone();
+    opts_b.push("z_opt_b".into());
+    assert_ne!(
+        compute_option_signature(&[], &base_options),
+        compute_option_signature(&[], &opts_a)
+    );
+    assert_ne!(
+        compute_option_signature(&[], &opts_a),
+        compute_option_signature(&[], &opts_b)
+    );
+
+    // Known static model with 16+ efforts/32+ options still detects 17th effort / 33rd option drift.
+    let mut known_opts = vec!["reasoningEffort".to_owned(), "effort".to_owned()];
+    for i in 1..=31 {
+        known_opts.push(format!("a_opt_{i:02}"));
+    }
+    known_opts.push("z_new_opt".to_owned());
+    let entry = evaluate_observation(
+        &CatalogObservation {
+            provider: "codex".into(),
+            model_id: "gpt-6.3-astra".into(),
+            observed_efforts: efforts_a,
+            observed_options: known_opts,
+        },
+        fixed_now(),
+    )
+    .expect("17th effort and 33rd option must still trigger schema_changed");
+    assert_eq!(entry.kind, CatalogDriftKind::SchemaChanged);
+    assert_eq!(entry.option_signature.len(), 16);
+}
+
+#[test]
+fn stale_withdrawn_efforts_are_pruned_and_re_added_accurately() {
+    let dir = temp_root("catalog_drift_withdrawn_efforts");
+    let store = ModelDriftStore::new(&dir);
+    let now = fixed_now();
+
+    // Known static model temporarily advertises `ultracode`, then withdraws it back to baseline.
+    let first = store
+        .observe_catalog_models(
+            &[
+                CatalogObservation {
+                    provider: "codex".into(),
+                    model_id: "gpt-6.3-astra".into(),
+                    observed_efforts: vec!["high".into(), "ultra".into(), "ultracode".into()],
+                    observed_options: vec!["reasoningEffort".into()],
+                },
+                CatalogObservation {
+                    provider: "claudeAgent".into(),
+                    model_id: "claude-opus-5-6".into(),
+                    observed_efforts: vec!["high".into(), "hyperthink".into()],
+                    observed_options: vec!["effort".into()],
+                },
+            ],
+            now,
+            None,
+        )
+        .unwrap();
+    assert_eq!(first.len(), 2);
+
+    // Withdraw `ultracode` from known model (no new drift candidates!) and `hyperthink` from new model.
+    let after_withdraw_known = store
+        .observe_catalog_models(
+            &[CatalogObservation {
+                provider: "codex".into(),
+                model_id: "gpt-6.3-astra".into(),
+                observed_efforts: vec!["high".into(), "ultra".into()],
+                observed_options: vec!["reasoningEffort".into()],
+            }],
+            now + Duration::seconds(15),
+            None,
+        )
+        .unwrap();
+    assert!(after_withdraw_known.is_empty());
+    let persisted = store.load().unwrap();
+    let astra = persisted
+        .catalog_drift
+        .iter()
+        .find(|e| e.model_id == "gpt-6.3-astra")
+        .unwrap();
+    assert!(!astra.observed_efforts.iter().any(|e| e == "ultracode"));
+
+    // Withdraw `hyperthink` from new model: older entry must also lose stale `hyperthink`.
+    let after_withdraw_new = store
+        .observe_catalog_models(
+            &[CatalogObservation {
+                provider: "claudeAgent".into(),
+                model_id: "claude-opus-5-6".into(),
+                observed_efforts: vec!["high".into()],
+                observed_options: vec!["effort".into()],
+            }],
+            now + Duration::seconds(30),
+            None,
+        )
+        .unwrap();
+    assert_eq!(after_withdraw_new.len(), 1);
+    let persisted = store.load().unwrap();
+    for entry in persisted
+        .catalog_drift
+        .iter()
+        .filter(|e| e.model_id == "claude-opus-5-6")
+    {
+        assert!(
+            !entry.observed_efforts.iter().any(|e| e == "hyperthink"),
+            "withdrawn effort must be pruned from all persisted entries for that model"
+        );
+    }
+
+    // Re-advertising `ultracode` restores `observed_efforts` on the matching signature entry.
+    let _ = store
+        .observe_catalog_models(
+            &[CatalogObservation {
+                provider: "codex".into(),
+                model_id: "gpt-6.3-astra".into(),
+                observed_efforts: vec!["high".into(), "ultra".into(), "ultracode".into()],
+                observed_options: vec!["reasoningEffort".into()],
+            }],
+            now + Duration::seconds(45),
+            None,
+        )
+        .unwrap();
+    let persisted = store.load().unwrap();
+    let astra = persisted
+        .catalog_drift
+        .iter()
+        .find(|e| e.model_id == "gpt-6.3-astra")
+        .unwrap();
+    assert!(astra.observed_efforts.iter().any(|e| e == "ultracode"));
+}
+
+#[test]
+fn drift_store_enforces_max_drift_file_bytes_on_write_and_read() {
+    let dir = temp_root("catalog_drift_max_bytes");
+    let store = ModelDriftStore::new(&dir);
+    let now = fixed_now();
+
+    // Build 256 maximally-sized catalog drift entries (16 long efforts + 32 long options each)
+    // that would naively exceed MAX_DRIFT_FILE_BYTES (1 MiB) when serialized alongside seen_ids.
+    let long_efforts: Vec<String> = (0..16)
+        .map(|i| format!("effort-tier-{i:02}-abcdefghijklmnopq"))
+        .collect();
+    let long_options: Vec<String> = (0..32)
+        .map(|i| format!("option_key_{i:02}_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJ"))
+        .collect();
+    let batch: Vec<CatalogObservation> = (0..300)
+        .map(|i| CatalogObservation {
+            provider: "provider_with_a_very_long_name_for_budget_testing_0123456789".into(),
+            model_id: format!(
+                "claude-opus-9-budget-model-{i:04}-0123456789abcdefghijklmnopqrstuvwxyz"
+            ),
+            observed_efforts: long_efforts.clone(),
+            observed_options: long_options.clone(),
+        })
+        .collect();
+
+    let recorded = store.observe_catalog_models(&batch, now, None).unwrap();
+    assert_eq!(recorded.len(), 300);
+    let on_disk_len = std::fs::metadata(store.path()).unwrap().len() as usize;
+    assert!(
+        on_disk_len <= MAX_DRIFT_FILE_BYTES,
+        "persisted drift file ({on_disk_len} bytes) must stay <= MAX_DRIFT_FILE_BYTES"
+    );
+    assert!(store.load().is_ok());
+
+    // Replaying the same batch remains deduplicated via seen_ids / overflow filter.
+    let replay = store
+        .observe_catalog_models(&batch, now + Duration::seconds(30), None)
+        .unwrap();
+    assert!(replay.is_empty());
+
+    // A hand-crafted file exceeding MAX_DRIFT_FILE_BYTES on disk fails closed on read.
+    let mut oversized = std::fs::read(store.path()).unwrap();
+    let last = oversized.pop().unwrap();
+    oversized.resize(MAX_DRIFT_FILE_BYTES, b' ');
+    oversized.push(last);
+    assert_eq!(oversized.len(), MAX_DRIFT_FILE_BYTES + 1);
+    std::fs::write(store.path(), &oversized).unwrap();
+    assert_eq!(store.load(), Err(DriftError::StoreUnavailable));
+}
+
+#[test]
+fn bulk_ack_scopes_by_ids_or_watermark_and_rejects_conflicting_selectors() {
+    let dir = temp_root("catalog_drift_bulk_ack_scope");
+    let store = ModelDriftStore::new(&dir);
+    let t1 = fixed_now();
+    let t2 = t1 + Duration::seconds(60);
+
+    let first = store
+        .observe_catalog_models(&[unknown_model(1), unknown_model(2)], t1, None)
+        .unwrap();
+    let second = store
+        .observe_catalog_models(&[unknown_model(3)], t2, None)
+        .unwrap();
+    assert_eq!(first.len(), 2);
+    assert_eq!(second.len(), 1);
+
+    // Conflicting and invalid selector combinations fail closed with InvalidInput.
+    for bad in [
+        CatalogDriftAckRequest {
+            all: true,
+            id: Some(first[0].id.clone()),
+            ..CatalogDriftAckRequest::default()
+        },
+        CatalogDriftAckRequest {
+            all: true,
+            ids: Some(vec![first[0].id.clone()]),
+            ..CatalogDriftAckRequest::default()
+        },
+        CatalogDriftAckRequest {
+            id: Some(first[0].id.clone()),
+            option_signature: Some(first[0].option_signature.clone()),
+            ..CatalogDriftAckRequest::default()
+        },
+        CatalogDriftAckRequest {
+            ids: Some(Vec::new()),
+            ..CatalogDriftAckRequest::default()
+        },
+        CatalogDriftAckRequest {
+            ids: Some(vec!["not-valid".into()]),
+            ..CatalogDriftAckRequest::default()
+        },
+        CatalogDriftAckRequest {
+            id: Some(first[0].id.clone()),
+            max_detected_at_ms: Some(t1.timestamp_millis()),
+            ..CatalogDriftAckRequest::default()
+        },
+    ] {
+        assert!(
+            matches!(
+                store.acknowledge_catalog_drift(&bad, t2),
+                Err(DriftError::InvalidInput(_))
+            ),
+            "expected InvalidInput for {bad:?}"
+        );
+    }
+
+    // Explicit `ids` bulk ack acknowledges ONLY the listed ID and leaves newer alerts untouched.
+    let res_ids = store
+        .acknowledge_catalog_drift(
+            &CatalogDriftAckRequest {
+                ids: Some(vec![first[0].id.clone()]),
+                actor: Some("operator".into()),
+                ..CatalogDriftAckRequest::default()
+            },
+            t2,
+        )
+        .unwrap();
+    assert_eq!(res_ids.acknowledged_count, 1);
+    assert_eq!(res_ids.unacknowledged_count, 2);
+
+    // Watermarked `all: true` with `max_detected_at_ms: t1` acknowledges remaining t1 entry
+    // without touching the newly-arrived t2 entry.
+    let res_watermark = store
+        .acknowledge_catalog_drift(
+            &CatalogDriftAckRequest {
+                all: true,
+                max_detected_at_ms: Some(t1.timestamp_millis()),
+                actor: Some("operator".into()),
+                ..CatalogDriftAckRequest::default()
+            },
+            t2 + Duration::seconds(5),
+        )
+        .unwrap();
+    assert_eq!(res_watermark.acknowledged_count, 1);
+    assert_eq!(res_watermark.unacknowledged_count, 1);
+
+    let remaining = store.unacknowledged_catalog_drift().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, second[0].id);
 }

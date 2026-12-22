@@ -108,12 +108,21 @@ test("renders catalog drift alerts safely against HTML injection and supports si
       };
     }
     if (path === "/v1/models/drift/catalog/ack" && method === "POST") {
+      let acked = 0;
       if (body.all) {
+        acked = unacknowledged.length;
         unacknowledged = [];
+      } else if (Array.isArray(body.ids)) {
+        const idSet = new Set(body.ids);
+        const before = unacknowledged.length;
+        unacknowledged = unacknowledged.filter(item => !idSet.has(item.id));
+        acked = before - unacknowledged.length;
       } else if (body.id) {
+        const before = unacknowledged.length;
         unacknowledged = unacknowledged.filter(item => item.id !== body.id);
+        acked = before - unacknowledged.length;
       }
-      return {ok: true, acknowledged_count: 1, unacknowledged_count: unacknowledged.length};
+      return {ok: true, acknowledged_count: acked, unacknowledged_count: unacknowledged.length};
     }
     return data;
   });
@@ -138,15 +147,79 @@ test("renders catalog drift alerts safely against HTML injection and supports si
   assert.match(root.textContent, /Unacknowledged catalog drift 1/);
   assert.match(root.textContent, /gpt-6\.4-nova/);
 
-  // Bulk ack posts {all: true} and clears alert banner.
+  // Bulk ack posts explicit displayed {ids: [...]} and clears alert banner.
   await click("Acknowledge all");
   assert.deepEqual(calls.at(-3), [
     "/v1/models/drift/catalog/ack",
     "POST",
-    {all: true}
+    {ids: ["mcd-fedcba9876543210"]}
   ]);
   assert.match(root.textContent, /Unacknowledged catalog drift 0/);
   assert.doesNotMatch(root.textContent, /New model \/ catalog schema alerts/);
+});
+
+test("bulk acknowledge sends only displayed IDs and never silently acks newly-arrived alerts", async t => {
+  const data = view();
+  let unacknowledged = [
+    {
+      id: "mcd-1111111111111111",
+      provider: "claudeAgent",
+      model_id: "claude-opus-5-6",
+      option_signature: "1111111111111111",
+      kind: "new_model",
+      missing_efforts: ["ultracode"],
+      new_options: [],
+      detected_at: "2026-12-21T10:00:00Z",
+      acknowledged: false
+    }
+  ];
+  const {root, click, calls} = await open(t, (path, method, body) => {
+    if (path === "/v1/models/drift/catalog") {
+      return {
+        total_count: unacknowledged.length,
+        unacknowledged_count: unacknowledged.length,
+        unacknowledged: unacknowledged.slice(),
+        items: unacknowledged.slice()
+      };
+    }
+    if (path === "/v1/models/drift/catalog/ack" && method === "POST") {
+      assert.equal(body.all, undefined);
+      assert.ok(Array.isArray(body.ids));
+      const idSet = new Set(body.ids);
+      const before = unacknowledged.length;
+      unacknowledged = unacknowledged.filter(item => !idSet.has(item.id));
+      return {
+        ok: true,
+        acknowledged_count: before - unacknowledged.length,
+        unacknowledged_count: unacknowledged.length
+      };
+    }
+    return data;
+  });
+
+  // A brand-new alert arrives on the daemon after the panel rendered.
+  unacknowledged.push({
+    id: "mcd-2222222222222222",
+    provider: "codex",
+    model_id: "gpt-6.5-nova",
+    option_signature: "2222222222222222",
+    kind: "new_model",
+    missing_efforts: ["hyperthink"],
+    new_options: [],
+    detected_at: "2026-12-21T10:02:00Z",
+    acknowledged: false
+  });
+
+  await click("Acknowledge all");
+  assert.deepEqual(calls.at(-3), [
+    "/v1/models/drift/catalog/ack",
+    "POST",
+    {ids: ["mcd-1111111111111111"]}
+  ]);
+  // Newly-arrived alert must remain unacknowledged and surface immediately after refresh.
+  assert.match(root.textContent, /Unacknowledged catalog drift 1/);
+  assert.match(root.textContent, /gpt-6\.5-nova/);
+  assert.doesNotMatch(root.textContent, /claude-opus-5-6/);
 });
 
 test("reports errors and hides outcome submission when monitoring is off", async t => {

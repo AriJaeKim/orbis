@@ -195,13 +195,16 @@
           ));
         }
         if (unack.length) {
+          const visibleIds = unack.map(item => item.id).filter(Boolean);
           const header = el("div");
           header.append(
             el("strong", "New model / catalog schema alerts (" + unack.length + ") "),
             button("Acknowledge all", () => run(async () => {
-              await request(V1_ROUTES.postModelsDriftCatalogAck, "POST", {all: true});
+              const result = await request(V1_ROUTES.postModelsDriftCatalogAck, "POST", {ids: visibleIds});
               await refresh();
-              return "All catalog drift alerts acknowledged";
+              return result && result.unacknowledged_count > 0
+                ? "Displayed catalog drift alerts acknowledged (" + result.unacknowledged_count + " newer remaining)"
+                : "All catalog drift alerts acknowledged";
             }))
           );
           nodes.push(header, ...unack.map(catalogCard));
