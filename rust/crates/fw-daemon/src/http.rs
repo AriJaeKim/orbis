@@ -2464,6 +2464,7 @@ mod tests {
 
     include!("http/retrieval_tests.rs");
     include!("http/panel_tests.rs");
+    include!("http/preview_url_policy_tests.rs");
     include!("http/desktop_settings_tests.rs");
 
     #[test]

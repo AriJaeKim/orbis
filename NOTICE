@@ -48,8 +48,9 @@ two-stage context compression, fail-closed diagnostics redaction
 (hermes_cli/debug_redaction.py, agent/redact.py), labelled field-dump
 redaction (agent/redaction/field_dumps.py), exact-value streaming secret
 scrubbing (agent/redaction/exact_stream.py), URL sk- slug filtering
-(agent/redaction/url.py), and bounded hook output spilling
-(agent/hook_output_spill.py, utils/spill_safety.py) from Hermes Agent
+(agent/redaction/url.py), preview URL safety checks
+(tools/browser_url_policy.py, utils/url_safety.py), and bounded hook output
+spilling (agent/hook_output_spill.py, utils/spill_safety.py) from Hermes Agent
 under the MIT License below. The upstream LICENSE credits
 Copyright (c) 2025 Nous Research.
 Its PTY query responder (terminal_backends/pty_query_responder.py) inspired
