@@ -1,7 +1,8 @@
 //! The commands that GNU `parallel` builds from its template and its arguments.
 #![forbid(unsafe_code)]
 
-use super::wrappers::wrapper_tail;
+use super::command_context::short_value;
+use super::wrappers::{takes_next_word, wrapper_tail};
 use super::{redirects, wrapper_options::wrapper_options};
 use regex::Regex;
 
@@ -9,30 +10,40 @@ const MAX_BYTES: usize = 64 * 1024;
 /// Placeholders times argument bytes. Past this the command is only reported as unknown.
 const MAX_FALLBACK_WORK: usize = 1 << 20;
 
-/// The word that `-I`, `-i`, or `--replace` puts in place of `{}`. `values` names the
-/// options whose value is the next word.
-pub(super) fn replace_str<'a>(args: &'a [String], values: &[&str]) -> Option<&'a str> {
+/// The word that `-I`, `-i`, or `--replace` of `xargs` or `parallel` puts in place of `{}`. BSD
+/// `xargs` also has `-J`. The last option counts.
+pub(super) fn replace_str<'a>(exe: &str, args: &'a [String]) -> Option<&'a str> {
+    let (flags, values) = wrapper_options(exe);
+    let short = values.iter().filter_map(|v| v.strip_prefix('-'));
+    // `-i`, `-e`, and `-l` take a value only from the same word.
+    let takes_value: String = short.filter(|v| v.len() == 1).chain(["iel"]).collect();
+    let mut found = None;
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         if arg == "--" || !arg.starts_with('-') {
             break;
         }
-        if arg == "-I" {
-            return args.get(i + 1).map(String::as_str);
+        i += 1;
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, value) = long.split_once('=').unwrap_or((long, ""));
+            if "replace".starts_with(name) {
+                found = Some(value);
+            } else if !flags.contains(&arg.as_str()) && takes_next_word(exe, values, arg) {
+                i += 1;
+            }
+            continue;
         }
-        if let Some(val) = arg
-            .strip_prefix("-I")
-            .or_else(|| arg.strip_prefix("--replace="))
-            .filter(|v| !v.is_empty())
-        {
-            return Some(val);
+        match short_value(arg, &takes_value) {
+            Some(('I' | 'J', "")) => {
+                found = args.get(i).map(String::as_str);
+                i += 1;
+            }
+            Some(('I' | 'J' | 'i', value)) => found = Some(value),
+            Some(('e' | 'l', _)) | None => {}
+            Some((_, value)) => i += usize::from(value.is_empty()),
         }
-        if matches!(arg.as_str(), "-i" | "--replace") {
-            return Some("{}");
-        }
-        i += if values.contains(&arg.as_str()) { 2 } else { 1 };
     }
-    None
+    found.map(|value| if value.is_empty() { "{}" } else { value })
 }
 
 /// How many arguments one job takes: `-n`/`-N`, or all of them with `-X`/`-m`.
@@ -62,7 +73,7 @@ fn job_size(args: &[String]) -> usize {
 
 /// `{}`, `{2}`, `{-1}`, `{1/}` and the replacement string.
 fn placeholders(args: &[String]) -> Option<Regex> {
-    let token = replace_str(args, wrapper_options("parallel").1).filter(|t| !t.is_empty());
+    let token = replace_str("parallel", args);
     let token = token.map_or_else(String::new, |t| format!("|{}", regex::escape(t)));
     Regex::new(&format!(r"\{{(-?\d*)(//|/\.|[./])?\}}{token}")).ok()
 }

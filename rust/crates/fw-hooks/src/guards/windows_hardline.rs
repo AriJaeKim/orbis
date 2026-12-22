@@ -72,24 +72,30 @@ pub(super) fn is_ps_non_path_value_flag(arg: &str) -> bool {
         return false;
     }
     let key = stripped.to_ascii_lowercase();
-    matches!(key.as_str(), "ea" | "wa" | "ia" | "ov" | "ev" | "pv")
-        || (key.len() >= 3
-            && [
-                "exclude",
-                "include",
-                "filter",
-                "stream",
-                "stackname",
-                "credential",
-                "erroraction",
-                "warningaction",
-                "informationaction",
-                "outvariable",
-                "errorvariable",
-                "pipelinevariable",
-            ]
-            .iter()
-            .any(|name| name.starts_with(&key)))
+    matches!(
+        key.as_str(),
+        "ea" | "wa" | "ia" | "ov" | "ev" | "pv" | "ob" | "wv" | "iv"
+    ) || (key.len() >= 3
+        && [
+            "exclude",
+            "include",
+            "filter",
+            "stream",
+            "stackname",
+            "credential",
+            "erroraction",
+            "warningaction",
+            "informationaction",
+            "outvariable",
+            "outbuffer",
+            "errorvariable",
+            "warningvariable",
+            "informationvariable",
+            "progressaction",
+            "pipelinevariable",
+        ]
+        .iter()
+        .any(|name| name.starts_with(&key)))
 }
 
 fn is_cmd_slash_switch(arg: &str) -> bool {
@@ -151,6 +157,13 @@ pub(super) fn ps_target_operands(args: &[String]) -> Vec<&str> {
         .collect()
 }
 
+/// Whether a word is an array of paths, as in `'-a',b`. No parameter has a comma in its name.
+pub(super) fn is_ps_array(word: &str) -> bool {
+    word.split(':')
+        .next()
+        .is_some_and(|name| name.contains(','))
+}
+
 pub(super) fn ps_array_items(word: &str) -> impl Iterator<Item = &str> {
     word.split(',')
         .map(|item| item.trim().trim_matches(['\'', '"']))
@@ -166,6 +179,11 @@ fn ps_raw_operands(args: &[String]) -> Vec<&str> {
             if is_ps_path_param(&key) && !val.is_empty() {
                 out.push(val);
             }
+            i += 1;
+            continue;
+        }
+        if is_ps_array(arg) {
+            out.push(arg);
             i += 1;
             continue;
         }
@@ -608,7 +626,10 @@ pub(super) fn cmd_literal_paths(text: &str) -> Option<String> {
     static ROOT: OnceLock<Regex> = OnceLock::new();
     match ROOT
         .get_or_init(|| {
-            Regex::new(r#"([A-Za-z]:(?:[^\s"'&|<>;()]*[^\s"'&|<>;()\\])?)\\(["&|<>;)])"#).unwrap()
+            Regex::new(
+                r#"((?:[A-Za-z]:|%[A-Za-z0-9_()]+%)(?:[^\s"'&|<>;()]*[^\s"'&|<>;()\\])?)\\(["&|<>;)])"#,
+            )
+            .unwrap()
         })
         .replace_all(text, "$1/$2")
     {

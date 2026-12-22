@@ -191,13 +191,25 @@ fn fill(format: &str, operands: &[String]) -> Option<String> {
     }
 }
 
+/// Whether the text after `-v` is empty, a variable name, or an element of an array.
+fn is_variable(text: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let (name, element) = text.split_once('[').unwrap_or((text, "]"));
+    text.is_empty()
+        || (name.starts_with(|c: char| word(c) && !c.is_ascii_digit())
+            && name.chars().all(word)
+            && element
+                .strip_suffix(']')
+                .is_some_and(|key| key.chars().all(|c| word(c) || "$@*{}-".contains(c))))
+}
+
 /// The text that `printf` writes. Without a known format, every argument is read as a command and
 /// as a part of one.
 pub(super) fn output(args: &[String]) -> String {
     let args = match args {
         [first, rest @ ..] if first == "--" => rest,
-        // `-v NAME` assigns the text to a variable.
-        [first, ..] if first.starts_with("-v") => return String::new(),
+        // `-v NAME` assigns the text to a variable. A program with this name has no such option.
+        [first, ..] if first.strip_prefix("-v").is_some_and(is_variable) => return String::new(),
         _ => args,
     };
     let Some((format, operands)) = args.split_first() else {
@@ -232,6 +244,8 @@ mod tests {
             (&["-v", "name", "--", "x"], ""),
             (&["--", "-v\\n%s", "x"], "-v\nx"),
             (&["--", "-v", "x"], "-v"),
+            (&["-v\\nrm -rf /"], "-v\nrm -rf /"),
+            (&["-vname[1]", "x"], ""),
             (&["--"], ""),
             (&["%s"], ""),
             (&[], ""),

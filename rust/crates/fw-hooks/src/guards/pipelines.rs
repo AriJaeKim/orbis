@@ -3,16 +3,18 @@
 #![forbid(unsafe_code)]
 
 use super::{
+    brace_expand,
     command_policy::process_name,
     fetch_exec, hardline, printf, ps_text,
     redirects::{self, plain},
+    self_repo,
     shell::{self, Finding},
     windows_hardline::{self as win, normalize_exe},
 };
 use std::rc::Rc;
 
-/// Words with braces that can come before the name of a producer.
-const MAX_BRACED_PREFIX: usize = 4;
+/// Words with braces that are read as the end of what the shell expands for a producer.
+const MAX_BRACED_PREFIX: usize = 32;
 /// The size at which no more readings of a producer, or input lines of `xargs`, are added.
 const MAX_PIPED_TEXT: usize = 1 << 18;
 
@@ -74,26 +76,38 @@ fn stage_output(stage: &str, words: &[String], ps: bool) -> Option<String> {
 
 /// The texts that a stage can write when some of its braces were quoted. The program, its options,
 /// and a format can have braces of their own, as in `{echo,} {-n,} '{a,b}'`, so the words up to
-/// each of the first ones are expanded.
-fn quoted_output(stage: &str, written: &[String], ps: bool) -> Option<String> {
+/// each of the first ones are expanded, and those before the last one, which can be the script.
+/// `exhausted` is set when the stage can write a text that is not in the result.
+fn quoted_output(
+    stage: &str,
+    written: &[String],
+    ps: bool,
+    exhausted: &mut bool,
+) -> Option<String> {
     let braced = written.iter().enumerate().filter(|(_, w)| w.contains('{'));
-    let expanded = braced.take(MAX_BRACED_PREFIX).filter_map(|(at, _)| {
-        let prefix = super::command_context::readings(written[..=at].to_vec(), &mut false);
-        let mut words = prefix.into_iter().next()?;
-        words.extend_from_slice(&written[at + 1..]);
-        stage_output(stage, &words, ps)
-    });
-    let mut texts: Vec<String> = Vec::new();
-    let mut size = 0;
-    for text in stage_output(stage, written, ps).into_iter().chain(expanded) {
+    let braced: Vec<usize> = braced.map(|(at, _)| at).collect();
+    let (first, more) = braced.split_at(braced.len().min(MAX_BRACED_PREFIX));
+    let before_last = more.len().checked_sub(2).map(|at| more[at]);
+    let mut skipped = more.len() > 1 + usize::from(before_last.is_some());
+    let mut texts: Vec<String> = stage_output(stage, written, ps).into_iter().collect();
+    let mut size = texts.iter().map(String::len).sum::<usize>();
+    for &at in first.iter().chain(&before_last) {
         if size > MAX_PIPED_TEXT {
+            skipped = true;
             break;
         }
+        let Ok(mut words) = brace_expand::expand(&written[..=at]) else {
+            skipped = true;
+            break;
+        };
+        words.extend_from_slice(&written[at + 1..]);
+        let text = stage_output(stage, &words, ps).unwrap_or_default();
         if !text.is_empty() && !texts.contains(&text) {
             size += text.len();
             texts.push(text);
         }
     }
+    *exhausted |= skipped && !texts.is_empty();
     (!texts.is_empty()).then(|| texts.join("\n"))
 }
 
@@ -137,6 +151,8 @@ struct ObjectPipe {
     recursive: bool,
     /// The objects include a protected root or everything directly under one.
     protected: bool,
+    /// The paths include the files of the grants folder.
+    grants: bool,
     shadow: bool,
     daemon: bool,
     decoder: bool,
@@ -175,9 +191,8 @@ fn xargs_commands(xargs_args: &[String], input: &str) -> Vec<String> {
         return Vec::new();
     };
     let shell = fetch_exec::is_shell_sink(&normalize_exe(program));
-    let values = super::wrapper_options::wrapper_options("xargs").1;
     let mut out: Vec<String> = shell.then(|| input.to_owned()).into_iter().collect();
-    if let Some(repl) = super::parallel::replace_str(xargs_args, values) {
+    if let Some(repl) = super::parallel::replace_str("xargs", xargs_args) {
         out.extend(replaced_words(tail, repl, input));
     }
     if !shell {
@@ -221,8 +236,7 @@ fn expand_xargs_command(tail: &[String], xargs_args: &[String], body: &str) -> O
     if val.is_empty() {
         return None;
     }
-    let values = super::wrapper_options::wrapper_options("xargs").1;
-    if let Some(repl) = super::parallel::replace_str(xargs_args, values) {
+    if let Some(repl) = super::parallel::replace_str("xargs", xargs_args) {
         // Each line is one value. The whole input comes first, in case there are too many.
         let mut out = String::new();
         for value in std::iter::once(val).chain(val.lines().filter(|_| val.contains('\n'))) {
@@ -298,7 +312,9 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
     if !text.contains('|') && !text.contains("<(") {
         return None;
     }
+    let mut ran = false;
     let mut run = |body: Rc<str>| {
+        ran = true;
         if !bodies.last().is_some_and(|last| Rc::ptr_eq(last, &body)) {
             bodies.push(body);
         }
@@ -314,6 +330,8 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
     let mut process_sink = None::<i64>;
     // Two command stages with no separator between them are joined by a pipe.
     let mut joined = false;
+    // Whether a producer can write more than was read.
+    let mut partial = false;
     for stage in fetch_exec::split_pipe_stages(text, ps) {
         let piped = joined;
         joined = match stage {
@@ -409,7 +427,18 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
                 }
             }
             // `xargs` turns piped literal input into command arguments or shell code.
-            if let Some(at) = words.iter().position(|w| normalize_exe(w) == "xargs") {
+            let xargs = words.iter().position(|w| normalize_exe(w) == "xargs");
+            if objects.grants {
+                let command = match xargs {
+                    Some(at) => super::wrappers::wrapper_tail("xargs", plain(&words[at + 1..])),
+                    None if exe == "parallel" => super::wrappers::wrapper_tail(&exe, plain(args)),
+                    None => &[],
+                };
+                if self_repo::removes_files(command) {
+                    return Some(Finding::SelfRepo);
+                }
+            }
+            if let Some(at) = xargs {
                 if let Some(body) = data.take() {
                     for command in xargs_commands(plain(&words[at + 1..]), &body) {
                         run(command.into());
@@ -429,7 +458,7 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
             let expanded = readings.first().unwrap_or(&words);
             let mut produced = stage_output(stage, expanded, ps);
             if let Some(written) = written {
-                let literal = quoted_output(stage, &written, ps);
+                let literal = quoted_output(stage, &written, ps, &mut partial);
                 produced = match (literal, produced) {
                     (Some(a), Some(b)) if a != b => Some(format!("{a}\n{b}")),
                     (a, b) => a.or(b),
@@ -460,6 +489,7 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
             objects.protected |= produces_protected_root(&exe, p, operands, at_root);
             objects.recursive |= matches!(exe.as_str(), "get-childitem" | "gci" | "ls" | "dir")
                 && args.iter().any(|a| win::is_ps_recurse_flag(a));
+            objects.grants |= exe == "find" && self_repo::finds_grants(operands, dirs.dir());
             objects.shadow |= exe == "get-ciminstance"
                 && args
                     .iter()
@@ -500,6 +530,9 @@ fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Fin
                 process_sink = None;
             }
         }
+    }
+    if partial && ran {
+        review.get_or_insert(Finding::ParserBudgetExceeded);
     }
     review
 }
