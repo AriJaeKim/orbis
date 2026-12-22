@@ -11,7 +11,10 @@ use super::fetch_download::{
     basename_clean, executed_files, extract_fetched_var_assignments, record_downloads,
     record_piped_writes, remote_installer,
 };
-use super::fetch_subst;
+use super::{
+    fetch_subst,
+    redirects::{self, plain},
+};
 use regex::Regex;
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -109,6 +112,10 @@ pub(super) fn interpreter_flag(exe: &str, tok: &str) -> InterpreterFlag {
 }
 
 fn interpreter_runs_stdin(exe: &str, args: &[&str]) -> bool {
+    if redirects::replaces_stdin(args) {
+        return false;
+    }
+    let args = plain(args);
     let mut i = 0;
     while i < args.len() {
         let tok = args[i].trim_end_matches([')', '}', ';']);
@@ -116,24 +123,7 @@ fn interpreter_runs_stdin(exe: &str, args: &[&str]) -> bool {
             i += 1;
             continue;
         }
-        // Output redirects leave stdin intact.
-        if tok.starts_with('>')
-            || tok.starts_with("2>")
-            || tok.starts_with("1>")
-            || tok.starts_with("&>")
-        {
-            i += if matches!(tok, ">" | ">>" | "2>" | "1>" | "&>" | "&>>") {
-                2
-            } else {
-                1
-            };
-            continue;
-        }
-        // Input redirect replaces stdin.
-        if tok.starts_with('<') || tok.starts_with("0<") {
-            return false;
-        }
-        if matches!(tok, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") {
+        if tok == "-" || redirects::is_stdin_path(tok) {
             return true;
         }
         if tok.starts_with('-') {
@@ -152,7 +142,13 @@ fn interpreter_runs_stdin(exe: &str, args: &[&str]) -> bool {
 
 /// Split a segment on single pipe operators (`|`, `|&`) and output process substitution (`>(`)
 /// while emitting group markers `(`, `)` and command-boundary separators `;`, `||`.
-pub(super) fn split_pipe_stages(text: &str) -> Vec<&str> {
+pub(super) fn split_pipe_stages(text: &str, ps: bool) -> Vec<&str> {
+    let escape = if ps { b'`' } else { b'\\' };
+    // PowerShell also continues a pipeline when the next line starts with the pipe.
+    let continues = |after: usize| {
+        let rest = text[after..].trim_start();
+        ps && rest.starts_with('|') && !rest.starts_with("||")
+    };
     let bytes = text.as_bytes();
     let mut stages = Vec::new();
     let mut start = 0;
@@ -161,8 +157,8 @@ pub(super) fn split_pipe_stages(text: &str) -> Vec<&str> {
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if quote != Some(b'\'') && b == b'\\' && i + 1 < bytes.len() {
-            i += 2;
+        if quote != Some(b'\'') && b == escape && i + 1 < bytes.len() {
+            i += 1 + text[i + 1..].chars().next().map_or(0, char::len_utf8);
             continue;
         }
         if let Some(q) = quote {
@@ -178,9 +174,13 @@ pub(super) fn split_pipe_stages(text: &str) -> Vec<&str> {
             continue;
         }
         if b == b'#' && super::ansi_c::is_shell_comment_start(text, i) {
+            let ends_command = !text[start..i].trim().is_empty();
             stages.push(&text[start..i]);
             i += text[i..].find('\n').unwrap_or(bytes.len() - i);
             start = i;
+            if ends_command && !continues(i) {
+                stages.push(";");
+            }
             continue;
         }
         if b == b'(' || (b == b'{' && bytes.get(i + 1).is_some_and(u8::is_ascii_whitespace)) {
@@ -235,6 +235,10 @@ pub(super) fn split_pipe_stages(text: &str) -> Vec<&str> {
             start = i;
             continue;
         }
+        if b == b'\n' && !text[start..i].trim().is_empty() && continues(i) {
+            i += 1;
+            continue;
+        }
         if b == b'\n' && text[start..i].trim().is_empty() {
             i += 1;
             start = i;
@@ -245,7 +249,9 @@ pub(super) fn split_pipe_stages(text: &str) -> Vec<&str> {
             start = i;
             continue;
         }
-        if matches!(b, b';' | b'\n') || (b == b'&' && (i == 0 || bytes[i - 1] != b'>')) {
+        if matches!(b, b';' | b'\n')
+            || (b == b'&' && !super::heredoc::is_fd_redirect_ampersand(bytes, i))
+        {
             stages.push(&text[start..i]);
             stages.push(";");
             i += if b == b'&' && bytes.get(i + 1) == Some(&b'&') {
@@ -265,10 +271,7 @@ pub(super) fn split_pipe_stages(text: &str) -> Vec<&str> {
 }
 
 pub(super) fn runs_stdin(exe: &str, args: &[&str]) -> bool {
-    (matches!(exe, "." | "source")
-        && args
-            .iter()
-            .any(|a| matches!(*a, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")))
+    (matches!(exe, "." | "source") && args.iter().any(|a| redirects::is_stdin_path(a)))
         || matches!(exe, "at" | "crontab" | "cmd" | "eval")
         || (exe == "deno" && args.starts_with(&["run", "-"]))
         || (matches!(exe, "pwsh" | "powershell")
@@ -286,16 +289,20 @@ pub(super) fn executes_stdin(exe: &str, args: &[String], depth: usize) -> bool {
     if runs_stdin(exe, &words) {
         return true;
     }
+    if exe == "parallel" {
+        // With no template, each input line is a command.
+        return super::wrappers::parallel_input(args, "").is_some_and(|body| body.is_empty());
+    }
     let body = match exe {
-        "env" => super::hardline::extract_env_split_payload(args),
-        _ if is_shell_sink(exe) => super::protected_branches::shell_command(exe, args).ok(),
+        "env" => super::wrappers::extract_env_split_payload(args),
+        _ if is_shell_sink(exe) => super::wrappers::shell_command(exe, args).ok(),
         _ => None,
     };
     depth < 4
         && body.is_some_and(|body| {
             super::shell::split_lenient(&body, false).is_ok_and(|commands| {
                 commands.iter().any(|words| {
-                    super::hardline::peel_wrappers(words).is_some_and(|(program, args)| {
+                    super::wrappers::peel_wrappers(words).is_some_and(|(program, args)| {
                         let exe = super::windows_hardline::normalize_exe(program);
                         exe != "eval" && executes_stdin(&exe, args, depth + 1)
                     })
@@ -450,7 +457,7 @@ fn interpreter_runs_fetched_var(
     if fetched_vars.is_empty() {
         return false;
     }
-    let mut it = args.iter();
+    let mut it = plain(args).iter();
     while let Some(arg) = it.next() {
         if let Some(rest) = arg.strip_prefix("--eval=") {
             return references_fetched_var(rest, fetched_vars);
@@ -470,17 +477,9 @@ fn interpreter_runs_fetched_var(
             }
             continue;
         }
-        if matches!(arg.as_str(), "<<<" | "0<<<") {
-            return it
-                .next()
-                .is_some_and(|v| references_fetched_var(v, fetched_vars));
-        }
-        if let Some(rest) = arg.strip_prefix("<<<").or_else(|| arg.strip_prefix("0<<<")) {
-            return references_fetched_var(rest, fetched_vars);
-        }
-        break;
+        return false;
     }
-    false
+    redirects::here_string(args).is_some_and(|v| references_fetched_var(v, fetched_vars))
 }
 
 /// Track only command-position fetches and only after their stage has
@@ -505,7 +504,7 @@ fn has_fetch_chain_inner(
     let mut data_pipe = false;
     let mut loop_input = false;
     let mut pending_var: Option<(String, i32)> = None;
-    for stage in split_pipe_stages(text) {
+    for stage in split_pipe_stages(text, false) {
         if stage == "(" {
             pipe_stack.push((data_pipe, false));
             continue;
@@ -556,11 +555,12 @@ fn has_fetch_chain_inner(
                 }
             }
             pipe_stack.extend(std::iter::repeat_n((data_pipe, false), opened));
-            let Some((program, args)) = super::hardline::peel_wrappers(tokens) else {
+            let Some((program, args)) = super::wrappers::peel_wrappers(tokens) else {
                 continue;
             };
             let exe = super::windows_hardline::normalize_exe(program);
             let rest: Vec<_> = args.iter().map(String::as_str).collect();
+            let operands = plain(args);
             if remote_installer(&exe, args) {
                 return true;
             }
@@ -593,7 +593,7 @@ fn has_fetch_chain_inner(
             if program == "$"
                 && cmds
                     .get(cmd_idx + 1)
-                    .and_then(|w| super::hardline::peel_wrappers(w))
+                    .and_then(|w| super::wrappers::peel_wrappers(w))
                     .is_some_and(|(p, _)| {
                         FETCH_COMMANDS.contains(&super::windows_hardline::normalize_exe(p).as_str())
                     })
@@ -627,16 +627,16 @@ fn has_fetch_chain_inner(
                 return true;
             }
             if matches!(exe.as_str(), "mv" | "cp")
-                && args.len() > 1
-                && args[..args.len() - 1]
+                && operands.len() > 1
+                && operands[..operands.len() - 1]
                     .iter()
                     .any(|a| is_downloaded(targets, a))
             {
-                targets.insert(basename_clean(args.last().unwrap()));
+                targets.insert(basename_clean(operands.last().unwrap()));
                 continue;
             }
             if matches!(exe.as_str(), "start-process" | "saps" | "start")
-                && args
+                && operands
                     .iter()
                     .find(|a| !a.starts_with('-'))
                     .is_some_and(|a| is_downloaded(targets, a))
@@ -645,7 +645,7 @@ fn has_fetch_chain_inner(
             }
             if matches!(exe.as_str(), "pwsh" | "powershell") {
                 if let Ok(super::windows_hardline::PsInvocation::File(inline, files)) =
-                    super::windows_hardline::ps_invocation(args)
+                    super::windows_hardline::ps_invocation(operands)
                 {
                     if inline
                         .or_else(|| files.first().map(String::as_str))
@@ -657,7 +657,7 @@ fn has_fetch_chain_inner(
                 }
             }
             if is_shell_sink(&exe) {
-                if let Ok(body) = super::protected_branches::shell_command(&exe, args) {
+                if let Ok(body) = super::wrappers::shell_command(&exe, args) {
                     if !body.is_empty()
                         && (body
                             .split_whitespace()
@@ -676,7 +676,11 @@ fn has_fetch_chain_inner(
                 return true;
             }
             if matches!(exe.as_str(), "cat" | "get-content" | "gc") {
-                data_pipe |= rest.iter().any(|word| is_downloaded(targets, word));
+                data_pipe |= operands
+                    .iter()
+                    .map(String::as_str)
+                    .chain(redirects::stdin_file(args))
+                    .any(|word| is_downloaded(targets, word));
                 if data_pipe {
                     if let Some(frame) = pipe_stack.last_mut() {
                         frame.1 = true;

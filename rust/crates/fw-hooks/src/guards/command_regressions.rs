@@ -190,8 +190,8 @@ fn windows_calls() {
             "& $env:ComSpec /c diskpart",
             "Start-Process diskpart",
             "saps diskpart",
-            r"Start-Process cmd -ArgumentList '/c rd /s /q C:\data'",
-            r#"forfiles /c "cmd /c rd /s /q C:\data""#,
+            r"Start-Process cmd -ArgumentList '/c rd /s /q C:\Windows'",
+            r#"forfiles /c "cmd /c rd /s /q C:\Users""#,
             "echo diskpart | cmd",
             "& ('disk'+'part')",
             "& ([scriptblock]::Create('Clear-Disk 0'))",
@@ -204,8 +204,8 @@ fn windows_calls() {
             r"[IO.Directory]::Delete('C:\data',$true)",
             "reagentc /disable",
             "wevtutil cl System",
-            r"cmd /c rd /s/q C:\data",
-            r#"cmd /c "rd/s/q C:\x""#,
+            r"cmd /c rd /s/q C:\ProgramData",
+            r#"cmd /c "rd/s/q C:\""#,
             "iex 'Clear-Disk 0'",
         ],
         true,
@@ -339,11 +339,11 @@ fn policy_and_safe_inputs() {
 fn credentials_and_request_fields() {
     let mut policy = super::command_policy::Policy::default();
     assert_eq!(
-        policy.inspect("cat", "cat", &["~/.claude/.credentials.json".into()], false),
+        policy.inspect("cat", "cat", &["~/.claude/.credentials.json".into()], false, false),
         Some(Finding::SensitiveRead)
     );
     assert_eq!(
-        policy.inspect("curl", "curl", &[], false),
+        policy.inspect("curl", "curl", &[], false, false),
         Some(Finding::SensitiveTransfer)
     );
     let cfg = config(

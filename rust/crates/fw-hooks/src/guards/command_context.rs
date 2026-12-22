@@ -306,7 +306,6 @@ pub(super) fn destructive(exe: &str, args: &[String]) -> bool {
 pub(super) use super::brace_expand::expand;
 
 pub(super) fn windows_variant(raw: &str) -> String {
-    static COMMENT: OnceLock<Regex> = OnceLock::new();
     static CALL_LIT: OnceLock<Regex> = OnceLock::new();
     let folded: String = raw
         .replace("`\r\n", "")
@@ -320,9 +319,7 @@ pub(super) fn windows_variant(raw: &str) -> String {
             _ => c,
         })
         .collect();
-    let cleaned = COMMENT
-        .get_or_init(|| Regex::new(r"(?s)<#.*?#>").unwrap())
-        .replace_all(&folded, " ")
+    let cleaned = super::ps_text::strip_block_comments(&folded)
         .replace("`", "")
         .replace('^', "")
         .replace("'+'", "")
@@ -392,9 +389,9 @@ pub(super) fn embedded(exe: &str, args: &[String]) -> Result<Vec<String>, ()> {
                     .take_while(|t| !matches!(t.as_str(), ";" | "+" | "\\"))
                     .cloned()
                     .collect();
-                if let Some((prog, rest)) = super::hardline::peel_wrappers(&slice) {
+                if let Some((prog, rest)) = super::wrappers::peel_wrappers(&slice) {
                     let inner_exe = windows_hardline::normalize_exe(prog);
-                    if let Ok(cmd) = super::protected_branches::shell_command(&inner_exe, rest) {
+                    if let Ok(cmd) = super::wrappers::shell_command(&inner_exe, rest) {
                         if !cmd.is_empty() {
                             out.push(cmd);
                             continue;

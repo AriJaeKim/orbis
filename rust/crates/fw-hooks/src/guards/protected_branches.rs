@@ -1,535 +1,86 @@
 //! Inspect literal command text without opening a repository or executing a shell.
 #![forbid(unsafe_code)]
-use super::{deobfuscate, envelope, unicode, Checked, Failure::Invalid, ALLOW, BRANCHES};
+use super::{
+    deobfuscate, envelope, git_branches, ps_text,
+    redirects::{self, plain},
+    shell::Finding,
+    unicode,
+    wrappers::{is_command_carrier, shell_command, wrapper_args},
+    Checked, Failure,
+    Failure::Invalid,
+    ALLOW, BRANCHES,
+};
 use serde_json::Value;
 
 struct Guard<'a> {
     opts: &'a Value,
     current: String,
     unqualified: bool,
+    /// The command redefines names, so nested heredoc bodies stay visible.
+    shadowed: bool,
 }
 
-pub(super) fn is_lookup_only(launcher: &str, opt: &str) -> bool {
-    match launcher {
-        "command" => {
-            opt.starts_with('-') && !opt.starts_with("--") && opt[1..].contains(['v', 'V'])
-        }
-        "sudo" => {
-            matches!(opt, "--list" | "--validate" | "--remove-timestamp")
-                || opt.strip_prefix('-').is_some_and(|flags| {
-                    flags
-                        .chars()
-                        .take_while(|c| "nEHSklvK".contains(*c))
-                        .any(|c| matches!(c, 'l' | 'v' | 'K'))
-                })
-        }
-        _ => false,
-    }
+/// Weaker results are kept until every statement was read, so that a deny outranks them.
+#[derive(Default)]
+struct Pending {
+    ask: Option<&'static str>,
+    invalid: bool,
 }
 
-type Options = (&'static [&'static str], &'static [&'static str]);
-
-/// Shared flag and value-taking option tables for guards and pipeline stages.
-pub(super) fn wrapper_options(exe: &str) -> Options {
-    match exe {
-        "env" => (
-            &[
-                "-i",
-                "-v",
-                "-0",
-                "--ignore-environment",
-                "--debug",
-                "--null",
-            ],
-            &["-u", "-C", "-a", "--unset", "--chdir", "--argv0"],
-        ),
-        "time" => (&["-p"], &["-f", "-o", "--format", "--output"]),
-        "sudo" => (
-            &[
-                "-A",
-                "-b",
-                "-B",
-                "-E",
-                "-H",
-                "-i",
-                "-k",
-                "-n",
-                "-N",
-                "-P",
-                "-s",
-                "-S",
-                "--askpass",
-                "--background",
-                "--login",
-                "--non-interactive",
-                "--preserve-env",
-                "--preserve-groups",
-                "--reset-timestamp",
-                "--set-home",
-                "--shell",
-                "--stdin",
-            ],
-            &[
-                "-u",
-                "-g",
-                "-p",
-                "-U",
-                "-C",
-                "-D",
-                "-h",
-                "-R",
-                "-r",
-                "-t",
-                "-T",
-                "--prompt",
-                "--user",
-                "--group",
-                "--other-user",
-                "--close-from",
-                "--chdir",
-                "--host",
-                "--role",
-                "--type",
-                "--command-timeout",
-                "--chroot",
-            ],
-        ),
-        "doas" => (&["-n", "-s", "-L"], &["-u", "-C"]),
-        "ionice" => (
-            &["-t"],
-            &["-c", "-n", "-p", "-P", "-u", "--class", "--classdata"],
-        ),
-        "stdbuf" => (&[], &["-i", "-o", "-e", "--input", "--output", "--error"]),
-        "flock" => (
-            &[
-                "-n",
-                "-s",
-                "-x",
-                "-e",
-                "-u",
-                "-o",
-                "-F",
-                "--nb",
-                "--nonblock",
-                "--shared",
-                "--exclusive",
-                "--unlock",
-                "--close",
-                "--no-fork",
-                "--verbose",
-            ],
-            &["-w", "-E", "--wait", "--timeout", "--conflict-exit-code"],
-        ),
-        "prlimit" => (&["--verbose"], &["-p", "--pid"]),
-        "command" => (&["-p"], &[]),
-        "nsenter" => (&["-m", "-u", "-i", "-n", "-p", "-a"], &["-t", "--target"]),
-        "runuser" => (
-            &[
-                "-l",
-                "-m",
-                "-p",
-                "-P",
-                "--login",
-                "--preserve-environment",
-                "--pty",
-            ],
-            &[
-                "-u",
-                "-g",
-                "-G",
-                "-s",
-                "--user",
-                "--group",
-                "--supp-group",
-                "--shell",
-            ],
-        ),
-        "pkexec" => (&["--disable-internal-agent"], &["--user"]),
-        "screen" => (&["-d", "-m"], &["-S"]),
-        "strace" => (&["-f", "-q"], &["-o", "-e"]),
-        "taskset" => (
-            &["-a", "-c", "-p", "--all-tasks", "--cpu-list", "--pid"],
-            &[],
-        ),
-        "chrt" => (
-            &[
-                "-a",
-                "-b",
-                "-d",
-                "-f",
-                "-i",
-                "-o",
-                "-r",
-                "-R",
-                "-v",
-                "--all-tasks",
-                "--batch",
-                "--deadline",
-                "--fifo",
-                "--idle",
-                "--other",
-                "--rr",
-                "--reset-on-fork",
-                "--verbose",
-            ],
-            &[
-                "-T",
-                "-D",
-                "-P",
-                "--sched-runtime",
-                "--sched-deadline",
-                "--sched-period",
-            ],
-        ),
-        "unshare" => (&["-m", "-n", "-p", "-f", "-r"], &[]),
-        "systemd-run" => (&["--user", "--scope", "--wait"], &["--unit"]),
-        "exec" => (&["-c", "-l"], &["-a"]),
-        "nice" => (&[], &["-n", "--adjustment"]),
-        "timeout" => (
-            &["-v", "--foreground", "--preserve-status", "--verbose"],
-            &["-s", "--signal", "-k", "--kill-after"],
-        ),
-        "xargs" => (
-            &[
-                "-0",
-                "-r",
-                "-t",
-                "-i",
-                "-p",
-                "-x",
-                "--null",
-                "--no-run-if-empty",
-                "--replace",
-                "--interactive",
-                "--exit",
-            ],
-            &[
-                "-n",
-                "-P",
-                "-I",
-                "-d",
-                "-L",
-                "-E",
-                "-s",
-                "-a",
-                "--max-args",
-                "--max-procs",
-                "--delimiter",
-                "--max-lines",
-                "--eof",
-                "--max-chars",
-                "--arg-file",
-                "--replace",
-            ],
-        ),
-        "wsl" | "wsl.exe" => (
-            &["-e", "--exec"],
-            &[
-                "-d",
-                "--distribution",
-                "-u",
-                "--user",
-                "--cd",
-                "--shell-type",
-            ],
-        ),
-        _ => (&[], &[]),
-    }
-}
-
-/// Whether a wrapper passes a command string to a shell instead of an argument vector.
-pub(super) fn is_command_carrier(exe: &str, args: &[String]) -> bool {
-    match exe {
-        "env" => super::hardline::extract_env_split_payload(args).is_some(),
-        "runuser" => command_option(exe, args).is_some(),
-        "flock" => flock_command(args).is_some(),
-        "start" => super::command_context::is_start_process_alias(args),
-        _ => false,
-    }
-}
-
-/// `flock [options] FILE -c COMMAND`: the option follows the lock file.
-fn flock_command(args: &[String]) -> Option<String> {
-    let rest = wrapper_args("flock", args).unwrap_or_else(|_| fallback_wrapper_tail("flock", args));
-    let (first, tail) = rest.split_first()?;
-    if first == "--command" {
-        return tail.first().cloned();
-    }
-    if let Some(value) = first.strip_prefix("--command=") {
-        return Some(value.to_owned());
-    }
-    match first.strip_prefix("-c")? {
-        "" => tail.first().cloned(),
-        attached => Some(attached.to_owned()),
-    }
-}
-
-/// The `-c`/`--command` value of `su`, `runuser`, and `script`, including attached and
-/// bundled forms (`-lc'cmd'`).
-fn command_option(exe: &str, args: &[String]) -> Option<String> {
-    let takes_value = match exe {
-        "script" => "cEIOBTmo",
-        "forfiles" => "c",
-        _ => "cugGsw",
-    };
-    let mut vector_form = false;
-    let mut i = 0;
-    while let Some(arg) = args.get(i) {
-        i += 1;
-        if arg == "--" && vector_form {
-            // `runuser -u USER -- PROGRAM` runs its operands directly.
-            return None;
-        }
-        if let Some(value) = arg
-            .strip_prefix("--command=")
-            .or_else(|| arg.strip_prefix("--session-command="))
-        {
-            return Some(value.to_owned());
-        }
-        if matches!(arg.as_str(), "--command" | "--session-command")
-            || arg.eq_ignore_ascii_case("/c")
-        {
-            return args.get(i).cloned();
-        }
-        vector_form |= exe == "runuser" && (arg == "--user" || arg.starts_with("--user="));
-        if let Some((opt, attached)) = super::command_context::short_value(arg, takes_value) {
-            vector_form |= exe == "runuser" && opt == 'u';
-            let value = if attached.is_empty() {
-                i += 1;
-                args.get(i - 1).cloned()
-            } else {
-                Some(attached.to_owned())
-            };
-            if opt == 'c' {
-                return value;
+impl Pending {
+    /// Returns a rule that decides the command now.
+    fn add(&mut self, result: Checked<Option<&'static str>>) -> Checked<Option<&'static str>> {
+        match result {
+            Ok(Some(rule)) if git_branches::is_ask_rule(rule) => {
+                self.ask.get_or_insert(rule);
+                Ok(None)
             }
-        }
-    }
-    None
-}
-
-pub(super) fn wrapper_args<'a>(exe: &str, mut args: &'a [String]) -> Checked<&'a [String]> {
-    let (flags, values) = wrapper_options(exe);
-    while let Some((arg, tail)) = args.split_first() {
-        if arg == "--" {
-            args = tail;
-            break;
-        }
-        if is_lookup_only(exe, arg) {
-            return Ok(&[]);
-        }
-        if flags.contains(&arg.as_str())
-            || (exe == "sudo" && arg.starts_with("--preserve-env="))
-            || (exe == "env" && !arg.starts_with('-') && arg.contains('='))
-        {
-            args = tail;
-        } else if values.contains(&arg.as_str()) {
-            args = tail.get(1..).ok_or(Invalid)?;
-        } else if (exe == "prlimit" && arg.starts_with("--") && arg.contains('='))
-            || values.iter().any(|v| {
-                arg.strip_prefix(v).is_some_and(|suffix| {
-                    !suffix.is_empty() && (v.len() == 2 || suffix.starts_with('='))
-                })
-            })
-        {
-            args = tail;
-        } else if arg.starts_with('-') && !arg.starts_with("--") && arg.is_ascii() {
-            args = tail;
-            for (j, _) in arg[1..].char_indices() {
-                let key = &arg[j + 1..j + 2];
-                if values.iter().any(|v| v.len() == 2 && v.ends_with(key)) {
-                    if j + 2 == arg.len() {
-                        args = tail.get(1..).ok_or(Invalid)?;
-                    }
-                    break;
-                }
-                if !flags.iter().any(|v| v.len() == 2 && v.ends_with(key)) {
-                    return Err(Invalid);
-                }
+            Err(Invalid) => {
+                self.invalid = true;
+                Ok(None)
             }
-        } else if arg.starts_with('-') {
-            return Err(Invalid);
-        } else {
-            break;
+            decided => decided,
         }
     }
-    if (matches!(exe, "wsl" | "wsl.exe") && args.first().is_some_and(|a| a == "~"))
-        || matches!(exe, "timeout" | "flock" | "chroot" | "taskset" | "chrt")
-    {
-        return args.get(1..).ok_or(Invalid);
-    }
-    Ok(args)
-}
-
-/// Best-effort fallback wrapper peeling when `wrapper_args` rejects an unknown flag:
-/// still consumes known value-taking options and positional wrapper args so hardline
-/// and self-repo checks inspect the wrapped command instead of downgrading to `ask`.
-pub(super) fn fallback_wrapper_tail<'a>(exe: &str, mut args: &'a [String]) -> &'a [String] {
-    let (flags, values) = wrapper_options(exe);
-    while let Some((arg, tail)) = args.split_first() {
-        if arg == "--" {
-            args = tail;
-            break;
-        }
-        if flags.contains(&arg.as_str())
-            || (exe == "sudo" && arg.starts_with("--preserve-env="))
-            || (exe == "env" && !arg.starts_with('-') && arg.contains('='))
-        {
-            args = tail;
-        } else if values.contains(&arg.as_str()) {
-            args = tail.get(1..).unwrap_or(&[]);
-        } else if arg.starts_with('-') {
-            args = tail;
-        } else {
-            break;
-        }
-    }
-    if (matches!(exe, "wsl" | "wsl.exe") && args.first().is_some_and(|a| a == "~"))
-        || matches!(exe, "timeout" | "flock" | "chroot" | "taskset" | "chrt")
-    {
-        return args.get(1..).unwrap_or(&[]);
-    }
-    args
-}
-
-pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
-    if matches!(exe, "eval" | "iex" | "invoke-expression") {
-        return Ok(args.join(" "));
-    }
-    if exe == "env" {
-        return Ok(super::hardline::extract_env_split_payload(args).unwrap_or_default());
-    }
-    if exe == "watch" {
-        return super::command_context::parse_watch_command(args);
-    }
-    if exe == "tmux" {
-        return super::tmux::parse_tmux_command(args);
-    }
-    if super::tmux::is_send_keys(exe) {
-        return Ok(super::tmux::typed_keys(args));
-    }
-    if exe == "flock" {
-        return Ok(flock_command(args).unwrap_or_default());
-    }
-    if matches!(exe, "start-process" | "saps" | "start") {
-        return super::command_context::parse_start_process_command(args);
-    }
-    if matches!(exe, "trap" | "script" | "su" | "runuser" | "forfiles") {
-        return Ok(match exe {
-            "trap" => args
-                .iter()
-                .find(|a| a.as_str() != "--")
-                .cloned()
-                .unwrap_or_default(),
-            _ => command_option(exe, args).unwrap_or_default(),
-        });
-    }
-    if matches!(
-        exe,
-        "sh" | "bash" | "dash" | "zsh" | "ksh" | "fish" | "ash" | "csh" | "tcsh" | "source" | "."
-    ) {
-        let mut it = args.iter();
-        let mut here_string = None;
-        let mut saw_c = false;
-        let mut first_operand: Option<String> = None;
-        while let Some(option) = it.next() {
-            match option
-                .strip_prefix("0<<<")
-                .map_or(option.as_str(), |_| &option[1..])
-            {
-                "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0" => continue,
-                "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file" => {
-                    it.next().ok_or(Invalid)?;
-                }
-                "--" | "-" => {
-                    first_operand = it.next().cloned();
-                    break;
-                }
-                "<<<" => here_string = Some(it.next().ok_or(Invalid)?.clone()),
-                arg if arg.starts_with("<<<") => here_string = Some(arg[3..].to_owned()),
-                flag if flag.starts_with(['-', '+']) => {
-                    if flag.starts_with('-') && !flag.starts_with("--") && flag[1..].contains('c') {
-                        saw_c = true;
-                    }
-                    if !flag.starts_with("--") && flag.ends_with(['o', 'O']) {
-                        it.next().ok_or(Invalid)?;
-                    }
-                }
-                operand => {
-                    first_operand = Some(operand.to_owned());
-                    break;
-                }
-            }
-        }
-        if saw_c {
-            return first_operand.ok_or(Invalid);
-        }
-        return Ok(here_string.unwrap_or_default());
-    }
-    if matches!(exe, "cmd" | "cmd.exe") {
-        return Ok(
-            super::windows_hardline::extract_windows_carrier_payload(exe, args).unwrap_or_default(),
-        );
-    }
-    if matches!(exe, "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe") {
-        return match super::windows_hardline::ps_invocation(args)? {
-            super::windows_hardline::PsInvocation::Command(inline, body) => {
-                let mut parts: Vec<&str> = inline.into_iter().collect();
-                parts.extend(body.iter().map(String::as_str));
-                Ok(parts.join(" "))
-            }
-            super::windows_hardline::PsInvocation::Encoded => {
-                super::windows_hardline::extract_encoded_ps_payload(args).ok_or(Invalid)
-            }
-            super::windows_hardline::PsInvocation::File(_, _) => Ok(String::new()),
-        };
-    }
-    let i = args
-        .iter()
-        .position(|a| matches!(a.as_str(), "-c" | "--command"));
-    let Some(i) = i else {
-        return Ok(String::new());
-    };
-    args.get(i + 1).cloned().ok_or(Invalid)
 }
 
 impl Guard<'_> {
-    fn inspect_words(&mut self, words: &[String], depth: usize, ps: bool) -> Checked<Option<&'static str>> {
+    fn inspect_words(
+        &mut self,
+        words: &[String],
+        depth: usize,
+        ps: bool,
+    ) -> Checked<Option<&'static str>> {
         let mut args = words;
-        while let Some((first, tail)) = args.split_first() {
-            if first == ">" {
-                args = tail.get(1..).ok_or(Invalid)?;
-            } else if let Some((before, after)) = first.split_once('<') {
-                if !before.bytes().all(|b| b.is_ascii_digit()) {
-                    break;
-                }
-                args = if after.trim_start_matches(['<', '>', '&']).is_empty() {
-                    tail.get(1..).ok_or(Invalid)?
-                } else {
-                    tail
-                };
-            } else {
-                break;
-            }
-        }
+        let dashed: Vec<String>;
         while let Some((program, tail)) = args.split_first() {
             args = tail;
-            let clean_prog = super::git_branches::strip_input_redirect(program);
-            let exe = clean_prog
+            if redirects::is_operator(program) {
+                args = &[];
+                break;
+            }
+            let exe = program
                 .rsplit(['/', '\\'])
                 .next()
-                .unwrap_or(clean_prog)
+                .unwrap_or(program)
                 .to_ascii_lowercase();
+            if let Some(verb) = git_branches::dashed_verb(&exe) {
+                dashed = std::iter::once(verb.to_owned())
+                    .chain(args.iter().cloned())
+                    .collect();
+                args = &dashed;
+                break;
+            }
             match exe.as_str() {
                 "git" | "git.exe" => break,
-                e if super::hardline::is_shell_keyword(e) || e == "time" => continue,
+                e if super::wrappers::is_shell_keyword(e) => continue,
                 e if is_command_carrier(e, args) => {
                     let command = shell_command(e, args)?;
                     if let Some(rule) = self.inspect(&command, depth + 1, false)? {
                         return Ok(Some(rule));
                     }
                 }
-                e if super::hardline::is_wrapper(e) => {
+                e if super::wrappers::is_wrapper(e) => {
                     args = wrapper_args(e, args)?;
                     continue;
                 }
@@ -564,22 +115,28 @@ impl Guard<'_> {
                         return Ok(Some(rule));
                     }
                 }
-                _ if clean_prog.split_once('=').is_some_and(|(k, _)| {
+                _ if program.split_once('=').is_some_and(|(k, _)| {
                     !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 }) =>
                 {
                     continue;
                 }
-                _ if (clean_prog.contains(['$', '{'])
-                    || super::command_policy::is_glob_program(clean_prog, ps))
-                    && args
-                        .first()
-                        .is_some_and(|next| super::git_branches::is_git_write_verb(next)) =>
+                _ if (program.contains(['$', '{'])
+                    || super::command_policy::is_glob_program(program, ps))
+                    && git_branches::runs_write_verb(plain(args)) =>
                 {
                     return Ok(Some("dynamic-git-command"));
                 }
+                _ if super::wrappers::may_expand_to_nothing(program)
+                    && args
+                        .iter()
+                        .find(|a| !super::wrappers::may_expand_to_nothing(a))
+                        .is_some_and(|a| git_branches::is_git_program(a)) =>
+                {
+                    continue;
+                }
                 "echo" | "printf" | "grep" | "rg" | "cat" => {}
-                _ if args.iter().any(|a| super::git_branches::mentions_git(a)) => {
+                _ if args.iter().any(|a| git_branches::mentions_git(a)) => {
                     return Err(Invalid);
                 }
                 _ => {}
@@ -593,8 +150,8 @@ impl Guard<'_> {
                     .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(name)))
             })
         };
-        super::git_branches::check_git_invocation(
-            args,
+        git_branches::check_git_invocation(
+            plain(args),
             &protected,
             &mut self.current,
             &mut self.unqualified,
@@ -606,39 +163,46 @@ impl Guard<'_> {
             return Err(Invalid);
         }
         let text_owned;
-        let text = if depth > 0 && !ps && text.contains("<<") {
-            text_owned = super::heredoc::mask_inert_heredoc_bodies(text)?;
-            text_owned.as_str()
+        let text = if ps {
+            text_owned = ps_text::strip_block_comments(text);
+            &*text_owned
+        } else if depth > 0 {
+            text_owned = super::heredoc::mask_nested_heredoc_bodies(text, self.shadowed)?;
+            &*text_owned
         } else {
             text
         };
         let entry_current = self.current.clone();
+        let mut pending = Pending::default();
         let mut sub_budget = deobfuscate::ScanBudget::default();
         for sub in deobfuscate::extract_double_quoted_substitutions(text, ps, &mut sub_budget)? {
-            if let Some(rule) = self.inspect(&sub, depth + 1, ps)? {
+            let result = self.inspect(&sub, depth + 1, ps);
+            if let Some(rule) = pending.add(result)? {
                 return Ok(Some(rule));
             }
         }
         if !ps {
             for hidden in super::heredoc::hidden_commands(text, &mut sub_budget)? {
-                let mut sub_guard = Guard {
-                    opts: self.opts,
-                    current: entry_current.clone(),
-                    unqualified: false,
-                };
-                let res = sub_guard.inspect(&hidden, depth + 1, ps)?;
+                let mut sub_guard = self.nested(&entry_current);
+                let result = sub_guard.inspect(&hidden, depth + 1, ps);
                 self.unqualified |= sub_guard.unqualified;
-                if let Some(rule) = res {
+                if let Some(rule) = pending.add(result)? {
                     return Ok(Some(rule));
                 }
             }
         }
-        for body in super::command_policy::stdin_commands(text, ps).0 {
-            if let Some(rule) = self.inspect(&body, depth + 1, ps)? {
+        let (bodies, finding) = super::pipelines::stdin_commands(text, ps);
+        if finding == Some(Finding::ParserBudgetExceeded) {
+            return Err(Failure::ParserBudgetExceeded);
+        }
+        // A shell runs input that could not be read.
+        pending.invalid |= finding.is_some();
+        for body in bodies {
+            let result = self.inspect(&body, depth + 1, ps);
+            if let Some(rule) = pending.add(result)? {
                 return Ok(Some(rule));
             }
         }
-        let mut ask_rule: Option<&'static str> = None;
         for raw_words in super::shell::split_dialect(text, ps)? {
             let expanded = if raw_words.iter().any(|w| w.contains('{')) {
                 super::command_context::expand(&raw_words)?
@@ -646,14 +210,9 @@ impl Guard<'_> {
                 raw_words.clone()
             };
             let before_cmd = self.current.clone();
-            let mut primary_err = None;
-            match self.inspect_words(&expanded, depth, ps) {
-                Ok(Some(rule)) if !is_ask_rule(rule) => return Ok(Some(rule)),
-                Ok(Some(rule)) => {
-                    ask_rule.get_or_insert(rule);
-                }
-                Ok(None) => {}
-                Err(e) => primary_err = Some(e),
+            let result = self.inspect_words(&expanded, depth, ps);
+            if let Some(rule) = pending.add(result)? {
+                return Ok(Some(rule));
             }
             if raw_words.len() > 1 && raw_words[0].contains('{') {
                 let first_choices = super::command_context::expand(&raw_words[..1])?;
@@ -669,48 +228,43 @@ impl Guard<'_> {
                         let mut alt = Vec::with_capacity(1 + rest_expanded.len());
                         alt.push(choice);
                         alt.extend(rest_expanded.iter().cloned());
-                        if let Some(rule) = self.inspect_words(&alt, depth, ps)? {
-                            if !is_ask_rule(rule) {
-                                return Ok(Some(rule));
-                            }
-                            ask_rule.get_or_insert(rule);
+                        let result = self.inspect_words(&alt, depth, ps);
+                        if let Some(rule) = pending.add(result)? {
+                            return Ok(Some(rule));
                         }
                     }
                     self.current = after_primary;
                 }
             }
-            if let Some(e) = primary_err {
-                return Err(e);
-            }
         }
         if text.contains("$(") || (!ps && text.contains('`')) {
-            let collapsed = super::git_branches::collapse_subst_placeholders(text, ps);
+            let collapsed = git_branches::collapse_subst_placeholders(text, ps);
             if collapsed != text {
-                let mut sub_guard = Guard {
-                    opts: self.opts,
-                    current: entry_current,
-                    unqualified: false,
-                };
+                let mut sub_guard = self.nested(&entry_current);
                 for words in super::shell::split_dialect(&collapsed, ps)? {
-                    if let Some(rule) = sub_guard.inspect_words(&words, depth, ps)? {
-                        if !is_ask_rule(rule) {
-                            return Ok(Some(rule));
-                        }
-                        ask_rule.get_or_insert(rule);
+                    let result = sub_guard.inspect_words(&words, depth, ps);
+                    if let Some(rule) = pending.add(result)? {
+                        return Ok(Some(rule));
                     }
                 }
                 self.unqualified |= sub_guard.unqualified;
             }
         }
-        Ok(ask_rule)
+        if pending.ask.is_none() && pending.invalid {
+            return Err(Invalid);
+        }
+        Ok(pending.ask)
     }
-}
 
-fn is_ask_rule(rule: &str) -> bool {
-    matches!(
-        rule,
-        "dynamic-git-alias" | "dynamic-refspec" | "dynamic-git-verb" | "dynamic-git-command"
-    )
+    /// A guard for text that runs in a subshell started from this command.
+    fn nested(&self, current: &str) -> Self {
+        Self {
+            opts: self.opts,
+            current: current.to_owned(),
+            unqualified: false,
+            shadowed: self.shadowed,
+        }
+    }
 }
 
 pub(super) fn evaluate(text: &str, opts: &Value, ps: bool) -> Checked<String> {
@@ -725,13 +279,14 @@ pub(super) fn evaluate(text: &str, opts: &Value, ps: bool) -> Checked<String> {
     }
     if !masked.contains('\0')
         && !invisible
-        && !super::git_branches::needs_branch_inspection(&masked)
+        && !git_branches::needs_branch_inspection(&masked)
         && !deobf
             .iter()
-            .any(|v| super::git_branches::needs_branch_inspection(v))
+            .any(|v| git_branches::needs_branch_inspection(v))
     {
         return Ok(ALLOW.into());
     }
+    let shadowed = super::heredoc::redefines_commands(text)?;
     let message = opts["message"].as_str().unwrap_or("");
     let configured_action = opts["action"].as_str().ok_or(Invalid)?;
     if masked.contains('\0') {
@@ -740,6 +295,7 @@ pub(super) fn evaluate(text: &str, opts: &Value, ps: bool) -> Checked<String> {
                 opts,
                 current: String::new(),
                 unqualified: false,
+                shadowed,
             };
             if let (Ok(Some(rule)), "deny") = (
                 guard.inspect(&masked.replace('\0', sep), 0, ps),
@@ -754,16 +310,17 @@ pub(super) fn evaluate(text: &str, opts: &Value, ps: bool) -> Checked<String> {
     let mut saw_invalid = false;
     let mut ask_rule: Option<&'static str> = None;
     for candidate in std::iter::once(masked.as_str()).chain(deobf.iter().map(String::as_str)) {
-        if !super::git_branches::needs_branch_inspection(candidate) {
+        if !git_branches::needs_branch_inspection(candidate) {
             continue;
         }
         let mut guard = Guard {
             opts,
             current: String::new(),
             unqualified: false,
+            shadowed,
         };
         match guard.inspect(candidate, 0, ps) {
-            Ok(Some(rule)) if is_ask_rule(rule) => {
+            Ok(Some(rule)) if git_branches::is_ask_rule(rule) => {
                 ask_rule.get_or_insert(rule);
             }
             Ok(Some(rule)) => return Ok(envelope(BRANCHES, configured_action, rule, message)),

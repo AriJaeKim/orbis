@@ -5,7 +5,7 @@
 //! `approval/detection/windows_hardline.py` and `approval/detection/patterns.py`.
 #![forbid(unsafe_code)]
 
-use super::{ansi_c, hardline::HardlineKind, shell};
+use super::{ansi_c, hardline::HardlineKind, ps_text::quote_kind, shell};
 
 pub(super) fn normalize_exe(word: &str) -> String {
     let trimmed = word.trim_matches(|c| matches!(c, '\'' | '"'));
@@ -222,18 +222,45 @@ pub(super) fn is_drive_root(raw: &str) -> bool {
 
 fn is_whatif_guarded_verb(verb: &str, ps: bool) -> bool {
     const CMDLETS: &[&str] = &[
-        "clear-disk", "remove-partition", "initialize-disk", "format-volume",
-        "restart-computer", "stop-computer", "remove-item", "remove-ciminstance", "ri",
+        "clear-disk",
+        "remove-partition",
+        "initialize-disk",
+        "format-volume",
+        "restart-computer",
+        "stop-computer",
+        "remove-item",
+        "remove-ciminstance",
+        "ri",
     ];
     CMDLETS.contains(&verb) || (ps && matches!(verb, "rm" | "rd" | "rmdir"))
 }
 
 fn is_other_hardline_verb(verb: &str) -> bool {
     const OTHER: &[&str] = &[
-        "format", "format.com", "del", "erase", "mkfs", "dd", "kill", "shutdown",
-        "reboot", "halt", "poweroff", "init", "telinit", "systemctl", "diskpart",
-        "bcdedit", "vssadmin", "wbadmin", "wmic", "cipher", "robocopy", "reagentc",
-        "wevtutil", "diskshadow",
+        "format",
+        "format.com",
+        "del",
+        "erase",
+        "mkfs",
+        "dd",
+        "kill",
+        "shutdown",
+        "reboot",
+        "halt",
+        "poweroff",
+        "init",
+        "telinit",
+        "systemctl",
+        "diskpart",
+        "bcdedit",
+        "vssadmin",
+        "wbadmin",
+        "wmic",
+        "cipher",
+        "robocopy",
+        "reagentc",
+        "wevtutil",
+        "diskshadow",
     ];
     OTHER.contains(&verb) || verb.starts_with("mkfs.")
 }
@@ -255,11 +282,6 @@ fn ps_statements(raw: &str) -> Option<Vec<Vec<PsToken>>> {
     let mut comment = false;
     let mut line_start = true;
     let is_nl = |c: char| matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}');
-    let quote_kind = |c: char| match c {
-        '\'' | '\u{2018}'..='\u{201b}' => Some('\''),
-        '"' | '\u{201c}'..='\u{201e}' => Some('"'),
-        _ => None,
-    };
     let mut chars = raw.chars().peekable();
     while let Some(c) = chars.next() {
         let newline = is_nl(c);
@@ -307,7 +329,9 @@ fn ps_statements(raw: &str) -> Option<Vec<Vec<PsToken>>> {
         }
         if c == '@' {
             let mut look = chars.clone();
-            if let (Some(q), Some(after)) = (look.next().and_then(quote_kind), look.next()) {
+            let kind = look.next().and_then(quote_kind);
+            let after = look.find(|c| !matches!(c, ' ' | '\t'));
+            if let (Some(q), Some(after)) = (kind, after) {
                 if is_nl(after) {
                     chars.next();
                     let current = token.get_or_insert_with(|| PsToken {
@@ -524,32 +548,13 @@ pub(super) fn check_windows_command(
         return None;
     }
     if matches!(exe, "rd" | "rmdir" | "del" | "erase") {
-        let has_slash_s = lower_args
-            .iter()
-            .any(|a| a.starts_with('/') && a.split('/').any(|f| f == "s"));
-        let has_slash_q = lower_args
-            .iter()
-            .any(|a| a.starts_with('/') && a.split('/').any(|f| f == "q"));
-        let has_slash_f = lower_args
-            .iter()
-            .any(|a| a.starts_with('/') && a.split('/').any(|f| f == "f"));
-        let has_rec = has_slash_s || args.iter().any(|a| is_ps_recurse_flag(a));
-        let has_force = args.iter().any(|a| is_ps_force_flag(a));
+        let has_rec = args.iter().any(|a| is_ps_recurse_flag(a))
+            || lower_args
+                .iter()
+                .any(|a| a.starts_with('/') && a.split('/').any(|f| f == "s"));
         if has_rec
             && !has_narrowing_ps_include(args)
             && ps_target_operands(args).iter().any(|a| protected_root(a))
-        {
-            return Some(HardlineKind::WindowsDestructive);
-        }
-        if matches!(exe, "rd" | "rmdir")
-            && !relative_targets(args)
-            && ((has_slash_s && has_slash_q) || (has_rec && has_force && !whatif_ok))
-        {
-            return Some(HardlineKind::WindowsDestructive);
-        }
-        if matches!(exe, "del" | "erase")
-            && ((has_slash_s && (has_slash_f || has_slash_q))
-                || (has_rec && has_force && !whatif_ok))
         {
             return Some(HardlineKind::WindowsDestructive);
         }
@@ -658,6 +663,7 @@ pub(super) fn ps_host_option(arg: &str) -> Option<(PsOption, Option<&str>)> {
         PsOption::Encoded
     } else if any(&[
         "noprofile",
+        "noprofileloadtime",
         "nologo",
         "noninteractive",
         "noexit",
@@ -667,7 +673,7 @@ pub(super) fn ps_host_option(arg: &str) -> Option<(PsOption, Option<&str>)> {
         "login",
     ]) {
         PsOption::Switch
-    } else if key == "ep"
+    } else if matches!(key.as_str(), "ep" | "wd")
         || any(&[
             "executionpolicy",
             "windowstyle",

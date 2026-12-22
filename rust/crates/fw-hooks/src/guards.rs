@@ -38,6 +38,8 @@ mod command_regressions_r2;
 mod command_regressions_r3;
 #[cfg(test)]
 mod command_regressions_r4;
+#[cfg(test)]
+mod command_regressions_r5;
 mod commands;
 mod deobfuscate;
 mod desktop;
@@ -48,14 +50,20 @@ mod git_branches;
 mod hardline;
 mod heredoc;
 mod heredoc_commit;
+mod heredoc_shadow;
 pub use desktop::valid_matcher;
+mod pipelines;
 mod protected_branches;
+mod ps_text;
+mod redirects;
 mod self_repo;
 mod shell;
 mod subst_state;
 mod tmux;
 mod unicode;
 mod windows_hardline;
+mod wrapper_options;
+mod wrappers;
 pub type Checked<T> = Result<T, Failure>;
 
 /// Built-in deobfuscated command-guard verdict for daemon guard preview.

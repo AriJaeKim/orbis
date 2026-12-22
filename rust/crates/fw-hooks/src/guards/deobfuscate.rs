@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use super::subst_state::{QuoteCtx, SubstParenState};
-use super::{ansi_c, heredoc, unicode, Failure};
+use super::{ansi_c, heredoc, ps_text, unicode, Failure};
 use std::ops::Range;
 
 pub(super) const MAX_DEOBF_BYTES: usize = 64 * 1024;
@@ -248,13 +248,18 @@ pub(super) fn extract_double_quoted_substitutions(
     ps: bool,
     budget: &mut ScanBudget,
 ) -> Result<Vec<String>, Failure> {
-    if !command.contains('"') || (!command.contains("$(") && (ps || !command.contains('`'))) {
+    let quoted = command.contains('"') || (ps && !command.is_ascii());
+    if !quoted || (!command.contains("$(") && (ps || !command.contains('`'))) {
         return Ok(Vec::new());
     }
     let mask = Mask {
         ps,
         ..Mask::default()
     };
+    if ps {
+        let command = ps_text::strip_block_comments(command);
+        return substitution_bodies(&ps_text::fold_quotes(&command), budget, mask);
+    }
     substitution_bodies(command, budget, mask)
 }
 
@@ -350,7 +355,32 @@ fn mask_spans(
             }
         }
         let escape = if ps { b'`' } else { b'\\' };
-        if b == escape && (quoted || !ps) && i + 1 < bytes.len() {
+        if ps && b == b'@' && !quoted {
+            if let Some(end) = ps_text::string_end(command, i) {
+                if bytes[i + 1] == b'\'' {
+                    // A verbatim here-string runs nothing.
+                    out.extend(command[i..end].chars().map(quoted_char));
+                    i = end;
+                } else {
+                    // An expanding here-string treats quote characters as data.
+                    stack.push(QuoteCtx::Heredoc);
+                    out.push_str("@\"");
+                    i += 2;
+                }
+                continue;
+            }
+        }
+        if ps
+            && ctx == QuoteCtx::Heredoc
+            && matches!(bytes[i - 1], b'\r' | b'\n')
+            && command[i..].starts_with("\"@")
+        {
+            stack.pop();
+            out.push_str("\"@");
+            i += 2;
+            continue;
+        }
+        if b == escape && i + 1 < bytes.len() {
             let next = command[i + 1..].chars().next().unwrap();
             let end = i + 1 + next.len_utf8();
             if quoted && blank_all {

@@ -79,7 +79,12 @@ fn split_brace_items(inner: &str) -> Option<Vec<String>> {
     Some(parts)
 }
 
-fn expand_brace_sequence(inner: &str, max_items: usize) -> Result<Option<Vec<String>>, Failure> {
+/// Expand `{a..b[..step]}`. `max_bytes` bounds the generated text before any allocation.
+fn expand_brace_sequence(
+    inner: &str,
+    max_items: usize,
+    max_bytes: usize,
+) -> Result<Option<Vec<String>>, Failure> {
     if inner.contains(['\'', '"', ' ', '\t', '\n', '\r']) || !inner.contains("..") {
         return Ok(None);
     }
@@ -87,84 +92,67 @@ fn expand_brace_sequence(inner: &str, max_items: usize) -> Result<Option<Vec<Str
     if !(2..=3).contains(&parts.len()) {
         return Ok(None);
     }
-    let step_abs = if parts.len() == 3 {
-        let Ok(step) = parts[2].parse::<i64>() else {
-            return Ok(None);
-        };
-        if step == 0 {
-            return Ok(None);
-        }
-        step.unsigned_abs()
+    // Bash treats a zero step as one.
+    let step = match parts.get(2).map(|step| step.parse::<i64>()) {
+        None => 1,
+        Some(Ok(step)) => step.unsigned_abs().max(1),
+        Some(Err(_)) => return Ok(None),
+    };
+    let (first, last) = (parts[0], parts[1]);
+    let is_letter = |s: &str| s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic();
+    let digits = |s: &str| s.strip_prefix(['-', '+']).unwrap_or(s).to_owned();
+    let letters = is_letter(first) && is_letter(last);
+    let (a, b) = if letters {
+        (
+            i64::from(first.as_bytes()[0]),
+            i64::from(last.as_bytes()[0]),
+        )
     } else {
-        1u64
+        match (first.parse::<i64>(), last.parse::<i64>()) {
+            (Ok(a), Ok(b)) => (a, b),
+            _ => return Ok(None),
+        }
     };
-    let (a_str, b_str) = (parts[0], parts[1]);
-    if a_str.len() == 1
-        && b_str.len() == 1
-        && a_str.as_bytes()[0].is_ascii_alphabetic()
-        && b_str.as_bytes()[0].is_ascii_alphabetic()
+    let steps = a.abs_diff(b) / step;
+    if steps >= max_items as u64 {
+        return Err(Failure::ParserBudgetExceeded);
+    }
+    let padded = |s: &str| digits(s).len() > 1 && digits(s).starts_with('0');
+    let width = if !letters && (padded(first) || padded(last)) {
+        first.len().max(last.len())
+    } else {
+        0
+    };
+    let count = steps as usize + 1;
+    if count
+        .checked_mul(width.max(1))
+        .is_none_or(|bytes| bytes > max_bytes)
     {
-        let (a, b) = (a_str.as_bytes()[0] as i64, b_str.as_bytes()[0] as i64);
-        let count = a.abs_diff(b) / step_abs + 1;
-        if count > max_items as u64 {
-            return Err(Failure::ParserBudgetExceeded);
-        }
-        let delta = if a <= b {
-            step_abs as i64
-        } else {
-            -(step_abs as i64)
-        };
-        let mut out = Vec::with_capacity(count as usize);
-        let mut cur = a;
-        for _ in 0..count {
-            out.push((cur as u8 as char).to_string());
-            cur += delta;
-        }
-        return Ok(Some(out));
+        return Err(Failure::ParserBudgetExceeded);
     }
-    let is_int = |s: &str| {
-        let digits = s.strip_prefix('-').unwrap_or(s);
-        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-    };
-    if is_int(a_str) && is_int(b_str) {
-        let (Ok(a), Ok(b)) = (a_str.parse::<i64>(), b_str.parse::<i64>()) else {
-            return Ok(None);
-        };
-        let count = a.abs_diff(b) / step_abs + 1;
-        if count > max_items as u64 {
-            return Err(Failure::ParserBudgetExceeded);
-        }
-        let padded = |s: &str| {
-            let d = s.strip_prefix('-').unwrap_or(s);
-            d.len() > 1 && d.starts_with('0')
-        };
-        let width = (padded(a_str) || padded(b_str)).then(|| a_str.len().max(b_str.len()));
-        let mut out = Vec::with_capacity(count as usize);
-        for k in 0..count {
-            let off = (k * step_abs) as i128;
-            let val = if a <= b {
-                a as i128 + off
-            } else {
-                a as i128 - off
-            };
-            out.push(match width {
-                Some(w) => format!("{val:0w$}"),
-                None => val.to_string(),
-            });
-        }
-        return Ok(Some(out));
+    let mut out = Vec::with_capacity(count);
+    for k in 0..=steps {
+        let offset = i128::from(k) * i128::from(step);
+        let value = i128::from(a) + if a <= b { offset } else { -offset };
+        out.push(match u8::try_from(value) {
+            Ok(letter) if letters => char::from(letter).to_string(),
+            _ => format!("{value:0width$}"),
+        });
     }
-    Ok(None)
+    Ok(Some(out))
 }
 
 fn find_innermost_brace(
     word: &str,
     max_items: usize,
+    max_bytes: usize,
 ) -> Result<Option<(usize, usize, Vec<String>)>, Failure> {
     let bytes = word.as_bytes();
-    let mut opens: Vec<usize> = Vec::new();
-    let (mut quote, mut escaped) = (None::<u8>, false);
+    // `None` marks a `${`, whose `}` must not close an enclosing brace list.
+    let mut opens: Vec<Option<usize>> = Vec::new();
+    let (mut quote, mut escaped, mut dollar) = (None::<u8>, false, false);
     for (i, &b) in bytes.iter().enumerate() {
+        let after_dollar = std::mem::replace(&mut dollar, false);
         if escaped {
             escaped = false;
             continue;
@@ -180,14 +168,15 @@ fn find_innermost_brace(
         match b {
             b'\\' => escaped = true,
             b'\'' | b'"' => quote = Some(b),
-            b'{' if i == 0 || bytes[i - 1] != b'$' => opens.push(i),
+            b'$' => dollar = true,
+            b'{' => opens.push((!after_dollar).then_some(i)),
             b'}' => {
-                if let Some(start) = opens.pop() {
+                if let Some(Some(start)) = opens.pop() {
                     let inner = &word[start + 1..i];
                     if let Some(items) = split_brace_items(inner) {
                         return Ok(Some((start, i, items)));
                     }
-                    if let Some(items) = expand_brace_sequence(inner, max_items)? {
+                    if let Some(items) = expand_brace_sequence(inner, max_items, max_bytes)? {
                         return Ok(Some((start, i, items)));
                     }
                 }
@@ -206,7 +195,7 @@ pub(super) fn expand(words: &[String]) -> Result<Vec<String>, Failure> {
         queue.push_back(word.clone());
         while let Some(cur) = queue.pop_front() {
             let cap = 4096usize.saturating_sub(out.len() + queue.len());
-            if let Some((open, close, choices)) = find_innermost_brace(&cur, cap)? {
+            if let Some((open, close, choices)) = find_innermost_brace(&cur, cap, remaining)? {
                 let prefix = &cur[..open];
                 let suffix = &cur[close + 1..];
                 for choice in choices {

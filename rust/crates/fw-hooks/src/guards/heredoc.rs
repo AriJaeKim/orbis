@@ -7,7 +7,8 @@
 
 use super::deobfuscate::{self, ScanBudget};
 use super::subst_state::QuoteCtx;
-use super::Failure;
+use super::{heredoc_shadow, Failure};
+use std::borrow::Cow;
 use std::ops::Range;
 
 #[derive(Debug, Clone)]
@@ -279,7 +280,7 @@ pub(super) fn quoted_heredoc_body_spans(
     Ok(spans)
 }
 
-fn mask_simple_quotes(segment: &str) -> String {
+pub(super) fn mask_simple_quotes(segment: &str) -> String {
     let bytes = segment.as_bytes();
     let mut out = String::with_capacity(segment.len());
     let mut i = 0;
@@ -471,31 +472,38 @@ fn heredoc_feeds_only_inert_owner(
     true
 }
 
+/// Mask text taken from inside `outer`, unless `outer` changes what a filter name runs.
+pub(super) fn mask_nested_heredoc_bodies(
+    text: &str,
+    outer_redefines: bool,
+) -> Result<Cow<'_, str>, Failure> {
+    if outer_redefines || !text.contains("<<") {
+        return Ok(Cow::Borrowed(text));
+    }
+    mask_inert_heredoc_bodies(text).map(Cow::Owned)
+}
+
+/// Whether text nested in this command must keep its heredoc bodies.
+pub(super) fn redefines_commands(command: &str) -> Result<bool, Failure> {
+    let masked = super::heredoc_commit::mask_inert_commit_heredocs(command)?;
+    heredoc_shadow::redefines_commands(&masked)
+}
+
 /// Remove provably inert quoted-delimiter data heredoc bodies (keeping each terminator line so
 /// later heredocs cannot pair with earlier openers and hide commands in between).
 pub(super) fn mask_inert_heredoc_bodies(command: &str) -> Result<String, Failure> {
     if !command.contains("<<") {
         return Ok(command.to_owned());
     }
-    static SHADOW: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    if SHADOW
-        .get_or_init(|| {
-            regex::Regex::new(concat!(
-                r#"\b(?:function\s+cat\b|cat\s*\(\s*\)"#,
-                r#"|alias\b[^\n;&|]*\bcat['"]?\s*="#,
-                r#"|PATH\+?=\S*)"#,
-            ))
-            .unwrap()
-        })
-        .is_match(command)
-    {
+    let command_owned = super::heredoc_commit::mask_inert_commit_heredocs(command)?;
+    if heredoc_shadow::redefines_commands(&command_owned)? {
         return Ok(command.to_owned());
     }
-    let command_owned = super::heredoc_commit::mask_inert_commit_heredocs(command)?;
     let command = command_owned.as_str();
     let last_opener = command.rfind("<<").unwrap_or(0);
     let mut ranges: Vec<Range<usize>> = Vec::new();
     let mut command_start = 0;
+    let mut compounds = heredoc_shadow::Compounds::default();
     let mut iterations = 0usize;
     while command_start <= last_opener {
         iterations += 1;
@@ -506,6 +514,8 @@ pub(super) fn mask_inert_heredoc_bodies(command: &str) -> Result<String, Failure
         if unit.unknown_operator {
             return Ok(command.to_owned());
         }
+        // A group or loop can pipe its output after the body ends.
+        let compound = compounds.read(&command[command_start..unit.end])?;
         if unit.specs.is_empty() {
             if unit.end >= command.len() {
                 break;
@@ -547,6 +557,7 @@ pub(super) fn mask_inert_heredoc_bodies(command: &str) -> Result<String, Failure
             .any(|m| masked_opener.contains(m));
         if unit.specs.iter().all(|s| s.quoted)
             && !opener_has_exec
+            && !compound
             && heredoc_feeds_only_inert_owner(
                 command,
                 command_start,
