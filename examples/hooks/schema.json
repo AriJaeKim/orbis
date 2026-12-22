@@ -1070,7 +1070,7 @@
               "type": "string",
               "maxLength": 4096,
               "default": "",
-              "description": "Private absolute directory for per-session turn-start stamps. Required when manual_handoff is replace_stale."
+              "description": "Private absolute directory for per-session turn-start stamps and lifecycle state. Required when manual_handoff is replace_stale or any of pre_compact_block_once, soft_stop_nudge, or delta_restore is true."
             },
             "max_bytes": {
               "type": "integer",
@@ -1134,7 +1134,7 @@
               "minimum": 0,
               "maximum": 10000000,
               "default": 0,
-              "description": "Native shim. Context window for pre_compact_block_once when the event does not report one. Zero means unknown."
+              "description": "Native shim. Fallback context window for pre_compact_block_once when the event omits context_window.context_window_size. Zero means unknown. Values above 200000 are capped to 200000 for 200K models and never authorize a block for unrecognized models."
             },
             "soft_stop_nudge": {
               "type": "boolean",
@@ -1204,6 +1204,84 @@
                 "required": [
                   "enabled",
                   "manual_handoff"
+                ]
+              },
+              "then": {
+                "required": [
+                  "state_root"
+                ],
+                "properties": {
+                  "state_root": {
+                    "minLength": 1
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  },
+                  "pre_compact_block_once": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "enabled",
+                  "pre_compact_block_once"
+                ]
+              },
+              "then": {
+                "required": [
+                  "state_root"
+                ],
+                "properties": {
+                  "state_root": {
+                    "minLength": 1
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  },
+                  "soft_stop_nudge": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "enabled",
+                  "soft_stop_nudge"
+                ]
+              },
+              "then": {
+                "required": [
+                  "state_root"
+                ],
+                "properties": {
+                  "state_root": {
+                    "minLength": 1
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "enabled": {
+                    "const": true
+                  },
+                  "delta_restore": {
+                    "const": true
+                  }
+                },
+                "required": [
+                  "enabled",
+                  "delta_restore"
                 ]
               },
               "then": {

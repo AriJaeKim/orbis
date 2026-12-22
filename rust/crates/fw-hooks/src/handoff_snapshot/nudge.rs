@@ -14,6 +14,9 @@ pub(super) fn evaluate(ctx: &Context<'_>) -> Option<Reply> {
     let limit = ctx.options.clear_limit(thread.as_deref())?;
     let tokens = context_tokens(ctx)?;
     let near = u128::from(tokens) * 100 >= u128::from(limit) * ctx.options.nudge_pct as u128;
+    if !near && !SessionState::exists(ctx) {
+        return None;
+    }
     // The lock also stops parallel tool calls from nudging twice.
     let mut state = SessionState::open(ctx).ok()?;
     if !near {

@@ -66,6 +66,10 @@ impl Host {
 
     fn transcript(&self, rows: &[Value]) {
         let body: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        self.transcript_raw(&body);
+    }
+
+    fn transcript_raw(&self, body: &str) {
         fs::write(self.path("session.jsonl"), body).unwrap();
     }
 
@@ -129,8 +133,12 @@ impl Drop for Host {
 }
 
 fn reply(tokens: u64) -> Value {
+    reply_for("m", "model", tokens)
+}
+
+fn reply_for(id: &str, model: &str, tokens: u64) -> Value {
     json!({"type": "assistant", "sessionId": "s-1", "message": {
-        "id": "m", "model": "model", "role": "assistant", "content": "working",
+        "id": id, "model": model, "role": "assistant", "content": "working",
         "usage": {"input_tokens": 1, "cache_creation_input_tokens": 0,
                   "cache_read_input_tokens": tokens - 2, "output_tokens": 1}
     }})
@@ -194,6 +202,13 @@ fn pre_compact_is_silent_when_off_in_a_subagent_or_given_bad_input() {
     fs::write(host.path("hooks-config.json"), "broken").unwrap();
     assert_silent(&host.compact("auto"));
     assert_eq!(host.send_raw(NOW, b"broken").stdout, b"{}\n");
+    // Bad CLI args for handoff_snapshot must never exit 2 (Claude treats exit 2 as block).
+    let bad_cli = Command::new(env!("CARGO_BIN_EXE_fw-hook-shim"))
+        .args(["--module", "handoff_snapshot", "--unknown-flag"])
+        .output()
+        .unwrap();
+    assert_ne!(bad_cli.status.code(), Some(2), "{bad_cli:?}");
+    assert_eq!(bad_cli.status.code(), Some(1), "{bad_cli:?}");
 }
 
 #[test]
@@ -204,6 +219,7 @@ fn a_manual_handoff_is_kept_and_never_blocks() {
     let window = json!({"trigger": "auto", "context_window": {"context_window_size": 200_000}});
     assert_silent(&host.send("PreCompact", window));
     assert_eq!(host.snapshot().unwrap(), "# Mine\n");
+    assert!(!host.path("state").exists(), "should not open state when no snapshot was written");
 }
 
 #[test]
@@ -227,10 +243,21 @@ fn a_proactive_compaction_is_blocked_at_most_once() {
 #[test]
 fn compaction_is_never_blocked_without_proof_of_headroom() {
     let on = json!({"pre_compact_block_once": true, "context_window_tokens": 200_000});
+    let on_1m = json!({"pre_compact_block_once": true, "context_window_tokens": 1_000_000});
     let error = json!({"type": "assistant", "sessionId": "s-1", "isApiErrorMessage": true,
         "message": {"model": "<synthetic>", "content": "Prompt is too long"}});
+    let system_api_error = json!({"type": "system", "subtype": "api_error", "sessionId": "s-1",
+        "error": {"status": 400, "message": "Prompt is too long"}});
+    let top_error = json!({"type": "error", "sessionId": "s-1", "error": "invalid_request_error"});
     let result =
         json!({"type": "user", "sessionId": "s-1", "message": {"content": "x".repeat(60_000)}});
+    let huge_padding =
+        json!({"type": "user", "sessionId": "s-1", "message": {"content": "p".repeat(600_000)}});
+    let mut missing_output = reply(100_000);
+    missing_output["message"]["usage"]
+        .as_object_mut()
+        .unwrap()
+        .remove("output_tokens");
     let codex = json!({"type": "event_msg", "payload": {"type": "token_count", "info":
         {"last_token_usage": {"input_tokens": 1_000, "cached_input_tokens": 0}}}});
     for (tag, options, rows) in [
@@ -246,7 +273,34 @@ fn compaction_is_never_blocked_without_proof_of_headroom() {
         ),
         ("full", on.clone(), vec![reply(190_000)]),
         ("error", on.clone(), vec![reply(100_000), error]),
-        ("unsent", on.clone(), vec![reply(140_000), result]),
+        ("sys-api-error", on.clone(), vec![reply(100_000), system_api_error.clone()]),
+        ("top-error", on.clone(), vec![reply(100_000), top_error]),
+        ("unsent", on.clone(), vec![reply(140_000), result.clone()]),
+        // Parallel tool results interleaved between rows sharing the same message.id.
+        (
+            "interleaved",
+            on.clone(),
+            vec![
+                reply_for("m-par", "model", 140_000),
+                result,
+                reply_for("m-par", "model", 140_000),
+            ],
+        ),
+        // Tail buffer truncated before response start (no prior assistant or boundary in tail).
+        ("truncated-start", on.clone(), vec![huge_padding, reply(100_000)]),
+        ("missing-output", on.clone(), vec![missing_output]),
+        // 1M fallback must cap 200K models and refuse unknown models.
+        (
+            "1m-on-200k-model",
+            on_1m.clone(),
+            vec![reply_for("m", "claude-sonnet-4-5-20250929", 190_000)],
+        ),
+        (
+            "1m-on-haiku",
+            on_1m.clone(),
+            vec![reply_for("m", "claude-haiku-4-5-20251001", 190_000)],
+        ),
+        ("1m-on-unknown-model", on_1m.clone(), vec![reply(100_000)]),
         ("codex", on.clone(), vec![codex]),
         ("empty", on.clone(), vec![]),
         (
@@ -261,6 +315,28 @@ fn compaction_is_never_blocked_without_proof_of_headroom() {
         assert_silent(&host.compact("auto"));
         assert!(host.snapshot().is_some(), "{tag}");
     }
+
+    // Unterminated mid-flush EOF line and unterminated valid api_error row fail closed.
+    for (tag, raw) in [
+        (
+            "partial-eof",
+            format!("{}\n{{\"type\":\"system\",\"subtype\":\"api_err", reply(100_000)),
+        ),
+        (
+            "unterminated-api-error",
+            format!("{}\n{system_api_error}", reply(100_000)),
+        ),
+    ] {
+        let host = Host::new(&format!("proof-{tag}"), on.clone());
+        host.transcript_raw(&raw);
+        assert_silent(&host.compact("auto"));
+        assert!(host.snapshot().is_some(), "{tag}");
+    }
+
+    // Known 1M model with 1M fallback setting still blocks once when well within headroom.
+    let host_1m = Host::new("proof-1m-known-ok", on_1m);
+    host_1m.transcript(&[reply_for("m", "claude-opus-4-6", 500_000)]);
+    assert_eq!(host_1m.compact("auto").status.code(), Some(2));
 }
 
 #[test]
@@ -275,6 +351,7 @@ fn soft_stop_nudges_at_eighty_percent_and_respects_the_cooldown() {
     };
     assert_eq!(nudge(NOW, LIMIT * 80 / 100 - 1), None);
     assert_eq!(host.snapshot(), None);
+    assert!(!host.path("state").exists(), "below threshold should skip creating state/lock");
 
     let text = nudge(NOW, LIMIT * 80 / 100).expect("nudge");
     assert!(text.contains("80%") && text.contains("Finish the current step"));
@@ -368,12 +445,28 @@ fn compact_restore_emits_only_changes_within_the_budget() {
         !text.contains("pr-2") && !text.contains("Session"),
         "{text}"
     );
+    // Duplicate/stale SessionStart(source=compact) for the same snapshot must not re-inject.
+    assert_eq!(host.state()["delta_restored_sha256"], host.state()["snapshot_sha256"]);
+    assert_eq!(start("compact"), None, "duplicate restore is skipped");
 
+    // A new compaction cycle resets the restored digest and enforces the budget cap.
+    assert_silent(&host.compact("auto"));
     let ids: Vec<String> = (10..30).map(|n| format!("pr-{n}")).collect();
     let rows: Vec<_> = ids.iter().map(|id| (id.as_str(), "in_flight")).collect();
     host.dispatches(&rows);
     let large = start("compact").expect("large delta");
     assert!(large.len() > MAX_DELTA_BYTES / 2 && large.len() <= MAX_DELTA_BYTES);
+
+    // Deleting a configured ledger reports unavailable rather than finished work.
+    host.dispatches(&[("pr-1", "in_flight")]);
+    assert_silent(&host.compact("auto"));
+    fs::remove_file(host.path("ledger.json")).unwrap();
+    let missing = start("compact").expect("missing ledger delta");
+    assert!(
+        missing.contains("In-flight dispatches: unavailable")
+            && !missing.contains("No longer active:"),
+        "{missing}"
+    );
 }
 
 #[test]

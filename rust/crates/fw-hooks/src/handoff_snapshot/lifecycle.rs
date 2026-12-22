@@ -7,8 +7,8 @@
 
 use super::{
     compact, delta, ensure_state_root_safe, evaluate_event_with_env_hint, nudge, session_key,
-    usize_in_range, HandoffSnapshotConfig, WrittenSnapshot, ATOMIC_WRITE_RETRIES,
-    ATOMIC_WRITE_RETRY_BASE_MS, MAX_JSON_DEPTH, MODULE_NAME,
+    usize_in_range, validate_state_root, HandoffSnapshotConfig, WrittenSnapshot,
+    ATOMIC_WRITE_RETRIES, ATOMIC_WRITE_RETRY_BASE_MS, MAX_JSON_DEPTH, MODULE_NAME,
 };
 use crate::core_compat::json::{parse_strict, JsonLimits};
 use crate::core_compat::storage::{
@@ -17,7 +17,7 @@ use crate::core_compat::storage::{
 use crate::registry::{POST_TOOL_USE, PRE_COMPACT, SESSION_START};
 use crate::token_guard::{ContextSample, History};
 use serde_json::{json, Map, Value};
-use std::io;
+use std::{fs, io};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -37,6 +37,8 @@ const EXIT_BLOCK: i32 = 2;
 const STATE_PREFIX: &str = "lifecycle";
 /// Key holding the SHA-256 of the last lifecycle snapshot this session wrote.
 pub(super) const SNAPSHOT_SHA256: &str = "snapshot_sha256";
+/// Key holding the snapshot SHA-256 already restored by `SessionStart(source=compact)`.
+pub(super) const DELTA_RESTORED_SHA256: &str = "delta_restored_sha256";
 const LOCK_WAIT: Duration = Duration::from_millis(250);
 const LOCK_POLL: Duration = Duration::from_millis(10);
 
@@ -235,9 +237,23 @@ impl SessionState {
         })
     }
 
+    /// True when this session's state JSON file exists on disk, without creating directories
+    /// or acquiring the sidecar lock.
+    pub(super) fn exists(ctx: &Context<'_>) -> bool {
+        let Ok(root) = validate_state_root(&ctx.config.options.state_root) else {
+            return false;
+        };
+        let Some(key) = session_key(STATE_PREFIX, ctx.event) else {
+            return false;
+        };
+        let path = root.join(format!("{key}.json"));
+        !matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    }
+
     pub(super) fn record(&mut self, written: &WrittenSnapshot) {
         self.data
             .insert(SNAPSHOT_SHA256.into(), json!(written.sha256));
+        self.data.shift_remove(DELTA_RESTORED_SHA256);
     }
 
     pub(super) fn save(&self) -> io::Result<()> {
