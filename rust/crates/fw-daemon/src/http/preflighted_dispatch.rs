@@ -438,8 +438,8 @@ pub(super) fn respond_preflighted(
         return respond_review(res, head, worktrees, token, web_host.is_some_and(WebHostConfig::has_web_ui), now);
     }
     if let Resource::ModelDrift(route) = res {
-        let drift = provider_eval.map(ProviderEvalStore::drift);
-        return crate::model_drift::routes::respond(route, head, drift, now);
+        let drift = drift_store();
+        return crate::model_drift::routes::respond(route, head, drift.as_ref(), now);
     }
     if matches!(res, Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose) {
         return crate::backlog::respond(head, feature_requests);

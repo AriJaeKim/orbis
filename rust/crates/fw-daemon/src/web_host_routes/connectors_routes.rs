@@ -63,7 +63,7 @@ fn endpoint_url(url: &str) -> bool {
 
 // The credential is supplied by environment variable. Webhook tokens can also
 // be path components with no recognizable API-key prefix.
-fn safe_metadata(value: &str) -> bool {
+pub(crate) fn safe_metadata(value: &str) -> bool {
     use fw_core::secrets::{has_url_credentials, looks_like_raw_secret};
     const MIN_OPAQUE_LEN: usize = 20;
     let sensitive = |text: &str| {

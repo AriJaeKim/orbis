@@ -247,11 +247,7 @@ const BASELINE_ENV_KEYS: &[&str] = &[
 ];
 
 fn validate_model_and_effort(model: &str, effort: Option<&str>) -> io::Result<()> {
-    efforts::validate_model_identifier(model)?;
-    if effort.is_some_and(|level| !efforts::effort_allowed_for_model(model, level)) {
-        return Err(invalid("unsupported reasoning effort"));
-    }
-    Ok(())
+    efforts::validate_model_and_effort_with_catalog(model, effort, &[])
 }
 
 fn prepare_cli_command(
@@ -319,7 +315,21 @@ pub fn build_request(
     effort: Option<&str>,
     prompt: &str,
 ) -> io::Result<DirectRequest> {
-    build_request_with_env(provider, model, effort, prompt, |key| env::var_os(key))
+    build_request_with_catalog(provider, model, effort, &[], prompt)
+}
+
+/// Build a headless invocation admitting live catalog-reported effort slugs
+/// while enforcing explicit legacy model caps and strict slug validation.
+pub fn build_request_with_catalog(
+    provider: Provider,
+    model: &str,
+    effort: Option<&str>,
+    catalog_efforts: &[String],
+    prompt: &str,
+) -> io::Result<DirectRequest> {
+    build_request_with_env_and_catalog(provider, model, effort, catalog_efforts, prompt, |key| {
+        env::var_os(key)
+    })
 }
 
 fn worker_prompt(provider: Provider, prompt: &str, effort: Option<&str>) -> String {
@@ -338,6 +348,7 @@ fn worker_prompt(provider: Provider, prompt: &str, effort: Option<&str>) -> Stri
     family.render(&packet, effort.and_then(Effort::parse), "plan").prompt
 }
 
+#[cfg(test)]
 fn build_request_with_env(
     provider: Provider,
     model: &str,
@@ -345,7 +356,18 @@ fn build_request_with_env(
     prompt: &str,
     env_lookup: impl Fn(&str) -> Option<OsString>,
 ) -> io::Result<DirectRequest> {
-    validate_model_and_effort(model, effort)?;
+    build_request_with_env_and_catalog(provider, model, effort, &[], prompt, env_lookup)
+}
+
+fn build_request_with_env_and_catalog(
+    provider: Provider,
+    model: &str,
+    effort: Option<&str>,
+    catalog_efforts: &[String],
+    prompt: &str,
+    env_lookup: impl Fn(&str) -> Option<OsString>,
+) -> io::Result<DirectRequest> {
+    efforts::validate_model_and_effort_with_catalog(model, effort, catalog_efforts)?;
     if prompt.trim().is_empty() || prompt.contains('\0') || prompt.len() > MAX_PROMPT_BYTES {
         return Err(invalid("invalid prompt"));
     }

@@ -240,7 +240,8 @@ fn webhook_and_connector_hooks_deliver_and_fail_safe() {
         )
         .unwrap();
 
-    // Also write connectors.json with one auto-approved sink and one human-gated sink.
+    // Also write connectors.json exercising fail-closed redaction, event allowlist,
+    // approval gating, and HTTPS rejection alongside valid auto-approved sinks.
     std::fs::write(
         dir.join("connectors.json"),
         serde_json::to_vec(&json!({
@@ -257,6 +258,59 @@ fn webhook_and_connector_hooks_deliver_and_fail_safe() {
                     "credentialEnv": "HOOK_TOKEN",
                     "target": "ops",
                     "endpointUrl": "http://127.0.0.1:18778/notify"
+                },
+                {
+                    "id": "allowlisted-hook",
+                    "providerId": "generic_webhook",
+                    "kind": "notification_sink",
+                    "label": "Allowlisted Hook",
+                    "builtin": false,
+                    "enabled": true,
+                    "requireHumanApproval": false,
+                    "redactPayloads": true,
+                    "events": ["model_catalog_drift"],
+                    "credentialEnv": "HOOK_TOKEN",
+                    "target": "ops",
+                    "endpointUrl": "http://127.0.0.1:18781/events"
+                },
+                {
+                    "id": "wrong-event-hook",
+                    "providerId": "generic_webhook",
+                    "kind": "notification_sink",
+                    "label": "Wrong Event Hook",
+                    "builtin": false,
+                    "enabled": true,
+                    "requireHumanApproval": false,
+                    "redactPayloads": true,
+                    "events": ["gate.failed"],
+                    "credentialEnv": "HOOK_TOKEN",
+                    "target": "ops",
+                    "endpointUrl": "http://127.0.0.1:18782/other"
+                },
+                {
+                    "id": "missing-redact-hook",
+                    "providerId": "generic_webhook",
+                    "kind": "notification_sink",
+                    "label": "Missing Redact Hook",
+                    "builtin": false,
+                    "enabled": true,
+                    "requireHumanApproval": false,
+                    "credentialEnv": "HOOK_TOKEN",
+                    "target": "ops",
+                    "endpointUrl": "http://127.0.0.1:18783/unredacted"
+                },
+                {
+                    "id": "https-hook",
+                    "providerId": "generic_webhook",
+                    "kind": "notification_sink",
+                    "label": "HTTPS Hook",
+                    "builtin": false,
+                    "enabled": true,
+                    "requireHumanApproval": false,
+                    "redactPayloads": true,
+                    "credentialEnv": "HOOK_TOKEN",
+                    "target": "ops",
+                    "endpointUrl": "https://example.com/notify"
                 },
                 {
                     "id": "gated-hook",
@@ -285,15 +339,26 @@ fn webhook_and_connector_hooks_deliver_and_fail_safe() {
     }];
     let recorded = store.observe_catalog_models(&obs, now, None).unwrap();
     assert_eq!(recorded.len(), 1);
-    assert_eq!(ok_transport.calls(), 2);
-    let urls: Vec<String> = ok_transport
-        .requests()
-        .into_iter()
-        .map(|r| r.url)
-        .collect();
+    assert_eq!(ok_transport.calls(), 3);
+    let reqs = ok_transport.requests();
+    let urls: Vec<String> = reqs.iter().map(|r| r.url.clone()).collect();
     assert!(urls.contains(&"http://127.0.0.1:18777/hook".to_owned()));
     assert!(urls.contains(&"http://127.0.0.1:18778/notify".to_owned()));
-    assert!(!urls.iter().any(|u| u.contains("18779")));
+    assert!(urls.contains(&"http://127.0.0.1:18781/events".to_owned()));
+    assert!(!urls.iter().any(|u| u.contains("18779") || u.contains("18782") || u.contains("18783") || u.contains("example.com")));
+    for req in &reqs {
+        // LoopbackIngestTransport injects Content-Type itself; never duplicate it.
+        assert!(
+            req.headers
+                .iter()
+                .all(|(k, _)| !k.eq_ignore_ascii_case("content-type"))
+        );
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(body["event"], "model_catalog_drift");
+        assert!(body["connector_id"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(body["title"].as_str().is_some_and(|s| s.contains("claude-opus-5-6")));
+        assert!(body["body"].as_str().is_some_and(|s| s.contains("ultracode")));
+    }
 
     // Verify failing transport + panicking hook never break discovery or persistence.
     let failing_dir = temp_root("catalog_drift_failsafe");
@@ -609,4 +674,95 @@ fn discovery_and_provider_ingest_trigger_catalog_drift_hook_end_to_end() {
             && e.model_id == "claude-opus-5-6"
             && e.missing_efforts == vec!["ultracode"]
     }));
+
+    // Verify preflighted HTTP dispatch resolves ModelDriftStore via custom_providers without provider_eval.
+    let token = BearerToken::new(TOKEN).unwrap();
+    let status = json!({"snapshot_at": "2026-12-21T10:00:00Z"});
+    let providers = json!({});
+    let snap = Snapshot { status: &status, providers: &providers };
+    let raw = format!(
+        "GET /v1/models/drift/catalog HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+    );
+    let resp = crate::http::route_with_custom_providers(
+        raw.as_bytes(),
+        &snap,
+        Some(&custom_store),
+        None,
+        None,
+        Some(&token),
+        fixed_now(),
+    );
+    assert_eq!(resp.status, 200);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["unacknowledged_count"], 2);
+}
+
+#[test]
+fn webhook_url_validation_blocks_ssrf_https_and_path_secrets() {
+    for good in [
+        "http://127.0.0.1:18777/hook",
+        "http://localhost:8080/notify",
+        "http://[::1]:9000/drift",
+    ] {
+        assert!(super::catalog::validate_webhook_url(good).is_ok(), "{good}");
+    }
+    for bad in [
+        "https://example.com/hook",
+        "https://127.0.0.1:8443/hook",
+        concat!("http://", "169.254.169.254/latest/meta-data"),
+        concat!("http://", "10.0.0.1/hook"),
+        "http://0.0.0.0:8080/hook",
+        "http://2130706433/hook",
+        "http://0x7f000001/hook",
+        "http://127.0.0.1:8080/../secret",
+        "http://127.0.0.1:8080/%2e%2e/secret",
+        "http://127.0.0.1:8080/services/T00/B00/opaque",
+        "http://127.0.0.1:8080/webhooks/123",
+        "http://127.0.0.1:8080/%77ebhooks/123",
+        "http://127.0.0.1:8080/bot12345:opaque/send",
+        "http://127.0.0.1:8080/send/0123456789abcdefghij",
+        "http://user:pass@127.0.0.1:8080/hook",
+    ] {
+        assert!(super::catalog::validate_webhook_url(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn webhook_fanout_caps_targets_per_notification() {
+    let dir = temp_root("catalog_drift_webhook_cap");
+    let transport = MockWebhookTransport::new(false);
+    let store = ModelDriftStore::new(&dir).with_webhook_transport(transport.clone());
+    let connectors: Vec<Value> = (0..12)
+        .map(|i| {
+            json!({
+                "id": format!("hook-{i}"),
+                "providerId": "generic_webhook",
+                "kind": "notification_sink",
+                "label": format!("Hook {i}"),
+                "builtin": false,
+                "enabled": true,
+                "requireHumanApproval": false,
+                "redactPayloads": true,
+                "credentialEnv": "HOOK_TOKEN",
+                "target": "ops",
+                "endpointUrl": format!("http://127.0.0.1:{}/hook", 18800 + i)
+            })
+        })
+        .collect();
+    std::fs::write(
+        dir.join("connectors.json"),
+        serde_json::to_vec(&json!({"connectors": connectors})).unwrap(),
+    )
+    .unwrap();
+    let obs = vec![CatalogObservation {
+        provider: "claudeAgent".into(),
+        model_id: "claude-opus-5-6".into(),
+        observed_efforts: vec!["high".into(), "ultracode".into()],
+        observed_options: vec!["effort".into()],
+    }];
+    store.observe_catalog_models(&obs, fixed_now(), None).unwrap();
+    assert_eq!(
+        transport.calls(),
+        super::catalog::MAX_WEBHOOK_TARGETS_PER_NOTIFICATION
+    );
 }

@@ -10,7 +10,7 @@ const MAX_DISPLAY_NAME_LEN: usize = 128;
 const MAX_MODEL_ID_LEN: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum UrlScheme {
+pub(crate) enum UrlScheme {
     Http,
     Https,
 }
@@ -32,14 +32,14 @@ impl UrlScheme {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ValidatedUrl {
-    pub(super) scheme: UrlScheme,
-    pub(super) host: String,
-    pub(super) port: u16,
+pub(crate) struct ValidatedUrl {
+    pub(crate) scheme: UrlScheme,
+    pub(crate) host: String,
+    pub(crate) port: u16,
     explicit_port: Option<u16>,
     bracketed_ipv6: bool,
-    pub(super) path: String,
-    pub(super) is_loopback: bool,
+    pub(crate) path: String,
+    pub(crate) is_loopback: bool,
 }
 
 impl ValidatedUrl {
@@ -125,7 +125,7 @@ fn validate_url_path(raw_path: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(super) fn parse_validated_url(raw: &str) -> Result<ValidatedUrl, &'static str> {
+pub(crate) fn parse_validated_url(raw: &str) -> Result<ValidatedUrl, &'static str> {
     if raw.is_empty()
         || raw.len() > MAX_URL_LEN
         || raw.contains('\\')

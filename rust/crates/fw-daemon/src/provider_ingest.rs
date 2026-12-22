@@ -31,7 +31,7 @@ pub(crate) mod runtime;
 mod store;
 mod transport;
 mod types;
-mod validation;
+pub(crate) mod validation;
 
 pub use ingest::ingest_provider_models;
 pub(crate) use routes::{respond_custom_providers, respond_provider_ingest};
