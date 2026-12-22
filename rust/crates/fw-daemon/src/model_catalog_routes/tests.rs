@@ -747,3 +747,19 @@ fn refresh_reaps_on_success_failure_and_timeout() {
 }
 
 mod overrides;
+
+#[test]
+fn failed_registry_read_after_empty_discovery_returns_503() {
+    struct Empty;
+    impl ModelCatalogProbe for Empty {
+        fn providers(&self) -> Vec<String> { vec!["claude".into()] }
+        fn discover(&self, _: &str, _: bool) -> Option<ProviderDiscovery> { None }
+    }
+    let root = crate::storage::tests::temp_root("catalog-read-error");
+    std::fs::write(root.join("model_registry.json"), b"{").unwrap();
+    let registry = crate::model_registry::ModelRegistry::new(&root);
+    let response = discover(&Empty, false, b"", Some(&registry), Utc::now());
+    assert_eq!(response.status, 503);
+    assert!(String::from_utf8_lossy(&response.body).contains("model_registry_unavailable"));
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -653,7 +653,7 @@ test("disabled providers with stale available discovery rows and built-in fallba
   assert.ok(window.FW_T3_MODEL_CATALOG.some(m => m.provider === "Codex" && m.id === "gpt-6.3-astra"));
 });
 
-for (const pinned of [false, true]) test((pinned ? "pinned" : "user_custom") + " registry rows without effort overrides preserve active upstream effort restrictions and disabled reasoning", () => {
+for (const [pinned, aliases] of [[false, false], [true, false], [false, true]]) test((pinned ? "pinned" : aliases ? "alias user_custom" : "user_custom") + " registry rows without effort overrides preserve active upstream effort restrictions and disabled reasoning", () => {
   const { ctx, document, state, window } = setup();
   let onSnapshot = null;
   document.getElementById = id => ({ id });
@@ -706,7 +706,7 @@ for (const pinned of [false, true]) test((pinned ? "pinned" : "user_custom") + "
           efficiency_profile: { pinned_by_user: pinned },
           supported_effort_levels: ["low", "medium", "high", "xhigh", "max", "ultrathink"],
           default_effort: "medium", option_key: "effort",
-          provider_id: "claudeAgent",
+          provider_id: aliases ? "claude" : "claudeAgent",
           model_id: "claude-opus-5-6",
           capabilities: { supports_tools: true },
         },
@@ -715,7 +715,7 @@ for (const pinned of [false, true]) test((pinned ? "pinned" : "user_custom") + "
           efficiency_profile: { pinned_by_user: pinned },
           supported_effort_levels: ["low", "medium", "high", "xhigh", "max", "ultrathink"],
           default_effort: "medium", option_key: "effort",
-          provider_id: "claudeAgent",
+          provider_id: aliases ? "anthropic" : "claudeAgent",
           model_id: "claude-sonnet-5-6",
           capabilities: { supports_tools: true },
         },
@@ -734,6 +734,7 @@ for (const pinned of [false, true]) test((pinned ? "pinned" : "user_custom") + "
   assert.deepEqual([...sonnet.efforts], ["auto"]);
   assert.equal(sonnet.default_effort, "auto");
   assert.equal(sonnet.option_key, undefined);
+  assert.equal(sonnet.ultracode, undefined);
   assert.deepEqual([...window.fwModelEfforts("Claude", "claude-sonnet-5-6")], ["Auto"]);
 });
 

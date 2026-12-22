@@ -84,6 +84,8 @@ struct Document {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct ModelExtensionEntry {
     #[serde(default)]
+    record_sha256: Option<String>,
+    #[serde(default)]
     discovered_at: Option<DateTime<Utc>>,
     provider_id: String,
     model_id: String,
@@ -157,6 +159,7 @@ fn split_document_for_disk(doc: &Document) -> (Document, ModelExtensionsDocument
         }
         if supported_effort_levels.is_some() || !sample_effort_levels.is_empty() {
             ext_models.push(ModelExtensionEntry {
+                record_sha256: Some(storage::model_sidecar::record_hash(&disk_model)),
                 discovered_at: Some(m.discovered_at),
                 provider_id: m.provider_id.clone(),
                 model_id: m.model_id.clone(),
@@ -427,7 +430,10 @@ impl ModelRegistry {
         }
         let bytes = storage::read(&ext_path, MAX_BYTES).map_err(|_| Error::Unavailable)?;
         let ext: ModelExtensionsDocument =
-            serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
+            serde_json::from_value(storage::model_sidecar::select(
+                serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?,
+                &self.dir.join(FILE), MAX_BYTES,
+            ).map_err(|_| Error::Unavailable)?).map_err(|_| Error::Unavailable)?;
         ext.validate()?;
         Ok((ext, true))
     }
@@ -457,7 +463,8 @@ impl ModelRegistry {
                 .collect();
             for m in &mut doc.models {
                 if let Some(entry) = ext_map.get(&(m.provider_id.clone(), m.model_id.clone())) {
-                    if entry.discovered_at != Some(m.discovered_at) {
+                    if entry.discovered_at != Some(m.discovered_at)
+                        || entry.record_sha256.as_ref() != Some(&storage::model_sidecar::record_hash(m)) {
                         continue;
                     }
                     if m.capabilities.supports_reasoning_effort != Some(false)
@@ -485,16 +492,14 @@ impl ModelRegistry {
     }
     fn load(&self) -> Result<Document> {
         storage::ensure_dir_no_reparse(&self.dir).map_err(|_| Error::Unavailable)?;
-        let _lock = storage::lock(&self.dir.join("model_registry.lock"))
-            .map_err(|_| Error::Unavailable)?
-            .ok_or(Error::Unavailable)?;
+        let _lock = storage::store_lock(&self.dir.join("model_registry.lock"))
+            .map_err(|_| Error::Unavailable)?;
         Ok(self.load_with_meta()?.0)
     }
     fn edit<T>(&self, change: impl FnOnce(&mut Document) -> Result<T>) -> Result<T> {
         storage::ensure_dir_no_reparse(&self.dir).map_err(|_| Error::Unavailable)?;
-        let _lock = storage::lock(&self.dir.join("model_registry.lock"))
-            .map_err(|_| Error::Unavailable)?
-            .ok_or(Error::Unavailable)?;
+        let _lock = storage::store_lock(&self.dir.join("model_registry.lock"))
+            .map_err(|_| Error::Unavailable)?;
         let (mut doc, had_inline_extensions, prior_ext_doc) = self.load_with_meta()?;
         let encode_doc = |d: &Document| serde_json::to_vec(d).map_err(|_| Error::Unavailable);
         let encode_ext =
@@ -512,16 +517,11 @@ impl ModelRegistry {
         if next_disk.len() > MAX_BYTES || next_ext.len() > MAX_BYTES {
             return Err(Error::Unavailable);
         }
-        if next_ext != prior_ext || (had_inline_extensions && !next_ext_doc.models.is_empty()) {
+        if next_ext != prior_ext || next_disk != prior_disk || had_inline_extensions {
             let ext_path = self.dir.join(EXTENSIONS_FILE);
-            if storage::regular_exists_no_follow(&ext_path).map_err(|_| Error::Unavailable)? {
-                storage::verify_file_no_reparse(&ext_path).map_err(|_| Error::Unavailable)?;
-            }
-            storage::atomic(&ext_path, &next_ext, None).map_err(|_| Error::Unavailable)?;
-        }
-        if next_disk != prior_disk || had_inline_extensions {
-            storage::atomic(&self.dir.join(FILE), &next_disk, None)
-                .map_err(|_| Error::Unavailable)?;
+            storage::model_sidecar::commit(
+                &self.dir.join(FILE), &next_disk, &ext_path, &prior_ext, &next_ext, MAX_BYTES,
+            ).map_err(|_| Error::Unavailable)?;
         }
         Ok(result)
     }

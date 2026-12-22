@@ -22034,9 +22034,17 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         ? {...p, available: false, models: []}
         : p))
       : Object.fromEntries(Object.entries(data.providers || {}).filter(([prov]) => !isProviderBlocked(blocked, prov)));
-    const active = new Map(), enabledProviders = new Set();
+    const active = new Map(), activeByFamily = new Map(), enabledProviders = new Set();
     const idOf = x => { const r = typeof x === "string" ? x : x?.id || x?.slug || x?.model_id; return typeof r === "string" ? r.trim() : ""; };
-    const mark = (prov, item) => { const id = idOf(item); if (prov && id && !active.has(prov + "\0" + id)) active.set(prov + "\0" + id, typeof item === "object" && item ? item : null); };
+    const familyKey = (prov, id) => (modelAliases.get(prov) || prov) + "\0" + id;
+    const mark = (prov, item) => {
+      const id = idOf(item);
+      if (!prov || !id) return;
+      const row = typeof item === "object" && item ? item : null;
+      const key = prov + "\0" + id, family = familyKey(prov, id);
+      if (!active.has(key)) active.set(key, row);
+      if (!activeByFamily.has(family)) activeByFamily.set(family, row);
+    };
     if (Array.isArray(filteredProviders)) {
       for (const p of filteredProviders) {
         if (!p?.provider || !p.available || isProviderBlocked(blocked, p.provider)) continue;
@@ -22076,7 +22084,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const levels = (caps ? [caps.supported_effort_levels] : [m.supported_effort_levels, m.effort_levels, m.efforts])
         .find(a => Array.isArray(a) && a.length > 0);
       const hasEfforts = Boolean(levels);
-      const key = pid + "\0" + mid, upstream = active.get(key);
+      const key = pid + "\0" + mid, upstream = active.get(key) ?? activeByFamily.get(familyKey(pid, mid));
       const upstreamDisabled = upstream?.supports_reasoning_effort === false || upstream?.capabilities?.supports_reasoning_effort === false;
       if (!isCustom && !(isPinned && active.has(key) && (reasoningFlag === false || hasEfforts || (reasoningFlag === true && upstreamDisabled)))) continue;
       const row = {provider: pid, id: mid};

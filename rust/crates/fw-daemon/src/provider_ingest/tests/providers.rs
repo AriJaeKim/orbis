@@ -600,6 +600,37 @@ fn custom_providers_on_disk_is_base_bb4a0497_rollback_compatible() {
     assert_eq!(sonnet.supports_reasoning_effort, Some(false));
     assert!(sonnet.effort_levels.is_empty());
 
+    let prior = fs::read(store.extensions_path()).unwrap();
+    for missing in ["ingested_at", "record_sha256"] {
+        let mut unbound: Value = serde_json::from_slice(&prior).unwrap();
+        for entry in unbound["models"].as_array_mut().unwrap() {
+            entry.as_object_mut().unwrap().remove(missing);
+        }
+        fs::write(store.extensions_path(), serde_json::to_vec(&unbound).unwrap()).unwrap();
+        assert!(store.list().unwrap()[0].ingested_models.iter().all(|m| m.supports_reasoning_effort.is_none()));
+    }
+    fs::write(store.extensions_path(), &prior).unwrap();
+    for delete in [false, true] {
+        let mut profiles = reloaded.ingested_models.clone();
+        if delete {
+            profiles.retain(|m| m.id != sonnet.id);
+        } else {
+            let model = profiles.iter_mut().find(|m| m.id == sonnet.id).unwrap();
+            model.supports_reasoning_effort = Some(true);
+            model.effort_levels = vec!["high".into()];
+        }
+        store.record_ingested_models("anthro-rollback", profiles, fixed_now()).unwrap();
+        let committed = store.list().unwrap();
+        let union = crate::storage::model_sidecar::stage(
+            &prior, &fs::read(store.path()).unwrap(), &fs::read(store.extensions_path()).unwrap(),
+        ).unwrap();
+        fs::write(store.extensions_path(), union).unwrap();
+        assert_eq!(store.list().unwrap(), committed);
+        fs::write(store.path(), &disk_bytes).unwrap();
+        assert_eq!(CustomProviderStore::new(&dir).list().unwrap()[0], reloaded);
+        fs::write(store.extensions_path(), &prior).unwrap();
+    }
+
     // 3. Simulate a rolled-back bb4a0497 binary re-ingesting claude-sonnet-5-6 at a newer timestamp:
     // rolling forward must not apply the stale disabled sidecar entry over the newer ingestion.
     let mut disk_json: Value = serde_json::from_slice(&disk_bytes).unwrap();

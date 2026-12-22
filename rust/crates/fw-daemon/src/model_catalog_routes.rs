@@ -652,10 +652,11 @@ pub(crate) fn discover(
     let stored_caps: std::collections::HashMap<
         (String, String),
         (crate::model_registry::Capabilities, bool),
-    > = models
-        .and_then(|store| store.list().ok())
+    > = match models.map(|store| store.list()).transpose() {
+        Ok(rows) => rows.unwrap_or_default(),
+        Err(_) => return error(503, "model_registry_unavailable"),
+    }
         .into_iter()
-        .flatten()
         .map(|m| {
             let locked = m.efficiency_profile.pinned_by_user
                 || m.source == crate::model_registry::Source::UserCustom;

@@ -251,6 +251,21 @@ fn model_registry_on_disk_is_base_bb4a0497_rollback_compatible() {
     assert_eq!(sonnet.capabilities.supports_reasoning_effort, Some(false));
     assert_eq!(sonnet.capabilities.supported_effort_levels, None);
 
+    // A PUT stages the next sidecar before replacing the primary.
+    let old_ext = fs::read(root.join(EXTENSIONS_FILE)).unwrap();
+    call(
+        "PUT",
+        "/v1/models/registry/claude-opus-5-6?provider_id=claude",
+        r#"{"capabilities":{"supports_reasoning_effort":false}}"#,
+    );
+    let next = fs::read(root.join(FILE)).unwrap();
+    let next_ext = fs::read(root.join(EXTENSIONS_FILE)).unwrap();
+    let union = storage::model_sidecar::stage(&old_ext, &next, &next_ext).unwrap();
+    fs::write(root.join(EXTENSIONS_FILE), union).unwrap();
+    fs::write(root.join(FILE), &raw_bytes).unwrap();
+    assert_eq!(json!(registry.list().unwrap()), json!(reloaded));
+    fs::write(root.join(EXTENSIONS_FILE), old_ext).unwrap();
+
     // 6. Simulate a rolled-back bb4a0497 daemon disabling reasoning on claude-opus-5-6 directly in model_registry.json:
     // rolling forward must NOT resurrect stale supported_effort_levels from the sidecar.
     let mut disk_json: Value = serde_json::from_slice(&raw_bytes).unwrap();
@@ -312,4 +327,68 @@ fn model_registry_on_disk_is_base_bb4a0497_rollback_compatible() {
     assert_eq!(fs::read(path).unwrap(), bytes);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rotation_binds_sample_efforts_to_record() {
+    let root = storage::tests::temp_root("rotation");
+    let reg = ModelRegistry::new(&root);
+    reg.ingest_discovered_models("claude", [("test", Capabilities::default())], fixed_now()).unwrap();
+    let observe = |n| Observation {
+        input_tokens: Some(n),
+        output_tokens: Some(1),
+        capabilities: Capabilities {
+            supported_effort_levels: Some(vec!["high".into()]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    reg.edit(|doc| {
+        for n in 1..=32 {
+            doc.models[0].observe(observe(n));
+        }
+        Ok(())
+    }).unwrap();
+    let before = reg.list().unwrap();
+    assert_eq!(before[0].samples.len(), 32);
+    let primary = root.join(FILE);
+    let sidecar = root.join(EXTENSIONS_FILE);
+    let old = fs::read(&primary).unwrap();
+    let ext = fs::read(&sidecar).unwrap();
+    reg.record("test", None, observe(33)).unwrap();
+    let after = reg.list().unwrap();
+    let new = fs::read(&primary).unwrap();
+    let union = storage::model_sidecar::stage(&ext, &new, &fs::read(&sidecar).unwrap()).unwrap();
+    fs::write(&sidecar, union).unwrap();
+    assert_eq!(json!(reg.list().unwrap()), json!(after));
+    fs::write(&primary, old).unwrap();
+    assert_eq!(json!(reg.list().unwrap()), json!(before));
+    fs::write(&sidecar, ext).unwrap();
+    fs::write(&primary, new).unwrap();
+    assert!(reg.list().unwrap()[0].samples.iter().all(|s| s.capabilities.supported_effort_levels.is_none()));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn both_stores_wait_for_other_handles() {
+    let root = storage::tests::temp_root("model-contention");
+    for name in ["model_registry.lock", "custom-providers.lock"] {
+        let path = root.join(name);
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let thread = std::thread::spawn(move || {
+            let _guard = storage::store_lock(&path).unwrap();
+            tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        });
+        let start = std::time::Instant::now();
+        rx.recv().unwrap();
+        if name == "model_registry.lock" {
+            ModelRegistry::new(&root).list().unwrap();
+        } else {
+            crate::provider_ingest::CustomProviderStore::new(&root).list().unwrap();
+        }
+        assert!(start.elapsed() >= std::time::Duration::from_millis(80));
+        thread.join().unwrap();
+    }
+    let _ = fs::remove_dir_all(root);
 }

@@ -1,6 +1,6 @@
 use super::*;
 use crate::storage::{
-    atomic, ensure_dir_no_reparse, read, regular_exists_no_follow, verify_dir_no_reparse,
+    model_sidecar, ensure_dir_no_reparse, read, regular_exists_no_follow, verify_dir_no_reparse,
     verify_file_no_reparse,
 };
 use chrono::{DateTime, Utc};
@@ -21,6 +21,8 @@ struct CustomProvidersDocument {
 /// Persisted rollback-safe extension record for one custom provider model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CustomProviderModelExtension {
+    #[serde(default)]
+    record_sha256: Option<String>,
     provider_id: String,
     model_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,15 +83,17 @@ fn split_custom_providers_for_disk(
     for provider in &mut disk_doc.providers {
         for model in &mut provider.ingested_models {
             if let Some(flag) = model.supports_reasoning_effort.take() {
+                if !flag && model.effort_levels.is_empty() {
+                    model.effort_levels.push("low".to_owned());
+                }
                 ext_models.push(CustomProviderModelExtension {
+                    record_sha256: Some(model_sidecar::record_hash(model)),
                     provider_id: provider.id.clone(),
                     model_id: model.id.clone(),
                     supports_reasoning_effort: Some(flag),
                     ingested_at: Some(model.ingested_at.clone()),
                 });
-                if !flag && model.effort_levels.is_empty() {
-                    model.effort_levels.push("low".to_owned());
-                }
+
             }
         }
     }
@@ -191,17 +195,18 @@ impl CustomProviderStore {
         let value =
             parse_strict(&bytes, limits).map_err(|_| ProviderIngestError::StoreUnavailable)?;
         reject_forbidden_secret_keys(&value).map_err(|_| ProviderIngestError::StoreUnavailable)?;
+        let value = model_sidecar::select(value, &self.path(), MAX_CUSTOM_PROVIDERS_FILE_BYTES)
+            .map_err(|_| ProviderIngestError::StoreUnavailable)?;
         let ext: CustomProvidersExtensionsDocument =
             serde_json::from_value(value).map_err(|_| ProviderIngestError::StoreUnavailable)?;
         ext.validate()?;
         Ok((ext, true))
     }
 
-    fn file_lock(&self) -> Result<crate::storage::FileLock, ProviderIngestError> {
+    fn file_lock(&self) -> Result<fw_core::storage::SidecarLock, ProviderIngestError> {
         ensure_dir_no_reparse(&self.state_dir).map_err(|_| ProviderIngestError::StoreUnavailable)?;
-        crate::storage::lock(&self.state_dir.join("custom-providers.lock"))
-            .map_err(|_| ProviderIngestError::StoreUnavailable)?
-            .ok_or(ProviderIngestError::StoreUnavailable)
+        crate::storage::store_lock(&self.state_dir.join("custom-providers.lock"))
+            .map_err(|_| ProviderIngestError::StoreUnavailable)
     }
 
     fn load_unlocked(&self) -> Result<CustomProvidersDocument, ProviderIngestError> {
@@ -235,7 +240,8 @@ impl CustomProviderStore {
                         && entry
                             .ingested_at
                             .as_deref()
-                            .is_none_or(|ts| ts == model.ingested_at)
+                            .is_some_and(|ts| ts == model.ingested_at)
+                        && entry.record_sha256.as_ref() == Some(&model_sidecar::record_hash(model))
                     {
                         model.supports_reasoning_effort = entry.supports_reasoning_effort;
                         if model.supports_reasoning_effort == Some(false) {
@@ -266,21 +272,15 @@ impl CustomProviderStore {
             return Err(ProviderIngestError::StoreUnavailable);
         }
         let ext_path = self.extensions_path();
-        let (prior, ext_exists) = self.load_extensions_unlocked()?;
-        if prior != ext_doc {
-            if ext_exists {
-                verify_file_no_reparse(&ext_path)
-                    .map_err(|_| ProviderIngestError::StoreUnavailable)?;
-            }
-            let ext_bytes = serde_json::to_vec_pretty(&ext_doc)
-                .map_err(|_| ProviderIngestError::StoreUnavailable)?;
-            if ext_bytes.len() > MAX_CUSTOM_PROVIDERS_FILE_BYTES {
-                return Err(ProviderIngestError::StoreUnavailable);
-            }
-            atomic(&ext_path, &ext_bytes, None)
-                .map_err(|_| ProviderIngestError::StoreUnavailable)?;
+        let (prior, _) = self.load_extensions_unlocked()?;
+        let encode = |doc: &CustomProvidersExtensionsDocument| serde_json::to_vec(doc)
+            .map_err(|_| ProviderIngestError::StoreUnavailable);
+        let next = encode(&ext_doc)?;
+        if next.len() > MAX_CUSTOM_PROVIDERS_FILE_BYTES {
+            return Err(ProviderIngestError::StoreUnavailable);
         }
-        atomic(&path, &bytes, None).map_err(|_| ProviderIngestError::StoreUnavailable)
+        model_sidecar::commit(&path, &bytes, &ext_path, &encode(&prior)?, &next,
+            MAX_CUSTOM_PROVIDERS_FILE_BYTES).map_err(|_| ProviderIngestError::StoreUnavailable)
     }
 
     /// List all persisted custom providers in deterministic ID order.
