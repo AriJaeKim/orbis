@@ -82,6 +82,7 @@ pub(crate) struct ProviderPace {
 pub(crate) fn provider_pace(
     status: &Value,
     providers: &Value,
+    toggles: Option<&ToggleState>,
     provider: &str,
     now: DateTime<Utc>,
 ) -> ProviderPace {
@@ -93,7 +94,12 @@ pub(crate) fn provider_pace(
         return ProviderPace::default();
     };
     ProviderPace {
-        reset_burn: pre_reset_burn_active(status, kind, &read_cloud_meter(status, kind, now)),
+        reset_burn: pre_reset_burn_active_with_toggles(
+            status,
+            toggles,
+            kind,
+            &read_cloud_meter(status, kind, now),
+        ),
         weekly_posture: weekly_posture(status, providers, kind, now),
     }
 }
@@ -182,4 +188,54 @@ fn telemetry(
     out.five_hour = session.map(|w| window(w, SESSION_WINDOW_MINS));
     out.weekly = weekly.map(|w| window(w, WEEKLY_WINDOW_MINS));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::slot_refill_concurrency::stream_concurrency;
+    use fw_core::pacing_concurrency::StreamConcurrency;
+
+    #[test]
+    fn provider_pace_reads_persisted_pre_reset_burn_window_from_toggles() {
+        let now = DateTime::parse_from_rfc3339("2026-12-10T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let session_reset = (now + chrono::Duration::minutes(20)).to_rfc3339();
+        let weekly_reset = (now + chrono::Duration::days(6)).to_rfc3339();
+        let status = json!({
+            "provider_pacing_modes": {"codex": "never_hold_auto", "claude": "never_hold_auto"},
+            "meters": {
+                "codex": {
+                    "as_of": now.to_rfc3339(), "ok": true, "stale": false,
+                    "five_hour": {"pct": 30.0, "window_min": 300, "resets_at": session_reset},
+                    "weekly": {"pct": 70.0, "window_min": 10_080, "resets_at": weekly_reset}
+                },
+                "claude": {
+                    "as_of": now.to_rfc3339(), "ok": true, "stale": false,
+                    "five_hour": {"pct": 30.0, "window_min": 300, "resets_at": session_reset},
+                    "seven_day": {"pct": 70.0, "window_min": 10_080, "resets_at": weekly_reset}
+                }
+            }
+        });
+        let mut toggles = ToggleState::default();
+        toggles.provider_pacing.entry("codex".into()).or_default().pre_reset_burn_window_mins =
+            Some(60);
+        toggles.provider_pacing.entry("claude".into()).or_default().pre_reset_burn_window_mins =
+            Some(0);
+
+        let codex_pace = provider_pace(&status, &Value::Null, Some(&toggles), "codex", now);
+        assert_eq!(codex_pace.reset_burn, Some(true));
+        assert_eq!(
+            stream_concurrency(&status, &status, &Value::Null, Some(&toggles), "codex", false, now),
+            StreamConcurrency::Parallel
+        );
+
+        let claude_pace = provider_pace(&status, &Value::Null, Some(&toggles), "claude", now);
+        assert_eq!(claude_pace.reset_burn, Some(false));
+        assert_eq!(
+            stream_concurrency(&status, &status, &Value::Null, Some(&toggles), "claude", false, now),
+            StreamConcurrency::Serial
+        );
+    }
 }

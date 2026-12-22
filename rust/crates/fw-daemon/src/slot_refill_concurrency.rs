@@ -74,7 +74,8 @@ pub(crate) fn stream_concurrency(
     }
     let burn = burn_requests_parallel(modes, toggles, provider);
     if any(PacingConcurrency::Auto) && never_hold(modes, toggles, provider) {
-        let pace = crate::dispatch_eval::usage::provider_pace(status, providers, provider, now);
+        let pace =
+            crate::dispatch_eval::usage::provider_pace(status, providers, toggles, provider, now);
         return auto_concurrency(AutoPaceInput {
             host_constrained,
             burn: burn || pace.reset_burn == Some(true),

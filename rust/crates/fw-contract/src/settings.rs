@@ -384,7 +384,7 @@ impl ProviderPacingMode {
                 "Skip pacing delays. Start one worker when the host is idle. Hard limits still apply."
             }
             Self::NeverHoldAuto => {
-                "Ignores pacing holds. Runs one worker when over pace, several when under."
+                "Ignores pacing holds. Runs one worker when the host is idle and over pace, several when under."
             }
         }
     }

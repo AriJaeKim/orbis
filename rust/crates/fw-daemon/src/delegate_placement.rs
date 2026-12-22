@@ -532,6 +532,7 @@ fn place_admitted_delegate(
         toggles,
         svc,
         live,
+        balance.telemetry,
         snap.status,
         &provider,
         mode == PermissionMode::ReadOnly,

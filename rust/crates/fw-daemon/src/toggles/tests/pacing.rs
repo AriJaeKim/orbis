@@ -356,9 +356,52 @@ fn alias_mode_write_replaces_sibling_modes_except_hold() {
 #[test]
 fn group_write_keeps_a_member_that_does_not_answer_to_the_group() {
     let (_, apply) = applier("pacing-local-group");
-    apply(json!({"provider_pacing":{"bonsai":{"mode":"slow"}}}));
-    let state = apply(json!({"provider_pacing":{"local":{"mode":"burn"}}}));
-    assert_eq!(saved_mode(&state, "bonsai"), Some("slow"));
+    for mode in ["slow", "never_hold", "never_hold_slow", "never_hold_auto"] {
+        apply(json!({"provider_pacing":{"bonsai":{"mode":mode}}}));
+        for local_patch in [
+            json!({"mode":"burn"}), json!({"mode":"normal"}),
+            json!({"mode":"hold"}), json!({"mode":null}), json!(null),
+        ] {
+            let state = apply(json!({"provider_pacing":{"local":local_patch}}));
+            assert_eq!(saved_mode(&state, "bonsai"), Some(mode), "bonsai={mode}, local={local_patch}");
+        }
+    }
+}
+
+#[test]
+fn hold_and_burn_do_not_copy_onto_sibling_aliases_and_release_cleanly() {
+    for (key, sibling) in [("claude", "anthropic"), ("codex", "openai"), ("gemini", "antigravity")] {
+        let (_, apply) = applier("pacing-hold-burn-alias");
+        // Hold on one alias holds the provider without copying hold onto the sibling,
+        // so releasing that alias releases the provider cleanly.
+        apply(json!({"provider_pacing":{sibling:{"mode":"normal"}}}));
+        let held = apply(json!({"provider_pacing":{key:{"mode":"hold"}}}));
+        assert_eq!(saved_mode(&held, key), Some("hold"));
+        assert_eq!(saved_mode(&held, sibling), Some("normal"));
+        let mut modes = json!({});
+        crate::runtime::overlay_persisted_pacing_modes(&mut modes, &Value::Null, Some(&held));
+        assert!(crate::web_host_routes::held_with_modes(&json!({}), &Value::Null, Some(&held), key, &modes));
+        assert!(crate::web_host_routes::held_with_modes(&json!({}), &Value::Null, Some(&held), sibling, &modes));
+
+        let released = apply(json!({"provider_pacing":{key:{"mode":"normal"}}}));
+        assert_eq!((saved_mode(&released, key), saved_mode(&released, sibling)), (Some("normal"), Some("normal")));
+        let mut modes = json!({});
+        crate::runtime::overlay_persisted_pacing_modes(&mut modes, &Value::Null, Some(&released));
+        assert!(!crate::web_host_routes::held_with_modes(&json!({}), &Value::Null, Some(&released), key, &modes));
+        assert!(!crate::web_host_routes::held_with_modes(&json!({}), &Value::Null, Some(&released), sibling, &modes));
+
+        // Burn clears non-hold siblings instead of copying burn, and clearing burn leaves no stale burn.
+        apply(json!({"provider_pacing":{sibling:{"mode":"slow"}}}));
+        let burned = apply(json!({"provider_pacing":{key:{"mode":"burn"}}}));
+        assert_eq!(saved_mode(&burned, key), Some("burn"));
+        assert_eq!(saved_mode(&burned, sibling), None);
+        for clear in [json!({"mode":null}), json!(null)] {
+            apply(json!({"provider_pacing":{sibling:{"mode":"burn"}}}));
+            let cleared = apply(json!({"provider_pacing":{key:clear}}));
+            assert_eq!(saved_mode(&cleared, key), None);
+            assert_eq!(saved_mode(&cleared, sibling), None, "{key} clear={clear}");
+        }
+    }
 }
 
 /// What an older binary sees when it meets a newer mode: the whole store is unavailable until

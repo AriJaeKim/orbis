@@ -212,7 +212,7 @@ pub(super) fn respond_dispatch_evaluate(
     }
     let reserve = |provider: &str| {
         let svc = sessions.ok_or_else(|| error(503, "sessions_unavailable"))?;
-        delegate_guards::reserve(toggles, svc, live, snap.status, provider, false, now)
+        delegate_guards::reserve(toggles, svc, live, telemetry, snap.status, provider, false, now)
     };
     let evaluate = |input: Evaluation| -> Result<DispatchPlan, Response> {
         let mut task = input.task;

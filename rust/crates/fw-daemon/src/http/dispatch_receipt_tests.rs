@@ -417,7 +417,7 @@ fn dispatch_eval_shadow_routing_is_task_specific_and_preserves_pins() {
     assert_eq!(denied["plan"]["reason"], "recovery_probe_unavailable", "{denied}");
     let reserve = |alias_mode| {
         let snapshot = json!({"provider_pacing_modes":{"openai":alias_mode}});
-        delegate_guards::reserve(Some(&toggles), &svc, None, &snapshot, "codex", false, now)
+        delegate_guards::reserve(Some(&toggles), &svc, None, None, &snapshot, "codex", false, now)
             .is_ok()
     };
     assert!(!reserve("never_hold"), "a saved hold wins across aliases");
@@ -459,14 +459,14 @@ fn delegate_guards_read_only_reservation_skips_only_the_pr_limit() {
     let live = delegate_guards::sample(Some(20.), Some(100.), Some(1));
     let allowed = |read_only, mode| {
         let status = json!({"provider_pacing_modes":{"codex":mode}});
-        delegate_guards::reserve(Some(&toggles), &svc, Some(&live), &status, "codex", read_only, now).is_ok()
+        delegate_guards::reserve(Some(&toggles), &svc, Some(&live), None, &status, "codex", read_only, now).is_ok()
     };
     assert!(allowed(true, "normal"));
     assert!(!allowed(false, "normal"));
     assert!(!allowed(true, "hold"));
     for (provider, alias) in [("qwen4", "local"), ("local", "qwen4_local"), ("colab", "qwen4_colab")] {
         let status = json!({"provider_pacing_modes":{(alias):"HoLd"}});
-        assert!(delegate_guards::reserve(Some(&toggles), &svc, Some(&live), &status, provider, true, now).is_err());
+        assert!(delegate_guards::reserve(Some(&toggles), &svc, Some(&live), None, &status, provider, true, now).is_err());
     }
 }
 

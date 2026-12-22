@@ -309,6 +309,28 @@ describe("live workbench writes", () => {
     expect(patches[1]).toMatchObject({ engine_settings: { slot_refill: { ...slot, max_active_streams: null } } });
   });
 
+  it("preserves burn_min_streams (including explicit 1) when saving the Refill panel", async () => {
+    for (const burnMin of [1, 3]) {
+      const slot = { ...engine.slot_refill, max_active_streams: 6, max_ram_pct: 88, burn_min_streams: burnMin };
+      const patches = daemon({ engine_settings: { ...engine, slot_refill: slot } });
+      const refill = await loadRefill();
+      const saved = await refill.save({ ...refill.value, minActiveStreams: 3, ramCeilingPct: 82 });
+      expect(saved.value).toEqual({ enabled: true, minActiveStreams: 3, maxActiveStreams: 6, ramCeilingPct: 82 });
+      expect(patches[0]).toEqual({
+        engine_settings: {
+          ...engine,
+          slot_refill: {
+            enabled: true,
+            min_active_streams: 3,
+            max_active_streams: 6,
+            max_ram_pct: 82,
+            burn_min_streams: burnMin,
+          },
+        },
+      });
+    }
+  });
+
   it("rejects malformed refill limits before they can be replaced by defaults", async () => {
     const slot = { ...engine.slot_refill, max_active_streams: 1, max_ram_pct: 80 };
     const patches = daemon({ engine_settings: { ...engine, slot_refill: slot } });

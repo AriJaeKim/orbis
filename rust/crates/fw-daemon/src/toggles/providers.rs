@@ -6,8 +6,9 @@ pub(crate) fn validate_pacing_mode(mode: &str) -> bool {
     ProviderPacingMode::parse(mode).is_some_and(|known| known.as_str() == mode)
 }
 
-/// Whether writing `update` for `key` also replaces the `saved` mode of its alias. All alias
-/// modes must agree, or the new mode would do nothing. A hold stays until cleared by name.
+/// Whether writing `update` for `key` also updates the `saved` mode of its alias. All alias
+/// modes must agree, or the new mode would do nothing. A hold stays until cleared by name,
+/// and neither `burn` nor `hold` is ever copied onto a sibling alias.
 pub(super) fn sibling_mode_follows(
     key: &str,
     alias: &str,
@@ -19,8 +20,14 @@ pub(super) fn sibling_mode_follows(
     };
     // `local` lists bonsai as a member, but bonsai does not answer to `local`.
     let same_provider = crate::web_host_routes::provider_name_aliases(alias).contains(&key);
-    saved.is_some_and(ProviderPacingMode::skips_meter_pacing)
-        || (update.is_some() && same_provider && saved != Some(ProviderPacingMode::Hold))
+    if !same_provider {
+        return false;
+    }
+    if update.and_then(ProviderPacingMode::parse) == Some(ProviderPacingMode::Hold) {
+        return false;
+    }
+    saved.is_some_and(|mode| mode.skips_meter_pacing() || mode == ProviderPacingMode::Burn)
+        || (update.is_some() && saved != Some(ProviderPacingMode::Hold))
 }
 
 fn validate_pacing_pct(pct: f64) -> bool {

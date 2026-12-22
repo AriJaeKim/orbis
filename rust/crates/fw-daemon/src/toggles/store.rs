@@ -321,12 +321,18 @@ impl ToggleStore {
         }
         if let Some(pacing) = &patch.provider_pacing {
             for (key, maybe_patch) in pacing {
-                // Keep aliases in step. Clears and deletions only retire sibling bypasses.
+                // Keep aliases in step. Clears and deletions only retire sibling bypasses/burn;
+                // burn clears non-hold siblings instead of copying burn onto them.
                 let update = match maybe_patch {
                     None => Some(None),
                     Some(patch) => patch.mode.clone(),
                 };
                 if let Some(mode) = update {
+                    let sibling_mode = if mode.as_deref() == Some("burn") {
+                        None
+                    } else {
+                        mode.clone()
+                    };
                     for &alias in crate::web_host_routes::provider_name_aliases(key) {
                         if !matches!(pacing.get(alias), Some(None))
                             && !pacing.get(alias).and_then(Option::as_ref).is_some_and(|p| p.mode.is_some())
@@ -335,7 +341,7 @@ impl ToggleStore {
                                 key, alias, saved.mode.as_deref(), mode.as_deref(),
                             )
                         {
-                            saved.mode = mode.clone();
+                            saved.mode = sibling_mode.clone();
                         }
                     }
                 }

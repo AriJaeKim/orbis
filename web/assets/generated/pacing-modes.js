@@ -9,5 +9,5 @@ window.ORBIS_PACING_MODES = Object.freeze([
   {"hint": "Hold new work on this provider.", "label": "Hold", "wire": "hold"},
   {"hint": "Skip pacing delays. Explicit holds and hard limits still apply.", "label": "Never hold", "wire": "never_hold"},
   {"hint": "Skip pacing delays. Start one worker when the host is idle. Hard limits still apply.", "label": "Never hold (slow)", "wire": "never_hold_slow"},
-  {"hint": "Ignores pacing holds. Runs one worker when over pace, several when under.", "label": "Never hold (auto)", "wire": "never_hold_auto"},
+  {"hint": "Ignores pacing holds. Runs one worker when the host is idle and over pace, several when under.", "label": "Never hold (auto)", "wire": "never_hold_auto"},
 ].map(Object.freeze));

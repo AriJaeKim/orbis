@@ -35,6 +35,7 @@ export interface SlotRefillWireConfig {
   min_active_streams: number;
   max_active_streams: number | null;
   max_ram_pct: number;
+  burn_min_streams?: number | null;
 }
 
 export const DEFAULT_REFILL_HOOK_CONFIG: Readonly<RefillHookConfig> = Object.freeze({
@@ -115,8 +116,12 @@ export function createRefillHookState(initial?: Partial<RefillHookConfig>): Refi
 
 // ------------------------------------------------------------- wire adapters
 
-export function toSlotRefillConfig(config: RefillHookConfig): SlotRefillWireConfig {
+export function toSlotRefillConfig(
+  config: RefillHookConfig,
+  existing?: Partial<SlotRefillWireConfig> | null,
+): SlotRefillWireConfig {
   return {
+    ...(existing ?? {}),
     enabled: Boolean(config.enabled),
     min_active_streams: config.minActiveStreams,
     max_active_streams: config.maxActiveStreams,

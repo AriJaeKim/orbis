@@ -180,7 +180,9 @@ function refillSetting(state: Json): Setting<Refill> {
   return {
     value,
     async save(next) {
-      return refillSetting(await patchEngine(state, { ...engine, slot_refill: toSlotRefillConfig(next) }));
+      return refillSetting(
+        await patchEngine(state, { ...engine, slot_refill: { ...engine.slot_refill, ...toSlotRefillConfig(next) } }),
+      );
     },
   };
 }

@@ -3978,7 +3978,7 @@
             "wire": "never_hold_slow"
           },
           {
-            "hint": "Ignores pacing holds. Runs one worker when over pace, several when under.",
+            "hint": "Ignores pacing holds. Runs one worker when the host is idle and over pace, several when under.",
             "label": "Never hold (auto)",
             "wire": "never_hold_auto"
           }

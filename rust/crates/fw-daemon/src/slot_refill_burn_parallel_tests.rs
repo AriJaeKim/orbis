@@ -132,6 +132,40 @@ fn gemini_burn_gets_parallel_slots_but_keeps_85_percent_cap() {
 }
 
 #[test]
+fn alias_burn_patch_does_not_raise_canonical_hard_cap() {
+    for (canonical, alias) in [("antigravity", "gemini"), ("claude", "anthropic")] {
+        let dir = crate::storage::tests::temp_root("alias-burn-cap");
+        let store = ToggleStore::new(&dir);
+        let apply = |patch: Value| {
+            store.apply_patch(&serde_json::from_value(patch).unwrap(), 1).unwrap();
+            store.load().unwrap()
+        };
+        apply(json!({"provider_pacing":{(canonical):{"mode":"normal","hard_cap_pct":99}}}));
+        let state = apply(json!({"provider_pacing":{(alias):{"mode":"burn"}}}));
+        assert_eq!(state.provider_pacing[canonical].mode, None);
+        assert_eq!(state.provider_pacing[alias].mode.as_deref(), Some("burn"));
+        let mut modes = json!({});
+        crate::runtime::overlay_persisted_pacing_modes(&mut modes, &Value::Null, Some(&state));
+        assert!(!burn_raises_quota_cap(&modes, Some(&state), canonical));
+        assert!(burn_requests_parallel(&modes, Some(&state), canonical));
+        let status = |pct: f64| {
+            json!({"meters":{(canonical):{
+                "as_of":chrono::Utc::now().to_rfc3339(),"ok":true,"stale":false,
+                "five_hour":{"pct":pct},"weekly":{"pct":30.0}
+            }}})
+        };
+        assert_eq!(
+            pacing_gate_with_toggles(&status(84.0), &modes, Some(&state), canonical),
+            ProviderGateDecision::Allow
+        );
+        assert_eq!(
+            pacing_gate_with_toggles(&status(85.0), &modes, Some(&state), canonical),
+            ProviderGateDecision::Hold
+        );
+    }
+}
+
+#[test]
 fn never_hold_auto_over_pace_is_serial_under_pace_is_parallel() {
     let auto = || mode("never_hold_auto");
     let over = weekly(auto(), 70.0, SIX_DAYS_LEFT_MIN);
@@ -181,4 +215,41 @@ fn changing_burn_floor_invalidates_the_cached_summary() {
     for key in ["effective_slots", "burn_active", "parallel_providers", "serial_providers"] {
         assert!(s[key].is_null(), "{key}: {s}");
     }
+}
+
+#[test]
+fn never_hold_auto_honors_persisted_pre_reset_burn_windows() {
+    let now = chrono::Utc::now();
+    let soon = (now + chrono::Duration::minutes(20)).to_rfc3339();
+    let over_week = (now + chrono::Duration::minutes(SIX_DAYS_LEFT_MIN)).to_rfc3339();
+
+    // Codex over pace but inside its configured 60m pre-reset burn window -> escalates to Parallel (2 streams).
+    let codex_status = json!({
+        "provider_pacing_modes": {"codex": "never_hold_auto"},
+        "meters": {"codex": {
+            "as_of": now.to_rfc3339(), "ok": true, "stale": false,
+            "five_hour": {"pct": 25.0, "window_min": 300, "resets_at": soon},
+            "weekly": {"pct": 70.0, "window_min": 10_080, "resets_at": over_week}
+        }}
+    });
+    let codex = Refill::new("auto-codex-pre-reset");
+    codex.patch(json!({"provider_pacing": {"codex": {"pre_reset_burn_window_mins": 60}}}));
+    let (s, launched) = codex.tick(&codex_status, || Some(40.0));
+    assert_eq!(launched, 2, "{s}");
+    assert_eq!(s["parallel_providers"], json!(["codex"]));
+
+    // Claude over pace and resetting in 20m, but pre_reset_burn_window_mins = 0 disables pre-reset burn -> stays Serial (1 stream).
+    let claude_status = json!({
+        "provider_pacing_modes": {"claude": "never_hold_auto"},
+        "meters": {"claude": {
+            "as_of": now.to_rfc3339(), "ok": true, "stale": false,
+            "five_hour": {"pct": 25.0, "window_min": 300, "resets_at": soon},
+            "seven_day": {"pct": 70.0, "window_min": 10_080, "resets_at": over_week}
+        }}
+    });
+    let claude = Refill::new("auto-claude-zero-window");
+    claude.patch(json!({"provider_pacing": {"claude": {"pre_reset_burn_window_mins": 0}}}));
+    let (s, launched) = claude.tick(&claude_status, || Some(40.0));
+    assert_eq!(launched, 1, "{s}");
+    assert_eq!(s["serial_providers"], json!(["claude"]));
 }

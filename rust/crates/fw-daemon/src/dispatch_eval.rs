@@ -749,16 +749,31 @@ pub(crate) fn known_quota_exhausted(
     }
 }
 
+fn default_pre_reset_burn_window_mins(provider: ProviderKind) -> u64 {
+    if provider == ProviderKind::Claude {
+        DEFAULT_PRE_RESET_BURN_WINDOW_MINS
+    } else {
+        MIN_PRE_RESET_BURN_WINDOW_MINS
+    }
+}
+
+fn pre_reset_burn_window_mins_with_toggles(
+    status: &Value,
+    toggles: Option<&ToggleState>,
+    provider: ProviderKind,
+) -> u64 {
+    let configured = match toggles {
+        Some(state) => crate::web_host_routes::provider_name_aliases(provider.as_str())
+            .iter()
+            .find_map(|&key| state.provider_pacing.get(key)?.pre_reset_burn_window_mins),
+        None => provider_entry(&status["provider_pre_reset_burn_windows"], provider)
+            .and_then(Value::as_u64),
+    };
+    configured.unwrap_or_else(|| default_pre_reset_burn_window_mins(provider))
+}
+
 fn pre_reset_burn_window_mins(status: &Value, provider: ProviderKind) -> u64 {
-    provider_entry(&status["provider_pre_reset_burn_windows"], provider)
-        .and_then(Value::as_u64)
-        .unwrap_or({
-            if provider == ProviderKind::Claude {
-                DEFAULT_PRE_RESET_BURN_WINDOW_MINS
-            } else {
-                MIN_PRE_RESET_BURN_WINDOW_MINS
-            }
-        })
+    pre_reset_burn_window_mins_with_toggles(status, None, provider)
 }
 
 fn pre_reset_burn_active(
@@ -766,10 +781,19 @@ fn pre_reset_burn_active(
     provider: ProviderKind,
     reading: &MeterReading,
 ) -> Option<bool> {
-    if status["pre_reset_burn_settings_unavailable"] == true {
+    pre_reset_burn_active_with_toggles(status, None, provider, reading)
+}
+
+fn pre_reset_burn_active_with_toggles(
+    status: &Value,
+    toggles: Option<&ToggleState>,
+    provider: ProviderKind,
+    reading: &MeterReading,
+) -> Option<bool> {
+    if toggles.is_none() && status["pre_reset_burn_settings_unavailable"] == true {
         return None;
     }
-    let window_mins = pre_reset_burn_window_mins(status, provider);
+    let window_mins = pre_reset_burn_window_mins_with_toggles(status, toggles, provider);
     if window_mins == MIN_PRE_RESET_BURN_WINDOW_MINS {
         return Some(false);
     }

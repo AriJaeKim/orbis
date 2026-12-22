@@ -44,6 +44,29 @@ fn effective_policy(dir: &Path, t: &ToggleState, config: &Value) -> Option<SlotR
     Some(policy)
 }
 
+/// Resolve the effective `SlotRefillPolicy` for `dir` and `t`, falling back to defaults plus
+/// `t.engine_settings` when `config.json` is absent or unreadable.
+pub(crate) fn effective_policy_for_state(dir: &Path, t: &ToggleState) -> SlotRefillPolicy {
+    dir.parent()
+        .and_then(|root| {
+            verify_dir_no_reparse(root).ok()?;
+            let limits = fw_core::json::Limits::default();
+            let config = match read(&root.join("config.json"), limits.max_bytes) {
+                Ok(bytes) => fw_core::json::parse_strict(&bytes, limits).ok()?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
+                Err(_) => return None,
+            };
+            effective_policy(dir, t, &config)
+        })
+        .unwrap_or_else(|| {
+            let mut policy = SlotRefillPolicy::default();
+            if let Some(engine) = &t.engine_settings {
+                engine.slot_refill.apply_to(&mut policy);
+            }
+            policy
+        })
+}
+
 fn live_open_prs_count(
     pr_snapshot: Option<&std::sync::Arc<dyn crate::live_routes::PrSnapshotBackend>>,
     dir: &Path,
@@ -186,12 +209,12 @@ fn backlog(
         let Some(provider) = routes.select(&candidate.task_id, &prompt, revision, position.clone(), &input.snapshot) else {
             continue;
         };
-        routes.burn_queued |= input.snapshot.burn_mode_providers.contains(&provider);
         if automatic
             && let Some(policy) = policy
             && active.is_some_and(|n| n >= candidate_capacity(t, policy, &input.snapshot, &provider))
         {
             skipped_for_capacity = true;
+            routes.burn_queued |= input.snapshot.burn_mode_providers.contains(&provider);
             routes.selected.remove(&candidate.task_id);
             continue;
         }
@@ -209,6 +232,7 @@ fn backlog(
             routes.selected.remove(&candidate.task_id);
             continue;
         }
+        routes.burn_queued |= input.snapshot.burn_mode_providers.contains(&provider);
         routes.cursor = None;
         candidate.provider = provider;
         input.candidates.push(candidate);
@@ -666,7 +690,8 @@ pub(crate) fn tick(
                                     let live_cap = crate::engine_limits_gate::refill_capacity(
                                         &t, &policy, snapshot.burn_mode_providers.contains(&candidate.provider), ram, cpu,
                                     );
-                                    (&policy, live_cap, false)
+                                    let slow = snapshot.serial_providers.contains(&candidate.provider);
+                                    (&policy, if slow { live_cap.min(1) } else { live_cap }, slow)
                                 };
                                 current = sample_prompts().and_then(|n| n.checked_add(delegates));
                                 if slow {
@@ -732,6 +757,7 @@ pub(crate) fn tick(
     // Re-read the queue after claims so the hook sees the new occupancy and
     // conflict keys, and only work that is still queued.
     let (snapshot, candidates) = if refresh {
+        routes.burn_queued = false;
         let Some(updated) = local(dir, &t, &config, status, active, ram, cpu, open_prs, &mut routes).and_then(sanitize) else {
             clear(dir)?;
             return Ok(Outcome::Cleared);
