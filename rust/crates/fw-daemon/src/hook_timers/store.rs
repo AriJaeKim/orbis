@@ -87,6 +87,13 @@ impl HookTimerStore {
         Ok(map.get(id).cloned())
     }
 
+    /// Re-read the persisted file under its sidecar lock, so a delete made by another
+    /// daemon sharing this state is seen.
+    pub(super) fn exists_on_disk(&self, id: &str) -> Result<bool, HookTimerError> {
+        validate_hook_timer_id(id)?;
+        self.mutate_and_persist(|staged| Ok((false, staged.contains_key(id))))
+    }
+
     /// Edit an existing hook timer in place.
     pub fn update(
         &self,

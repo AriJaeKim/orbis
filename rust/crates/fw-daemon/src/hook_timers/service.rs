@@ -141,12 +141,16 @@ impl HookTimerService {
                 break;
             };
             // A queued run can outlive its timer while ESTOP holds it; deletion cancels it.
-            match self.store.get(&record.id) {
-                Ok(Some(_)) => {}
-                Ok(None) => continue,
+            match self.store.exists_on_disk(&record.id) {
+                Ok(true) => {}
+                Ok(false) => continue,
                 Err(err) => {
+                    // Unknown is not deleted: keep the claimed run at the head.
                     report.store_error = Some(err.to_string());
-                    continue;
+                    if let Ok(mut queue) = self.manual_queue.lock() {
+                        queue.push_front((record, run_number));
+                    }
+                    break;
                 }
             }
             let Some(result) = self.execute_if_unpaused(&record, now_ms) else {
@@ -193,12 +197,15 @@ impl HookTimerService {
             .unwrap_or_else(|| executor::spawn_error_result(now_ms, crate::estop::BLOCKED.into()))
     }
 
-    fn wait_for_work(&self, timeout: Duration, stop: &AtomicBool) {
-        if stop.load(Ordering::Relaxed) || (self.pending_runs() > 0 && !self.store.paused()) {
+    /// `backoff` waits out the interval even with runs queued, so a failing store is
+    /// not retried in a tight loop.
+    pub(super) fn wait_for_work(&self, timeout: Duration, stop: &AtomicBool, backoff: bool) {
+        let ready = || !backoff && self.pending_runs() > 0 && !self.store.paused();
+        if stop.load(Ordering::Relaxed) || ready() {
             return;
         }
         if let Ok(guard) = self.wakeup_lock.lock() {
-            if stop.load(Ordering::Relaxed) || (self.pending_runs() > 0 && !self.store.paused()) {
+            if stop.load(Ordering::Relaxed) || ready() {
                 return;
             }
             let _ = self.wakeup.wait_timeout(guard, timeout);
@@ -271,7 +278,11 @@ impl HookTimerWorker {
                     if let Some(err) = &report.store_error {
                         eprintln!("fw-daemon: hook timer tick store error: {err}");
                     }
-                    worker_service.wait_for_work(interval, &worker_stop);
+                    worker_service.wait_for_work(
+                        interval,
+                        &worker_stop,
+                        report.store_error.is_some(),
+                    );
                 }
             })?;
         Ok(Self {
