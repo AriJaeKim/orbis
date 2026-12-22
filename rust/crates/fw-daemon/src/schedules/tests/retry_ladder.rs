@@ -145,9 +145,73 @@ fn manual_runs_and_paused_schedules_stay_off_the_ladder() {
     dispatcher.then(REFUSED, Some(0));
     service.tick(NOW_MS + SIX_HOURS_MS);
     assert!(record(&service, &id).retry.is_some());
-    service.store().pause(&id).unwrap();
+    let paused = service.store().pause(&id).unwrap();
+    assert_eq!(paused.retry, None, "pause() clears booked retry");
     let resumed_at = NOW_MS + SIX_HOURS_MS + 1;
     let row = service.store().resume(&id, resumed_at).unwrap();
     assert_eq!(row.retry, None);
     assert_eq!(row.next_run_at_ms, Some(resumed_at + SIX_HOURS_MS));
+
+    // Pausing through update() also clears a booked retry immediately.
+    dispatcher.then(REFUSED, Some(0));
+    service.tick(resumed_at + SIX_HOURS_MS);
+    assert!(record(&service, &id).retry.is_some());
+    let updated = service
+        .store()
+        .update(
+            &id,
+            UpdateScheduleRequest {
+                status: Some(ScheduleStatus::Paused),
+                ..Default::default()
+            },
+            resumed_at + SIX_HOURS_MS + 1,
+        )
+        .unwrap();
+    assert_eq!(updated.retry, None, "update(Paused) clears booked retry");
+}
+
+#[test]
+fn crash_settlement_clears_retry_and_resets_next_attempt_to_one() {
+    let path = temp_test_dir("schedule-ladder-crash").join(SCHEDULES_FILE_NAME);
+    let (first, dispatcher) = service(ScheduleStore::open(&path).unwrap());
+    let id = six_hourly(first.store());
+    let due = NOW_MS + SIX_HOURS_MS;
+    dispatcher.then(REFUSED, Some(0));
+    assert_eq!(first.tick(due).failed, 1);
+    let retry_at = record(&first, &id).retry.unwrap().retry_at_ms;
+    // Collect the retry occurrence without finishing it, simulating a crash mid-run.
+    let due_runs = first.store().tick_due(retry_at).unwrap();
+    assert_eq!(due_runs.len(), 1);
+    drop(first);
+
+    // On restart, reconcile_pending settles the crashed occurrence and clears stale retry state.
+    let (second, dispatcher) = service(ScheduleStore::open(&path).unwrap());
+    let report = second.tick(retry_at + 1);
+    assert_eq!(report.failed, 1);
+    let settled = record(&second, &id);
+    assert_eq!(settled.retry, None, "crash settlement clears stale retry");
+    let natural = settled.next_run_at_ms.unwrap();
+    dispatcher.then(REFUSED, Some(0));
+    assert_eq!(second.tick(natural).failed, 1);
+    assert_eq!(
+        record(&second, &id).retry.unwrap().attempt,
+        1,
+        "next zero-tool failure restarts at attempt 1"
+    );
+}
+
+#[test]
+fn manual_run_now_completion_clears_booked_retry() {
+    let (service, dispatcher) = service(ScheduleStore::in_memory());
+    let mut request = interval_req("once-manual", SIX_HOURS_SECS);
+    request.max_iterations = Some(1);
+    let id = service.store().create(request, NOW_MS).unwrap().id;
+    dispatcher.then(REFUSED, Some(0));
+    assert_eq!(service.tick(NOW_MS + SIX_HOURS_MS).failed, 1);
+    assert!(record(&service, &id).retry.is_some());
+
+    let (completed, _) = service.store().run_now(&id, NOW_MS + SIX_HOURS_MS + 1).unwrap();
+    assert_eq!(completed.status, ScheduleStatus::Completed);
+    assert_eq!(completed.next_run_at_ms, None);
+    assert_eq!(completed.retry, None, "completing via run_now clears booked retry");
 }

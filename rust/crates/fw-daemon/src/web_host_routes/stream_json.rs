@@ -212,23 +212,61 @@ pub(super) fn rate_limit_event_trace(
 }
 
 
+const KNOWN_CODEX_ITEM_TYPES: &[&str] = &[
+    "reasoning",
+    "command_execution",
+    "local_shell",
+    "file_change",
+    "mcp_tool_call",
+    "web_search",
+    "tool_call",
+    "collab_tool_call",
+    "sub_agent_activity",
+    "agent_message",
+    "error",
+];
+
+fn is_unrecognized_codex_item(obj: &Map<String, Value>) -> bool {
+    matches!(
+        obj.get("type").and_then(Value::as_str),
+        Some("item.started" | "item.updated" | "item.completed")
+    ) && !obj
+        .get("item")
+        .and_then(Value::as_object)
+        .and_then(|item| item.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|ty| KNOWN_CODEX_ITEM_TYPES.contains(&ty))
+}
+
+/// Parse one CLI stream line and also report whether it carried an unrecognized
+/// Codex `item.*` type whose tool/side-effect status cannot be certified.
+pub(super) fn parse_cli_stream_line_observed(line: &str) -> (Vec<PromptTraceEvent>, bool) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return (Vec::new(), false);
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(obj)) => {
+            let unknown = is_unrecognized_codex_item(&obj);
+            (parse_stream_json_object(&obj, 0), unknown)
+        }
+        _ => (
+            vec![PromptTraceEvent::new(
+                "delta",
+                "Output",
+                trimmed,
+                "running",
+                0,
+            )],
+            false,
+        ),
+    }
+}
+
 /// Pure NDJSON / plain-text parser for live CLI stdout streaming (`claude -p --output-format
 /// stream-json --verbose`, `codex exec --json`, `agy --output-format stream-json`, or plain
 /// JSON/text fallback).
 #[must_use]
 pub fn parse_cli_stream_line(line: &str) -> Vec<PromptTraceEvent> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    match serde_json::from_str::<Value>(trimmed) {
-        Ok(Value::Object(obj)) => parse_stream_json_object(&obj, 0),
-        _ => vec![PromptTraceEvent::new(
-            "delta",
-            "Output",
-            trimmed,
-            "running",
-            0,
-        )],
-    }
+    parse_cli_stream_line_observed(line).0
 }

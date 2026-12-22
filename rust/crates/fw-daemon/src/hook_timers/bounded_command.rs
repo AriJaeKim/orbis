@@ -5,6 +5,12 @@
 //! redaction and storage stay with the caller.
 
 use super::*;
+use std::sync::mpsc;
+
+/// Bound pipe draining after process exit/kill so an escaped grandchild holding
+/// inherited stdout/stderr open can never stall the scheduler indefinitely.
+const PIPE_DRAIN_KILL_GRACE_MS: u64 = 250;
+const PIPE_DRAIN_NORMAL_GRACE_MS: u64 = 2_000;
 
 /// One validated command. `capture_limit_bytes` bounds each pipe separately.
 pub(crate) struct BoundedCommand<'a> {
@@ -33,7 +39,8 @@ pub(crate) struct RawCommandOutput {
 fn spawn_bounded_reader<R: Read + Send + 'static>(
     mut reader: R,
     limit: usize,
-) -> thread::JoinHandle<(Vec<u8>, bool)> {
+) -> mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let mut captured = Vec::new();
         let mut incomplete = false;
@@ -53,8 +60,20 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
                 }
             }
         }
-        (captured, incomplete)
-    })
+        let _ = tx.send((captured, incomplete));
+    });
+    rx
+}
+
+fn collect_bounded_pipe(
+    rx: Option<mpsc::Receiver<(Vec<u8>, bool)>>,
+    deadline: Instant,
+) -> (Vec<u8>, bool) {
+    let Some(rx) = rx else {
+        return (Vec::new(), true);
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    rx.recv_timeout(remaining).unwrap_or((Vec::new(), true))
 }
 
 /// Run one command to completion or timeout. `Err` means nothing was started.
@@ -109,14 +128,48 @@ pub(crate) fn run(spec: &BoundedCommand<'_>) -> Result<RawCommandOutput, String>
             }
         }
     }
-    // Drop ChildGuard before joining readers so any surviving grandchild holding
-    // inherited pipe handles is terminated and pipes close cleanly.
+    // Drop ChildGuard before draining readers so any surviving grandchild holding
+    // inherited pipe handles is terminated; still bound the wait in case an
+    // escaped descendant holds a pipe open.
     drop(guard);
-    let join = |handle: Option<thread::JoinHandle<(Vec<u8>, bool)>>| {
-        handle.and_then(|h| h.join().ok()).unwrap_or((Vec::new(), true))
+    let drain_grace = if out.timed_out || out.wait_error.is_some() {
+        Duration::from_millis(PIPE_DRAIN_KILL_GRACE_MS)
+    } else {
+        Duration::from_millis(PIPE_DRAIN_NORMAL_GRACE_MS)
     };
-    (out.stdout, out.stdout_incomplete) = join(stdout);
-    (out.stderr, out.stderr_incomplete) = join(stderr);
+    let drain_deadline = Instant::now() + drain_grace;
+    (out.stdout, out.stdout_incomplete) = collect_bounded_pipe(stdout, drain_deadline);
+    (out.stderr, out.stderr_incomplete) = collect_bounded_pipe(stderr, drain_deadline);
     out.elapsed = started.elapsed();
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StalledPipe(mpsc::Receiver<()>);
+    impl Read for StalledPipe {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            let _ = self.0.recv();
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn collect_bounded_pipe_returns_promptly_when_pipe_stays_open() {
+        let (release_tx, release_rx) = mpsc::channel();
+        let rx = spawn_bounded_reader(StalledPipe(release_rx), 1024);
+        let started = Instant::now();
+        let (bytes, incomplete) =
+            collect_bounded_pipe(Some(rx), Instant::now() + Duration::from_millis(80));
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+        assert!(bytes.is_empty());
+        assert!(incomplete, "stalled open pipe must be marked incomplete");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "bounded pipe drain blocked too long: {elapsed:?}"
+        );
+    }
 }

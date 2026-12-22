@@ -100,6 +100,7 @@ impl ScheduleStore {
             ..Self::in_memory()
         };
         drop(store.snapshot(true)?);
+        store.prune_orphan_state()?;
         Ok(store)
     }
 
@@ -155,6 +156,7 @@ impl ScheduleStore {
                 {
                     item.status = ScheduleStatus::Paused;
                     item.next_run_at_ms = None;
+                    item.retry = None;
                     item.last_outcome = Some(format_error_outcome(&ScheduleError::InvalidInput(
                         format!("invalid_routing: {why}"),
                     )));
@@ -303,7 +305,17 @@ impl ScheduleStore {
         let (changed, result) = f(&mut staged)?;
         if changed {
             let removed = map.records.keys().filter(|id| !staged.records.contains_key(*id));
-            self.cascade_state(removed, || self.persist_locked(&staged))?;
+            let reset_monitors = map
+                .records
+                .iter()
+                .filter(|(id, old)| {
+                    staged
+                        .records
+                        .get(*id)
+                        .is_some_and(|new| new.monitor != old.monitor)
+                })
+                .map(|(id, _)| id);
+            self.cascade_state(removed, reset_monitors, || self.persist_locked(&staged))?;
             // The next read must apply the same load-time normalization as a restart.
             *self.revision.lock().unwrap_or_else(|e| e.into_inner()) = None;
             self.prune_outputs(&map.records, &staged.records);
@@ -491,6 +503,10 @@ impl ScheduleStore {
                 .ok_or_else(|| ScheduleError::NotFound(id.to_owned()))?;
             let changed = if record.status == ScheduleStatus::Active {
                 record.status = ScheduleStatus::Paused;
+                record.retry = None;
+                true
+            } else if record.status == ScheduleStatus::Paused && record.retry.is_some() {
+                record.retry = None;
                 true
             } else {
                 false
@@ -696,8 +712,12 @@ impl ScheduleStore {
             record.validate_provider()?;
             let resumed =
                 status == Some(ScheduleStatus::Active) && record.status == ScheduleStatus::Paused;
+            let paused = status == Some(ScheduleStatus::Paused);
             if let Some(status) = status {
                 record.status = status;
+            }
+            if paused {
+                record.retry = None;
             }
             if let Some(cadence) = cadence {
                 record.cadence = cadence;

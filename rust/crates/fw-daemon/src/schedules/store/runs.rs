@@ -135,6 +135,7 @@ impl ScheduleStore {
             {
                 record.status = ScheduleStatus::Completed;
                 record.next_run_at_ms = None;
+                record.retry = None;
             }
             let occurrence_id = occurrence_id_for(&record.id, record.run_count, now_ms);
             record.run_history.push(ScheduleRunRecord {
@@ -314,8 +315,19 @@ impl ScheduleStore {
                     entry.status = OccurrenceStatus::Failed;
                     entry.finished_at_ms = Some(now_ms.max(entry.fired_at_ms));
                     entry.summary = Some(reason.into());
-                    if entry.run_number == record.run_count {
-                        record.last_outcome = entry.summary.clone();
+                    let is_manual = entry.manual;
+                    let run_number = entry.run_number;
+                    let summary = entry.summary.clone();
+                    if !is_manual
+                        && !record
+                            .run_history
+                            .iter()
+                            .any(|other| !other.manual && other.run_number > run_number)
+                    {
+                        record.retry = None;
+                    }
+                    if run_number == record.run_count {
+                        record.last_outcome = summary;
                     }
                     failed += 1;
                 }
@@ -357,7 +369,17 @@ impl ScheduleStore {
                 entry.status = OccurrenceStatus::Failed;
                 entry.finished_at_ms = Some(now_ms);
                 entry.summary = Some(reason.clone());
-                if record.run_count == entry.run_number {
+                let is_manual = entry.manual;
+                let run_number = entry.run_number;
+                if !is_manual
+                    && !record
+                        .run_history
+                        .iter()
+                        .any(|other| !other.manual && other.run_number > run_number)
+                {
+                    record.retry = None;
+                }
+                if record.run_count == run_number {
                     record.last_outcome = Some(reason);
                 }
                 return Ok((true, None));
@@ -540,6 +562,7 @@ impl ScheduleStore {
                         Err(err) => {
                             record.status = ScheduleStatus::Paused;
                             record.next_run_at_ms = None;
+                            record.retry = None;
                             record.last_outcome = Some(format_error_outcome(&err));
                             changed = true;
                             continue;

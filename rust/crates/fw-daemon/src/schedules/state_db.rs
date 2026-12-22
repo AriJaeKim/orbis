@@ -133,25 +133,38 @@ impl ScheduleStore {
         memory.as_mut().map(|conn| run(conn, f)).transpose()
     }
 
-    /// Delete every row owned by `removed`, then run `persist`. The rows and the
-    /// schedules go together: a failed delete stops `persist`, and a failed
-    /// `persist` rolls the delete back.
+    /// Delete every row owned by `removed` and clear monitor baselines for
+    /// `reset_monitors`, then run `persist`. The rows and the schedules go
+    /// together: a failed delete stops `persist`, and a failed `persist` rolls
+    /// the delete back.
     pub(super) fn cascade_state<'a>(
         &self,
         removed: impl Iterator<Item = &'a String>,
+        reset_monitors: impl Iterator<Item = &'a String>,
         persist: impl FnOnce() -> Result<(), ScheduleError>,
     ) -> Result<(), ScheduleError> {
         let removed: Vec<&String> = removed.collect();
-        if removed.is_empty() {
+        let reset_monitors: Vec<&String> = reset_monitors.collect();
+        if removed.is_empty() && reset_monitors.is_empty() {
             return persist();
         }
         let mut persist = Some(persist);
         self.with_state_db(false, |conn| {
-            for table in JOB_TABLES {
+            if !removed.is_empty() {
+                for table in JOB_TABLES {
+                    let mut statement = conn
+                        .prepare(&format!("DELETE FROM {table} WHERE job_id = ?1"))
+                        .map_err(db_error)?;
+                    for id in &removed {
+                        statement.execute([id.as_str()]).map_err(db_error)?;
+                    }
+                }
+            }
+            if !reset_monitors.is_empty() {
                 let mut statement = conn
-                    .prepare(&format!("DELETE FROM {table} WHERE job_id = ?1"))
+                    .prepare("DELETE FROM schedule_monitor_state WHERE job_id = ?1")
                     .map_err(db_error)?;
-                for id in &removed {
+                for id in &reset_monitors {
                     statement.execute([id.as_str()]).map_err(db_error)?;
                 }
             }
@@ -159,6 +172,44 @@ impl ScheduleStore {
         })?;
         // No database, so there was nothing to cascade.
         persist.take().map_or(Ok(()), |persist| persist())
+    }
+
+    /// Reconcile `schedule-state.sqlite3` against `schedules.json` on open,
+    /// removing any notepad or monitor rows whose schedule no longer exists.
+    pub(super) fn prune_orphan_state(&self) -> Result<(), ScheduleError> {
+        let Some(db_path) = self.state_db_path() else {
+            return Ok(());
+        };
+        if db_path.parent().is_some_and(|dir| !dir.exists())
+            || !crate::storage::regular_exists_no_follow(&db_path)?
+        {
+            return Ok(());
+        }
+        self.mutate_and_persist(|live| {
+            self.with_state_db(false, |conn| {
+                for table in JOB_TABLES {
+                    let mut select =
+                        sql(conn.prepare(&format!("SELECT DISTINCT job_id FROM {table}")))?;
+                    let ids: Vec<String> = sql(select
+                        .query_map([], |row| row.get(0))
+                        .and_then(Iterator::collect))?;
+                    let orphans: Vec<&str> = ids
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|id| !live.contains_key(*id))
+                        .collect();
+                    if !orphans.is_empty() {
+                        let mut delete =
+                            sql(conn.prepare(&format!("DELETE FROM {table} WHERE job_id = ?1")))?;
+                        for id in orphans {
+                            sql(delete.execute([id]))?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            Ok((false, ()))
+        })
     }
 }
 

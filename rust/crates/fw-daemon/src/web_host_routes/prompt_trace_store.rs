@@ -161,7 +161,9 @@ impl PromptTraceStore {
     pub(super) fn cli_tool_calls(&self, id: &str) -> Option<Option<u64>> {
         let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = inner.entries.get(id).filter(|entry| entry.cli_started > 0)?;
-        let observed = entry.cli_started == entry.cli_complete && !entry.stream_lost;
+        let observed = entry.cli_started == entry.cli_complete
+            && !entry.stream_lost
+            && !(entry.replay_blocked && entry.tool_calls == 0);
         Some(observed.then_some(entry.tool_calls))
     }
 

@@ -462,8 +462,10 @@ impl ScheduleService {
                     journal_release_failed = true;
                 }
             }
-            if matches!(&dispatched, Ok(Ok(_)))
-                && let Err(e) = attempt.commit_baseline(&self.store)
+            if matches!(
+                &dispatched,
+                Ok(Ok(detail)) if !crate::web_host_routes::schedule_runner::bounded_text::is_skip(run, detail)
+            ) && let Err(e) = attempt.commit_baseline(&self.store)
             {
                 // The next run compares with the old baseline and dispatches again.
                 report.store_error.get_or_insert_with(|| format_error_outcome(&e));

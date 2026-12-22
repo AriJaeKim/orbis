@@ -235,7 +235,7 @@ class GeneratedClients(unittest.TestCase):
             subprocess.run([sys.executable, "-I", "tools/generate_v1_clients.py", "--output-root", tmp],
                            check=True, cwd=ROOT)
             for path in (*CLIENTS, *THREAD_CLIENTS, *CONTRACTS, *WORK_TYPES, *MEMORY_TYPES, *DELEGATION_TYPES,
-                         *ONBOARDING_TYPES, *APPROVAL_TYPES, *MAILBOX_TYPES, *LIFECYCLE_TYPES, *PACING, WEB):
+                         *ONBOARDING_TYPES, *APPROVAL_TYPES, *MAILBOX_TYPES, *LIFECYCLE_TYPES, *SCHEDULE_TYPES, *PACING, WEB):
                 with self.subTest(path=path):
                     self.assertEqual((ROOT / path).read_bytes(), (Path(tmp) / path).read_bytes())
 
@@ -381,6 +381,10 @@ class GeneratedClients(unittest.TestCase):
                     const engine: API.V1Requests["postRagEngine"] = {engine: "tree_index"};
                     const edit: API.V1Requests["patchThreadsId"] = {pinned: true};
                     const queue: API.V1Requests["postSchedulesIdRun"] = {};
+                    V1_CLIENT.deleteSchedulesIdNotepad(request, "sched-1", {key: "last seen"});
+                    V1_CLIENT.deleteSchedulesIdNotepad(request, "sched-1", {all: true});
+                    // @ts-expect-error all must be a boolean
+                    V1_CLIENT.deleteSchedulesIdNotepad(request, "sched-1", {all: "true"});
                     const close: API.V1Requests["postBacklogIdClose"] = {status: "done", receipt: {
                         kind: "merged_pr", reference: "pr", at: "2026-01-01T00:00:00Z", note: "merged"}};
                     // @ts-expect-error only GET accepts the q alias
@@ -497,6 +501,12 @@ class GeneratedClients(unittest.TestCase):
                         throw new Error("pagination encoding");
                     const page = await client.getThreads(pathOnly, {view:"summary", cursor:"af", archived:false});
                     if (page !== "/v1/threads?view=summary&cursor=af&archived=false") throw new Error("summary encoding");
+                    const delKey = await client.deleteSchedulesIdNotepad(pathOnly, "sched-1", {key: "last seen"});
+                    if (delKey !== "/v1/schedules/sched-1/notepad?key=last%20seen")
+                        throw new Error("delete notepad key encoding");
+                    const delAll = await client.deleteSchedulesIdNotepad(pathOnly, "sched-1", {all: true});
+                    if (delAll !== "/v1/schedules/sched-1/notepad?all=true")
+                        throw new Error("delete notepad all encoding");
                     let rejected = false;
                     try { await client.getMediaLocal(pathOnly); } catch { rejected = true; }
                     if (!rejected) throw new Error("missing local path accepted");

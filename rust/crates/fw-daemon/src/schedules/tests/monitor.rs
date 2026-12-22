@@ -261,3 +261,84 @@ fn a_restarted_interval_keeps_firing_after_a_suppressed_run() {
     let next = record(&f.service, &f.id).next_run_at_ms;
     assert_eq!(next, Some(f.now_ms + SIX_HOURS_MS));
 }
+
+#[test]
+fn skipped_bounded_text_run_does_not_commit_monitor_baseline() {
+    let mut f = Fixture::new(|request| {
+        request.name = "Qwen private Coach screening".into();
+        request.prompt = concat!(
+            "Text only. No tools, file access, network or actions. ",
+            "If no evidence packet follows, return only {\"status\":\"no_input\"}. ",
+            "Classify one local de-identified log or transcript excerpt against the supplied Coach rule. ",
+            "Return only JSON with opaque id, hygiene (clean, redact or uncertain) and verdict ",
+            "(supports, counterexample or uncertain). Never quote input or output identifiers from the text. ",
+            "Do not propose or verify lessons.",
+        )
+        .into();
+        request.category = Some(ScheduleCategory::CustomLoopAutopilot);
+        request.execution_mode = ExecutionMode::Direct;
+        request.target_thread_id = None;
+        request.provider = Some("qwen4".into());
+        request.model = Some("qwen4-35b-a3b-colibri".into());
+    });
+    f.dispatcher.then(Ok("bounded_skip:busy"), None);
+    let report = f.fire();
+    assert_eq!((report.succeeded, report.failed), (0, 0));
+    assert_eq!(f.last_run().status, OccurrenceStatus::Skipped);
+    assert_eq!(f.dispatcher.launches(), 1);
+
+    // Same monitor output must still dispatch because BUSY skipped without committing baseline.
+    f.dispatcher.then(Ok("done"), None);
+    assert_eq!(f.fire().succeeded, 1);
+    assert_eq!(f.dispatcher.launches(), 2);
+
+    // Only after the successful run is the baseline committed.
+    let report = f.fire();
+    assert_eq!((report.succeeded, report.failed), (0, 0));
+    assert_eq!(f.last_run().status, OccurrenceStatus::Skipped);
+    assert!(f.last_run().summary.unwrap().starts_with("no_change:"));
+    assert_eq!(f.dispatcher.launches(), 2);
+}
+
+#[test]
+fn removing_and_readding_a_monitor_establishes_a_fresh_baseline() {
+    let mut f = Fixture::new(|_| {});
+    assert_eq!(f.fire().succeeded, 1);
+    assert!(f.dispatcher.prompts()[0].contains("## Monitor Baseline (first run)"));
+    f.fire();
+    assert_eq!(f.last_run().status, OccurrenceStatus::Skipped);
+    assert_eq!(f.dispatcher.launches(), 1);
+
+    // Remove monitor, then re-add the exact same monitor.
+    f.service
+        .store()
+        .update(
+            &f.id,
+            UpdateScheduleRequest {
+                monitor: Some(None),
+                ..Default::default()
+            },
+            f.now_ms + 1,
+        )
+        .unwrap();
+    f.service
+        .store()
+        .update(
+            &f.id,
+            UpdateScheduleRequest {
+                monitor: Some(Some(watch(&f.source))),
+                ..Default::default()
+            },
+            f.now_ms + 2,
+        )
+        .unwrap();
+
+    // Must dispatch with a fresh first-run baseline instead of skipping against stale state.
+    assert_eq!(f.fire().succeeded, 1);
+    assert_eq!(f.dispatcher.launches(), 2);
+    assert!(
+        f.dispatcher.prompts()[1].contains("## Monitor Baseline (first run)"),
+        "{}",
+        f.dispatcher.prompts()[1]
+    );
+}

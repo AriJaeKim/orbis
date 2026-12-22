@@ -108,7 +108,7 @@ def contract_types(spec, routes):
     work = HEADER + 'import type { Delegate, TaskPacket } from "./v1-delegation";\n'
     threads = HEADER + 'import type { ThreadMessage, ThreadRecord } from "./v1-work";\n'
     mailbox = HEADER + 'import type { ErrorDetail } from "./v1-contract";\n'
-    schedules = HEADER + 'import type { ActionsMode } from "./v1-work";\n'
+    schedules = HEADER + 'import type { V1Queries } from "./v1-threads";\nimport type { ActionsMode } from "./v1-work";\n'
     memory = delegation = onboarding = approvals = lifecycle = HEADER
     for name, schema in sorted(spec["components"]["schemas"].items()):
         definition = f"export type {name} = {ts_type(schema)};\n"
@@ -183,18 +183,22 @@ def contract_types(spec, routes):
 
 
 QUERY_PATHS = {
-    "/v1/messages",
-    "/v1/threads", "/v1/threads/{id}", "/v1/integrations/t3/threads",
-    "/v1/integrations/t3/threads/{id}", "/v1/integrations/t3/outputs",
+    ("GET", "/v1/messages"),
+    ("GET", "/v1/threads"),
+    ("GET", "/v1/threads/{id}"),
+    ("GET", "/v1/integrations/t3/threads"),
+    ("GET", "/v1/integrations/t3/threads/{id}"),
+    ("GET", "/v1/integrations/t3/outputs"),
+    ("DELETE", "/v1/schedules/{id}/notepad"),
 }
 
 
 def query_types(spec, routes):
     result = {}
     for name, (method, path) in routes.items():
-        if method != "GET" or path not in QUERY_PATHS:
+        if (method, path) not in QUERY_PATHS:
             continue
-        fields = [p for p in spec["paths"][path]["get"].get("parameters", []) if p["in"] == "query"]
+        fields = [p for p in spec["paths"][path][method.lower()].get("parameters", []) if p["in"] == "query"]
         if fields:
             result[name] = "{ " + " ".join(
                 f'{p["name"]}{"" if p["required"] else "?"}: {ts_type(p["schema"])};' for p in fields
@@ -206,7 +210,7 @@ def route_helpers(typescript):
     """Share URL encoding between browser JS and both TypeScript clients."""
     query = "Record<string, string | number | boolean | undefined>"
     signature = (
-        f"function withQuery(path: string, query?: {query})" if typescript else
+        f"export function withQuery(path: string, query?: {query})" if typescript else
         "/** @param {string} path @param {" + query + "} [query] */\nfunction withQuery(path, query)"
     )
     identifier = (
@@ -306,7 +310,7 @@ export function v1Route(operation, id, itemId, query) {
 """
     client = HEADER + 'import { onboardingClient } from "./v1-onboarding";\n'
     client += 'import { scheduleClient } from "./v1-schedules";\n'
-    client += 'import { threadClient } from "./v1-threads";\n'
+    client += 'import { threadClient, withQuery } from "./v1-threads";\n'
     client += 'export type { V1Queries } from "./v1-threads";\n'
     client += shared.removeprefix(HEADER) + """} as const);
 
@@ -334,14 +338,19 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
   return {
 """
     schedules += """
+type Query = Record<string, string | number | boolean | undefined>;
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
-export function scheduleClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, bind: (path: string, id: string) => string) {
+export function scheduleClient(
+  V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
+  bind: (path: string, id: string) => string,
+  withQuery: (path: string, query?: Query) => string,
+) {
   return {
 """
     client += """export const V1_CLIENT = Object.freeze({
   ...threadClient(V1_ROUTES, bind),
   ...onboardingClient(V1_ROUTES),
-  ...scheduleClient(V1_ROUTES, bind),
+  ...scheduleClient(V1_ROUTES, bind, withQuery),
 """
     for name, (verb, path) in routes.items():
         target = f"V1_ROUTES.{name}"
@@ -391,13 +400,13 @@ export function scheduleClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES
                 f'    if (args.length === 1) return args[0]("{verb}", V1_ROUTES.{name});\n'
                 f'    return args[0]("{verb}", withQuery(V1_ROUTES.{name}, args[1])); }},\n'
             )
-        if (profile or name in queries or path.startswith(("/v1/messages", "/v1/threads", "/v1/integrations/t3/threads"))
+        if path.startswith("/v1/schedules"):
+            schedules += "".join("  " + line for line in method.splitlines(keepends=True))
+        elif (profile or name in queries or path.startswith(("/v1/messages", "/v1/threads", "/v1/integrations/t3/threads"))
                 or name in {"getMediaLocal", "getThreadOutput"}):
             threads += "".join("  " + line for line in method.splitlines(keepends=True))
         elif path.startswith(("/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/")) or path == "/v1/doctor":
             onboarding += "".join("  " + line for line in method.splitlines(keepends=True))
-        elif path.startswith("/v1/schedules"):
-            schedules += "".join("  " + line for line in method.splitlines(keepends=True))
         else:
             client += method
     onboarding += "  };\n}\n"

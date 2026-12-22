@@ -173,22 +173,24 @@ impl StdCliPromptRunner {
 
 // A capture limit must never close a live pipe. Even discarded bytes count as
 // activity, and a writer can panic on BrokenPipe if we return before EOF.
+// Returns `true` only on clean EOF; an I/O error returns `false` so callers
+// never certify an incomplete stream as having zero tool calls.
 pub(super) fn drain_cli_pipe(
     mut reader: impl Read,
     started: Instant,
     last_activity_ms: &std::sync::atomic::AtomicU64,
     mut consume: impl FnMut(&[u8]),
-) {
+) -> bool {
     let mut chunk = [0u8; PROMPT_STDOUT_READ_CHUNK_BYTES];
     loop {
         match reader.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => return true,
             Ok(n) => {
                 last_activity_ms.store(elapsed_millis_u64(started), Ordering::Release);
                 consume(&chunk[..n]);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(_) => return false,
         }
     }
 }
@@ -220,7 +222,11 @@ pub(super) fn emit_stream_line_to_trace(
 ) {
     let raw = String::from_utf8_lossy(line_bytes);
     let elapsed_ms = elapsed_millis_u64(started);
-    for mut ev in parse_cli_stream_line(&raw) {
+    let (events, unknown_activity) = stream_json::parse_cli_stream_line_observed(&raw);
+    if unknown_activity {
+        trace_store.block_replay(prompt_id);
+    }
+    for mut ev in events {
         if ev.kind == "done" && ev.detail.trim().is_empty() {
             continue;
         }
@@ -333,7 +339,7 @@ pub(super) fn read_and_stream_stdout(
     on_repetition: impl FnOnce(),
     started: Instant,
     last_activity_ms: &std::sync::atomic::AtomicU64,
-) -> CliCapture {
+) -> Result<CliCapture, CliCapture> {
     let hard_cap = limit.saturating_add(1);
     let mut guard = RepetitionGuard::default();
     let mut advisory = Some(on_repetition);
@@ -349,7 +355,7 @@ pub(super) fn read_and_stream_stdout(
     if !stream_json {
         let mut out = Vec::with_capacity(hard_cap.min(MAX_CLI_STDERR_BYTES));
         let mut observed = 0;
-        drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
+        let clean_eof = drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
             out.extend_from_slice(&bytes[..bytes.len().min(hard_cap - out.len())]);
             // Borrow the capture buffer so a split UTF-8 scalar waits for its next byte.
             while observed < out.len() {
@@ -372,7 +378,8 @@ pub(super) fn read_and_stream_stdout(
                 }
             }
         });
-        return (out, Vec::new());
+        let capture = (out, Vec::new());
+        return if clean_eof { Ok(capture) } else { Err(capture) };
     }
 
     let mut images = Vec::new();
@@ -440,7 +447,7 @@ pub(super) fn read_and_stream_stdout(
             }
         }
     };
-    drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
+    let clean_eof = drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
         out.extend_from_slice(&bytes[..bytes.len().min(hard_cap - out.len())]);
         for part in bytes.split_inclusive(|&b| b == b'\n') {
             let content = part.strip_suffix(b"\n").unwrap_or(part);
@@ -457,18 +464,25 @@ pub(super) fn read_and_stream_stdout(
         }
     });
     finish_line(&line, overflowed);
+    if !clean_eof && !reported_gap
+        && let Some(send) = on_line.as_mut()
+    {
+        send(&[]);
+    }
     // An image-only completion can have no agent_message at all. Never
     // use an image to turn a discarded oversized frame into success.
     if out.len() > limit && (!reply.is_empty() || (!lost_frame && !images.is_empty())) {
         out = reply;
     }
-    (out, images)
+    let capture = (out, images);
+    if clean_eof { Ok(capture) } else { Err(capture) }
 }
 
 pub(super) enum StdoutMsg {
     Repetition,
     Line(Vec<u8>),
     Done(CliCapture),
+    ReadError(CliCapture),
 }
 
 #[cfg(test)]
@@ -656,7 +670,7 @@ mod tests {
             assert!(input.len() > limit);
             let (bytes, images) = read_and_stream_stdout(
                 input.as_bytes(), limit, true, None, || {}, Instant::now(), &AtomicU64::new(0),
-            );
+            ).unwrap();
             assert_eq!(bytes, tail.as_bytes());
             assert_eq!(images, [PathBuf::from("one.png")]);
         }
@@ -680,7 +694,7 @@ mod tests {
                 || panic!("unexpected repetition advisory"),
                 Instant::now(),
                 &AtomicU64::new(0),
-            );
+            ).unwrap();
             assert_eq!(out, input.as_bytes());
         }
     }
@@ -709,7 +723,7 @@ mod tests {
             || warned = true,
             Instant::now(),
             &AtomicU64::new(0),
-        );
+        ).unwrap();
         assert!(warned);
         assert_eq!(out, input.as_bytes());
         assert!(
@@ -763,7 +777,7 @@ mod tests {
                 || warned = true,
                 Instant::now(),
                 &AtomicU64::new(0),
-            );
+            ).unwrap();
             assert_eq!(warned, expected);
             assert_eq!(out, input.as_bytes());
         }
@@ -784,7 +798,7 @@ mod tests {
             || warned = true,
             Instant::now(),
             &AtomicU64::new(0),
-        );
+        ).unwrap();
         assert!(warned);
         assert_eq!(out, input.as_bytes());
         assert_eq!(reader.read(&mut [0]).unwrap(), 0);

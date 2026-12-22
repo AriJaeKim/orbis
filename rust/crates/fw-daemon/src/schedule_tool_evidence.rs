@@ -113,4 +113,96 @@ mod tests {
         evidence.trace.cli_stream_complete(ID);
         assert_eq!(evidence.tool_calls(ID, true), None);
     }
+
+    #[test]
+    fn tool_result_without_tool_call_is_unknown_never_zero() {
+        let evidence = ToolEvidence::default();
+        evidence.trace.push_event(ID, event("status"));
+        evidence.trace.cli_started(ID);
+        evidence.trace.push_event(ID, event("tool_result"));
+        evidence.trace.cli_stream_complete(ID);
+        assert_eq!(evidence.tool_calls(ID, true), None);
+    }
+
+    #[test]
+    fn completed_only_subagent_and_unknown_codex_items_never_yield_zero() {
+        let cases: &[(&str, &[&str], Option<u64>)] = &[
+            (
+                "completed_only_local_shell",
+                &[
+                    r#"{"type":"item.completed","item":{"type":"local_shell","command":"echo hi","exit_code":0}}"#,
+                    r#"{"type":"turn.failed","error":{"message":"boom"}}"#,
+                ],
+                None,
+            ),
+            (
+                "completed_only_file_change",
+                &[
+                    r#"{"type":"item.completed","item":{"type":"file_change","changes":[{"path":"a.rs"}]}}"#,
+                    r#"{"type":"turn.failed","error":{"message":"boom"}}"#,
+                ],
+                None,
+            ),
+            (
+                "started_collab_tool_call",
+                &[
+                    r#"{"type":"item.started","item":{"type":"collab_tool_call","tool":"spawn_agent","prompt":"check"}}"#,
+                    r#"{"type":"turn.failed","error":{"message":"boom"}}"#,
+                ],
+                Some(1),
+            ),
+            (
+                "completed_only_collab_tool_call",
+                &[
+                    r#"{"type":"item.completed","item":{"type":"collab_tool_call","tool":"spawn_agent","status":"completed"}}"#,
+                    r#"{"type":"turn.failed","error":{"message":"boom"}}"#,
+                ],
+                None,
+            ),
+            (
+                "started_sub_agent_activity",
+                &[
+                    r#"{"type":"item.started","item":{"type":"sub_agent_activity","action":"run","status":"running"}}"#,
+                    r#"{"type":"turn.failed","error":{"message":"boom"}}"#,
+                ],
+                Some(1),
+            ),
+            (
+                "completed_only_sub_agent_activity",
+                &[
+                    r#"{"type":"item.completed","item":{"type":"sub_agent_activity","action":"run","status":"completed"}}"#,
+                    r#"{"type":"turn.failed","error":{"message":"boom"}}"#,
+                ],
+                None,
+            ),
+            (
+                "unknown_item_type",
+                &[
+                    r#"{"type":"item.completed","item":{"type":"future_side_effect","id":"x"}}"#,
+                    r#"{"type":"turn.failed","error":{"message":"boom"}}"#,
+                ],
+                None,
+            ),
+        ];
+        for (name, lines, expected) in cases {
+            let evidence = ToolEvidence::default();
+            evidence.trace.push_event(ID, event("status"));
+            evidence.trace.cli_started(ID);
+            let saw_terminal = AtomicBool::new(false);
+            let started = Instant::now();
+            for line in *lines {
+                cli_runner_io::emit_stream_line_to_trace(
+                    line.as_bytes(),
+                    ID,
+                    &evidence.trace,
+                    started,
+                    &saw_terminal,
+                );
+            }
+            evidence.trace.cli_stream_complete(ID);
+            let count = evidence.tool_calls(ID, true);
+            assert_ne!(count, Some(0), "{name} must never report Some(0)");
+            assert_eq!(count, *expected, "{name}");
+        }
+    }
 }

@@ -122,3 +122,45 @@ fn notes_reach_the_next_prompt_and_an_empty_notepad_leaves_it_alone() {
     assert!(prompts[1].contains("\n- cursor: row 42"));
     assert_eq!(service.store().get(&id).unwrap().unwrap().prompt, saved);
 }
+
+#[test]
+fn reopen_prunes_orphaned_notepad_and_monitor_state_rows() {
+    let dir = temp_test_dir("schedule-state-orphans");
+    let path = dir.join(SCHEDULES_FILE_NAME);
+    let store = ScheduleStore::open(&path).unwrap();
+    let kept = create(&store, "kept");
+    store.notepad_set(&kept, "k", "v", NOW_MS).unwrap();
+    drop(store);
+
+    // Simulate a crash between schedules.json persistence and SQLite cascade delete by
+    // injecting orphaned rows for a schedule ID that no longer exists in schedules.json.
+    let db_path = dir.join("schedule-state.sqlite3");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "INSERT INTO schedule_notepad (job_id, key, value, updated_at_ms) VALUES (?1, 'k', 'v', 1)",
+        ["sched-orphan"],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO schedule_monitor_state (job_id, config_sha256, output_sha256, excerpt, updated_at_ms)
+         VALUES (?1, 'cfg', 'out', 'ex', 1), (?2, 'cfg', 'out', 'ex', 1)",
+        [kept.as_str(), "sched-orphan"],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Reopening reconciles schedule-state.sqlite3 against schedules.json.
+    let reopened = ScheduleStore::open(&path).unwrap();
+    assert_eq!(reopened.notepad(&kept).unwrap().entries.len(), 1);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    for table in ["schedule_notepad", "schedule_monitor_state"] {
+        let rows: Vec<String> = conn
+            .prepare(&format!("SELECT job_id FROM {table} ORDER BY job_id"))
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, std::slice::from_ref(&kept), "{table}");
+    }
+}

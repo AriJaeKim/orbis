@@ -39,6 +39,7 @@ function fixture(notes = {}) {
 
 test("a monitor is sent when it is added, changed or removed, and only then", async () => {
   const { ui, command, args, directory, timeout } = fixture();
+  assert.equal(timeout.min, "0.1");
   await ui.load(null);
   const body = {};
   ui.apply(body);
@@ -55,9 +56,16 @@ test("a monitor is sent when it is added, changed or removed, and only then", as
   const patch = {};
   ui.apply(patch);
   assert.deepEqual(patch, {});
-  command.value = "";
+  timeout.value = "0.5";
+  assert.equal(ui.valid(), true);
   ui.apply(patch);
-  assert.equal(patch.monitor, null);
+  assert.deepEqual(patch.monitor, { ...monitor, timeout_ms: 500 });
+  await ui.load({ id: "s1", monitor: { ...monitor, timeout_ms: 500 } });
+  assert.equal(timeout.value, "0.5");
+  command.value = "";
+  const cleared = {};
+  ui.apply(cleared);
+  assert.equal(cleared.monitor, null);
 });
 
 test("arguments with line breaks survive an edit unchanged", async () => {
@@ -122,5 +130,8 @@ test("a slow notepad answer never lands in another schedule's editor", async () 
 test("only a booked retry is shown", () => {
   assert.equal(retryLabel({}), "");
   assert.equal(retryLabel({ retry: { attempt: 1 } }), "");
+  assert.equal(retryLabel({ status: "paused", retry: { attempt: 1, retry_at_ms: 4e12 } }), "");
+  assert.equal(retryLabel({ status: "completed", retry: { attempt: 1, retry_at_ms: 4e12 } }), "");
+  assert.match(retryLabel({ status: "active", retry: { attempt: 2, retry_at_ms: 4e12 } }), /^Retry 2 at .+ before using a tool$/);
   assert.match(retryLabel({ retry: { attempt: 2, retry_at_ms: 4e12 } }), /^Retry 2 at .+ before using a tool$/);
 });

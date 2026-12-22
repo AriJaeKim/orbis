@@ -9,6 +9,7 @@
   }
 
   function retryLabel(schedule) {
+    if (schedule?.status && schedule.status !== "active") return "";
     const retry = schedule?.retry;
     if (!Number.isInteger(retry?.attempt) || !Number.isFinite(retry.retry_at_ms)) return "";
     const at = new Date(retry.retry_at_ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
@@ -54,7 +55,7 @@
     directory.type = "text";
     directory.placeholder = "Default";
     const timeout = field(monitorBox, "Timeout (seconds)", "input");
-    Object.assign(timeout, { type: "number", min: "1", max: String(MAX_TIMEOUT_SECS), step: "any", placeholder: "30" });
+    Object.assign(timeout, { type: "number", min: "0.1", max: String(MAX_TIMEOUT_SECS), step: "any", placeholder: "30" });
 
     const notesBox = make("fieldset", "fws-field");
     const usage = make("span", "fws-hint", "");

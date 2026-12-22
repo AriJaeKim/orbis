@@ -2,7 +2,7 @@
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 import { onboardingClient } from "./v1-onboarding";
 import { scheduleClient } from "./v1-schedules";
-import { threadClient } from "./v1-threads";
+import { threadClient, withQuery } from "./v1-threads";
 export type { V1Queries } from "./v1-threads";
 export const V1_ROUTES = Object.freeze({
   getAgentRules: "/v1/agent-rules",
@@ -203,7 +203,7 @@ const bind = (path: string, id: string, project = false): string => {
 export const V1_CLIENT = Object.freeze({
   ...threadClient(V1_ROUTES, bind),
   ...onboardingClient(V1_ROUTES),
-  ...scheduleClient(V1_ROUTES, bind),
+  ...scheduleClient(V1_ROUTES, bind, withQuery),
   async getAgentRules<T>(request: Request<"GET", typeof V1_ROUTES.getAgentRules, T>) {
     return request("GET", V1_ROUTES.getAgentRules); },
   async putAgentRules<T>(request: Request<"PUT", typeof V1_ROUTES.putAgentRules, T>) {

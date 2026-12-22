@@ -1,5 +1,6 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
+import type { V1Queries } from "./v1-threads";
 import type { ActionsMode } from "./v1-work";
 export type CreateScheduleRequest = {
   actions_mode?: ActionsMode;
@@ -115,15 +116,20 @@ export type SetScheduleNote = {
   value: string;
 };
 
+type Query = Record<string, string | number | boolean | undefined>;
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
-export function scheduleClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, bind: (path: string, id: string) => string) {
+export function scheduleClient(
+  V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
+  bind: (path: string, id: string) => string,
+  withQuery: (path: string, query?: Query) => string,
+) {
   return {
     async getSchedules<T>(request: Request<"GET", typeof V1_ROUTES.getSchedules, T>) {
       return request("GET", V1_ROUTES.getSchedules); },
     async postSchedules<T>(request: Request<"POST", typeof V1_ROUTES.postSchedules, T>) {
       return request("POST", V1_ROUTES.postSchedules); },
-    async deleteSchedulesIdNotepad<T>(request: Request<"DELETE", string, T>, id: string) {
-      return request("DELETE", bind(V1_ROUTES.deleteSchedulesIdNotepad, id)); },
+    async deleteSchedulesIdNotepad<T>(request: Request<"DELETE", string, T>, id: string, query?: V1Queries["deleteSchedulesIdNotepad"]) {
+      return request("DELETE", withQuery(bind(V1_ROUTES.deleteSchedulesIdNotepad, id), query)); },
     async getSchedulesIdNotepad<T>(request: Request<"GET", string, T>, id: string) {
       return request("GET", bind(V1_ROUTES.getSchedulesIdNotepad, id)); },
     async putSchedulesIdNotepad<T>(request: Request<"PUT", string, T>, id: string) {
