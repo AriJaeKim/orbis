@@ -1,0 +1,185 @@
+use super::*;
+use serde_json::json;
+
+/// Rule, file, code that must be reported, similar code that must not be.
+const CASES: [(&str, &str, &str, &str); RULE_COUNT] = [
+    ("github_actions_workflow", ".github/workflows/ci.yml", "run: echo ${{ github.event.issue.title }}", "TITLE: ${{ github.event.issue.title }}"),
+    ("child_process_exec", "a.js", "exec(`ls ${name}`)", "pattern.exec(text)"),
+    ("new_function_injection", "a.ts", "new Function(body)", "new FunctionRegistry()"),
+    ("eval_injection", "a.py", "eval(text)", "model.eval()"),
+    ("react_dangerously_set_html", "a.tsx", "<p dangerouslySetInnerHTML={x} />", "<p>{x}</p>"),
+    ("document_write_xss", "a.js", "document.write(x)", "document.body"),
+    ("innerHTML_xss", "a.js", "el.innerHTML = name", "el.innerHTML = '';"),
+    ("pickle_deserialization", "a.py", "pickle.loads(data)", "pickle.dumps(data)"),
+    ("os_system_injection", "a.py", "os.system(cmd)", "os.path.join(a, b)"),
+    ("python_subprocess_shell", "a.py", "subprocess.run(\n    cmd,\n    shell=True)", "subprocess.run(cmd); other(shell=True)"),
+    ("go_exec_shell_injection", "a.go", r#"exec.CommandContext(ctx, "bash", "-c", x)"#, r#"exec.Command("ping", host)"#),
+    ("unsafe_yaml_load", "a.py", "yaml.load(f)\nyaml.load(g, SafeLoader)", "yaml.load(open(f), Loader=yaml.SafeLoader)"),
+    ("node_createcipher_no_iv", "a.js", "crypto.createCipher(a, b)", "crypto.createCipheriv(a, b, c)"),
+    ("aes_ecb_mode", "a.py", "AES.new(k, AES.MODE_ECB)", "AES.new(k, AES.MODE_GCM)"),
+    ("tls_verification_disabled", "a.py", "get(url, verify=False)", "get(url, verify=True)"),
+    ("marshal_loads", "a.py", "marshal.loads(x)", "marshal.dumps(x)"),
+    ("shelve_open", "a.py", "shelve.open(p)", "open(p)"),
+    ("xml_unsafe_parse", "a.py", "ET.parse(p)", "defusedxml.parse(p)"),
+    ("pickle_variants_load", "a.py", "dill.load(f)", "dill.dump(f)"),
+    ("outerHTML_xss", "a.js", "el.outerHTML = x", "el.outerHTML == x"),
+    ("insertAdjacentHTML_xss", "a.js", "el.insertAdjacentHTML('beforeend', x)", "el.insertAdjacentText('beforeend', x)"),
+    ("script_src_without_sri", "a.html", r#"<script src="https://cdn.example/x.js"></script>"#, "<script src=\"https://cdn.example/x.js\"\n integrity=\"sha384-x\"></script>"),
+    ("yaml_unsafe_load_variants", "a.py", "yaml.unsafe_load(f)", "yaml.safe_load(f)"),
+    ("pickle_wrapper_load", "a.py", "np.load(f, allow_pickle=True)", "np.load(f)"),
+];
+
+fn config(extra: Value) -> Config {
+    let mut settings = json!({"enabled": true});
+    for (key, value) in extra.as_object().unwrap() {
+        settings[key] = value.clone();
+    }
+    let doc = json!({"enabled": true, "modules": {(MODULE_NAME): settings}});
+    crate::guards::config(&doc, MODULE_NAME).ok().unwrap()
+}
+
+fn root() -> &'static str {
+    if cfg!(windows) { "C:/Work" } else { "/work" }
+}
+
+fn check(tool: &str, input: Value, cfg: &Config) -> Value {
+    let event = json!({"cwd": root()});
+    serde_json::from_str(&evaluate(tool, &input, &event, cfg).ok().unwrap()).unwrap()
+}
+
+fn context(output: &Value) -> &str {
+    output["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or("")
+}
+
+fn write(path: &str, text: &str, cfg: &Config) -> Value {
+    check("Write", json!({"file_path": path, "content": text}), cfg)
+}
+
+#[test]
+fn every_rule_reports_its_case_and_leaves_the_safe_form_alone() {
+    let ids: Vec<_> = RULES.iter().map(|r| r.id).collect();
+    assert_eq!(ids, CASES.map(|c| c.0));
+    assert!(!ids.contains(&"torch_unsafe_load"));
+    for (id, path, bad, good) in CASES {
+        let rule = RULES.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(rule.lines(path, &format!("\n{bad}")).ok().unwrap(), [2], "{id}");
+        assert!(rule.lines(path, good).ok().unwrap().is_empty(), "{id} safe form");
+    }
+}
+
+#[test]
+fn rules_keep_their_file_types() {
+    let cfg = config(json!({}));
+    assert_eq!(write("notes.md", "eval(text)", &cfg), json!({}));
+    assert_eq!(write("ci.yml", CASES[0].2, &cfg), json!({}));
+    let nested = write("sub\\.github\\workflows\\CI.YML", CASES[0].2, &cfg);
+    assert!(context(&nested).contains("github_actions_workflow"));
+    let lines = |code: &str| RULES[3].lines("a.js", code).ok().unwrap().len();
+    assert_eq!(lines("page.$eval('#a', el => el.value)"), 0);
+    assert_eq!(lines("scope.$eval(expr)"), 1);
+}
+
+#[test]
+fn every_write_shape_is_scanned() {
+    let cfg = config(json!({}));
+    let bad = "x = 1\neval(secret_name)";
+    let patch = "*** Begin Patch\n*** Update File: b.py\n@@\n-old\n+x = 1\n+eval(secret_name)\n*** Move to: c.py\n*** Delete File: d.py\n*** End Patch";
+    for (tool, input) in [
+        ("Write", json!({"file_path":"a.py","content":bad})),
+        ("write_file", json!({"Path":"a.py","Content":bad})),
+        ("write_to_file", json!({"TargetFile":"a.py","CodeContent":bad})),
+        ("Edit", json!({"file_path":"a.py","old_string":"y","new_string":bad})),
+        ("edit_file", json!({"Path":"a.py","new_string":bad})),
+        ("replace_file_content", json!({"TargetFile":"a.py","ReplacementContent":bad})),
+        ("MultiEdit", json!({"file_path":"a.py","edits":[{"old_string":"y","new_string":bad}]})),
+        ("multi_replace_file_content", json!({"TargetFile":"a.py","ReplacementChunks":[{"ReplacementContent":bad}]})),
+        ("NotebookEdit", json!({"notebook_path":"a.ipynb","new_source":bad})),
+        ("apply_patch", json!({"command":patch})),
+    ] {
+        let output = check(tool, input, &cfg);
+        let text = context(&output);
+        assert!(text.contains("eval_injection in ") && text.contains("written line 2:"), "{tool}: {output}");
+        assert!(!text.contains("secret_name"), "{tool}");
+        assert!(output["hookSpecificOutput"].get("permissionDecision").is_none());
+    }
+    assert_eq!(check("NotebookEdit", json!({"notebook_path":"a.ipynb","edit_mode":"delete"}), &cfg), json!({}));
+    assert_eq!(check("Bash", json!({"command":"eval(x)"}), &cfg), json!({}));
+}
+
+#[test]
+fn unknown_shapes_and_large_writes_are_not_scanned() {
+    let big = "x".repeat(MAX_SCAN_BYTES + 1);
+    for (tool, input) in [
+        ("Write", json!({"file_path":"a.py","body":"x"})),
+        ("Write", json!({"content":"x"})),
+        ("Write", json!({"file_path":"a.py","content":"x","Content":"y"})),
+        ("Write", json!({"file_path":"a.py","content":big})),
+        ("MultiEdit", json!({"file_path":"a.py","edits":[]})),
+        ("MultiEdit", json!({"file_path":"a.py","edits":[{"new_string":"x"},{"text":"y"}]})),
+        ("NotebookEdit", json!({"notebook_path":"a.ipynb"})),
+        ("apply_patch", json!({"command":"diff --git a b"})),
+        ("apply_patch", json!({"command":"*** Begin Patch\n*** Add File: a.py\n+x"})),
+        ("apply_patch", json!({"command":"*** Begin Patch\n*** Rename: a.py\n+x\n*** End Patch"})),
+    ] {
+        let output = check(tool, input.clone(), &config(json!({})));
+        assert!(context(&output).contains("not scanned"), "{tool}: {output}");
+        let output = check(tool, input, &config(json!({"on_error":"ask"})));
+        assert_eq!(output["hookSpecificOutput"]["permissionDecision"], "ask");
+    }
+}
+
+#[test]
+fn action_sets_the_decision_and_reports_stay_bounded() {
+    for action in ["ask", "deny"] {
+        let output = write("a.py", "eval(x)", &config(json!({"action":action})));
+        assert_eq!(output["hookSpecificOutput"]["permissionDecision"], action);
+    }
+    let doc = json!({"enabled":true,"modules":{(MODULE_NAME):{"action":"block"}}});
+    assert!(crate::guards::config(&doc, MODULE_NAME).is_err());
+    let one = write("a.py", &"eval(x)\n".repeat(9), &config(json!({})));
+    assert!(context(&one).contains("written line 1, 2, 3, 4, 5 and more:"));
+    let lines: String = CASES.iter().map(|c| format!("{}\n", c.2).repeat(5)).collect();
+    let many = write("a.py", &lines, &config(json!({})));
+    let listed: usize = context(&many)
+        .lines()
+        .filter_map(|l| l.split_once("written line ")?.1.split_once(':'))
+        .map(|(numbers, _)| numbers.split(", ").count())
+        .sum();
+    assert_eq!(listed, MAX_REPORTED_FINDINGS);
+    assert!(context(&many).contains("More findings were left out"));
+}
+
+#[test]
+fn a_waiver_covers_one_rule_path_line_and_text() {
+    let full = format!("{}/src/../a.py", root());
+    let waiver = json!({"rule_id":"eval_injection","path":full,"line":2,
+        "line_sha256":line_sha256("eval(x)"),"reason":"Constant input"});
+    let store = |waiver: &Value| parse_store(json!({"schema_version":1,"waivers":[waiver]}));
+    let mut cfg = config(json!({}));
+    cfg.waivers.entries = store(&waiver).unwrap();
+    assert_eq!(write("a.py", "\neval(x)\r\n", &cfg), json!({}));
+    for (path, text) in [
+        ("b.py", "\neval(x)"),
+        ("a.py", "eval(x)"),
+        ("a.py", "\neval(y)"),
+        ("a.py", "\neval(x)\neval(x)"),
+    ] {
+        assert!(!context(&write(path, text, &cfg)).is_empty(), "{path} {text:?}");
+    }
+    for (key, bad) in [
+        ("rule_id", json!("torch_unsafe_load")),
+        ("path", json!("a.py")),
+        ("line", json!(0)),
+        ("line_sha256", json!("A".repeat(64))),
+        ("reason", json!(" ")),
+        ("extra", json!(1)),
+    ] {
+        let mut entry = waiver.clone();
+        entry[key] = bad;
+        assert!(store(&entry).is_none(), "{key}");
+    }
+    assert!(parse_store(json!({"schema_version":1,"waivers":[waiver, waiver]})).is_none());
+    assert!(parse_store(json!({"schema_version":2,"waivers":[]})).is_none());
+    cfg.waivers = Waivers { entries: Vec::new(), unavailable: true };
+    assert!(context(&write("a.py", "eval(x)", &cfg)).contains("waivers could not be read"));
+}

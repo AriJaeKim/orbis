@@ -100,6 +100,8 @@ pub const STORES: &[StoreSpec] = &[
     store!("rag_engine", "rag-engine.json", CanonicalJson, "modular_choices::store", None),
     store!("loops_config", "loops-config.json", CanonicalJson, "modular_choices::store", None),
     store!("custom_hooks", "custom-hooks.json", CanonicalJson, "web_host_routes::hooks_custom", None),
+    store!("pack_removals", "pack-removals.json", CanonicalJson, "packs::removals", None),
+    store!("write_scan_waivers", "write_scan.json", CanonicalJson, "web_host_routes::hooks_write_scan", None),
     store!("hook_toggles", "hooks_toggles.json", CanonicalJson, "web_host_routes::hooks_toggle", None),
     store!("agent_rules", "<fw>/SHARED_AGENT_RULES.md", ExternalText, "agent_rules", None),
     store!("agent_rules_lock", "<fw>/agent-rules.lock", LockOrLog, "agent_rules", None),

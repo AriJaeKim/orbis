@@ -186,6 +186,9 @@ class StoreRegistry(unittest.TestCase):
             # Created only when a failover group is configured.
             ("failover_leases", "failover-leases.json", "CanonicalJson", "failover_leases"),
             ("failover_leases_lock", "failover-leases.json.lock", "LockOrLog", "failover_leases"),
+            # Written on the first operator change to either list only.
+            ("pack_removals", "pack-removals.json", "CanonicalJson", "packs::removals"),
+            ("write_scan_waivers", "write_scan.json", "CanonicalJson", "web_host_routes::hooks_write_scan"),
             # Written on the first outbound remote delegate claim only.
             ("delegation_placement_claims", "delegation-placement-claims.json", "CanonicalJson", "workload_balancer::claims"),
         ):

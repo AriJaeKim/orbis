@@ -244,6 +244,7 @@ GUARD_EVALUATORS = {
 EVENTS = {
     "guard_paths": "PreToolUse", "guard_commands": "PreToolUse", "guard_protected_branches": "PreToolUse",
     "prompt_cache_guard": "PreToolUse UserPromptSubmit", "surgical_read_guard": "PreToolUse",
+    "write_security_scan": "PreToolUse",
     "usage_hook": "UserPromptSubmit SessionStart PostToolUse", "usage_statusline": "statusLine",
     "dispatch_gate_hook": "PreToolUse", "auto_refill": "PreToolUse", "rag_inject": "UserPromptSubmit",
     "lesson_prompt_inject": "UserPromptSubmit",
@@ -306,6 +307,8 @@ def consumer(name, guard, cli, registry, hook):
         if "mod desktop;" in guards:
             guards += "\n" + hook("guards/desktop")
         switch = fn(guards, "load") or fn(guards, "installed_switch")
+        if "= daemon_dir(cli)?" in switch:
+            switch += " " + fn(guards, "daemon_dir")
         if registry:
             path = (has(registry, f'CANONICAL_CONFIG_FILE: &str = "{HOOKS_CONFIG_FILE}"', 'ShimArg::Config => "--config"',
                         "ShimArg::Config => canonical_config_path(skill_dir)", "skill_dir.join(CANONICAL_CONFIG_FILE)",
@@ -426,7 +429,7 @@ def hooks(hook, cli, daemon, page, scripts, cli_connected):
     result = {}
     for name in sorted(set(EVENTS) | modes.keys() | registered.keys()):
         mode = modes.get(name)
-        guard = name.startswith("guard_") or name.endswith("_guard")
+        guard = name.startswith("guard_") or name.endswith("_guard") or name == "write_security_scan"
         module = "guards" if guard else name
         method = HOOK_METHODS.get(name, "run")
         arm = run.partition(f"Some(Mode::{mode}")[2].partition("Some(Mode::")[0]

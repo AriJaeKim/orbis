@@ -1,9 +1,8 @@
 /* FW Web Hooks & Curated Loops controller.
-   - Capability-driven rendering/editing for all 12 hook modes (no 3-guard filter).
+   - Capability-driven rendering/editing for all 14 hook modes (no 3-guard filter).
    - Custom-hook CRUD backed by the daemon's /v1/hook-timers store.
-   - Curated loops: switches follow server enrollment (opted_in / effective_active) only,
-     canonical daemon prompts, cadence + UTF-8 byte validation, one-shot Run Now,
-     and custom loops rebuilt from /v1/schedules records (no local overrides).
+   - Curated loops: switches follow server enrollment (opted_in / effective_active) only, canonical
+     daemon prompts, cadence + UTF-8 byte validation, one-shot Run Now, and custom loops rebuilt from /v1/schedules records (no local overrides).
    DOM output uses createElement/textContent only. */
 (function () {
   "use strict";
@@ -75,6 +74,7 @@
     { key: "guard_commands", label: "Command Guard", event: "PreToolUse", capability: CAP_DAEMON_TOGGLE },
     { key: "prompt_cache_guard", label: "Prompt Cache Guard", event: "PreToolUse", capability: CAP_DAEMON_TOGGLE },
     { key: "surgical_read_guard", label: "Surgical Read Guard", event: "PreToolUse", capability: CAP_DAEMON_TOGGLE },
+    { key: "write_security_scan", label: "Write Security Scan", event: "PreToolUse", capability: CAP_DAEMON_TOGGLE },
     { key: "handoff_snapshot", label: "Handoff Snapshot", event: "Stop, PreCompact, PostToolUse, SessionStart", capability: CAP_SELF_OPT_IN },
     { key: "child_checkpoint", label: "Child Checkpoint", event: "SessionStart, UserPromptSubmit, PostToolUse", capability: CAP_SELF_OPT_IN },
     { key: "lesson_prompt_inject", label: "Lesson Prompt Inject", event: "UserPromptSubmit", capability: CAP_SELF_OPT_IN },

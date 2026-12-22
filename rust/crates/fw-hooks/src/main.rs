@@ -78,7 +78,7 @@ fn main() {
             let _ = writeln!(
                 io::stderr().lock(),
                 "usage:\n  \
-                 fw-hook-shim --config PATH --module guard_paths|guard_protected_branches|guard_commands|prompt_cache_guard|surgical_read_guard\n  \
+                 fw-hook-shim --config PATH --module guard_paths|guard_protected_branches|guard_commands|prompt_cache_guard|surgical_read_guard|write_security_scan\n  \
                  fw-hook-shim --module usage_hook --skill-dir DIR [--compact]\n  \
                  fw-hook-shim --module usage_statusline --skill-dir DIR [--quiet] [--wrap] [--compact]\n  \
                  fw-hook-shim --module dispatch_gate_hook --skill-dir DIR\n  \

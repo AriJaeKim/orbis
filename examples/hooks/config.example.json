@@ -59,6 +59,11 @@
       "enabled": false,
       "on_error": "allow"
     },
+    "write_security_scan": {
+      "enabled": false,
+      "action": "warn",
+      "on_error": "allow"
+    },
     "guard_commands": {
       "enabled": false,
       "on_error": "ask",

@@ -195,6 +195,9 @@ pub(super) fn respond_preflighted(
     if res == Resource::HooksCustom {
         return respond_hooks_custom(head.method, head.query, head.body, effective_daemon_dir);
     }
+    if res == Resource::HooksWriteScan {
+        return respond_hooks_write_scan(head.method, head.query, head.body, effective_daemon_dir);
+    }
     if res == Resource::HooksToggle {
         return respond_hooks_toggle(
             head.query,
@@ -268,6 +271,13 @@ pub(super) fn respond_preflighted(
             _ => None,
         };
         return crate::packs::respond(custom_providers, head.method, id, head.body);
+    }
+    if let Resource::PackWaivers(id) = res {
+        return crate::packs::respond_waivers(custom_providers, id, head.body);
+    }
+    if let Resource::PackRemovals | Resource::PackRemoval(_) = res {
+        let id = if let Resource::PackRemoval(id) = res { Some(id) } else { None };
+        return crate::packs::respond_removals(custom_providers, head.method, id, head.body);
     }
     if let Resource::Experiments(route) = res {
         let dir = live_services.and_then(|services| services.daemon_dir.as_deref());

@@ -311,6 +311,8 @@ fn edit_routes_require_auth_even_without_a_configured_token() {
         ),
         ("POST", API_HOOKS_CUSTOM_PATH, CUSTOM),
         ("GET", API_HOOKS_CUSTOM_PATH, ""),
+        ("GET", API_HOOKS_WRITE_SCAN_PATH, ""),
+        ("PUT", API_HOOKS_WRITE_SCAN_PATH, r#"{"waivers":[]}"#),
     ] {
         for (auth, configured) in [
             (None, true),
@@ -518,5 +520,46 @@ fn custom_create_validate_and_list_from_fresh_store() {
     fs::write(&file, b"[]").unwrap();
     assert_eq!(list().status, 503);
     assert_eq!(post(&services, path, CUSTOM).status, 503);
+    assert_eq!(fs::read(file).unwrap(), b"[]");
+}
+
+#[test]
+fn write_scan_waivers_round_trip_and_a_corrupt_store_is_kept() {
+    let root = TempDir::new("hooks-write-scan");
+    let services = LiveServices::new().with_daemon_dir(root.path());
+    let path = API_HOOKS_WRITE_SCAN_PATH;
+    let put = |body: &Value| {
+        let body = body.to_string();
+        request(&services, "PUT", path, &body, Some(TEST_TOKEN), true)
+    };
+    let list = || request(&services, "GET", path, "", Some(TEST_TOKEN), true);
+    let decode = |r: Response| serde_json::from_slice::<Value>(&r.body).unwrap();
+    let empty = decode(list());
+    assert_eq!((&empty["waivers"], &empty["max_waivers"]), (&json!([]), &json!(256)));
+    assert_eq!(empty["rules"].as_array().unwrap().len(), 24);
+    let waiver = |line: usize| {
+        json!({"rule_id":"eval_injection","path":"/work/a.py","line":line,
+            "line_sha256":"a".repeat(64),"reason":"Constant input"})
+    };
+    let saved = put(&json!({"waivers":[waiver(1)]}));
+    assert_eq!(saved.status, 200, "{saved:?}");
+    assert_eq!(decode(list())["waivers"], json!([waiver(1)]));
+    let many: Vec<_> = (1..=257).map(waiver).collect();
+    for (body, status) in [
+        (json!({"waivers":[["eval_injection"]]}), 400),
+        (json!({"waivers":[waiver(1), waiver(1)]}), 400),
+        (json!({"waivers":[waiver(0)]}), 400),
+        (json!({"waivers":[],"extra":1}), 400),
+        (json!([]), 400),
+        (json!({"waivers":many}), 409),
+    ] {
+        assert_eq!(put(&body).status, status, "{status}");
+    }
+    assert_eq!(decode(list())["waivers"], json!([waiver(1)]));
+    assert_eq!(post(&services, path, "{}").status, 405);
+    let file = root.path().join("write_scan.json");
+    fs::write(&file, b"[]").unwrap();
+    assert_eq!(list().status, 503);
+    assert_eq!(put(&json!({"waivers":[]})).status, 503);
     assert_eq!(fs::read(file).unwrap(), b"[]");
 }

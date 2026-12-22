@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Derived from plugins/security-guidance/hooks/patterns.py in
+// anthropics/claude-plugins-official, Apache License 2.0.
+// Changes: ported to Rust regexes without lookaround, shortened the advice, narrowed some
+// matches, and left out torch_unsafe_load and the cryptography rules. See NOTICE.
+
+//! Dangerous-code rules for the write security scan.
+use crate::guards::{Checked, Failure};
+use regex::Regex;
+
+/// Longest argument list or line tail read after a match when a rule depends on its arguments.
+const MAX_CALL_BYTES: usize = 2048;
+
+const JS: &[&str] = &[
+    ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte",
+];
+const PYTHON: &[&str] = &[".py", ".pyi", ".ipynb"];
+const DOCS: &[&str] = &[".md", ".mdx", ".txt", ".rst", ".json", ".yaml", ".yml"];
+
+#[derive(Clone, Copy)]
+enum Files {
+    Any,
+    Only(&'static [&'static str]),
+    Except(&'static [&'static str]),
+    Workflows,
+}
+
+impl Files {
+    fn covers(self, path: &str) -> bool {
+        let path = path.replace('\\', "/").to_lowercase();
+        let ends = |list: &[&str]| list.iter().any(|ext| path.ends_with(ext));
+        match self {
+            Files::Any => true,
+            Files::Only(list) => ends(list),
+            Files::Except(list) => !ends(list),
+            Files::Workflows => {
+                (path.starts_with(".github/workflows/") || path.contains("/.github/workflows/"))
+                    && ends(&[".yml", ".yaml"])
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum When {
+    Always,
+    /// The matched call has an argument like this.
+    CallHas(&'static str),
+    CallLacks(&'static str),
+    /// The rest of the line, from the start of the match, does not look like this.
+    RestLacks(&'static str),
+    LineLacks(&'static str),
+    MatchLacks(&'static str),
+}
+
+struct Check(&'static str, When);
+
+pub struct Rule {
+    pub id: &'static str,
+    pub advice: &'static str,
+    files: Files,
+    checks: &'static [Check],
+}
+
+fn regex(pattern: &str) -> Checked<Regex> {
+    Regex::new(pattern).map_err(|_| Failure::Invalid)
+}
+
+/// Text from the last `(` of a match to its closing bracket, within a byte limit.
+fn call(text: &str, open: usize) -> &str {
+    let mut depth = 0usize;
+    for (i, b) in text.as_bytes()[open..].iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 || i >= MAX_CALL_BYTES {
+            let mut end = open + i;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            return &text[open..end];
+        }
+    }
+    &text[open..]
+}
+
+impl Rule {
+    /// One-based lines of `text` that this rule matches, in order.
+    pub(super) fn lines(&self, path: &str, text: &str) -> Checked<Vec<usize>> {
+        let mut lines = Vec::new();
+        if !self.files.covers(path) {
+            return Ok(lines);
+        }
+        for Check(pattern, when) in self.checks {
+            let pattern = regex(pattern)?;
+            let condition = match when {
+                When::Always => None,
+                When::CallHas(p)
+                | When::CallLacks(p)
+                | When::RestLacks(p)
+                | When::LineLacks(p)
+                | When::MatchLacks(p) => Some(regex(p)?),
+            };
+            let end_of_line = |from: usize| text[from..].find('\n').map_or(text.len(), |i| from + i);
+            // Bounds of the current line, moved forward so the whole text is read once.
+            let (mut line, mut line_start, mut line_end) = (1, 0, end_of_line(0));
+            for hit in pattern.find_iter(text) {
+                let start = hit.start();
+                while start > line_end {
+                    line += 1;
+                    line_start = line_end + 1;
+                    line_end = end_of_line(line_start);
+                }
+                if lines.last() == Some(&line) {
+                    continue;
+                }
+                let rest = &text[start..line_end];
+                let applies = condition.as_ref().is_none_or(|c| match when {
+                    When::CallHas(_) => c.is_match(call(text, hit.end() - 1)),
+                    When::CallLacks(_) => !c.is_match(call(text, hit.end() - 1)),
+                    When::RestLacks(_) => rest.len() > MAX_CALL_BYTES || !c.is_match(rest),
+                    When::MatchLacks(_) => !c.is_match(hit.as_str()),
+                    _ => !c.is_match(&text[line_start..line_end]),
+                });
+                if applies {
+                    lines.push(line);
+                }
+            }
+        }
+        lines.sort_unstable();
+        lines.dedup();
+        Ok(lines)
+    }
+}
+
+const PICKLE: &str = "Loading pickled data runs code from it. Use JSON or a schema-checked format for data you do not control.";
+const YAML: &str = "This YAML loader can run Python code. Use yaml.safe_load().";
+const HTML: &str = "Writing HTML can run injected scripts. Use textContent, or clean the value with DOMPurify.";
+
+pub const RULE_COUNT: usize = 24;
+
+#[rustfmt::skip]
+pub const RULES: [Rule; RULE_COUNT] = [
+    Rule {
+        id: "github_actions_workflow",
+        advice: "An outsider can control this value. Pass it through env and quote the variable in the script.",
+        files: Files::Workflows,
+        checks: &[Check(
+            r"\$\{\{[^}\n]*github\.(?:head_ref\b|event\.(?:(?:issue|discussion)\.(?:title|body)|pull_request\.(?:title|body|head\.(?:ref|label|repo\.default_branch))|(?:comment|review|review_comment)\.body|pages\b[^}\n]*page_name|commits\b[^}\n]*(?:message|author\.(?:email|name))|head_commit\.(?:message|author\.(?:email|name))|client_payload\b))",
+            // An uppercase key is an environment variable, which is the safe way to pass it.
+            When::LineLacks(r"^\s*(?:-\s+)?[A-Z_][A-Z0-9_]*\s*:"),
+        )],
+    },
+    Rule {
+        id: "child_process_exec",
+        advice: "exec() runs a shell, so input can inject commands. Use execFile() or spawn() with an argument array.",
+        files: Files::Only(JS),
+        checks: &[
+            Check(r"(?m)(?:^|[^A-Za-z0-9_.\n])exec\(|\bexecSync\(|\bchild_process\.exec\b", When::Always),
+            Check(r"\bexecFile(?:Sync)?\(", When::CallHas(r#"\bshell\s*:\s*(?:true|["'`])|["'`/\\](?:(?:ba|z|da|k|fi)?sh|cmd|powershell|pwsh)(?:\.exe)?["'`]"#)),
+        ],
+    },
+    Rule {
+        id: "new_function_injection",
+        advice: "new Function() runs text as code. Use a property lookup or a safe expression parser.",
+        files: Files::Only(JS),
+        checks: &[Check(r"\bnew\s+Function\b", When::Always)],
+    },
+    Rule {
+        id: "eval_injection",
+        advice: "eval() runs text as code. Parse data with JSON.parse() or ast.literal_eval().",
+        files: Files::Except(DOCS),
+        checks: &[Check(
+            r"(?m)(?:^|[^A-Za-z0-9_.\n])eval\(",
+            // Playwright and Puppeteer $eval(selector, function) takes a function, not text.
+            When::RestLacks(r#"^\$eval\(\s*(?:"[^"\\]*"|'[^'\\]*'|`[^`$\\]*`)\s*,\s*(?:async\b\s*)?(?:function\b|\([^()]*\)\s*=>|[\w$]+\s*=>)"#),
+        )],
+    },
+    Rule {
+        id: "react_dangerously_set_html",
+        advice: HTML,
+        files: Files::Only(JS),
+        checks: &[Check(r"dangerouslySetInnerHTML", When::Always)],
+    },
+    Rule {
+        id: "document_write_xss",
+        advice: "document.write() can run injected scripts. Use createElement() and appendChild().",
+        files: Files::Only(JS),
+        checks: &[Check(r"\bdocument\.write(?:ln)?\b", When::Always)],
+    },
+    Rule {
+        id: "innerHTML_xss",
+        advice: HTML,
+        files: Files::Only(JS),
+        checks: &[Check(
+            r"\.innerHTML\s*\+?=(?:[^=]|$)",
+            // A whole string literal, or a plain sanitizer call, puts no outside text in the page.
+            When::RestLacks(r#"^\.innerHTML\s*=\s*(?:"[^"\\]*"|'[^'\\]*'|`[^`$\\]*`|DOMPurify\.sanitize\([\w$.\[\]]+\))\s*;?\s*$"#),
+        )],
+    },
+    Rule {
+        id: "pickle_deserialization",
+        advice: PICKLE,
+        files: Files::Only(PYTHON),
+        checks: &[Check(r"\b_?pickle\.(?:loads?|Unpickler)\b|\bpkl_load\(", When::Always)],
+    },
+    Rule {
+        id: "os_system_injection",
+        advice: "os.system() runs a shell, so input can inject commands. Use subprocess.run() with a list.",
+        files: Files::Only(PYTHON),
+        checks: &[Check(r"\bos\.system\s*\(|\bfrom\s+os\s+import\s+system\b", When::Always)],
+    },
+    Rule {
+        id: "python_subprocess_shell",
+        advice: "shell=True lets input inject commands. Pass the arguments as a list without a shell.",
+        files: Files::Any,
+        checks: &[Check(
+            r"\bsubprocess\.(?:run|call|Popen|check_output|check_call)\(",
+            When::CallHas(r"\bshell\s*=\s*True\b"),
+        )],
+    },
+    Rule {
+        id: "go_exec_shell_injection",
+        advice: "Starting a shell lets input inject commands. Run the program directly with separate arguments.",
+        files: Files::Any,
+        checks: &[Check(r#"\bexec\.Command(?:Context)?\((?:\s*\w+\s*,)?\s*"(?:/bin/)?(?:ba)?sh""#, When::Always)],
+    },
+    Rule {
+        id: "unsafe_yaml_load",
+        advice: YAML,
+        files: Files::Any,
+        checks: &[Check(r"\byaml\.load\s*\(", When::CallLacks(r"\bC?SafeLoader\b"))],
+    },
+    Rule {
+        id: "node_createcipher_no_iv",
+        advice: "createCipher() derives a weak key and has no IV. Use createCipheriv() and createDecipheriv().",
+        files: Files::Any,
+        checks: &[Check(r"\bcrypto\.create(?:Cipher|Decipher)\b", When::Always)],
+    },
+    Rule {
+        id: "aes_ecb_mode",
+        advice: "ECB mode shows patterns in the data. Use AES-256-GCM.",
+        files: Files::Any,
+        checks: &[Check(r#"\bAES\.MODE_ECB\b|\bmodes\.ECB\s*\(|["']aes-\d+-ecb["']"#, When::Always)],
+    },
+    Rule {
+        id: "tls_verification_disabled",
+        advice: "This turns off certificate checks. Add the certificate authority to the trust store instead.",
+        files: Files::Any,
+        checks: &[Check(
+            r#"\bverify\s*=\s*False\b|\brejectUnauthorized["']?\s*:\s*false\b|\bInsecureSkipVerify\s*:\s*true\b|\bNODE_TLS_REJECT_UNAUTHORIZED["']?\]?\s*[=:]\s*["']?0|\bssl\._create_unverified_context\b|\bcheck_hostname\s*=\s*False\b"#,
+            When::Always,
+        )],
+    },
+    Rule {
+        id: "marshal_loads",
+        advice: PICKLE,
+        files: Files::Any,
+        checks: &[Check(r"\bmarshal\.loads?\s*\(", When::Always)],
+    },
+    Rule {
+        id: "shelve_open",
+        advice: PICKLE,
+        files: Files::Any,
+        checks: &[Check(r"\bshelve\.open\s*\(", When::Always)],
+    },
+    Rule {
+        id: "xml_unsafe_parse",
+        advice: "This XML parser accepts entity attacks. Use defusedxml.",
+        files: Files::Any,
+        checks: &[Check(
+            r"\b(?:ElementTree|ET)\.(?:parse|fromstring|XML)\s*\(|\bminidom\.(?:parse|parseString)\s*\(|\bxml\.sax\.(?:parse|make_parser)\b",
+            When::Always,
+        )],
+    },
+    Rule {
+        id: "pickle_variants_load",
+        advice: PICKLE,
+        files: Files::Any,
+        checks: &[Check(r"\b(?:cPickle|cloudpickle|dill)\.loads?\s*\(", When::Always)],
+    },
+    Rule {
+        id: "outerHTML_xss",
+        advice: HTML,
+        files: Files::Only(JS),
+        checks: &[Check(r"\.outerHTML\s*\+?=(?:[^=]|$)", When::Always)],
+    },
+    Rule {
+        id: "insertAdjacentHTML_xss",
+        advice: HTML,
+        files: Files::Only(JS),
+        checks: &[Check(r"\.insertAdjacentHTML\(", When::Always)],
+    },
+    Rule {
+        id: "script_src_without_sri",
+        advice: "An outside script has no integrity check. Add integrity and crossorigin attributes.",
+        files: Files::Any,
+        checks: &[Check(
+            r#"<script\s[^>]{0,400}\bsrc\s*=\s*["'](?:https?:)?//[^"'>]{1,300}["'][^>]{0,400}>"#,
+            When::MatchLacks(r"\bintegrity\s*="),
+        )],
+    },
+    Rule {
+        id: "yaml_unsafe_load_variants",
+        advice: YAML,
+        files: Files::Any,
+        checks: &[Check(r"(?:\byaml\.unsafe_load|\.yaml_unsafe_load)\s*\(", When::Always)],
+    },
+    Rule {
+        id: "pickle_wrapper_load",
+        advice: PICKLE,
+        files: Files::Any,
+        checks: &[
+            Check(r"\bjoblib\.load\s*\(|\b(?:pd|pandas)\.read_pickle\s*\(|\.cloudpickle_load\s*\(", When::Always),
+            Check(r"\b(?:np|numpy)\.load\s*\(", When::CallHas(r"\ballow_pickle\s*=\s*True\b")),
+        ],
+    },
+];

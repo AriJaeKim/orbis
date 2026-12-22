@@ -56,6 +56,8 @@ export const V1_ROUTES = Object.freeze({
   postHookTimers: "/v1/hook-timers",
   getHooksHealth: "/v1/hooks/health",
   postHooksRepair: "/v1/hooks/repair",
+  getHooksWriteScan: "/v1/hooks/write-scan",
+  putHooksWriteScan: "/v1/hooks/write-scan",
   getIntegrationsT3: "/v1/integrations/t3",
   getIntegrationsT3AttachmentsId: "/v1/integrations/t3/attachments/{id}",
   getIntegrationsT3Outputs: "/v1/integrations/t3/outputs",
@@ -89,6 +91,10 @@ export const V1_ROUTES = Object.freeze({
   postModelsProbe: "/v1/models/probe",
   getModelsRegistry: "/v1/models/registry",
   getPacing: "/v1/pacing",
+  getPackRemovals: "/v1/pack-removals",
+  postPackRemovals: "/v1/pack-removals",
+  deletePackRemovalsId: "/v1/pack-removals/{id}",
+  putPacksIdWaivers: "/v1/packs/{id}/waivers",
   postPairingApprove: "/v1/pairing/approve",
   postPairingBegin: "/v1/pairing/begin",
   postPairingDisconnect: "/v1/pairing/disconnect",
@@ -343,6 +349,14 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getModelsRegistry); },
   async getPacing<T>(request: Request<"GET", typeof V1_ROUTES.getPacing, T>) {
     return request("GET", V1_ROUTES.getPacing); },
+  async getPackRemovals<T>(request: Request<"GET", typeof V1_ROUTES.getPackRemovals, T>) {
+    return request("GET", V1_ROUTES.getPackRemovals); },
+  async postPackRemovals<T>(request: Request<"POST", typeof V1_ROUTES.postPackRemovals, T>) {
+    return request("POST", V1_ROUTES.postPackRemovals); },
+  async deletePackRemovalsId<T>(request: Request<"DELETE", string, T>, id: string) {
+    return request("DELETE", bind(V1_ROUTES.deletePackRemovalsId, id)); },
+  async putPacksIdWaivers<T>(request: Request<"PUT", string, T>, id: string) {
+    return request("PUT", bind(V1_ROUTES.putPacksIdWaivers, id)); },
   async getPeers<T>(request: Request<"GET", typeof V1_ROUTES.getPeers, T>) {
     return request("GET", V1_ROUTES.getPeers); },
   async postPeers<T>(request: Request<"POST", typeof V1_ROUTES.postPeers, T>) {

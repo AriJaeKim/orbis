@@ -46,6 +46,7 @@ pub(super) fn preflight_head<'a>(
         Resource::WorktreePrune
             | Resource::ModelDrift(crate::model_drift::routes::DriftRoute::Config)
             | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
+            | Resource::PackWaivers(_) | Resource::PackRemovals | Resource::PackRemoval(_)
             | Resource::ReviewProcess(_)
             | Resource::WakePoll
             | Resource::WakeDelivery
@@ -125,6 +126,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::HooksToggle
                 | Resource::HooksConfig
                 | Resource::HooksCustom
+                | Resource::HooksWriteScan
                 | Resource::EfficiencyStatus
                 | Resource::EfficiencyApply
                 | Resource::EfficiencyRollback
@@ -135,6 +137,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::WakeStatus | Resource::Experiments(_)
                 | Resource::CustomHarnesses
                 | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
+                | Resource::PackWaivers(_) | Resource::PackRemovals | Resource::PackRemoval(_)
                 | Resource::ReviewProcess(_)
                 | Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe
                 | Resource::CustomProviders

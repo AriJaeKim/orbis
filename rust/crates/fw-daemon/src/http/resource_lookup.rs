@@ -64,6 +64,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         V1_HOOK_MODULES_TOGGLE_PATH => Some(Resource::HooksToggle),
         API_HOOKS_CONFIG_PATH => Some(Resource::HooksConfig),
         API_HOOKS_CUSTOM_PATH => Some(Resource::HooksCustom),
+        API_HOOKS_WRITE_SCAN_PATH => Some(Resource::HooksWriteScan),
         "/v1/token-efficiency/status" => Some(Resource::EfficiencyStatus),
         "/v1/token-efficiency/apply" => Some(Resource::EfficiencyApply),
         "/v1/token-efficiency/rollback" => Some(Resource::EfficiencyRollback),
@@ -147,12 +148,19 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/packs" => Some(Resource::Packs),
         _ if path.starts_with("/v1/packs/") => {
             let rest = path.strip_prefix("/v1/packs/")?;
-            let (id, export) = rest.strip_suffix("/export").map_or((rest, false), |id| (id, true));
-            crate::packs::valid_id(id).then_some(if export {
-                Resource::PackExport(id)
-            } else {
-                Resource::Pack(id)
-            })
+            let (id, action) = rest.split_once('/').map_or((rest, None), |(id, a)| (id, Some(a)));
+            let resource = match action {
+                None => Resource::Pack(id),
+                Some("export") => Resource::PackExport(id),
+                Some("waivers") => Resource::PackWaivers(id),
+                Some(_) => return None,
+            };
+            crate::packs::valid_id(id).then_some(resource)
+        }
+        "/v1/pack-removals" => Some(Resource::PackRemovals),
+        _ if path.starts_with("/v1/pack-removals/") => {
+            let id = path.strip_prefix("/v1/pack-removals/")?;
+            crate::packs::valid_id(id).then_some(Resource::PackRemoval(id))
         }
         "/v1/harnesses" => Some(Resource::CustomHarnesses),
         "/v1/models/registry" => Some(Resource::ModelRegistry),

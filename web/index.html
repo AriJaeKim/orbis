@@ -19039,6 +19039,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               </div>
               <div class="setting-desc">Connect with the private daemon bearer above. Bindings are saved as plain text and never run here. Keep secrets out of packs.</div>
               <div id="packList" style="display:grid;gap:6px"></div>
+              <div id="packRemovals"></div>
               <div id="packEditor" hidden>
                 <label for="packJson" id="packTitle"></label>
                 <div class="setting-desc">Paste JSON to import. Use a unique lowercase ID, a version like 1.0.0 and built_in false for new packs.
@@ -19132,6 +19133,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <details class="setting-group fw-monitor" id="modelDriftPanel"><summary class="setting-group-label">Model Drift</summary></details>
           <details class="setting-group fw-monitor" id="prWatchPanel"><summary class="setting-group-label">PR Watch &amp; CI Logs</summary></details>
           <details class="setting-group fw-monitor" id="xWatchPanel"><summary class="setting-group-label">Account Watch</summary></details>
+          <details class="setting-group fw-monitor" id="writeScanPanel"><summary class="setting-group-label">Write Scan Waivers</summary></details>
           <details class="setting-group fw-monitor" id="turnEventsPanel"><summary class="setting-group-label">Turn Events</summary></details>
           <details class="setting-group fw-monitor" id="contextLifecyclePanel"><summary class="setting-group-label">Context Lifecycle &amp; Clear/Restore</summary></details>
           <details class="setting-group fw-monitor" id="threadMailboxPanel"><summary class="setting-group-label">Thread Mailbox</summary></details>
@@ -21687,6 +21689,8 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="/assets/model_drift_panel.js"></script>
 <script src="/assets/pr_watch_panel.js"></script>
 <script src="/assets/x_watch_panel.js"></script>
+<script src="/assets/write_scan_panel.js"></script>
+<script src="/assets/pack_provenance.js"></script>
 <script src="/assets/turn_events_panel.js"></script>
 <script src="/assets/context_lifecycle_panel.js"></script>
 <script src="/assets/thread_main_model.js"></script>
@@ -22007,7 +22011,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const url = new URL(path, location.origin);
     const controlRoute = /^\/v1\/(?:wake\/(?:status|inbox|poll|delivery)|harnesses|experiments(?:\/[^/]+)?|reviews(?:\/[^/]+)?|media\/local|workspace\/file|attachments)$/.test(url.pathname)
       || /^\/v1\/mcp(?:\/servers(?:\/[A-Za-z0-9._-]{1,64})?)?$/.test(url.pathname);
-    const panelRoute = /^\/v1\/capabilities$/.test(url.pathname)
+    const panelRoute = /^\/v1\/(?:capabilities|hooks\/write-scan)$/.test(url.pathname)
       || /^\/v1\/prs(?:\/(?:settings|watch(?:\/pr_[a-zA-Z0-9_-]+)?|pr_[a-zA-Z0-9_-]+\/ci-(?:logs|rerun)))?$/.test(url.pathname)
       || /^\/v1\/projects\/[a-z0-9][a-z0-9_-]{0,63}\/memory(?:\/[a-zA-Z0-9_-]+)?$/.test(url.pathname);
     const imageRoute = /^\/v1\/(?:uploads\/att-[a-z0-9_-]{1,85}\.(?:png|jpe?g|gif|webp)|integrations\/t3\/attachments\/[a-z0-9][a-z0-9_-]{0,255})$/i.test(url.pathname);
@@ -22046,7 +22050,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       editor.hidden = false;
       input.focus();
     }
-    function render(packs) {
+    const provenance = globalThis.FWPackProvenance;
+    const context = { panel, status, headers: harnessHeaders, reload: () => request("GET") };
+    function render({ packs, provenance: states }) {
       const list = $("packList");
       list.replaceChildren();
       for (const pack of packs) {
@@ -22072,7 +22078,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           if (confirm(verb + " " + pack.id + "?")) return request("DELETE", path);
         });
         list.append(row);
+        const details = provenance?.details(context, pack, states?.[pack.id]);
+        if (details) list.append(details);
       }
+      void provenance?.renderRemovals(context, $("packRemovals"));
     }
     async function request(method, suffix = "", body) {
       panel.inert = true;
@@ -22093,7 +22102,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           status.textContent = "Export prepared. Change the ID before importing a copy.";
           return;
         }
-        render(data.packs);
+        render(data);
         if (method !== "GET") editor.hidden = true;
         status.textContent = method === "GET" ? "Packs loaded." : "Changes saved.";
       } catch (error) {
@@ -28771,7 +28780,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     confirmLive: "guard_protected_branches",
     redactSecrets: "guard_commands",
     promptCacheGuard: "prompt_cache_guard",
-    surgicalReadGuard: "surgical_read_guard"
+    surgicalReadGuard: "surgical_read_guard",
+    writeSecurityScan: "write_security_scan"
   };
 
   function guardModules(hooks) {
@@ -77528,7 +77538,7 @@ function openServerOrigin(raw) {
       "auto_refill", "child_checkpoint", "dispatch_gate_hook", "guard_commands", "guard_paths",
       "guard_protected_branches", "handoff_snapshot", "lesson_prompt_inject",
       "prompt_cache_guard", "rag_inject", "surgical_read_guard",
-      "usage_hook", "usage_statusline"
+      "usage_hook", "usage_statusline", "write_security_scan"
     ];
     hookModeButtons.innerHTML = "";
     modes.forEach((item) => {

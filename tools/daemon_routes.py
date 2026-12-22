@@ -235,11 +235,16 @@ def item_operations(dispatch, constants, methods):
         for *parts, variant in re.findall(pattern, dispatch):
             for verb in methods.get(variant, ()):
                 yield verb, template.format(*parts)
-    if match := re.search(r'let rest = path.strip_prefix\("([^"]+)"\)\?;\s*let \(id, export\) = '
-                          r'rest.strip_suffix\("([^"]+)"\).*?Resource::(\w+)\(id\).*?Resource::(\w+)\(id\)', dispatch, re.S):
-        for suffix, variant in ((match[2], match[3]), ("", match[4])):
-            for verb in methods[variant]:
+    if match := re.search(r'let rest = path.strip_prefix\("([^"]+)"\)\?;\s*let \(id, action\) = rest.split_once\(\'/\'\)'
+                          r'[^;]*;\s*let resource = match action \{(.*?)\};', dispatch, re.S):
+        for action, variant in re.findall(r'(None|Some\("[\w-]+"\)) => Resource::(\w+)\(id\)', match[2]):
+            suffix = "" if action == "None" else "/" + action[6:-2]
+            for verb in methods.get(variant, ()):
                 yield verb, match[1] + "{id}" + suffix
+    for base, variant in re.findall(r'let id = path.strip_prefix\("([^"]+/)"\)\?;\s*'
+                                    r'[\w:]+valid_id\(id\).then_some\(Resource::(\w+)\(id\)\)', dispatch):
+        for verb in methods.get(variant, ()):
+            yield verb, base + "{id}"
 
 
 def helper_policy(source, name):
