@@ -423,6 +423,7 @@ fn denylist_enforced_even_if_custom_probe_returns_forbidden_model() {
                         supported_effort_levels: vec!["high".to_owned()],
                         tier: Some("flagship".to_owned()),
                         supports_reasoning_effort: None,
+                        inferred_effort_defaults: false,
                     },
                     DiscoveredModel {
                         capabilities: Default::default(),
@@ -431,6 +432,7 @@ fn denylist_enforced_even_if_custom_probe_returns_forbidden_model() {
                         supported_effort_levels: vec!["medium".to_owned()],
                         tier: Some("standard".to_owned()),
                         supports_reasoning_effort: None,
+                        inferred_effort_defaults: false,
                     },
                 ],
                 fetched_at: "2026-12-07T10:00:00Z".parse().unwrap(),
@@ -716,4 +718,142 @@ fn refresh_reaps_on_success_failure_and_timeout() {
     assert!(run("--list", REFRESH_PROBE_TIMEOUT));
     assert!(!run("--invalid-test-option", REFRESH_PROBE_TIMEOUT));
     assert!(!run("--list", Duration::ZERO));
+}
+
+#[test]
+fn hintless_rediscovery_preserves_stored_caps_and_carbon_clamps_registry_efforts() {
+    struct RediscoveryProbe;
+    impl ModelCatalogProbe for RediscoveryProbe {
+        fn providers(&self) -> Vec<String> {
+            vec!["claudeAgent".into(), "claude".into(), "antigravity".into()]
+        }
+        fn discover(&self, provider: &str, _refresh: bool) -> Option<ProviderDiscovery> {
+            match provider {
+                "claudeAgent" => project_t3(
+                    provider,
+                    &json!({
+                        "enabled": true, "installed": true, "status": "ready",
+                        "checkedAt": "2026-12-07T10:00:00Z",
+                        "models": [
+                            { "slug": "claude-sonnet-5-6" },
+                            { "slug": "claude-opus-5-6" }
+                        ]
+                    }),
+                ),
+                "claude" => project_t3(
+                    provider,
+                    &json!({
+                        "enabled": true, "installed": true, "status": "ready",
+                        "checkedAt": "2026-12-07T10:00:00Z",
+                        "models": [{ "slug": "claude-opus-5-6" }]
+                    }),
+                ),
+                "antigravity" => project_t3(
+                    provider,
+                    &json!({
+                        "enabled": true, "installed": true, "status": "ready",
+                        "checkedAt": "2026-12-07T10:00:00Z",
+                        "models": [{
+                            "slug": "gemini-4-carbon",
+                            "supported_effort_levels": ["xhigh"],
+                            "capabilities": {
+                                "optionDescriptors": [{
+                                    "id": "thought_level",
+                                    "options": [{"id": "xhigh"}]
+                                }]
+                            }
+                        }]
+                    }),
+                ),
+                _ => None,
+            }
+        }
+    }
+
+    let root = crate::storage::tests::temp_root("catalog-hintless-rediscovery");
+    let registry = crate::model_registry::ModelRegistry::new(root);
+    registry
+        .ingest_discovered_models(
+            "claudeAgent",
+            [
+                (
+                    "claude-sonnet-5-6",
+                    crate::model_registry::Capabilities {
+                        supports_reasoning_effort: Some(false),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "claude-opus-5-6",
+                    crate::model_registry::Capabilities {
+                        supports_reasoning_effort: Some(true),
+                        supported_effort_levels: Some(vec![
+                            "low".into(),
+                            "medium".into(),
+                            "high".into(),
+                        ]),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            Utc::now(),
+        )
+        .unwrap();
+
+    let resp = discover(&RediscoveryProbe, false, b"", Some(&registry), Utc::now());
+    assert_eq!(resp.status, 200);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    let providers = body["providers"].as_array().unwrap();
+    let ca = providers.iter().find(|p| p["provider"] == "claudeAgent").unwrap();
+    let ca_models = ca["models"].as_array().unwrap();
+    let cat_sonnet = ca_models.iter().find(|m| m["id"] == "claude-sonnet-5-6").unwrap();
+    assert_eq!(cat_sonnet["supports_reasoning_effort"], json!(false));
+    assert_eq!(cat_sonnet["supported_effort_levels"], json!([]));
+    assert!(cat_sonnet.get("option_key").is_none());
+    assert!(cat_sonnet.get("ultracode").is_none());
+
+    let cat_opus = ca_models.iter().find(|m| m["id"] == "claude-opus-5-6").unwrap();
+    assert_eq!(cat_opus["supported_effort_levels"], json!(["low", "medium", "high"]));
+    assert_eq!(cat_opus["default_effort"], "medium");
+
+    let stored = registry.list().unwrap();
+    let reg_sonnet = stored
+        .iter()
+        .find(|m| m.provider_id == "claudeAgent" && m.model_id == "claude-sonnet-5-6")
+        .unwrap();
+    assert_eq!(reg_sonnet.capabilities.supports_reasoning_effort, Some(false));
+    assert_eq!(reg_sonnet.capabilities.supported_effort_levels, None);
+
+    let reg_opus = stored
+        .iter()
+        .find(|m| m.provider_id == "claudeAgent" && m.model_id == "claude-opus-5-6")
+        .unwrap();
+    assert_eq!(
+        reg_opus.capabilities.supported_effort_levels,
+        Some(vec!["low".into(), "medium".into(), "high".into()])
+    );
+
+    let reg_fresh_claude = stored
+        .iter()
+        .find(|m| m.provider_id == "claude" && m.model_id == "claude-opus-5-6")
+        .unwrap();
+    assert_eq!(reg_fresh_claude.probe_status, crate::model_registry::Status::Pending);
+    assert_eq!(
+        reg_fresh_claude.capabilities.supported_effort_levels,
+        Some(
+            fw_core::direct_cli_runner::CLAUDE_56_EFFORTS
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        )
+    );
+
+    let reg_carbon = stored
+        .iter()
+        .find(|m| m.provider_id == "antigravity" && m.model_id == "gemini-4-carbon")
+        .unwrap();
+    assert_eq!(
+        reg_carbon.capabilities.supported_effort_levels,
+        Some(vec!["low".into(), "medium".into(), "high".into()])
+    );
 }

@@ -21884,11 +21884,24 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
       const reasoningDisabled = model.supports_reasoning_effort === false
         || model.capabilities?.supports_reasoning_effort === false;
-      const levels = reasoningDisabled ? [] : (model.supported_effort_levels || model.efforts);
+      const normalizeLevels = (arr) => Array.isArray(arr)
+        ? arr
+            .filter(v => typeof v === "string")
+            .map(v => v.trim().toLowerCase())
+            .filter((v, idx, list) => v && list.indexOf(v) === idx)
+        : [];
+      const levels = reasoningDisabled
+        ? []
+        : [
+            model.supported_effort_levels,
+            model.capabilities?.supported_effort_levels,
+            model.effort_levels,
+            model.efforts,
+          ].map(normalizeLevels).find(arr => arr.length > 0) || [];
       const fallback = DEFAULT_T3_MODEL_CATALOG.find(m => m.id === id && m.provider === family);
       const efforts = reasoningDisabled
         ? ["auto"]
-        : (Array.isArray(levels) && levels.length ? levels : fallback?.efforts || ["auto"]);
+        : (levels.length ? levels : fallback?.efforts || ["auto"]);
       const preferred = reasoningDisabled ? undefined : (model.default_effort || fallback?.default_effort);
       const optionKey = reasoningDisabled ? undefined : (model.option_key || fallback?.option_key);
       const ultracode = reasoningDisabled ? undefined : (Array.isArray(model.ultracode) ? model.ultracode : fallback?.ultracode);

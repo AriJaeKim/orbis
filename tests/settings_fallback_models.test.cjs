@@ -263,4 +263,29 @@ test("Claude 5.6 models keep medium default effort, ultrathink support and 5.5 c
   assert.equal(disabled.option_key, undefined);
   assert.equal(disabled.ultracode, undefined);
   assert.deepEqual([...window.fwModelEfforts("Claude", "claude-sonnet-5-6")], ["Auto"]);
+
+  // Nested capabilities.supported_effort_levels and custom ingestion effort_levels must be normalized
+  // before fallback defaults so restricted rows never receive fallback ultrathink/xhigh/max choices.
+  ctx.mergeModelCatalog(
+    {providers: [{provider: "claudeAgent", available: true, models: [
+      {id: "claude-opus-5-6", capabilities: {supported_effort_levels: [" Low ", "medium", "high", "low"]}},
+      {id: "claude-sonnet-5-6", supported_effort_levels: [], capabilities: {supported_effort_levels: ["low", "high"]}}
+    ]}]},
+    {},
+    {},
+    {providers: [{id: "custom-gw", display_name: "Custom GW", ingested_models: [
+      {id: "claude-opus-5-6", effort_levels: ["Low", "High", "high"]}
+    ]}]}
+  );
+  const nestedOpus = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === "claude-opus-5-6");
+  assert.deepEqual([...nestedOpus.efforts], ["low", "medium", "high"]);
+  assert.equal(nestedOpus.default_effort, "medium");
+  assert.deepEqual([...window.fwModelEfforts("Claude", "claude-opus-5-6")], ["Low", "Medium", "High"]);
+  const nestedSonnet = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === "claude-sonnet-5-6");
+  assert.deepEqual([...nestedSonnet.efforts], ["low", "high"]);
+  assert.equal(nestedSonnet.default_effort, "low");
+  assert.deepEqual([...window.fwModelEfforts("Claude", "claude-sonnet-5-6")], ["Low", "High"]);
+  const customGw = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Custom GW" && m.id === "claude-opus-5-6");
+  assert.deepEqual([...customGw.efforts], ["low", "high"]);
+  assert.deepEqual([...window.fwModelEfforts("Custom GW", "claude-opus-5-6")], ["Low", "High"]);
 });

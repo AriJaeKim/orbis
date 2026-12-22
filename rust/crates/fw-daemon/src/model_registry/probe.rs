@@ -94,6 +94,7 @@ impl ModelRegistry {
                     let mut caps = obs.capabilities;
                     caps.fill(m.capabilities.clone());
                     m.capabilities = caps;
+                    m.refresh();
                 }
                 m.probe_status = Status::Observed;
             } else {

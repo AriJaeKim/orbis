@@ -364,6 +364,19 @@ impl ModelRegistry {
         models: impl IntoIterator<Item = (&'a str, I, Capabilities)>,
         now: DateTime<Utc>,
     ) -> Result<usize> {
+        self.ingest_catalog_with_defaults(
+            models
+                .into_iter()
+                .map(|(provider, id, caps)| (provider, id, caps, Capabilities::default())),
+            now,
+        )
+    }
+
+    pub(crate) fn ingest_catalog_with_defaults<'a, I: AsRef<str>>(
+        &self,
+        models: impl IntoIterator<Item = (&'a str, I, Capabilities, Capabilities)>,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
         self.edit(|doc| {
             let before = doc.models.len();
             let mut positions: std::collections::HashMap<_, _> = doc
@@ -372,12 +385,12 @@ impl ModelRegistry {
                 .enumerate()
                 .map(|(i, m)| ((m.provider_id.clone(), m.model_id.clone()), i))
                 .collect();
-            for (provider, id, caps) in models {
+            for (provider, id, caps, defaults) in models {
                 if !valid_id(provider) {
                     return Err(Error::Invalid);
                 }
                 let id = id.as_ref();
-                if !valid_id(id) || !caps.valid() {
+                if !valid_id(id) || !caps.valid() || !defaults.valid() {
                     continue;
                 }
                 let i = *positions.entry((provider.into(), id.into())).or_insert_with(|| {
@@ -392,6 +405,7 @@ impl ModelRegistry {
                     }
                     let mut updated = caps;
                     updated.fill(m.capabilities.clone());
+                    updated.fill(defaults);
                     m.capabilities = updated;
                     m.refresh();
                 }

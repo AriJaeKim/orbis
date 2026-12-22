@@ -413,6 +413,7 @@ fn refresh_auto_profiles_once_but_cache_reads_do_not() {
                     supported_effort_levels: vec![],
                     tier: None,
                     supports_reasoning_effort: None,
+                    inferred_effort_defaults: false,
                 }],
             })
         }
@@ -802,4 +803,84 @@ fn rediscovery_narrows_unpinned_capabilities_and_preserves_pinned() {
     assert!(is_claude_provider("claudeagent_work"));
     assert!(!is_claude_provider("claudeAgent_"));
     assert!(!is_claude_provider("openrouter"));
+}
+
+#[test]
+fn catalog_only_probe_narrows_capabilities_and_refreshes_recommendations() {
+    #[derive(Debug)]
+    struct CatalogOnlyRunner(Capabilities);
+    impl ModelProbeRunner for CatalogOnlyRunner {
+        fn catalog_only(&self) -> bool {
+            true
+        }
+        fn run(&self, _p: &str, _id: &str, _b: Budget) -> Result<Observation> {
+            Ok(Observation {
+                input_tokens: Some(0),
+                output_tokens: Some(0),
+                capabilities: self.0.clone(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let r = store().registry.with_runner(Arc::new(CatalogOnlyRunner(Capabilities {
+        context_window_tokens: Some(4_000),
+        supports_tools: Some(false),
+        supports_reasoning_effort: Some(false),
+        ..Default::default()
+    })));
+    seed_astra(&r);
+    for _ in 0..MIN_SAMPLES {
+        r.record_live_observation(ID, sample()).unwrap();
+    }
+    let before = r.list().unwrap().remove(0);
+    assert_eq!(before.efficiency_profile.recommended_compact_threshold_tokens, Some(8_500));
+    assert_eq!(before.efficiency_profile.recommended_reasoning_effort, Some(Effort::Low));
+    assert!(before.efficiency_profile.recommended_roles.contains(&Role::Coding));
+
+    let after = r.probe(ID, Some(PROVIDER), now()).unwrap();
+    assert_eq!(after.capabilities.context_window_tokens, Some(4_000));
+    assert_eq!(after.capabilities.supports_reasoning_effort, Some(false));
+    assert_eq!(after.efficiency_profile.recommended_compact_threshold_tokens, Some(3_400));
+    assert_eq!(after.efficiency_profile.recommended_reasoning_effort, None);
+    assert!(!after.efficiency_profile.recommended_roles.contains(&Role::Coding));
+}
+
+#[test]
+fn put_disabling_reasoning_clears_persisted_effort_levels_and_validates_lines() {
+    let s = store();
+    s.registry
+        .ingest_discovered_models(
+            "claudeAgent",
+            [(
+                "claude-opus-5-6",
+                Capabilities {
+                    supports_reasoning_effort: Some(true),
+                    supported_effort_levels: Some(vec!["low".into(), "medium".into(), "high".into()]),
+                    ..Default::default()
+                },
+            )],
+            now(),
+        )
+        .unwrap();
+    let path = format!("{ROOT}/claude-opus-5-6?provider_id=claudeAgent");
+    request(&s, "PUT", &path, r#"{"capabilities":{"supports_reasoning_effort":false}}"#, 200);
+    assert_eq!(s.registry.list().unwrap()[0].capabilities.supported_effort_levels, None);
+    request(&s, "PUT", &path, r#"{"capabilities":{"supports_reasoning_effort":true}}"#, 200);
+    assert_eq!(s.registry.list().unwrap()[0].capabilities.supported_effort_levels, None);
+
+    for bad in ["", " high", "high ", "high\n", "high\u{0007}", "high\u{2028}", "high\u{2029}"] {
+        let caps = Capabilities {
+            supported_effort_levels: Some(vec![bad.into()]),
+            ..Default::default()
+        };
+        assert!(!caps.valid(), "expected invalid effort level: {bad:?}");
+        let body = json!({"capabilities": {"supported_effort_levels": [bad]}}).to_string();
+        request(&s, "PUT", &path, &body, 400);
+    }
+    let valid_caps = Capabilities {
+        supported_effort_levels: Some(vec!["low".into(), "ultrathink".into()]),
+        ..Default::default()
+    };
+    assert!(valid_caps.valid());
 }

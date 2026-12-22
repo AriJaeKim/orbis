@@ -167,8 +167,7 @@ pub(super) fn probe_single_model(
         }
     }
 
-    let is_claude = matches!(record.kind, CustomProviderKind::AnthropicCompatible)
-        || crate::model_registry::is_claude_provider(&record.id);
+    let is_claude = is_official_anthropic_provider(record);
     let effort_levels = map_effort_levels(
         &hint.id,
         supports_thinking,
@@ -191,4 +190,16 @@ pub(super) fn probe_single_model(
         probe_error,
         ingested_at: now_str.to_owned(),
     })
+}
+
+fn is_official_anthropic_provider(record: &CustomProviderRecord) -> bool {
+    record.kind == CustomProviderKind::AnthropicCompatible
+        && crate::provider_ingest::validation::parse_validated_url(&record.base_url).is_ok_and(
+            |url| {
+                url.scheme == crate::provider_ingest::validation::UrlScheme::Https
+                    && url.host == "api.anthropic.com"
+                    && url.port == 443
+                    && matches!(url.path.trim_end_matches('/'), "" | "/v1")
+            },
+        )
 }

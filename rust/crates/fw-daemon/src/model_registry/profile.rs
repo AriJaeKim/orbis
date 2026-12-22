@@ -22,10 +22,15 @@ impl Capabilities {
     pub(super) fn valid(&self) -> bool {
         self.context_window_tokens != Some(0)
             && self.max_output_tokens != Some(0)
-            && self
-                .supported_effort_levels
-                .as_ref()
-                .is_none_or(|levels| levels.iter().all(|s| !s.trim().is_empty()))
+            && self.supported_effort_levels.as_ref().is_none_or(|levels| {
+                levels.iter().all(|s| {
+                    !s.is_empty()
+                        && s == s.trim()
+                        && !s
+                            .chars()
+                            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                })
+            })
     }
     pub(super) fn fill(&mut self, c: Self) {
         self.context_window_tokens = self.context_window_tokens.or(c.context_window_tokens);

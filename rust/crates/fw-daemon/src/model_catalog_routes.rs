@@ -63,6 +63,8 @@ pub struct DiscoveredModel {
     pub supports_reasoning_effort: Option<bool>,
     #[serde(skip)]
     pub capabilities: crate::model_registry::Capabilities,
+    #[serde(skip)]
+    pub(crate) inferred_effort_defaults: bool,
 }
 
 /// Discovery output returned by a [`ModelCatalogProbe`] for one provider.
@@ -165,12 +167,18 @@ fn build_model(
     let label = if label.is_empty() { id } else { label };
     let mut capabilities = crate::provider_ingest::catalog_capabilities(item);
     let mut supported_effort_levels = Vec::new();
+    let valid_effort = |s: &str| {
+        !s.is_empty()
+            && !s
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    };
     if capabilities.supports_reasoning_effort == Some(false) {
         capabilities.supported_effort_levels = None;
     } else {
         for level in efforts {
             let trimmed = level.trim();
-            if !trimmed.is_empty() && !supported_effort_levels.iter().any(|e| e == trimmed) {
+            if valid_effort(trimmed) && !supported_effort_levels.iter().any(|e| e == trimmed) {
                 supported_effort_levels.push(trimmed.to_owned());
             }
         }
@@ -179,17 +187,22 @@ fn build_model(
         {
             for level in hinted {
                 let trimmed = level.trim();
-                if !trimmed.is_empty() && !supported_effort_levels.iter().any(|e| e == trimmed) {
+                if valid_effort(trimmed) && !supported_effort_levels.iter().any(|e| e == trimmed) {
                     supported_effort_levels.push(trimmed.to_owned());
                 }
             }
         }
     }
+    let mut inferred_effort_defaults = false;
     let label = if id == "gemini-helium" {
-        supported_effort_levels = ["low", "medium", "high", "xhigh"].map(str::to_owned).to_vec();
+        if capabilities.supports_reasoning_effort != Some(false) {
+            supported_effort_levels = ["low", "medium", "high", "xhigh"].map(str::to_owned).to_vec();
+        }
         "Gemini Helium"
     } else if fw_core::direct_cli_runner::is_carbon(id) {
-        supported_effort_levels = fw_core::direct_cli_runner::CARBON_EFFORTS.map(str::to_owned).to_vec();
+        if capabilities.supports_reasoning_effort != Some(false) {
+            supported_effort_levels = fw_core::direct_cli_runner::CARBON_EFFORTS.map(str::to_owned).to_vec();
+        }
         "Gemini 4 Carbon"
     } else if let Some(claude_label) = crate::model_registry::claude_56_label(id)
         && crate::model_registry::is_claude_provider(provider)
@@ -200,6 +213,7 @@ fn build_model(
             supported_effort_levels = fw_core::direct_cli_runner::CLAUDE_56_EFFORTS
                 .map(str::to_owned)
                 .to_vec();
+            inferred_effort_defaults = true;
         }
         claude_label
     } else {
@@ -218,6 +232,7 @@ fn build_model(
         tier,
         supports_reasoning_effort,
         capabilities,
+        inferred_effort_defaults,
     })
 }
 
@@ -566,69 +581,56 @@ pub(crate) fn discover(
     }
     let mut discovered = Vec::new();
     let mut invalid_provider = false;
-    let providers: Vec<Value> = ids
-        .iter()
-        .map(|provider| {
-            let should_refresh = refresh && selected.as_ref().is_none_or(|id| id == provider);
-            match probe.discover(provider, should_refresh) {
-                Some(d) => {
-                    let allowed_models: Vec<DiscoveredModel> = d
-                        .models
-                        .into_iter()
-                        .filter(|m| !is_denied_model(&m.id))
-                        .collect();
-                    if models.is_some() && !allowed_models.is_empty() {
-                        if !crate::model_registry::valid_id(provider) {
-                            invalid_provider = true;
-                        } else {
-                            discovered.extend(allowed_models.iter().map(|m| {
-                                let mut caps = m.capabilities.clone();
-                                if provider == "antigravity" && m.id == "gemini-helium" {
-                                    caps.context_window_tokens.get_or_insert(1_000_000);
-                                    caps.max_output_tokens.get_or_insert(65_536);
-                                    caps.supports_vision.get_or_insert(true);
-                                }
-                                if caps.supports_reasoning_effort == Some(false) {
-                                    caps.supported_effort_levels = None;
-                                } else if !m.supported_effort_levels.is_empty() {
+    let mut results = Vec::with_capacity(ids.len());
+    for provider in &ids {
+        let should_refresh = refresh && selected.as_ref().is_none_or(|id| id == provider);
+        match probe.discover(provider, should_refresh) {
+            Some(d) => {
+                let allowed_models: Vec<DiscoveredModel> = d
+                    .models
+                    .into_iter()
+                    .filter(|m| !is_denied_model(&m.id))
+                    .collect();
+                if models.is_some() && !allowed_models.is_empty() {
+                    if !crate::model_registry::valid_id(provider) {
+                        invalid_provider = true;
+                    } else {
+                        discovered.extend(allowed_models.iter().map(|m| {
+                            let mut caps = m.capabilities.clone();
+                            let mut defaults = crate::model_registry::Capabilities::default();
+                            if provider == "antigravity" && m.id == "gemini-helium" {
+                                defaults.context_window_tokens = Some(1_000_000);
+                                defaults.max_output_tokens = Some(65_536);
+                                defaults.supports_vision = Some(true);
+                            }
+                            if caps.supports_reasoning_effort == Some(false) {
+                                caps.supported_effort_levels = None;
+                            } else if !m.supported_effort_levels.is_empty() {
+                                if m.inferred_effort_defaults {
+                                    defaults.supports_reasoning_effort.get_or_insert(true);
+                                    defaults.supported_effort_levels =
+                                        Some(m.supported_effort_levels.clone());
+                                } else {
                                     caps.supports_reasoning_effort.get_or_insert(true);
-                                    caps.supported_effort_levels
-                                        .get_or_insert_with(|| m.supported_effort_levels.clone());
+                                    caps.supported_effort_levels =
+                                        Some(m.supported_effort_levels.clone());
                                 }
-                                (provider.as_str(), m.id.clone(), caps)
-                            }));
-                        }
+                            }
+                            (provider.as_str(), m.id.clone(), caps, defaults)
+                        }));
                     }
-                    json!({
-                        "provider": provider,
-                        "available": true,
-                        "source": if d.live { "live_probe" } else { "cached" },
-                        "fetched_at": d.fetched_at,
-                        "models": allowed_models.iter().map(|model| {
-                            let mut row = json!(model);
-                            crate::model_registry::apply_model_options(
-                                provider,
-                                &model.id,
-                                &model.capabilities,
-                                &mut row,
-                            );
-                            row
-                        }).collect::<Vec<_>>(),
-                    })
                 }
-                None => json!({
-                    "provider": provider,
-                    "available": false,
-                    "source": "unavailable",
-                    "fetched_at": null,
-                    "models": [],
-                }),
+                results.push((
+                    provider.as_str(),
+                    Some((d.live, d.fetched_at, allowed_models)),
+                ));
             }
-        })
-        .collect();
+            None => results.push((provider.as_str(), None)),
+        }
+    }
     // Commit valid discoveries even when a different provider was invalid.
     let failed = !discovered.is_empty()
-        && models.is_some_and(|store| store.ingest_catalog(discovered, now).is_err());
+        && models.is_some_and(|store| store.ingest_catalog_with_defaults(discovered, now).is_err());
     if failed || invalid_provider {
         return error(503, "model_registry_unavailable");
     }
@@ -637,6 +639,52 @@ pub(crate) fn discover(
     if refresh && let Some(store) = models {
         let _ = store.probe_pending(selected.as_deref(), now);
     }
+    let stored_caps: std::collections::HashMap<(String, String), crate::model_registry::Capabilities> =
+        models
+            .and_then(|store| store.list().ok())
+            .into_iter()
+            .flatten()
+            .map(|m| ((m.provider_id, m.model_id), m.capabilities))
+            .collect();
+    let providers: Vec<Value> = results
+        .into_iter()
+        .map(|(provider, entry)| match entry {
+            Some((live, fetched_at, allowed_models)) => json!({
+                "provider": provider,
+                "available": true,
+                "source": if live { "live_probe" } else { "cached" },
+                "fetched_at": fetched_at,
+                "models": allowed_models.iter().map(|model| {
+                    let mut row = json!(model);
+                    let stored = model
+                        .inferred_effort_defaults
+                        .then(|| stored_caps.get(&(provider.to_owned(), model.id.clone())))
+                        .flatten();
+                    if let Some(caps) = stored {
+                        if caps.supports_reasoning_effort == Some(false) {
+                            row["supports_reasoning_effort"] = json!(false);
+                        } else if let Some(ref levels) = caps.supported_effort_levels {
+                            row["supported_effort_levels"] = json!(levels);
+                        }
+                    }
+                    crate::model_registry::apply_model_options(
+                        provider,
+                        &model.id,
+                        stored.unwrap_or(&model.capabilities),
+                        &mut row,
+                    );
+                    row
+                }).collect::<Vec<_>>(),
+            }),
+            None => json!({
+                "provider": provider,
+                "available": false,
+                "source": "unavailable",
+                "fetched_at": null,
+                "models": [],
+            }),
+        })
+        .collect();
     json_response(
         200,
         &json!({
