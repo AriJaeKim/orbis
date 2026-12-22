@@ -37,10 +37,10 @@ Line counts include inline tests.
 | Crate | Targets | Module files | Entry points and largest sources (lines) |
 | --- | --- | --- | --- |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 25 | `lib.rs (1141)`, `main.rs (15)`, `doctor.rs (2050)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
-| fw-contract | `lib fw_contract` | 20 | `lib.rs (300)`, `thread_api.rs (640)`, `work.rs (638)`, `delegation_contract.rs (545)` |
-| fw-core | `lib fw_core` | 93 | `lib.rs (63)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (1933)` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 903 | `lib.rs (175)`, `main.rs (450)`, `web_host_routes.rs (10401)`, `http.rs (9964)`, `rag_sqlite.rs (2932)` |
-| fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 37 | `lib.rs (30)`, `main.rs (130)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2147)`, `core_compat/storage.rs (1599)` |
+| fw-contract | `lib fw_contract` | 20 | `lib.rs (300)`, `work.rs (665)`, `thread_api.rs (640)`, `delegation_contract.rs (545)` |
+| fw-core | `lib fw_core` | 95 | `lib.rs (64)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (1933)` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 912 | `lib.rs (175)`, `main.rs (450)`, `web_host_routes.rs (10401)`, `http.rs (9964)`, `rag_sqlite.rs (2932)` |
+| fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 38 | `lib.rs (31)`, `main.rs (135)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2155)`, `core_compat/storage.rs (1599)` |
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 67 | `lib.rs (47)`, `main.rs (297)`, `tools/team_gate.rs (1798)`, `tools/delegate_tools.rs (1577)`, `tools/usage_history.rs (1434)` |
 | fw-meters | `lib fw_meters` | 22 | `lib.rs (41)`, `process.rs (838)`, `ledger.rs (767)`, `meter.rs (647)` |
 
@@ -617,7 +617,7 @@ Native prompts and recorded web prompts both use `assemble_thread_messages`.
 | Scope | Discovery or command |
 | --- | --- |
 | Rust workspace | `cargo test --manifest-path rust/Cargo.toml --workspace --locked` |
-| Web | 134 files matching `tests/*.test.*` |
+| Web | 135 files matching `tests/*.test.*` |
 | Android web settings | `tests/fw_android/phone_settings.test.js` is counted separately from Web. |
 | Live daemon E2E | `tests/test_live_daemon_regression.py` starts a built `fw-daemon` on a loopback port with a temporary state directory and checks the HTTP and dashboard contract |
 | Desktop | 192 files matching `desktop/src/**/*.test.*` |
