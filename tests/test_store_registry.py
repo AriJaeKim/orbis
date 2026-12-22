@@ -185,6 +185,9 @@ class StoreRegistry(unittest.TestCase):
             # Created only when a failover group is configured.
             ("failover_leases", "failover-leases.json", "CanonicalJson", "failover_leases"),
             ("failover_leases_lock", "failover-leases.json.lock", "LockOrLog", "failover_leases"),
+            # Written only when catalog drift alerts, webhook URLs, or connector event allowlists are recorded.
+            ("catalog_drift_state", "catalog_drift_state.json", "CanonicalJson", "model_drift::catalog_store"),
+            ("catalog_drift_state_lock", "catalog_drift_state.json.lock", "LockOrLog", "model_drift::catalog_store"),
             # Written on the first outbound remote delegate claim only.
             ("delegation_placement_claims", "delegation-placement-claims.json", "CanonicalJson", "workload_balancer::claims"),
         ):

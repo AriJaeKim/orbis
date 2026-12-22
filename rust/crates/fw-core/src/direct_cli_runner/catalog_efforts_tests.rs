@@ -1,5 +1,6 @@
 //! Tests for on-disk catalog effort discovery, byte ceilings, symlink/reparse
-//! rejection, legacy caps, and withdrawn-effort pruning.
+//! rejection, legacy caps, validated sidecar decoding, timestamp tie-breaks,
+//! and custom-vs-native withdrawal isolation.
 
 use super::{
     MAX_CATALOG_FILE_BYTES, MAX_DRIFT_FILE_BYTES, discover_catalog_efforts, read_json_bounded,
@@ -7,9 +8,13 @@ use super::{
 use super::super::{
     DirectRequest, Provider, build_claude_resume_request_with_env, build_request_with_env,
 };
+use crate::catalog_drift_state::{
+    CATALOG_DRIFT_FILE_NAME, CATALOG_DRIFT_SCHEMA_VERSION, CatalogDriftEntry, CatalogDriftFile,
+    CatalogDriftKind, parse_catalog_drift_file,
+};
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
@@ -66,6 +71,43 @@ fn make_env(pairs: &[(&str, PathBuf)]) -> impl Fn(&str) -> Option<OsString> + us
         .map(|(k, v)| ((*k).to_owned(), v.as_os_str().to_os_string()))
         .collect();
     move |key| map.get(key).cloned()
+}
+
+fn valid_drift_entry(
+    seq: u64,
+    provider: &str,
+    model_id: &str,
+    detected_at_ms: i64,
+    observed_efforts: &[&str],
+) -> CatalogDriftEntry {
+    CatalogDriftEntry {
+        id: format!("mcd-{seq:016x}"),
+        provider: provider.to_owned(),
+        model_id: model_id.to_owned(),
+        option_signature: format!("{seq:016x}"),
+        kind: CatalogDriftKind::NewModel,
+        observed_efforts: observed_efforts.iter().map(|s| (*s).to_owned()).collect(),
+        missing_efforts: Vec::new(),
+        new_options: Vec::new(),
+        detected_at: "2026-12-21T10:00:00Z".to_owned(),
+        detected_at_ms,
+        acknowledged: false,
+        acknowledged_at: None,
+        acknowledged_by: None,
+    }
+}
+
+fn valid_sidecar(entries: Vec<CatalogDriftEntry>) -> CatalogDriftFile {
+    CatalogDriftFile {
+        schema_version: CATALOG_DRIFT_SCHEMA_VERSION,
+        updated_at_ms: 1_797_847_200_000,
+        catalog_drift: entries,
+        catalog_drift_seen_ids: Vec::new(),
+        catalog_drift_seen_overflow: None,
+        catalog_drift_snapshot_digests: Vec::new(),
+        catalog_drift_webhook_url: None,
+        connector_events: BTreeMap::new(),
+    }
 }
 
 #[test]
@@ -129,17 +171,17 @@ fn production_request_builder_accepts_newly_discovered_catalog_effort_slugs() {
     )
     .unwrap();
 
-    // Daemon model_drift_state.json records novel `hyperthink` for gemini-5-neon.
+    // Validated daemon catalog_drift_state.json records novel `hyperthink` for gemini-5-neon.
+    let sidecar = valid_sidecar(vec![valid_drift_entry(
+        1,
+        "antigravity",
+        "gemini-5-neon",
+        1000,
+        &["high", "hyperthink"],
+    )]);
     fs::write(
-        daemon_dir.join("model_drift_state.json"),
-        serde_json::to_vec(&json!({
-            "catalog_drift": [{
-                "provider": "antigravity",
-                "model_id": "gemini-5-neon",
-                "observed_efforts": ["high", "hyperthink"]
-            }]
-        }))
-        .unwrap(),
+        daemon_dir.join(CATALOG_DRIFT_FILE_NAME),
+        serde_json::to_vec(&sidecar).unwrap(),
     )
     .unwrap();
 
@@ -196,7 +238,7 @@ fn production_request_builder_accepts_newly_discovered_catalog_effort_slugs() {
             .any(|a| a == r#"model_reasoning_effort="deepthink""#)
     );
 
-    // Production build_request path admits discovered Antigravity effort slug from drift state.
+    // Production build_request path admits discovered Antigravity effort slug from sidecar.
     let DirectRequest::Cli { command, .. } =
         build_request_with_env(Provider::Agy, "gemini-5-neon", Some("hyperthink"), "hi", &env)
             .unwrap()
@@ -236,16 +278,16 @@ fn rejects_helium_novel_slugs_even_when_advertised_on_disk() {
     let skill_dir = root.join("skill");
     let daemon_dir = skill_dir.join("daemon");
     fs::create_dir_all(&daemon_dir).unwrap();
+    let sidecar = valid_sidecar(vec![valid_drift_entry(
+        1,
+        "antigravity",
+        "gemini-helium",
+        1000,
+        &["low", "medium", "high", "xhigh", "max", "hyperthink"],
+    )]);
     fs::write(
-        daemon_dir.join("model_drift_state.json"),
-        serde_json::to_vec(&json!({
-            "catalog_drift": [{
-                "provider": "antigravity",
-                "model_id": "gemini-helium",
-                "observed_efforts": ["low", "medium", "high", "xhigh", "max", "hyperthink"]
-            }]
-        }))
-        .unwrap(),
+        daemon_dir.join(CATALOG_DRIFT_FILE_NAME),
+        serde_json::to_vec(&sidecar).unwrap(),
     )
     .unwrap();
     let env = make_env(&[("FW_SKILL_DIR", skill_dir)]);
@@ -348,7 +390,7 @@ fn rejects_leaf_symlink_reparse_parent_redirect_oversize_and_malformed_json() {
         let _ = fs::remove_dir(&leaf_reparse);
     }
 
-    // 3. >4 MiB catalog cache and >1 MiB model_drift_state.json must be rejected.
+    // 3. >4 MiB catalog cache and >1 MiB catalog_drift_state.json must be rejected.
     let codex_dir = root.join("codex");
     fs::create_dir_all(&codex_dir).unwrap();
     let oversize_path = codex_dir.join("models_cache.json");
@@ -374,13 +416,20 @@ fn rejects_leaf_symlink_reparse_parent_redirect_oversize_and_malformed_json() {
     let skill_dir = root.join("oversize_drift_skill");
     let daemon_dir = skill_dir.join("daemon");
     fs::create_dir_all(&daemon_dir).unwrap();
-    let drift_prefix = br#"{"catalog_drift":[{"provider":"antigravity","model_id":"gemini-5-neon","observed_efforts":["high","hyperthink"]}]}"#;
+    let drift_bytes = serde_json::to_vec(&valid_sidecar(vec![valid_drift_entry(
+        1,
+        "antigravity",
+        "gemini-5-neon",
+        1000,
+        &["high", "hyperthink"],
+    )]))
+    .unwrap();
     let mut oversize_drift = Vec::with_capacity(MAX_DRIFT_FILE_BYTES + 1);
-    oversize_drift.extend_from_slice(&drift_prefix[..drift_prefix.len() - 1]);
+    oversize_drift.extend_from_slice(&drift_bytes[..drift_bytes.len() - 1]);
     oversize_drift.resize(MAX_DRIFT_FILE_BYTES, b' ');
     oversize_drift.push(b'}');
     assert_eq!(oversize_drift.len(), MAX_DRIFT_FILE_BYTES + 1);
-    fs::write(daemon_dir.join("model_drift_state.json"), &oversize_drift).unwrap();
+    fs::write(daemon_dir.join(CATALOG_DRIFT_FILE_NAME), &oversize_drift).unwrap();
     let env_drift = make_env(&[("FW_SKILL_DIR", skill_dir)]);
     assert!(
         discover_catalog_efforts(
@@ -416,7 +465,105 @@ fn rejects_leaf_symlink_reparse_parent_redirect_oversize_and_malformed_json() {
 }
 
 #[test]
-fn withdrawn_efforts_are_not_resurrected_from_stale_drift_or_older_caches() {
+fn rejects_malformed_catalog_drift_sidecar_fail_closed() {
+    let root = temp_dir("malformed_sidecar");
+    let skill_dir = root.join("skill");
+    let daemon_dir = skill_dir.join("daemon");
+    fs::create_dir_all(&daemon_dir).unwrap();
+    let sidecar_path = daemon_dir.join(CATALOG_DRIFT_FILE_NAME);
+    let env = make_env(&[("FW_SKILL_DIR", skill_dir)]);
+
+    let valid_entry_val = serde_json::to_value(valid_drift_entry(
+        1,
+        "antigravity",
+        "gemini-5-neon",
+        1000,
+        &["high", "hyperthink"],
+    ))
+    .unwrap();
+
+    // 1. Unsupported schema version.
+    let bad_version = json!({
+        "schema_version": 99,
+        "updated_at_ms": 1000,
+        "catalog_drift": [valid_entry_val],
+    });
+    // 2. Missing required fields (`schema_version`, `updated_at_ms`, `id`, `option_signature`).
+    let missing_required = json!({
+        "catalog_drift": [{
+            "provider": "antigravity",
+            "model_id": "gemini-5-neon",
+            "observed_efforts": ["high", "hyperthink"]
+        }]
+    });
+    // 3. Duplicate entries (same `id` and `(provider, model_id, option_signature)`).
+    let duplicate_entries = json!({
+        "schema_version": 1,
+        "updated_at_ms": 1000,
+        "catalog_drift": [valid_entry_val, valid_entry_val],
+    });
+    // 4. Malformed overflow (bad length, uppercase, duplicate chunks, empty string).
+    let bad_overflow_short = json!({
+        "schema_version": 1,
+        "updated_at_ms": 1000,
+        "catalog_drift": [valid_entry_val],
+        "catalog_drift_seen_overflow": "deadbeef",
+    });
+    let bad_overflow_dup = json!({
+        "schema_version": 1,
+        "updated_at_ms": 1000,
+        "catalog_drift": [valid_entry_val],
+        "catalog_drift_seen_overflow": "0123456789abcdef0123456789abcdef",
+    });
+    let bad_overflow_empty = json!({
+        "schema_version": 1,
+        "updated_at_ms": 1000,
+        "catalog_drift": [valid_entry_val],
+        "catalog_drift_seen_overflow": "",
+    });
+    // 5. Unknown extra field (`deny_unknown_fields`).
+    let unknown_field = json!({
+        "schema_version": 1,
+        "updated_at_ms": 1000,
+        "catalog_drift": [valid_entry_val],
+        "unexpected_extra": true,
+    });
+    // 6. Non-loopback webhook URL.
+    let bad_webhook = json!({
+        "schema_version": 1,
+        "updated_at_ms": 1000,
+        "catalog_drift": [valid_entry_val],
+        "catalog_drift_webhook_url": "http://example.com/hook",
+    });
+
+    for (label, doc) in [
+        ("bad_version", bad_version),
+        ("missing_required", missing_required),
+        ("duplicate_entries", duplicate_entries),
+        ("bad_overflow_short", bad_overflow_short),
+        ("bad_overflow_dup", bad_overflow_dup),
+        ("bad_overflow_empty", bad_overflow_empty),
+        ("unknown_field", unknown_field),
+        ("bad_webhook", bad_webhook),
+    ] {
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        assert!(
+            parse_catalog_drift_file(&bytes).is_err(),
+            "{label} must fail shared decoder validation"
+        );
+        fs::write(&sidecar_path, &bytes).unwrap();
+        assert!(
+            discover_catalog_efforts(Provider::Agy, "gemini-5-neon", Some("hyperthink"), &env)
+                .is_empty(),
+            "{label} must be rejected fail-closed by CLI reader"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn withdrawn_efforts_and_readvertised_entries_work_with_validated_sidecar() {
     let root = temp_dir("withdrawn_efforts");
     let t3_caches = root.join("t3").join("caches");
     let codex_home = root.join("codex");
@@ -475,18 +622,16 @@ fn withdrawn_efforts_are_not_resurrected_from_stale_drift_or_older_caches() {
         .unwrap(),
     )
     .unwrap();
-    // Stale drift state still has old `ultracode` for claude-opus-5-6 AND
-    // both an older and newer entry for gemini-5-neon where `hyperthink` was withdrawn.
+    // Validated sidecar has stale `ultracode` for claude-opus-5-6 AND older/newer
+    // entries for gemini-5-neon where `hyperthink` was withdrawn.
+    let sidecar = valid_sidecar(vec![
+        valid_drift_entry(1, "claudeAgent", "claude-opus-5-6", 1000, &["high", "ultracode"]),
+        valid_drift_entry(2, "antigravity", "gemini-5-neon", 1000, &["high", "hyperthink"]),
+        valid_drift_entry(3, "antigravity", "gemini-5-neon", 2000, &["high"]),
+    ]);
     fs::write(
-        daemon_dir.join("model_drift_state.json"),
-        serde_json::to_vec(&json!({
-            "catalog_drift": [
-                {"provider": "claudeAgent", "model_id": "claude-opus-5-6", "detected_at_ms": 1000, "observed_efforts": ["high", "ultracode"]},
-                {"provider": "antigravity", "model_id": "gemini-5-neon", "detected_at_ms": 1000, "observed_efforts": ["high", "hyperthink"]},
-                {"provider": "antigravity", "model_id": "gemini-5-neon", "detected_at_ms": 2000, "observed_efforts": ["high"]}
-            ]
-        }))
-        .unwrap(),
+        daemon_dir.join(CATALOG_DRIFT_FILE_NAME),
+        serde_json::to_vec(&sidecar).unwrap(),
     )
     .unwrap();
 
@@ -498,5 +643,215 @@ fn withdrawn_efforts_are_not_resurrected_from_stale_drift_or_older_caches() {
     assert!(build_request_with_env(Provider::Claude, "claude-opus-5-6", Some("ultracode"), "hi", &env).is_err());
     assert!(build_request_with_env(Provider::Codex, "gpt-6.4-nova", Some("deepthink"), "hi", &env).is_err());
     assert!(build_request_with_env(Provider::Agy, "gemini-5-neon", Some("hyperthink"), "hi", &env).is_err());
+
+    // After re-advertising `hyperthink`, daemon sync updates BOTH E1 and newer E2,
+    // so CLI discovery reading the latest entry surfaces `hyperthink` cleanly.
+    let readvertised = valid_sidecar(vec![
+        valid_drift_entry(2, "antigravity", "gemini-5-neon", 1000, &["high", "hyperthink"]),
+        valid_drift_entry(3, "antigravity", "gemini-5-neon", 2000, &["high", "hyperthink"]),
+    ]);
+    fs::write(
+        daemon_dir.join(CATALOG_DRIFT_FILE_NAME),
+        serde_json::to_vec(&readvertised).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        build_request_with_env(Provider::Agy, "gemini-5-neon", Some("hyperthink"), "hi", &env)
+            .is_ok()
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn prefers_timestamped_cache_and_aligns_equal_timestamp_tie_break() {
+    let root = temp_dir("cache_ts_tiebreak");
+    let t3_caches = root.join("t3").join("caches");
+    let codex_home = root.join("codex");
+    fs::create_dir_all(&t3_caches).unwrap();
+    fs::create_dir_all(&codex_home).unwrap();
+    let env = make_env(&[
+        ("T3CODE_HOME", root.join("t3")),
+        ("CODEX_HOME", codex_home.clone()),
+    ]);
+
+    let write_t3 = |checked_at: Option<&str>, efforts: &[&str]| {
+        let mut obj = json!({
+            "enabled": true,
+            "installed": true,
+            "status": "ready",
+            "models": [{
+                "slug": "gpt-6.4-nova",
+                "capabilities": {
+                    "optionDescriptors": [{
+                        "id": "reasoningEffort",
+                        "options": efforts.iter().map(|e| json!({"id": e})).collect::<Vec<_>>()
+                    }]
+                }
+            }]
+        });
+        if let Some(ts) = checked_at {
+            obj["checkedAt"] = json!(ts);
+        }
+        fs::write(t3_caches.join("codex.json"), serde_json::to_vec(&obj).unwrap()).unwrap();
+    };
+    let write_codex = |fetched_at: Option<&str>, efforts: &[&str]| {
+        let mut obj = json!({
+            "models": [{
+                "slug": "gpt-6.4-nova",
+                "visibility": "list",
+                "supported_reasoning_levels": efforts.iter().map(|e| json!({"effort": e})).collect::<Vec<_>>()
+            }]
+        });
+        if let Some(ts) = fetched_at {
+            obj["fetched_at"] = json!(ts);
+        }
+        fs::write(codex_home.join("models_cache.json"), serde_json::to_vec(&obj).unwrap()).unwrap();
+    };
+
+    // 1. Timestamped T3 beats untimestamped Codex.
+    write_t3(Some("2026-12-22T10:00:00Z"), &["high"]);
+    write_codex(None, &["high", "deepthink"]);
+    assert!(
+        build_request_with_env(Provider::Codex, "gpt-6.4-nova", Some("deepthink"), "hi", &env)
+            .is_err(),
+        "timestamped T3 withdrawal must beat untimestamped Codex cache"
+    );
+
+    // 2. Timestamped Codex beats untimestamped T3.
+    write_t3(None, &["high", "deepthink"]);
+    write_codex(Some("2026-12-22T10:00:00Z"), &["high"]);
+    assert!(
+        build_request_with_env(Provider::Codex, "gpt-6.4-nova", Some("deepthink"), "hi", &env)
+            .is_err(),
+        "timestamped Codex withdrawal must beat untimestamped T3 cache"
+    );
+
+    // 3. Equal timestamps (`codex_ts == t3_ts`): T3 wins (`codex_ts > t3_ts` is false).
+    write_t3(Some("2026-12-22T10:00:00Z"), &["high"]);
+    write_codex(Some("2026-12-22T10:00:00Z"), &["high", "deepthink"]);
+    assert!(
+        build_request_with_env(Provider::Codex, "gpt-6.4-nova", Some("deepthink"), "hi", &env)
+            .is_err(),
+        "equal timestamps must prefer T3 cache (aligned with model_catalog_routes)"
+    );
+    write_t3(Some("2026-12-22T10:00:00Z"), &["high", "deepthink"]);
+    write_codex(Some("2026-12-22T10:00:00Z"), &["high"]);
+    assert!(
+        build_request_with_env(Provider::Codex, "gpt-6.4-nova", Some("deepthink"), "hi", &env)
+            .is_ok(),
+        "equal timestamps must prefer T3 cache when T3 advertises the effort"
+    );
+
+    // 4. Strictly newer Codex (`codex_ts > t3_ts`) wins.
+    write_t3(Some("2026-12-22T10:00:00Z"), &["high"]);
+    write_codex(Some("2026-12-22T10:00:01Z"), &["high", "deepthink"]);
+    assert!(
+        build_request_with_env(Provider::Codex, "gpt-6.4-nova", Some("deepthink"), "hi", &env)
+            .is_ok(),
+        "strictly newer Codex cache must win"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn custom_providers_cannot_override_live_native_withdrawals_or_leak_unscoped() {
+    let root = temp_dir("custom_vs_native_isolation");
+    let t3_caches = root.join("t3").join("caches");
+    let skill_dir = root.join("skill");
+    let daemon_dir = skill_dir.join("daemon");
+    fs::create_dir_all(&t3_caches).unwrap();
+    fs::create_dir_all(&daemon_dir).unwrap();
+
+    // Live native Claude cache withdrew `ultracode` from `claude-opus-5-6`.
+    fs::write(
+        t3_caches.join("claudeAgent.json"),
+        serde_json::to_vec(&json!({
+            "enabled": true,
+            "installed": true,
+            "status": "ready",
+            "checkedAt": "2026-12-22T10:00:00Z",
+            "models": [{
+                "slug": "claude-opus-5-6",
+                "capabilities": {
+                    "optionDescriptors": [{"id": "effort", "options": [{"id": "high"}]}]
+                }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Unrelated custom anthropic_compatible provider still lists `ultracode` for the same slug.
+    fs::write(
+        daemon_dir.join("custom-providers.json"),
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "providers": [{
+                "id": "my-proxy",
+                "kind": "anthropic_compatible",
+                "ingested_models": [{
+                    "id": "claude-opus-5-6",
+                    "effort_levels": ["high", "ultracode"]
+                }]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let env = make_env(&[
+        ("T3CODE_HOME", root.join("t3")),
+        ("FW_SKILL_DIR", skill_dir.clone()),
+    ]);
+
+    // 1. Live native Claude withdrawal MUST NOT be overridden by unrelated custom provider.
+    assert!(
+        build_request_with_env(Provider::Claude, "claude-opus-5-6", Some("ultracode"), "hi", &env)
+            .is_err(),
+        "unrelated custom provider must not override live native withdrawal"
+    );
+
+    // 2. Even without native cache present, unqualified native slug must not inherit
+    //    efforts from an unrelated custom provider ID.
+    let env_no_t3 = make_env(&[("FW_SKILL_DIR", skill_dir)]);
+    assert!(
+        build_request_with_env(
+            Provider::Claude,
+            "claude-opus-5-6",
+            Some("ultracode"),
+            "hi",
+            &env_no_t3,
+        )
+        .is_err(),
+        "unqualified native slug must not inherit efforts from unrelated custom provider"
+    );
+
+    // 3. Explicitly provider-scoped custom model (`my-proxy/claude-opus-5-6`) DOES match `my-proxy`.
+    assert!(
+        build_request_with_env(
+            Provider::Claude,
+            "my-proxy/claude-opus-5-6",
+            Some("ultracode"),
+            "hi",
+            &env,
+        )
+        .is_ok(),
+        "explicitly scoped custom provider prefix must match its own custom provider record"
+    );
+    // 4. Different custom prefix (`other-proxy/claude-opus-5-6`) stays isolated.
+    assert!(
+        build_request_with_env(
+            Provider::Claude,
+            "other-proxy/claude-opus-5-6",
+            Some("ultracode"),
+            "hi",
+            &env,
+        )
+        .is_err(),
+        "unrelated custom prefix must not borrow efforts from my-proxy"
+    );
+
     let _ = fs::remove_dir_all(&root);
 }

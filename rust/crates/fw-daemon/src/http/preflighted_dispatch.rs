@@ -172,7 +172,7 @@ pub(super) fn respond_preflighted(
         return crate::grants::respond(head, effective_daemon_dir);
     }
     if let Resource::Desktop(route) = res {
-        return route.respond(head, panel_dir());
+        return route.respond(head, panel_dir(), now);
     }
     if res == Resource::HooksConfig {
         return respond_hooks_config(

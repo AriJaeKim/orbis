@@ -53,7 +53,12 @@ impl<'a> DesktopRoute<'a> {
         }
     }
 
-    pub(crate) fn respond(self, head: &Head<'_>, dir: Option<&Path>) -> Response {
+    pub(crate) fn respond(
+        self,
+        head: &Head<'_>,
+        dir: Option<&Path>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Response {
         if head.query.is_some_and(|q| !q.is_empty()) {
             return error(400, "unknown_query_parameter");
         }
@@ -88,12 +93,23 @@ impl<'a> DesktopRoute<'a> {
                 }
                 body
             }
-            Self::Connectors | Self::Pretool => {
-                let list = if self == Self::Connectors {
-                    connectors::LIST
+            Self::Connectors => {
+                if write {
+                    if let Err(resp) =
+                        connectors::save_with_events(dir, &body, now.timestamp_millis())
+                    {
+                        return resp;
+                    }
+                    body
                 } else {
-                    hooks::LIST
-                };
+                    match connectors::load_with_events(dir) {
+                        Ok(doc) => doc,
+                        Err(_) => return unavailable(),
+                    }
+                }
+            }
+            Self::Pretool => {
+                let list = hooks::LIST;
                 if write {
                     if !list.valid(&body) {
                         return bad_request();
@@ -134,7 +150,7 @@ pub(super) fn text(value: &Value, max: usize, required: bool) -> bool {
     })
 }
 
-fn save(path: &Path, doc: &Value) -> io::Result<()> {
+pub(super) fn save(path: &Path, doc: &Value) -> io::Result<()> {
     let _lock = hooks_config::lock_for_edit(path)?;
     regular_exists_no_follow(path)?;
     crate::storage::atomic_private(path, &serde_json::to_vec(doc)?)

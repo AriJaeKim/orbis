@@ -2,29 +2,30 @@
 //!
 //! Compares live-discovered provider models and effort/option schemas against
 //! Orbis's static model catalog baseline, persists deduplicated drift records
-//! atomically inside `model_drift_state.json` (keyed by `(provider, model_id,
-//! option_signature)`), emits live [`crate::sse::LiveEvent::ModelCatalogDrift`]
-//! events on [`crate::sse::EventBus`], and triggers any configured fail-safe
-//! webhook / connector notification hooks.
+//! atomically inside `<state_dir>/catalog_drift_state.json` (keyed by
+//! `(provider, model_id, option_signature)`), emits live
+//! [`crate::sse::LiveEvent::ModelCatalogDrift`] events on [`crate::sse::EventBus`],
+//! and triggers any configured fail-safe webhook / connector notification hooks.
 #![forbid(unsafe_code)]
 
-use super::{
-    DriftError,
-    store::ModelDriftStore,
-    telemetry::valid_timestamp_ms,
-};
+use super::{DriftError, store::ModelDriftStore, telemetry::valid_timestamp_ms};
 use crate::{
     model_catalog_routes::is_denied_model,
     provider_ingest::{CANONICAL_EFFORT_LEVELS, LoopbackIngestTransport, validate_model_id},
     sse::{EventBus, LiveEvent},
 };
 use chrono::{DateTime, Utc};
-use fw_core::{direct_cli_runner::is_valid_effort_slug, secrets::looks_like_raw_secret};
-use serde::{Deserialize, Serialize};
+use fw_core::{
+    catalog_drift_state::{
+        DRIFT_ID_PREFIX, MAX_DRIFT_EFFORTS, MAX_DRIFT_OPTIONS, is_valid_actor, is_valid_entry_id,
+        is_valid_option_signature, is_valid_option_token, is_valid_provider_token,
+    },
+    direct_cli_runner::is_valid_effort_slug,
+};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     time::Instant,
 };
 
@@ -36,13 +37,13 @@ mod dedup;
 mod webhook;
 pub use ack::{CatalogDriftAckRequest, CatalogDriftAckResult};
 pub use dedup::{
-    MAX_CATALOG_DRIFT_ENTRIES, MAX_CATALOG_DRIFT_SEEN_IDS, MAX_CATALOG_DRIFT_SNAPSHOT_DIGESTS,
-    SEEN_OVERFLOW_HEX_LEN, SNAPSHOT_DIGEST_HEX_LEN,
+    MAX_CATALOG_DRIFT_ENTRIES, MAX_CATALOG_DRIFT_OVERFLOW_IDS, MAX_CATALOG_DRIFT_SEEN_IDS,
+    MAX_CATALOG_DRIFT_SNAPSHOT_DIGESTS, SNAPSHOT_DIGEST_HEX_LEN,
 };
-pub(crate) use dedup::{is_valid_seen_overflow_hex, is_valid_snapshot_digest};
-use dedup::{
-    SeenOverflowFilter, compute_snapshot_digest, fit_catalog_drift_within_budget,
-    make_catalog_room, record_seen_id, record_snapshot_digest,
+pub(crate) use dedup::{SeenOverflowRing, fit_catalog_drift_within_budget};
+use dedup::{compute_snapshot_digest, make_catalog_room, record_seen_id, record_snapshot_digest};
+pub use fw_core::catalog_drift_state::{
+    CatalogDriftEntry, CatalogDriftKind, OPTION_SIGNATURE_HEX_LEN,
 };
 pub(crate) use webhook::validate_webhook_url;
 #[cfg(test)]
@@ -51,35 +52,6 @@ pub(crate) use webhook::MAX_WEBHOOK_TARGETS_PER_NOTIFICATION;
 /// Upper bound on `POST /v1/models/drift/catalog/ack` request bodies (16 KiB,
 /// enough for bulk acknowledging up to [`MAX_CATALOG_DRIFT_ENTRIES`] explicit IDs).
 pub const MAX_CATALOG_ACK_BODY_BYTES: usize = 16 * 1024;
-/// Length of the hex option-signature fingerprint (64 bits = 16 lowercase hex chars).
-pub const OPTION_SIGNATURE_HEX_LEN: usize = 16;
-/// Length of the deterministic drift entry identifier (`mcd-` + 16 hex chars).
-const DRIFT_ID_PREFIX: &str = "mcd-";
-/// Maximum effort tokens tracked on a single drift record.
-const MAX_DRIFT_EFFORTS: usize = 16;
-/// Maximum option tokens tracked on a single drift record.
-const MAX_DRIFT_OPTIONS: usize = 32;
-/// Maximum length of an option token or actor identifier.
-const MAX_OPTION_TOKEN_LEN: usize = 64;
-
-/// Whether a live catalog observation is a brand-new model ID or a schema change
-/// on an already-known static model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CatalogDriftKind {
-    NewModel,
-    SchemaChanged,
-}
-
-impl CatalogDriftKind {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::NewModel => "new_model",
-            Self::SchemaChanged => "schema_changed",
-        }
-    }
-}
 
 /// One live-discovered `(provider, model_id)` observation fed into the drift hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,30 +60,6 @@ pub struct CatalogObservation {
     pub model_id: String,
     pub observed_efforts: Vec<String>,
     pub observed_options: Vec<String>,
-}
-
-/// Persisted, deduplicated catalog drift record stored in `model_drift_state.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CatalogDriftEntry {
-    pub id: String,
-    pub provider: String,
-    pub model_id: String,
-    pub option_signature: String,
-    pub kind: CatalogDriftKind,
-    #[serde(default)]
-    pub observed_efforts: Vec<String>,
-    #[serde(default)]
-    pub missing_efforts: Vec<String>,
-    #[serde(default)]
-    pub new_options: Vec<String>,
-    pub detected_at: String,
-    pub detected_at_ms: i64,
-    pub acknowledged: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acknowledged_at: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acknowledged_by: Option<String>,
 }
 
 /// Fail-safe notification hook invoked once per newly recorded catalog drift entry.
@@ -128,7 +76,15 @@ struct StaticModelSchema {
 const CLAUDE_5_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultrathink"];
 const CLAUDE_4_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const CLAUDE_OPTIONS: &[&str] = &["effort"];
-const CODEX_ASTRA_63_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+const CODEX_ASTRA_63_EFFORTS: &[&str] = &[
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
 const CODEX_ULTRA_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
 const CODEX_BASE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const CODEX_OPTIONS: &[&str] = &["reasoningEffort", "effort"];
@@ -168,12 +124,13 @@ fn known_static_schema(model_id: &str) -> Option<StaticModelSchema> {
             efforts: CODEX_BASE_EFFORTS,
             options: CODEX_OPTIONS,
         }),
-        "gemini-4-neon" | "gemini-pro-orchestrator-neon" | "gemini-helium" | "gemini-4-hydrogen" => {
-            Some(StaticModelSchema {
-                efforts: GEMINI_NEON_EFFORTS,
-                options: GEMINI_OPTIONS,
-            })
-        }
+        "gemini-4-neon"
+        | "gemini-pro-orchestrator-neon"
+        | "gemini-helium"
+        | "gemini-4-hydrogen" => Some(StaticModelSchema {
+            efforts: GEMINI_NEON_EFFORTS,
+            options: GEMINI_OPTIONS,
+        }),
         "gemini-4-carbon" => Some(StaticModelSchema {
             efforts: GEMINI_CARBON_EFFORTS,
             options: GEMINI_OPTIONS,
@@ -190,34 +147,6 @@ fn known_static_schema(model_id: &str) -> Option<StaticModelSchema> {
         }
         _ => None,
     }
-}
-
-fn is_valid_provider_token(provider: &str) -> bool {
-    let bytes = provider.as_bytes();
-    (1..=64).contains(&bytes.len())
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        && !provider.contains("..")
-}
-
-fn is_valid_option_token(token: &str) -> bool {
-    let bytes = token.as_bytes();
-    (1..=MAX_OPTION_TOKEN_LEN).contains(&bytes.len())
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
-        && !looks_like_raw_secret(token, false)
-}
-
-fn is_valid_actor(actor: &str) -> bool {
-    let trimmed = actor.trim();
-    !trimmed.is_empty()
-        && trimmed.len() <= MAX_OPTION_TOKEN_LEN
-        && !trimmed.chars().any(char::is_control)
-        && !looks_like_raw_secret(trimmed, false)
 }
 
 /// Normalize all observed effort tokens into a sorted, deduplicated list of
@@ -276,56 +205,15 @@ fn compute_entry_id(provider: &str, model_id: &str, option_signature: &str) -> S
     format!("{DRIFT_ID_PREFIX}{}", hex::encode(&digest[..8]))
 }
 
-pub(crate) fn is_valid_entry_id(id: &str) -> bool {
-    id.strip_prefix(DRIFT_ID_PREFIX).is_some_and(|h| {
-        h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    })
-}
-
-pub(crate) fn is_valid_option_signature(sig: &str) -> bool {
-    sig.len() == OPTION_SIGNATURE_HEX_LEN
-        && sig.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-impl CatalogDriftEntry {
-    pub(crate) fn validate(&self) -> Result<(), DriftError> {
-        if !is_valid_entry_id(&self.id)
-            || !is_valid_provider_token(&self.provider)
-            || validate_model_id(&self.model_id).is_err()
-            || !is_valid_option_signature(&self.option_signature)
-            || self.observed_efforts.len() > MAX_DRIFT_EFFORTS
-            || self.missing_efforts.len() > MAX_DRIFT_EFFORTS
-            || self.new_options.len() > MAX_DRIFT_OPTIONS
-            || !self.observed_efforts.iter().all(|e| is_valid_effort_slug(e))
-            || !self.missing_efforts.iter().all(|e| is_valid_effort_slug(e))
-            || !self.new_options.iter().all(|o| is_valid_option_token(o))
-            || !valid_timestamp_ms(self.detected_at_ms)
-            || DateTime::parse_from_rfc3339(&self.detected_at).is_err()
-            || self
-                .acknowledged_at
-                .as_deref()
-                .is_some_and(|ts| DateTime::parse_from_rfc3339(ts).is_err())
-            || self
-                .acknowledged_by
-                .as_deref()
-                .is_some_and(|actor| !is_valid_actor(actor))
-        {
-            return Err(DriftError::StoreUnavailable);
-        }
-        Ok(())
-    }
-
-    /// Build the typed SSE event emitted on [`EventBus`] for this entry.
-    #[must_use]
-    pub fn to_live_event(&self) -> LiveEvent {
-        LiveEvent::ModelCatalogDrift {
-            provider: self.provider.clone(),
-            model_id: self.model_id.clone(),
-            kind: self.kind.as_str().to_owned(),
-            missing_efforts: self.missing_efforts.clone(),
-            new_options: self.new_options.clone(),
-            detected_at: self.detected_at.clone(),
-        }
+/// Build the typed SSE event emitted on [`EventBus`] for a catalog drift entry.
+fn entry_to_live_event(entry: &CatalogDriftEntry) -> LiveEvent {
+    LiveEvent::ModelCatalogDrift {
+        provider: entry.provider.clone(),
+        model_id: entry.model_id.clone(),
+        kind: entry.kind.as_str().to_owned(),
+        missing_efforts: entry.missing_efforts.clone(),
+        new_options: entry.new_options.clone(),
+        detected_at: entry.detected_at.clone(),
     }
 }
 
@@ -446,19 +334,20 @@ pub fn evaluate_observation(
 #[derive(Default)]
 struct LiveModelEfforts {
     all_efforts: BTreeSet<String>,
-    capped_by_sig: HashMap<String, Vec<String>>,
 }
 
-fn desired_observed_efforts(entry: &CatalogDriftEntry, live: &LiveModelEfforts) -> Vec<String> {
-    if let Some(capped) = live.capped_by_sig.get(&entry.option_signature) {
-        return capped.clone();
+impl LiveModelEfforts {
+    fn capped(&self) -> Vec<String> {
+        self.all_efforts
+            .iter()
+            .take(MAX_DRIFT_EFFORTS)
+            .cloned()
+            .collect()
     }
-    entry
-        .observed_efforts
-        .iter()
-        .filter(|e| live.all_efforts.contains(e.as_str()))
-        .cloned()
-        .collect()
+}
+
+fn desired_observed_efforts(live: &LiveModelEfforts) -> Vec<String> {
+    live.capped()
 }
 
 fn needs_effort_sync(
@@ -468,7 +357,7 @@ fn needs_effort_sync(
     entries.iter().any(|entry| {
         live_by_model
             .get(&(entry.provider.clone(), entry.model_id.clone()))
-            .is_some_and(|live| entry.observed_efforts != desired_observed_efforts(entry, live))
+            .is_some_and(|live| entry.observed_efforts != desired_observed_efforts(live))
     })
 }
 
@@ -479,7 +368,7 @@ fn sync_observed_efforts(
     let mut changed = false;
     for entry in entries {
         if let Some(live) = live_by_model.get(&(entry.provider.clone(), entry.model_id.clone())) {
-            let desired = desired_observed_efforts(entry, live);
+            let desired = desired_observed_efforts(live);
             if entry.observed_efforts != desired {
                 entry.observed_efforts = desired;
                 changed = true;
@@ -491,10 +380,10 @@ fn sync_observed_efforts(
 
 impl ModelDriftStore {
     /// Inspect live-discovered catalog models, persist any newly detected
-    /// `(provider, model_id, option_signature)` entries atomically, prune any
-    /// stale withdrawn efforts from persisted entries for observed models,
-    /// emit [`LiveEvent::ModelCatalogDrift`] on `events`, and invoke any
-    /// configured notification hook fail-safely.
+    /// `(provider, model_id, option_signature)` entries atomically in
+    /// `catalog_drift_state.json`, sync `observed_efforts` across all retained
+    /// entries for observed models, emit [`LiveEvent::ModelCatalogDrift`] on
+    /// `events`, and invoke any configured notification hook fail-safely.
     ///
     /// Returns only the newly detected entries recorded by this call.
     pub fn observe_catalog_models(
@@ -525,15 +414,6 @@ impl ModelDriftStore {
                 .entry((norm.provider.to_owned(), norm.model_id.to_owned()))
                 .or_default();
             live.all_efforts.extend(norm.all_efforts.iter().cloned());
-            live.capped_by_sig
-                .entry(norm.option_signature.clone())
-                .or_insert_with(|| {
-                    norm.all_efforts
-                        .iter()
-                        .take(MAX_DRIFT_EFFORTS)
-                        .cloned()
-                        .collect()
-                });
             if let Some(entry) = evaluate_normalized(&norm, now)
                 && batch_keys.insert((
                     entry.provider.clone(),
@@ -556,8 +436,8 @@ impl ModelDriftStore {
 
         // Fast lock-free preflight: short-circuit unchanged catalog snapshots
         // and fully-seen batches ONLY when no persisted drift entry needs
-        // stale withdrawn efforts pruned or restored.
-        if let Ok(existing) = self.load() {
+        // its `observed_efforts` synced.
+        if let Ok(existing) = self.load_catalog_drift() {
             let sync_needed = needs_effort_sync(&existing.catalog_drift, &live_by_model);
             if !sync_needed {
                 if candidates.is_empty()
@@ -568,7 +448,7 @@ impl ModelDriftStore {
                 {
                     return Ok(Vec::new());
                 }
-                let overflow = SeenOverflowFilter::from_hex(
+                let overflow = SeenOverflowRing::from_hex(
                     existing.catalog_drift_seen_overflow.as_deref(),
                 )?;
                 let existing_ids: HashSet<&str> = existing
@@ -601,11 +481,11 @@ impl ModelDriftStore {
             }
         }
 
-        let (recorded, webhook_url) = {
-            let _g = self.guard()?;
-            let mut file = self.load_unlocked()?;
+        let (recorded, webhook_url, connector_events) = {
+            let _g = self.catalog_guard()?;
+            let mut file = self.load_catalog_unlocked()?;
             let mut overflow =
-                SeenOverflowFilter::from_hex(file.catalog_drift_seen_overflow.as_deref())?;
+                SeenOverflowRing::from_hex(file.catalog_drift_seen_overflow.as_deref())?;
             let efforts_synced = sync_observed_efforts(&mut file.catalog_drift, &live_by_model);
             let snapshot_seen = file
                 .catalog_drift_snapshot_digests
@@ -613,7 +493,7 @@ impl ModelDriftStore {
                 .any(|d| d == &snapshot_digest);
 
             // Classify all candidates against the pre-mutation seen ledger and
-            // overflow filter first so inserting unseen entries never cascades
+            // overflow ring first so inserting unseen entries never cascades
             // FIFO eviction across the rest of the same pass.
             let newly_recorded: Vec<CatalogDriftEntry> = if candidates.is_empty() || snapshot_seen {
                 Vec::new()
@@ -647,7 +527,8 @@ impl ModelDriftStore {
                     })
                     .collect()
             };
-            let webhook_url = file.config.catalog_drift_webhook_url.clone();
+            let webhook_url = file.catalog_drift_webhook_url.clone();
+            let connector_events = file.connector_events.clone();
             if !newly_recorded.is_empty() || efforts_synced {
                 if !newly_recorded.is_empty() {
                     let mut seen_queue: VecDeque<String> =
@@ -670,17 +551,22 @@ impl ModelDriftStore {
                     &snapshot_digest,
                 );
                 fit_catalog_drift_within_budget(&mut file, now_ms, &mut overflow);
-                self.save_unlocked(&mut file, now_ms)?;
+                self.save_catalog_unlocked(&mut file, now_ms)?;
             }
-            (newly_recorded, webhook_url)
+            (newly_recorded, webhook_url, connector_events)
         };
 
         let webhook_deadline = Instant::now() + webhook::MAX_OBSERVE_WEBHOOK_DEADLINE;
         for entry in &recorded {
             if let Some(bus) = events {
-                bus.publish(entry.to_live_event());
+                bus.publish(entry_to_live_event(entry));
             }
-            self.notify_catalog_hook(entry, webhook_url.as_deref(), webhook_deadline);
+            self.notify_catalog_hook(
+                entry,
+                webhook_url.as_deref(),
+                &connector_events,
+                webhook_deadline,
+            );
         }
         Ok(recorded)
     }
@@ -689,6 +575,7 @@ impl ModelDriftStore {
         &self,
         entry: &CatalogDriftEntry,
         webhook_url: Option<&str>,
+        connector_events: &BTreeMap<String, Vec<String>>,
         webhook_deadline: Instant,
     ) {
         if let Some(hook) = self.catalog_hook() {
@@ -702,6 +589,7 @@ impl ModelDriftStore {
             webhook::dispatch_configured_webhooks(
                 self.state_dir(),
                 webhook_url,
+                connector_events,
                 entry,
                 transport,
                 webhook_deadline,
@@ -709,9 +597,9 @@ impl ModelDriftStore {
         }));
     }
 
-    /// Return all unacknowledged catalog drift entries from persisted state.
+    /// Return all unacknowledged catalog drift entries from persisted sidecar state.
     pub fn unacknowledged_catalog_drift(&self) -> Result<Vec<CatalogDriftEntry>, DriftError> {
-        let file = self.load()?;
+        let file = self.load_catalog_drift()?;
         Ok(file
             .catalog_drift
             .into_iter()

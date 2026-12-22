@@ -9,8 +9,9 @@
 //!   advisory capability score that shifts Auto traffic smoothly. It never
 //!   overrides a user pin, a project provider restriction or a deterministic
 //!   safety/RAM/quota guard.
-//! - Layer 4 ([`store`], [`routes`], [`catalog`]): atomic locked persistence in
-//!   `<state_dir>/model_drift_state.json`, automated live-catalog drift
+//! - Layer 4 ([`store`], [`catalog_store`], [`routes`], [`catalog`]): atomic
+//!   locked persistence in `<state_dir>/model_drift_state.json` and
+//!   `<state_dir>/catalog_drift_state.json`, automated live-catalog drift
 //!   detection, and the HTTP surface: `GET /v1/models/drift`,
 //!   `POST /v1/models/drift/outcome`, `PATCH /v1/models/drift/config`,
 //!   `GET /v1/models/drift/catalog`, and `POST /v1/models/drift/catalog/ack`.
@@ -18,6 +19,7 @@
 
 pub mod canary;
 pub mod catalog;
+pub mod catalog_store;
 pub mod config;
 pub mod routes;
 pub mod routing;
@@ -25,6 +27,8 @@ pub mod state;
 pub mod store;
 pub mod telemetry;
 
+#[cfg(test)]
+mod catalog_compat_tests;
 #[cfg(test)]
 mod catalog_retention_tests;
 #[cfg(test)]

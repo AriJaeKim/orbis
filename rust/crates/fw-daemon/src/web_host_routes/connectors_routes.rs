@@ -129,17 +129,11 @@ fn valid_events(obj: &serde_json::Map<String, Value>) -> bool {
     })
 }
 
-fn valid(item: &Value) -> bool {
-    const REQUIRED_FIELD_COUNT: usize = 11;
-    let Some(obj) = item.as_object() else {
-        return false;
-    };
-    let expected_fields = REQUIRED_FIELD_COUNT + usize::from(obj.contains_key("events"));
+fn valid_base_fields(item: &Value) -> bool {
     let Some(id) = item["id"].as_str() else {
         return false;
     };
-    obj.len() == expected_fields
-        && connector_id(id)
+    connector_id(id)
         && PROVIDERS.iter().any(|&(provider, kind)| {
             item["providerId"] == provider
                 && item["kind"] == kind
@@ -158,7 +152,100 @@ fn valid(item: &Value) -> bool {
         && ["endpointUrl", "target", "label"]
             .iter()
             .all(|k| item[*k].as_str().is_some_and(safe_metadata))
-        && valid_events(obj)
+}
+
+/// Strict 11-field validator for persisted `connectors.json` (100% rollback-compatible).
+fn valid(item: &Value) -> bool {
+    const FIELD_COUNT: usize = 11;
+    item.as_object().is_some_and(|o| o.len() == FIELD_COUNT) && valid_base_fields(item)
+}
+
+/// Request validator for `PUT /v1/connectors`, allowing optional `events`
+/// opt-ins which are persisted in `catalog_drift_state.json`.
+fn valid_request_item(item: &Value) -> bool {
+    const REQUIRED_FIELD_COUNT: usize = 11;
+    let Some(obj) = item.as_object() else {
+        return false;
+    };
+    let expected_fields = REQUIRED_FIELD_COUNT + usize::from(obj.contains_key("events"));
+    obj.len() == expected_fields && valid_base_fields(item) && valid_events(obj)
+}
+
+fn valid_request_doc(doc: &Value) -> bool {
+    let Some(items) = doc[LIST.key].as_array() else {
+        return false;
+    };
+    let mut ids = std::collections::HashSet::new();
+    doc.as_object().is_some_and(|o| o.len() == 1)
+        && items.len() <= MAX_CONNECTORS
+        && items.iter().all(|item| {
+            valid_request_item(item) && item["id"].as_str().is_some_and(|id| ids.insert(id))
+        })
+}
+
+fn strip_and_extract_events(doc: &Value) -> (Value, std::collections::BTreeMap<String, Vec<String>>) {
+    let mut base_doc = doc.clone();
+    let mut events_map = std::collections::BTreeMap::new();
+    if let Some(items) = base_doc[LIST.key].as_array_mut() {
+        for item in items {
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            let id = obj.get("id").and_then(Value::as_str).map(str::to_owned);
+            if let Some(raw_events) = obj.remove("events")
+                && let (Some(id), Some(arr)) = (id, raw_events.as_array())
+            {
+                let list: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                events_map.insert(id, list);
+            }
+        }
+    }
+    (base_doc, events_map)
+}
+
+pub(super) fn load_with_events(dir: &Path) -> io::Result<Value> {
+    let mut doc = LIST.load(dir)?;
+    let catalog = crate::model_drift::ModelDriftStore::new(dir)
+        .load_catalog_drift()
+        .map_err(|_| invalid("invalid catalog drift state"))?;
+    if !catalog.connector_events.is_empty()
+        && let Some(items) = doc[LIST.key].as_array_mut()
+    {
+        for item in items {
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            if let Some(events) = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| catalog.connector_events.get(id))
+            {
+                obj.insert("events".to_owned(), json!(events));
+            }
+        }
+    }
+    Ok(doc)
+}
+
+pub(super) fn save_with_events(dir: &Path, body: &Value, now_ms: i64) -> Result<(), Response> {
+    if !valid_request_doc(body) {
+        return Err(bad_request());
+    }
+    let drift = crate::model_drift::ModelDriftStore::new(dir);
+    if drift.load_catalog_drift().is_err() {
+        return Err(unavailable());
+    }
+    let (base_doc, events_map) = strip_and_extract_events(body);
+    if save(&dir.join(LIST.file), &base_doc).is_err() {
+        return Err(unavailable());
+    }
+    if drift.set_connector_events(events_map, now_ms).is_err() {
+        return Err(unavailable());
+    }
+    Ok(())
 }
 
 pub(super) fn test(dir: &Path, id: &str) -> Response {

@@ -1,6 +1,7 @@
 //! Shared Fleet Watch data contracts and verified local storage.
 pub mod arg_coercion;
 pub mod cache_warming;
+pub mod catalog_drift_state;
 pub mod compact_log;
 pub mod connectors;
 pub mod file_policy;

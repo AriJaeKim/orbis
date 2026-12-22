@@ -109,9 +109,6 @@ pub struct DriftConfig {
     pub throttled_exit_error_rate: f64,
     pub recovery_confirm_samples: u32,
     pub min_state_dwell_secs: u64,
-    /// Optional fail-safe webhook URL notified once per newly detected model/schema drift.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub catalog_drift_webhook_url: Option<String>,
 }
 
 impl Default for DriftConfig {
@@ -127,7 +124,6 @@ impl Default for DriftConfig {
             throttled_exit_error_rate: DEFAULT_THROTTLED_EXIT_ERROR_RATE,
             recovery_confirm_samples: DEFAULT_RECOVERY_CONFIRM_SAMPLES,
             min_state_dwell_secs: DEFAULT_MIN_STATE_DWELL_SECS,
-            catalog_drift_webhook_url: None,
         }
     }
 }
@@ -151,20 +147,36 @@ pub struct DriftConfigPatch {
 }
 
 impl DriftConfigPatch {
+    /// True when the patch modifies at least one base `DriftConfig` field.
+    #[must_use]
+    pub fn has_base_fields(&self) -> bool {
+        self.enabled.is_some()
+            || self.canaries_enabled.is_some()
+            || self.canary_cooldown_secs.is_some()
+            || self.max_canaries_per_day.is_some()
+            || self.degraded_enter_health.is_some()
+            || self.degraded_exit_health.is_some()
+            || self.throttled_enter_error_rate.is_some()
+            || self.throttled_exit_error_rate.is_some()
+            || self.recovery_confirm_samples.is_some()
+            || self.min_state_dwell_secs.is_some()
+    }
+
     /// True when the patch changes nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.enabled.is_none()
-            && self.canaries_enabled.is_none()
-            && self.canary_cooldown_secs.is_none()
-            && self.max_canaries_per_day.is_none()
-            && self.degraded_enter_health.is_none()
-            && self.degraded_exit_health.is_none()
-            && self.throttled_enter_error_rate.is_none()
-            && self.throttled_exit_error_rate.is_none()
-            && self.recovery_confirm_samples.is_none()
-            && self.min_state_dwell_secs.is_none()
-            && self.catalog_drift_webhook_url.is_none()
+        !self.has_base_fields() && self.catalog_drift_webhook_url.is_none()
+    }
+
+    /// Validate and normalize any `catalog_drift_webhook_url` update in this patch.
+    /// Returns `Ok(None)` when untouched, `Ok(Some(None))` when cleared, or
+    /// `Ok(Some(Some(url)))` when set to a validated loopback webhook URL.
+    pub(crate) fn parsed_webhook_url(&self) -> Result<Option<Option<String>>, DriftError> {
+        match self.catalog_drift_webhook_url.as_deref() {
+            None => Ok(None),
+            Some(raw) if raw.trim().is_empty() => Ok(Some(None)),
+            Some(raw) => Ok(Some(Some(super::catalog::validate_webhook_url(raw)?))),
+        }
     }
 }
 
@@ -190,13 +202,6 @@ impl DriftConfig {
             recovery_confirm_samples,
             min_state_dwell_secs
         );
-        if let Some(ref raw_url) = patch.catalog_drift_webhook_url {
-            next.catalog_drift_webhook_url = if raw_url.trim().is_empty() {
-                None
-            } else {
-                Some(super::catalog::validate_webhook_url(raw_url)?)
-            };
-        }
         next.validate()?;
         Ok(next)
     }
@@ -229,9 +234,6 @@ impl DriftConfig {
         }
         if self.min_state_dwell_secs > MAX_STATE_DWELL_SECS {
             return Err(DriftError::InvalidInput("invalid_min_state_dwell_secs"));
-        }
-        if let Some(ref url) = self.catalog_drift_webhook_url {
-            super::catalog::validate_webhook_url(url)?;
         }
         Ok(())
     }

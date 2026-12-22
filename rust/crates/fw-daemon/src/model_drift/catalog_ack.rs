@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    MAX_CATALOG_DRIFT_ENTRIES, SeenOverflowFilter, fit_catalog_drift_within_budget, is_valid_actor,
+    MAX_CATALOG_DRIFT_ENTRIES, SeenOverflowRing, fit_catalog_drift_within_budget, is_valid_actor,
     is_valid_entry_id, is_valid_option_signature, is_valid_provider_token,
 };
 use crate::{
@@ -128,8 +128,8 @@ impl ModelDriftStore {
             return Err(DriftError::InvalidInput("invalid_model_id"));
         }
 
-        let _g = self.guard()?;
-        let mut file = self.load_unlocked()?;
+        let _g = self.catalog_guard()?;
+        let mut file = self.load_catalog_unlocked()?;
         let ack_ts = now.to_rfc3339();
         let actor = req.actor.as_deref().map(|a| a.trim().to_owned());
         let mut acknowledged_count = 0usize;
@@ -163,9 +163,9 @@ impl ModelDriftStore {
 
         if acknowledged_count > 0 {
             let mut overflow =
-                SeenOverflowFilter::from_hex(file.catalog_drift_seen_overflow.as_deref())?;
+                SeenOverflowRing::from_hex(file.catalog_drift_seen_overflow.as_deref())?;
             fit_catalog_drift_within_budget(&mut file, now_ms, &mut overflow);
-            self.save_unlocked(&mut file, now_ms)?;
+            self.save_catalog_unlocked(&mut file, now_ms)?;
         }
         let unacknowledged_count = file
             .catalog_drift

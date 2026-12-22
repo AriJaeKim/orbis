@@ -240,7 +240,8 @@ fn webhook_and_connector_hooks_deliver_and_fail_safe() {
         )
         .unwrap();
 
-    // Also write connectors.json exercising fail-closed redaction, event allowlist,
+    // Also write strictly 11-field base connectors.json exercising fail-closed
+    // redaction, event allowlist (persisted in catalog_drift_state.json),
     // approval gating, and HTTPS rejection alongside valid auto-approved sinks.
     std::fs::write(
         dir.join("connectors.json"),
@@ -268,7 +269,6 @@ fn webhook_and_connector_hooks_deliver_and_fail_safe() {
                     "enabled": true,
                     "requireHumanApproval": false,
                     "redactPayloads": true,
-                    "events": ["model_catalog_drift"],
                     "credentialEnv": "HOOK_TOKEN",
                     "target": "ops",
                     "endpointUrl": "http://127.0.0.1:18781/events"
@@ -282,7 +282,6 @@ fn webhook_and_connector_hooks_deliver_and_fail_safe() {
                     "enabled": true,
                     "requireHumanApproval": false,
                     "redactPayloads": true,
-                    "events": ["gate.failed"],
                     "credentialEnv": "HOOK_TOKEN",
                     "target": "ops",
                     "endpointUrl": "http://127.0.0.1:18782/other"
@@ -330,6 +329,30 @@ fn webhook_and_connector_hooks_deliver_and_fail_safe() {
         .unwrap(),
     )
     .unwrap();
+    store
+        .set_connector_events(
+            std::collections::BTreeMap::from([
+                (
+                    "allowlisted-hook".to_owned(),
+                    vec!["model_catalog_drift".to_owned()],
+                ),
+                ("wrong-event-hook".to_owned(), vec!["gate.failed".to_owned()]),
+                (
+                    "missing-redact-hook".to_owned(),
+                    vec!["model_catalog_drift".to_owned()],
+                ),
+                (
+                    "https-hook".to_owned(),
+                    vec!["model_catalog_drift".to_owned()],
+                ),
+                (
+                    "gated-hook".to_owned(),
+                    vec!["model_catalog_drift".to_owned()],
+                ),
+            ]),
+            now.timestamp_millis(),
+        )
+        .unwrap();
 
     let obs = vec![CatalogObservation {
         provider: "claudeAgent".into(),
@@ -750,7 +773,6 @@ fn webhook_fanout_caps_targets_per_notification() {
                 "enabled": true,
                 "requireHumanApproval": false,
                 "redactPayloads": true,
-                "events": ["model_catalog_drift"],
                 "credentialEnv": "HOOK_TOKEN",
                 "target": "ops",
                 "endpointUrl": format!("http://127.0.0.1:{}/hook", 18800 + i)
@@ -762,6 +784,12 @@ fn webhook_fanout_caps_targets_per_notification() {
         serde_json::to_vec(&json!({"connectors": connectors})).unwrap(),
     )
     .unwrap();
+    let events_map: std::collections::BTreeMap<String, Vec<String>> = (0..12)
+        .map(|i| (format!("hook-{i}"), vec!["model_catalog_drift".to_owned()]))
+        .collect();
+    store
+        .set_connector_events(events_map, fixed_now().timestamp_millis())
+        .unwrap();
     let obs = vec![CatalogObservation {
         provider: "claudeAgent".into(),
         model_id: "claude-opus-5-6".into(),

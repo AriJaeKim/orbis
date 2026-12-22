@@ -10,7 +10,11 @@
 use super::{
     DriftError,
     catalog::{CatalogDriftAckRequest, MAX_CATALOG_ACK_BODY_BYTES},
-    config::{DriftConfigPatch, MAX_CANARY_TOKENS, MAX_CONFIG_BODY_BYTES, MAX_OUTCOME_BODY_BYTES},
+    catalog_store::CatalogDriftFile,
+    config::{
+        DriftConfig, DriftConfigPatch, MAX_CANARY_TOKENS, MAX_CONFIG_BODY_BYTES,
+        MAX_OUTCOME_BODY_BYTES,
+    },
     store::{DriftFile, ModelDriftStore, ModelEntry, budget_key},
     telemetry::{Ewma, ModelTelemetry, Tracked, TurnOutcome},
 };
@@ -143,15 +147,33 @@ fn entry_view(e: &ModelEntry, file: &DriftFile, now_ms: i64) -> Value {
     })
 }
 
-/// Full JSON view served by `GET /v1/models/drift`.
+fn config_view(cfg: &DriftConfig, webhook_url: Option<&str>) -> Value {
+    let mut obj = serde_json::to_value(cfg).unwrap_or_else(|_| json!({}));
+    if let (Some(map), Some(url)) = (obj.as_object_mut(), webhook_url) {
+        map.insert("catalog_drift_webhook_url".to_owned(), json!(url));
+    }
+    obj
+}
+
+/// Full JSON view served by `GET /v1/models/drift` (without catalog sidecar entries).
 #[must_use]
 pub fn drift_view(file: &DriftFile, now_ms: i64) -> Value {
+    drift_view_with_catalog(file, &CatalogDriftFile::default(), now_ms)
+}
+
+/// Full JSON view served by `GET /v1/models/drift` combining telemetry and catalog sidecar.
+#[must_use]
+pub fn drift_view_with_catalog(
+    file: &DriftFile,
+    catalog: &CatalogDriftFile,
+    now_ms: i64,
+) -> Value {
     let models: Vec<Value> = file
         .models
         .values()
         .map(|e| entry_view(e, file, now_ms))
         .collect();
-    let unacknowledged: Vec<_> = file
+    let unacknowledged: Vec<_> = catalog
         .catalog_drift
         .iter()
         .filter(|e| !e.acknowledged)
@@ -160,12 +182,12 @@ pub fn drift_view(file: &DriftFile, now_ms: i64) -> Value {
         "schema_version": SCHEMA_VERSION,
         "enabled": file.config.enabled,
         "advisory_only": true,
-        "config": file.config,
+        "config": config_view(&file.config, catalog.catalog_drift_webhook_url.as_deref()),
         "max_canary_tokens": MAX_CANARY_TOKENS,
         "canary_tokens_spent_total": file.canary_tokens_spent_total,
         "models": models,
         "history": file.history,
-        "catalog_drift": file.catalog_drift,
+        "catalog_drift": catalog.catalog_drift,
         "unacknowledged_catalog_drift": unacknowledged,
         "unacknowledged_catalog_drift_count": unacknowledged.len(),
     })
@@ -173,18 +195,18 @@ pub fn drift_view(file: &DriftFile, now_ms: i64) -> Value {
 
 /// JSON view served by `GET /v1/models/drift/catalog`.
 #[must_use]
-pub fn catalog_drift_view(file: &DriftFile) -> Value {
-    let unacknowledged: Vec<_> = file
+pub fn catalog_drift_view(catalog: &CatalogDriftFile) -> Value {
+    let unacknowledged: Vec<_> = catalog
         .catalog_drift
         .iter()
         .filter(|e| !e.acknowledged)
         .collect();
     json!({
         "schema_version": SCHEMA_VERSION,
-        "total_count": file.catalog_drift.len(),
+        "total_count": catalog.catalog_drift.len(),
         "unacknowledged_count": unacknowledged.len(),
         "unacknowledged": unacknowledged,
-        "items": file.catalog_drift,
+        "items": catalog.catalog_drift,
     })
 }
 
@@ -207,14 +229,19 @@ pub(crate) fn respond(
     };
     let now_ms = now.timestamp_millis();
     match route {
-        DriftRoute::View => match (store.load(), store.canary_guard_enabled()) {
-            (Ok(file), Ok(enabled)) => {
-                let mut view = drift_view(&file, now_ms);
+        DriftRoute::View => match (
+            store.load(),
+            store.load_catalog_drift(),
+            store.canary_guard_enabled(),
+        ) {
+            (Ok(file), Ok(catalog), Ok(enabled)) => {
+                let mut view = drift_view_with_catalog(&file, &catalog, now_ms);
                 view["mutation_and_drift_canaries"] = json!(enabled);
-                view["canaries_enabled"] = json!(enabled && file.config.enabled && file.config.canaries_enabled);
+                view["canaries_enabled"] =
+                    json!(enabled && file.config.enabled && file.config.canaries_enabled);
                 json_response(200, &view)
             }
-            (Err(err), _) | (_, Err(err)) => map_error(err),
+            (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => map_error(err),
         },
         DriftRoute::Outcome => {
             let outcome: TurnOutcome = match parse_body(head.body, MAX_OUTCOME_BODY_BYTES) {
@@ -234,16 +261,20 @@ pub(crate) fn respond(
                 Ok(p) => p,
                 Err(resp) => return resp,
             };
-            match store.patch_config(&patch, now_ms) {
-                Ok(config) => json_response(
+            match store.patch_config_with_webhook(&patch, now_ms) {
+                Ok((config, webhook_url)) => json_response(
                     200,
-                    &json!({"schema_version": SCHEMA_VERSION, "ok": true, "config": config}),
+                    &json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "ok": true,
+                        "config": config_view(&config, webhook_url.as_deref()),
+                    }),
                 ),
                 Err(err) => map_error(err),
             }
         }
-        DriftRoute::Catalog => match store.load() {
-            Ok(file) => json_response(200, &catalog_drift_view(&file)),
+        DriftRoute::Catalog => match store.load_catalog_drift() {
+            Ok(catalog) => json_response(200, &catalog_drift_view(&catalog)),
             Err(err) => map_error(err),
         },
         DriftRoute::CatalogAck => {

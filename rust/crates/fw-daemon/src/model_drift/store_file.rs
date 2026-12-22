@@ -8,11 +8,6 @@ use super::{HistoryEvent, ModelEntry, TransitionCause, model_key};
 use crate::model_drift::{
     DriftError,
     canary::{CanaryBudget, NONCE_HEX_LEN},
-    catalog::{
-        CatalogDriftEntry, MAX_CATALOG_DRIFT_ENTRIES, MAX_CATALOG_DRIFT_SEEN_IDS,
-        MAX_CATALOG_DRIFT_SNAPSHOT_DIGESTS, is_valid_entry_id, is_valid_seen_overflow_hex,
-        is_valid_snapshot_digest,
-    },
     config::{DriftConfig, MAX_CANARY_COOLDOWN_SECS, MS_PER_DAY},
     routing::LiveSnapshot,
     state::Transition,
@@ -20,7 +15,7 @@ use crate::model_drift::{
 };
 use crate::provider_eval::{validate_model_id_format, validate_provider_id};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 /// Tracked `(provider, model, task_kind)` keys; the least recently seen is evicted.
 pub const MAX_TRACKED_MODELS: usize = 256;
@@ -51,21 +46,6 @@ pub struct DriftFile {
     #[serde(default)]
     pub canary_budgets: BTreeMap<String, CanaryBudget>,
     pub history: Vec<HistoryEvent>,
-    /// Deduplicated live-catalog new-model and schema-drift notifications.
-    #[serde(default)]
-    pub catalog_drift: Vec<CatalogDriftEntry>,
-    /// Bounded deduplication ledger of previously observed catalog drift entry IDs
-    /// so replaying >256-model catalogs never re-triggers alerts after rotation.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub catalog_drift_seen_ids: Vec<String>,
-    /// Compact hex-encoded Bloom filter for drift entry IDs evicted beyond
-    /// [`MAX_CATALOG_DRIFT_SEEN_IDS`], preventing false re-alerts on >4,096 catalogs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub catalog_drift_seen_overflow: Option<String>,
-    /// Bounded ring of recent catalog observation snapshot SHA-256 digests so
-    /// unchanged replays of >4,096-signature catalogs short-circuit cleanly.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub catalog_drift_snapshot_digests: Vec<String>,
 }
 
 impl DriftFile {
@@ -76,9 +56,6 @@ impl DriftFile {
         if self.models.len() > MAX_TRACKED_MODELS
             || self.history.len() > MAX_HISTORY_EVENTS
             || self.canary_budgets.len() > MAX_CANARY_BUDGETS
-            || self.catalog_drift.len() > MAX_CATALOG_DRIFT_ENTRIES
-            || self.catalog_drift_seen_ids.len() > MAX_CATALOG_DRIFT_SEEN_IDS
-            || self.catalog_drift_snapshot_digests.len() > MAX_CATALOG_DRIFT_SNAPSHOT_DIGESTS
             || !valid_timestamp_ms(self.updated_at_ms)
             || self.history.iter().any(|h| !valid_timestamp_ms(h.at_ms))
         {
@@ -105,37 +82,6 @@ impl DriftFile {
             });
             let day_ok = (0..=MAX_TIMESTAMP_MS / MS_PER_DAY).contains(&b.day_bucket);
             if !named || !day_ok || b.last_attempt_ms.is_some_and(|t| !valid_timestamp_ms(t)) {
-                return Err(DriftError::StoreUnavailable);
-            }
-        }
-        let mut seen_ids = HashSet::with_capacity(self.catalog_drift.len());
-        let mut seen_sigs = HashSet::with_capacity(self.catalog_drift.len());
-        for entry in &self.catalog_drift {
-            entry.validate()?;
-            if !seen_ids.insert(entry.id.as_str())
-                || !seen_sigs.insert((
-                    entry.provider.as_str(),
-                    entry.model_id.as_str(),
-                    entry.option_signature.as_str(),
-                ))
-            {
-                return Err(DriftError::StoreUnavailable);
-            }
-        }
-        let mut dedup_seen = HashSet::with_capacity(self.catalog_drift_seen_ids.len());
-        for id in &self.catalog_drift_seen_ids {
-            if !is_valid_entry_id(id) || !dedup_seen.insert(id.as_str()) {
-                return Err(DriftError::StoreUnavailable);
-            }
-        }
-        if let Some(ref overflow) = self.catalog_drift_seen_overflow
-            && !is_valid_seen_overflow_hex(overflow)
-        {
-            return Err(DriftError::StoreUnavailable);
-        }
-        let mut snap_seen = HashSet::with_capacity(self.catalog_drift_snapshot_digests.len());
-        for digest in &self.catalog_drift_snapshot_digests {
-            if !is_valid_snapshot_digest(digest) || !snap_seen.insert(digest.as_str()) {
                 return Err(DriftError::StoreUnavailable);
             }
         }
