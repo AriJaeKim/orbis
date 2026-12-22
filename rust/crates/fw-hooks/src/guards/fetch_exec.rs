@@ -372,10 +372,13 @@ fn process_and_ps_subst_re() -> &'static Regex {
             r"(?is)",
             // sh/bash/zsh/dash/ksh/interpreters/source/. [<] <(curl|wget ...)
             r#"(?:^|[\s;&|(])(?:(?:[\w./\\-]*[/\\])?(?:bash|sh|zsh|ksh|dash|ash|fish|csh|tcsh|python[0-9.]*|node|py|bun|deno|perl|ruby|php|pwsh|powershell)|source|\.)\s+"#,
-            r#"(?:-[\w-]*\s+)*(?:(?:<\s*)?<\s*\(|(?:<<<\s*)?["']?(?:\$\(|`))\s*(?:(?:command|sudo|env|nohup|nice|timeout|time|doas|exec|setsid|stdbuf|busybox|toybox|wsl(?:\.exe)?)\s+(?:-[\w=-]+\s+|[a-z_]\w*=\S*\s+)*)*(?:[\w./\\-]*[/\\])?(?:curl|wget|aria2c)\b"#,
+            r#"(?:-[\w-]*\s+)*(?:(?:<\s*)?<\s*\(|(?:<<<\s*)?["']?(?:\$\(|`))\s*"#,
+            r#"(?:(?:command|sudo|env|nohup|nice|timeout|time|doas|exec|setsid|stdbuf|busybox|toybox|wsl(?:\.exe)?)"#,
+            r#"\s+(?:-[\w=-]+\s+|[a-z_]\w*=\S*\s+)*)*(?:[\w./\\-]*[/\\])?(?:curl|wget|aria2c)\b"#,
             // eval/source/. "$(curl|wget ...)" or backtick (including wrappers & paths)
             r"|(?:^|[\s;&|(])(?:eval|source|\.)\s+",
-            r#"["']?(?:\$\(\s*|`\s*)(?:(?:command|sudo|env|nohup|nice|timeout|time|doas|exec|setsid|stdbuf|busybox|toybox|wsl(?:\.exe)?)\s+(?:-[\w=-]+\s+|[a-z_]\w*=\S*\s+)*)*(?:[\w./\\-]*[/\\])?(?:curl|wget|aria2c)\b"#,
+            r#"["']?(?:\$\(\s*|`\s*)(?:(?:command|sudo|env|nohup|nice|timeout|time|doas|exec|setsid|stdbuf|busybox|toybox|wsl(?:\.exe)?)"#,
+            r#"\s+(?:-[\w=-]+\s+|[a-z_]\w*=\S*\s+)*)*(?:[\w./\\-]*[/\\])?(?:curl|wget|aria2c)\b"#,
             // PowerShell: iex/Invoke-Expression (irm|iwr|Invoke-WebRequest|Invoke-RestMethod|New-Object ...WebClient)
             r"|\b(?:iex|invoke-expression)\b(?:\s+-(?:c|command)\b)?\s*[$\(\s]*(?:(?:curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod)\b|(?:new-object\s+|\[)(?:system\.)?net\.webclient\b)",
             r"|\bwebclient\b[^;\n|]*\.downloadstring\s*\([^;\n|]*\|\s*(?:iex|invoke-expression)\b",
