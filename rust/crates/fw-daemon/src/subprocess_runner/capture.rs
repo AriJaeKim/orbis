@@ -10,6 +10,7 @@ use crate::{
     runner::{OutputChunk, OutputStream},
     threads::{DelegateState, MAX_SUMMARY_BYTES},
 };
+use fw_meters::Survivors;
 use std::{
     io::{self, Read},
     process::ExitStatus,
@@ -368,6 +369,33 @@ pub(super) fn strip_incomplete_trailing_utf8(bytes: &[u8]) -> &[u8] {
 
 pub(super) fn truncate_summary(text: &str) -> String {
     truncate_utf8_str(text, MAX_SUMMARY_BYTES).to_owned()
+}
+
+/// Separates a summary from the survivor note that follows it.
+const SURVIVOR_NOTE_MARK: &str = "; cleanup: ";
+
+/// Appends a survivor note to `summary`. Unchanged when the tree is confirmed gone.
+pub(crate) fn with_survivor_note(summary: &str, survivors: Survivors) -> String {
+    match survivors.note() {
+        Some(note) => append_note(summary, &note),
+        None => summary.to_owned(),
+    }
+}
+
+/// Moves the survivor note from the runner's own `emitted` summary onto a stored cancel
+/// `reason`, which replaces that summary.
+pub(crate) fn carry_survivor_note(reason: &str, emitted: Option<&str>) -> String {
+    match emitted.and_then(|text| text.rsplit_once(SURVIVOR_NOTE_MARK)) {
+        Some((_, note)) => append_note(reason, note),
+        None => reason.to_owned(),
+    }
+}
+
+/// Shortens `summary`, never the note, to stay within [`MAX_SUMMARY_BYTES`].
+fn append_note(summary: &str, note: &str) -> String {
+    let room = MAX_SUMMARY_BYTES.saturating_sub(SURVIVOR_NOTE_MARK.len() + note.len());
+    let summary = truncate_utf8_str(summary, room);
+    truncate_summary(&format!("{summary}{SURVIVOR_NOTE_MARK}{note}"))
 }
 
 pub(super) fn sanitize_summary_detail(text: &str) -> String {

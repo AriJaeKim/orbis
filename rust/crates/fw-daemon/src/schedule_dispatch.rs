@@ -260,7 +260,7 @@ impl LoopbackServer {
     }
 }
 
-fn delegate_can_fail_over(summary: &str) -> bool {
+pub(crate) fn delegate_can_fail_over(summary: &str) -> bool {
     matches!(summary, "qwen4_unavailable" | "colab_unavailable" | "cli_not_found" | "auth_error" | "authentication")
         || crate::web_host_routes::schedule_can_fail_over(
             &crate::web_host_routes::PromptError::Backend(summary.to_owned()),

@@ -42,6 +42,7 @@ fn grandchild_tree_killed_promptly_on_timeout() {
             .contains("timed out after 2000ms")
     );
 
+    assert_eq!(runner.output(&req.run_id).unwrap().survivors, Survivors::None);
     // Grandchild must be dead promptly (not sleeping for 6s).
     assert_port_closed_promptly(port, Duration::from_secs(2));
 
@@ -85,6 +86,7 @@ fn cancel_on_hung_child_returns_promptly_and_kills_grandchild() {
         .expect("cancelled event");
     assert_eq!(event.state, DelegateState::Cancelled);
 
+    assert_eq!(runner.output(&req.run_id).unwrap().survivors, Survivors::None);
     // Grandchild must be terminated immediately by process-tree kill.
     assert_port_closed_promptly(port, Duration::from_secs(2));
 

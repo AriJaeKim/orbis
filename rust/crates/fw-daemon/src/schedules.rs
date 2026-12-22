@@ -41,6 +41,8 @@ pub use preview::{
 };
 pub use quota::ScheduleQuotaWindows;
 pub use service::{ScheduleAccess, ScheduleService, SchedulerWorker};
+#[cfg(test)]
+pub(crate) use service::is_transient_cli_failure;
 pub use store::ScheduleStore;
 pub(crate) use store::{RecoveredOrphan, live_schedule_claims, schedule_delegate_root};
 pub use types::{
