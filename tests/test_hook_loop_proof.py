@@ -145,10 +145,13 @@ class HookLoopProofTests(unittest.TestCase):
             (service, "self.collect_due_catalog_loops(", "due collection"),
             (service, "runs.extend(loop_runs)", "due collection"),
             (service, "self.dispatch_runs(runs,", "due collection"),
-            ("schedule_output", "self.dispatcher.dispatch(run)", "executing prompt dispatcher"),
+            ("schedule_output", "self.dispatcher.dispatch_observed(run)", "executing prompt dispatcher"),
             (runtime, "        open_schedules()\n", "executing prompt dispatcher"),
             (runtime, "PromptExecutorScheduleDispatcher::for_harness", "executing prompt dispatcher"),
-            ("schedule_runner", "self.executor.execute(&req)", "executing prompt dispatcher"),
+            ("schedule_runner", "self.run_schedule(run, &evidence)", "executing prompt dispatcher"),
+            ("schedule_runner", "evidence.execute(&self.executor, &req)", "executing prompt dispatcher"),
+            ("schedule_tool_evidence", "executor.execute_with_trace(request, &self.trace)",
+             "executing prompt dispatcher"),
         ):
             with self.subTest(remove=remove):
                 replacement = "RecordOnlyDispatcher" if file == runtime else ""

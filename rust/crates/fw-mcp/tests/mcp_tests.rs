@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const DEFAULT_TOOL_COUNT: usize = 45;
+const DEFAULT_TOOL_COUNT: usize = 46;
 static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 struct TempDir {

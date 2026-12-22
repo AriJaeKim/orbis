@@ -28,6 +28,7 @@ WORK_TYPES = tuple(path.replace("v1-client", "v1-work") for path in CLIENTS)
 MEMORY_TYPES = tuple(path.replace("v1-client", "v1-project-memory") for path in CLIENTS)
 ONBOARDING_TYPES = tuple(path.replace("v1-client", "v1-onboarding") for path in CLIENTS)
 MAILBOX_TYPES = tuple(path.replace("v1-client", "v1-mailbox") for path in CLIENTS)
+SCHEDULE_TYPES = tuple(path.replace("v1-client", "v1-schedules") for path in CLIENTS)
 APPROVAL_TYPES = tuple(path.replace("v1-client", "v1-approvals") for path in CLIENTS)
 PACING = ("web/assets/generated/pacing-modes.js",
           *(path.replace("v1-client", "pacing-modes") for path in CLIENTS))
@@ -104,6 +105,7 @@ AUDITED_ROUTES = {
     "/v1/dispatch/evaluate": {"POST"},
     "/v1/cutover/readiness": {"GET"},
     "/v1/standalone/cutover": {"GET"},
+    "/v1/schedules/{id}/notepad": {"DELETE", "GET", "PUT"},
 }
 
 
@@ -291,7 +293,8 @@ class GeneratedClients(unittest.TestCase):
                              {name: route for name, (_, route) in expected.items()})
             thread_source = (ROOT / path).with_name("v1-threads.ts").read_text(encoding="utf-8")
             onboarding = (ROOT / path).with_name("v1-onboarding.ts").read_text(encoding="utf-8")
-            methods = re.findall(r"^ +async (\w+)<", source + thread_source + onboarding, re.M)
+            schedules = (ROOT / path).with_name("v1-schedules.ts").read_text(encoding="utf-8")
+            methods = re.findall(r"^ +async (\w+)<", source + thread_source + onboarding + schedules, re.M)
             self.assertCountEqual(methods, expected.keys())
 
     def test_typescript_dispatch(self):
@@ -440,7 +443,7 @@ class GeneratedClients(unittest.TestCase):
                 compiled = (Path(tmp) / path).with_suffix(".js")
                 # Resolve generated runtime imports without a package install.
                 source = compiled.read_bytes()
-                for name in ("v1-threads", "v1-onboarding"):
+                for name in ("v1-threads", "v1-onboarding", "v1-schedules"):
                     script = compiled.with_name(name + ".js").read_bytes()
                     module = b"data:text/javascript;base64," + base64.b64encode(script)
                     source = source.replace(f'"./{name}"'.encode(), b'"' + module + b'"')

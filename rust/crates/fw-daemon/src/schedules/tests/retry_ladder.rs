@@ -1,0 +1,153 @@
+use super::observed::{NOW_MS, SIX_HOURS_MS, SIX_HOURS_SECS, record, service};
+use super::*;
+
+const RUNG_DELAYS_MS: [i64; 3] = [300_000, 900_000, 1_800_000];
+const REFUSED: Result<&str, &str> = Err("provider refused the run");
+
+fn six_hourly(store: &ScheduleStore) -> String {
+    store
+        .create(interval_req("ladder", SIX_HOURS_SECS), NOW_MS)
+        .unwrap()
+        .id
+}
+
+#[test]
+fn zero_tool_failures_retry_after_5_15_and_30_minutes_then_stop() {
+    let (service, dispatcher) = service(ScheduleStore::in_memory());
+    let id = six_hourly(service.store());
+    let mut at = NOW_MS + SIX_HOURS_MS;
+    for (rung, delay_ms) in RUNG_DELAYS_MS.into_iter().enumerate() {
+        dispatcher.then(REFUSED, Some(0));
+        assert_eq!(service.tick(at).failed, 1);
+        let row = record(&service, &id);
+        assert_eq!(row.next_run_at_ms, Some(at + delay_ms));
+        let retry = row.retry.expect("a retry is booked");
+        assert_eq!((retry.attempt, retry.retry_at_ms), (rung + 1, at + delay_ms));
+        // Nothing fires before the rung.
+        assert_eq!(service.tick(at + delay_ms - 1).failed, 0);
+        at += delay_ms;
+    }
+    dispatcher.then(REFUSED, Some(0));
+    assert_eq!(service.tick(at).failed, 1);
+    let row = record(&service, &id);
+    assert_eq!(row.retry, None, "the ladder is spent");
+    let natural = row.next_run_at_ms.unwrap();
+    assert!(natural > at + RUNG_DELAYS_MS[2], "back on the cadence");
+    assert_eq!(dispatcher.launches(), 4);
+
+    // The next cadence failure starts again at the first rung.
+    dispatcher.then(REFUSED, Some(0));
+    service.tick(natural);
+    assert_eq!(record(&service, &id).retry.unwrap().attempt, 1);
+}
+
+#[test]
+fn success_clears_the_ladder() {
+    let (service, dispatcher) = service(ScheduleStore::in_memory());
+    let id = six_hourly(service.store());
+    let due = NOW_MS + SIX_HOURS_MS;
+    dispatcher.then(REFUSED, Some(0));
+    service.tick(due);
+    let retry_at = record(&service, &id).next_run_at_ms.unwrap();
+    // A text-only success attempts no tool either, and is still a success.
+    dispatcher.then(Ok("done"), Some(0));
+    assert_eq!(service.tick(retry_at).succeeded, 1);
+    let row = record(&service, &id);
+    assert_eq!(row.retry, None);
+    let natural = row.next_run_at_ms.unwrap();
+    assert!(natural > retry_at + RUNG_DELAYS_MS[2]);
+    dispatcher.then(REFUSED, Some(0));
+    service.tick(natural);
+    assert_eq!(record(&service, &id).retry.unwrap().attempt, 1);
+}
+
+#[test]
+fn unknown_or_attempted_tool_calls_never_book_a_retry() {
+    for tool_calls in [None, Some(1)] {
+        let (service, dispatcher) = service(ScheduleStore::in_memory());
+        let id = six_hourly(service.store());
+        dispatcher.then(REFUSED, tool_calls);
+        assert_eq!(service.tick(NOW_MS + SIX_HOURS_MS).failed, 1);
+        let row = record(&service, &id);
+        assert_eq!(row.retry, None, "{tool_calls:?}");
+        assert_eq!(
+            row.run_history.last().unwrap().tool_calls_attempted,
+            tool_calls
+        );
+    }
+}
+
+#[test]
+fn a_booked_retry_survives_a_restart() {
+    let path = temp_test_dir("schedule-ladder").join(SCHEDULES_FILE_NAME);
+    let (first, dispatcher) = service(ScheduleStore::open(&path).unwrap());
+    let id = six_hourly(first.store());
+    let due = NOW_MS + SIX_HOURS_MS;
+    dispatcher.then(REFUSED, Some(0));
+    first.tick(due);
+    let booked = record(&first, &id);
+    drop(first);
+    let (second, dispatcher) = service(ScheduleStore::open(&path).unwrap());
+    assert_eq!(record(&second, &id), booked);
+    dispatcher.then(REFUSED, Some(0));
+    let retry_at = booked.next_run_at_ms.unwrap();
+    second.tick(retry_at);
+    let row = record(&second, &id);
+    assert_eq!(row.retry.unwrap().attempt, 2);
+    assert_eq!(row.next_run_at_ms, Some(retry_at + RUNG_DELAYS_MS[1]));
+}
+
+#[test]
+fn a_cadence_run_due_first_replaces_the_retry() {
+    let (service, dispatcher) = service(ScheduleStore::in_memory());
+    let id = service
+        .store()
+        .create(interval_req("fast", 300), NOW_MS)
+        .unwrap()
+        .id;
+    let due = NOW_MS + 300_000;
+    dispatcher.then(REFUSED, Some(0));
+    service.tick(due);
+    let row = record(&service, &id);
+    assert_eq!(row.retry, None);
+    assert_eq!(row.next_run_at_ms, Some(due + 300_000));
+}
+
+#[test]
+fn retries_do_not_use_up_max_iterations() {
+    let (service, dispatcher) = service(ScheduleStore::in_memory());
+    let mut request = interval_req("once", SIX_HOURS_SECS);
+    request.max_iterations = Some(1);
+    let id = service.store().create(request, NOW_MS).unwrap().id;
+    dispatcher.then(REFUSED, Some(0));
+    service.tick(NOW_MS + SIX_HOURS_MS);
+    let row = record(&service, &id);
+    assert_eq!(row.status, ScheduleStatus::Active);
+    let retry_at = row.next_run_at_ms.unwrap();
+    service.tick(retry_at);
+    let row = record(&service, &id);
+    assert_eq!(row.status, ScheduleStatus::Completed);
+    assert_eq!((row.run_count, row.counted_runs()), (2, 1));
+    assert_eq!(service.tick(retry_at + 2 * SIX_HOURS_MS).succeeded, 0);
+}
+
+#[test]
+fn manual_runs_and_paused_schedules_stay_off_the_ladder() {
+    let (service, dispatcher) = service(ScheduleStore::in_memory());
+    let id = six_hourly(service.store());
+    let natural = record(&service, &id).next_run_at_ms;
+    service.request_run(&id, NOW_MS).unwrap();
+    dispatcher.then(REFUSED, Some(0));
+    assert_eq!(service.tick(NOW_MS + 1).failed, 1);
+    let row = record(&service, &id);
+    assert_eq!((row.retry, row.next_run_at_ms), (None, natural));
+
+    dispatcher.then(REFUSED, Some(0));
+    service.tick(NOW_MS + SIX_HOURS_MS);
+    assert!(record(&service, &id).retry.is_some());
+    service.store().pause(&id).unwrap();
+    let resumed_at = NOW_MS + SIX_HOURS_MS + 1;
+    let row = service.store().resume(&id, resumed_at).unwrap();
+    assert_eq!(row.retry, None);
+    assert_eq!(row.next_run_at_ms, Some(resumed_at + SIX_HOURS_MS));
+}

@@ -2,11 +2,21 @@ use super::daemon_client::{
     boolean, caller_requires_full_access, client_request_id, descriptor, id, integer, output,
     string, validate, DaemonClient, PERMISSION_MODE_ENV,
 };
+use super::rag_search::percent_encode;
 use super::{BadArguments, ToolOutput};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-pub(super) const NAMES: &[&str] = &["schedule_task", "schedule_list", "schedule_delete"];
+/// 128 characters of at most four UTF-8 bytes; the daemon counts the characters.
+const MAX_NOTE_KEY_BYTES: usize = 4 * 128;
+const MAX_NOTE_VALUE_BYTES: usize = 16 * 1024;
+
+pub(super) const NAMES: &[&str] = &[
+    "schedule_task",
+    "schedule_list",
+    "schedule_delete",
+    "schedule_notepad",
+];
 
 fn caller_schedule_blocker(permission_mode: Option<&str>) -> Option<ToolOutput> {
     caller_requires_full_access(
@@ -77,7 +87,46 @@ pub(super) fn tool(name: &str) -> Value {
             false,
             true,
         ),
+        "schedule_notepad" => descriptor(
+            name,
+            concat!(
+                "Notes a saved schedule keeps between runs and adds to its next prompt. ",
+                "get reads them, set needs key and value, delete needs key. ",
+                "A value holds 16 KiB and one schedule 64 KiB."
+            ),
+            json!({
+                "id": id(),
+                "action": {"type":"string","enum":["get","set","delete"]},
+                "key": string(MAX_NOTE_KEY_BYTES), "value": string(MAX_NOTE_VALUE_BYTES)
+            }),
+            &["id", "action"],
+            false,
+            true,
+        ),
         _ => unreachable!("unknown schedule tool"),
+    }
+}
+
+/// Method, route and body of one notepad call.
+fn notepad_request(
+    args: &Map<String, Value>,
+) -> Result<(&'static str, String, Option<Value>), BadArguments> {
+    let route = format!(
+        "/v1/schedules/{}/notepad",
+        args["id"].as_str().expect("validated ID")
+    );
+    match (args["action"].as_str(), args.get("key"), args.get("value")) {
+        (Some("get"), None, None) => Ok(("GET", route, None)),
+        (Some("set"), Some(key), Some(value)) => {
+            Ok(("PUT", route, Some(json!({"key":key,"value":value}))))
+        }
+        (Some("delete"), Some(key), None) => {
+            let key = percent_encode(key.as_str().expect("validated key"));
+            Ok(("DELETE", format!("{route}?key={key}"), None))
+        }
+        _ => Err(BadArguments(
+            "get takes no key, set takes key and value, delete takes key".into(),
+        )),
     }
 }
 
@@ -160,6 +209,12 @@ fn handle_call_with_permission(
         if let Some(blocker) = caller_schedule_blocker(caller_permission_mode) {
             return Ok(blocker);
         }
+    }
+    if name == "schedule_notepad" {
+        let (method, route, body) = notepad_request(args)?;
+        return Ok(output(DaemonClient::connect(skill_dir).and_then(
+            |client| client.request(method, &route, body.as_ref()),
+        )));
     }
     let once = args.get("once") == Some(&Value::Bool(true));
     Ok(output((|| {

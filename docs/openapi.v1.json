@@ -1001,6 +1001,16 @@
               "null"
             ]
           },
+          "monitor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScheduleMonitor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -2865,6 +2875,26 @@
           "urgent"
         ],
         "type": "string"
+      },
+      "NotepadEntry": {
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "updated_at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "value",
+          "updated_at_ms"
+        ],
+        "type": "object"
       },
       "OverridePatch": {
         "additionalProperties": false,
@@ -5079,6 +5109,102 @@
         ],
         "type": "object"
       },
+      "ScheduleMonitor": {
+        "additionalProperties": false,
+        "description": "Command checked before each cadence run. Runs without a shell, like a hook timer.\nA run is dispatched only when its exact stdout differs from the last dispatched run.",
+        "properties": {
+          "args": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "command": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "description": "Milliseconds. Defaults to 30000; at most 120000.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "working_dir": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      },
+      "ScheduleNotepad": {
+        "description": "Every entry of one schedule, ordered by key, with the limits writes must meet.",
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/NotepadEntry"
+            },
+            "type": "array"
+          },
+          "max_key_chars": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_total_bytes": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_value_bytes": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schedule_id": {
+            "type": "string"
+          },
+          "total_bytes": {
+            "description": "UTF-8 bytes of every key and value.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schedule_id",
+          "entries",
+          "total_bytes",
+          "max_key_chars",
+          "max_value_bytes",
+          "max_total_bytes"
+        ],
+        "type": "object"
+      },
+      "ScheduleNotepadResponse": {
+        "properties": {
+          "notepad": {
+            "$ref": "#/components/schemas/ScheduleNotepad"
+          },
+          "schema_version": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "notepad"
+        ],
+        "type": "object"
+      },
       "ScheduleQueued": {
         "properties": {
           "occurrence_id": {
@@ -5319,6 +5445,23 @@
         },
         "required": [
           "authenticated"
+        ],
+        "type": "object"
+      },
+      "SetScheduleNote": {
+        "additionalProperties": false,
+        "description": "Insert or replace one note.",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "value"
         ],
         "type": "object"
       },
@@ -12964,6 +13107,176 @@
           }
         ],
         "summary": "Create a schedule",
+        "x-audience": "Ui"
+      }
+    },
+    "/v1/schedules/{id}/notepad": {
+      "delete": {
+        "description": "Supply exactly one of key or all=true. A delete without either is refused.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "all",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleNotepadResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Remove one schedule note, or all with all=true",
+        "x-audience": "Ui"
+      },
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleNotepadResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Read the notes a schedule keeps between runs",
+        "x-audience": "Ui"
+      },
+      "put": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetScheduleNote"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleNotepadResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "stagingSessionCookie": []
+          }
+        ],
+        "summary": "Insert or replace one schedule note",
         "x-audience": "Ui"
       }
     },

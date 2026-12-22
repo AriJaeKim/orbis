@@ -115,6 +115,8 @@ pub(super) enum Resource<'a> {
     Schedule(&'a str),
     /// `POST /v1/schedules/{id}/run`.
     ScheduleRun(&'a str),
+    /// `GET`/`PUT`/`DELETE /v1/schedules/{id}/notepad`.
+    ScheduleNotepad(&'a str),
     /// `GET /v1/schedules/{id}/runs/{number}/artifact`.
     ScheduleArtifact(&'a str, u64),
     /// `GET`/`POST /v1/hook-timers`.

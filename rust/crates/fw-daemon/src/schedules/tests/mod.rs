@@ -17,17 +17,22 @@ mod dispatch;
 mod durable;
 mod editing;
 mod execution;
+mod monitor;
+mod notepad;
+mod observed;
 mod occurrences;
 mod persistence;
 mod preview;
 mod quota;
 mod resource_limits;
+mod retry_ladder;
 mod routing;
 mod shared_state_recovery;
 mod stall;
 
 fn sample_req(cadence: ScheduleCadence) -> CreateScheduleRequest {
     CreateScheduleRequest {
+        monitor: None,
         read_only: false, target_node: None,
         route: Default::default(),
         actions_mode: Default::default(),

@@ -200,6 +200,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::T3Threads | Resource::Schedules => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Schedule(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
         Resource::ScheduleRun(_) => method == "POST",
+        Resource::ScheduleNotepad(_) => matches!(method, "GET" | "HEAD" | "PUT" | "DELETE"),
         Resource::Desktop(route) => route.methods().split(", ").any(|m| m == method),
         Resource::HookTimers | Resource::HooksCustom => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::HookTimer(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),

@@ -188,6 +188,7 @@ pub(super) fn representation_for(
         | Resource::Schedules
         | Resource::Schedule(_)
         | Resource::ScheduleRun(_)
+        | Resource::ScheduleNotepad(_)
         | Resource::ScheduleArtifact(..)
         | Resource::HarnessPrompt
         | Resource::WebUiIndex

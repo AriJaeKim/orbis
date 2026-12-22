@@ -494,7 +494,7 @@ fn expired_core_and_durable_schedules_do_not_dispatch_or_mark_journal_unknown() 
         .expect("fresh ticket");
     let expired: std::thread::Result<Result<String, String>> =
         Ok(Err(schedule_output::admission_timeout(ExecutionMode::Direct).into()));
-    receipts::settle(ticket, &expired, ExecutionMode::Direct).unwrap();
+    receipts::settle(ticket, &expired, ExecutionMode::Direct, false).unwrap();
     let jtext = std::fs::read_to_string(&journal_file).unwrap_or_default();
     assert!(
         !jtext.contains("outcome_unknown") && !jtext.contains("OutcomeUnknown"),

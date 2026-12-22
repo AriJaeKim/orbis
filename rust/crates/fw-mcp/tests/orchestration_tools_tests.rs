@@ -150,6 +150,7 @@ fn tools_are_listed_with_closed_schemas_and_mutation_annotations() {
         ("schedule_task", false, false),
         ("schedule_list", true, false),
         ("schedule_delete", false, true),
+        ("schedule_notepad", false, true),
         ("worktree_list", true, false),
         ("worktree_create", false, false),
         ("worktree_remove", false, true),
@@ -533,6 +534,34 @@ fn schedules_support_once_recurring_listing_and_deletion() {
 }
 
 #[test]
+fn schedule_notes_are_read_written_and_removed_by_key() {
+    let notepad = json!({"notepad":{"schedule_id":"sch-1","entries":[]}});
+    let (skill, worker) = spawn_daemon(vec![
+        exchange("GET /v1/schedules/sch-1/notepad", Value::Null, 200, notepad.clone()),
+        exchange(
+            "PUT /v1/schedules/sch-1/notepad",
+            json!({"key":"last seen","value":"v1"}),
+            200,
+            notepad.clone(),
+        ),
+        exchange(
+            "DELETE /v1/schedules/sch-1/notepad?key=last%20seen%26x",
+            Value::Null,
+            200,
+            notepad.clone(),
+        ),
+    ]);
+    for args in [
+        json!({"id":"sch-1","action":"get"}),
+        json!({"id":"sch-1","action":"set","key":"last seen","value":"v1"}),
+        json!({"id":"sch-1","action":"delete","key":"last seen&x"}),
+    ] {
+        assert_eq!(assert_ok(skill.call("schedule_notepad", args)), notepad);
+    }
+    worker.join().unwrap();
+}
+
+#[test]
 fn worktrees_list_create_and_clean_remove_without_exposing_host_paths() {
     let row =
         json!({"id":"wt-1","branch":"feat/example","head_sha":"abc","path":"/tmp/fixture/wt-1"});
@@ -597,6 +626,20 @@ fn schema_validation_rejects_invalid_requests_before_daemon_discovery() {
             json!({"name":"Test","prompt":"Check","cron":"0 1 * * *","once":true,"max_iterations":2}),
         ),
         ("schedule_delete", json!({"id":"../sch-1"})),
+        ("schedule_notepad", json!({"id":"../sch-1","action":"get"})),
+        ("schedule_notepad", json!({"id":"sch-1","action":"clear"})),
+        ("schedule_notepad", json!({"id":"sch-1","action":"get","key":"a"})),
+        ("schedule_notepad", json!({"id":"sch-1","action":"set","key":"a"})),
+        ("schedule_notepad", json!({"id":"sch-1","action":"delete"})),
+        (
+            "schedule_notepad",
+            json!({"id":"sch-1","action":"set","key":"a","value":"v".repeat(16 * 1024 + 1)}),
+        ),
+        // A monitor is a command the daemon runs. Agents cannot set one here.
+        (
+            "schedule_task",
+            json!({"name":"Test","prompt":"Check","cron":"0 1 * * *","monitor":{"command":"git"}}),
+        ),
         ("worktree_list", json!({"force":true})),
         ("worktree_create", json!({"id":"wt-1","branch":false})),
         ("worktree_remove", json!({"id":"wt-1","force":true})),

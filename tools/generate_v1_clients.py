@@ -108,6 +108,7 @@ def contract_types(spec, routes):
     work = HEADER + 'import type { Delegate, TaskPacket } from "./v1-delegation";\n'
     threads = HEADER + 'import type { ThreadMessage, ThreadRecord } from "./v1-work";\n'
     mailbox = HEADER + 'import type { ErrorDetail } from "./v1-contract";\n'
+    schedules = HEADER + 'import type { ActionsMode } from "./v1-work";\n'
     memory = delegation = onboarding = approvals = lifecycle = HEADER
     for name, schema in sorted(spec["components"]["schemas"].items()):
         definition = f"export type {name} = {ts_type(schema)};\n"
@@ -137,9 +138,11 @@ def contract_types(spec, routes):
                               "ThreadInterrupt", "ThreadTool")):
             threads += definition
             module = "v1-threads"
-        elif name.startswith(("AdHoc", "Backlog", "Prompt", "RagEngine", "Thread")) or "Schedule" in name or name in {
-            "ActionsMode", "CloseBacklogRequest", "CloseStatus", "ExecutionMode", "ReceiptKind",
-            "RunRoute", "TerminalReceipt", "AutoClearTrigger", "TokenSource", "BindingPatch", "OverridePatch",
+        elif "Schedule" in name or name in {"ExecutionMode", "NotepadEntry", "RunRoute"}:
+            schedules += definition
+            module = "v1-schedules"
+        elif name.startswith(("AdHoc", "Backlog", "Prompt", "RagEngine", "Thread")) or name in {
+            "ActionsMode", "CloseBacklogRequest", "CloseStatus", "ReceiptKind", "TerminalReceipt", "AutoClearTrigger", "TokenSource", "BindingPatch", "OverridePatch",
         }:
             work += definition
             module = "v1-work"
@@ -176,7 +179,7 @@ def contract_types(spec, routes):
         output += f"\nexport type {name} = {{\n"
         output += "".join(f"  {op}: {value};\n" for op, value in table.items())
         output += "};\n"
-    return output, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle
+    return output, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle, schedules
 
 
 QUERY_PATHS = {
@@ -262,7 +265,8 @@ def pacing_modes(spec):
 def generate(root):
     spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
     routes = operations(spec)
-    payloads, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle = contract_types(spec, routes)
+    (payloads, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle,
+     schedules) = contract_types(spec, routes)
     queries = query_types(spec, routes)
     entries = "".join(f'  {name}: "{path}",\n' for name, (_, path) in routes.items())
     shared = HEADER + "export const V1_ROUTES = Object.freeze({\n" + entries
@@ -301,6 +305,7 @@ export function v1Route(operation, id, itemId, query) {
 }
 """
     client = HEADER + 'import { onboardingClient } from "./v1-onboarding";\n'
+    client += 'import { scheduleClient } from "./v1-schedules";\n'
     client += 'import { threadClient } from "./v1-threads";\n'
     client += 'export type { V1Queries } from "./v1-threads";\n'
     client += shared.removeprefix(HEADER) + """} as const);
@@ -328,9 +333,15 @@ type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES) {
   return {
 """
+    schedules += """
+type Request<M, P, T> = (method: M, path: P) => Promise<T>;
+export function scheduleClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, bind: (path: string, id: string) => string) {
+  return {
+"""
     client += """export const V1_CLIENT = Object.freeze({
   ...threadClient(V1_ROUTES, bind),
   ...onboardingClient(V1_ROUTES),
+  ...scheduleClient(V1_ROUTES, bind),
 """
     for name, (verb, path) in routes.items():
         target = f"V1_ROUTES.{name}"
@@ -385,9 +396,12 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
             threads += "".join("  " + line for line in method.splitlines(keepends=True))
         elif path.startswith(("/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/")) or path == "/v1/doctor":
             onboarding += "".join("  " + line for line in method.splitlines(keepends=True))
+        elif path.startswith("/v1/schedules"):
+            schedules += "".join("  " + line for line in method.splitlines(keepends=True))
         else:
             client += method
     onboarding += "  };\n}\n"
+    schedules += "  };\n}\n"
     threads += "  };\n}\n"
     client += "});\n"
     pacing_web, pacing_ts = pacing_modes(spec)
@@ -405,6 +419,8 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
         ("mobile/src/generated/v1-onboarding.ts", onboarding),
         ("desktop/src/generated/v1-lifecycle.ts", lifecycle),
         ("mobile/src/generated/v1-lifecycle.ts", lifecycle),
+        ("desktop/src/generated/v1-schedules.ts", schedules),
+        ("mobile/src/generated/v1-schedules.ts", schedules),
         ("desktop/src/generated/v1-work.ts", work),
         ("mobile/src/generated/v1-work.ts", work),
         ("desktop/src/generated/v1-delegation.ts", delegation),

@@ -21678,6 +21678,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="/assets/schedule-compute.js"></script>
 <script src="/assets/dispatch_preview.js"></script>
 <script src="/assets/schedule-run.js"></script>
+<script src="/assets/schedule-state.js"></script>
 <link rel="stylesheet" href="/assets/styles/thread_media.css">
 <script src="/assets/thread_documents.js"></script>
 <script src="/assets/thread_media.js"></script>
@@ -51864,6 +51865,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (stv[1] === "FAILED") {
         main.appendChild(el("div", "list-row-sub", ScheduleRun.failure(s.run_history?.at(-1)?.summary || s.last_outcome)));
       }
+      const retry = globalThis.ScheduleState?.retryLabel(s);
+      if (retry) main.appendChild(el("div", "list-row-sub", retry));
       const sw = document.createElement("button");
       sw.type = "button";
       sw.className = "hw-toggle";
@@ -52047,6 +52050,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     foot.append(cancel, save);
 
     const compute = globalThis.ScheduleCompute?.editor(document);
+    const kept = globalThis.ScheduleState?.editor(document, fwsCall);
     form.append(head,
       fwsField("Title", name),
       fwsField("Cadence", cadWrap),
@@ -52058,7 +52062,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       fwsField("Route", route),
       fwsField("Actions", actions),
       fwsField("Execution Mode", mode, el("span", "fws-hint", "Console follows the target thread's route by default.")), pinWrap, targetField, repoField,
-      ...(compute ? [compute.element] : []), enWrap, err, foot);
+      ...(compute ? [compute.element] : []), ...(kept ? [kept.element] : []), enWrap, err, foot);
     dlg.appendChild(form);
     document.body.appendChild(dlg);
     dlg.addEventListener("click", (ev) => { if (ev.target === dlg) dlg.close(); });
@@ -52135,7 +52139,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         return;
       }
       if (compute && !compute.valid()) return;
+      if (kept && !kept.valid()) return;
       compute?.apply(payload, !!FWS.editing);
+      kept?.apply(payload);
       if (pinned || wasPinned) payload.use_schedule_provider = pinned;
       if (FWS.editing && mode.value === "console" && !pinned && !wasPinned) {
         // Another editor may have pinned this schedule since it was opened.
@@ -52181,6 +52187,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       provider.value = rawProv || "auto";
       mode.value = s?.execution_mode || "console";
       compute?.load(s?.compute);
+      kept?.load(s);
       wasPinned = s?.use_schedule_provider === true;
       pinProvider.checked = wasPinned;
       syncScheduleProviders(s && s.model ? String(s.model) : "");

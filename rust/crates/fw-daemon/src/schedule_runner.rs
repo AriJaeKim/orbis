@@ -6,6 +6,9 @@ pub(crate) mod admission;
 mod compute;
 #[path = "bounded_text/mod.rs"]
 pub(crate) mod bounded_text;
+#[path = "schedule_tool_evidence.rs"]
+pub(in crate::web_host_routes) mod tool_evidence;
+use tool_evidence::ToolEvidence;
 
 impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
     fn durable_claim(&self) -> bool {
@@ -50,8 +53,32 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
     }
 
     fn dispatch(&self, run: &crate::schedules::DueScheduleRun) -> Result<String, String> {
+        self.dispatch_observed(run).result
+    }
+
+    fn dispatch_observed(
+        &self,
+        run: &crate::schedules::DueScheduleRun,
+    ) -> crate::schedules::ObservedDispatch {
+        let evidence = ToolEvidence::default();
+        let result = self.run_schedule(run, &evidence);
+        let root = crate::execution_journal::schedule_root(&run.occurrence_id);
+        crate::schedules::ObservedDispatch {
+            tool_calls_attempted: evidence.tool_calls(&root, result.is_err()),
+            result,
+        }
+    }
+}
+
+impl PromptExecutorScheduleDispatcher {
+    fn run_schedule(
+        &self,
+        run: &crate::schedules::DueScheduleRun,
+        evidence: &ToolEvidence,
+    ) -> Result<String, String> {
         // Resolve device-only work before defaults, compute, Auto or console routing.
         if let Some(result) = bounded_text::dispatch(self, run) {
+            evidence.opaque();
             return result;
         }
         let calibration = run.category == crate::schedules::ScheduleCategory::ModelCalibration;
@@ -181,6 +208,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
         // Server-verified role from the stored routing; names never grant the exemption.
         let is_orchestrator = !calibration && run.execution_role().is_orchestrator();
         if let Some(context) = compute {
+            evidence.opaque();
             return self.dispatch_compute(run, req, context, is_orchestrator);
         }
         let force_direct = calibration || run.core_id.is_some();
@@ -237,6 +265,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
         if !direct {
             let (status, providers) = snapshot.ok_or("schedule_snapshot_unavailable")?;
             let route = self.routes.get().ok_or("schedule_routes_unavailable")?;
+            evidence.opaque();
             let dispatched = route.dispatch(
                 run,
                 &req,
@@ -264,6 +293,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
                 &req,
                 is_orchestrator,
                 quota_fallback_from.as_deref(),
+                evidence,
             )
             .map_err(|err| {
                 if quota_fallback_from.is_some()
@@ -276,7 +306,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             })
         } else {
             let pinned_provider = req.provider.clone();
-            match self.executor.execute(&req) {
+            match evidence.execute(&self.executor, &req) {
                 Err(err @ PromptError::QuotaExhausted(_))
                     if !blind_review && schedule_can_fail_over(&err) =>
                 {
@@ -290,6 +320,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
                         &req,
                         is_orchestrator,
                         Some(&pinned_provider),
+                        evidence,
                     )
                     .map_err(|fallback_err| {
                         if matches!(&fallback_err, PromptError::Unavailable(code) if code == NO_TOOL_CAPABLE_PROVIDER) {

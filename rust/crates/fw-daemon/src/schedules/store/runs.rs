@@ -131,7 +131,7 @@ impl ScheduleStore {
             record.last_run_at_ms = Some(now_ms);
             if record
                 .max_iterations
-                .is_some_and(|max| record.run_count >= max)
+                .is_some_and(|max| record.counted_runs() >= max)
             {
                 record.status = ScheduleStatus::Completed;
                 record.next_run_at_ms = None;
@@ -145,6 +145,8 @@ impl ScheduleStore {
                 finished_at_ms: None,
                 status: OccurrenceStatus::Pending,
                 summary: None,
+                manual: true,
+                tool_calls_attempted: None,
             });
             let run = DueScheduleRun {
                 core_id: record.core_id.clone(),
@@ -420,6 +422,13 @@ impl ScheduleStore {
             run.summary = summary;
             let run = run.clone();
             stall::terminal(record, run.run_number, run.status, run.summary.as_deref().unwrap_or_default());
+            retry_ladder::terminal(record, retry_ladder::Finished {
+                run_number: run.run_number,
+                status: run.status,
+                finished_at_ms: outcome.finished_at_ms,
+                tool_calls_attempted: None,
+                no_change: false,
+            });
             Ok((
                 true,
                 OccurrenceOutcomeDisposition::Recorded { run },
@@ -522,7 +531,7 @@ impl ScheduleStore {
                     .any(|entry| entry.run_number == next_run_count);
                 let (next_status, next_run_at_ms) = if record
                     .max_iterations
-                    .is_some_and(|max| next_run_count >= max)
+                    .is_some_and(|max| next_run_count.saturating_sub(record.free_runs) >= max)
                 {
                     (ScheduleStatus::Completed, None)
                 } else {
@@ -575,6 +584,8 @@ impl ScheduleStore {
                     finished_at_ms: None,
                     status: OccurrenceStatus::Pending,
                     summary: None,
+                    manual: false,
+                    tool_calls_attempted: None,
                 });
                 changed = true;
                 due.push(DueScheduleRun {

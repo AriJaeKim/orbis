@@ -72,6 +72,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("toggles", "toggles.json", CanonicalJson, "toggles::store", None),
     store!("schedule_submit", "schedule-submit.lock", LockOrLog, "schedules::store", None),
     store!("schedules", "schedules.json", CanonicalJson, "schedules::store", None),
+    store!("schedule_state", "schedule-state.sqlite3", CanonicalSqlite, "schedules::state_db", None),
     store!("approval_lock", "approval_inbox.lock", LockOrLog, "approval_inbox", None),
     store!("approval_inbox", "approval_inbox.json", CanonicalJson, "approval_inbox", None),
     store!("steer_queue_lock", "steer_queue.lock", LockOrLog, "web_host_routes::steer_journal", None),

@@ -12,6 +12,15 @@ pub trait ScheduleDispatcher: Send + Sync {
     }
     fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String>;
 
+    /// [`Self::dispatch`] plus the tool calls the run is known to have attempted.
+    /// Dispatchers that cannot observe tool use keep this default (unknown).
+    fn dispatch_observed(&self, run: &DueScheduleRun) -> ObservedDispatch {
+        ObservedDispatch {
+            result: self.dispatch(run),
+            tool_calls_attempted: None,
+        }
+    }
+
     /// `false` for dispatchers that only record the occurrence and launch nothing.
     /// Status payloads use this so recording never reads as execution.
     fn executes(&self) -> bool {
@@ -31,6 +40,10 @@ impl<T: ScheduleDispatcher + ?Sized> ScheduleDispatcher for Arc<T> {
         (**self).dispatch(run)
     }
 
+    fn dispatch_observed(&self, run: &DueScheduleRun) -> ObservedDispatch {
+        (**self).dispatch_observed(run)
+    }
+
     fn executes(&self) -> bool {
         (**self).executes()
     }
@@ -38,6 +51,14 @@ impl<T: ScheduleDispatcher + ?Sized> ScheduleDispatcher for Arc<T> {
     fn quota_windows(&self, now_ms: i64) -> ScheduleQuotaWindows {
         (**self).quota_windows(now_ms)
     }
+}
+
+/// Result of one dispatch with its tool-call evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedDispatch {
+    pub result: Result<String, String>,
+    /// `None` is unknown, never zero.
+    pub tool_calls_attempted: Option<u64>,
 }
 
 /// Built-in dispatcher: the run is already recorded in the store (`run_count`,
@@ -65,6 +86,10 @@ pub struct DispatchedOccurrenceOutcome {
     pub status: OccurrenceStatus,
     pub finished_at_ms: i64,
     pub outcome: String,
+    /// `None` is unknown, never zero.
+    pub tool_calls_attempted: Option<u64>,
+    /// Suppressed because the monitor output was unchanged.
+    pub no_change: bool,
 }
 
 /// What one scheduler tick did.

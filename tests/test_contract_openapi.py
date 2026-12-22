@@ -80,6 +80,11 @@ SESSION_OR_BEARER = {
     },
     "/v1/backlog/{id}/close": {"post": ("Operator", "CloseBacklogRequest", "BacklogClosed")},
     "/v1/schedules/{id}/run": {"post": ("Operator", "RunScheduleRequest", "ScheduleQueued")},
+    "/v1/schedules/{id}/notepad": {
+        "get": ("Ui", None, "ScheduleNotepadResponse"),
+        "put": ("Ui", "SetScheduleNote", "ScheduleNotepadResponse"),
+        "delete": ("Ui", None, "ScheduleNotepadResponse"),
+    },
 }
 
 

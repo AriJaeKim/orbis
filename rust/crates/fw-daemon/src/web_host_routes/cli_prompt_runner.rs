@@ -369,6 +369,8 @@ impl CliPromptRunner for StdCliPromptRunner {
             }
         };
 
+        // Only these CLIs report every tool start as its own stream event.
+        let reports_tools = stream_json && api_key.is_none() && matches!(program, "claude" | "codex");
         // An argv prompt is delivered by spawn. A piped prompt remains
         // recoverable until a writer can start sending it.
         if live.is_none() && stdin_prompt.is_none() {
@@ -396,6 +398,9 @@ impl CliPromptRunner for StdCliPromptRunner {
         push_trace(PromptTraceEvent::new(
             "status", &format!("Running {} CLI", request.provider), "", "running", 0,
         ).with_execution(route));
+        if let (Some(pid), Some(store)) = (trace_prompt_id.as_deref(), effective_trace) {
+            store.cli_started(pid);
+        }
 
         if let (Some(session), Some(prompt), Some(store)) = (live, live_prompt, effective_trace) {
             return session.run(self, &mut child, request, prompt, store, started, handoff, outputs);
@@ -597,6 +602,11 @@ impl CliPromptRunner for StdCliPromptRunner {
                     }
                 },
             };
+            if reports_tools
+                && let (Some(pid), Some(store)) = (trace_prompt_id.as_deref(), effective_trace)
+            {
+                store.cli_stream_complete(pid);
+            }
             let err_bytes = {
                 let Some((timeout_code, wait_dur)) = remaining_wait() else {
                     return Err(timeout_err("cli_idle_timeout"));

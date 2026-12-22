@@ -11,14 +11,19 @@ mod config;
 mod cron;
 mod dispatch;
 mod execution;
+pub(crate) mod monitor;
+mod notepad;
 mod occurrence;
 mod preview;
+mod prompt_context;
 mod quota;
 mod receipts;
+mod retry_ladder;
 #[path = "schedule_output.rs"]
 mod schedule_output;
 mod service;
 mod stall;
+pub(crate) mod state_db;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -28,7 +33,7 @@ mod validation;
 pub use config::{RamProbe, ScheduleConfig, ScheduleResourceLimits};
 pub use cron::ParsedCron;
 pub use dispatch::{
-    DispatchedOccurrenceOutcome, RecordOnlyDispatcher, ScheduleDispatcher, ScheduleTickReport,
+    DispatchedOccurrenceOutcome, ObservedDispatch, RecordOnlyDispatcher, ScheduleDispatcher, ScheduleTickReport,
 };
 pub use execution::{LastTickStatus, SchedulerMode, SchedulerStatus};
 pub use occurrence::{
@@ -38,6 +43,12 @@ pub use occurrence::{
 pub use preview::{
     PreviewOccurrence, SavedSchedulePreview, SchedulePreview, SchedulePreviewRequest,
     preview_cron_local_times, preview_schedule_local_times,
+};
+pub use monitor::{ScheduleMonitor, StoredMonitor};
+pub use retry_ladder::ScheduleRetryState;
+pub use notepad::{
+    MAX_NOTEPAD_KEY_CHARS, MAX_NOTEPAD_TOTAL_BYTES, MAX_NOTEPAD_VALUE_BYTES, NotepadEntry,
+    ScheduleNotepad,
 };
 pub use quota::ScheduleQuotaWindows;
 pub use service::{ScheduleAccess, ScheduleService, SchedulerWorker};
@@ -82,9 +93,11 @@ const COMPACT_PROMPT_PREVIEW_ELLIPSIS: &str = "...";
 /// A JSON string escapes one byte into at most six (`\u00XX`).
 const JSON_ESCAPE_MAX_EXPANSION: usize = 6;
 /// Body cap for `POST /v1/schedules` and `PATCH /v1/schedules/{id}`: the largest
-/// prompt at its worst-case JSON escaping plus room for the short fields.
-pub const MAX_SCHEDULE_WRITE_BODY_BYTES: usize =
-    JSON_ESCAPE_MAX_EXPANSION * MAX_PROMPT_BYTES + MAX_SCHEDULE_PREVIEW_BODY_BYTES;
+/// prompt at its worst-case JSON escaping plus room for the short fields and a
+/// monitor command, which is bounded like a hook timer.
+pub const MAX_SCHEDULE_WRITE_BODY_BYTES: usize = JSON_ESCAPE_MAX_EXPANSION * MAX_PROMPT_BYTES
+    + MAX_SCHEDULE_PREVIEW_BODY_BYTES
+    + crate::hook_timers::MAX_HOOK_TIMER_WRITE_BODY_BYTES;
 /// Body cap for `POST /v1/schedules/{id}/run`, which takes `{}` or no body.
 pub const MAX_SCHEDULE_RUN_BODY_BYTES: usize = 256;
 /// Default pause between scheduler ticks (`daemon_schedules.tick_interval_secs`).

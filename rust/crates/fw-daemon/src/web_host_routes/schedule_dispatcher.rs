@@ -21,6 +21,17 @@ impl SchedulePromptExecutor {
             Self::Harness(executor) => executor.execute(request),
         }
     }
+
+    pub(super) fn execute_with_trace(
+        &self,
+        request: &ResolvedPromptRequest,
+        trace: &PromptTraceStore,
+    ) -> Result<PromptExecutionOutput, PromptError> {
+        match self {
+            Self::Custom(executor) => executor.execute_with_trace(request, Some(trace)),
+            Self::Harness(executor) => executor.execute_with_trace(request, Some(trace)),
+        }
+    }
 }
 
 /// Supplies the live `(status, providers)` JSON used to pick the quota-aware tool-capable
@@ -156,6 +167,7 @@ impl PromptExecutorScheduleDispatcher {
         req: &ResolvedPromptRequest,
         is_orchestrator: bool,
         exclude_provider: Option<&str>,
+        evidence: &schedule_runner::tool_evidence::ToolEvidence,
     ) -> Result<PromptExecutionOutput, PromptError> {
         let no_provider = || PromptError::Unavailable(NO_TOOL_CAPABLE_PROVIDER.to_owned());
         let (status, mut providers) = self
@@ -195,7 +207,7 @@ impl PromptExecutorScheduleDispatcher {
                 model,
                 ..req.clone()
             };
-            let result = self.executor.execute(&cloud_req).and_then(|out| {
+            let result = evidence.execute(&self.executor, &cloud_req).and_then(|out| {
                 if out.reply.trim().is_empty() {
                     Err(PromptError::Backend(CLI_EMPTY_OUTPUT.into()))
                 } else {

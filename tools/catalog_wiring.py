@@ -163,10 +163,12 @@ def scheduler(daemon):
         and has(
             fn(daemon("schedule_output"), "dispatch_runs"),
             "for run in &runs",
-            "self.dispatcher.dispatch(run)",
+            "self.dispatcher.dispatch_observed(run)",
         )
         and "ScheduleDispatcher for PromptExecutorScheduleDispatcher" in runner
-        and has(fn(runner, "dispatch"), "run.prompt.clone()", "self.executor.execute(&req)")
+        and "self.run_schedule(run, &evidence)" in fn(runner, "dispatch_observed")
+        and has(fn(runner, "run_schedule"), "run.prompt.clone()", "evidence.execute(&self.executor, &req)")
+        and "executor.execute_with_trace(request, &self.trace)" in daemon("schedule_tool_evidence")
     )
     return {"scheduler attachment": attached, "opted-in due collection and prompt delivery": collected,
             "executing prompt dispatcher": executing}

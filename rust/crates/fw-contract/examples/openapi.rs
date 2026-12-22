@@ -4,7 +4,8 @@
 
 use fw_contract::{
     AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
-    hook_health::*, mailbox::*, operations::*, pairing::*, payload::*, project_memory::*, settings::*, turn_events::*, turn_settlement::*,
+    hook_health::*, mailbox::*, operations::*, pairing::*, payload::*, project_memory::*,
+    schedule_state::{self, ScheduleNotepadResponse, SetScheduleNote}, settings::*, turn_events::*, turn_settlement::*,
     token_efficiency::*, work::*,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
@@ -78,6 +79,13 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         ("POST", "/v1/schedules/{id}/run") => write(
             content::<RunScheduleRequest>(schemas),
             content::<ScheduleQueued>(schemas),
+        ),
+        ("GET" | "DELETE", schedule_state::NOTEPAD) => {
+            read(content::<ScheduleNotepadResponse>(schemas))
+        }
+        ("PUT", schedule_state::NOTEPAD) => write(
+            content::<SetScheduleNote>(schemas),
+            content::<ScheduleNotepadResponse>(schemas),
         ),
         ("GET", "/v1/projects/{project_id}/memory") => read(content::<ProjectMemoryList>(schemas)),
         ("POST", "/v1/projects/{project_id}/memory") => write(
@@ -209,6 +217,7 @@ fn main() {
                 | "/v1/threads/{id}"
                 | "/v1/backlog/{id}/close"
                 | "/v1/schedules/{id}/run"
+                | schedule_state::NOTEPAD
         ) {
             // Web hosts also accept session cookies, with Origin checks on mutations.
             vec![
@@ -299,6 +308,12 @@ fn main() {
                     ).into(),
                 );
             }
+            ("DELETE", schedule_state::NOTEPAD) => {
+                operation.insert(
+                    "description",
+                    "Supply exactly one of key or all=true. A delete without either is refused.".into(),
+                );
+            }
             _ => {}
         }
         if let Some(request) = request {
@@ -325,8 +340,10 @@ fn main() {
                 "schema": {"type": "string"}
             }));
         }
-        if route.method == "GET" {
+        let removes_note = route.method == "DELETE" && route.path == schedule_state::NOTEPAD;
+        if route.method == "GET" || removes_note {
             let query: &[(&str, &str)] = match route.path {
+                schedule_state::NOTEPAD if removes_note => &[("key", "string"), ("all", "boolean")],
                 EVENT_STREAM => &[("since", "string")],
                 ROUTE_MEDIA_LOCAL => &[("path", "string")],
                 "/v1/projects/{project_id}/memory" => &[("q", "string"), ("limit", "integer")],
