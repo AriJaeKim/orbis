@@ -331,8 +331,9 @@ pub fn validate_policy_write(
     policy.validate().map_err(str::to_owned)?;
     let value = serde_json::to_value(policy).map_err(|e| e.to_string())?;
     let paths = state_dir.map(|dir| {
+        // Staging state lives one level deeper but shares the installed skill configuration.
         fw_core::context_precedence::ContextPrecedencePaths::discover(
-            dir.parent(),
+            crate::runtime::resolve_skill_dir_for_state_dir(dir).as_deref(),
             Some(dir),
             host_home,
             explicit_home,

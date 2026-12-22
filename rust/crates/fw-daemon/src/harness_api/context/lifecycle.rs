@@ -184,6 +184,9 @@ pub(super) struct Decision {
     pub backstop_snapshot_alert: bool,
 }
 
+/// `compact_enabled` is the thread's saved switch. A small selected window turns compaction
+/// off in `policy` because clearing owns it, but a blocked clear still needs the backstop.
+/// `handoff_tokens` sizes the handoff a clear would restore, or `None` if none can be planned.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decide(
     input: &PromptBody,
@@ -197,6 +200,8 @@ pub(super) fn decide(
     store: &ThreadStore,
     thread: &ThreadRecord,
     bookmark_available: bool,
+    compact_enabled: bool,
+    handoff_tokens: &dyn Fn() -> Option<u64>,
 ) -> Result<Decision, Response> {
     let runtime = &profile.runtime;
     let window = policy.effective_window_tokens(capacity).unwrap_or(capacity);
@@ -275,39 +280,45 @@ pub(super) fn decide(
             backstop_snapshot_alert: false,
         });
     }
-    let mut fallback = policy.clone();
-    fallback.auto_clear_enabled &= policy.auto_bookmark_enabled
-        && policy.auto_restore_enabled
-        && !matches!(policy.auto_clear_trigger, AutoClearTrigger::ManualOnly);
-    let mut latch = CompactionHysteresis::from_runtime(runtime.hysteresis_armed);
-    let action = evaluate_context_action_for_tokens(
-        &fallback,
-        used,
-        capacity,
-        idle,
-        input.task_handoff_complete,
-        &mut latch,
-    );
-    if action == ContextAction::ClearWithHandoff
-        && store.clear_blockers(thread, profile) != (false, false)
-    {
-        return Ok(Decision {
-            action: ContextAction::None,
-            compact_trigger: 0,
-            clear_limit: window,
-            rearm: false,
-            require_bookmark_verified: false,
-            backstop_snapshot_alert: false,
-        });
-    }
-    let compact_trigger = policy.auto_compact_threshold_tokens.unwrap_or_else(|| {
-        (u128::from(window) * u128::from(policy.auto_compact_threshold_pct)).div_ceil(100) as u64
-    });
-    let clear_limit = policy.auto_clear_threshold_tokens.unwrap_or_else(|| {
+    let limits = policy.token_thresholds_within(capacity);
+    let compact_trigger = limits
+        .auto_compact_threshold_tokens
+        .unwrap_or_else(|| policy.compact_pct_tokens(window));
+    let clear_limit = limits.auto_clear_threshold_tokens.unwrap_or_else(|| {
         policy.auto_clear_threshold_pct.map_or(window, |pct| {
             (u128::from(window) * u128::from(pct) / 100) as u64
         })
     });
+    let evaluate = |policy: &ContextPolicy| {
+        let mut latch = CompactionHysteresis::from_runtime(runtime.hysteresis_armed);
+        let action = evaluate_context_action_for_tokens(
+            policy,
+            used,
+            capacity,
+            idle,
+            input.task_handoff_complete,
+            &mut latch,
+        );
+        (action, latch)
+    };
+    let can_clear = policy.auto_clear_enabled
+        && policy.auto_bookmark_enabled
+        && policy.auto_restore_enabled
+        && !matches!(policy.auto_clear_trigger, AutoClearTrigger::ManualOnly);
+    let compact_only = ContextPolicy {
+        auto_clear_enabled: false,
+        auto_compact_enabled: compact_enabled,
+        ..policy.clone()
+    };
+    let (mut action, mut latch) = evaluate(if can_clear { policy } else { &compact_only });
+    // A blocked clear waits, but must not remove the backstop that keeps the thread usable.
+    // The reviewed path above already budgets more than the largest planned handoff.
+    if action == ContextAction::ClearWithHandoff
+        && (store.clear_blockers(thread, profile) != (false, false)
+            || handoff_tokens().is_some_and(|tokens| prefix_tokens + tokens >= clear_limit))
+    {
+        (action, latch) = evaluate(&compact_only);
+    }
     Ok(Decision {
         action,
         compact_trigger,

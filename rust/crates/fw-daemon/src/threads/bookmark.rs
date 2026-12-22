@@ -8,7 +8,7 @@
 mod mirror;
 mod transaction;
 use mirror::PreparedCustomMirror;
-pub(crate) use render::{bound_utf8_bytes, escape_markers};
+pub(crate) use render::escape_markers;
 use transaction::BookmarkTransaction;
 mod render;
 #[cfg(test)]

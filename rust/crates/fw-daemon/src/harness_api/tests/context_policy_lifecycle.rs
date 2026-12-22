@@ -304,3 +304,154 @@ fn fallback_path_compaction_does_not_trigger_false_blocked_in_doctor() {
         .iter()
         .any(|f| f.reason == "compaction_without_verified_snapshot"));
 }
+
+/// Post one prompt to a local model whose thread has enough history to compact.
+fn fallback_action(
+    policy: ContextPolicy,
+    prepare: impl FnOnce(&ThreadStore, &std::path::Path),
+    extra: Value,
+) -> (u16, Value) {
+    let dir = crate::storage::tests::TempDir::new("fallback-blocked-clear");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    store
+        .set_context_policy_checked(policy, Some(dir.path()), true)
+        .unwrap();
+    append_msg(&store, "user", &format!("early goal {}", "keep working ".repeat(400)));
+    for _ in 0..6 {
+        append_msg(&store, "assistant", "progress update");
+    }
+    prepare(&store, dir.path());
+    let upstream = spawn_upstream(completion("ok", json!({})));
+    let service = Arc::new(HarnessService::from_config(config_for(
+        &upstream.base_url,
+        IO_TIMEOUT,
+    )));
+    let mut req = json!({
+        "target": "bonsai",
+        "model": DEFAULT_BONSAI_MODEL,
+        "prompt": "continue",
+        "thread_id": ID,
+        "model_max_tokens": 10_000,
+    });
+    req.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let sessions = SessionService::without_runner(store);
+    let resp = post_with_sessions(&service, Some(&sessions), req.to_string().as_bytes());
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    (resp.status, body["context_action"].clone())
+}
+
+fn block_with_unverifiable_checkout(store: &ThreadStore, dir: &std::path::Path) {
+    let patch = json!({"bindings": {"worktree_path": dir.join("missing")}});
+    store
+        .patch_thread_profile(
+            &ThreadKey::parse(ID).unwrap(),
+            serde_json::from_value(patch).unwrap(),
+            Utc::now(),
+        )
+        .unwrap();
+}
+
+fn block_with_live_delegate(store: &ThreadStore, _: &std::path::Path) {
+    store
+        .create_delegate(
+            crate::threads::NewDelegate {
+                id: None,
+                parent_thread_id: ID.into(),
+                provider: "codex".into(),
+                model: "gpt-6.3-astra".into(),
+                worktree: None,
+            },
+            Utc::now(),
+        )
+        .unwrap();
+}
+
+#[test]
+fn fallback_blocked_clear_keeps_the_compaction_backstop() {
+    // 10K window: clear at 60%, compact backstop at 85%.
+    let run = |prepare: fn(&ThreadStore, &std::path::Path), used: u64| {
+        fallback_action(ContextPolicy::default(), prepare, json!({"used_tokens": used}))
+    };
+    for prepare in [block_with_unverifiable_checkout, block_with_live_delegate] {
+        assert_eq!(run(prepare, 7_000), (200, json!("hold")));
+        assert_eq!(run(prepare, 8_600), (200, json!("compact")));
+    }
+    assert_eq!(run(|_, _| (), 7_000), (200, json!("clear_with_handoff")));
+
+    // The saved switch still decides whether a blocked clear may compact at all.
+    let disabled = ContextPolicy {
+        auto_compact_enabled: false,
+        ..Default::default()
+    };
+    let used = json!({"used_tokens": 8_600});
+    assert_eq!(
+        fallback_action(disabled, block_with_live_delegate, used),
+        (200, json!("hold"))
+    );
+}
+
+#[test]
+fn small_selected_window_compacts_only_when_its_clear_is_blocked() {
+    let policy = ContextPolicy {
+        auto_select_window: Some(true),
+        auto_clear_threshold_tokens: Some(120_000),
+        auto_compact_threshold_tokens: Some(175_000),
+        ..Default::default()
+    };
+    let run = |policy: &ContextPolicy, prepare: fn(&ThreadStore, &std::path::Path), used: u64| {
+        let extra = json!({
+            "model_max_tokens": 200_000, "task": "quick", "effort": "low", "used_tokens": used
+        });
+        fallback_action(policy.clone(), prepare, extra)
+    };
+    assert_eq!(run(&policy, |_, _| (), 26_000), (200, json!("clear_with_handoff")));
+    assert_eq!(run(&policy, block_with_live_delegate, 20_000), (200, json!("hold")));
+    assert_eq!(run(&policy, block_with_live_delegate, 26_000), (200, json!("compact")));
+    // Clearing without a saved bookmark is not allowed, so compaction stays the backstop.
+    let no_bookmark = ContextPolicy {
+        auto_bookmark_enabled: false,
+        ..policy
+    };
+    assert_eq!(run(&no_bookmark, |_, _| (), 26_000), (200, json!("compact")));
+}
+
+#[test]
+fn fallback_restore_that_cannot_fit_defers_then_compacts() {
+    let dir = crate::storage::tests::TempDir::new("fallback-oversized-restore");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    append_msg(&store, "user", &format!("early goal {}", "keep working ".repeat(400)));
+    for _ in 0..6 {
+        append_msg(&store, "assistant", "progress update");
+    }
+    let thread = store.get_thread(ID).unwrap();
+    let policy = store.context_policy().unwrap();
+    // 10K window, 6K clear limit, 8.5K backstop.
+    let assemble = |frozen_tokens, used| {
+        let input = PromptBody {
+            target: "local".into(),
+            model: "local-model".into(),
+            model_max_tokens: Some(10_000),
+            used_tokens: Some(used),
+            frozen_tokens,
+            ..Default::default()
+        };
+        assemble_thread_messages(
+            &thread,
+            None,
+            "continue".into(),
+            DEFAULT_THREAD_CONTEXT_BYTES,
+            &input,
+            &policy,
+            &store,
+            Utc::now(),
+        )
+        .map(|assembly| assembly.action)
+        .map_err(|r| String::from_utf8_lossy(&r.body).into_owned())
+    };
+    assert_eq!(assemble(1_000, 7_000), Ok("clear_with_handoff"));
+    // A protected prefix just under the limit leaves no room for the handoff.
+    assert_eq!(assemble(5_990, 7_000), Ok("hold"));
+    assert_eq!(assemble(5_990, 8_600), Ok("compact"));
+}

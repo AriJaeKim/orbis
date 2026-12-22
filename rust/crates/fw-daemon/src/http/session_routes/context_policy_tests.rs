@@ -132,3 +132,34 @@ fn put_context_policy_http_rejects_antigravity_skill_dir_conflict_without_host_h
     let (status, body) = put_context_policy(&svc, &serde_json::to_value(&conflicting).unwrap());
     assert_eq!(status, 400, "{body}");
 }
+
+#[test]
+fn put_context_policy_http_checks_skill_config_from_staging_state_dir() {
+    let dir = TempDir::new("http-policy-staging");
+    let state = dir.path().join("daemon/staging");
+    let empty_home = dir.path().join("empty-home");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&empty_home).unwrap();
+    fs::write(
+        dir.path().join("hooks-config.json"),
+        json!({"enabled": true, "modules": {"auto_clear": {
+            "enabled": true,
+            "token_limit": 110_000,
+            "compact_mode": "t3_compact",
+            "compact_token_limit": 160_000
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let store = ThreadStore::open(&state).unwrap();
+    let svc = SessionService::without_runner(store).with_policy_host_home(empty_home);
+    for (clear, expected) in [(130_000, 400), (120_000, 200)] {
+        let policy = crate::context_policy::ContextPolicy {
+            auto_clear_threshold_tokens: Some(clear),
+            auto_compact_threshold_tokens: Some(175_000),
+            ..Default::default()
+        };
+        let (status, body) = put_context_policy(&svc, &serde_json::to_value(&policy).unwrap());
+        assert_eq!(status, expected, "clear={clear}: {body}");
+    }
+}

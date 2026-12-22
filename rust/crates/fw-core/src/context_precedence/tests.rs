@@ -676,3 +676,111 @@ fn doctor_evaluate_from_paths_detects_orbis_vs_native_provider_conflict() {
     assert_eq!(write_report.state, PrecedenceState::Blocked, "{write_report:?}");
     assert_eq!(write_report.reason, "clear_compact_headroom_violated");
 }
+
+#[test]
+fn orbis_write_uses_claude_workflow_window_and_ignores_unrelated_broken_windows() {
+    let candidate = json!({
+        "schema_version": 3,
+        "auto_clear_threshold_tokens": 120_000,
+        "auto_compact_threshold_tokens": 175_000,
+        "auto_clear_threshold_pct": 60,
+        "auto_compact_threshold_pct": 85
+    });
+
+    // A 1M workflow window makes a 250K native limit valid.
+    let fx = TempFixture::new("claude-1m-workflow");
+    fx.write("skill/workflow.json", &json!({"model_window_tokens": 1_000_000}).to_string());
+    fx.write(
+        "home/.claude/settings.json",
+        &json!({"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "250000"}}).to_string(),
+    );
+    let report = validate_orbis_policy_write(&candidate, Some(&fx.paths()), fixed_now());
+    assert_eq!(report.state, PrecedenceState::Ok, "{report:?}");
+
+    // A percentage override resolves against that window: 20% of 1M is 200K, not 40K of 200K.
+    fx.write(
+        "home/.claude/settings.json",
+        &json!({"env": {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "20"}}).to_string(),
+    );
+    let report = validate_orbis_policy_write(&candidate, Some(&fx.paths()), fixed_now());
+    assert_eq!(report.state, PrecedenceState::Ok, "{report:?}");
+
+    // Claude's own 200K-on-200K defect is Claude's finding, not a reason to reject the write.
+    let broken = TempFixture::new("claude-200k-on-200k");
+    broken.write(
+        "home/.claude/settings.json",
+        &json!({"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200000"}}).to_string(),
+    );
+    let report = validate_orbis_policy_write(&candidate, Some(&broken.paths()), fixed_now());
+    assert_eq!(report.state, PrecedenceState::Ok, "{report:?}");
+    let doctor = evaluate_from_paths(&broken.paths(), fixed_now());
+    assert!(doctor.findings.iter().any(|f| f.provider == "claude"
+        && f.state == PrecedenceState::Blocked
+        && f.reason == "compact_backstop_ge_window"), "{doctor:?}");
+}
+
+#[test]
+fn modelless_override_is_checked_against_every_provider() {
+    let fx = TempFixture::new("modelless-override");
+    fx.write(
+        "home/.codex/config.toml",
+        "model_auto_compact_token_limit = 160000\nmodel_context_window = 272000\n",
+    );
+    let check = |selector: &str, value: &str| {
+        let mut candidate = json!({
+            "schema_version": 3,
+            "auto_clear_threshold_tokens": 100_000,
+            "auto_compact_threshold_tokens": 160_000,
+            "threshold_overrides": [{
+                "auto_clear_threshold_tokens": 150_000,
+                "auto_compact_threshold_tokens": 195_000
+            }]
+        });
+        candidate["threshold_overrides"][0][selector] = json!(value);
+        validate_orbis_policy_write(&candidate, Some(&fx.paths()), fixed_now())
+    };
+    for (selector, value) in [("task", "deep_research"), ("effort", "high")] {
+        let report = check(selector, value);
+        assert_eq!(report.state, PrecedenceState::Blocked, "{selector}: {report:?}");
+        assert_eq!(report.reason, "clear_compact_headroom_violated");
+    }
+    // The same limits scoped to a Claude model never meet Codex compaction.
+    assert_eq!(check("model", "claude-opus-5-6").state, PrecedenceState::Ok);
+}
+
+#[test]
+fn doctor_reports_invalid_thread_override_under_v3_policy() {
+    let now = fixed_now();
+    let fx = TempFixture::new("v3-invalid-thread");
+    fx.write(
+        "skill/daemon/sessions/context-policy.json",
+        &json!({"schema_version": 1, "context_policy": {
+            "schema_version": 3,
+            "auto_compact_threshold_pct": 85,
+            "auto_clear_threshold_pct": 60,
+            "auto_clear_threshold_tokens": 100_000,
+            "auto_compact_threshold_tokens": 160_000
+        }})
+        .to_string(),
+    );
+    // Both an explicit pair and a lone clear that conflicts with the inherited 160K compact.
+    for overrides in [
+        json!({"auto_clear_threshold_tokens": 150_000, "auto_compact_threshold_tokens": 155_000}),
+        json!({"auto_clear_threshold_tokens": 150_000}),
+    ] {
+        fx.write(
+            "skill/daemon/sessions/profiles/orbis-bad.json",
+            &json!({
+                "schema_version": 1,
+                "revision": 2,
+                "thread_key": "orbis:bad",
+                "updated_at": now.to_rfc3339(),
+                "overrides": overrides
+            })
+            .to_string(),
+        );
+        let report = evaluate_from_paths(&fx.paths(), now);
+        assert_eq!(report.state, PrecedenceState::Blocked, "{report:?}");
+        assert_eq!(report.reason, "clear_compact_headroom_violated");
+    }
+}

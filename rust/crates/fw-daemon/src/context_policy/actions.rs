@@ -148,6 +148,8 @@ pub fn evaluate_context_action_with_hysteresis(
 /// `auto_compact_threshold_tokens`) alongside percentage thresholds (`auto_clear_threshold_pct`,
 /// `auto_compact_threshold_pct`) and trigger conditions. Explicit token thresholds still work when
 /// `model_max_tokens` is unknown (`0`), while percentage thresholds safely skip when unknown.
+/// In a known window, token thresholds that do not fit are bounded first, so percentage
+/// compaction never runs ahead of an unreachable clear threshold.
 pub fn evaluate_context_action_for_tokens(
     policy: &ContextPolicy,
     used_tokens: u64,
@@ -160,8 +162,9 @@ pub fn evaluate_context_action_for_tokens(
         return ContextAction::None;
     }
     let usage_pct = policy.usage_pct(used_tokens, model_max_tokens);
+    let limits = policy.token_thresholds_within(model_max_tokens);
     if let Some(rearm_pct) = policy.compact_rearm_pct {
-        let should_rearm = if let Some(limit) = policy.auto_compact_threshold_tokens {
+        let should_rearm = if let Some(limit) = limits.auto_compact_threshold_tokens {
             // Never rearm while still at/above the token compact threshold; rearm once
             // usage drops to or below `rearm_pct`% of the compact token threshold.
             used_tokens < limit
@@ -180,7 +183,7 @@ pub fn evaluate_context_action_for_tokens(
         }
     }
     if policy.auto_clear_enabled {
-        let threshold_clear = if let Some(limit) = policy.auto_clear_threshold_tokens {
+        let threshold_clear = if let Some(limit) = limits.auto_clear_threshold_tokens {
             used_tokens >= limit
         } else {
             policy
@@ -201,7 +204,7 @@ pub fn evaluate_context_action_for_tokens(
         }
     }
     if policy.auto_compact_enabled {
-        let compact_hit = if let Some(limit) = policy.auto_compact_threshold_tokens {
+        let compact_hit = if let Some(limit) = limits.auto_compact_threshold_tokens {
             used_tokens >= limit
         } else {
             usage_pct.is_some_and(|u| u >= policy.auto_compact_threshold_pct)

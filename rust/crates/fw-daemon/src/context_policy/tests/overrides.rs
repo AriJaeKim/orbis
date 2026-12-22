@@ -462,3 +462,31 @@ fn context_policy_threshold_overrides_persistence_round_trip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn override_compact_must_fit_the_configured_window() {
+    let with_compact = |compact| ContextPolicy {
+        context_window_k_tokens: Some(100),
+        threshold_overrides: vec![ContextThresholdOverride {
+            model: Some("claude-opus-5-6".into()),
+            task: None,
+            effort: None,
+            auto_clear_threshold_tokens: Some(50_000),
+            auto_compact_threshold_tokens: Some(compact),
+        }],
+        ..ContextPolicy::default()
+    };
+    assert_eq!(with_compact(99_999).validate(), Ok(()));
+    for compact in [100_000, 175_000] {
+        assert_eq!(
+            with_compact(compact).validate(),
+            Err("auto_compact_threshold_tokens must be less than context_window_k_tokens")
+        );
+        // A policy saved before this rule still loads.
+        let legacy = ContextPolicy {
+            schema_version: 2,
+            ..with_compact(compact)
+        };
+        assert_eq!(legacy.migrate_legacy().0.validate(), Ok(()));
+    }
+}

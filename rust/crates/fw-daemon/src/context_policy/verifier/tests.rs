@@ -356,6 +356,19 @@ fn saved_policies_cap_against_real_model_window_without_failing() {
     let r4 = evaluate(&x, &global_200k_300k, &ThreadRuntime::default()).unwrap();
     assert!(r4.ideal_trigger_tokens < x.context_window);
     assert!(r4.hard_clear_tokens + MIN_CLEAR_COMPACT_HEADROOM_TOKENS <= r4.ideal_trigger_tokens);
+    // The rearm mark follows the capped backstop, not the saved 300K.
+    assert_eq!(r4.rearm_tokens, r4.ideal_trigger_tokens * 60 / 100);
+
+    // An explicit limit inside the window still leaves the model's reserve (184K ceiling).
+    let inside_reserve = ContextPolicy {
+        auto_clear_threshold_tokens: Some(150_000),
+        auto_compact_threshold_tokens: Some(195_000),
+        ..Default::default()
+    };
+    let capped = evaluate(&x, &inside_reserve, &ThreadRuntime::default()).unwrap();
+    assert_eq!(capped.ideal_trigger_tokens, 184_000);
+    assert_eq!(capped.hard_clear_tokens, 144_000);
+    assert_eq!(capped.rearm_tokens, 184_000 * 60 / 100);
 
     // 5. Small window where 40K headroom cannot fit: disables compact cleanly instead of erroring.
     let mut small = warm();

@@ -183,6 +183,7 @@ pub(crate) fn evaluate_at_idle(
         .map(|s| serde_json::from_value(serde_json::json!(s)))
         .transpose()
         .map_err(|_| "invalid_effort")?;
+    let saved_compact_enabled = policy.auto_compact_enabled;
     let policy = policy.effective_for_context(Some(&x.model), Some(task), effort, x.context_window);
     let w = policy
         .effective_window_tokens(x.context_window)
@@ -199,7 +200,7 @@ pub(crate) fn evaluate_at_idle(
         if explicit_compact >= w {
             ceiling.min(max_below_window).max(MIN_THRESHOLD_TOKENS)
         } else {
-            explicit_compact.max(MIN_THRESHOLD_TOKENS)
+            explicit_compact.min(hard_ceiling).max(MIN_THRESHOLD_TOKENS)
         }
     } else {
         (w * u64::from(policy.auto_compact_threshold_pct))
@@ -212,7 +213,10 @@ pub(crate) fn evaluate_at_idle(
         || !policy.auto_bookmark_enabled
         || !policy.auto_restore_enabled
         || matches!(policy.auto_clear_trigger, AutoClearTrigger::ManualOnly);
-    let mut compact_allowed = policy.auto_compact_enabled;
+    // A small selected window turns compaction off in favor of clearing. When this thread
+    // cannot clear, compaction is its only backstop, so honor the saved switch.
+    let mut compact_allowed =
+        policy.auto_compact_enabled || (clear_disabled && saved_compact_enabled);
     let check_headroom = compact_allowed && !clear_disabled;
     let raw_clear = if let Some(explicit_clear) = policy.auto_clear_threshold_tokens {
         explicit_clear.min(max_below_window).max(MIN_THRESHOLD_TOKENS)
@@ -240,7 +244,11 @@ pub(crate) fn evaluate_at_idle(
     let rearm = policy
         .compact_rearm_pct
         .map_or(compact_backstop * 80 / 100, |pct| {
-            let base = policy.auto_compact_threshold_tokens.unwrap_or(w);
+            let base = if policy.auto_compact_threshold_tokens.is_some() {
+                compact_backstop
+            } else {
+                w
+            };
             (base * u64::from(pct) / 100).min(compact_backstop.saturating_sub(1))
         });
     let cost = costs(x, &m, runtime.prior_compactions);

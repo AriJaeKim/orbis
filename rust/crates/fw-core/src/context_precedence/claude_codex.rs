@@ -1,7 +1,6 @@
 use super::{
-    ContextPrecedencePaths, ContextPrecedenceReport, DEFAULT_ANTIGRAVITY_WINDOW_TOKENS,
-    DEFAULT_CLAUDE_WINDOW_TOKENS, DEFAULT_CODEX_WINDOW_TOKENS, PrecedenceFinding, PrecedenceState,
-    check_threshold_pair,
+    ContextPrecedencePaths, ContextPrecedenceReport, DEFAULT_CLAUDE_WINDOW_TOKENS,
+    DEFAULT_CODEX_WINDOW_TOKENS, PrecedenceFinding, PrecedenceState, check_threshold_pair,
     providers::{
         FileLoad, ParsedLimit, lookup_limit_in_sections, lookup_u64_in_sections,
         parse_non_negative_u64, parse_optional_positive_u64, parse_positive_u64, read_json_object,
@@ -80,6 +79,18 @@ fn resolve_claude_settings_compact(
     (window, compact, unreadable, has_cfg)
 }
 
+/// Claude's configured model window from `workflow.json`, before any `[1m]` model marker.
+fn claude_base_window(workflow: Option<&Map<String, Value>>) -> u64 {
+    workflow
+        .and_then(|w| {
+            lookup_u64_in_sections(
+                w,
+                &["model_window_tokens", "context_window_tokens", "window_tokens"],
+            )
+        })
+        .unwrap_or(DEFAULT_CLAUDE_WINDOW_TOKENS)
+}
+
 pub(super) fn check_claude(
     paths: &ContextPrecedencePaths,
     findings: &mut Vec<PrecedenceFinding>,
@@ -120,15 +131,7 @@ pub(super) fn check_claude(
         None => None,
     };
 
-    let base_window = workflow
-        .as_ref()
-        .and_then(|w| {
-            lookup_u64_in_sections(
-                w,
-                &["model_window_tokens", "context_window_tokens", "window_tokens"],
-            )
-        })
-        .unwrap_or(DEFAULT_CLAUDE_WINDOW_TOKENS);
+    let base_window = claude_base_window(workflow.as_ref());
 
     let (window, settings_compact, settings_unreadable, settings_has_cfg) =
         resolve_claude_settings_compact(settings.as_ref(), base_window);
@@ -546,17 +549,23 @@ fn provider_family_for_model(model: &str) -> Option<&'static str> {
     }
 }
 
-fn read_provider_native_compact(
-    paths: &ContextPrecedencePaths,
-    provider: &str,
-) -> Option<(u64, u64)> {
+/// Read a provider's native compaction limit. The provider's own checks report a limit that
+/// exceeds its window, so that defect is never attributed to an Orbis policy here.
+fn read_provider_native_compact(paths: &ContextPrecedencePaths, provider: &str) -> Option<u64> {
     match provider {
         "claude" => {
             let settings_path = paths.claude_config_dir.as_deref()?.join("settings.json");
             let settings = read_json_object(&settings_path).ok().flatten()?;
-            let (window, compact, unreadable, _) =
-                resolve_claude_settings_compact(Some(&settings), DEFAULT_CLAUDE_WINDOW_TOKENS);
-            (!unreadable).then_some(compact).flatten().map(|c| (c, window))
+            // A percentage override resolves against the workflow's model window.
+            let workflow = paths
+                .claude_workflow_path
+                .as_deref()
+                .and_then(|p| read_json_object(p).ok().flatten());
+            let (_, compact, unreadable, _) = resolve_claude_settings_compact(
+                Some(&settings),
+                claude_base_window(workflow.as_ref()),
+            );
+            (!unreadable).then_some(compact).flatten()
         }
         "codex" => {
             let toml_path = paths.codex_home.as_deref()?.join("config.toml");
@@ -565,18 +574,10 @@ fn read_provider_native_compact(
             };
             let text = std::str::from_utf8(&bytes).ok()?;
             let doc = text.parse::<toml_edit::DocumentMut>().ok()?;
-            let compact = doc
-                .get("model_auto_compact_token_limit")?
+            doc.get("model_auto_compact_token_limit")?
                 .as_integer()
                 .and_then(|v| u64::try_from(v).ok())
-                .filter(|&v| v > 0)?;
-            let window = doc
-                .get("model_context_window")
-                .and_then(|item| item.as_integer())
-                .and_then(|v| u64::try_from(v).ok())
                 .filter(|&v| v > 0)
-                .unwrap_or(DEFAULT_CODEX_WINDOW_TOKENS);
-            Some((compact, window))
         }
         "antigravity" => {
             let cfg_path = paths.antigravity_hooks_config.as_deref()?;
@@ -592,33 +593,47 @@ fn read_provider_native_compact(
             if clear_cfg.get("enabled").and_then(Value::as_bool) == Some(false) {
                 return None;
             }
-            let window = clear_cfg
-                .get("model_window_tokens")
-                .or_else(|| clear_cfg.get("context_window_tokens"))
-                .and_then(parse_positive_u64)
-                .unwrap_or(DEFAULT_ANTIGRAVITY_WINDOW_TOKENS);
             let compact_mode = clear_cfg
                 .get("compact_mode")
                 .and_then(Value::as_str)
                 .unwrap_or("off");
-            let compact = if compact_mode == "t3_compact" {
+            if compact_mode == "t3_compact" {
                 clear_cfg
                     .get("compact_token_limit")
-                    .and_then(parse_positive_u64)?
+                    .and_then(parse_positive_u64)
             } else {
                 clear_cfg
                     .get("native_compact_limit")
                     .or_else(|| clear_cfg.get("native_limit"))
-                    .and_then(parse_positive_u64)?
-            };
-            Some((compact, window))
+                    .and_then(parse_positive_u64)
+            }
         }
         _ => None,
     }
 }
 
-/// Check an Orbis policy JSON object's global and per-model clear thresholds against
-/// live provider native compaction limits (Claude, Codex, Antigravity).
+const NATIVE_COMPACT_PROVIDERS: &[&str] = &["claude", "codex", "antigravity"];
+
+/// Require 40K headroom between one Orbis clear limit and each provider's native compaction.
+fn check_clear_vs_native_compacts(
+    clear: u64,
+    providers: &[&str],
+    paths: &ContextPrecedencePaths,
+    findings: &mut Vec<PrecedenceFinding>,
+) {
+    for provider in providers {
+        if let Some(native_compact) = read_provider_native_compact(paths, provider)
+            && let Some(finding) =
+                check_threshold_pair("orbis", Some(clear), Some(native_compact), None)
+        {
+            findings.push(finding);
+        }
+    }
+}
+
+/// Check an Orbis policy JSON object's global and override clear thresholds against live
+/// provider native compaction limits (Claude, Codex, Antigravity). An override without a
+/// `model` selector applies to every provider.
 pub(super) fn check_orbis_vs_native_compacts(
     policy_json: &Value,
     paths: &ContextPrecedencePaths,
@@ -632,38 +647,30 @@ pub(super) fn check_orbis_vs_native_compacts(
         .and_then(parse_positive_u64);
 
     if let Some(clear) = global_clear {
-        for provider in ["claude", "codex", "antigravity"] {
-            if let Some((native_compact, window)) = read_provider_native_compact(paths, provider)
-                && let Some(finding) =
-                    check_threshold_pair("orbis", Some(clear), Some(native_compact), Some(window))
-            {
-                findings.push(finding);
-            }
-        }
+        check_clear_vs_native_compacts(clear, NATIVE_COMPACT_PROVIDERS, paths, findings);
     }
 
     if let Some(overrides) = obj.get("threshold_overrides").and_then(Value::as_array) {
-        for ov in overrides {
-            let Some(ov_obj) = ov.as_object() else {
-                continue;
-            };
+        for ov_obj in overrides.iter().filter_map(Value::as_object) {
+            // An override without its own clear inherits the global limit checked above.
             let Some(ov_clear) = ov_obj
                 .get("auto_clear_threshold_tokens")
                 .and_then(parse_positive_u64)
             else {
                 continue;
             };
-            let Some(model) = ov_obj.get("model").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(provider) = provider_family_for_model(model) else {
-                continue;
-            };
-            if let Some((native_compact, window)) = read_provider_native_compact(paths, provider)
-                && let Some(finding) =
-                    check_threshold_pair("orbis", Some(ov_clear), Some(native_compact), Some(window))
-            {
-                findings.push(finding);
+            match ov_obj.get("model").and_then(Value::as_str) {
+                None => check_clear_vs_native_compacts(
+                    ov_clear,
+                    NATIVE_COMPACT_PROVIDERS,
+                    paths,
+                    findings,
+                ),
+                Some(model) => {
+                    if let Some(provider) = provider_family_for_model(model) {
+                        check_clear_vs_native_compacts(ov_clear, &[provider], paths, findings);
+                    }
+                }
             }
         }
     }

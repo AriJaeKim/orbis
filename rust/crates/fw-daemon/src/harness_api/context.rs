@@ -227,6 +227,12 @@ fn assemble_for_provider(
         store,
         thread,
         latest.is_some_and(|m| !m.partial && !m.content.trim().is_empty()),
+        inherited.auto_compact_enabled,
+        &|| {
+            let last = latest.filter(|m| !m.partial && !m.content.trim().is_empty())?;
+            let plan = thread.plan_clear(&last.content, now).ok()?;
+            Some(estimate_text_tokens(&plan.summary))
+        },
     )?;
     // Do not overwrite an unconsumed bookmark with a second clear.
     let action = if restore_sha.is_some() && decision.action == ContextAction::ClearWithHandoff {
@@ -235,7 +241,7 @@ fn assemble_for_provider(
     let lookup = receipts::lookup(
         thread,
         &input.prompt,
-        authorized && effective.auto_compact_enabled && action != ContextAction::ClearWithHandoff,
+        authorized && inherited.auto_compact_enabled && action != ContextAction::ClearWithHandoff,
         now,
     )?;
     if let Some(data) = &lookup {
@@ -250,7 +256,7 @@ fn assemble_for_provider(
             && !decision.rearm
             && !profile.runtime.hysteresis_armed
             && p.handoff_id.as_deref() == thread.clear_events.last().map(|e| e.handoff_message_id.as_str())
-            && effective.auto_compact_enabled
+            && inherited.auto_compact_enabled
     });
     if replay.is_none() {
         eligible.truncate(history_len);
@@ -458,15 +464,11 @@ fn assemble_for_provider(
         let input = latest
             .filter(|m| !m.partial && !m.content.trim().is_empty())
             .map(|m| {
-                let escaped = crate::threads::bookmark::escape_markers(&redact_text(&m.content));
-                let summary = crate::threads::bookmark::bound_utf8_bytes(
-                    &escaped,
-                    crate::threads::MAX_SUMMARY_BYTES,
-                )
-                .to_owned();
                 crate::threads::bookmark::BookmarkInput {
                     source: crate::threads::bookmark::BookmarkSource::AutoCompact,
-                    summary,
+                    // Staging escapes, redacts and bounds the text. Cutting it here first could
+                    // split a secret so that redaction no longer recognizes it.
+                    summary: m.content.clone(),
                     message_id: Some(m.id.clone()),
                     active_goals: Vec::new(),
                     pending_tasks: Vec::new(),

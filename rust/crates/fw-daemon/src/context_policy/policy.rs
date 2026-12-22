@@ -388,10 +388,17 @@ impl ContextPolicy {
             {
                 return Err("threshold_override model must be a valid non-empty model identifier");
             }
-            if let Some(compact_tokens) = ov.auto_compact_threshold_tokens
-                && !(MIN_THRESHOLD_TOKENS..=MAX_THRESHOLD_TOKENS).contains(&compact_tokens)
-            {
-                return Err("auto_compact_threshold_tokens must be 4000..=2000000");
+            if let Some(compact_tokens) = ov.auto_compact_threshold_tokens {
+                if !(MIN_THRESHOLD_TOKENS..=MAX_THRESHOLD_TOKENS).contains(&compact_tokens) {
+                    return Err("auto_compact_threshold_tokens must be 4000..=2000000");
+                }
+                if let Some(win_k) = self.context_window_k_tokens
+                    && compact_tokens >= u64::from(win_k) * TOKENS_PER_K
+                {
+                    return Err(
+                        "auto_compact_threshold_tokens must be less than context_window_k_tokens",
+                    );
+                }
             }
             if let Some(clear_tokens) = ov.auto_clear_threshold_tokens
                 && !(MIN_THRESHOLD_TOKENS..=MAX_THRESHOLD_TOKENS).contains(&clear_tokens)
@@ -515,24 +522,28 @@ impl ContextPolicy {
                 let max_below = (u64::from(win_k) * TOKENS_PER_K)
                     .saturating_sub(1)
                     .min(MAX_THRESHOLD_TOKENS);
-                if let Some(compact) = effective.auto_compact_threshold_tokens
+                if max_below < MIN_THRESHOLD_TOKENS + MIN_CLEAR_COMPACT_HEADROOM_TOKENS {
+                    // Compaction cannot leave 40K of headroom here, so clearing owns the window.
+                    // Callers that find the clear blocked fall back to the saved compact switch.
+                    if effective.auto_clear_enabled {
+                        effective.auto_compact_enabled = false;
+                        effective.auto_compact_threshold_tokens = None;
+                    } else {
+                        effective.auto_compact_threshold_tokens = effective
+                            .auto_compact_threshold_tokens
+                            .filter(|&compact| compact <= max_below);
+                    }
+                    effective.auto_clear_threshold_tokens =
+                        effective.auto_clear_threshold_tokens.and_then(|clear| {
+                            effective.clear_tokens_below(clear, max_below + 1, max_below)
+                        });
+                } else if let Some(compact) = effective.auto_compact_threshold_tokens
                     && compact > max_below
                 {
-                    if max_below >= MIN_THRESHOLD_TOKENS {
-                        effective.auto_compact_threshold_tokens = Some(max_below);
-                        if let Some(clear) = effective.auto_clear_threshold_tokens
-                            && clear.saturating_add(MIN_CLEAR_COMPACT_HEADROOM_TOKENS) > max_below
-                        {
-                            if max_below >= MIN_THRESHOLD_TOKENS + MIN_CLEAR_COMPACT_HEADROOM_TOKENS {
-                                effective.auto_clear_threshold_tokens =
-                                    Some(max_below - MIN_CLEAR_COMPACT_HEADROOM_TOKENS);
-                            } else {
-                                effective.auto_compact_threshold_tokens = None;
-                            }
-                        }
-                    } else {
-                        effective.auto_compact_threshold_tokens = None;
-                    }
+                    effective.auto_compact_threshold_tokens = Some(max_below);
+                    effective.auto_clear_threshold_tokens = effective
+                        .auto_clear_threshold_tokens
+                        .map(|clear| clear.min(max_below - MIN_CLEAR_COMPACT_HEADROOM_TOKENS));
                 }
             }
         }
@@ -553,6 +564,55 @@ impl ContextPolicy {
             }
         }
         effective
+    }
+
+    /// Fit an explicit clear limit below `backstop` in a known `window`. `None` defers to
+    /// `auto_clear_threshold_pct`.
+    fn clear_tokens_below(&self, clear: u64, window: u64, backstop: u64) -> Option<u64> {
+        if clear <= backstop {
+            Some(clear)
+        } else if self.auto_clear_threshold_pct.is_some() {
+            None
+        } else {
+            let default_clear = window * u64::from(DEFAULT_AUTO_CLEAR_THRESHOLD_PCT) / 100;
+            Some(default_clear.min(backstop))
+        }
+    }
+
+    /// Fit saved token limits to the effective window. Limits that already fit, and limits for
+    /// an unknown window, are unchanged. A compact limit at or beyond the window defers to
+    /// `auto_compact_threshold_pct`, and the clear limit then stays ahead of that backstop.
+    pub(crate) fn token_thresholds_within(&self, model_max_tokens: u64) -> ResolvedTokenThresholds {
+        let saved = ResolvedTokenThresholds {
+            auto_compact_threshold_tokens: self.auto_compact_threshold_tokens,
+            auto_clear_threshold_tokens: self.auto_clear_threshold_tokens,
+        };
+        let Some(window) = self.effective_window_tokens(model_max_tokens) else {
+            return saved;
+        };
+        let fits = |limit: Option<u64>| limit.is_none_or(|tokens| tokens < window);
+        if fits(saved.auto_compact_threshold_tokens) && fits(saved.auto_clear_threshold_tokens) {
+            return saved;
+        }
+        let compact = saved.auto_compact_threshold_tokens.filter(|&c| c < window);
+        let backstop = compact.unwrap_or_else(|| self.compact_pct_tokens(window));
+        let clear = saved.auto_clear_threshold_tokens.and_then(|clear| {
+            if backstop >= MIN_THRESHOLD_TOKENS + MIN_CLEAR_COMPACT_HEADROOM_TOKENS {
+                Some(clear.min(backstop - MIN_CLEAR_COMPACT_HEADROOM_TOKENS))
+            } else {
+                self.clear_tokens_below(clear, window, backstop)
+            }
+        });
+        ResolvedTokenThresholds {
+            auto_compact_threshold_tokens: compact,
+            auto_clear_threshold_tokens: clear,
+        }
+    }
+
+    /// First token count at which `auto_compact_threshold_pct` of `window` is reached.
+    pub(crate) fn compact_pct_tokens(&self, window: u64) -> u64 {
+        (u128::from(window) * u128::from(self.auto_compact_threshold_pct)).div_ceil(PERCENT_SCALE)
+            as u64
     }
 
     /// Return the effective warm-cache TTL in seconds, falling back to

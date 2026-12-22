@@ -632,3 +632,130 @@ fn backstop_auto_compact_bookmark_escapes_markers_and_bounds_32kib() {
     assert!(bm.bookmark.summary.contains("&lt;!--"));
     assert!(!bm.bookmark.summary.contains("super-secret-val"));
 }
+
+#[test]
+fn auto_compact_bookmark_survives_redaction_growth_and_boundary_secrets() {
+    use crate::threads::{
+        MAX_MESSAGE_CONTENT_BYTES, MAX_SUMMARY_BYTES, NewMessage,
+        bookmark::{BookmarkInput, BookmarkSource},
+    };
+    let mut full_size = String::from("status: ready\npassword: x\n");
+    full_size.push_str(&"progress line\n".repeat(MAX_MESSAGE_CONTENT_BYTES / 14));
+    full_size.truncate(MAX_MESSAGE_CONTENT_BYTES);
+    // Every short secret grows when redacted, far past both limits.
+    let mut many_secrets = String::from("status: ready\n");
+    many_secrets.push_str(&"password: x\n".repeat(MAX_MESSAGE_CONTENT_BYTES / 12));
+    many_secrets.truncate(MAX_MESSAGE_CONTENT_BYTES);
+    let boundary = "a".repeat(32_756) + "\nx token: super-secret";
+    let one_line = "b".repeat(MAX_SUMMARY_BYTES * 2);
+
+    for (id, content, secret) in [
+        ("thr_full", full_size, "password: x"),
+        ("thr_many", many_secrets, "password: x"),
+        ("thr_edge", boundary, "super-secret"),
+        ("thr_line", one_line, "super-secret"),
+    ] {
+        let dir = TempDir::new("auto-compact-redaction");
+        let store = ThreadStore::open(dir.path()).unwrap();
+        crate::threads::tests::new_thread(&store, id);
+        let now = Utc::now();
+        let (msg, thread) = store
+            .append_message(
+                id,
+                NewMessage {
+                    id: None,
+                    role: "assistant".into(),
+                    content: content.clone(),
+                    partial: false,
+                    finish_reason: None,
+                },
+                now,
+            )
+            .unwrap();
+        store
+            .commit_projection_with_alert(
+                id,
+                0,
+                &store.context_policy().unwrap(),
+                Some(&thread.messages.last().unwrap().id),
+                Some(Projection { entries: 1, handoff_id: None, summarized: false }),
+                None,
+                false,
+                false,
+                None,
+                None,
+                Some(CompactSnapshotRequest {
+                    require_verified: true,
+                    input: Some(BookmarkInput {
+                        source: BookmarkSource::AutoCompact,
+                        summary: content,
+                        message_id: Some(msg.id),
+                        active_goals: Vec::new(),
+                        pending_tasks: Vec::new(),
+                        open_files: Vec::new(),
+                        key_decisions: Vec::new(),
+                        next_step: None,
+                        generation: None,
+                    }),
+                }),
+                now,
+            )
+            .unwrap();
+        let key = ThreadKey::parse(id).unwrap();
+        let runtime = store.thread_profile(&key).unwrap().runtime;
+        assert_eq!(runtime.last_bookmark_warning, None, "{id}");
+        assert_eq!(runtime.last_compact_snapshot, Some(now), "{id}");
+        let summary = store.load_bookmark(&key).unwrap().unwrap().bookmark.summary;
+        assert!(summary.len() <= MAX_SUMMARY_BYTES, "{id}: {}", summary.len());
+        assert!(summary.len() > MAX_SUMMARY_BYTES / 2, "{id}: {}", summary.len());
+        assert!(!summary.contains(secret), "{id}");
+    }
+}
+
+#[test]
+fn legacy_global_and_thread_overrides_accept_valid_updates() {
+    let dir = TempDir::new("legacy-override-updates");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let key = ThreadKey::parse("main-console").unwrap();
+    let sessions = dir.path().join("sessions");
+    let mut global = serde_json::to_value(ContextPolicy::default()).unwrap();
+    global["schema_version"] = json!(2);
+    global["auto_compact_threshold_tokens"] = json!(150_000);
+    global["auto_clear_threshold_tokens"] = json!(180_000);
+    std::fs::write(
+        sessions.join("context-policy.json"),
+        json!({"schema_version": 1, "context_policy": global}).to_string(),
+    )
+    .unwrap();
+    for overrides in [
+        json!({"auto_clear_threshold_tokens": 150_000, "auto_compact_threshold_tokens": 155_000}),
+        json!({"auto_clear_threshold_tokens": 190_000}),
+        json!({"auto_compact_threshold_tokens": 100_000}),
+        json!({"auto_compact_threshold_pct": 80, "auto_clear_threshold_pct": 95}),
+    ] {
+        let mut saved = serde_json::to_value(ThreadProfile::inherited(&key)).unwrap();
+        saved["revision"] = json!(1);
+        saved["updated_at"] = json!(Utc::now());
+        saved["overrides"] = overrides.clone();
+        let path = store.profile_path(&key);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, saved.to_string()).unwrap();
+
+        // An unrelated edit, then a new valid pair, both apply to the upgraded record.
+        for patch in [
+            json!({"overrides": {"auto_bookmark_enabled": true}}),
+            json!({"overrides": {
+                "auto_clear_threshold_tokens": 110_000,
+                "auto_compact_threshold_tokens": 160_000
+            }}),
+        ] {
+            let patch = serde_json::from_value(patch).unwrap();
+            let profile = store
+                .patch_thread_profile(&key, patch, Utc::now())
+                .unwrap_or_else(|e| panic!("{overrides}: {e}"));
+            let effective =
+                effective_policy(&store.context_policy().unwrap(), Some(&profile)).effective_policy;
+            assert_eq!(effective.validate_persisted(), Ok(()), "{overrides}");
+        }
+    }
+}

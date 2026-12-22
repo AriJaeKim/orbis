@@ -101,16 +101,18 @@ fn set_optional_u64(obj: &mut Map<String, Value>, key: &str, value: Option<u64>)
 
 /// Apply the same deterministic v1/v2 -> v3 migration as `fw-daemon` before checking
 /// a persisted `sessions/context-policy.json` in doctor or startup diagnostics.
-fn migrate_legacy_orbis_policy_json(policy: &mut Value) {
+///
+/// Returns whether the file was on a legacy schema.
+fn migrate_legacy_orbis_policy_json(policy: &mut Value) -> bool {
     let Some(obj) = policy.as_object_mut() else {
-        return;
+        return false;
     };
     let schema = obj
         .get("schema_version")
         .and_then(Value::as_u64)
         .unwrap_or(1);
     if schema >= POLICY_SCHEMA_V3 {
-        return;
+        return false;
     }
 
     let compact_pct = obj
@@ -201,6 +203,7 @@ fn migrate_legacy_orbis_policy_json(policy: &mut Value) {
     }
 
     obj.insert("schema_version".to_owned(), Value::from(POLICY_SCHEMA_V3));
+    true
 }
 
 fn parse_rfc3339(val: Option<&Value>) -> Option<DateTime<Utc>> {
@@ -388,6 +391,9 @@ struct GlobalPolicyContext {
     compact_tokens: Option<u64>,
     window_k: Option<u64>,
     compact_pct: u64,
+    /// The saved global policy predates v3 (or none is saved), so thread overrides may be
+    /// legacy pairs that `fw-daemon` upgrades on load.
+    legacy_policy: bool,
 }
 
 fn check_profile(
@@ -411,7 +417,10 @@ fn check_profile(
             .div_ceil(100)
             .min(max_compact)
     });
+    // Once the global policy is v3, report an invalid pair as saved instead of repairing it.
     let (ov_compact, ov_clear) = match (raw_ov_compact, raw_ov_clear) {
+        (c, Some(cl)) if !global.legacy_policy => (c.or(global.compact_tokens), Some(cl)),
+        (c, None) if !global.legacy_policy => (c, None),
         (Some(c), Some(cl)) => {
             let (mc, mcl, _) = migrate_token_pair(Some(c), Some(cl), max_compact, implied_compact);
             (mc, mcl)
@@ -585,6 +594,7 @@ pub(super) fn check_orbis(
     let mut global_compact = None;
     let mut global_window_k = None;
     let mut global_compact_pct = DEFAULT_COMPACT_PCT;
+    let mut legacy_policy = true;
 
     if let Some(policy_val) = override_policy {
         checked.push("orbis".to_owned());
@@ -605,7 +615,7 @@ pub(super) fn check_orbis(
                 .get("context_policy")
                 .cloned()
                 .unwrap_or(Value::Object(doc));
-            migrate_legacy_orbis_policy_json(&mut policy_val);
+            legacy_policy = migrate_legacy_orbis_policy_json(&mut policy_val);
             evaluate_orbis_policy_value(&policy_val, findings);
             super::claude_codex::check_orbis_vs_native_compacts(&policy_val, paths, findings);
             if let Some(cl) = policy_val
@@ -666,6 +676,7 @@ pub(super) fn check_orbis(
                         compact_tokens: global_compact,
                         window_k: global_window_k,
                         compact_pct: global_compact_pct,
+                        legacy_policy,
                     },
                     &delegate_ids,
                     now,
