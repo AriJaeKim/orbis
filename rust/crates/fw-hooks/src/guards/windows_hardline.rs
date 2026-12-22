@@ -14,6 +14,16 @@ pub(super) fn normalize_exe(word: &str) -> String {
     lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
 }
 
+/// Strip an optional `system.` namespace from a lowercase .NET static call
+/// (`[system.io.file]::delete` -> `[io.file]::delete`).
+pub(super) fn normalize_dotnet_exe(exe: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = exe.strip_prefix("[system.") {
+        std::borrow::Cow::Owned(format!("[{rest}"))
+    } else {
+        std::borrow::Cow::Borrowed(exe)
+    }
+}
+
 fn switch(arg: &str, name: &str, min: usize) -> bool {
     let Some(flag) = arg.strip_prefix(shell::PARAM_PREFIX) else {
         return false;
@@ -220,6 +230,7 @@ fn is_whatif_guarded_verb(verb: &str) -> bool {
             | "restart-computer"
             | "stop-computer"
             | "remove-item"
+            | "remove-ciminstance"
             | "ri"
             | "rm"
             | "rd"
@@ -245,6 +256,15 @@ fn is_other_hardline_verb(verb: &str) -> bool {
             | "telinit"
             | "systemctl"
             | "diskpart"
+            | "bcdedit"
+            | "vssadmin"
+            | "wbadmin"
+            | "wmic"
+            | "cipher"
+            | "robocopy"
+            | "reagentc"
+            | "wevtutil"
+            | "diskshadow"
     ) || verb.starts_with("mkfs.")
 }
 
@@ -437,6 +457,9 @@ pub(super) fn protected_root(arg: &str) -> bool {
     }
     let root = super::normalized_tail(root.split_once(":/").map_or(root, |(_, tail)| tail), true);
     let root = root.as_str();
+    if root.is_empty() {
+        return true;
+    }
     matches!(
         root,
         "~" | "$home"
@@ -471,14 +494,10 @@ pub(super) fn check_windows_command(
     }
     if matches!(exe, "remove-item" | "ri") {
         let has_rec = args.iter().any(|a| is_ps_recurse_flag(a));
-        let has_force = args.iter().any(|a| is_ps_force_flag(a));
         if has_rec
             && !has_narrowing_ps_include(args)
             && ps_target_operands(args).iter().any(|a| protected_root(a))
         {
-            return Some(HardlineKind::WindowsDestructive);
-        }
-        if has_rec && has_force && !relative_targets(args) {
             return Some(HardlineKind::WindowsDestructive);
         }
         return None;

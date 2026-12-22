@@ -33,16 +33,20 @@ mod command_policy;
 mod command_regressions;
 #[cfg(test)]
 mod command_regressions_r2;
+#[cfg(test)]
+mod command_regressions_r3;
 mod commands;
 mod deobfuscate;
 mod desktop;
 mod fetch_download;
 mod fetch_exec;
 mod fetch_subst;
+mod git_branches;
 mod hardline;
 mod heredoc;
 pub use desktop::valid_matcher;
 mod protected_branches;
+mod self_repo;
 mod shell;
 mod subst_state;
 mod tmux;

@@ -176,8 +176,8 @@ fn windows_calls() {
             "powershell -exec RemoteSigned -c 'Clear-Disk 0'",
             "powershell -nopr -c diskpart",
             "pwsh -cwa 'Clear-Disk 0'",
-            r"Remove-Item -Recurse:$true -Force:$true C:\important",
-            r"Remove-Item –Recurse –Force C:\important",
+            r"Remove-Item -Recurse:$true -Force:$true C:\Windows",
+            r"Remove-Item –Recurse –Force C:\Windows",
             "Clear-Disk 0 -WhatIf; & \"C`lear-Disk\" 1",
             "Clear-Disk\u{a0}-Number\u{a0}0",
             "& ‘Clear-Disk’ 0",
@@ -339,11 +339,11 @@ fn policy_and_safe_inputs() {
 fn credentials_and_request_fields() {
     let mut policy = super::command_policy::Policy::default();
     assert_eq!(
-        policy.inspect("cat", &["~/.claude/.credentials.json".into()], false),
+        policy.inspect("cat", "cat", &["~/.claude/.credentials.json".into()], false),
         Some(Finding::SensitiveRead)
     );
     assert_eq!(
-        policy.inspect("curl", &[], false),
+        policy.inspect("curl", "curl", &[], false),
         Some(Finding::SensitiveTransfer)
     );
     let cfg = config(
@@ -486,7 +486,7 @@ fn r1_p0_bypasses_are_denied() {
     denied(
         &[
             r"Remove-Item -Recurse -Force -Path:C:\ -Exclude x",
-            r"Remove-Item -Recurse -Force -Path:C:\important -Exclude x",
+            r"Remove-Item -Recurse -Force -Path:C:\Windows -Exclude x",
             r"Remove-Item -Recurse -Path:C:\",
             r"Remove-Item -Path:grants_approved.sha256",
             r#"Set-Content -Path:grants_approved.sha256 """#,

@@ -133,7 +133,9 @@ fn measure_substitution_depth(
             }
         }
         if b == b'\n' && !frame.in_double_quote && !heredocs.is_empty() {
-            skip_spans.extend(heredoc::quoted_heredoc_body_spans(command, i, &heredocs));
+            skip_spans.extend(heredoc::quoted_heredoc_body_spans(
+                command, i, &heredocs, budget,
+            )?);
             heredocs.clear();
         }
         if b == b'\'' && !frame.in_double_quote {
@@ -517,6 +519,13 @@ pub(super) fn normalize_for_detection(
         if bytes[i] == b'$' {
             if matches!(bytes.get(i + 1), Some(b'@' | b'*' | b'1'..=b'9')) {
                 i += 2;
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'{')
+                && matches!(bytes.get(i + 2), Some(b'@' | b'*' | b'1'..=b'9'))
+                && bytes.get(i + 3) == Some(&b'}')
+            {
+                i += 4;
                 continue;
             }
             if !no_closing_brace && joined[i..].starts_with("${IFS") {

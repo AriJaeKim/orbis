@@ -303,30 +303,53 @@ pub(super) fn destructive(exe: &str, args: &[String]) -> bool {
     }
 }
 
-pub(super) fn expand(words: &[String]) -> Result<Vec<String>, Failure> {
-    let mut out = Vec::new();
-    let mut remaining = 65536usize;
-    for word in words {
-        if let Some((prefix, rest)) = word.split_once('{') {
-            if let Some((items, suffix)) = rest.split_once('}') {
-                if items.contains(',') && !prefix.ends_with('$') {
-                    for choice in items.split(',') {
-                        remaining = remaining
-                            .checked_sub(prefix.len() + choice.len() + suffix.len() + 1)
-                            .ok_or(Failure::ParserBudgetExceeded)?;
-                        if out.len() >= 4096 {
-                            return Err(Failure::ParserBudgetExceeded);
-                        }
-                        let expanded = format!("{prefix}{choice}{suffix}");
-                        if !expanded.is_empty() {
-                            out.push(expanded);
-                        }
-                    }
-                    continue;
+fn find_innermost_brace(word: &str) -> Option<(usize, usize)> {
+    let bytes = word.as_bytes();
+    let mut open: Option<usize> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'{' {
+            open = (i == 0 || bytes[i - 1] != b'$').then_some(i);
+        } else if b == b'}' {
+            if let Some(start) = open.take() {
+                if word[start + 1..i].contains(',') {
+                    return Some((start, i));
                 }
             }
         }
-        out.push(word.clone());
+    }
+    None
+}
+
+pub(super) fn expand(words: &[String]) -> Result<Vec<String>, Failure> {
+    let mut out = Vec::new();
+    let mut remaining = 65536usize;
+    let mut queue = std::collections::VecDeque::new();
+    for word in words {
+        queue.push_back(word.clone());
+        while let Some(cur) = queue.pop_front() {
+            if let Some((open, close)) = find_innermost_brace(&cur) {
+                let prefix = &cur[..open];
+                let items = &cur[open + 1..close];
+                let suffix = &cur[close + 1..];
+                for choice in items.split(',') {
+                    remaining = remaining
+                        .checked_sub(prefix.len() + choice.len() + suffix.len() + 1)
+                        .ok_or(Failure::ParserBudgetExceeded)?;
+                    if out.len() + queue.len() >= 4096 {
+                        return Err(Failure::ParserBudgetExceeded);
+                    }
+                    let expanded = format!("{prefix}{choice}{suffix}");
+                    if !expanded.is_empty() {
+                        queue.push_back(expanded);
+                    }
+                }
+            } else {
+                if out.len() >= 4096 {
+                    return Err(Failure::ParserBudgetExceeded);
+                }
+                out.push(cur);
+            }
+        }
     }
     Ok(out)
 }
