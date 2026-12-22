@@ -24,8 +24,8 @@
     return status ? "HTTP " + status : "network_error";
   }
 
-  async function requestJson(fetchFn, method, url, body) {
-    const options = { method, credentials: "same-origin", redirect: "error", cache: "no-store" };
+  async function requestJson(fetchFn, method, url, body, extra) {
+    const options = { method, credentials: "same-origin", redirect: "error", cache: "no-store", ...extra };
     if (body !== undefined) {
       options.headers = { "Content-Type": "application/json" };
       options.body = JSON.stringify(body);
@@ -72,6 +72,8 @@
     // Monotonic sequence incremented on every SSE ESTOP transition or operator
     // mutation so an older in-flight GET can never overwrite newer state.
     let stateSeq = 0;
+    // A rejected mutation stays visible across its own reconciliation GET.
+    let mutationError = null;
 
     const snapshot = () => Object.assign({}, state);
     const emit = () => {
@@ -89,7 +91,7 @@
       state.activated_by = cleanText(data.activated_by);
       state.scope = typeof data.scope === "string" ? data.scope : "global";
       state.stale = false;
-      state.error = null;
+      state.error = mutationError;
       if (confirmed) state.unconfirmed = false;
     }
 
@@ -124,7 +126,8 @@
           return snapshot();
         }
       }
-      const statusRes = await requestJson(fetchFn, "GET", routes.getStatus);
+      // A rejected bearer must not shadow a valid session cookie.
+      const statusRes = await requestJson(fetchFn, "GET", routes.getStatus, undefined, { omitBearer: unauthorized });
       if (reqSeq !== stateSeq) {
         return snapshot();
       }
@@ -141,7 +144,7 @@
           state.activated_by = null;
         }
         state.stale = false;
-        state.error = null;
+        state.error = mutationError;
         if (!refetchQueued) state.unconfirmed = false;
         emit();
         return snapshot();
@@ -152,7 +155,8 @@
       return snapshot();
     }
 
-    function refresh() {
+    function refresh(opts) {
+      if (!opts?.preserveError) mutationError = null;
       if (inFlight) {
         refetchQueued = true;
         return inFlight;
@@ -214,7 +218,7 @@
       if (!fetchFn || !url || state.busy) return snapshot();
       const opSeq = ++stateSeq;
       state.busy = true;
-      state.error = null;
+      state.error = mutationError = null;
       emit();
       let needRefresh = false;
       try {
@@ -229,12 +233,12 @@
         } else {
           needRefresh = true;
           if (res.status === 401 || res.status === 403) state.canControl = false;
-          state.error = res.error;
+          state.error = mutationError = res.error;
         }
       } finally {
         state.busy = false;
         emit();
-        if (needRefresh) void refresh();
+        if (needRefresh) void refresh({ preserveError: true });
       }
       return snapshot();
     }

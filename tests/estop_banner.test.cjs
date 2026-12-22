@@ -339,8 +339,11 @@ test("operator Engage and Resume buttons call POST and DELETE on V1_ROUTES.postE
 test("failed mutations reconcile from GET without SSE", async () => {
   const calls = [];
   let active = false;
-  const ctrl = loadEstopRuntime().fwEstopBanner.createController({
+  const dom = makeFakeDom();
+  const { controller: ctrl } = loadEstopRuntime().fwEstopBanner.mount({
+    document: dom.document,
     routes: await loadRoutes(),
+    autoRefresh: false,
     fetch: async (_, { method }) => {
       calls.push(method);
       if (method === "GET") return jsonRes(200, { active });
@@ -348,14 +351,88 @@ test("failed mutations reconcile from GET without SSE", async () => {
       return jsonRes(503, { error: { code: "estop_store_error" } });
     },
   });
+  const assertErrorShown = () => {
+    assert.equal(ctrl.getState().error, "estop_store_error");
+    assert.match(dom.byId.get("fwEstopDetail").textContent, /estop_store_error/);
+  };
   await ctrl.refresh();
   await ctrl.engage("maintenance");
   await flush();
   assert.equal(ctrl.getState().active, true);
+  assertErrorShown();
   await ctrl.clear();
   await flush();
   assert.equal(ctrl.getState().active, false);
+  assertErrorShown();
   assert.deepEqual(calls, ["GET", "POST", "GET", "DELETE", "GET"]);
+  await ctrl.refresh();
+  assert.equal(ctrl.getState().error, null);
+});
+
+function sourceBlock(startMarker, endMarker) {
+  const start = INDEX_HTML.indexOf(startMarker);
+  const end = INDEX_HTML.indexOf(endMarker, start);
+  assert.ok(start >= 0 && end > start, startMarker);
+  return INDEX_HTML.slice(start, end);
+}
+
+test("both bearer-connect paths refresh a read-only ESTOP banner into operator controls", async () => {
+  const routes = await loadRoutes();
+  const harnessConnect = () => {
+    const elements = {};
+    return {
+      source: sourceBlock('$("harnessConnect").onclick', 'request("GET");') + "};",
+      globals: {
+        $: (id) => (elements[id] ||= { value: id === "harnessBearer" ? "fixture" : "" }),
+        add: {}, form: {}, render() {}, mcpPanelController: null,
+      },
+      connect: 'globalThis.$("harnessConnect").onclick()',
+    };
+  };
+  const mcpSetBearer = () => ({
+    source: "globalThis.mcpOptions = {" + sourceBlock("setBearer: (token)", "setupAutomation();").replace(/\}\);\s*$/, "") + "};",
+    globals: {},
+    connect: 'mcpOptions.setBearer("fixture")',
+  });
+  for (const path of [harnessConnect(), mcpSetBearer()]) {
+    const sandbox = loadEstopRuntime();
+    const dom = makeFakeDom();
+    installPrivateFetch(sandbox, async (url, opts) => {
+      if (url !== routes.getEstop) return jsonRes(200, { estop: { active: false } });
+      if (opts.headers.get("Authorization") !== "Bearer fixture") return jsonRes(401, {});
+      return jsonRes(200, { active: false });
+    }, "");
+    const mounted = sandbox.fwEstopBanner.mount({ document: dom.document, routes, autoRefresh: false });
+    sandbox.fwEstopBanner.activeController = mounted.controller;
+    await mounted.controller.refresh();
+    assert.equal(mounted.controller.getState().canControl, false);
+    Object.assign(sandbox, path.globals);
+    vm.runInNewContext(path.source, sandbox);
+    vm.runInNewContext(path.connect, sandbox);
+    await flush();
+    await flush();
+    assert.equal(mounted.controller.getState().canControl, true, path.connect);
+    assert.equal(dom.byId.get("fwEstopEngageBtn").disabled, false);
+  }
+});
+
+test("wrong bearer falls back to the session cookie for a read-only paused banner", async () => {
+  const routes = await loadRoutes();
+  const sandbox = loadEstopRuntime();
+  const dom = makeFakeDom();
+  // The daemon rejects any request carrying a bad bearer, even with a good cookie.
+  installPrivateFetch(sandbox, async (url, opts) => {
+    if (opts.headers.get("Authorization")) return jsonRes(401, { error: { code: "unauthorized" } });
+    if (url === routes.getStatus) return jsonRes(200, { estop: { active: true } });
+    return jsonRes(401, { error: { code: "unauthorized" } });
+  }, "mistyped");
+  const mounted = sandbox.fwEstopBanner.mount({ document: dom.document, routes, autoRefresh: false });
+  await mounted.controller.refresh();
+  const st = mounted.controller.getState();
+  assert.deepEqual([st.active, st.stale, st.error, st.canControl], [true, false, null, false]);
+  assert.equal(mounted.banner.hidden, false);
+  assert.equal(dom.byId.get("fwEstopEngageBtn").disabled, true);
+  assert.equal(dom.byId.get("fwEstopResumeBtn").disabled, true);
 });
 
 test("stale in-flight GET arriving after SSE estop_changed never hides active ESTOP banner", async () => {

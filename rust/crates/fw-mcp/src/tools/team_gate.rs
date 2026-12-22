@@ -1602,6 +1602,7 @@ pub fn handle_call(
         if stopped {
             p.insert("state".to_owned(), json!(HOLD));
             p.insert("reason".to_owned(), json!("estop_active"));
+            p.remove("step_down");
         }
         let cur_state = p.get("state").and_then(Value::as_str).unwrap_or(HOLD);
         let since = was

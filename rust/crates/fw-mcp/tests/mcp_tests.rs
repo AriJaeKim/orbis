@@ -904,8 +904,17 @@ fn test_team_gate_estop_holds_all_pools_until_clear() {
         for pool in pools {
             assert_eq!(pool["state"], "hold");
             assert_eq!(pool["reason"], "estop_active");
+            assert!(pool.get("step_down").is_none(), "{pool}");
+        }
+        let compact = check(json!({"compact": true}));
+        assert_eq!(compact["counts"]["step_down"], 0);
+        assert_eq!(compact["counts"]["hold"], compact["counts"]["total"]);
+        for pool in compact["pools"].as_array().unwrap() {
+            assert!(pool.get("step_down").is_none(), "{pool}");
         }
         fs::remove_file(path).unwrap();
+        // The fixture is over pace, so ESTOP above suppressed a real step-down.
+        assert_eq!(check(json!({"pool":"anthropic-workers"}))["state"], "step_down");
         assert_eq!(check(json!({"pool":"local-workers"}))["state"], "open");
     }
 }

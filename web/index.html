@@ -22014,9 +22014,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     if (url.origin !== location.origin || !(controlRoute || panelRoute || imageRoute)) {
       throw new Error("Unexpected private API route");
     }
-    const headers = new Headers(options.headers);
-    if (harnessBearer) headers.set("Authorization", harnessHeaders().Authorization);
-    return fetch(url.pathname + url.search, { ...options, headers, credentials: "same-origin", redirect: "error" });
+    const { omitBearer, ...init } = options, headers = new Headers(init.headers);
+    if (harnessBearer && !omitBearer) headers.set("Authorization", harnessHeaders().Authorization);
+    return fetch(url.pathname + url.search, { ...init, headers, credentials: "same-origin", redirect: "error" });
   };
   window.fwPrivateFetch.hasBearer = () => Boolean(harnessBearer);
   window.sendProjectPrompt = body => fetch("/v1/prompt", {
@@ -22360,7 +22360,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     $("harnessConnect").onclick = () => {
       harnessBearer = $("harnessBearer").value.trim();
       if (window.fwPrivateFetch) window.fwPrivateFetch.mediaAuthEpoch = {};
-      window.fwOpsPanels?.refreshPrivate();
+      window.fwOpsPanels?.refreshPrivate(); window.fwEstopBanner?.refresh?.();
       mcpPanelController?.refresh();
       $("harnessBearer").value = "";
       add.disabled = true;
@@ -23656,7 +23656,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     setBearer: (token) => {
       harnessBearer = token;
       if (window.fwPrivateFetch) window.fwPrivateFetch.mediaAuthEpoch = {};
-      window.fwOpsPanels?.refreshPrivate();
+      window.fwOpsPanels?.refreshPrivate(); window.fwEstopBanner?.refresh?.();
     }
   });
   setupAutomation();
