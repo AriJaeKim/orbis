@@ -479,6 +479,80 @@ fn close_frame(stack: &mut [(bool, bool)], popped: (bool, bool), data_pipe: bool
     produced
 }
 
+fn interpreter_evals_piped_stdin(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        let low = a.to_ascii_lowercase();
+        let has_eval = low.contains("eval")
+            || low.contains("exec")
+            || low.contains("function(")
+            || low.contains("new function")
+            || low.contains("vm.runin");
+        let reads_stdin = low.contains("stdin")
+            || low.contains("readfilesync(0")
+            || low.contains("open(0")
+            || low.contains("/dev/fd/0")
+            || low.contains("<>");
+        has_eval && reads_stdin
+    })
+}
+
+fn references_fetched_var(arg: &str, fetched_vars: &HashSet<String>) -> bool {
+    if fetched_vars.is_empty() {
+        return false;
+    }
+    if fetched_vars.contains(arg) || fetched_vars.contains(&arg.replace(['{', '}'], "")) {
+        return true;
+    }
+    let normalized = arg.replace(['{', '}'], "");
+    fetched_vars.iter().any(|var| {
+        normalized.match_indices(var.as_str()).any(|(pos, _)| {
+            let after = normalized.as_bytes().get(pos + var.len()).copied();
+            !after.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+    })
+}
+
+fn interpreter_runs_fetched_var(
+    exe: &str,
+    args: &[String],
+    fetched_vars: &HashSet<String>,
+) -> bool {
+    if fetched_vars.is_empty() {
+        return false;
+    }
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if let Some(rest) = arg.strip_prefix("--eval=") {
+            return references_fetched_var(rest, fetched_vars);
+        }
+        if arg.starts_with('-') {
+            match interpreter_flag(exe, arg) {
+                InterpreterFlag::OwnCode => {
+                    return references_fetched_var(arg, fetched_vars)
+                        || it
+                            .next()
+                            .is_some_and(|code| references_fetched_var(code, fetched_vars));
+                }
+                InterpreterFlag::TakesNext => {
+                    it.next();
+                }
+                InterpreterFlag::Plain => {}
+            }
+            continue;
+        }
+        if matches!(arg.as_str(), "<<<" | "0<<<") {
+            return it
+                .next()
+                .is_some_and(|v| references_fetched_var(v, fetched_vars));
+        }
+        if let Some(rest) = arg.strip_prefix("<<<").or_else(|| arg.strip_prefix("0<<<")) {
+            return references_fetched_var(rest, fetched_vars);
+        }
+        break;
+    }
+    false
+}
+
 /// Track only command-position fetches and only after their stage has
 /// been reached. The set persists across statements, pipe state does not.
 pub(super) fn has_fetch_chain(text: &str) -> bool {
@@ -552,17 +626,14 @@ fn has_fetch_chain_inner(
                 || (data_pipe
                     && (executes_stdin(&exe, args, 0)
                         || (exe == "gcm" && rest.first() == Some(&"iex"))
-                        || (is_interpreter_sink(&exe)
-                            && args
-                                .iter()
-                                .any(|a| a.contains("stdin") && a.contains("exec")))))
+                        || (is_interpreter_sink(&exe) && interpreter_evals_piped_stdin(args))))
             {
                 return true;
             }
-            if (exe == "eval" || is_shell_sink(&exe))
-                && args.iter().any(|a| {
-                    fetched_vars.contains(a) || fetched_vars.contains(&a.replace(['{', '}'], ""))
-                })
+            if ((exe == "eval" || is_shell_sink(&exe) || is_ps_iex_sink(&exe))
+                && args.iter().any(|a| references_fetched_var(a, fetched_vars)))
+                || (is_interpreter_sink(&exe)
+                    && interpreter_runs_fetched_var(&exe, args, fetched_vars))
             {
                 return true;
             }

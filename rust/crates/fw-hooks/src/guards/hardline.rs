@@ -110,6 +110,14 @@ const WRAPPERS: &[&str] = &[
 pub(super) fn is_wrapper(exe: &str) -> bool {
     WRAPPERS.contains(&exe)
 }
+
+pub(super) fn is_shell_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "coproc"
+    )
+}
+
 pub(super) fn is_env_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(k, _)| {
         let k = k.trim_end_matches('+').split('[').next().unwrap_or("");
@@ -126,11 +134,7 @@ pub(super) fn peel_wrappers(mut parts: &[String]) -> Option<(&str, &[String])> {
             continue;
         }
         let lower = program.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "coproc"
-        ) || is_env_assignment(program)
-        {
+        if is_shell_keyword(&lower) || is_env_assignment(program) {
             parts = rest;
             continue;
         }
@@ -227,7 +231,7 @@ fn check_simple_command(
     let lower_args: Vec<String> = args.iter().map(|a| a.to_ascii_lowercase()).collect();
 
     if exe == "rm" {
-        let (mut has_rec, mut has_ps_force, mut end_opts) = (false, false, false);
+        let (mut has_rec, mut end_opts) = (false, false);
         let mut operands = Vec::new();
         let mut i = 0;
         while i < args.len() {
@@ -245,9 +249,6 @@ fn check_simple_command(
                     if windows_hardline::is_ps_recurse_flag(a) {
                         has_rec = true;
                     }
-                    if windows_hardline::is_ps_force_flag(a) {
-                        has_ps_force = true;
-                    }
                     i += 1;
                     continue;
                 }
@@ -264,9 +265,6 @@ fn check_simple_command(
                     || windows_hardline::is_ps_recurse_flag(&low)
                 {
                     has_rec = true;
-                }
-                if windows_hardline::is_ps_force_flag(&low) {
-                    has_ps_force = true;
                 }
                 if matches!(
                     low.as_str(),
@@ -287,7 +285,7 @@ fn check_simple_command(
             }
             i += 1;
         }
-        if has_rec {
+        if has_rec && !whatif_ok {
             let narrowed = windows_hardline::has_narrowing_ps_include(args);
             if ps {
                 operands = operands
@@ -304,9 +302,6 @@ fn check_simple_command(
                 {
                     return Some(HardlineKind::Destructive);
                 }
-            }
-            if has_ps_force && !whatif_ok && !windows_hardline::relative_targets(args) {
-                return Some(HardlineKind::WindowsDestructive);
             }
         }
         return None;
@@ -459,7 +454,7 @@ pub(super) fn inspect_hardline(
         *seen = depth;
         let mixed_preview = !stmt_whatif_ok && current.to_ascii_lowercase().contains("-whatif");
         let heredoc_masked = heredoc::mask_inert_heredoc_bodies(&current)?;
-        let (bodies, _) = super::command_policy::stdin_commands(&heredoc_masked);
+        let (bodies, _) = super::command_policy::stdin_commands(&heredoc_masked, is_ps);
         for literal in bodies {
             queue.push((literal, depth + 1, is_ps, false));
         }
@@ -535,7 +530,7 @@ pub(super) fn inspect_hardline(
             let mut scriptblock = false;
             let mut directory_delete = false;
             for raw_words in tokenize_for_hardline(variant, is_ps)? {
-                if directory_delete
+                if std::mem::take(&mut directory_delete)
                     && raw_words
                         .iter()
                         .any(|w| w.to_ascii_lowercase().contains("$true"))
@@ -623,7 +618,8 @@ pub(super) fn inspect_hardline(
                     scriptblock = true;
                     continue;
                 }
-                directory_delete = exe == "[io.directory]::delete";
+                directory_delete =
+                    windows_hardline::normalize_dotnet_exe(&exe) == "[io.directory]::delete";
                 if mixed_preview
                     && matches!(exe.as_str(), "remove-item" | "ri" | "rd" | "rmdir")
                     && args.iter().any(|a| windows_hardline::is_ps_recurse_flag(a))

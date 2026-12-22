@@ -164,7 +164,50 @@ fn at_command_start(code: &str) -> bool {
     })
 }
 
-/// Decide whether a command runs the output of the substitution marked in its last word.
+/// Whether `prefix` inside an interpreter `-c`/`-e` string leaves the substitution at a
+/// statement boundary (empty or ending in `;`/`\n` outside inner quotes).
+fn interpreter_code_boundary(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut last_non_ws: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote.is_some() {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if Some(b) == quote {
+                quote = None;
+            }
+            last_non_ws = Some(b);
+        } else if matches!(b, b'\'' | b'"' | b'`') {
+            quote = Some(b);
+            last_non_ws = Some(b);
+        } else if b == b'\n' {
+            last_non_ws = Some(b'\n');
+        } else if !b.is_ascii_whitespace() {
+            last_non_ws = Some(b);
+        }
+        i += 1;
+    }
+    quote.is_none() && matches!(last_non_ws, None | Some(b';' | b'\n' | b'{'))
+}
+
+fn strip_attached_code_flag<'a>(exe: &str, prefix: &'a str) -> Option<&'a str> {
+    if let Some(rest) = prefix.strip_prefix("--eval=") {
+        return Some(rest);
+    }
+    let flags = prefix.strip_prefix('-').filter(|f| !f.starts_with('-'))?;
+    let code_flags = match exe {
+        "node" | "deno" | "bun" | "perl" | "ruby" => "eE",
+        "php" => "r",
+        _ => "c",
+    };
+    let idx = flags.find(|c| code_flags.contains(c))?;
+    Some(&flags[idx + 1..])
+}
 fn runs_output(head: &str, process: bool) -> bool {
     let Ok(commands) = shell::split_lenient(&format!("{head}{MARK}"), false) else {
         return false;
@@ -231,7 +274,9 @@ fn runs_output(head: &str, process: bool) -> bool {
         w.starts_with('-')
             && fetch_exec::interpreter_flag(&exe, w) == fetch_exec::InterpreterFlag::OwnCode
     }) {
-        return prefix.trim().is_empty();
+        return interpreter_code_boundary(prefix);
+    } else if let Some(attached) = strip_attached_code_flag(&exe, prefix) {
+        return interpreter_code_boundary(attached);
     }
     prefix.trim().is_empty() && fetch_exec::runs_stdin(&exe, &before)
 }

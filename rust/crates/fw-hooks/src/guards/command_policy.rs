@@ -196,20 +196,81 @@ fn rm_has_unknown_var_target(args: &[String]) -> bool {
     }
     has_rec
         && operands.iter().any(|op| {
-            let low = op.trim_matches(['\'', '"']).to_ascii_lowercase();
+            let low = op.trim_matches(['\'', '"']).replace('\\', "/").to_ascii_lowercase();
             let has_home_child = (low.starts_with("$home/")
                 || low.starts_with("${home}/")
                 || low.starts_with("$userprofile/")
                 || low.starts_with("${userprofile}/"))
                 && !low.contains("..");
-            // `/$X` is the root itself when `X` is empty.
-            let root_child = low.starts_with("/$") && !low[1..].contains('/');
+            let tail = super::normalized_tail(&low, false);
+            let first = tail.split('/').next().unwrap_or("");
+            // `/$X`, `/./$X`, `//$X`, `/tmp/../$X` can collapse to `/` when `X` is empty.
+            let root_child = low.starts_with('/') && first.contains('$');
             root_child || (low.starts_with('$') && !has_home_child)
         })
 }
 
+fn ps_remove_has_unknown_var_target(args: &[String]) -> bool {
+    let has_rec = args.iter().any(|a| win::is_ps_recurse_flag(a));
+    if !has_rec || args.iter().any(|a| a.eq_ignore_ascii_case("-whatif")) {
+        return false;
+    }
+    win::ps_target_operands(args).iter().any(|op| {
+        let low = op.trim_matches(['\'', '"']).replace('\\', "/").to_ascii_lowercase();
+        if low.is_empty() {
+            return false;
+        }
+        let has_home_child = (low.starts_with("$home/")
+            || low.starts_with("${home}/")
+            || low.starts_with("$env:userprofile/")
+            || low.starts_with("$userprofile/"))
+            && !low.contains("..");
+        (low.contains('$') || (low.starts_with('%') && low[1..].contains('%'))) && !has_home_child
+    })
+}
+
+pub(super) fn is_glob_program(program: &str, ps: bool) -> bool {
+    if program.contains(['*', '?']) {
+        return true;
+    }
+    program.contains('[')
+        && !matches!(program, "[" | "[[")
+        && !program.contains("]::")
+        && !(ps && program.starts_with('[') && program.contains(']'))
+}
+
+fn xargs_runs_recursive_rm(args: &[String]) -> bool {
+    let tail = super::protected_branches::wrapper_args("xargs", args)
+        .unwrap_or_else(|_| super::protected_branches::fallback_wrapper_tail("xargs", args));
+    let Some((prog, rest)) = tail.split_first() else {
+        return false;
+    };
+    if normalize_exe(prog) != "rm" {
+        return false;
+    }
+    for arg in rest {
+        if arg == "--" {
+            break;
+        }
+        let low = arg.to_ascii_lowercase();
+        if (low.starts_with("--r") && "--recursive".starts_with(&low))
+            || (low.starts_with('-') && !low.starts_with("--") && low[1..].contains('r'))
+            || win::is_ps_recurse_flag(&low)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl Policy {
-    pub(super) fn inspect(&mut self, exe: &str, args: &[String], ps: bool) -> Option<Finding> {
+    pub(super) fn inspect(
+        &mut self,
+        program: &str,
+        exe: &str,
+        args: &[String],
+        ps: bool,
+    ) -> Option<Finding> {
         let has = |word: &str| args.iter().any(|a| a == word);
         self.network |= matches!(
             exe,
@@ -255,16 +316,15 @@ impl Policy {
             return Some(Finding::Startup);
         }
         if matches!(exe, "pwsh" | "powershell") && win::ps_invocation(args).is_err()
-            || matches!(exe, "remove-item" | "ri") && args.iter().any(|a| a.starts_with('@'))
+            || matches!(exe, "remove-item" | "ri")
+                && (args.iter().any(|a| a.starts_with('@'))
+                    || ps_remove_has_unknown_var_target(args))
+            || is_glob_program(program, ps)
             || (exe.contains('$')
                 && !exe.contains('=')
                 && (!ps || !args.first().is_some_and(|a| is_ps_binary_op(a))))
             || (exe == "rm" && rm_has_unknown_var_target(args))
-            || (exe == "xargs"
-                && has("rm")
-                && args
-                    .last()
-                    .is_some_and(|v| v.starts_with('-') && v.contains('r')))
+            || (exe == "xargs" && xargs_runs_recursive_rm(args))
         {
             return Some(Finding::Windows);
         }
@@ -444,17 +504,114 @@ struct ObjectPipe {
     shadow: bool,
     daemon: bool,
     decoder: bool,
+    opaque: bool,
+}
+
+fn is_pipe_decoder(exe: &str) -> bool {
+    matches!(
+        exe,
+        "base64"
+            | "base32"
+            | "openssl"
+            | "xxd"
+            | "od"
+            | "rev"
+            | "tr"
+            | "gunzip"
+            | "gzip"
+            | "zcat"
+            | "gzcat"
+            | "bzcat"
+            | "xzcat"
+            | "bzip2"
+            | "xz"
+            | "lz4"
+            | "zstd"
+            | "uudecode"
+            | "iconv"
+    )
+}
+
+fn xargs_replace_str(args: &[String]) -> Option<&str> {
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        if arg == "--" || !arg.starts_with('-') {
+            break;
+        }
+        if arg == "-I" {
+            return args.get(i + 1).map(String::as_str);
+        }
+        if let Some(val) = arg
+            .strip_prefix("-I")
+            .or_else(|| arg.strip_prefix("--replace="))
+            .filter(|v| !v.is_empty())
+        {
+            return Some(val);
+        }
+        if matches!(arg.as_str(), "-i" | "--replace") {
+            return Some("{}");
+        }
+        if matches!(
+            arg.as_str(),
+            "-n" | "-P" | "-d" | "-L" | "-E" | "-s" | "--max-args" | "--max-procs" | "--delimiter"
+        ) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn expand_xargs_command(xargs_args: &[String], body: &str) -> Option<String> {
+    let tail = super::protected_branches::wrapper_args("xargs", xargs_args)
+        .unwrap_or_else(|_| super::protected_branches::fallback_wrapper_tail("xargs", xargs_args));
+    let (prog, rest) = tail.split_first()?;
+    if fetch_exec::is_shell_sink(&normalize_exe(prog)) {
+        return Some(body.to_owned());
+    }
+    let val = body.trim();
+    if val.is_empty() {
+        return None;
+    }
+    if let Some(repl) = xargs_replace_str(xargs_args) {
+        let replaced: Vec<String> = tail.iter().map(|w| w.replace(repl, val)).collect();
+        Some(replaced.join(" "))
+    } else {
+        let mut out = Vec::with_capacity(rest.len() + 2);
+        out.push(prog.clone());
+        out.extend(rest.iter().cloned());
+        out.push(val.to_owned());
+        Some(out.join(" "))
+    }
 }
 
 // Only re-inspect literal producer arguments when a command consumes stdin.
 // Do not decode unknown pipelines or execute input to resolve them.
-pub(super) fn stdin_commands(text: &str) -> (Vec<String>, Option<Finding>) {
+pub(super) fn stdin_commands(text: &str, ps: bool) -> (Vec<String>, Option<Finding>) {
     let mut bodies: Vec<Rc<str>> = Vec::new();
-    let finding = scan_pipelines(text, &mut bodies);
+    let finding = scan_pipelines(text, ps, &mut bodies);
+    if finding.is_some_and(Finding::is_deny) {
+        return (bodies.iter().map(|b| b.to_string()).collect(), finding);
+    }
+    if ps || text.contains(['`', '^']) {
+        let win = super::command_context::windows_variant(text);
+        if win != text {
+            let mut win_bodies = Vec::new();
+            if let Some(win_finding) = scan_pipelines(&win, true, &mut win_bodies) {
+                if win_finding.is_deny() {
+                    return (
+                        bodies.iter().map(|b| b.to_string()).collect(),
+                        Some(win_finding),
+                    );
+                }
+            }
+        }
+    }
     (bodies.iter().map(|b| b.to_string()).collect(), finding)
 }
 
-fn scan_pipelines(text: &str, bodies: &mut Vec<Rc<str>>) -> Option<Finding> {
+fn scan_pipelines(text: &str, ps: bool, bodies: &mut Vec<Rc<str>>) -> Option<Finding> {
     let mut review = None;
     if !text.contains('|') && !text.contains("<(") {
         return None;
@@ -495,7 +652,7 @@ fn scan_pipelines(text: &str, bodies: &mut Vec<Rc<str>>) -> Option<Finding> {
             }
             continue;
         }
-        let Ok(commands) = shell::split_lenient(stage, false) else {
+        let Ok(commands) = shell::split_lenient(stage, ps) else {
             continue;
         };
         for words in commands {
@@ -524,7 +681,7 @@ fn scan_pipelines(text: &str, bodies: &mut Vec<Rc<str>>) -> Option<Finding> {
                 if matches!(exe.as_str(), "pwsh" | "powershell")
                     || fetch_exec::executes_stdin(&exe, args, 0)
                 {
-                    if objects.decoder {
+                    if objects.decoder || (objects.opaque && data.is_none()) {
                         review = Some(Finding::Escape);
                     } else if let Some(body) = data.take() {
                         run(body);
@@ -532,17 +689,13 @@ fn scan_pipelines(text: &str, bodies: &mut Vec<Rc<str>>) -> Option<Finding> {
                     data = None;
                 }
             }
-            // `xargs sh -c '{}'` turns its input into shell code.
-            let xargs_shell = words
-                .iter()
-                .position(|w| normalize_exe(w) == "xargs")
-                .is_some_and(|at| {
-                    words[at + 1..]
-                        .iter()
-                        .any(|w| fetch_exec::is_shell_sink(&normalize_exe(w)))
-                });
-            if let Some(body) = data.take_if(|_| xargs_shell) {
-                run(body);
+            // `xargs` turns piped literal input into command arguments or shell code.
+            if let Some(at) = words.iter().position(|w| normalize_exe(w) == "xargs") {
+                if let Some(body) = data.take() {
+                    if let Some(cmd) = expand_xargs_command(&words[at + 1..], &body) {
+                        run(cmd.into());
+                    }
+                }
             }
             if let Some(produced) = literal_output(&exe, args) {
                 let produced: Rc<str> = produced.into();
@@ -551,6 +704,16 @@ fn scan_pipelines(text: &str, bodies: &mut Vec<Rc<str>>) -> Option<Finding> {
                 } else {
                     data = Some(produced);
                 }
+            } else if process_sink.is_some() {
+                review = Some(Finding::Escape);
+            } else if is_pipe_decoder(&exe) {
+                objects.decoder = true;
+                data = None;
+            } else if !matches!(exe.as_str(), "tee" | "cat")
+                || (exe == "cat" && args.iter().any(|a| !a.starts_with('-')))
+            {
+                objects.opaque = true;
+                data = None;
             }
             objects.recursive |= matches!(exe.as_str(), "get-childitem" | "gci" | "ls" | "dir")
                 && args.iter().any(|a| win::is_ps_recurse_flag(a));
@@ -560,10 +723,11 @@ fn scan_pipelines(text: &str, bodies: &mut Vec<Rc<str>>) -> Option<Finding> {
                     .any(|a| a.eq_ignore_ascii_case("win32_shadowcopy"));
             objects.daemon |=
                 exe == "get-process" && args.iter().any(|a| process_name(&a.to_ascii_lowercase()));
-            objects.decoder |= matches!(exe.as_str(), "base64" | "openssl");
             if objects.daemon && exe == "stop-process" {
                 return Some(Finding::SelfRepo);
             }
+            let sink_whatif = win::whatif_preview_is_real(text)
+                && args.iter().any(|a| a.eq_ignore_ascii_case("-whatif"));
             if ((objects.recursive
                 && matches!(
                     exe.as_str(),
@@ -571,7 +735,7 @@ fn scan_pipelines(text: &str, bodies: &mut Vec<Rc<str>>) -> Option<Finding> {
                 )
                 && args.iter().any(|a| win::is_ps_force_flag(a)))
                 || (objects.shadow && exe == "remove-ciminstance"))
-                && !win::whatif_preview_is_real(text)
+                && !sink_whatif
             {
                 return Some(Finding::Hardline(
                     hardline::HardlineKind::WindowsDestructive,

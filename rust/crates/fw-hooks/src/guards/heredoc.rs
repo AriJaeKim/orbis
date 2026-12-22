@@ -209,16 +209,20 @@ pub(super) fn find_heredoc_close(
     delimiter: &str,
     strip_tabs: bool,
     joins_continuations: bool,
-) -> Option<usize> {
+    mut budget: Option<&mut ScanBudget>,
+) -> Result<Option<usize>, Failure> {
     let mut cursor = body_start;
     let mut line = String::new();
     loop {
         let newline = command[cursor..].find('\n').map(|o| cursor + o);
         let after = newline.map_or(command.len(), |n| n + 1);
+        if let Some(b) = budget.as_deref_mut() {
+            b.spend((after - cursor).max(1))?;
+        }
         let raw = &command[cursor..after];
         let trimmed = raw.strip_suffix('\n').unwrap_or(raw);
         if trimmed.trim_start_matches('\t').strip_suffix('\r') == Some(delimiter) {
-            return None;
+            return Ok(None);
         }
         line.push_str(trimmed);
         cursor = after;
@@ -232,9 +236,11 @@ pub(super) fn find_heredoc_close(
             line.as_str()
         };
         if candidate == delimiter {
-            return Some(after);
+            return Ok(Some(after));
         }
-        newline?;
+        if newline.is_none() {
+            return Ok(None);
+        }
         line.clear();
     }
 }
@@ -245,7 +251,11 @@ pub(super) fn quoted_heredoc_body_spans(
     command: &str,
     mut newline: usize,
     pending: &[HeredocOp],
-) -> Vec<Range<usize>> {
+    budget: &mut ScanBudget,
+) -> Result<Vec<Range<usize>>, Failure> {
+    if !pending.iter().any(|op| op.quoted) {
+        return Ok(Vec::new());
+    }
     let mut spans = Vec::new();
     for op in pending {
         let body_start = (newline + 1).min(command.len());
@@ -255,7 +265,8 @@ pub(super) fn quoted_heredoc_body_spans(
             &op.delimiter,
             op.strip_tabs,
             !op.quoted,
-        );
+            Some(budget),
+        )?;
         let body_end = close.unwrap_or(command.len());
         if op.quoted {
             spans.push(body_start..body_end);
@@ -265,7 +276,7 @@ pub(super) fn quoted_heredoc_body_spans(
         }
         newline = body_end.saturating_sub(1);
     }
-    spans
+    Ok(spans)
 }
 
 fn mask_simple_quotes(segment: &str) -> String {
@@ -441,12 +452,91 @@ fn heredoc_feeds_only_inert_owner(
     for (k, (idx, op)) in after.iter().enumerate() {
         let next_end = after.get(k + 1).map_or(end, |(ni, _)| *ni);
         let stage = mask_simple_quotes(&command[idx + op.len()..next_end]);
+        if has_trailing_commands && stage.contains('>') {
+            return false;
+        }
         let inert_tee = !has_trailing_commands && stage.split_whitespace().next() == Some("tee");
         if !inert_tee && !is_inert_pipe_filter(&stage) {
             return false;
         }
     }
     true
+}
+
+/// Mask a quoted-delimiter heredoc body inside an inert message argument such as
+/// `git commit -m "$(cat <<'EOF'\n...\nEOF\n)"` so prose/apostrophes do not false-prompt.
+fn mask_inert_commit_heredocs(command: &str) -> Result<String, Failure> {
+    if !command.contains("\"$(") || !command.contains("<<") {
+        return Ok(command.to_owned());
+    }
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = command[cursor..].find("\"$(") {
+        let subst_start = cursor + rel;
+        let prefix = command[..subst_start]
+            .rsplit([';', '|', '&', '\n'])
+            .next()
+            .unwrap_or("");
+        let tokens: Vec<&str> = prefix.split_whitespace().collect();
+        let inert_msg = (matches!(tokens.first().copied(), Some("git" | "/usr/bin/git"))
+            && tokens.contains(&"commit")
+            && matches!(tokens.last().copied(), Some("-m" | "--message")))
+            || (matches!(tokens.first().copied(), Some("gh"))
+                && matches!(tokens.get(1).copied(), Some("pr" | "issue"))
+                && matches!(tokens.last().copied(), Some("--body" | "-b")));
+        cursor = subst_start + 3;
+        if !inert_msg {
+            continue;
+        }
+        let line_end = match command[cursor..].find('\n') {
+            Some(o) => cursor + o,
+            None => break,
+        };
+        let header = &command[cursor..line_end];
+        let Some(op_rel) = header.find("<<") else {
+            continue;
+        };
+        let Some(op) = parse_heredoc_operator(command, cursor + op_rel) else {
+            continue;
+        };
+        if !op.quoted || op.end > line_end {
+            continue;
+        }
+        let before_op = header[..op_rel].trim();
+        let after_op = command[op.end..line_end].trim();
+        if !matches!(before_op, "cat" | "/bin/cat" | "/usr/bin/cat") || !after_op.is_empty() {
+            continue;
+        }
+        let body_start = line_end + 1;
+        let Some(close_end) =
+            find_heredoc_close(command, body_start, &op.delimiter, op.strip_tabs, false, None)?
+        else {
+            continue;
+        };
+        let rest_after = command[close_end..].trim_start();
+        if !rest_after.starts_with(")\"") {
+            continue;
+        }
+        let body_and_term = &command[body_start..close_end];
+        let term_start = body_and_term
+            .strip_suffix('\n')
+            .unwrap_or(body_and_term)
+            .rfind('\n')
+            .map_or(body_start, |r| body_start + r + 1);
+        ranges.push(body_start..term_start);
+        cursor = close_end;
+    }
+    if ranges.is_empty() {
+        return Ok(command.to_owned());
+    }
+    let mut out = String::with_capacity(command.len());
+    let mut prev = 0;
+    for r in ranges {
+        out.push_str(&command[prev..r.start]);
+        prev = r.end;
+    }
+    out.push_str(&command[prev..]);
+    Ok(out)
 }
 
 /// Remove provably inert quoted-delimiter data heredoc bodies (keeping each terminator line so
@@ -457,11 +547,16 @@ pub(super) fn mask_inert_heredoc_bodies(command: &str) -> Result<String, Failure
     }
     static SHADOW: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     if SHADOW
-        .get_or_init(|| regex::Regex::new(r"\b(?:function\s+cat\b|cat\s*\(\s*\))").unwrap())
+        .get_or_init(|| {
+            regex::Regex::new(r#"\b(?:function\s+cat\b|cat\s*\(\s*\)|alias\s+(?:--\s+)?['"]?cat\b)"#)
+                .unwrap()
+        })
         .is_match(command)
     {
         return Ok(command.to_owned());
     }
+    let command_owned = mask_inert_commit_heredocs(command)?;
+    let command = command_owned.as_str();
     let last_opener = command.rfind("<<").unwrap_or(0);
     let mut ranges: Vec<Range<usize>> = Vec::new();
     let mut command_start = 0;
@@ -494,7 +589,9 @@ pub(super) fn mask_inert_heredoc_bodies(command: &str) -> Result<String, Failure
                 &op.delimiter,
                 op.strip_tabs,
                 !op.quoted,
-            ) else {
+                None,
+            )?
+            else {
                 return Ok(command.to_owned());
             };
             // Keep the terminator line so later heredoc openers stay aligned.
@@ -571,7 +668,14 @@ pub(super) fn skip_nested(
     budget.spend(rest.len())?;
     let mut cursor = i + 1;
     for op in pending.drain(..) {
-        match find_heredoc_close(command, cursor, &op.delimiter, op.strip_tabs, !op.quoted) {
+        match find_heredoc_close(
+            command,
+            cursor,
+            &op.delimiter,
+            op.strip_tabs,
+            !op.quoted,
+            Some(budget),
+        )? {
             Some(end) => cursor = end,
             None => return Ok(None),
         }
@@ -616,8 +720,14 @@ fn collect_hidden(
         outside.push_str(&command[start..cursor]);
         let mut bodies = Vec::new();
         for op in &unit.specs {
-            let close =
-                find_heredoc_close(command, cursor, &op.delimiter, op.strip_tabs, !op.quoted);
+            let close = find_heredoc_close(
+                command,
+                cursor,
+                &op.delimiter,
+                op.strip_tabs,
+                !op.quoted,
+                Some(budget),
+            )?;
             let end = close.unwrap_or(command.len());
             bodies.push((cursor..end, op.quoted));
             cursor = end;

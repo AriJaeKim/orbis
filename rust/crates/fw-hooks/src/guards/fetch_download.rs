@@ -149,12 +149,30 @@ pub(super) fn executed_files<'a>(exe: &str, args: &[&'a str]) -> Vec<&'a str> {
     if matches!(exe, "deno" | "bun") {
         it.next_if_eq(&"run");
     }
+    let mut stdin_file: Option<&'a str> = None;
     while let Some(word) = it.next() {
         if word == ">" {
             it.next();
             continue;
         }
-        if word == "<" || (word.starts_with('-') && word.len() > 1) {
+        if matches!(word, "<" | "0<") {
+            if let Some(target) = it.next() {
+                stdin_file = Some(target);
+            }
+            continue;
+        }
+        if let Some(target) = word
+            .strip_prefix("0<")
+            .or_else(|| word.strip_prefix('<'))
+            .filter(|s| !s.is_empty() && !s.starts_with('<'))
+        {
+            stdin_file = Some(target);
+            continue;
+        }
+        if matches!(word, "-" | "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0") {
+            continue;
+        }
+        if word.starts_with('-') && word.len() > 1 {
             match fetch_exec::interpreter_flag(exe, word) {
                 fetch_exec::InterpreterFlag::OwnCode => return Vec::new(),
                 fetch_exec::InterpreterFlag::TakesNext => {
@@ -166,7 +184,7 @@ pub(super) fn executed_files<'a>(exe: &str, args: &[&'a str]) -> Vec<&'a str> {
         }
         return vec![word.trim_start_matches('<')];
     }
-    Vec::new()
+    stdin_file.into_iter().collect()
 }
 
 fn shell_files<'a>(args: &[&'a str]) -> Vec<&'a str> {
