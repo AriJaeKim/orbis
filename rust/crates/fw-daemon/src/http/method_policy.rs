@@ -212,6 +212,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         }
         Resource::Messages => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::MessageAck(_) => method == "POST",
+        Resource::Deliveries(route) => route.accepts(method),
         Resource::PrWatchSettings => method == "PUT",
         Resource::XWatch => matches!(method, "GET" | "HEAD" | "PATCH"),
         Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_) => {

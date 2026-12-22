@@ -4,7 +4,9 @@
 //! MIT. See NOTICE.
 #![forbid(unsafe_code)]
 
+use crate::delivery_ledger;
 use chrono::{DateTime, Utc};
+use fw_contract::delivery::DeliveryHoldReason;
 use fw_core::storage::VerifiedDir;
 use fw_meters::ChildGuard;
 use serde::{Deserialize, Serialize};
@@ -33,7 +35,6 @@ const MAX_SOURCES: usize = 8;
 const MAX_SUBSCRIBERS: usize = 32;
 const BOT_LOOP_WINDOW_SECS: i64 = 120;
 const MAX_BOT_EXCHANGES_IN_WINDOW: usize = 4;
-const AUTH_BILLING_HOLD_COOLDOWN_SECS: u64 = 15 * 60;
 const MILLIS_PER_SEC: i64 = 1000;
 const HTTP_UNAUTHORIZED: u16 = 401;
 const HTTP_PAYMENT_REQUIRED: u16 = 402;
@@ -341,8 +342,6 @@ enum Wake {
 #[serde(rename_all = "snake_case")]
 enum WakeHoldReason {
     BotLoop,
-    Authentication,
-    Billing,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -419,11 +418,13 @@ impl BotLoopGuard {
         }
     }
 
+    pub(crate) fn hold_until(&self, sender: &str, target: &str, now_ms: i64) -> Option<i64> {
+        let pair = self.pairs.get(&Self::pair_key(sender, target))?;
+        pair.hold_until_ms.filter(|&until_ms| now_ms < until_ms)
+    }
+
     pub(crate) fn is_held(&self, sender: &str, target: &str, now_ms: i64) -> bool {
-        self.pairs
-            .get(&Self::pair_key(sender, target))
-            .and_then(|pair| pair.hold_until_ms)
-            .is_some_and(|until_ms| now_ms < until_ms)
+        self.hold_until(sender, target, now_ms).is_some()
     }
 
     pub(crate) fn admit(&mut self, sender: &str, target: &str, now_ms: i64) -> bool {
@@ -499,24 +500,18 @@ pub(crate) enum WakeDeliveryFeedback {
     },
 }
 
-fn auth_billing_failure(status: Option<u16>, code: Option<&str>) -> Option<WakeHoldReason> {
+fn auth_billing_failure(status: Option<u16>, code: Option<&str>) -> Option<DeliveryHoldReason> {
     match (status, code) {
         (Some(HTTP_SERVER_ERROR_START..=HTTP_SERVER_ERROR_END), _) => None,
         (Some(HTTP_PAYMENT_REQUIRED), _)
         | (_, Some("insufficient_quota" | "credit_balance_too_low")) => {
-            Some(WakeHoldReason::Billing)
+            Some(DeliveryHoldReason::Billing)
         }
         (Some(HTTP_UNAUTHORIZED | HTTP_FORBIDDEN), _) | (_, Some("invalid_api_key")) => {
-            Some(WakeHoldReason::Authentication)
+            Some(DeliveryHoldReason::Authentication)
         }
         _ => None,
     }
-}
-
-#[derive(Clone, Copy)]
-struct DeliveryHold {
-    reason: WakeHoldReason,
-    until: Instant,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -881,9 +876,10 @@ fn read_channel(path: &Path) -> io::Result<String> {
 pub(crate) struct WakeRouter {
     config: WakeConfig,
     dir: VerifiedDir,
+    /// Holds the delivery ledger, which keeps authentication and billing holds.
+    state_dir: PathBuf,
     state: Mutex<State>,
     issues: Mutex<Vec<String>>,
-    delivery_holds: Mutex<BTreeMap<String, DeliveryHold>>,
     running: AtomicBool,
 }
 
@@ -900,7 +896,8 @@ impl WakeRouter {
         if !config.enabled {
             return Ok(None);
         }
-        let dir = VerifiedDir::strict(&std::path::absolute(dir)?)?;
+        let state_dir = std::path::absolute(dir)?;
+        let dir = VerifiedDir::strict(&state_dir)?;
         let state = match dir.bounded_read(STATE_FILE, MAX_STATE_BYTES) {
             Ok(data) => serde_json::from_slice::<State>(&data)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => State::default(),
@@ -920,9 +917,9 @@ impl WakeRouter {
         Ok(Some(Arc::new(Self {
             config,
             dir,
+            state_dir,
             state: Mutex::new(state),
             issues: Mutex::new(Vec::new()),
-            delivery_holds: Mutex::new(BTreeMap::new()),
             running: AtomicBool::new(false),
         })))
     }
@@ -999,7 +996,7 @@ impl WakeRouter {
     pub(crate) fn delivery_feedback(
         &self,
         feedback: WakeDeliveryFeedback,
-        now: Instant,
+        now_ms: i64,
     ) -> Result<(), &'static str> {
         let (target, provider, reason, clear) = match feedback {
             WakeDeliveryFeedback::Failed {
@@ -1024,29 +1021,18 @@ impl WakeRouter {
         {
             return Err("unknown_wake_delivery_scope");
         }
-        let mut holds = self
-            .delivery_holds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        holds.retain(|_, hold| hold.until > now);
-        if clear {
-            holds.remove(&target);
-        } else if let Some(reason) = reason {
-            // Duplicate reports from deliveries already in flight do not
-            // extend an active cooldown.
-            holds.entry(target).or_insert(DeliveryHold {
-                reason,
-                until: now + Duration::from_secs(AUTH_BILLING_HOLD_COOLDOWN_SECS),
-            });
+        if !clear && reason.is_none() {
+            return Ok(());
         }
-        Ok(())
+        delivery_ledger::report(&self.state_dir, &target, &provider, reason, now_ms)
+            .map_err(|_| "delivery_ledger_unavailable")
     }
 
     pub(crate) fn status(&self) -> Value {
-        self.status_at(Instant::now(), Utc::now().timestamp_millis())
+        self.status_at(Utc::now().timestamp_millis())
     }
 
-    fn status_at(&self, now: Instant, now_ms: i64) -> Value {
+    fn status_at(&self, now_ms: i64) -> Value {
         let running = self.running.load(Ordering::Acquire);
         let state = self
             .state
@@ -1056,22 +1042,27 @@ impl WakeRouter {
             .issues
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut holds = self
-            .delivery_holds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        holds.retain(|_, hold| hold.until > now);
-        let delivery_holds: Vec<_> = holds
+        // Null means the holds could not be read, not that there are none.
+        let holds = delivery_ledger::active_holds(&self.state_dir, now_ms).ok();
+        let issues: Vec<&str> = issues
             .iter()
-            .map(|(target, hold)| {
-                serde_json::json!({
-                    "target": target,
-                    "provider": self.config.subscribers[target].provider,
-                    "reason": hold.reason,
-                    "remaining_ms": hold.until.saturating_duration_since(now).as_millis(),
-                })
-            })
+            .map(String::as_str)
+            .chain(holds.is_none().then_some("delivery_ledger_unavailable"))
             .collect();
+        let holds = holds.map(|holds| {
+            let scoped = holds.into_iter().filter_map(|hold| {
+                let provider = self.config.subscribers.get(&hold.target)?.provider.as_deref()?;
+                (delivery_ledger::provider_name(provider) == hold.provider)
+                    .then_some((hold.target, (provider, hold.reason, hold.until_ms - now_ms)))
+            });
+            scoped.collect::<BTreeMap<_, _>>()
+        });
+        let delivery_holds = holds.as_ref().map(|holds| {
+            let rows = holds.iter().map(|(target, (provider, reason, remaining_ms))| {
+                serde_json::json!({"target": target, "provider": provider, "reason": reason, "remaining_ms": remaining_ms})
+            });
+            rows.collect::<Vec<_>>()
+        });
         let events: Vec<_> = state
             .events
             .iter()
@@ -1080,7 +1071,7 @@ impl WakeRouter {
                 if !event.human_originated {
                     event
                         .recipients
-                        .retain(|target| !holds.contains_key(target));
+                        .retain(|target| !holds.as_ref().is_some_and(|h| h.contains_key(target)));
                 }
                 (!event.recipients.is_empty()).then_some(event)
             })
@@ -1091,7 +1082,7 @@ impl WakeRouter {
             "latest_sequence": state.sequence,
             "discarded_through": state.events.front().map_or(state.sequence, |event| event.sequence - 1),
             "events": events,
-            "issues": *issues,
+            "issues": issues,
             "bot_loop_holds": state.bot_loops.active_holds(now_ms),
             "delivery_holds": delivery_holds,
         })
@@ -1212,8 +1203,8 @@ mod tests {
     fn wake_router_holds_automated_retries_by_target_and_provider() {
         let dir = crate::storage::tests::temp_root("fw-wake-delivery-hold");
         let router = guarded_router(&dir);
-        let now = Instant::now();
-        let cooldown = Duration::from_secs(AUTH_BILLING_HOLD_COOLDOWN_SECS);
+        let now = 1_800_000_000_000_i64;
+        let cooldown = 900_000;
         let report =
             |provider: &str, http_status, code: Option<&str>| WakeDeliveryFeedback::Failed {
                 target: "alpha".into(),
@@ -1239,14 +1230,14 @@ mod tests {
                 .delivery_feedback(report("codex", status, code), now)
                 .unwrap();
             assert_eq!(
-                router.status_at(now, 0)["events"].as_array().unwrap().len(),
+                router.status_at(now)["events"].as_array().unwrap().len(),
                 2
             );
         }
         router
             .delivery_feedback(report("codex", Some(HTTP_UNAUTHORIZED), None), now)
             .unwrap();
-        let held = router.status_at(now, 0);
+        let held = router.status_at(now);
         assert_eq!(held["delivery_holds"][0]["reason"], "authentication");
         assert_eq!(held["delivery_holds"][0]["target"], "alpha");
         assert_eq!(held["events"].as_array().unwrap().len(), 1);
@@ -1258,7 +1249,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            router.status_at(now + cooldown, 0)["events"]
+            router.status_at(now + cooldown)["events"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -1271,7 +1262,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            router.status_at(now + cooldown, 0)["delivery_holds"][0]["reason"],
+            router.status_at(now + cooldown)["delivery_holds"][0]["reason"],
             "billing"
         );
         router
@@ -1284,20 +1275,20 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            router.status_at(now + cooldown, 0)["delivery_holds"],
+            router.status_at(now + cooldown)["delivery_holds"],
             json!([])
         );
         assert_eq!(
             auth_billing_failure(Some(HTTP_FORBIDDEN), None),
-            Some(WakeHoldReason::Authentication)
+            Some(DeliveryHoldReason::Authentication)
         );
         assert_eq!(
             auth_billing_failure(Some(HTTP_PAYMENT_REQUIRED), None),
-            Some(WakeHoldReason::Billing)
+            Some(DeliveryHoldReason::Billing)
         );
         assert_eq!(
             auth_billing_failure(None, Some("invalid_api_key")),
-            Some(WakeHoldReason::Authentication)
+            Some(DeliveryHoldReason::Authentication)
         );
         drop(router);
         std::fs::remove_dir_all(dir).unwrap();

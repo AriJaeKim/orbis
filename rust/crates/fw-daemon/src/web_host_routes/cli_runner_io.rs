@@ -4,7 +4,7 @@ use super::*;
 use fw_core::repetition_guard::RepetitionGuard;
 
 mod exit;
-pub(super) use exit::{agy_exit_error, agy_result_error, known_agy_status};
+pub(super) use exit::{agy_exit_error, agy_result_error, known_agy_status, report_account};
 pub(crate) use exit::{CliExit, cli_exit_failure, stderr_indicates_auth_prompt};
 
 /// Use the operator-selected workspace or Documents for scheduled Claude runs.

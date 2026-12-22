@@ -23,7 +23,7 @@ pub(super) fn preflight_head<'a>(
     };
     // A paired browser token is confined to its allowlist before any other auth rule.
     pairing_routes::check_paired_route(token, res, head.method)?;
-    let mailbox = matches!(res, Resource::Messages | Resource::MessageAck(_));
+    let mailbox = matches!(res, Resource::Messages | Resource::MessageAck(_) | Resource::Deliveries(_));
     if mailbox && (auth::peer_id(head).is_some()
         || matches!(token.map(|t| &t.browser), Some(auth::Browser::Peer(..))))
     {
@@ -378,7 +378,7 @@ mod tests {
         let mut peer = BearerToken::new(TOK).unwrap();
         peer.browser = auth::Browser::Peer([0; 32], None);
         let local = BearerToken::new(TOK).unwrap();
-        for route in ["GET /v1/messages", "POST /v1/messages", "POST /v1/messages/msg-1/ack"] {
+        for route in ["GET /v1/messages", "POST /v1/messages", "POST /v1/messages/msg-1/ack", "GET /v1/messages/deliveries", "PUT /v1/messages/loop-guard"] {
             for (token, header, status) in [
                 (&peer, "Peer synthetic", 403),
                 (&peer, "Bearer invalid", 403),

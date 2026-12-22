@@ -4,7 +4,7 @@
 
 use fw_contract::{
     AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
-    hook_health::*, mailbox::*, operations::*, pairing::*, payload::*, project_memory::*, settings::*, turn_events::*, turn_settlement::*,
+    delivery::*, hook_health::*, mailbox::*, operations::*, pairing::*, payload::*, project_memory::*, settings::*, turn_events::*, turn_settlement::*,
     token_efficiency::*, work::*,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
@@ -178,6 +178,25 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<AckMessageRequest>(schemas),
             content::<AckMessageResponse>(schemas),
         ),
+        ("GET", DELIVERIES) => read(content::<DeliveriesResponse>(schemas)),
+        ("POST", DELIVERY_REPLAY) => write(
+            content::<DeliveryReplayRequest>(schemas),
+            content::<DeliveryActionResponse>(schemas),
+        ),
+        ("POST", DELIVERY_DISCARD) => write(
+            content::<DeliveryDiscardRequest>(schemas),
+            content::<DeliveryActionResponse>(schemas),
+        ),
+        ("GET", DEAD_TARGETS) => read(content::<DeadTargetsResponse>(schemas)),
+        ("POST", DEAD_TARGETS_CLEAR) => write(
+            content::<DeadTargetsClearRequest>(schemas),
+            content::<DeadTargetsClearResponse>(schemas),
+        ),
+        ("GET", LOOP_GUARD) => read(content::<LoopGuardResponse>(schemas)),
+        ("PUT", LOOP_GUARD) => write(
+            content::<LoopGuardSettings>(schemas),
+            content::<LoopGuardResponse>(schemas),
+        ),
         _ => (None, None),
     }
 }
@@ -302,7 +321,8 @@ fn main() {
             _ => {}
         }
         if let Some(request) = request {
-            let required = !matches!(route.path, "/v1/schedules/{id}/run" | "/v1/hooks/repair" | MESSAGE_ACK);
+            let required = !matches!(route.path, "/v1/schedules/{id}/run" | "/v1/hooks/repair"
+                | MESSAGE_ACK | DELIVERY_REPLAY | DELIVERY_DISCARD | DEAD_TARGETS_CLEAR);
             operation.insert(
                 "requestBody",
                 json!({"required": required, "content": request}),
@@ -340,6 +360,12 @@ fn main() {
                     ("since", "integer"),
                     ("limit", "integer"),
                     ("include_refused", "boolean"),
+                ],
+                DELIVERIES => &[
+                    ("state", "string"),
+                    ("target", "string"),
+                    ("limit", "integer"),
+                    ("before", "integer"),
                 ],
                 TURN_SETTLEMENT => &[("thread_id", "string"), ("prompt_id", "string")],
                 "/v1/threads/{id}" => &[

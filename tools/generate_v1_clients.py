@@ -125,7 +125,8 @@ def contract_types(spec, routes):
         elif name in DELEGATION_TYPES:
             delegation += definition
             module = "v1-delegation"
-        elif name.startswith(("Message", "AckMessage", "PollMessages", "SendMessage", "RefusedMessage")):
+        elif name.startswith(("Message", "AckMessage", "PollMessages", "SendMessage", "RefusedMessage",
+                              "Deliver", "DeadTarget", "LoopGuard")):
             mailbox += definition
             module = "v1-mailbox"
         elif name.startswith("ThreadLifecycle"):
@@ -180,7 +181,7 @@ def contract_types(spec, routes):
 
 
 QUERY_PATHS = {
-    "/v1/messages",
+    "/v1/messages", "/v1/messages/deliveries",
     "/v1/threads", "/v1/threads/{id}", "/v1/integrations/t3/threads",
     "/v1/integrations/t3/threads/{id}", "/v1/integrations/t3/outputs",
 }

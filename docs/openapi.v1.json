@@ -1079,6 +1079,95 @@
         ],
         "type": "object"
       },
+      "DeadTarget": {
+        "description": "A target whose thread or project was positively read as archived or deleted.",
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/DeliveryCode"
+          },
+          "first_seen_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "last_checked_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "code",
+          "first_seen_ms",
+          "last_checked_ms"
+        ],
+        "type": "object"
+      },
+      "DeadTargetsClearRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /v1/messages/dead-targets/clear`.",
+        "properties": {
+          "target": {
+            "default": null,
+            "description": "Clear one target. Omit to clear every dead target.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "DeadTargetsClearResponse": {
+        "description": "Response body for `POST /v1/messages/dead-targets/clear`.",
+        "properties": {
+          "cleared": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "cleared"
+        ],
+        "type": "object"
+      },
+      "DeadTargetsResponse": {
+        "description": "Response body for `GET /v1/messages/dead-targets`.",
+        "properties": {
+          "ledger": {
+            "$ref": "#/components/schemas/DeliveryLedgerStatus"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "targets": {
+            "description": "Null when the ledger could not be read.",
+            "items": {
+              "$ref": "#/components/schemas/DeadTarget"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "schema_version",
+          "ledger"
+        ],
+        "type": "object"
+      },
       "DecisionInput": {
         "additionalProperties": false,
         "description": "An operator's decision submission (`POST` body).",
@@ -1716,6 +1805,299 @@
           "delegates"
         ],
         "type": "object"
+      },
+      "DeliveriesResponse": {
+        "description": "Response body for `GET /v1/messages/deliveries`.",
+        "properties": {
+          "counts": {
+            "$ref": "#/components/schemas/DeliveryCounts"
+          },
+          "deliveries": {
+            "description": "Newest first.",
+            "items": {
+              "$ref": "#/components/schemas/DeliveryRecord"
+            },
+            "type": "array"
+          },
+          "ledger": {
+            "$ref": "#/components/schemas/DeliveryLedgerStatus"
+          },
+          "next_before": {
+            "description": "Pass as `before` to read the next older page.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "ledger",
+          "counts",
+          "deliveries"
+        ],
+        "type": "object"
+      },
+      "DeliveryActionResponse": {
+        "description": "Response body for the replay and discard actions.",
+        "properties": {
+          "delivery": {
+            "$ref": "#/components/schemas/DeliveryRecord"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schema_version",
+          "delivery"
+        ],
+        "type": "object"
+      },
+      "DeliveryCode": {
+        "description": "Closed set of reasons for the latest transition of an obligation.",
+        "enum": [
+          "offline",
+          "waiting_for_answer",
+          "not_authorized",
+          "thread_archived",
+          "thread_deleted",
+          "project_archived",
+          "project_deleted",
+          "restricted",
+          "not_sendable",
+          "request_conflict",
+          "unconfirmed",
+          "send_failed",
+          "owner_lost",
+          "auth_hold",
+          "expired",
+          "message_gone",
+          "discarded",
+          "superseded"
+        ],
+        "type": "string"
+      },
+      "DeliveryCounts": {
+        "description": "Rows per state. A null count is unknown and must not be shown as zero.",
+        "properties": {
+          "attempting": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "cancelled": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "dead_letter": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "delivered": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pending": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "retry_wait": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "unconfirmed": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "DeliveryDiscardRequest": {
+        "additionalProperties": false,
+        "description": "Optional empty request body for `POST /v1/messages/deliveries/{id}/discard`.",
+        "type": "object"
+      },
+      "DeliveryHold": {
+        "description": "One active authentication or billing hold.",
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/DeliveryHoldReason"
+          },
+          "target": {
+            "description": "`*` covers every target that runs on the provider.",
+            "type": "string"
+          },
+          "until_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "target",
+          "provider",
+          "reason",
+          "until_ms"
+        ],
+        "type": "object"
+      },
+      "DeliveryHoldReason": {
+        "description": "Why automated delivery to a target or provider is paused.",
+        "enum": [
+          "authentication",
+          "billing"
+        ],
+        "type": "string"
+      },
+      "DeliveryLedgerStatus": {
+        "description": "Whether the ledger could be read. Counts are null when it could not.",
+        "enum": [
+          "ok",
+          "unavailable"
+        ],
+        "type": "string"
+      },
+      "DeliveryRecord": {
+        "description": "One delivery obligation. Never contains the message subject or body.",
+        "properties": {
+          "attempts": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "generation": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_code": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeliveryCode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message_id": {
+            "type": "string"
+          },
+          "next_attempt_ms": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "possible_duplicate": {
+            "description": "The recipient may already have received this message once.",
+            "type": "boolean"
+          },
+          "seq": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/DeliveryState"
+          },
+          "target": {
+            "type": "string"
+          },
+          "transport": {
+            "type": "string"
+          },
+          "updated_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "seq",
+          "transport",
+          "message_id",
+          "target",
+          "generation",
+          "state",
+          "attempts",
+          "possible_duplicate",
+          "created_ms",
+          "updated_ms"
+        ],
+        "type": "object"
+      },
+      "DeliveryReplayRequest": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /v1/messages/deliveries/{id}/replay`.",
+        "properties": {
+          "accept_possible_duplicate": {
+            "default": false,
+            "description": "Required for an unconfirmed delivery, which may have already arrived.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "DeliveryState": {
+        "description": "Lifecycle of one delivery obligation.",
+        "enum": [
+          "pending",
+          "attempting",
+          "retry_wait",
+          "unconfirmed",
+          "delivered",
+          "dead_letter",
+          "cancelled"
+        ],
+        "type": "string"
       },
       "DependencyKind": {
         "description": "What a parent turn waits on.",
@@ -2640,6 +3022,89 @@
         "required": [
           "improvement",
           "autopilot"
+        ],
+        "type": "object"
+      },
+      "LoopGuardResponse": {
+        "description": "Response body for `GET` and `PUT /v1/messages/loop-guard`.",
+        "properties": {
+          "holds": {
+            "description": "Null when the ledger could not be read.",
+            "items": {
+              "$ref": "#/components/schemas/DeliveryHold"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "ledger": {
+            "$ref": "#/components/schemas/DeliveryLedgerStatus"
+          },
+          "schema_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "settings": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LoopGuardSettings"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null when the ledger could not be read. The defaults then apply."
+          }
+        },
+        "required": [
+          "schema_version",
+          "ledger"
+        ],
+        "type": "object"
+      },
+      "LoopGuardSettings": {
+        "additionalProperties": false,
+        "description": "Limits for reply chains, repeated payloads and authentication holds.",
+        "properties": {
+          "auth_hold_s": {
+            "format": "uint32",
+            "maximum": 86400,
+            "minimum": 10,
+            "type": "integer"
+          },
+          "chain_window_s": {
+            "format": "uint32",
+            "maximum": 86400,
+            "minimum": 10,
+            "type": "integer"
+          },
+          "max_chain_hops": {
+            "format": "uint32",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_identical_payloads": {
+            "format": "uint32",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "repeat_window_s": {
+            "format": "uint32",
+            "maximum": 86400,
+            "minimum": 10,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "chain_window_s",
+          "max_chain_hops",
+          "repeat_window_s",
+          "max_identical_payloads",
+          "auth_hold_s"
         ],
         "type": "object"
       },
@@ -11300,6 +11765,329 @@
         ],
         "summary": "Send a mailbox message envelope",
         "x-audience": "Internal"
+      }
+    },
+    "/v1/messages/dead-targets": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeadTargetsResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List archived or deleted delivery targets",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/messages/dead-targets/clear": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeadTargetsClearRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeadTargetsClearResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Clear dead targets and retry waiting deliveries",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/messages/deliveries": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "target",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveriesResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List mailbox delivery obligations",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/messages/deliveries/{id}/discard": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryDiscardRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryActionResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Stop retrying a delivery",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/messages/deliveries/{id}/replay": {
+      "post": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryReplayRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryActionResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Send an unconfirmed or failed delivery again",
+        "x-audience": "Operator"
+      }
+    },
+    "/v1/messages/loop-guard": {
+      "get": {
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoopGuardResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read mailbox loop limits and active holds",
+        "x-audience": "Operator"
+      },
+      "put": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoopGuardSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoopGuardResponse"
+                }
+              }
+            },
+            "description": "Successful operation"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Daemon error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Replace mailbox loop limits",
+        "x-audience": "Operator"
       }
     },
     "/v1/messages/{id}/ack": {

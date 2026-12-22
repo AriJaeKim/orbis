@@ -136,6 +136,7 @@ struct InboxState {
     pr_unavailable: bool,
     messages: VecDeque<mailbox::MessageEnvelope>,
     bot_loops: crate::wake_router::BotLoopGuard,
+    loop_chain: loop_chain::ChainGuard,
     batches: BTreeMap<(String, String), BatchGroup>,
     completed_batch_runs: HashSet<String>,
     last_account_batch: Option<String>,
@@ -266,6 +267,7 @@ pub struct WakeInbox {
 mod account;
 pub(crate) use account::{PendingAccountThread, wake_queued_run};
 mod durable;
+pub mod loop_chain;
 pub mod mailbox;
 pub(crate) mod delivery_adapter;
 

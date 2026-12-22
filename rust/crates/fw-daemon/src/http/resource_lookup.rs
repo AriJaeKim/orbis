@@ -305,6 +305,9 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
                 }
                 return None;
             }
+            if let Some(route) = misc_routes::DeliveryRoute::parse(path) {
+                return Some(Resource::Deliveries(route));
+            }
             if let Some(rest) = path.strip_prefix("/v1/messages/") {
                 if let Some(id) = rest.strip_suffix("/ack") {
                     return (!id.is_empty() && !id.contains('/')).then_some(Resource::MessageAck(id));

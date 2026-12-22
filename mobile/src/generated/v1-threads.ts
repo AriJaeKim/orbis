@@ -384,6 +384,7 @@ export type V1Queries = {
   getIntegrationsT3Threads: { offset?: number; };
   getIntegrationsT3ThreadsId: { limit?: number; max_chars?: number; max_bytes?: number; before_id?: string; before_seq?: number; before_trace_id?: string; };
   getMessages: { to?: string; since?: number; limit?: number; include_refused?: boolean; };
+  getMessagesDeliveries: { state?: string; target?: string; limit?: number; before?: number; };
   getThreads: { view?: "full" | "summary"; include_children?: "1"; project?: string; archived?: boolean; limit?: number; cursor?: string; };
   getThreadsId: { max_bytes?: number; cursor?: string; full?: 1; preview?: 1; include_delegates?: 0; };
 };
@@ -440,6 +441,22 @@ export function threadClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, 
       return args[0]("GET", withQuery(V1_ROUTES.getMessages, args[1])); },
     async postMessages<T>(request: Request<"POST", typeof V1_ROUTES.postMessages, T>) {
       return request("POST", V1_ROUTES.postMessages); },
+    async getMessagesDeadTargets<T>(request: Request<"GET", typeof V1_ROUTES.getMessagesDeadTargets, T>) {
+      return request("GET", V1_ROUTES.getMessagesDeadTargets); },
+    async postMessagesDeadTargetsClear<T>(request: Request<"POST", typeof V1_ROUTES.postMessagesDeadTargetsClear, T>) {
+      return request("POST", V1_ROUTES.postMessagesDeadTargetsClear); },
+    async getMessagesDeliveries<T>(...args: [request: Request<"GET", typeof V1_ROUTES.getMessagesDeliveries, T>] |
+      [request: Request<"GET", string, T>, query: V1Queries["getMessagesDeliveries"] | undefined]) {
+      if (args.length === 1) return args[0]("GET", V1_ROUTES.getMessagesDeliveries);
+      return args[0]("GET", withQuery(V1_ROUTES.getMessagesDeliveries, args[1])); },
+    async postMessagesDeliveriesIdDiscard<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postMessagesDeliveriesIdDiscard, id)); },
+    async postMessagesDeliveriesIdReplay<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postMessagesDeliveriesIdReplay, id)); },
+    async getMessagesLoopGuard<T>(request: Request<"GET", typeof V1_ROUTES.getMessagesLoopGuard, T>) {
+      return request("GET", V1_ROUTES.getMessagesLoopGuard); },
+    async putMessagesLoopGuard<T>(request: Request<"PUT", typeof V1_ROUTES.putMessagesLoopGuard, T>) {
+      return request("PUT", V1_ROUTES.putMessagesLoopGuard); },
     async postMessagesIdAck<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", bind(V1_ROUTES.postMessagesIdAck, id)); },
     async getThreadOutput<T>(request: Request<"GET", string, T>, id: string) {

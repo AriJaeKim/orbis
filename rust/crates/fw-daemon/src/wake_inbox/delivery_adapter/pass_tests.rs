@@ -1,0 +1,213 @@
+use super::*;
+use crate::{
+    delivery_ledger::{self, ANY_TARGET, DATABASE},
+    storage::tests::TempDir,
+    wake_inbox::{MessageKind, MessageState, MessageUrgency, NewMessage},
+};
+use fw_contract::delivery::{DeliveryHoldReason, DeliveryRecord};
+use std::cell::Cell;
+
+const SENT: SendOutcome = SendOutcome::Delivered { replayed: false };
+
+/// One recorded send: request key, whether it was a receipt lookup, and the text.
+type Sent = (String, bool, String);
+
+struct Fixture {
+    dir: TempDir,
+    inbox: WakeInbox,
+    profiles: Mutex<ThreadStore>,
+    live: LiveServices,
+    worker: Worker,
+    now: Cell<i64>,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let dir = TempDir::new(name);
+        let mut live = LiveServices::new();
+        live.bridge_userdata = Some(dir.path().to_owned());
+        live.daemon_dir = Some(dir.path().to_owned());
+        let fixture = Self {
+            inbox: WakeInbox::open(dir.path()).unwrap(),
+            profiles: Mutex::new(ThreadStore::open(dir.path()).unwrap()),
+            live,
+            worker: Worker::default(),
+            now: Cell::new(chrono::Utc::now().timestamp_millis() + 1_000),
+            dir,
+        };
+        fixture.t3(r#"CREATE TABLE projection_projects(project_id, archived_at, deleted_at);
+            INSERT INTO projection_projects VALUES ('p',NULL,NULL);
+            CREATE TABLE orchestration_v2_projection_threads(thread_id, project_id, archived_at, deleted_at, payload_json);
+            INSERT INTO orchestration_v2_projection_threads VALUES ('one','p',NULL,NULL,
+                '{"modelSelection":{"instanceId":"claudeAgent"}}');"#);
+        fixture
+    }
+
+    fn t3(&self, sql: &str) {
+        let db = rusqlite::Connection::open(self.dir.path().join("statev2.sqlite")).unwrap();
+        db.execute_batch(sql).unwrap();
+    }
+
+    fn queue(&self, from: &str, body: &str) -> MessageEnvelope {
+        let message = NewMessage {
+            from: from.into(),
+            to: "t3:one".into(),
+            kind: MessageKind::Note,
+            urgency: MessageUrgency::Queue,
+            subject: "status".into(),
+            body: body.into(),
+            ml_tainted: false,
+            refs: vec![],
+            dedupe_key: None,
+            reply_to: None,
+        };
+        self.inbox.send_message(message, chrono::Utc::now()).unwrap().message
+    }
+
+    /// Run one pass after `wait_ms`, answering every send with `outcome`.
+    fn pass(&mut self, wait_ms: i64, outcome: SendOutcome) -> Vec<Sent> {
+        self.now.set(self.now.get() + wait_ms);
+        let mut sent = Vec::new();
+        let ctx = Context { inbox: &self.inbox, profiles: &self.profiles, live: &self.live };
+        let now = &self.now;
+        self.worker.run_with(&ctx, &|| now.get(), &mut |_, id, request, input, _, _| {
+            assert_eq!(id, "one");
+            let text = String::from_utf8(input).unwrap();
+            sent.push((request.key.to_owned(), request.retry_only, text));
+            outcome
+        });
+        sent
+    }
+
+    fn row(&self) -> DeliveryRecord {
+        let ledger = Ledger::open(self.dir.path()).unwrap();
+        ledger.list(None, None, None, 1).unwrap().0.remove(0)
+    }
+
+    fn state(&self, msg: &MessageEnvelope) -> MessageState {
+        self.inbox.message_by_id(&msg.id).unwrap().state
+    }
+}
+
+#[test]
+fn an_offline_target_gets_the_message_later() {
+    let mut fx = Fixture::new("pass-offline");
+    assert!(fx.pass(0, SENT).is_empty());
+    assert!(!fx.dir.path().join(DATABASE).exists(), "an idle mailbox creates no ledger");
+    let msg = fx.queue("orbis:a", "secret-looking body");
+    assert_eq!(fx.pass(0, SendOutcome::Offline).len(), 1);
+    assert_eq!(fx.pass(1_000, SENT).len(), 0, "not due yet");
+    assert_eq!(fx.state(&msg), MessageState::Queued);
+    let sent = fx.pass(30_000, SENT);
+    assert_eq!((sent[0].0.as_str(), sent[0].1), (format!("mbx:{}", msg.id).as_str(), false));
+    assert_eq!(fx.state(&msg), MessageState::Delivered);
+    assert_eq!((fx.row().state, fx.row().attempts), (DeliveryState::Delivered, 1));
+    let bytes = std::fs::read(fx.dir.path().join(DATABASE)).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("secret-looking"));
+}
+
+#[test]
+fn an_ambiguous_send_waits_for_the_operator() {
+    let mut fx = Fixture::new("pass-ambiguous");
+    let msg = fx.queue("orbis:a", "hello");
+    assert_eq!(fx.pass(0, SendOutcome::Unconfirmed).len(), 1);
+    for _ in 0..3 {
+        assert!(fx.pass(3_600_000, SENT).is_empty(), "never sent again on its own");
+    }
+    let id = fx.row().id;
+    Ledger::open(fx.dir.path()).unwrap().replay(&id, true, fx.now.get()).unwrap();
+    let sent = fx.pass(1, SENT);
+    assert_eq!(sent[0].0, format!("mbx:{}:r1", msg.id));
+    assert!(sent[0].2.starts_with("Redelivered by operator. May be a duplicate. "));
+    assert_eq!(fx.state(&msg), MessageState::Delivered);
+}
+
+#[test]
+fn a_crashed_attempt_is_looked_up_before_it_is_sent() {
+    for (found, state) in [
+        (SENT, DeliveryState::Delivered),
+        (SendOutcome::Unconfirmed, DeliveryState::Unconfirmed),
+        (SendOutcome::ReceiptMissing, DeliveryState::RetryWait),
+    ] {
+        let mut fx = Fixture::new("pass-crash");
+        let msg = fx.queue("orbis:a", "hello");
+        let ledger = Ledger::open(fx.dir.path()).unwrap();
+        let now = fx.now.get();
+        let row = ledger.ensure(&msg.id, &msg.to, now, now).unwrap().record;
+        assert!(ledger.claim(&row.id, &Owner::new().unwrap(), now).unwrap());
+        drop(ledger);
+        let sent = fx.pass(1, found);
+        assert!(sent.len() == 1 && sent[0].1, "only the receipt is looked up");
+        assert_eq!(fx.row().state, state);
+        if found == SendOutcome::ReceiptMissing {
+            let sent = fx.pass(1, SENT);
+            assert!(!sent[0].1);
+            assert_eq!(fx.state(&msg), MessageState::Delivered);
+        }
+    }
+}
+
+#[test]
+fn a_provider_hold_pauses_automated_messages_only() {
+    let mut fx = Fixture::new("pass-hold");
+    let auth = Some(DeliveryHoldReason::Authentication);
+    delivery_ledger::report(fx.dir.path(), ANY_TARGET, "claude", auth, fx.now.get()).unwrap();
+    let held = fx.queue("orbis:a", "automated");
+    assert!(fx.pass(0, SENT).is_empty());
+    let row = fx.row();
+    assert_eq!((row.state, row.attempts), (DeliveryState::Pending, 0));
+    assert_eq!(row.last_code, Some(DeliveryCode::AuthHold));
+    let operator = fx.queue(OPERATOR, "from the operator");
+    assert_eq!(fx.pass(1, SENT).len(), 1);
+    assert_eq!(fx.state(&operator), MessageState::Delivered);
+    assert_eq!(fx.state(&held), MessageState::Queued);
+    delivery_ledger::report(fx.dir.path(), ANY_TARGET, "claude", None, fx.now.get()).unwrap();
+    assert_eq!(fx.pass(1, SENT).len(), 1);
+    assert_eq!(fx.state(&held), MessageState::Delivered);
+}
+
+#[test]
+fn an_archived_target_is_rechecked_and_recovers() {
+    let mut fx = Fixture::new("pass-dead");
+    fx.t3("UPDATE orchestration_v2_projection_threads SET archived_at=1");
+    let msg = fx.queue("orbis:a", "hello");
+    let gone = SendOutcome::TargetGone { code: DeliveryCode::ThreadArchived };
+    assert_eq!(fx.pass(0, gone).len(), 1);
+    assert!(fx.pass(60_000, SENT).is_empty(), "still archived");
+    let dead = Ledger::open(fx.dir.path()).unwrap().dead_targets().unwrap();
+    assert_eq!((dead.len(), dead[0].code), (1, DeliveryCode::ThreadArchived));
+    fx.t3("UPDATE orchestration_v2_projection_threads SET archived_at=NULL");
+    assert!(fx.pass(1_000, SENT).is_empty(), "checked at most once a minute");
+    assert_eq!(fx.pass(60_000, SENT).len(), 1);
+    assert_eq!(fx.state(&msg), MessageState::Delivered);
+    assert!(Ledger::open(fx.dir.path()).unwrap().dead_targets().unwrap().is_empty());
+}
+
+#[test]
+fn an_unreadable_ledger_falls_back_without_reviving_stopped_messages() {
+    let mut fx = Fixture::new("pass-fallback");
+    let stopped = fx.queue("orbis:a", "stopped");
+    assert_eq!(fx.pass(0, SendOutcome::Conflict).len(), 1);
+    assert_eq!(fx.row().state, DeliveryState::DeadLetter);
+    assert!(fx.pass(1, SENT).is_empty());
+    let db = rusqlite::Connection::open(fx.dir.path().join(DATABASE)).unwrap();
+    db.pragma_update(None, "user_version", 99).unwrap();
+    drop(db);
+    let fresh = fx.queue("orbis:a", "fresh");
+    let sent = fx.pass(1, SENT);
+    assert_eq!(sent.len(), 1);
+    assert_eq!((sent[0].0.as_str(), sent[0].1), (format!("mbx:{}", fresh.id).as_str(), false));
+    assert_eq!(fx.state(&fresh), MessageState::Delivered);
+    assert_eq!(fx.state(&stopped), MessageState::Queued);
+}
+
+#[test]
+fn a_message_read_elsewhere_closes_its_delivery() {
+    let mut fx = Fixture::new("pass-read");
+    let msg = fx.queue("orbis:a", "hello");
+    fx.pass(0, SendOutcome::Offline);
+    fx.inbox.ack_message(&msg.id, None, true).unwrap();
+    assert!(fx.pass(30_000, SENT).is_empty());
+    assert_eq!(fx.row().state, DeliveryState::Cancelled);
+    assert_eq!(fx.row().last_code, Some(DeliveryCode::MessageGone));
+}

@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use super::loop_chain::{ChainGuard, LoopReason};
 use crate::wake_router::BotLoopGuard;
 use chrono::{DateTime, Utc};
 pub use fw_contract::mailbox::{
@@ -42,6 +43,8 @@ pub(super) struct SavedMailbox {
     pub messages: Vec<MessageEnvelope>,
     #[serde(default)]
     pub bot_loops: BotLoopGuard,
+    #[serde(default)]
+    pub loop_chain: ChainGuard,
 }
 
 /// Server-validated, caller-verified, redacted input for [`WakeInbox::send_message`].
@@ -88,7 +91,10 @@ pub struct MessagePage {
 pub enum MailboxError {
     InvalidInput(&'static str),
     PayloadTooLarge,
+    /// Two bots reversed direction too often.
     BotLoopBlocked,
+    /// The reply chain or repeat check refused the message.
+    LoopBlocked { reason: LoopReason, retry_after_ms: i64 },
     RecipientQueueFull,
     NotFound,
     Forbidden(&'static str),
@@ -200,6 +206,8 @@ pub(super) fn encode(state: &mut InboxState, previous_tail: u64) -> std::io::Res
         discarded_through: u64,
         messages: Vec<DiskEnvelope<'a>>,
         bot_loops: &'a BotLoopGuard,
+        #[serde(skip_serializing_if = "ChainGuard::is_empty")]
+        loop_chain: &'a ChainGuard,
     }
     let serialize = |s: &InboxState| {
         serde_json::to_vec(&Snapshot {
@@ -207,6 +215,7 @@ pub(super) fn encode(state: &mut InboxState, previous_tail: u64) -> std::io::Res
             discarded_through: s.mailbox_discarded_through,
             messages: s.messages.iter().map(DiskEnvelope).collect(),
             bot_loops: &s.bot_loops,
+            loop_chain: &s.loop_chain,
         })
     };
     let bytes = serialize(state)?;
@@ -392,6 +401,7 @@ impl WakeInbox {
             mailbox_discarded_through: state.mailbox_discarded_through,
             messages: state.messages.clone(),
             bot_loops: state.bot_loops.clone(),
+            loop_chain: state.loop_chain.clone(),
             ..Default::default()
         };
         let result = change(&mut staged);
@@ -400,6 +410,7 @@ impl WakeInbox {
         state.mailbox_discarded_through = staged.mailbox_discarded_through;
         state.messages = staged.messages;
         state.bot_loops = staged.bot_loops;
+        state.loop_chain = staged.loop_chain;
         Ok(result)
     }
 
@@ -411,6 +422,19 @@ impl WakeInbox {
         });
         pending.clone().filter(|m| m.seq > after)
             .chain(pending.filter(|m| m.seq <= after)).take(BATCH).cloned().collect()
+    }
+
+    /// Every queued T3 message, oldest first. `None` when the mailbox cannot be read.
+    pub(crate) fn queued_t3_messages(&self) -> Option<Vec<MessageEnvelope>> {
+        let mut state = self.lock_state();
+        self.refresh_if_changed(&mut state).ok()?;
+        if self.unavailable || state.mailbox_unavailable {
+            return None;
+        }
+        let queued = |m: &&MessageEnvelope| {
+            m.state == MessageState::Queued && m.to.starts_with("t3:")
+        };
+        Some(state.messages.iter().filter(queued).cloned().collect())
     }
 
     pub(crate) fn mark_delivered(&self, id: &str) -> std::io::Result<()> {
@@ -430,6 +454,10 @@ impl WakeInbox {
     ) -> Result<SendOutcome, MailboxError> {
         validate_new_message(&msg)?;
         let now_ms = now.timestamp_millis();
+        // Read before taking the mailbox lock. The ledger has its own.
+        let settings = crate::delivery_ledger::settings_or_default(
+            self.disk.as_ref().and_then(durable::Disk::dir),
+        );
         self.admit_mailbox(|state| {
             if let Some(key) = msg.dedupe_key.as_deref()
                 && let Some(existing) = state.messages.iter().find(|m| {
@@ -449,6 +477,9 @@ impl WakeInbox {
             if from != to && state.bot_loops.is_held(from, to, now_ms) {
                 return Err(MailboxError::BotLoopBlocked);
             }
+            let admitted = state.loop_chain.check(&msg, from, to, &settings, now_ms).map_err(
+                |(reason, retry_after_ms)| MailboxError::LoopBlocked { reason, retry_after_ms },
+            )?;
             let evict =
                 plan_eviction(state, &msg.to, false).ok_or(MailboxError::RecipientQueueFull)?;
             state.bot_loops.prune(now_ms);
@@ -477,6 +508,7 @@ impl WakeInbox {
                 state: MessageState::Queued,
                 refusal_reason: None,
             };
+            state.loop_chain.record(&envelope.id, admitted, &settings, now_ms);
             state.messages.push_back(envelope.clone());
             Ok(SendOutcome {
                 message: envelope,
@@ -484,6 +516,11 @@ impl WakeInbox {
             })
         })
         .map_err(admission_error)?
+    }
+
+    /// End of the pair breaker's hold between two addresses, if one is active.
+    pub(crate) fn pair_hold_until(&self, from: &str, to: &str, now_ms: i64) -> Option<i64> {
+        self.lock_state().bot_loops.hold_until(loop_endpoint(from), loop_endpoint(to), now_ms)
     }
 
     /// Persist a scrubbed `refused` receipt (never carries ML content and never wakes recipient).

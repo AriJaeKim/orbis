@@ -251,8 +251,9 @@ pub(super) fn respond_wake(
             Ok(feedback) => feedback,
             Err(_) => return error(400, "invalid_wake_delivery_feedback"),
         };
-        return match router.delivery_feedback(feedback, std::time::Instant::now()) {
+        return match router.delivery_feedback(feedback, Utc::now().timestamp_millis()) {
             Ok(()) => json_response(200, &json!({"accepted": true})),
+            Err(code @ "delivery_ledger_unavailable") => error(503, code),
             Err(code) => error(400, code),
         };
     }

@@ -205,6 +205,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::WakeInbox | Resource::PrWatches | Resource::PrCiLogs(_) => ALLOW,
         Resource::Messages => "GET, HEAD, POST",
         Resource::MessageAck(_) => "POST",
+        Resource::Deliveries(route) => route.allow(),
         Resource::PrWatchSettings => "PUT",
         Resource::XWatch => "GET, HEAD, PATCH",
         Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_) => "POST",
@@ -348,6 +349,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         }
         Resource::Messages => misc_routes::MAX_MESSAGE_HTTP_BODY_BYTES,
         Resource::MessageAck(_) => misc_routes::MAX_MESSAGE_ACK_BODY_BYTES,
+        Resource::Deliveries(route) => route.max_body_bytes(),
         _ => MAX_BODY_BYTES,
     }
 }
