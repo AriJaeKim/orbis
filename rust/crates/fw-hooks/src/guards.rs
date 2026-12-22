@@ -45,6 +45,7 @@ pub use desktop::valid_matcher;
 mod protected_branches;
 mod shell;
 mod subst_state;
+mod tmux;
 mod unicode;
 mod windows_hardline;
 pub type Checked<T> = Result<T, Failure>;
