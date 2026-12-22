@@ -15,6 +15,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const STATE_FILE: &str = "slot_refill.json";
+const AUTO_POLICY_FILE: &str = "auto-policy.json";
 const MAX_AGE_SECS: u64 = 60;
 const MAX_ASSIGNMENTS: usize = 8;
 const MAX_ID_BYTES: usize = 64;
@@ -24,6 +25,9 @@ struct Observation {
     observed_at: u64,
     snapshot: SlotSnapshot,
     candidates: Vec<RefillCandidate>,
+    /// Settings the daemon resolved for this tick.
+    #[serde(default)]
+    summary: Value,
 }
 
 fn read_json(root: &Path, path: &Path, missing: Option<Value>) -> Option<Value> {
@@ -131,7 +135,7 @@ fn advisory_at(skill_dir: &Path, now: u64) -> Option<Value> {
     let toggles = read_json(skill_dir, &path, Some(Value::Null))?;
     let config = read_json(skill_dir, &skill_dir.join(CONFIG_FILE), Some(json!({})))?;
     let managed = fw_core::managed_policy::read_system_managed_policy().ok()?;
-    let policy = effective_policy(&config, &toggles, managed.as_ref())?;
+    let mut policy = effective_policy(&config, &toggles, managed.as_ref())?;
     if !policy.enabled {
         return None;
     }
@@ -144,6 +148,12 @@ fn advisory_at(skill_dir: &Path, now: u64) -> Option<Value> {
     if now.checked_sub(observation.observed_at)? > MAX_AGE_SECS {
         return None;
     }
+    // The published flag can be a minute old, so also read the current policy.
+    // Only an explicit true in both allows advice above the base target.
+    let auto_policy_path = skill_dir.join(DAEMON_DIR).join(AUTO_POLICY_FILE);
+    policy.dynamic_scaling_enabled &= observation.summary["dynamic_scaling_enabled"] == true
+        && read_json(skill_dir, &auto_policy_path, None)
+            .is_some_and(|auto| auto["auto_adjust_capabilities"] == true);
     render(&policy, observation)
 }
 
@@ -252,6 +262,7 @@ mod tests {
                 remote_eligible: false,
                 conflict_key: Some("C:/private/worktree".into()),
             }],
+            summary: Value::Null,
         }
     }
 
@@ -398,6 +409,67 @@ mod tests {
         assert_eq!(context.lines().count(), 1 + MAX_ASSIGNMENTS);
         assert!(!context.contains("private"));
         assert!(context.ends_with("work-7 → writers (local)"));
+    }
+
+    #[test]
+    fn advice_above_base_needs_config_published_flag_and_auto_policy() {
+        let base = std::env::temp_dir().join(format!(
+            "fw-auto-refill-scale-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let daemon = base.join(DAEMON_DIR);
+        std::fs::create_dir_all(&daemon).unwrap();
+        let now: u64 = 1_750_000_000;
+        let on = r#"{"auto_adjust_capabilities":true}"#;
+        // One stream is active at a base of one, so any advice comes from scale-up.
+        let advises = |config: Option<bool>, published: Value, auto_policy: Option<&str>| {
+            let mut section = json!({"enabled": true});
+            if let Some(flag) = config {
+                section["dynamic_scaling_enabled"] = json!(flag);
+            }
+            let config = json!({"slot_refill": section});
+            std::fs::write(base.join(CONFIG_FILE), config.to_string()).unwrap();
+            let doc = json!({
+                "observed_at": now,
+                "snapshot": {
+                    "active_slots_per_pool": {"writers": 1}, "active_slots_per_host": {},
+                    "current_ram_pct": 20.0, "current_cpu_pct": 10.0, "active_heavy_local": 0,
+                    "provider_gates": {"codex": "allow"}, "burn_mode_providers": [],
+                    "active_conflict_keys": []
+                },
+                "candidates": [{
+                    "task_id": "build-42", "priority": 1, "required_pool": "writers",
+                    "provider": "codex", "is_heavy_local": false, "remote_eligible": false,
+                    "conflict_key": null
+                }],
+                "summary": published
+            });
+            std::fs::write(daemon.join(STATE_FILE), doc.to_string()).unwrap();
+            let path = daemon.join(AUTO_POLICY_FILE);
+            let _ = std::fs::remove_file(&path);
+            if let Some(raw) = auto_policy {
+                std::fs::write(&path, raw).unwrap();
+            }
+            advisory_at(&base, now).is_some()
+        };
+        let published = |flag: bool| json!({"dynamic_scaling_enabled": flag});
+        assert!(advises(None, published(true), Some(on)));
+        assert!(!advises(Some(false), published(true), Some(on)));
+        assert!(!advises(None, published(false), Some(on)));
+        for summary in [Value::Null, json!({}), json!({"dynamic_scaling_enabled": "true"})] {
+            assert!(!advises(None, summary, Some(on)));
+        }
+        for raw in [
+            None,
+            Some("{"),
+            Some("{}"),
+            Some(r#"{"auto_adjust_capabilities":false}"#),
+            Some(r#"{"auto_adjust_capabilities":"true"}"#),
+        ] {
+            assert!(!advises(None, published(true), raw), "{raw:?}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

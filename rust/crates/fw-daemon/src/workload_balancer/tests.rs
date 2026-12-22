@@ -193,6 +193,13 @@ fn dynamic_effective_heavy_jobs_scales_up_steady_steps_down_and_fails_closed() {
     assert!(policy.effective_max_heavy_jobs(Some(20.0), None, true, true).gated);
     assert!(policy.effective_max_heavy_jobs(None, Some(20.0), true, true).gated);
 
+    // Scale-up stops at 16, and a base above 16 never scales past itself.
+    for (base, expected) in [(12, 16), (16, 16), (20, 20)] {
+        let policy = BalancePolicy { max_heavy_jobs: base, ..policy.clone() };
+        let scaled = policy.effective_max_heavy_jobs(Some(5.0), Some(5.0), true, true);
+        assert_eq!(scaled.effective_slots, expected, "base {base}");
+    }
+
     // Hard cap MAX_HEAVY_JOBS_PER_NODE is never exceeded
     let huge = BalancePolicy {
         max_heavy_jobs: MAX_HEAVY_JOBS_PER_NODE,

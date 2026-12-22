@@ -97,16 +97,23 @@ impl ResourceTelemetry {
     #[cfg(test)]
     pub(crate) fn with_host_sample_for_test(ram_pct: f64, cpu_pct: f64) -> Self {
         let (stop, _) = mpsc::channel();
-        Self {
+        let telemetry = Self {
             published: Arc::new(RwLock::new(Arc::new(empty_history()))),
-            host_load: Arc::new(RwLock::new(Some(HostLoad {
-                sampled_at: std::time::Instant::now(),
-                ram_pct: Some(ram_pct),
-                cpu_pct: Some(cpu_pct),
-            }))),
+            host_load: Arc::default(),
             stop,
             worker: None,
-        }
+        };
+        telemetry.set_host_sample_for_test(ram_pct, cpu_pct);
+        telemetry
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_host_sample_for_test(&self, ram_pct: f64, cpu_pct: f64) {
+        *self.host_load.write().unwrap() = Some(HostLoad {
+            sampled_at: std::time::Instant::now(),
+            ram_pct: Some(ram_pct),
+            cpu_pct: Some(cpu_pct),
+        });
     }
 
     pub(crate) fn host_load(&self) -> (Option<f64>, Option<f64>) {

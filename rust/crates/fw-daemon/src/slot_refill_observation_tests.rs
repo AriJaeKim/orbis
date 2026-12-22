@@ -122,3 +122,48 @@ fn refill_resolves_snapshot_alias_holds_before_admission() {
     t.provider_pacing.entry("antigravity".into()).or_default().mode = Some("hold".into());
     assert_eq!(gate(&t), ProviderGateDecision::Hold);
 }
+
+#[test]
+fn slot_refill_invalid_external_cpu_clears_but_absent_or_null_is_unknown() {
+    // None leaves the key out.
+    let publish_cpu = |dir: &Path, cpu: Option<Value>| {
+        let mut raw = json!({
+            "observed_at": epoch_now(),
+            "snapshot": {
+                "active_slots_per_pool": {"writers": 1}, "active_slots_per_host": {},
+                "current_ram_pct": 10.0, "active_heavy_local": 0,
+                "provider_gates": {"codex": "allow"}, "burn_mode_providers": [],
+                "active_conflict_keys": []
+            },
+            "candidates": []
+        });
+        if let Some(cpu) = cpu {
+            raw["snapshot"]["current_cpu_pct"] = cpu;
+        }
+        fs::write(dir.join(INPUT_FILE), raw.to_string()).unwrap();
+        publish_at(dir, epoch_now()).unwrap()
+    };
+    let dir = crate::storage::tests::temp_root("refill-external-cpu");
+    let out = dir.join(OUTPUT_FILE);
+    for (cpu, expected) in [
+        (None, Value::Null),
+        (Some(Value::Null), Value::Null),
+        (Some(json!(0.0)), json!(0.0)),
+        (Some(json!(100.0)), json!(100.0)),
+    ] {
+        assert_eq!(publish_cpu(&dir, cpu), Outcome::Published);
+        let doc: Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+        assert_eq!(doc["snapshot"]["current_cpu_pct"], expected);
+    }
+    for cpu in [json!("95"), json!(true), json!({"pct": 1}), json!(105.0), json!(-1.0)] {
+        assert_eq!(publish_cpu(&dir, None), Outcome::Published);
+        assert_eq!(publish_cpu(&dir, Some(cpu.clone())), Outcome::Cleared, "{cpu}");
+        assert!(!out.exists(), "{cpu}");
+    }
+
+    // JSON has no NaN, so check the parsed form directly.
+    publish_cpu(&dir, None);
+    let (mut input, _) = fresh_input(&dir, epoch_now()).unwrap();
+    input.snapshot.current_cpu_pct = Some(f64::NAN);
+    assert!(sanitize(input).is_none());
+}

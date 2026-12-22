@@ -149,7 +149,7 @@ fn slot_refill_routes_before_git_and_shares_probe_limit_across_refresh() {
     t.default_schedule_model = Some("unknown-model".into());
     let mut denied = Routes::new(&dir, &t, &status, None);
     let scan = |routes: &mut Routes| {
-        local(&dir, &t, &json!({}), &status, Some(0), Some(40.), None, routes)
+        local(&dir, &t, &json!({}), &status, Some(0), Some(40.), None, None, routes)
             .unwrap()
             .candidates
     };
@@ -167,6 +167,7 @@ fn slot_refill_routes_before_git_and_shares_probe_limit_across_refresh() {
         Some(0),
         Some(40.),
         None,
+        None,
         &mut allowed,
     )
     .unwrap();
@@ -182,6 +183,7 @@ fn slot_refill_routes_before_git_and_shares_probe_limit_across_refresh() {
         &status,
         Some(0),
         Some(40.),
+        None,
         None,
         &mut allowed,
     )

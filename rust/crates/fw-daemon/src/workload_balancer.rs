@@ -32,6 +32,8 @@ const CLAIMS_FILE: &str = "delegation-placement-claims.json";
 const MAX_CLAIMS_BYTES: usize = 128 * 1024;
 const MAX_PLACEMENT_CLAIMS: usize = 256;
 const MAX_HEAVY_JOBS_PER_NODE: usize = 256;
+/// Headroom may raise the configured base to this many jobs. A higher base is kept as is.
+const MAX_SCALED_HEAVY_JOBS: usize = 16;
 const MAX_CONFIGURED_PEERS: usize = 8;
 const MAX_NODE_WEIGHTS: usize = 64;
 const MAX_CAPABILITIES: usize = 32;
@@ -174,7 +176,8 @@ impl BalancePolicy {
         &self, ram_pct: Option<f64>, cpu_pct: Option<f64>, allow_scale_up: bool, require_known_cpu: bool,
     ) -> fw_core::resource_scaling::ResourceScalingResult {
         fw_core::resource_scaling::scale_slots(fw_core::resource_scaling::ResourceScalingInput {
-            base_slots: self.max_heavy_jobs, min_step_down_floor: 1, hard_cap: Some(MAX_HEAVY_JOBS_PER_NODE),
+            base_slots: self.max_heavy_jobs, min_step_down_floor: 1,
+            hard_cap: Some(self.max_heavy_jobs.clamp(MAX_SCALED_HEAVY_JOBS, MAX_HEAVY_JOBS_PER_NODE)),
             ram_pct, max_ram_pct: self.max_ram_pct, cpu_pct, max_cpu_pct: self.max_cpu_pct,
             allow_scale_up, require_known_ram: true, require_known_cpu,
         })

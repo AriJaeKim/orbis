@@ -6,6 +6,9 @@ use rusqlite::{Connection, OpenFlags};
 
 #[path = "slot_refill_jobs.rs"]
 mod jobs;
+#[path = "slot_refill_summary.rs"]
+mod cached;
+pub(crate) use cached::summary;
 
 const MAX_SCAN_ROWS: usize = 256;
 const LOCAL_POOL: &str = "local";
@@ -20,13 +23,12 @@ fn settings(dir: &Path) -> Option<(ToggleState, SlotRefillPolicy, Value)> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
         Err(_) => return None,
     };
-    let mut policy = effective_policy(&t, &config)?;
-    policy.dynamic_scaling_enabled =
-        crate::auto_policy::AutoPolicyStore::auto_adjust_capabilities_for_dir(dir);
+    let policy = effective_policy(dir, &t, &config)?;
     Some((t, policy, config))
 }
 
-fn effective_policy(t: &ToggleState, config: &Value) -> Option<SlotRefillPolicy> {
+/// Scale-up needs both the config flag and the Auto Mode policy to allow it.
+fn effective_policy(dir: &Path, t: &ToggleState, config: &Value) -> Option<SlotRefillPolicy> {
     let mut policy = fw_hooks::auto_refill::policy(config)?;
     if let Some(engine) = &t.engine_settings {
         engine.slot_refill.apply_to(&mut policy);
@@ -34,6 +36,8 @@ fn effective_policy(t: &ToggleState, config: &Value) -> Option<SlotRefillPolicy>
             policy.max_open_prs = Some(policy.max_open_prs.map_or(limit, |max| max.min(limit)));
         }
     }
+    policy.dynamic_scaling_enabled &=
+        crate::auto_policy::AutoPolicyStore::auto_adjust_capabilities_for_dir(dir);
     Some(policy)
 }
 
@@ -386,6 +390,7 @@ fn local(
     status: &Value,
     active: Option<usize>,
     ram: Option<f64>,
+    cpu: Option<f64>,
     open_prs: Option<u32>,
     routes: &mut Routes,
 ) -> Option<Input> {
@@ -405,7 +410,7 @@ fn local(
             active_slots_per_pool: active.map(|n| (LOCAL_POOL.into(), n)).into_iter().collect(),
             active_slots_per_host: active.map(|n| (LOCAL_POOL.into(), n)).into_iter().collect(),
             current_ram_pct: ram,
-            current_cpu_pct: (routes.sample_cpu)(),
+            current_cpu_pct: cpu,
             active_heavy_local: (routes.sample_heavy)()?,
             provider_gates: gates,
             burn_mode_providers: t
@@ -422,11 +427,7 @@ fn local(
     for provider in input.snapshot.provider_gates.keys().filter(|p| modes["provider_pacing_modes"][*p] == "burn") {
         input.snapshot.burn_mode_providers.insert(provider.into());
     }
-    let mut policy = effective_policy(t, config);
-    if let Some(p) = policy.as_mut() {
-        p.dynamic_scaling_enabled =
-            crate::auto_policy::AutoPolicyStore::auto_adjust_capabilities_for_dir(dir);
-    }
+    let policy = effective_policy(dir, t, config);
     backlog(dir, t, policy.as_ref(), automatic_refill(t), active, routes, &mut input)?;
     Some(input)
 }
@@ -476,7 +477,10 @@ impl HeldCursor {
 pub(crate) struct SlotRefillRuntime {
     pub failover: Option<std::sync::Arc<crate::workload_balancer::WorkloadBalancer>>,
     sample_heavy: fn() -> Option<usize>,
+    /// Resets the process-wide CPU delta baseline, so `tick` calls it at most once.
     sample_cpu: fn() -> Option<f64>,
+    /// Background host readings, which can be re-read mid-tick without a reset.
+    pub telemetry: Option<std::sync::Arc<crate::resource_telemetry::ResourceTelemetry>>,
     pub queue: crate::backlog::QueueSync,
     pub worktrees: Option<std::sync::Arc<crate::worktrees::WorktreeService>>,
     pub pr_snapshot: Option<std::sync::Arc<dyn crate::live_routes::PrSnapshotBackend>>,
@@ -498,6 +502,7 @@ impl SlotRefillRuntime {
             failover: None,
             sample_heavy: jobs::sample,
             sample_cpu: crate::host::sample_cpu_pct,
+            telemetry: None,
             store,
             providers,
             cursor: None,
@@ -532,7 +537,9 @@ pub(crate) fn tick(
         return Ok(Outcome::Cleared);
     };
     let mut ram = sample_ram();
-    let mut cpu = (runtime.sample_cpu)();
+    let telemetry = runtime.telemetry.clone();
+    let cached_cpu = || telemetry.as_ref().and_then(|t| t.host_load().1);
+    let mut cpu = cached_cpu().or_else(runtime.sample_cpu);
     let active = sample_prompts().and_then(|count| match sessions {
         Some(svc) => count.checked_add(svc.refill_delegate_count(None)?),
         None => Some(count),
@@ -540,7 +547,6 @@ pub(crate) fn tick(
     let automatic = automatic_refill(&t);
     let mut routes = Routes::with_store(runtime.store.clone(), &t, status, &runtime.providers, sessions);
     routes.sample_heavy = runtime.sample_heavy;
-    routes.sample_cpu = runtime.sample_cpu;
     if automatic {
         if let Some(service) = runtime.worktrees.take() {
             runtime.repos = crate::worktrees::RefillRepos::new(service);
@@ -563,7 +569,7 @@ pub(crate) fn tick(
                 return None;
             }
             Some((
-                sanitize(local(dir, &t, &config, status, active, ram, open_prs, &mut routes)?)?,
+                sanitize(local(dir, &t, &config, status, active, ram, cpu, open_prs, &mut routes)?)?,
                 at,
                 "daemon_live",
             ))
@@ -576,7 +582,6 @@ pub(crate) fn tick(
     let counts = &snapshot.active_slots_per_pool;
     let active =
         (!counts.is_empty()).then(|| counts.values().copied().fold(0usize, usize::saturating_add));
-    let target = policy.target_slots_per_pool;
     let assignments = plan_refills(&policy, &snapshot, &candidates).assignments;
 
     let burn_mode = candidates.iter().any(|c| snapshot.burn_mode_providers.contains(&c.provider));
@@ -642,12 +647,8 @@ pub(crate) fn tick(
                                     {
                                         return Err("provider_held");
                                     }
-                                    fresh = effective_policy(settings, &config)
+                                    fresh = effective_policy(dir, settings, &config)
                                         .filter(|p| p.enabled)
-                                        .map(|mut p| {
-                                            p.dynamic_scaling_enabled = crate::auto_policy::AutoPolicyStore::auto_adjust_capabilities_for_dir(dir);
-                                            p
-                                        })
                                         .ok_or("refill_disabled")?;
                                     let live_burn =
                                         provider_burn_mode(&modes, Some(settings), &candidate.provider);
@@ -660,7 +661,7 @@ pub(crate) fn tick(
                                     (&fresh, if slow { cap.min(1) } else { cap }, slow)
                                 } else {
                                     ram = sample_ram();
-                                    cpu = (runtime.sample_cpu)();
+                                    cpu = cached_cpu().or(cpu);
                                     let live_cap = crate::engine_limits_gate::refill_capacity(
                                         &t, &policy, snapshot.burn_mode_providers.contains(&candidate.provider), ram, cpu,
                                     );
@@ -721,13 +722,16 @@ pub(crate) fn tick(
         }
         _ => "idle",
     };
-    let refresh =
-        automatic && (launched > 0 || current != active || ram != snapshot.current_ram_pct);
+    let refresh = automatic
+        && (launched > 0
+            || current != active
+            || ram != snapshot.current_ram_pct
+            || cpu != snapshot.current_cpu_pct);
     let active = current;
     // Re-read the queue after claims so the hook sees the new occupancy and
     // conflict keys, and only work that is still queued.
     let (snapshot, candidates) = if refresh {
-        let Some(updated) = local(dir, &t, &config, status, active, ram, open_prs, &mut routes).and_then(sanitize) else {
+        let Some(updated) = local(dir, &t, &config, status, active, ram, cpu, open_prs, &mut routes).and_then(sanitize) else {
             clear(dir)?;
             return Ok(Outcome::Cleared);
         };
@@ -742,54 +746,16 @@ pub(crate) fn tick(
     let final_cap = final_scaling.effective_slots;
     let effective_slots = snapshot.current_ram_pct.map(|_| final_cap);
     let headroom_slots = snapshot.current_ram_pct.map(|_| final_scaling.headroom_bonus_slots);
-    let summary = json!({"dispatch_status":dispatch_status,"launched":launched,"enabled":true,"min_active_streams":target,
+    let mut summary = json!({"dispatch_status":dispatch_status,"launched":launched,"enabled":true,
         "effective_slots":effective_slots,"effective_target_slots":effective_slots,"resource_headroom_slots":headroom_slots,
-        "active_slots":active,"max_active_streams":policy.max_active_streams,"max_ram_pct":policy.max_ram_pct,
-        "max_cpu_pct":policy.effective_max_cpu_pct(),"ram_pct":snapshot.current_ram_pct,"cpu_pct":snapshot.current_cpu_pct,
+        "active_slots":active,"ram_pct":snapshot.current_ram_pct,"cpu_pct":snapshot.current_cpu_pct,
         "open_slots":active.map(|n|final_cap.saturating_sub(n)),"planned_refills":active.and(planned),"source":source});
+    for (key, value) in cached::capacity_settings(&t, &policy) {
+        summary[key] = value;
+    }
     let doc = json!({"observed_at":at.floor() as u64,"snapshot":snapshot,"candidates":candidates,"summary":summary});
     atomic(&dir.join(OUTPUT_FILE), &serde_json::to_vec(&doc)?, None)?;
     Ok(Outcome::Published)
-}
-
-pub(crate) fn summary(dir: &Path) -> Value {
-    let Some((_, policy, _)) = settings(dir) else {
-        return json!({"enabled":null,"source":"config_error","dispatch_status":"config_error",
-            "min_active_streams":null,"effective_slots":null,"effective_target_slots":null,"resource_headroom_slots":null,
-            "max_active_streams":null,"max_ram_pct":null,"max_cpu_pct":null,"ram_pct":null,"cpu_pct":null,
-            "active_slots":null,"open_slots":null,"planned_refills":null,"launched":null});
-    };
-    let target = policy.target_slots_per_pool;
-    if policy.enabled
-        && let Ok(bytes) = read(&dir.join(OUTPUT_FILE), MAX_INPUT_BYTES * 2)
-        && let Ok(doc) = serde_json::from_slice::<Value>(&bytes)
-        && let Some(at) = doc["observed_at"].as_f64()
-        && (0.0..=MAX_INPUT_AGE_S).contains(&(epoch_now() - at))
-        && doc["summary"]["min_active_streams"] == target
-        && doc["summary"]["max_active_streams"] == json!(policy.max_active_streams)
-        && doc["summary"]["max_ram_pct"].as_f64() == Some(policy.max_ram_pct)
-    {
-        let s = &doc["summary"];
-        let eff = s["effective_slots"].as_u64().or_else(|| s["effective_target_slots"].as_u64());
-        return json!({
-            "enabled": true, "min_active_streams": target,
-            "effective_slots": eff, "effective_target_slots": eff,
-            "resource_headroom_slots": s["resource_headroom_slots"].as_u64(),
-            "max_active_streams": policy.max_active_streams, "max_ram_pct": policy.max_ram_pct,
-            "max_cpu_pct": policy.effective_max_cpu_pct(),
-            "ram_pct": s["ram_pct"].as_f64(), "cpu_pct": s["cpu_pct"].as_f64(),
-            "dispatch_status":s["dispatch_status"],"launched":s["launched"].as_u64(),
-            "active_slots": s["active_slots"].as_u64(),
-            "open_slots": s["open_slots"].as_u64(),
-            "planned_refills": s["planned_refills"].as_u64(),
-            "source": if s["source"] == "external_input" {"external_input"} else {"daemon_live"}
-        });
-    }
-    json!({"enabled":policy.enabled,"min_active_streams":target,"effective_slots":null,"effective_target_slots":null,
-        "resource_headroom_slots":null,"active_slots":null,"open_slots":null,
-        "max_active_streams":policy.max_active_streams,"max_ram_pct":policy.max_ram_pct,
-        "max_cpu_pct":policy.effective_max_cpu_pct(),"ram_pct":null,"cpu_pct":null,
-        "planned_refills":null,"source":if policy.enabled {"daemon_live"}else{"disabled"}})
 }
 
 #[cfg(test)]

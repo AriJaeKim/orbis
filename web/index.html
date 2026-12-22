@@ -19927,13 +19927,17 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 
                   <div class="gate-block">
                     <div class="gate-head">
-                      <span class="gate-label">Max Parallel Test &amp; Build Runs</span>
+                      <span class="gate-label">Base Parallel Test &amp; Build Runs</span>
                       <span class="tag mono" id="settingsHeavyJobsTag">2 runs</span>
                     </div>
-                    <div class="gate-sub">Limits how many heavy local regression test suites and builds run at once so your computer stays responsive.</div>
+                    <div class="gate-sub">
+                      Base count of heavy local test suites and builds run at once.
+                      Auto-Adjust Capabilities can raise it up to 16 when RAM and CPU have headroom.
+                    </div>
                     <div class="num-preset-row">
-                      <input class="num-stepper-input mono" id="settingsHeavyJobsInput" type="number" min="1" max="16" value="2" placeholder="Auto" aria-label="Max parallel test and build runs">
-                      <div class="num-preset-chips" role="group" aria-label="Max parallel test and build runs presets">
+                      <input class="num-stepper-input mono" id="settingsHeavyJobsInput" type="number"
+                        min="1" max="16" value="2" placeholder="Auto" aria-label="Base parallel test and build runs">
+                      <div class="num-preset-chips" role="group" aria-label="Base parallel test and build runs presets">
                         <button class="stream-btn" type="button" data-env-jobs="1">1</button>
                         <button class="stream-btn is-active" type="button" data-env-jobs="2">2</button>
                         <button class="stream-btn" type="button" data-env-jobs="3">3</button>
