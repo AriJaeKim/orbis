@@ -510,7 +510,19 @@ fn claude_56_custom_ingest_scopes_efforts_and_respects_reasoning_disabled() {
         .iter()
         .find(|m| m.id == "claude-sonnet-5-6")
         .unwrap();
-    assert_eq!(sonnet.effort_levels, vec!["low", "medium", "high"]);
+    assert_eq!(sonnet.supports_reasoning_effort, Some(false));
+    assert!(sonnet.effort_levels.is_empty());
+    let reloaded_anthro = CustomProviderStore::new(&dir)
+        .get("anthro-claude56")
+        .unwrap()
+        .unwrap();
+    let persisted_sonnet = reloaded_anthro
+        .ingested_models
+        .iter()
+        .find(|m| m.id == "claude-sonnet-5-6")
+        .unwrap();
+    assert_eq!(persisted_sonnet.supports_reasoning_effort, Some(false));
+    assert!(persisted_sonnet.effort_levels.is_empty());
 
     // Third-party AnthropicCompatible gateway and unreserved claudeagent* custom IDs must NOT
     // receive official Claude-only defaults unless they advertise explicit effort levels.
@@ -600,6 +612,40 @@ fn claude_56_custom_ingest_scopes_efforts_and_respects_reasoning_disabled() {
             vec!["low", "medium", "high", "ultrathink"],
             "{id} must honor explicit effort evidence"
         );
+    }
+
+    // Verify GET /v1/models/registry views for unreserved lowercase claudeagent* custom IDs
+    // never receive official Claude 5.6 defaults (ultrathink, option_key, ultracode).
+    let registered = store.registry.list().unwrap();
+    for id in ["claudeagent_proxy", "claudeagent_spoof"] {
+        let opus_view = registered
+            .iter()
+            .find(|m| m.provider_id == id && m.model_id == "claude-opus-5-6")
+            .unwrap()
+            .view();
+        assert!(
+            opus_view.get("supported_effort_levels").is_none(),
+            "{id} opus view must not synthesize top-level supported_effort_levels"
+        );
+        assert!(
+            opus_view["capabilities"]
+                .get("supported_effort_levels")
+                .is_none(),
+            "{id} opus view must not synthesize capabilities.supported_effort_levels"
+        );
+        assert!(opus_view.get("default_effort").is_none(), "{id} opus");
+        assert!(opus_view.get("option_key").is_none(), "{id} opus");
+        assert!(opus_view.get("ultracode").is_none(), "{id} opus");
+
+        let sonnet_view = registered
+            .iter()
+            .find(|m| m.provider_id == id && m.model_id == "claude-sonnet-5-6")
+            .unwrap()
+            .view();
+        assert!(sonnet_view.get("supported_effort_levels").is_none(), "{id} sonnet");
+        assert!(sonnet_view.get("default_effort").is_none(), "{id} sonnet");
+        assert!(sonnet_view.get("option_key").is_none(), "{id} sonnet");
+        assert!(sonnet_view.get("ultracode").is_none(), "{id} sonnet");
     }
 
     let _ = fs::remove_dir_all(&dir);

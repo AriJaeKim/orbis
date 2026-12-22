@@ -167,11 +167,14 @@ pub(super) fn probe_single_model(
         }
     }
 
+    let supports_reasoning_effort = hint
+        .supports_reasoning_effort
+        .or_else(|| (hint.supports_thinking == Some(false)).then_some(false));
     let is_claude = is_official_anthropic_provider(record);
     let effort_levels = map_effort_levels(
         &hint.id,
         supports_thinking,
-        hint.supports_reasoning_effort,
+        supports_reasoning_effort,
         is_claude,
         hint.effort_levels.clone(),
     );
@@ -184,6 +187,7 @@ pub(super) fn probe_single_model(
         supports_json_mode,
         supports_vision,
         supports_thinking,
+        supports_reasoning_effort,
         context_window,
         effort_levels,
         speed_probed,

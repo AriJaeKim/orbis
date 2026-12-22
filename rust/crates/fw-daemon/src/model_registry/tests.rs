@@ -126,6 +126,60 @@ fn claude_56_view_respects_capability_restrictions_and_provider_scope() {
     assert!(third_party.get("default_effort").is_none());
     assert!(third_party.get("option_key").is_none());
     assert!(third_party.get("ultracode").is_none());
+
+    assert!(is_claude_provider("claudeAgent"));
+    assert!(is_claude_provider("claudeAgent_2"));
+    assert!(is_claude_provider("claude"));
+    assert!(is_claude_provider("anthropic"));
+    assert!(!is_claude_provider("claudeagent"));
+    assert!(!is_claude_provider("claudeagent_proxy"));
+    assert!(!is_claude_provider("claudeagent_spoof"));
+}
+
+#[test]
+fn gemini_carbon_and_helium_respect_reasoning_disabled() {
+    let r = store().registry;
+    let disabled_caps = Capabilities {
+        supports_reasoning_effort: Some(false),
+        ..Default::default()
+    };
+    r.ingest_discovered_models(
+        "antigravity",
+        [
+            ("gemini-4-carbon", disabled_caps.clone()),
+            ("gemini-helium", disabled_caps.clone()),
+        ],
+        now(),
+    )
+    .unwrap();
+    let rows = r.list().unwrap();
+    for (id, expected_label) in [
+        ("gemini-4-carbon", "Gemini 4 Carbon"),
+        ("gemini-helium", "Gemini Helium"),
+    ] {
+        let view = rows
+            .iter()
+            .find(|m| m.model_id == id)
+            .unwrap()
+            .view();
+        assert_eq!(view["label"], expected_label, "{id}");
+        assert!(view.get("supported_effort_levels").is_none(), "{id}");
+        assert!(view.get("default_effort").is_none(), "{id}");
+        assert!(view.get("option_key").is_none(), "{id}");
+        assert!(view["capabilities"].get("supported_effort_levels").is_none(), "{id}");
+
+        let mut catalog_row = json!({
+            "id": id,
+            "supported_effort_levels": ["low", "high"],
+            "default_effort": "high",
+            "option_key": "thought_level",
+        });
+        apply_model_options("antigravity", id, &disabled_caps, &mut catalog_row);
+        assert_eq!(catalog_row["label"], expected_label, "{id}");
+        assert_eq!(catalog_row["supported_effort_levels"], json!([]), "{id}");
+        assert!(catalog_row.get("default_effort").is_none(), "{id}");
+        assert!(catalog_row.get("option_key").is_none(), "{id}");
+    }
 }
 
 fn seed_astra(r: &ModelRegistry) -> usize {
@@ -800,7 +854,8 @@ fn rediscovery_narrows_unpinned_capabilities_and_preserves_pinned() {
     assert_eq!(pinned.capabilities.supported_effort_levels, Some(full_efforts));
 
     assert!(is_claude_provider("claudeAgent_2"));
-    assert!(is_claude_provider("claudeagent_work"));
+    assert!(is_claude_provider("claudeAgent_work"));
+    assert!(!is_claude_provider("claudeagent_work"));
     assert!(!is_claude_provider("claudeAgent_"));
     assert!(!is_claude_provider("openrouter"));
 }

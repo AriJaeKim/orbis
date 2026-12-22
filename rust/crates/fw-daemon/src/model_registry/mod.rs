@@ -112,10 +112,9 @@ fn family(provider: &str, id: &str) -> String {
 }
 
 pub(crate) fn is_claude_provider(provider: &str) -> bool {
-    let lower = provider.to_ascii_lowercase();
-    matches!(lower.as_str(), "claudeagent" | "claude" | "anthropic")
-        || lower
-            .strip_prefix("claudeagent_")
+    matches!(provider, "claudeAgent" | "claude" | "anthropic")
+        || provider
+            .strip_prefix("claudeAgent_")
             .is_some_and(|suffix| !suffix.is_empty())
 }
 
@@ -140,11 +139,19 @@ pub(crate) fn apply_model_options(
     };
     if id == "gemini-helium" {
         row["label"] = json!("Gemini Helium");
+        if capabilities.supports_reasoning_effort == Some(false) {
+            clear_reasoning_options(row);
+            return;
+        }
         row["supported_effort_levels"] = json!(["low", "medium", "high", "xhigh"]);
         row["default_effort"] = json!("high");
         row["option_key"] = json!("thought_level");
     } else if is_carbon(id) {
         row["label"] = json!("Gemini 4 Carbon");
+        if capabilities.supports_reasoning_effort == Some(false) {
+            clear_reasoning_options(row);
+            return;
+        }
         row["supported_effort_levels"] = json!(CARBON_EFFORTS);
         row["default_effort"] = json!(CARBON_DEFAULT);
         row["option_key"] = json!("thought_level");

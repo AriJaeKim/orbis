@@ -289,3 +289,39 @@ test("Claude 5.6 models keep medium default effort, ultrathink support and 5.5 c
   assert.deepEqual([...customGw.efforts], ["low", "high"]);
   assert.deepEqual([...window.fwModelEfforts("Custom GW", "claude-opus-5-6")], ["Low", "High"]);
 });
+
+test("Carbon, Helium, and custom ingested models with supports_reasoning_effort: false suppress efforts and option_key", () => {
+  const { window, ctx } = setup();
+  ctx.mergeModelCatalog(
+    {providers: [{provider: "antigravity", available: true, models: [
+      {id: "gemini-4-carbon", label: "Gemini 4 Carbon", supports_reasoning_effort: false, supported_effort_levels: []},
+      {id: "google/gemini-4-carbon:latest", capabilities: {supports_reasoning_effort: false}},
+      {id: "gemini-helium", label: "Gemini Helium", supports_reasoning_effort: false, supported_effort_levels: []},
+    ]}]},
+    {},
+    {},
+    {providers: [{id: "custom-disabled", display_name: "Custom Disabled", ingested_models: [
+      {id: "claude-sonnet-5-6", supports_reasoning_effort: false, effort_levels: []},
+      {id: "gemini-4-carbon", supports_reasoning_effort: false, effort_levels: []},
+    ]}]}
+  );
+  for (const [provider, id, expectedLabel] of [
+    ["Antigravity", "gemini-4-carbon", "Gemini 4 Carbon"],
+    ["Antigravity", "google/gemini-4-carbon:latest", "Gemini 4 Carbon"],
+    ["Antigravity", "gemini-helium", "Gemini Helium"],
+    ["Custom Disabled", "claude-sonnet-5-6", "claude-sonnet-5-6"],
+    ["Custom Disabled", "gemini-4-carbon", "Gemini 4 Carbon"],
+  ]) {
+    const row = window.FW_T3_MODEL_CATALOG.find(m => m.provider === provider && m.id === id);
+    assert.ok(row, `${provider}:${id}`);
+    assert.equal(row.label, expectedLabel, `${provider}:${id}`);
+    assert.deepEqual([...row.efforts], ["auto"], `${provider}:${id}`);
+    assert.equal(row.default_effort, "auto", `${provider}:${id}`);
+    assert.equal(row.option_key, undefined, `${provider}:${id}`);
+    assert.equal(row.ultracode, undefined, `${provider}:${id}`);
+    assert.deepEqual([...window.fwModelEfforts(provider, id)], ["Auto"], `${provider}:${id}`);
+    if (provider === "Antigravity") {
+      assert.deepEqual([...window.fwModelEfforts("Gemini", id)], ["Auto"], `Gemini:${id}`);
+    }
+  }
+});

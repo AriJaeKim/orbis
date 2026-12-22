@@ -21877,13 +21877,24 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (!rows.has(family)) rows.set(family, new Map());
       const models = rows.get(family);
       if (models.has(id)) return;
-      if (isCarbonModelId(id)) {
-        const carbon = DEFAULT_T3_MODEL_CATALOG.find(m => m.id === "gemini-4-carbon");
-        models.set(id, { ...carbon, id, provider: family, provider_group: family });
-        return;
-      }
       const reasoningDisabled = model.supports_reasoning_effort === false
         || model.capabilities?.supports_reasoning_effort === false;
+      if (isCarbonModelId(id)) {
+        const carbon = DEFAULT_T3_MODEL_CATALOG.find(m => m.id === "gemini-4-carbon");
+        if (reasoningDisabled) {
+          models.set(id, {
+            provider: family,
+            provider_group: family,
+            id,
+            label: model.label || model.name || carbon?.label || "Gemini 4 Carbon",
+            efforts: ["auto"],
+            default_effort: "auto",
+          });
+        } else {
+          models.set(id, { ...carbon, id, provider: family, provider_group: family });
+        }
+        return;
+      }
       const normalizeLevels = (arr) => Array.isArray(arr)
         ? arr
             .filter(v => typeof v === "string")

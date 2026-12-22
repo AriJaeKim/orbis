@@ -64,6 +64,8 @@ pub struct IngestedModelProfile {
     pub supports_json_mode: bool,
     pub supports_vision: bool,
     pub supports_thinking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning_effort: Option<bool>,
     pub context_window: Option<u64>,
     pub effort_levels: Vec<String>,
     pub speed_probed: bool,
@@ -90,7 +92,11 @@ impl IngestedModelProfile {
         {
             return Err(ProviderIngestError::InvalidInput("invalid_context_window"));
         }
-        if self.effort_levels.is_empty()
+        if self.supports_reasoning_effort == Some(false) {
+            if !self.effort_levels.is_empty() {
+                return Err(ProviderIngestError::InvalidInput("invalid_effort_levels"));
+            }
+        } else if self.effort_levels.is_empty()
             || self.effort_levels.len() > CANONICAL_EFFORT_LEVELS.len()
             || !self
                 .effort_levels

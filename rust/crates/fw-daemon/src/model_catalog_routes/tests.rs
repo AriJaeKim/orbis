@@ -255,6 +255,32 @@ fn helium_catalog_defaults() {
         &mut row,
     );
     assert_eq!(row["default_effort"], "high");
+
+    for (id, expected_label) in [
+        ("gemini-helium", "Gemini Helium"),
+        ("gemini-4-carbon", "Gemini 4 Carbon"),
+    ] {
+        let disabled_item = json!({
+            "slug": id,
+            "capabilities": { "supports_reasoning_effort": false }
+        });
+        let disabled = build_model("antigravity", &disabled_item, id, "", [], None).unwrap();
+        assert_eq!(disabled.label, expected_label, "{id}");
+        assert!(disabled.supported_effort_levels.is_empty(), "{id}");
+        assert_eq!(disabled.supports_reasoning_effort, Some(false), "{id}");
+        let mut disabled_row = json!(disabled);
+        crate::model_registry::apply_model_options(
+            "antigravity",
+            &disabled.id,
+            &disabled.capabilities,
+            &mut disabled_row,
+        );
+        assert_eq!(disabled_row["label"], expected_label, "{id}");
+        assert_eq!(disabled_row["supported_effort_levels"], json!([]), "{id}");
+        assert_eq!(disabled_row["supports_reasoning_effort"], json!(false), "{id}");
+        assert!(disabled_row.get("default_effort").is_none(), "{id}");
+        assert!(disabled_row.get("option_key").is_none(), "{id}");
+    }
 }
 
 #[test]
