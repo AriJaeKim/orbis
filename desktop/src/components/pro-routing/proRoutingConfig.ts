@@ -32,6 +32,8 @@ export const KNOWN_ROUTING_MODELS: readonly string[] = [
   "gemini-neon",
   "gemini-helium",
   "gpt-6.3-astra",
+  "claude-opus-5-6",
+  "claude-sonnet-5-6",
   "claude-fable-5-2",
   "gemini-hydrogen",
   "local-bonsai",

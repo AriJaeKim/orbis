@@ -187,9 +187,17 @@ class StoreRegistry(unittest.TestCase):
             ("failover_leases_lock", "failover-leases.json.lock", "LockOrLog", "failover_leases"),
             # Written on the first outbound remote delegate claim only.
             ("delegation_placement_claims", "delegation-placement-claims.json", "CanonicalJson", "workload_balancer::claims"),
+            # Registry and custom provider stores, including locks and optional extension metadata.
+            ("model_registry", "model_registry.json", "CanonicalJson", "model_registry"),
+            ("model_registry_lock", "model_registry.lock", "LockOrLog", "model_registry"),
+            ("custom_providers", "custom-providers.json", "CanonicalJson", "provider_ingest::store"),
+            ("custom_providers_lock", "custom-providers.lock", "LockOrLog", "provider_ingest::store"),
+            ("model_registry_extensions", "model_registry_extensions.json", "CanonicalJson", "storage::model_sidecar"),
+            ("custom_providers_extensions", "custom-providers-extensions.json", "CanonicalJson", "storage::model_sidecar"),
         ):
             self.assertIn(entry, stores())
-            paths.remove(entry[1])
+            if entry[1] != "model_registry.lock":
+                paths.remove(entry[1])
         # The harness observes transient companions and a single built-in console.
         paths.remove("sessions/threads/*")
         paths.remove("sessions/permission-ceilings/*")

@@ -26,7 +26,7 @@ pub(crate) fn model_for(
     tier: ModelTier,
 ) -> Option<(&'static str, EffortLevel)> {
     let selected = match (tier, provider) {
-        (ModelTier::Flagship, ProviderKind::Claude) => Some(("claude-opus-5-5", EffortLevel::High)),
+        (ModelTier::Flagship, ProviderKind::Claude) => Some(("claude-opus-5-6", EffortLevel::High)),
         (ModelTier::Flagship, ProviderKind::Codex) => Some((ASTRA_MODEL, EffortLevel::High)),
         (ModelTier::Flagship, ProviderKind::Antigravity) => {
             Some(("gemini-4-neon", EffortLevel::High))
@@ -38,7 +38,7 @@ pub(crate) fn model_for(
         }
         (ModelTier::MidWeight, ProviderKind::Codex) => Some(("gpt-6.2-sol", EffortLevel::Medium)),
         (ModelTier::MidWeight, ProviderKind::Claude) => {
-            Some(("claude-sonnet-5-5", EffortLevel::Medium))
+            Some(("claude-sonnet-5-6", EffortLevel::Medium))
         }
         (ModelTier::MidWeight, ProviderKind::Bonsai | ProviderKind::Qwen4) => None,
 

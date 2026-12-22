@@ -25,6 +25,163 @@ fn carbon_view_after_discovery() {
     assert_eq!(row["option_key"], "thought_level");
 }
 
+#[test]
+fn claude_56_view_after_discovery() {
+    let r = store().registry;
+    r.ingest_discovered_models(
+        "claudeAgent",
+        [
+            ("claude-opus-5-6", Capabilities::default()),
+            ("claude-sonnet-5-6", Capabilities::default()),
+        ],
+        now(),
+    )
+    .unwrap();
+    let rows = r.list().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (row, expected_id, expected_label) in [
+        (rows[0].view(), "claude-opus-5-6", "Claude Opus 5.6"),
+        (rows[1].view(), "claude-sonnet-5-6", "Claude Sonnet 5.6"),
+    ] {
+        assert_eq!(row["model_id"], expected_id);
+        assert_eq!(row["label"], expected_label);
+        assert_eq!(
+            row["supported_effort_levels"],
+            json!(fw_core::direct_cli_runner::CLAUDE_56_EFFORTS)
+        );
+        assert_eq!(
+            row["default_effort"],
+            fw_core::direct_cli_runner::CLAUDE_56_DEFAULT
+        );
+        assert_eq!(row["option_key"], "effort");
+        assert!(row.get("ultracode").is_none());
+    }
+}
+
+#[test]
+fn claude_56_view_respects_capability_restrictions_and_provider_scope() {
+    let r = store().registry;
+    r.ingest_discovered_models(
+        "claudeAgent",
+        [
+            (
+                "claude-opus-5-6",
+                Capabilities {
+                    supported_effort_levels: Some(vec![
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                    ]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "claude-sonnet-5-6",
+                Capabilities {
+                    supports_reasoning_effort: Some(false),
+                    ..Default::default()
+                },
+            ),
+        ],
+        now(),
+    )
+    .unwrap();
+    r.ingest_discovered_models(
+        "openrouter",
+        [("claude-opus-5-6", Capabilities::default())],
+        now(),
+    )
+    .unwrap();
+
+    let rows = r.list().unwrap();
+    let restricted = rows
+        .iter()
+        .find(|m| m.provider_id == "claudeAgent" && m.model_id == "claude-opus-5-6")
+        .unwrap()
+        .view();
+    assert_eq!(
+        restricted["supported_effort_levels"],
+        json!(["low", "medium", "high"])
+    );
+    assert_eq!(restricted["default_effort"], "medium");
+    assert_eq!(restricted["option_key"], "effort");
+    assert!(restricted.get("ultracode").is_none());
+
+    let disabled = rows
+        .iter()
+        .find(|m| m.provider_id == "claudeAgent" && m.model_id == "claude-sonnet-5-6")
+        .unwrap()
+        .view();
+    assert_eq!(disabled["label"], "Claude Sonnet 5.6");
+    assert!(disabled.get("supported_effort_levels").is_none());
+    assert!(disabled.get("option_key").is_none());
+    assert!(disabled.get("ultracode").is_none());
+
+    let third_party = rows
+        .iter()
+        .find(|m| m.provider_id == "openrouter" && m.model_id == "claude-opus-5-6")
+        .unwrap()
+        .view();
+    assert!(third_party.get("supported_effort_levels").is_none());
+    assert!(third_party.get("default_effort").is_none());
+    assert!(third_party.get("option_key").is_none());
+    assert!(third_party.get("ultracode").is_none());
+
+    assert!(is_claude_provider("claudeAgent"));
+    assert!(is_claude_provider("claudeAgent_2"));
+    assert!(is_claude_provider("claude"));
+    assert!(is_claude_provider("anthropic"));
+    assert!(!is_claude_provider("claudeagent"));
+    assert!(!is_claude_provider("claudeagent_proxy"));
+    assert!(!is_claude_provider("claudeagent_spoof"));
+}
+
+#[test]
+fn gemini_carbon_and_helium_respect_reasoning_disabled() {
+    let r = store().registry;
+    let disabled_caps = Capabilities {
+        supports_reasoning_effort: Some(false),
+        ..Default::default()
+    };
+    r.ingest_discovered_models(
+        "antigravity",
+        [
+            ("gemini-4-carbon", disabled_caps.clone()),
+            ("gemini-helium", disabled_caps.clone()),
+        ],
+        now(),
+    )
+    .unwrap();
+    let rows = r.list().unwrap();
+    for (id, expected_label) in [
+        ("gemini-4-carbon", "Gemini 4 Carbon"),
+        ("gemini-helium", "Gemini Helium"),
+    ] {
+        let view = rows
+            .iter()
+            .find(|m| m.model_id == id)
+            .unwrap()
+            .view();
+        assert_eq!(view["label"], expected_label, "{id}");
+        assert!(view.get("supported_effort_levels").is_none(), "{id}");
+        assert!(view.get("default_effort").is_none(), "{id}");
+        assert!(view.get("option_key").is_none(), "{id}");
+        assert!(view["capabilities"].get("supported_effort_levels").is_none(), "{id}");
+
+        let mut catalog_row = json!({
+            "id": id,
+            "supported_effort_levels": ["low", "high"],
+            "default_effort": "high",
+            "option_key": "thought_level",
+        });
+        apply_model_options("antigravity", id, &disabled_caps, &mut catalog_row);
+        assert_eq!(catalog_row["label"], expected_label, "{id}");
+        assert_eq!(catalog_row["supported_effort_levels"], json!([]), "{id}");
+        assert!(catalog_row.get("default_effort").is_none(), "{id}");
+        assert!(catalog_row.get("option_key").is_none(), "{id}");
+    }
+}
+
 fn seed_astra(r: &ModelRegistry) -> usize {
     r.ingest_discovered_models(PROVIDER, [(ID, Capabilities::default())], now())
         .unwrap()
@@ -309,6 +466,8 @@ fn refresh_auto_profiles_once_but_cache_reads_do_not() {
                     label: ID.into(),
                     supported_effort_levels: vec![],
                     tier: None,
+                    supports_reasoning_effort: None,
+                    inferred_effort_defaults: false,
                 }],
             })
         }
@@ -561,4 +720,244 @@ fn batch_keys_include_provider_and_merge_duplicate_discoveries() {
     for row in rows {
         assert_eq!(row.capabilities.supports_tools, (row.provider_id == "first").then_some(true));
     }
+}
+
+#[test]
+fn rediscovery_narrows_unpinned_capabilities_and_preserves_pinned() {
+    let s = store();
+    let r = &s.registry;
+    let full_efforts: Vec<String> = fw_core::direct_cli_runner::CLAUDE_56_EFFORTS
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    r.ingest_discovered_models(
+        "claudeAgent_2",
+        [
+            (
+                "claude-opus-5-6",
+                Capabilities {
+                    supports_tools: Some(true),
+                    supports_reasoning_effort: Some(true),
+                    supported_effort_levels: Some(full_efforts.clone()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "claude-sonnet-5-6",
+                Capabilities {
+                    supports_tools: Some(true),
+                    supports_reasoning_effort: Some(true),
+                    supported_effort_levels: Some(full_efforts.clone()),
+                    ..Default::default()
+                },
+            ),
+        ],
+        now(),
+    )
+    .unwrap();
+    // Seed a third model and pin it via PUT so rediscovery must not overwrite it.
+    r.ingest_discovered_models(
+        "claudeAgent",
+        [(
+            "claude-opus-5-6",
+            Capabilities {
+                supports_reasoning_effort: Some(true),
+                supported_effort_levels: Some(full_efforts.clone()),
+                ..Default::default()
+            },
+        )],
+        now(),
+    )
+    .unwrap();
+    request(
+        &s,
+        "PUT",
+        &format!("{ROOT}/claude-opus-5-6?provider_id=claudeAgent"),
+        r#"{"pinned_by_user":true}"#,
+        200,
+    );
+
+    // Rediscover with narrowed effort list on opus, disabled reasoning on sonnet, and disabled on pinned.
+    r.ingest_discovered_models(
+        "claudeAgent_2",
+        [
+            (
+                "claude-opus-5-6",
+                Capabilities {
+                    supports_reasoning_effort: Some(true),
+                    supported_effort_levels: Some(vec!["low".into(), "medium".into(), "high".into()]),
+                    ..Default::default()
+                },
+            ),
+            (
+                "claude-sonnet-5-6",
+                Capabilities {
+                    supports_reasoning_effort: Some(false),
+                    supported_effort_levels: Some(vec!["high".into()]),
+                    ..Default::default()
+                },
+            ),
+        ],
+        now(),
+    )
+    .unwrap();
+    r.ingest_discovered_models(
+        "claudeAgent",
+        [(
+            "claude-opus-5-6",
+            Capabilities {
+                supports_reasoning_effort: Some(false),
+                ..Default::default()
+            },
+        )],
+        now(),
+    )
+    .unwrap();
+
+    let rows = r.list().unwrap();
+    let opus = rows
+        .iter()
+        .find(|m| m.provider_id == "claudeAgent_2" && m.model_id == "claude-opus-5-6")
+        .unwrap();
+    assert_eq!(opus.capabilities.supports_tools, Some(true));
+    assert_eq!(
+        opus.capabilities.supported_effort_levels,
+        Some(vec!["low".into(), "medium".into(), "high".into()])
+    );
+    let opus_view = opus.view();
+    assert_eq!(opus_view["label"], "Claude Opus 5.6");
+    assert_eq!(
+        opus_view["supported_effort_levels"],
+        json!(["low", "medium", "high"])
+    );
+
+    let sonnet = rows
+        .iter()
+        .find(|m| m.provider_id == "claudeAgent_2" && m.model_id == "claude-sonnet-5-6")
+        .unwrap();
+    assert_eq!(sonnet.capabilities.supports_tools, Some(true));
+    assert_eq!(sonnet.capabilities.supports_reasoning_effort, Some(false));
+    assert_eq!(sonnet.capabilities.supported_effort_levels, None);
+    let sonnet_view = sonnet.view();
+    assert_eq!(sonnet_view["label"], "Claude Sonnet 5.6");
+    assert!(sonnet_view.get("supported_effort_levels").is_none());
+    assert!(sonnet_view.get("option_key").is_none());
+    assert!(sonnet_view.get("ultracode").is_none());
+    assert!(sonnet_view["capabilities"].get("supported_effort_levels").is_none());
+
+    let pinned = rows
+        .iter()
+        .find(|m| m.provider_id == "claudeAgent" && m.model_id == "claude-opus-5-6")
+        .unwrap();
+    assert!(pinned.efficiency_profile.pinned_by_user);
+    assert_eq!(pinned.capabilities.supports_reasoning_effort, Some(true));
+    assert_eq!(pinned.capabilities.supported_effort_levels, Some(full_efforts));
+
+    assert!(is_claude_provider("claudeAgent_2"));
+    assert!(is_claude_provider("claudeAgent_work"));
+    assert!(!is_claude_provider("claudeagent_work"));
+    assert!(!is_claude_provider("claudeAgent_"));
+    assert!(!is_claude_provider("openrouter"));
+}
+
+#[test]
+fn catalog_only_probe_narrows_capabilities_and_refreshes_recommendations() {
+    #[derive(Debug)]
+    struct CatalogOnlyRunner(Capabilities);
+    impl ModelProbeRunner for CatalogOnlyRunner {
+        fn catalog_only(&self) -> bool {
+            true
+        }
+        fn run(&self, _p: &str, _id: &str, _b: Budget) -> Result<Observation> {
+            Ok(Observation {
+                input_tokens: Some(0),
+                output_tokens: Some(0),
+                capabilities: self.0.clone(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let r = store().registry.with_runner(Arc::new(CatalogOnlyRunner(Capabilities {
+        context_window_tokens: Some(4_000),
+        supports_tools: Some(false),
+        supports_reasoning_effort: Some(false),
+        ..Default::default()
+    })));
+    seed_astra(&r);
+    for _ in 0..MIN_SAMPLES {
+        r.record_live_observation(ID, sample()).unwrap();
+    }
+    let before = r.list().unwrap().remove(0);
+    assert_eq!(before.efficiency_profile.recommended_compact_threshold_tokens, Some(8_500));
+    assert_eq!(before.efficiency_profile.recommended_reasoning_effort, Some(Effort::Low));
+    assert!(before.efficiency_profile.recommended_roles.contains(&Role::Coding));
+
+    let after = r.probe(ID, Some(PROVIDER), now()).unwrap();
+    assert_eq!(after.capabilities.context_window_tokens, Some(4_000));
+    assert_eq!(after.capabilities.supports_reasoning_effort, Some(false));
+    assert_eq!(after.efficiency_profile.recommended_compact_threshold_tokens, Some(3_400));
+    assert_eq!(after.efficiency_profile.recommended_reasoning_effort, None);
+    assert!(!after.efficiency_profile.recommended_roles.contains(&Role::Coding));
+}
+
+#[test]
+fn put_disabling_reasoning_clears_persisted_effort_levels_and_validates_lines() {
+    let s = store();
+    s.registry
+        .ingest_discovered_models(
+            "claudeAgent",
+            [(
+                "claude-opus-5-6",
+                Capabilities {
+                    supports_reasoning_effort: Some(true),
+                    supported_effort_levels: Some(vec!["low".into(), "medium".into(), "high".into()]),
+                    ..Default::default()
+                },
+            )],
+            now(),
+        )
+        .unwrap();
+    let path = format!("{ROOT}/claude-opus-5-6?provider_id=claudeAgent");
+    request(&s, "PUT", &path, r#"{"capabilities":{"supports_reasoning_effort":false}}"#, 200);
+    assert_eq!(s.registry.list().unwrap()[0].capabilities.supported_effort_levels, None);
+    request(&s, "PUT", &path, r#"{"capabilities":{"supports_reasoning_effort":true}}"#, 200);
+    assert_eq!(s.registry.list().unwrap()[0].capabilities.supported_effort_levels, None);
+
+    // Empty supported_effort_levels must be rejected with HTTP 400 (disable reasoning with supports_reasoning_effort: false).
+    let empty_caps = Capabilities {
+        supported_effort_levels: Some(vec![]),
+        ..Default::default()
+    };
+    assert!(!empty_caps.valid());
+    request(&s, "PUT", &path, r#"{"capabilities":{"supported_effort_levels":[]}}"#, 400);
+    request(
+        &s,
+        "PUT",
+        &path,
+        r#"{"capabilities":{"supports_reasoning_effort":false,"supported_effort_levels":[]}}"#,
+        400,
+    );
+    request(
+        &s,
+        "POST",
+        ROOT,
+        r#"{"provider_id":"claudeAgent","model_id":"claude-sonnet-5-6","capabilities":{"supported_effort_levels":[]}}"#,
+        400,
+    );
+
+    for bad in ["", " high", "high ", "high\n", "high\u{0007}", "high\u{2028}", "high\u{2029}"] {
+        let caps = Capabilities {
+            supported_effort_levels: Some(vec![bad.into()]),
+            ..Default::default()
+        };
+        assert!(!caps.valid(), "expected invalid effort level: {bad:?}");
+        let body = json!({"capabilities": {"supported_effort_levels": [bad]}}).to_string();
+        request(&s, "PUT", &path, &body, 400);
+    }
+    let valid_caps = Capabilities {
+        supported_effort_levels: Some(vec!["low".into(), "ultrathink".into()]),
+        ..Default::default()
+    };
+    assert!(valid_caps.valid());
 }

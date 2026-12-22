@@ -42,7 +42,13 @@ fn apply(m: &mut Model, c: Change) -> Result<()> {
         for (k, v) in caps.as_object().ok_or(Error::Invalid)? {
             raw[k] = v.clone();
         }
-        let updated: Capabilities = serde_json::from_value(raw).map_err(|_| Error::Invalid)?;
+        let mut updated: Capabilities = serde_json::from_value(raw).map_err(|_| Error::Invalid)?;
+        if !updated.valid() {
+            return Err(Error::Invalid);
+        }
+        if updated.supports_reasoning_effort == Some(false) {
+            updated.supported_effort_levels = None;
+        }
         if updated != m.capabilities {
             m.capabilities = updated;
             m.provenance = Provenance::Unknown;

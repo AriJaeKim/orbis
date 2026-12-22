@@ -161,6 +161,8 @@ fn json_string(text: &str) -> String {
 
 pub const CARBON_EFFORTS: [&str; 3] = ["low", "medium", "high"];
 pub const CARBON_DEFAULT: &str = "high";
+pub const CLAUDE_56_EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultrathink"];
+pub const CLAUDE_56_DEFAULT: &str = "medium";
 
 fn split_effort_suffix(id: &str) -> (&str, Option<&'static str>) {
     id.rsplit_once('-')
@@ -254,7 +256,8 @@ fn effort_allowed_for_model(model: &str, effort: &str) -> bool {
         "persistent" => lower == "gpt-6.3-astra",
         "ultrathink" => matches!(
             lower.as_str(),
-            "claude-opus-5-5"
+            "claude-opus-5-6" | "claude-sonnet-5-6"
+                | "claude-opus-5-5"
                 | "claude-sonnet-5-5"
                 | "claude-haiku-5-5"
                 | "claude-fable-5-2"
@@ -1120,8 +1123,8 @@ mod tests {
         assert!(validate_model_and_effort("gpt-6-luna", Some("persistent")).is_err());
 
         for model in [
-            "claude-opus-5-5",
-            "CLAUDE-OPUS-5-5",
+            "claude-opus-5-6", "CLAUDE-OPUS-5-6", "claude-sonnet-5-6", "CLAUDE-SONNET-5-6",
+            "claude-opus-5-5", "CLAUDE-OPUS-5-5",
             "claude-sonnet-5-5",
             "claude-haiku-5-5",
             "claude-fable-5-2",

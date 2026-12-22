@@ -340,6 +340,8 @@ describe("Routing Rules: CRUD, priority ordering, and dry-run evaluateRoute", ()
       "gemini-neon",
       "gemini-helium",
       "gpt-6.3-astra",
+      "claude-opus-5-6",
+      "claude-sonnet-5-6",
       "claude-fable-5-2",
       "gemini-hydrogen",
       "local-bonsai",

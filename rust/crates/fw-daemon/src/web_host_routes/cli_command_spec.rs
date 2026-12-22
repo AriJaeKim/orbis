@@ -361,6 +361,8 @@ pub(crate) fn build_cli_stdin_command_spec_for_mode(
 fn prompt_effort_extended_levels_are_model_specific() {
     for (provider, model, level) in [
         ("codex", "gpt-6.3-astra", "persistent"),
+        ("claude", "claude-opus-5-6", "ultrathink"),
+        ("claude", "claude-sonnet-5-6", "ultrathink"),
         ("claude", "claude-fable-5-2", "ultrathink"),
     ] {
         let request = ResolvedPromptRequest {

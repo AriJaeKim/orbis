@@ -225,7 +225,8 @@ fn default_worker_tiers() -> BTreeMap<String, Vec<String>> {
     m.insert(
         "anthropic".to_owned(),
         vec![
-            "claude-opus-5-5".to_owned(),
+            "claude-opus-5-6".to_owned(),
+            "claude-sonnet-5-6".to_owned(),
             "claude-sonnet-5-5".to_owned(),
             "claude-haiku-5-5".to_owned(),
         ],

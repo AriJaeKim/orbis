@@ -659,9 +659,6 @@
   "crates/fw-daemon/src/model_drift/tests_routing.rs": [
     "8d70adef06b1c1089ff4"
   ],
-  "crates/fw-daemon/src/model_registry/mod.rs": [
-    "b21abbee8493457c0346"
-  ],
   "crates/fw-daemon/src/model_registry/tests.rs": [
     "ca6bfd9892f2b1c37d90"
   ],
@@ -705,9 +702,6 @@
     "6ed64e47748bb964227c",
     "ae187f1519604255ee8a",
     "ae187f1519604255ee8a"
-  ],
-  "crates/fw-daemon/src/provider_ingest/store.rs": [
-    "5bce53c3f7ce033f1409"
   ],
   "crates/fw-daemon/src/provider_ingest/tests/providers.rs": [
     "e9aa260614266a6ed895"

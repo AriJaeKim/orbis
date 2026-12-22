@@ -5,18 +5,287 @@ use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
+fn claude_56_catalog_defaults_include_efforts_without_unwired_ultracode() {
+    for (id, expected_label) in [
+        ("claude-opus-5-6", "Claude Opus 5.6"),
+        ("claude-sonnet-5-6", "Claude Sonnet 5.6"),
+    ] {
+        let model = build_model("claudeAgent", &Value::Null, id, "", [], None).unwrap();
+        assert_eq!(model.label, expected_label);
+        assert_eq!(
+            model.supported_effort_levels,
+            ["low", "medium", "high", "xhigh", "max", "ultrathink"]
+        );
+        let mut row = json!(model);
+        crate::model_registry::apply_model_options(
+            "claudeAgent",
+            &model.id,
+            &model.capabilities,
+            &mut row,
+        );
+        assert_eq!(row["default_effort"], "medium");
+        assert_eq!(row["option_key"], "effort");
+        assert!(row.get("ultracode").is_none());
+    }
+}
+
+#[test]
+fn claude_56_catalog_and_registry_preserve_restrictions_and_scope_to_claude_providers() {
+    struct ScopedProbe;
+    impl ModelCatalogProbe for ScopedProbe {
+        fn providers(&self) -> Vec<String> {
+            vec![
+                "claudeAgent".into(),
+                "claude".into(),
+                "anthropic".into(),
+                "openrouter".into(),
+            ]
+        }
+
+        fn discover(&self, provider: &str, _refresh: bool) -> Option<ProviderDiscovery> {
+            match provider {
+                // Restricted explicit effort list on Opus 5.6 + thinking:false on Sonnet 5.6
+                "claudeAgent" => project_t3(
+                    provider,
+                    &json!({
+                        "enabled": true,
+                        "installed": true,
+                        "status": "ready",
+                        "checkedAt": "2026-12-07T10:00:00Z",
+                        "models": [
+                            {
+                                "slug": "claude-opus-5-6",
+                                "capabilities": {
+                                    "optionDescriptors": [{
+                                        "id": "effort",
+                                        "options": [{"id": "low"}, {"id": "medium"}, {"id": "high"}]
+                                    }]
+                                }
+                            },
+                            {
+                                "slug": "claude-sonnet-5-6",
+                                "capabilities": { "thinking": false }
+                            }
+                        ]
+                    }),
+                ),
+                // Absent capability info on Claude provider gets full CLAUDE_56_EFFORTS defaults
+                "claude" => project_t3(
+                    provider,
+                    &json!({
+                        "enabled": true,
+                        "installed": true,
+                        "status": "ready",
+                        "checkedAt": "2026-12-07T10:00:00Z",
+                        "models": [{ "slug": "claude-opus-5-6" }]
+                    }),
+                ),
+                // Explicit thinking:false via anthropic provider
+                "anthropic" => project_t3(
+                    provider,
+                    &json!({
+                        "enabled": true,
+                        "installed": true,
+                        "status": "ready",
+                        "checkedAt": "2026-12-07T10:00:00Z",
+                        "models": [{
+                            "slug": "claude-opus-5-6",
+                            "capabilities": { "thinking": false }
+                        }]
+                    }),
+                ),
+                // Non-Claude provider advertising claude-opus-5-6 must not get Claude-only overrides
+                "openrouter" => project_t3(
+                    provider,
+                    &json!({
+                        "enabled": true,
+                        "installed": true,
+                        "status": "ready",
+                        "checkedAt": "2026-12-07T10:00:00Z",
+                        "models": [{
+                            "slug": "claude-opus-5-6",
+                            "name": "OpenRouter Opus 5.6"
+                        }]
+                    }),
+                ),
+                _ => None,
+            }
+        }
+    }
+
+    let root = crate::storage::tests::temp_root("catalog-claude-56-scope");
+    let registry = crate::model_registry::ModelRegistry::new(root);
+    let resp = discover(&ScopedProbe, false, b"", Some(&registry), Utc::now());
+    assert_eq!(resp.status, 200);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    let providers = body["providers"].as_array().unwrap();
+
+    // (a) Explicit restricted effort list and thinking:false preserved in /v1/models/catalog
+    let claude_agent = providers
+        .iter()
+        .find(|p| p["provider"] == "claudeAgent")
+        .unwrap();
+    let ca_models = claude_agent["models"].as_array().unwrap();
+    let ca_opus = ca_models.iter().find(|m| m["id"] == "claude-opus-5-6").unwrap();
+    assert_eq!(ca_opus["label"], "Claude Opus 5.6");
+    assert_eq!(
+        ca_opus["supported_effort_levels"],
+        json!(["low", "medium", "high"])
+    );
+    assert_eq!(ca_opus["default_effort"], "medium");
+    assert_eq!(ca_opus["option_key"], "effort");
+    assert!(ca_opus.get("ultracode").is_none());
+
+    let ca_sonnet = ca_models
+        .iter()
+        .find(|m| m["id"] == "claude-sonnet-5-6")
+        .unwrap();
+    assert_eq!(ca_sonnet["label"], "Claude Sonnet 5.6");
+    assert_eq!(ca_sonnet["supported_effort_levels"], json!([]));
+    assert_eq!(ca_sonnet["supports_reasoning_effort"], json!(false));
+    assert!(ca_sonnet.get("option_key").is_none());
+    assert!(ca_sonnet.get("ultracode").is_none());
+
+    // Contradictory thinking:false + explicit optionDescriptors must still clear efforts and emit supports_reasoning_effort:false
+    let contradictory = project_t3(
+        "claudeAgent_2",
+        &json!({
+            "enabled": true,
+            "installed": true,
+            "status": "ready",
+            "checkedAt": "2026-12-07T10:00:00Z",
+            "models": [{
+                "slug": "claude-opus-5-6",
+                "capabilities": {
+                    "thinking": false,
+                    "optionDescriptors": [{
+                        "id": "effort",
+                        "options": [{"id": "low"}, {"id": "high"}]
+                    }]
+                }
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(contradictory.models[0].label, "Claude Opus 5.6");
+    assert!(contradictory.models[0].supported_effort_levels.is_empty());
+    assert_eq!(contradictory.models[0].supports_reasoning_effort, Some(false));
+    assert_eq!(contradictory.models[0].capabilities.supported_effort_levels, None);
+
+    // (b) Absent capability info on Claude provider gets full CLAUDE_56_EFFORTS + options
+    let claude = providers.iter().find(|p| p["provider"] == "claude").unwrap();
+    let c_opus = &claude["models"][0];
+    assert_eq!(c_opus["label"], "Claude Opus 5.6");
+    assert_eq!(
+        c_opus["supported_effort_levels"],
+        json!(fw_core::direct_cli_runner::CLAUDE_56_EFFORTS)
+    );
+    assert_eq!(c_opus["default_effort"], "medium");
+    assert_eq!(c_opus["option_key"], "effort");
+    assert!(c_opus.get("ultracode").is_none());
+
+    // (a2) thinking:false on anthropic does not expose ultrathink
+    let anthropic = providers
+        .iter()
+        .find(|p| p["provider"] == "anthropic")
+        .unwrap();
+    assert_eq!(anthropic["models"][0]["supported_effort_levels"], json!([]));
+    assert!(anthropic["models"][0].get("ultracode").is_none());
+
+    // (c) Non-Claude provider advertising claude-opus-5-6 does not get Claude-only overrides
+    let openrouter = providers
+        .iter()
+        .find(|p| p["provider"] == "openrouter")
+        .unwrap();
+    let or_opus = &openrouter["models"][0];
+    assert_eq!(or_opus["label"], "OpenRouter Opus 5.6");
+    assert_eq!(or_opus["supported_effort_levels"], json!([]));
+    assert!(or_opus.get("default_effort").is_none());
+    assert!(or_opus.get("option_key").is_none());
+    assert!(or_opus.get("ultracode").is_none());
+
+    // Verify end-to-end preservation in ModelRegistry views
+    let stored = registry.list().unwrap();
+    let view_for = |provider: &str, model_id: &str| {
+        stored
+            .iter()
+            .find(|m| m.provider_id == provider && m.model_id == model_id)
+            .unwrap()
+            .view()
+    };
+
+    let reg_ca_opus = view_for("claudeAgent", "claude-opus-5-6");
+    assert_eq!(
+        reg_ca_opus["supported_effort_levels"],
+        json!(["low", "medium", "high"])
+    );
+    assert_eq!(reg_ca_opus["option_key"], "effort");
+    assert!(reg_ca_opus.get("ultracode").is_none());
+
+    let reg_ca_sonnet = view_for("claudeAgent", "claude-sonnet-5-6");
+    assert!(reg_ca_sonnet.get("supported_effort_levels").is_none());
+    assert!(reg_ca_sonnet.get("ultracode").is_none());
+
+    let reg_claude_opus = view_for("claude", "claude-opus-5-6");
+    assert_eq!(
+        reg_claude_opus["supported_effort_levels"],
+        json!(fw_core::direct_cli_runner::CLAUDE_56_EFFORTS)
+    );
+    assert_eq!(reg_claude_opus["default_effort"], "medium");
+    assert_eq!(reg_claude_opus["option_key"], "effort");
+    assert!(reg_claude_opus.get("ultracode").is_none());
+
+    let reg_or_opus = view_for("openrouter", "claude-opus-5-6");
+    assert!(reg_or_opus.get("supported_effort_levels").is_none());
+    assert!(reg_or_opus.get("default_effort").is_none());
+    assert!(reg_or_opus.get("option_key").is_none());
+    assert!(reg_or_opus.get("ultracode").is_none());
+}
+
+#[test]
 fn helium_catalog_defaults() {
-    let model = build_model(&Value::Null, "gemini-helium", "", [], None).unwrap();
+    let model = build_model("antigravity", &Value::Null, "gemini-helium", "", [], None).unwrap();
     assert_eq!(model.label, "Gemini Helium");
     assert_eq!(model.supported_effort_levels, ["low", "medium", "high", "xhigh"]);
     let mut row = json!(model);
-    crate::model_registry::apply_model_options(&model.id, &mut row);
+    crate::model_registry::apply_model_options(
+        "antigravity",
+        &model.id,
+        &model.capabilities,
+        &mut row,
+    );
     assert_eq!(row["default_effort"], "high");
+
+    for (id, expected_label) in [
+        ("gemini-helium", "Gemini Helium"),
+        ("gemini-4-carbon", "Gemini 4 Carbon"),
+    ] {
+        let disabled_item = json!({
+            "slug": id,
+            "capabilities": { "supports_reasoning_effort": false }
+        });
+        let disabled = build_model("antigravity", &disabled_item, id, "", [], None).unwrap();
+        assert_eq!(disabled.label, expected_label, "{id}");
+        assert!(disabled.supported_effort_levels.is_empty(), "{id}");
+        assert_eq!(disabled.supports_reasoning_effort, Some(false), "{id}");
+        let mut disabled_row = json!(disabled);
+        crate::model_registry::apply_model_options(
+            "antigravity",
+            &disabled.id,
+            &disabled.capabilities,
+            &mut disabled_row,
+        );
+        assert_eq!(disabled_row["label"], expected_label, "{id}");
+        assert_eq!(disabled_row["supported_effort_levels"], json!([]), "{id}");
+        assert_eq!(disabled_row["supports_reasoning_effort"], json!(false), "{id}");
+        assert!(disabled_row.get("default_effort").is_none(), "{id}");
+        assert!(disabled_row.get("option_key").is_none(), "{id}");
+    }
 }
 
 #[test]
 fn carbon_catalog_and_registry_limit_thought_level() {
-    let discovery = project_t3(&json!({
+    let discovery = project_t3("antigravity", &json!({
         "enabled": true, "installed": true, "status": "ready",
         "checkedAt": "2026-12-07T10:00:00Z",
         "models": [{"slug": "gemini-4-carbon", "capabilities": {
@@ -27,7 +296,12 @@ fn carbon_catalog_and_registry_limit_thought_level() {
     assert_eq!(model.label, "Gemini 4 Carbon");
     assert_eq!(model.supported_effort_levels, ["low", "medium", "high"]);
     let mut row = json!(model);
-    crate::model_registry::apply_model_options(&model.id, &mut row);
+    crate::model_registry::apply_model_options(
+        "antigravity",
+        &model.id,
+        &model.capabilities,
+        &mut row,
+    );
     assert_eq!(row["default_effort"], "high");
     assert_eq!(row["option_key"], "thought_level");
 }
@@ -43,7 +317,7 @@ impl ModelCatalogProbe for FakeProbe {
         if provider != "codex" {
             return None;
         }
-        let mut d = project_t3(&json!({
+        let mut d = project_t3(provider, &json!({
             "enabled": true,
             "installed": true,
             "status": "ready",
@@ -154,7 +428,7 @@ fn disabled_or_unauthenticated_provider_never_projects_advertised_models() {
         json!({"enabled": true, "installed": true, "status": "error", "models": [{"slug": "static"}], "checkedAt": "2026-12-07T10:00:00Z"}),
         json!({"enabled": true, "installed": true, "status": "ready", "auth": {"status": "unauthenticated"}, "models": [{"slug": "static"}], "checkedAt": "2026-12-07T10:00:00Z"}),
     ] {
-        assert!(project_t3(&record).is_none(), "{record}");
+        assert!(project_t3("codex", &record).is_none(), "{record}");
     }
 }
 
@@ -174,6 +448,8 @@ fn denylist_enforced_even_if_custom_probe_returns_forbidden_model() {
                         label: "Blocked".to_owned(),
                         supported_effort_levels: vec!["high".to_owned()],
                         tier: Some("flagship".to_owned()),
+                        supports_reasoning_effort: None,
+                        inferred_effort_defaults: false,
                     },
                     DiscoveredModel {
                         capabilities: Default::default(),
@@ -181,6 +457,8 @@ fn denylist_enforced_even_if_custom_probe_returns_forbidden_model() {
                         label: "Allowed".to_owned(),
                         supported_effort_levels: vec!["medium".to_owned()],
                         tier: Some("standard".to_owned()),
+                        supports_reasoning_effort: None,
+                        inferred_effort_defaults: false,
                     },
                 ],
                 fetched_at: "2026-12-07T10:00:00Z".parse().unwrap(),
@@ -218,11 +496,11 @@ fn registry_overrides_local_defaults_without_probing_disabled_endpoints() {
 #[test]
 fn runtime_formats_preserve_tags_and_filter_denied_models() {
     assert_eq!(
-        runtime_models(&json!({"models":[{"name":"example:7b"}]}))[0].id,
+        runtime_models("ollama", &json!({"models":[{"name":"example:7b"}]}))[0].id,
         "example:7b"
     );
     assert_eq!(
-        runtime_models(&json!({"data":[{"id":"example"},{"id":"gemini-4-blocked"}]})).len(),
+        runtime_models("ollama", &json!({"data":[{"id":"example"},{"id":"gemini-4-blocked"}]})).len(),
         1
     );
 }
@@ -466,4 +744,22 @@ fn refresh_reaps_on_success_failure_and_timeout() {
     assert!(run("--list", REFRESH_PROBE_TIMEOUT));
     assert!(!run("--invalid-test-option", REFRESH_PROBE_TIMEOUT));
     assert!(!run("--list", Duration::ZERO));
+}
+
+mod overrides;
+
+#[test]
+fn failed_registry_read_after_empty_discovery_returns_503() {
+    struct Empty;
+    impl ModelCatalogProbe for Empty {
+        fn providers(&self) -> Vec<String> { vec!["claude".into()] }
+        fn discover(&self, _: &str, _: bool) -> Option<ProviderDiscovery> { None }
+    }
+    let root = crate::storage::tests::temp_root("catalog-read-error");
+    std::fs::write(root.join("model_registry.json"), b"{").unwrap();
+    let registry = crate::model_registry::ModelRegistry::new(&root);
+    let response = discover(&Empty, false, b"", Some(&registry), Utc::now());
+    assert_eq!(response.status, 503);
+    assert!(String::from_utf8_lossy(&response.body).contains("model_registry_unavailable"));
+    let _ = std::fs::remove_dir_all(root);
 }

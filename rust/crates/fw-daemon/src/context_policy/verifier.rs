@@ -19,8 +19,10 @@ struct Model {
 
 fn model(id: &str) -> Option<Model> {
     let (provider, target_pct, reserve_tokens, read_rate, price_break_tokens) = match id {
-        "claude-opus-5-5" => ("claude", 78, 16000, 0.05, MAX_THRESHOLD_TOKENS),
-        "claude-sonnet-5-5" => ("claude", 76, 16000, 0.05, MAX_THRESHOLD_TOKENS),
+        "claude-opus-5-6" | "claude-opus-5-5" => ("claude", 78, 16000, 0.05, MAX_THRESHOLD_TOKENS),
+        "claude-sonnet-5-6" | "claude-sonnet-5-5" => {
+            ("claude", 76, 16000, 0.05, MAX_THRESHOLD_TOKENS)
+        }
         "claude-fable-5-2" => ("claude", 80, 16000, 0.025, MAX_THRESHOLD_TOKENS),
         "claude-haiku-5-5" => ("claude", 70, 12000, 0.10, 100000),
         "gpt-6.3-astra" => ("codex", 82, 32000, 0.05, 272000),

@@ -77,6 +77,16 @@ it("selects Helium and keeps Astra effort defaults scoped to each account", () =
   expect(ui.state.effort).toBe("Low");
 });
 
+it("selects Claude 5.6 models with medium default effort and ultrathink support", () => {
+  const ui = mount();
+  for (const id of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+    ui.find(`[data-ms-provider="Claude"][data-ms-model-id="${id}"]`).click();
+    expect(ui.state).toMatchObject({ model: id, effort: "Medium" });
+    ui.find('[data-ms-effort="ultrathink"]').click();
+    expect(ui.state.effort).toBe("Ultrathink");
+  }
+});
+
 it("searches labels, IDs, and provider aliases as the user types", () => {
   const ui = mount();
   ui.search("  GPT-6.2 aStRa ");

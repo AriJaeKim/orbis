@@ -62,6 +62,15 @@ fn auto_routing_rules_patch_round_trips_and_rejects_invalid_updates() {
             .unwrap()
             .contains(&json!("gpt-6-luna"))
     );
+    for (tier, models) in [
+        ("standard", ["claude-sonnet-5-6", "claude-sonnet-5-5"]),
+        ("complex", ["claude-opus-5-6", "claude-opus-5-5"]),
+    ] {
+        let choices = initial["auto_routing_models"][tier].as_array().unwrap();
+        for model in models {
+            assert!(choices.contains(&json!(model)), "{tier} missing {model}");
+        }
+    }
     rules[1]["effort"] = json!("low");
     rules.push(json!({
         "id": "ui-polish", "label": "UI polish", "tier": "light",

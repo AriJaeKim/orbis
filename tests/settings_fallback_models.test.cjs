@@ -225,3 +225,583 @@ test("Helium and Astra keep provider defaults and supported effort choices", () 
   assert.ok(window.fwModelEfforts("Codex", "gpt-6.3-astra").includes("Persistent"));
   assert.ok(window.FW_MODEL_CATALOG.Codex.includes("future-model"));
 });
+
+test("Claude 5.6 models keep medium default effort, ultrathink support and 5.5 compatibility", () => {
+  const { window, ctx } = setup();
+  for (const id of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+    assert.ok(window.FW_MODEL_CATALOG.Claude.includes(id), id);
+    const entry = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === id);
+    assert.equal(entry.default_effort, "medium", id);
+    assert.equal(entry.option_key, "effort", id);
+    assert.equal(entry.ultracode, undefined, id);
+    assert.deepEqual([...window.fwModelEfforts("Claude", id)], ["Auto", "Low", "Medium", "High", "XHigh", "Max", "Ultrathink"]);
+  }
+  for (const id of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-haiku-5-5"]) {
+    assert.ok(window.FW_MODEL_CATALOG.Claude.includes(id), id);
+    assert.ok(window.fwModelEfforts("Claude", id).includes("Ultrathink"), id);
+  }
+  ctx.mergeModelCatalog({providers:[{provider:"claudeAgent",available:true,models:[
+    {id:"claude-opus-5-6",option_key:"effort",ultracode:[false,true],supported_effort_levels:["low","medium","high","xhigh","max","ultrathink"]},
+    {id:"claude-sonnet-5-6",supported_effort_levels:["low","medium","high","xhigh","max","ultrathink"]}
+  ]}]});
+  for (const id of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+    const merged = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === id);
+    assert.equal(merged.default_effort, "medium", id);
+    assert.equal(merged.option_key, "effort", id);
+    assert.equal(merged.ultracode, undefined, id);
+    assert.deepEqual([...window.fwModelEfforts("Claude", id)], ["Low", "Medium", "High", "XHigh", "Max", "Ultrathink"]);
+  }
+
+  // Explicit supports_reasoning_effort: false must not backfill fallback efforts, option_key, or ultracode.
+  ctx.mergeModelCatalog({providers:[{provider:"claudeAgent",available:true,models:[
+    {id:"claude-sonnet-5-6",label:"Claude Sonnet 5.6",supported_effort_levels:[],supports_reasoning_effort:false}
+  ]}]});
+  const disabled = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === "claude-sonnet-5-6");
+  assert.equal(disabled.label, "Claude Sonnet 5.6");
+  assert.deepEqual([...disabled.efforts], ["auto"]);
+  assert.equal(disabled.default_effort, "auto");
+  assert.equal(disabled.option_key, undefined);
+  assert.equal(disabled.ultracode, undefined);
+  assert.deepEqual([...window.fwModelEfforts("Claude", "claude-sonnet-5-6")], ["Auto"]);
+
+  // Nested capabilities.supported_effort_levels and custom ingestion effort_levels must be normalized
+  // before fallback defaults so restricted rows never receive fallback ultrathink/xhigh/max choices.
+  ctx.mergeModelCatalog(
+    {providers: [{provider: "claudeAgent", available: true, models: [
+      {id: "claude-opus-5-6", capabilities: {supported_effort_levels: [" Low ", "medium", "high", "low"]}},
+      {id: "claude-sonnet-5-6", supported_effort_levels: [], capabilities: {supported_effort_levels: ["low", "high"]}}
+    ]}]},
+    {},
+    {},
+    {providers: [{id: "custom-gw", display_name: "Custom GW", ingested_models: [
+      {id: "claude-opus-5-6", effort_levels: ["Low", "High", "high"]}
+    ]}]}
+  );
+  const nestedOpus = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === "claude-opus-5-6");
+  assert.deepEqual([...nestedOpus.efforts], ["low", "medium", "high"]);
+  assert.equal(nestedOpus.default_effort, "medium");
+  assert.deepEqual([...window.fwModelEfforts("Claude", "claude-opus-5-6")], ["Low", "Medium", "High"]);
+  const nestedSonnet = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === "claude-sonnet-5-6");
+  assert.deepEqual([...nestedSonnet.efforts], ["low", "high"]);
+  assert.equal(nestedSonnet.default_effort, "low");
+  assert.deepEqual([...window.fwModelEfforts("Claude", "claude-sonnet-5-6")], ["Low", "High"]);
+  const customGw = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Custom GW" && m.id === "claude-opus-5-6");
+  assert.deepEqual([...customGw.efforts], ["low", "high"]);
+  assert.deepEqual([...window.fwModelEfforts("Custom GW", "claude-opus-5-6")], ["Low", "High"]);
+});
+
+test("Carbon, Helium, and custom ingested models with supports_reasoning_effort: false suppress efforts and option_key", () => {
+  const { window, ctx } = setup();
+  ctx.mergeModelCatalog(
+    {providers: [{provider: "antigravity", available: true, models: [
+      {id: "gemini-4-carbon", label: "Gemini 4 Carbon", supports_reasoning_effort: false, supported_effort_levels: []},
+      {id: "google/gemini-4-carbon:latest", capabilities: {supports_reasoning_effort: false}},
+      {id: "gemini-helium", label: "Gemini Helium", supports_reasoning_effort: false, supported_effort_levels: []},
+    ]}]},
+    {},
+    {},
+    {providers: [{id: "custom-disabled", display_name: "Custom Disabled", ingested_models: [
+      {id: "claude-sonnet-5-6", supports_reasoning_effort: false, effort_levels: []},
+      {id: "gemini-4-carbon", supports_reasoning_effort: false, effort_levels: []},
+    ]}]}
+  );
+  for (const [provider, id, expectedLabel] of [
+    ["Antigravity", "gemini-4-carbon", "Gemini 4 Carbon"],
+    ["Antigravity", "google/gemini-4-carbon:latest", "Gemini 4 Carbon"],
+    ["Antigravity", "gemini-helium", "Gemini Helium"],
+    ["Custom Disabled", "claude-sonnet-5-6", "claude-sonnet-5-6"],
+    ["Custom Disabled", "gemini-4-carbon", "Gemini 4 Carbon"],
+  ]) {
+    const row = window.FW_T3_MODEL_CATALOG.find(m => m.provider === provider && m.id === id);
+    assert.ok(row, `${provider}:${id}`);
+    assert.equal(row.label, expectedLabel, `${provider}:${id}`);
+    assert.deepEqual([...row.efforts], ["auto"], `${provider}:${id}`);
+    assert.equal(row.default_effort, "auto", `${provider}:${id}`);
+    assert.equal(row.option_key, undefined, `${provider}:${id}`);
+    assert.equal(row.ultracode, undefined, `${provider}:${id}`);
+    assert.deepEqual([...window.fwModelEfforts(provider, id)], ["Auto"], `${provider}:${id}`);
+    if (provider === "Antigravity") {
+      assert.deepEqual([...window.fwModelEfforts("Gemini", id)], ["Auto"], `Gemini:${id}`);
+    }
+  }
+});
+
+test("registry refresh callback preserves user_custom capabilities and does not restore efforts or Ultracode", () => {
+  const { ctx, document, state, window } = setup();
+  let onSnapshot = null;
+  let cascadeCalls = 0;
+  document.getElementById = id => ({ id });
+  state.composer = { provider: "Claude", model: "Auto", effort: "Auto" };
+  ctx.syncComposerModelCascade = () => { cascadeCalls += 1; };
+  window.FWModelPanel = {
+    mount(_el, cb) {
+      onSnapshot = cb;
+      return () => {};
+    },
+  };
+  vm.runInContext(
+    section("  window.__fwReloadModelCatalog =", "  function createDefaultEnabledProviders()"),
+    ctx
+  );
+  assert.equal(typeof onSnapshot, "function");
+
+  // Reproduce a user_custom Sonnet 5.6 entry with supports_reasoning_effort: false alongside
+  // provider/catalog rows, plus a restricted Opus 5.6 override and disabled Carbon override.
+  onSnapshot({
+    data: {
+      catalog: [
+        { provider: "claudeAgent", id: "claude-sonnet-5-6", supported_effort_levels: ["low", "medium", "high", "ultrathink"] },
+      ],
+      providers: [
+        {
+          provider: "claudeAgent",
+          available: true,
+          models: [
+            { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6", supported_effort_levels: [], supports_reasoning_effort: false },
+            { id: "claude-opus-5-6", label: "Claude Opus 5.6", supported_effort_levels: ["low", "medium", "high", "xhigh", "max", "ultrathink"] },
+          ],
+        },
+        {
+          provider: "antigravity",
+          available: true,
+          models: [
+            { id: "gemini-4-carbon", label: "Gemini 4 Carbon", supported_effort_levels: ["low", "medium", "high"] },
+          ],
+        },
+      ],
+    },
+    providers: {
+      providers: {
+        claudeAgent: { enabled: true },
+        antigravity: { enabled: true },
+      },
+    },
+    capabilities: {},
+    custom: {},
+    registry: {
+      models: [
+        {
+          source: "user_custom",
+          provider_id: "claudeAgent",
+          model_id: "claude-sonnet-5-6",
+          label: "Claude Sonnet 5.6",
+          capabilities: { supports_reasoning_effort: false },
+        },
+        {
+          source: "user_custom",
+          provider_id: "claudeAgent",
+          model_id: "claude-opus-5-6",
+          label: "Claude Opus 5.6",
+          capabilities: { supports_reasoning_effort: true, supported_effort_levels: ["low", "high"] },
+        },
+        {
+          source: "user_custom",
+          provider_id: "antigravity",
+          model_id: "gemini-4-carbon",
+          label: "Gemini 4 Carbon",
+          supports_reasoning_effort: false,
+          capabilities: { supports_reasoning_effort: false },
+        },
+      ],
+    },
+  });
+
+  assert.equal(cascadeCalls, 1);
+
+  const sonnet = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === "claude-sonnet-5-6");
+  assert.ok(sonnet);
+  assert.equal(sonnet.label, "Claude Sonnet 5.6");
+  assert.deepEqual([...sonnet.efforts], ["auto"]);
+  assert.equal(sonnet.default_effort, "auto");
+  assert.equal(sonnet.option_key, undefined);
+  assert.equal(sonnet.ultracode, undefined);
+  assert.deepEqual([...window.fwModelEfforts("Claude", "claude-sonnet-5-6")], ["Auto"]);
+
+  const opus = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === "claude-opus-5-6");
+  assert.ok(opus);
+  assert.deepEqual([...opus.efforts], ["low", "high"]);
+  assert.equal(opus.default_effort, "low");
+  assert.deepEqual([...window.fwModelEfforts("Claude", "claude-opus-5-6")], ["Low", "High"]);
+
+  const carbon = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Antigravity" && m.id === "gemini-4-carbon");
+  assert.ok(carbon);
+  assert.deepEqual([...carbon.efforts], ["auto"]);
+  assert.equal(carbon.default_effort, "auto");
+  assert.equal(carbon.option_key, undefined);
+  assert.deepEqual([...window.fwModelEfforts("Antigravity", "gemini-4-carbon")], ["Auto"]);
+  assert.deepEqual([...window.fwModelEfforts("Gemini", "gemini-4-carbon")], ["Auto"]);
+
+  // Also honor pinned_by_user edits on auto_ingested models without resurrecting unavailable or disabled providers.
+  onSnapshot({
+    data: {
+      providers: [
+        {
+          provider: "claudeAgent",
+          available: true,
+          models: [
+            { id: "claude-opus-5-6", label: "Claude Opus 5.6", supported_effort_levels: ["low", "medium", "high", "ultrathink"] },
+            { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6", supported_effort_levels: ["low", "medium", "high"] },
+            { id: "claude-haiku-5-5", label: "Claude Haiku 5.5", supports_reasoning_effort: false, supported_effort_levels: [] },
+          ],
+        },
+        {
+          provider: "codex",
+          available: true,
+          models: [
+            { id: "gpt-6.3-astra", label: "GPT-6.3 Astra", supported_effort_levels: ["low", "medium"] },
+          ],
+        },
+        {
+          provider: "antigravity",
+          available: false,
+          models: [{ id: "gemini-4-carbon", label: "Gemini 4 Carbon" }],
+        },
+      ],
+    },
+    providers: {
+      providers: {
+        claudeAgent: { enabled: true },
+        codex: { enabled: true },
+        antigravity: { enabled: true },
+        disabled_prov: { enabled: false },
+      },
+    },
+    capabilities: {},
+    custom: {
+      providers: [{ id: "disabled_custom", display_name: "Disabled Custom", enabled: false }],
+    },
+    registry: {
+      models: [
+        {
+          source: "auto_ingested",
+          provider_id: "claudeAgent",
+          model_id: "claude-opus-5-6",
+          efficiency_profile: { pinned_by_user: true },
+          capabilities: { supports_reasoning_effort: true, supported_effort_levels: ["low", "high"] },
+        },
+        {
+          source: "auto_ingested",
+          provider_id: "claudeAgent",
+          model_id: "claude-sonnet-5-6",
+          efficiency_profile: { pinned_by_user: true },
+          capabilities: { supports_reasoning_effort: false },
+        },
+        {
+          source: "auto_ingested",
+          provider_id: "claudeAgent",
+          model_id: "claude-haiku-5-5",
+          efficiency_profile: { pinned_by_user: true },
+          capabilities: { supports_reasoning_effort: true },
+        },
+        {
+          source: "auto_ingested",
+          provider_id: "codex",
+          model_id: "gpt-6.3-astra",
+          efficiency_profile: { pinned_by_user: true },
+          capabilities: { supports_tools: false },
+        },
+        {
+          source: "auto_ingested",
+          provider_id: "antigravity",
+          model_id: "gemini-4-carbon",
+          efficiency_profile: { pinned_by_user: true },
+          capabilities: { supports_reasoning_effort: false },
+        },
+        {
+          source: "auto_ingested",
+          provider_id: "disabled_prov",
+          model_id: "ghost-model",
+          efficiency_profile: { pinned_by_user: true },
+          capabilities: { supports_reasoning_effort: false },
+        },
+        {
+          source: "user_custom",
+          provider_id: "disabled_custom",
+          model_id: "ghost-custom",
+          capabilities: { supports_reasoning_effort: false },
+        },
+      ],
+    },
+  });
+
+  const pinnedOpus = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === "claude-opus-5-6");
+  assert.ok(pinnedOpus);
+  assert.equal(pinnedOpus.label, "Claude Opus 5.6");
+  assert.deepEqual([...pinnedOpus.efforts], ["low", "high"]);
+  assert.equal(pinnedOpus.default_effort, "low");
+  assert.equal(pinnedOpus.ultracode, undefined);
+  assert.deepEqual([...window.fwModelEfforts("Claude", "claude-opus-5-6")], ["Low", "High"]);
+
+  const pinnedSonnet = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === "claude-sonnet-5-6");
+  assert.ok(pinnedSonnet);
+  assert.deepEqual([...pinnedSonnet.efforts], ["auto"]);
+  assert.equal(pinnedSonnet.default_effort, "auto");
+  assert.equal(pinnedSonnet.option_key, undefined);
+  assert.equal(pinnedSonnet.ultracode, undefined);
+
+  const pinnedHaiku = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === "claude-haiku-5-5");
+  assert.ok(pinnedHaiku);
+  assert.ok(pinnedHaiku.efforts.includes("ultrathink"));
+
+  const pinnedAstra = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Codex" && m.id === "gpt-6.3-astra");
+  assert.ok(pinnedAstra);
+  assert.deepEqual([...pinnedAstra.efforts], ["low", "medium"]);
+
+  assert.equal(window.FW_T3_MODEL_CATALOG.some(m => m.id === "gemini-4-carbon"), false);
+  assert.equal(window.FW_T3_MODEL_CATALOG.some(m => m.id === "ghost-model"), false);
+  assert.equal(window.FW_T3_MODEL_CATALOG.some(m => m.id === "ghost-custom"), false);
+});
+
+test("disabled providers with stale available discovery rows and built-in fallbacks are excluded everywhere", () => {
+  const { ctx, document, state, window } = setup();
+  let onSnapshot = null;
+  document.getElementById = id => ({ id });
+  state.composer = { provider: "Codex", model: "Auto", effort: "Auto" };
+  ctx.syncComposerModelCascade = () => {};
+  window.FWModelPanel = {
+    mount(_el, cb) {
+      onSnapshot = cb;
+      return () => {};
+    },
+  };
+  vm.runInContext(
+    section("  window.__fwReloadModelCatalog =", "  function createDefaultEnabledProviders()"),
+    ctx
+  );
+
+  onSnapshot({
+    data: {
+      catalog: [
+        { provider: "disabled_prov", id: "stale-cat-model", label: "Stale Cat" },
+        { provider: "claudeAgent", id: "claude-opus-5-6", label: "Claude Opus 5.6" },
+        { provider: "disabled_custom", id: "stale-custom-cat", label: "Stale Custom Cat" },
+      ],
+      providers: [
+        {
+          provider: "disabled_prov",
+          available: true,
+          models: [{ id: "stale-disc-model", label: "Stale Discovered" }],
+        },
+        {
+          provider: "claudeAgent",
+          available: true,
+          models: [{ id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6" }],
+        },
+        {
+          provider: "disabled_custom",
+          available: true,
+          models: [{ id: "stale-custom-disc", label: "Stale Custom Discovered" }],
+        },
+        {
+          provider: "codex",
+          available: true,
+          models: [{ id: "gpt-6.3-astra", label: "GPT-6.3 Astra", supported_effort_levels: ["low", "medium"] }],
+        },
+      ],
+    },
+    providers: {
+      providers: {
+        disabled_prov: { enabled: false, models: ["stale-reg-model"] },
+        claude: { enabled: false },
+        codex: { enabled: true },
+      },
+    },
+    capabilities: {
+      profiles: [
+        { provider: "disabled_prov", model: "stale-cap-model" },
+        { provider: "claudeAgent", model: "claude-haiku-5-5" },
+      ],
+    },
+    custom: {
+      providers: [
+        { id: "disabled_custom", display_name: "Disabled Custom", enabled: false, ingested_models: ["stale-ingested"] },
+      ],
+    },
+    registry: {
+      models: [
+        { source: "user_custom", provider_id: "disabled_prov", model_id: "ghost-reg" },
+        { source: "user_custom", provider_id: "claudeAgent", model_id: "ghost-claude" },
+      ],
+    },
+  });
+
+  // None of the disabled providers' stale discovery, catalog, registry, custom, or DEFAULT_T3_MODEL_CATALOG models may survive.
+  for (const id of [
+    "stale-cat-model",
+    "stale-disc-model",
+    "stale-reg-model",
+    "stale-cap-model",
+    "ghost-reg",
+    "stale-custom-cat",
+    "stale-custom-disc",
+    "stale-ingested",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "claude-haiku-5-5",
+    "ghost-claude",
+  ]) {
+    assert.equal(window.FW_T3_MODEL_CATALOG.some(m => m.id === id), false, `unexpected model survived: ${id}`);
+  }
+  assert.equal(
+    window.FW_T3_MODEL_CATALOG.some(m => ["Claude", "disabled_prov", "disabled_custom", "Disabled Custom"].includes(m.provider)),
+    false,
+    "disabled provider rows must not survive into FW_T3_MODEL_CATALOG"
+  );
+  assert.equal(window.FW_MODEL_CATALOG.disabled_prov, undefined);
+  assert.equal(window.FW_MODEL_CATALOG.disabled_custom, undefined);
+  assert.deepEqual([...window.FW_MODEL_CATALOG.Claude], ["Auto"]);
+  assert.ok(window.FW_T3_MODEL_CATALOG.some(m => m.provider === "Codex" && m.id === "gpt-6.3-astra"));
+});
+
+for (const [pinned, aliases] of [[false, false], [true, false], [false, true]])
+  test((pinned ? "pinned" : aliases ? "alias user_custom" : "user_custom") + " registry rows without effort overrides preserve active upstream effort restrictions and disabled reasoning", () => {
+  const { ctx, document, state, window } = setup();
+  let onSnapshot = null;
+  document.getElementById = id => ({ id });
+  state.composer = { provider: "Claude", model: "Auto", effort: "Auto" };
+  ctx.syncComposerModelCascade = () => {};
+  window.FWModelPanel = {
+    mount(_el, cb) {
+      onSnapshot = cb;
+      return () => {};
+    },
+  };
+  vm.runInContext(
+    section("  window.__fwReloadModelCatalog =", "  function createDefaultEnabledProviders()"),
+    ctx
+  );
+
+  onSnapshot({
+    data: {
+      providers: [
+        {
+          provider: "claudeAgent",
+          available: true,
+          models: [
+            {
+              id: "claude-opus-5-6",
+              label: "Claude Opus 5.6",
+              supported_effort_levels: ["low", "high"],
+            },
+            {
+              id: "claude-sonnet-5-6",
+              label: "Claude Sonnet 5.6",
+              supports_reasoning_effort: false,
+              supported_effort_levels: [],
+            },
+          ],
+        },
+      ],
+    },
+    providers: {
+      providers: {
+        claudeAgent: { enabled: true },
+      },
+    },
+    capabilities: {},
+    custom: {},
+    registry: {
+      models: [
+        {
+          source: pinned ? "discovered" : "user_custom",
+          efficiency_profile: { pinned_by_user: pinned },
+          supported_effort_levels: ["low", "medium", "high", "xhigh", "max", "ultrathink"],
+          default_effort: "medium", option_key: "effort",
+          provider_id: aliases ? "claude" : "claudeAgent",
+          model_id: "claude-opus-5-6",
+          capabilities: { supports_tools: true },
+        },
+        {
+          source: pinned ? "discovered" : "user_custom",
+          efficiency_profile: { pinned_by_user: pinned },
+          supported_effort_levels: ["low", "medium", "high", "xhigh", "max", "ultrathink"],
+          default_effort: "medium", option_key: "effort",
+          provider_id: aliases ? "anthropic" : "claudeAgent",
+          model_id: "claude-sonnet-5-6",
+          capabilities: { supports_tools: true },
+        },
+      ],
+    },
+  });
+
+  const opus = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === "claude-opus-5-6");
+  assert.ok(opus);
+  assert.deepEqual([...opus.efforts], ["low", "high"]);
+  assert.equal(opus.default_effort, "low");
+  assert.deepEqual([...window.fwModelEfforts("Claude", "claude-opus-5-6")], ["Low", "High"]);
+
+  const sonnet = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === "claude-sonnet-5-6");
+  assert.ok(sonnet);
+  assert.deepEqual([...sonnet.efforts], ["auto"]);
+  assert.equal(sonnet.default_effort, "auto");
+  assert.equal(sonnet.option_key, undefined);
+  assert.equal(sonnet.ultracode, undefined);
+  assert.deepEqual([...window.fwModelEfforts("Claude", "claude-sonnet-5-6")], ["Auto"]);
+});
+
+for (const source of ["object", "custom", "catalog"]) {
+  for (const alias of ["claude", "anthropic"]) {
+    test(`${source} discovery preserves effort limits for bare ${alias} overrides`, () => {
+      const { ctx, document, state, window } = setup();
+      let onSnapshot;
+      document.getElementById = id => ({ id });
+      state.composer = { provider: "Claude", model: "Auto", effort: "Auto" };
+      ctx.syncComposerModelCascade = () => {};
+      window.FWModelPanel = { mount(_el, cb) { onSnapshot = cb; return () => {}; } };
+      vm.runInContext(
+        section("  window.__fwReloadModelCatalog =", "  function createDefaultEnabledProviders()"),
+        ctx
+      );
+      const id = "claude-opus-5-6";
+      const efforts = ["low", "high"];
+      const objectForm = source === "object";
+      onSnapshot({
+        data: {
+          providers: objectForm ? { claudeAgent: { [id]: efforts } } : [],
+          catalog: source === "catalog" ? [{ provider: "claudeAgent", id, supported_effort_levels: efforts }] : [],
+        },
+        providers: { providers: { claudeAgent: { enabled: true, models: objectForm ? [] : [id] } } },
+        capabilities: {},
+        custom: { providers: source === "custom" ? [{
+          id: "claudeAgent", enabled: true, ingested_models: [{ id, supports_reasoning_effort: false }],
+        }] : [] },
+        registry: { models: [{ source: "user_custom", provider_id: alias, model_id: id }] },
+      });
+      const model = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === id);
+      assert.deepEqual([...model.efforts], source === "custom" ? ["auto"] : efforts);
+    });
+  }
+}
+
+test("unavailable discovery preserves enabled siblings while disabled anthropic blocks Claude", () => {
+  const { ctx, document, state, window } = setup();
+  let onSnapshot = null;
+  document.getElementById = id => ({ id });
+  state.composer = { provider: "Claude", model: "Auto", effort: "Auto" };
+  ctx.syncComposerModelCascade = () => {};
+  window.FWModelPanel = {
+    mount(_el, cb) {
+      onSnapshot = cb;
+      return () => {};
+    },
+  };
+  vm.runInContext(
+    section("  window.__fwReloadModelCatalog =", "  function createDefaultEnabledProviders()"),
+    ctx
+  );
+
+  const snapshot = {
+    data: { providers: [{ provider: "claudeAgent", available: false }] },
+    providers: { providers: { claude: { enabled: true, models: ["claude-sonnet-5-6"] } } },
+    registry: { models: [{ source: "user_custom", provider_id: "claude", model_id: "claude-opus-5-6" }] },
+    capabilities: {}, custom: {},
+  };
+  onSnapshot(snapshot);
+  assert.deepEqual([...window.FW_MODEL_CATALOG.Claude].sort(), ["Auto", "claude-opus-5-6", "claude-sonnet-5-6"]);
+  snapshot.providers.providers.anthropic = { enabled: false };
+  snapshot.data.providers = [{ provider: "claudeAgent", available: true, models: ["stale"] }];
+  onSnapshot(snapshot);
+  assert.deepEqual([...window.FW_MODEL_CATALOG.Claude], ["Auto"]);
+  assert.equal(window.FW_T3_MODEL_CATALOG.some(m => m.provider === "Claude"), false);
+  assert.equal(window.fwScheduleModels("claude").size, 1);
+});

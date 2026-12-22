@@ -62,6 +62,10 @@ pub const PROVIDER_INGEST_PATH: &str = "/v1/providers/ingest";
 pub const CUSTOM_PROVIDERS_FILE_NAME: &str = "custom-providers.json";
 /// On-disk schema version for `custom-providers.json`.
 pub const CUSTOM_PROVIDERS_SCHEMA_VERSION: u8 = 1;
+/// Filename inside `<state_dir>` where rollback-safe custom provider model extensions are persisted.
+pub const CUSTOM_PROVIDERS_EXTENSIONS_FILE_NAME: &str = "custom-providers-extensions.json";
+/// On-disk schema version for `custom-providers-extensions.json`.
+pub const CUSTOM_PROVIDERS_EXTENSIONS_SCHEMA_VERSION: u8 = 1;
 
 /// Maximum request body size for `POST /v1/providers/custom` (16 KiB).
 pub const MAX_CUSTOM_PROVIDER_BODY_BYTES: usize = 16 * 1024;

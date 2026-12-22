@@ -101,9 +101,23 @@ pub(crate) fn catalog_capabilities(item: &Value) -> crate::model_registry::Capab
         max_output_tokens: hint.max_output_tokens.or_else(|| positive(&caps["maxOutputTokens"])),
         supports_tools: hint.supports_tools.or_else(|| caps["supportsTools"].as_bool()),
         supports_vision: hint.supports_vision.or_else(|| caps["supportsVision"].as_bool()),
-        supports_reasoning_effort: hint.supports_reasoning_effort,
+        supports_reasoning_effort: hint
+            .supports_reasoning_effort
+            .or_else(|| (hint.supports_thinking == Some(false)).then_some(false)),
         supports_prompt_cache: hint.supports_prompt_cache.or_else(|| caps["supportsPromptCache"].as_bool()),
+        supported_effort_levels: hint.effort_levels,
     }
+}
+
+fn merge_explicit_bool(values: impl IntoIterator<Item = Option<bool>>) -> Option<bool> {
+    let mut saw_true = false;
+    for flag in values.into_iter().flatten() {
+        if !flag {
+            return Some(false);
+        }
+        saw_true = true;
+    }
+    saw_true.then_some(true)
 }
 
 fn extract_model_hint(id: &str, item: &Value) -> ModelDiscoveryHint {
@@ -153,15 +167,34 @@ fn extract_model_hint(id: &str, item: &Value) -> ModelDiscoveryHint {
                 })
         });
 
-    let supports_thinking = caps
-        .and_then(|c| c.get("thinking").or_else(|| c.get("reasoning")))
-        .and_then(Value::as_bool)
-        .or_else(|| {
+    let explicit_thinking = merge_explicit_bool([
+        caps.and_then(|c| c.get("thinking")).and_then(Value::as_bool),
+        caps.and_then(|c| c.get("reasoning"))
+            .and_then(Value::as_bool),
+    ]);
+    let explicit_reasoning_effort = merge_explicit_bool([
+        caps.and_then(|c| c.get("reasoning_effort"))
+            .and_then(Value::as_bool),
+        caps.and_then(|c| c.get("supports_reasoning_effort"))
+            .and_then(Value::as_bool),
+        caps.and_then(|c| c.get("supportsReasoningEffort"))
+            .and_then(Value::as_bool),
+        item.get("supports_reasoning_effort")
+            .and_then(Value::as_bool),
+        item.get("supportsReasoningEffort")
+            .and_then(Value::as_bool),
+    ]);
+
+    let supports_thinking = explicit_thinking.or_else(|| {
+        if explicit_reasoning_effort == Some(false) {
+            None
+        } else {
             (has_param("reasoning")
                 || has_param("reasoning_effort")
                 || has_param("include_reasoning"))
             .then_some(true)
-        });
+        }
+    });
 
     let raw_efforts: Vec<String> = item
         .get("effort_levels")
@@ -177,7 +210,20 @@ fn extract_model_hint(id: &str, item: &Value) -> ModelDiscoveryHint {
                 .map(str::to_owned)
         })
         .collect();
-    let effort_levels = canonicalize_effort_levels(&raw_efforts);
+    let canonical_efforts = canonicalize_effort_levels(&raw_efforts);
+    let supports_reasoning_effort =
+        if explicit_reasoning_effort == Some(false) || explicit_thinking == Some(false) {
+            Some(false)
+        } else {
+            explicit_reasoning_effort.or_else(|| {
+                (has_param("reasoning_effort") || canonical_efforts.is_some()).then_some(true)
+            })
+        };
+    let effort_levels = if supports_reasoning_effort == Some(false) {
+        None
+    } else {
+        canonical_efforts
+    };
 
     ModelDiscoveryHint {
         id: id.to_owned(),
@@ -189,10 +235,7 @@ fn extract_model_hint(id: &str, item: &Value) -> ModelDiscoveryHint {
         supports_prompt_cache: caps
             .and_then(|c| c.get("prompt_cache"))
             .and_then(Value::as_bool),
-        supports_reasoning_effort: caps
-            .and_then(|c| c.get("reasoning_effort"))
-            .and_then(Value::as_bool)
-            .or_else(|| (has_param("reasoning_effort") || effort_levels.is_some()).then_some(true)),
+        supports_reasoning_effort,
         context_window,
         supports_tools,
         supports_json_mode,
@@ -244,6 +287,9 @@ pub(super) fn infer_supports_thinking(model_id: &str) -> bool {
         "claude-4",
         "claude-opus-4",
         "claude-sonnet-4",
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-fable-5",
         "gemini-2.5",
         "gemini-3",
         "gemini-4",
@@ -312,8 +358,13 @@ pub(super) fn infer_context_window(model_id: &str) -> Option<u64> {
 pub(super) fn map_effort_levels(
     model_id: &str,
     supports_thinking: bool,
+    supports_reasoning_effort: Option<bool>,
+    is_claude_provider: bool,
     hinted: Option<Vec<String>>,
 ) -> Vec<String> {
+    if supports_reasoning_effort == Some(false) {
+        return Vec::new();
+    }
     if fw_core::direct_cli_runner::is_carbon(model_id) {
         return fw_core::direct_cli_runner::CARBON_EFFORTS.map(str::to_owned).to_vec();
     }
@@ -323,10 +374,21 @@ pub(super) fn map_effort_levels(
         return levels;
     }
     if supports_thinking {
+        let trimmed_id = model_id.trim();
+        if is_claude_provider
+            && (trimmed_id.eq_ignore_ascii_case("claude-opus-5-6")
+                || trimmed_id.eq_ignore_ascii_case("claude-sonnet-5-6"))
+        {
+            return fw_core::direct_cli_runner::CLAUDE_56_EFFORTS
+                .map(str::to_owned)
+                .to_vec();
+        }
         let lower = model_id.to_ascii_lowercase();
         let is_full_scale = [
             "opus",
             "sonnet-4",
+            "sonnet-5",
+            "fable-5",
             "claude-4",
             "gpt-5",
             "o3",
@@ -361,7 +423,214 @@ pub(super) fn map_effort_levels(
 
 #[cfg(test)]
 mod tests {
-    use super::{canonicalize_effort_levels, normalize_effort_token};
+    use super::{
+        canonicalize_effort_levels, catalog_capabilities, extract_models_from_response,
+        infer_supports_thinking, map_effort_levels, normalize_effort_token,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn explicit_negative_flags_beat_advertised_efforts_and_params() {
+        let cases = [
+            json!({
+                "id": "claude-opus-5-6",
+                "capabilities": { "thinking": false },
+                "supported_effort_levels": ["low", "medium", "high", "ultrathink"],
+                "supported_parameters": ["reasoning_effort"]
+            }),
+            json!({
+                "id": "claude-sonnet-5-6",
+                "capabilities": { "supports_reasoning_effort": false },
+                "effort_levels": ["low", "high"],
+                "supported_parameters": ["reasoning_effort"]
+            }),
+            json!({
+                "id": "claude-opus-5-6",
+                "supports_reasoning_effort": false,
+                "supported_reasoning_levels": [{"effort": "high"}]
+            }),
+            json!({
+                "id": "claude-sonnet-5-6",
+                "capabilities": { "reasoning": false, "reasoning_effort": true },
+                "supported_effort_levels": ["low", "high"]
+            }),
+            json!({
+                "id": "claude-opus-5-6",
+                "capabilities": { "thinking": true, "reasoning": false },
+                "supported_effort_levels": ["low", "medium", "high", "ultrathink"],
+                "supported_parameters": ["reasoning_effort"]
+            }),
+            json!({
+                "id": "claude-sonnet-5-6",
+                "capabilities": { "thinking": null, "reasoning": false },
+                "supported_effort_levels": ["low", "high"]
+            }),
+            json!({
+                "id": "claude-opus-5-6",
+                "capabilities": { "thinking": {"enabled": true}, "reasoning": false },
+                "supported_effort_levels": ["low", "high"]
+            }),
+            json!({
+                "id": "claude-sonnet-5-6",
+                "capabilities": { "reasoning_effort": null, "supports_reasoning_effort": false },
+                "supported_effort_levels": ["low", "high"]
+            }),
+            json!({
+                "id": "claude-opus-5-6",
+                "capabilities": { "reasoning_effort": true },
+                "supports_reasoning_effort": false,
+                "supported_effort_levels": ["low", "high"]
+            }),
+            json!({
+                "id": "gemini-4-carbon",
+                "capabilities": { "supports_reasoning_effort": false },
+                "supported_effort_levels": ["low", "medium", "high"]
+            }),
+        ];
+        for item in cases {
+            let body = serde_json::to_vec(&json!({ "data": [&item] })).unwrap();
+            let (hints, _) = extract_models_from_response(&body).unwrap();
+            let hint = &hints[0];
+            assert_eq!(hint.supports_reasoning_effort, Some(false), "{item}");
+            assert_eq!(hint.effort_levels, None, "{item}");
+            let caps = catalog_capabilities(&item);
+            assert_eq!(caps.supports_reasoning_effort, Some(false), "{item}");
+            assert_eq!(caps.supported_effort_levels, None, "{item}");
+            assert_eq!(
+                map_effort_levels(
+                    &hint.id,
+                    hint.supports_thinking
+                        .unwrap_or_else(|| infer_supports_thinking(&hint.id)),
+                    hint.supports_reasoning_effort,
+                    true,
+                    hint.effort_levels.clone(),
+                ),
+                Vec::<String>::new(),
+                "{item}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_56_effort_levels_respect_thinking_capability_flag() {
+        let expected_thinking: Vec<String> = fw_core::direct_cli_runner::CLAUDE_56_EFFORTS
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let expected_disabled: Vec<String> = Vec::new();
+
+        let expected_non_claude_full: Vec<String> = ["low", "medium", "high", "xhigh", "max"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        for model_id in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            // Explicit thinking: false without hinted effort list must not synthesize CLAUDE_56_EFFORTS.
+            let body_false = serde_json::to_vec(&json!({
+                "data": [{ "id": model_id, "capabilities": { "thinking": false } }]
+            }))
+            .unwrap();
+            let (hints_false, _) = extract_models_from_response(&body_false).unwrap();
+            let hint_false = &hints_false[0];
+            assert_eq!(hint_false.supports_thinking, Some(false));
+            assert_eq!(hint_false.supports_reasoning_effort, Some(false));
+            assert_eq!(hint_false.effort_levels, None);
+            let supports_false = hint_false
+                .supports_thinking
+                .unwrap_or_else(|| infer_supports_thinking(&hint_false.id));
+            assert!(!supports_false);
+            assert_eq!(
+                map_effort_levels(
+                    &hint_false.id,
+                    supports_false,
+                    hint_false.supports_reasoning_effort,
+                    true,
+                    hint_false.effort_levels.clone(),
+                ),
+                expected_disabled
+            );
+
+            // Explicit reasoning_effort: false must also suppress CLAUDE_56_EFFORTS even on Claude providers.
+            let body_no_reasoning = serde_json::to_vec(&json!({
+                "data": [{ "id": model_id, "capabilities": { "reasoning_effort": false } }]
+            }))
+            .unwrap();
+            let (hints_no_reasoning, _) =
+                extract_models_from_response(&body_no_reasoning).unwrap();
+            let hint_no_reasoning = &hints_no_reasoning[0];
+            assert_eq!(hint_no_reasoning.supports_reasoning_effort, Some(false));
+            let supports_inferred = hint_no_reasoning
+                .supports_thinking
+                .unwrap_or_else(|| infer_supports_thinking(&hint_no_reasoning.id));
+            assert!(supports_inferred);
+            assert_eq!(
+                map_effort_levels(
+                    &hint_no_reasoning.id,
+                    supports_inferred,
+                    hint_no_reasoning.supports_reasoning_effort,
+                    true,
+                    hint_no_reasoning.effort_levels.clone(),
+                ),
+                expected_disabled
+            );
+
+            // Explicit thinking: true without hinted effort list synthesizes CLAUDE_56_EFFORTS for Claude providers only.
+            let body_true = serde_json::to_vec(&json!({
+                "data": [{ "id": model_id, "capabilities": { "thinking": true } }]
+            }))
+            .unwrap();
+            let (hints_true, _) = extract_models_from_response(&body_true).unwrap();
+            let hint_true = &hints_true[0];
+            assert_eq!(hint_true.supports_thinking, Some(true));
+            let supports_true = hint_true
+                .supports_thinking
+                .unwrap_or_else(|| infer_supports_thinking(&hint_true.id));
+            assert!(supports_true);
+            assert_eq!(
+                map_effort_levels(
+                    &hint_true.id,
+                    supports_true,
+                    hint_true.supports_reasoning_effort,
+                    true,
+                    hint_true.effort_levels.clone(),
+                ),
+                expected_thinking
+            );
+            assert_eq!(
+                map_effort_levels(
+                    &hint_true.id,
+                    supports_true,
+                    hint_true.supports_reasoning_effort,
+                    false,
+                    hint_true.effort_levels.clone(),
+                ),
+                expected_non_claude_full
+            );
+
+            // Omitted thinking infers supports_thinking = true and synthesizes CLAUDE_56_EFFORTS for Claude providers.
+            let body_omitted = serde_json::to_vec(&json!({
+                "data": [{ "id": model_id }]
+            }))
+            .unwrap();
+            let (hints_omitted, _) = extract_models_from_response(&body_omitted).unwrap();
+            let hint_omitted = &hints_omitted[0];
+            assert_eq!(hint_omitted.supports_thinking, None);
+            let supports_omitted = hint_omitted
+                .supports_thinking
+                .unwrap_or_else(|| infer_supports_thinking(&hint_omitted.id));
+            assert!(supports_omitted);
+            assert_eq!(
+                map_effort_levels(
+                    &hint_omitted.id,
+                    supports_omitted,
+                    hint_omitted.supports_reasoning_effort,
+                    true,
+                    hint_omitted.effort_levels.clone(),
+                ),
+                expected_thinking
+            );
+        }
+    }
 
     #[test]
     fn normalize_effort_token_preserves_extended_tiers() {

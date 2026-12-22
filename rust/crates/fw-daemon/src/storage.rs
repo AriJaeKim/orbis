@@ -4,6 +4,8 @@ pub(crate) fn store_lock(path: &Path) -> io::Result<fw_core::storage::SidecarLoc
     fw_core::storage::lock_sidecar(path, fw_core::storage::LOCK_WAIT, crate::execution_journal::POLL)
 }
 
+pub(crate) mod model_sidecar;
+
 use std::{
     fs::{self, File, OpenOptions, Permissions},
     io::{self, Read, Write},

@@ -13,7 +13,7 @@ export function delegateTargets(saved: SavedProviderPayload[]): DelegateTarget[]
     { provider: "auto", label: "Auto", model: "auto" },
     { provider: "codex", label: "Codex", model: "gpt-6.3-astra" },
     { provider: "agy", label: "Gemini (Agy)", model: "gemini-4-neon" },
-    { provider: "claude", label: "Claude", model: "claude-sonnet-5-5" },
+    { provider: "claude", label: "Claude", model: "claude-sonnet-5-6" },
     ...["qwen4", "bonsai", "colab"].map(provider => ({ provider, label: provider, model: "auto", textOnly: true })),
   ];
   const reserved = new Set([...targets.map(t => t.provider), "anthropic", "openai", "gemini", "antigravity", "freehand",

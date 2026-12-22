@@ -64,6 +64,8 @@ pub struct IngestedModelProfile {
     pub supports_json_mode: bool,
     pub supports_vision: bool,
     pub supports_thinking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning_effort: Option<bool>,
     pub context_window: Option<u64>,
     pub effort_levels: Vec<String>,
     pub speed_probed: bool,
@@ -90,7 +92,11 @@ impl IngestedModelProfile {
         {
             return Err(ProviderIngestError::InvalidInput("invalid_context_window"));
         }
-        if self.effort_levels.is_empty()
+        if self.supports_reasoning_effort == Some(false) {
+            if !self.effort_levels.is_empty() {
+                return Err(ProviderIngestError::InvalidInput("invalid_effort_levels"));
+            }
+        } else if self.effort_levels.is_empty()
             || self.effort_levels.len() > CANONICAL_EFFORT_LEVELS.len()
             || !self
                 .effort_levels
@@ -135,6 +141,22 @@ pub struct CustomProviderRecord {
 }
 
 impl CustomProviderRecord {
+    pub(super) fn validate_models(models: &[IngestedModelProfile]) -> Result<(), ProviderIngestError> {
+        if models.len() > MAX_INGESTED_MODELS_PER_PROVIDER {
+            return Err(ProviderIngestError::InvalidInput(
+                "too_many_ingested_models",
+            ));
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for model in models {
+            if !ids.insert(&model.id) {
+                return Err(ProviderIngestError::InvalidInput("duplicate_model_id"));
+            }
+            model.validate()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn validate(&self) -> Result<(), ProviderIngestError> {
         validate_custom_provider_id(&self.id)?;
         validate_display_name(&self.display_name)?;
@@ -145,14 +167,7 @@ impl CustomProviderRecord {
         if let Some(ref model) = self.default_model {
             validate_model_id(model)?;
         }
-        if self.ingested_models.len() > MAX_INGESTED_MODELS_PER_PROVIDER {
-            return Err(ProviderIngestError::InvalidInput(
-                "too_many_ingested_models",
-            ));
-        }
-        for model in &self.ingested_models {
-            model.validate()?;
-        }
+        Self::validate_models(&self.ingested_models)?;
         if DateTime::parse_from_rfc3339(&self.created_at).is_err()
             || DateTime::parse_from_rfc3339(&self.updated_at).is_err()
         {

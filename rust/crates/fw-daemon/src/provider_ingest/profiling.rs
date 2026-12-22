@@ -167,7 +167,17 @@ pub(super) fn probe_single_model(
         }
     }
 
-    let effort_levels = map_effort_levels(&hint.id, supports_thinking, hint.effort_levels.clone());
+    let supports_reasoning_effort = hint
+        .supports_reasoning_effort
+        .or_else(|| (hint.supports_thinking == Some(false)).then_some(false));
+    let is_claude = is_official_anthropic_provider(record);
+    let effort_levels = map_effort_levels(
+        &hint.id,
+        supports_thinking,
+        supports_reasoning_effort,
+        is_claude,
+        hint.effort_levels.clone(),
+    );
 
     Ok(IngestedModelProfile {
         id: hint.id.clone(),
@@ -177,10 +187,23 @@ pub(super) fn probe_single_model(
         supports_json_mode,
         supports_vision,
         supports_thinking,
+        supports_reasoning_effort,
         context_window,
         effort_levels,
         speed_probed,
         probe_error,
         ingested_at: now_str.to_owned(),
     })
+}
+
+fn is_official_anthropic_provider(record: &CustomProviderRecord) -> bool {
+    record.kind == CustomProviderKind::AnthropicCompatible
+        && crate::provider_ingest::validation::parse_validated_url(&record.base_url).is_ok_and(
+            |url| {
+                url.scheme == crate::provider_ingest::validation::UrlScheme::Https
+                    && url.host == "api.anthropic.com"
+                    && url.port == 443
+                    && matches!(url.path.trim_end_matches('/'), "" | "/v1")
+            },
+        )
 }

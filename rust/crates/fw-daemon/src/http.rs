@@ -5947,7 +5947,7 @@ mod tests {
         assert_eq!(b["escalated_risk"], true);
         assert_eq!(b["effective_risk"], "high");
         assert_eq!(b["provider"], "claude");
-        assert_eq!(b["model"], "claude-opus-5-5");
+        assert_eq!(b["model"], "claude-opus-5-6");
         assert_eq!(b["effort"], "high");
 
         // 2. Mechanical small fix -> lightweight instead of flagship.

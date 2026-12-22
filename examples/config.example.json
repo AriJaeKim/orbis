@@ -61,7 +61,7 @@
     "step_down": true,
     "pace_exemptions": true,
     "worker_tiers": {
-      "anthropic": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+      "anthropic": ["claude-opus-5-6", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"],
       "openai": ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
       "gemini": ["gemini-4-neon", "gemini-4-hydrogen"]
     },

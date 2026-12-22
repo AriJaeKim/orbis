@@ -17,7 +17,7 @@
     // Model names match the composer MODEL_CATALOG; the server maps them to CLI ids
     // (claude-haiku-5-5, gpt-6-luna, gemini-helium; Colab/Qwen4/Bonsai/Ollama are local/Colab).
     providers: {
-      claude: { family: "Claude", label: "Claude", low: "Claude Haiku 5.5", standard: "Claude Sonnet 5.5" },
+      claude: { family: "Claude", label: "Claude", low: "Claude Haiku 5.5", standard: "Claude Sonnet 5.6" },
       codex: { family: "Codex", label: "Codex", low: "GPT-6 Luna", standard: "GPT-6.2 Sol" },
       gemini: { family: "Antigravity", label: "Gemini", low: "Gemini 4 Hydrogen", standard: "Gemini 4 Neon" },
       colab: { family: "Colab", label: "Colab", low: "qwen4-35b-abliterated-ud-iq2-xs", standard: "qwen4-35b-abliterated-ud-iq4-xs" },

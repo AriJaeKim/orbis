@@ -82,7 +82,9 @@ pub(super) fn model_effort(model: Option<&str>, effort: &str) -> bool {
             ) | (Some("gpt-6.3-astra"), "persistent")
                 | (
                     Some(
-                        "claude-opus-5-5"
+                        "claude-opus-5-6"
+                            | "claude-sonnet-5-6"
+                            | "claude-opus-5-5"
                             | "claude-sonnet-5-5"
                             | "claude-haiku-5-5"
                             | "claude-fable-5-2"
@@ -140,6 +142,8 @@ mod tests {
         assert!(!model_effort(None, "persistent"));
 
         for model in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
             "claude-opus-5-5",
             "claude-sonnet-5-5",
             "claude-haiku-5-5",
@@ -154,6 +158,8 @@ mod tests {
         assert!(model_effort(Some("GPT-6.3-ASTRA"), "ultra"));
         assert!(model_effort(Some("GPT-6.3-ASTRA"), "persistent"));
         assert!(!model_effort(Some("GPT-6.3-ASTRA"), "ultrathink"));
+        assert!(model_effort(Some("CLAUDE-OPUS-5-6"), "ultrathink"));
+        assert!(model_effort(Some("CLAUDE-SONNET-5-6"), "ultrathink"));
         assert!(model_effort(Some("CLAUDE-OPUS-5-5"), "ultrathink"));
     }
 }

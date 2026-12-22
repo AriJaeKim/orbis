@@ -2153,7 +2153,7 @@ pub(crate) mod tests {
         let store = ToggleStore::new(policy.parent().unwrap());
         let patch = serde_json::from_value(json!({
             "burn_mode":{"claude":true},
-            "burn_mode_models":{"claude-sonnet-5-5":false,"gpt-6.2-sol":true}
+            "burn_mode_models":{"claude-sonnet-5-6":false,"gpt-6.2-sol":true}
         })).unwrap();
         store.apply_patch(&patch, 1).unwrap();
         cfg.task_routing_toggles = Some(store);
@@ -8235,7 +8235,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         };
         assert_eq!(choose(&rule, 20.0, json!({})), "codex");
         let mut report = json!({"stall_count":0, "models":[
-            {"provider":"claude","model":"claude-sonnet-5-5","samples":10,"passed":9,"tool_calling":true},
+            {"provider":"claude","model":"claude-sonnet-5-6","samples":10,"passed":9,"tool_calling":true},
             {"provider":"codex","model":"gpt-6.2-sol","samples":10,"passed":null,"tool_calling":true}
         ]});
         crate::calibration::record(&dir, &report.to_string(), now).unwrap();

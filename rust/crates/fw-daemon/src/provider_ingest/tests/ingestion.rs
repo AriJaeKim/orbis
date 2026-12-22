@@ -398,3 +398,255 @@ fn anthropic_compatible_uses_x_api_key_and_messages_endpoint() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn claude_56_custom_ingest_scopes_efforts_and_respects_reasoning_disabled() {
+    let dir = temp_root("fw-provider-ingest-claude56-scope");
+    let store = CustomProviderStore::new(&dir);
+    let secrets: Arc<dyn SecretLookup> = Arc::new(MapSecretLookup::default());
+
+    store
+        .upsert(
+            UpsertCustomProviderRequest {
+                id: "or-claude56".into(),
+                display_name: "OpenRouter Proxy".into(),
+                kind: CustomProviderKind::Openrouter,
+                base_url: "https://openrouter.ai/api/v1".into(),
+                api_key_env: None,
+                default_model: None,
+                ingested_models: None,
+            },
+            fixed_now(),
+        )
+        .unwrap();
+    store
+        .upsert(
+            UpsertCustomProviderRequest {
+                id: "anthro-claude56".into(),
+                display_name: "Anthropic Proxy".into(),
+                kind: CustomProviderKind::AnthropicCompatible,
+                base_url: "https://api.anthropic.com".into(),
+                api_key_env: None,
+                default_model: None,
+                ingested_models: None,
+            },
+            fixed_now(),
+        )
+        .unwrap();
+
+    let mock = Arc::new(MockTransport::new(|req| {
+        assert_eq!(req.method, HttpMethod::Get);
+        let body = if req.url == "https://openrouter.ai/api/v1/models" {
+            serde_json::to_vec(&json!({
+                "data": [{ "id": "claude-opus-5-6" }]
+            }))
+            .unwrap()
+        } else {
+            serde_json::to_vec(&json!({
+                "data": [
+                    { "id": "claude-opus-5-6" },
+                    { "id": "claude-sonnet-5-6", "capabilities": { "reasoning_effort": false } }
+                ]
+            }))
+            .unwrap()
+        };
+        Ok(TransportResponse {
+            status: 200,
+            body,
+            ttft_ms: 10.0,
+            total_ms: 15.0,
+        })
+    }));
+
+    // Non-Claude custom provider must not synthesize CLAUDE_56_EFFORTS / ultrathink.
+    let or_report = ingest_provider_models(
+        &store,
+        ProviderIngestRequest {
+            provider_id: "or-claude56".into(),
+            sample_models: Some(SampleModelsSpec::Limit(4)),
+            model_ids: None,
+            run_speed_probe: false,
+        },
+        mock.as_ref(),
+        secrets.as_ref(),
+        fixed_now(),
+    )
+    .unwrap();
+    assert_eq!(or_report.ingested_models.len(), 1);
+    assert_eq!(
+        or_report.ingested_models[0].effort_levels,
+        vec!["low", "medium", "high", "xhigh", "max"]
+    );
+
+    // AnthropicCompatible provider gets CLAUDE_56_EFFORTS unless reasoning_effort: false is set.
+    let anthro_report = ingest_provider_models(
+        &store,
+        ProviderIngestRequest {
+            provider_id: "anthro-claude56".into(),
+            sample_models: Some(SampleModelsSpec::Limit(4)),
+            model_ids: None,
+            run_speed_probe: false,
+        },
+        mock.as_ref(),
+        secrets.as_ref(),
+        fixed_now(),
+    )
+    .unwrap();
+    assert_eq!(anthro_report.ingested_models.len(), 2);
+    let opus = anthro_report
+        .ingested_models
+        .iter()
+        .find(|m| m.id == "claude-opus-5-6")
+        .unwrap();
+    assert_eq!(
+        opus.effort_levels,
+        fw_core::direct_cli_runner::CLAUDE_56_EFFORTS
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    );
+    let sonnet = anthro_report
+        .ingested_models
+        .iter()
+        .find(|m| m.id == "claude-sonnet-5-6")
+        .unwrap();
+    assert_eq!(sonnet.supports_reasoning_effort, Some(false));
+    assert!(sonnet.effort_levels.is_empty());
+    let reloaded_anthro = CustomProviderStore::new(&dir)
+        .get("anthro-claude56")
+        .unwrap()
+        .unwrap();
+    let persisted_sonnet = reloaded_anthro
+        .ingested_models
+        .iter()
+        .find(|m| m.id == "claude-sonnet-5-6")
+        .unwrap();
+    assert_eq!(persisted_sonnet.supports_reasoning_effort, Some(false));
+    assert!(persisted_sonnet.effort_levels.is_empty());
+
+    // Third-party AnthropicCompatible gateway and unreserved claudeagent* custom IDs must NOT
+    // receive official Claude-only defaults unless they advertise explicit effort levels.
+    for (id, kind, base_url) in [
+        (
+            "anthro-gateway",
+            CustomProviderKind::AnthropicCompatible,
+            "https://gateway.example.com/v1",
+        ),
+        (
+            "claudeagent_proxy",
+            CustomProviderKind::OpenaiCompatible,
+            "https://proxy.example.com/v1",
+        ),
+        (
+            "claudeagent_spoof",
+            CustomProviderKind::AnthropicCompatible,
+            "https://api.anthropic.com.evil.example/v1",
+        ),
+    ] {
+        store
+            .upsert(
+                UpsertCustomProviderRequest {
+                    id: id.into(),
+                    display_name: id.into(),
+                    kind,
+                    base_url: base_url.into(),
+                    api_key_env: None,
+                    default_model: None,
+                    ingested_models: None,
+                },
+                fixed_now(),
+            )
+            .unwrap();
+    }
+
+    let gateway_mock = Arc::new(MockTransport::new(|req| {
+        assert_eq!(req.method, HttpMethod::Get);
+        Ok(TransportResponse {
+            status: 200,
+            body: serde_json::to_vec(&json!({
+                "data": [
+                    { "id": "claude-opus-5-6" },
+                    {
+                        "id": "claude-sonnet-5-6",
+                        "supported_effort_levels": ["low", "medium", "high", "ultrathink"]
+                    }
+                ]
+            }))
+            .unwrap(),
+            ttft_ms: 10.0,
+            total_ms: 15.0,
+        })
+    }));
+
+    for id in ["anthro-gateway", "claudeagent_proxy", "claudeagent_spoof"] {
+        let rep = ingest_provider_models(
+            &store,
+            ProviderIngestRequest {
+                provider_id: id.into(),
+                sample_models: Some(SampleModelsSpec::Limit(4)),
+                model_ids: None,
+                run_speed_probe: false,
+            },
+            gateway_mock.as_ref(),
+            secrets.as_ref(),
+            fixed_now(),
+        )
+        .unwrap();
+        let gw_opus = rep
+            .ingested_models
+            .iter()
+            .find(|m| m.id == "claude-opus-5-6")
+            .unwrap();
+        assert_eq!(
+            gw_opus.effort_levels,
+            vec!["low", "medium", "high", "xhigh", "max"],
+            "{id} must not synthesize Claude-only ultrathink without explicit evidence"
+        );
+        let gw_sonnet = rep
+            .ingested_models
+            .iter()
+            .find(|m| m.id == "claude-sonnet-5-6")
+            .unwrap();
+        assert_eq!(
+            gw_sonnet.effort_levels,
+            vec!["low", "medium", "high", "ultrathink"],
+            "{id} must honor explicit effort evidence"
+        );
+    }
+
+    // Verify GET /v1/models/registry views for unreserved lowercase claudeagent* custom IDs
+    // never receive official Claude 5.6 defaults (ultrathink, option_key, ultracode).
+    let registered = store.registry.list().unwrap();
+    for id in ["claudeagent_proxy", "claudeagent_spoof"] {
+        let opus_view = registered
+            .iter()
+            .find(|m| m.provider_id == id && m.model_id == "claude-opus-5-6")
+            .unwrap()
+            .view();
+        assert!(
+            opus_view.get("supported_effort_levels").is_none(),
+            "{id} opus view must not synthesize top-level supported_effort_levels"
+        );
+        assert!(
+            opus_view["capabilities"]
+                .get("supported_effort_levels")
+                .is_none(),
+            "{id} opus view must not synthesize capabilities.supported_effort_levels"
+        );
+        assert!(opus_view.get("default_effort").is_none(), "{id} opus");
+        assert!(opus_view.get("option_key").is_none(), "{id} opus");
+        assert!(opus_view.get("ultracode").is_none(), "{id} opus");
+
+        let sonnet_view = registered
+            .iter()
+            .find(|m| m.provider_id == id && m.model_id == "claude-sonnet-5-6")
+            .unwrap()
+            .view();
+        assert!(sonnet_view.get("supported_effort_levels").is_none(), "{id} sonnet");
+        assert!(sonnet_view.get("default_effort").is_none(), "{id} sonnet");
+        assert!(sonnet_view.get("option_key").is_none(), "{id} sonnet");
+        assert!(sonnet_view.get("ultracode").is_none(), "{id} sonnet");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

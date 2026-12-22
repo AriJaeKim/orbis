@@ -65,6 +65,12 @@ impl TaskTier {
                 Self::Complex => Some((ProviderKind::Codex, "gpt-6.2-sol")),
                 Self::Light => Some((ProviderKind::Antigravity, "gemini-4-hydrogen")),
             })
+            .chain(match self {
+                // Preserve existing explicit Claude 5.5 pins after the 5.6 upgrade.
+                Self::Standard => Some((ProviderKind::Claude, "claude-sonnet-5-5")),
+                Self::Complex => Some((ProviderKind::Claude, "claude-opus-5-5")),
+                Self::Light => None,
+            })
             .chain((self != Self::Light).then_some((ProviderKind::Claude, "claude-fable-5-2")))
     }
 }
@@ -414,10 +420,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explicit_pins_keep_legacy_hydrogen_and_fable() {
+    fn explicit_pins_keep_legacy_hydrogen_fable_and_claude_55_alongside_56() {
         for (tier, model, provider) in [
             (TaskTier::Light, "gemini-4-hydrogen", ProviderKind::Antigravity),
+            (TaskTier::Standard, "claude-sonnet-5-6", ProviderKind::Claude),
+            (TaskTier::Standard, "claude-sonnet-5-5", ProviderKind::Claude),
             (TaskTier::Standard, "claude-fable-5-2", ProviderKind::Claude),
+            (TaskTier::Complex, "claude-opus-5-6", ProviderKind::Claude),
+            (TaskTier::Complex, "claude-opus-5-5", ProviderKind::Claude),
             (TaskTier::Complex, "claude-fable-5-2", ProviderKind::Claude),
         ] {
             let mut rule = default_rule(tier);
@@ -425,6 +435,13 @@ mod tests {
             rule.validate().unwrap();
             assert_eq!(rule.pinned_provider(), Some(provider));
         }
+        let choices = serde_json::to_value(model_choices()).unwrap();
+        let standard = choices["standard"].as_array().unwrap();
+        let complex = choices["complex"].as_array().unwrap();
+        assert!(standard.contains(&serde_json::json!("claude-sonnet-5-6")));
+        assert!(standard.contains(&serde_json::json!("claude-sonnet-5-5")));
+        assert!(complex.contains(&serde_json::json!("claude-opus-5-6")));
+        assert!(complex.contains(&serde_json::json!("claude-opus-5-5")));
     }
 
     #[test]
