@@ -44,6 +44,36 @@ fn plain_summary(component: &str, reason: &str) -> &'static str {
         ("binary", r) if r.ends_with("_found") => "Native binary is installed and executable.",
         ("binary", r) if r.ends_with("_missing_optional") => "Optional native binary is not installed.",
         ("binary", r) if r.ends_with("_missing") => "Required native binary is missing.",
+        ("context_precedence", "context_precedence_ok") => {
+            "Clear-before-compact precedence and >= 40K headroom are satisfied."
+        }
+        ("context_precedence", "clear_compact_headroom_violated") => {
+            "Clear limit does not precede compact backstop by >= 40,000 tokens."
+        }
+        ("context_precedence", "clear_cannot_fire_t3_compact_no_schedule") => {
+            "t3_compact is active without a schedule, blocking auto-clear."
+        }
+        ("context_precedence", "compact_backstop_ge_window") => {
+            "Compact backstop meets or exceeds the model context window."
+        }
+        ("context_precedence", "handoff_snapshot_not_registered") => {
+            "handoff_snapshot is enabled in config but missing from client hooks."
+        }
+        ("context_precedence", "compaction_without_verified_snapshot") => {
+            "Compaction occurred with no verified snapshot in the prior 10 min."
+        }
+        ("context_precedence", "thread_over_clear_limit_no_receipt") => {
+            "A thread stayed over the clear limit for 10+ min with no receipt."
+        }
+        ("context_precedence", "delegated_child_compacted_repeatedly") => {
+            "A delegated child compacted 2 or more times."
+        }
+        ("context_precedence", "antigravity_native_limit_unknown") => {
+            "Antigravity native limit is unknown; 40K headroom cannot be verified."
+        }
+        ("context_precedence", r) if r.contains("unreadable") || r.contains("unknown") => {
+            "Native limit or token count is unreadable; reported as unknown."
+        }
         _ => "See the reported status and reason code.",
     }
 }

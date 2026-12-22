@@ -454,8 +454,11 @@ fn assemble_for_provider(
         && !crate::wake_inbox::mailbox::verified_binding(&input.target, &input.model) {
         return Err(error(409, "ml_provider_excluded"));
     }
-    let projection = (restore_receipt.is_some() || compact.is_some() || (action == ContextAction::None && decision.rearm)).then(|| {
-        Pending::Projection {
+    let projection = (restore_receipt.is_some()
+        || compact.is_some()
+        || decision.backstop_snapshot_alert
+        || (action == ContextAction::None && decision.rearm))
+        .then(|| Pending::Projection {
             id: thread.id.clone(),
             revision: profile.revision,
             global: Box::new(policy.clone()),
@@ -464,9 +467,11 @@ fn assemble_for_provider(
             restore_receipt,
             defer_restore: false,
             rearm: decision.rearm,
+            snapshot_alert: decision
+                .backstop_snapshot_alert
+                .then(|| "snapshot_failed_backstop_alert".to_owned()),
             at: now,
-        }
-    });
+        });
     Ok(Assembly {
         projection,
         window_tokens: window,

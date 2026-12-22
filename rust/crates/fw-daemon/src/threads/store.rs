@@ -170,26 +170,34 @@ impl ThreadStore {
                 stored.schema_version
             )));
         }
-        stored
-            .context_policy
+        let policy = if stored.context_policy.is_legacy_schema() {
+            let (migrated, _) = stored.context_policy.migrate_legacy();
+            migrated
+        } else {
+            stored.context_policy
+        };
+        policy
             .validate_persisted()
             .map_err(|err| StoreError::Corrupt(err.into()))?;
-        Ok(stored.context_policy)
+        Ok(policy)
     }
 
     pub fn set_context_policy(&self, policy: ContextPolicy) -> Result<ContextPolicy, StoreError> {
-        policy
-            .validate()
-            .map_err(|err| StoreError::InvalidInput(err.into()))?;
-        let envelope = StoredContextPolicy {
-            schema_version: STORE_SCHEMA_VERSION,
-            context_policy: policy,
-        };
+        self.set_context_policy_checked(policy, None)
+    }
+
+    pub fn set_context_policy_checked(
+        &self,
+        mut policy: ContextPolicy,
+        host_home: Option<&Path>,
+    ) -> Result<ContextPolicy, StoreError> {
+        crate::context_policy::validate_policy_write(&policy, Some(self.state_dir()), host_home, Utc::now())
+            .map_err(StoreError::InvalidInput)?;
+        policy.schema_version = crate::context_policy::POLICY_SCHEMA;
+        let envelope = StoredContextPolicy { schema_version: STORE_SCHEMA_VERSION, context_policy: policy };
         let bytes = serde_json::to_vec(&envelope).map_err(io::Error::other)?;
         if bytes.len() > Self::MAX_CONTEXT_POLICY_BYTES {
-            return Err(StoreError::InvalidInput(
-                "context policy exceeds maximum serialized size".into(),
-            ));
+            return Err(StoreError::InvalidInput("context policy exceeds maximum serialized size".into()));
         }
         atomic(&self.context_policy_path, &bytes, None)?;
         Ok(envelope.context_policy)

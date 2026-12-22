@@ -123,6 +123,7 @@ where
         let _ = writeln!(file, "{} started pid={}", Utc::now(), std::process::id());
     }
     let skill_dir = resolve_skill_dir_for_state_dir(dir).unwrap_or_else(|| PathBuf::from("."));
+    let startup_skill_dir = skill_dir.clone();
     let fw_dir = default_runtime_fw_dir().unwrap_or_else(|| skill_dir.clone());
     let mut mailbox_live = None;
     // Built before `fw_dir` moves into the RAG indexer; it spawns nothing until ticked.
@@ -564,6 +565,7 @@ where
     // HTTP serves this snapshot before the first poll. The runtime environment
     // is already known, even though the cached readings have no fresh evidence.
     status["environment"] = json!(options.environment.as_str());
+    super::status::record_startup_context_precedence(dir, &startup_skill_dir, log, &mut status);
     if let Some(server) = &mut http {
         let workers = crate::runtime_capabilities::RuntimeWiring {
             runner_attached: has_runner,

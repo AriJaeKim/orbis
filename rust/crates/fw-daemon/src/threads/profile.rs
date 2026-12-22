@@ -137,13 +137,15 @@ pub fn effective_policy(
                 p.compact_rearm_pct = p.compact_rearm_pct.map(|n| n.min(pct.saturating_sub(1)));
             }
             if o.auto_clear_threshold_pct.is_none() {
-                p.auto_clear_threshold_pct = p.auto_clear_threshold_pct.filter(|&n| n > pct);
+                p.auto_clear_threshold_pct = p.auto_clear_threshold_pct.filter(|&n| n < pct);
             }
         }
         if let Some(tokens) = o.auto_compact_threshold_tokens
             && o.auto_clear_threshold_tokens.is_none()
         {
-            p.auto_clear_threshold_tokens = p.auto_clear_threshold_tokens.filter(|&n| n > tokens);
+            p.auto_clear_threshold_tokens = p.auto_clear_threshold_tokens.filter(|&n| {
+                n.saturating_add(crate::context_policy::MIN_CLEAR_COMPACT_HEADROOM_TOKENS) <= tokens
+            });
         }
     }
     EffectivePolicy {
@@ -326,6 +328,7 @@ impl ThreadStore {
     }
 
     /// Commit a projection only against the same policy, generation and transcript.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_projection(
         &self,
@@ -338,6 +341,36 @@ impl ThreadStore {
         defer_restore: bool,
         rearm: bool,
         user_turn: Option<super::ThreadMessage>,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.commit_projection_with_alert(
+            id,
+            revision,
+            global,
+            tail,
+            compact,
+            restore_sha,
+            defer_restore,
+            rearm,
+            user_turn,
+            None,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_projection_with_alert(
+        &self,
+        id: &str,
+        revision: u64,
+        global: &ContextPolicy,
+        tail: Option<&str>,
+        compact: Option<Projection>,
+        restore_sha: Option<String>,
+        defer_restore: bool,
+        rearm: bool,
+        user_turn: Option<super::ThreadMessage>,
+        snapshot_alert: Option<String>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let key = ThreadKey::parse(id)?;
@@ -364,7 +397,12 @@ impl ThreadStore {
         let commit_sha = restore_sha.filter(|_| !defer_restore);
         // A native restore-only preflight validates the snapshot and pending
         // digest without advancing the profile revision before transport succeeds.
-        if user_turn.is_none() && compact.is_none() && !rearm && commit_sha.is_none() {
+        if user_turn.is_none()
+            && compact.is_none()
+            && snapshot_alert.is_none()
+            && !rearm
+            && commit_sha.is_none()
+        {
             return Ok(());
         }
         let user_id = user_turn.as_ref().map(|user| user.id.clone());
@@ -385,6 +423,9 @@ impl ThreadStore {
                     p.projection = Some(projection);
                     p.runtime.last_compact = Some(now);
                     p.runtime.prior_compactions = p.runtime.prior_compactions.saturating_add(1);
+                }
+                if let Some(alert) = snapshot_alert {
+                    p.runtime.last_bookmark_warning = Some(alert);
                 }
                 Ok(())
             })

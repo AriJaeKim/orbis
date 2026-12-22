@@ -249,6 +249,8 @@ pub fn evaluate_context_action_for_context(
 }
 
 /// Editable starting points, derived from the same sizing rules as automatic selection.
+/// Every preset satisfies `clear + MIN_CLEAR_COMPACT_HEADROOM_TOKENS <= compact` (disabling
+/// explicit token compact when the task window is too small for 40K headroom).
 pub(crate) fn window_presets() -> Vec<ContextThresholdOverride> {
     use ContextTaskKind::*;
     [Quick, Standard, DeepResearch, LongSession]
@@ -262,18 +264,32 @@ pub(crate) fn window_presets() -> Vec<ContextThresholdOverride> {
                 )
                 .expect("default capacity supports all task presets"),
             ) * TOKENS_PER_K;
+            let clear = (window * u64::from(DEFAULT_AUTO_CLEAR_THRESHOLD_PCT)
+                / RECOMMENDED_WINDOW_PCT_DENOMINATOR)
+                .min(window.saturating_sub(MIN_CLEAR_COMPACT_HEADROOM_TOKENS + 2_000))
+                .max(MIN_THRESHOLD_TOKENS);
+            let compact = clear
+                .saturating_add(MIN_CLEAR_COMPACT_HEADROOM_TOKENS)
+                .max(
+                    window * u64::from(DEFAULT_AUTO_COMPACT_THRESHOLD_PCT)
+                        / RECOMMENDED_WINDOW_PCT_DENOMINATOR,
+                );
+            let (auto_clear, auto_compact) = if compact < window {
+                (clear, Some(compact))
+            } else {
+                (
+                    (window * u64::from(DEFAULT_AUTO_CLEAR_THRESHOLD_PCT)
+                        / RECOMMENDED_WINDOW_PCT_DENOMINATOR)
+                        .max(MIN_THRESHOLD_TOKENS),
+                    None,
+                )
+            };
             ContextThresholdOverride {
                 task: Some(task),
                 model: None,
                 effort: None,
-                auto_compact_threshold_tokens: Some(
-                    window * u64::from(DEFAULT_AUTO_COMPACT_THRESHOLD_PCT)
-                        / RECOMMENDED_WINDOW_PCT_DENOMINATOR,
-                ),
-                auto_clear_threshold_tokens: Some(
-                    window * u64::from(AUTO_CLEAR_AT_95_THRESHOLD_PCT)
-                        / RECOMMENDED_WINDOW_PCT_DENOMINATOR,
-                ),
+                auto_compact_threshold_tokens: auto_compact,
+                auto_clear_threshold_tokens: Some(auto_clear),
             }
         })
         .collect()

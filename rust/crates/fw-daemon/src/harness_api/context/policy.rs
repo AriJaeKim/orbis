@@ -26,16 +26,13 @@ pub(in crate::harness_api) fn resolve_policy(
         && let Some(limit) =
             profile.and_then(|m| m.efficiency_profile.recommended_compact_threshold_tokens)
         && (MIN_THRESHOLD_TOKENS..=MAX_THRESHOLD_TOKENS).contains(&limit)
-        && limit <= capacity
-        && (!matches!(effective.auto_clear_trigger, AutoClearTrigger::At95PctFull)
-            || u128::from(limit) * 100
-                < u128::from(capacity) * u128::from(AUTO_CLEAR_AT_95_THRESHOLD_PCT))
+        && limit < capacity
         && effective
             .auto_clear_threshold_tokens
-            .is_none_or(|clear| limit < clear)
+            .is_none_or(|clear| clear.saturating_add(MIN_CLEAR_COMPACT_HEADROOM_TOKENS) <= limit)
         && effective
             .auto_clear_threshold_pct
-            .is_none_or(|pct| u128::from(limit) * 100 < u128::from(capacity) * u128::from(pct))
+            .is_none_or(|pct| u128::from(limit) * 100 > u128::from(capacity) * u128::from(pct))
     {
         effective.auto_compact_threshold_tokens = Some(limit);
     }

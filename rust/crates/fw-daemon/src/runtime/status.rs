@@ -106,6 +106,49 @@ pub(crate) fn clear_cloud_aliases(modes: &mut serde_json::Map<String, Value>, ke
     }
 }
 
+/// Evaluate `context_precedence` at daemon startup, emit redacted diagnostics to the daemon log
+/// and stderr when non-`ok`, and attach the structured result to the startup status snapshot.
+pub(crate) fn record_startup_context_precedence(
+    state_dir: &Path,
+    skill_dir: &Path,
+    log_name: &str,
+    status: &mut Value,
+) -> fw_core::context_precedence::ContextPrecedenceReport {
+    let report = run_startup_context_precedence(state_dir, skill_dir, std::env::home_dir().as_deref(), false);
+    if report.state != fw_core::context_precedence::PrecedenceState::Ok {
+        let line = format!(
+            "fw-daemon: startup context_precedence={} reason={}",
+            report.state.as_str(),
+            report.reason
+        );
+        eprintln!("{line}");
+        if let Ok((mut file, _)) = crate::storage::regular(
+            &state_dir.join(log_name),
+            std::fs::OpenOptions::new().create(true).append(true),
+        ) {
+            use std::io::Write;
+            let _ = writeln!(file, "{} {line}", chrono::Utc::now());
+        }
+    }
+    status["context_precedence"] = report.to_json();
+    report
+}
+
+pub(crate) fn run_startup_context_precedence(
+    state_dir: &Path,
+    skill_dir: &Path,
+    host_home: Option<&Path>,
+    explicit_home: bool,
+) -> fw_core::context_precedence::ContextPrecedenceReport {
+    let paths = fw_core::context_precedence::ContextPrecedencePaths::discover(
+        Some(skill_dir),
+        Some(state_dir),
+        host_home,
+        explicit_home,
+    );
+    fw_core::context_precedence::evaluate_from_paths(&paths, chrono::Utc::now())
+}
+
 #[test]
 fn pacing_toggle_supersedes_stale_holds() {
     for mode in fw_contract::settings::ProviderPacingMode::ALL.map(|mode| mode.as_str()) {
@@ -116,4 +159,30 @@ fn pacing_toggle_supersedes_stale_holds() {
         overlay_persisted_pacing_modes(&mut status, &config, Some(&state));
         assert_eq!(status["provider_pacing_modes"], json!({"gemini":mode,"codex":"slow"}));
     }
+}
+
+#[test]
+fn startup_context_precedence_detects_blocked_and_unknown_configs() {
+    let dir = crate::storage::tests::TempDir::new("startup-ctx-prec");
+    let skill = dir.path();
+    let state = skill.join("daemon");
+    let home = skill.join("home");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::write(
+        home.join(".claude/workflow.json"),
+        json!({"clear_threshold_tokens": 150_000}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".claude/settings.json"),
+        json!({"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "155000"}}).to_string(),
+    )
+    .unwrap();
+    let report = run_startup_context_precedence(&state, skill, Some(&home), true);
+    assert_eq!(
+        report.state,
+        fw_core::context_precedence::PrecedenceState::Blocked
+    );
+    assert_eq!(report.reason, "clear_compact_headroom_violated");
 }

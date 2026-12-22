@@ -19,12 +19,15 @@ struct Model {
 
 fn model(id: &str) -> Option<Model> {
     let (provider, target_pct, reserve_tokens, read_rate, price_break_tokens) = match id {
+        "claude-opus-5-6" => ("claude", 78, 16000, 0.05, MAX_THRESHOLD_TOKENS),
         "claude-opus-5-5" => ("claude", 78, 16000, 0.05, MAX_THRESHOLD_TOKENS),
         "claude-sonnet-5-5" => ("claude", 76, 16000, 0.05, MAX_THRESHOLD_TOKENS),
         "claude-fable-5-2" => ("claude", 80, 16000, 0.025, MAX_THRESHOLD_TOKENS),
         "claude-haiku-5-5" => ("claude", 70, 12000, 0.10, 100000),
         "gpt-6.3-astra" => ("codex", 82, 32000, 0.05, 272000),
         "gpt-6.2-astra" => ("codex", 80, 32000, 0.05, 272000),
+        "gpt-6.2-sol" => ("codex", 80, 32000, 0.05, 272000),
+        "gpt-6-luna" => ("codex", 76, 32000, 0.05, 272000),
         "gpt-6.1-terra" => ("codex", 78, 32000, 0.05, 272000),
         "gemini-4-neon" => ("gemini", 74, 24000, 0.05, MAX_THRESHOLD_TOKENS),
         "gemini-4-carbon" => ("gemini", 72, 24000, 0.05, MAX_THRESHOLD_TOKENS),
@@ -94,7 +97,11 @@ fn costs(x: &Observation, m: &Model, prior: u32) -> ThreadLifecycleCosts {
             m.read_rate,
             match x.cache_ttl_seconds {
                 Some(3600) => 2.,
+                Some(300) => 1.25,
                 Some(43200) => 2.5,
+                Some(1800) => 1.25,
+                // Observed Claude cache TTL defaults to 1h (3600s) -> 2x write.
+                None if m.provider == "claude" => 2.,
                 _ if m.provider == "gemini" => 1.,
                 _ => 1.25,
             },
@@ -162,14 +169,14 @@ pub(crate) fn evaluate_at_idle(
 ) -> Result<ThreadLifecycleEvaluation, &'static str> {
     let m = validate(x)?;
     policy.validate_persisted()?;
-    let (task, delta) = match x.task_profile.as_str() {
+    let (task, _delta) = match x.task_profile.as_str() {
         "quick" => (ContextTaskKind::Quick, -6),
         "standard" => (ContextTaskKind::Standard, 0),
         "deep_research" => (ContextTaskKind::DeepResearch, -4),
         "long_session" => (ContextTaskKind::LongSession, 3),
         _ => return Err("invalid_task_profile"),
     };
-    let cache = match x.cache_state.as_str() {
+    let _cache = match x.cache_state.as_str() {
         "cold" => -6,
         "unknown" => 0,
         "warm" => 5,
@@ -186,42 +193,48 @@ pub(crate) fn evaluate_at_idle(
         .effective_window_tokens(x.context_window)
         .ok_or("invalid_window")?;
     let growth = x.avg_turn_growth_tokens;
-    let pct = m.target_pct.saturating_add_signed(delta + cache);
+    let _target_pct = m.target_pct;
     let ceiling = (95 * w / 100)
         .min(w.saturating_sub(m.reserve_tokens + growth))
         .max(8000);
-    let hard = policy
-        .auto_clear_threshold_tokens
-        .unwrap_or(ceiling)
-        .min(w * u64::from(policy.auto_clear_threshold_pct.unwrap_or(100)) / 100);
-    let target = (pct * w / 100)
-        .min(m.price_break_tokens)
-        .saturating_sub(2 * growth);
-    let dynamic = target
-        .min(hard.saturating_sub((w / 20).max(2 * growth)))
-        .max(4000);
-    let ideal = policy
+    let compact_backstop = policy
         .auto_compact_threshold_tokens
         .unwrap_or_else(|| {
-            if policy.auto_compact_threshold_pct == DEFAULT_AUTO_COMPACT_THRESHOLD_PCT {
-                dynamic
-            } else {
-                (w * u64::from(policy.auto_compact_threshold_pct)).div_ceil(100)
-            }
+            (w * u64::from(policy.auto_compact_threshold_pct))
+                .div_ceil(100)
+                .min(ceiling)
         })
-        .min(hard);
-    let rearm = policy.compact_rearm_pct.map_or(ideal * 80 / 100, |pct| {
-        let base = policy.auto_compact_threshold_tokens.unwrap_or(w);
-        (base * u64::from(pct) / 100).min(ideal.saturating_sub(1))
-    });
+        .min(w.saturating_sub(1).max(MIN_THRESHOLD_TOKENS));
+    let default_clear = (w
+        * u64::from(
+            policy
+                .auto_clear_threshold_pct
+                .unwrap_or(DEFAULT_AUTO_CLEAR_THRESHOLD_PCT),
+        )
+        / 100)
+        .min(compact_backstop.saturating_sub(MIN_CLEAR_COMPACT_HEADROOM_TOKENS))
+        .max(MIN_THRESHOLD_TOKENS);
+    let clear_limit = policy
+        .auto_clear_threshold_tokens
+        .unwrap_or(default_clear)
+        .min(compact_backstop);
+    let rearm = policy
+        .compact_rearm_pct
+        .map_or(compact_backstop * 80 / 100, |pct| {
+            let base = policy.auto_compact_threshold_tokens.unwrap_or(w);
+            (base * u64::from(pct) / 100).min(compact_backstop.saturating_sub(1))
+        });
     let cost = costs(x, &m, runtime.prior_compactions);
     let c = x.current_tokens;
     let armed = runtime.hysteresis_armed || c <= rearm;
-    let hit = c >= ideal;
+    let clear_hit = c >= clear_limit;
+    let backstop_hit = c >= compact_backstop;
+    let hit = clear_hit || backstop_hit;
     let mut action = Defer;
+    let mut require_bookmark_verified = false;
     let mut reasons = Vec::new();
-    let idle_due = matches!(policy.auto_clear_trigger,AutoClearTrigger::AfterIdleMinutes(minutes)
-        if idle_minutes.is_some_and(|idle|idle>=minutes));
+    let idle_due = matches!(policy.auto_clear_trigger, AutoClearTrigger::AfterIdleMinutes(minutes)
+        if idle_minutes.is_some_and(|idle| idle >= minutes));
     let after_handoff = matches!(
         policy.auto_clear_trigger,
         AutoClearTrigger::AfterTaskHandoff
@@ -238,8 +251,11 @@ pub(crate) fn evaluate_at_idle(
         }
         if c > x.context_window {
             reasons.push("over_window")
-        } else if c >= hard {
-            reasons.push("hard_ceiling")
+        } else if backstop_hit {
+            reasons.push("compact_backstop")
+        }
+        if clear_hit {
+            reasons.push("clear_limit")
         }
         if runtime.prior_compactions >= x.max_compactions_before_clear {
             reasons.push("compaction_limit")
@@ -250,7 +266,6 @@ pub(crate) fn evaluate_at_idle(
         if idle_due {
             reasons.push("idle_timeout")
         }
-        let forced = !reasons.is_empty();
         let clear_disabled = !policy.auto_clear_enabled
             || !policy.auto_bookmark_enabled
             || !policy.auto_restore_enabled
@@ -261,7 +276,7 @@ pub(crate) fn evaluate_at_idle(
             (x.active_uncommitted_edit, "active_uncommitted_edit"),
             (x.bookmark_unavailable, "bookmark_unavailable"),
             (
-                x.prefix_tokens + x.bookmark_tokens >= hard,
+                x.prefix_tokens + x.bookmark_tokens >= clear_limit,
                 "restore_too_large",
             ),
             (clear_disabled, "clear_disabled"),
@@ -272,55 +287,58 @@ pub(crate) fn evaluate_at_idle(
                 .into_iter()
                 .filter_map(|(flag, name)| flag.then_some(name)),
         );
-        if !armed && !forced {
-            reasons.push("hysteresis_hold")
-        } else if x.mid_tool_chain || x.live_subagent_wait {
-            reasons.push("wait_for_idle")
-        } else if blocked && !hit {
-            reasons.push("idle_clear_blocked")
-        } else if blocked {
-            if armed {
-                action = Compact;
-                reasons.push("safe_fallback")
-            } else {
-                reasons.push("hysteresis_hold")
+        if x.mid_tool_chain || x.live_subagent_wait {
+            reasons.push("wait_for_idle");
+            if backstop_hit && !clear_disabled {
+                reasons.push("blocked_at_ceiling");
             }
-        } else if forced
-            || (!after_handoff
-                && cost.clear_restore_effective_tokens < cost.compact_effective_tokens)
-        {
+        } else if !blocked {
+            // At the clear limit (or handoff/idle): require snapshot + SHA verification, then clear.
             action = ClearBookmarkRestore;
-            if !forced {
-                reasons.push("clear_cheaper")
+            require_bookmark_verified = true;
+        } else if !backstop_hit {
+            // Never fall back to Compact when clear is blocked below the compact backstop.
+            reasons.push(if !hit {
+                "idle_clear_blocked"
+            } else {
+                "clear_blocked_defer"
+            });
+        } else if !policy.auto_compact_enabled {
+            reasons.push("compact_disabled");
+            if !clear_disabled {
+                reasons.push("blocked_at_ceiling");
+            }
+        } else if !armed && c <= x.context_window {
+            reasons.push("hysteresis_hold");
+            if !clear_disabled {
+                reasons.push("blocked_at_ceiling");
+            }
+        } else if x.prefix_tokens + retained(x) >= w {
+            reasons.push("compact_too_large");
+            if !clear_disabled {
+                reasons.push("blocked_at_ceiling");
             }
         } else {
+            // Compact only at the compact backstop. Prefer a verified snapshot; if snapshot
+            // fails/unavailable at the backstop, compact anyway and raise an alert.
             action = Compact;
-            reasons.push(if after_handoff {
-                "awaiting_handoff"
+            if x.bookmark_unavailable {
+                require_bookmark_verified = false;
+                reasons.push("snapshot_failed_backstop_alert");
             } else {
-                "compact_cheaper_or_tied"
-            })
-        }
-        if action == Compact && !policy.auto_compact_enabled {
-            action = Defer;
-            reasons.push("compact_disabled")
-        }
-        if action == Compact && x.prefix_tokens + retained(x) >= hard {
-            action = Defer;
-            reasons.push("compact_too_large")
-        }
-        if action == Defer && c >= hard && blocked && !clear_disabled {
-            reasons.push("blocked_at_ceiling")
+                require_bookmark_verified = true;
+                reasons.push("backstop_fallback");
+            }
         }
     }
     Ok(ThreadLifecycleEvaluation {
         trigger_hit: hit,
-        ideal_trigger_tokens: ideal,
-        hard_clear_tokens: hard,
+        ideal_trigger_tokens: clear_limit,
+        hard_clear_tokens: compact_backstop,
         rearm_tokens: rearm,
         decision: action,
         reason_codes: reasons.into_iter().map(String::from).collect(),
-        require_bookmark_verified: action == ClearBookmarkRestore,
+        require_bookmark_verified,
         next_armed: if action == Defer {
             armed
         } else {

@@ -27,13 +27,20 @@ fn context_policy_native_web_compacts_once_across_restart_then_clears() {
         .set_context_policy(ContextPolicy {
             custom_bookmark_md_path: Some(mirror.to_string_lossy().into_owned()),
             auto_compact_threshold_tokens: Some(4000),
-            auto_clear_threshold_tokens: Some(12000),
             ..Default::default()
         })
         .unwrap();
     let set_clear = |enabled| {
-        let patch =
-            serde_json::from_value(json!({"overrides":{"auto_clear_enabled":enabled}})).unwrap();
+        let patch = if enabled {
+            json!({"overrides":{
+                "auto_clear_enabled": true,
+                "auto_clear_threshold_tokens": 12000,
+                "auto_compact_threshold_tokens": 52000
+            }})
+        } else {
+            json!({"overrides":{"auto_clear_enabled": false}})
+        };
+        let patch = serde_json::from_value(patch).unwrap();
         store.patch_thread_profile(&key, patch, Utc::now()).unwrap();
     };
     set_clear(false);

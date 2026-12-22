@@ -69,6 +69,7 @@ pub(crate) enum Pending {
         defer_restore: bool,
         rearm: bool,
         compact: Option<crate::threads::profile::Projection>,
+        snapshot_alert: Option<String>,
         at: DateTime<Utc>,
     },
 }
@@ -133,9 +134,10 @@ impl Pending {
                 defer_restore,
                 rearm,
                 compact,
+                snapshot_alert,
                 at,
             } => store
-                .commit_projection(
+                .commit_projection_with_alert(
                     &id,
                     revision,
                     &global,
@@ -145,6 +147,7 @@ impl Pending {
                     defer_restore,
                     rearm,
                     user,
+                    snapshot_alert,
                     at,
                 )
                 .map(|_| None)
@@ -174,6 +177,7 @@ pub(super) struct Decision {
     pub trigger: u64,
     pub rearm: bool,
     pub hard: u64,
+    pub backstop_snapshot_alert: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -230,6 +234,16 @@ pub(super) fn decide(
         {
             return Err(error(409, "context_ceiling_blocked"));
         }
+        let backstop_snapshot_alert = result
+            .reason_codes
+            .iter()
+            .any(|s| s == "snapshot_failed_backstop_alert");
+        if backstop_snapshot_alert {
+            eprintln!(
+                "warning: compacting thread {} at backstop without verified snapshot (snapshot_failed_backstop_alert)",
+                thread.id
+            );
+        }
         let action = match result.decision {
             ThreadLifecycleDecision::ClearBookmarkRestore => ContextAction::ClearWithHandoff,
             ThreadLifecycleDecision::Compact => ContextAction::Compact,
@@ -240,6 +254,7 @@ pub(super) fn decide(
             trigger: result.ideal_trigger_tokens,
             hard: result.hard_clear_tokens,
             rearm: result.next_armed && !runtime.hysteresis_armed,
+            backstop_snapshot_alert,
         });
     }
 
@@ -251,6 +266,7 @@ pub(super) fn decide(
             trigger: 0,
             hard: window,
             rearm: false,
+            backstop_snapshot_alert: false,
         });
     }
     let mut fallback = policy.clone();
@@ -274,6 +290,7 @@ pub(super) fn decide(
             trigger: 0,
             hard: window,
             rearm: false,
+            backstop_snapshot_alert: false,
         });
     }
     let trigger = policy.auto_compact_threshold_tokens.unwrap_or_else(|| {
@@ -284,5 +301,6 @@ pub(super) fn decide(
         trigger,
         hard: policy.auto_clear_threshold_tokens.unwrap_or(window),
         rearm: latch.is_armed() && !runtime.hysteresis_armed,
+        backstop_snapshot_alert: false,
     })
 }
