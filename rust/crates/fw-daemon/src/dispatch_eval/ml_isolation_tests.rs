@@ -50,9 +50,15 @@ fn exclude_claude_before_ranking_and_fallbacks() {
             },
             |_| true,
         );
-        assert_eq!(disabled.provider, Some(ProviderKind::Codex));
-        assert_eq!(disabled.model.as_deref(), Some(ASTRA_MODEL));
-        assert_eq!(disabled.eligible_fallbacks, d.eligible_fallbacks);
+        assert_eq!(disabled.provider, Some(ProviderKind::Claude));
+        assert_eq!(disabled.model.as_deref(), Some("claude-opus-5-5"));
+        let disabled_claude = disabled
+            .considered_providers
+            .iter()
+            .find(|c| c.provider == ProviderKind::Claude)
+            .unwrap();
+        assert!(disabled_claude.eligible);
+        assert_eq!(disabled_claude.reason, "eligible");
     }
 }
 
@@ -116,8 +122,19 @@ fn auto_endpoint_isolation_precedes_risk_and_provider_aliases() {
         }
         assert!(policy.allows_endpoint("codex"));
         policy.claude_ml_context_isolation = false;
-        for excluded in ["claude", "qwen4", "bonsai", "colab"] {
-            assert!(!policy.allows_endpoint(excluded));
+        assert!(policy.allows_endpoint("claude"), "high={high}");
+        for non_cloud in ["qwen4", "bonsai", "colab"] {
+            assert!(!policy.allows_endpoint(non_cloud), "{non_cloud} high={high}");
         }
+    }
+    policy.is_high_risk = false;
+    policy.allowed_providers = vec!["local".into(), "colab".into(), "cloud".into()];
+    policy.claude_ml_context_isolation = true;
+    for excluded in ["claude", "qwen4", "bonsai", "colab"] {
+        assert!(!policy.allows_endpoint(excluded), "isolated {excluded}");
+    }
+    policy.claude_ml_context_isolation = false;
+    for allowed in ["claude", "qwen4", "bonsai", "colab"] {
+        assert!(policy.allows_endpoint(allowed), "unisolated {allowed}");
     }
 }

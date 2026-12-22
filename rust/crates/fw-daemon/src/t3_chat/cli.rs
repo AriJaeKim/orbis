@@ -42,7 +42,7 @@ pub(super) fn client(dir: &Path) -> std::io::Result<Command> {
     cmd.current_dir(home).env("T3CODE_HOME", home);
     Ok(cmd)
 }
-pub(super) fn run(cmd: &mut Command, input: Vec<u8>) -> Result<Vec<u8>, super::DeliveryError> {
+pub(super) fn run(cmd: &mut Command, input: Vec<u8>, recheck: Option<&dyn Fn(bool) -> bool>) -> Result<Vec<u8>, super::DeliveryError> {
     use std::io::Read;
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -59,6 +59,11 @@ pub(super) fn run(cmd: &mut Command, input: Vec<u8>) -> Result<Vec<u8>, super::D
         let _ = tx.send(result.map(|_| bytes));
     });
     let mut pipe = child.stdin.take().expect("piped stdin");
+    if recheck.is_some_and(|check| !check(true)) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(super::DeliveryError::NotSendable);
+    }
     let writer = std::thread::spawn(move || pipe.write_all(&input));
     loop {
         match child.try_wait() {

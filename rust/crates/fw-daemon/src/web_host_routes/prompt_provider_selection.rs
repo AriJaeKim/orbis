@@ -170,7 +170,9 @@ pub(super) fn effective_auto_policy(
         &req.touched_paths,
         services.now,
     );
-    policy.sync_ml_isolation(toggle_state);
+    if services.config.is_some_and(|cfg| cfg.task_routing_toggles.is_some()) || toggle_state.is_some() {
+        policy.sync_ml_isolation(toggle_state);
+    }
     if req.touches_ml == Some(true) {
         policy.task.get_or_insert_with(|| DispatchEvalRequest::inferred("", &req.touched_paths))
             .touches_ml = Some(true);
@@ -356,7 +358,8 @@ pub(super) fn select_provider(
                 });
                 if let Some(inferred) = inferred_allowed {
                     (inferred.to_owned(), requested_model.clone())
-                } else if local_auto_fallback && !policy.ml_isolation()
+                } else if local_auto_fallback
+                    && (!policy.claude_ml_context_isolation || !policy.ml_isolation())
                     && (policy.allows_tier(AutoRouteTier::Local)
                         || policy.allows_tier(AutoRouteTier::Colab))
                 {
@@ -404,7 +407,14 @@ pub(super) fn select_provider(
     };
 
     // History assembly verifies concrete targets before dispatch_auto runs.
-    let resolved_model = if auto_route_policy.as_ref().is_some_and(AutoRoutePolicy::ml_isolation) {
+    let resolved_model = if auto_route_policy.as_ref().is_some_and(|p| {
+        p.claude_ml_context_isolation
+            && p.ml_isolation()
+            && !crate::runner::targets::ml_target(
+                &provider,
+                resolved_model.as_deref().unwrap_or_default(),
+            )
+    }) {
         crate::runner::targets::ml_model(&provider).map(str::to_owned)
     } else {
         resolved_model
@@ -434,6 +444,12 @@ pub(super) fn select_provider(
         return Err(error(403, "runtime_mode_ceiling"));
     }
 
+    // Auto routing may select Helium after the initial request validation.
+    if resolved_model.as_deref().is_some_and(fw_core::direct_cli_runner::is_helium)
+        && effort.as_deref().is_some_and(|e| !matches!(e, "low" | "medium" | "high" | "xhigh"))
+    {
+        return Err(error(400, "invalid_effort"));
+    }
     let effort = match resolved_model.as_deref() {
         Some(model) if fw_core::direct_cli_runner::is_carbon(model) =>
             fw_core::direct_cli_runner::agy_effort(model, effort.as_deref()).map(str::to_owned),

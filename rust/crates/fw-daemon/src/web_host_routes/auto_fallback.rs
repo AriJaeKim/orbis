@@ -81,7 +81,14 @@ pub(crate) fn dispatch_auto(
         only_local_attempts &= current_req.provider == "auto" || is_local_provider(&current_req.provider);
         let is_cloud_candidate = current_req.provider != "auto"
             && AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
-        if ctx.policy.ml_isolation() && is_cloud_candidate {
+        if ctx.policy.claude_ml_context_isolation
+            && ctx.policy.ml_isolation()
+            && is_cloud_candidate
+            && !crate::runner::targets::ml_target(
+                &current_req.provider,
+                current_req.model.as_deref().unwrap_or_default(),
+            )
+        {
             current_req.model = crate::runner::targets::ml_model(&current_req.provider).map(str::to_owned);
         }
         let restore = ctx.restore.as_ref().map_or(Ok(()), |source| {
@@ -91,11 +98,14 @@ pub(crate) fn dispatch_auto(
             Err(PromptError::InvalidInput("prompt_interrupted".into()))
         } else if let Err(err) = restore {
             Err(err)
-        } else if ctx.policy.excludes_ml_endpoint(&current_req.provider) {
+        } else if ctx.policy.excludes_ml_target(&current_req.provider, current_req.model.as_deref()) {
             Err(PromptError::Unavailable("claude_ml_context_excluded".into()))
-        } else if ctx.policy.ml_isolation() && !crate::runner::targets::ml_target(
-            &current_req.provider, current_req.model.as_deref().unwrap_or_default(),
-        ) {
+        } else if ctx.policy.claude_ml_context_isolation
+            && ctx.policy.ml_isolation()
+            && !crate::runner::targets::ml_target(
+                &current_req.provider, current_req.model.as_deref().unwrap_or_default(),
+            )
+        {
             Err(PromptError::Unavailable("ml_provider_excluded".into()))
         } else if current_req.provider != "auto" && !crate::managed::allows(ctx.policy.managed.as_ref(), &current_req.provider) {
             Err(PromptError::Unavailable(crate::managed::DENIED.into()))

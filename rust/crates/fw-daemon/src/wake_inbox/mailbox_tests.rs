@@ -550,3 +550,69 @@ fn queued_mailbox_text_blocks_claude_even_without_explicit_taint() {
         assert!(!WakeInbox::pending_ml_for_thread(tmp.path(), "other").unwrap());
     }
 }
+
+#[test]
+fn verified_binding_allows_gemini_helium_and_excludes_claude() {
+    for (provider, model) in [
+        ("agy", "gemini-helium"),
+        ("antigravity", "gemini-helium"),
+        ("gemini", "gemini-helium"),
+        ("agy", "gemini-4-neon"),
+        ("codex", "gpt-6.3-astra"),
+        ("codex_2", "gpt-6.3-astra"),
+    ] {
+        assert!(mailbox::verified_binding(provider, model), "{provider}/{model}");
+    }
+    for (provider, model) in [
+        ("claude", "claude-opus-5-5"),
+        ("claude", "claude-sonnet-5-5"),
+        ("agy", "claude-opus-5-5"),
+        ("agy", "claude-sonnet-5-5"),
+        ("antigravity_claude", "claude-opus-5-5"),
+        ("antigravity_claude", "gemini-helium"),
+        ("agy", "gemini-4-carbon"),
+        ("codex", "gpt-6.2-sol"),
+        ("codex", "gemini-helium"),
+    ] {
+        assert!(!mailbox::verified_binding(provider, model), "{provider}/{model}");
+    }
+}
+
+#[test]
+fn pending_for_target_delivers_ml_tainted_mail_to_gemini_helium_and_blocks_claude() {
+    let inbox = WakeInbox::new();
+    let mut msg = sample_msg(
+        "orbis:main-console",
+        "orbis:worker-1",
+        MessageKind::Handoff,
+        "review Qwen embeddings",
+    );
+    msg.ml_tainted = true;
+    inbox.send_message(msg, Utc::now()).unwrap();
+
+    for (provider, model) in [
+        ("agy", Some("gemini-helium")),
+        ("antigravity", Some("gemini-helium")),
+        ("gemini", Some("gemini-helium")),
+    ] {
+        let pending = inbox.pending_for_target("worker-1", provider, model, true);
+        assert_eq!(pending.len(), 1, "{provider}/{model:?}");
+        assert_eq!(pending[0].payload["ml_tainted"], json!(true));
+        assert_eq!(pending[0].payload["body"], "review Qwen embeddings");
+    }
+
+    for (provider, model) in [
+        ("claude", Some("claude-opus-5-5")),
+        ("agy", Some("gemini-4-carbon")),
+        ("agy", None),
+    ] {
+        assert!(
+            inbox.pending_for_target("worker-1", provider, model, true).is_empty(),
+            "{provider}/{model:?}"
+        );
+        // When claude_ml_context_isolation = false, ML-tainted mail is delivered even to Claude/unverified targets.
+        let unlocked = inbox.pending_for_target("worker-1", provider, model, false);
+        assert_eq!(unlocked.len(), 1, "disabled isolation {provider}/{model:?}");
+        assert_eq!(unlocked[0].payload["ml_tainted"], json!(true));
+    }
+}

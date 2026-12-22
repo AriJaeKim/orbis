@@ -259,6 +259,81 @@ mod schedule_compute_tests {
         assert_eq!(calls[0].effort.as_deref(), Some("high"));
         assert_eq!(calls[1].effort, None);
     }
+
+    #[test]
+    fn schedule_compute_preserves_from_stores_ml_isolation_when_toggles_unset() {
+        use crate::toggles::TOGGLES_FILE_NAME;
+
+        let root = crate::storage::tests::TempDir::new("schedule-compute-ml-toggle");
+        let toggles = ToggleStore::new(root.path());
+        toggles
+            .apply_patch(
+                &serde_json::from_value(json!({
+                    "safety_guardrails": {"claude_ml_context_isolation": false}
+                }))
+                .unwrap(),
+                1,
+            )
+            .unwrap();
+        let store = ThreadStore::open(root.path()).unwrap();
+        let svc = Arc::new(crate::runner::SessionService::new(
+            store,
+            Arc::new(crate::runner::StubAgentRunner::new()),
+        ));
+        let claude_only_snapshot = Arc::new(|| {
+            let (status, mut providers) = cloud_snapshot_for_test()()?;
+            providers["claude"]["enabled"] = json!(true);
+            providers["codex"]["enabled"] = json!(false);
+            providers["antigravity"]["enabled"] = json!(false);
+            providers["bonsai"]["enabled"] = json!(false);
+            Some((status, providers))
+        });
+        let exec = Arc::new(StubPromptExecutor::new("ok"));
+        let token = crate::http::BearerToken::new("schedule-compute-test-bearer-token-32").unwrap();
+        let d = dispatcher(exec.clone()).with_cloud_fallback_snapshot(claude_only_snapshot.clone());
+        assert!(d.toggles.is_none());
+        crate::http::LoopbackServer::bind(0, Some(token.clone()))
+            .unwrap()
+            .with_auto_policy(AutoPolicyStore::new(root.path()))
+            .attach_schedule_routes(&d.routes, svc.clone(), None);
+
+        let mut run = schedule_run_for_fallback_test();
+        run.prompt = "Review Qwen embeddings".into();
+        run.compute = Some(ComputeContext {
+            phase: Phase::Observe,
+            ..Default::default()
+        });
+
+        // 1. self.toggles is None: must preserve claude_ml_context_isolation=false loaded by from_stores.
+        assert!(d.dispatch(&run).unwrap().starts_with("[claude/"));
+        assert_eq!(exec.recorded.lock().unwrap().pop().unwrap().provider, "claude");
+
+        // 2. self.toggles is Some(corrupt): must override from_stores and fail closed.
+        let corrupt_root = crate::storage::tests::TempDir::new("schedule-compute-ml-corrupt");
+        fs::write(corrupt_root.path().join(TOGGLES_FILE_NAME), b"{corrupt").unwrap();
+        let d_corrupt = dispatcher(exec.clone())
+            .with_cloud_fallback_snapshot(claude_only_snapshot.clone())
+            .with_toggle_store(ToggleStore::new(corrupt_root.path()));
+        crate::http::LoopbackServer::bind(0, Some(token))
+            .unwrap()
+            .with_auto_policy(AutoPolicyStore::new(root.path()))
+            .attach_schedule_routes(&d_corrupt.routes, svc, None);
+        assert_eq!(d_corrupt.dispatch(&run).unwrap_err(), NO_TOOL_CAPABLE_PROVIDER);
+        assert!(exec.recorded.lock().unwrap().is_empty());
+
+        // 3. Re-enabling isolation in from_stores dir with self.toggles=None fails closed again.
+        toggles
+            .apply_patch(
+                &serde_json::from_value(json!({
+                    "safety_guardrails": {"claude_ml_context_isolation": true}
+                }))
+                .unwrap(),
+                2,
+            )
+            .unwrap();
+        assert_eq!(d.dispatch(&run).unwrap_err(), NO_TOOL_CAPABLE_PROVIDER);
+        assert!(exec.recorded.lock().unwrap().is_empty());
+    }
 }
 
 /// A healthy probe with a separately observable transport for scheduled route tests.

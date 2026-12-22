@@ -58,6 +58,7 @@ pub(crate) fn recorded_history(
     frozen_bytes: usize,
     defer_window: bool,
     interactive_pin: bool,
+    ml_isolation_override: Option<bool>,
     pending: &mut Option<Pending>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<(Vec<ChatMessage>, u64)>, Response> {
@@ -102,6 +103,7 @@ pub(crate) fn recorded_history(
         target: if defer_window { "auto".into() } else { request.provider.clone() },
         recorded_web: true,
         interactive_pin,
+        ml_isolation_override,
         frozen_tokens: (frozen_bytes as u64).div_ceil(crate::handoff_budget::BYTES_PER_TOKEN),
         model: match request.model.as_deref().unwrap_or(&thread.model) {
             m if matches!(request.provider.as_str(), "agy" | "gemini" | "antigravity")

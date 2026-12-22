@@ -181,7 +181,7 @@ fn mirrored_ml_restriction_survives_clean_refresh_drain_and_standby_update() {
     let received = load(standby.path()).unwrap().remove(0);
     assert!(received.checkpoint.ml_tainted);
     resume(standby.path(), &received, "project", false, |checkpoint, key| {
-        let args = launch_args("project", checkpoint, key);
+        let args = launch_args("project", checkpoint, key, true);
         assert_eq!(args["modelSelection"]["instanceId"], "codex");
         assert_eq!(args["modelSelection"]["model"], crate::dispatch_eval::ASTRA_MODEL);
         Ok("continued".into())
@@ -221,7 +221,7 @@ fn archived_cached_checkpoint_refreshes_exclusion_before_takeover() {
     update(standby.path(), |rows| accept(rows, B, A, grant)).unwrap();
     let received = load(standby.path()).unwrap().remove(0);
     resume(standby.path(), &received, "project", false, |checkpoint, key| {
-        let args = launch_args("project", checkpoint, key);
+        let args = launch_args("project", checkpoint, key, true);
         assert_eq!(args["modelSelection"]["instanceId"], "codex");
         assert_eq!(args["modelSelection"]["model"], crate::dispatch_eval::ASTRA_MODEL);
         Ok("continued".into())
@@ -252,7 +252,7 @@ fn inherited_exclusion_survives_two_bookmarkless_takeovers() {
     assert!(next.checkpoint.ml_tainted);
     persist(second.path(), next.clone());
     resume(second.path(), &next, "project", false, |checkpoint, key| {
-        let args = launch_args("project", checkpoint, key);
+        let args = launch_args("project", checkpoint, key, true);
         assert_eq!(args["modelSelection"]["instanceId"], "codex");
         assert_eq!(
             args["modelSelection"]["model"],

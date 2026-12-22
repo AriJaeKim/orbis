@@ -274,7 +274,17 @@ fn scheduled_prompt(run: &DueScheduleRun, prompt: &str) -> String {
 /// The name and prompt repeat on every run of a schedule. The occurrence does not,
 /// so it trails them and consecutive runs share their leading bytes.
 fn scheduled_text(name: &str, occurrence_id: &str, prompt: &str) -> String {
-    format!("[Scheduled: {name}]\n{prompt}\n\n[Scheduled occurrence: {occurrence_id}]")
+    let mut text = scheduled_content(name, prompt);
+    append_occurrence(&mut text, occurrence_id);
+    text
+}
+
+fn scheduled_content(name: &str, prompt: &str) -> String {
+    format!("[Scheduled: {name}]\n{prompt}")
+}
+
+pub(crate) fn append_occurrence(text: &mut String, occurrence_id: &str) {
+    text.push_str(&format!("\n\n[Scheduled occurrence: {occurrence_id}]"));
 }
 
 /// The limit an explicit target thread sets on work that runs outside that thread,
@@ -372,7 +382,7 @@ impl ScheduleRoutes {
             .map_err(|_| "threads_unavailable")?
             .project_assignment(req.project.as_deref())?
             .unwrap_or_default();
-        req.prompt = scheduled_prompt(run, &req.prompt);
+        req.prompt = scheduled_content(&run.name, &req.prompt);
         match run.execution_mode {
             ExecutionMode::Console => {
                 if let Some(exec) = &self.web.prompt_executor {
@@ -466,12 +476,18 @@ impl ScheduleRoutes {
                     let provider = run.provider.as_deref()
                         .and_then(crate::schedules::explicit_schedule_provider)
                         .ok_or("schedule_provider_required")?;
+                    let ml_isolation = self
+                        .toggles
+                        .as_ref()
+                        .and_then(|store| store.load().ok())
+                        .is_none_or(|t| t.safety_guardrails.claude_ml_context_isolation);
                     body["provider"] = json!(provider);
                     body["model"] = json!(pinned_console_model(
                         provider,
                         &req.prompt,
                         run.model.as_deref(),
                         req.model.as_deref(),
+                        ml_isolation,
                     ));
                 }
                 let mut response = crate::web_host_routes::respond_api_prompt_with_stores(
@@ -671,10 +687,12 @@ fn pinned_console_model<'a>(
     prompt: &str,
     run_model: Option<&'a str>,
     req_model: Option<&'a str>,
+    ml_isolation: bool,
 ) -> Option<&'a str> {
-    if crate::runner::targets::ml_work(prompt, &[])
+    if ml_isolation
+        && crate::runner::targets::ml_work(prompt, &[])
         && let Some(promoted) = req_model
-        && crate::runner::targets::ml_model(provider) == Some(promoted)
+        && crate::runner::targets::ml_target(provider, promoted)
     {
         return Some(promoted);
     }

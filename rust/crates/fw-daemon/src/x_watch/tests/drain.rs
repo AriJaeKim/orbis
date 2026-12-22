@@ -443,7 +443,7 @@ fn drain_ml_isolation_does_not_inherit_interactive_pin_exception() {
     let exec = RecordingExecutor::always_ok();
     let ctx = healthy_context(&store, &inbox, exec.clone());
     let drainer = AccountWatchDrainer::new();
-    for (provider, model) in [("agy", "gemini-helium"), ("codex", "gpt-6.2-sol")] {
+    for (provider, model) in [("agy", "gemini-4-carbon"), ("codex", "gpt-6.2-sol")] {
         create_thread(&store, provider, provider, model);
         push_items(&inbox, provider, vec![(
             "dextune", format!("item-{provider}"), "Qwen embeddings",

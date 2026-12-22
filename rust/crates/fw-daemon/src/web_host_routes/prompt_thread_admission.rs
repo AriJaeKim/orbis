@@ -261,7 +261,9 @@ pub(super) fn admit_thread<'a>(
                     let mut policy = AutoRoutePolicy::from_stores(
                         services.auto_policy, services.provider_eval, &req.prompt, &req.touched_paths, now,
                     );
-                    policy.sync_ml_isolation(state.as_ref());
+                    if config.is_some_and(|cfg| cfg.task_routing_toggles.is_some()) || state.is_some() {
+                        policy.sync_ml_isolation(state.as_ref());
+                    }
                     schedule_runner::admission::admit_pin(
                         snap,
                         provider,

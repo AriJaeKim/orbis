@@ -327,6 +327,7 @@ impl SessionService {
                 None,
                 None,
                 Some(&mut verify_handover),
+                None,
                 Utc::now(),
             );
             drop(_gate);

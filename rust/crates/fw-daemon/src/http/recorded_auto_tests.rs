@@ -440,7 +440,7 @@ fn recorded_auto_small_worker_keeps_receipt_and_omits_optional_project_memory() 
         let store = handle.lock().unwrap();
         crate::harness_api::recorded_history(
             &store, &store.get_thread(THREAD).unwrap(), &request, &command,
-            0, false, false, &mut pending, at(NOW),
+            0, false, false, None, &mut pending, at(NOW),
         ).unwrap().unwrap()
     };
     let Some(crate::harness_api::Pending::Projection { restore_receipt, .. }) = pending else { panic!() };

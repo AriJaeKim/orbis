@@ -181,7 +181,10 @@ impl<'a> Routes<'a> {
             if model_pin.is_some_and(|pin| pin != model) {
                 continue;
             }
-            if policy.ml_isolation() && !crate::runner::targets::ml_target(provider, &model) {
+            if policy.claude_ml_context_isolation
+                && policy.ml_isolation()
+                && !crate::runner::targets::ml_target(provider, &model)
+            {
                 continue;
             }
             self.selected.insert(

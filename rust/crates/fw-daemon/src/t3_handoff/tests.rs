@@ -397,7 +397,10 @@ fn bookmark_checkpoint_survives_fenced_launch_retry() {
     assert_eq!(grant.checkpoint.handoff_summary, "Review embeddings");
     persist(root, grant.clone());
     let result = resume(root, &grant, "project", false, |c, key| {
-        let args = crate::t3_chat::transfer::launch_args("project", c, key);
+        let args = crate::t3_chat::transfer::launch_args("project", c, key, true);
+        let off = crate::t3_chat::transfer::launch_args("project", c, key, false);
+        assert!(off.get("modelSelection").is_none());
+        assert!(crate::t3_chat::transfer::excluded(c));
         assert!(args["message"].as_str().unwrap().contains(&sha));
         assert!(args["message"].as_str().unwrap().contains("generation"));
         assert_eq!(args["modelSelection"]["instanceId"], "codex");

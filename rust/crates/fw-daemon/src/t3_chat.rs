@@ -9,10 +9,7 @@ use fw_core::storage::VerifiedDir;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    path::Path,
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
 
 mod cli;
 use cli::{client, run};
@@ -256,7 +253,7 @@ pub(crate) struct Delivery<'a> {
     request_id: Option<&'a str>,
     retry_only: bool,
     waiting: bool,
-    recheck: Option<&'a dyn Fn() -> bool>,
+    recheck: Option<&'a dyn Fn(bool) -> bool>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -359,7 +356,10 @@ pub(crate) fn respond(
         }
     }
     let restricted_uploads = || paths.iter().any(|path| binding::restricted_upload(path));
-    let (verb, target, input, clean_summary) = match (id, push.project_id, push.message, push.thread_id) {
+    let ml_isolation = || state.map(crate::toggles::ml_isolation_enabled).unwrap_or_else(|| {
+        profiles.is_none_or(|s| s.lock().ok().is_none_or(|g| crate::toggles::ml_isolation_enabled(g.state_dir())))
+    });
+    let (verb, target, input, clean_summary, source_ml) = match (id, push.project_id, push.message, push.thread_id) {
         (Some(id), None, Some(mut m), None)
             if !m.trim().is_empty() || !push.upload_ids.is_empty() =>
         {
@@ -372,51 +372,50 @@ pub(crate) fn respond(
                     return error(413, "payload_too_large");
                 }
             }
-            ("send", id.to_owned(), m.into_bytes(), None)
+            ("send", id.to_owned(), m.into_bytes(), None, false)
         }
         (None, Some(project), message, source) if valid(&project) => {
             // The project-start contract has no attachments or pinned recipient.
-            if restricted_uploads() {
-                return error(409, "claude_ml_context_excluded");
-            }
-            if !paths.is_empty() {
-                return error(400, "invalid_request");
-            }
+            if ml_isolation() && restricted_uploads() { return error(409, "claude_ml_context_excluded"); }
+            if !paths.is_empty() { return error(400, "invalid_request"); }
             let packet = match project::start(&db, &project, message, source, export) {
                 Ok(packet) => packet,
                 Err(response) => return response,
             };
-            ("start", project, packet.bytes, packet.clean_summary)
+            ("start", project, packet.bytes, packet.clean_summary, packet.source_ml)
         }
         _ => return error(400, "invalid_request"),
     };
     drop(db);
-    let marked = std::str::from_utf8(&input).map_or(true, |text| {
+    let marked = source_ml || std::str::from_utf8(&input).map_or(true, |text| {
         crate::dispatch_eval::ml_isolation::packet_has_ml(text, clean_summary.as_deref())
     });
+    let profile_excluded = || address.as_deref().is_some_and(|key| {
+        profiles.is_none_or(|store| crate::wake_inbox::delivery_adapter::profile_excluded(store, key))
+    });
+    // A portable summary can omit the source thread's restricted history.
+    let restricted_start = id.is_none() && (marked || profile_excluded());
     let allowed = |persist: bool| {
-        let tainted = marked || restricted_uploads();
-        let restricted = tainted || address.as_deref().is_some_and(|key| {
-            profiles.is_none_or(|store| crate::wake_inbox::delivery_adapter::profile_excluded(store, key))
-        });
+        let tainted = marked || restricted_start || restricted_uploads();
+        let restricted = ml_isolation() && (tainted || profile_excluded());
         // Project starts use the CLI default and cannot pin a model.
-        !restricted || id.is_some_and(|thread| {
-            thread_binding(dir, thread, mode).is_some()
-                && (!persist || !tainted || profiles.is_some_and(|profiles| profiles.lock().is_ok_and(|store| {
-                    store.reconcile_takeover(thread, None, true).is_ok()
-                })))
-        })
+        (!restricted || id.is_some_and(|t| thread_binding(dir, t, mode).is_some()))
+            && (!tainted || id.is_some() || profiles.is_some())
+            && (!persist || !tainted || id.is_none_or(|t| {
+                profiles.is_some_and(|p| p.lock().is_ok_and(|s| s.reconcile_takeover(t, None, true).is_ok()))
+            }))
     };
     if !allowed(false) {
         return error(409, "claude_ml_context_excluded");
     }
-    let recheck = || {
-        allowed(true) && id.is_none_or(|thread| {
-            (mode == DeliveryMode::Steer || waiting || open(dir)
+    let eligible = || {
+        !(waiting && mode == DeliveryMode::Steer) && id.is_none_or(|thread| {
+            (waiting || open(dir)
                 .is_ok_and(|db| matches!(active_question(&db, thread), Ok(false))))
                 && state.is_none_or(|root| sendable(root, thread))
         })
     };
+    let recheck = |persist| eligible() && allowed(persist);
     let options = Delivery {
         port: service.port, mode, request_id, retry_only: push.retry_only, waiting,
         recheck: Some(&recheck),
@@ -425,10 +424,19 @@ pub(crate) fn respond(
         return error(503, "t3_local_runtime_unavailable");
     }
     journal::once(state, &target, input, options, |bytes| {
-        if !allowed(true) {
+        if !recheck(false) {
             return Err(DeliveryError::NotSendable);
         }
-        deliver(dir, verb, &target, bytes, options)
+        let receipt = deliver(dir, verb, &target, bytes, options)?;
+        if restricted_start || (id.is_none() && profile_excluded()) {
+            let created = started_thread(&receipt, &target)?;
+            if !profiles.is_some_and(|p| p.lock().is_ok_and(|s|
+                s.reconcile_takeover(created, None, true).is_ok()))
+            {
+                return Err(DeliveryError::Unconfirmed);
+            }
+        }
+        Ok(receipt)
     })
 }
 
@@ -440,24 +448,32 @@ fn sendable(root: &Path, id: &str) -> bool {
 
 pub(crate) fn mailbox_send(
     live: &LiveServices, id: &str, request_id: &str, input: Vec<u8>,
-    mode: DeliveryMode, authorized: &dyn Fn() -> bool,
+    mode: DeliveryMode, authorized: &dyn Fn(bool) -> bool,
+) -> bool {
+    mailbox_send_with(live, id, request_id, input, mode, authorized, deliver)
+}
+
+fn mailbox_send_with(
+    live: &LiveServices, id: &str, request_id: &str, input: Vec<u8>,
+    mode: DeliveryMode, authorized: &dyn Fn(bool) -> bool,
+    deliver: impl FnOnce(&Path, &str, &str, Vec<u8>, Delivery<'_>) -> Result<Value, DeliveryError>,
 ) -> bool {
     let (Some(dir), Some(root)) = (live.bridge_userdata.as_deref(), live.daemon_dir.as_deref()) else { return false };
     let Some(service) = bridge(Some(live)).filter(|s| s.up) else { return false };
-    let recheck = || {
+    let recheck = |persist| {
         valid(id) && sendable(root, id)
             && open(dir).is_ok_and(|db| {
                 db.prepare(&format!("SELECT 1{ACTIVE} AND t.thread_id=?1"))
                     .and_then(|mut stmt| stmt.exists([id])).unwrap_or(false)
                     && matches!(active_question(&db, id), Ok(false))
-            }) && authorized()
+            }) && authorized(persist)
     };
     let options = Delivery {
         port: service.port, mode, request_id: Some(request_id),
         retry_only: false, waiting: false, recheck: Some(&recheck),
     };
     journal::once(Some(root), id, input, options, |bytes| {
-        if !local_runtime(dir, service.port) || !recheck() {
+        if !local_runtime(dir, service.port) || !recheck(false) {
             return Err(DeliveryError::Unavailable);
         }
         deliver(dir, "send", id, bytes, options)
@@ -484,20 +500,19 @@ fn local_runtime(dir: &Path, port: u16) -> bool {
 pub(crate) fn deliver(
     dir: &Path, verb: &str, target: &str, input: Vec<u8>, options: Delivery<'_>,
 ) -> Result<Value, DeliveryError> {
-    deliver_with(verb, target, input, options, |message| mcp::send(dir, target, message, options), |input| {
-        if !local_runtime(dir, options.port) {
-            return Err(DeliveryError::RuntimeChanged);
-        }
+    deliver_with(verb, target, input, options, |message| mcp::send(dir, target, message, options), || {
+        if !local_runtime(dir, options.port) { return Err(DeliveryError::RuntimeChanged); }
         let mut cmd = client(dir).map_err(|_| DeliveryError::Unavailable)?;
         cmd.args(["thread", verb, target, "-", "--json"]);
-        run(&mut cmd, input)
-    })
+        Ok(cmd)
+    }, |mut cmd, input| run(&mut cmd, input, options.recheck))
 }
 
-fn deliver_with(
+fn deliver_with<C>(
     verb: &str, target: &str, input: Vec<u8>, options: Delivery<'_>,
     send: impl FnOnce(&str) -> Result<Value, DeliveryError>,
-    cli: impl FnOnce(Vec<u8>) -> Result<Vec<u8>, DeliveryError>,
+    prepare: impl FnOnce() -> Result<C, DeliveryError>,
+    cli: impl FnOnce(C, Vec<u8>) -> Result<Vec<u8>, DeliveryError>,
 ) -> Result<Value, DeliveryError> {
     if options.waiting && options.mode == DeliveryMode::Steer {
         return Err(DeliveryError::NotSendable);
@@ -516,281 +531,30 @@ fn deliver_with(
             Err(failure) => return Err(failure),
         }
     }
-    if options.recheck.is_some_and(|check| !check()) {
-        return Err(DeliveryError::NotSendable);
-    }
-    let stdout = cli(input)?;
+    if options.recheck.is_some_and(|check| !check(false)) { return Err(DeliveryError::NotSendable); }
+    let cmd = prepare()?;
+    let stdout = cli(cmd, input)?;
     if verb == "send" {
         return mcp::cli_receipt(&stdout, target, options.waiting).ok_or(DeliveryError::Unconfirmed);
     }
-    Ok(json!({"accepted":true, "source":"t3", "delivery":"accepted"}))
+    let data: Value = fw_core::json::parse_strict(&stdout, fw_core::json::Limits { max_bytes: MAX_BODY, max_depth: 16 }).map_err(|_| DeliveryError::Unconfirmed)?;
+    let created = started_thread(&data, target)?;
+    Ok(json!({"accepted":true, "source":"t3", "delivery":"accepted", "threadId":created}))
+}
+
+fn started_thread<'a>(data: &'a Value, target: &str) -> Result<&'a str, DeliveryError> {
+    if data.get("accepted").is_some_and(|v| v != true)
+        || data.get("ok").is_some_and(|v| v != true) || !data["error"].is_null()
+        || (!data["projectId"].is_null() && data["projectId"] != target)
+    {
+        return Err(DeliveryError::Unconfirmed);
+    }
+    data["threadId"].as_str().filter(|t| valid(t) && !t.contains('%') && *t != target)
+        .ok_or(DeliveryError::Unconfirmed)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        http::parse_head,
-        live_routes::{LocalServiceProber, LocalServiceStatus, ServiceProbeBackend},
-        worktrees::tests::TempGitFixture,
-    };
-    use std::{
-        collections::BTreeMap,
-        io::{BufRead, BufReader, Read, Write},
-        net::{TcpListener, TcpStream},
-        sync::Arc,
-    };
-    struct Probe(u16);
-    impl ServiceProbeBackend for Probe {
-        fn probe_services(&self) -> BTreeMap<String, LocalServiceStatus> {
-            LocalServiceProber::probe_ports(&[("t3_code", self.0)], Duration::from_secs(1))
-        }
-    }
-    #[test]
-    fn imported_identifiers_are_literal() {
-        assert!(valid("import:task%3Aone.2"));
-        assert!(!valid("a%2Fb"));
-        assert!(!valid("a..b"));
-    }
-
-    #[test]
-    fn projects_threads_messages_and_push_over_local_bridge() {
-        let fix = TempGitFixture::new("t3-chat");
-        let state = crate::storage::tests::TempDir::new("t3-chat-state");
-        let profiles = std::sync::Mutex::new(crate::threads::ThreadStore::open(state.path()).unwrap());
-        let dir = &fix.outside;
-        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let addr = server.local_addr().unwrap();
-        let mut live = LiveServices::new().with_service_prober(Arc::new(Probe(addr.port())));
-        live.bridge_userdata = Some(dir.clone());
-        live.daemon_dir = Some(state.path().to_owned());
-        std::fs::write(
-            dir.join("server-runtime.json"),
-            json!({"port":addr.port(),"origin":format!("http://{addr}")}).to_string(),
-        )
-        .unwrap();
-        let db = Connection::open(dir.join("statev2.sqlite")).unwrap();
-        db.execute_batch(r#"
- CREATE TABLE projection_projects(project_id,title,workspace_root,deleted_at,archived_at);
- INSERT INTO projection_projects VALUES('p','Demo','root',NULL,NULL);
- CREATE TABLE orchestration_v2_projection_threads(thread_id,title,project_id,updated_at,payload_json,archived_at,deleted_at);
- INSERT INTO orchestration_v2_projection_threads VALUES('mcp:launch:1','Thread','p',1,'{"modelSelection":{"model":"model"}}',NULL,NULL);
- CREATE TABLE orchestration_v2_projection_runs(run_id,thread_id,status,ordinal,completed_at);
- INSERT INTO orchestration_v2_projection_runs VALUES('run','mcp:launch:1','running',1,NULL);
- CREATE TABLE orchestration_v2_projection_messages(message_id,thread_id,role,created_at,payload_json);
- INSERT INTO orchestration_v2_projection_messages VALUES('msg','mcp:launch:1','user',1,'{"text":"hello"}');
- CREATE TABLE orchestration_v2_projection_subagents(subagent_id,thread_id,status,updated_at,payload_json,child_thread_id,completed_at);
- INSERT INTO orchestration_v2_projection_subagents VALUES('agent','mcp:launch:1','running',1,'{}','child',NULL);
- "#).unwrap();
-        let status = inventory(Some(&live)).unwrap();
-        assert_eq!(status["projects"][0]["title"], "Demo");
-        assert_eq!(status["leases"][0]["run_id"], "run");
-        assert_eq!(status["thread_count"], 1);
-        assert_eq!(status["subagents"][0]["child_thread_id"], "child");
-        assert_eq!(status["subagents"][0]["status"], "running");
-        let read = |id| {
-            let head = parse_head(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
-            respond(
-                |_, _, _, _, _| panic!(),
-                &head,
-                id,
-                Some(&live),
-                None,
-                Some(&profiles),
-                |_| panic!(),
-            )
-        };
-        let data = |id| serde_json::from_slice::<Value>(&read(id).body).unwrap();
-        let id = Target::Thread("mcp:launch:1");
-        let thread = &data(Target::Threads)["threads"][0];
-        assert_eq!(thread["preview"], "hello");
-        assert_eq!(thread["subagents_count"], 1);
-        assert_eq!(thread["model"], "model");
-        assert_eq!(data(id)["messages"][0]["content"], "hello");
-        assert_eq!(data(id)["subagents"][0]["status"], "running");
-        let title = "\u{754c}".repeat(MAX_TITLE_CHARS as usize);
-        let long = format!("{title}x");
-        for sql in [
-            "UPDATE projection_projects SET title=?1",
-            "UPDATE orchestration_v2_projection_threads SET title=?1",
-            "UPDATE orchestration_v2_projection_subagents SET payload_json=json_object('title',?1)",
-        ] {
-            db.execute(sql, [&long]).unwrap();
-        }
-        assert_eq!(inventory(Some(&live)).unwrap()["projects"][0]["title"], title);
-        let row = &data(Target::Threads)["threads"][0];
-        assert_eq!(row["title"], title);
-        assert_eq!(row["project"], title);
-        assert_eq!(data(id)["subagents"][0]["title"], title);
-        let mut unavailable = live.clone();
-        unavailable.daemon_dir = Some(dir.join("statev2.sqlite"));
-        let send = parse_head(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}").unwrap();
-        let blocked = respond(
-            |_, _, _, _, _| panic!(), &send, id, Some(&unavailable), None, None, |_| panic!(),
-        );
-        assert_eq!(blocked.status, 503);
-        assert_eq!(serde_json::from_slice::<Value>(&blocked.body).unwrap()["error"]["code"], "t3_store_unavailable");
-        // Stand in for the CLI transport. The production client owns T3 authentication.
-        let mock = std::thread::spawn(move || {
-            for expected in ["send/mcp:launch:1", "start/p"] {
-                loop {
-                    let (mut socket, _) = server.accept().unwrap();
-                    let mut reader = BufReader::new(&socket);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap() == 0 {
-                        continue;
-                    }
-                    assert_eq!(line, format!("POST /{expected} HTTP/1.1\r\n"));
-                    let mut body = String::new();
-                    reader.read_to_string(&mut body).unwrap();
-                    assert!(body.ends_with(if expected == "start/p" {
-                        "packet"
-                    } else {
-                        "reply"
-                    }));
-                    socket
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-                        .unwrap();
-                    break;
-                }
-            }
-        });
-        let image = dir.join("att-photo.png");
-        std::fs::write(&image, b"photo").unwrap();
-        for (target, body, expected) in [
-            (id, json!({"message":"follow up","mode":"steer","client_request_id":"ui-1","upload_ids":["att-photo.png"]}), 200),
-            (id, json!({"message":"keep","mode":"queue","client_request_id":"ui-2"}), 503),
-            (id, json!({"message":"wrong","mode":"restart"}), 400),
-            (id, json!({"message":"wrong","client_request_id":"../bad"}), 400),
-            (Target::Threads, json!({"project_id":"p","message":"new","mode":"steer"}), 400),
-        ] {
-            let body = body.to_string();
-            let raw = format!("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",body.len());
-            let head = parse_head(raw.as_bytes()).unwrap();
-            let response = respond(
-                |_, verb, thread, input, options| {
-                    assert_eq!(verb, "send");
-                    assert_eq!(thread, "mcp:launch:1");
-                    if expected == 503 {
-                        assert_eq!(options.mode, DeliveryMode::Queue);
-                        assert_eq!(options.request_id, Some("ui-2"));
-                        assert!(options.recheck.unwrap()());
-                        let result = deliver_with(verb, thread, input, options, |_| {
-                            db.execute("UPDATE orchestration_v2_projection_runs SET status='waiting'", []).unwrap();
-                            Err(DeliveryError::Runtime)
-                        }, |_| panic!("queued text must not answer the question"));
-                        assert_eq!(result, Err(DeliveryError::NotSendable));
-                        db.execute("UPDATE orchestration_v2_projection_runs SET status='running'", []).unwrap();
-                        return Err(DeliveryError::Unconfirmed);
-                    }
-                    assert_eq!(expected, 200);
-                    assert_eq!(options.port, addr.port());
-                    assert_eq!(options.mode, DeliveryMode::Steer);
-                    assert_eq!(options.request_id, Some("ui-1"));
-                    assert_eq!(input, format!("follow up\nAttached file: {}", image.display()).as_bytes());
-                    Ok(json!({"accepted":true,"source":"t3","delivery":"steered"}))
-                }, &head, target, Some(&live), Some(dir), Some(&profiles), |_| panic!(),
-            );
-            assert_eq!(response.status, expected);
-            let receipt = serde_json::from_slice::<Value>(&response.body).unwrap();
-            if expected == 200 {
-                assert_eq!(receipt["delivery"], "steered");
-            } else {
-                assert_ne!(receipt["accepted"], true);
-                assert!(!receipt.to_string().contains("fixture"));
-            }
-        }
-        for (message, upload, status) in [
-            ("", "att-photo.png", 200),
-            ("Look", "att-photo.png", 200),
-            ("Look", "../att-photo.png", 400),
-            ("Look", "att-gone.png", 404),
-        ] {
-            let body = json!({"message":message,"upload_ids":[upload]}).to_string();
-            let raw = format!(
-                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            let head = parse_head(raw.as_bytes()).unwrap();
-            let response = respond(
-                |_, verb, _, input, _| {
-                    assert_eq!(status, 200);
-                    assert_eq!(verb, "send");
-                    let prefix = if message.is_empty() { "" } else { "Look\n" };
-                    assert_eq!(
-                        input,
-                        format!("{prefix}Attached file: {}", image.display()).as_bytes()
-                    );
-                    Ok(json!({"accepted":true,"source":"t3"}))
-                },
-                &head,
-                id,
-                Some(&live),
-                Some(dir),
-                Some(&profiles),
-                |_| panic!(),
-            );
-            assert_eq!(response.status, status);
-        }
-        for (target, body) in [
-            (id, r#"{"message":"reply"}"#),
-            (Target::Threads, r#"{"project_id":"p","thread_id":"local"}"#),
-        ] {
-            let raw = format!(
-                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            let head = parse_head(raw.as_bytes()).unwrap();
-            let response = respond(
-                |_, verb, target, input, options| {
-                    assert_eq!(options.port, addr.port());
-                    assert_eq!(options.mode, DeliveryMode::Auto);
-                    let mut s = TcpStream::connect(addr)?;
-                    s.set_read_timeout(Some(Duration::from_secs(2)))?;
-                    write!(
-                        s,
-                        "POST /{verb}/{target} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\r\n",
-                        input.len()
-                    )?;
-                    s.write_all(&input)?;
-                    s.shutdown(std::net::Shutdown::Write)?;
-                    let mut reply = String::new();
-                    s.read_to_string(&mut reply)?;
-                    assert!(reply.starts_with("HTTP/1.1 200"));
-                    Ok(json!({"accepted":true,"source":"t3"}))
-                },
-                &head,
-                target,
-                Some(&live),
-                None,
-                Some(&profiles),
-                |source| {
-                    assert_eq!(source, "local");
-                    Ok(project::Export { bytes: b"packet".to_vec(), clean_summary: None })
-                },
-            );
-            assert_eq!(response.status, 200);
-        }
-        mock.join().unwrap();
-        let send = parse_head(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")
-            .unwrap();
-        assert_eq!(
-            respond(
-                |_, _, _, _, _| panic!(),
-                &send,
-                id,
-                Some(&live),
-                None,
-                Some(&profiles),
-                |_| panic!()
-            )
-            .status,
-            503
-        );
-        assert_eq!(read(Target::Threads).status, 503);
-        assert_eq!(read(id).status, 503);
-    }
-}
+mod tests;
 
 #[cfg(test)]
 mod list_tests;

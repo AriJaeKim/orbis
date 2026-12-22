@@ -22,7 +22,7 @@ fn recorded_ml_pin_requires_browser_cookie_without_worker_identity() {
     let mut token = BearerToken::new("0123456789abcdef0123456789abcdef").unwrap();
     let cookie = token.legacy_browser_cookie();
     let cookie_header = format!("Cookie: {}={cookie}\r\n", token.session_cookie());
-    for (provider, model) in [("codex", "gpt-6.2-sol"), ("agy", "gemini-helium")] {
+    for (provider, model) in [("codex", "gpt-6.2-sol"), ("agy", "gemini-4-carbon")] {
         let root = crate::storage::tests::TempDir::new("browser-ml");
         let store = crate::threads::ThreadStore::open(root.path()).unwrap();
         store.create_thread(crate::threads::NewThread {

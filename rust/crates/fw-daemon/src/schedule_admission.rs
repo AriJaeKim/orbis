@@ -177,6 +177,16 @@ pub(crate) fn admit_pin(
     if model.is_some_and(is_forbidden_model) || (name == "bonsai" && is_qwen_model(model)) {
         return Err("forbidden_model".into());
     }
+    if policy.excludes_ml_target(name, model) {
+        return Err("claude_ml_context_excluded".into());
+    }
+    if policy.claude_ml_context_isolation && policy.ml_isolation()
+        && (crate::runner::targets::ml_model(name).is_none()
+            || model.is_some_and(|m| !matches!(m, "" | "auto")
+                && !crate::runner::targets::ml_target(name, m)))
+    {
+        return Err("ml_provider_excluded".into());
+    }
     if !scheduled_available(snap.status, snap.providers, name, is_orchestrator) {
         return Err("scheduled_thread_provider_unavailable".into());
     }

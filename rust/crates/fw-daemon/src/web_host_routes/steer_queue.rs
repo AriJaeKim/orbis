@@ -377,7 +377,7 @@ impl PromptSteerQueue {
         inbox: &WakeInbox,
         prompt: &mut String,
     ) -> (SteerReservation, std::collections::HashSet<u64>) {
-        let (reservation, wakes, _) = self.try_apply_to_prompt(thread, inbox, prompt, "", None).unwrap();
+        let (reservation, wakes, _) = self.try_apply_to_prompt(thread, inbox, prompt, "", None, true).unwrap();
         (reservation, wakes)
     }
 
@@ -389,13 +389,14 @@ impl PromptSteerQueue {
         prompt: &mut String,
         provider: &str,
         model: Option<&str>,
+        ml_isolation: bool,
     ) -> QueueResult<(SteerReservation, std::collections::HashSet<u64>, bool)> {
         let reservation = SteerReservation {
             queue: Arc::clone(self),
             target: thread_id.to_owned(),
             items: self.take_pending(thread_id)?,
         };
-        let wakes = inbox.pending_for_target(thread_id, provider, model);
+        let wakes = inbox.pending_for_target(thread_id, provider, model, ml_isolation);
         let requested_at_ms = |timestamp: &str| {
             DateTime::parse_from_rfc3339(timestamp).map_or(0, |time| time.timestamp_millis())
         };

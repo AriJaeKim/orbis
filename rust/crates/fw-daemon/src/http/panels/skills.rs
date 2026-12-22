@@ -60,7 +60,7 @@ pub(super) fn respond(dir: Option<&Path>, head: &Head, dirs: &[PathBuf]) -> Resp
             "schema_version": SCHEMA_VERSION,
             "ok": true,
             "configured": settings.is_some(),
-            "catalog": catalog(dirs, settings.as_ref()),
+            "catalog": catalog(dirs, settings.as_ref(), crate::toggles::ml_isolation_enabled(dir)),
             "instructions": settings.as_ref().and_then(|s| s.instructions.as_ref()).cloned().unwrap_or_default(),
             "skills": settings.map(|s| s.skills).unwrap_or_default(),
         }),

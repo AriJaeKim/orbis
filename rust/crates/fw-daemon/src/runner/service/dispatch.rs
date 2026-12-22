@@ -372,6 +372,13 @@ impl SessionService {
         self.start_delegate(input, isolation, effort, batch, None, now)
     }
 
+    pub(crate) fn ml_isolation_enabled(&self) -> bool {
+        self.store
+            .lock()
+            .ok()
+            .is_none_or(|store| crate::toggles::ml_isolation_enabled(store.state_dir()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn start_delegate(
         &self,
@@ -382,14 +389,29 @@ impl SessionService {
         refill: Option<RefillDispatch<'_>>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
-        validate_delegate_fields(&input.provider, &input.model, &input.prompt)?;
+        let ml_isolation = self.ml_isolation_enabled();
+        validate_delegate_fields(
+            &input.provider,
+            &input.model,
+            &input.prompt,
+            ml_isolation,
+        )?;
         self.prepare_delegate_prompt(
             &input.parent_thread_id,
             isolation.as_ref(),
             input.worktree.as_deref(),
             &mut input.prompt,
         )?;
-        self.create_prepared_delegate(input, None, isolation, effort, batch, refill, now)
+        self.create_prepared_delegate(
+            input,
+            None,
+            isolation,
+            effort,
+            batch,
+            refill,
+            Some(ml_isolation),
+            now,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -401,9 +423,10 @@ impl SessionService {
         effort: Option<crate::dispatch_eval::EffortLevel>,
         batch: Option<DelegateBatch>,
         refill: Option<RefillDispatch<'_>>,
+        ml_isolation: Option<bool>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
-        self.create_prepared_delegate_checked(input, lineage, isolation, effort, batch, refill, None, now)
+        self.create_prepared_delegate_checked(input, lineage, isolation, effort, batch, refill, None, ml_isolation, now)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -416,6 +439,7 @@ impl SessionService {
         batch: Option<DelegateBatch>,
         refill: Option<RefillDispatch<'_>>,
         pre_persist: Option<PrePersistCheck<'_>>,
+        ml_isolation: Option<bool>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
         let Some(runner) = self.runner.as_ref() else {
@@ -425,7 +449,13 @@ impl SessionService {
             validate_id(id)?;
         }
         validate_id(&input.parent_thread_id)?;
-        let provider = validate_delegate_fields(&input.provider, &input.model, &input.prompt)?;
+        let ml_isolation = ml_isolation.unwrap_or_else(|| self.ml_isolation_enabled());
+        let provider = validate_delegate_fields(
+            &input.provider,
+            &input.model,
+            &input.prompt,
+            ml_isolation,
+        )?;
         self.check_delegate_transport(provider.as_str())?;
         if let Some(ref worktree) = input.worktree {
             let trimmed = worktree.trim();

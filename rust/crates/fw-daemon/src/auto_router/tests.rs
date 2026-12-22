@@ -601,3 +601,24 @@ fn colab_single_slot_enforcement_auto_skip_and_raii_panic_release() {
     assert!(tracker.try_acquire("http://127.0.0.1:8096").is_some());
     assert!(tracker.try_acquire_colab().is_some());
 }
+
+#[test]
+fn sync_ml_isolation_fails_closed_when_toggle_state_unavailable() {
+    let mut policy = AutoRoutePolicy::default();
+    assert!(policy.claude_ml_context_isolation);
+
+    let mut disabled = crate::toggles::ToggleState::default();
+    disabled.safety_guardrails.claude_ml_context_isolation = false;
+    policy.sync_ml_isolation(Some(&disabled));
+    assert!(!policy.claude_ml_context_isolation);
+
+    // Unavailable / unreadable toggles (None) must fail closed back to true.
+    policy.sync_ml_isolation(None);
+    assert!(policy.claude_ml_context_isolation);
+
+    policy.sync_ml_isolation(Some(&disabled));
+    assert!(!policy.claude_ml_context_isolation);
+    let enabled = crate::toggles::ToggleState::default();
+    policy.sync_ml_isolation(Some(&enabled));
+    assert!(policy.claude_ml_context_isolation);
+}

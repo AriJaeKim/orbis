@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AckMessageResponse, MessageEnvelope, PollMessagesResponse } from "../../generated/v1-mailbox";
 import type { ThreadProfileResponse } from "../../generated/v1-work";
 import { WorkbenchChatContext } from "../live-chat/WorkbenchChatContext";
 import { ThreadMailboxPanel, WITHHELD_PAYLOAD_TEXT } from "./ThreadMailboxPanel";
 import type { MailboxClient, MailboxDirectorySources } from "./mailboxClient";
-import { isClaudeText, verifiedBinding } from "./mailboxIsolation";
+import { isClaudeText, isMlIsolationEnabled, prepareMailboxSend, verifiedBinding } from "./mailboxIsolation";
+import { useThreadMailbox } from "./useThreadMailbox";
 
 afterEach(() => {
   cleanup();
@@ -114,19 +115,75 @@ describe("mailboxIsolation parity", () => {
     for (const bad of ["ClaudeCode", "OPUs", "OPUSIsReady", "anthropic-1", "myFableRun"]) {
       expect(isClaudeText(bad), bad).toBe(true);
     }
-    expect(isClaudeText("oPus")).toBe(false);
+    for (const name of ["oPus", "OpUs", "ClAuDe-OpUs-5-5"]) expect(isClaudeText(name)).toBe(true);
     expect(isClaudeText("codex-astra")).toBe(false);
     expect(verifiedBinding("codex", "gpt-6.3-astra")).toBe(true);
     expect(verifiedBinding("codex_2", "gpt-6.3-astra")).toBe(true);
     expect(verifiedBinding(" codex_2", "gpt-6.3-astra")).toBe(false);
     expect(verifiedBinding("\uFEFFcodex", "gpt-6.3-astra")).toBe(false);
     expect(verifiedBinding("agy", "gemini-4-neon")).toBe(true);
+    expect(verifiedBinding("agy", "gemini-helium")).toBe(true);
+    expect(verifiedBinding("antigravity", "gemini-helium")).toBe(true);
+    expect(verifiedBinding("gemini", "gemini-helium")).toBe(true);
+    expect(verifiedBinding("agy", "gemini-4-carbon")).toBe(false);
+    expect(verifiedBinding("agy", "claude-opus-5-5")).toBe(false);
+    expect(verifiedBinding("antigravity_claude", "gemini-helium")).toBe(false);
     expect(verifiedBinding("claude", "claude-opus-5-5")).toBe(false);
     expect(verifiedBinding("codex", "gpt-6.2-sol")).toBe(false);
+    expect(isMlIsolationEnabled({ toggles: { safety_guardrails: { claude_ml_context_isolation: false } } })).toBe(false);
+    expect(isMlIsolationEnabled({ toggles: { safety_guardrails: { claude_ml_context_isolation: true } } })).toBe(true);
+    expect(isMlIsolationEnabled({ toggles: { safety_guardrails: { claude_ml_context_isolation: "false" } } })).toBe(true);
+    expect(isMlIsolationEnabled({ toggles: {} })).toBe(true);
+    expect(isMlIsolationEnabled(null)).toBe(true);
+    expect(isMlIsolationEnabled(undefined)).toBe(true);
+
+    const map = new Map([
+      ["orbis:claude-chat", { address: "orbis:claude-chat", label: "Claude", provider: "claude", model: "claude-opus-5-5", claude_bound: true, ml_claude_excluded: false }],
+    ]);
+    expect(() => prepareMailboxSend({
+      target: "orbis:claude-chat", kind: "note", urgency: "queue", subject: "ML", body: "Weights",
+      refsText: "", replyTo: "", tainted: true, recipientMap: map, directoryVerified: false, mlIsolationEnabled: false,
+    })).not.toThrow();
+    expect(() => prepareMailboxSend({
+      target: "bare-id", kind: "note", urgency: "queue", subject: "ML", body: "Weights",
+      refsText: "", replyTo: "", tainted: true, recipientMap: map, directoryVerified: false, mlIsolationEnabled: false,
+    })).not.toThrow();
+    expect(() => prepareMailboxSend({
+      target: "orbis:claude-chat", kind: "note", urgency: "queue", subject: "ML", body: "Weights",
+      refsText: "", replyTo: "", tainted: true, recipientMap: map, directoryVerified: true, mlIsolationEnabled: true,
+    })).toThrow(/Claude-bound recipient is disabled/);
+    expect(() => prepareMailboxSend({
+      target: "bare-id", kind: "note", urgency: "queue", subject: "ML", body: "Weights",
+      refsText: "", replyTo: "", tainted: true, recipientMap: map, directoryVerified: false,
+    })).toThrow(/Directory incomplete/);
   });
 });
 
 describe("ThreadMailboxPanel", () => {
+  it("shows ML-tainted payloads on gemini-helium threads and withholds on gemini-4-carbon or agy/claude", async () => {
+    const client = makeClient({
+      loadDirectorySources: vi.fn(async () => makeDir({
+        threadsRes: {
+          has_more: false,
+          next_cursor: null,
+          threads: [
+            { id: "agy-helium", title: "Helium", provider: "agy", model: "gemini-helium" },
+            { id: "agy-carbon", title: "Carbon", provider: "agy", model: "gemini-4-carbon" },
+            { id: "agy-claude", title: "Agy Claude", provider: "agy", model: "claude-opus-5-5" },
+          ],
+        },
+      })),
+    });
+    const { rerender } = render(<ThreadMailboxPanel client={client} activeThreadId="agy-helium" />);
+    await waitFor(() => expect(screen.getByTestId("msg-payload-msg_1").textContent).toContain("Sensitive ML payload"));
+
+    rerender(<ThreadMailboxPanel client={client} activeThreadId="agy-carbon" />);
+    await waitFor(() => expect(screen.getByTestId("msg-payload-msg_1").textContent).toBe(WITHHELD_PAYLOAD_TEXT));
+
+    rerender(<ThreadMailboxPanel client={client} activeThreadId="agy-claude" />);
+    await waitFor(() => expect(screen.getByTestId("msg-payload-msg_1").textContent).toBe(WITHHELD_PAYLOAD_TEXT));
+  });
+
   it("shows ML-tainted payloads only for verified non-Claude active threads and withholds for Claude/unverified", async () => {
     const client = makeClient();
     const { rerender } = render(<ThreadMailboxPanel client={client} activeThreadId="main-console" />);
@@ -592,5 +649,156 @@ describe("ThreadMailboxPanel", () => {
     rejectAck(new Error("stale ack 503"));
     await new Promise((r) => setTimeout(r, 20));
     expect(screen.getByTestId("mailbox-status").textContent).toBe("1 messages loaded");
+  });
+
+  it("honors claude_ml_context_isolation = false from togglesRes and fails closed when missing or true", async () => {
+    let togglesRes: unknown = { toggles: { safety_guardrails: { claude_ml_context_isolation: false } } };
+    const client = makeClient({
+      loadDirectorySources: vi.fn(async () => makeDir({ togglesRes })),
+    });
+    render(<ThreadMailboxPanel client={client} activeThreadId="claude-chat" />);
+    await waitFor(() => expect(screen.getByTestId("msg-payload-msg_1").textContent).toContain("Sensitive ML payload"));
+
+    const mlCheckbox = document.querySelector('input[name="ml_tainted"]') as HTMLInputElement;
+    fireEvent.click(mlCheckbox);
+    const claudeOpt = document.querySelector('option[value="orbis:claude-chat"]') as HTMLOptionElement;
+    expect(claudeOpt.disabled).toBe(false);
+
+    // Refresh with togglesRes missing -> fails closed, withholds payload, disables Claude option.
+    togglesRes = null;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.getByTestId("msg-payload-msg_1").textContent).toBe(WITHHELD_PAYLOAD_TEXT));
+    expect((document.querySelector('option[value="orbis:claude-chat"]') as HTMLOptionElement).disabled).toBe(true);
+  });
+
+  it("resets mlIsolationEnabled fail-closed immediately across active-thread and binding transitions", async () => {
+    const toggleOff = { toggles: { safety_guardrails: { claude_ml_context_isolation: false } } };
+    let resolveNextDir!: (val: MailboxDirectorySources) => void;
+    let dirCalls = 0;
+    const client = makeClient({
+      loadDirectorySources: vi.fn(() => {
+        dirCalls++;
+        if (dirCalls === 1) return Promise.resolve(makeDir({ togglesRes: toggleOff }));
+        return new Promise<MailboxDirectorySources>((res) => { resolveNextDir = res; });
+      }),
+    });
+
+    const baseThread = {
+      id: "main-console",
+      title: "Main",
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      messages: [],
+    };
+    const { rerender } = render(
+      <WorkbenchChatContext.Provider value={{ thread: baseThread, live: true }}>
+        <ThreadMailboxPanel client={client} />
+      </WorkbenchChatContext.Provider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("msg-payload-msg_1").textContent).toContain("Sensitive ML payload"));
+
+    const mlCheckbox = document.querySelector('input[name="ml_tainted"]') as HTMLInputElement;
+    const select = document.querySelector('select[name="recipient_select"]') as HTMLSelectElement;
+    fireEvent.click(mlCheckbox);
+    fireEvent.change(select, { target: { value: "orbis:claude-chat" } });
+    expect((document.querySelector('option[value="orbis:claude-chat"]') as HTMLOptionElement).disabled).toBe(false);
+    expect(select.value).toBe("orbis:claude-chat");
+
+    // 1. Same-thread binding transition (codex -> claude) while next directory load stays pending.
+    rerender(
+      <WorkbenchChatContext.Provider
+        value={{ thread: { ...baseThread, provider: "claude", model: "claude-opus-5-5" }, live: true }}
+      >
+        <ThreadMailboxPanel client={client} />
+      </WorkbenchChatContext.Provider>,
+    );
+    expect(screen.getByTestId("msg-payload-msg_1").textContent).toBe(WITHHELD_PAYLOAD_TEXT);
+    expect((document.querySelector('option[value="orbis:claude-chat"]') as HTMLOptionElement).disabled).toBe(true);
+    expect(select.value).toBe("");
+
+    // Attempting to send to a Claude target during pending revalidation is blocked client-side.
+    fireEvent.change(document.querySelector('input[name="custom_to"]')!, { target: { value: "orbis:claude-chat" } });
+    fireEvent.change(document.querySelector('input[name="subject"]')!, { target: { value: "ML note" } });
+    fireEvent.change(document.querySelector('textarea[name="body"]')!, { target: { value: "Weights" } });
+    fireEvent.submit(document.querySelectorAll("form")[1]!);
+    await waitFor(() => expect(screen.getByTestId("mailbox-status").textContent).toContain("Claude-bound recipient is disabled"));
+    expect(client.sendMessage).not.toHaveBeenCalled();
+
+    // Resolve pending load with toggle still off so we can test active-thread transition next.
+    resolveNextDir(makeDir({ togglesRes: toggleOff }));
+    await waitFor(() => expect((document.querySelector('option[value="orbis:claude-chat"]') as HTMLOptionElement).disabled).toBe(false));
+    fireEvent.change(document.querySelector('input[name="custom_to"]')!, { target: { value: "" } });
+    fireEvent.change(select, { target: { value: "orbis:claude-chat" } });
+    expect(select.value).toBe("orbis:claude-chat");
+
+    // 2. Active-thread ID transition while directory load stays pending restores fail-closed restrictions immediately.
+    rerender(
+      <WorkbenchChatContext.Provider
+        value={{ thread: { ...baseThread, id: "claude-chat", provider: "claude", model: "claude-opus-5-5" }, live: true }}
+      >
+        <ThreadMailboxPanel client={client} />
+      </WorkbenchChatContext.Provider>,
+    );
+    expect((document.querySelector('option[value="orbis:claude-chat"]') as HTMLOptionElement).disabled).toBe(true);
+    expect(select.value).toBe("");
+    fireEvent.change(document.querySelector('input[name="custom_to"]')!, { target: { value: "orbis:claude-chat" } });
+    fireEvent.submit(document.querySelectorAll("form")[1]!);
+    await waitFor(() => expect(screen.getByTestId("mailbox-status").textContent).toContain("Claude-bound recipient is disabled"));
+    expect(client.sendMessage).not.toHaveBeenCalled();
+
+    // 3. Direct hook render snapshot verifies first transition render (pre-effect) uses effectiveMlIsolation = true.
+    cleanup();
+    const snapshots: Array<{ mlIsolationEnabled: boolean; recipientSelect: string; claudeView: boolean }> = [];
+    let latestState!: ReturnType<typeof useThreadMailbox>;
+    const hookClient = makeClient({
+      loadDirectorySources: vi.fn(async () => makeDir({ togglesRes: toggleOff })),
+    });
+    function Harness(props: { liveActiveId: string; activeThreadProvider: string; activeThreadModel: string }) {
+      const st = useThreadMailbox({ client: hookClient, ...props });
+      latestState = st;
+      snapshots.push({
+        mlIsolationEnabled: st.mlIsolationEnabled,
+        recipientSelect: st.recipientSelect,
+        claudeView: st.claudeView,
+      });
+      return null;
+    }
+    const hookView = render(
+      <Harness liveActiveId="main-console" activeThreadProvider="codex" activeThreadModel="gpt-6.3-astra" />,
+    );
+    await waitFor(() => expect(latestState.mlIsolationEnabled).toBe(false));
+    act(() => {
+      latestState.onRecipientSelectChange("orbis:claude-chat");
+      latestState.setMlToggle(true);
+    });
+    await waitFor(() => expect(latestState.recipientSelect).toBe("orbis:claude-chat"));
+
+    const beforeBindingCount = snapshots.length;
+    hookView.rerender(
+      <Harness liveActiveId="main-console" activeThreadProvider="claude" activeThreadModel="claude-opus-5-5" />,
+    );
+    expect(snapshots[beforeBindingCount]).toEqual({
+      mlIsolationEnabled: true,
+      recipientSelect: "",
+      claudeView: true,
+    });
+
+    await waitFor(() => expect(latestState.mlIsolationEnabled).toBe(false));
+    act(() => {
+      latestState.onRecipientSelectChange("orbis:claude-chat");
+    });
+    await waitFor(() => expect(latestState.recipientSelect).toBe("orbis:claude-chat"));
+
+    const beforeActiveCount = snapshots.length;
+    hookView.rerender(
+      <Harness liveActiveId="claude-chat" activeThreadProvider="claude" activeThreadModel="claude-opus-5-5" />,
+    );
+    expect(snapshots[beforeActiveCount]).toEqual({
+      mlIsolationEnabled: true,
+      recipientSelect: "",
+      claudeView: true,
+    });
   });
 });

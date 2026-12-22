@@ -30,7 +30,12 @@ pub(crate) fn ml_model(provider: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn ml_target(provider: &str, model: &str) -> bool {
-    ml_model(provider) == Some(model)
+    use super::AgentProvider;
+    match AgentProvider::parse(provider).ok() {
+        Some(AgentProvider::Codex) => model == crate::dispatch_eval::ASTRA_MODEL,
+        Some(AgentProvider::Agy) => matches!(model, "gemini-4-neon" | "gemini-helium"),
+        _ => false,
+    }
 }
 
 pub(crate) fn reserved_target(id: &str) -> bool {
@@ -110,11 +115,27 @@ fn ml_vocabulary_and_path_separators() {
 #[test]
 fn ml_isolation_requires_exact_cloud_pair_even_for_text_workers() {
     for (provider, model) in [
-        ("claude", "claude-opus-5-5"), ("qwen4", "auto"), ("colab", "auto"),
-        ("bonsai", "auto"), ("codex", "gpt-6.2-sol"), ("agy", "gemini-4-carbon"),
+        ("claude", "claude-opus-5-5"),
+        ("claude", "claude-sonnet-5-5"),
+        ("antigravity_claude", "claude-opus-5-5"),
+        ("antigravity_claude", "gemini-helium"),
+        ("agy", "claude-opus-5-5"),
+        ("agy", "claude-sonnet-5-5"),
+        ("qwen4", "auto"),
+        ("colab", "auto"),
+        ("bonsai", "auto"),
+        ("codex", "gpt-6.2-sol"),
+        ("codex", "gemini-helium"),
+        ("agy", "gemini-4-carbon"),
     ] {
-        assert!(!ml_target(provider, model));
+        assert!(!ml_target(provider, model), "{provider}/{model}");
     }
+    assert_eq!(ml_model("agy"), Some("gemini-4-neon"));
+    assert_eq!(ml_model("codex"), Some(crate::dispatch_eval::ASTRA_MODEL));
+    assert_eq!(ml_model("claude"), None);
     assert!(ml_target("codex", "gpt-6.3-astra"));
     assert!(ml_target("agy", "gemini-4-neon"));
+    assert!(ml_target("agy", "gemini-helium"));
+    assert!(ml_target("antigravity", "gemini-helium"));
+    assert!(ml_target("gemini", "gemini-helium"));
 }

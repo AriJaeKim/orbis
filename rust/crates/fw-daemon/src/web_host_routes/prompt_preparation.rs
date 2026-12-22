@@ -101,10 +101,22 @@ pub(super) fn prepare_prompt(
     }
 
     let (reservation, applied_wakes) = if let Some((tid, cfg)) = thread_id.zip(config) {
+        let ml_isolation = if cfg.task_routing_toggles.is_some() {
+            settings.is_none_or(|s| s.safety_guardrails.claude_ml_context_isolation)
+        } else if let Some(state) = settings {
+            state.safety_guardrails.claude_ml_context_isolation
+        } else if let Some(store) = cfg.prompt_threads.as_deref() {
+            store
+                .lock()
+                .ok()
+                .is_none_or(|guard| crate::toggles::ml_isolation_enabled(guard.state_dir()))
+        } else {
+            true
+        };
         let (batch, wakes, applied_account_watch) = cfg.prompt_steer_queue
             .try_apply_to_prompt(
                 tid, &cfg.prompt_wake_inbox, &mut prompt_text,
-                &target.provider, target.resolved_model.as_deref(),
+                &target.provider, target.resolved_model.as_deref(), ml_isolation,
             )
             .map_err(|(status, code)| error(status, code))?;
         if applied_account_watch {
