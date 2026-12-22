@@ -5,6 +5,7 @@ use super::{
     shell::{self, Finding},
     windows_hardline::{self as win, normalize_exe},
 };
+use std::rc::Rc;
 
 #[derive(Default)]
 pub(super) struct Policy {
@@ -82,6 +83,23 @@ pub(super) fn process_name(a: &str) -> bool {
     } else {
         low.len() >= 3 && targets.iter().any(|name| name.starts_with(&low))
     }
+}
+
+/// `pkill` matches its operand as a pattern anywhere in the process name.
+pub(super) fn process_pattern(a: &str) -> bool {
+    if process_name(a) {
+        return true;
+    }
+    let low = a.to_ascii_lowercase();
+    if a.starts_with('-') || low.len() < 2 {
+        return false;
+    }
+    let names = ["fw-daemon", "fw-hook-shim"];
+    names.iter().any(|name| name.contains(&low))
+        || regex::RegexBuilder::new(&low)
+            .size_limit(1 << 16)
+            .build()
+            .is_ok_and(|pattern| names.iter().any(|name| pattern.is_match(name)))
 }
 
 const PS_BINARY_OPS: &[&str] = &[
@@ -184,7 +202,9 @@ fn rm_has_unknown_var_target(args: &[String]) -> bool {
                 || low.starts_with("$userprofile/")
                 || low.starts_with("${userprofile}/"))
                 && !low.contains("..");
-            low.starts_with('$') && !has_home_child
+            // `/$X` is the root itself when `X` is empty.
+            let root_child = low.starts_with("/$") && !low[1..].contains('/');
+            root_child || (low.starts_with('$') && !has_home_child)
         })
 }
 
@@ -203,8 +223,8 @@ impl Policy {
                 | "invoke-webrequest"
                 | "invoke-restmethod"
         );
-        self.credential |= has_credential_arg(exe, args)
-            && !matches!(exe, "echo" | "printf" | "write-output");
+        self.credential |=
+            has_credential_arg(exe, args) && !matches!(exe, "echo" | "printf" | "write-output");
         if self.credential && self.network {
             return Some(Finding::SensitiveTransfer);
         }
@@ -330,9 +350,7 @@ fn decode_printf_escapes(s: &str) -> String {
 fn extract_cat_herestring(args: &[String]) -> Option<String> {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
-        let stripped = arg
-            .strip_prefix("0<<<")
-            .map_or(arg.as_str(), |_| &arg[1..]);
+        let stripped = arg.strip_prefix("0<<<").map_or(arg.as_str(), |_| &arg[1..]);
         if stripped == "<<<" {
             return it.next().cloned();
         }
@@ -343,133 +361,233 @@ fn extract_cat_herestring(args: &[String]) -> Option<String> {
     None
 }
 
+/// The literal text that `echo`, `printf`, or a `cat` here-string writes.
+fn literal_output(exe: &str, args: &[String]) -> Option<String> {
+    match exe {
+        "echo" => {
+            let mut decode = false;
+            let mut idx = 0;
+            while idx < args.len()
+                && args[idx].starts_with('-')
+                && args[idx].len() > 1
+                && args[idx][1..]
+                    .bytes()
+                    .all(|b| matches!(b, b'n' | b'e' | b'E'))
+            {
+                if args[idx].contains('e') {
+                    decode = true;
+                } else if args[idx].contains('E') {
+                    decode = false;
+                }
+                idx += 1;
+            }
+            let joined = args[idx..].join(" ");
+            Some(if decode {
+                decode_printf_escapes(&joined)
+            } else {
+                joined
+            })
+        }
+        "printf" => {
+            let args = match args.split_first() {
+                Some((first, rest)) if first == "--" => rest,
+                _ => args,
+            };
+            let format_only = args.first().is_some_and(|s| s.starts_with('%'));
+            Some(decode_printf_escapes(
+                &args[usize::from(format_only)..].join(" "),
+            ))
+        }
+        "cat" => extract_cat_herestring(args),
+        _ => None,
+    }
+}
+
+/// Literal data flowing through one group or compound command.
+#[derive(Default)]
+struct PipeFrame {
+    input: Option<Rc<str>>,
+    output: Vec<Rc<str>>,
+}
+
+impl PipeFrame {
+    /// End one pipeline of the group. Data that only passed through is kept once.
+    fn finish(&mut self, data: Option<Rc<str>>) {
+        if let Some(data) = data {
+            if !self
+                .output
+                .last()
+                .is_some_and(|last| Rc::ptr_eq(last, &data))
+            {
+                self.output.push(data);
+            }
+        }
+    }
+}
+
+fn close_group(frames: &mut Vec<PipeFrame>, data: Option<Rc<str>>) -> Option<Rc<str>> {
+    if frames.len() < 2 {
+        return data;
+    }
+    let mut frame = frames.pop()?;
+    frame.finish(data);
+    match frame.output.len() {
+        0 => None,
+        1 => frame.output.pop(),
+        _ => Some(frame.output.join("\n").into()),
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ObjectPipe {
+    recursive: bool,
+    shadow: bool,
+    daemon: bool,
+    decoder: bool,
+}
+
 // Only re-inspect literal producer arguments when a command consumes stdin.
 // Do not decode unknown pipelines or execute input to resolve them.
 pub(super) fn stdin_commands(text: &str) -> (Vec<String>, Option<Finding>) {
-    let mut bodies = Vec::new();
+    let mut bodies: Vec<Rc<str>> = Vec::new();
+    let finding = scan_pipelines(text, &mut bodies);
+    (bodies.iter().map(|b| b.to_string()).collect(), finding)
+}
+
+fn scan_pipelines(text: &str, bodies: &mut Vec<Rc<str>>) -> Option<Finding> {
     let mut review = None;
     if !text.contains('|') && !text.contains("<(") {
-        return (bodies, None);
+        return None;
     }
-    let mut literal = None::<String>;
-    let mut recursive = false;
-    let mut shadow = false;
-    let mut daemon = false;
-    let mut decoder = false;
+    let mut run = |body: Rc<str>| {
+        if !bodies.last().is_some_and(|last| Rc::ptr_eq(last, &body)) {
+            bodies.push(body);
+        }
+    };
+    let mut frames = vec![PipeFrame::default()];
+    // Literal bytes on the pipe into the next stage.
+    let mut data: Option<Rc<str>> = None;
+    let mut objects = ObjectPipe::default();
     let mut group_depth = 0usize;
+    // Open parentheses since a shell took `<(...)` as its script.
+    let mut process_sink = None::<i64>;
     for stage in fetch_exec::split_pipe_stages(text) {
         if stage == "(" {
             group_depth += 1;
+            frames.push(PipeFrame {
+                input: data.clone(),
+                ..PipeFrame::default()
+            });
             continue;
         }
         if stage == ")" {
             group_depth = group_depth.saturating_sub(1);
+            data = close_group(&mut frames, data);
             continue;
         }
         if matches!(stage, ";" | "||") {
+            if let Some(frame) = frames.last_mut() {
+                frame.finish(data.take());
+                data.clone_from(&frame.input);
+            }
             if group_depth == 0 {
-                literal = None;
-                recursive = false;
-                shadow = false;
-                daemon = false;
-                decoder = false;
+                objects = ObjectPipe::default();
             }
             continue;
         }
         let Ok(commands) = shell::split_lenient(stage, false) else {
             continue;
         };
-        let mut process_sink = false;
         for words in commands {
+            let (closed, opened) = fetch_exec::compound_edges(&words);
+            for _ in 0..closed {
+                data = close_group(&mut frames, data);
+            }
+            for _ in 0..opened {
+                frames.push(PipeFrame {
+                    input: data.clone(),
+                    ..PipeFrame::default()
+                });
+            }
             let Some((p, args)) = hardline::peel_wrappers(&words) else {
                 continue;
             };
             let exe = normalize_exe(p);
-            if fetch_exec::is_shell_sink(&exe) || exe == "cmd" {
-                process_sink = stage.contains("<(");
-                if decoder {
-                    review = Some(Finding::Escape);
-                } else if let Some(body) = literal.take() {
-                    bodies.push(body);
+            let sourced = matches!(exe.as_str(), "source" | ".");
+            if fetch_exec::is_shell_sink(&exe) || matches!(exe.as_str(), "cmd" | "env") || sourced {
+                let script = args.iter().position(|a| a.ends_with('<'));
+                if let Some(at) = script.filter(|_| stage.contains("<(")) {
+                    if fetch_exec::executes_stdin(&exe, &args[..at], 0) || (sourced && at == 0) {
+                        process_sink = Some(0);
+                    }
                 }
-            }
-            if exe == "echo" {
-                let mut decode = false;
-                let mut idx = 0;
-                while idx < args.len()
-                    && args[idx].starts_with('-')
-                    && args[idx].len() > 1
-                    && args[idx][1..]
-                        .bytes()
-                        .all(|b| matches!(b, b'n' | b'e' | b'E'))
+                if matches!(exe.as_str(), "pwsh" | "powershell")
+                    || fetch_exec::executes_stdin(&exe, args, 0)
                 {
-                    if args[idx].contains('e') {
-                        decode = true;
-                    } else if args[idx].contains('E') {
-                        decode = false;
+                    if objects.decoder {
+                        review = Some(Finding::Escape);
+                    } else if let Some(body) = data.take() {
+                        run(body);
                     }
-                    idx += 1;
-                }
-                let joined = args[idx..].join(" ");
-                let produced = if decode {
-                    decode_printf_escapes(&joined)
-                } else {
-                    joined
-                };
-                if process_sink {
-                    bodies.push(produced);
-                } else {
-                    literal = Some(produced);
-                }
-            } else if exe == "printf" {
-                let produced = if args.first().is_some_and(|s| s.starts_with('%')) {
-                    decode_printf_escapes(&args[1..].join(" "))
-                } else {
-                    decode_printf_escapes(&args.join(" "))
-                };
-                if process_sink {
-                    bodies.push(produced);
-                } else {
-                    literal = Some(produced);
-                }
-            } else if exe == "cat" {
-                if let Some(hs) = extract_cat_herestring(args) {
-                    if process_sink {
-                        bodies.push(hs);
-                    } else {
-                        literal = Some(hs);
-                    }
+                    data = None;
                 }
             }
-            recursive |= matches!(exe.as_str(), "get-childitem" | "gci" | "ls" | "dir")
+            // `xargs sh -c '{}'` turns its input into shell code.
+            let xargs_shell = words
+                .iter()
+                .position(|w| normalize_exe(w) == "xargs")
+                .is_some_and(|at| {
+                    words[at + 1..]
+                        .iter()
+                        .any(|w| fetch_exec::is_shell_sink(&normalize_exe(w)))
+                });
+            if let Some(body) = data.take_if(|_| xargs_shell) {
+                run(body);
+            }
+            if let Some(produced) = literal_output(&exe, args) {
+                let produced: Rc<str> = produced.into();
+                if process_sink.is_some() {
+                    run(produced);
+                } else {
+                    data = Some(produced);
+                }
+            }
+            objects.recursive |= matches!(exe.as_str(), "get-childitem" | "gci" | "ls" | "dir")
                 && args.iter().any(|a| win::is_ps_recurse_flag(a));
-            shadow |= exe == "get-ciminstance"
+            objects.shadow |= exe == "get-ciminstance"
                 && args
                     .iter()
                     .any(|a| a.eq_ignore_ascii_case("win32_shadowcopy"));
-            daemon |=
+            objects.daemon |=
                 exe == "get-process" && args.iter().any(|a| process_name(&a.to_ascii_lowercase()));
-            decoder |= matches!(exe.as_str(), "base64" | "openssl");
-            if daemon && exe == "stop-process" {
-                return (bodies, Some(Finding::SelfRepo));
+            objects.decoder |= matches!(exe.as_str(), "base64" | "openssl");
+            if objects.daemon && exe == "stop-process" {
+                return Some(Finding::SelfRepo);
             }
-            if ((recursive
+            if ((objects.recursive
                 && matches!(
                     exe.as_str(),
                     "remove-item" | "ri" | "rm" | "del" | "rd" | "rmdir" | "erase"
                 )
                 && args.iter().any(|a| win::is_ps_force_flag(a)))
-                || (shadow && exe == "remove-ciminstance"))
+                || (objects.shadow && exe == "remove-ciminstance"))
                 && !win::whatif_preview_is_real(text)
             {
-                return (
-                    bodies,
-                    Some(Finding::Hardline(
-                        hardline::HardlineKind::WindowsDestructive,
-                    )),
-                );
+                return Some(Finding::Hardline(
+                    hardline::HardlineKind::WindowsDestructive,
+                ));
+            }
+        }
+        if let Some(open) = &mut process_sink {
+            *open += stage.bytes().fold(0, |n, b| match b {
+                b'(' => n + 1,
+                b')' => n - 1,
+                _ => n,
+            });
+            if *open <= 0 {
+                process_sink = None;
             }
         }
     }
-    (bodies, review)
+    review
 }

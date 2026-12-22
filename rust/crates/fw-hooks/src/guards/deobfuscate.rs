@@ -6,6 +6,7 @@
 //! `approval/detection/quoted_newlines.py`, and `approval/detection/patterns.py`.
 #![forbid(unsafe_code)]
 
+use super::subst_state::{QuoteCtx, SubstParenState};
 use super::{ansi_c, heredoc, unicode, Failure};
 use std::ops::Range;
 
@@ -51,100 +52,6 @@ impl ScanBudget {
             .ok_or(Failure::ParserBudgetExceeded)?;
         Ok(())
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct SubstParenState {
-    pub(super) paren_depth: usize,
-    pub(super) case_depth: usize,
-    pub(super) awaiting_in: bool,
-    pub(super) cmd_pos: bool,
-}
-
-impl SubstParenState {
-    pub(super) const fn new() -> Self {
-        Self {
-            paren_depth: 0,
-            case_depth: 0,
-            awaiting_in: false,
-            cmd_pos: true,
-        }
-    }
-
-    /// Observe a bare unquoted ASCII word inside `$(...)` to track `case ... in ... esac` nesting.
-    pub(super) fn observe_word(&mut self, word: &str) {
-        if word == "case" && self.cmd_pos {
-            self.awaiting_in = true;
-            self.cmd_pos = false;
-        } else if word == "in" && self.awaiting_in {
-            self.awaiting_in = false;
-            self.case_depth += 1;
-            self.cmd_pos = false;
-        } else if word == "esac" && self.case_depth > 0 {
-            self.case_depth -= 1;
-            self.cmd_pos = false;
-        } else {
-            self.cmd_pos = matches!(
-                word,
-                "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!"
-            );
-        }
-    }
-
-    pub(super) fn observe_sep(&mut self, b: u8) {
-        self.cmd_pos = true;
-        if matches!(b, b';' | b'|' | b'&') {
-            self.awaiting_in = false;
-        }
-    }
-
-    /// Returns `true` if `)` closes the `$(...)` frame itself, `false` if consumed by inner
-    /// grouping parentheses or a POSIX `case` pattern terminator.
-    pub(super) fn close_paren(&mut self) -> bool {
-        if self.paren_depth > 0 {
-            self.paren_depth -= 1;
-            self.cmd_pos = true;
-            false
-        } else if self.case_depth > 0 {
-            self.cmd_pos = true;
-            false
-        } else {
-            true
-        }
-    }
-}
-
-pub(super) fn bare_keyword_at(command: &str, i: usize) -> Option<&str> {
-    let bytes = command.as_bytes();
-    if i > 0 {
-        let prev = bytes[i - 1];
-        if !(prev.is_ascii_whitespace() || matches!(prev, b';' | b'|' | b'&' | b'(' | b')' | b'{'))
-        {
-            return None;
-        }
-    }
-    if !bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
-        return None;
-    }
-    let mut end = i;
-    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
-        end += 1;
-    }
-    if end < bytes.len()
-        && !(bytes[end].is_ascii_whitespace()
-            || matches!(bytes[end], b';' | b'|' | b'&' | b'(' | b')' | b'}'))
-    {
-        return None;
-    }
-    Some(&command[i..end])
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum QuoteCtx {
-    Unquoted,
-    Double,
-    SubstParen(SubstParenState),
-    SubstBacktick,
 }
 
 #[derive(Clone, Copy)]
@@ -316,7 +223,7 @@ pub(super) fn mask_quoted_newlines(
     if !command.contains('\n') && !command.contains('\r') {
         return Ok(command.to_owned());
     }
-    mask_quoted(command, budget, false, false, &mut Vec::new())
+    mask_quoted(command, budget, Mask::default(), &mut Vec::new())
 }
 
 /// Blank quoted string contents while preserving quotes and `$(...)`/backtick spans inside `"..."`.
@@ -325,7 +232,11 @@ pub(super) fn mask_quoted_prose(
     budget: &mut ScanBudget,
     substitutions: &mut Vec<Range<usize>>,
 ) -> Result<String, Failure> {
-    mask_quoted(command, budget, true, false, substitutions)
+    let mask = Mask {
+        blank_all: true,
+        ..Mask::default()
+    };
+    mask_quoted(command, budget, mask, substitutions)
 }
 
 /// Extract outer `$(...)` (and POSIX `` `...` `` when `ps == false`) substitution bodies inside
@@ -338,8 +249,35 @@ pub(super) fn extract_double_quoted_substitutions(
     if !command.contains('"') || (!command.contains("$(") && (ps || !command.contains('`'))) {
         return Ok(Vec::new());
     }
+    let mask = Mask {
+        ps,
+        ..Mask::default()
+    };
+    substitution_bodies(command, budget, mask)
+}
+
+/// Extract the substitutions a shell runs while expanding an unquoted heredoc body.
+pub(super) fn heredoc_substitutions(
+    body: &str,
+    budget: &mut ScanBudget,
+) -> Result<Vec<String>, Failure> {
+    if !body.contains("$(") && !body.contains('`') {
+        return Ok(Vec::new());
+    }
+    let mask = Mask {
+        heredoc: true,
+        ..Mask::default()
+    };
+    substitution_bodies(body, budget, mask)
+}
+
+fn substitution_bodies(
+    command: &str,
+    budget: &mut ScanBudget,
+    mask: Mask,
+) -> Result<Vec<String>, Failure> {
     let mut spans = Vec::new();
-    let _ = mask_quoted(command, budget, false, ps, &mut spans)?;
+    mask_quoted(command, budget, mask, &mut spans)?;
     Ok(spans
         .into_iter()
         .filter_map(|r| command.get(r).map(str::to_owned))
@@ -347,167 +285,184 @@ pub(super) fn extract_double_quoted_substitutions(
         .collect())
 }
 
+#[derive(Clone, Copy, Default)]
+struct Mask {
+    /// Blank quoted text instead of only its newlines.
+    blank_all: bool,
+    ps: bool,
+    /// Treat the whole input as an unquoted heredoc body.
+    heredoc: bool,
+}
+
 fn mask_quoted(
     command: &str,
     budget: &mut ScanBudget,
-    blank_all: bool,
-    ps: bool,
+    mask: Mask,
     substitutions: &mut Vec<Range<usize>>,
 ) -> Result<String, Failure> {
+    let (out, balanced) = mask_spans(command, budget, mask, true, substitutions)?;
+    if balanced {
+        return Ok(out);
+    }
+    // An unmatched `${` is not an expansion. Read it as text and keep both sets of spans.
+    Ok(mask_spans(command, budget, mask, false, substitutions)?.0)
+}
+
+fn mask_spans(
+    command: &str,
+    budget: &mut ScanBudget,
+    mask: Mask,
+    braces: bool,
+    substitutions: &mut Vec<Range<usize>>,
+) -> Result<(String, bool), Failure> {
+    let Mask { blank_all, ps, .. } = mask;
     // Reinspect only outer substitutions. Nested spans are handled by the bounded queue.
-    let mut start = None;
+    // Holds the body offset and the stack height to return to.
+    let mut open: Option<(usize, usize)> = None;
     let bytes = command.as_bytes();
     let mut out = String::with_capacity(command.len());
     let mut stack = vec![QuoteCtx::Unquoted];
+    if mask.heredoc {
+        stack.push(QuoteCtx::Heredoc);
+    }
+    let mut heredocs = Vec::new();
+    let quoted_char = |ch: char| {
+        if blank_all || matches!(ch, '\r' | '\n') {
+            ' '
+        } else {
+            ch
+        }
+    };
     let mut i = 0;
     while i < bytes.len() {
         budget.spend(1)?;
         let b = bytes[i];
         let ctx = *stack.last().unwrap();
-        match ctx {
-            QuoteCtx::Double => {
-                if !ps && b == b'\\' && i + 1 < bytes.len() {
-                    let next = command[i + 1..].chars().next().unwrap();
-                    let end = i + 1 + next.len_utf8();
-                    if blank_all {
-                        out.push_str("  ");
-                    } else {
-                        out.push_str(&command[i..end]);
-                    }
-                    i = end;
-                    continue;
-                }
-                if ps && b == b'`' && i + 1 < bytes.len() {
-                    let next = command[i + 1..].chars().next().unwrap();
-                    let end = i + 1 + next.len_utf8();
-                    if blank_all {
-                        out.push_str("  ");
-                    } else {
-                        out.push_str(&command[i..end]);
-                    }
-                    i = end;
-                    continue;
-                }
-                if b == b'"' {
-                    stack.pop();
-                    out.push('"');
-                    i += 1;
-                } else if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
-                    start.get_or_insert(i + 2);
-                    stack.push(QuoteCtx::SubstParen(SubstParenState::new()));
-                    out.push_str("$(");
-                    i += 2;
-                } else if !ps && b == b'`' {
-                    start.get_or_insert(i + 1);
-                    stack.push(QuoteCtx::SubstBacktick);
-                    out.push('`');
-                    i += 1;
-                } else {
-                    let ch = command[i..].chars().next().unwrap();
-                    out.push(if blank_all || matches!(ch, '\r' | '\n') {
-                        ' '
-                    } else {
-                        ch
-                    });
-                    i += ch.len_utf8();
-                }
-            }
-            _ => {
-                if b == b'#' && ansi_c::is_shell_comment_start(command, i) {
-                    let len = command[i..].find(['\r', '\n']).unwrap_or(bytes.len() - i);
-                    out.extend(std::iter::repeat_n(' ', len));
-                    i += len;
-                    continue;
-                }
-                if b == b'\'' {
-                    let end = command[i + 1..]
-                        .find('\'')
-                        .map_or(bytes.len(), |rel| i + rel + 2);
-                    out.push('\'');
-                    let body_end =
-                        if end <= bytes.len() && command[i..end].ends_with('\'') && end > i + 1 {
-                            end - 1
-                        } else {
-                            end
-                        };
-                    for ch in command[i + 1..body_end].chars() {
-                        out.push(if blank_all || matches!(ch, '\r' | '\n') {
-                            ' '
-                        } else {
-                            ch
-                        });
-                    }
-                    if body_end < end {
-                        out.push('\'');
-                    }
-                    if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
-                        st.cmd_pos = false;
-                    }
-                    i = end;
-                    continue;
-                }
-                if !ps && b == b'\\' && i + 1 < bytes.len() {
-                    let next = command[i + 1..].chars().next().unwrap();
-                    let end = i + 1 + next.len_utf8();
-                    out.push_str(&command[i..end]);
-                    i = end;
-                    continue;
-                }
-                if b == b'"' {
-                    if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
-                        st.cmd_pos = false;
-                    }
-                    stack.push(QuoteCtx::Double);
-                    out.push('"');
-                    i += 1;
-                    continue;
-                }
-                if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
-                    stack.push(QuoteCtx::SubstParen(SubstParenState::new()));
-                    out.push_str("$(");
-                    i += 2;
-                    continue;
-                }
-                if !ps && b == b'`' && ctx == QuoteCtx::SubstBacktick {
-                    stack.pop();
-                } else if b == b'(' {
-                    if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
-                        st.paren_depth += 1;
-                        st.cmd_pos = true;
-                    }
-                } else if b == b')' {
-                    let pop = if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
-                        st.close_paren()
-                    } else {
-                        false
-                    };
-                    if pop {
-                        stack.pop();
-                    }
-                } else if matches!(b, b';' | b'|' | b'&' | b'\n' | b'\r' | b'{') {
-                    if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
-                        st.observe_sep(b);
-                    }
-                } else if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
-                    if let Some(word) = bare_keyword_at(command, i) {
-                        st.observe_word(word);
-                    }
-                }
-                if stack.len() == 2 && stack.last() == Some(&QuoteCtx::Double) {
-                    if let Some(open) = start.take() {
-                        substitutions.push(open..i);
-                    }
-                }
-                let ch = command[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
+        let quoted = matches!(
+            ctx,
+            QuoteCtx::Double | QuoteCtx::Heredoc | QuoteCtx::Brace { quoted: true }
+        );
+        if matches!(b, b'\\' | b'$' | b'"' | b'\'' | b'`') {
+            if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
+                st.note_word_at(command, i);
             }
         }
+        let escape = if ps { b'`' } else { b'\\' };
+        if b == escape && (quoted || !ps) && i + 1 < bytes.len() {
+            let next = command[i + 1..].chars().next().unwrap();
+            let end = i + 1 + next.len_utf8();
+            if quoted && blank_all {
+                out.push_str("  ");
+            } else {
+                out.push_str(&command[i..end]);
+            }
+            i = end;
+            continue;
+        }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
+            if quoted {
+                open.get_or_insert((i + 2, stack.len()));
+            }
+            stack.push(QuoteCtx::SubstParen(SubstParenState::new()));
+            out.push_str("$(");
+            i += 2;
+            continue;
+        }
+        if braces
+            && b == b'$'
+            && bytes.get(i + 1) == Some(&b'{')
+            && stack.len() > 1
+            && ctx != QuoteCtx::Heredoc
+        {
+            stack.push(QuoteCtx::Brace { quoted });
+            out.push_str(if quoted && blank_all { "  " } else { "${" });
+            i += 2;
+            continue;
+        }
+        if b == b'}' && matches!(ctx, QuoteCtx::Brace { .. }) {
+            stack.pop();
+            out.push(if quoted { quoted_char('}') } else { '}' });
+            i += 1;
+            continue;
+        }
+        if quoted {
+            if b == b'"' && ctx != QuoteCtx::Heredoc {
+                if ctx == QuoteCtx::Double {
+                    stack.pop();
+                } else {
+                    stack.push(QuoteCtx::Double);
+                }
+                out.push('"');
+                i += 1;
+            } else if !ps && b == b'`' {
+                open.get_or_insert((i + 1, stack.len()));
+                stack.push(QuoteCtx::SubstBacktick);
+                out.push('`');
+                i += 1;
+            } else if !ps && b == b'\'' && matches!(ctx, QuoteCtx::Brace { .. }) {
+                let end = ansi_c::quoted_brace_apostrophe(command, i)?;
+                out.extend(command[i..end].chars().map(quoted_char));
+                i = end;
+            } else {
+                let ch = command[i..].chars().next().unwrap();
+                out.push(quoted_char(ch));
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if b == b'#'
+            && !matches!(ctx, QuoteCtx::Brace { .. })
+            && ansi_c::is_shell_comment_start(command, i)
+        {
+            let len = command[i..].find(['\r', '\n']).unwrap_or(bytes.len() - i);
+            out.extend(std::iter::repeat_n(' ', len));
+            i += len;
+            continue;
+        }
+        if b == b'\'' {
+            let body = &command[i + 1..];
+            let len = body.find('\'').unwrap_or(body.len());
+            out.push('\'');
+            out.extend(body[..len].chars().map(quoted_char));
+            i += 1 + len;
+            if i < bytes.len() {
+                out.push('\'');
+                i += 1;
+            }
+            continue;
+        }
+        if !ps {
+            if let Some(end) = heredoc::skip_nested(command, i, &stack, &mut heredocs, budget)? {
+                for ch in command[i..end].chars() {
+                    out.push(if blank_all && ch != '\n' { ' ' } else { ch });
+                }
+                i = end;
+                continue;
+            }
+        }
+        if b == b'"' {
+            stack.push(QuoteCtx::Double);
+        } else if !ps && b == b'`' && ctx == QuoteCtx::SubstBacktick {
+            stack.pop();
+        } else if !ps && b == b'`' && stack.len() > 1 {
+            stack.push(QuoteCtx::SubstBacktick);
+        } else if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
+            if st.observe(command, i) {
+                stack.pop();
+            }
+        }
+        if let Some((start, _)) = open.take_if(|(_, height)| *height == stack.len()) {
+            substitutions.push(start..i);
+        }
+        let ch = command[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    if let Some(open) = start.take() {
-        substitutions.push(open..bytes.len());
+    if let Some((start, _)) = open {
+        substitutions.push(start..bytes.len());
     }
-    Ok(out)
+    let balanced = !stack.iter().any(|c| matches!(c, QuoteCtx::Brace { .. }));
+    Ok((out, balanced))
 }
 
 /// Normalize a command for pattern detection: expand `$'...'`, strip ANSI/invisible/NULs,
@@ -687,12 +642,17 @@ pub(super) fn deobfuscated_variants(command: &str) -> Result<Vec<String>, Failur
     let mut budget = ScanBudget::default();
     check_substitution_depth(command, &mut budget)?;
     let masked = heredoc::mask_inert_heredoc_bodies(command)?;
-    let normalized = normalize_for_detection(&masked, &mut budget)?;
-    let unquoted = unquote_simple_words(&normalized, &mut budget)?;
-    let mut out = Vec::with_capacity(3);
-    for cand in [masked, normalized, unquoted] {
-        if cand != command && !out.contains(&cand) {
-            out.push(cand);
+    let mut out = Vec::with_capacity(5);
+    // A terminal hides an escape sequence but the shell still parses its bytes, so also
+    // read the text with only ESC removed.
+    let literal = masked.contains('\x1b').then(|| masked.replace('\x1b', ""));
+    for source in std::iter::once(masked).chain(literal) {
+        let normalized = normalize_for_detection(&source, &mut budget)?;
+        let unquoted = unquote_simple_words(&normalized, &mut budget)?;
+        for cand in [source, normalized, unquoted] {
+            if cand != command && !out.contains(&cand) {
+                out.push(cand);
+            }
         }
     }
     Ok(out)

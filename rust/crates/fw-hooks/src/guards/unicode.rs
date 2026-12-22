@@ -94,9 +94,8 @@ pub(super) fn has_invisible_or_bidi(raw: &str) -> bool {
             }
             '\u{fe0f}' => {
                 let emoji_ok = prev.is_some_and(is_emoji_presentation_base);
-                let keycap_ok =
-                    prev.is_some_and(|p| p.is_ascii_digit() || matches!(p, '#' | '*'))
-                        && next == Some('\u{20e3}');
+                let keycap_ok = prev.is_some_and(|p| p.is_ascii_digit() || matches!(p, '#' | '*'))
+                    && next == Some('\u{20e3}');
                 if !(emoji_ok || keycap_ok) {
                     return true;
                 }
@@ -110,69 +109,53 @@ pub(super) fn has_invisible_or_bidi(raw: &str) -> bool {
     false
 }
 
-/// Try to match a well-formed ANSI CSI sequence (`ESC [ P* I* F`) starting at `start`.
-/// Rejects quotes, whitespace, and shell separators inside intermediate bytes so an
-/// unterminated or crafted `ESC [` can never swallow subsequent commands.
+/// Try to match a common ANSI CSI sequence (`ESC [ params letter`) starting at `start`.
+/// `;` must join two parameters. Redirections, separators, and intermediate bytes are
+/// rejected so a crafted `ESC [` cannot swallow shell syntax.
 fn try_strip_csi(bytes: &[u8], start: usize) -> Option<usize> {
     if bytes.get(start) != Some(&0x1b) || bytes.get(start + 1) != Some(&b'[') {
         return None;
     }
     let limit = (start + 64).min(bytes.len());
     let mut j = start + 2;
-    while j < limit && (0x30..=0x3f).contains(&bytes[j]) {
-        if bytes[j] == b';'
-            && !bytes
-                .get(j + 1)
-                .is_some_and(|&n| (0x30..=0x3f).contains(&n) || matches!(n, b'm' | b'K' | b'J' | b'H' | b'f'))
-        {
-            return None;
+    if bytes.get(j) == Some(&b'?') {
+        j += 1;
+    }
+    while j < limit {
+        match bytes[j] {
+            b'0'..=b'9' => {}
+            b';' if bytes[j - 1].is_ascii_digit()
+                && bytes.get(j + 1).is_some_and(u8::is_ascii_digit) => {}
+            b if b.is_ascii_alphabetic() => return Some(j + 1),
+            _ => return None,
         }
         j += 1;
     }
-    while j < limit
-        && (0x21..=0x2f).contains(&bytes[j])
-        && !matches!(bytes[j], b'"' | b'\'' | b'&' | b'(' | b')')
-    {
-        j += 1;
-    }
-    if j < limit && (0x40..=0x7e).contains(&bytes[j]) {
-        Some(j + 1)
-    } else {
-        None
-    }
+    None
 }
 
 /// Try to match a bounded, properly terminated ANSI OSC sequence (`ESC ] ... (BEL | ST)`).
-/// Stops before newlines, quotes, or command separators (after an optional `Ps;` prefix) so
-/// unterminated OSC sequences never truncate the remainder of the command.
+/// After an optional `Ps;` prefix, any quote, separator, redirection, expansion, or escape
+/// rejects the match so an OSC sequence never hides shell syntax.
 fn try_strip_osc(bytes: &[u8], start: usize) -> Option<usize> {
     if bytes.get(start) != Some(&0x1b) || bytes.get(start + 1) != Some(&b']') {
         return None;
     }
     let limit = (start + 128).min(bytes.len());
     let mut j = start + 2;
-    // Allow a single numeric OSC parameter followed by `;` (e.g. `0;title`).
-    let digits_start = j;
     while j < limit && bytes[j].is_ascii_digit() {
         j += 1;
     }
-    if j > digits_start && bytes.get(j) == Some(&b';') {
+    if j > start + 2 && bytes.get(j) == Some(&b';') {
         j += 1;
-    } else {
-        j = start + 2;
     }
     while j < limit {
-        let b = bytes[j];
-        if b == 0x07 {
-            return Some(j + 1);
+        match bytes[j] {
+            0x07 => return Some(j + 1),
+            0x1b if bytes.get(j + 1) == Some(&b'\\') => return Some(j + 2),
+            b if b.is_ascii_control() || b"\"';|&<>()$`\\#".contains(&b) => return None,
+            _ => j += 1,
         }
-        if b == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
-            return Some(j + 2);
-        }
-        if matches!(b, b'\n' | b'\r' | b'"' | b'\'' | b';' | b'|' | b'&') {
-            return None;
-        }
-        j += 1;
     }
     None
 }
