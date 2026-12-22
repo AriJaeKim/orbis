@@ -525,9 +525,7 @@ impl ContextPolicy {
                 .unwrap_or(0);
             if default_compact < window {
                 effective.auto_clear_threshold_tokens = Some(default_clear);
-                if effective.auto_compact_enabled {
-                    effective.auto_compact_threshold_tokens = Some(default_compact);
-                }
+                effective.auto_compact_threshold_tokens = Some(default_compact);
             }
         }
         effective

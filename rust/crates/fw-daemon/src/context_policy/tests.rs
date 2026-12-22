@@ -127,4 +127,108 @@ fn legacy_saved_policy_migrates_deterministically_and_loads_cleanly() {
     assert_eq!(loaded.auto_compact_threshold_tokens, Some(190_000));
     assert_eq!(loaded.auto_clear_threshold_pct, Some(60));
     assert_eq!(loaded.validate(), Ok(()));
+
+    // 4. Window-aware migration bounds compact below context_window_k_tokens and drops pairs
+    // that cannot fit 40K headroom on small windows.
+    let tight_v2: super::ContextPolicy = serde_json::from_value(serde_json::json!({
+        "schema_version": 2,
+        "auto_compact_enabled": true,
+        "auto_compact_threshold_pct": 85,
+        "auto_clear_enabled": true,
+        "auto_clear_trigger": "after_task_handoff",
+        "auto_compact_threshold_tokens": 160000,
+        "auto_clear_threshold_tokens": 190000,
+        "auto_clear_threshold_pct": 95,
+        "context_window_k_tokens": 200
+    }))
+    .unwrap();
+    let (migrated_tight, changed_tight) = tight_v2.migrate_legacy();
+    assert!(changed_tight);
+    assert!(migrated_tight.auto_compact_threshold_tokens.unwrap() < 200_000);
+    assert!(
+        migrated_tight.auto_clear_threshold_tokens.unwrap()
+            + super::MIN_CLEAR_COMPACT_HEADROOM_TOKENS
+            <= migrated_tight.auto_compact_threshold_tokens.unwrap()
+    );
+    assert_eq!(migrated_tight.validate_persisted(), Ok(()));
+
+    let tiny_v2: super::ContextPolicy = serde_json::from_value(serde_json::json!({
+        "schema_version": 2,
+        "auto_compact_enabled": true,
+        "auto_compact_threshold_pct": 85,
+        "auto_clear_enabled": true,
+        "auto_clear_trigger": "after_task_handoff",
+        "auto_compact_threshold_tokens": 30000,
+        "auto_clear_threshold_tokens": 35000,
+        "auto_clear_threshold_pct": 95,
+        "context_window_k_tokens": 40
+    }))
+    .unwrap();
+    let (migrated_tiny, changed_tiny) = tiny_v2.migrate_legacy();
+    assert!(changed_tiny);
+    assert_eq!(migrated_tiny.auto_compact_threshold_tokens, None);
+    assert_eq!(migrated_tiny.auto_clear_threshold_tokens, None);
+    assert_eq!(migrated_tiny.validate_persisted(), Ok(()));
+}
+
+#[test]
+fn window_presets_disable_token_compact_on_small_windows_and_token_clear_precedes_pct() {
+    let presets = super::window_presets();
+    let quick = presets
+        .iter()
+        .find(|p| p.task == Some(super::ContextTaskKind::Quick))
+        .unwrap();
+    assert_eq!(quick.auto_compact_threshold_tokens, None);
+    assert_eq!(quick.auto_clear_threshold_tokens, Some(19_200));
+    for ov in &presets {
+        if let (Some(cl), Some(co)) = (
+            ov.auto_clear_threshold_tokens,
+            ov.auto_compact_threshold_tokens,
+        ) {
+            assert!(cl + super::MIN_CLEAR_COMPACT_HEADROOM_TOKENS <= co);
+        }
+    }
+
+    // Explicit auto_clear_threshold_tokens takes precedence over auto_clear_threshold_pct.
+    let p = super::ContextPolicy {
+        auto_clear_enabled: true,
+        auto_compact_enabled: true,
+        auto_clear_trigger: super::AutoClearTrigger::ManualOnly,
+        auto_clear_threshold_tokens: Some(150_000),
+        auto_compact_threshold_tokens: Some(190_000),
+        auto_clear_threshold_pct: Some(60), // 120K on 200K window must NOT fire before 150K
+        ..Default::default()
+    };
+    let mut hyst = super::CompactionHysteresis::armed();
+    assert_eq!(
+        super::evaluate_context_action_for_tokens(&p, 140_000, 200_000, 0, false, &mut hyst),
+        super::ContextAction::None
+    );
+    assert_eq!(
+        super::evaluate_context_action_for_tokens(&p, 150_000, 200_000, 0, false, &mut hyst),
+        super::ContextAction::ClearWithHandoff
+    );
+}
+
+#[test]
+fn set_context_policy_succeeds_despite_unrelated_provider_hooks_issue() {
+    let dir = crate::storage::tests::TempDir::new("unrelated-hooks");
+    let state = dir.path().join("daemon");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        dir.path().join("hooks-config.json"),
+        serde_json::json!({
+            "enabled": true,
+            "modules": { "handoff_snapshot": { "enabled": true } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let store = crate::threads::ThreadStore::open(&state).unwrap();
+    let valid = super::ContextPolicy {
+        auto_clear_threshold_tokens: Some(120_000),
+        auto_compact_threshold_tokens: Some(175_000),
+        ..Default::default()
+    };
+    assert_eq!(store.set_context_policy(valid.clone()).unwrap(), valid);
 }

@@ -360,3 +360,192 @@ fn projection_publication_error_after_rename_keeps_synced_user() {
     assert_eq!(profile.projection_user.as_ref(), Some(&user.id));
     assert_eq!(reopened.get_thread(ID).unwrap().messages, [user]);
 }
+
+#[test]
+fn legacy_saved_thread_overrides_migrate_on_load_without_409() {
+    let root = TempDir::new("legacy-thread-overrides");
+    let store = ThreadStore::open(root.path()).unwrap();
+    let now = Utc::now();
+    store
+        .set_context_policy(ContextPolicy {
+            auto_clear_threshold_tokens: Some(120_000),
+            auto_compact_threshold_tokens: Some(175_000),
+            ..Default::default()
+        })
+        .unwrap();
+
+    for (name, overrides) in [
+        (
+            "pair-tok",
+            json!({ "auto_compact_threshold_tokens": 155_000, "auto_clear_threshold_tokens": 190_000 }),
+        ),
+        (
+            "one-sided-clear-tok",
+            json!({ "auto_clear_threshold_tokens": 190_000 }),
+        ),
+        (
+            "pair-pct",
+            json!({ "auto_compact_threshold_pct": 70, "auto_clear_threshold_pct": 92 }),
+        ),
+        (
+            "one-sided-clear-pct",
+            json!({ "auto_clear_threshold_pct": 95 }),
+        ),
+    ] {
+        let key = ThreadKey::parse(name).unwrap();
+        let profile = store.update_thread_runtime(&key, now, |_| {}).unwrap();
+        let mut raw = json!(profile);
+        raw["overrides"] = overrides;
+        fs::write(store.profile_path(&key), serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        let loaded = store.thread_profile(&key).unwrap();
+        let resolved = effective_policy(&store.context_policy().unwrap(), Some(&loaded));
+        assert_eq!(
+            resolved.effective_policy.validate_persisted(),
+            Ok(()),
+            "case={name} overrides={:?}",
+            loaded.overrides
+        );
+    }
+}
+
+#[test]
+fn backstop_compact_stages_verified_snapshot_reuses_fresh_and_alerts_on_failure() {
+    use crate::threads::{
+        MAIN_CONSOLE_THREAD_ID as ID, NewMessage,
+        bookmark::{BookmarkInput, BookmarkSource},
+    };
+    let root = TempDir::new("backstop-snap");
+    let mut store = ThreadStore::open(root.path()).unwrap();
+    let now = Utc::now();
+    let key = ThreadKey::parse(ID).unwrap();
+    let (_, thread) = store
+        .append_message(
+            ID,
+            NewMessage {
+                id: None,
+                role: "assistant".into(),
+                content: "important progress state".into(),
+                partial: false,
+                finish_reason: None,
+            },
+            now,
+        )
+        .unwrap();
+    let tail = thread.messages.last().unwrap().id.clone();
+    let global = store.context_policy().unwrap();
+
+    // 1. No prior bookmark: backstop Compact stages and SHA-verifies a bookmark snapshot.
+    let prior = store.thread_profile(&key).unwrap();
+    let req = || {
+        Some(CompactSnapshotRequest {
+            require_verified: true,
+            input: Some(BookmarkInput {
+                source: BookmarkSource::AutoCompact,
+                summary: "important progress state".into(),
+                message_id: Some(tail.clone()),
+                active_goals: vec![],
+                pending_tasks: vec![],
+                open_files: vec![],
+                key_decisions: vec![],
+                next_step: None,
+                generation: None,
+            }),
+        })
+    };
+    store
+        .commit_projection_with_alert(
+            ID,
+            prior.revision,
+            &global,
+            Some(&tail),
+            Some(Projection {
+                entries: 1,
+                handoff_id: None,
+                summarized: false,
+            }),
+            None,
+            false,
+            false,
+            None,
+            None,
+            req(),
+            now,
+        )
+        .unwrap();
+    let after1 = store.thread_profile(&key).unwrap();
+    let bm1 = store.load_bookmark(&key).unwrap().unwrap();
+    assert_eq!(bm1.bookmark.source, BookmarkSource::AutoCompact);
+    assert_eq!(after1.runtime.last_bookmark, Some(now));
+    assert_eq!(
+        after1.runtime.last_bookmark_sha.as_deref(),
+        Some(bm1.bookmark.content_sha256.as_str())
+    );
+    assert_eq!(after1.runtime.last_compact_snapshot, Some(now));
+    assert_eq!(
+        after1.runtime.last_compact_snapshot_sha.as_deref(),
+        Some(bm1.bookmark.content_sha256.as_str())
+    );
+    assert_eq!(after1.runtime.last_bookmark_warning, None);
+
+    // 2. Within 10 min with a fresh verified bookmark: reuses existing snapshot without overwriting.
+    let t2 = now + chrono::Duration::minutes(2);
+    store
+        .commit_projection_with_alert(
+            ID,
+            after1.revision,
+            &global,
+            Some(&tail),
+            Some(Projection {
+                entries: 1,
+                handoff_id: None,
+                summarized: false,
+            }),
+            None,
+            false,
+            false,
+            None,
+            None,
+            req(),
+            t2,
+        )
+        .unwrap();
+    let after2 = store.thread_profile(&key).unwrap();
+    assert_eq!(after2.runtime.last_compact_snapshot, Some(now));
+    assert_eq!(
+        after2.runtime.last_compact_snapshot_sha.as_deref(),
+        Some(bm1.bookmark.content_sha256.as_str())
+    );
+
+    // 3. Past 10 min when bookmark write fails: commits Compact with snapshot_failed_backstop_alert.
+    let t3 = now + chrono::Duration::minutes(15);
+    store.fail_bookmark_write = true;
+    store
+        .commit_projection_with_alert(
+            ID,
+            after2.revision,
+            &global,
+            Some(&tail),
+            Some(Projection {
+                entries: 1,
+                handoff_id: None,
+                summarized: false,
+            }),
+            None,
+            false,
+            false,
+            None,
+            None,
+            req(),
+            t3,
+        )
+        .unwrap();
+    let after3 = store.thread_profile(&key).unwrap();
+    assert_eq!(after3.runtime.last_compact, Some(t3));
+    assert_eq!(
+        after3.runtime.last_bookmark_warning.as_deref(),
+        Some("snapshot_failed_backstop_alert")
+    );
+    assert_eq!(after3.runtime.last_compact_snapshot, None);
+    assert_eq!(after3.runtime.last_compact_snapshot_sha, None);
+}

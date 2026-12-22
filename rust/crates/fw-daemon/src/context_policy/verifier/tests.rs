@@ -60,7 +60,7 @@ fn clear_limit_triggers_verified_clear_before_compact_backstop() {
             below.hard_clear_tokens,
             below.rearm_tokens
         ),
-        (120_000, 175_000, 105_000)
+        (175_000, 120_000, 105_000)
     );
 
     // At Claude 120K clear limit -> ClearBookmarkRestore requiring snapshot + SHA verification.
@@ -139,17 +139,49 @@ fn compact_fires_only_at_backstop_with_verified_snapshot_or_alert_on_failure() {
         .iter()
         .any(|r| r == "snapshot_failed_backstop_alert"));
 
-    // 3. At backstop with mid_tool_chain or live_subagent_wait: still Defer.
+    // 3. Between backstop (175K) and hard ceiling (184K on 200K Claude) with mid_tool_chain
+    // or live_subagent_wait: Defer with wait_for_idle, NO blocked_at_ceiling.
+    // At/above hard ceiling (184K): Defer with wait_for_idle AND blocked_at_ceiling.
     for live_guard in ["mid_tool_chain", "live_subagent_wait"] {
         let mut raw = serde_json::json!(warm());
         raw["current_tokens"] = serde_json::json!(175_000);
         raw[live_guard] = serde_json::json!(true);
-        let obs: Observation = serde_json::from_value(raw).unwrap();
+        let obs: Observation = serde_json::from_value(raw.clone()).unwrap();
         let res = decide(&obs, true, 0);
-        assert_eq!(res.decision, Defer, "{live_guard}");
+        assert_eq!(res.decision, Defer, "{live_guard} at backstop");
         assert!(res.reason_codes.iter().any(|r| r == "wait_for_idle"));
-        assert!(res.reason_codes.iter().any(|r| r == "blocked_at_ceiling"));
+        assert!(!res.reason_codes.iter().any(|r| r == "blocked_at_ceiling"));
+
+        raw["current_tokens"] = serde_json::json!(184_000);
+        let at_ceil: Observation = serde_json::from_value(raw).unwrap();
+        let ceil_res = decide(&at_ceil, true, 0);
+        assert_eq!(ceil_res.decision, Defer, "{live_guard} at hard ceiling");
+        assert!(ceil_res.reason_codes.iter().any(|r| r == "wait_for_idle"));
+        assert!(ceil_res.reason_codes.iter().any(|r| r == "blocked_at_ceiling"));
     }
+
+    // 3b. On a 1M Claude window, mid_tool_chain at 175K backstop defers cleanly without 409;
+    // hard ceiling (1M - 16K = 984K) blocks.
+    let mut one_m = warm();
+    one_m.context_window = 1_000_000;
+    one_m.current_tokens = 175_000;
+    one_m.mid_tool_chain = true;
+    let one_m_backstop = decide(&one_m, true, 0);
+    assert_eq!(one_m_backstop.decision, Defer);
+    assert!(!one_m_backstop.reason_codes.iter().any(|r| r == "blocked_at_ceiling"));
+    one_m.current_tokens = 984_000;
+    let one_m_ceiling = decide(&one_m, true, 0);
+    assert_eq!(one_m_ceiling.decision, Defer);
+    assert!(one_m_ceiling.reason_codes.iter().any(|r| r == "blocked_at_ceiling"));
+
+    // 3c. Over-window disarmed thread still holds hysteresis and emits blocked_at_ceiling.
+    let mut over_win = warm();
+    over_win.current_tokens = 200_001;
+    over_win.active_uncommitted_edit = true;
+    let over_res = decide(&over_win, false, 1);
+    assert_eq!(over_res.decision, Defer);
+    assert!(over_res.reason_codes.iter().any(|r| r == "hysteresis_hold"));
+    assert!(over_res.reason_codes.iter().any(|r| r == "blocked_at_ceiling"));
 
     // 4. At backstop with no blockers: ClearBookmarkRestore still beats Compact.
     let mut clean = warm();
@@ -190,7 +222,7 @@ fn new_model_price_profiles_and_claude_1h_ttl_default() {
         let r_def = decide(&x, true, 0);
         assert_eq!(
             (r_def.ideal_trigger_tokens, r_def.hard_clear_tokens),
-            (100_000, 160_000),
+            (160_000, 100_000),
             "{codex_model}"
         );
         assert_eq!(r_def.cost_comparison.cache_impact.read_multiplier, 0.05);
@@ -243,7 +275,7 @@ fn token_overrides_and_opt_outs_are_enforced() {
             below.hard_clear_tokens,
             below.rearm_tokens
         ),
-        (120_000, 175_000, 105_000)
+        (175_000, 120_000, 105_000)
     );
     // At backstop (175K) with clear disabled -> Compact with verified snapshot required.
     x.current_tokens = 175_000;
@@ -271,4 +303,30 @@ fn explicit_rearm_is_monotone_and_handoff_clears_below_threshold() {
     let handoff = decide(&x, false, 0);
     assert_eq!(handoff.decision, ClearBookmarkRestore);
     assert!(handoff.require_bookmark_verified);
+}
+
+#[test]
+fn explicit_invalid_resolved_thresholds_fail_without_silent_clamping() {
+    let x = warm();
+    // Explicit clear = 190K on 200K window (compact = 170K pct): must reject, not clamp.
+    let bad_clear = ContextPolicy {
+        auto_clear_threshold_tokens: Some(190_000),
+        auto_compact_threshold_tokens: None,
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate(&x, &bad_clear, &ThreadRuntime::default()).unwrap_err(),
+        "invalid_threshold_headroom"
+    );
+
+    // Explicit 80% clear / 85% compact on 200K window (160K vs 170K = 10K gap < 40K): reject.
+    let bad_pct = ContextPolicy {
+        auto_clear_threshold_pct: Some(80),
+        auto_compact_threshold_pct: 85,
+        ..Default::default()
+    };
+    assert_eq!(
+        evaluate(&x, &bad_pct, &ThreadRuntime::default()).unwrap_err(),
+        "invalid_threshold_headroom"
+    );
 }

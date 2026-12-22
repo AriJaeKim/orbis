@@ -11,32 +11,30 @@ const HIGH_BLOAT: f64 = 0.60;
 
 struct Model {
     provider: &'static str,
-    target_pct: u64,
     reserve_tokens: u64,
     read_rate: f64,
     price_break_tokens: u64,
 }
 
 fn model(id: &str) -> Option<Model> {
-    let (provider, target_pct, reserve_tokens, read_rate, price_break_tokens) = match id {
-        "claude-opus-5-6" => ("claude", 78, 16000, 0.05, MAX_THRESHOLD_TOKENS),
-        "claude-opus-5-5" => ("claude", 78, 16000, 0.05, MAX_THRESHOLD_TOKENS),
-        "claude-sonnet-5-5" => ("claude", 76, 16000, 0.05, MAX_THRESHOLD_TOKENS),
-        "claude-fable-5-2" => ("claude", 80, 16000, 0.025, MAX_THRESHOLD_TOKENS),
-        "claude-haiku-5-5" => ("claude", 70, 12000, 0.10, 100000),
-        "gpt-6.3-astra" => ("codex", 82, 32000, 0.05, 272000),
-        "gpt-6.2-astra" => ("codex", 80, 32000, 0.05, 272000),
-        "gpt-6.2-sol" => ("codex", 80, 32000, 0.05, 272000),
-        "gpt-6-luna" => ("codex", 76, 32000, 0.05, 272000),
-        "gpt-6.1-terra" => ("codex", 78, 32000, 0.05, 272000),
-        "gemini-4-neon" => ("gemini", 74, 24000, 0.05, MAX_THRESHOLD_TOKENS),
-        "gemini-4-carbon" => ("gemini", 72, 24000, 0.05, MAX_THRESHOLD_TOKENS),
-        "gemini-4-hydrogen" => ("gemini", 70, 24000, 0.05, MAX_THRESHOLD_TOKENS),
+    let (provider, reserve_tokens, read_rate, price_break_tokens) = match id {
+        "claude-opus-5-6" => ("claude", 16000, 0.05, MAX_THRESHOLD_TOKENS),
+        "claude-opus-5-5" => ("claude", 16000, 0.05, MAX_THRESHOLD_TOKENS),
+        "claude-sonnet-5-5" => ("claude", 16000, 0.05, MAX_THRESHOLD_TOKENS),
+        "claude-fable-5-2" => ("claude", 16000, 0.025, MAX_THRESHOLD_TOKENS),
+        "claude-haiku-5-5" => ("claude", 12000, 0.10, 100000),
+        "gpt-6.3-astra" => ("codex", 32000, 0.05, 272000),
+        "gpt-6.2-astra" => ("codex", 32000, 0.05, 272000),
+        "gpt-6.2-sol" => ("codex", 32000, 0.05, 272000),
+        "gpt-6-luna" => ("codex", 32000, 0.05, 272000),
+        "gpt-6.1-terra" => ("codex", 32000, 0.05, 272000),
+        "gemini-4-neon" => ("gemini", 24000, 0.05, MAX_THRESHOLD_TOKENS),
+        "gemini-4-carbon" => ("gemini", 24000, 0.05, MAX_THRESHOLD_TOKENS),
+        "gemini-4-hydrogen" => ("gemini", 24000, 0.05, MAX_THRESHOLD_TOKENS),
         _ => return None,
     };
     Some(Model {
         provider,
-        target_pct,
         reserve_tokens,
         read_rate,
         price_break_tokens,
@@ -169,19 +167,16 @@ pub(crate) fn evaluate_at_idle(
 ) -> Result<ThreadLifecycleEvaluation, &'static str> {
     let m = validate(x)?;
     policy.validate_persisted()?;
-    let (task, _delta) = match x.task_profile.as_str() {
-        "quick" => (ContextTaskKind::Quick, -6),
-        "standard" => (ContextTaskKind::Standard, 0),
-        "deep_research" => (ContextTaskKind::DeepResearch, -4),
-        "long_session" => (ContextTaskKind::LongSession, 3),
+    let task = match x.task_profile.as_str() {
+        "quick" => ContextTaskKind::Quick,
+        "standard" => ContextTaskKind::Standard,
+        "deep_research" => ContextTaskKind::DeepResearch,
+        "long_session" => ContextTaskKind::LongSession,
         _ => return Err("invalid_task_profile"),
     };
-    let _cache = match x.cache_state.as_str() {
-        "cold" => -6,
-        "unknown" => 0,
-        "warm" => 5,
-        _ => return Err("invalid_cache_state"),
-    };
+    if !matches!(x.cache_state.as_str(), "cold" | "unknown" | "warm") {
+        return Err("invalid_cache_state");
+    }
     let effort = x
         .effort
         .as_deref()
@@ -193,31 +188,71 @@ pub(crate) fn evaluate_at_idle(
         .effective_window_tokens(x.context_window)
         .ok_or("invalid_window")?;
     let growth = x.avg_turn_growth_tokens;
-    let _target_pct = m.target_pct;
+    let hard_ceiling = w.saturating_sub(m.reserve_tokens).max(8000);
     let ceiling = (95 * w / 100)
         .min(w.saturating_sub(m.reserve_tokens + growth))
         .max(8000);
-    let compact_backstop = policy
-        .auto_compact_threshold_tokens
-        .unwrap_or_else(|| {
-            (w * u64::from(policy.auto_compact_threshold_pct))
-                .div_ceil(100)
-                .min(ceiling)
-        })
-        .min(w.saturating_sub(1).max(MIN_THRESHOLD_TOKENS));
-    let default_clear = (w
-        * u64::from(
-            policy
-                .auto_clear_threshold_pct
-                .unwrap_or(DEFAULT_AUTO_CLEAR_THRESHOLD_PCT),
-        )
-        / 100)
-        .min(compact_backstop.saturating_sub(MIN_CLEAR_COMPACT_HEADROOM_TOKENS))
-        .max(MIN_THRESHOLD_TOKENS);
-    let clear_limit = policy
-        .auto_clear_threshold_tokens
-        .unwrap_or(default_clear)
-        .min(compact_backstop);
+    let compact_backstop = if let Some(explicit_compact) = policy.auto_compact_threshold_tokens {
+        if explicit_compact >= w {
+            return Err("invalid_threshold_window");
+        }
+        explicit_compact
+    } else {
+        (w * u64::from(policy.auto_compact_threshold_pct))
+            .div_ceil(100)
+            .min(ceiling)
+            .min(w.saturating_sub(1).max(MIN_THRESHOLD_TOKENS))
+    };
+    let clear_disabled = !policy.auto_clear_enabled
+        || !policy.auto_bookmark_enabled
+        || !policy.auto_restore_enabled
+        || matches!(policy.auto_clear_trigger, AutoClearTrigger::ManualOnly);
+    let mut compact_allowed = policy.auto_compact_enabled;
+    let check_headroom = compact_allowed && !clear_disabled;
+    let clear_limit = if let Some(explicit_clear) = policy.auto_clear_threshold_tokens {
+        if explicit_clear >= w {
+            return Err("invalid_threshold_window");
+        }
+        if check_headroom
+            && explicit_clear.saturating_add(MIN_CLEAR_COMPACT_HEADROOM_TOKENS) > compact_backstop
+        {
+            return Err("invalid_threshold_headroom");
+        }
+        explicit_clear
+    } else if let Some(explicit_clear_pct) = policy.auto_clear_threshold_pct {
+        let raw_clear = (w * u64::from(explicit_clear_pct) / 100).max(MIN_THRESHOLD_TOKENS);
+        let is_unmodified_default_pct = explicit_clear_pct == DEFAULT_AUTO_CLEAR_THRESHOLD_PCT
+            && policy.auto_compact_threshold_pct == DEFAULT_AUTO_COMPACT_THRESHOLD_PCT
+            && policy.auto_compact_threshold_tokens.is_none();
+        if check_headroom
+            && raw_clear.saturating_add(MIN_CLEAR_COMPACT_HEADROOM_TOKENS) > compact_backstop
+        {
+            if !is_unmodified_default_pct {
+                return Err("invalid_threshold_headroom");
+            }
+            if compact_backstop >= MIN_THRESHOLD_TOKENS + MIN_CLEAR_COMPACT_HEADROOM_TOKENS {
+                compact_backstop - MIN_CLEAR_COMPACT_HEADROOM_TOKENS
+            } else {
+                compact_allowed = false;
+                raw_clear.min(w.saturating_sub(1).max(MIN_THRESHOLD_TOKENS))
+            }
+        } else {
+            raw_clear
+        }
+    } else if !check_headroom {
+        (w * u64::from(DEFAULT_AUTO_CLEAR_THRESHOLD_PCT) / 100)
+            .min(w.saturating_sub(1).max(MIN_THRESHOLD_TOKENS))
+            .max(MIN_THRESHOLD_TOKENS)
+    } else if compact_backstop >= MIN_THRESHOLD_TOKENS + MIN_CLEAR_COMPACT_HEADROOM_TOKENS {
+        (w * u64::from(DEFAULT_AUTO_CLEAR_THRESHOLD_PCT) / 100)
+            .min(compact_backstop - MIN_CLEAR_COMPACT_HEADROOM_TOKENS)
+            .max(MIN_THRESHOLD_TOKENS)
+    } else {
+        compact_allowed = false;
+        (w * u64::from(DEFAULT_AUTO_CLEAR_THRESHOLD_PCT) / 100)
+            .min(w.saturating_sub(1).max(MIN_THRESHOLD_TOKENS))
+            .max(MIN_THRESHOLD_TOKENS)
+    };
     let rearm = policy
         .compact_rearm_pct
         .map_or(compact_backstop * 80 / 100, |pct| {
@@ -229,6 +264,7 @@ pub(crate) fn evaluate_at_idle(
     let armed = runtime.hysteresis_armed || c <= rearm;
     let clear_hit = c >= clear_limit;
     let backstop_hit = c >= compact_backstop;
+    let at_hard_ceiling = c >= hard_ceiling || c > x.context_window;
     let hit = clear_hit || backstop_hit;
     let mut action = Defer;
     let mut require_bookmark_verified = false;
@@ -266,10 +302,6 @@ pub(crate) fn evaluate_at_idle(
         if idle_due {
             reasons.push("idle_timeout")
         }
-        let clear_disabled = !policy.auto_clear_enabled
-            || !policy.auto_bookmark_enabled
-            || !policy.auto_restore_enabled
-            || matches!(policy.auto_clear_trigger, AutoClearTrigger::ManualOnly);
         let blockers = [
             (x.mid_tool_chain, "mid_tool_chain"),
             (x.live_subagent_wait, "live_subagent_wait"),
@@ -289,7 +321,7 @@ pub(crate) fn evaluate_at_idle(
         );
         if x.mid_tool_chain || x.live_subagent_wait {
             reasons.push("wait_for_idle");
-            if backstop_hit && !clear_disabled {
+            if at_hard_ceiling && !clear_disabled {
                 reasons.push("blocked_at_ceiling");
             }
         } else if !blocked {
@@ -303,19 +335,19 @@ pub(crate) fn evaluate_at_idle(
             } else {
                 "clear_blocked_defer"
             });
-        } else if !policy.auto_compact_enabled {
+        } else if !compact_allowed {
             reasons.push("compact_disabled");
-            if !clear_disabled {
+            if at_hard_ceiling && !clear_disabled {
                 reasons.push("blocked_at_ceiling");
             }
-        } else if !armed && c <= x.context_window {
+        } else if !armed {
             reasons.push("hysteresis_hold");
-            if !clear_disabled {
+            if at_hard_ceiling && !clear_disabled {
                 reasons.push("blocked_at_ceiling");
             }
         } else if x.prefix_tokens + retained(x) >= w {
             reasons.push("compact_too_large");
-            if !clear_disabled {
+            if at_hard_ceiling && !clear_disabled {
                 reasons.push("blocked_at_ceiling");
             }
         } else {
@@ -333,8 +365,8 @@ pub(crate) fn evaluate_at_idle(
     }
     Ok(ThreadLifecycleEvaluation {
         trigger_hit: hit,
-        ideal_trigger_tokens: clear_limit,
-        hard_clear_tokens: compact_backstop,
+        ideal_trigger_tokens: compact_backstop,
+        hard_clear_tokens: clear_limit,
         rearm_tokens: rearm,
         decision: action,
         reason_codes: reasons.into_iter().map(String::from).collect(),

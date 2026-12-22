@@ -38,7 +38,7 @@ Line counts include inline tests.
 | --- | --- | --- | --- |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 25 | `lib.rs (1141)`, `main.rs (15)`, `doctor.rs (2050)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
 | fw-contract | `lib fw_contract` | 19 | `lib.rs (296)`, `thread_api.rs (640)`, `work.rs (635)`, `delegation_contract.rs (545)` |
-| fw-core | `lib fw_core` | 90 | `lib.rs (63)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (1933)` |
+| fw-core | `lib fw_core` | 91 | `lib.rs (63)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (1933)` |
 | fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 885 | `lib.rs (175)`, `main.rs (450)`, `web_host_routes.rs (10401)`, `http.rs (9953)`, `rag_sqlite.rs (2932)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 37 | `lib.rs (30)`, `main.rs (130)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2147)`, `core_compat/storage.rs (1599)` |
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 67 | `lib.rs (47)`, `main.rs (297)`, `tools/team_gate.rs (1798)`, `tools/delegate_tools.rs (1577)`, `tools/usage_history.rs (1434)` |

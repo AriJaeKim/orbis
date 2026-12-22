@@ -88,7 +88,10 @@ fn context_policy_native_web_compacts_once_across_restart_then_clears() {
     assert_eq!(second.last_compact, first.last_compact);
     assert_eq!(second.prior_compactions, 1);
     set_clear(true);
-    // A previously valid optional mirror may be offline when the prompt arrives.
+    // A previously valid optional mirror (written by backstop compaction's verified snapshot)
+    // may be offline when the clear prompt arrives.
+    assert!(mirror.is_file());
+    fs::remove_file(&mirror).unwrap();
     fs::create_dir(&mirror).unwrap();
     append("expanded ".repeat(3500));
     append("ready for the next stage".into());

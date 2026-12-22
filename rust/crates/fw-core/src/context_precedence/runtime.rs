@@ -3,11 +3,13 @@ use super::{
     PrecedenceFinding, PrecedenceState, SNAPSHOT_AND_RECEIPT_WINDOW_SECS, check_threshold_pair,
     providers::{parse_positive_u64, read_json_object},
 };
+use crate::storage;
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 
 const MAX_SCAN_FILES: usize = 256;
 const DEFAULT_ORBIS_CLEAR_FALLBACK: u64 = 120_000;
@@ -103,17 +105,50 @@ pub(super) fn evaluate_orbis_policy_value(policy: &Value, findings: &mut Vec<Pre
     }
 }
 
-fn collect_delegated_child_ids(sessions_dir: &Path) -> BTreeSet<String> {
+fn read_verified_json_files(dir: &Path) -> Result<Option<Vec<PathBuf>>, &'static str> {
+    match storage::open_verified_dir(dir) {
+        Ok(_verified) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("dir_unreadable"),
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("dir_unreadable"),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return Err("dir_unreadable");
+        };
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files.truncate(MAX_SCAN_FILES);
+    Ok(Some(files))
+}
+
+fn collect_delegated_child_ids(
+    sessions_dir: &Path,
+    findings: &mut Vec<PrecedenceFinding>,
+) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
     let delegates_dir = sessions_dir.join("delegates");
-    let Ok(entries) = fs::read_dir(&delegates_dir) else {
-        return ids;
-    };
-    for entry in entries.flatten().take(MAX_SCAN_FILES) {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
+    let files = match read_verified_json_files(&delegates_dir) {
+        Ok(Some(files)) => files,
+        Ok(None) => return ids,
+        Err(_) => {
+            findings.push(
+                PrecedenceFinding::new("orbis", PrecedenceState::Unknown, "delegates_dir_unreadable")
+                    .with_detail("sessions/delegates directory is unreadable or redirected"),
+            );
+            return ids;
         }
+    };
+    for path in files {
         let Ok(Some(doc)) = read_json_object(&path) else {
             continue;
         };
@@ -192,6 +227,11 @@ fn check_profile(
     };
 
     let last_compact = parse_rfc3339(rt.get("last_compact"));
+    let last_compact_snapshot = parse_rfc3339(rt.get("last_compact_snapshot"));
+    let has_compact_snapshot_sha = rt
+        .get("last_compact_snapshot_sha")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
     let last_bookmark = parse_rfc3339(rt.get("last_bookmark"));
     let has_bookmark_sha = rt
         .get("last_bookmark_sha")
@@ -212,12 +252,14 @@ fn check_profile(
             .with_detail("backstop compaction ran after snapshot failure"),
         );
     } else if let Some(compact_at) = last_compact {
-        let verified_prior = has_bookmark_sha
-            && last_bookmark.is_some_and(|bm| {
-                bm <= compact_at
-                    && compact_at.signed_duration_since(bm).num_seconds()
-                        <= SNAPSHOT_AND_RECEIPT_WINDOW_SECS
-            });
+        let within_window = |ts: DateTime<Utc>| {
+            ts <= compact_at
+                && compact_at.signed_duration_since(ts).num_seconds()
+                    <= SNAPSHOT_AND_RECEIPT_WINDOW_SECS
+        };
+        let verified_prior = (has_compact_snapshot_sha
+            && last_compact_snapshot.is_some_and(within_window))
+            || (has_bookmark_sha && last_bookmark.is_some_and(within_window));
         if !verified_prior {
             findings.push(
                 PrecedenceFinding::new(
@@ -343,17 +385,24 @@ pub(super) fn check_orbis(
         }
     }
 
+    let delegate_ids = collect_delegated_child_ids(&sessions_dir, findings);
     let profiles_dir = sessions_dir.join("profiles");
-    let Ok(entries) = fs::read_dir(&profiles_dir) else {
-        return;
-    };
-    let delegate_ids = collect_delegated_child_ids(&sessions_dir);
-    let mut scanned = false;
-    for entry in entries.flatten().take(MAX_SCAN_FILES) {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
+    let profile_files = match read_verified_json_files(&profiles_dir) {
+        Ok(Some(files)) => files,
+        Ok(None) => return,
+        Err(_) => {
+            if !checked.iter().any(|p| p == "orbis") {
+                checked.push("orbis".to_owned());
+            }
+            findings.push(
+                PrecedenceFinding::new("orbis", PrecedenceState::Unknown, "profiles_dir_unreadable")
+                    .with_detail("sessions/profiles directory is unreadable or redirected"),
+            );
+            return;
         }
+    };
+    let mut scanned = false;
+    for path in profile_files {
         scanned = true;
         match read_json_object(&path) {
             Ok(Some(profile)) => {

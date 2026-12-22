@@ -198,6 +198,10 @@ pub struct ThreadRuntime<T = String> {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub generation: u64,
     pub last_compact: Option<T>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_compact_snapshot: Option<T>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_compact_snapshot_sha: Option<String>,
     pub last_bookmark: Option<T>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_bookmark_sha: Option<String>,
@@ -217,7 +221,15 @@ pub struct ThreadRuntime<T = String> {
 #[test]
 fn default_runtime_omits_bookmark_extensions_for_legacy_readers() {
     let value = serde_json::to_value(ThreadRuntime::<String>::default()).unwrap();
-    for key in ["prior_compactions", "generation", "last_bookmark_sha", "last_restore_sha", "last_bookmark_warning"] {
+    for key in [
+        "prior_compactions",
+        "generation",
+        "last_compact_snapshot",
+        "last_compact_snapshot_sha",
+        "last_bookmark_sha",
+        "last_restore_sha",
+        "last_bookmark_warning",
+    ] {
         assert!(value.get(key).is_none());
     }
     assert_eq!(serde_json::from_value::<ThreadRuntime>(value).unwrap(), ThreadRuntime::default());
@@ -234,6 +246,8 @@ impl<T> Default for ThreadRuntime<T> {
             prior_compactions: 0,
             generation: 0,
             last_compact: None,
+            last_compact_snapshot: None,
+            last_compact_snapshot_sha: None,
             last_bookmark: None,
             last_bookmark_sha: None,
             last_bookmark_warning: None,

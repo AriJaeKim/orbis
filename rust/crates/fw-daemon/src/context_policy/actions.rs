@@ -180,12 +180,13 @@ pub fn evaluate_context_action_for_tokens(
         }
     }
     if policy.auto_clear_enabled {
-        let token_clear = policy
-            .auto_clear_threshold_tokens
-            .is_some_and(|limit| used_tokens >= limit);
-        let pct_clear = policy
-            .auto_clear_threshold_pct
-            .is_some_and(|limit| usage_pct.is_some_and(|u| u >= limit));
+        let threshold_clear = if let Some(limit) = policy.auto_clear_threshold_tokens {
+            used_tokens >= limit
+        } else {
+            policy
+                .auto_clear_threshold_pct
+                .is_some_and(|limit| usage_pct.is_some_and(|u| u >= limit))
+        };
         let trigger_clear = match policy.auto_clear_trigger {
             AutoClearTrigger::AfterTaskHandoff => task_handoff_complete,
             AutoClearTrigger::At95PctFull => {
@@ -194,7 +195,7 @@ pub fn evaluate_context_action_for_tokens(
             AutoClearTrigger::AfterIdleMinutes(minutes) => idle_minutes >= minutes,
             AutoClearTrigger::ManualOnly => false,
         };
-        if token_clear || pct_clear || trigger_clear {
+        if threshold_clear || trigger_clear {
             hysteresis.armed = true;
             return ContextAction::ClearWithHandoff;
         }
@@ -264,26 +265,22 @@ pub(crate) fn window_presets() -> Vec<ContextThresholdOverride> {
                 )
                 .expect("default capacity supports all task presets"),
             ) * TOKENS_PER_K;
-            let clear = (window * u64::from(DEFAULT_AUTO_CLEAR_THRESHOLD_PCT)
+            let compact_target = window * u64::from(DEFAULT_AUTO_COMPACT_THRESHOLD_PCT)
+                / RECOMMENDED_WINDOW_PCT_DENOMINATOR;
+            let clear_target = (window * u64::from(DEFAULT_AUTO_CLEAR_THRESHOLD_PCT)
                 / RECOMMENDED_WINDOW_PCT_DENOMINATOR)
-                .min(window.saturating_sub(MIN_CLEAR_COMPACT_HEADROOM_TOKENS + 2_000))
                 .max(MIN_THRESHOLD_TOKENS);
-            let compact = clear
-                .saturating_add(MIN_CLEAR_COMPACT_HEADROOM_TOKENS)
-                .max(
-                    window * u64::from(DEFAULT_AUTO_COMPACT_THRESHOLD_PCT)
-                        / RECOMMENDED_WINDOW_PCT_DENOMINATOR,
-                );
-            let (auto_clear, auto_compact) = if compact < window {
-                (clear, Some(compact))
-            } else {
-                (
-                    (window * u64::from(DEFAULT_AUTO_CLEAR_THRESHOLD_PCT)
-                        / RECOMMENDED_WINDOW_PCT_DENOMINATOR)
-                        .max(MIN_THRESHOLD_TOKENS),
-                    None,
-                )
-            };
+            let (auto_clear, auto_compact) =
+                if compact_target >= MIN_THRESHOLD_TOKENS + MIN_CLEAR_COMPACT_HEADROOM_TOKENS
+                    && compact_target < window
+                {
+                    let clear = clear_target
+                        .min(compact_target - MIN_CLEAR_COMPACT_HEADROOM_TOKENS)
+                        .max(MIN_THRESHOLD_TOKENS);
+                    (clear, Some(compact_target))
+                } else {
+                    (clear_target, None)
+                };
             ContextThresholdOverride {
                 task: Some(task),
                 model: None,

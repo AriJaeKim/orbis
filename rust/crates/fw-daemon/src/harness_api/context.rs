@@ -268,8 +268,8 @@ fn assemble_for_provider(
                 let mut plan = thread
                     .plan_clear(&last.content, now)
                     .map_err(|_| error(409, "handoff_unavailable"))?;
-                if decision.hard > 0
-                    && prefix_tokens + estimate_text_tokens(&plan.summary) >= decision.hard
+                if decision.clear_limit > 0
+                    && prefix_tokens + estimate_text_tokens(&plan.summary) >= decision.clear_limit
                 {
                     return Err(error(409, "restore_too_large"));
                 }
@@ -317,7 +317,7 @@ fn assemble_for_provider(
                 .collect();
             let result = match replay {
                 Some(p) => replay_projection(&turns, p.summarized),
-                None => compact_deterministically(&turns, used, decision.trigger),
+                None => compact_deterministically(&turns, used, decision.compact_trigger),
             };
             eligible.truncate(history_len);
             // Stage one may be sufficient, or the fallback may not fit the budget.
@@ -454,6 +454,25 @@ fn assemble_for_provider(
         && !crate::wake_inbox::mailbox::verified_binding(&input.target, &input.model) {
         return Err(error(409, "ml_provider_excluded"));
     }
+    let compact_snapshot = (compact.is_some() && decision.require_bookmark_verified).then(|| {
+        let input = latest
+            .filter(|m| !m.partial && !m.content.trim().is_empty())
+            .map(|m| crate::threads::bookmark::BookmarkInput {
+                source: crate::threads::bookmark::BookmarkSource::AutoCompact,
+                summary: m.content.clone(),
+                message_id: Some(m.id.clone()),
+                active_goals: Vec::new(),
+                pending_tasks: Vec::new(),
+                open_files: Vec::new(),
+                key_decisions: Vec::new(),
+                next_step: None,
+                generation: None,
+            });
+        Box::new(crate::threads::profile::CompactSnapshotRequest {
+            require_verified: true,
+            input,
+        })
+    });
     let projection = (restore_receipt.is_some()
         || compact.is_some()
         || decision.backstop_snapshot_alert
@@ -470,6 +489,7 @@ fn assemble_for_provider(
             snapshot_alert: decision
                 .backstop_snapshot_alert
                 .then(|| "snapshot_failed_backstop_alert".to_owned()),
+            compact_snapshot,
             at: now,
         });
     Ok(Assembly {

@@ -155,7 +155,9 @@ pub fn bookmark_restore_state(
 ) -> BookmarkRestoreState {
     let runtime = &profile.runtime;
     let needs_restore = latest.is_some_and(|verified| {
-        runtime.last_restore_sha.as_deref() != Some(verified.bookmark.content_sha256.as_str())
+        verified.bookmark.source != BookmarkSource::AutoCompact
+            && runtime.last_restore_sha.as_deref()
+                != Some(verified.bookmark.content_sha256.as_str())
     });
     BookmarkRestoreState {
         generation: runtime.generation,
@@ -195,6 +197,8 @@ impl ThreadStore {
         runtime.prior_compactions = 0;
         runtime.hysteresis_armed = true;
         runtime.last_compact = None;
+        runtime.last_compact_snapshot = None;
+        runtime.last_compact_snapshot_sha = None;
         runtime.last_bookmark = None;
         runtime.last_bookmark_sha = None;
         runtime.last_bookmark_warning = None;
@@ -338,6 +342,10 @@ impl ThreadStore {
             markdown_sha256,
         };
         let mut tx = BookmarkTransaction::new(verified, previous.is_some(), warning)?;
+        #[cfg(test)]
+        if self.fail_bookmark_write {
+            return Err(io::Error::other("injected bookmark write failure").into());
+        }
         if let Err(err) = tx.publish(&json_bytes, &mut writer, custom, optional_mirror) {
             tx.rollback()?;
             return Err(err);

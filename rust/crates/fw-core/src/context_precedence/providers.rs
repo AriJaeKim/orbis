@@ -1,7 +1,6 @@
 use super::{
     ContextPrecedencePaths, ContextPrecedenceReport, DEFAULT_ANTIGRAVITY_WINDOW_TOKENS,
-    DEFAULT_CLAUDE_WINDOW_TOKENS, DEFAULT_CODEX_WINDOW_TOKENS, PrecedenceFinding, PrecedenceState,
-    check_threshold_pair, runtime,
+    PrecedenceFinding, PrecedenceState, check_threshold_pair, claude_codex, runtime,
 };
 use crate::json::{Limits, parse_strict};
 use crate::storage;
@@ -22,6 +21,43 @@ pub(super) enum FileLoad {
     Missing,
     Bytes(Vec<u8>),
     Unreadable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ParsedLimit {
+    Absent,
+    Value(u64),
+    Unreadable,
+}
+
+impl ParsedLimit {
+    pub(super) fn value(self) -> Option<u64> {
+        match self {
+            Self::Value(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_unreadable(self) -> bool {
+        matches!(self, Self::Unreadable)
+    }
+}
+
+/// Distinguish truly missing files from dangling symlinks, symlinked parent directories,
+/// or permission-denied entries so `discover` never silently skips unreadable configs.
+pub(super) fn path_present_or_unreadable(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    match storage::open_verified_dir(parent) {
+        Ok(_) => match std::fs::symlink_metadata(path) {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
 }
 
 pub(super) fn read_safe_file(path: &Path) -> FileLoad {
@@ -67,7 +103,25 @@ pub(super) fn parse_positive_u64(val: &Value) -> Option<u64> {
     }
 }
 
-fn value_contains_handoff_snapshot_hook(val: &Value) -> bool {
+pub(super) fn parse_non_negative_u64(val: &Value) -> Option<u64> {
+    match val {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+pub(super) fn parse_optional_positive_u64(val: Option<&Value>) -> ParsedLimit {
+    match val {
+        None | Some(Value::Null) => ParsedLimit::Absent,
+        Some(v) => match parse_positive_u64(v) {
+            Some(n) => ParsedLimit::Value(n),
+            None => ParsedLimit::Unreadable,
+        },
+    }
+}
+
+pub(super) fn value_contains_handoff_snapshot_hook(val: &Value) -> bool {
     let mut found = false;
     fn walk_entry(entry: &Value, found: &mut bool) {
         if *found {
@@ -138,9 +192,9 @@ fn antigravity_hook_files(paths: &ContextPrecedencePaths) -> Vec<PathBuf> {
             .flatten()
             .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
             .map(|e| e.path())
-            .take(MAX_T3_PROVIDER_HOMES)
             .collect();
         homes.sort();
+        homes.truncate(MAX_T3_PROVIDER_HOMES);
         for dir in homes {
             for rel in T3_HOOK_FILES {
                 files.push(dir.join(rel));
@@ -212,7 +266,18 @@ fn check_antigravity(
     if clear_cfg.get("enabled").and_then(Value::as_bool) == Some(false) {
         return;
     }
-    let clear_limit = clear_cfg.get("token_limit").and_then(parse_positive_u64);
+    let parsed_clear = parse_optional_positive_u64(clear_cfg.get("token_limit"));
+    if parsed_clear.is_unreadable() {
+        findings.push(
+            PrecedenceFinding::new(
+                "antigravity",
+                PrecedenceState::Unknown,
+                "antigravity_clear_limit_unreadable",
+            )
+            .with_detail("auto_clear.token_limit is present but unreadable"),
+        );
+    }
+    let clear_limit = parsed_clear.value();
     let compact_mode = clear_cfg
         .get("compact_mode")
         .and_then(Value::as_str)
@@ -243,7 +308,7 @@ fn check_antigravity(
             .flatten()
             .and_then(|obj| {
                 let root = Value::Object(obj);
-                resolve_dot_field(&root, field).and_then(parse_positive_u64)
+                resolve_dot_field(&root, field).and_then(parse_non_negative_u64)
             })
             .is_some();
         if !readable {
@@ -257,6 +322,42 @@ fn check_antigravity(
             );
         }
     }
+
+    let check_thread_limits = |effective_compact: u64, findings: &mut Vec<PrecedenceFinding>| {
+        if let Some(overrides) = clear_cfg
+            .get("thread_token_limits")
+            .and_then(Value::as_object)
+        {
+            let mut keys: Vec<&String> = overrides.keys().collect();
+            keys.sort();
+            for key in keys {
+                let val = &overrides[key];
+                match parse_optional_positive_u64(Some(val)) {
+                    ParsedLimit::Value(t_clear) => {
+                        if let Some(finding) = check_threshold_pair(
+                            "antigravity",
+                            Some(t_clear),
+                            Some(effective_compact),
+                            Some(window),
+                        ) {
+                            findings.push(finding);
+                        }
+                    }
+                    ParsedLimit::Unreadable => {
+                        findings.push(
+                            PrecedenceFinding::new(
+                                "antigravity",
+                                PrecedenceState::Unknown,
+                                "antigravity_clear_limit_unreadable",
+                            )
+                            .with_detail("thread_token_limits contains an unreadable threshold"),
+                        );
+                    }
+                    ParsedLimit::Absent => {}
+                }
+            }
+        }
+    };
 
     if compact_mode == "t3_compact" {
         if !has_schedule {
@@ -281,7 +382,7 @@ fn check_antigravity(
             );
             return;
         };
-        if clear_limit.is_none() {
+        if clear_limit.is_none() && !parsed_clear.is_unreadable() {
             findings.push(
                 PrecedenceFinding::new(
                     "antigravity",
@@ -295,26 +396,11 @@ fn check_antigravity(
         {
             findings.push(finding);
         }
-        if let Some(overrides) = clear_cfg
-            .get("thread_token_limits")
-            .and_then(Value::as_object)
-        {
-            for val in overrides.values() {
-                if let Some(t_clear) = parse_positive_u64(val)
-                    && let Some(finding) = check_threshold_pair(
-                        "antigravity",
-                        Some(t_clear),
-                        Some(compact),
-                        Some(window),
-                    )
-                {
-                    findings.push(finding);
-                }
-            }
-        }
+        check_thread_limits(compact, findings);
     } else {
         if clear_cfg.get("trigger").and_then(Value::as_str) == Some("token_only")
             && clear_limit.is_none()
+            && !parsed_clear.is_unreadable()
         {
             findings.push(
                 PrecedenceFinding::new(
@@ -338,6 +424,7 @@ fn check_antigravity(
                 ) {
                     findings.push(finding);
                 }
+                check_thread_limits(native_compact, findings);
             }
             None => {
                 findings.push(
@@ -364,17 +451,23 @@ fn resolve_dot_field<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
-fn lookup_u64_in_sections(doc: &Map<String, Value>, keys: &[&str]) -> Option<u64> {
+pub(super) fn lookup_limit_in_sections(doc: &Map<String, Value>, keys: &[&str]) -> ParsedLimit {
     for key in keys {
-        if let Some(v) = doc.get(*key).and_then(parse_positive_u64) {
-            return Some(v);
+        if let Some(raw) = doc.get(*key) {
+            let parsed = parse_optional_positive_u64(Some(raw));
+            if parsed != ParsedLimit::Absent {
+                return parsed;
+            }
         }
     }
     for section in ["claude", "context", "auto_clear"] {
         if let Some(obj) = doc.get(section).and_then(Value::as_object) {
             for key in keys {
-                if let Some(v) = obj.get(*key).and_then(parse_positive_u64) {
-                    return Some(v);
+                if let Some(raw) = obj.get(*key) {
+                    let parsed = parse_optional_positive_u64(Some(raw));
+                    if parsed != ParsedLimit::Absent {
+                        return parsed;
+                    }
                 }
             }
         }
@@ -386,15 +479,22 @@ fn lookup_u64_in_sections(doc: &Map<String, Value>, keys: &[&str]) -> Option<u64
         .and_then(Value::as_object)
     {
         for key in keys {
-            if let Some(v) = ac.get(*key).and_then(parse_positive_u64) {
-                return Some(v);
+            if let Some(raw) = ac.get(*key) {
+                let parsed = parse_optional_positive_u64(Some(raw));
+                if parsed != ParsedLimit::Absent {
+                    return parsed;
+                }
             }
         }
     }
-    None
+    ParsedLimit::Absent
 }
 
-fn workflow_handoff_enabled(doc: &Map<String, Value>) -> bool {
+pub(super) fn lookup_u64_in_sections(doc: &Map<String, Value>, keys: &[&str]) -> Option<u64> {
+    lookup_limit_in_sections(doc, keys).value()
+}
+
+pub(super) fn workflow_handoff_enabled(doc: &Map<String, Value>) -> bool {
     if doc.get("handoff_snapshot").and_then(Value::as_bool) == Some(true) {
         return true;
     }
@@ -416,369 +516,6 @@ fn workflow_handoff_enabled(doc: &Map<String, Value>) -> bool {
         == Some(true)
 }
 
-fn check_claude(
-    paths: &ContextPrecedencePaths,
-    findings: &mut Vec<PrecedenceFinding>,
-    checked: &mut Vec<String>,
-) {
-    let settings_path = paths
-        .claude_config_dir
-        .as_deref()
-        .map(|d| d.join("settings.json"));
-    let settings = match settings_path.as_deref() {
-        Some(p) => match read_json_object(p) {
-            Ok(opt) => opt,
-            Err(_) => {
-                checked.push("claude".to_owned());
-                findings.push(PrecedenceFinding::new(
-                    "claude",
-                    PrecedenceState::Unknown,
-                    "claude_settings_unreadable",
-                ));
-                return;
-            }
-        },
-        None => None,
-    };
-    let workflow = match paths.claude_workflow_path.as_deref() {
-        Some(p) => match read_json_object(p) {
-            Ok(opt) => opt,
-            Err(_) => {
-                checked.push("claude".to_owned());
-                findings.push(PrecedenceFinding::new(
-                    "claude",
-                    PrecedenceState::Unknown,
-                    "claude_workflow_unreadable",
-                ));
-                return;
-            }
-        },
-        None => None,
-    };
-
-    let mut window = workflow
-        .as_ref()
-        .and_then(|w| {
-            lookup_u64_in_sections(
-                w,
-                &["model_window_tokens", "context_window_tokens", "window_tokens"],
-            )
-        })
-        .unwrap_or(DEFAULT_CLAUDE_WINDOW_TOKENS);
-
-    let mut settings_compact: Option<u64> = None;
-    let mut settings_unreadable = false;
-    let mut has_claude_context_cfg = workflow.is_some();
-
-    if let Some(ref s) = settings
-        && let Some(env) = s.get("env").and_then(Value::as_object)
-    {
-        if let Some(raw_win) = env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") {
-            has_claude_context_cfg = true;
-            match parse_positive_u64(raw_win) {
-                Some(n) => settings_compact = Some(n),
-                None => settings_unreadable = true,
-            }
-        } else if let Some(raw_pct) = env.get("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE") {
-            has_claude_context_cfg = true;
-            match parse_positive_u64(raw_pct).filter(|&p| p <= 100) {
-                Some(pct) => settings_compact = Some(window * pct / 100),
-                None => settings_unreadable = true,
-            }
-        }
-        if let Some(model_str) = env
-            .get("ANTHROPIC_MODEL")
-            .and_then(Value::as_str)
-            .filter(|m| m.contains("[1m]"))
-        {
-            let _ = model_str;
-            window = 1_000_000;
-        }
-    }
-
-    if !has_claude_context_cfg {
-        return;
-    }
-    checked.push("claude".to_owned());
-
-    if settings_unreadable {
-        findings.push(
-            PrecedenceFinding::new(
-                "claude",
-                PrecedenceState::Unknown,
-                "claude_native_limit_unreadable",
-            )
-            .with_detail("CLAUDE_CODE_AUTO_COMPACT_WINDOW is present but unreadable"),
-        );
-        return;
-    }
-
-    let workflow_clear = workflow.as_ref().and_then(|w| {
-        lookup_u64_in_sections(
-            w,
-            &[
-                "clear_threshold_tokens",
-                "auto_clear_threshold_tokens",
-                "clear_tokens",
-                "token_limit",
-                "clear_limit",
-            ],
-        )
-    });
-    let workflow_compact = workflow.as_ref().and_then(|w| {
-        lookup_u64_in_sections(
-            w,
-            &[
-                "compact_threshold_tokens",
-                "auto_compact_threshold_tokens",
-                "compact_tokens",
-                "compact_token_limit",
-                "auto_compact_window",
-            ],
-        )
-    });
-    if let Some(ref w) = workflow {
-        for key in ["current_tokens", "token_count"] {
-            if let Some(val) = w.get(key)
-                && parse_positive_u64(val).is_none()
-                && val.as_u64() != Some(0)
-            {
-                findings.push(PrecedenceFinding::new(
-                    "claude",
-                    PrecedenceState::Unknown,
-                    "token_count_unreadable",
-                ));
-            }
-        }
-        if workflow_handoff_enabled(w) {
-            let registered = settings
-                .as_ref()
-                .is_some_and(|s| value_contains_handoff_snapshot_hook(&Value::Object(s.clone())));
-            if !registered {
-                findings.push(
-                    PrecedenceFinding::new(
-                        "claude",
-                        PrecedenceState::Blocked,
-                        "handoff_snapshot_not_registered",
-                    )
-                    .with_detail("handoff_snapshot enabled in workflow.json but not registered in Claude settings.json hooks"),
-                );
-            }
-        }
-    }
-
-    let compact = settings_compact.or(workflow_compact);
-    match (workflow_clear, compact) {
-        (Some(clear), Some(compact)) => {
-            if let Some(finding) =
-                check_threshold_pair("claude", Some(clear), Some(compact), Some(window))
-            {
-                findings.push(finding);
-            }
-        }
-        (None, Some(compact)) => {
-            if let Some(finding) = check_threshold_pair("claude", None, Some(compact), Some(window))
-            {
-                findings.push(finding);
-            }
-        }
-        (Some(clear), None) => {
-            findings.push(
-                PrecedenceFinding::new(
-                    "claude",
-                    PrecedenceState::Unknown,
-                    "claude_native_limit_unknown",
-                )
-                .with_thresholds(Some(clear), None, Some(window))
-                .with_detail("Claude clear limit is set but CLAUDE_CODE_AUTO_COMPACT_WINDOW is absent"),
-            );
-        }
-        (None, None) => {}
-    }
-}
-
-fn check_codex(
-    paths: &ContextPrecedencePaths,
-    findings: &mut Vec<PrecedenceFinding>,
-    checked: &mut Vec<String>,
-) {
-    let Some(codex_dir) = paths.codex_home.as_deref() else {
-        return;
-    };
-    let toml_path = codex_dir.join("config.toml");
-    let hooks_path = codex_dir.join("hooks.json");
-
-    let toml_doc = match read_safe_file(&toml_path) {
-        FileLoad::Missing => None,
-        FileLoad::Unreadable => {
-            checked.push("codex".to_owned());
-            findings.push(PrecedenceFinding::new(
-                "codex",
-                PrecedenceState::Unknown,
-                "codex_config_unreadable",
-            ));
-            return;
-        }
-        FileLoad::Bytes(bytes) => {
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                checked.push("codex".to_owned());
-                findings.push(PrecedenceFinding::new(
-                    "codex",
-                    PrecedenceState::Unknown,
-                    "codex_config_unreadable",
-                ));
-                return;
-            };
-            match text.parse::<toml_edit::DocumentMut>() {
-                Ok(doc) => Some(doc),
-                Err(_) => {
-                    checked.push("codex".to_owned());
-                    findings.push(PrecedenceFinding::new(
-                        "codex",
-                        PrecedenceState::Unknown,
-                        "codex_config_unreadable",
-                    ));
-                    return;
-                }
-            }
-        }
-    };
-
-    let hooks_doc = match read_json_object(&hooks_path) {
-        Ok(opt) => opt,
-        Err(_) => {
-            checked.push("codex".to_owned());
-            findings.push(PrecedenceFinding::new(
-                "codex",
-                PrecedenceState::Unknown,
-                "codex_hooks_unreadable",
-            ));
-            return;
-        }
-    };
-
-    if toml_doc.is_none() && hooks_doc.is_none() {
-        return;
-    }
-
-    let mut compact: Option<u64> = None;
-    let mut clear: Option<u64> = None;
-    let mut window = DEFAULT_CODEX_WINDOW_TOKENS;
-    let mut unreadable_limit = false;
-
-    if let Some(ref doc) = toml_doc {
-        if let Some(item) = doc.get("model_auto_compact_token_limit") {
-            match item.as_integer().and_then(|v| u64::try_from(v).ok()).filter(|&v| v > 0) {
-                Some(n) => compact = Some(n),
-                None => unreadable_limit = true,
-            }
-        }
-        if let Some(item) = doc.get("model_context_window")
-            && let Some(n) = item.as_integer().and_then(|v| u64::try_from(v).ok()).filter(|&v| v > 0)
-        {
-            window = n;
-        }
-        for key in ["auto_clear_threshold_tokens", "clear_token_limit"] {
-            if let Some(item) = doc.get(key)
-                && let Some(n) = item.as_integer().and_then(|v| u64::try_from(v).ok()).filter(|&v| v > 0)
-            {
-                clear = Some(n);
-            }
-        }
-    }
-
-    if let Some(ref hooks) = hooks_doc {
-        if clear.is_none() {
-            clear = lookup_u64_in_sections(
-                hooks,
-                &[
-                    "clear_threshold_tokens",
-                    "auto_clear_threshold_tokens",
-                    "clear_token_limit",
-                    "token_limit",
-                ],
-            );
-        }
-        if workflow_handoff_enabled(hooks)
-            && !value_contains_handoff_snapshot_hook(&Value::Object(hooks.clone()))
-        {
-            checked.push("codex".to_owned());
-            findings.push(
-                PrecedenceFinding::new(
-                    "codex",
-                    PrecedenceState::Blocked,
-                    "handoff_snapshot_not_registered",
-                )
-                .with_detail("handoff_snapshot enabled in Codex config but not registered in hooks.json"),
-            );
-        }
-    }
-
-    if clear.is_none()
-        && let Some(wf_path) = paths.claude_workflow_path.as_deref()
-        && let Ok(Some(wf)) = read_json_object(wf_path)
-        && let Some(codex_obj) = wf.get("codex").and_then(Value::as_object)
-    {
-        for key in [
-            "clear_threshold_tokens",
-            "auto_clear_threshold_tokens",
-            "clear_tokens",
-            "token_limit",
-            "clear_limit",
-        ] {
-            if let Some(n) = codex_obj.get(key).and_then(parse_positive_u64) {
-                clear = Some(n);
-                break;
-            }
-        }
-    }
-
-    if compact.is_none() && clear.is_none() && !unreadable_limit {
-        return;
-    }
-    if !checked.iter().any(|p| p == "codex") {
-        checked.push("codex".to_owned());
-    }
-
-    if unreadable_limit {
-        findings.push(
-            PrecedenceFinding::new(
-                "codex",
-                PrecedenceState::Unknown,
-                "codex_native_limit_unreadable",
-            )
-            .with_detail("model_auto_compact_token_limit in ~/.codex/config.toml is unreadable"),
-        );
-        return;
-    }
-
-    match (clear, compact) {
-        (Some(cl), Some(co)) => {
-            if let Some(finding) = check_threshold_pair("codex", Some(cl), Some(co), Some(window))
-            {
-                findings.push(finding);
-            }
-        }
-        (None, Some(co)) => {
-            if let Some(finding) = check_threshold_pair("codex", None, Some(co), Some(window)) {
-                findings.push(finding);
-            }
-        }
-        (Some(cl), None) => {
-            findings.push(
-                PrecedenceFinding::new(
-                    "codex",
-                    PrecedenceState::Unknown,
-                    "codex_native_limit_unknown",
-                )
-                .with_thresholds(Some(cl), None, Some(window))
-                .with_detail("Codex clear limit is set but model_auto_compact_token_limit is absent"),
-            );
-        }
-        (None, None) => {}
-    }
-}
-
 pub(super) fn evaluate_from_paths(
     paths: &ContextPrecedencePaths,
     now: DateTime<Utc>,
@@ -788,8 +525,8 @@ pub(super) fn evaluate_from_paths(
     let mut checked = Vec::new();
 
     check_antigravity(paths, &mut findings, &mut checked);
-    check_claude(paths, &mut findings, &mut checked);
-    check_codex(paths, &mut findings, &mut checked);
+    claude_codex::check_claude(paths, &mut findings, &mut checked);
+    claude_codex::check_codex(paths, &mut findings, &mut checked);
     runtime::check_orbis(paths, now, override_orbis_policy, &mut findings, &mut checked);
 
     ContextPrecedenceReport::from_findings(findings, checked)

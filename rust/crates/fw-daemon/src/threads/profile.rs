@@ -24,6 +24,11 @@ pub(crate) struct Projection {
     pub summarized: bool,
 }
 
+pub(crate) struct CompactSnapshotRequest {
+    pub require_verified: bool,
+    pub input: Option<super::bookmark::BookmarkInput>,
+}
+
 pub type ThreadRuntime = fw_contract::thread_profile::ThreadRuntime<DateTime<Utc>>;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -238,7 +243,7 @@ impl ThreadStore {
             return Ok(ThreadProfile::inherited(key));
         }
         let bytes = storage::read(&path, MAX_PROFILE_BYTES)?;
-        let profile: ThreadProfile = parse_strict_record(&bytes, MAX_PROFILE_BYTES)?;
+        let mut profile: ThreadProfile = parse_strict_record(&bytes, MAX_PROFILE_BYTES)?;
         if profile.thread_key != key.as_str()
             || profile.schema_version != SCHEMA_VERSION
             || profile.revision == 0
@@ -251,6 +256,14 @@ impl ThreadStore {
         profile
             .validate()
             .map_err(|e| StoreError::Corrupt(e.to_string()))?;
+        if profile.overrides.auto_compact_threshold_pct.is_some()
+            || profile.overrides.auto_clear_threshold_pct.is_some()
+            || profile.overrides.auto_compact_threshold_tokens.is_some()
+            || profile.overrides.auto_clear_threshold_tokens.is_some()
+        {
+            let global = self.context_policy().ok().unwrap_or_default();
+            crate::context_policy::migrate_legacy_overrides(&mut profile.overrides, &global);
+        }
         Ok(profile)
     }
 
@@ -354,6 +367,7 @@ impl ThreadStore {
             rearm,
             user_turn,
             None,
+            None,
             now,
         )
     }
@@ -370,7 +384,8 @@ impl ThreadStore {
         defer_restore: bool,
         rearm: bool,
         user_turn: Option<super::ThreadMessage>,
-        snapshot_alert: Option<String>,
+        mut snapshot_alert: Option<String>,
+        compact_snapshot: Option<CompactSnapshotRequest>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let key = ThreadKey::parse(id)?;
@@ -405,6 +420,52 @@ impl ThreadStore {
         {
             return Ok(());
         }
+        let mut staged_bookmark = None;
+        let mut reused_snapshot: Option<(DateTime<Utc>, String)> = None;
+        if compact.is_some()
+            && let Some(req) = compact_snapshot
+            && req.require_verified
+        {
+            reused_snapshot = profile.runtime.last_bookmark.and_then(|bm_at| {
+                let sha = profile.runtime.last_bookmark_sha.as_deref()?;
+                let age = now.signed_duration_since(bm_at).num_seconds();
+                if !(0..=fw_core::context_precedence::SNAPSHOT_AND_RECEIPT_WINDOW_SECS)
+                    .contains(&age)
+                {
+                    return None;
+                }
+                let on_disk = self.load_bookmark_locked(&key).ok().flatten()?;
+                (on_disk.bookmark.content_sha256 == sha).then(|| (bm_at, sha.to_owned()))
+            });
+            if reused_snapshot.is_none() {
+                match req.input {
+                    Some(bm_input) => match self.stage_bookmark(
+                        &key,
+                        bm_input,
+                        now,
+                        true,
+                        super::bookmark::default_bookmark_writer,
+                    ) {
+                        Ok(tx) => staged_bookmark = Some(tx),
+                        Err(err) => {
+                            eprintln!(
+                                "warning: compacting thread {id} at backstop after snapshot verification failed ({err}); falling back with snapshot_failed_backstop_alert"
+                            );
+                            snapshot_alert = Some("snapshot_failed_backstop_alert".to_owned());
+                        }
+                    },
+                    None => {
+                        eprintln!(
+                            "warning: compacting thread {id} at backstop without snapshot source; falling back with snapshot_failed_backstop_alert"
+                        );
+                        snapshot_alert = Some("snapshot_failed_backstop_alert".to_owned());
+                    }
+                }
+            }
+        }
+        let staged_receipt = staged_bookmark
+            .as_ref()
+            .map(|tx| (tx.verified.bookmark.content_sha256.clone(), tx.warning.clone()));
         let user_id = user_turn.as_ref().map(|user| user.id.clone());
         let publish = || {
             self.edit_profile_locked(&key, now, |p| {
@@ -423,6 +484,22 @@ impl ThreadStore {
                     p.projection = Some(projection);
                     p.runtime.last_compact = Some(now);
                     p.runtime.prior_compactions = p.runtime.prior_compactions.saturating_add(1);
+                    if let Some((sha, warning)) = staged_receipt {
+                        p.runtime.last_bookmark = Some(now);
+                        p.runtime.last_bookmark_sha = Some(sha.clone());
+                        p.runtime.last_compact_snapshot = Some(now);
+                        p.runtime.last_compact_snapshot_sha = Some(sha);
+                        p.runtime.last_bookmark_warning = warning;
+                    } else if let Some((bm_at, bm_sha)) = reused_snapshot {
+                        p.runtime.last_compact_snapshot = Some(bm_at);
+                        p.runtime.last_compact_snapshot_sha = Some(bm_sha);
+                        if snapshot_alert.is_none() {
+                            p.runtime.last_bookmark_warning = None;
+                        }
+                    } else {
+                        p.runtime.last_compact_snapshot = None;
+                        p.runtime.last_compact_snapshot_sha = None;
+                    }
                 }
                 if let Some(alert) = snapshot_alert {
                     p.runtime.last_bookmark_warning = Some(alert);
@@ -431,10 +508,17 @@ impl ThreadStore {
             })
             .map(|_| ())
         };
-        if let Some(user) = user_turn {
-            self.append_with_profile_locked(id, user, None, Some(publish))?;
+        let outcome = if let Some(user) = user_turn {
+            self.append_with_profile_locked(id, user, None, Some(publish))
+                .map(|_| ())
         } else {
-            publish()?;
+            publish()
+        };
+        if let Err(err) = outcome {
+            if let Some(tx) = staged_bookmark {
+                let _ = tx.rollback();
+            }
+            return Err(err);
         }
         Ok(())
     }

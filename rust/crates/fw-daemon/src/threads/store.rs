@@ -37,14 +37,11 @@ pub struct ThreadStore {
     pub(super) delegates_dir: PathBuf,
     pub(super) permission_ceilings_dir: PathBuf,
     pub(super) max_thread_log_bytes: u64,
-    #[cfg(test)]
-    pub(super) fail_metadata_write: bool,
-    #[cfg(test)]
-    pub(super) fail_profile_write: bool,
-    #[cfg(test)]
-    pub(crate) fail_preferences_write: bool,
-    #[cfg(test)]
-    pub(crate) fail_ceiling: (bool, bool),
+    #[cfg(test)] pub(super) fail_metadata_write: bool,
+    #[cfg(test)] pub(super) fail_profile_write: bool,
+    #[cfg(test)] pub(crate) fail_bookmark_write: bool,
+    #[cfg(test)] pub(crate) fail_preferences_write: bool,
+    #[cfg(test)] pub(crate) fail_ceiling: (bool, bool),
     pub(super) clear_events_dir: PathBuf,
     /// Legacy location, read only to import files left by older binaries.
     pub(super) restart_runs_dir: PathBuf,
@@ -82,14 +79,11 @@ impl ThreadStore {
             delegates_dir,
             permission_ceilings_dir,
             max_thread_log_bytes: MAX_THREAD_LOG_BYTES,
-            #[cfg(test)]
-            fail_metadata_write: false,
-            #[cfg(test)]
-            fail_profile_write: false,
-            #[cfg(test)]
-            fail_preferences_write: false,
-            #[cfg(test)]
-            fail_ceiling: (false, false),
+            #[cfg(test)] fail_metadata_write: false,
+            #[cfg(test)] fail_profile_write: false,
+            #[cfg(test)] fail_bookmark_write: false,
+            #[cfg(test)] fail_preferences_write: false,
+            #[cfg(test)] fail_ceiling: (false, false),
             clear_events_dir,
             restart_runs_dir: sessions.join("restart-runs"),
             lineage: Default::default(),

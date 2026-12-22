@@ -200,6 +200,8 @@ fn suppressed_compaction_preserves_outbound_prefix_and_new_turns_after_restart()
     let dir = temp_sessions_dir("compact-replay");
     let store = ThreadStore::open(&dir).unwrap();
     let mut p = policy();
+    p.auto_clear_enabled = false;
+    p.auto_clear_threshold_tokens = None;
     p.auto_compact_threshold_tokens = Some(4000);
     store.set_context_policy(p).unwrap();
     let original = format!("goal {}", "keep working ".repeat(500));
@@ -355,7 +357,7 @@ fn registry_recommendation_respects_provider_and_manual_policy() {
             .0
             .auto_compact_threshold_tokens
     };
-    let mut p = policy();
+    let mut p = ContextPolicy::default();
     assert_eq!(resolve(&p, &input), Some(8500));
     input.target = "other".into();
     assert_eq!(resolve(&p, &input), None);
@@ -608,6 +610,8 @@ fn replay_five_entry_summary_before_deduplicating_matching_prompt_after_restart(
     let dir = crate::storage::tests::TempDir::new("five-turn-replay");
     let store = ThreadStore::open(dir.path()).unwrap();
     let mut p = policy();
+    p.auto_clear_enabled = false;
+    p.auto_clear_threshold_tokens = None;
     p.auto_compact_threshold_tokens = Some(4000);
     store.set_context_policy(p).unwrap();
     let original = format!("goal {}", "keep working ".repeat(500));

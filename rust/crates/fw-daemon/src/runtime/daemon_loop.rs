@@ -565,7 +565,7 @@ where
     // HTTP serves this snapshot before the first poll. The runtime environment
     // is already known, even though the cached readings have no fresh evidence.
     status["environment"] = json!(options.environment.as_str());
-    super::status::record_startup_context_precedence(dir, &startup_skill_dir, log, &mut status);
+    let startup_prec = super::status::record_startup_context_precedence(dir, &startup_skill_dir, log, &mut status).to_json();
     if let Some(server) = &mut http {
         let workers = crate::runtime_capabilities::RuntimeWiring {
             runner_attached: has_runner,
@@ -659,6 +659,7 @@ where
             status["interval_s"] = json!(interval.as_secs_f64());
             status["updated_at"] = json!(Utc::now().to_rfc3339());
             status["environment"] = json!(options.environment.as_str());
+            status["context_precedence"] = startup_prec.clone();
             let bytes = serde_json::to_vec(&status)?;
             if bytes.len() > 192 * 1024 {
                 return Err(invalid("oversized heartbeat"));

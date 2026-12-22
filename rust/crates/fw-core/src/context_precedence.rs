@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+mod claude_codex;
 mod providers;
 mod runtime;
 #[cfg(test)]
@@ -215,25 +216,25 @@ impl ContextPrecedencePaths {
             .or_else(|| skill_dir.map(|s| s.join("daemon")));
         let antigravity_hooks_config = skill_dir
             .map(|s| s.join("hooks-config.json"))
-            .filter(|p| p.exists())
+            .filter(|p| providers::path_present_or_unreadable(p))
             .or_else(|| {
                 host_home
                     .map(|h| h.join(".fleet-watch").join("hooks-config.json"))
-                    .filter(|p| p.exists())
+                    .filter(|p| providers::path_present_or_unreadable(p))
             });
         let claude_workflow_path = claude_config_dir
             .as_deref()
             .map(|c| c.join("workflow.json"))
-            .filter(|p| p.exists())
+            .filter(|p| providers::path_present_or_unreadable(p))
             .or_else(|| {
                 skill_dir
                     .map(|s| s.join("workflow.json"))
-                    .filter(|p| p.exists())
+                    .filter(|p| providers::path_present_or_unreadable(p))
             })
             .or_else(|| {
                 host_home
                     .map(|h| h.join(".fleet-watch").join("workflow.json"))
-                    .filter(|p| p.exists())
+                    .filter(|p| providers::path_present_or_unreadable(p))
             });
         Self {
             skill_dir: skill_dir.map(Path::to_path_buf),
@@ -256,15 +257,16 @@ pub fn evaluate_from_paths(
 }
 
 /// Validate a candidate Orbis `ContextPolicy` JSON object before persisting it.
-/// When `paths` is supplied, also checks cross-provider config conflicts (without
-/// failing on unrelated host profiles).
+/// Blocking rejections are scoped to Orbis policy findings and direct cross-provider
+/// threshold conflicts with the candidate Orbis policy — never unrelated provider
+/// hook or config issues.
 pub fn validate_orbis_policy_write(
     policy_json: &Value,
     paths: Option<&ContextPrecedencePaths>,
     now: DateTime<Utc>,
 ) -> ContextPrecedenceReport {
     match paths {
-        Some(p) => providers::evaluate_from_paths(p, now, Some(policy_json)),
+        Some(p) => claude_codex::evaluate_orbis_policy_write_with_paths(policy_json, p, now),
         None => {
             let mut findings = Vec::new();
             runtime::evaluate_orbis_policy_value(policy_json, &mut findings);

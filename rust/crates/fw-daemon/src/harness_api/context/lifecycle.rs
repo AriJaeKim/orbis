@@ -70,6 +70,7 @@ pub(crate) enum Pending {
         rearm: bool,
         compact: Option<crate::threads::profile::Projection>,
         snapshot_alert: Option<String>,
+        compact_snapshot: Option<Box<crate::threads::profile::CompactSnapshotRequest>>,
         at: DateTime<Utc>,
     },
 }
@@ -135,6 +136,7 @@ impl Pending {
                 rearm,
                 compact,
                 snapshot_alert,
+                compact_snapshot,
                 at,
             } => store
                 .commit_projection_with_alert(
@@ -148,6 +150,7 @@ impl Pending {
                     rearm,
                     user,
                     snapshot_alert,
+                    compact_snapshot.map(|req| *req),
                     at,
                 )
                 .map(|_| None)
@@ -174,9 +177,10 @@ pub(super) fn load(
 
 pub(super) struct Decision {
     pub action: ContextAction,
-    pub trigger: u64,
+    pub compact_trigger: u64,
     pub rearm: bool,
-    pub hard: u64,
+    pub clear_limit: u64,
+    pub require_bookmark_verified: bool,
     pub backstop_snapshot_alert: bool,
 }
 
@@ -251,9 +255,10 @@ pub(super) fn decide(
         };
         return Ok(Decision {
             action,
-            trigger: result.ideal_trigger_tokens,
-            hard: result.hard_clear_tokens,
+            compact_trigger: result.ideal_trigger_tokens,
+            clear_limit: result.hard_clear_tokens,
             rearm: result.next_armed && !runtime.hysteresis_armed,
+            require_bookmark_verified: result.require_bookmark_verified,
             backstop_snapshot_alert,
         });
     }
@@ -263,9 +268,10 @@ pub(super) fn decide(
     if mid_tool_chain {
         return Ok(Decision {
             action: ContextAction::None,
-            trigger: 0,
-            hard: window,
+            compact_trigger: 0,
+            clear_limit: window,
             rearm: false,
+            require_bookmark_verified: false,
             backstop_snapshot_alert: false,
         });
     }
@@ -287,20 +293,27 @@ pub(super) fn decide(
     {
         return Ok(Decision {
             action: ContextAction::None,
-            trigger: 0,
-            hard: window,
+            compact_trigger: 0,
+            clear_limit: window,
             rearm: false,
+            require_bookmark_verified: false,
             backstop_snapshot_alert: false,
         });
     }
-    let trigger = policy.auto_compact_threshold_tokens.unwrap_or_else(|| {
+    let compact_trigger = policy.auto_compact_threshold_tokens.unwrap_or_else(|| {
         (u128::from(window) * u128::from(policy.auto_compact_threshold_pct)).div_ceil(100) as u64
+    });
+    let clear_limit = policy.auto_clear_threshold_tokens.unwrap_or_else(|| {
+        policy.auto_clear_threshold_pct.map_or(window, |pct| {
+            (u128::from(window) * u128::from(pct) / 100) as u64
+        })
     });
     Ok(Decision {
         action,
-        trigger,
-        hard: policy.auto_clear_threshold_tokens.unwrap_or(window),
+        compact_trigger,
+        clear_limit,
         rearm: latch.is_armed() && !runtime.hysteresis_armed,
+        require_bookmark_verified: false,
         backstop_snapshot_alert: false,
     })
 }

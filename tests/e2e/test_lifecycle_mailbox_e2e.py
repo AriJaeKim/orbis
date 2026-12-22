@@ -89,7 +89,7 @@ class LifecycleAndMailboxE2E(LiveDaemonCase):
                 "auto_compact_enabled": True,
                 "auto_compact_threshold_pct": 70,
                 "compact_rearm_pct": 50,
-                "auto_clear_threshold_pct": 92,
+                "auto_clear_threshold_pct": 55,
             },
             "bindings": {"ml_claude_excluded": True},
         })

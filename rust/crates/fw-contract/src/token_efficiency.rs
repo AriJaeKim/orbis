@@ -37,7 +37,7 @@ impl Default for EfficiencyClaude {
         Self {
             enable_tool_search: true,
             max_mcp_output_tokens: 12_000,
-            auto_compact_window: 155_000,
+            auto_compact_window: 175_000,
         }
     }
 }
@@ -149,4 +149,30 @@ pub struct EfficiencyRestored {
     pub provider: EfficiencyProvider,
     pub backup_id: String,
     pub pre_rollback_backup_id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_presets_preserve_40k_clear_compact_headroom() {
+        const MIN_HEADROOM: u32 = 40_000;
+        const CLAUDE_DEFAULT_CLEAR: u32 = 120_000;
+        const CODEX_DEFAULT_CLEAR: u32 = 100_000;
+
+        let claude = EfficiencyClaude::default();
+        assert_eq!(claude.auto_compact_window, 175_000);
+        assert!(
+            CLAUDE_DEFAULT_CLEAR + MIN_HEADROOM <= claude.auto_compact_window,
+            "Claude preset must satisfy 40K clear/compact headroom"
+        );
+
+        let codex = EfficiencyCodex::default();
+        assert_eq!(codex.model_auto_compact_token_limit, 160_000);
+        assert!(
+            CODEX_DEFAULT_CLEAR + MIN_HEADROOM <= codex.model_auto_compact_token_limit,
+            "Codex preset must satisfy 40K clear/compact headroom"
+        );
+    }
 }
