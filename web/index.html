@@ -14620,7 +14620,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
   flex-shrink: 0;
   padding: 4px 8px;
 }
-.fw-chats-main-console .tag[hidden] { display: none; }
+.fw-chats-main-console .tag[hidden], #fwApprovalCount[hidden] { display: none; }
 .fw-chats-thread-item {
   width: 100%;
   text-align: left;
@@ -17555,7 +17555,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           </details>
 
           <details class="panel" id="fwApprovalInbox">
-            <summary class="panel-head">Runtime Approval Inbox</summary>
+            <summary class="panel-head">Runtime Approval Inbox <span class="tag mono" id="fwApprovalCount" title="Open requests" hidden></span></summary>
             <div class="panel-body">
               <button type="button" class="keycap-btn" id="fwApprovalRefresh">Refresh</button>
               <span class="fw-wave-status" role="status" id="fwApprovalStatus"></span>
@@ -21672,6 +21672,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="/assets/chat_execution.js"></script>
 <script src="/assets/thread_transcript.js"></script>
 <script src="/assets/subthreads_tray.js"></script>
+<script src="/assets/event_stream_cursor.js"></script>
 <script src="/assets/delegate_events.js"></script>
 <script src="/assets/schedule-compute.js"></script>
 <script src="/assets/dispatch_preview.js"></script>
@@ -70573,10 +70574,47 @@ function fwRecentWork(host, work) {
     for (const change of changes) refreshNativeDelegateCard(change.task_id).catch(() => {});
   }
   window.__fwOnDelegateEvents = onDelegateEvents;
+  // Events were lost. Re-read the canonical list, and reject when that fails so the
+  // stream client retries instead of moving its cursor past the gap.
+  async function onStreamResync(delegatesRoute) {
+    const url = delegatesRoute + "?limit=500";
+    // A read that started before the gap was reported can be older than the gap.
+    fwPanelReadsInvalidate(url);
+    const { data } = await fwPanelRead(url);
+    const items = data?.delegates ?? data?.items ?? data;
+    if (!Array.isArray(items) || items.some(item => !item || typeof item !== "object")) {
+      throw new Error("Invalid delegate list");
+    }
+    allDelegates = items;
+    window.__fwAllDelegates = items;
+    window.__fwRefreshOrchSubagentStrip?.();
+    const chat = currentT3();
+    if (chat) {
+      refreshNativeT3(chat, true);
+      return;
+    }
+    const shown = new Set([...activeChatStream().querySelectorAll("[data-subagent-id]")]
+      .map(card => card.dataset.subagentId));
+    for (const delegate of items) {
+      const id = delegate.id || delegate.task_id || delegate.delegate_id;
+      if (delegate.parent_thread_id !== activeThreadId || !(shown.has(id) || isInlineSubagent(delegate))) continue;
+      refreshNativeDelegateCard(id).catch(() => {});
+    }
+  }
+  function onOpenRequests(payload) {
+    // Kept for runtime_approvals.js, which can load after the first event.
+    window.__fwOpenRequestsPayload = payload;
+    window.fwOpenRequests?.apply(payload);
+  }
   if (!window.FW_DEMO && window.fwDelegateEvents) {
     (async () => {
       const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
-      window.__fwDelegateEventStream = window.fwDelegateEvents.connect({ url: V1_ROUTES.getEventsStream, onChange: onDelegateEvents });
+      window.__fwDelegateEventStream = window.fwDelegateEvents.connect({
+        url: V1_ROUTES.getEventsStream,
+        onChange: onDelegateEvents,
+        onResync: () => onStreamResync(V1_ROUTES.getDelegates),
+        onOpenRequests,
+      });
     })().catch(() => {});
   }
   if (typeof fwVisibleInterval === "function") {

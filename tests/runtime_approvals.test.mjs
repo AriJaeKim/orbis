@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import inbox from "../web/assets/runtime_approvals.js";
-const { bindInbox } = inbox;
+const { bindInbox, createOpenRequests } = inbox;
 
 class Element {
   constructor(tag) { this.tag = tag; this.children = []; this.style = {}; }
@@ -31,8 +31,9 @@ function setup(t, respond) {
     calls.push([url, init]);
     return respond(calls.length, init);
   });
-  bindInbox(panel, refresh, status, list);
-  return { refresh, list, status, calls };
+  const count = { hidden: true };
+  const bound = bindInbox(panel, refresh, status, list, count);
+  return { panel, refresh, list, status, calls, count, bound };
 }
 
 for (const action of ["Approve", "Reject", "Cancel"]) {
@@ -149,4 +150,76 @@ test("failed reload keeps drafts editable and blocks stale actions until refresh
   requests = [item];
   await refresh.click();
   assert.equal(list.querySelectorAll("textarea")[0].value, "");
+});
+
+const refs = (items, extra = {}) => ({ status: "ok", truncated: false,
+  items: items.map(({ id, revision }) => ({ id, revision, requested_at_ms: 1 })), ...extra });
+const ids = list => list.querySelectorAll("strong").length;
+
+test("stream references update the badge, and reload only an open panel that is out of date", async t => {
+  let requests = [item];
+  const { panel, list, calls, count, bound } = setup(t, () => Response.json({ ok: true, requests }));
+  await bound.sync(refs([item]));
+  assert.deepEqual([count.textContent, count.hidden, calls.length], ["1", false, 0]);
+  panel.open = true;
+  await bound.sync(refs([item]));
+  assert.deepEqual([calls.length, ids(list)], [1, 1]);
+  await bound.sync(refs([item]));
+  await bound.sync(refs([item], { truncated: true }));
+  assert.equal(calls.length, 1);
+  assert.equal(count.textContent, "1+");
+  await bound.sync({ status: "unavailable", truncated: false, items: [] });
+  assert.deepEqual([calls.length, ids(list), count.textContent], [1, 1, "1+"], "an unreadable inbox changes nothing");
+  requests = [{ ...item, revision: "r2" }];
+  await bound.sync(refs(requests));
+  assert.equal(calls.length, 2);
+  requests = [];
+  await bound.sync(refs([]));
+  assert.deepEqual([calls.length, ids(list), count.hidden], [3, 0, true]);
+});
+
+test("a stream change never interrupts typing or a decision in flight", async t => {
+  const other = { ...item, id: "apr-2" };
+  let requests = [item], release;
+  const { panel, refresh, list, calls, status, bound } = setup(t, (n, init) => init.method === "POST"
+    ? new Promise(resolve => { release = () => resolve(Response.json({ ok: true })); })
+    : Response.json({ ok: true, requests }));
+  panel.open = true;
+  await refresh.click();
+  const row = list.children[0];
+  list.querySelectorAll("textarea")[0].value = "draft";
+  document.activeElement = row;
+  requests = [item, other];
+  await bound.sync(refs(requests));
+  assert.equal(calls.length, 1);
+  assert.equal(list.children[0], row);
+  assert.equal(status.textContent, "Requests changed. Refresh to view.");
+  document.activeElement = null;
+  await refresh.click();
+  assert.equal(list.querySelectorAll("textarea")[0].value, "draft");
+  const decision = list.querySelectorAll("button")[0].click();
+  await new Promise(resolve => setImmediate(resolve));
+  const third = { ...item, id: "apr-3" };
+  await bound.sync(refs([other, third]));
+  assert.equal(calls.length, 3, "the decision is still in flight");
+  requests = [other];
+  release();
+  await decision;
+  assert.equal(calls.length, 4, "the reload after a decision covers the change, without a loop");
+});
+
+test("open secret prompts are polled while open and once more after they close", () => {
+  const polls = [], synced = [];
+  const open = createOpenRequests({ sync: approvals => synced.push(approvals) }, options => polls.push(options));
+  const apply = (items, status = "ok") => open.apply({ approvals: refs([]), secrets: { status, truncated: false, items } });
+  apply([]);
+  assert.equal(polls.length, 0);
+  apply([{ request_id: "sec_1" }]);
+  apply([], "unavailable");
+  assert.deepEqual(polls, [{ force: true }]);
+  apply([]);
+  apply([]);
+  assert.equal(polls.length, 2);
+  assert.equal(synced.length, 5);
+  createOpenRequests(null, () => {}).apply({ approvals: refs([]), secrets: { status: "ok", items: [] } });
 });

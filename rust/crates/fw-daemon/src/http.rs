@@ -373,6 +373,8 @@ pub struct LoopbackServer {
     repo_updater: Option<Arc<RepoUpdater>>,
     dispatch_ledger: Option<DispatchLedgerStore>,
     secrets_prompt: Arc<SecretPromptStore>,
+    /// Built on the first event stream, after every builder method has run.
+    open_requests: std::sync::OnceLock<Arc<crate::sse::OpenRequestHub>>,
     preview_sessions: PreviewSessionStore,
     shutdown: Arc<AtomicBool>,
     #[cfg(test)]

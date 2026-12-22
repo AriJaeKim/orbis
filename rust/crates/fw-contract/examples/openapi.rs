@@ -19,6 +19,7 @@ fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
 }
 
 const SESSION: &str = "sessionCookie";
+const EVENT_STREAM: &str = "/v1/events/stream";
 const STAGING_SESSION: &str = "stagingSessionCookie";
 
 fn cookie(name: &str) -> Value {
@@ -256,6 +257,14 @@ fn main() {
             responses["2XX"]["content"] = body;
             responses["default"] = json!({"description": "Daemon error", "content": error});
         }
+        if (route.method, route.path) == ("GET", EVENT_STREAM) {
+            responses["200"] = json!({
+                "description": "Event stream, open until the client or daemon closes it",
+                "content": {"text/event-stream": {"schema": {"type": "string"}}}
+            });
+            responses["400"] = json!({"description": "Unknown or repeated query parameter", "content": error});
+            responses["503"] = json!({"description": "Too many subscribers, or the stream is closed", "content": error});
+        }
         let mut operation = BTreeMap::from([
             ("summary", route.summary.into()),
             ("x-audience", format!("{:?}", route.audience).into()),
@@ -265,6 +274,18 @@ fn main() {
         match (route.method, route.path) {
             ("GET", "/v1/rag/threads/search") => {
                 operation.insert("description", "Supply q or its alias query.".into());
+            }
+            ("GET", EVENT_STREAM) => {
+                operation.insert(
+                    "description",
+                    concat!(
+                        "Resume after an event ID with Last-Event-ID or since. The header wins. ",
+                        "A cursor that cannot be resumed gets stream_reset and resnapshot_required ",
+                        "before live events. Each connection also gets an open_requests event, ",
+                        "repeated on change, with references to open approvals and secret requests. ",
+                        "It has no ID and is never replayed."
+                    ).into(),
+                );
             }
             ("GET", "/v1/threads/{id}") => {
                 operation.insert(
@@ -297,8 +318,15 @@ fn main() {
                 ]));
             }
         }
+        if (route.method, route.path) == ("GET", EVENT_STREAM) {
+            parameters.push(json!({
+                "name": "Last-Event-ID", "in": "header", "required": false,
+                "schema": {"type": "string"}
+            }));
+        }
         if route.method == "GET" {
             let query: &[(&str, &str)] = match route.path {
+                EVENT_STREAM => &[("since", "string")],
                 ROUTE_MEDIA_LOCAL => &[("path", "string")],
                 "/v1/projects/{project_id}/memory" => &[("q", "string"), ("limit", "integer")],
                 TURN_EVENTS => &[

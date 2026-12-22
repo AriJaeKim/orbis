@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  DaemonEventStreamClosed, parseSseWireChunk, startDaemonEventStream,
+  DaemonEventStreamClosed, parseDaemonSseFrame, parseSseWireChunk, startDaemonEventStream,
   type ParsedSseEvent, type PollDaemonEventsOptions, type SsePollResult,
 } from "./daemonEvents";
 import { applyDaemonLiveEvent, INITIAL_DAEMON_WORKSPACE, updateLocalPromptCount } from "./prompterShell";
@@ -208,6 +208,23 @@ describe("desktop SSE recovery", () => {
     await vi.advanceTimersByTimeAsync(2000);
     expect(stream.cursors()).toEqual(["old-42", "new-1", "new-2"]);
     expect(stream.onEvent).toHaveBeenCalledTimes(2);
+    stream.handle.stop();
+  });
+
+  // D1: the desktop reads approvals and secrets elsewhere, so this frame must stay inert.
+  it("ignores open_requests without dropping events or moving the cursor", async () => {
+    const section = { status: "ok", truncated: false, items: [] };
+    const data = JSON.stringify({ type: "open_requests", approvals: section, secrets: section });
+    const open = `event: open_requests\ndata: ${data}\n\n`;
+    const { frames } = parseSseWireChunk(open);
+    expect(frames).toHaveLength(1);
+    expect(parseDaemonSseFrame(frames[0])).toBeNull();
+
+    const stream = start(batch(open), batch(open + heartbeat, "new-1"));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(stream.onEvent).toHaveBeenCalledOnce();
+    expect(stream.onError).not.toHaveBeenCalled();
+    expect(stream.cursors().slice(0, 3)).toEqual(["old-42", "old-42", "new-1"]);
     stream.handle.stop();
   });
 });

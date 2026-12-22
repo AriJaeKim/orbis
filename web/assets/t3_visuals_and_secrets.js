@@ -33,6 +33,7 @@
   // 2. Secure request_secret modal + piggybacked pending secrets poller
   const MIN_POLL_GAP_MS = 1800;
   let pollInFlight = false;
+  let forcedPollWaiting = false;
   let lastPollAtMs = 0;
   let activeRequest = null;
   let submitting = false;
@@ -226,12 +227,7 @@
     window.setTimeout(() => { try { refs.input.focus(); } catch (_) {} }, 30);
   }
 
-  async function pollPendingSecrets() {
-    if (pollInFlight || window.FW_DEMO || document.hidden) return;
-    const now = Date.now();
-    if (now - lastPollAtMs < MIN_POLL_GAP_MS) return;
-    pollInFlight = true;
-    lastPollAtMs = now;
+  async function readPendingSecrets() {
     try {
       const { V1_ROUTES } = await import("./generated/v1-routes.js");
       const resp = await fetch(V1_ROUTES.getSecretsPending, {
@@ -251,11 +247,30 @@
       if (!activeRequest && pending.length > 0 && pending[0] && pending[0].request_id) {
         showSecretPrompt(pending[0]);
       }
-    } catch (_) {
-    } finally {
-      pollInFlight = false;
-    }
+    } catch (_) {}
   }
+
+  // `force` means the event stream reported a change. It skips the poll gap, and waits
+  // for a read in flight or a hidden page instead of being dropped.
+  async function pollPendingSecrets({ force = false } = {}) {
+    if (window.FW_DEMO) return;
+    if (document.hidden || pollInFlight) {
+      forcedPollWaiting ||= force;
+      return;
+    }
+    if (!force && Date.now() - lastPollAtMs < MIN_POLL_GAP_MS) return;
+    pollInFlight = true;
+    do {
+      forcedPollWaiting = false;
+      lastPollAtMs = Date.now();
+      await readPendingSecrets();
+    } while (forcedPollWaiting && !document.hidden);
+    pollInFlight = false;
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (forcedPollWaiting && !document.hidden) pollPendingSecrets({ force: true });
+  });
 
   window.__fwPollPendingSecrets = pollPendingSecrets;
 })();

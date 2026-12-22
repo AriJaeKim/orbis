@@ -8,6 +8,20 @@ use crate::{
 };
 use std::path::Path;
 
+/// State directory of the approval inbox and the other panel stores. The event stream
+/// uses it too, so its open requests always come from the store these routes serve.
+pub(super) fn state_dir<'a>(
+    rw: Option<&'a RwOptions>,
+    live: Option<&'a crate::live_routes::LiveServices>,
+    modular_choices: Option<&'a ModularChoicesStore>,
+    rag_policy: Option<&'a RagPolicyStore>,
+) -> Option<&'a Path> {
+    rw.map(|r| r.daemon_dir.as_path())
+        .or_else(|| live.and_then(|s| s.daemon_dir.as_deref()))
+        .or_else(|| modular_choices.map(|s| s.state_dir()))
+        .or_else(|| rag_policy.map(RagPolicyStore::state_dir))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn respond(
     route: Resource<'_>,

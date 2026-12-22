@@ -27,11 +27,23 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod open_requests;
+mod replay_ring;
+mod stream_query;
+pub use open_requests::{OPEN_REQUESTS_EVENT, OPEN_REQUESTS_MAX_BYTES, OPEN_REQUESTS_REFRESH};
+pub(crate) use open_requests::{OpenRequestFeed, OpenRequestHub};
+use replay_ring::{ReplayEntry, ReplayRing};
+pub(crate) use stream_query::stream_cursor;
+
 /// Canonical route for the bearer-authenticated SSE event stream.
 pub const SSE_STREAM_PATH: &str = "/v1/events/stream";
 /// Default number of recent sequenced events retained for `Last-Event-ID` replay.
 /// Gaps beyond this window require a fresh snapshot.
-pub const DEFAULT_REPLAY_CAPACITY: usize = 32;
+pub const DEFAULT_REPLAY_CAPACITY: usize = 512;
+/// Default byte bound on retained events. A full replay, one `open_requests` frame
+/// ([`OPEN_REQUESTS_MAX_BYTES`]) and 64 KiB of other frames fit the 512 KiB the desktop
+/// client reads at once.
+pub const DEFAULT_REPLAY_MAX_BYTES: usize = 384 * 1024;
 /// The changed-key index is advisory and cannot prove continuity of incremental events.
 pub const SSE_DELTA_KEY_RING_CAPACITY: usize = 50;
 /// Default maximum number of unread live events buffered per subscriber before eviction.
@@ -55,6 +67,7 @@ pub const STREAM_RESET_EVENT: &str = "stream_reset";
 /// Recovery metadata for a missing cursor or slow reader.
 pub const RESNAPSHOT_REQUIRED_EVENT: &str = "resnapshot_required";
 pub const LAGGED_EVENT: &str = "lagged";
+const LAGGED_REASON: &str = "subscriber_lagged";
 
 const MAX_CORRELATION_ID_BYTES: usize = 128;
 const TRUNCATED_FIELD_MAX_BYTES: usize = 128;
@@ -700,6 +713,8 @@ pub fn parse_last_event_id(raw: Option<&str>) -> Option<LastEventId> {
 pub struct BusConfig {
     /// Maximum number of recent events retained for `Last-Event-ID` replay (`0` disables replay).
     pub replay_capacity: usize,
+    /// Maximum encoded bytes of the events retained for replay. A larger event empties the ring.
+    pub replay_max_bytes: usize,
     /// Maximum unread live events queued per subscriber before clean eviction (must be >= 1).
     pub subscriber_queue_capacity: usize,
     /// Hard cap on simultaneous active subscribers (must be >= 1).
@@ -710,6 +725,7 @@ impl Default for BusConfig {
     fn default() -> Self {
         Self {
             replay_capacity: DEFAULT_REPLAY_CAPACITY,
+            replay_max_bytes: DEFAULT_REPLAY_MAX_BYTES,
             subscriber_queue_capacity: DEFAULT_SUBSCRIBER_QUEUE_CAPACITY,
             max_subscribers: DEFAULT_MAX_SUBSCRIBERS,
         }
@@ -951,7 +967,7 @@ struct BusState {
     revisions: HashMap<&'static str, u64>,
     next_sub_id: u64,
     closed: bool,
-    replay: VecDeque<Arc<Broadcast>>,
+    replay: ReplayRing,
     delta_keys: HashMap<DeltaKey, u64>,
     delta_evicted_through_seq: u64,
     subscribers: HashMap<u64, Arc<SubscriberInner>>,
@@ -1062,9 +1078,7 @@ impl EventBus {
                     revisions: HashMap::new(),
                     next_sub_id: 0,
                     closed: false,
-                    replay: VecDeque::with_capacity(
-                        config.replay_capacity.min(DEFAULT_REPLAY_CAPACITY),
-                    ),
+                    replay: ReplayRing::new(config.replay_capacity, config.replay_max_bytes),
                     delta_keys: HashMap::with_capacity(SSE_DELTA_KEY_RING_CAPACITY),
                     delta_evicted_through_seq: 0,
                     subscribers: HashMap::new(),
@@ -1139,12 +1153,6 @@ impl EventBus {
         });
         state.next_id = sequenced.id;
         state.revisions.insert(domain, sequenced.revision);
-        if self.inner.config.replay_capacity > 0 {
-            if state.replay.len() >= self.inner.config.replay_capacity {
-                state.replay.pop_front();
-            }
-            state.replay.push_back(Arc::clone(&broadcast));
-        }
         if let Some(key) = sequenced.event.delta_key() {
             record_delta_key(&mut state, key, sequenced.id, SSE_DELTA_KEY_RING_CAPACITY);
         }
@@ -1154,6 +1162,12 @@ impl EventBus {
                 SseStatusRecovery::parse_timestamp(snapshot, updated_at.as_deref()),
             _ => None,
         };
+        state.replay.push(ReplayEntry {
+            id: sequenced.id,
+            wire_bytes,
+            reading_at: reading,
+            broadcast: Arc::clone(&broadcast),
+        });
         let mut evict = Vec::new();
         for (&sub_id, sub) in &state.subscribers {
             let mut q = sub.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1214,22 +1228,11 @@ impl EventBus {
                 replay_truncated = true;
                 stream_reset_reason = Some(StreamResetReason::SequenceAhead);
             } else if cursor.seq < state.next_id {
-                let first_needed = cursor.seq.saturating_add(1);
-                let ring_covers = state
-                    .replay
-                    .front()
-                    .is_some_and(|oldest| oldest.event.id <= first_needed);
-                if !ring_covers {
+                if cursor.seq < state.replay.evicted_through() {
                     replay_truncated = true;
                     stream_reset_reason = Some(StreamResetReason::ReplayEvicted);
                 }
-                replay_backlog.extend(
-                    state
-                        .replay
-                        .iter()
-                        .filter(|ev| ev.event.id > cursor.seq)
-                        .cloned(),
-                );
+                replay_backlog.extend(state.replay.after(cursor.seq).cloned());
             }
         }
 
@@ -1249,6 +1252,7 @@ impl EventBus {
             stream_reset_reason,
             reset_frame_emitted: false,
             session: None,
+            open_requests: None,
         })
     }
 
@@ -1257,8 +1261,7 @@ impl EventBus {
         let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .replay
-            .iter()
-            .filter(|ev| ev.event.id > last_event_id)
+            .after(last_event_id)
             .map(|ev| ev.event.clone())
             .collect()
     }
@@ -1362,6 +1365,8 @@ pub struct EventSubscription {
     stream_reset_reason: Option<StreamResetReason>,
     reset_frame_emitted: bool,
     pub(crate) session: Option<crate::auth_store::StreamSession>,
+    /// Open approval and secret references. `None` sends no `open_requests` frames.
+    pub(crate) open_requests: Option<OpenRequestFeed>,
 }
 
 #[derive(Serialize)]
@@ -1369,6 +1374,8 @@ struct ResnapshotRequired {
     reason: &'static str,
     oldest_available_cursor: Option<String>,
     current_cursor: String,
+    /// True when events after the client's cursor are gone. A lagged reader can still resume.
+    replay_truncated: bool,
 }
 
 impl EventSubscription {
@@ -1376,8 +1383,9 @@ impl EventSubscription {
         let state = self.bus.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         let recovery = ResnapshotRequired {
             reason,
-            oldest_available_cursor: state.replay.front().map(|ev| ev.event.wire_id()),
+            oldest_available_cursor: state.replay.oldest().map(|ev| ev.event.wire_id()),
             current_cursor: format_event_id(self.bus.epoch(), state.next_id),
+            replay_truncated: self.replay_truncated && reason != LAGGED_REASON,
         };
         drop(state);
         let data = serde_json::to_string(&recovery).expect("serializable recovery");
@@ -1579,12 +1587,13 @@ pub fn authorize_stream_request(raw: &[u8], token: Option<&BearerToken>) -> Stre
     {
         return StreamRequestOutcome::Reject(http::error(401, "unauthorized"));
     }
-    match head.method {
-        "GET" => StreamRequestOutcome::Stream {
-            last_event_id: request_cursor(head.last_event_id),
-        },
-        "HEAD" => StreamRequestOutcome::Head(sse_handshake_response()),
-        _ => StreamRequestOutcome::Reject(http::error(405, "method_not_allowed")),
+    if !matches!(head.method, "GET" | "HEAD") {
+        return StreamRequestOutcome::Reject(http::error(405, "method_not_allowed"));
+    }
+    match stream_cursor(head.last_event_id, head.query) {
+        Err(code) => StreamRequestOutcome::Reject(http::error(400, code)),
+        Ok(_) if head.method == "HEAD" => StreamRequestOutcome::Head(sse_handshake_response()),
+        Ok(last_event_id) => StreamRequestOutcome::Stream { last_event_id },
     }
 }
 
@@ -1652,10 +1661,23 @@ fn stream_with_probe<W: Write>(
         }
         last_activity = Instant::now();
     }
+    let mut open_frame = subscription.open_requests.as_mut().map(OpenRequestFeed::connect_frame);
 
     loop {
         if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             return StreamExit::Shutdown;
+        }
+        let open_requests = &mut subscription.open_requests;
+        let changed = open_frame.take()
+            .or_else(|| open_requests.as_mut()?.changed_frame(Instant::now()));
+        if let Some(frame) = changed {
+            if subscription.session.as_mut().is_some_and(|s| s.revoked()) {
+                return StreamExit::SessionEnded;
+            }
+            if writer.write_all(frame.as_bytes()).is_err() || writer.flush().is_err() {
+                return StreamExit::IoError;
+            }
+            last_activity = Instant::now();
         }
         let mut wait = next_stream_wait(last_activity, Instant::now(), config.heartbeat_interval);
         if let Some(session) = &subscription.session {
@@ -1699,7 +1721,7 @@ fn stream_with_probe<W: Write>(
                 }
             }
             Delivery::Lagged => {
-                let frame = format_lagged_frame() + &subscription.recovery_frame("subscriber_lagged");
+                let frame = format_lagged_frame() + &subscription.recovery_frame(LAGGED_REASON);
                 let _ = writer.write_all(frame.as_bytes());
                 let _ = writer.flush();
                 return StreamExit::Lagged;
@@ -1824,7 +1846,7 @@ mod tests {
     #[test]
     fn last_event_id_replay_uses_bounded_ring_buffer_without_gaps_or_duplicates() {
         const {
-            assert!(DEFAULT_REPLAY_CAPACITY == 32);
+            assert!(DEFAULT_REPLAY_CAPACITY == 512);
             assert!(DEFAULT_REPLAY_CAPACITY > 0);
         }
 
@@ -1832,6 +1854,7 @@ mod tests {
             replay_capacity: 4,
             subscriber_queue_capacity: 8,
             max_subscribers: 8,
+            ..BusConfig::default()
         })
         .unwrap();
         let epoch = bus.epoch().to_owned();
@@ -2010,6 +2033,7 @@ mod tests {
             replay_capacity: 0,
             subscriber_queue_capacity: 4,
             max_subscribers: 4,
+            ..BusConfig::default()
         })
         .unwrap();
         let ep_zero = bus_zero.epoch().to_owned();
@@ -2049,6 +2073,7 @@ mod tests {
             replay_capacity: 8,
             subscriber_queue_capacity: 1,
             max_subscribers: 4,
+            ..BusConfig::default()
         })
         .unwrap();
         let mut sub_lag = bus_lag.subscribe(None).unwrap();
@@ -2089,6 +2114,7 @@ mod tests {
             replay_capacity: 16,
             subscriber_queue_capacity: 3,
             max_subscribers: 8,
+            ..BusConfig::default()
         })
         .unwrap();
 
@@ -2142,6 +2168,7 @@ mod tests {
             replay_capacity: 4,
             subscriber_queue_capacity: 4,
             max_subscribers: 2,
+            ..BusConfig::default()
         })
         .unwrap();
 
@@ -2166,6 +2193,7 @@ mod tests {
                 replay_capacity: 0,
                 subscriber_queue_capacity: 1,
                 max_subscribers: 1,
+                ..BusConfig::default()
             })
             .is_ok()
         );
@@ -2174,6 +2202,7 @@ mod tests {
                 replay_capacity: 4,
                 subscriber_queue_capacity: 0,
                 max_subscribers: 1,
+                ..BusConfig::default()
             })
             .is_err()
         );
@@ -2182,6 +2211,7 @@ mod tests {
                 replay_capacity: 4,
                 subscriber_queue_capacity: 1,
                 max_subscribers: 0,
+                ..BusConfig::default()
             })
             .is_err()
         );
@@ -2408,6 +2438,7 @@ mod tests {
             replay_capacity: 8,
             subscriber_queue_capacity: 8,
             max_subscribers: 4,
+            ..BusConfig::default()
         })
         .unwrap();
         let mut sub = bus.subscribe(None).unwrap();
@@ -2524,10 +2555,10 @@ mod tests {
     }
 
     #[test]
-    fn default_replay_capacity_is_bounded_at_32() {
-        assert_eq!(DEFAULT_REPLAY_CAPACITY, 32);
+    fn default_replay_capacity_is_bounded_at_512() {
+        assert_eq!(DEFAULT_REPLAY_CAPACITY, 512);
         let bus = EventBus::new();
-        assert_eq!(bus.config().replay_capacity, 32);
+        assert_eq!(bus.config().replay_capacity, 512);
         let epoch = bus.epoch().to_owned();
 
         let total = DEFAULT_REPLAY_CAPACITY as u64 + 10;
@@ -2541,7 +2572,7 @@ mod tests {
         assert_eq!(bus.latest_id(), total);
         assert_eq!(bus.replay_len(), DEFAULT_REPLAY_CAPACITY);
 
-        // Ring retains 11..=42; id = 9 means event 10 was evicted -> stream_reset.
+        // Ring retains 11..=522; id = 9 means event 10 was evicted -> stream_reset.
         let evicted = bus
             .subscribe(Some(LastEventId::with_epoch(&epoch, 9)))
             .unwrap();
@@ -2564,15 +2595,19 @@ mod tests {
         assert_eq!(replayed, (11..=total).collect::<Vec<_>>());
     }
 
+    fn small_ring_bus() -> EventBus {
+        EventBus::with_config(BusConfig { replay_capacity: 32, ..BusConfig::default() }).unwrap()
+    }
+
     #[test]
     fn delta_keys_cannot_reconstruct_missing_message_chunks() {
         const {
             assert!(SSE_DELTA_KEY_RING_CAPACITY == 50);
         }
-        let bus = EventBus::new();
+        let bus = small_ring_bus();
         let epoch = bus.epoch().to_owned();
 
-        // Publish a burst larger than DEFAULT_REPLAY_CAPACITY across 3 active keys so early
+        // Publish a burst larger than the 32-event ring across 3 active keys so early
         // events are evicted from the 32-event replay ring while every changed key's latest
         // state remains inside the replay ring.
         const BURST_ROUNDS: usize = 20;
@@ -2599,7 +2634,7 @@ mod tests {
         }
         let total = (BURST_ROUNDS * 3) as u64;
         assert_eq!(bus.latest_id(), total);
-        assert_eq!(bus.replay_len(), DEFAULT_REPLAY_CAPACITY);
+        assert_eq!(bus.replay_len(), 32);
         assert_eq!(bus.delta_key_len(), 3);
 
         // Client last saw seq 5, well behind the 32-event replay ring (29..=60).
@@ -2642,7 +2677,7 @@ mod tests {
 
     #[test]
     fn delta_key_ring_enforces_50_key_cap_and_fails_closed_after_eviction() {
-        let bus = EventBus::new();
+        let bus = small_ring_bus();
         let epoch = bus.epoch().to_owned();
 
         // Publish more distinct keys than SSE_DELTA_KEY_RING_CAPACITY.
@@ -2670,17 +2705,18 @@ mod tests {
 
         // Even within the 50-key cap, if one changed key's latest event fell off the replay
         // ring while another key burst past it, subscribe must fail closed to avoid data loss.
-        let bus_mixed = EventBus::new();
+        let bus_mixed = small_ring_bus();
         let mixed_epoch = bus_mixed.epoch().to_owned();
         let stale_ev = bus_mixed.publish(LiveEvent::DelegateStateChanged {
             task_id: "del-stale".into(),
             state: "result_available".into(),
             summary: Some("finished".into()),
         });
-        for i in 1..=(DEFAULT_REPLAY_CAPACITY + 5) {
-            bus_mixed.publish(LiveEvent::LocalReadingUpdated {
-                snapshot: json!({ "tick": i }),
-                updated_at: Some("2026-12-09T12:00:00Z".into()),
+        for i in 1..=37 {
+            bus_mixed.publish(LiveEvent::DelegateStateChanged {
+                task_id: "del-busy".into(),
+                state: "working".into(),
+                summary: Some(format!("step-{i}")),
             });
         }
         assert_eq!(bus_mixed.delta_key_len(), 2);
