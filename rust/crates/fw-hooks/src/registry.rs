@@ -30,6 +30,7 @@ pub const SESSION_START: &str = "SessionStart";
 pub const USER_PROMPT_SUBMIT: &str = "UserPromptSubmit";
 pub const PRE_TOOL_USE: &str = "PreToolUse";
 pub const POST_TOOL_USE: &str = "PostToolUse";
+pub const PRE_COMPACT: &str = "PreCompact";
 pub const STOP: &str = "Stop";
 /// Antigravity's per-invocation event, dispatched before each model call.
 pub const PRE_INVOCATION: &str = "PreInvocation";
@@ -159,6 +160,7 @@ impl Client {
                 USER_PROMPT_SUBMIT,
                 PRE_TOOL_USE,
                 POST_TOOL_USE,
+                PRE_COMPACT,
                 STOP,
                 STATUS_LINE,
             ],
@@ -167,6 +169,7 @@ impl Client {
                 USER_PROMPT_SUBMIT,
                 PRE_TOOL_USE,
                 POST_TOOL_USE,
+                PRE_COMPACT,
                 STOP,
             ],
             Client::Antigravity => &[
@@ -361,9 +364,9 @@ pub const HOOK_MODES: [HookMode; HOOK_MODE_COUNT] = [
     independent(
         handoff_snapshot::MODULE_NAME,
         "Handoff Snapshot",
-        "Writes a handoff checkpoint at turn end",
+        "Writes a handoff checkpoint at turn end and before compaction",
         ConfigSource::OptIn,
-        &[STOP, USER_PROMPT_SUBMIT],
+        &[STOP, USER_PROMPT_SUBMIT, PRE_COMPACT, POST_TOOL_USE, SESSION_START],
     ),
 ];
 
@@ -439,7 +442,15 @@ mod tests {
     #[test]
     fn event_sets_match_handlers() {
         let events = |name: &str| find(name).unwrap().events;
-        assert_eq!(events("handoff_snapshot"), [STOP, USER_PROMPT_SUBMIT]);
+        assert_eq!(
+            events("handoff_snapshot"),
+            [STOP, USER_PROMPT_SUBMIT, PRE_COMPACT, POST_TOOL_USE, SESSION_START]
+        );
+        // Antigravity dispatches neither PreCompact nor PostToolUse.
+        assert_eq!(
+            find("handoff_snapshot").unwrap().supported_events(Client::Antigravity),
+            [STOP, USER_PROMPT_SUBMIT, SESSION_START]
+        );
         assert_eq!(
             events("prompt_cache_guard"),
             [PRE_TOOL_USE, USER_PROMPT_SUBMIT]

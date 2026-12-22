@@ -129,7 +129,10 @@ mod hook_modes {
         ("auto_refill", &["PreToolUse"]),
         ("rag_inject", &["UserPromptSubmit"]),
         ("lesson_prompt_inject", &["UserPromptSubmit"]),
-        ("handoff_snapshot", &["Stop", "UserPromptSubmit"]),
+        (
+            "handoff_snapshot",
+            &["Stop", "UserPromptSubmit", "PreCompact", "PostToolUse", "SessionStart"],
+        ),
     ];
     const CLIENTS: [(&str, &str, &[&str]); 3] = [
         (
@@ -140,6 +143,7 @@ mod hook_modes {
                 "UserPromptSubmit",
                 "PreToolUse",
                 "PostToolUse",
+                "PreCompact",
                 "Stop",
                 "statusLine",
             ],
@@ -152,6 +156,7 @@ mod hook_modes {
                 "UserPromptSubmit",
                 "PreToolUse",
                 "PostToolUse",
+                "PreCompact",
                 "Stop",
             ],
         ),
@@ -253,6 +258,8 @@ mod hook_modes {
                 "tool_name":"Bash","tool_input":tool,"tool_response":{}}),
             "UserPromptSubmit" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
                 "prompt":"summarise the release notes"}),
+            "PreCompact" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
+                "trigger":"auto","custom_instructions":null}),
             "SessionStart" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
                 "source":"startup"}),
             "Stop" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,

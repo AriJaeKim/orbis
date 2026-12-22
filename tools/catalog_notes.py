@@ -60,6 +60,7 @@ def governance(wiring_status):
         redaction_and_spill(wiring_status),
         preview_url_policy(wiring_status),
         process_tree_teardown(wiring_status),
+        handoff_lifecycle(wiring_status),
     ]
 
 
@@ -109,4 +110,23 @@ def preview_url_policy(wiring_status):
         "(malformed, or not `http`/`https`). "
         "The check does not resolve hostnames or follow redirects, so a page that redirects to a blocked address, "
         "or a hostname that resolves to one, is not stopped."
+    )
+
+
+def handoff_lifecycle(wiring_status):
+    module = "rust/crates/fw-hooks/src/handoff_snapshot"
+    status = wiring_status((
+        ("rust/crates/fw-hooks/src/main.rs", "handoff_snapshot::run("),
+        ("rust/crates/fw-hooks/src/registry.rs", "&[STOP, USER_PROMPT_SUBMIT, PRE_COMPACT, POST_TOOL_USE, SESSION_START]"),
+        (f"{module}.rs", "lifecycle::dispatch("),
+        (f"{module}/lifecycle.rs", "PRE_COMPACT => compact::evaluate(ctx)"),
+        (f"{module}/lifecycle.rs", "POST_TOOL_USE => nudge::evaluate(ctx)"),
+        (f"{module}/lifecycle.rs", "SESSION_START => delta::evaluate(ctx)"),
+    ))
+    return (
+        f"**Snapshots around compaction** \u00b7 {status}. "
+        "`handoff_snapshot` writes a bounded, SHA-256-checked snapshot on `PreCompact` without a model call. "
+        "Opt-in settings hold one proactive Claude Code compaction per session, ask for a clean finish at 80% of the clear threshold, "
+        "and restore only changed items after compaction (at most 2,500 tokens). "
+        "See [Snapshot around compaction](hooks.md)."
     )

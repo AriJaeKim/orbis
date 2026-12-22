@@ -28,6 +28,13 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod compact;
+mod delta;
+mod lifecycle;
+mod nudge;
+mod write;
+use write::{resolve_target, write_snapshot, WrittenSnapshot};
+
 /// Hook module name accepted by `fw-hook-shim --module handoff_snapshot`.
 pub const MODULE_NAME: &str = "handoff_snapshot";
 /// First line marker distinguishing automatic snapshots from manual handoffs.
@@ -58,6 +65,8 @@ pub const VERIFICATION_HEADING: &str = "## Last verification";
 pub const VERIFICATION_UNAVAILABLE: &str = "- Last verification: unavailable";
 /// Dispatch section heading.
 pub const DISPATCH_HEADING: &str = "## In-flight dispatches";
+/// Assistant excerpt section heading; everything before it is comparable metadata.
+const EXCERPT_HEADING: &str = "## Last assistant message (excerpt)";
 /// Dispatch fallback line on error or unreadable/redirected ledger.
 pub const DISPATCH_UNAVAILABLE: &str = "- In-flight dispatches: unavailable";
 /// Active dispatch states in render order (matches `dispatch_ledger.py` `ACTIVE_STATES`).
@@ -1186,13 +1195,16 @@ pub fn build_snapshot(
     let stamp = DateTime::<Utc>::from_timestamp(now_secs, 0)
         .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_owned());
+    let moment = match event.get("hook_event_name").and_then(Value::as_str) {
+        Some("PreCompact") => "before compaction",
+        Some("PostToolUse") => "near the clear threshold",
+        _ => "at an idle Stop",
+    };
     let mut lines = vec![
         MARKER.to_owned(),
         "# Handoff snapshot".to_owned(),
         String::new(),
-        "Automatic zero-LLM snapshot written by Fleet Watch at an idle Stop. \
-         A handoff the agent writes itself replaces it."
-            .to_owned(),
+        format!("Automatic zero-LLM snapshot written by Fleet Watch {moment}. A handoff the agent writes itself replaces it."),
         String::new(),
         format!("- Written: {stamp}"),
         format!(
@@ -1239,7 +1251,7 @@ pub fn build_snapshot(
 
     if let Some(excerpt) = excerpt_text(event, options, limits, roots) {
         lines.push(String::new());
-        lines.push("## Last assistant message (excerpt)".to_owned());
+        lines.push(EXCERPT_HEADING.to_owned());
         lines.push(String::new());
         for line in excerpt.lines() {
             if line.is_empty() {
@@ -1280,6 +1292,10 @@ fn hex_encode_lower(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0F) as usize] as char);
     }
     out
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex_encode_lower(&Sha256::digest(bytes))
 }
 
 fn validate_t3_thread_id(value: &str) -> bool {
@@ -1618,147 +1634,47 @@ fn evaluate_event_with_env_hint(
         return Ok(false);
     }
 
-    let effective_thread_id: Option<String> = if let Some(ref ac) = config.auto_clear {
-        if !auto_clear_source_allowed_with_env(event, ac, env_hint) {
-            return Ok(false);
-        }
-        if ac.t3_thread_id == T3_AUTO_THREAD {
-            let Some(resolved) = resolve_auto_thread_with_env(event, env_hint) else {
-                return Ok(false);
-            };
-            if !ac.t3_source_conversation_id.is_empty()
-                && event.get("session_id").and_then(Value::as_str)
-                    != Some(ac.t3_source_conversation_id.as_str())
-            {
-                return Ok(false);
-            }
-            Some(resolved)
-        } else if !ac.t3_thread_id.is_empty() {
-            Some(ac.t3_thread_id.clone())
-        } else {
-            config.thread_id.clone()
-        }
-    } else {
-        config.thread_id.clone()
-    };
-
-    let Some(handoff_path) = resolve_handoff_path(
-        &config.options.handoff_path,
-        event,
-        effective_thread_id.as_deref(),
-    ) else {
-        return Ok(false);
-    };
-    let Some(root) = most_specific_root(&handoff_path, &config.reference_roots) else {
-        return Ok(false);
-    };
-    verify_relative_chain_no_reparse(&handoff_path, root)?;
-
-    let turn_started = if config.options.manual_handoff == ManualHandoffPolicy::ReplaceStale {
-        validate_state_root(&config.options.state_root)
-            .ok()
-            .filter(|root_dir| {
-                fs::symlink_metadata(root_dir)
-                    .map(|m| !is_reparse_or_symlink(&m) && m.is_dir())
-                    .unwrap_or(false)
-            })
-            .and_then(|safe_state_root| {
-                let sp = session_state_path(&safe_state_root, event)?;
-                let (bytes, state) =
-                    read_bytes_bounded(&sp, Some(&safe_state_root), config.limits.state_bytes);
-                if state != ReadState::Ok {
-                    return None;
-                }
-                let val = parse_strict(
-                    &bytes?,
-                    JsonLimits::strict(config.limits.state_bytes, MAX_JSON_DEPTH),
-                )
-                .ok()?;
-                val.get("turn_started_at").and_then(Value::as_f64)
-            })
-    } else {
-        None
-    };
-
-    if manual_kept(
-        &handoff_path,
-        config.options.manual_handoff,
-        turn_started,
-        &config.reference_roots,
-    )? {
-        return Ok(false);
-    }
-
-    let data = build_snapshot(
-        event,
-        &config.options,
-        config.limits,
-        &config.reference_roots,
-        effective_thread_id.as_deref(),
-        now_f64 as i64,
-    );
-
-    if !manual_kept(
-        &handoff_path,
-        config.options.manual_handoff,
-        turn_started,
-        &config.reference_roots,
-    )? {
-        atomic_write_bytes(
-            &handoff_path,
-            &data,
-            true,
-            ATOMIC_WRITE_RETRIES,
-            ATOMIC_WRITE_RETRY_BASE_MS,
-        )?;
-        if read_under_roots(&handoff_path, &config.reference_roots, data.len()).as_deref()
-            != Some(data.as_slice())
-        {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "snapshot verification failed"));
-        }
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(write_snapshot(event, config, env_hint, now_f64)?.is_some())
 }
 
 /// CLI entry point for `fw-hook-shim --module handoff_snapshot [--config PATH] [--skill-dir DIR]`.
 ///
-/// Always fails open and writes `{}` to stdout so an idle `Stop` is never blocked.
+/// Fails open with the event's no-op reply. Only an opted-in, proactive Claude Code
+/// `PreCompact` can exit 2, at most once per session.
 pub fn run(config_path: Option<&Path>, skill_dir: Option<&Path>) {
     let mut stdin_buf = Vec::new();
     let _ = io::stdin()
         .take(MAX_STDIN_BYTES as u64 + 1)
         .read_to_end(&mut stdin_buf);
-
-    if stdin_buf.len() <= MAX_STDIN_BYTES {
-        let cfg_file = config_path
-            .map(PathBuf::from)
-            .or_else(|| skill_dir.map(|d| d.join(HOOKS_CONFIG_FILE)));
-        if let Some(path) = cfg_file {
-            let (raw_cfg, state) = read_bytes_bounded(&path, None, MAX_CONFIG_BYTES);
-            if state == ReadState::Ok {
-                if let Some(cfg_bytes) = raw_cfg {
-                    if let Ok(cfg_val) = parse_strict(
-                        &cfg_bytes,
-                        JsonLimits::strict(MAX_CONFIG_BYTES, MAX_JSON_DEPTH),
-                    ) {
-                        if let Some(cfg) = parse_config(&cfg_val) {
-                            if let Ok(Value::Object(event)) = parse_strict(
-                                &stdin_buf,
-                                JsonLimits::strict(MAX_STDIN_BYTES, MAX_JSON_DEPTH),
-                            ) {
-                                let _ = evaluate_event(&event, &cfg);
-                            }
-                        }
-                    }
-                }
-            }
+    let parse = |bytes: &[u8], max| parse_strict(bytes, JsonLimits::strict(max, MAX_JSON_DEPTH)).ok();
+    let event = match parse(&stdin_buf, MAX_STDIN_BYTES) {
+        Some(Value::Object(event)) => event,
+        _ => Map::new(),
+    };
+    let mut reply = lifecycle::Reply::idle(lifecycle::event_name(&event));
+    let cfg_file = config_path
+        .map(PathBuf::from)
+        .or_else(|| skill_dir.map(|d| d.join(HOOKS_CONFIG_FILE)));
+    if let Some(path) = cfg_file {
+        let (raw_cfg, _) = read_bytes_bounded(&path, None, MAX_CONFIG_BYTES);
+        let value = raw_cfg.and_then(|bytes| parse(&bytes, MAX_CONFIG_BYTES));
+        if let Some((value, config)) = value.and_then(|v| parse_config(&v).map(|c| (v, c))) {
+            reply = lifecycle::dispatch(&lifecycle::Context {
+                event: &event,
+                config: &config,
+                options: &lifecycle::LifecycleOptions::from_config(&value),
+                env_hint: std::env::var(T3_THREAD_ENV).ok().as_deref(),
+                now: current_epoch_secs(),
+            });
         }
     }
-
+    let _ = io::stderr().write_all(reply.stderr.as_bytes());
     let mut out = io::stdout().lock();
-    let _ = out.write_all(b"{}\n");
+    let _ = out.write_all(reply.stdout.as_bytes());
     let _ = out.flush();
+    if reply.code != 0 {
+        std::process::exit(reply.code);
+    }
 }
 
 #[cfg(test)]

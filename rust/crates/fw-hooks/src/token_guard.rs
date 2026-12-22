@@ -1,4 +1,4 @@
-//! Read-only history for the two context guards. Never persist or echo rows.
+//! Read-only history for the context guards and lifecycle hooks. Never persist or echo rows.
 #![forbid(unsafe_code)]
 
 use crate::guards::parse;
@@ -61,6 +61,77 @@ impl<'a> History<'a> {
             .filter(|row| row["sessionId"] == self.session && row["isSidechain"] != true)
             .take_while(|row| row["subtype"] != "compact_boundary")
             .filter(|row| row["message"]["model"] != SYNTHETIC_MODEL)
+    }
+
+    /// Context size after the newest response, or `None` when a compaction boundary or an
+    /// unreadable row comes first. Counts only the active session's own rows.
+    pub(crate) fn context(&self) -> Option<ContextSample> {
+        let (mut unsent_bytes, mut after_error) = (0, false);
+        let lines = self.bytes[self.start..].rsplit(|b| *b == b'\n');
+        for (index, line) in lines.enumerate() {
+            // The newest segment is empty or a row still being flushed.
+            if index > 0 && !line.is_empty() {
+                match self.usage_row(&parse(line).ok()?) {
+                    UsageRow::Usage { tokens, claude } => {
+                        return Some(ContextSample {
+                            tokens,
+                            unsent_bytes,
+                            claude,
+                            after_error,
+                        });
+                    }
+                    UsageRow::Boundary => return None,
+                    UsageRow::ApiError => after_error = true,
+                    UsageRow::Other => {}
+                }
+            }
+            unsent_bytes += line.len() as u64 + 1;
+        }
+        None
+    }
+
+    fn usage_row(&self, row: &Value) -> UsageRow {
+        let payload = &row["payload"];
+        let (counts, usage, claude) = match row["type"].as_str().unwrap_or("") {
+            "assistant" | "system" => {
+                let message = &row["message"];
+                if row["sessionId"] != self.session || row["isSidechain"] == true {
+                    return UsageRow::Other;
+                }
+                if row["subtype"] == "compact_boundary" {
+                    return UsageRow::Boundary;
+                }
+                if row["isApiErrorMessage"] == true || message["model"] == SYNTHETIC_MODEL {
+                    return UsageRow::ApiError;
+                }
+                if row["type"] == "system" {
+                    return UsageRow::Other;
+                }
+                let usage = Reply::claude(message).map(|reply| reply.usage);
+                (&message["usage"], usage, true)
+            }
+            "session_meta" | "compacted" => return UsageRow::Boundary,
+            "event_msg" if payload["type"] == "context_compacted" => return UsageRow::Boundary,
+            "event_msg" if payload["type"] == "token_count" && !payload["info"].is_null() => {
+                let counts = &payload["info"]["last_token_usage"];
+                (counts, codex_usage(counts), false)
+            }
+            "token_usage_record" => {
+                let session = payload.get("session_id").filter(|v| !v.is_null());
+                if session.unwrap_or(&payload["thread_id"]) != self.session {
+                    return UsageRow::Boundary;
+                }
+                (&payload["usage"], codex_usage(&payload["usage"]), false)
+            }
+            _ => return UsageRow::Other,
+        };
+        // Usage that cannot be read must not fall back to an older, smaller reading.
+        usage.map_or(UsageRow::Boundary, |usage| UsageRow::Usage {
+            tokens: usage
+                .input_tokens
+                .saturating_add(counts["output_tokens"].as_u64().unwrap_or(0)),
+            claude,
+        })
     }
 
     pub(crate) fn cache_issue(&self) -> Option<CacheIssue> {
@@ -151,6 +222,26 @@ impl<'a> History<'a> {
         }
         latest.usage.issue_after(prior.usage)
     }
+}
+
+enum UsageRow {
+    Usage { tokens: u64, claude: bool },
+    Boundary,
+    ApiError,
+    Other,
+}
+
+/// Newest context measurement in a transcript.
+#[derive(Clone, Copy)]
+pub(crate) struct ContextSample {
+    /// Prompt tokens, including cache reads and writes, plus the response.
+    pub(crate) tokens: u64,
+    /// Transcript bytes written after that response.
+    pub(crate) unsent_bytes: u64,
+    /// Measured from Claude Code rows.
+    pub(crate) claude: bool,
+    /// An API error followed the response.
+    pub(crate) after_error: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
