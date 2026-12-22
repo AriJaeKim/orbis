@@ -175,27 +175,27 @@ impl VerifiedDir {
             _ancestors: ancestors,
         })
     }
-    fn open(&self, name: &str, mode: Mode) -> io::Result<File> {
+    fn open_file(&self, name: &str, mode: Mode) -> io::Result<File> {
         component(name)?;
         let file = platform::open(&self.handle, name, mode)?;
         platform::id(&file, false)?;
         Ok(file)
     }
     fn leaf(&self, name: &str) -> io::Result<Option<File>> {
-        match self.open(name, Mode::Probe) {
+        match self.open_file(name, Mode::Probe) {
             Ok(f) => Ok(Some(f)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
     fn verify(&self, name: &str, file: &File) -> io::Result<()> {
-        if platform::id(&self.open(name, Mode::Probe)?, false)? != platform::id(file, false)? {
+        if platform::id(&self.open_file(name, Mode::Probe)?, false)? != platform::id(file, false)? {
             return Err(unsafe_path());
         }
         Ok(())
     }
     pub fn bounded_read(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
-        let file = self.open(name, Mode::Read)?;
+        let file = self.open_file(name, Mode::Read)?;
         let before = file.metadata()?;
         if before.len() > limit as u64 {
             return Err(io::Error::new(
@@ -231,7 +231,7 @@ impl VerifiedDir {
     /// still be growing: appended bytes do not change its head.
     pub fn bounded_head(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
         let mut data = Vec::new();
-        self.open(name, Mode::Read)?
+        self.open_file(name, Mode::Read)?
             .take(limit as u64)
             .read_to_end(&mut data)?;
         Ok(data)
@@ -239,7 +239,7 @@ impl VerifiedDir {
     /// Read at most the last `limit` bytes of a verified regular file.
     /// Returns the tail bytes and the file length observed before the read.
     pub fn bounded_tail(&self, name: &str, limit: usize) -> io::Result<(Vec<u8>, u64)> {
-        let mut file = self.open(name, Mode::Read)?;
+        let mut file = self.open_file(name, Mode::Read)?;
         let before = file.metadata()?;
         let start = before.len().saturating_sub(limit as u64);
         file.seek(SeekFrom::Start(start))?;
@@ -273,7 +273,7 @@ impl VerifiedDir {
     ) -> Result<(), E> {
         self.leaf(name)?;
         let stage = format!(".{name}.{}.tmp", unique_token()?);
-        let mut file = self.open(&stage, Mode::Stage)?;
+        let mut file = self.open_file(&stage, Mode::Stage)?;
         let result = (|| {
             file.write_all(data)?;
             file.sync_all()?;
@@ -312,7 +312,7 @@ impl VerifiedDir {
             return Err(unsafe_path());
         }
         for rotated in [false, true] {
-            let mut file = self.open(name, Mode::Append)?;
+            let mut file = self.open_file(name, Mode::Append)?;
             if rotated || file.metadata()?.len() <= limit {
                 self.verify(name, &file)?;
                 return file.write_all(data);
@@ -320,7 +320,7 @@ impl VerifiedDir {
             let prior = platform::id(&file, false)?;
             // Windows append handles deny delete sharing. Recheck identity after reopening.
             drop(file);
-            let current = self.open(name, Mode::Rotate)?;
+            let current = self.open_file(name, Mode::Rotate)?;
             if prior != platform::id(&current, false)? {
                 return Err(unsafe_path());
             }

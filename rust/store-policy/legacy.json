@@ -150,22 +150,6 @@
     "97ef209cf070b40b6fd3",
     "40cdf9ee719b42d2f005"
   ],
-  "crates/fw-core/src/storage/locks.rs": [
-    "ed1ca7f41273e25e619b",
-    "83d2bd6ab123fda1c5a3",
-    "8dd7ad702d3eef549e4f",
-    "285454db3362ece011ac",
-    "f2248751b8f7f7a60368"
-  ],
-  "crates/fw-core/src/storage/mod.rs": [
-    "7b6c7260d670e4cf923e",
-    "b1b869bb84b3fac6efa9",
-    "51427db5b9041a5a8b74",
-    "bd192645758c659c8c8c",
-    "9a1b50a919b63ecb29f7",
-    "2145a8417ee64d98f339",
-    "df774865986c60faa302"
-  ],
   "crates/fw-core/src/storage/unix.rs": [
     "098984429b21fb3498cb"
   ],
