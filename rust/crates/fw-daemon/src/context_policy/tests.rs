@@ -225,10 +225,58 @@ fn set_context_policy_succeeds_despite_unrelated_provider_hooks_issue() {
     )
     .unwrap();
     let store = crate::threads::ThreadStore::open(&state).unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
     let valid = super::ContextPolicy {
         auto_clear_threshold_tokens: Some(120_000),
         auto_compact_threshold_tokens: Some(175_000),
         ..Default::default()
     };
-    assert_eq!(store.set_context_policy(valid.clone()).unwrap(), valid);
+    assert_eq!(
+        store
+            .set_context_policy_checked(valid.clone(), Some(&home), true)
+            .unwrap(),
+        valid
+    );
+}
+
+#[test]
+fn migration_handles_legacy_80_95_and_one_sided_clear_tokens() {
+    // Legacy 80% compact / 95% clear migrates cleanly with >= 25 percentage points headroom.
+    let legacy_80_95: super::ContextPolicy = serde_json::from_value(serde_json::json!({
+        "schema_version": 2,
+        "auto_compact_enabled": true,
+        "auto_compact_threshold_pct": 80,
+        "auto_clear_enabled": true,
+        "auto_clear_trigger": "after_task_handoff",
+        "auto_clear_threshold_pct": 95,
+        "compact_rearm_pct": 60,
+        "context_window_k_tokens": null
+    }))
+    .unwrap();
+    let (migrated, changed) = legacy_80_95.migrate_legacy();
+    assert!(changed);
+    assert_eq!(migrated.auto_compact_threshold_pct, 95);
+    assert_eq!(migrated.auto_clear_threshold_pct, Some(70));
+    assert_eq!(migrated.validate_persisted(), Ok(()));
+
+    // Legacy one-sided clear-only 190K with explicit 200K window bounds below implied compact - 40K.
+    let legacy_clear_only: super::ContextPolicy = serde_json::from_value(serde_json::json!({
+        "schema_version": 2,
+        "auto_compact_enabled": true,
+        "auto_compact_threshold_pct": 85,
+        "auto_clear_enabled": true,
+        "auto_clear_trigger": "after_task_handoff",
+        "auto_clear_threshold_tokens": 190000,
+        "auto_clear_threshold_pct": 60,
+        "context_window_k_tokens": 200
+    }))
+    .unwrap();
+    let (migrated_cl, changed_cl) = legacy_clear_only.migrate_legacy();
+    assert!(changed_cl);
+    assert_eq!(migrated_cl.auto_clear_threshold_tokens, Some(130_000));
+    assert_eq!(migrated_cl.validate_persisted(), Ok(()));
+    let (again, changed_again) = migrated_cl.clone().migrate_legacy();
+    assert!(!changed_again);
+    assert_eq!(again, migrated_cl);
 }

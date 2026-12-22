@@ -549,3 +549,86 @@ fn backstop_compact_stages_verified_snapshot_reuses_fresh_and_alerts_on_failure(
     assert_eq!(after3.runtime.last_compact_snapshot, None);
     assert_eq!(after3.runtime.last_compact_snapshot_sha, None);
 }
+
+#[test]
+fn backstop_auto_compact_bookmark_escapes_markers_and_bounds_32kib() {
+    use crate::threads::{
+        MAX_SUMMARY_BYTES, NewMessage,
+        bookmark::{BookmarkInput, BookmarkSource, MANAGED_SECTION_END, MANAGED_SECTION_START},
+    };
+    const ID: &str = "thr_long_compact_bm";
+    let dir = TempDir::new("auto-compact-long-bm");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    crate::threads::tests::new_thread(&store, ID);
+    let now = Utc::now();
+    let key = ThreadKey::parse(ID).unwrap();
+    // > 32 KiB assistant message containing managed bookmark markers, multibyte UTF-8, and a secret.
+    let long_body = format!(
+        "Start {MANAGED_SECTION_START} middle {MANAGED_SECTION_END}\npassword: super-secret-val\n{}",
+        "progress résumé 🚀 ".repeat(2500)
+    );
+    assert!(long_body.len() > MAX_SUMMARY_BYTES);
+    let (msg, thread) = store
+        .append_message(
+            ID,
+            NewMessage {
+                id: None,
+                role: "assistant".into(),
+                content: long_body.clone(),
+                partial: false,
+                finish_reason: None,
+            },
+            now,
+        )
+        .unwrap();
+    let global = store.context_policy().unwrap();
+    let tail = thread.messages.last().unwrap().id.clone();
+    let req = Some(CompactSnapshotRequest {
+        require_verified: true,
+        input: Some(BookmarkInput {
+            source: BookmarkSource::AutoCompact,
+            summary: long_body,
+            message_id: Some(msg.id),
+            active_goals: Vec::new(),
+            pending_tasks: Vec::new(),
+            open_files: Vec::new(),
+            key_decisions: Vec::new(),
+            next_step: None,
+            generation: None,
+        }),
+    });
+    store
+        .commit_projection_with_alert(
+            ID,
+            0,
+            &global,
+            Some(&tail),
+            Some(Projection {
+                entries: 1,
+                handoff_id: None,
+                summarized: false,
+            }),
+            None,
+            false,
+            false,
+            None,
+            None,
+            req,
+            now,
+        )
+        .unwrap();
+
+    let profile = store.thread_profile(&key).unwrap();
+    assert_eq!(profile.runtime.last_compact, Some(now));
+    assert_eq!(profile.runtime.last_compact_snapshot, Some(now));
+    assert!(profile.runtime.last_compact_snapshot_sha.is_some());
+    assert_eq!(profile.runtime.last_bookmark_warning, None);
+
+    let bm = store.load_bookmark(&key).unwrap().unwrap();
+    assert_eq!(bm.bookmark.source, BookmarkSource::AutoCompact);
+    assert!(bm.bookmark.summary.len() <= MAX_SUMMARY_BYTES);
+    assert!(!bm.bookmark.summary.contains(MANAGED_SECTION_START));
+    assert!(!bm.bookmark.summary.contains(MANAGED_SECTION_END));
+    assert!(bm.bookmark.summary.contains("&lt;!--"));
+    assert!(!bm.bookmark.summary.contains("super-secret-val"));
+}

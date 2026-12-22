@@ -1,0 +1,306 @@
+use super::*;
+use crate::{
+    context_policy::ContextPolicy,
+    model_registry::{Capabilities, MIN_SAMPLES, Observation},
+    runner::SessionService,
+    threads::{MAIN_CONSOLE_THREAD_ID as ID, NewMessage, ThreadKey, ThreadStore},
+};
+use chrono::Utc;
+use fw_core::context_precedence::{ContextPrecedencePaths, PrecedenceState, evaluate_from_paths};
+use serde_json::{Value, json};
+use std::fs;
+
+fn seed_claude_model(store: &ThreadStore, model: &str, window: u64) {
+    store
+        .registry
+        .ingest_discovered_models(
+            "claude",
+            [(
+                model,
+                Capabilities {
+                    context_window_tokens: Some(window),
+                    ..Default::default()
+                },
+            )],
+            Utc::now(),
+        )
+        .unwrap();
+    for _ in 0..MIN_SAMPLES {
+        store
+            .registry
+            .record_live_observation(
+                model,
+                Observation {
+                    ttft_ms: Some(120),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+}
+
+fn append_msg(store: &ThreadStore, role: &str, text: &str) {
+    store
+        .append_message(
+            ID,
+            NewMessage {
+                id: None,
+                role: role.into(),
+                content: text.into(),
+                finish_reason: None,
+                partial: false,
+            },
+            Utc::now(),
+        )
+        .unwrap();
+}
+
+#[test]
+fn saved_and_migrated_policies_never_reject_prompts_with_400_on_200k_model() {
+    let cases: [(&str, Value, bool); 4] = [
+        (
+            "legacy_80_95",
+            json!({
+                "schema_version": 1,
+                "context_policy": {
+                    "schema_version": 2,
+                    "auto_compact_enabled": true,
+                    "auto_compact_threshold_pct": 80,
+                    "auto_clear_enabled": true,
+                    "auto_clear_trigger": "after_task_handoff",
+                    "auto_bookmark_enabled": true,
+                    "auto_restore_enabled": true,
+                    "auto_clear_threshold_pct": 95,
+                    "compact_rearm_pct": 60,
+                    "context_window_k_tokens": null
+                }
+            }),
+            false,
+        ),
+        (
+            "legacy_clear_only_190k",
+            json!({
+                "schema_version": 1,
+                "context_policy": {
+                    "schema_version": 2,
+                    "auto_compact_enabled": true,
+                    "auto_compact_threshold_pct": 85,
+                    "auto_clear_enabled": true,
+                    "auto_clear_trigger": "after_task_handoff",
+                    "auto_bookmark_enabled": true,
+                    "auto_restore_enabled": true,
+                    "auto_clear_threshold_tokens": 190000,
+                    "auto_clear_threshold_pct": 60,
+                    "context_window_k_tokens": null
+                }
+            }),
+            false,
+        ),
+        (
+            "put_80_85_pct",
+            json!({
+                "schema_version": 3,
+                "auto_compact_enabled": true,
+                "auto_compact_threshold_pct": 85,
+                "auto_clear_enabled": true,
+                "auto_clear_trigger": "after_task_handoff",
+                "auto_bookmark_enabled": true,
+                "auto_restore_enabled": true,
+                "auto_clear_threshold_pct": 80,
+                "compact_rearm_pct": 60,
+                "context_window_k_tokens": null
+            }),
+            true,
+        ),
+        (
+            "global_200k_300k_on_200k_model",
+            json!({
+                "schema_version": 3,
+                "auto_compact_enabled": true,
+                "auto_compact_threshold_pct": 85,
+                "auto_clear_enabled": true,
+                "auto_clear_trigger": "after_task_handoff",
+                "auto_bookmark_enabled": true,
+                "auto_restore_enabled": true,
+                "auto_clear_threshold_pct": 60,
+                "auto_clear_threshold_tokens": 200000,
+                "auto_compact_threshold_tokens": 300000,
+                "compact_rearm_pct": 60,
+                "context_window_k_tokens": null
+            }),
+            true,
+        ),
+    ];
+
+    for (label, raw, use_put) in cases {
+        let dir = temp_sessions_dir(&format!("ctx-policy-case-{label}"));
+        let state = dir.join("daemon");
+        let empty_home = dir.join("empty-home");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&empty_home).unwrap();
+        let store = ThreadStore::open(&state).unwrap();
+        seed_claude_model(&store, "claude-opus-5-6", 200_000);
+        if use_put {
+            let policy: ContextPolicy = serde_json::from_value(raw).unwrap();
+            store
+                .set_context_policy_checked(policy, Some(&empty_home), true)
+                .unwrap();
+        } else {
+            fs::write(
+                state.join("sessions/context-policy.json"),
+                serde_json::to_vec(&raw).unwrap(),
+            )
+            .unwrap();
+        }
+        // Step 1: load from disk
+        let loaded = store.context_policy().unwrap();
+        // Step 2: verify through verifier on 200K claude-opus-5-6
+        let obs = fw_contract::thread_lifecycle::ThreadLifecycleObservation::new(
+            "claude".into(),
+            "claude-opus-5-6".into(),
+            200_000,
+            100_000,
+        );
+        let eval = crate::context_policy::verifier::evaluate(
+            &obs,
+            &loaded,
+            &crate::threads::profile::ThreadRuntime::default(),
+        )
+        .unwrap_or_else(|e| panic!("verifier failed for {label}: {e}"));
+        assert!(
+            eval.hard_clear_tokens + crate::context_policy::MIN_CLEAR_COMPACT_HEADROOM_TOKENS
+                <= eval.ideal_trigger_tokens,
+            "{label}: {eval:?}"
+        );
+        assert!(eval.ideal_trigger_tokens < 200_000, "{label}: {eval:?}");
+
+        // Step 3: run full prompt through HarnessService (must return HTTP 200, never 400).
+        append_msg(&store, "assistant", "checkpoint ready");
+        let upstream = spawn_upstream(completion("pong", json!({})));
+        let mut cfg = config_for(&upstream.base_url, IO_TIMEOUT);
+        cfg.targets.insert(
+            "claude".into(),
+            HarnessTarget {
+                kind: HarnessTargetKind::OpenAiCompatibleLocal,
+                base_url: upstream.base_url.clone(),
+                model: Some("claude-opus-5-6".into()),
+            },
+        );
+        let service = Arc::new(HarnessService::from_config(cfg));
+        let sessions = SessionService::without_runner(store);
+        let req = serde_json::to_vec(&json!({
+            "target": "claude",
+            "model": "claude-opus-5-6",
+            "prompt": "continue",
+            "thread_id": ID,
+            "used_tokens": 100_000,
+            "model_max_tokens": 200_000,
+        }))
+        .unwrap();
+        let resp = post_with_sessions(&service, Some(&sessions), &req);
+        assert_eq!(
+            resp.status,
+            200,
+            "case={label} body={}",
+            String::from_utf8_lossy(&resp.body)
+        );
+    }
+}
+
+#[test]
+fn fallback_path_compaction_does_not_trigger_false_blocked_in_doctor() {
+    let dir = temp_sessions_dir("fallback-compact-doctor");
+    let state = dir.join("daemon");
+    let home = dir.join("home");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let store = ThreadStore::open(&state).unwrap();
+    let policy = ContextPolicy {
+        auto_compact_enabled: true,
+        auto_clear_enabled: false,
+        auto_compact_threshold_tokens: Some(4_000),
+        ..Default::default()
+    };
+    store
+        .set_context_policy_checked(policy, Some(&home), true)
+        .unwrap();
+    let original = format!("early goal {}", "keep working ".repeat(400));
+    append_msg(&store, "user", &original);
+    for _ in 0..5 {
+        append_msg(&store, "assistant", "progress update");
+    }
+    let upstream = spawn_upstream(completion("ok", json!({})));
+    let service = Arc::new(HarnessService::from_config(config_for(
+        &upstream.base_url,
+        IO_TIMEOUT,
+    )));
+    let sessions = SessionService::without_runner(store.clone());
+    let req = serde_json::to_vec(&json!({
+        "target": "bonsai",
+        "model": DEFAULT_BONSAI_MODEL,
+        "prompt": "continue",
+        "thread_id": ID,
+        "used_tokens": 8_500,
+    }))
+    .unwrap();
+    let resp = post_with_sessions(&service, Some(&sessions), &req);
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["context_action"], "compact");
+
+    // Profile now records verified AutoCompact snapshot receipt -> doctor never reports Blocked.
+    let key = ThreadKey::parse(ID).unwrap();
+    store
+        .update_thread_runtime(&key, Utc::now(), |rt| {
+            rt.observed_tokens = Some(8_500);
+            rt.token_source = crate::threads::profile::TokenSource::Reported;
+        })
+        .unwrap();
+    let profile = store.thread_profile(&key).unwrap();
+    assert!(profile.runtime.last_compact.is_some());
+    assert!(profile.runtime.last_compact_snapshot.is_some());
+    assert!(profile.runtime.last_compact_snapshot_sha.is_some());
+    assert_eq!(profile.runtime.last_bookmark_warning, None);
+
+    let paths = ContextPrecedencePaths::discover(Some(&dir), Some(&state), Some(&home), true);
+    let report = evaluate_from_paths(&paths, Utc::now());
+    assert_eq!(report.state, PrecedenceState::Ok, "{report:?}");
+
+    // Fallback-path compaction with no assistant message (bookmark_available = false) also
+    // must not trigger a false Blocked in doctor.
+    let dir2 = temp_sessions_dir("fallback-compact-no-asst");
+    let state2 = dir2.join("daemon");
+    let home2 = dir2.join("home");
+    fs::create_dir_all(&state2).unwrap();
+    fs::create_dir_all(&home2).unwrap();
+    let store2 = ThreadStore::open(&state2).unwrap();
+    store2
+        .set_context_policy_checked(
+            ContextPolicy {
+                auto_compact_enabled: true,
+                auto_clear_enabled: false,
+                auto_compact_threshold_tokens: Some(4_000),
+                ..Default::default()
+            },
+            Some(&home2),
+            true,
+        )
+        .unwrap();
+    for i in 0..6 {
+        append_msg(&store2, "user", &format!("user turn {i} {}", "work ".repeat(120)));
+    }
+    let service2 = Arc::new(HarnessService::from_config(config_for(
+        &upstream.base_url,
+        IO_TIMEOUT,
+    )));
+    let sessions2 = SessionService::without_runner(store2.clone());
+    let resp2 = post_with_sessions(&service2, Some(&sessions2), &req);
+    assert_eq!(resp2.status, 200, "{}", String::from_utf8_lossy(&resp2.body));
+    let paths2 = ContextPrecedencePaths::discover(Some(&dir2), Some(&state2), Some(&home2), true);
+    let report2 = evaluate_from_paths(&paths2, Utc::now());
+    assert_ne!(report2.state, PrecedenceState::Blocked, "{report2:?}");
+    assert!(!report2
+        .findings
+        .iter()
+        .any(|f| f.reason == "compaction_without_verified_snapshot"));
+}

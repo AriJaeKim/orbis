@@ -2,7 +2,8 @@
 #![forbid(unsafe_code)]
 
 use crate::threads::{
-    MAX_BOOKMARK_ITEM_BYTES, MAX_BOOKMARK_LIST_ITEMS, MAX_BOOKMARK_NEXT_STEP_BYTES, StoreError,
+    MAX_BOOKMARK_ITEM_BYTES, MAX_BOOKMARK_LIST_ITEMS, MAX_BOOKMARK_NEXT_STEP_BYTES,
+    MAX_MESSAGE_CONTENT_BYTES, MAX_SUMMARY_BYTES, StoreError,
     handoff::{redact_portable, sanitize_handoff},
 };
 use fw_contract::thread_bookmark::{
@@ -67,12 +68,35 @@ fn reject_markers(text: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
+pub(crate) fn bound_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 pub(crate) fn sanitize_summary(raw: &str) -> Result<String, StoreError> {
     reject_markers(raw)?;
     let redacted = crate::harness_api::redact_text(raw);
     let clean = sanitize_handoff(&redacted)?;
     reject_markers(&clean)?;
     Ok(clean)
+}
+
+/// Escape managed markers, redact secrets, and bound to `MAX_SUMMARY_BYTES` (32 KiB)
+/// so backstop `AutoCompact` snapshots succeed on long or marker-containing messages.
+pub(crate) fn sanitize_auto_compact_summary(raw: &str) -> Result<String, StoreError> {
+    let pre_bounded = bound_utf8_bytes(raw, MAX_MESSAGE_CONTENT_BYTES);
+    let escaped = escape_markers(pre_bounded);
+    let redacted = crate::harness_api::redact_text(&escaped);
+    let safe_limit = redacted.len().max(MAX_MESSAGE_CONTENT_BYTES);
+    let portable = redact_portable(&redacted, safe_limit)?;
+    let bounded = bound_utf8_bytes(&portable, MAX_SUMMARY_BYTES).trim_end();
+    sanitize_handoff(bounded)
 }
 
 pub(crate) fn sanitize_next_step(raw: Option<&str>) -> Result<Option<String>, StoreError> {

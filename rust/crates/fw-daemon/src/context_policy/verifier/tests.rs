@@ -306,27 +306,64 @@ fn explicit_rearm_is_monotone_and_handoff_clears_below_threshold() {
 }
 
 #[test]
-fn explicit_invalid_resolved_thresholds_fail_without_silent_clamping() {
-    let x = warm();
-    // Explicit clear = 190K on 200K window (compact = 170K pct): must reject, not clamp.
-    let bad_clear = ContextPolicy {
+fn saved_policies_cap_against_real_model_window_without_failing() {
+    let x = warm(); // 200K claude-opus-5-6 (reserve 16K -> ceiling 184K)
+
+    // 1. Legacy 80% compact / 95% clear after migration -> evaluates cleanly on 200K.
+    let legacy_80_95: ContextPolicy = serde_json::from_value(serde_json::json!({
+        "schema_version": 2,
+        "auto_compact_enabled": true,
+        "auto_compact_threshold_pct": 80,
+        "auto_clear_enabled": true,
+        "auto_clear_trigger": "after_task_handoff",
+        "auto_clear_threshold_pct": 95,
+        "compact_rearm_pct": 60,
+        "context_window_k_tokens": null
+    }))
+    .unwrap();
+    let (migrated_80_95, _) = legacy_80_95.migrate_legacy();
+    let r1 = evaluate(&x, &migrated_80_95, &ThreadRuntime::default()).unwrap();
+    assert!(r1.hard_clear_tokens + MIN_CLEAR_COMPACT_HEADROOM_TOKENS <= r1.ideal_trigger_tokens);
+    assert!(r1.ideal_trigger_tokens < x.context_window);
+
+    // 2. Legacy clear-only 190K on 200K window (compact = 170K pct): caps clear to 130K.
+    let clear_only_190k = ContextPolicy {
         auto_clear_threshold_tokens: Some(190_000),
         auto_compact_threshold_tokens: None,
         ..Default::default()
     };
-    assert_eq!(
-        evaluate(&x, &bad_clear, &ThreadRuntime::default()).unwrap_err(),
-        "invalid_threshold_headroom"
-    );
+    let r2 = evaluate(&x, &clear_only_190k, &ThreadRuntime::default()).unwrap();
+    assert_eq!(r2.ideal_trigger_tokens, 170_000);
+    assert_eq!(r2.hard_clear_tokens, 130_000);
 
-    // Explicit 80% clear / 85% compact on 200K window (160K vs 170K = 10K gap < 40K): reject.
-    let bad_pct = ContextPolicy {
+    // 3. PUT-accepted 80% clear / 85% compact on 200K window: caps clear to 130K.
+    let put_80_85 = ContextPolicy {
         auto_clear_threshold_pct: Some(80),
         auto_compact_threshold_pct: 85,
         ..Default::default()
     };
-    assert_eq!(
-        evaluate(&x, &bad_pct, &ThreadRuntime::default()).unwrap_err(),
-        "invalid_threshold_headroom"
-    );
+    let r3 = evaluate(&x, &put_80_85, &ThreadRuntime::default()).unwrap();
+    assert_eq!(r3.ideal_trigger_tokens, 170_000);
+    assert_eq!(r3.hard_clear_tokens, 130_000);
+
+    // 4. Global 200K clear / 300K compact evaluated on 200K model: caps compact below window
+    // (ceiling 184K) and clear at or below backstop - 40K (144K).
+    let global_200k_300k = ContextPolicy {
+        auto_clear_threshold_tokens: Some(200_000),
+        auto_compact_threshold_tokens: Some(300_000),
+        ..Default::default()
+    };
+    let r4 = evaluate(&x, &global_200k_300k, &ThreadRuntime::default()).unwrap();
+    assert!(r4.ideal_trigger_tokens < x.context_window);
+    assert!(r4.hard_clear_tokens + MIN_CLEAR_COMPACT_HEADROOM_TOKENS <= r4.ideal_trigger_tokens);
+
+    // 5. Small window where 40K headroom cannot fit: disables compact cleanly instead of erroring.
+    let mut small = warm();
+    small.context_window = 64_000;
+    small.avg_turn_growth_tokens = 12_000; // ceiling = 64K - 16K - 12K = 36K (< 44K)
+    small.current_tokens = 40_000;
+    small.active_uncommitted_edit = true;
+    let r5 = evaluate(&small, &put_80_85, &ThreadRuntime::default()).unwrap();
+    assert_eq!(r5.decision, Defer);
+    assert!(r5.reason_codes.iter().any(|r| r == "compact_disabled"));
 }

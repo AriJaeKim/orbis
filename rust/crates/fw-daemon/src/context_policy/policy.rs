@@ -511,6 +511,30 @@ impl ContextPolicy {
         {
             effective.context_window_k_tokens =
                 recommended_context_window_k_tokens(task, model_max_tokens, effort);
+            if let Some(win_k) = effective.context_window_k_tokens {
+                let max_below = (u64::from(win_k) * TOKENS_PER_K)
+                    .saturating_sub(1)
+                    .min(MAX_THRESHOLD_TOKENS);
+                if let Some(compact) = effective.auto_compact_threshold_tokens
+                    && compact > max_below
+                {
+                    if max_below >= MIN_THRESHOLD_TOKENS {
+                        effective.auto_compact_threshold_tokens = Some(max_below);
+                        if let Some(clear) = effective.auto_clear_threshold_tokens
+                            && clear.saturating_add(MIN_CLEAR_COMPACT_HEADROOM_TOKENS) > max_below
+                        {
+                            if max_below >= MIN_THRESHOLD_TOKENS + MIN_CLEAR_COMPACT_HEADROOM_TOKENS {
+                                effective.auto_clear_threshold_tokens =
+                                    Some(max_below - MIN_CLEAR_COMPACT_HEADROOM_TOKENS);
+                            } else {
+                                effective.auto_compact_threshold_tokens = None;
+                            }
+                        }
+                    } else {
+                        effective.auto_compact_threshold_tokens = None;
+                    }
+                }
+            }
         }
         if effective.auto_compact_threshold_tokens.is_none()
             && effective.auto_clear_threshold_tokens.is_none()

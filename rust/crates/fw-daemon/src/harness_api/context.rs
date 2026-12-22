@@ -457,16 +457,24 @@ fn assemble_for_provider(
     let compact_snapshot = (compact.is_some() && decision.require_bookmark_verified).then(|| {
         let input = latest
             .filter(|m| !m.partial && !m.content.trim().is_empty())
-            .map(|m| crate::threads::bookmark::BookmarkInput {
-                source: crate::threads::bookmark::BookmarkSource::AutoCompact,
-                summary: m.content.clone(),
-                message_id: Some(m.id.clone()),
-                active_goals: Vec::new(),
-                pending_tasks: Vec::new(),
-                open_files: Vec::new(),
-                key_decisions: Vec::new(),
-                next_step: None,
-                generation: None,
+            .map(|m| {
+                let escaped = crate::threads::bookmark::escape_markers(&redact_text(&m.content));
+                let summary = crate::threads::bookmark::bound_utf8_bytes(
+                    &escaped,
+                    crate::threads::MAX_SUMMARY_BYTES,
+                )
+                .to_owned();
+                crate::threads::bookmark::BookmarkInput {
+                    source: crate::threads::bookmark::BookmarkSource::AutoCompact,
+                    summary,
+                    message_id: Some(m.id.clone()),
+                    active_goals: Vec::new(),
+                    pending_tasks: Vec::new(),
+                    open_files: Vec::new(),
+                    key_decisions: Vec::new(),
+                    next_step: None,
+                    generation: None,
+                }
             });
         Box::new(crate::threads::profile::CompactSnapshotRequest {
             require_verified: true,

@@ -213,6 +213,7 @@ fn compaction_without_verified_snapshot_in_prior_10m_is_blocked() {
     let fx = TempFixture::new("compact-no-snap");
     let compact_at = now - Duration::minutes(2);
     let stale_bookmark = compact_at - Duration::minutes(11);
+    // 1. Pre-upgrade record lacking last_compact_snapshot* receipt fields -> Unknown (not Blocked).
     fx.write(
         "skill/daemon/sessions/profiles/orbis-a.json",
         &json!({
@@ -234,11 +235,37 @@ fn compaction_without_verified_snapshot_in_prior_10m_is_blocked() {
         })
         .to_string(),
     );
+    let legacy = evaluate_from_paths(&fx.paths(), now);
+    assert_eq!(legacy.state, PrecedenceState::Unknown, "{legacy:?}");
+    assert_eq!(legacy.reason, "legacy_compaction_snapshot_unknown");
+
+    // 2. Post-upgrade record with stale last_compact_snapshot (>10 min) -> Blocked.
+    fx.write(
+        "skill/daemon/sessions/profiles/orbis-a.json",
+        &json!({
+            "schema_version": 1,
+            "revision": 2,
+            "thread_key": "orbis:thr-a",
+            "updated_at": compact_at.to_rfc3339(),
+            "overrides": {},
+            "bindings": {},
+            "runtime": {
+                "hysteresis_armed": false,
+                "prior_compactions": 1,
+                "last_compact": compact_at.to_rfc3339(),
+                "last_compact_snapshot": stale_bookmark.to_rfc3339(),
+                "last_compact_snapshot_sha": "stale-sha",
+                "observed_tokens": 90_000,
+                "token_source": "reported"
+            }
+        })
+        .to_string(),
+    );
     let blocked = evaluate_from_paths(&fx.paths(), now);
     assert_eq!(blocked.state, PrecedenceState::Blocked);
     assert_eq!(blocked.reason, "compaction_without_verified_snapshot");
 
-    // Moving the verified bookmark within 10 minutes before compaction passes.
+    // 3. Moving the verified bookmark within 10 minutes before compaction passes.
     let fresh_bookmark = compact_at - Duration::minutes(5);
     fx.write(
         "skill/daemon/sessions/profiles/orbis-a.json",
@@ -530,4 +557,122 @@ fn codex_config_without_native_limit_and_unparseable_clear_emit_unknown() {
     let r2 = evaluate_from_paths(&fx2.paths(), fixed_now());
     assert_eq!(r2.state, PrecedenceState::Unknown, "{r2:?}");
     assert_eq!(r2.reason, "codex_clear_limit_unreadable");
+}
+
+#[test]
+fn doctor_migrates_legacy_orbis_policy_and_thread_overrides_without_false_block() {
+    let now = fixed_now();
+    let fx = TempFixture::new("legacy-orbis-migrate");
+    // Legacy v2 policy with 80% compact / 95% clear + inverted tokens.
+    fx.write(
+        "skill/daemon/sessions/context-policy.json",
+        &json!({
+            "schema_version": 1,
+            "context_policy": {
+                "schema_version": 2,
+                "auto_compact_enabled": true,
+                "auto_compact_threshold_pct": 80,
+                "auto_clear_enabled": true,
+                "auto_clear_trigger": "after_task_handoff",
+                "auto_clear_threshold_pct": 95,
+                "auto_compact_threshold_tokens": 120_000,
+                "auto_clear_threshold_tokens": 175_000
+            }
+        })
+        .to_string(),
+    );
+    // Legacy thread profile with pre-flip inverted token overrides.
+    fx.write(
+        "skill/daemon/sessions/profiles/orbis-legacy.json",
+        &json!({
+            "schema_version": 1,
+            "revision": 2,
+            "thread_key": "orbis:legacy",
+            "updated_at": now.to_rfc3339(),
+            "overrides": {
+                "auto_compact_threshold_tokens": 110_000,
+                "auto_clear_threshold_tokens": 165_000
+            },
+            "bindings": {},
+            "runtime": {
+                "hysteresis_armed": true,
+                "observed_tokens": 50_000,
+                "token_source": "reported"
+            }
+        })
+        .to_string(),
+    );
+    let report = evaluate_from_paths(&fx.paths(), now);
+    assert_eq!(report.state, PrecedenceState::Ok, "{report:?}");
+    assert!(!report.findings.iter().any(|f| f.reason == "clear_compact_pct_inverted"));
+    assert!(!report.findings.iter().any(|f| f.reason == "clear_compact_headroom_violated"));
+}
+
+#[test]
+fn doctor_evaluate_from_paths_detects_orbis_vs_native_provider_conflict() {
+    let now = fixed_now();
+    let fx = TempFixture::new("doctor-cross-provider");
+    fx.write(
+        "skill/daemon/sessions/context-policy.json",
+        &json!({
+            "schema_version": 1,
+            "context_policy": {
+                "schema_version": 3,
+                "auto_compact_enabled": true,
+                "auto_compact_threshold_pct": 85,
+                "auto_clear_enabled": true,
+                "auto_clear_trigger": "after_task_handoff",
+                "auto_clear_threshold_pct": 60,
+                "auto_clear_threshold_tokens": 130_000,
+                "auto_compact_threshold_tokens": 175_000
+            }
+        })
+        .to_string(),
+    );
+    fx.write(
+        "home/.codex/config.toml",
+        "model_auto_compact_token_limit = 160000\nmodel_context_window = 272000\n",
+    );
+    let report = evaluate_from_paths(&fx.paths(), now);
+    assert_eq!(report.state, PrecedenceState::Blocked, "{report:?}");
+    assert!(report.findings.iter().any(|f| {
+        f.provider == "orbis"
+            && f.state == PrecedenceState::Blocked
+            && f.reason == "clear_compact_headroom_violated"
+    }));
+
+    // Antigravity conflict from skill_dir hooks-config.json is checked even when host_home is None.
+    let fx2 = TempFixture::new("doctor-agy-no-home");
+    fx2.write(
+        "skill/hooks-config.json",
+        &json!({
+            "enabled": true,
+            "modules": {
+                "auto_clear": {
+                    "enabled": true,
+                    "token_limit": 110_000,
+                    "compact_mode": "t3_compact",
+                    "compact_token_limit": 160_000,
+                    "compact_schedule": { "interval_minutes": 30 }
+                }
+            }
+        })
+        .to_string(),
+    );
+    let paths_no_home = ContextPrecedencePaths::discover(
+        Some(&fx2.root.join("skill")),
+        Some(&fx2.root.join("skill/daemon")),
+        None,
+        true,
+    );
+    let candidate = json!({
+        "schema_version": 3,
+        "auto_clear_threshold_tokens": 130_000,
+        "auto_compact_threshold_tokens": 175_000,
+        "auto_clear_threshold_pct": 60,
+        "auto_compact_threshold_pct": 85
+    });
+    let write_report = validate_orbis_policy_write(&candidate, Some(&paths_no_home), now);
+    assert_eq!(write_report.state, PrecedenceState::Blocked, "{write_report:?}");
+    assert_eq!(write_report.reason, "clear_compact_headroom_violated");
 }

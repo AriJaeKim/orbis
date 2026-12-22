@@ -177,15 +177,17 @@ impl ThreadStore {
     }
 
     pub fn set_context_policy(&self, policy: ContextPolicy) -> Result<ContextPolicy, StoreError> {
-        self.set_context_policy_checked(policy, None)
+        let (host_home, explicit_home) = crate::context_policy::resolve_policy_write_host_home();
+        self.set_context_policy_checked(policy, host_home.as_deref(), explicit_home)
     }
 
     pub fn set_context_policy_checked(
         &self,
         mut policy: ContextPolicy,
         host_home: Option<&Path>,
+        explicit_home: bool,
     ) -> Result<ContextPolicy, StoreError> {
-        crate::context_policy::validate_policy_write(&policy, Some(self.state_dir()), host_home, Utc::now())
+        crate::context_policy::validate_policy_write(&policy, Some(self.state_dir()), host_home, explicit_home, Utc::now())
             .map_err(StoreError::InvalidInput)?;
         policy.schema_version = crate::context_policy::POLICY_SCHEMA;
         let envelope = StoredContextPolicy { schema_version: STORE_SCHEMA_VERSION, context_policy: policy };

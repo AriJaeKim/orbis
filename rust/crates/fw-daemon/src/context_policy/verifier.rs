@@ -192,16 +192,21 @@ pub(crate) fn evaluate_at_idle(
     let ceiling = (95 * w / 100)
         .min(w.saturating_sub(m.reserve_tokens + growth))
         .max(8000);
+    let max_below_window = w.saturating_sub(1).max(MIN_THRESHOLD_TOKENS);
+    // Saved policies (including migrated or cross-model globals) are capped to the real model
+    // window at evaluation time so prompts never fail with HTTP 400 due to saved thresholds.
     let compact_backstop = if let Some(explicit_compact) = policy.auto_compact_threshold_tokens {
         if explicit_compact >= w {
-            return Err("invalid_threshold_window");
+            ceiling.min(max_below_window).max(MIN_THRESHOLD_TOKENS)
+        } else {
+            explicit_compact.max(MIN_THRESHOLD_TOKENS)
         }
-        explicit_compact
     } else {
         (w * u64::from(policy.auto_compact_threshold_pct))
             .div_ceil(100)
             .min(ceiling)
-            .min(w.saturating_sub(1).max(MIN_THRESHOLD_TOKENS))
+            .min(max_below_window)
+            .max(MIN_THRESHOLD_TOKENS)
     };
     let clear_disabled = !policy.auto_clear_enabled
         || !policy.auto_bookmark_enabled
@@ -209,49 +214,28 @@ pub(crate) fn evaluate_at_idle(
         || matches!(policy.auto_clear_trigger, AutoClearTrigger::ManualOnly);
     let mut compact_allowed = policy.auto_compact_enabled;
     let check_headroom = compact_allowed && !clear_disabled;
-    let clear_limit = if let Some(explicit_clear) = policy.auto_clear_threshold_tokens {
-        if explicit_clear >= w {
-            return Err("invalid_threshold_window");
-        }
-        if check_headroom
-            && explicit_clear.saturating_add(MIN_CLEAR_COMPACT_HEADROOM_TOKENS) > compact_backstop
-        {
-            return Err("invalid_threshold_headroom");
-        }
-        explicit_clear
+    let raw_clear = if let Some(explicit_clear) = policy.auto_clear_threshold_tokens {
+        explicit_clear.min(max_below_window).max(MIN_THRESHOLD_TOKENS)
     } else if let Some(explicit_clear_pct) = policy.auto_clear_threshold_pct {
-        let raw_clear = (w * u64::from(explicit_clear_pct) / 100).max(MIN_THRESHOLD_TOKENS);
-        let is_unmodified_default_pct = explicit_clear_pct == DEFAULT_AUTO_CLEAR_THRESHOLD_PCT
-            && policy.auto_compact_threshold_pct == DEFAULT_AUTO_COMPACT_THRESHOLD_PCT
-            && policy.auto_compact_threshold_tokens.is_none();
-        if check_headroom
-            && raw_clear.saturating_add(MIN_CLEAR_COMPACT_HEADROOM_TOKENS) > compact_backstop
-        {
-            if !is_unmodified_default_pct {
-                return Err("invalid_threshold_headroom");
-            }
-            if compact_backstop >= MIN_THRESHOLD_TOKENS + MIN_CLEAR_COMPACT_HEADROOM_TOKENS {
-                compact_backstop - MIN_CLEAR_COMPACT_HEADROOM_TOKENS
-            } else {
-                compact_allowed = false;
-                raw_clear.min(w.saturating_sub(1).max(MIN_THRESHOLD_TOKENS))
-            }
-        } else {
-            raw_clear
-        }
-    } else if !check_headroom {
-        (w * u64::from(DEFAULT_AUTO_CLEAR_THRESHOLD_PCT) / 100)
-            .min(w.saturating_sub(1).max(MIN_THRESHOLD_TOKENS))
-            .max(MIN_THRESHOLD_TOKENS)
-    } else if compact_backstop >= MIN_THRESHOLD_TOKENS + MIN_CLEAR_COMPACT_HEADROOM_TOKENS {
-        (w * u64::from(DEFAULT_AUTO_CLEAR_THRESHOLD_PCT) / 100)
-            .min(compact_backstop - MIN_CLEAR_COMPACT_HEADROOM_TOKENS)
+        (w * u64::from(explicit_clear_pct) / 100)
+            .min(max_below_window)
             .max(MIN_THRESHOLD_TOKENS)
     } else {
-        compact_allowed = false;
         (w * u64::from(DEFAULT_AUTO_CLEAR_THRESHOLD_PCT) / 100)
-            .min(w.saturating_sub(1).max(MIN_THRESHOLD_TOKENS))
+            .min(max_below_window)
             .max(MIN_THRESHOLD_TOKENS)
+    };
+    let clear_limit = if check_headroom
+        && raw_clear.saturating_add(MIN_CLEAR_COMPACT_HEADROOM_TOKENS) > compact_backstop
+    {
+        if compact_backstop >= MIN_THRESHOLD_TOKENS + MIN_CLEAR_COMPACT_HEADROOM_TOKENS {
+            compact_backstop - MIN_CLEAR_COMPACT_HEADROOM_TOKENS
+        } else {
+            compact_allowed = false;
+            raw_clear
+        }
+    } else {
+        raw_clear
     };
     let rearm = policy
         .compact_rearm_pct

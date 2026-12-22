@@ -114,7 +114,13 @@ pub(crate) fn record_startup_context_precedence(
     log_name: &str,
     status: &mut Value,
 ) -> fw_core::context_precedence::ContextPrecedenceReport {
-    let report = run_startup_context_precedence(state_dir, skill_dir, std::env::home_dir().as_deref(), false);
+    let (host_home, explicit_home) = crate::context_policy::resolve_policy_write_host_home();
+    let report = run_startup_context_precedence(
+        state_dir,
+        skill_dir,
+        host_home.as_deref(),
+        explicit_home,
+    );
     if report.state != fw_core::context_precedence::PrecedenceState::Ok {
         let line = format!(
             "fw-daemon: startup context_precedence={} reason={}",

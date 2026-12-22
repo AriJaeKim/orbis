@@ -617,21 +617,15 @@ fn read_provider_native_compact(
     }
 }
 
-/// Validate a candidate Orbis `ContextPolicy` write: check Orbis policy invariants plus
-/// direct cross-provider threshold conflicts with the candidate Orbis clear limits,
-/// without blocking on unrelated provider hooks or broken host files.
-pub(super) fn evaluate_orbis_policy_write_with_paths(
+/// Check an Orbis policy JSON object's global and per-model clear thresholds against
+/// live provider native compaction limits (Claude, Codex, Antigravity).
+pub(super) fn check_orbis_vs_native_compacts(
     policy_json: &Value,
     paths: &ContextPrecedencePaths,
-    _now: DateTime<Utc>,
-) -> ContextPrecedenceReport {
-    let mut findings = Vec::new();
-    let checked = vec!["orbis".to_owned()];
-
-    runtime::evaluate_orbis_policy_value(policy_json, &mut findings);
-
+    findings: &mut Vec<PrecedenceFinding>,
+) {
     let Some(obj) = policy_json.as_object() else {
-        return ContextPrecedenceReport::from_findings(findings, checked);
+        return;
     };
     let global_clear = obj
         .get("auto_clear_threshold_tokens")
@@ -639,9 +633,6 @@ pub(super) fn evaluate_orbis_policy_write_with_paths(
 
     if let Some(clear) = global_clear {
         for provider in ["claude", "codex", "antigravity"] {
-            if provider == "antigravity" && paths.host_home.is_none() {
-                continue;
-            }
             if let Some((native_compact, window)) = read_provider_native_compact(paths, provider)
                 && let Some(finding) =
                     check_threshold_pair("orbis", Some(clear), Some(native_compact), Some(window))
@@ -668,9 +659,6 @@ pub(super) fn evaluate_orbis_policy_write_with_paths(
             let Some(provider) = provider_family_for_model(model) else {
                 continue;
             };
-            if provider == "antigravity" && paths.host_home.is_none() {
-                continue;
-            }
             if let Some((native_compact, window)) = read_provider_native_compact(paths, provider)
                 && let Some(finding) =
                     check_threshold_pair("orbis", Some(ov_clear), Some(native_compact), Some(window))
@@ -679,6 +667,21 @@ pub(super) fn evaluate_orbis_policy_write_with_paths(
             }
         }
     }
+}
+
+/// Validate a candidate Orbis `ContextPolicy` write: check Orbis policy invariants plus
+/// direct cross-provider threshold conflicts with the candidate Orbis clear limits,
+/// without blocking on unrelated provider hooks or broken host files.
+pub(super) fn evaluate_orbis_policy_write_with_paths(
+    policy_json: &Value,
+    paths: &ContextPrecedencePaths,
+    _now: DateTime<Utc>,
+) -> ContextPrecedenceReport {
+    let mut findings = Vec::new();
+    let checked = vec!["orbis".to_owned()];
+
+    runtime::evaluate_orbis_policy_value(policy_json, &mut findings);
+    check_orbis_vs_native_compacts(policy_json, paths, &mut findings);
 
     ContextPrecedenceReport::from_findings(findings, checked)
 }

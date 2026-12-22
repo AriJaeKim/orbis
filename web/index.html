@@ -74392,7 +74392,7 @@ function openServerOrigin(raw) {
       }
       const compact = row.auto_compact_threshold_tokens ?? global.auto_compact_threshold_tokens;
       const clear = row.auto_clear_threshold_tokens ?? global.auto_clear_threshold_tokens;
-      if (clear <= compact) throw Error("Clear tokens must exceed compact tokens.");
+      if (clear != null && compact != null && clear + 40000 > compact) throw Error("Compact tokens must exceed clear tokens by at least 40,000.");
     }
     return update;
   }
@@ -74413,15 +74413,15 @@ function openServerOrigin(raw) {
       if (!base) return {};
       const scale = EFFORT_SCALE[effort] ?? 1.0;
       const clamp = n => Math.min(data.max_tokens, Math.max(data.min_tokens, Math.round(n / 1000) * 1000));
-      const baseCompact = Number(base.auto_compact_threshold_tokens);
-      const baseClear = Number(base.auto_clear_threshold_tokens);
-      if (!Number.isFinite(baseCompact) || !Number.isFinite(baseClear)) return {};
-      const compact = clamp(baseCompact * scale);
-      const clear = Math.max(compact + 1000, clamp(baseClear * scale));
-      return {
-        auto_compact_threshold_tokens: compact,
-        auto_clear_threshold_tokens: Math.min(data.max_tokens, clear)
-      };
+      const parse = v => (v != null && Number.isFinite(Number(v)) ? clamp(Number(v) * scale) : null);
+      const clear = parse(base.auto_clear_threshold_tokens), raw = parse(base.auto_compact_threshold_tokens);
+      if (clear == null && raw == null) return {};
+      if (raw == null) return { auto_clear_threshold_tokens: clear };
+      if (clear == null) return { auto_compact_threshold_tokens: raw };
+      const compact = Math.min(data.max_tokens, Math.max(clear + 40000, raw));
+      const bounded = Math.min(clear, compact - 40000);
+      if (bounded < data.min_tokens) return { auto_clear_threshold_tokens: clear };
+      return { auto_compact_threshold_tokens: compact, auto_clear_threshold_tokens: bounded };
     }
     function row(values, custom) {
       const group = document.createElement("div");
@@ -74473,8 +74473,8 @@ function openServerOrigin(raw) {
         const autoFill = () => {
           if (group.dataset.manualTokens === "1") return;
           const rec = recommendedForProfile(controls.task.value, controls.effort.value);
-          if (rec.auto_compact_threshold_tokens) compactEl.value = rec.auto_compact_threshold_tokens;
-          if (rec.auto_clear_threshold_tokens) clearEl.value = rec.auto_clear_threshold_tokens;
+          if (!Object.keys(rec).length) return;
+          compactEl.value = rec.auto_compact_threshold_tokens ?? ""; clearEl.value = rec.auto_clear_threshold_tokens ?? "";
           status.textContent = "Thresholds auto-sized from profile — click Save to persist.";
         };
         if (typeof controls.task.addEventListener === "function") controls.task.addEventListener("change", autoFill);

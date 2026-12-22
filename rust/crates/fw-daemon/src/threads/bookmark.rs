@@ -8,7 +8,7 @@
 mod mirror;
 mod transaction;
 use mirror::PreparedCustomMirror;
-pub(super) use render::escape_markers;
+pub(crate) use render::{bound_utf8_bytes, escape_markers};
 use transaction::BookmarkTransaction;
 mod render;
 #[cfg(test)]
@@ -277,10 +277,10 @@ impl ThreadStore {
             None => profile.runtime.generation.max(prev_generation),
         };
 
-        let summary = if input.source == BookmarkSource::AutoClear {
-            render::sanitize_summary(&escape_markers(&input.summary))?
-        } else {
-            render::sanitize_summary(&input.summary)?
+        let summary = match input.source {
+            BookmarkSource::AutoClear => render::sanitize_summary(&escape_markers(&input.summary))?,
+            BookmarkSource::AutoCompact => render::sanitize_auto_compact_summary(&input.summary)?,
+            _ => render::sanitize_summary(&input.summary)?,
         };
         let next_step = render::sanitize_next_step(input.next_step.as_deref())?;
         let active_goals = render::sanitize_items(&input.active_goals, "active_goals")?;
