@@ -9,7 +9,7 @@ fn refused_runtime_and_missing_cli_release_the_same_mailbox_id_for_retry() {
     };
     let attempt = |available: bool| journal::once(
         Some(dir.path()), "target", b"text".to_vec(), opts, |input| {
-            deliver_with("send", "target", input, opts, |_| Err(DeliveryError::Runtime), |bytes| {
+            deliver_with("send", "target", input, opts, |_| Err(DeliveryError::Runtime), || Ok(()), |(), bytes| {
                 if !available {
                     return run(&mut std::process::Command::new(dir.path().join("missing-cli")), bytes);
                 }
@@ -49,7 +49,8 @@ fn only_explicit_runtime_refusal_can_switch_to_queue() {
                     input,
                     opts,
                     |_| Err(DeliveryError::Runtime),
-                    |bytes| {
+                    || Ok(()),
+                    |(), bytes| {
                         assert_ne!(mode, DeliveryMode::Steer);
                         assert_eq!(bytes, b"text");
                         Ok(
@@ -80,7 +81,7 @@ fn only_explicit_runtime_refusal_can_switch_to_queue() {
             DeliveryError::RuntimeChanged,
         ] {
             assert!(
-                deliver_with("send", "target", vec![], opts, |_| Err(err), |_| panic!()).is_err()
+                deliver_with("send", "target", vec![], opts, |_| Err(err), || Ok(()), |(), _| panic!()).is_err()
             );
         }
     }

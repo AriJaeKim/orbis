@@ -249,8 +249,9 @@
         request(v1Route("getThreadsIdProfile", "orbis:main-console")).catch(() => null),
         request(V1_ROUTES.getToggles).catch(() => null),
       ]);
-      if (dirGen !== viewGen || seq !== dirSeq || currentActiveThreadId() !== activeAtStart || toFilter.trim() !== filterAtStart) {
-        directoryVerified = false; mlIsolationEnabled = true; syncRecipientRestrictions(); return false;
+      if (seq !== dirSeq) return false;
+      if (dirGen !== viewGen || currentActiveThreadId() !== activeAtStart || toFilter.trim() !== filterAtStart) {
+        directoryVerified = false; mlIsolationEnabled = true; syncRecipientRestrictions(); syncRenderedPayloads(true); return false;
       }
       const delItems = delRes?.delegates || delRes?.items;
       const nextMlIsolation = isMlIsolationEnabled(togglesRes);
@@ -299,8 +300,9 @@
         const profs = await Promise.all(keys.map(k => k === "orbis:main-console"
           ? Promise.resolve(profileRes)
           : Promise.resolve().then(() => request(v1Route("getThreadsIdProfile", k))).catch(() => null)));
-        if (dirGen !== viewGen || seq !== dirSeq || currentActiveThreadId() !== activeAtStart || toFilter.trim() !== filterAtStart) {
-          directoryVerified = false; mlIsolationEnabled = true; syncRecipientRestrictions(); return false;
+        if (seq !== dirSeq) return false;
+        if (dirGen !== viewGen || currentActiveThreadId() !== activeAtStart || toFilter.trim() !== filterAtStart) {
+          directoryVerified = false; mlIsolationEnabled = true; syncRecipientRestrictions(); syncRenderedPayloads(true); return false;
         }
         keys.forEach((k, i) => {
           if (isProfileExcluded(profs[i], k)) {

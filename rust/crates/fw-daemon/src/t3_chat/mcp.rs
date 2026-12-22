@@ -27,13 +27,13 @@ pub(super) fn send(
         // No tools/call was sent, but do not switch transports on a different runtime.
         return Err(Failure::RuntimeChanged);
     }
-    if options.recheck.is_some_and(|check| !check()) {
+    if options.recheck.is_some_and(|check| !check(false)) {
         return Err(Failure::NotSendable);
     }
     send_on_port(thread, message, options, &session.token)
 }
 
-fn send_on_port(
+pub(super) fn send_on_port(
     thread: &str,
     message: &str,
     options: Delivery<'_>,
@@ -59,7 +59,7 @@ pub(super) fn handoff(dir: &Path, port: u16, name: &str, args: Value) -> Result<
     wire::parse(only["text"].as_str().ok_or(Failure::Unconfirmed)?.as_bytes()).ok_or(Failure::Unconfirmed)
 }
 
-fn invoke(port: u16, token: &SecretValue, name: &str, args: Value, recheck: Option<&dyn Fn() -> bool>) -> Result<Value, Failure> {
+fn invoke(port: u16, token: &SecretValue, name: &str, args: Value, recheck: Option<&dyn Fn(bool) -> bool>) -> Result<Value, Failure> {
     let deadline = Instant::now() + SEND_TIMEOUT;
     let mut transport = wire::Transport::new(port, token);
     let initialization = json!({
@@ -92,7 +92,7 @@ fn invoke(port: u16, token: &SecretValue, name: &str, args: Value, recheck: Opti
             "params":{"name":name,"arguments":args}
         });
         // Initialization can span a rebind or a new question.
-        if recheck.is_some_and(|check| !check()) {
+        if recheck.is_some_and(|check| !check(true)) {
             return Err(Failure::NotSendable);
         }
         // From this point a lost response can mean the turn is already running.

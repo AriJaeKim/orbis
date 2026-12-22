@@ -237,19 +237,142 @@ test("loadDirectory reset and stale-return paths restore recipient restrictions 
   await pendingRefresh;
   assert.ok(select.children.filter(o => o.dataset?.claudeBound === "true").every(o => o.disabled === false));
 
-  // 2. Stale-return path after view-key profile fetch restores mlIsolationEnabled=true and syncs recipient restrictions synchronously.
+  // 2. Active-thread drift while the latest (seq === dirSeq) loadDirectory is in flight restores fail-closed restrictions synchronously.
   deferProfileFetch = true;
-  const staleRefresh = panel.refresh();
+  const driftingRefresh = panel.refresh();
   await new Promise(r => setImmediate(r));
   assert.ok(typeof resolveProfileFetch === "function");
-  // Newer refresh completes with isolation=false and re-enables Claude options.
-  await panel.refresh();
-  select.value = "orbis:opus-review";
-  assert.ok(select.children.filter(o => o.dataset?.claudeBound === "true").every(o => o.disabled === false));
-  // Now resolve the stale profile fetch -> stale-return branch restores fail-closed restrictions synchronously.
+  panel.window.__fwActiveChatThreadId = "codex-main";
   resolveProfileFetch();
-  await staleRefresh;
+  await driftingRefresh;
   assert.equal(select.value, "");
   assert.ok(select.children.filter(o => o.dataset?.claudeBound === "true").every(o => o.disabled === true));
   assert.equal(sent.length, 0);
+});
+
+test("reversed-order loadDirectory completions never let an older call clobber newer verified or fail-closed state", async () => {
+  let togglesMode = "off";
+  let deferFirstToggles = false, resolveFirstToggles = null, rejectFirstToggles = null;
+  let deferProfile = false, resolveProfile = null, rejectProfile = null;
+  const sent = [];
+  const panel = await openMailbox((path, method, body) => {
+    if (path === "/v1/toggles") {
+      if (deferFirstToggles) {
+        deferFirstToggles = false;
+        return new Promise((resolve, reject) => { resolveFirstToggles = resolve; rejectFirstToggles = reject; });
+      }
+      if (togglesMode === "fail") throw new Error("HTTP 503 · store_unavailable");
+      return {schema_version: 1, toggles: {safety_guardrails: {claude_ml_context_isolation: togglesMode === "on"}}};
+    }
+    if (path.startsWith("/v1/threads?view=summary")) {
+      return {schema_version: 1, has_more: false, threads: [
+        {id: "codex-main", title: "Codex", provider: "codex", model: "gpt-6.3-astra"},
+        {id: "opus-review", title: "Opus", provider: "claude", model: "claude-opus-5-5"},
+      ]};
+    }
+    if (path === "/v1/integrations/t3/threads") return {threads: [], next_offset: null};
+    if (path === "/v1/delegates") return {delegates: [{id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"}]};
+    if (path.endsWith("/profile")) {
+      if (deferProfile && path.includes("opus-review")) {
+        deferProfile = false;
+        return new Promise((resolve, reject) => { resolveProfile = resolve; rejectProfile = reject; });
+      }
+      return profRes(path);
+    }
+    if (path.startsWith("/v1/messages?")) return mlMsgPage("m-race", "orbis:opus-review", "Race ML Secret");
+    if (path === "/v1/messages" && method === "POST") {
+      sent.push({to: body.to, ml_tainted: body.ml_tainted});
+      return {schema_version: 1, message: {id: "m-sent-" + sent.length, to: body.to, state: "queued"}};
+    }
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "opus-review"});
+
+  const select = panel.findAll(n => n.name === "recipient_select")[0];
+  const mlToggle = panel.findAll(n => n.name === "ml_tainted")[0];
+  const claudeOpts = () => select.children.filter(o => o.dataset?.claudeBound === "true");
+  const allText = () => panel.findAll(() => true).map(n => n.textContent).join("\n");
+
+  // 1a. Older call fails at initial batch after newer call succeeded (isolation=false) -> newer verified state preserved.
+  deferFirstToggles = true;
+  const olderFail1 = panel.refresh();
+  togglesMode = "off";
+  await panel.refresh();
+  mlToggle.checked = true;
+  mlToggle.listeners.change();
+  select.value = "orbis:opus-review";
+  assert.match(allText(), /Race ML Secret/);
+  assert.ok(claudeOpts().every(o => o.disabled === false));
+  rejectFirstToggles(new Error("HTTP 503 · stale failure"));
+  await olderFail1;
+  assert.match(allText(), /Race ML Secret/);
+  assert.equal(select.value, "orbis:opus-review");
+  assert.ok(claudeOpts().every(o => o.disabled === false));
+
+  // 1b. Older call fails at view-key profile fetch after newer call succeeded -> newer verified state preserved.
+  deferProfile = true;
+  const olderFail2 = panel.refresh();
+  await new Promise(r => setImmediate(r));
+  assert.ok(typeof rejectProfile === "function");
+  togglesMode = "off";
+  await panel.refresh();
+  select.value = "orbis:opus-review";
+  assert.match(allText(), /Race ML Secret/);
+  assert.ok(claudeOpts().every(o => o.disabled === false));
+  rejectProfile(new Error("HTTP 503 · stale profile failure"));
+  await olderFail2;
+  assert.match(allText(), /Race ML Secret/);
+  assert.equal(select.value, "orbis:opus-review");
+  assert.ok(claudeOpts().every(o => o.disabled === false));
+
+  // Send still succeeds under newer verified isolation=false state.
+  panel.findAll(n => n.name === "subject")[0].value = "ML note";
+  panel.findAll(n => n.name === "body")[0].value = "Weights";
+  panel.forms[1].listeners.submit({preventDefault() {}});
+  await new Promise(r => setImmediate(r));
+  assert.deepEqual(sent, [{to: "orbis:opus-review", ml_tainted: true}]);
+
+  // 2. Older call succeeds (isolation=false) after newer call failed (503 -> fail-closed) -> fail-closed state preserved.
+  deferFirstToggles = true;
+  const olderOkAfterFail = panel.refresh();
+  togglesMode = "fail";
+  await panel.refresh();
+  assert.doesNotMatch(allText(), /Race ML Secret/);
+  assert.match(allText(), /ML-tainted payload withheld/);
+  assert.ok(claudeOpts().every(o => o.disabled === true));
+  resolveFirstToggles({schema_version: 1, toggles: {safety_guardrails: {claude_ml_context_isolation: false}}});
+  await olderOkAfterFail;
+  assert.doesNotMatch(allText(), /Race ML Secret/);
+  assert.match(allText(), /ML-tainted payload withheld/);
+  assert.ok(claudeOpts().every(o => o.disabled === true));
+
+  // 3a. Older call succeeds (isolation=true) after newer call succeeded (isolation=false) -> newer state preserved.
+  deferFirstToggles = true;
+  const olderOnAfterOff = panel.refresh();
+  togglesMode = "off";
+  await panel.refresh();
+  select.value = "orbis:opus-review";
+  assert.match(allText(), /Race ML Secret/);
+  assert.ok(claudeOpts().every(o => o.disabled === false));
+  resolveFirstToggles({schema_version: 1, toggles: {safety_guardrails: {claude_ml_context_isolation: true}}});
+  await olderOnAfterOff;
+  assert.match(allText(), /Race ML Secret/);
+  assert.equal(select.value, "orbis:opus-review");
+  assert.ok(claudeOpts().every(o => o.disabled === false));
+
+  // 3b. Older call succeeds (isolation=false) after newer call succeeded (isolation=true) -> newer fail-closed state preserved.
+  deferProfile = true;
+  const olderOffAfterOn = panel.refresh();
+  await new Promise(r => setImmediate(r));
+  assert.ok(typeof resolveProfile === "function");
+  togglesMode = "on";
+  await panel.refresh();
+  assert.doesNotMatch(allText(), /Race ML Secret/);
+  assert.match(allText(), /ML-tainted payload withheld/);
+  assert.ok(claudeOpts().every(o => o.disabled === true));
+  resolveProfile(profRes("/v1/threads/orbis:opus-review/profile"));
+  await olderOffAfterOn;
+  assert.doesNotMatch(allText(), /Race ML Secret/);
+  assert.match(allText(), /ML-tainted payload withheld/);
+  assert.ok(claudeOpts().every(o => o.disabled === true));
+  assert.equal(sent.length, 1);
 });

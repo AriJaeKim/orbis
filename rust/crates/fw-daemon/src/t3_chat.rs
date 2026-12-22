@@ -256,7 +256,7 @@ pub(crate) struct Delivery<'a> {
     request_id: Option<&'a str>,
     retry_only: bool,
     waiting: bool,
-    recheck: Option<&'a dyn Fn() -> bool>,
+    recheck: Option<&'a dyn Fn(bool) -> bool>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -414,7 +414,7 @@ pub(crate) fn respond(
                 && state.is_none_or(|root| sendable(root, thread))
         })
     };
-    let recheck = || eligible() && allowed(true);
+    let recheck = |persist| eligible() && allowed(persist);
     let options = Delivery {
         port: service.port, mode, request_id, retry_only: push.retry_only, waiting,
         recheck: Some(&recheck),
@@ -423,7 +423,7 @@ pub(crate) fn respond(
         return error(503, "t3_local_runtime_unavailable");
     }
     journal::once(state, &target, input, options, |bytes| {
-        if !eligible() || !allowed(false) {
+        if !recheck(false) {
             return Err(DeliveryError::NotSendable);
         }
         deliver(dir, verb, &target, bytes, options)
@@ -442,7 +442,7 @@ pub(crate) fn mailbox_send(
 ) -> bool {
     let (Some(dir), Some(root)) = (live.bridge_userdata.as_deref(), live.daemon_dir.as_deref()) else { return false };
     let Some(service) = bridge(Some(live)).filter(|s| s.up) else { return false };
-    let recheck = || {
+    let recheck = |_| {
         valid(id) && sendable(root, id)
             && open(dir).is_ok_and(|db| {
                 db.prepare(&format!("SELECT 1{ACTIVE} AND t.thread_id=?1"))
@@ -455,7 +455,7 @@ pub(crate) fn mailbox_send(
         retry_only: false, waiting: false, recheck: Some(&recheck),
     };
     journal::once(Some(root), id, input, options, |bytes| {
-        if !local_runtime(dir, service.port) || !recheck() {
+        if !local_runtime(dir, service.port) || !recheck(false) {
             return Err(DeliveryError::Unavailable);
         }
         deliver(dir, "send", id, bytes, options)
@@ -482,20 +482,19 @@ fn local_runtime(dir: &Path, port: u16) -> bool {
 pub(crate) fn deliver(
     dir: &Path, verb: &str, target: &str, input: Vec<u8>, options: Delivery<'_>,
 ) -> Result<Value, DeliveryError> {
-    deliver_with(verb, target, input, options, |message| mcp::send(dir, target, message, options), |input| {
-        if !local_runtime(dir, options.port) {
-            return Err(DeliveryError::RuntimeChanged);
-        }
+    deliver_with(verb, target, input, options, |message| mcp::send(dir, target, message, options), || {
+        if !local_runtime(dir, options.port) { return Err(DeliveryError::RuntimeChanged); }
         let mut cmd = client(dir).map_err(|_| DeliveryError::Unavailable)?;
         cmd.args(["thread", verb, target, "-", "--json"]);
-        run(&mut cmd, input)
-    })
+        Ok(cmd)
+    }, |mut cmd, input| run(&mut cmd, input))
 }
 
-fn deliver_with(
+fn deliver_with<C>(
     verb: &str, target: &str, input: Vec<u8>, options: Delivery<'_>,
     send: impl FnOnce(&str) -> Result<Value, DeliveryError>,
-    cli: impl FnOnce(Vec<u8>) -> Result<Vec<u8>, DeliveryError>,
+    prepare: impl FnOnce() -> Result<C, DeliveryError>,
+    cli: impl FnOnce(C, Vec<u8>) -> Result<Vec<u8>, DeliveryError>,
 ) -> Result<Value, DeliveryError> {
     if options.waiting && options.mode == DeliveryMode::Steer {
         return Err(DeliveryError::NotSendable);
@@ -514,10 +513,10 @@ fn deliver_with(
             Err(failure) => return Err(failure),
         }
     }
-    if options.recheck.is_some_and(|check| !check()) {
-        return Err(DeliveryError::NotSendable);
-    }
-    let stdout = cli(input)?;
+    if options.recheck.is_some_and(|check| !check(false)) { return Err(DeliveryError::NotSendable); }
+    let cmd = prepare()?;
+    if options.recheck.is_some_and(|check| !check(true)) { return Err(DeliveryError::NotSendable); }
+    let stdout = cli(cmd, input)?;
     if verb == "send" {
         return mcp::cli_receipt(&stdout, target, options.waiting).ok_or(DeliveryError::Unconfirmed);
     }
@@ -672,11 +671,11 @@ mod tests {
                     if expected == 503 {
                         assert_eq!(options.mode, DeliveryMode::Queue);
                         assert_eq!(options.request_id, Some("ui-2"));
-                        assert!(options.recheck.unwrap()());
+                        assert!(options.recheck.unwrap()(false));
                         let result = deliver_with(verb, thread, input, options, |_| {
                             db.execute("UPDATE orchestration_v2_projection_runs SET status='waiting'", []).unwrap();
                             Err(DeliveryError::Runtime)
-                        }, |_| panic!("queued text must not answer the question"));
+                        }, || Ok(()), |(), _| panic!("queued text must not answer the question"));
                         assert_eq!(result, Err(DeliveryError::NotSendable));
                         db.execute("UPDATE orchestration_v2_projection_runs SET status='running'", []).unwrap();
                         return Err(DeliveryError::Unconfirmed);
