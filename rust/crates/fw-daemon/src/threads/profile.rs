@@ -62,6 +62,14 @@ impl ThreadProfile {
         }
     }
 
+    fn has_threshold_overrides(&self) -> bool {
+        let o = &self.overrides;
+        o.auto_compact_threshold_pct.is_some()
+            || o.auto_clear_threshold_pct.is_some()
+            || o.auto_compact_threshold_tokens.is_some()
+            || o.auto_clear_threshold_tokens.is_some()
+    }
+
     pub fn reset_overrides(&mut self) {
         self.overrides = ThreadOverrides::default();
     }
@@ -242,10 +250,25 @@ impl ThreadStore {
         if !storage::regular_exists_no_follow(&path)? {
             return Ok(ThreadProfile::inherited(key));
         }
-        let bytes = storage::read(&path, MAX_PROFILE_BYTES)?;
-        let mut profile: ThreadProfile = parse_strict_record(&bytes, MAX_PROFILE_BYTES)?;
-        if profile.thread_key != key.as_str()
-            || profile.schema_version != SCHEMA_VERSION
+        let mut profile = Self::read_saved_profile(&path)?;
+        if profile.thread_key != key.as_str() {
+            return Err(StoreError::Corrupt("invalid thread profile envelope".into()));
+        }
+        if profile.has_threshold_overrides() {
+            let (global, legacy) = self
+                .saved_context_policy()
+                .unwrap_or_else(|_| (ContextPolicy::default(), true));
+            if legacy {
+                crate::context_policy::migrate_legacy_overrides(&mut profile.overrides, &global);
+            }
+        }
+        Ok(profile)
+    }
+
+    fn read_saved_profile(path: &Path) -> Result<ThreadProfile, StoreError> {
+        let bytes = storage::read(path, MAX_PROFILE_BYTES)?;
+        let profile: ThreadProfile = parse_strict_record(&bytes, MAX_PROFILE_BYTES)?;
+        if profile.schema_version != SCHEMA_VERSION
             || profile.revision == 0
             || profile.updated_at.is_none()
         {
@@ -256,15 +279,45 @@ impl ThreadStore {
         profile
             .validate()
             .map_err(|e| StoreError::Corrupt(e.to_string()))?;
-        if profile.overrides.auto_compact_threshold_pct.is_some()
-            || profile.overrides.auto_clear_threshold_pct.is_some()
-            || profile.overrides.auto_compact_threshold_tokens.is_some()
-            || profile.overrides.auto_clear_threshold_tokens.is_some()
-        {
-            let global = self.context_policy().ok().unwrap_or_default();
-            crate::context_policy::migrate_legacy_overrides(&mut profile.overrides, &global);
-        }
         Ok(profile)
+    }
+
+    /// Upgrade every saved thread override against the first v3 global policy. Call with the
+    /// thread lock held. Unreadable profiles are left as they are and keep failing closed.
+    pub(super) fn persist_legacy_override_migrations(
+        &self,
+        global: &ContextPolicy,
+    ) -> Result<(), StoreError> {
+        let dir = self.state_dir().join(SESSIONS_DIR).join("profiles");
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        storage::verify_dir_no_reparse(&dir)?;
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let Ok(mut profile) = Self::read_saved_profile(&path) else {
+                continue;
+            };
+            if !ThreadKey::parse(&profile.thread_key)
+                .is_ok_and(|key| self.profile_path(&key) == path)
+                || !crate::context_policy::migrate_legacy_overrides(&mut profile.overrides, global)
+            {
+                continue;
+            }
+            // Keep `updated_at`: it dates the observed token count, which has not changed.
+            profile.revision = profile
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| StoreError::Corrupt("profile revision exhausted".into()))?;
+            let bytes = serde_json::to_vec(&profile).map_err(io::Error::other)?;
+            storage::atomic_private(&path, &bytes)?;
+        }
+        Ok(())
     }
 
     fn edit_profile(

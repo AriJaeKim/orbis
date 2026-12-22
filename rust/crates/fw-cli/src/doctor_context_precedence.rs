@@ -20,6 +20,9 @@ fn fix_for(state: PrecedenceState, reason: &str) -> Option<&'static str> {
         (_, "clear_compact_headroom_violated") => Some(
             "Set clear_limit + 40,000 <= compact_backstop (e.g., Claude 120K/175K, Codex 100K/160K, Antigravity 150K/190K+) across provider configs and Orbis policy.",
         ),
+        (_, "clear_compact_pct_inverted") => Some(
+            "Set auto_clear_threshold_pct below auto_compact_threshold_pct in the Orbis policy or the thread override that lowered it.",
+        ),
         (_, "clear_cannot_fire_t3_compact_no_schedule" | "clear_cannot_fire" | "clear_cannot_fire_missing_token_limit") => Some(
             "Disable t3_compact or add a bounded compact_schedule and positive token_limit so auto-clear can fire ahead of compaction.",
         ),

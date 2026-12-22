@@ -258,6 +258,11 @@ impl ContextThresholdOverride {
     }
 }
 
+/// First token count at which `pct` of `window` is reached.
+fn pct_tokens(window: u64, pct: u8) -> u64 {
+    (u128::from(window) * u128::from(pct)).div_ceil(PERCENT_SCALE) as u64
+}
+
 impl ContextPolicy {
     pub fn is_legacy_schema(&self) -> bool {
         self.schema_version < POLICY_SCHEMA
@@ -579,9 +584,13 @@ impl ContextPolicy {
         }
     }
 
-    /// Fit saved token limits to the effective window. Limits that already fit, and limits for
-    /// an unknown window, are unchanged. A compact limit at or beyond the window defers to
-    /// `auto_compact_threshold_pct`, and the clear limit then stays ahead of that backstop.
+    /// Fit saved limits to the effective window so clearing always runs before compaction,
+    /// including when one side is a token limit and the other a percentage. Limits that already
+    /// fit, and limits for an unknown window, are unchanged.
+    ///
+    /// A compact limit at or beyond the window defers to `auto_compact_threshold_pct`. A clear
+    /// limit that would run too late becomes an explicit token limit, even when only
+    /// `auto_clear_threshold_pct` was saved.
     pub(crate) fn token_thresholds_within(&self, model_max_tokens: u64) -> ResolvedTokenThresholds {
         let saved = ResolvedTokenThresholds {
             auto_compact_threshold_tokens: self.auto_compact_threshold_tokens,
@@ -590,19 +599,33 @@ impl ContextPolicy {
         let Some(window) = self.effective_window_tokens(model_max_tokens) else {
             return saved;
         };
-        let fits = |limit: Option<u64>| limit.is_none_or(|tokens| tokens < window);
-        if fits(saved.auto_compact_threshold_tokens) && fits(saved.auto_clear_threshold_tokens) {
-            return saved;
-        }
         let compact = saved.auto_compact_threshold_tokens.filter(|&c| c < window);
         let backstop = compact.unwrap_or_else(|| self.compact_pct_tokens(window));
-        let clear = saved.auto_clear_threshold_tokens.and_then(|clear| {
-            if backstop >= MIN_THRESHOLD_TOKENS + MIN_CLEAR_COMPACT_HEADROOM_TOKENS {
-                Some(clear.min(backstop - MIN_CLEAR_COMPACT_HEADROOM_TOKENS))
-            } else {
-                self.clear_tokens_below(clear, window, backstop)
-            }
-        });
+        let pct_clear = self
+            .auto_clear_threshold_pct
+            .map(|pct| pct_tokens(window, pct));
+        let clear = saved
+            .auto_clear_threshold_tokens
+            .or(pct_clear)
+            .and_then(|clear| {
+                let has_headroom =
+                    backstop >= MIN_THRESHOLD_TOKENS + MIN_CLEAR_COMPACT_HEADROOM_TOKENS;
+                let latest = if has_headroom {
+                    backstop - MIN_CLEAR_COMPACT_HEADROOM_TOKENS
+                } else {
+                    backstop
+                };
+                if clear < window && (!self.auto_compact_enabled || clear <= latest) {
+                    return saved.auto_clear_threshold_tokens;
+                }
+                Some(if has_headroom {
+                    latest
+                } else {
+                    pct_clear
+                        .unwrap_or_else(|| pct_tokens(window, DEFAULT_AUTO_CLEAR_THRESHOLD_PCT))
+                        .min(backstop)
+                })
+            });
         ResolvedTokenThresholds {
             auto_compact_threshold_tokens: compact,
             auto_clear_threshold_tokens: clear,
@@ -611,8 +634,7 @@ impl ContextPolicy {
 
     /// First token count at which `auto_compact_threshold_pct` of `window` is reached.
     pub(crate) fn compact_pct_tokens(&self, window: u64) -> u64 {
-        (u128::from(window) * u128::from(self.auto_compact_threshold_pct)).div_ceil(PERCENT_SCALE)
-            as u64
+        pct_tokens(window, self.auto_compact_threshold_pct)
     }
 
     /// Return the effective warm-cache TTL in seconds, falling back to

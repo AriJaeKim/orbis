@@ -226,6 +226,7 @@ fn assemble_for_provider(
         mid_tool_chain,
         store,
         thread,
+        latest.is_some(),
         latest.is_some_and(|m| !m.partial && !m.content.trim().is_empty()),
         inherited.auto_compact_enabled,
         &|| {
@@ -483,9 +484,16 @@ fn assemble_for_provider(
             input,
         })
     });
+    // Only a compaction that dropped history can have lost an unsaved snapshot.
+    let snapshot_alert = (compact.is_some() && decision.backstop_snapshot_alert).then(|| {
+        eprintln!(
+            "warning: compacting thread {} at backstop without verified snapshot (snapshot_failed_backstop_alert)",
+            thread.id
+        );
+        "snapshot_failed_backstop_alert".to_owned()
+    });
     let projection = (restore_receipt.is_some()
         || compact.is_some()
-        || decision.backstop_snapshot_alert
         || (action == ContextAction::None && decision.rearm))
         .then(|| Pending::Projection {
             id: thread.id.clone(),
@@ -496,9 +504,7 @@ fn assemble_for_provider(
             restore_receipt,
             defer_restore: false,
             rearm: decision.rearm,
-            snapshot_alert: decision
-                .backstop_snapshot_alert
-                .then(|| "snapshot_failed_backstop_alert".to_owned()),
+            snapshot_alert,
             compact_snapshot,
             at: now,
         });

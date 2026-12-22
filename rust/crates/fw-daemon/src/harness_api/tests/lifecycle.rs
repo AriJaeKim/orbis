@@ -122,14 +122,25 @@ fn hold_compact_verified_clear_then_restore_after_reopen() {
         &upstream.base_url,
         IO_TIMEOUT,
     )));
-    let sessions = SessionService::without_runner(store);
+    let sessions = SessionService::without_runner(store.clone());
     let post = |n| post_with_sessions(&service, Some(&sessions), &body(n));
-    assert_eq!(action(post(8499)), "hold");
+    let set_clear = |enabled: bool| {
+        let patch =
+            serde_json::from_value(json!({"overrides":{"auto_clear_enabled":enabled}})).unwrap();
+        let key = crate::threads::ThreadKey::parse(ID).unwrap();
+        store
+            .patch_thread_profile(&key, patch, chrono::Utc::now())
+            .unwrap();
+    };
+    // The saved 9.5K clear limit would land after the 8.5K compact backstop, so it moves to 60%.
+    assert_eq!(action(post(5999)), "hold");
     assert!(
         upstream_messages(&upstream, 0)
             .iter()
             .any(|m| m["content"] == original)
     );
+    // Only a thread that cannot clear reaches the compact backstop.
+    set_clear(false);
     assert_eq!(action(post(8500)), "compact");
     let compact = upstream_messages(&upstream, 1);
     assert!(!compact.iter().any(|m| m["content"] == original));
@@ -139,7 +150,8 @@ fn hold_compact_verified_clear_then_restore_after_reopen() {
             .any(|m| m["content"].as_str().unwrap().contains("early goal"))
     );
     assert!(sessions.get_thread(ID).unwrap().clear_events.is_empty());
-    assert_eq!(action(post(9500)), "clear_with_handoff");
+    set_clear(true);
+    assert_eq!(action(post(6000)), "clear_with_handoff");
     let thread = sessions.get_thread(ID).unwrap();
     assert_eq!(thread.clear_events.len(), 1);
     assert_eq!(thread.messages[0].content, original);

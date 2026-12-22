@@ -186,7 +186,8 @@ pub(super) struct Decision {
 
 /// `compact_enabled` is the thread's saved switch. A small selected window turns compaction
 /// off in `policy` because clearing owns it, but a blocked clear still needs the backstop.
-/// `handoff_tokens` sizes the handoff a clear would restore, or `None` if none can be planned.
+/// `has_reply` is whether a saved reply exists, even an interrupted one. `handoff_tokens` sizes
+/// the handoff a clear would restore, or `None` if none can be planned.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn decide(
     input: &PromptBody,
@@ -199,6 +200,7 @@ pub(super) fn decide(
     mid_tool_chain: bool,
     store: &ThreadStore,
     thread: &ThreadRecord,
+    has_reply: bool,
     bookmark_available: bool,
     compact_enabled: bool,
     handoff_tokens: &dyn Fn() -> Option<u64>,
@@ -247,12 +249,6 @@ pub(super) fn decide(
             .reason_codes
             .iter()
             .any(|s| s == "snapshot_failed_backstop_alert");
-        if backstop_snapshot_alert {
-            eprintln!(
-                "warning: compacting thread {} at backstop without verified snapshot (snapshot_failed_backstop_alert)",
-                thread.id
-            );
-        }
         let action = match result.decision {
             ThreadLifecycleDecision::ClearBookmarkRestore => ContextAction::ClearWithHandoff,
             ThreadLifecycleDecision::Compact => ContextAction::Compact,
@@ -313,11 +309,16 @@ pub(super) fn decide(
     let (mut action, mut latch) = evaluate(if can_clear { policy } else { &compact_only });
     // A blocked clear waits, but must not remove the backstop that keeps the thread usable.
     // The reviewed path above already budgets more than the largest planned handoff.
-    if action == ContextAction::ClearWithHandoff
-        && (store.clear_blockers(thread, profile) != (false, false)
-            || handoff_tokens().is_some_and(|tokens| prefix_tokens + tokens >= clear_limit))
-    {
-        (action, latch) = evaluate(&compact_only);
+    if action == ContextAction::ClearWithHandoff {
+        let handoff_blocked = match handoff_tokens() {
+            Some(tokens) => prefix_tokens + tokens >= clear_limit,
+            // An interrupted reply cannot be handed off, so wait for a complete one. A thread
+            // with no reply is reported to the caller until the backstop can take over.
+            None => has_reply || (compact_enabled && used >= compact_trigger),
+        };
+        if handoff_blocked || store.clear_blockers(thread, profile) != (false, false) {
+            (action, latch) = evaluate(&compact_only);
+        }
     }
     Ok(Decision {
         action,

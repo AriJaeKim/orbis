@@ -565,7 +565,7 @@ where
     // HTTP serves this snapshot before the first poll. The runtime environment
     // is already known, even though the cached readings have no fresh evidence.
     status["environment"] = json!(options.environment.as_str());
-    let startup_prec = super::status::record_startup_context_precedence(dir, &startup_skill_dir, log, &mut status).to_json();
+    let startup_prec = super::status::record_startup_context_precedence(dir, &startup_skill_dir, log, &mut status).to_status_json();
     if let Some(server) = &mut http {
         let workers = crate::runtime_capabilities::RuntimeWiring {
             runner_attached: has_runner,

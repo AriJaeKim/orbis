@@ -280,3 +280,34 @@ fn migration_handles_legacy_80_95_and_one_sided_clear_tokens() {
     assert!(!changed_again);
     assert_eq!(again, migrated_cl);
 }
+
+#[test]
+fn policy_writes_check_the_given_home_and_tests_never_read_the_real_one() {
+    assert_eq!(super::resolve_policy_write_host_home(), (None, true));
+
+    let dir = crate::storage::tests::TempDir::new("isolated-home");
+    let state = dir.path().join("daemon");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    let set_native = |limit: &str| {
+        let env = serde_json::json!({"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": limit}});
+        std::fs::write(home.join(".claude/settings.json"), env.to_string()).unwrap();
+    };
+    let store = crate::threads::ThreadStore::open(&state).unwrap();
+    let policy = super::ContextPolicy::default();
+    // Claude's own 155K compaction would run before the default 120K clear has 40K of headroom.
+    set_native("155000");
+    let err = store
+        .set_context_policy_checked(policy.clone(), Some(&home), true)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("default claude clear (120000)"), "{err}");
+    set_native("175000");
+    assert!(
+        store
+            .set_context_policy_checked(policy.clone(), Some(&home), true)
+            .is_ok()
+    );
+    assert!(store.set_context_policy(policy).is_ok());
+}

@@ -12,6 +12,8 @@ fn fixture(log: &str) -> (TempDir, ThreadStore, ThreadMessage, ThreadRecord) {
         .set_context_policy(ContextPolicy {
             auto_compact_enabled: true,
             auto_compact_threshold_tokens: Some(4000),
+            // These tests cover compaction receipts; a clear would otherwise run first.
+            auto_clear_enabled: false,
             ..Default::default()
         })
         .unwrap();

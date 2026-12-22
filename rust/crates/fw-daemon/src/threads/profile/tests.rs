@@ -366,14 +366,23 @@ fn legacy_saved_thread_overrides_migrate_on_load_without_409() {
     let root = TempDir::new("legacy-thread-overrides");
     let store = ThreadStore::open(root.path()).unwrap();
     let now = Utc::now();
-    store
-        .set_context_policy(ContextPolicy {
-            auto_clear_threshold_tokens: Some(120_000),
-            auto_compact_threshold_tokens: Some(175_000),
-            ..Default::default()
-        })
-        .unwrap();
-
+    let first_v3 = ContextPolicy {
+        auto_clear_threshold_tokens: Some(120_000),
+        auto_compact_threshold_tokens: Some(175_000),
+        ..Default::default()
+    };
+    let check = |key: &ThreadKey, name: &str| {
+        let loaded = store.thread_profile(key).unwrap();
+        let resolved = effective_policy(&store.context_policy().unwrap(), Some(&loaded));
+        assert_eq!(
+            resolved.effective_policy.validate_persisted(),
+            Ok(()),
+            "case={name} overrides={:?}",
+            loaded.overrides
+        );
+        loaded
+    };
+    let mut saved = Vec::new();
     for (name, overrides) in [
         (
             "pair-tok",
@@ -397,15 +406,92 @@ fn legacy_saved_thread_overrides_migrate_on_load_without_409() {
         let mut raw = json!(profile);
         raw["overrides"] = overrides;
         fs::write(store.profile_path(&key), serde_json::to_vec(&raw).unwrap()).unwrap();
+        check(&key, name);
+        saved.push((name, key, profile));
+    }
+    let corrupt = root.path().join("sessions/profiles/corrupt.json");
+    fs::write(&corrupt, "{").unwrap();
 
-        let loaded = store.thread_profile(&key).unwrap();
-        let resolved = effective_policy(&store.context_policy().unwrap(), Some(&loaded));
-        assert_eq!(
-            resolved.effective_policy.validate_persisted(),
-            Ok(()),
-            "case={name} overrides={:?}",
-            loaded.overrides
-        );
+    // The first v3 save writes the upgrade once, without making the observation look newer.
+    store.set_context_policy(first_v3.clone()).unwrap();
+    for (name, key, before) in &saved {
+        let after = check(key, name);
+        assert_eq!(after.revision, before.revision + 1, "{name}");
+        assert_eq!(after.updated_at, before.updated_at, "{name}");
+        let on_disk: Value =
+            serde_json::from_slice(&fs::read(store.profile_path(key)).unwrap()).unwrap();
+        assert_eq!(on_disk["overrides"], json!(after)["overrides"], "{name}");
+    }
+    assert_eq!(fs::read(&corrupt).unwrap(), b"{");
+    // Later saves leave thread records alone.
+    store.set_context_policy(first_v3).unwrap();
+    for (name, key, before) in &saved {
+        assert_eq!(check(key, name).revision, before.revision + 1, "{name}");
+    }
+}
+
+#[test]
+fn doctor_and_daemon_agree_on_thread_overrides_across_policy_saves() {
+    use fw_core::context_precedence::{ContextPrecedencePaths, PrecedenceState, evaluate_from_paths};
+    let root = TempDir::new("override-agreement");
+    let state = root.path().join("daemon");
+    let home = root.path().join("home");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let store = ThreadStore::open(&state).unwrap();
+    let key = ThreadKey::parse("agreement").unwrap();
+    let now = Utc::now();
+    let write = |overrides: Value| {
+        let mut raw = json!(store.update_thread_runtime(&key, now, |_| {}).unwrap());
+        raw["overrides"] = overrides;
+        fs::write(store.profile_path(&key), raw.to_string()).unwrap();
+    };
+    let usable = |label: &str| {
+        let profile = store.thread_profile(&key).unwrap();
+        let daemon = effective_policy(&store.context_policy().unwrap(), Some(&profile))
+            .effective_policy
+            .validate_persisted()
+            .is_ok();
+        let paths = ContextPrecedencePaths::discover(Some(root.path()), Some(&state), Some(&home), true);
+        let report = evaluate_from_paths(&paths, now);
+        assert_eq!(daemon, report.state != PrecedenceState::Blocked, "{label}: {report:?}");
+        daemon
+    };
+    let save = |clear, compact, window| {
+        store
+            .set_context_policy(ContextPolicy {
+                auto_clear_threshold_tokens: clear,
+                auto_compact_threshold_tokens: compact,
+                context_window_k_tokens: window,
+                ..Default::default()
+            })
+            .unwrap();
+    };
+
+    write(json!({"auto_clear_threshold_tokens": 190_000, "auto_compact_threshold_tokens": 155_000}));
+    assert!(usable("legacy pair before any save"));
+    save(Some(120_000), Some(175_000), None);
+    assert!(usable("legacy pair after the first v3 save"));
+
+    // A later, deliberate change is reported rather than silently repaired.
+    write(json!({"auto_clear_threshold_tokens": 130_000}));
+    assert!(usable("lone clear fits 175K"));
+    save(Some(100_000), Some(160_000), None);
+    assert!(!usable("lone clear no longer fits 160K"));
+
+    for (overrides, expected) in [
+        (json!({"auto_clear_threshold_pct": 80, "auto_compact_threshold_pct": 70}), false),
+        (json!({"auto_clear_threshold_pct": 85}), false),
+        (json!({"auto_clear_threshold_pct": 84}), true),
+        (json!({"auto_compact_threshold_tokens": 110_000}), true),
+    ] {
+        write(overrides.clone());
+        assert_eq!(usable(&overrides.to_string()), expected);
+    }
+    save(None, None, Some(200));
+    for (compact, expected) in [(200_000, false), (199_000, true)] {
+        write(json!({"auto_compact_threshold_tokens": compact}));
+        assert_eq!(usable(&format!("compact {compact} in a 200K window")), expected);
     }
 }
 

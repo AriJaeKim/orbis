@@ -215,7 +215,7 @@ pub(crate) fn evaluate_at_idle(
         || matches!(policy.auto_clear_trigger, AutoClearTrigger::ManualOnly);
     // A small selected window turns compaction off in favor of clearing. When this thread
     // cannot clear, compaction is its only backstop, so honor the saved switch.
-    let mut compact_allowed =
+    let compact_allowed =
         policy.auto_compact_enabled || (clear_disabled && saved_compact_enabled);
     let check_headroom = compact_allowed && !clear_disabled;
     let raw_clear = if let Some(explicit_clear) = policy.auto_clear_threshold_tokens {
@@ -235,8 +235,9 @@ pub(crate) fn evaluate_at_idle(
         if compact_backstop >= MIN_THRESHOLD_TOKENS + MIN_CLEAR_COMPACT_HEADROOM_TOKENS {
             compact_backstop - MIN_CLEAR_COMPACT_HEADROOM_TOKENS
         } else {
-            compact_allowed = false;
-            raw_clear
+            // No room for headroom. Clearing still runs first, and a blocked clear keeps
+            // compaction as its backstop.
+            raw_clear.min(compact_backstop)
         }
     } else {
         raw_clear

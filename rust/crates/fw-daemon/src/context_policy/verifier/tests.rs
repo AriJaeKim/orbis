@@ -370,13 +370,58 @@ fn saved_policies_cap_against_real_model_window_without_failing() {
     assert_eq!(capped.hard_clear_tokens, 144_000);
     assert_eq!(capped.rearm_tokens, 184_000 * 60 / 100);
 
-    // 5. Small window where 40K headroom cannot fit: disables compact cleanly instead of erroring.
+    // 5. Small window where 40K headroom cannot fit: a blocked clear still compacts.
     let mut small = warm();
     small.context_window = 64_000;
     small.avg_turn_growth_tokens = 12_000; // ceiling = 64K - 16K - 12K = 36K (< 44K)
     small.current_tokens = 40_000;
     small.active_uncommitted_edit = true;
     let r5 = evaluate(&small, &put_80_85, &ThreadRuntime::default()).unwrap();
-    assert_eq!(r5.decision, Defer);
-    assert!(r5.reason_codes.iter().any(|r| r == "compact_disabled"));
+    assert_eq!(r5.decision, Compact);
+    assert!(r5.reason_codes.iter().any(|r| r == "backstop_fallback"));
+}
+
+#[test]
+fn small_windows_clear_first_and_keep_compaction_for_blocked_clears() {
+    let half = ContextPolicy {
+        auto_compact_threshold_pct: 50,
+        auto_clear_threshold_pct: Some(45),
+        compact_rearm_pct: Some(40),
+        ..Default::default()
+    };
+    // A 70% clear lands after the explicit 40K compact limit.
+    let mixed = ContextPolicy {
+        auto_compact_threshold_tokens: Some(40_000),
+        auto_clear_threshold_pct: Some(70),
+        ..Default::default()
+    };
+    // A clear token limit lands after the 50% compact backstop.
+    let late_tokens = ContextPolicy {
+        auto_clear_threshold_tokens: Some(50_000),
+        ..half.clone()
+    };
+    for policy in [half, mixed, late_tokens] {
+        let run = |used: u64, blocked: bool| {
+            let mut x = warm();
+            x.context_window = 64_000;
+            x.current_tokens = used;
+            x.active_uncommitted_edit = blocked;
+            evaluate(&x, &policy, &ThreadRuntime::default()).unwrap()
+        };
+        let probe = run(8_000, false);
+        let (clear, backstop) = (probe.hard_clear_tokens, probe.ideal_trigger_tokens);
+        assert!(clear <= backstop && backstop < 44_000, "{probe:?}");
+        assert_eq!(run(clear - 1, false).decision, Defer);
+        assert_eq!(run(clear, false).decision, ClearBookmarkRestore);
+        assert_eq!(run(backstop, false).decision, ClearBookmarkRestore);
+        // `backstop`, then past the hard ceiling.
+        for used in [backstop, 60_000, 63_999] {
+            let blocked = run(used, true);
+            assert_eq!(blocked.decision, Compact, "{used}: {blocked:?}");
+            assert!(blocked.reason_codes.iter().any(|r| r == "backstop_fallback"));
+        }
+        if clear < backstop {
+            assert_eq!(run(backstop - 1, true).decision, Defer);
+        }
+    }
 }

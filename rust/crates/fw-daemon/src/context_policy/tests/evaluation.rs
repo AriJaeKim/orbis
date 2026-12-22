@@ -559,3 +559,57 @@ fn out_of_window_token_limits_never_let_percentage_compaction_run_first() {
         assert_eq!(limits.auto_compact_threshold_tokens, Some(175_000));
     }
 }
+
+#[test]
+fn mixed_token_and_percentage_limits_always_clear_before_compacting() {
+    let base = ContextPolicy::default;
+    let clear_tokens = |clear| ContextPolicy {
+        auto_clear_threshold_tokens: Some(clear),
+        ..base()
+    };
+    let compact_tokens = |compact, clear_pct| ContextPolicy {
+        auto_compact_threshold_tokens: Some(compact),
+        auto_clear_threshold_pct: clear_pct,
+        ..base()
+    };
+    // (policy, window, first token count that clears, compaction backstop).
+    for (policy, window, first_clear, backstop) in [
+        (clear_tokens(120_000), 128_000, 68_800, 108_800),
+        (clear_tokens(120_000), 130_000, 70_500, 110_500),
+        (clear_tokens(190_000), 200_000, 130_000, 170_000),
+        (compact_tokens(100_000, Some(60)), 200_000, 60_000, 100_000),
+        // Percentages alone also need the headroom, not just the right order.
+        (base(), 128_000, 68_800, 108_800),
+        // Too small for headroom: a 60% clear of 24K would run after a 20K compact limit.
+        (compact_tokens(20_000, Some(60)), 40_000, 20_000, 20_000),
+    ] {
+        let act = |policy: &ContextPolicy, used| {
+            let mut latch = CompactionHysteresis::armed();
+            evaluate_context_action_for_tokens(policy, used, window, 0, false, &mut latch)
+        };
+        let label = format!("{window}/{first_clear}: {policy:?}");
+        assert_eq!(act(&policy, first_clear - 1), ContextAction::None, "{label}");
+        for used in [first_clear, backstop, window] {
+            assert_eq!(act(&policy, used), ContextAction::ClearWithHandoff, "{label}");
+        }
+        // The cap moves only the clear limit. Compaction alone still starts at its own backstop.
+        let no_clear = ContextPolicy {
+            auto_clear_enabled: false,
+            ..policy.clone()
+        };
+        assert_eq!(act(&no_clear, backstop - 1), ContextAction::None, "{label}");
+        assert_eq!(act(&no_clear, backstop), ContextAction::Compact, "{label}");
+        // With compaction off there is nothing to stay ahead of.
+        let no_compact = ContextPolicy {
+            auto_compact_enabled: false,
+            ..policy.clone()
+        };
+        assert_eq!(
+            no_compact
+                .token_thresholds_within(window)
+                .auto_clear_threshold_tokens,
+            policy.auto_clear_threshold_tokens,
+            "{label}"
+        );
+    }
+}

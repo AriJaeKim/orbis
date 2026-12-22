@@ -455,3 +455,115 @@ fn fallback_restore_that_cannot_fit_defers_then_compacts() {
     assert_eq!(assemble(5_990, 7_000), Ok("hold"));
     assert_eq!(assemble(5_990, 8_600), Ok("compact"));
 }
+
+#[test]
+fn fallback_clear_without_a_complete_reply_reaches_the_compaction_backstop() {
+    // 10K window: clear at 60%, compact backstop at 85%.
+    let run = |prepare: fn(&ThreadStore, &std::path::Path), used: u64| {
+        fallback_action(ContextPolicy::default(), prepare, json!({"used_tokens": used}))
+    };
+    let interrupted = |store: &ThreadStore, _: &std::path::Path| {
+        store
+            .append_message(
+                ID,
+                NewMessage {
+                    id: None,
+                    role: "assistant".into(),
+                    content: "half an ans".into(),
+                    finish_reason: None,
+                    partial: true,
+                },
+                Utc::now(),
+            )
+            .unwrap();
+    };
+    let blank = |store: &ThreadStore, _: &std::path::Path| append_msg(store, "assistant", "  ");
+    for prepare in [interrupted, blank] {
+        assert_eq!(run(prepare, 7_000), (200, json!("hold")));
+        for used in [8_600, 9_000] {
+            assert_eq!(run(prepare, used), (200, json!("compact")));
+        }
+    }
+
+    // With no reply at all there is nothing to hand off. The caller is told so until compaction
+    // can take over, and is always told when compaction is switched off.
+    let user_only = |auto_compact_enabled: bool, used: u64| {
+        let dir = crate::storage::tests::TempDir::new("fallback-user-only");
+        let store = ThreadStore::open(dir.path()).unwrap();
+        for i in 0..8 {
+            append_msg(&store, "user", &format!("turn {i} {}", "keep working ".repeat(120)));
+        }
+        let thread = store.get_thread(ID).unwrap();
+        let policy = ContextPolicy {
+            auto_compact_enabled,
+            ..Default::default()
+        };
+        let input = PromptBody {
+            target: "local".into(),
+            model: "local-model".into(),
+            model_max_tokens: Some(10_000),
+            used_tokens: Some(used),
+            ..Default::default()
+        };
+        assemble_thread_messages(
+            &thread,
+            None,
+            "continue".into(),
+            DEFAULT_THREAD_CONTEXT_BYTES,
+            &input,
+            &policy,
+            &store,
+            Utc::now(),
+        )
+        .map(|assembly| assembly.action)
+        .map_err(|response| response.status)
+    };
+    assert_eq!(user_only(true, 7_000), Err(409));
+    assert_eq!(user_only(true, 8_600), Ok("compact"));
+    assert_eq!(user_only(true, 9_000), Ok("compact"));
+    assert_eq!(user_only(false, 9_000), Err(409));
+}
+
+#[test]
+fn skipped_compaction_is_not_recorded_as_an_unsafe_one() {
+    let dir = temp_sessions_dir("skipped-compact");
+    let state = dir.join("daemon");
+    let home = dir.join("home");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let store = ThreadStore::open(&state).unwrap();
+    append_msg(&store, "user", "first question");
+    let input = PromptBody {
+        target: "claude".into(),
+        model: "claude-opus-5-6".into(),
+        model_max_tokens: Some(200_000),
+        used_tokens: Some(180_000),
+        ..Default::default()
+    };
+    let assembly = assemble_thread_messages(
+        &store.get_thread(ID).unwrap(),
+        None,
+        "continue".into(),
+        DEFAULT_THREAD_CONTEXT_BYTES,
+        &input,
+        &store.context_policy().unwrap(),
+        &store,
+        Utc::now(),
+    )
+    .map_err(|r| String::from_utf8_lossy(&r.body).into_owned())
+    .unwrap();
+    assert_eq!(assembly.action, "compact_skipped");
+    if let Some(projection) = assembly.projection {
+        projection.commit(&store).map_err(|r| r.status).unwrap();
+    }
+
+    let runtime = store
+        .thread_profile(&ThreadKey::parse(ID).unwrap())
+        .unwrap()
+        .runtime;
+    assert_eq!(runtime.last_compact, None);
+    assert_eq!(runtime.last_bookmark_warning, None);
+    let paths = ContextPrecedencePaths::discover(Some(&dir), Some(&state), Some(&home), true);
+    let report = evaluate_from_paths(&paths, Utc::now());
+    assert_ne!(report.state, PrecedenceState::Blocked, "{report:?}");
+}

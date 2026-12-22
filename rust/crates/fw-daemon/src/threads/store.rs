@@ -146,10 +146,16 @@ impl ThreadStore {
     const MAX_CONTEXT_POLICY_BYTES: usize = 16_384;
 
     pub fn context_policy(&self) -> Result<ContextPolicy, StoreError> {
+        self.saved_context_policy().map(|(policy, _)| policy)
+    }
+
+    /// The effective global policy, and whether the saved one predates v3 or does not exist.
+    /// Thread overrides saved before v3 are only upgraded while that is the case.
+    pub(super) fn saved_context_policy(&self) -> Result<(ContextPolicy, bool), StoreError> {
         let bytes = match read(&self.context_policy_path, Self::MAX_CONTEXT_POLICY_BYTES) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok(ContextPolicy::default());
+                return Ok((ContextPolicy::default(), true));
             }
             Err(err) if err.kind() == io::ErrorKind::InvalidData => {
                 return Err(StoreError::Corrupt(err.to_string()));
@@ -164,7 +170,8 @@ impl ThreadStore {
                 stored.schema_version
             )));
         }
-        let policy = if stored.context_policy.is_legacy_schema() {
+        let legacy = stored.context_policy.is_legacy_schema();
+        let policy = if legacy {
             let (migrated, _) = stored.context_policy.migrate_legacy();
             migrated
         } else {
@@ -173,7 +180,7 @@ impl ThreadStore {
         policy
             .validate_persisted()
             .map_err(|err| StoreError::Corrupt(err.into()))?;
-        Ok(policy)
+        Ok((policy, legacy))
     }
 
     pub fn set_context_policy(&self, policy: ContextPolicy) -> Result<ContextPolicy, StoreError> {
@@ -194,6 +201,12 @@ impl ThreadStore {
         let bytes = serde_json::to_vec(&envelope).map_err(io::Error::other)?;
         if bytes.len() > Self::MAX_CONTEXT_POLICY_BYTES {
             return Err(StoreError::InvalidInput("context policy exceeds maximum serialized size".into()));
+        }
+        let _guard = self.thread_lock()?;
+        // From here on, thread overrides are read exactly as saved. Upgrade the old ones first, so
+        // a failure leaves the previous policy in place and the upgrade runs again next time.
+        if self.saved_context_policy().map_or(true, |(_, legacy)| legacy) {
+            self.persist_legacy_override_migrations(&envelope.context_policy)?;
         }
         atomic(&self.context_policy_path, &bytes, None)?;
         Ok(envelope.context_policy)

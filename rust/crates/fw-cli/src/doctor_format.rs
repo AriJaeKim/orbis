@@ -50,6 +50,9 @@ fn plain_summary(component: &str, reason: &str) -> &'static str {
         ("context_precedence", "clear_compact_headroom_violated") => {
             "Clear limit does not precede compact backstop by >= 40,000 tokens."
         }
+        ("context_precedence", "clear_compact_pct_inverted") => {
+            "Clear percentage does not precede the compact percentage."
+        }
         ("context_precedence", "clear_cannot_fire_t3_compact_no_schedule") => {
             "t3_compact is active without a schedule, blocking auto-clear."
         }

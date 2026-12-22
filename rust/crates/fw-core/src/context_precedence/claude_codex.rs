@@ -1,12 +1,15 @@
 use super::{
-    ContextPrecedencePaths, ContextPrecedenceReport, DEFAULT_CLAUDE_WINDOW_TOKENS,
-    DEFAULT_CODEX_WINDOW_TOKENS, PrecedenceFinding, PrecedenceState, check_threshold_pair,
+    ANTIGRAVITY_DEFAULT_CLEAR_TOKENS, ANTIGRAVITY_DEFAULT_COMPACT_TOKENS,
+    CLAUDE_DEFAULT_CLEAR_TOKENS, CLAUDE_DEFAULT_COMPACT_TOKENS, CODEX_DEFAULT_CLEAR_TOKENS,
+    CODEX_DEFAULT_COMPACT_TOKENS, ContextPrecedencePaths, ContextPrecedenceReport,
+    DEFAULT_CLAUDE_WINDOW_TOKENS, DEFAULT_CODEX_WINDOW_TOKENS, PrecedenceFinding, PrecedenceState,
+    check_threshold_pair,
     providers::{
         FileLoad, ParsedLimit, lookup_limit_in_sections, lookup_u64_in_sections,
         parse_non_negative_u64, parse_optional_positive_u64, parse_positive_u64, read_json_object,
         read_safe_file, value_contains_handoff_snapshot_hook, workflow_handoff_enabled,
     },
-    runtime,
+    runtime::{self, DEFAULT_CLEAR_PCT, DEFAULT_COMPACT_PCT},
 };
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
@@ -532,7 +535,7 @@ pub(super) fn check_codex(
     }
 }
 
-fn provider_family_for_model(model: &str) -> Option<&'static str> {
+pub(super) fn provider_family_for_model(model: &str) -> Option<&'static str> {
     if model.starts_with("claude-") {
         Some("claude")
     } else if model.starts_with("gpt-")
@@ -546,6 +549,28 @@ fn provider_family_for_model(model: &str) -> Option<&'static str> {
         Some("antigravity")
     } else {
         None
+    }
+}
+
+/// Family for a saved thread. The model decides, as it does in `fw-daemon`.
+pub(super) fn provider_family_for_thread(provider: &str, model: &str) -> Option<&'static str> {
+    provider_family_for_model(model).or(match provider {
+        "claude" | "claudeAgent" => Some("claude"),
+        "codex" => Some("codex"),
+        "gemini" | "antigravity" | "agy" => Some("antigravity"),
+        _ => None,
+    })
+}
+
+pub(super) fn family_defaults(family: &str) -> Option<(u64, u64)> {
+    match family {
+        "claude" => Some((CLAUDE_DEFAULT_CLEAR_TOKENS, CLAUDE_DEFAULT_COMPACT_TOKENS)),
+        "codex" => Some((CODEX_DEFAULT_CLEAR_TOKENS, CODEX_DEFAULT_COMPACT_TOKENS)),
+        "antigravity" => Some((
+            ANTIGRAVITY_DEFAULT_CLEAR_TOKENS,
+            ANTIGRAVITY_DEFAULT_COMPACT_TOKENS,
+        )),
+        _ => None,
     }
 }
 
@@ -631,7 +656,22 @@ fn check_clear_vs_native_compacts(
     }
 }
 
-/// Check an Orbis policy JSON object's global and override clear thresholds against live
+/// Whether `fw-daemon` would give `family` its default limits under this policy, which happens
+/// when no token limit is saved and the percentages are untouched.
+fn uses_family_defaults(policy: &Map<String, Value>, default_compact: u64) -> bool {
+    let tokens = |key: &str| policy.get(key).and_then(parse_positive_u64);
+    let pct = |key: &str| policy.get(key).and_then(Value::as_u64);
+    tokens("auto_clear_threshold_tokens").is_none()
+        && tokens("auto_compact_threshold_tokens").is_none()
+        && pct("auto_clear_threshold_pct") == Some(DEFAULT_CLEAR_PCT)
+        && pct("auto_compact_threshold_pct").is_none_or(|p| p == DEFAULT_COMPACT_PCT)
+        && policy.get("auto_select_window").and_then(Value::as_bool) != Some(false)
+        && policy.get("auto_clear_enabled").and_then(Value::as_bool) != Some(false)
+        && tokens("context_window_k_tokens")
+            .is_none_or(|k| k.saturating_mul(1_000) > default_compact)
+}
+
+/// Check an Orbis policy JSON object's global, default and override clear thresholds against live
 /// provider native compaction limits (Claude, Codex, Antigravity). An override without a
 /// `model` selector applies to every provider.
 pub(super) fn check_orbis_vs_native_compacts(
@@ -648,6 +688,20 @@ pub(super) fn check_orbis_vs_native_compacts(
 
     if let Some(clear) = global_clear {
         check_clear_vs_native_compacts(clear, NATIVE_COMPACT_PROVIDERS, paths, findings);
+    } else {
+        for family in NATIVE_COMPACT_PROVIDERS {
+            if let Some((clear, compact)) = family_defaults(family)
+                && uses_family_defaults(obj, compact)
+            {
+                let before = findings.len();
+                check_clear_vs_native_compacts(clear, &[family], paths, findings);
+                for finding in &mut findings[before..] {
+                    if let Some(detail) = finding.detail.as_mut() {
+                        detail.insert_str(0, &format!("default {family} "));
+                    }
+                }
+            }
+        }
     }
 
     if let Some(overrides) = obj.get("threshold_overrides").and_then(Value::as_array) {

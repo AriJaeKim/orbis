@@ -142,14 +142,14 @@ pub fn evaluate_context_action_with_hysteresis(
     ContextAction::None
 }
 
-/// Token-aware context action evaluation with strict `Auto-Clear > Auto-Compact` precedence.
+/// Token-aware context action evaluation in which clearing always runs before compaction.
 ///
 /// Evaluates configurable token thresholds (`auto_clear_threshold_tokens`,
 /// `auto_compact_threshold_tokens`) alongside percentage thresholds (`auto_clear_threshold_pct`,
 /// `auto_compact_threshold_pct`) and trigger conditions. Explicit token thresholds still work when
 /// `model_max_tokens` is unknown (`0`), while percentage thresholds safely skip when unknown.
-/// In a known window, token thresholds that do not fit are bounded first, so percentage
-/// compaction never runs ahead of an unreachable clear threshold.
+/// In a known window, the clear limit is first bounded below the compaction backstop, whether
+/// each side was saved as tokens or as a percentage.
 pub fn evaluate_context_action_for_tokens(
     policy: &ContextPolicy,
     used_tokens: u64,
@@ -224,8 +224,7 @@ pub fn evaluate_context_action_for_tokens(
 }
 
 /// Context-aware evaluation that resolves per-model/per-task/per-effort token threshold overrides
-/// and optional auto-selected context windows before evaluating with strict
-/// `Auto-Clear > Auto-Compact` precedence.
+/// and optional auto-selected context windows before evaluating. Clearing runs before compaction.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_context_action_for_context(
     policy: &ContextPolicy,

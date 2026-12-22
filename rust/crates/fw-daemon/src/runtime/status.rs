@@ -136,7 +136,7 @@ pub(crate) fn record_startup_context_precedence(
             let _ = writeln!(file, "{} {line}", chrono::Utc::now());
         }
     }
-    status["context_precedence"] = report.to_json();
+    status["context_precedence"] = report.to_status_json();
     report
 }
 
@@ -202,5 +202,46 @@ mod tests {
             fw_core::context_precedence::PrecedenceState::Blocked
         );
         assert_eq!(report.reason, "clear_compact_headroom_violated");
+    }
+
+    #[test]
+    fn startup_findings_never_outgrow_the_heartbeat() {
+        let dir = crate::storage::tests::TempDir::new("startup-ctx-many");
+        let skill = dir.path();
+        let state = skill.join("daemon");
+        let profiles = state.join("sessions/profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        for i in 0..256 {
+            let overrides = json!({
+                "auto_clear_threshold_pct": 80, "auto_compact_threshold_pct": 70,
+                "auto_clear_threshold_tokens": 150_000, "auto_compact_threshold_tokens": 155_000
+            });
+            let profile = json!({"thread_key": format!("orbis:t{i}"), "overrides": overrides});
+            std::fs::write(profiles.join(format!("orbis-{i}.json")), profile.to_string()).unwrap();
+        }
+        std::fs::write(
+            state.join("sessions/context-policy.json"),
+            json!({"schema_version": 1, "context_policy": {"schema_version": 3}}).to_string(),
+        )
+        .unwrap();
+        let limits: serde_json::Map<String, Value> =
+            (0..1_000).map(|i| (format!("thread-{i}"), json!(170_000))).collect();
+        std::fs::write(
+            skill.join("hooks-config.json"),
+            json!({"modules": {"auto_clear": {
+                "enabled": true, "token_limit": 150_000, "native_compact_limit": 190_000,
+                "thread_token_limits": limits
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let mut status = json!({});
+        let report = record_startup_context_precedence(&state, skill, "test.log", &mut status);
+        assert_eq!(report.findings.len(), 1_000 + 2 * 256);
+        assert!(report.to_json().to_string().len() > 192 * 1024);
+        let saved = &status["context_precedence"];
+        assert_eq!(saved["findings_total"], 1_512);
+        assert_eq!(saved["findings"].as_array().unwrap().len(), 20);
+        assert!(saved.to_string().len() < 16 * 1024);
     }
 }

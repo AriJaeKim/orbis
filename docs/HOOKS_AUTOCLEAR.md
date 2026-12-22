@@ -192,6 +192,13 @@ confirm the session is idle and supply a current context count at or above
 legacy token percentages, and pre-turn events cannot request a clear in
 this mode. A long turn can cross the limit before its Stop event.
 
+Keep every clear limit at least 40,000 tokens below the limit at which the
+provider compacts on its own. With `compact_mode: "off"` the hook settings do
+not record that native limit for Antigravity, so once such a config is enabled
+`fleet-watch doctor` reports `context_precedence` as `unknown`
+(`antigravity_native_limit_unknown`). That means the headroom could not be
+verified, not that it is wrong.
+
 #### Gemini
 
 Use a 250,000-token clear with Antigravity and T3. Gemini 4 uses implicit
@@ -386,20 +393,31 @@ separately with its bookmark or handoff set.
 {
   "compact_mode": "t3_compact",
   "compact_token_limit": 200000,
+  "compact_schedule": {
+    "weekdays": [0, 1, 2, 3, 4],
+    "start_hour": 10,
+    "end_hour": 15
+  },
   "post_compact_clear_cached_tokens": 75000,
   "reset_mode": "t3_fresh_context",
   "t3_thread_id": "auto",
-  "token_limit": 0,
+  "token_limit": 150000,
   "soft_compactions": 0,
   "cap_compactions": 0,
   "force_compactions": 0
 }
 ~~~
 
+Clearing must be able to run before compaction. Keep `token_limit` positive and
+at least 40,000 tokens below `compact_token_limit`, and keep a
+`compact_schedule` so the token clear has hours in which it can run. The
+`context_precedence` check in `fleet-watch doctor` reports `blocked` when either
+is missing.
+
 Keep `limits.stop_retries` at 1. Run `doctor` and `preview` with
 `--target antigravity` before applying. Antigravity must report a fully idle
 Stop, and the hook defers while the host is busy or handling a continuation.
-At 200,000 context tokens the hook asks the agent to queue one `/compact` for
+Inside the schedule, at 200,000 context tokens, the hook asks the agent to queue one `/compact` for
 the current compaction count. A replay leaves that request recorded for the
 cycle. On a later idle Stop, if a new planner response still reports at least
 200,000 tokens and the checkpoint count has stayed the same, the hook requests
@@ -414,32 +432,23 @@ hook can resume from the saved checkpoint. The cache decision waits for a
 visible checkpoint boundary and a known cumulative count. A truncated or
 ambiguous transcript can leave the decision unavailable.
 
-Both hybrid token thresholds default to 0 (off). With compaction enabled,
+Both hybrid token thresholds default to 0 (off), so set both. With compaction enabled,
 `force_compactions` adds an optional in-window full-clear backstop. Legacy
 threshold rules apply when compaction is off. Positive compaction-count
 thresholds must stay in ascending order, with equal values allowed.
 
-#### Optional local schedule
+#### Compaction schedule
 
-Use `compact_schedule` under `modules.auto_clear` to restrict hybrid mode to
-selected days and hours. Add these settings to the example above for weekdays
-from 10:00 to 15:00, with a 150,000-token full clear outside that window.
-
-~~~json
-{
-  "compact_schedule": {
-    "weekdays": [0, 1, 2, 3, 4],
-    "start_hour": 10,
-    "end_hour": 15
-  },
-  "token_limit": 150000
-}
-~~~
+`compact_schedule` under `modules.auto_clear` restricts hybrid compaction to
+selected days and hours. The example above compacts on weekdays from 10:00 to
+15:00 and requests a full clear at 150,000 tokens at all other times.
 
 The hook uses the host's local wall-clock time at each decision. Weekdays are
 unique integers from 0 (Monday) to 6 (Sunday). The start hour is inclusive and
 the end hour is exclusive. Use 24 for an end at midnight. Windows stay within
-one day. Omit the schedule or set it to `null` for hybrid mode at all hours.
+one day. Omitting the schedule or setting it to `null` keeps hybrid mode on at
+all hours. The token clear can then never run, so `context_precedence` reports
+`clear_cannot_fire_t3_compact_no_schedule`.
 
 Inside the window, `compact_token_limit` controls compaction and the fallback
 after a missed checkpoint. The post-checkpoint cache threshold or
@@ -447,7 +456,7 @@ after a missed checkpoint. The post-checkpoint cache threshold or
 Outside the window, an idle Stop requests full clear at `token_limit` tokens.
 The off-hours decision uses the exact token limit, independent of the
 compaction count, cache sample, and legacy token percentages. A zero token
-limit disables the off-hours clear. The CLI reports the configured window in
+limit disables the off-hours clear and is reported as `blocked`. The CLI reports the configured window in
 `status`, `preview`, and `doctor`.
 
 If the hook records a high cache sample in the window while the agent is busy,

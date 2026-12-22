@@ -2,28 +2,6 @@ use super::*;
 
 pub const POLICY_SCHEMA: u8 = 3;
 
-/// Provider-family default `(auto_clear_threshold_tokens, auto_compact_threshold_tokens)` pairs.
-/// Every pair guarantees `clear + MIN_CLEAR_COMPACT_HEADROOM_TOKENS <= compact`.
-pub fn provider_default_thresholds(model: &str) -> Option<(u64, u64)> {
-    if model.starts_with("claude-") {
-        Some((CLAUDE_DEFAULT_CLEAR_TOKENS, CLAUDE_DEFAULT_COMPACT_TOKENS))
-    } else if model.starts_with("gpt-")
-        || model.starts_with("codex")
-        || model.starts_with("o1")
-        || model.starts_with("o3")
-        || model.starts_with("o4")
-    {
-        Some((CODEX_DEFAULT_CLEAR_TOKENS, CODEX_DEFAULT_COMPACT_TOKENS))
-    } else if model.starts_with("gemini-") {
-        Some((
-            ANTIGRAVITY_DEFAULT_CLEAR_TOKENS,
-            ANTIGRAVITY_DEFAULT_COMPACT_TOKENS,
-        ))
-    } else {
-        None
-    }
-}
-
 fn max_compact_for_window(context_window_k_tokens: Option<u32>) -> u64 {
     context_window_k_tokens.map_or(MAX_THRESHOLD_TOKENS, |k| {
         (u64::from(k) * TOKENS_PER_K)
@@ -194,8 +172,9 @@ pub fn migrate_legacy_policy(mut policy: ContextPolicy) -> (ContextPolicy, bool)
 }
 
 /// Migrate legacy persisted per-thread `ThreadOverrides` (pre-flip clear/compact token or
-/// percentage ordering, including one-sided overrides) on load so existing thread profiles
-/// do not fail with `409 invalid_effective_policy`.
+/// percentage ordering, including one-sided overrides) so existing thread profiles do not fail
+/// with `409 invalid_effective_policy`. Applied on load while the saved global policy is legacy,
+/// and once on disk when the first v3 policy is saved.
 pub(crate) fn migrate_legacy_overrides(
     overrides: &mut fw_contract::thread_profile::ThreadOverrides,
     global: &ContextPolicy,
@@ -310,8 +289,12 @@ pub(crate) fn migrate_legacy_overrides(
 /// Resolve host home for `context_precedence` policy write & startup checks.
 /// Honors `FW_DOCTOR_HOST_HOME` (`explicit_home = true`) when set; otherwise uses
 /// `std::env::home_dir()` with `explicit_home = false` so `CLAUDE_CONFIG_DIR` / `CODEX_HOME`
-/// work in production.
+/// work in production. Unit tests get no home, so a developer's own provider settings never
+/// decide whether they pass.
 pub(crate) fn resolve_policy_write_host_home() -> (Option<std::path::PathBuf>, bool) {
+    if cfg!(test) {
+        return (None, true);
+    }
     if let Some(explicit) = std::env::var_os("FW_DOCTOR_HOST_HOME").filter(|v| !v.is_empty()) {
         return (Some(std::path::PathBuf::from(explicit)), true);
     }

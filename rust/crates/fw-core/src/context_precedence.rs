@@ -28,9 +28,30 @@ pub const SNAPSHOT_AND_RECEIPT_WINDOW_SECS: i64 = 600;
 /// Delegated child compaction count at or above which a warning is raised.
 pub const MAX_DELEGATED_CHILD_COMPACTIONS: u32 = 2;
 
+/// Default clear / compact backstop thresholds for Claude models (120K clear / 175K compact).
+pub const CLAUDE_DEFAULT_CLEAR_TOKENS: u64 = 120_000;
+pub const CLAUDE_DEFAULT_COMPACT_TOKENS: u64 = 175_000;
+/// Default clear / compact backstop thresholds for Codex models (100K clear / 160K compact).
+pub const CODEX_DEFAULT_CLEAR_TOKENS: u64 = 100_000;
+pub const CODEX_DEFAULT_COMPACT_TOKENS: u64 = 160_000;
+/// Default clear / compact backstop thresholds for Antigravity/Gemini models (150K clear / 190K compact).
+pub const ANTIGRAVITY_DEFAULT_CLEAR_TOKENS: u64 = 150_000;
+pub const ANTIGRAVITY_DEFAULT_COMPACT_TOKENS: u64 = 190_000;
+
+/// Most findings kept in the daemon heartbeat, which is bounded. `doctor` reports them all.
+const MAX_STATUS_FINDINGS: usize = 20;
+/// Longest finding detail kept in the daemon heartbeat, in characters.
+const MAX_STATUS_DETAIL_CHARS: usize = 256;
+
 pub const DEFAULT_CLAUDE_WINDOW_TOKENS: u64 = 200_000;
 pub const DEFAULT_CODEX_WINDOW_TOKENS: u64 = 272_000;
 pub const DEFAULT_ANTIGRAVITY_WINDOW_TOKENS: u64 = 400_000;
+
+/// Provider-family default `(clear, compact)` token limits for a model. `fw-daemon` applies them
+/// when a policy sets no token limits. Every pair satisfies the 40K headroom rule.
+pub fn provider_default_thresholds(model: &str) -> Option<(u64, u64)> {
+    claude_codex::provider_family_for_model(model).and_then(claude_codex::family_defaults)
+}
 
 /// Ordered severity state for `context_precedence`.
 /// `Unknown` is never treated as `Ok`.
@@ -157,6 +178,25 @@ impl ContextPrecedenceReport {
             "reason": self.reason,
             "checked_providers": self.checked_providers,
             "findings": self.findings,
+        })
+    }
+
+    /// Bounded form for the daemon heartbeat: the most severe findings plus the full count.
+    pub fn to_status_json(&self) -> Value {
+        let mut findings: Vec<PrecedenceFinding> = self.findings.clone();
+        findings.sort_by_key(|f| std::cmp::Reverse(f.state.rank()));
+        findings.truncate(MAX_STATUS_FINDINGS);
+        for detail in findings.iter_mut().filter_map(|f| f.detail.as_mut()) {
+            if let Some((end, _)) = detail.char_indices().nth(MAX_STATUS_DETAIL_CHARS) {
+                detail.truncate(end);
+            }
+        }
+        json!({
+            "state": self.state.as_str(),
+            "reason": self.reason,
+            "checked_providers": self.checked_providers,
+            "findings_total": self.findings.len(),
+            "findings": findings,
         })
     }
 

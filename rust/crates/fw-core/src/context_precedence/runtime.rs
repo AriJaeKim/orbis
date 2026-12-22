@@ -1,6 +1,7 @@
 use super::{
-    ContextPrecedencePaths, MAX_DELEGATED_CHILD_COMPACTIONS, MIN_CLEAR_COMPACT_HEADROOM_TOKENS,
+    CLAUDE_DEFAULT_CLEAR_TOKENS, ContextPrecedencePaths, MAX_DELEGATED_CHILD_COMPACTIONS, MIN_CLEAR_COMPACT_HEADROOM_TOKENS,
     PrecedenceFinding, PrecedenceState, SNAPSHOT_AND_RECEIPT_WINDOW_SECS, check_threshold_pair,
+    claude_codex::{check_orbis_vs_native_compacts, family_defaults, provider_family_for_thread},
     providers::{parse_positive_u64, read_json_object},
 };
 use crate::storage;
@@ -12,13 +13,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 const MAX_SCAN_FILES: usize = 256;
-const DEFAULT_ORBIS_CLEAR_FALLBACK: u64 = 120_000;
+/// Clear limit assumed for a thread whose provider is unknown.
+const DEFAULT_ORBIS_CLEAR_FALLBACK: u64 = CLAUDE_DEFAULT_CLEAR_TOKENS;
 const DELEGATE_ROLES: [&str; 5] = ["delegate", "worker", "subagent", "reviewer", "child"];
 const POLICY_SCHEMA_V3: u64 = 3;
 const MIN_THRESHOLD_TOKENS: u64 = 4_000;
 const MAX_THRESHOLD_TOKENS: u64 = 2_000_000;
-const DEFAULT_COMPACT_PCT: u64 = 85;
-const DEFAULT_CLEAR_PCT: u64 = 60;
+pub(super) const DEFAULT_COMPACT_PCT: u64 = 85;
+pub(super) const DEFAULT_CLEAR_PCT: u64 = 60;
 const LEGACY_CLEAR_95_PCT: u64 = 95;
 const MIN_COMPACT_PCT: u64 = 50;
 const MAX_COMPACT_PCT: u64 = 95;
@@ -88,6 +90,22 @@ fn migrate_token_pair(
     }
 }
 
+/// Upgrade a legacy pair whose clear percentage does not precede its compact percentage.
+fn migrate_pct_pair(compact_pct: u64, clear_pct: u64) -> (u64, u64) {
+    if clear_pct < compact_pct && clear_pct <= MAX_CLEAR_PCT {
+        return (compact_pct, clear_pct);
+    }
+    if compact_pct == DEFAULT_COMPACT_PCT && clear_pct == LEGACY_CLEAR_95_PCT {
+        return (compact_pct, DEFAULT_CLEAR_PCT);
+    }
+    let new_compact = clear_pct.clamp(MIN_COMPACT_PCT, MAX_COMPACT_PCT);
+    let max_clear = new_compact.saturating_sub(1).min(MAX_CLEAR_PCT);
+    let new_clear = compact_pct
+        .min(new_compact.saturating_sub(25))
+        .clamp(MIN_CLEAR_PCT, max_clear);
+    (new_compact, new_clear)
+}
+
 fn set_optional_u64(obj: &mut Map<String, Value>, key: &str, value: Option<u64>) {
     match value {
         Some(v) => {
@@ -119,28 +137,11 @@ fn migrate_legacy_orbis_policy_json(policy: &mut Value) -> bool {
         .get("auto_compact_threshold_pct")
         .and_then(Value::as_u64)
         .unwrap_or(DEFAULT_COMPACT_PCT);
-    if let Some(clear_pct) = obj.get("auto_clear_threshold_pct").and_then(Value::as_u64)
-        && (clear_pct >= compact_pct || clear_pct > MAX_CLEAR_PCT)
-    {
-        if compact_pct == DEFAULT_COMPACT_PCT && clear_pct == LEGACY_CLEAR_95_PCT {
-            obj.insert(
-                "auto_clear_threshold_pct".to_owned(),
-                Value::from(DEFAULT_CLEAR_PCT),
-            );
-        } else {
-            let new_compact = clear_pct.clamp(MIN_COMPACT_PCT, MAX_COMPACT_PCT);
-            let max_clear = new_compact.saturating_sub(1).min(MAX_CLEAR_PCT);
-            let new_clear = compact_pct
-                .min(new_compact.saturating_sub(25))
-                .clamp(MIN_CLEAR_PCT, max_clear);
-            obj.insert(
-                "auto_compact_threshold_pct".to_owned(),
-                Value::from(new_compact),
-            );
-            obj.insert(
-                "auto_clear_threshold_pct".to_owned(),
-                Value::from(new_clear),
-            );
+    if let Some(clear_pct) = obj.get("auto_clear_threshold_pct").and_then(Value::as_u64) {
+        let (new_compact, new_clear) = migrate_pct_pair(compact_pct, clear_pct);
+        if (new_compact, new_clear) != (compact_pct, clear_pct) {
+            set_optional_u64(obj, "auto_compact_threshold_pct", Some(new_compact));
+            set_optional_u64(obj, "auto_clear_threshold_pct", Some(new_clear));
         }
     }
 
@@ -387,18 +388,44 @@ fn is_delegated_child(profile: &Map<String, Value>, delegate_ids: &BTreeSet<Stri
 
 #[derive(Clone, Copy)]
 struct GlobalPolicyContext {
-    default_clear: u64,
+    clear_enabled: bool,
+    clear_tokens: Option<u64>,
     compact_tokens: Option<u64>,
     window_k: Option<u64>,
     compact_pct: u64,
     /// The saved global policy predates v3 (or none is saved), so thread overrides may be
-    /// legacy pairs that `fw-daemon` upgrades on load.
+    /// legacy pairs that `fw-daemon` upgrades on load. Saving a v3 policy upgrades them on disk.
     legacy_policy: bool,
+}
+
+/// Default clear limit for the provider and model saved with an Orbis thread.
+fn thread_default_clear(profile: &Map<String, Value>, sessions_dir: &Path) -> u64 {
+    let family = profile
+        .get("thread_key")
+        .and_then(Value::as_str)
+        .and_then(|key| key.strip_prefix("orbis:"))
+        .filter(|id| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        .and_then(|id| {
+            read_json_object(&sessions_dir.join("threads").join(format!("{id}.json"))).ok()?
+        })
+        .and_then(|thread| {
+            let field = |key: &str| thread.get(key).and_then(Value::as_str).unwrap_or_default();
+            provider_family_for_thread(field("provider"), field("model"))
+        });
+    family
+        .and_then(family_defaults)
+        .map_or(DEFAULT_ORBIS_CLEAR_FALLBACK, |(clear, _)| clear)
 }
 
 fn check_profile(
     profile: &Map<String, Value>,
     global: GlobalPolicyContext,
+    sessions_dir: &Path,
     delegate_ids: &BTreeSet<String>,
     now: DateTime<Utc>,
     findings: &mut Vec<PrecedenceFinding>,
@@ -410,10 +437,17 @@ fn check_profile(
     let raw_ov_compact = overrides
         .and_then(|o| o.get("auto_compact_threshold_tokens"))
         .and_then(parse_positive_u64);
+    let ov_pct = |key: &str| overrides.and_then(|o| o.get(key)).and_then(Value::as_u64);
+    let ov_clear_pct = ov_pct("auto_clear_threshold_pct");
+    let ov_compact_pct = ov_pct("auto_compact_threshold_pct");
+    let eff_compact_pct = match (ov_compact_pct, ov_clear_pct) {
+        (Some(co), Some(cl)) if global.legacy_policy => migrate_pct_pair(co, cl).0,
+        (co, _) => co.unwrap_or(global.compact_pct),
+    };
     let max_compact = max_compact_for_window(global.window_k);
     let implied_compact = global.window_k.map(|k| {
         k.saturating_mul(1_000)
-            .saturating_mul(global.compact_pct)
+            .saturating_mul(eff_compact_pct)
             .div_ceil(100)
             .min(max_compact)
     });
@@ -436,17 +470,38 @@ fn check_profile(
         }
         (None, None) => (None, None),
     };
-    if let (Some(cl), Some(co)) = (ov_clear, ov_compact)
-        && cl.saturating_add(MIN_CLEAR_COMPACT_HEADROOM_TOKENS) > co
+    // `fw-daemon` drops an inherited clear limit that a thread's own compact limit cannot fit.
+    let clear_tokens = ov_clear.or(global.clear_tokens.filter(|cl| {
+        raw_ov_compact.is_none()
+            || ov_compact
+                .is_none_or(|co| cl.saturating_add(MIN_CLEAR_COMPACT_HEADROOM_TOKENS) <= co)
+    }));
+    if (raw_ov_clear.is_some() || raw_ov_compact.is_some())
+        && let Some(mut finding) = check_threshold_pair(
+            "orbis",
+            clear_tokens,
+            ov_compact,
+            global.window_k.map(|k| k.saturating_mul(1_000)),
+        )
+    {
+        if let Some(detail) = finding.detail.as_mut() {
+            detail.insert_str(0, "thread profile override: ");
+        }
+        findings.push(finding);
+    }
+    if !global.legacy_policy
+        && let Some(cl_pct) = ov_clear_pct
+        && cl_pct >= eff_compact_pct
     {
         findings.push(
             PrecedenceFinding::new(
                 "orbis",
                 PrecedenceState::Blocked,
-                "clear_compact_headroom_violated",
+                "clear_compact_pct_inverted",
             )
-            .with_thresholds(Some(cl), Some(co), None)
-            .with_detail("thread profile override violates clear + 40000 <= compact"),
+            .with_detail(format!(
+                "thread profile override: auto_clear_threshold_pct ({cl_pct}%) must be less than auto_compact_threshold_pct ({eff_compact_pct}%)"
+            )),
         );
     }
 
@@ -517,12 +572,18 @@ fn check_profile(
         }
     }
 
-    let effective_clear = ov_clear.unwrap_or(global.default_clear);
+    let clear_enabled = overrides
+        .and_then(|o| o.get("auto_clear_enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(global.clear_enabled);
+    let effective_clear =
+        clear_tokens.unwrap_or_else(|| thread_default_clear(profile, sessions_dir));
     let observed_tokens = rt.get("observed_tokens").and_then(Value::as_u64);
     let updated_at = parse_rfc3339(profile.get("updated_at"));
     let last_clear = parse_rfc3339(rt.get("last_clear"));
 
     if let (Some(tokens), Some(obs_at)) = (observed_tokens, updated_at)
+        && clear_enabled
         && tokens >= effective_clear
         && now.signed_duration_since(obs_at).num_seconds() >= SNAPSHOT_AND_RECEIPT_WINDOW_SECS
         && last_clear.is_none_or(|c| c < obs_at)
@@ -590,11 +651,14 @@ pub(super) fn check_orbis(
     findings: &mut Vec<PrecedenceFinding>,
     checked: &mut Vec<String>,
 ) {
-    let mut default_clear = DEFAULT_ORBIS_CLEAR_FALLBACK;
-    let mut global_compact = None;
-    let mut global_window_k = None;
-    let mut global_compact_pct = DEFAULT_COMPACT_PCT;
-    let mut legacy_policy = true;
+    let mut global = GlobalPolicyContext {
+        clear_enabled: true,
+        clear_tokens: None,
+        compact_tokens: None,
+        window_k: None,
+        compact_pct: DEFAULT_COMPACT_PCT,
+        legacy_policy: true,
+    };
 
     if let Some(policy_val) = override_policy {
         checked.push("orbis".to_owned());
@@ -615,26 +679,34 @@ pub(super) fn check_orbis(
                 .get("context_policy")
                 .cloned()
                 .unwrap_or(Value::Object(doc));
-            legacy_policy = migrate_legacy_orbis_policy_json(&mut policy_val);
+            global.legacy_policy = migrate_legacy_orbis_policy_json(&mut policy_val);
             evaluate_orbis_policy_value(&policy_val, findings);
-            super::claude_codex::check_orbis_vs_native_compacts(&policy_val, paths, findings);
-            if let Some(cl) = policy_val
-                .get("auto_clear_threshold_tokens")
-                .and_then(parse_positive_u64)
-            {
-                default_clear = cl;
-            }
-            global_compact = policy_val
-                .get("auto_compact_threshold_tokens")
-                .and_then(parse_positive_u64);
-            global_window_k = policy_val
-                .get("context_window_k_tokens")
-                .and_then(parse_positive_u64);
+            check_orbis_vs_native_compacts(&policy_val, paths, findings);
+            let limit = |key: &str| policy_val.get(key).and_then(parse_positive_u64);
+            global.clear_tokens = limit("auto_clear_threshold_tokens");
+            global.compact_tokens = limit("auto_compact_threshold_tokens");
+            global.window_k = limit("context_window_k_tokens");
+            global.clear_enabled = policy_val
+                .get("auto_clear_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             if let Some(pct) = policy_val
                 .get("auto_compact_threshold_pct")
                 .and_then(Value::as_u64)
             {
-                global_compact_pct = pct;
+                global.compact_pct = pct;
+            }
+        }
+        // Nothing saved yet: `fw-daemon` runs its default policy once it has a sessions folder.
+        Ok(None) if sessions_dir.is_dir() => {
+            let default_policy = serde_json::json!({
+                "auto_clear_threshold_pct": DEFAULT_CLEAR_PCT,
+                "auto_compact_threshold_pct": DEFAULT_COMPACT_PCT,
+            });
+            let before = findings.len();
+            check_orbis_vs_native_compacts(&default_policy, paths, findings);
+            if findings.len() > before {
+                checked.push("orbis".to_owned());
             }
         }
         Ok(None) => {}
@@ -671,13 +743,8 @@ pub(super) fn check_orbis(
             Ok(Some(profile)) => {
                 check_profile(
                     &profile,
-                    GlobalPolicyContext {
-                        default_clear,
-                        compact_tokens: global_compact,
-                        window_k: global_window_k,
-                        compact_pct: global_compact_pct,
-                        legacy_policy,
-                    },
+                    global,
+                    &sessions_dir,
                     &delegate_ids,
                     now,
                     findings,
