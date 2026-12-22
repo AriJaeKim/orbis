@@ -33,6 +33,7 @@ mod permission_ceiling;
 mod store;
 mod patch;
 mod tail;
+mod tool_calls;
 mod validation;
 pub(crate) use validation::validate_title;
 mod wake;
@@ -65,6 +66,8 @@ pub use scheduled::{
     scheduled_work_thread_id,
 };
 pub use store::ThreadStore;
+pub use tool_calls::ToolCallRecord;
+pub(crate) use tool_calls::{attach_tool_calls, bounded_tool_calls, valid_tool_call_id};
 pub(crate) use validation::generate_id;
 pub use validation::{
     canonical_project_thread_id, validate_finish_reason, validate_id, validate_model,

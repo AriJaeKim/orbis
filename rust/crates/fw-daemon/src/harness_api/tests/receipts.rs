@@ -451,3 +451,30 @@ fn paired_projection_with_followup_preserves_diagnostics() {
         assert!(costs[1] < costs[0]);
     }
 }
+
+#[test]
+fn assembly_drops_a_duplicate_result_and_keeps_the_rest_in_order() {
+    let dir = TempDir::new("tool-sequence");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let add = |text: &str, id: Option<&str>| {
+        let mut metadata = json!({"tool":"build", "exit_status":0});
+        if let Some(id) = id {
+            metadata["tool_call_id"] = json!(id);
+        }
+        store
+            .append_project_output("demo", "tool_output", text, Some(metadata))
+            .unwrap();
+    };
+    add("first result", Some("toolu_01"));
+    add("replayed result", Some("toolu_01"));
+    add("legacy result", None);
+    add("legacy result", None);
+    let thread = store.get_thread("proj_demo").unwrap();
+    let assembly = assemble(&store, &thread, "next", false).unwrap_or_else(|_| panic!("assembled"));
+    let sent = serde_json::to_string(&assembly.messages).unwrap();
+    assert_eq!(sent.matches("first result").count(), 1, "{sent}");
+    assert_eq!(sent.matches("replayed result").count(), 0, "{sent}");
+    assert_eq!(sent.matches("legacy result").count(), 2, "{sent}");
+    // Only the assembled history changes; the stored thread keeps everything.
+    assert_eq!(store.get_thread("proj_demo").unwrap(), thread);
+}

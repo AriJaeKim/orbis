@@ -104,6 +104,7 @@ pub(super) struct ToolOutputBody {
     pub(super) exit_status: Option<i32>,
     pub(super) verdict: Option<String>,
     pub(super) stderr: Option<String>,
+    pub(super) tool_call_id: Option<String>,
 }
 
 #[derive(Deserialize)]

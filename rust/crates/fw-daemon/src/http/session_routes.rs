@@ -394,11 +394,21 @@ pub(super) fn respond_session(
                     || message.finish_reason.is_some()
                     || message.id.is_some()
                     || output.tool.trim().is_empty()
+                    || output
+                        .tool_call_id
+                        .as_deref()
+                        .is_some_and(|id| !crate::threads::valid_tool_call_id(id))
                     || message.content.contains('\0')
                 {
                     return error(400, "invalid_tool_output");
                 }
                 let redact = crate::harness_api::redact_text;
+                let mut fields = json!({"tool":redact(&output.tool), "exit_status":output.exit_status,
+                    "verdict":output.verdict.as_deref().map(redact),
+                    "stderr":output.stderr.as_deref().map(redact)});
+                if let Some(id) = &output.tool_call_id {
+                    fields["tool_call_id"] = json!(redact(id));
+                }
                 let store = svc.thread_store();
                 let Ok(store) = store.lock() else {
                     return error(500, "internal_error");
@@ -408,9 +418,7 @@ pub(super) fn respond_session(
                         id,
                         &output.project_id,
                         &redact(&message.content),
-                        json!({"tool":redact(&output.tool), "exit_status":output.exit_status,
-                        "verdict":output.verdict.as_deref().map(redact),
-                        "stderr":output.stderr.as_deref().map(redact)}),
+                        fields,
                         now,
                     )
                     .map_err(ServiceError::from)

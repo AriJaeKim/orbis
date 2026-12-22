@@ -143,6 +143,50 @@ fn typed_tool_output_requires_auth_and_existing_project_membership() {
 }
 
 #[test]
+fn tool_output_keeps_a_valid_call_id_and_rejects_a_malformed_one() {
+    let root = crate::storage::tests::TempDir::new("receipt-call-id");
+    let store = ThreadStore::open(root.path()).unwrap();
+    let t = store.ensure_project_thread("demo", None).unwrap();
+    let svc = SessionService::without_runner(store);
+    let token = BearerToken::new(TOK).unwrap();
+    let empty = json!({});
+    let snap = Snapshot {
+        status: &empty,
+        providers: &empty,
+    };
+    let post = |id: Value| {
+        let mut data = json!({"role":"assistant", "content":"built",
+            "tool_result":{"project_id":"demo", "tool":"build"}});
+        if !id.is_null() {
+            data["tool_result"]["tool_call_id"] = id;
+        }
+        let data = data.to_string();
+        let raw = format!(
+            "POST /v1/threads/{}/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOK}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{data}",
+            t.id,
+            data.len()
+        );
+        route_with_sessions(raw.as_bytes(), &snap, Some(&svc), Some(&token), Utc::now()).status
+    };
+    for bad in [
+        json!(""),
+        json!("a b"),
+        json!("x".repeat(129)),
+        json!("id\n"),
+    ] {
+        assert_eq!(post(bad.clone()), 400, "{bad}");
+    }
+    assert_eq!(post(json!("toolu_01")), 201);
+    assert_eq!(post(Value::Null), 201);
+    let stored = ThreadStore::open(root.path())
+        .unwrap()
+        .get_thread(&t.id)
+        .unwrap();
+    let ids: Vec<_> = stored.messages.iter().map(|m| m.tool_call_id()).collect();
+    assert_eq!(ids, [Some("toolu_01"), None]);
+}
+
+#[test]
 fn v1_thread_get_includes_parent_delegates_only() {
     use crate::threads::{DelegateState, NewDelegate};
 

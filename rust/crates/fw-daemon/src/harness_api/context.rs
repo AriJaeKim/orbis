@@ -6,6 +6,7 @@ use recorded::snapshot_covers;
 mod receipts;
 #[cfg(test)]
 mod restore_tests;
+mod tool_history;
 use crate::context_policy::*;
 use crate::threads::{PendingClear, ThreadStore};
 pub(crate) use lifecycle::{NativePlan, Pending};
@@ -106,11 +107,18 @@ fn assemble_for_provider(
     // Never use a pre-clear assistant message as the source for another snapshot.
     let (bookmark, newer) = post_clear.split_at(usize::from(handoff_active));
     let earlier = retained_before_clear(thread, post_clear.len(), input.recorded_web);
+    let leading: Vec<_> = bookmark.iter().chain(earlier).collect();
+    let count = leading.len();
+    let (history, repair) = tool_history::repaired(leading.into_iter().chain(newer), count);
+    if !repair.is_clean() {
+        eprintln!(
+            "tool history repaired: orphans_removed={} dangling_stubbed={} reordered={}",
+            repair.orphans_removed, repair.dangling_stubbed, repair.reordered
+        );
+    }
     let mut authorized = false;
-    let mut eligible: Vec<_> = bookmark
-        .iter()
-        .chain(earlier)
-        .chain(newer)
+    let mut eligible: Vec<_> = history
+        .into_iter()
         .enumerate()
         .filter(|(_, m)| {
             // Match ordinary web history without promoting stored messages

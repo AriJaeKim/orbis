@@ -8474,6 +8474,14 @@
             "pattern": "\\S",
             "type": "string"
           },
+          "tool_call_id": {
+            "description": "Provider id of the call this result answers. A second result with the same id\nin one turn stays in the transcript but is left out of model history.",
+            "pattern": "^[A-Za-z0-9_.:-]{1,128}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "verdict": {
             "type": [
               "string",
