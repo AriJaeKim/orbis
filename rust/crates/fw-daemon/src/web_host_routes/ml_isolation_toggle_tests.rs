@@ -331,3 +331,142 @@ fn interactive_pin_never_exempts_claude_model_on_agy_while_isolation_active() {
         assert_eq!(parse_json_body(&resp)["error"]["code"], "claude_ml_context_excluded");
     }
 }
+
+#[test]
+fn ml_isolation_explicit_ad_hoc_agy_claude_model_honors_toggle_and_retrieval() {
+    use crate::ad_hoc::{AdHocStatus, AdHocStore, respond_adhoc_collection};
+    use crate::dynamic_rag::{DynamicRagStage, RagHitItem, RagPolicyConfig};
+    use crate::toggles::TOGGLES_FILE_NAME;
+
+    let root = crate::storage::tests::TempDir::new("adhoc-agy-claude-ml");
+    let store = AdHocStore::new(root.path());
+    let toggles = ToggleStore::new(root.path());
+    let status = quota_status_with_meters(5.0, 5.0, 20.0, 20.0, 40.0, 40.0, json!({}));
+    let providers = json!({"antigravity": {"enabled": true, "models": ["claude-opus-5-5", "gemini-helium"]}});
+    let snap = Snapshot { status: &status, providers: &providers };
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let retriever = StubRagRetrieverForTrace {
+        hits: vec![RagHitItem {
+            source: "symbol_index".into(),
+            path_or_id: "src/view.rs".into(),
+            kind: "fn".into(),
+            score: 0.94,
+            snippet: "Review Qwen embeddings".into(),
+        }],
+    };
+    let stage = DynamicRagStage::with_static_policy(
+        RagPolicyConfig { rag_auto_inject: true, ..Default::default() },
+        Some(Arc::new(retriever)),
+    );
+    let mut cfg = WebHostConfig::new()
+        .with_prompt_executor(exec.clone())
+        .with_dynamic_rag(Arc::new(stage));
+    cfg.task_routing_toggles = Some(toggles.clone());
+
+    let submit = |via_prompt: bool, model: &str, prompt: &str, path: &str| {
+        let mut payload = json!({
+            "provider": "agy",
+            "model": model,
+            "prompt": prompt,
+            "touched_paths": [path],
+            "mode": "engineer"
+        });
+        if via_prompt {
+            payload["ad_hoc"] = json!(true);
+            respond_api_prompt_with_all_stores(
+                None,
+                &serde_json::to_vec(&payload).unwrap(),
+                &snap,
+                Some(&cfg),
+                None,
+                None,
+                Some(&store),
+                None,
+                fixed_now(),
+            )
+        } else {
+            let req = http_post("/v1/adhoc", &serde_json::to_vec(&payload).unwrap(), "");
+            let head = crate::http::parse_head(&req).unwrap();
+            respond_adhoc_collection(&head, &snap, Some(&store), Some(&cfg), None, None, fixed_now())
+        }
+    };
+    let wait_for_result = |resp: Response| {
+        let body = parse_json_body(&resp);
+        assert_eq!(resp.status, 202, "{body}");
+        let id = body["thread"]["id"].as_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while store.active_workers() > 0 {
+            assert!(Instant::now() < deadline, "worker did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+        store.get(id).unwrap()
+    };
+
+    // 1. Default (true): agy + claude-opus-5-5 fails closed at admission and after RAG retrieval.
+    for via_prompt in [false, true] {
+        for (prompt, path) in [
+            ("Review Qwen embeddings", "src/view.rs"),
+            ("Format the file", "src/dynamic_rag/index.rs"),
+        ] {
+            let resp = submit(via_prompt, "claude-opus-5-5", prompt, path);
+            assert_eq!(resp.status, 409, "via_prompt={via_prompt}: {}", parse_json_body(&resp));
+            assert_eq!(parse_json_body(&resp)["error"]["code"], "claude_ml_context_excluded");
+        }
+    }
+    assert_eq!(store.active_workers(), 0);
+    assert!(store.list(None, None).unwrap().0.is_empty());
+
+    let retrieval_prompt = "Explain the architecture spec for web_host_routes.rs";
+    for via_prompt in [false, true] {
+        let record = wait_for_result(submit(via_prompt, "claude-opus-5-5", retrieval_prompt, "src/view.rs"));
+        assert_eq!(record.status, AdHocStatus::Failed);
+        assert!(record.error.as_deref().is_some_and(|e| e.contains("claude_ml_context_excluded")));
+    }
+    assert!(exec.recorded.lock().unwrap().is_empty());
+
+    // Sanity check: agy + gemini-helium is allowed with ML context while isolation is active.
+    let helium = wait_for_result(submit(false, "gemini-helium", "Review Qwen embeddings", "src/view.rs"));
+    assert_eq!(helium.status, AdHocStatus::Completed);
+    let call = exec.recorded.lock().unwrap().pop().unwrap();
+    assert_eq!((call.provider.as_str(), call.model.as_deref()), ("agy", Some("gemini-helium")));
+
+    // 2. Disabled (false): explicit agy + claude-opus-5-5 admits both direct ML and retrieved ML context.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "safety_guardrails": {"claude_ml_context_isolation": false}
+            }))
+            .unwrap(),
+            1,
+        )
+        .unwrap();
+    let allowed = wait_for_result(submit(false, "claude-opus-5-5", retrieval_prompt, "src/dynamic_rag/index.rs"));
+    assert_eq!(allowed.status, AdHocStatus::Completed);
+    let call = exec.recorded.lock().unwrap().pop().unwrap();
+    assert_eq!((call.provider.as_str(), call.model.as_deref()), ("agy", Some("claude-opus-5-5")));
+    assert!(call.prompt.contains("Review Qwen embeddings"));
+
+    // 3. Re-enabled (true) and corrupt toggles.json both fail closed at admission and retrieval.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "safety_guardrails": {"claude_ml_context_isolation": true}
+            }))
+            .unwrap(),
+            2,
+        )
+        .unwrap();
+    for phase in ["re-enabled", "corrupt"] {
+        if phase == "corrupt" {
+            fs::write(root.path().join(TOGGLES_FILE_NAME), b"{corrupt").unwrap();
+        }
+        let admitted = submit(true, "claude-opus-5-5", "Review Qwen embeddings", "src/view.rs");
+        assert_eq!(admitted.status, 409, "{phase}: {}", parse_json_body(&admitted));
+        assert_eq!(parse_json_body(&admitted)["error"]["code"], "claude_ml_context_excluded");
+
+        let retrieved = wait_for_result(submit(false, "claude-opus-5-5", retrieval_prompt, "src/view.rs"));
+        assert_eq!(retrieved.status, AdHocStatus::Failed, "{phase}");
+        assert!(retrieved.error.as_deref().is_some_and(|e| e.contains("claude_ml_context_excluded")));
+    }
+    assert!(exec.recorded.lock().unwrap().is_empty());
+}

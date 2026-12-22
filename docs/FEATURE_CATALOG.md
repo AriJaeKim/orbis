@@ -261,7 +261,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Suite | Files | Discovery |
 | --- | --- | --- |
 | Python | 75 | `tests/test_*.py` |
-| Web | 133 | `tests/*.test.*` |
+| Web | 134 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
 | Rust integration | 55 | `rust/crates/*/tests/*.rs` |
 | Desktop | 192 | `desktop/src/**/*.test.*` |

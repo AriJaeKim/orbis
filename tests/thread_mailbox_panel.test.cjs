@@ -1,110 +1,9 @@
 "use strict";
 const {test} = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const vm = require("node:vm");
-
-const SCRIPT = "thread_mailbox_panel.js";
-const html = fs.readFileSync("web/index.html", "utf8");
-const generatedRoutes = fs.readFileSync("web/assets/generated/v1-routes.js", "utf8");
-
-function makeNode(tag, text) {
-  const _dataset = {};
-  const self = {
-    tag, textContent: text ?? "", value: "", checked: false, disabled: false, hidden: false,
-    name: "", placeholder: "", children: [], listeners: {}, parent: null,
-    append(...items) { for (const item of items) { if (typeof item === "string") continue; item.parent = self; self.children.push(item); } },
-    replaceChildren(...items) { self.children.length = 0; self.append(...items); },
-    addEventListener(type, handler) { self.listeners[type] = handler; },
-  };
-  Object.defineProperty(self, "dataset", { get() { return _dataset; }, enumerable: true });
-  return self;
-}
-function findAll(root, pred, out = []) {
-  if (pred(root)) out.push(root);
-  for (const child of root.children || []) findAll(child, pred, out);
-  return out;
-}
-const loadRoutesModule = () => import("data:text/javascript;base64," + Buffer.from(generatedRoutes, "utf8").toString("base64"));
-
-async function openMailbox(respond, opts = {}) {
-  const routesMod = await loadRoutesModule();
-  const calls = [], content = makeNode("div");
-  let setup, status = "", privateFetchCalls = 0;
-  const run = async action => {
-    try { status = await action(); } catch (err) { status = "failed: " + err.message; }
-  };
-  const button = (label, action) => {
-    const btn = makeNode("button", label);
-    btn.click = action;
-    return btn;
-  };
-  const fwPrivateFetch = () => {
-    privateFetchCalls++;
-    throw new Error("Unexpected private API route");
-  };
-  const request = async () => fwPrivateFetch();
-  const fetch = async (path, init = {}) => {
-    const method = init.method || "GET";
-    const body = init.body ? JSON.parse(init.body) : undefined;
-    calls.push({path, method, body, init});
-    try {
-      const res = await respond(path, method, body);
-      if (res && typeof res.__status === "number") {
-        return {
-          status: res.__status,
-          ok: res.__status >= 200 && res.__status < 300,
-          json: async () => res.data,
-        };
-      }
-      return {status: method === "POST" ? 201 : 200, ok: true, json: async () => res};
-    } catch (err) {
-      const m = /\bHTTP (\d{3})\b/.exec(err?.message || "");
-      const code = err?.status || (m ? Number(m[1]) : 500);
-      return {status: code, ok: false, json: async () => ({error: {message: err.message}})};
-    }
-  };
-  const winListeners = {};
-  const window = {
-    __fwActiveChatThreadId: opts.activeThreadId ?? "",
-    addEventListener(type, fn) { (winListeners[type] ||= []).push(fn); },
-    fetch,
-    fwPrivateFetch,
-    FWOperatorPanel: {
-      el: makeNode, button, request,
-      mount(id, fn) {
-        assert.equal(id, "threadMailboxPanel");
-        setup = fn;
-      },
-    },
-  };
-  const source = fs.readFileSync("web/assets/" + SCRIPT, "utf8")
-    .replaceAll('import("./generated/v1-routes.js")', "Promise.resolve(routesMod)");
-  vm.runInNewContext(source, {
-    window, routesMod, URLSearchParams, TextEncoder, Promise, Number, Array, Object, Set, Map, Error, String, Boolean,
-  });
-  const refresh = await setup(content, run);
-  const forms = findAll(content, n => n.tag === "form");
-  return {
-    content, calls, refresh, forms, window,
-    privateFetchCalls: () => privateFetchCalls,
-    emit(type, ev = {}) { for (const fn of winListeners[type] || []) fn(ev); },
-    status: () => status,
-    findAll: pred => findAll(content, pred),
-  };
-}
-
-const profRes = (path, ex = false) => ({thread_key: decodeURIComponent(path.slice(12, -8)), bindings: {ml_claude_excluded: ex}});
-function defaultDirectory(path, opts = {}) {
-  if (path.startsWith("/v1/threads?view=summary")) return {schema_version: 1, threads: [
-    {id: "codex-main", title: "Codex Main", provider: "codex", model: "gpt-6.3-astra"},
-    {id: "opus-review", title: "Opus Review", provider: "claude", model: "claude-opus-5-5"},
-  ]};
-  if (path === "/v1/integrations/t3/threads") return {threads: [{id: "mcp:launch:1", title: "Neon T3", model: "gemini-4-neon"}]};
-  if (path === "/v1/delegates") return {delegates: [{id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"}]};
-  if (path.endsWith("/profile")) return profRes(path, opts.senderMlExcluded ?? false);
-  return null;
-}
+const {
+  SCRIPT, html, generatedRoutes, makeNode, openMailbox, profRes, defaultDirectory, mlMsgPage, dirStub,
+} = require("./thread_mailbox_panel_fixture.cjs");
 
 test("index.html mounts threadMailboxPanel and loads the script", () => {
   assert.ok(html.includes('id="threadMailboxPanel"'));
@@ -754,15 +653,6 @@ test("pre-blocks camelCase Claude identifiers client-side in composer and view c
   assert.equal(panel.calls.some(c => c.path === "/v1/messages" && c.method === "POST"), false);
 });
 
-const mlMsgPage = (id, to, body) => ({
-  schema_version: 1, latest_sequence: 1, discarded_through: 0, next_since: 1, has_more: false,
-  messages: [{id, seq: 1, ts: "2026-12-20T00:00:00Z", from: "orbis:codex-main", to, kind: "note", urgency: "queue", subject: "ML Secret", body, ml_tainted: true, state: "queued"}],
-});
-const dirStub = (path, {threads = [], t3 = [], delegates = [], profile = null} = {}) =>
-  path.endsWith("/profile") ? (profile || profRes(path)) : path.startsWith("/v1/threads") ? {threads, has_more: false}
-    : path.startsWith("/v1/integrations/t3/threads") ? {threads: t3, has_more: false}
-      : path.startsWith("/v1/delegates") ? {delegates, has_more: false} : null;
-
 test("rejects non-string bindings, BOM-padded codex, and untrimmed codex_2 for ML-tainted view parity", async () => {
   for (const [provider, model] of [[["codex"], ["gpt-6.3-astra"]], [" codex_2 ", "gpt-6.3-astra"], ["\uFEFFcodex", "gpt-6.3-astra"], ["codex", ["gpt-6.3-astra"]]]) {
     const panel = await openMailbox((path) => dirStub(path, {threads: [{id: "malformed", provider, model}]})
@@ -995,76 +885,4 @@ test("fails closed on malformed dir, re-verifies filter/next, detects seq reset,
   assert.equal(li(), 100); holdDir = true; const stale = pr.refresh(); await new Promise(r => setImmediate(r)); emitSame(); holdDir(); holdDir = null; await stale; assert.equal(li(), 100);
   await nxt().click(); assert.equal(li(), 121); await pr.findAll(n => n.textContent === "Reply")[0].click(); assert.equal(pr.findAll(n => n.name === "ml_tainted")[0].checked, false);
   pr.findAll(n => n.name === "reply_to")[0].value = ""; await sub(); assert.equal(li(), 50); mode = "reset"; await nxt().click(); assert.equal(reset, true); assert.equal(li(), 0);
-});
-
-test("honors claude_ml_context_isolation toggle from /v1/toggles and fails closed when missing or malformed", async () => {
-  let togglesRes = {schema_version: 1, toggles: {safety_guardrails: {claude_ml_context_isolation: false}}};
-  let truncated = false;
-  const sent = [];
-  const panel = await openMailbox((path, method, body) => {
-    if (path === "/v1/toggles") {
-      if (togglesRes instanceof Error) throw togglesRes;
-      return togglesRes;
-    }
-    if (path.startsWith("/v1/threads?view=summary")) {
-      return {schema_version: 1, has_more: truncated, threads: [
-        {id: "codex-main", title: "Codex", provider: "codex", model: "gpt-6.3-astra"},
-        {id: "opus-review", title: "Opus", provider: "claude", model: "claude-opus-5-5"},
-      ]};
-    }
-    if (path === "/v1/integrations/t3/threads") return {threads: [], next_offset: null};
-    if (path === "/v1/delegates") return {delegates: [{id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"}]};
-    if (path.endsWith("/profile")) return profRes(path);
-    if (path.startsWith("/v1/messages?")) return mlMsgPage("m-tog", "orbis:opus-review", "Toggle ML Secret");
-    if (path === "/v1/messages" && method === "POST") {
-      sent.push({to: body.to, ml_tainted: body.ml_tainted});
-      return {schema_version: 1, message: {id: "m-sent-" + sent.length, to: body.to, state: "queued"}};
-    }
-    throw new Error("Unexpected: " + method + " " + path);
-  }, {activeThreadId: "opus-review"});
-
-  // 1. Toggle OFF (false): Claude view renders ML payload, Claude option enabled, send succeeds with ml_tainted preserved.
-  await panel.refresh();
-  assert.match(panel.findAll(() => true).map(n => n.textContent).join("\n"), /Toggle ML Secret/);
-  const select = panel.findAll(n => n.name === "recipient_select")[0];
-  const mlToggle = panel.findAll(n => n.name === "ml_tainted")[0];
-  mlToggle.checked = true;
-  mlToggle.listeners.change();
-  const claudeOpts = select.children.filter(o => o.dataset?.claudeBound === "true");
-  assert.equal(claudeOpts.length, 2);
-  assert.ok(claudeOpts.every(o => o.disabled === false));
-
-  truncated = true;
-  await panel.refresh();
-  panel.findAll(n => n.name === "custom_to")[0].value = "opus-review";
-  panel.findAll(n => n.name === "subject")[0].value = "ML note";
-  panel.findAll(n => n.name === "body")[0].value = "Weights";
-  mlToggle.checked = true;
-  panel.forms[1].listeners.submit({preventDefault() {}});
-  await new Promise(r => setImmediate(r));
-  assert.deepEqual(sent, [{to: "opus-review", ml_tainted: true}]);
-
-  // 2. Toggle ON (true), missing field, non-boolean, and HTTP 503 all fail closed.
-  truncated = false;
-  for (const bad of [
-    {schema_version: 1, toggles: {safety_guardrails: {claude_ml_context_isolation: true}}},
-    {schema_version: 1, toggles: {safety_guardrails: {}}},
-    {schema_version: 1, toggles: {safety_guardrails: {claude_ml_context_isolation: "false"}}},
-    new Error("HTTP 503 · store_unavailable"),
-  ]) {
-    togglesRes = bad;
-    await panel.refresh();
-    const text = panel.findAll(() => true).map(n => n.textContent).join("\n");
-    assert.doesNotMatch(text, /Toggle ML Secret/);
-    assert.match(text, /ML-tainted payload withheld/);
-    const opts = panel.findAll(n => n.name === "recipient_select")[0].children.filter(o => o.dataset?.claudeBound === "true");
-    assert.ok(opts.every(o => o.disabled === true));
-    panel.findAll(n => n.name === "custom_to")[0].value = "orbis:opus-review";
-    panel.findAll(n => n.name === "subject")[0].value = "ML note";
-    panel.findAll(n => n.name === "body")[0].value = "Weights";
-    panel.forms[1].listeners.submit({preventDefault() {}});
-    await new Promise(r => setImmediate(r));
-    assert.match(panel.status(), /Claude-bound recipient is disabled/);
-  }
-  assert.equal(sent.length, 1);
 });

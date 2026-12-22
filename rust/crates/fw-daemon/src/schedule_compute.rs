@@ -44,7 +44,9 @@ impl PromptExecutorScheduleDispatcher {
             now,
         );
         let toggle_state = self.toggles.as_ref().and_then(|store| store.load().ok());
-        policy.sync_ml_isolation(toggle_state.as_ref());
+        if self.toggles.is_some() || toggle_state.is_some() {
+            policy.sync_ml_isolation(toggle_state.as_ref());
+        }
         request.inspect_outbound(&mut policy);
         if policy
             .matched_rules
