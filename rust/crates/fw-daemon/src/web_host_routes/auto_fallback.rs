@@ -81,7 +81,14 @@ pub(crate) fn dispatch_auto(
         only_local_attempts &= current_req.provider == "auto" || is_local_provider(&current_req.provider);
         let is_cloud_candidate = current_req.provider != "auto"
             && AutoRouteTier::from_provider(&current_req.provider) == AutoRouteTier::Cloud;
-        if ctx.policy.ml_isolation() && is_cloud_candidate {
+        if ctx.policy.claude_ml_context_isolation
+            && ctx.policy.ml_isolation()
+            && is_cloud_candidate
+            && !crate::runner::targets::ml_target(
+                &current_req.provider,
+                current_req.model.as_deref().unwrap_or_default(),
+            )
+        {
             current_req.model = crate::runner::targets::ml_model(&current_req.provider).map(str::to_owned);
         }
         let restore = ctx.restore.as_ref().map_or(Ok(()), |source| {

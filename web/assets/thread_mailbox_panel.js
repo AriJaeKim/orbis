@@ -47,7 +47,7 @@
     if (provider.toLowerCase() === "codex_2") return model === "gpt-6.3-astra";
     const p = provider.replace(/^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g, "").toLowerCase();
     if (CODEX_ML_PROVIDERS.has(p)) return model === "gpt-6.3-astra";
-    if (AGY_ML_PROVIDERS.has(p)) return model === "gemini-4-neon";
+    if (AGY_ML_PROVIDERS.has(p)) return model === "gemini-4-neon" || model === "gemini-helium";
     return false;
   }
 

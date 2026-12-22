@@ -121,12 +121,42 @@ describe("mailboxIsolation parity", () => {
     expect(verifiedBinding(" codex_2", "gpt-6.3-astra")).toBe(false);
     expect(verifiedBinding("\uFEFFcodex", "gpt-6.3-astra")).toBe(false);
     expect(verifiedBinding("agy", "gemini-4-neon")).toBe(true);
+    expect(verifiedBinding("agy", "gemini-helium")).toBe(true);
+    expect(verifiedBinding("antigravity", "gemini-helium")).toBe(true);
+    expect(verifiedBinding("gemini", "gemini-helium")).toBe(true);
+    expect(verifiedBinding("agy", "gemini-4-carbon")).toBe(false);
+    expect(verifiedBinding("agy", "claude-opus-5-5")).toBe(false);
+    expect(verifiedBinding("antigravity_claude", "gemini-helium")).toBe(false);
     expect(verifiedBinding("claude", "claude-opus-5-5")).toBe(false);
     expect(verifiedBinding("codex", "gpt-6.2-sol")).toBe(false);
   });
 });
 
 describe("ThreadMailboxPanel", () => {
+  it("shows ML-tainted payloads on gemini-helium threads and withholds on gemini-4-carbon or agy/claude", async () => {
+    const client = makeClient({
+      loadDirectorySources: vi.fn(async () => makeDir({
+        threadsRes: {
+          has_more: false,
+          next_cursor: null,
+          threads: [
+            { id: "agy-helium", title: "Helium", provider: "agy", model: "gemini-helium" },
+            { id: "agy-carbon", title: "Carbon", provider: "agy", model: "gemini-4-carbon" },
+            { id: "agy-claude", title: "Agy Claude", provider: "agy", model: "claude-opus-5-5" },
+          ],
+        },
+      })),
+    });
+    const { rerender } = render(<ThreadMailboxPanel client={client} activeThreadId="agy-helium" />);
+    await waitFor(() => expect(screen.getByTestId("msg-payload-msg_1").textContent).toContain("Sensitive ML payload"));
+
+    rerender(<ThreadMailboxPanel client={client} activeThreadId="agy-carbon" />);
+    await waitFor(() => expect(screen.getByTestId("msg-payload-msg_1").textContent).toBe(WITHHELD_PAYLOAD_TEXT));
+
+    rerender(<ThreadMailboxPanel client={client} activeThreadId="agy-claude" />);
+    await waitFor(() => expect(screen.getByTestId("msg-payload-msg_1").textContent).toBe(WITHHELD_PAYLOAD_TEXT));
+  });
+
   it("shows ML-tainted payloads only for verified non-Claude active threads and withholds for Claude/unverified", async () => {
     const client = makeClient();
     const { rerender } = render(<ThreadMailboxPanel client={client} activeThreadId="main-console" />);

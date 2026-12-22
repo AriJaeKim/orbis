@@ -633,6 +633,9 @@ test("enforces exact daemon verified_binding allowlist (rejects missing model, u
           {id: "codex-astra", title: "Codex Astra", provider: "codex", model: "gpt-6.3-astra"},
           {id: "codex2-astra", title: "Codex2 Astra", provider: "codex_2", model: "gpt-6.3-astra"},
           {id: "agy-neon", title: "Neon", provider: "antigravity", model: "gemini-4-neon"},
+          {id: "agy-helium", title: "Helium", provider: "agy", model: "gemini-helium"},
+          {id: "agy-carbon", title: "Carbon", provider: "agy", model: "gemini-4-carbon"},
+          {id: "agy-claude", title: "Agy Claude", provider: "agy", model: "claude-opus-5-5"},
           {id: "missing-model", title: "Missing Model", provider: "codex", model: ""},
           {id: "unapproved-model", title: "Codex Sol", provider: "codex", model: "gpt-6.2-sol"},
           {id: "unknown-provider", title: "Unknown Prov", provider: "custom-llm", model: "gpt-6.3-astra"},
@@ -645,6 +648,7 @@ test("enforces exact daemon verified_binding allowlist (rejects missing model, u
         threads: [
           {id: "mcp:launch:no-prov", title: "T3 No Provider", model: "gemini-4-neon"},
           {id: "mcp:launch:verified", title: "T3 Verified", provider: "gemini", model: "gemini-4-neon"},
+          {id: "mcp:launch:helium", title: "T3 Helium", provider: "gemini", model: "gemini-helium"},
         ],
         next_offset: null,
       };
@@ -670,11 +674,8 @@ test("enforces exact daemon verified_binding allowlist (rejects missing model, u
   };
 
   for (const unverified of [
-    "orbis:missing-model",
-    "orbis:unapproved-model",
-    "orbis:unknown-provider",
-    "orbis:cross-family",
-    "t3:mcp:launch:no-prov",
+    "orbis:missing-model", "orbis:unapproved-model", "orbis:unknown-provider",
+    "orbis:cross-family", "orbis:agy-carbon", "orbis:agy-claude", "t3:mcp:launch:no-prov",
   ]) {
     const text = await checkFilter(unverified);
     assert.doesNotMatch(text, /Approved ML Payload/, unverified + " must withhold ml_tainted payload");
@@ -682,10 +683,8 @@ test("enforces exact daemon verified_binding allowlist (rejects missing model, u
   }
 
   for (const approved of [
-    "orbis:codex-astra",
-    "orbis:codex2-astra",
-    "orbis:agy-neon",
-    "t3:mcp:launch:verified",
+    "orbis:codex-astra", "orbis:codex2-astra", "orbis:agy-neon", "orbis:agy-helium",
+    "t3:mcp:launch:verified", "t3:mcp:launch:helium",
   ]) {
     const text = await checkFilter(approved);
     assert.match(text, /Approved ML Payload/, approved + " should render approved ml_tainted payload");

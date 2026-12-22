@@ -207,7 +207,17 @@ pub(super) fn respond_api_prompt_inner<'a>(
             let ml = context_task.has_ml_context();
             req.provider = match select_project_provider(ids, req.provider.as_deref(), ml, None, None) {
                 Ok(provider) => {
-                    if ml { req.model = crate::runner::targets::ml_model(&provider).map(str::to_owned); }
+                    if ml
+                        && toggle_state
+                            .as_ref()
+                            .is_none_or(|s| s.safety_guardrails.claude_ml_context_isolation)
+                        && !crate::runner::targets::ml_target(
+                            &provider,
+                            req.model.as_deref().unwrap_or_default(),
+                        )
+                    {
+                        req.model = crate::runner::targets::ml_model(&provider).map(str::to_owned);
+                    }
                     Some(provider)
                 },
                 Err(code) => return error(503, code),
@@ -322,7 +332,16 @@ pub(super) fn respond_api_prompt_inner<'a>(
             req.model = None;
             req.resolved_model = None;
         }
-        if ml && (is_auto || admission.route_overridden || target.as_ref() != Some(&provider)) {
+        if ml
+            && toggle_state
+                .as_ref()
+                .is_none_or(|s| s.safety_guardrails.claude_ml_context_isolation)
+            && (is_auto || admission.route_overridden || target.as_ref() != Some(&provider))
+            && !crate::runner::targets::ml_target(
+                &provider,
+                req.model.as_deref().unwrap_or_default(),
+            )
+        {
             req.model = crate::runner::targets::ml_model(&provider).map(str::to_owned);
         }
         req.provider = Some(provider);

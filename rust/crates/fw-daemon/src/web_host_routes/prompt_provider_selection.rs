@@ -404,7 +404,14 @@ pub(super) fn select_provider(
     };
 
     // History assembly verifies concrete targets before dispatch_auto runs.
-    let resolved_model = if auto_route_policy.as_ref().is_some_and(AutoRoutePolicy::ml_isolation) {
+    let resolved_model = if auto_route_policy.as_ref().is_some_and(|p| {
+        p.claude_ml_context_isolation
+            && p.ml_isolation()
+            && !crate::runner::targets::ml_target(
+                &provider,
+                resolved_model.as_deref().unwrap_or_default(),
+            )
+    }) {
         crate::runner::targets::ml_model(&provider).map(str::to_owned)
     } else {
         resolved_model
