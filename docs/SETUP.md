@@ -293,7 +293,8 @@ in three places:
 - **Private provider homes.** The copied config drops those `env` keys and any
   `--tool-profile` argument. A server that sets one inside a wrapper command, such as
   `sh -c "FW_PERMISSION_MODE=... fw-mcp"`, is left out of the copy. Project files are not
-  copied, so the project checks below still apply.
+  copied, so the project checks below still apply to Claude, Antigravity and Gemini (Codex's
+  private copy has no trusted projects, so Codex ignores project configs).
 - **Your own provider home and the project.** Below full access, a Codex, Claude, Antigravity
   or Gemini CLI launch stops if an `fw-mcp` server sets either variable or `--tool-profile`,
   or if a config can't be read or parsed. Remove the setting to launch again. Disabled

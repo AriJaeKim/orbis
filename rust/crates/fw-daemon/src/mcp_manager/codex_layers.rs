@@ -158,23 +158,37 @@ fn project_root<'a>(cwd: &'a Path, user: &DocumentMut) -> &'a Path {
         .unwrap_or(cwd)
 }
 
+/// The path written in one of Git's one-line link files.
+fn read_git_link(file: &Path, prefix: &str) -> Option<PathBuf> {
+    let bytes = storage::read_bounded(fs::File::open(file).ok()?, MAX_GIT_FILE_BYTES).ok()?;
+    let path = std::str::from_utf8(&bytes).ok()?.trim().strip_prefix(prefix)?.trim();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+fn is_same_path(left: &Path, right: &Path) -> bool {
+    matches!((fs::canonicalize(left), fs::canonicalize(right)), (Ok(l), Ok(r)) if l == r)
+}
+
 /// The checkout that contains `cwd`, or the main checkout when that is a linked worktree.
+///
+/// A linked worktree counts only when its Git directory points back to it and to the main
+/// checkout's `.git`, so a hand-written `.git` file cannot borrow another project's trust.
 fn main_checkout(cwd: &Path) -> Option<PathBuf> {
     let root = cwd.ancestors().find(|dir| is_git_checkout(dir))?;
     let git_file = root.join(".git");
     if !git_file.is_file() {
         return Some(root.to_path_buf());
     }
-    let bytes = storage::read_bounded(fs::File::open(git_file).ok()?, MAX_GIT_FILE_BYTES).ok()?;
-    let git_dir = std::str::from_utf8(&bytes)
-        .ok()?
-        .trim()
-        .strip_prefix("gitdir:")?
-        .trim();
     // `<main>/.git/worktrees/<name>`
-    let git_dir = root.join(git_dir);
+    let git_dir = root.join(read_git_link(&git_file, "gitdir:")?);
     let worktrees = git_dir.parent().filter(|dir| dir.ends_with("worktrees"))?;
-    worktrees.parent()?.parent().map(Path::to_path_buf)
+    let common = worktrees.parent().filter(|dir| dir.ends_with(".git"))?;
+    let back = git_dir.join(read_git_link(&git_dir.join("gitdir"), "")?);
+    let shared = git_dir.join(read_git_link(&git_dir.join("commondir"), "")?);
+    if !is_same_path(&back, &git_file) || !is_same_path(&shared, common) {
+        return None;
+    }
+    common.parent().map(Path::to_path_buf)
 }
 
 /// Path spellings Codex accepts as a `[projects]` key. Windows ignores case but not slashes.
@@ -201,11 +215,9 @@ fn saved_trust(user: &DocumentMut, dir: &Path) -> Option<bool> {
     let projects = user.get("projects")?.as_table_like()?;
     trust_keys(dir).iter().find_map(|wanted| {
         projects.iter().find_map(|(key, project)| {
+            // Codex does not match a saved key that starts with `\\?\`.
             let matches = if cfg!(windows) {
-                key.strip_prefix(r"\\?\")
-                    .unwrap_or(key)
-                    .to_ascii_lowercase()
-                    == *wanted
+                key.to_ascii_lowercase() == *wanted
             } else {
                 key == wanted
             };

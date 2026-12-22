@@ -573,13 +573,34 @@ fn codex_forwarding_covers_only_the_projects_codex_loads() {
     project(&home);
     assert_eq!(home.codex_launch(ReadOnly).unwrap(), forwarded("deep"));
 
-    // A linked worktree uses the trust of its main checkout.
-    let home = Home::new();
-    home.write(".codex/config.toml", &home.trust_entry("main", "trusted"));
-    let git_dir = home.0.join("main/.git/worktrees/repo");
-    home.write("work/repo/.git", &format!("gitdir: {}\n", git_dir.display()));
-    project(&home);
-    assert_eq!(home.codex_launch(ReadOnly).unwrap(), both);
+    // A linked worktree uses the trust of its main checkout, but only when the main
+    // checkout's Git directory points back to it.
+    let back = |home: &Home| format!("{}\n", home.0.join("work/repo/.git").display());
+    let elsewhere = |home: &Home| format!("{}\n", home.0.join("work/other/.git").display());
+    for (gitdir, commondir, expected) in [
+        (Some(true), Some("../.."), both.clone()),
+        (None, Some("../.."), Vec::new()),
+        (Some(false), Some("../.."), Vec::new()),
+        (Some(true), None, Vec::new()),
+        (Some(true), Some(".."), Vec::new()),
+    ] {
+        let home = Home::new();
+        home.write(".codex/config.toml", &home.trust_entry("main", "trusted"));
+        let git_dir = home.0.join("main/.git/worktrees/repo");
+        fs::create_dir_all(&git_dir).unwrap();
+        home.write("work/repo/.git", &format!("gitdir: {}\n", git_dir.display()));
+        home.write("work/other/.git", "");
+        if let Some(matching) = gitdir {
+            let target = if matching { back(&home) } else { elsewhere(&home) };
+            home.write("main/.git/worktrees/repo/gitdir", &target);
+        }
+        if let Some(commondir) = commondir {
+            home.write("main/.git/worktrees/repo/commondir", &format!("{commondir}\n"));
+        }
+        project(&home);
+        let loaded = home.codex_launch(ReadOnly).unwrap();
+        assert_eq!(loaded, expected, "{gitdir:?} {commondir:?}");
+    }
 }
 
 #[cfg(windows)]
@@ -691,17 +712,19 @@ fn gemini_settings_may_contain_comments() {
 
 #[cfg(windows)]
 #[test]
-fn codex_trust_keys_may_use_the_verbatim_prefix() {
+fn codex_ignores_trust_keys_with_the_verbatim_prefix() {
     let home = Home::new();
     let repo: PathBuf = home.0.join("work/repo").components().collect();
     let repo = repo.to_string_lossy();
     let repo = repo.strip_prefix(r"\\?\").unwrap_or(&repo);
     home.write("work/repo/.git/HEAD", "ref: refs/heads/main\n");
-    home.write(
-        ".codex/config.toml",
-        &format!("[projects.'\\\\?\\{repo}']\ntrust_level = \"trusted\"\n"),
-    );
+    let verbatim = |level: &str| format!("[projects.'\\\\?\\{repo}']\ntrust_level = \"{level}\"\n");
+    home.write(".codex/config.toml", &verbatim("trusted"));
     home.write("work/repo/.codex/config.toml", &format!("[mcp_servers.tools]\n{FW_SERVER}"));
+    assert_eq!(home.codex_launch(ReadOnly).unwrap(), Vec::<String>::new());
+
+    let plain = format!("[projects.'{repo}']\ntrust_level = \"trusted\"\n");
+    home.write(".codex/config.toml", &(verbatim("untrusted") + &plain));
     assert_eq!(home.codex_launch(ReadOnly).unwrap(), forwarded("tools"));
 }
 
