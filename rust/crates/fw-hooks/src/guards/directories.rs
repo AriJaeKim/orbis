@@ -376,7 +376,7 @@ mod tests {
             (Some("a"), "..", "."),
             (Some("a"), "../..", ".."),
             (Some("~"), "../..", "/"),
-            (Some("~"), "../project", "/home/project"),
+            (Some("~"), "../example", "/home/example"),
         ] {
             assert_eq!(resolve(current, target), expected, "{current:?} {target:?}");
         }
