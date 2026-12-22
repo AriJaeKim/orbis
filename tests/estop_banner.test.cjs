@@ -100,6 +100,16 @@ function loadEstopRuntime() {
   return sandbox;
 }
 
+function installPrivateFetch(sandbox, fetch, harnessBearer) {
+  Object.assign(sandbox, {
+    window: sandbox, location: { origin: "https://localhost" }, Headers, fetch, harnessBearer,
+  });
+  const start = INDEX_HTML.indexOf("function harnessHeaders()");
+  const end = INDEX_HTML.indexOf("window.sendProjectPrompt", start);
+  assert.ok(start >= 0 && end > start);
+  vm.runInNewContext(INDEX_HTML.slice(start, end), sandbox);
+}
+
 const jsonRes = (status, body) => ({
   ok: status >= 200 && status < 300,
   status,
@@ -230,7 +240,8 @@ test("cookie-only browser falls back to GET /v1/status while keeping pause banne
   const seen = [];
 
   const fetchFn = async (url, opts) => {
-    seen.push([opts.method, url]);
+    seen.push([opts.method, url, opts.headers.get("Authorization")]);
+    if (sandbox.harnessBearer) return jsonRes(200, { active: true, reason: "private" });
     if (url === routes.getEstop) return jsonRes(401, { error: { code: "unauthorized" } });
     if (url === routes.getStatus) {
       return jsonRes(200, { schema_version: 1, status: {}, estop: { active: true } });
@@ -238,20 +249,28 @@ test("cookie-only browser falls back to GET /v1/status while keeping pause banne
     return jsonRes(404, { error: { code: "not_found" } });
   };
 
+  installPrivateFetch(sandbox, fetchFn, "fixture");
   const mounted = sandbox.fwEstopBanner.mount({
     document: dom.document,
     routes,
-    fetch: fetchFn,
     autoRefresh: false,
   });
   await mounted.controller.refresh();
+  assert.equal(mounted.controller.getState().reason, "private");
+  sandbox.harnessBearer = "";
+  await mounted.controller.refresh();
   const st = mounted.controller.getState();
+  assert.equal(st.reason, null);
   assert.equal(st.canControl, false);
   assert.equal(st.active, true);
   assert.equal(mounted.banner.hidden, false);
   assert.equal(dom.byId.get("fwEstopEngageBtn").disabled, true);
   assert.equal(dom.byId.get("fwEstopBannerResumeBtn").hidden, true);
-  assert.deepEqual(seen, [["GET", routes.getEstop], ["GET", routes.getStatus]]);
+  assert.deepEqual(seen, [
+    ["GET", "/v1/estop", "Bearer fixture"],
+    ["GET", "/v1/estop", null],
+    ["GET", "/v1/status", null],
+  ]);
 });
 
 test("operator Engage and Resume buttons call POST and DELETE on V1_ROUTES.postEstop / deleteEstop", async () => {
@@ -262,6 +281,7 @@ test("operator Engage and Resume buttons call POST and DELETE on V1_ROUTES.postE
 
   const fetchFn = async (url, opts) => {
     calls.push([opts.method, url, opts.body || null]);
+    assert.equal(opts.headers.get("Authorization"), "Bearer fixture");
     if (opts.method === "GET" && url === routes.getEstop) {
       return jsonRes(200, { active: false, corrupt: false, scope: "global" });
     }
@@ -282,14 +302,17 @@ test("operator Engage and Resume buttons call POST and DELETE on V1_ROUTES.postE
     return jsonRes(404, { error: { code: "not_found" } });
   };
 
+  installPrivateFetch(sandbox, fetchFn, "fixture");
   const mounted = sandbox.fwEstopBanner.mount({
     document: dom.document,
     routes,
-    fetch: fetchFn,
     confirm: () => true,
     autoRefresh: false,
   });
   await mounted.controller.refresh();
+  for (const path of ["/v1/estop/x", "/v1/status-extra", "/v1/unlisted", "https://other.test/v1/estop"]) {
+    assert.throws(() => sandbox.fwPrivateFetch(path), /Unexpected private API route/);
+  }
   dom.byId.get("fwEstopReasonInput").value = "planned deploy";
   dom.byId.get("fwEstopEngageBtn").click();
   await flush();
@@ -298,6 +321,9 @@ test("operator Engage and Resume buttons call POST and DELETE on V1_ROUTES.postE
   assert.equal(mounted.controller.getState().reason, "planned deploy");
   assert.equal(mounted.banner.hidden, false);
 
+  assert.equal(mounted.controller.handleSseEvent({ snapshot: { estop: { active: true } } }), false);
+  assert.equal(mounted.controller.getState().unconfirmed, false);
+  await flush();
   dom.byId.get("fwEstopResumeBtn").click();
   await flush();
   await flush();
@@ -308,6 +334,28 @@ test("operator Engage and Resume buttons call POST and DELETE on V1_ROUTES.postE
     ["POST", routes.postEstop, JSON.stringify({ reason: "planned deploy" })],
     ["DELETE", routes.deleteEstop, null],
   ]);
+});
+
+test("failed mutations reconcile from GET without SSE", async () => {
+  const calls = [];
+  let active = false;
+  const ctrl = loadEstopRuntime().fwEstopBanner.createController({
+    routes: await loadRoutes(),
+    fetch: async (_, { method }) => {
+      calls.push(method);
+      if (method === "GET") return jsonRes(200, { active });
+      active = method === "POST";
+      return jsonRes(503, { error: { code: "estop_store_error" } });
+    },
+  });
+  await ctrl.refresh();
+  await ctrl.engage("maintenance");
+  await flush();
+  assert.equal(ctrl.getState().active, true);
+  await ctrl.clear();
+  await flush();
+  assert.equal(ctrl.getState().active, false);
+  assert.deepEqual(calls, ["GET", "POST", "GET", "DELETE", "GET"]);
 });
 
 test("stale in-flight GET arriving after SSE estop_changed never hides active ESTOP banner", async () => {

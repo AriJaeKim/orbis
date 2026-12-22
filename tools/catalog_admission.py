@@ -4,6 +4,8 @@
 def notes(wiring_status):
     estop_status = wiring_status((
         ("web/index.html", "assets/estop_banner.js"),
+        ("web/index.html", r"const panelRoute = /^\/v1\/(?:capabilities|estop|status)$/"),
+        ("rust/crates/fw-mcp/src/tools/team_gate.rs", "estop_active("),
         ("web/assets/estop_banner.js", "handleSseEvent"),
         ("rust/crates/fw-daemon/src/http/connection.rs", "res.estop_response("),
         ("rust/crates/fw-daemon/src/http/route_pipeline.rs", "res.estop_response("),
@@ -38,7 +40,7 @@ def notes(wiring_status):
         "delegates, wake polls, verification, CI reruns, provider tests and scripts, local model starts, "
         "Colab starts and Coach ticks. The pause also blocks live Clarify prompts, device actions, "
         "device and preview screenshots, RAG syncs and rebuilds, provider ingestion and evaluation, "
-        "and refill advice. Feature requests, account-watch prompts and mailbox deliveries "
+        "and refill advice. MCP `team_gate` holds dispatch while paused. Feature requests, account-watch prompts and mailbox deliveries "
         "stay queued. T3 handoff resumes pause. API changes notify SSE subscribers to refresh status. "
         "Shared daemons check for changes on each stop check. Due hook timers wait for resume. "
         "API pauses also set a sibling marker, `.<state_dir_name>.estop-latch`, so replacing the directory "

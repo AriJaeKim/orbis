@@ -130,6 +130,7 @@
       }
       if (unauthorized || !routes.getEstop) {
         state.canControl = false;
+        state.reason = state.activated_at = state.activated_by = null;
       }
       if (statusRes.ok && typeof statusRes.data?.estop?.active === "boolean") {
         state.active = statusRes.data.estop.active;
@@ -176,6 +177,8 @@
       const isMarker = snap.reason === "estop_changed";
       const hasFlag = typeof snap.estop?.active === "boolean";
       if (!isMarker && !hasFlag) return false;
+      if (!isMarker && hasFlag && snap.estop.active && state.active === true
+          && !state.unconfirmed && !state.stale) return false;
 
       if (hasFlag && snap.estop.active === true) {
         // Engage fail-closed immediately, invalidating any earlier in-flight GET.
@@ -224,6 +227,7 @@
           }
           else needRefresh = true;
         } else {
+          needRefresh = true;
           if (res.status === 401 || res.status === 403) state.canControl = false;
           state.error = res.error;
         }

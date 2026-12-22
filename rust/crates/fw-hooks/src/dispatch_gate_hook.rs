@@ -195,6 +195,11 @@ fn off_hint(skill: &Path) -> String {
     }
 }
 
+fn estop_deny(skill: &Path, settings: &GateSettings, tool: &str) -> Value {
+    log(skill, settings, &format!("deny {tool} (estop_active)"));
+    deny("Dispatch gate: global ESTOP active. Clear ESTOP before dispatching new work.")
+}
+
 fn unreadable_deny(skill: &Path, settings: &GateSettings, tool: &str) -> Value {
     log(skill, settings, &format!("deny {tool} ({UNREADABLE})"));
     let cfg_path = abspath(skill).join(CONFIG_FILE);
@@ -299,10 +304,7 @@ pub fn decide(
         return Some(unreadable_deny(skill, &s, tool));
     }
     if estop_active(skill) {
-        log(skill, &s, &format!("deny {tool} (estop_active)"));
-        return Some(deny(
-            "Dispatch gate: global ESTOP active. Clear ESTOP before dispatching new work.",
-        ));
+        return Some(estop_deny(skill, &s, tool));
     }
     if !s.enforce || !s.enabled {
         return None;
@@ -379,6 +381,9 @@ fn unverifiable_input(skill: &Path, what: &str, reason: &str) -> Option<Value> {
         .any(|e| e.starts_with(UNREADABLE))
     {
         return Some(unreadable_deny(skill, &s, what));
+    }
+    if estop_active(skill) {
+        return Some(estop_deny(skill, &s, what));
     }
     if !s.enforce || !s.enabled {
         return None;
@@ -526,6 +531,29 @@ mod tests {
         }
     }
 
+    fn check_unverifiable(dir: &Path, paused: bool) {
+        let deep = format!("{}0{}", "[".repeat(130), "]".repeat(130));
+        for (raw, limit) in [
+            (r#"{"task":"oversized"}"#, 8),
+            (deep.as_str(), 1024),
+            (r#"{"a":1,"a":2}"#, 1024),
+            (r#"{"a":"\ud800"}"#, 1024),
+        ] {
+            let result = event_decision_with_limit(raw.as_bytes(), dir, limit, None, Some(&[]));
+            if paused {
+                let denial = result.unwrap();
+                let output = &denial["hookSpecificOutput"];
+                assert_eq!(output["permissionDecision"], "deny");
+                assert!(output["permissionDecisionReason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("global ESTOP active"));
+            } else {
+                assert_eq!(result, None);
+            }
+        }
+    }
+
     #[test]
     fn estop_overrides_disabled_and_advisory_dispatch_gate() {
         let dir = std::env::temp_dir().join(format!("fw-estop-advisory-{}", std::process::id()));
@@ -547,7 +575,9 @@ mod tests {
                 let output = &denial["hookSpecificOutput"];
                 assert_eq!(output["permissionDecision"], "deny");
                 assert!(output["permissionDecisionReason"].as_str().unwrap().contains("global ESTOP active"));
+                check_unverifiable(&dir, true);
                 std::fs::remove_file(path).unwrap();
+                check_unverifiable(&dir, false);
                 assert_eq!(check(), None);
             }
         }
@@ -624,10 +654,16 @@ mod tests {
                 .unwrap()
                 .contains("global ESTOP active")
         );
+        for enabled in [false, true] {
+            let config = serde_json::json!({"dispatch_gate":{"enabled":enabled,"enforce":false}});
+            std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+            check_unverifiable(&dir, true);
+        }
         #[cfg(windows)]
-        let _ = std::fs::remove_dir(&daemon);
+        std::fs::remove_dir(&daemon).unwrap();
         #[cfg(unix)]
-        let _ = std::fs::remove_file(&daemon);
+        std::fs::remove_file(&daemon).unwrap();
+        check_unverifiable(&dir, false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

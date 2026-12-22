@@ -20,10 +20,31 @@ pub fn estop_active(root: &Path, daemon_dir: &str) -> bool {
     let Ok(skill_vdir) = VerifiedDir::strict(root) else {
         return true;
     };
-    let latch_name = format!(".{daemon_dir}.estop-latch");
-    if !matches!(skill_vdir.estop_latch_present(&latch_name), Ok(false)) {
-        return true;
-    }
+    probe_estop(
+        || sentinel_active(&skill_vdir, daemon_dir),
+        || skill_vdir.estop_latch_present(&format!(".{daemon_dir}.estop-latch")),
+    )
+}
+
+// A failed clear can install the latch and then unlink ESTOP between probes.
+fn probe_estop(sentinel: impl FnOnce() -> bool, latch: impl FnOnce() -> io::Result<bool>) -> bool {
+    sentinel() || !matches!(latch(), Ok(false))
+}
+
+#[test]
+fn failed_clear_handoff_cannot_skip_both_estop_markers() {
+    let latched = std::cell::Cell::new(false);
+    assert!(probe_estop(
+        || {
+            // DELETE publishes the latch and removes ESTOP just before this read.
+            latched.set(true);
+            false
+        },
+        || Ok(latched.get()),
+    ));
+}
+
+fn sentinel_active(skill_vdir: &VerifiedDir, daemon_dir: &str) -> bool {
     // Verify <skill>/daemon is a real directory (not a symlink or Windows reparse point)
     // before probing ESTOP relative to its open handle.
     let daemon_vdir = match skill_vdir.open_subdir(daemon_dir) {
