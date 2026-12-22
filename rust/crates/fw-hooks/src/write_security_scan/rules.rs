@@ -261,7 +261,10 @@ pub const RULES: [Rule; RULE_COUNT] = [
         advice: "This turns off certificate checks. Add the certificate authority to the trust store instead.",
         files: Files::Any,
         checks: &[Check(
-            r#"\bverify\s*=\s*False\b|\brejectUnauthorized["']?\s*:\s*false\b|\bInsecureSkipVerify\s*:\s*true\b|\bNODE_TLS_REJECT_UNAUTHORIZED["']?\]?\s*[=:]\s*["']?0|\bssl\._create_unverified_context\b|\bcheck_hostname\s*=\s*False\b"#,
+            concat!(
+                r#"\bverify\s*=\s*False\b|\brejectUnauthorized["']?\s*:\s*false\b|\bInsecureSkipVerify\s*:\s*true\b|"#,
+                r#"\bNODE_TLS_REJECT_UNAUTHORIZED["']?\]?\s*[=:]\s*["']?0|\bssl\._create_unverified_context\b|\bcheck_hostname\s*=\s*False\b"#,
+            ),
             When::Always,
         )],
     },

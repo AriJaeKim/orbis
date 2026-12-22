@@ -537,8 +537,10 @@ fn write_scan_waivers_round_trip_and_a_corrupt_store_is_kept() {
     let empty = decode(list());
     assert_eq!((&empty["waivers"], &empty["max_waivers"]), (&json!([]), &json!(256)));
     assert_eq!(empty["rules"].as_array().unwrap().len(), 24);
+    let file = if cfg!(windows) { "C:/work/a.py" } else { "/work/a.py" };
+    let file = fw_hooks::write_security_scan::normalized_path(file, None).unwrap();
     let waiver = |line: usize| {
-        json!({"rule_id":"eval_injection","path":"/work/a.py","line":line,
+        json!({"rule_id":"eval_injection","path":file,"line":line,
             "line_sha256":"a".repeat(64),"reason":"Constant input"})
     };
     let saved = put(&json!({"waivers":[waiver(1)]}));
@@ -557,9 +559,9 @@ fn write_scan_waivers_round_trip_and_a_corrupt_store_is_kept() {
     }
     assert_eq!(decode(list())["waivers"], json!([waiver(1)]));
     assert_eq!(post(&services, path, "{}").status, 405);
-    let file = root.path().join("write_scan.json");
-    fs::write(&file, b"[]").unwrap();
+    let store = root.path().join("write_scan.json");
+    fs::write(&store, b"[]").unwrap();
     assert_eq!(list().status, 503);
     assert_eq!(put(&json!({"waivers":[]})).status, 503);
-    assert_eq!(fs::read(file).unwrap(), b"[]");
+    assert_eq!(fs::read(store).unwrap(), b"[]");
 }

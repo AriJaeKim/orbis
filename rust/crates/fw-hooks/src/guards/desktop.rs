@@ -423,6 +423,9 @@ mod tests {
         let result = &output["hookSpecificOutput"];
         assert_eq!(result["permissionDecision"], "deny");
         assert_eq!(result["additionalContext"], "Guard warning: heads-up");
+        let both = with_warning(advisory("PreToolUse", "own"), Some("safety".into()));
+        let both: Value = serde_json::from_str(&both).unwrap();
+        assert_eq!(both["hookSpecificOutput"]["additionalContext"], "safety\nown");
         fs::remove_dir_all(daemon.parent().unwrap()).unwrap();
     }
 
@@ -430,7 +433,8 @@ mod tests {
     fn write_scan_reads_waivers_and_says_when_it_did_not_scan() {
         let (mut cli, daemon) = fixture("write-scan");
         cli.module = write_security_scan::MODULE_NAME.into();
-        let write = json!({"file_path":"/work/a.py","content":"eval(x)"});
+        let path = if cfg!(windows) { "C:/work/a.py" } else { "/work/a.py" };
+        let write = json!({"file_path":path,"content":"eval(x)"});
         let run = |cli: &GuardCli| run_event(cli, "Write", write.clone());
         assert_eq!(run(&cli), ALLOW);
         let set = |extra: &str| {
@@ -439,16 +443,9 @@ mod tests {
         };
         set("");
         assert!(run(&cli).contains("eval_injection"));
-        fs::write(daemon.join("pretool_rules.json"), json!({"rules":[
-            {"id":"heads-up","enabled":true,"action":"warn","matchTools":["Write"],"protectedPaths":["glob:**/a.py"]}
-        ]}).to_string()).unwrap();
-        let both = run(&cli);
-        assert!(both.contains("Guard warning: heads-up") && both.contains("eval_injection"), "{both}");
-        fs::remove_file(daemon.join("pretool_rules.json")).unwrap();
-
         let store = daemon.join(write_security_scan::STORE_FILE_NAME);
         fs::write(&store, json!({"schema_version":1,"waivers":[{"rule_id":"eval_injection",
-            "path":"/work/a.py","line":1,"line_sha256":write_security_scan::line_sha256("eval(x)"),
+            "path":path,"line":1,"line_sha256":write_security_scan::line_sha256("eval(x)"),
             "reason":"Constant input"}]}).to_string()).unwrap();
         assert_eq!(run(&cli), ALLOW);
         fs::write(&store, "{").unwrap();
