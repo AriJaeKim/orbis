@@ -32,8 +32,9 @@ use crate::{
 use chrono::{DateTime, FixedOffset};
 use serde_json::Value;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     ffi::OsString,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -202,32 +203,20 @@ fn collect_drift_state_efforts(
     let Ok(doc) = parse_catalog_drift_file(&bytes) else {
         return;
     };
-    // Keep only the latest validated drift entry per matching provider so
-    // withdrawn efforts in older historical alerts are never resurrected.
-    let mut latest_by_provider: HashMap<&str, ((i64, usize), &[String])> = HashMap::new();
-    for (idx, entry) in doc.catalog_drift.iter().enumerate() {
-        let provider_ok = match model_prefix {
-            Some(prefix) if !drift_provider_matches(provider, prefix) => {
-                entry.provider.eq_ignore_ascii_case(prefix)
-            }
-            _ => drift_provider_matches(provider, &entry.provider),
-        };
-        if !provider_ok || normalized_model_base(&entry.model_id) != target_base {
-            continue;
-        }
-        let rank = (entry.detected_at_ms, idx);
-        match latest_by_provider.get(entry.provider.as_str()) {
-            Some((prev_rank, _)) if *prev_rank > rank => {}
-            _ => {
-                latest_by_provider.insert(
-                    entry.provider.as_str(),
-                    (rank, entry.observed_efforts.as_slice()),
-                );
-            }
-        }
-    }
-    for (_, efforts) in latest_by_provider.into_values() {
-        for slug in efforts {
+    let latest = doc
+        .catalog_drift
+        .iter()
+        .filter(|entry| {
+            let scoped = match model_prefix {
+                Some(prefix) => entry.provider.eq_ignore_ascii_case(prefix),
+                None if provider == Provider::Codex => entry.provider == "codex",
+                None => drift_provider_matches(provider, &entry.provider),
+            };
+            scoped && normalized_model_base(&entry.model_id) == target_base
+        })
+        .max_by_key(|entry| entry.detected_at_ms);
+    if let Some(entry) = latest {
+        for slug in &entry.observed_efforts {
             insert_valid_effort(out, slug);
         }
     }
@@ -265,7 +254,11 @@ fn custom_provider_record_scoped(
     // `gemini-5-neon`) must never inherit efforts from unrelated custom
     // providers; only local Bonsai runtimes or explicitly matching native IDs
     // qualify without a `<provider_id>/` prefix.
-    provider == Provider::Bonsai || drift_provider_matches(provider, record_id)
+    match provider {
+        Provider::Bonsai => true,
+        Provider::Codex => record_id == "codex",
+        _ => drift_provider_matches(provider, record_id),
+    }
 }
 
 fn collect_custom_provider_efforts(
@@ -281,18 +274,19 @@ fn collect_custom_provider_efforts(
     let Ok(doc) = parse_custom_providers_document(&bytes) else {
         return false;
     };
-    let mut found = false;
+    // An explicit custom catalog also owns withdrawals of entire records.
+    let mut found = model_prefix.is_some_and(|id| !drift_provider_matches(provider, id));
     for record in &doc.providers {
         if !custom_provider_kind_matches(provider, record.kind)
             || !custom_provider_record_scoped(provider, model_prefix, &record.id)
         {
             continue;
         }
+        found = true;
         for model in &record.ingested_models {
             if normalized_model_base(&model.id) != target_base {
                 continue;
             }
-            found = true;
             for slug in &model.effort_levels {
                 insert_valid_effort(out, slug);
             }
@@ -338,35 +332,41 @@ fn read_provider_t3_snapshot(
     skill_dir: Option<&Path>,
     home: Option<&Path>,
     env_lookup: &impl Fn(&str) -> Option<OsString>,
-) -> Option<LiveCacheSnapshot> {
+) -> io::Result<Option<LiveCacheSnapshot>> {
     if provider == Provider::Bonsai {
-        return None;
+        return Ok(None);
     }
     let instances = match skill_dir {
-        Some(dir) => load_provider_instance_ids(dir).ok()?,
+        Some(dir) => load_provider_instance_ids(dir)?,
         None => default_provider_instance_ids(),
     };
     let cache_id = match provider {
         Provider::Claude => resolve_provider_instance_id(&instances, "claude"),
         Provider::Codex if matches!(model_prefix, Some("codex_api" | "codex_2")) => {
-            resolve_codex_api_instance_id(&instances)?
+            let Some(id) = resolve_codex_api_instance_id(&instances) else {
+                return Ok(None);
+            };
+            id
         }
         Provider::Codex => resolve_provider_instance_id(&instances, "codex"),
         Provider::Agy => resolve_provider_instance_id(&instances, "gemini"),
-        Provider::Bonsai => return None,
+        Provider::Bonsai => return Ok(None),
     };
     if !is_valid_t3_cache_instance_id(cache_id) {
-        return None;
+        return Ok(None);
     }
-    let t3_home = env_lookup("T3CODE_HOME")
+    let Some(t3_home) = env_lookup("T3CODE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| home.map(|h| h.join(".t3")))?;
-    read_t3_cache_snapshot(
+        .or_else(|| home.map(|h| h.join(".t3")))
+    else {
+        return Ok(None);
+    };
+    Ok(read_t3_cache_snapshot(
         &t3_home.join("caches").join(format!("{cache_id}.json")),
         cache_id,
         target_base,
-    )
+    ))
 }
 
 fn resolve_home(env_lookup: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
@@ -413,14 +413,16 @@ pub(super) fn discover_catalog_efforts(
         .is_none_or(|prefix| drift_provider_matches(provider, prefix));
 
     if allow_native_caches {
-        let t3_snapshot = read_provider_t3_snapshot(
+        let Ok(t3_snapshot) = read_provider_t3_snapshot(
             provider,
             model_prefix.as_deref(),
             &target_base,
             skill_dir.as_deref(),
             home.as_deref(),
             env_lookup,
-        );
+        ) else {
+            return Vec::new();
+        };
         let codex_snapshot = if provider == Provider::Codex
             && !matches!(model_prefix.as_deref(), Some("codex_api" | "codex_2"))
         {
@@ -448,20 +450,17 @@ pub(super) fn discover_catalog_efforts(
     if !has_authoritative_live_cache
         && let Some(state_dir) = skill_dir.map(|dir| dir.join(DAEMON_STATE_SUBDIR))
     {
-        let mut found_in_custom = false;
-        if collect_custom_provider_efforts(
+        let custom_authoritative = collect_custom_provider_efforts(
             &state_dir.join(CUSTOM_PROVIDERS_FILE_NAME),
             provider,
             model_prefix.as_deref(),
             &target_base,
             &mut found,
-        ) {
-            found_in_custom = true;
-        }
+        );
         // Only fall back to historical drift state when no live provider cache
         // currently covers this provider/model, preventing stale drift entries
         // from resurrecting models or efforts a live catalog already withdrew.
-        if !found_in_custom {
+        if !custom_authoritative {
             collect_drift_state_efforts(
                 &state_dir.join(CATALOG_DRIFT_FILE_NAME),
                 provider,

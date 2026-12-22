@@ -179,12 +179,12 @@ impl ModelDriftStore {
     pub(in crate::model_drift) fn restore_catalog_bytes_unlocked(
         &self,
         prev_bytes: Option<&[u8]>,
-    ) {
+    ) -> std::io::Result<()> {
         let path = self.catalog_path();
         if let Some(bytes) = prev_bytes {
-            let _ = atomic(&path, bytes, None);
+            atomic(&path, bytes, None)
         } else {
-            let _ = std::fs::remove_file(&path);
+            std::fs::remove_file(&path)
         }
     }
 

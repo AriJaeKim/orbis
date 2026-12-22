@@ -379,3 +379,130 @@ fn unrelated_custom_provider_prefix_skips_native_cache_disk_reads() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+fn write_history(dir: &std::path::Path, entries: Vec<super::CatalogDriftEntry>) {
+    let doc = super::valid_sidecar(entries);
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    super::parse_catalog_drift_file(&bytes).unwrap();
+    fs::write(dir.join(super::CATALOG_DRIFT_FILE_NAME), bytes).unwrap();
+}
+
+#[test]
+fn malformed_instance_map_blocks_drift_and_codex_cache() {
+    let root = temp_dir("invalid_map_fallback");
+    let daemon = root.join("daemon");
+    fs::create_dir_all(&daemon).unwrap();
+    write_history(
+        &daemon,
+        vec![super::valid_drift_entry(
+            1,
+            "claude",
+            "claude-opus-5-6",
+            1_797_847_200_000,
+            &["ultracode"],
+        )],
+    );
+    fs::write(
+        root.join("models_cache.json"),
+        json!({"models":[{
+            "slug":"gpt-6.4-nova", "visibility":"list",
+            "supported_reasoning_levels":[{"effort":"deepthink"}]
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let env = make_env(&[("FW_SKILL_DIR", root.clone()), ("CODEX_HOME", root.clone())]);
+    for config in [
+        None,
+        Some(r#"{"t3_provider_instance_ids":{"claude":""}}"#),
+        Some("{"),
+    ] {
+        if let Some(raw) = config {
+            fs::write(root.join("config.json"), raw).unwrap();
+        }
+        for (provider, model, effort) in [
+            (Provider::Claude, "claude-opus-5-6", "ultracode"),
+            (Provider::Codex, "gpt-6.4-nova", "deepthink"),
+        ] {
+            assert_eq!(
+                build_request_with_env(provider, model, Some(effort), "hi", &env).is_ok(),
+                config.is_none(),
+                "{model} {config:?}"
+            );
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn custom_catalog_withdrawal_overrides_history() {
+    let root = temp_dir("custom_withdrawal");
+    let daemon = root.join("daemon");
+    fs::create_dir_all(&daemon).unwrap();
+    write_history(
+        &daemon,
+        vec![super::valid_drift_entry(
+            1,
+            "my-proxy",
+            "claude-opus-5-6",
+            1_797_847_200_000,
+            &["ultracode"],
+        )],
+    );
+    let env = make_env(&[("FW_SKILL_DIR", root.clone())]);
+    let allowed = || {
+        build_request_with_env(
+            Provider::Claude,
+            "my-proxy/claude-opus-5-6",
+            Some("ultracode"),
+            "hi",
+            &env,
+        )
+        .is_ok()
+    };
+    assert!(allowed());
+    let mut record = valid_custom_provider_record("my-proxy");
+    record["ingested_models"][0]["effort_levels"] = json!(["high"]);
+    for models in [record["ingested_models"].clone(), json!([])] {
+        record["ingested_models"] = models;
+        let raw = json!({"schema_version":1,"providers":[record]}).to_string();
+        parse_custom_providers_document(raw.as_bytes()).unwrap();
+        fs::write(daemon.join("custom-providers.json"), raw).unwrap();
+        assert!(!allowed());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn codex_api_history_is_isolated_from_default_codex() {
+    let root = temp_dir("codex_scope");
+    let daemon = root.join("daemon");
+    fs::create_dir_all(&daemon).unwrap();
+    let env = make_env(&[("FW_SKILL_DIR", root.clone())]);
+    let model = "gpt-6.4-nova";
+    for (active, withdrawn) in [("codex", "codex_api"), ("codex_api", "codex")] {
+        write_history(
+            &daemon,
+            vec![
+                super::valid_drift_entry(1, active, model, 1_797_847_200_000, &["deepthink"]),
+                super::valid_drift_entry(2, withdrawn, model, 1_797_847_200_001, &[]),
+            ],
+        );
+        for prefix in ["", "codex/", "codex_api/"] {
+            let allowed = build_request_with_env(
+                Provider::Codex,
+                &format!("{prefix}{model}"),
+                Some("deepthink"),
+                "hi",
+                &env,
+            )
+            .is_ok();
+            assert_eq!(
+                allowed,
+                (prefix == "codex_api/") == (active == "codex_api"),
+                "{prefix} {active}"
+            );
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
