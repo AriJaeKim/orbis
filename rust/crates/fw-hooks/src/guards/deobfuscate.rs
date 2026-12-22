@@ -29,6 +29,13 @@ impl Default for ScanBudget {
 }
 
 impl ScanBudget {
+    pub(super) fn for_fallback(max_bytes: usize) -> Self {
+        Self {
+            steps: 4 * max_bytes,
+            expansion_bytes: 2 * max_bytes,
+        }
+    }
+
     pub(super) fn spend(&mut self, units: usize) -> Result<(), Failure> {
         self.steps = self
             .steps
@@ -47,10 +54,96 @@ impl ScanBudget {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SubstParenState {
+    pub(super) paren_depth: usize,
+    pub(super) case_depth: usize,
+    pub(super) awaiting_in: bool,
+    pub(super) cmd_pos: bool,
+}
+
+impl SubstParenState {
+    pub(super) const fn new() -> Self {
+        Self {
+            paren_depth: 0,
+            case_depth: 0,
+            awaiting_in: false,
+            cmd_pos: true,
+        }
+    }
+
+    /// Observe a bare unquoted ASCII word inside `$(...)` to track `case ... in ... esac` nesting.
+    pub(super) fn observe_word(&mut self, word: &str) {
+        if word == "case" && self.cmd_pos {
+            self.awaiting_in = true;
+            self.cmd_pos = false;
+        } else if word == "in" && self.awaiting_in {
+            self.awaiting_in = false;
+            self.case_depth += 1;
+            self.cmd_pos = false;
+        } else if word == "esac" && self.case_depth > 0 {
+            self.case_depth -= 1;
+            self.cmd_pos = false;
+        } else {
+            self.cmd_pos = matches!(
+                word,
+                "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!"
+            );
+        }
+    }
+
+    pub(super) fn observe_sep(&mut self, b: u8) {
+        self.cmd_pos = true;
+        if matches!(b, b';' | b'|' | b'&') {
+            self.awaiting_in = false;
+        }
+    }
+
+    /// Returns `true` if `)` closes the `$(...)` frame itself, `false` if consumed by inner
+    /// grouping parentheses or a POSIX `case` pattern terminator.
+    pub(super) fn close_paren(&mut self) -> bool {
+        if self.paren_depth > 0 {
+            self.paren_depth -= 1;
+            self.cmd_pos = true;
+            false
+        } else if self.case_depth > 0 {
+            self.cmd_pos = true;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+pub(super) fn bare_keyword_at(command: &str, i: usize) -> Option<&str> {
+    let bytes = command.as_bytes();
+    if i > 0 {
+        let prev = bytes[i - 1];
+        if !(prev.is_ascii_whitespace() || matches!(prev, b';' | b'|' | b'&' | b'(' | b')' | b'{'))
+        {
+            return None;
+        }
+    }
+    if !bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let mut end = i;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        end += 1;
+    }
+    if end < bytes.len()
+        && !(bytes[end].is_ascii_whitespace()
+            || matches!(bytes[end], b';' | b'|' | b'&' | b'(' | b')' | b'}'))
+    {
+        return None;
+    }
+    Some(&command[i..end])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum QuoteCtx {
     Unquoted,
     Double,
-    SubstParen(usize),
+    SubstParen(SubstParenState),
     SubstBacktick,
 }
 
@@ -223,7 +316,7 @@ pub(super) fn mask_quoted_newlines(
     if !command.contains('\n') && !command.contains('\r') {
         return Ok(command.to_owned());
     }
-    mask_quoted(command, budget, false, &mut Vec::new())
+    mask_quoted(command, budget, false, false, &mut Vec::new())
 }
 
 /// Blank quoted string contents while preserving quotes and `$(...)`/backtick spans inside `"..."`.
@@ -232,13 +325,33 @@ pub(super) fn mask_quoted_prose(
     budget: &mut ScanBudget,
     substitutions: &mut Vec<Range<usize>>,
 ) -> Result<String, Failure> {
-    mask_quoted(command, budget, true, substitutions)
+    mask_quoted(command, budget, true, false, substitutions)
+}
+
+/// Extract outer `$(...)` (and POSIX `` `...` `` when `ps == false`) substitution bodies inside
+/// double-quoted strings so callers can recursively inspect them.
+pub(super) fn extract_double_quoted_substitutions(
+    command: &str,
+    ps: bool,
+    budget: &mut ScanBudget,
+) -> Result<Vec<String>, Failure> {
+    if !command.contains('"') || (!command.contains("$(") && (ps || !command.contains('`'))) {
+        return Ok(Vec::new());
+    }
+    let mut spans = Vec::new();
+    let _ = mask_quoted(command, budget, false, ps, &mut spans)?;
+    Ok(spans
+        .into_iter()
+        .filter_map(|r| command.get(r).map(str::to_owned))
+        .filter(|s| !s.trim().is_empty())
+        .collect())
 }
 
 fn mask_quoted(
     command: &str,
     budget: &mut ScanBudget,
     blank_all: bool,
+    ps: bool,
     substitutions: &mut Vec<Range<usize>>,
 ) -> Result<String, Failure> {
     // Reinspect only outer substitutions. Nested spans are handled by the bounded queue.
@@ -253,7 +366,18 @@ fn mask_quoted(
         let ctx = *stack.last().unwrap();
         match ctx {
             QuoteCtx::Double => {
-                if b == b'\\' && i + 1 < bytes.len() {
+                if !ps && b == b'\\' && i + 1 < bytes.len() {
+                    let next = command[i + 1..].chars().next().unwrap();
+                    let end = i + 1 + next.len_utf8();
+                    if blank_all {
+                        out.push_str("  ");
+                    } else {
+                        out.push_str(&command[i..end]);
+                    }
+                    i = end;
+                    continue;
+                }
+                if ps && b == b'`' && i + 1 < bytes.len() {
                     let next = command[i + 1..].chars().next().unwrap();
                     let end = i + 1 + next.len_utf8();
                     if blank_all {
@@ -270,10 +394,10 @@ fn mask_quoted(
                     i += 1;
                 } else if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
                     start.get_or_insert(i + 2);
-                    stack.push(QuoteCtx::SubstParen(0));
+                    stack.push(QuoteCtx::SubstParen(SubstParenState::new()));
                     out.push_str("$(");
                     i += 2;
-                } else if b == b'`' {
+                } else if !ps && b == b'`' {
                     start.get_or_insert(i + 1);
                     stack.push(QuoteCtx::SubstBacktick);
                     out.push('`');
@@ -316,10 +440,13 @@ fn mask_quoted(
                     if body_end < end {
                         out.push('\'');
                     }
+                    if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
+                        st.cmd_pos = false;
+                    }
                     i = end;
                     continue;
                 }
-                if b == b'\\' && i + 1 < bytes.len() {
+                if !ps && b == b'\\' && i + 1 < bytes.len() {
                     let next = command[i + 1..].chars().next().unwrap();
                     let end = i + 1 + next.len_utf8();
                     out.push_str(&command[i..end]);
@@ -327,24 +454,43 @@ fn mask_quoted(
                     continue;
                 }
                 if b == b'"' {
+                    if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
+                        st.cmd_pos = false;
+                    }
                     stack.push(QuoteCtx::Double);
                     out.push('"');
                     i += 1;
                     continue;
                 }
-                if b == b'`' && ctx == QuoteCtx::SubstBacktick {
+                if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
+                    stack.push(QuoteCtx::SubstParen(SubstParenState::new()));
+                    out.push_str("$(");
+                    i += 2;
+                    continue;
+                }
+                if !ps && b == b'`' && ctx == QuoteCtx::SubstBacktick {
                     stack.pop();
                 } else if b == b'(' {
-                    if let Some(QuoteCtx::SubstParen(depth)) = stack.last_mut() {
-                        *depth += 1;
+                    if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
+                        st.paren_depth += 1;
+                        st.cmd_pos = true;
                     }
                 } else if b == b')' {
-                    if let Some(QuoteCtx::SubstParen(depth)) = stack.last_mut() {
-                        if *depth > 0 {
-                            *depth -= 1;
-                        } else {
-                            stack.pop();
-                        }
+                    let pop = if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
+                        st.close_paren()
+                    } else {
+                        false
+                    };
+                    if pop {
+                        stack.pop();
+                    }
+                } else if matches!(b, b';' | b'|' | b'&' | b'\n' | b'\r' | b'{') {
+                    if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
+                        st.observe_sep(b);
+                    }
+                } else if let Some(QuoteCtx::SubstParen(st)) = stack.last_mut() {
+                    if let Some(word) = bare_keyword_at(command, i) {
+                        st.observe_word(word);
                     }
                 }
                 if stack.len() == 2 && stack.last() == Some(&QuoteCtx::Double) {
@@ -357,6 +503,9 @@ fn mask_quoted(
                 i += ch.len_utf8();
             }
         }
+    }
+    if let Some(open) = start.take() {
+        substitutions.push(open..bytes.len());
     }
     Ok(out)
 }

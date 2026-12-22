@@ -320,7 +320,11 @@ fn location(path: &str) -> Location {
 }
 
 fn protected(path: &str, local: Location) -> bool {
-    let path = path.replace('\\', "/");
+    let unwrapped = match super::windows_hardline::ps_param_value(path) {
+        Some((_, val)) => val,
+        None => path,
+    };
+    let path = unwrapped.replace('\\', "/");
     let path = path.trim_end_matches('/');
     let (dir, leaf) = path.rsplit_once('/').unwrap_or(("", path));
     let name = leaf
@@ -470,9 +474,24 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                     .into_iter()
                     .map(|v| (v, depth + 1, local, powershell, false)),
             );
-            if body.contains("& (") {
+            if body.contains("& (") || body.contains("&(") {
                 review.get_or_insert(Finding::Windows);
             }
+        }
+        let mut sub_budget = super::deobfuscate::ScanBudget::default();
+        match super::deobfuscate::extract_double_quoted_substitutions(
+            &body,
+            powershell,
+            &mut sub_budget,
+        ) {
+            Ok(subs) => {
+                pending.extend(
+                    subs.into_iter()
+                        .map(|v| (v, depth + 1, local, powershell, detection_only)),
+                );
+            }
+            Err(Failure::ParserBudgetExceeded) => return Some(budget_or_hardline(text)),
+            Err(_) => {}
         }
         let commands = match lex(&body, &mut budget, &mut review, true, powershell) {
             Ok(commands) => commands,
@@ -568,24 +587,27 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                     {
                         review = Some(Finding::Windows);
                     }
-                    "pwsh" | "powershell" | "sh" | "trap" | "watch" | "script" | "fish" | "ash"
-                    | "csh" | "tcsh" | "bash" | "dash" | "zsh" | "eval" | "su" => {
+                    "runuser" if super::protected_branches::is_runuser_carrier(args) => {
+                        match shell_command("runuser", args) {
+                            Ok(inner) if !inner.is_empty() => {
+                                pending.push((inner, depth + 1, local, false, detection_only));
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                review.get_or_insert(Finding::Syntax);
+                            }
+                        }
+                    }
+                    "pwsh" | "powershell" | "sh" | "trap" | "watch" | "tmux" | "script"
+                    | "fish" | "ash" | "csh" | "tcsh" | "bash" | "dash" | "zsh" | "eval"
+                    | "su" | "start-process" | "saps" => {
                         if matches!(exe, "pwsh" | "powershell")
-                            && args.iter().any(|arg| {
-                                let flag = arg
-                                    .trim_start_matches(PARAM_PREFIX)
-                                    .split([':', '='])
-                                    .next()
-                                    .unwrap_or("");
-                                flag.len() < arg.len()
-                                    && !flag.is_empty()
-                                    && (flag == "ec" || "encodedcommand".starts_with(flag))
-                            })
+                            && super::windows_hardline::find_encoded_ps_arg(args).is_some()
                         {
                             review = Some(Finding::Windows);
                         }
-                        if let Ok(inner) = shell_command(exe, args) {
-                            if !inner.is_empty() {
+                        match shell_command(exe, args) {
+                            Ok(inner) if !inner.is_empty() => {
                                 pending.push((
                                     inner,
                                     depth + 1,
@@ -594,6 +616,10 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                                     detection_only,
                                 ));
                             }
+                            Ok(_) => {}
+                            Err(_) => {
+                                review.get_or_insert(Finding::Syntax);
+                            }
                         }
                     }
                     e if hardline::is_wrapper(e) => {
@@ -601,11 +627,14 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                             ("time", Some((flag, rest))) if flag == "-p" => rest,
                             _ => args,
                         };
-                        let Ok(rest) = super::protected_branches::wrapper_args(exe, args) else {
-                            review.get_or_insert(Finding::Syntax);
-                            break;
-                        };
-                        parts = rest;
+                        match super::protected_branches::wrapper_args(exe, args) {
+                            Ok(rest) => parts = rest,
+                            Err(_) => {
+                                review.get_or_insert(Finding::Syntax);
+                                parts =
+                                    super::protected_branches::fallback_wrapper_tail(exe, args);
+                            }
+                        }
                         continue;
                     }
                     _ if program.contains('=') && !program.starts_with('-') => {

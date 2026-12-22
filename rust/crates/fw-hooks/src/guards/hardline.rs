@@ -148,13 +148,12 @@ pub(super) fn peel_wrappers(mut parts: &[String]) -> Option<(&str, &[String])> {
         {
             return Some((program.as_str(), rest));
         }
-        let Ok(next) = protected_branches::wrapper_args(&exe, rest) else {
-            let mut idx = 0;
-            while idx < rest.len() && rest[idx].starts_with('-') {
-                idx += 1;
-            }
-            parts = &rest[idx..];
-            continue;
+        if exe == "runuser" && protected_branches::is_runuser_carrier(rest) {
+            return Some((program.as_str(), rest));
+        }
+        let next = match protected_branches::wrapper_args(&exe, rest) {
+            Ok(next) => next,
+            Err(_) => protected_branches::fallback_wrapper_tail(&exe, rest),
         };
         // A lookup option is meaningful only while parsing options, never
         // as a prompt value or after the option terminator.
@@ -176,15 +175,38 @@ fn check_simple_command(program: &str, args: &[String], whatif_ok: bool) -> Opti
     if exe == "rm" {
         let (mut has_rec, mut has_ps_force, mut end_opts) = (false, false, false);
         let mut operands = Vec::new();
-        for a in args {
+        let mut i = 0;
+        while i < args.len() {
+            let a = &args[i];
             if !end_opts && a == "--" {
                 end_opts = true;
+                i += 1;
                 continue;
+            }
+            if !end_opts {
+                if let Some((key, val)) = windows_hardline::ps_param_value(a) {
+                    if windows_hardline::is_ps_path_param(&key) && !val.is_empty() {
+                        operands.push(val);
+                    }
+                    if windows_hardline::is_ps_recurse_flag(a) {
+                        has_rec = true;
+                    }
+                    if windows_hardline::is_ps_force_flag(a) {
+                        has_ps_force = true;
+                    }
+                    i += 1;
+                    continue;
+                }
             }
             if !end_opts && a.starts_with('-') && a.len() > 1 {
                 let low = a.to_ascii_lowercase();
+                let posix_rec = !low.starts_with("--")
+                    && low[1..].contains('r')
+                    && low[1..]
+                        .bytes()
+                        .all(|b| matches!(b, b'r' | b'f' | b'i' | b'd' | b'v' | b'p' | b'w' | b'x'));
                 if (low.starts_with("--r") && "--recursive".starts_with(&low))
-                    || (!low.starts_with("--") && low[1..].contains('r'))
+                    || posix_rec
                     || windows_hardline::is_ps_recurse_flag(&low)
                 {
                     has_rec = true;
@@ -192,16 +214,33 @@ fn check_simple_command(program: &str, args: &[String], whatif_ok: bool) -> Opti
                 if windows_hardline::is_ps_force_flag(&low) {
                     has_ps_force = true;
                 }
+                if matches!(
+                    low.as_str(),
+                    "-exclude" | "-include" | "-filter" | "-exc" | "-inc" | "-fil"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                if matches!(low.as_str(), "-path" | "-literalpath" | "-lp") {
+                    if let Some(next) = args.get(i + 1) {
+                        operands.push(next.as_str());
+                    }
+                    i += 2;
+                    continue;
+                }
             } else {
                 operands.push(a.as_str());
             }
+            i += 1;
         }
         if has_rec {
             let narrowed = windows_hardline::has_narrowing_ps_include(args);
             for op in &operands {
                 if (context::protected_path(op)
                     && !(windows_hardline::is_drive_root(op) && narrowed))
-                    || op.contains('$')
+                    || op == &"$"
+                    || op.contains("$(")
+                    || op.contains('`')
                 {
                     return Some(HardlineKind::Destructive);
                 }
@@ -220,7 +259,28 @@ fn check_simple_command(program: &str, args: &[String], whatif_ok: bool) -> Opti
 
     match exe.as_str() {
         s if s == "mkfs" || s.starts_with("mkfs.") => Some(HardlineKind::Destructive),
-        "shutdown" | "reboot" | "halt" | "poweroff" => Some(HardlineKind::Destructive),
+        "shutdown" => {
+            let is_cancel = lower_args
+                .iter()
+                .any(|a| matches!(a.as_str(), "/a" | "-a" | "-c" | "--cancel"))
+                && !lower_args.iter().any(|a| {
+                    matches!(
+                        a.as_str(),
+                        "/s" | "/r"
+                            | "/p"
+                            | "/h"
+                            | "/g"
+                            | "-r"
+                            | "-h"
+                            | "-p"
+                            | "--reboot"
+                            | "--halt"
+                            | "--poweroff"
+                    )
+                });
+            (!is_cancel).then_some(HardlineKind::Destructive)
+        }
+        "reboot" | "halt" | "poweroff" => Some(HardlineKind::Destructive),
         "init" | "telinit" => lower_args
             .first()
             .is_some_and(|a| matches!(a.as_str(), "0" | "6"))
@@ -389,9 +449,35 @@ pub(super) fn inspect_hardline(
                     if let Some((k, v)) = words[0].split_once('=') {
                         vars.insert(format!("${k}"), v.to_owned());
                     }
+                } else if words.len() == 1 && words[0].starts_with('$') {
+                    if let Some((k, v)) = words[0].split_once('=') {
+                        let name = k.trim_start_matches('$');
+                        if !name.is_empty()
+                            && name
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        {
+                            vars.insert(k.to_ascii_lowercase(), v.trim_matches(['\'', '"']).to_owned());
+                        }
+                    }
+                } else if words.len() == 3 && words[1] == "=" && words[0].starts_with('$') {
+                    let name = words[0].trim_start_matches('$');
+                    if !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        vars.insert(
+                            words[0].to_ascii_lowercase(),
+                            words[2].trim_matches(['\'', '"']).to_owned(),
+                        );
+                    }
                 }
                 for w in &mut words {
-                    if let Some(v) = vars.get(w) {
+                    if let Some(v) = vars
+                        .get(w.as_str())
+                        .or_else(|| vars.get(&w.to_ascii_lowercase()))
+                    {
                         budget.spend_expansion(v.len())?;
                         w.clone_from(v);
                     }
@@ -402,7 +488,8 @@ pub(super) fn inspect_hardline(
                 };
                 let exe = windows_hardline::normalize_exe(program);
                 if matches!(exe.as_str(), "cd" | "pushd" | "set-location") {
-                    dir = args.last().cloned();
+                    let target = args.iter().rfind(|a| !a.starts_with('-'));
+                    dir = Some(target.cloned().unwrap_or_else(|| "~".to_owned()));
                 }
                 let local = words
                     .iter()
@@ -473,7 +560,7 @@ pub(super) fn fallback_inspect(raw_command: &str) -> Option<HardlineKind> {
         return None;
     }
     let masked = heredoc::mask_inert_heredoc_bodies(raw_command).ok()?;
-    let mut budget = deobfuscate::ScanBudget::default();
+    let mut budget = deobfuscate::ScanBudget::for_fallback(MAX_FALLBACK_BYTES);
     let visible = deobfuscate::mask_quoted_prose(&masked, &mut budget, &mut Vec::new()).ok()?;
     let norm = deobfuscate::normalize_for_detection(&visible, &mut budget).ok()?;
 

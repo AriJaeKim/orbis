@@ -10,7 +10,35 @@ const PREVIEW_TOOL: &str = "Preview";
 pub(super) const ACTIONS: [&str; 3] = ["block", "require_approval", "warn"];
 
 pub(super) fn tool(value: &Value) -> bool {
-    matches!(value.as_str(), Some("bash" | "edit" | "write" | "read"))
+    matches!(
+        value.as_str(),
+        Some("bash" | "powershell" | "edit" | "write" | "read")
+    )
+}
+
+fn example_powershell(example: &Value) -> Option<bool> {
+    let ps_field = match example.get("ps") {
+        Some(v) => Some(v.as_bool()?),
+        None => None,
+    };
+    let shell_field = match example.get("shell") {
+        Some(v) => match v.as_str()?.to_ascii_lowercase().as_str() {
+            "powershell" | "pwsh" => Some(true),
+            "bash" | "sh" | "posix" => Some(false),
+            _ => return None,
+        },
+        None => None,
+    };
+    if let (Some(a), Some(b)) = (ps_field, shell_field)
+        && a != b
+    {
+        return None;
+    }
+    Some(
+        ps_field
+            .or(shell_field)
+            .unwrap_or_else(|| example["tool"] == "powershell"),
+    )
 }
 
 struct Rule<'a> {
@@ -116,6 +144,7 @@ pub(in crate::web_host_routes) fn preview(body: &Value) -> Option<Response> {
         if !ids.insert(example["id"].as_str()?)
             || !example["label"].is_string()
             || !tool(&example["tool"])
+            || example_powershell(example).is_none()
             || command.contains('\0')
             || len > MAX_COMMAND_CHARS
         {
@@ -140,10 +169,11 @@ pub(in crate::web_host_routes) fn preview(body: &Value) -> Option<Response> {
     }
     let mut results = Vec::with_capacity(examples.len());
     for (i, e) in examples.iter().enumerate() {
-        let builtin = if e["tool"] == "bash" {
+        let builtin = if matches!(e["tool"].as_str(), Some("bash" | "powershell")) {
+            let ps = example_powershell(e)?;
             e["command"]
                 .as_str()
-                .and_then(guards::preview_builtin_command)
+                .and_then(|cmd| guards::preview_builtin_command_with_shell(cmd, ps))
         } else {
             None
         };
