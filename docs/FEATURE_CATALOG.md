@@ -16,7 +16,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 62 |
 | Desktop views | 8 |
 | Desktop panels | 33 |
-| Test suites (files) | 470 |
+| Test suites (files) | 469 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -38,7 +38,7 @@ Found client requests for **216 of 222** distinct literals or dynamic prefixes a
 | Tauri commands | 58 | 0 | 0 | 0 | 58 |
 | Desktop views | 7 | 1 | 0 | 0 | 8 |
 | Desktop panels | 32 | 0 | 1 | 0 | 33 |
-| Hook modes | 13 | 0 | 0 | 0 | 13 |
+| Hook modes | 12 | 0 | 0 | 0 | 12 |
 | Curated loops | 16 | 0 | 0 | 0 | 16 |
 | Mobile shells and screens | 6 | 1 | 0 | 0 | 7 |
 | **Total** | 341 | 3 | 8 | 0 | 352 |
@@ -60,7 +60,7 @@ Found client requests for **216 of 222** distinct literals or dynamic prefixes a
 | Desktop views | Built / Unwired | `Schedules` |
 | Desktop panels | Live & Wired | `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `ContextLifecyclePanel`, `ContextWindowPanel`, `FleetGraphPanel`, `HardwareResourceGatesPanel`, `LicenseDiagnosticsPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `ProviderPacingAndInstallPanel`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RagDirectoryPanel`, `RagVisualizerPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `ScheduledTasksPanel`, `TeamCloudCollaborationPanel`, `ThemeStudioPanel`, `ThreadMailboxPanel`, `TimelinePanel`, `UpdatesPanel`, `VisualizerPanel`, `XrealGlassesHudPanel` |
 | Desktop panels | Partially Wired / Drifted | `ProPowerPanel` |
-| Hook modes | Live & Wired | `auto_refill`, `child_checkpoint`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline` |
+| Hook modes | Live & Wired | `auto_refill`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline` |
 | Curated loops | Live & Wired | `competitor_parity`, `daemon_meter_health`, `design_cohesiveness_auditor`, `disk_grants_guard`, `dispatch_queue_tick`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_competitor_harvest`, `oss_privacy_security`, `polymath_investigation`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup` |
 | Mobile shells and screens | Live & Wired | `ConsoleScreen`, `FleetScreen`, `MonitorScreen`, `SettingsScreen`, `com.fleetwatch.app`, `iOS WebView shell` |
 | Mobile shells and screens | Built / Unwired | `cuw.companion` |
@@ -139,8 +139,6 @@ Source · [auth_store](../rust/crates/fw-daemon/src/auth_store.rs), [tailscale](
 
 **Tool schema sanitization & argument coercion** · Live & Wired. Outbound OpenAI tool schemas in [native_harness/payload.rs](../rust/crates/fw-daemon/src/native_harness/payload.rs) and MCP descriptors in [fw-mcp/src/tools/mod.rs](../rust/crates/fw-mcp/src/tools/mod.rs) run through [schema_sanitizer.rs](../rust/crates/fw-core/src/schema_sanitizer.rs) to fill bare object schemas, drop `$ref`-adjacent `default` keywords, and deterministically rename property keys to `^[a-zA-Z0-9_-]{1,64}$` with reversible unrenaming, rewriting local `#/.../properties/...` `$ref` pointers to the new names (outbound schemas keep their `$ref`s). Incoming MCP tool calls in [protocol.rs](../rust/crates/fw-mcp/src/protocol.rs) resolve against each tool's raw unsanitized schema via [arg_coercion.rs](../rust/crates/fw-core/src/arg_coercion.rs), which follows local `#/...` JSON Pointers with cycle, depth and visit limits, restores original keys, coerces top-level stringified JSON scalars, and stringified objects and arrays, keeps numbers it cannot hold exactly as strings, and rejects NULs revealed by that parsing. Keys declared only under `contains`, `not`, `propertyNames` or `contentSchema` are not unrenamed.
 
-**Delegated child checkpoints & relaunch** · Live & Wired. The opt-in `child_checkpoint` hook writes a redacted checkpoint of at most 2,500 tokens when a delegated Claude or Codex child reaches 100,000 context tokens, and asks it to end with `CONTINUE`. The [daemon](../rust/crates/fw-daemon/src/runner/service/checkpoint.rs) verifies the checkpoint, ends the run as `continued` and starts a fresh child in the same worktree with the original task, at most three times per task. The delegates API reports the chain under `checkpoint`. Relaunches need the hook installed and `delegate_runner` enabled. Scheduled, refill, peer-owned, Antigravity and local model runs are excluded.
-
 **OSS reuse check** · Live & Wired. Settings > General saves `oss_reuse_check` (default on) through /v1/toggles. Implementation and fix workers receive a pre-build search directive. Workers perform the search, locally only in air-gap mode. The daemon does not download code. Set `oss_reuse_licenses` to a nonempty subset of MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC and Unlicense. The [attribution helper](../rust/crates/fw-daemon/src/oss_reuse.rs) returns THANKS.md and NOTICE metadata for exact matches only.
 
 The [Model Drift panel](../web/assets/model_drift_panel.js) reads health, saves thresholds, records observed turns and probes models. Alert acknowledgments last for the browser tab.
@@ -155,11 +153,11 @@ Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. Pro rules 
 
 **Never hold (Live & Wired).** Select Never hold per provider in pacing settings (`never_hold` via `POST /v1/providers/pacing-mode` or `provider_pacing` in `POST /v1/toggles`). Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. Never hold (auto) (`never_hold_auto`) runs one worker over pace or near a host limit, several during burn or under pace. All skip meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. Select Auto to return to automatic pacing.
 
-**Shared skills (Live & Wired).** Fleet > Skills manages sharing via /v1/skills. When `claude_ml_context_isolation` is enabled, Claude skips skills with ML markers in any staged file.
+**Shared skills (Live & Wired).** Fleet > Skills manages sharing via /v1/skills. Claude skips skills with ML markers in any staged file.
 
 **Model discovery (Live & Wired).** Web and Desktop use the provider catalog. Reported capabilities and successful prompt or delegate completions confirm provider-specific models. Only measured samples contribute to performance profiles. A name alone stays pending. Lightweight Antigravity tasks use Helium. Explicit Hydrogen and Fable pins remain available.
 
-**Worker routing (Live & Wired).** Workers stop at 85% session or weekly usage. Blind reviews require `author_provider` and `reviewer_family`. When `claude_ml_context_isolation` is enabled, routing excludes Claude from ML context. Eligible models for ML work include Astra 6.3, Neon and Gemini Helium (`gemini-helium`). Auto delegates check ranked alternatives before launch. The `routing` receipt records the selected provider, model, effort, node, mode, reason and failed candidates.
+**Worker routing (Live & Wired).** Workers stop at 85% session or weekly usage. Blind reviews require `author_provider` and `reviewer_family`. ML work is restricted to Astra 6.3 and Neon. Auto delegates check ranked alternatives before launch. The `routing` receipt records the selected provider, model, effort, node, mode, reason and failed candidates.
 
 **Auto classification (Live & Wired).** `POST /v1/auto/classify`, Auto prompts, dispatch and slot refill share [category selection](../rust/crates/fw-daemon/src/auto_policy/classification.rs). Standard daemon builds include GLiClass. To opt in, set `FW_DECISION_MODEL_DIR` to a trusted absolute local directory containing `model.onnx` and `tokenizer.json` and `ORT_DYLIB_PATH` to the absolute local ONNX Runtime 1.24+ library. Restart after changes. The daemon caches the first load result. High-risk work skips inference. Missing artifacts, uncertain predictions and builds without `onnx-decision` use deterministic rules. Check `backend`, `confidence` and `fallback_reason` in the response. Category suggestions cannot relax confirmation, provider restrictions or Claude ML isolation.
 
@@ -265,7 +263,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Python | 75 | `tests/test_*.py` |
 | Web | 134 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
-| Rust integration | 55 | `rust/crates/*/tests/*.rs` |
+| Rust integration | 54 | `rust/crates/*/tests/*.rs` |
 | Desktop | 192 | `desktop/src/**/*.test.*` |
 | Mobile | 5 | `mobile/tests/*.test.*` |
 | Android Java | 7 | `android/*/test/**/*Test.java` |
