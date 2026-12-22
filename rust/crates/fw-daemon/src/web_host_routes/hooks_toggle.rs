@@ -10,6 +10,7 @@ use super::hooks_config::{
 };
 use super::hooks_custom::CustomHooksStore;
 use super::*;
+use fw_core::child_checkpoint::valid_threshold;
 use fw_hooks::registry::{self as hook_registry, Client, ConfigSource, HookKind, HookMode};
 use std::collections::BTreeSet;
 
@@ -531,7 +532,8 @@ pub(crate) fn respond_hooks_config(
         | "surgical_read_guard"
         | "rag_inject"
         | "lesson_prompt_inject"
-        | "handoff_snapshot" => None,
+        | "handoff_snapshot"
+        | "child_checkpoint" => None,
         _ => return error(400, "invalid_hook"),
     };
     let (dir, filename) = if skill_key.is_some() {
@@ -556,6 +558,14 @@ pub(crate) fn respond_hooks_config(
         return error(400, "invalid_hook_config");
     }
     if is_valid_hook_name(&req.hook) && fw_hooks::guards::config(&doc, &req.hook).is_err() {
+        return error(400, "invalid_hook_config");
+    }
+    // The hook turns itself off on a bad threshold, so refuse to save one.
+    if req.hook == fw_hooks::child_checkpoint::MODULE_NAME
+        && doc["modules"][&req.hook]
+            .get("threshold_tokens")
+            .is_some_and(|v| !v.as_u64().is_some_and(valid_threshold))
+    {
         return error(400, "invalid_hook_config");
     }
     let Ok(mut encoded) = serde_json::to_vec_pretty(&doc) else {

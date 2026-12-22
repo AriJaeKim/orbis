@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 const MAX_HISTORY_ROWS: usize = 128;
+/// Enough for the opening prompt and the metadata rows before it.
+const HEAD_BYTES: usize = 256 * 1024;
 
 /// Visit the active session newest first. A damaged record or a
 /// compaction boundary ends the evidence window rather than joining two runs.
@@ -18,6 +20,7 @@ pub(crate) struct History<'a> {
     bytes: Vec<u8>,
     start: usize,
     truncated: bool,
+    path: &'a Path,
 }
 
 impl<'a> History<'a> {
@@ -45,7 +48,62 @@ impl<'a> History<'a> {
             bytes,
             start,
             truncated,
+            path,
         })
+    }
+
+    /// The transcript's opening rows, oldest first. A long session's first prompt lies
+    /// outside the tail, so it needs its own bounded read.
+    pub(crate) fn head_records(&self) -> impl Iterator<Item = Value> {
+        let read = || {
+            let dir = VerifiedDir::strict(self.path.parent()?).ok()?;
+            dir.bounded_head(self.path.file_name()?.to_str()?, HEAD_BYTES).ok()
+        };
+        let mut head = read().unwrap_or_default();
+        // Drop a row cut by the limit, or still being written.
+        head.truncate(head.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1));
+        let rows: Vec<Value> = head
+            .split(|b| *b == b'\n')
+            .filter_map(|line| parse(line).ok())
+            .collect();
+        rows.into_iter()
+    }
+
+    /// Every readable row in the tail, newest first.
+    pub(crate) fn all_records(&self) -> impl Iterator<Item = Value> + '_ {
+        self.bytes[self.start..]
+            .rsplit(|b| *b == b'\n')
+            .skip(1)
+            .filter_map(|line| parse(line).ok())
+    }
+
+    /// Input tokens of the newest model request: how full the context is right now.
+    /// Unknown right after a compaction, until the next request reports usage.
+    pub(crate) fn context_tokens(&self) -> Option<u64> {
+        for row in self.all_records() {
+            let payload = &row["payload"];
+            match row["type"].as_str() {
+                Some("assistant") if row["isSidechain"] != true => {
+                    if row["message"]["model"] != SYNTHETIC_MODEL {
+                        return Some(Reply::claude(&row["message"])?.usage.input_tokens);
+                    }
+                }
+                Some("system") if row["subtype"] == "compact_boundary" => return None,
+                Some("compacted") => return None,
+                Some("event_msg") if payload["type"] == "context_compacted" => return None,
+                Some("event_msg") if payload["type"] == "token_count" => {
+                    let last = &payload["info"]["last_token_usage"];
+                    if !last.is_null() {
+                        return Some(codex_usage(last)?.input_tokens);
+                    }
+                }
+                Some("token_usage_record") => {
+                    return Some(codex_usage(&payload["usage"])?.input_tokens);
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     fn records(&self) -> impl Iterator<Item = Value> + '_ {

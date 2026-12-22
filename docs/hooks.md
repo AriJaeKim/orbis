@@ -98,7 +98,7 @@ For noisy command output, run `fleet-watch compact-output --error-context 2 --ma
 | `usage_hook` | `--skill-dir DIR`, optionally `--compact` |
 | `usage_statusline` | `--skill-dir DIR`, optionally `--quiet`, `--wrap` or `--compact` |
 | `dispatch_gate_hook`, `auto_refill` | `--skill-dir DIR` |
-| `rag_inject`, `lesson_prompt_inject`, `handoff_snapshot` | `--config PATH` or `--skill-dir DIR` |
+| `rag_inject`, `lesson_prompt_inject`, `handoff_snapshot`, `child_checkpoint` | `--config PATH` or `--skill-dir DIR` |
 
 The [hook configuration schema](../examples/hooks/schema.json) also describes historical modules. The shim has no `auto_clear` or `auto_restore` command. Keep existing client reset and restore adapters until an equivalent is available. `handoff_snapshot` alone writes and verifies a bounded Markdown snapshot on idle `Stop` and on `PreCompact`. Enable the top-level switch and `modules.handoff_snapshot.enabled`, and set `handoff_path` under an existing `roots.references` directory. With `--skill-dir`, the shim reads `hooks-config.json` there. Skips and failures return the event's normal no-op reply, so the exit status cannot authorize a reset.
 
@@ -118,6 +118,26 @@ The last three settings need `state_root`, which holds one small state file per 
 Claude Code also sends an `auto` trigger when it compacts to recover from a context-limit error, and blocking that fails the request. The hook therefore blocks only when the transcript proves headroom. The window comes from the event's `context_window.context_window_size` when supplied, otherwise from `context_window_tokens`. When falling back to `context_window_tokens` above 200,000, the hook checks the sampled transcript row's `message.model`: known 200K models (including plain `claude-opus-4-6` and `claude-sonnet-4-6` without `[1m]`) are capped to 200,000, native 1M models or explicit `[1m]` model IDs may use up to 1,000,000 unless `CLAUDE_CODE_DISABLE_1M_CONTEXT` is enabled (which caps every fallback window to 200,000), and unrecognized models never block. The last measured context (including `output_tokens`) plus everything written after or interleaved inside that response, counted at one token per byte, must fit in 90 percent of the window, with no later API error and no partial EOF line. In every other case compaction proceeds. `PreCompact` prints nothing on success because Claude Code would treat the output as instructions for the summary.
 
 The delta stays within `delta_max_tokens` (at most 2,500, counted at one token per byte) and is injected at most once per recorded snapshot digest. It is skipped when nothing changed, or when another session or a manual handoff has replaced the snapshot file. A manual handoff kept by `manual_handoff` is never overwritten, so no snapshot is written in that case.
+
+## Delegated child checkpoints
+
+`child_checkpoint` stops a delegated child from compacting again and again. It is opt-in and runs on `PostToolUse` for Claude Code and Codex. Set the top-level switch and `modules.child_checkpoint.enabled` to `true` in `hooks-config.json`, then register it with `fleet-watch hooks install --module child_checkpoint --skill-dir DIR`.
+
+When the child's context reaches the threshold (100,000 tokens by default), the hook writes a redacted checkpoint of at most 10,000 bytes, about 2,500 tokens. It holds the goal, progress, open items, modified files and branch. The hook then asks the child to end its turn with a `CONTINUE` report.
+
+The daemon verifies the checkpoint of a child it started, ends that run as `continued`, and starts a fresh child in the same worktree with the original task and the checkpoint. The parent thread is told once the fresh child exists, and gets that child's result separately. In a delegate batch, the `continued` run counts as finished, so the fresh child's result arrives outside the batch.
+
+A task may use three fresh children. The `checkpoint` field on `GET /v1/delegates` shows `relaunch_count`, `continued_from`, `relaunched_as`, `latest_checkpoint_path` and, when a chain stops early, `terminal_reason`:
+
+| `terminal_reason` | Meaning |
+| --- | --- |
+| `checkpoint_missing`, `checkpoint_corrupt`, `checkpoint_unreadable` | The child reported `CONTINUE` without a usable checkpoint. The run is `failed`. |
+| `checkpoint_relaunch_cap_reached` | Three fresh children already ran. The run is `blocked`. |
+| `checkpoint_relaunch_at_capacity` | Every runner slot stayed busy for two minutes. The run is `blocked`. |
+| `checkpoint_relaunch_failed` | The fresh child was refused, for example by a lowered permission ceiling. The run is `blocked`. |
+| `checkpoint_relaunch_interrupted` | The daemon stopped before the fresh child started. The run is `blocked`. |
+
+Change the threshold for daemon children with `delegate_runner.child_checkpoint_tokens` in `config.json` (10,000 to 1,000,000, or `0` to turn relaunches off). Other delegated children, recognized by a `%` in the thread ID or a `thread:subagent:` prefix, use `modules.child_checkpoint.threshold_tokens`. They get a checkpoint under `child-checkpoints` in the skill directory, and their own parent decides what to do with it. Scheduled, refill, peer-owned, Antigravity and local model runs do not take part.
 
 ## Managed thread context
 

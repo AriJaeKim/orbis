@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 mod cancel_intent;
 mod capacity;
+mod checkpoint;
 mod commands;
 mod isolation;
 mod lifecycle;

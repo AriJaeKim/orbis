@@ -26,7 +26,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **216 of 222** distinct literals or dynamic prefixes across the full API. **33 of 33** desktop panels have reachable mounts before behavioral overrides. Static checks determine **342** entries. Manifest overrides determine **9** entries.
+Found client requests for **216 of 222** distinct literals or dynamic prefixes across the full API. **33 of 33** desktop panels have reachable mounts before behavioral overrides. Static checks determine **343** entries. Manifest overrides determine **9** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -38,10 +38,10 @@ Found client requests for **216 of 222** distinct literals or dynamic prefixes a
 | Tauri commands | 58 | 0 | 0 | 0 | 58 |
 | Desktop views | 7 | 1 | 0 | 0 | 8 |
 | Desktop panels | 32 | 0 | 1 | 0 | 33 |
-| Hook modes | 12 | 0 | 0 | 0 | 12 |
+| Hook modes | 13 | 0 | 0 | 0 | 13 |
 | Curated loops | 16 | 0 | 0 | 0 | 16 |
 | Mobile shells and screens | 6 | 1 | 0 | 0 | 7 |
-| **Total** | 340 | 3 | 8 | 0 | 351 |
+| **Total** | 341 | 3 | 8 | 0 | 352 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -60,7 +60,7 @@ Found client requests for **216 of 222** distinct literals or dynamic prefixes a
 | Desktop views | Built / Unwired | `Schedules` |
 | Desktop panels | Live & Wired | `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `ContextLifecyclePanel`, `ContextWindowPanel`, `FleetGraphPanel`, `HardwareResourceGatesPanel`, `LicenseDiagnosticsPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `ProviderPacingAndInstallPanel`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RagDirectoryPanel`, `RagVisualizerPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `ScheduledTasksPanel`, `TeamCloudCollaborationPanel`, `ThemeStudioPanel`, `ThreadMailboxPanel`, `TimelinePanel`, `UpdatesPanel`, `VisualizerPanel`, `XrealGlassesHudPanel` |
 | Desktop panels | Partially Wired / Drifted | `ProPowerPanel` |
-| Hook modes | Live & Wired | `auto_refill`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline` |
+| Hook modes | Live & Wired | `auto_refill`, `child_checkpoint`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline` |
 | Curated loops | Live & Wired | `competitor_parity`, `daemon_meter_health`, `design_cohesiveness_auditor`, `disk_grants_guard`, `dispatch_queue_tick`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_competitor_harvest`, `oss_privacy_security`, `polymath_investigation`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup` |
 | Mobile shells and screens | Live & Wired | `ConsoleScreen`, `FleetScreen`, `MonitorScreen`, `SettingsScreen`, `com.fleetwatch.app`, `iOS WebView shell` |
 | Mobile shells and screens | Built / Unwired | `cuw.companion` |
@@ -138,6 +138,8 @@ Source · [auth_store](../rust/crates/fw-daemon/src/auth_store.rs), [tailscale](
 **Auto classification** · Live & Wired. `POST /v1/auto/classify` uses local GLiClass when built with `onnx-decision` and started with `FW_DECISION_MODEL_DIR` and `ORT_DYLIB_PATH`. The model directory contains `model.onnx` and `tokenizer.json`. High-risk prompts bypass inference. Missing or incompatible models and uncertain predictions keep the policy category and report `fallback_reason` with null confidence.
 
 **Tool schema sanitization & argument coercion** · Live & Wired. Outbound OpenAI tool schemas in [native_harness/payload.rs](../rust/crates/fw-daemon/src/native_harness/payload.rs) and MCP descriptors in [fw-mcp/src/tools/mod.rs](../rust/crates/fw-mcp/src/tools/mod.rs) run through [schema_sanitizer.rs](../rust/crates/fw-core/src/schema_sanitizer.rs) to fill bare object schemas, drop `$ref`-adjacent `default` keywords, and deterministically rename property keys to `^[a-zA-Z0-9_-]{1,64}$` with reversible unrenaming, rewriting local `#/.../properties/...` `$ref` pointers to the new names (outbound schemas keep their `$ref`s). Incoming MCP tool calls in [protocol.rs](../rust/crates/fw-mcp/src/protocol.rs) resolve against each tool's raw unsanitized schema via [arg_coercion.rs](../rust/crates/fw-core/src/arg_coercion.rs), which follows local `#/...` JSON Pointers with cycle, depth and visit limits, restores original keys, coerces top-level stringified JSON scalars, and stringified objects and arrays, keeps numbers it cannot hold exactly as strings, and rejects NULs revealed by that parsing. Keys declared only under `contains`, `not`, `propertyNames` or `contentSchema` are not unrenamed.
+
+**Delegated child checkpoints & relaunch** · Live & Wired. The opt-in `child_checkpoint` hook writes a redacted checkpoint of at most 2,500 tokens when a delegated Claude or Codex child reaches 100,000 context tokens, and asks it to end with `CONTINUE`. The [daemon](../rust/crates/fw-daemon/src/runner/service/checkpoint.rs) verifies the checkpoint, ends the run as `continued` and starts a fresh child in the same worktree with the original task, at most three times per task. The delegates API reports the chain under `checkpoint`. Relaunches need the hook installed and `delegate_runner` enabled. Scheduled, refill, peer-owned, Antigravity and local model runs are excluded.
 
 **OSS reuse check** · Live & Wired. Settings > General saves `oss_reuse_check` (default on) through /v1/toggles. Implementation and fix workers receive a pre-build search directive. Workers perform the search, locally only in air-gap mode. The daemon does not download code. Set `oss_reuse_licenses` to a nonempty subset of MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC and Unlicense. The [attribution helper](../rust/crates/fw-daemon/src/oss_reuse.rs) returns THANKS.md and NOTICE metadata for exact matches only.
 

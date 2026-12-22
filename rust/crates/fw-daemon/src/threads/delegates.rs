@@ -234,6 +234,7 @@ impl ThreadStore {
             task_packet: None,
             prompt_fingerprint: None,
             result_receipt: None,
+            checkpoint: None,
         };
         if let Some(lineage) = lineage {
             super::delegate_lineage::apply_lineage(&mut record, lineage)?;
@@ -426,6 +427,19 @@ impl ThreadStore {
         summary: Option<String>,
         now: DateTime<Utc>,
     ) -> Result<DelegateRun, StoreError> {
+        self.transition_with_checkpoint(id, next, summary, None, now)
+    }
+
+    /// Like [`Self::transition_delegate`], storing the checkpoint state in the same write.
+    /// `None` keeps what the run already has.
+    pub(crate) fn transition_with_checkpoint(
+        &self,
+        id: &str,
+        next: DelegateState,
+        summary: Option<String>,
+        checkpoint: Option<fw_contract::work::DelegateCheckpoint>,
+        now: DateTime<Utc>,
+    ) -> Result<DelegateRun, StoreError> {
         if let Some(ref s) = summary
             && s.len() > MAX_SUMMARY_BYTES
         {
@@ -444,6 +458,11 @@ impl ThreadStore {
         run.state = next;
         if summary.is_some() {
             run.summary = summary;
+        }
+        if checkpoint.is_some() {
+            run.checkpoint = checkpoint;
+            super::delegate_lineage::validate_stored(&run)
+                .map_err(|e| StoreError::InvalidInput(e.to_string()))?;
         }
         run.updated_at = now.to_rfc3339();
         self.write_delegate(&run, next.is_terminal())?;

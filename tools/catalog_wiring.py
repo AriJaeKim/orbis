@@ -230,7 +230,7 @@ def loops(daemon, page, scripts):
 
 
 # Independent expectations prevent an incorrect registration from certifying itself.
-OPTIONAL_CONFIG_MODES = ("lesson_prompt_inject", "rag_inject", "handoff_snapshot")
+OPTIONAL_CONFIG_MODES = ("lesson_prompt_inject", "rag_inject", "handoff_snapshot", "child_checkpoint")
 CONFIG_MODES = frozenset({"usage_hook", "usage_statusline", "auto_refill", "dispatch_gate_hook"})
 CONFIG_FILE = "config.json"
 HOOKS_CONFIG_FILE = "hooks-config.json"
@@ -248,6 +248,7 @@ EVENTS = {
     "dispatch_gate_hook": "PreToolUse", "auto_refill": "PreToolUse", "rag_inject": "UserPromptSubmit",
     "lesson_prompt_inject": "UserPromptSubmit",
     "handoff_snapshot": "Stop UserPromptSubmit PreCompact PostToolUse SessionStart",
+    "child_checkpoint": "PostToolUse",
 }
 
 

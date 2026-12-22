@@ -306,6 +306,7 @@ fn compact_settled_delegate_preview_preserves_failed_diagnostics_and_compacts_se
         task_packet: None,
         prompt_fingerprint: None,
         result_receipt: None,
+        checkpoint: None,
     };
 
     // 1. Completed delegate with long ASCII summary is compacted to <= SETTLED_PREVIEW_MAX_CHARS.

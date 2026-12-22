@@ -13,6 +13,7 @@ export function mapDelegateStateToSubagentStatus(state: DelegateState | ThreadRu
       return "working";
     case "completed":
     case "no_change":
+    case "continued":
       return "completed";
     case "failed":
     case "blocked":

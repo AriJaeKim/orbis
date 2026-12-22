@@ -5,7 +5,7 @@
 //! written by `fleet-watch hooks install` is always read back by the shim it targets.
 
 use crate::{
-    guards, handoff_snapshot, lesson_prompt_inject, prompt_cache_guard, rag_inject,
+    child_checkpoint, guards, handoff_snapshot, lesson_prompt_inject, prompt_cache_guard, rag_inject,
     surgical_read_guard,
 };
 use serde::{Deserialize, Serialize};
@@ -288,7 +288,7 @@ const fn independent(
 }
 
 /// Number of shim modes that `fleet-watch hooks install` can register.
-pub const HOOK_MODE_COUNT: usize = 12;
+pub const HOOK_MODE_COUNT: usize = 13;
 
 /// Every shim mode, guards first (Safety tab order), then independent hooks.
 pub const HOOK_MODES: [HookMode; HOOK_MODE_COUNT] = [
@@ -367,6 +367,13 @@ pub const HOOK_MODES: [HookMode; HOOK_MODE_COUNT] = [
         "Writes a handoff checkpoint at turn end and before compaction",
         ConfigSource::OptIn,
         &[STOP, USER_PROMPT_SUBMIT, PRE_COMPACT, POST_TOOL_USE, SESSION_START],
+    ),
+    independent(
+        child_checkpoint::MODULE_NAME,
+        "Child Checkpoint",
+        "Hands a delegated child over to a fresh one before its context fills up",
+        ConfigSource::OptIn,
+        &[POST_TOOL_USE],
     ),
 ];
 

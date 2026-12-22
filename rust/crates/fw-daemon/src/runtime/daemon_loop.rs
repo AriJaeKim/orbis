@@ -521,7 +521,7 @@ where
                 }
             }
         }
-        let sessions = Arc::new(sessions);
+        let sessions = sessions.into_shared();
         crate::wake_inbox::delivery_adapter::dispatch(&sessions, mailbox_live.as_ref());
         if let Some(service) = &worktrees {
             if !options.shared_state {

@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 mod cancel_intent;
+mod checkpoint;
 mod dispatch;
 mod delivery;
 mod packet;
@@ -77,6 +78,7 @@ pub(super) struct CoordinatedSink {
     inbox: Arc<WakeInbox>,
     retry: std::sync::Weak<SyncSender<()>>,
     delivered: Option<DeliveryHook>,
+    checkpoints: Arc<checkpoint::Checkpoints>,
 }
 
 /// Called with a delegate run id once its completion is in the parent's wake inbox,
@@ -130,6 +132,9 @@ impl CompletionSink for CoordinatedSink {
                 event.summary.as_deref(),
             ));
         }
+        if self.hand_over(&mut event) {
+            return;
+        }
         if let Err(e) = self.attempt(event, reply) {
             self.request_retry();
             eprintln!("completion pending retry: {e}");
@@ -166,6 +171,7 @@ pub struct SessionService {
     subscribers: Arc<Mutex<Vec<SubscriberSlot>>>,
     cancel_reasons: Arc<Mutex<HashMap<String, String>>>,
     cancel_scan: Mutex<cancel_intent::Scan>,
+    checkpoints: Arc<checkpoint::Checkpoints>,
     inbox: Arc<WakeInbox>,
     delivered: Option<DeliveryHook>,
     retry: delivery::RetryWorker,
@@ -221,6 +227,7 @@ impl SessionService {
             subscribers: Arc::new(Mutex::new(Vec::new())),
             cancel_reasons: Arc::new(Mutex::new(HashMap::new())),
             cancel_scan: Mutex::default(),
+            checkpoints: Arc::default(),
             loopback_cancels: Arc::default(),
             inbox: Arc::new(inbox),
             delivered,
@@ -359,6 +366,7 @@ impl SessionService {
             inbox: self.inbox.clone(),
             retry: self.retry.sender(),
             delivered: self.delivered.clone(),
+            checkpoints: self.checkpoints.clone(),
         })
     }
 

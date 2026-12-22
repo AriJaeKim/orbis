@@ -466,6 +466,7 @@ impl SessionService {
             }
         };
 
+        let refilled = refill.is_some();
         let (admission, approve_prompt, persisted) = match refill {
             Some((a, p, b)) => (Some(a), Some(p), Some(b)),
             None => (None, None, None),
@@ -505,7 +506,7 @@ impl SessionService {
             worktree: created.worktree.as_ref().map(PathBuf::from),
             permission_mode,
         };
-        let plan = match build_command_plan_with_effort(&request, effort) {
+        let mut plan = match build_command_plan_with_effort(&request, effort) {
             Ok(plan) => plan,
             Err(e) => {
                 if let Some(batch) = &batch {
@@ -519,6 +520,10 @@ impl SessionService {
                 return Err(ServiceError::InvalidInput(e.to_string()));
             }
         };
+
+        if !refilled {
+            self.track_checkpoints(&request, effort, created.checkpoint.as_ref(), &mut plan);
+        }
 
         let sink = self.coordinated_sink();
         match runner.start_reserved(&request, &plan, sink.clone(), permit) {
@@ -597,7 +602,8 @@ impl SessionService {
         let current = self.get_delegate(id)?;
         match current.state {
             DelegateState::Cancelled => return Ok(current),
-            DelegateState::Completed | DelegateState::Blocked | DelegateState::NoChange | DelegateState::Failed => {
+            DelegateState::Completed | DelegateState::Blocked | DelegateState::NoChange
+            | DelegateState::Failed | DelegateState::Continued => {
                 return Err(ServiceError::Conflict(format!(
                     "delegate {id} is already {}",
                     current.state

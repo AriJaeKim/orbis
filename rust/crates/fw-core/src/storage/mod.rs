@@ -227,6 +227,15 @@ impl VerifiedDir {
         }
         Ok(data)
     }
+    /// Read at most the first `limit` bytes of a verified regular file. The file may
+    /// still be growing: appended bytes do not change its head.
+    pub fn bounded_head(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        self.open(name, Mode::Read)?
+            .take(limit as u64)
+            .read_to_end(&mut data)?;
+        Ok(data)
+    }
     /// Read at most the last `limit` bytes of a verified regular file.
     /// Returns the tail bytes and the file length observed before the read.
     pub fn bounded_tail(&self, name: &str, limit: usize) -> io::Result<(Vec<u8>, u64)> {

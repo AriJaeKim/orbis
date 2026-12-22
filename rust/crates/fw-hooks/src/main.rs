@@ -1,3 +1,4 @@
+use fw_hooks::child_checkpoint;
 use fw_hooks::cli::{Mode, parse_cli};
 use fw_hooks::guards;
 use fw_hooks::handoff_snapshot;
@@ -70,6 +71,9 @@ fn main() {
         Some(Mode::HandoffSnapshot { config, skill_dir }) => {
             handoff_snapshot::run(config.as_deref(), skill_dir.as_deref());
         }
+        Some(Mode::ChildCheckpoint { config, skill_dir }) => {
+            child_checkpoint::run(config.as_deref(), skill_dir.as_deref());
+        }
         None => {
             let _ = writeln!(
                 io::stderr().lock(),
@@ -81,7 +85,8 @@ fn main() {
                  fw-hook-shim --module auto_refill --skill-dir DIR\n  \
                  fw-hook-shim --module rag_inject [--config PATH] [--skill-dir DIR]\n  \
                  fw-hook-shim --module lesson_prompt_inject [--config PATH] [--skill-dir DIR]\n  \
-                 fw-hook-shim --module handoff_snapshot [--config PATH] [--skill-dir DIR]"
+                 fw-hook-shim --module handoff_snapshot [--config PATH] [--skill-dir DIR]\n  \
+                 fw-hook-shim --module child_checkpoint [--config PATH] [--skill-dir DIR]"
             );
             // Claude Code treats exit 2 on PreCompact as a compaction block; never exit 2
             // on CLI usage errors when invoked for handoff_snapshot.

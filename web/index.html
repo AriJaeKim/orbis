@@ -58989,7 +58989,7 @@ function classifySubStatus(item) {
       return { bucket: "done", label, tone: "danger" };
     case "cancelled": case "canceled":
       return { bucket: "done", label, tone: "muted" };
-    case "no_change": case "done": case "completed": case "finished": case "succeeded": case "success":
+    case "no_change": case "continued": case "done": case "completed": case "finished": case "succeeded": case "success":
       return { bucket: "done", label, tone: "ok" };
     default:
       return { bucket: "unknown", label, tone: "muted" };
@@ -59138,9 +59138,9 @@ function subsCardPreview(item) {
   const activeStates = new Set(["running", "working", "starting", "active", "in_progress"]);
   const statusLabels = {
     working: "Working", completed: "Completed", failed: "Failed", waiting: "Waiting",
-    cancelled: "Cancelled", blocked: "Blocked", no_change: "No change"
+    cancelled: "Cancelled", blocked: "Blocked", no_change: "No change", continued: "Continued"
   };
-  const terminalAgentStates = new Set(["completed", "failed", "cancelled", "blocked", "no_change"]);
+  const terminalAgentStates = new Set(["completed", "failed", "cancelled", "blocked", "no_change", "continued"]);
   const agentProviders = [
     [/codex|openai/i, "CO", "Codex"],
     [/claude|anthropic/i, "CL", "Claude"],
@@ -59345,7 +59345,7 @@ function subsCardPreview(item) {
 
   function statusTone(st) {
     const s = String(st || "").toLowerCase();
-    if (s === "running" || s === "starting" || s === "no_change") return "ok";
+    if (s === "running" || s === "starting" || s === "no_change" || s === "continued") return "ok";
     if (s === "failed" || s === "error" || s === "blocked") return "danger";
     if (s === "cancelled" || s === "aborted") return "amber";
     return "muted";
@@ -77525,7 +77525,7 @@ function openServerOrigin(raw) {
   function renderHookEditors() {
     if (!hookModeButtons) return;
     const modes = [
-      "auto_refill", "dispatch_gate_hook", "guard_commands", "guard_paths",
+      "auto_refill", "child_checkpoint", "dispatch_gate_hook", "guard_commands", "guard_paths",
       "guard_protected_branches", "handoff_snapshot", "lesson_prompt_inject",
       "prompt_cache_guard", "rag_inject", "surgical_read_guard",
       "usage_hook", "usage_statusline"

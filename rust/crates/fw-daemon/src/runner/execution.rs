@@ -248,6 +248,11 @@ pub trait AgentRunner: Send + Sync {
         None
     }
 
+    /// Context tokens at which a child hands over to a fresh one. `None` turns that off.
+    fn child_checkpoint_tokens(&self) -> Option<u64> {
+        None
+    }
+
     /// Return the retained, redacted tail of a managed run, if available.
     fn log_tail(&self, _run_id: &str, _max_bytes: usize) -> Option<(String, bool)> {
         None

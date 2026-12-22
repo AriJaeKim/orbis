@@ -116,12 +116,17 @@ impl CoordinatedSink {
             Err(StoreError::NotFound(_)) => None,
             Err(e) => return Err(e),
         };
+        let mut payload =
+            completion_payload(event, run.worktree.as_deref(), message_id.as_deref());
+        if let Some(checkpoint) = &run.checkpoint {
+            payload["checkpoint"] = serde_json::json!(checkpoint);
+        }
         let saved = self
             .inbox
             .complete_delegate(
                 &run.parent_thread_id,
                 &run.id,
-                completion_payload(event, run.worktree.as_deref(), message_id.as_deref()),
+                payload,
                 run.updated_at.clone(),
             )
             .map_err(StoreError::from)
@@ -140,7 +145,7 @@ impl CoordinatedSink {
     }
 }
 
-fn from_run(run: &DelegateRun) -> CompletionEvent {
+pub(super) fn from_run(run: &DelegateRun) -> CompletionEvent {
     CompletionEvent {
         run_id: run.id.clone(),
         parent_thread_id: run.parent_thread_id.clone(),
@@ -189,6 +194,7 @@ impl CoordinatedSink {
             }
         }
         store.pending_completions(|run| {
+            let Some(run) = self.recoverable(run) else { return };
             if let Err(e) = self.attempt(from_run(&run), None) {
                 failure = Some(e);
             }

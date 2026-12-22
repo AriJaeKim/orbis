@@ -14,6 +14,20 @@ fn delegate_runner_builds_with_unlimited_timeout() {
 }
 
 #[test]
+fn child_checkpoint_threshold_defaults_to_100k_and_can_be_changed_or_turned_off() {
+    for (section, expected) in [
+        (json!({"enabled": true}), Some(100_000)),
+        (json!({"enabled": true, "child_checkpoint_tokens": 60_000}), Some(60_000)),
+        (json!({"enabled": true, "child_checkpoint_tokens": 0}), None),
+    ] {
+        let config =
+            DelegateRunnerConfig::from_config(&json!({"delegate_runner": &section})).unwrap();
+        let runner = config.build_runner().unwrap().unwrap();
+        assert_eq!(runner.child_checkpoint_tokens(), expected, "{section}");
+    }
+}
+
+#[test]
 fn delegate_runner_config_defaults_off_and_validates_strictly() {
     let default_cfg = DelegateRunnerConfig::default();
     assert!(!default_cfg.enabled);
@@ -75,6 +89,9 @@ fn delegate_runner_config_defaults_off_and_validates_strictly() {
         json!({"delegate_runner": {"enabled": true, "max_concurrent_runs": 0}}),
         json!({"delegate_runner": {"enabled": true, "max_concurrent_runs": 65}}),
         json!({"delegate_runner": {"enabled": true, "max_capture_bytes": 0}}),
+        json!({"delegate_runner": {"enabled": true, "child_checkpoint_tokens": 9_999}}),
+        json!({"delegate_runner": {"enabled": true, "child_checkpoint_tokens": 1_000_001}}),
+        json!({"delegate_runner": {"enabled": true, "child_checkpoint_tokens": "100000"}}),
         json!({"delegate_runner": {"enabled": true, "allowed_programs": []}}),
         json!({"delegate_runner": {"enabled": true, "allowed_programs": ["bash"]}}),
         json!({"delegate_runner": {"enabled": true, "program_paths": {"cmd": current_exe.to_string_lossy()}}}),

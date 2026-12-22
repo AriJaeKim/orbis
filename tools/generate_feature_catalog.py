@@ -223,16 +223,16 @@ def evidence(settings, tools):
         "High-risk prompts bypass inference. Missing or incompatible models and uncertain predictions "
         "keep the policy category and report `fallback_reason` with null confidence.",
     ])
-    reuse_wiring = (
+    reuse_status = wiring_status((
         ("web/index.html", 'bindDaemonSwitch($("ossReuseCheck"), "oss_reuse_check"'),
         ("rust/crates/fw-daemon/src/toggles/store.rs", "next.oss_reuse_check = enabled"),
         ("rust/crates/fw-daemon/src/http/dispatch_evaluate.rs", "plan.oss_reuse_check = reuse"),
         ("rust/crates/fw-daemon/src/delegate_placement.rs", "crate::oss_reuse::append"),
         ("rust/crates/fw-daemon/src/web_host_routes/prompt_preparation.rs", "crate::oss_reuse::append"),
-    )
-    reuse_status = wiring_status(reuse_wiring)
+    ))
     details[ROUTING].extend([
         catalog_notes.tool_schema_sanitization(wiring_status),
+        catalog_notes.child_checkpoint_relaunch(wiring_status),
         f"**OSS reuse check** \u00b7 {reuse_status}. Settings > General saves `oss_reuse_check` (default on) "
         "through /v1/toggles. Implementation and fix workers receive a pre-build search directive. "
         "Workers perform the search, locally only in air-gap mode. The daemon does not download code. "

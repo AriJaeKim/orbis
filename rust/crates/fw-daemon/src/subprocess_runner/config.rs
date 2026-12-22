@@ -70,6 +70,9 @@ pub struct SubprocessRunnerConfig {
     /// Also sizes the separate limit on reservations and runs awaiting monitor cleanup,
     /// with a minimum of two and enough room for `max_concurrent_runs`.
     pub max_retained_finished_runs: usize,
+    /// Context tokens at which a delegated child checkpoints and a fresh one takes over.
+    /// `None` disables checkpoint relaunches.
+    pub child_checkpoint_tokens: Option<u64>,
 }
 
 impl Default for SubprocessRunnerConfig {
@@ -85,6 +88,7 @@ impl Default for SubprocessRunnerConfig {
             program_paths: BTreeMap::new(),
             max_concurrent_runs: 8,
             max_retained_finished_runs: MAX_RETAINED_FINISHED_RUNS,
+            child_checkpoint_tokens: Some(fw_core::child_checkpoint::DEFAULT_CHILD_CHECKPOINT_TOKENS),
         }
     }
 }

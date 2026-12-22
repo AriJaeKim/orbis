@@ -93,6 +93,17 @@ impl DelegateRunnerConfig {
                 })?;
             runner.max_retained_finished_runs = cap;
         }
+        if !section["child_checkpoint_tokens"].is_null() {
+            let tokens = section["child_checkpoint_tokens"]
+                .as_u64()
+                .filter(|&n| n == 0 || fw_core::child_checkpoint::valid_threshold(n))
+                .ok_or_else(|| {
+                    invalid(
+                        "delegate_runner.child_checkpoint_tokens must be 0 (off) or an integer in 10000..=1000000",
+                    )
+                })?;
+            runner.child_checkpoint_tokens = (tokens > 0).then_some(tokens);
+        }
         if !section["allowed_programs"].is_null() {
             let items = section["allowed_programs"].as_array().ok_or_else(|| {
                 invalid("delegate_runner.allowed_programs must be an array of provider names")

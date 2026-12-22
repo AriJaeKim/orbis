@@ -1176,6 +1176,16 @@
             ],
             "default": null
           },
+          "checkpoint": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DelegateCheckpoint"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delegation_depth": {
             "default": null,
             "format": "uint8",
@@ -1314,6 +1324,66 @@
           "model",
           "state",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "DelegateCheckpoint": {
+        "additionalProperties": false,
+        "description": "Where a delegated run sits in its checkpoint chain. Read-only: the daemon writes it\nwith the run's own record.",
+        "properties": {
+          "checkpoint_sequence": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "checkpoint_tokens": {
+            "description": "Context tokens in use when the latest checkpoint was written.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "continued_from": {
+            "description": "Run whose checkpoint started this one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latest_checkpoint_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "relaunch_count": {
+            "description": "Fresh children started from checkpoints up to and including this run.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "relaunched_as": {
+            "description": "Run started from this one's checkpoint.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "terminal_reason": {
+            "description": "Stable code for why the chain stopped before the task finished.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "relaunch_count"
         ],
         "type": "object"
       },

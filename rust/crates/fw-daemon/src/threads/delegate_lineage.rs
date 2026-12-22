@@ -15,6 +15,11 @@ use fw_contract::delegation_contract::{
     DelegationError, MAX_DELEGATION_DEPTH, ResultReceipt, check_grant_matches_packet,
     enforce_worker_capabilities, validate_result_receipt, validate_task_id, validate_task_packet,
 };
+use fw_contract::work::DelegateCheckpoint;
+use fw_core::child_checkpoint::MAX_CHILD_CHECKPOINT_RELAUNCHES;
+
+const MAX_CHECKPOINT_PATH_BYTES: usize = 4096;
+const MAX_TERMINAL_REASON_BYTES: usize = 64;
 
 fn corrupt(err: DelegationError) -> StoreError {
     StoreError::Corrupt(format!("delegate lineage: {err}"))
@@ -46,6 +51,23 @@ pub(super) fn validate_stored(run: &DelegateRun) -> Result<(), StoreError> {
     if let Some(receipt) = &run.result_receipt {
         validate_result_receipt(receipt, run.task_packet.as_ref()).map_err(corrupt)?;
     }
+    if let Some(checkpoint) = &run.checkpoint {
+        validate_checkpoint(checkpoint)?;
+    }
+    Ok(())
+}
+
+fn validate_checkpoint(checkpoint: &DelegateCheckpoint) -> Result<(), StoreError> {
+    let bounded = |text: &Option<String>, max| text.as_ref().is_none_or(|t| t.len() <= max);
+    if checkpoint.relaunch_count > MAX_CHILD_CHECKPOINT_RELAUNCHES
+        || !bounded(&checkpoint.latest_checkpoint_path, MAX_CHECKPOINT_PATH_BYTES)
+        || !bounded(&checkpoint.terminal_reason, MAX_TERMINAL_REASON_BYTES)
+    {
+        return Err(StoreError::Corrupt("delegate checkpoint is out of bounds".into()));
+    }
+    for id in [&checkpoint.continued_from, &checkpoint.relaunched_as].into_iter().flatten() {
+        validate_id(id).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+    }
     Ok(())
 }
 
@@ -60,6 +82,7 @@ pub(super) fn apply_lineage(run: &mut DelegateRun, lineage: DelegateLineage) -> 
     run.capability_grant = lineage.capability_grant;
     run.prompt_fingerprint = lineage.prompt_fingerprint;
     run.task_packet = lineage.task_packet;
+    run.checkpoint = lineage.checkpoint;
     validate_stored(run).map_err(|e| StoreError::InvalidInput(e.to_string()))
 }
 

@@ -3,6 +3,7 @@
 use fw_contract::delegation_contract::{
     CapabilityGrant, ExecutionRole, MAX_DELEGATION_DEPTH, ResultReceipt, TaskPacket,
 };
+use fw_contract::work::DelegateCheckpoint;
 use crate::context_policy::ContextPolicy;
 use serde::{Deserialize, Serialize};
 use std::{fmt, io};
@@ -101,6 +102,8 @@ pub enum DelegateState {
     NoChange,
     Failed,
     Cancelled,
+    /// Ended at a context checkpoint. A fresh run carries the task on.
+    Continued,
 }
 
 impl DelegateState {
@@ -113,6 +116,7 @@ impl DelegateState {
             Self::NoChange => "no_change",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::Continued => "continued",
         }
     }
 
@@ -126,13 +130,15 @@ impl DelegateState {
 
     /// A blocked worker delivered a report even though the task did not succeed.
     pub(crate) fn has_reply(self) -> bool {
-        self.succeeded() || self == Self::Blocked
+        self.succeeded() || matches!(self, Self::Blocked | Self::Continued)
     }
 
     pub fn can_transition_to(self, next: Self) -> bool {
         match self {
             Self::Starting => next == Self::Working || next.is_terminal(),
             Self::Working => next.is_terminal(),
+            // Only while its fresh run could not be started.
+            Self::Continued => next == Self::Blocked,
             Self::Completed | Self::Blocked | Self::NoChange | Self::Failed | Self::Cancelled => false,
         }
     }
@@ -295,6 +301,8 @@ pub struct DelegateRun {
     /// Digest of the original keyed prompt, retained beyond journal expiry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<DelegateCheckpoint>,
 }
 
 /// Depth given to delegate records stored before lineage was tracked. Every
@@ -315,6 +323,8 @@ pub struct DelegateLineage {
     pub delegation_depth: u8,
     pub capability_grant: CapabilityGrant,
     pub task_packet: Option<TaskPacket>,
+    /// Set when the run starts from another run's checkpoint.
+    pub checkpoint: Option<DelegateCheckpoint>,
 }
 
 /// Bounded tail page of a thread loaded via reverse-EOF chunked seeking (`#48522`, `#48472`, `#48483`).
