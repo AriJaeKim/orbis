@@ -40,9 +40,12 @@ mod command_regressions_r3;
 mod command_regressions_r4;
 #[cfg(test)]
 mod command_regressions_r5;
+#[cfg(test)]
+mod command_regressions_r6;
 mod commands;
 mod deobfuscate;
 mod desktop;
+mod directories;
 mod fetch_download;
 mod fetch_exec;
 mod fetch_subst;
@@ -51,9 +54,12 @@ mod hardline;
 mod heredoc;
 mod heredoc_commit;
 mod heredoc_shadow;
+mod lex_words;
 pub use desktop::valid_matcher;
+mod parallel;
 mod pipelines;
 mod protected_branches;
+mod ps_parens;
 mod ps_text;
 mod redirects;
 mod self_repo;
@@ -61,6 +67,7 @@ mod shell;
 mod subst_state;
 mod tmux;
 mod unicode;
+mod whatif;
 mod windows_hardline;
 mod wrapper_options;
 mod wrappers;
@@ -596,6 +603,7 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
         "monitor" => "Monitor",
         _ => tool,
     };
+    let sent = tool;
     let normalized;
     let (tool, input) = if matches!(module, COMMANDS | BRANCHES)
         && matches!(canonical, "Bash" | "PowerShell" | "Monitor")
@@ -628,10 +636,11 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
         )?;
     }
     if module == COMMANDS {
-        return commands::evaluate(cfg, tool, input, event["cwd"].as_str());
+        return commands::evaluate(cfg, (tool, sent), input, event["cwd"].as_str());
     }
     if module == BRANCHES {
         if guarded(&cfg.opts, tool)
+            || guarded(&cfg.opts, sent)
             || tool == "Monitor" && (guarded(&cfg.opts, "Bash") || guarded(&cfg.opts, "PowerShell"))
         {
             let cmd = input["command"].as_str().ok_or(Invalid)?;

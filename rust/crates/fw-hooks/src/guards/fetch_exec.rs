@@ -173,7 +173,13 @@ pub(super) fn split_pipe_stages(text: &str, ps: bool) -> Vec<&str> {
             i += 1;
             continue;
         }
-        if b == b'#' && super::ansi_c::is_shell_comment_start(text, i) {
+        if b == b'#'
+            && if ps {
+                super::ps_text::starts_line_comment(text, i)
+            } else {
+                super::ansi_c::is_shell_comment_start(text, i)
+            }
+        {
             let ends_command = !text[start..i].trim().is_empty();
             stages.push(&text[start..i]);
             i += text[i..].find('\n').unwrap_or(bytes.len() - i);
@@ -184,8 +190,12 @@ pub(super) fn split_pipe_stages(text: &str, ps: bool) -> Vec<&str> {
             continue;
         }
         if b == b'(' || (b == b'{' && bytes.get(i + 1).is_some_and(u8::is_ascii_whitespace)) {
-            if text[start..i].trim().is_empty() {
+            let prefix = &text[start..i];
+            if prefix.trim().is_empty() || (!ps && precedes_group(prefix)) {
                 group_stack.push(true);
+                if !prefix.trim().is_empty() {
+                    stages.push(prefix);
+                }
                 stages.push("(");
                 i += 1;
                 start = i;
@@ -278,7 +288,7 @@ pub(super) fn runs_stdin(exe: &str, args: &[&str]) -> bool {
             && super::fetch_download::ps_runs_piped_stdin(args))
         || (is_shell_sink(exe)
             && !matches!(exe, "pwsh" | "powershell")
-            && super::fetch_download::shell_runs_piped_stdin(args))
+            && super::fetch_download::shell_runs_piped_stdin(exe, args))
         || is_ps_iex_sink(exe)
         || (is_interpreter_sink(exe) && interpreter_runs_stdin(exe, args))
 }
@@ -291,7 +301,7 @@ pub(super) fn executes_stdin(exe: &str, args: &[String], depth: usize) -> bool {
     }
     if exe == "parallel" {
         // With no template, each input line is a command.
-        return super::wrappers::parallel_input(args, "").is_some_and(|body| body.is_empty());
+        return super::parallel::input_command(args, "").is_some_and(|body| body.is_empty());
     }
     let body = match exe {
         "env" => super::wrappers::extract_env_split_payload(args),
@@ -311,10 +321,28 @@ pub(super) fn executes_stdin(exe: &str, args: &[String], depth: usize) -> bool {
         })
 }
 
+/// Whether every word is a keyword or a `time` option that a command group can follow.
+fn precedes_group(prefix: &str) -> bool {
+    let mut after_time = false;
+    prefix.split_whitespace().all(|word| {
+        let timed = std::mem::replace(&mut after_time, word == "time");
+        after_time |= timed && word == "-p";
+        super::wrappers::is_shell_keyword(word)
+            || word == "time"
+            || (timed && matches!(word, "-p" | "--"))
+    })
+}
+
 /// Count the compound commands closed and opened by the leading keywords of a command.
 pub(super) fn compound_edges(words: &[String]) -> (usize, usize) {
     let (mut closed, mut opened) = (0, 0);
+    let mut after_time = false;
     for word in words {
+        // `time -p` and `time --` still time the compound command that follows.
+        if after_time && matches!(word.as_str(), "-p" | "--") {
+            continue;
+        }
+        after_time = word == "time";
         match word.as_str() {
             "then" | "else" | "elif" | "do" | "!" | "time" => {}
             "if" | "while" | "until" => opened += 1,
@@ -416,11 +444,21 @@ fn close_frame(stack: &mut [(bool, bool)], popped: (bool, bool), data_pipe: bool
     produced
 }
 
-fn interpreter_evals_piped_stdin(args: &[String]) -> bool {
+fn interpreter_evals_piped_stdin(exe: &str, args: &[String]) -> bool {
+    // A call, a callback such as `map(eval, ...)`, or a bare Perl or Ruby `eval`. Names that
+    // only contain these words, such as `retrieval` or `execution_id`, run nothing.
+    static CALL: OnceLock<Regex> = OnceLock::new();
+    static BARE: OnceLock<Regex> = OnceLock::new();
+    let call = CALL.get_or_init(|| {
+        Regex::new(r"\b(?:eval|exec|execscript|runinthiscontext|runinnewcontext)\s*\(|[(,=]\s*(?:eval|exec)\s*[,);]")
+            .unwrap()
+    });
+    let bare =
+        BARE.get_or_init(|| Regex::new(r"\b(?:eval|exec|instance_eval|class_eval)\b").unwrap());
     args.iter().any(|a| {
         let low = a.to_ascii_lowercase();
-        let has_eval = low.contains("eval")
-            || low.contains("exec")
+        let has_eval = call.is_match(&low)
+            || (matches!(exe, "perl" | "ruby") && bare.is_match(&low))
             || low.contains("function(")
             || low.contains("new function")
             || low.contains("vm.runin");
@@ -571,7 +609,8 @@ fn has_fetch_chain_inner(
                 || (data_pipe
                     && (executes_stdin(&exe, args, 0)
                         || (exe == "gcm" && rest.first() == Some(&"iex"))
-                        || (is_interpreter_sink(&exe) && interpreter_evals_piped_stdin(args))))
+                        || (is_interpreter_sink(&exe)
+                            && interpreter_evals_piped_stdin(&exe, args))))
             {
                 return true;
             }

@@ -195,7 +195,7 @@ COMMAND_GUARD_WIRING = (
     ("rust/crates/fw-hooks/src/guards/shell.rs", "unicode::has_invisible_or_bidi("),
     ("rust/crates/fw-hooks/src/guards/shell.rs", "heredoc::mask_inert_heredoc_bodies("),
     ("rust/crates/fw-hooks/src/guards/shell.rs", "hardline::inspect_hardline("),
-    ("rust/crates/fw-hooks/src/guards/hardline.rs", "windows_hardline::whatif_preview_is_real("),
+    ("rust/crates/fw-hooks/src/guards/hardline.rs", "whatif::whatif_preview_is_real("),
     ("rust/crates/fw-hooks/src/guards/hardline.rs", "fetch_exec::detect_fetch_exec("),
     ("rust/crates/fw-hooks/src/guards/hardline.rs", "fetch_subst::runs_fetched_substitution("),
     ("rust/crates/fw-hooks/src/guards/hardline.rs", "heredoc::hidden_commands("),

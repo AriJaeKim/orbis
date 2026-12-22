@@ -303,7 +303,7 @@ pub(super) fn destructive(exe: &str, args: &[String]) -> bool {
     }
 }
 
-pub(super) use super::brace_expand::expand;
+pub(super) use super::brace_expand::{expand, readings};
 
 pub(super) fn windows_variant(raw: &str) -> String {
     static CALL_LIT: OnceLock<Regex> = OnceLock::new();
@@ -319,7 +319,8 @@ pub(super) fn windows_variant(raw: &str) -> String {
             _ => c,
         })
         .collect();
-    let cleaned = super::ps_text::strip_block_comments(&folded)
+    let cleaned = super::ps_text::strip_glued_comments(&folded)
+        .unwrap_or_else(|| super::ps_text::strip_block_comments(&folded).into_owned())
         .replace("`", "")
         .replace('^', "")
         .replace("'+'", "")
@@ -376,7 +377,13 @@ pub(super) fn embedded(exe: &str, args: &[String]) -> Result<Vec<String>, ()> {
     if exe == "git" {
         return Ok(args
             .windows(2)
-            .filter(|a| a[0] == "-c" && a[1].starts_with("alias."))
+            .filter(|a| {
+                // Git compares the section and key names without case.
+                a[0] == "-c"
+                    && a[1]
+                        .get(..6)
+                        .is_some_and(|key| key.eq_ignore_ascii_case("alias."))
+            })
             .filter_map(|a| a[1].split_once("=!").map(|(_, v)| v.to_owned()))
             .collect());
     }

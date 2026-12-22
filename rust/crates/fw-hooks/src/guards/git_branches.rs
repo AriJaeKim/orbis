@@ -79,6 +79,7 @@ pub(super) fn is_git_write_verb(word: &str) -> bool {
             | "branch"
             | "update-ref"
             | "fetch"
+            | "pull"
             | "subtree"
             | "commit"
             | "checkout"
@@ -93,7 +94,7 @@ pub(super) fn dashed_verb(exe: &str) -> Option<&str> {
         .strip_suffix(".exe")
         .unwrap_or(exe)
         .strip_prefix("git-")?;
-    (is_git_write_verb(verb) || verb == "pull").then_some(verb)
+    is_git_write_verb(verb).then_some(verb)
 }
 
 fn global_option_takes_value(option: &str) -> bool {

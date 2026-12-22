@@ -3,11 +3,15 @@
 #![forbid(unsafe_code)]
 
 use super::heredoc::{self, find_heredoc_close, parse_heredoc_operator};
-use super::{ansi_c, fetch_exec, redirects, shell, windows_hardline as win, wrappers, Failure};
+use super::{
+    ansi_c, fetch_exec, lex_words, redirects, shell, windows_hardline as win, wrappers, Failure,
+};
 use regex::Regex;
 use std::sync::OnceLock;
 
 const MAX_NESTING: usize = 32;
+/// Bytes read while looking for the end of each `${...}`.
+const MAX_PARAM_STEPS: usize = 1 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Until {
@@ -23,6 +27,7 @@ fn own_code(
     mut i: usize,
     until: Until,
     nesting: usize,
+    steps: &mut usize,
     out: &mut Option<String>,
 ) -> Result<usize, Failure> {
     if nesting > MAX_NESTING {
@@ -47,7 +52,7 @@ fn own_code(
             }
             b'"' => {
                 emit(out, "\"");
-                i = own_code(text, i + 1, Until::Quote, nesting + 1, out)?;
+                i = own_code(text, i + 1, Until::Quote, nesting + 1, steps, out)?;
                 continue;
             }
             b'\'' if !quoted => rest[1..].find('\'').map_or(bytes.len(), |at| i + at + 2),
@@ -65,8 +70,20 @@ fn own_code(
             }
             _ if substitution => {
                 emit(out, "$");
-                i = own_code(text, i + 2, Until::Paren, nesting + 1, &mut None)?;
+                i = own_code(text, i + 2, Until::Paren, nesting + 1, steps, &mut None)?;
                 continue;
+            }
+            b'$' if !quoted && rest.starts_with("${") => {
+                match lex_words::param(text, i + 1, false, false, steps)? {
+                    // Its substitutions run in their own shell.
+                    Some(param) if !param.bodies.is_empty() => {
+                        emit(out, "$");
+                        i = param.end + 1;
+                        continue;
+                    }
+                    Some(param) => param.end + 1,
+                    None => i + 2,
+                }
             }
             b'#' if !quoted && ansi_c::is_shell_comment_start(text, i) => {
                 i += rest.find('\n').unwrap_or(rest.len());
@@ -116,7 +133,8 @@ fn own_code(
 
 fn code_only(text: &str) -> Result<String, Failure> {
     let mut out = Some(String::with_capacity(text.len()));
-    own_code(text, 0, Until::End, 0, &mut out)?;
+    let mut steps = MAX_PARAM_STEPS;
+    own_code(text, 0, Until::End, 0, &mut steps, &mut out)?;
     Ok(out.unwrap_or_default())
 }
 

@@ -286,7 +286,10 @@ pub(super) fn mask_simple_quotes(segment: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'\'' {
+        if b == b'\\' && matches!(bytes.get(i + 1), Some(b'\\' | b'\'' | b'"')) {
+            out.push_str(&segment[i..i + 2]);
+            i += 2;
+        } else if b == b'\'' {
             if let Some(rel) = segment[i + 1..].find('\'') {
                 out.push_str("''");
                 i += rel + 2;

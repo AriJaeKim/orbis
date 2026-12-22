@@ -273,7 +273,7 @@ fn runs_output(head: &str, process: bool) -> bool {
         {
             return true;
         }
-        if let Some(code) = code_flag_operand(&before) {
+        if let Some(code) = code_flag_operand(&exe, &before) {
             return code && at_command_start(prefix);
         }
     } else if before.last().is_some_and(|w| {
@@ -288,7 +288,7 @@ fn runs_output(head: &str, process: bool) -> bool {
 }
 
 /// `Some(true)` when the next operand is the `-c` body, `Some(false)` when it follows one.
-fn code_flag_operand(before: &[&str]) -> Option<bool> {
+fn code_flag_operand(exe: &str, before: &[&str]) -> Option<bool> {
     let mut saw_c = false;
     let mut it = before.iter();
     while let Some(word) = it.next() {
@@ -298,7 +298,7 @@ fn code_flag_operand(before: &[&str]) -> Option<bool> {
         if matches!(*word, "--rcfile" | "--init-file") {
             it.next()?;
         } else if word.starts_with(['-', '+']) {
-            let flags = shell_flags(word);
+            let flags = shell_flags(exe, word);
             saw_c |= flags.command;
             for _ in 0..flags.operands {
                 it.next()?;

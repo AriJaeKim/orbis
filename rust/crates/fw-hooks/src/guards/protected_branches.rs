@@ -1,7 +1,7 @@
 //! Inspect literal command text without opening a repository or executing a shell.
 #![forbid(unsafe_code)]
 use super::{
-    deobfuscate, envelope, git_branches, ps_text,
+    deobfuscate, envelope, git_branches, lex_words, ps_parens, ps_text,
     redirects::{self, plain},
     shell::Finding,
     unicode,
@@ -25,22 +25,35 @@ struct Guard<'a> {
 struct Pending {
     ask: Option<&'static str>,
     invalid: bool,
+    budget: bool,
 }
 
 impl Pending {
     /// Returns a rule that decides the command now.
-    fn add(&mut self, result: Checked<Option<&'static str>>) -> Checked<Option<&'static str>> {
+    fn add(&mut self, result: Checked<Option<&'static str>>) -> Option<&'static str> {
         match result {
             Ok(Some(rule)) if git_branches::is_ask_rule(rule) => {
                 self.ask.get_or_insert(rule);
-                Ok(None)
+                None
             }
+            Ok(rule) => rule,
             Err(Invalid) => {
                 self.invalid = true;
-                Ok(None)
+                None
             }
-            decided => decided,
+            Err(Failure::ParserBudgetExceeded) => {
+                self.budget = true;
+                None
+            }
         }
+    }
+
+    /// Expand braces. A range over the limit is kept as written and reported at the end.
+    fn expand(&mut self, words: &[String]) -> Vec<String> {
+        super::command_context::expand(words).unwrap_or_else(|_| {
+            self.budget = true;
+            words.to_vec()
+        })
     }
 }
 
@@ -53,6 +66,8 @@ impl Guard<'_> {
     ) -> Checked<Option<&'static str>> {
         let mut args = words;
         let dashed: Vec<String>;
+        // An unknown command whose arguments name Git, seen before the command was found.
+        let mut unresolved = false;
         while let Some((program, tail)) = args.split_first() {
             args = tail;
             if redirects::is_operator(program) {
@@ -93,6 +108,16 @@ impl Guard<'_> {
                 | "script" | "su.exe" | "cmd" | "cmd.exe" | "powershell" | "powershell.exe"
                 | "pwsh" | "pwsh.exe" | "start-process" | "saps" | "eval" | "forfiles" => {
                     let command = shell_command(&exe, args)?;
+                    if let Some(paths) = exe
+                        .starts_with("cmd")
+                        .then(|| super::windows_hardline::cmd_literal_paths(&command))
+                        .flatten()
+                    {
+                        // Text that does not parse is reported for the original below.
+                        if let Ok(Some(rule)) = self.inspect(&paths, depth + 1, false) {
+                            return Ok(Some(rule));
+                        }
+                    }
                     if let Some(rule) = self.inspect(
                         &command,
                         depth + 1,
@@ -127,12 +152,12 @@ impl Guard<'_> {
                 {
                     return Ok(Some("dynamic-git-command"));
                 }
-                _ if super::wrappers::may_expand_to_nothing(program)
-                    && args
-                        .iter()
-                        .find(|a| !super::wrappers::may_expand_to_nothing(a))
-                        .is_some_and(|a| git_branches::is_git_program(a)) =>
-                {
+                _ if super::wrappers::may_expand_to_nothing(program) && !args.is_empty() => {
+                    unresolved |= args.iter().any(|a| git_branches::mentions_git(a))
+                        && !args
+                            .iter()
+                            .find(|a| !super::wrappers::may_expand_to_nothing(a))
+                            .is_some_and(|a| git_branches::is_git_program(a));
                     continue;
                 }
                 "echo" | "printf" | "grep" | "rg" | "cat" => {}
@@ -150,12 +175,16 @@ impl Guard<'_> {
                     .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(name)))
             })
         };
-        git_branches::check_git_invocation(
+        let found = git_branches::check_git_invocation(
             plain(args),
             &protected,
             &mut self.current,
             &mut self.unqualified,
-        )
+        )?;
+        if found.is_none() && unresolved {
+            return Err(Invalid);
+        }
+        Ok(found)
     }
 
     fn inspect(&mut self, text: &str, depth: usize, ps: bool) -> Checked<Option<&'static str>> {
@@ -174,10 +203,24 @@ impl Guard<'_> {
         };
         let entry_current = self.current.clone();
         let mut pending = Pending::default();
+        let exposed = lex_words::expose_param_hashes(text, ps).unwrap_or_else(|_| {
+            pending.budget = true;
+            None
+        });
+        let flattened = ps.then(|| ps_parens::flatten(text)).flatten();
+        let stripped = ps.then(|| ps_text::strip_glued_comments(text)).flatten();
+        for variant in exposed.into_iter().chain(flattened).chain(stripped) {
+            let mut sub_guard = self.nested(&entry_current);
+            let result = sub_guard.inspect(&variant, depth, ps);
+            self.unqualified |= sub_guard.unqualified;
+            if let Some(rule) = pending.add(result) {
+                return Ok(Some(rule));
+            }
+        }
         let mut sub_budget = deobfuscate::ScanBudget::default();
         for sub in deobfuscate::extract_double_quoted_substitutions(text, ps, &mut sub_budget)? {
             let result = self.inspect(&sub, depth + 1, ps);
-            if let Some(rule) = pending.add(result)? {
+            if let Some(rule) = pending.add(result) {
                 return Ok(Some(rule));
             }
         }
@@ -186,38 +229,43 @@ impl Guard<'_> {
                 let mut sub_guard = self.nested(&entry_current);
                 let result = sub_guard.inspect(&hidden, depth + 1, ps);
                 self.unqualified |= sub_guard.unqualified;
-                if let Some(rule) = pending.add(result)? {
+                if let Some(rule) = pending.add(result) {
                     return Ok(Some(rule));
                 }
             }
         }
         let (bodies, finding) = super::pipelines::stdin_commands(text, ps);
-        if finding == Some(Finding::ParserBudgetExceeded) {
-            return Err(Failure::ParserBudgetExceeded);
+        match finding {
+            Some(Finding::ParserBudgetExceeded) => pending.budget = true,
+            // A shell runs input that could not be read.
+            other => pending.invalid |= other.is_some(),
         }
-        // A shell runs input that could not be read.
-        pending.invalid |= finding.is_some();
         for body in bodies {
+            if ps {
+                // `sh` may read it instead of PowerShell, whose reading decides the review.
+                let mut sub_guard = self.nested(&entry_current);
+                if let Ok(Some(rule)) = sub_guard.inspect(&body, depth + 1, false) {
+                    return Ok(Some(rule));
+                }
+            }
             let result = self.inspect(&body, depth + 1, ps);
-            if let Some(rule) = pending.add(result)? {
+            if let Some(rule) = pending.add(result) {
                 return Ok(Some(rule));
             }
         }
         for raw_words in super::shell::split_dialect(text, ps)? {
-            let expanded = if raw_words.iter().any(|w| w.contains('{')) {
-                super::command_context::expand(&raw_words)?
-            } else {
-                raw_words.clone()
-            };
             let before_cmd = self.current.clone();
-            let result = self.inspect_words(&expanded, depth, ps);
-            if let Some(rule) = pending.add(result)? {
-                return Ok(Some(rule));
+            for words in super::command_context::readings(raw_words.clone(), &mut pending.budget) {
+                self.current.clone_from(&before_cmd);
+                let result = self.inspect_words(&words, depth, ps);
+                if let Some(rule) = pending.add(result) {
+                    return Ok(Some(rule));
+                }
             }
             if raw_words.len() > 1 && raw_words[0].contains('{') {
-                let first_choices = super::command_context::expand(&raw_words[..1])?;
+                let first_choices = pending.expand(&raw_words[..1]);
                 if first_choices.len() > 1 {
-                    let rest_expanded = super::command_context::expand(&raw_words[1..])?;
+                    let rest_expanded = pending.expand(&raw_words[1..]);
                     let mut seen_first = std::collections::HashSet::new();
                     let after_primary = self.current.clone();
                     for choice in first_choices {
@@ -229,7 +277,7 @@ impl Guard<'_> {
                         alt.push(choice);
                         alt.extend(rest_expanded.iter().cloned());
                         let result = self.inspect_words(&alt, depth, ps);
-                        if let Some(rule) = pending.add(result)? {
+                        if let Some(rule) = pending.add(result) {
                             return Ok(Some(rule));
                         }
                     }
@@ -243,12 +291,15 @@ impl Guard<'_> {
                 let mut sub_guard = self.nested(&entry_current);
                 for words in super::shell::split_dialect(&collapsed, ps)? {
                     let result = sub_guard.inspect_words(&words, depth, ps);
-                    if let Some(rule) = pending.add(result)? {
+                    if let Some(rule) = pending.add(result) {
                         return Ok(Some(rule));
                     }
                 }
                 self.unqualified |= sub_guard.unqualified;
             }
+        }
+        if pending.ask.is_none() && pending.budget {
+            return Err(Failure::ParserBudgetExceeded);
         }
         if pending.ask.is_none() && pending.invalid {
             return Err(Invalid);
@@ -270,7 +321,7 @@ impl Guard<'_> {
 pub(super) fn evaluate(text: &str, opts: &Value, ps: bool) -> Checked<String> {
     let invisible = unicode::has_invisible_or_bidi(text);
     let masked = super::heredoc::mask_inert_heredoc_bodies(text)?;
-    let mut deobf = deobfuscate::deobfuscated_variants(&masked)?;
+    let mut deobf = deobfuscate::deobfuscated_variants(&masked, ps)?;
     if ps || masked.contains(['^', '`']) {
         let win_var = super::command_context::windows_variant(&masked);
         if win_var != masked && !deobf.contains(&win_var) {
@@ -308,6 +359,7 @@ pub(super) fn evaluate(text: &str, opts: &Value, ps: bool) -> Checked<String> {
     }
     let mut unqualified = false;
     let mut saw_invalid = false;
+    let mut saw_budget = false;
     let mut ask_rule: Option<&'static str> = None;
     for candidate in std::iter::once(masked.as_str()).chain(deobf.iter().map(String::as_str)) {
         if !git_branches::needs_branch_inspection(candidate) {
@@ -325,14 +377,15 @@ pub(super) fn evaluate(text: &str, opts: &Value, ps: bool) -> Checked<String> {
             }
             Ok(Some(rule)) => return Ok(envelope(BRANCHES, configured_action, rule, message)),
             Ok(None) => unqualified |= guard.unqualified,
-            Err(super::Failure::ParserBudgetExceeded) => {
-                return Err(super::Failure::ParserBudgetExceeded);
-            }
+            Err(Failure::ParserBudgetExceeded) => saw_budget = true,
             Err(Invalid) => saw_invalid = true,
         }
     }
     if let Some(rule) = ask_rule {
         return Ok(envelope(BRANCHES, "ask", rule, message));
+    }
+    if saw_budget {
+        return Err(Failure::ParserBudgetExceeded);
     }
     if saw_invalid {
         return Err(Invalid);

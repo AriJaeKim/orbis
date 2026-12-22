@@ -1,7 +1,9 @@
 //! Literal shell inspection only. No expansion, filesystem access or subprocesses.
 #![forbid(unsafe_code)]
 use super::{
-    envelope, hardline, heredoc, ps_text,
+    directories, envelope, hardline, heredoc,
+    lex_words::{self, is_windows_backslash, take_descriptor},
+    ps_parens, ps_text,
     redirects::{self, Redirect},
     self_repo::{is_dotnet_file_op, location, protected, self_repo_guard, Location},
     unicode,
@@ -13,7 +15,7 @@ pub(super) const PARAM_PREFIX: [char; 5] = ['-', '/', '\u{2013}', '\u{2014}', '\
 const BYTES: usize = 64 * 1024;
 const STEPS: usize = 48 * 1024;
 const TOKENS: usize = 4096;
-const NESTING: usize = 32;
+pub(super) const NESTING: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Finding {
@@ -77,6 +79,8 @@ impl Finding {
 struct Budget {
     steps: usize,
     tokens: usize,
+    /// Substitutions inside `${...}` that are being read.
+    nested: usize,
 }
 
 impl Default for Budget {
@@ -84,61 +88,13 @@ impl Default for Budget {
         Self {
             steps: STEPS,
             tokens: TOKENS,
+            nested: 0,
         }
     }
 }
 
-fn is_unc_host(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '?' | '.')
-}
-
-/// Remove a descriptor (`2>`, `{fd}>`, PowerShell `*>`) written against a redirection.
-fn take_descriptor(word: &mut String, powershell: bool) -> Option<String> {
-    if word.bytes().all(|b| b.is_ascii_digit()) {
-        return Some(std::mem::take(word));
-    }
-    let named = word
-        .strip_prefix('{')
-        .and_then(|w| w.strip_suffix('}'))
-        .is_some_and(|w| w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-    if named || (powershell && word == "*") {
-        word.clear();
-        // Neither form ever names standard input.
-        return Some("9".to_owned());
-    }
-    None
-}
-
-fn is_windows_backslash(word: &str, next: Option<char>, after_next: Option<char>) -> bool {
-    let b = word.as_bytes();
-    if (b.len() >= 2 && b[b.len() - 1] == b':' && b[b.len() - 2].is_ascii_alphabetic())
-        || word.contains(":\\")
-        || word.starts_with("\\\\")
-        // The second backslash of a UNC prefix.
-        || (word == "\\" && next.is_some_and(is_unc_host))
-        || word.starts_with(".\\")
-        || word.starts_with("..\\")
-        || ((word == "." || word == "..") && next != Some('/'))
-        || (word.is_empty()
-            && next == Some('\\')
-            && after_next.is_some_and(is_unc_host))
-    {
-        return true;
-    }
-    let head = word.split('\\').next().unwrap_or("");
-    matches!(
-        head.to_ascii_uppercase().as_str(),
-        "HKCU"
-            | "HKLM"
-            | "HKCR"
-            | "HKU"
-            | "HKCC"
-            | "HKEY_CURRENT_USER"
-            | "HKEY_LOCAL_MACHINE"
-            | "HKEY_CLASSES_ROOT"
-            | "HKEY_USERS"
-            | "HKEY_CURRENT_CONFIG"
-    )
+fn push_raw(word: &mut String, raw: &str) {
+    word.extend(raw.chars().filter(|&ch| ch != redirects::MARK));
 }
 
 // Keep the original word and separator semantics for branch and Coach callers.
@@ -162,6 +118,8 @@ fn lex(
     let mut line_start = true;
     let mut escaped = false;
     let mut substitutions = 0usize;
+    // The current PowerShell word is one string so far.
+    let mut sole = false;
     while let Some((index, c)) = chars.next() {
         budget.steps = budget.steps.checked_sub(1).ok_or(Exhausted)?;
         if c == redirects::MARK {
@@ -193,15 +151,26 @@ fn lex(
             }
             continue;
         }
+        if sole && quote.is_none() && matches!(c, '#' | '<' | '-') {
+            // A PowerShell argument that starts with a string ends with it.
+            budget.tokens = budget.tokens.checked_sub(1).ok_or(Exhausted)?;
+            words.push(std::mem::take(&mut word));
+            started = false;
+        }
+        sole &= started && quote.is_some();
         if quote.is_none()
             && !started
             && c == '#'
-            && super::ansi_c::is_shell_comment_start(text, index)
+            && (powershell || super::ansi_c::is_shell_comment_start(text, index))
         {
             comment = true;
             continue;
         }
         if powershell && quote.is_none() && c == '<' && next == Some('#') {
+            if started {
+                word.push(c);
+                continue;
+            }
             chars.next();
             let mut last = ' ';
             let closed = loop {
@@ -219,11 +188,6 @@ fn lex(
                     return Err(Finding::Syntax);
                 }
                 review.get_or_insert(Finding::Syntax);
-            }
-            if started {
-                budget.tokens = budget.tokens.checked_sub(1).ok_or(Exhausted)?;
-                words.push(std::mem::take(&mut word));
-                started = false;
             }
             continue;
         }
@@ -263,6 +227,47 @@ fn lex(
             {
                 started = true;
                 escaped = true;
+                continue;
+            } else if next == Some('\\') {
+                // A pair is one separator, so the second one never escapes what follows.
+                word.push_str(r"\\");
+                chars.next();
+                started = true;
+                continue;
+            }
+        }
+        if c == '$' && next == Some('$') && !powershell && quote != Some('\'') {
+            // The process ID. The second `$` never starts an expansion.
+            word.push_str("$$");
+            chars.next();
+            started = true;
+            continue;
+        }
+        if c == '$' && next == Some('{') && quote != Some('\'') {
+            let quoted = quote.is_some();
+            let param = lex_words::param(text, index + 1, quoted, powershell, &mut budget.steps)
+                .map_err(|_| Exhausted)?;
+            // Without inner quotes, a quoted expansion reads the same one character at a time.
+            if let Some(param) =
+                param.filter(|p| !quoted || (!powershell && text[index..p.end].contains('"')))
+            {
+                let raw = &text[index..=param.end];
+                if scan && !powershell && raw.contains('\x60') {
+                    review.get_or_insert(Finding::Windows);
+                } else if scan && !powershell && raw.contains("$'") {
+                    review.get_or_insert(Finding::Escape);
+                }
+                push_raw(&mut word, raw);
+                started = true;
+                while chars.next_if(|&(at, _)| at <= param.end).is_some() {}
+                budget.nested += 1;
+                if budget.nested > NESTING {
+                    return Err(Exhausted);
+                }
+                for body in param.bodies {
+                    cmds.extend(lex(&text[body], budget, review, scan, powershell)?);
+                }
+                budget.nested -= 1;
                 continue;
             }
         }
@@ -307,66 +312,25 @@ fn lex(
             }
         }
         if quote.is_none() && c == '{' && (started || next.is_some_and(|v| !v.is_whitespace())) {
-            let mut bdepth = 1usize;
-            let mut bquote: Option<char> = None;
-            let mut bescaped = false;
-            let mut close = None;
-            let mut count = 0usize;
-            for (rel, ch) in text[index + 1..].char_indices() {
-                budget.steps = budget.steps.checked_sub(1).ok_or(Exhausted)?;
-                count += 1;
-                if bescaped {
-                    bescaped = false;
-                    continue;
-                }
-                if let Some(bq) = bquote {
-                    if bq == '"' && ch == '\\' && !powershell {
-                        bescaped = true;
-                    } else if ch == bq {
-                        bquote = None;
-                    }
-                    continue;
-                }
-                match ch {
-                    '\\' if !powershell => bescaped = true,
-                    '\'' | '"' => bquote = Some(ch),
-                    '{' => {
-                        bdepth += 1;
-                        if bdepth > NESTING {
-                            return Err(Exhausted);
-                        }
-                    }
-                    '}' => {
-                        bdepth -= 1;
-                        if bdepth == 0 {
-                            close = Some(index + 1 + rel);
-                            break;
-                        }
-                    }
-                    ' ' | '\n' | '\r' | '\t' | ';' | '|' | '&' => break,
-                    _ => {}
-                }
-            }
-            if let Some(end) = close {
-                word.extend(
-                    text[index..=end]
-                        .chars()
-                        .filter(|&ch| ch != redirects::MARK),
-                );
+            if let Some(end) = lex_words::brace_word(text, index, powershell, &mut budget.steps)? {
+                push_raw(&mut word, &text[index..=end]);
                 started = true;
-                for _ in 0..count {
-                    chars.next();
-                }
+                while chars.next_if(|&(at, _)| at <= end).is_some() {}
                 continue;
             }
         }
         if let Some(q) = quote {
-            if c == q {
+            if c == q && powershell && next.and_then(ps_text::quote_kind) == Some(q) {
+                // A doubled quote is a literal quote character.
+                chars.next();
+                word.push(c);
+            } else if c == q {
                 quote = None;
             } else {
                 word.push(c);
             }
         } else if matches!(c, '"' | '\'') {
+            sole = powershell && !started;
             started = true;
             quote = Some(c);
         } else if c == '<' && next == Some('(') {
@@ -499,7 +463,7 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
     let mut policy = super::command_policy::Policy::default();
     let mut det_policy = super::command_policy::Policy::default();
     let mut pending = Vec::new();
-    if let Ok(variants) = super::deobfuscate::deobfuscated_variants(&lex_root) {
+    if let Ok(variants) = super::deobfuscate::deobfuscated_variants(&lex_root, powershell) {
         pending.extend(
             variants
                 .into_iter()
@@ -507,6 +471,8 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
         );
     }
     pending.push((lex_root, 0, local, powershell, false));
+    // Text over a limit is reported only when nothing else decides the command.
+    let mut budget_hit = false;
     while let Some((raw_body, depth, mut local, powershell, detection_only)) = pending.pop() {
         // Rewritten text can lose escape characters. Only the original source
         // determines syntax review, but any variant can trigger a control deny.
@@ -528,6 +494,26 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
         } else {
             body
         };
+        match lex_words::expose_param_hashes(&body, powershell) {
+            Ok(Some(exposed)) => pending.push((exposed, depth, local, powershell, detection_only)),
+            Ok(None) => {}
+            Err(_) => budget_hit = true,
+        }
+        if let Some(stripped) = powershell
+            .then(|| ps_text::strip_glued_comments(&body))
+            .flatten()
+        {
+            pending.push((stripped, depth, local, powershell, true));
+        }
+        // Detection-only text has lost the quotes that tell a value from a command.
+        if powershell && !detection_only {
+            if let Some(flat) = ps_parens::flatten(&body) {
+                pending.push((flat, depth, local, powershell, true));
+            }
+        }
+        let piped = body.replace("||", "").contains('|');
+        policy.piped |= piped;
+        det_policy.piped |= piped;
         let Ok(dotnet) = ps_text::dotnet_calls(&body) else {
             return Some(budget_or_hardline(text));
         };
@@ -547,6 +533,14 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                     return Some(reason);
                 }
                 review = Some(reason);
+            }
+            if powershell {
+                // `sh` may read it instead of PowerShell.
+                pending.extend(
+                    literal
+                        .iter()
+                        .map(|v| (v.clone(), depth + 1, local, false, true)),
+                );
             }
             pending.extend(
                 literal
@@ -589,14 +583,11 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
         };
         let creates_script = body.to_ascii_lowercase().contains("[scriptblock]::create");
         let whatif_ok = body.to_ascii_lowercase().contains("whatif")
-            && super::windows_hardline::whatif_preview_is_real(&body, powershell);
-        for mut raw_words in commands {
-            if raw_words.iter().any(|w| w.contains('{')) {
-                raw_words = match super::command_context::expand(&raw_words) {
-                    Ok(v) => v,
-                    Err(_) => return Some(budget_or_hardline(text)),
-                };
-            }
+            && super::whatif::whatif_preview_is_real(&body, powershell);
+        for raw_words in commands
+            .into_iter()
+            .flat_map(|words| super::command_context::readings(words, &mut budget_hit))
+        {
             let lower_words: Vec<String> =
                 raw_words.iter().map(|w| w.to_ascii_lowercase()).collect();
             for target in redirects::outputs(&lower_words) {
@@ -631,7 +622,7 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                 }
                 if !detection_only {
                     if let Some(reason) =
-                        policy.inspect(program, exe, all_args, powershell, whatif_ok)
+                        policy.inspect(program, exe, all_args, raw_args, powershell, whatif_ok)
                     {
                         if reason.is_deny() {
                             return Some(reason);
@@ -654,12 +645,15 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                         review.get_or_insert(Finding::Syntax);
                     }
                 } else if let Some(reason) =
-                    det_policy.inspect(program, exe, all_args, powershell, whatif_ok)
+                    det_policy.inspect(program, exe, all_args, raw_args, powershell, whatif_ok)
                 {
                     if reason.is_deny() {
                         return Some(reason);
                     }
-                    if matches!(reason, Finding::SensitiveRead | Finding::Startup) {
+                    if matches!(
+                        reason,
+                        Finding::SensitiveRead | Finding::Startup | Finding::Windows
+                    ) {
                         original_review.get_or_insert(reason);
                     }
                 }
@@ -676,8 +670,8 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                     }
                 }
                 match exe {
-                    "cd" | "pushd" | "set-location" => {
-                        if let Some(dir) = args.last() {
+                    e if directories::is_change(e) => {
+                        if let Some(dir) = directories::target(args) {
                             let path = dir.replace('\\', "/");
                             let dest = location(path.trim_end_matches('/'));
                             if !matches!(dest, Location::Ordinary)
@@ -709,6 +703,10 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                     {
                         review = Some(Finding::Windows);
                         if let Ok(inner) = shell_command(exe, raw_args) {
+                            if let Some(paths) = super::windows_hardline::cmd_literal_paths(&inner)
+                            {
+                                pending.push((paths, depth + 1, local, false, true));
+                            }
                             if !inner.is_empty() && inner != body {
                                 pending.push((inner, depth + 1, local, false, detection_only));
                             }
@@ -781,6 +779,9 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
         Ok(None) => {}
         Err(Failure::ParserBudgetExceeded) => return Some(budget_or_hardline(text)),
         Err(_) => {}
+    }
+    if budget_hit {
+        return Some(budget_or_hardline(text));
     }
     original_review
 }
