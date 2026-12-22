@@ -72,6 +72,9 @@ pub(super) fn valid_provider_name(provider: &str) -> bool {
 }
 
 pub(super) fn model_effort(model: Option<&str>, effort: &str) -> bool {
+    if model.is_some_and(fw_core::direct_cli_runner::is_helium) {
+        return matches!(effort, "low" | "medium" | "high" | "xhigh");
+    }
     let normalized = model.map(|m| m.trim().to_ascii_lowercase());
     valid_effort(effort)
         || matches!(

@@ -89,7 +89,7 @@ export function isClaudeText(text: unknown): boolean {
     norm += up ? ch.toLowerCase() : ch;
     prev = ch;
   }
-  return Boolean(norm) && norm.split(/[^a-z]+/).some((w) => CLAUDE_WORDS.has(w));
+  return (str.toLowerCase() + " " + norm).split(/[^a-z]+/).some((w) => CLAUDE_WORDS.has(w));
 }
 
 export function isClaudeRecipient(entry: RecipientEntry | null | undefined): boolean {

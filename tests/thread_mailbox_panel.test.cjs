@@ -698,13 +698,15 @@ test("discards stale in-flight loadDirectory after active-thread switch and matc
   }
 });
 test("prepends t3: to raw T3 IDs starting with t3: and matches Rust oPus normalization", async () => {
+  for (const model of ["ClAuDe-OpUs-5-5", "OpUs"]) {
   const panel = await openMailbox((path, method, body) => dirStub(path, {
-    threads: [{id: "oPus", provider: "codex", model: "gpt-6.3-astra"}],
+    threads: [{id: "mixed", provider: "codex", model}],
     t3: [{id: "t3:alpha", title: "Alpha", provider: "codex", model: "gpt-6.3-astra"}],
-  }) || (path.startsWith("/v1/messages?") ? mlMsgPage("m-opus-fp", "orbis:oPus", "Approved oPus ML body") : null)
-    || (path === "/v1/messages" && method === "POST" ? {message: {id: "m-sent"}, to: body.to} : null), {activeThreadId: "orbis:oPus"});
-  await panel.refresh(); assert.equal(panel.findAll(n => n.textContent && n.textContent.includes("Approved oPus ML body")).length, 1);
+  }) || (path.startsWith("/v1/messages?") ? mlMsgPage("m-opus-fp", "orbis:mixed", "Approved oPus ML body") : null)
+    || (path === "/v1/messages" && method === "POST" ? {message: {id: "m-sent"}, to: body.to} : null), {activeThreadId: "orbis:mixed"});
+  await panel.refresh(); assert.equal(panel.findAll(n => n.textContent && n.textContent.includes("Approved oPus ML body")).length, 0);
   assert.ok(panel.findAll(n => n.tag === "option" && n.value === "t3:t3:alpha")[0], "Raw T3 ID t3:alpha -> t3:t3:alpha");
+  }
 });
 const cleanMsg = (s, st = "delivered") => ({
   id: "m-" + s, seq: s, ts: "2026-12-20T00:00:00Z", from: "orbis:claude-main", to: "orbis:codex-main",

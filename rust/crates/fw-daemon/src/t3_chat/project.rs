@@ -2,6 +2,7 @@ use super::*;
 use crate::dispatch_eval::ml_isolation::handoff_has_ml;
 
 pub(crate) struct Export {
+    pub(super) source_ml: bool,
     pub(super) bytes: Vec<u8>,
     pub(super) clean_summary: Option<String>,
 }
@@ -21,7 +22,7 @@ pub(super) fn start(
         Err(_) => return Err(error(503, "t3_state_unavailable")),
     }
     match (message, source) {
-        (Some(m), None) if !m.trim().is_empty() => Ok(Export { bytes: m.into_bytes(), clean_summary: None }),
+        (Some(m), None) if !m.trim().is_empty() => Ok(Export { bytes: m.into_bytes(), source_ml: false, clean_summary: None }),
         (None, Some(source)) => export(&source),
         _ => Err(error(400, "invalid_request")),
     }
@@ -34,12 +35,15 @@ pub(crate) fn project_export(
 ) -> Result<Export, Response> {
     let denied = || error(409, "claude_ml_context_excluded");
     let (history, active) = thread.verified_history().map_err(|_| denied())?;
-    if ml_isolation {
-        for (index, message) in thread.messages.iter().enumerate() {
-            if handoff_has_ml(&message.content, thread.audited_snapshot(index)) {
-                return Err(denied());
-            }
-        }
+    use crate::dispatch_eval::ml_isolation::marker;
+    let source_ml = marker(&thread.title)
+        || thread.project_id.as_deref().is_some_and(marker)
+        || thread.messages.iter().enumerate().any(|(index, message)| {
+            handoff_has_ml(&message.content, thread.audited_snapshot(index))
+                || message.metadata.as_ref().is_some_and(|v| marker(&v.to_string()))
+        });
+    if ml_isolation && source_ml {
+        return Err(denied());
     }
     let bytes = build()?;
     // Only the active snapshot can occupy the portable summary. Check its
@@ -56,5 +60,5 @@ pub(crate) fn project_export(
             clean_summary = Some(format!(r#""summary":{}"#, packet["summary"]));
         }
     }
-    Ok(Export { bytes, clean_summary })
+    Ok(Export { source_ml, bytes, clean_summary })
 }

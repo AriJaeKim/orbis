@@ -368,7 +368,8 @@ fn ml_isolation_explicit_ad_hoc_agy_claude_model_honors_toggle_and_retrieval() {
         .with_dynamic_rag(Arc::new(stage));
     cfg.task_routing_toggles = Some(toggles.clone());
 
-    let submit_effort = |via_prompt: bool, model: &str, prompt: &str, path: &str, effort: Option<&str>| {
+    let clean_cfg = WebHostConfig::new().with_prompt_executor(exec.clone());
+    let submit_effort = |via_prompt: Option<bool>, model: &str, prompt: &str, path: &str, effort: Option<&str>| {
         let mut payload = json!({
             "provider": "agy",
             "model": model,
@@ -376,14 +377,16 @@ fn ml_isolation_explicit_ad_hoc_agy_claude_model_honors_toggle_and_retrieval() {
             "touched_paths": [path],
             "mode": "engineer"
         });
+        // Exercise effort validation independently of injected ML retrieval context.
+        let cfg = if effort.is_some() { &clean_cfg } else { &cfg };
         if let Some(e) = effort { payload["effort"] = json!(e); }
-        if via_prompt {
-            payload["ad_hoc"] = json!(true);
+        if let Some(ad_hoc) = via_prompt {
+            payload["ad_hoc"] = json!(ad_hoc);
             respond_api_prompt_with_all_stores(
                 None,
                 &serde_json::to_vec(&payload).unwrap(),
                 &snap,
-                Some(&cfg),
+                Some(cfg),
                 None,
                 None,
                 Some(&store),
@@ -393,7 +396,7 @@ fn ml_isolation_explicit_ad_hoc_agy_claude_model_honors_toggle_and_retrieval() {
         } else {
             let req = http_post("/v1/adhoc", &serde_json::to_vec(&payload).unwrap(), "");
             let head = crate::http::parse_head(&req).unwrap();
-            respond_adhoc_collection(&head, &snap, Some(&store), Some(&cfg), None, None, fixed_now())
+            respond_adhoc_collection(&head, &snap, Some(&store), Some(cfg), None, None, fixed_now())
         }
     };
     let wait_for_result = |resp: Response| {
@@ -408,7 +411,7 @@ fn ml_isolation_explicit_ad_hoc_agy_claude_model_honors_toggle_and_retrieval() {
         store.get(id).unwrap()
     };
 
-    let submit = |via, model: &str, prompt: &str, path: &str| submit_effort(via, model, prompt, path, None);
+    let submit = |via: bool, model: &str, prompt: &str, path: &str| submit_effort(via.then_some(true), model, prompt, path, None);
     // 1. Default (true): agy + claude-opus-5-5 fails closed at admission and after RAG retrieval.
     for via_prompt in [false, true] {
         for (prompt, path) in [
@@ -431,9 +434,10 @@ fn ml_isolation_explicit_ad_hoc_agy_claude_model_honors_toggle_and_retrieval() {
     }
     assert!(exec.recorded.lock().unwrap().is_empty());
 
-    for via in [false, true] {
-        let send = |e| submit_effort(via, "gemini-helium", "Review embeddings", "src/view.rs", Some(e));
-        for e in ["ultra", "ultrathink"] {
+    for via in [None, Some(true), Some(false)] {
+      for model in ["gemini-helium", "google/gemini-helium", "gemini-helium:high"] {
+        let send = |e| submit_effort(via, model, "Review layout", "src/view.rs", Some(e));
+        for e in ["max", "ultra", "ultrathink"] {
             let count = store.list(None, None).unwrap().0.len();
             let r = send(e);
             assert_eq!(store.list(None, None).unwrap().0.len(), count);
@@ -441,9 +445,15 @@ fn ml_isolation_explicit_ad_hoc_agy_claude_model_honors_toggle_and_retrieval() {
             assert!(exec.recorded.lock().unwrap().is_empty());
         }
         for e in ["low", "medium", "high", "xhigh"] {
-            assert_eq!(wait_for_result(send(e)).status, AdHocStatus::Completed);
+            let response = send(e);
+            if via == Some(false) {
+                assert_eq!(response.status, 200, "{}", parse_json_body(&response));
+            } else {
+                assert_eq!(wait_for_result(response).status, AdHocStatus::Completed);
+            }
             assert_eq!(exec.recorded.lock().unwrap().pop().unwrap().effort.as_deref(), Some(e));
         }
+    }
     }
     // Sanity check: agy + gemini-helium is allowed with ML context while isolation is active.
     let helium = wait_for_result(submit(false, "gemini-helium", "Review Qwen embeddings", "src/view.rs"));

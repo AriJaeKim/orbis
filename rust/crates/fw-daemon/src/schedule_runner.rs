@@ -161,6 +161,7 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
         if !is_auto
             && ml_isolation
             && crate::runner::targets::ml_work(&req.prompt, &[])
+            && !req.model.as_deref().is_some_and(crate::dispatch_eval::ml_isolation::is_claude_identifier)
             && let Some(ml_m) = crate::runner::targets::ml_model(&req.provider)
             && !crate::runner::targets::ml_target(
                 &req.provider,

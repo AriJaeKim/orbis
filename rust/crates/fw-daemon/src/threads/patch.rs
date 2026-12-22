@@ -201,6 +201,18 @@ impl ThreadStore {
     }
 }
 
+impl ThreadStore {
+    /// Reject removal (delete/archive) of the permanent Main Console thread.
+    pub fn ensure_removable(id: &str) -> Result<(), StoreError> {
+        if is_main_console_id(id) {
+            return Err(StoreError::InvalidInput(
+                "the Main Console thread is permanent and cannot be deleted or archived".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,18 +240,6 @@ mod tests {
             .validate_catalog_model("agy", model, |_| false)
             .is_err()
     );
-}
-
-impl ThreadStore {
-    /// Reject removal (delete/archive) of the permanent Main Console thread.
-    pub fn ensure_removable(id: &str) -> Result<(), StoreError> {
-        if is_main_console_id(id) {
-            return Err(StoreError::InvalidInput(
-                "the Main Console thread is permanent and cannot be deleted or archived".into(),
-            ));
-        }
-        Ok(())
-    }
 }
 
 #[test]

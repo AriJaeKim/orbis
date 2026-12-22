@@ -1,3 +1,31 @@
+    #[test]
+    fn generated_occurrence_does_not_promote_benign_compute_to_high_risk() {
+        use crate::schedules::{DueScheduleRun, ExecutionMode, ScheduleCategory, ScheduleDispatcher};
+        let (_dir, svc, _) = session_harness();
+        let svc = Arc::new(svc);
+        let exec = Arc::new(RouteReply);
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let web = WebHostConfig::default().with_prompt_executor(exec.clone());
+        let dispatcher = schedule_fixture(exec);
+        server.attach_schedule_routes(&dispatcher.routes, svc.clone(), Some(web));
+        for (n, prompt) in ["Review layout", "Review 2fa settings"].into_iter().enumerate() {
+            let id = format!("sched-2fa123456789abc{n}");
+            let run = DueScheduleRun {
+                routing: Default::default(), core_id: None, category: ScheduleCategory::Custom,
+                schedule_id: id.clone(), name: "Observe".into(), prompt: prompt.into(),
+                legacy_target: false, execution_mode: ExecutionMode::Console,
+                use_schedule_provider: false, target_thread_id: None, provider: Some("auto".into()),
+                model: None, compute: Some(Default::default()), reasoning_effort: None,
+                scheduled_for_ms: 1, run_number: 1, occurrence_id: format!("occ:{id}:1:1"),
+            };
+            dispatcher.dispatch(&run).unwrap();
+            let thread = svc.get_thread(&crate::threads::scheduled_work_thread_id(&id)).unwrap();
+            assert_eq!(thread.messages[0].content.matches(&run.occurrence_id).count(), 1);
+            let route = &thread.messages[1].content;
+            assert_eq!(route.contains("gpt-6.3-astra"), n == 1, "{prompt}: {route}");
+        }
+    }
+
     struct RouteReply;
     impl crate::web_host_routes::PromptExecutor for RouteReply {
         fn execute(

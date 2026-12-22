@@ -75,8 +75,14 @@ mod schedule_admission_tests {
         run.prompt = "Review Qwen embeddings".into();
         let (status, mut providers) = cloud_snapshot_for_test()().unwrap();
         providers["antigravity_claude"] = json!({"available":true});
-        for phase in ["default", "off", "corrupt"] {
+        for phase in ["default", "enabled", "corrupt", "off"] {
+            if phase == "enabled" {
+                store.apply_patch(&serde_json::from_value(json!({
+                    "safety_guardrails":{"claude_ml_context_isolation":true}
+                })).unwrap(), 0).unwrap();
+            }
             if phase == "off" {
+                fs::remove_file(dir.path().join(crate::toggles::TOGGLES_FILE_NAME)).unwrap();
                 store.apply_patch(&serde_json::from_value(json!({
                     "safety_guardrails":{"claude_ml_context_isolation":false}
                 })).unwrap(), 1).unwrap();
@@ -86,6 +92,22 @@ mod schedule_admission_tests {
             let mut policy = AutoRoutePolicy::default();
             policy.set_task_context(&run.prompt, &[]);
             policy.sync_ml_isolation(store.load().ok().as_ref());
+            for (provider, model) in [("agy", "claude-opus-5-5"), ("codex", "ClAuDe-SoNnEt-5-5")] {
+                let mut pinned = run.clone();
+                pinned.execution_mode = ExecutionMode::Direct;
+                pinned.provider = Some(provider.into());
+                pinned.model = Some(model.into());
+                let result = dispatcher.dispatch(&pinned);
+                let mut calls = exec.recorded.lock().unwrap();
+                if phase == "off" {
+                    result.unwrap();
+                    let call = calls.pop().unwrap();
+                    assert_eq!((call.provider.as_str(), call.model.as_deref()), (provider, Some(model)));
+                } else {
+                    assert_eq!(result.unwrap_err(), "claude_ml_context_excluded");
+                }
+                assert!(calls.is_empty());
+            }
             for name in ["qwen4", "colab", "bonsai"] {
                 run.provider = Some(name.into());
                 let result = dispatcher.dispatch(&run);

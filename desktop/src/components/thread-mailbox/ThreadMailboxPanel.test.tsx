@@ -115,7 +115,7 @@ describe("mailboxIsolation parity", () => {
     for (const bad of ["ClaudeCode", "OPUs", "OPUSIsReady", "anthropic-1", "myFableRun"]) {
       expect(isClaudeText(bad), bad).toBe(true);
     }
-    expect(isClaudeText("oPus")).toBe(false);
+    for (const name of ["oPus", "OpUs", "ClAuDe-OpUs-5-5"]) expect(isClaudeText(name)).toBe(true);
     expect(isClaudeText("codex-astra")).toBe(false);
     expect(verifiedBinding("codex", "gpt-6.3-astra")).toBe(true);
     expect(verifiedBinding("codex_2", "gpt-6.3-astra")).toBe(true);

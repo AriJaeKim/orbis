@@ -377,12 +377,8 @@ impl PromptSteerQueue {
         inbox: &WakeInbox,
         prompt: &mut String,
     ) -> (SteerReservation, std::collections::HashSet<u64>) {
-<<<<<<< HEAD
-        let (reservation, wakes, _) = self.try_apply_to_prompt(thread, inbox, prompt, "", None).unwrap();
+        let (reservation, wakes, _) = self.try_apply_to_prompt(thread, inbox, prompt, "", None, true).unwrap();
         (reservation, wakes)
-=======
-        self.try_apply_to_prompt(thread, inbox, prompt, "", None, true).unwrap()
->>>>>>> 886277d (fix(fw-daemon,ui): remediate PR #598 r2 review findings and test_store_registry)
     }
 
     /// The active-thread guard serializes turns for the same thread locally.
@@ -393,12 +389,8 @@ impl PromptSteerQueue {
         prompt: &mut String,
         provider: &str,
         model: Option<&str>,
-<<<<<<< HEAD
-    ) -> QueueResult<(SteerReservation, std::collections::HashSet<u64>, bool)> {
-=======
         ml_isolation: bool,
-    ) -> QueueResult<(SteerReservation, std::collections::HashSet<u64>)> {
->>>>>>> 886277d (fix(fw-daemon,ui): remediate PR #598 r2 review findings and test_store_registry)
+    ) -> QueueResult<(SteerReservation, std::collections::HashSet<u64>, bool)> {
         let reservation = SteerReservation {
             queue: Arc::clone(self),
             target: thread_id.to_owned(),

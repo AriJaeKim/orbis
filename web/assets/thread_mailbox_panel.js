@@ -30,7 +30,7 @@
       norm += up ? ch.toLowerCase() : ch;
       prev = ch;
     }
-    return Boolean(norm) && norm.split(/[^a-z]+/).some(w => CLAUDE_WORDS.has(w));
+    return (str.toLowerCase() + " " + norm).split(/[^a-z]+/).some(w => CLAUDE_WORDS.has(w));
   }
   function isClaudeRecipient(entry) {
     if (!entry) return false;

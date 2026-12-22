@@ -274,18 +274,8 @@ fn valid_meta_token(val: &str) -> bool {
 }
 
 fn valid_effort(effort: &str) -> bool {
-    matches!(
-        effort,
-        "auto"
-            | "low"
-            | "medium"
-            | "high"
-            | "xhigh"
-            | "max"
-            | "ultrathink"
-            | "ultra"
-            | "persistent"
-    )
+    matches!(effort, "auto" | "low" | "medium" | "high" | "xhigh"
+        | "max" | "ultrathink" | "ultra" | "persistent")
 }
 
 fn bound_redacted(text: &str, max_chars: usize) -> String {
@@ -897,7 +887,7 @@ impl AdHocStore {
             )
         };
 
-        if resolved_model.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("gemini-helium"))
+        if resolved_model.as_deref().is_some_and(fw_core::direct_cli_runner::is_helium)
             && effort.as_deref().is_some_and(|e| !matches!(e, "low" | "medium" | "high" | "xhigh"))
         {
             return Err(AdHocError::InvalidInput("invalid_effort"));

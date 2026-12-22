@@ -236,7 +236,7 @@ INSERT INTO orchestration_v2_projection_subagents VALUES('agent','mcp:launch:1',
                Some(&profiles),
                |source| {
                    assert_eq!(source, "local");
-                   Ok(project::Export { bytes: b"packet".to_vec(), clean_summary: None })
+                   Ok(project::Export { bytes: b"packet".to_vec(), source_ml: false, clean_summary: None })
                },
            );
            assert_eq!(response.status, 200);

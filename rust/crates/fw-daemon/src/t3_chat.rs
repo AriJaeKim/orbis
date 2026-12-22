@@ -359,7 +359,7 @@ pub(crate) fn respond(
     let ml_isolation = || state.map(crate::toggles::ml_isolation_enabled).unwrap_or_else(|| {
         profiles.is_none_or(|s| s.lock().ok().is_none_or(|g| crate::toggles::ml_isolation_enabled(g.state_dir())))
     });
-    let (verb, target, input, clean_summary) = match (id, push.project_id, push.message, push.thread_id) {
+    let (verb, target, input, clean_summary, source_ml) = match (id, push.project_id, push.message, push.thread_id) {
         (Some(id), None, Some(mut m), None)
             if !m.trim().is_empty() || !push.upload_ids.is_empty() =>
         {
@@ -372,7 +372,7 @@ pub(crate) fn respond(
                     return error(413, "payload_too_large");
                 }
             }
-            ("send", id.to_owned(), m.into_bytes(), None)
+            ("send", id.to_owned(), m.into_bytes(), None, false)
         }
         (None, Some(project), message, source) if valid(&project) => {
             // The project-start contract has no attachments or pinned recipient.
@@ -382,12 +382,12 @@ pub(crate) fn respond(
                 Ok(packet) => packet,
                 Err(response) => return response,
             };
-            ("start", project, packet.bytes, packet.clean_summary)
+            ("start", project, packet.bytes, packet.clean_summary, packet.source_ml)
         }
         _ => return error(400, "invalid_request"),
     };
     drop(db);
-    let marked = std::str::from_utf8(&input).map_or(true, |text| {
+    let marked = source_ml || std::str::from_utf8(&input).map_or(true, |text| {
         crate::dispatch_eval::ml_isolation::packet_has_ml(text, clean_summary.as_deref())
     });
     let profile_excluded = || address.as_deref().is_some_and(|key| {
@@ -537,7 +537,7 @@ fn deliver_with<C>(
     if verb == "send" {
         return mcp::cli_receipt(&stdout, target, options.waiting).ok_or(DeliveryError::Unconfirmed);
     }
-    let data: Value = serde_json::from_slice(&stdout).map_err(|_| DeliveryError::Unconfirmed)?;
+    let data: Value = fw_core::json::parse_strict(&stdout, fw_core::json::Limits { max_bytes: MAX_BODY, max_depth: 16 }).map_err(|_| DeliveryError::Unconfirmed)?;
     let created = started_thread(&data, target)?;
     Ok(json!({"accepted":true, "source":"t3", "delivery":"accepted", "threadId":created}))
 }

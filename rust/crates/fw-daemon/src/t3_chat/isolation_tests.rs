@@ -58,7 +58,7 @@ fn with_bridge(
             Some(&profiles),
             |source| {
                 if export != "stored" {
-                    return Ok(project::Export { bytes: export.as_bytes().to_vec(), clean_summary: None });
+                    return Ok(project::Export { bytes: export.as_bytes().to_vec(), source_ml: false, clean_summary: None });
                 }
                 let store = profiles.lock().unwrap();
                 let thread = store.get_thread(source).unwrap();
@@ -329,6 +329,7 @@ fn receipt_only_lookup_never_restricts_the_thread() {
 
 #[test]
 fn project_start_persists_ml_isolation_after_restart() {
+    for cleared in [true, false] {
     with_bridge(|dir, _, db, check, profiles| {
         let toggles = crate::toggles::ToggleStore::new(dir);
         for enabled in [false, true] {
@@ -336,7 +337,23 @@ fn project_start_persists_ml_isolation_after_restart() {
                 "safety_guardrails":{"claude_ml_context_isolation":enabled}
             })).unwrap(), if enabled { 2 } else { 1 }).unwrap();
             if !enabled {
-                check(Target::Threads, json!({"project_id":"p","message":"Review Qwen embeddings"}), "", true);
+                if cleared {
+                    let store = profiles.lock().unwrap();
+                    let now = chrono::Utc::now();
+                    store.create_thread(crate::threads::NewThread {
+                        id: Some("source".into()), title: "Notes".into(), provider: "codex".into(),
+                        model: "gpt-6.3-astra".into(), project_id: None,
+                    }, now).unwrap();
+                    let (_, thread) = store.append_message("source", crate::threads::NewMessage {
+                        id: None, role: "assistant".into(), content: "Review Qwen embeddings".into(),
+                        finish_reason: None, partial: false,
+                    }, now).unwrap();
+                    store.commit_auto_clear(thread.plan_clear("ready", now).unwrap()).unwrap();
+                    drop(store);
+                    check(Target::Threads, json!({"project_id":"p","thread_id":"source"}), "stored", true);
+                } else {
+                    check(Target::Threads, json!({"project_id":"p","message":"Review Qwen embeddings"}), "", true);
+                }
                 db.execute_batch(r#"INSERT INTO orchestration_v2_projection_threads VALUES('created','New','p',0,
                     '{"modelSelection":{"instanceId":"claudeAgent","model":"claude-opus-5-5"}}',NULL,NULL);"#).unwrap();
                 *profiles.lock().unwrap() = ThreadStore::open(dir).unwrap();
@@ -346,6 +363,7 @@ fn project_start_persists_ml_isolation_after_restart() {
         assert_eq!(profiles.lock().unwrap().thread_profile(&key).unwrap().bindings.ml_claude_excluded, Some(true));
         check(Target::Thread("created"), json!({"message":"continue"}), "", false);
     });
+    }
 }
 
 #[test]

@@ -101,9 +101,6 @@ pub(super) fn prepare_prompt(
     }
 
     let (reservation, applied_wakes) = if let Some((tid, cfg)) = thread_id.zip(config) {
-<<<<<<< HEAD
-        let (batch, wakes, applied_account_watch) = cfg.prompt_steer_queue
-=======
         let ml_isolation = if cfg.task_routing_toggles.is_some() {
             settings.is_none_or(|s| s.safety_guardrails.claude_ml_context_isolation)
         } else if let Some(state) = settings {
@@ -116,8 +113,7 @@ pub(super) fn prepare_prompt(
         } else {
             true
         };
-        let (batch, wakes) = cfg.prompt_steer_queue
->>>>>>> 886277d (fix(fw-daemon,ui): remediate PR #598 r2 review findings and test_store_registry)
+        let (batch, wakes, applied_account_watch) = cfg.prompt_steer_queue
             .try_apply_to_prompt(
                 tid, &cfg.prompt_wake_inbox, &mut prompt_text,
                 &target.provider, target.resolved_model.as_deref(), ml_isolation,

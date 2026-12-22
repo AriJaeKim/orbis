@@ -2,6 +2,15 @@ use super::*;
 use crate::threads::{ThreadKey, ThreadStore};
 
 #[test]
+fn duplicate_start_receipt_is_unconfirmed() {
+    let opts = Delivery { port: 123, mode: DeliveryMode::Queue, request_id: None,
+        recheck: None, waiting: false, retry_only: false };
+    assert!(matches!(deliver_with("start", "p", vec![], opts, |_| unreachable!(),
+        || Ok(()), |(), _| Ok(br#"{"threadId":"a","threadId":"b"}"#.to_vec())),
+        Err(DeliveryError::Unconfirmed)));
+}
+
+#[test]
 fn ambiguous_start_receipts_are_unconfirmed() {
     for data in [json!({}), json!({"threadId":"../bad"}), json!({"threadId":"p"}),
         json!({"threadId":"one","projectId":"other"}), json!({"threadId":"one","accepted":false})] {
