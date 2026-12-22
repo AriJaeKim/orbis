@@ -25,6 +25,39 @@ fn carbon_view_after_discovery() {
     assert_eq!(row["option_key"], "thought_level");
 }
 
+#[test]
+fn claude_56_view_after_discovery() {
+    let r = store().registry;
+    r.ingest_discovered_models(
+        "claudeAgent",
+        [
+            ("claude-opus-5-6", Capabilities::default()),
+            ("claude-sonnet-5-6", Capabilities::default()),
+        ],
+        now(),
+    )
+    .unwrap();
+    let rows = r.list().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (row, expected_id, expected_label) in [
+        (rows[0].view(), "claude-opus-5-6", "Claude Opus 5.6"),
+        (rows[1].view(), "claude-sonnet-5-6", "Claude Sonnet 5.6"),
+    ] {
+        assert_eq!(row["model_id"], expected_id);
+        assert_eq!(row["label"], expected_label);
+        assert_eq!(
+            row["supported_effort_levels"],
+            json!(fw_core::direct_cli_runner::CLAUDE_56_EFFORTS)
+        );
+        assert_eq!(
+            row["default_effort"],
+            fw_core::direct_cli_runner::CLAUDE_56_DEFAULT
+        );
+        assert_eq!(row["option_key"], "effort");
+        assert_eq!(row["ultracode"], json!([false, true]));
+    }
+}
+
 fn seed_astra(r: &ModelRegistry) -> usize {
     r.ingest_discovered_models(PROVIDER, [(ID, Capabilities::default())], now())
         .unwrap()

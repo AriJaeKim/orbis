@@ -325,15 +325,15 @@ pub(super) fn map_effort_levels(
     {
         return levels;
     }
-    let trimmed_id = model_id.trim();
-    if trimmed_id.eq_ignore_ascii_case("claude-opus-5-6")
-        || trimmed_id.eq_ignore_ascii_case("claude-sonnet-5-6")
-    {
-        return fw_core::direct_cli_runner::CLAUDE_56_EFFORTS
-            .map(str::to_owned)
-            .to_vec();
-    }
     if supports_thinking {
+        let trimmed_id = model_id.trim();
+        if trimmed_id.eq_ignore_ascii_case("claude-opus-5-6")
+            || trimmed_id.eq_ignore_ascii_case("claude-sonnet-5-6")
+        {
+            return fw_core::direct_cli_runner::CLAUDE_56_EFFORTS
+                .map(str::to_owned)
+                .to_vec();
+        }
         let lower = model_id.to_ascii_lowercase();
         let is_full_scale = [
             "opus",
@@ -374,7 +374,81 @@ pub(super) fn map_effort_levels(
 
 #[cfg(test)]
 mod tests {
-    use super::{canonicalize_effort_levels, normalize_effort_token};
+    use super::{
+        canonicalize_effort_levels, extract_models_from_response, infer_supports_thinking,
+        map_effort_levels, normalize_effort_token,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn claude_56_effort_levels_respect_thinking_capability_flag() {
+        let expected_thinking: Vec<String> = fw_core::direct_cli_runner::CLAUDE_56_EFFORTS
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let expected_non_thinking: Vec<String> = ["low", "medium", "high"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        for model_id in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            // Explicit thinking: false without hinted effort list must not synthesize CLAUDE_56_EFFORTS.
+            let body_false = serde_json::to_vec(&json!({
+                "data": [{ "id": model_id, "capabilities": { "thinking": false } }]
+            }))
+            .unwrap();
+            let (hints_false, _) = extract_models_from_response(&body_false).unwrap();
+            let hint_false = &hints_false[0];
+            assert_eq!(hint_false.supports_thinking, Some(false));
+            assert_eq!(hint_false.effort_levels, None);
+            let supports_false = hint_false
+                .supports_thinking
+                .unwrap_or_else(|| infer_supports_thinking(&hint_false.id));
+            assert!(!supports_false);
+            assert_eq!(
+                map_effort_levels(&hint_false.id, supports_false, hint_false.effort_levels.clone()),
+                expected_non_thinking
+            );
+
+            // Explicit thinking: true without hinted effort list synthesizes CLAUDE_56_EFFORTS.
+            let body_true = serde_json::to_vec(&json!({
+                "data": [{ "id": model_id, "capabilities": { "thinking": true } }]
+            }))
+            .unwrap();
+            let (hints_true, _) = extract_models_from_response(&body_true).unwrap();
+            let hint_true = &hints_true[0];
+            assert_eq!(hint_true.supports_thinking, Some(true));
+            let supports_true = hint_true
+                .supports_thinking
+                .unwrap_or_else(|| infer_supports_thinking(&hint_true.id));
+            assert!(supports_true);
+            assert_eq!(
+                map_effort_levels(&hint_true.id, supports_true, hint_true.effort_levels.clone()),
+                expected_thinking
+            );
+
+            // Omitted thinking infers supports_thinking = true and synthesizes CLAUDE_56_EFFORTS.
+            let body_omitted = serde_json::to_vec(&json!({
+                "data": [{ "id": model_id }]
+            }))
+            .unwrap();
+            let (hints_omitted, _) = extract_models_from_response(&body_omitted).unwrap();
+            let hint_omitted = &hints_omitted[0];
+            assert_eq!(hint_omitted.supports_thinking, None);
+            let supports_omitted = hint_omitted
+                .supports_thinking
+                .unwrap_or_else(|| infer_supports_thinking(&hint_omitted.id));
+            assert!(supports_omitted);
+            assert_eq!(
+                map_effort_levels(
+                    &hint_omitted.id,
+                    supports_omitted,
+                    hint_omitted.effort_levels.clone()
+                ),
+                expected_thinking
+            );
+        }
+    }
 
     #[test]
     fn normalize_effort_token_preserves_extended_tiers() {
