@@ -150,7 +150,7 @@ class HookLoopProofTests(unittest.TestCase):
             (runtime, "PromptExecutorScheduleDispatcher::for_harness", "executing prompt dispatcher"),
             ("schedule_runner", "self.run_schedule(run, &evidence)", "executing prompt dispatcher"),
             ("schedule_runner", "evidence.execute(&self.executor, &req)", "executing prompt dispatcher"),
-            ("schedule_tool_evidence", "executor.execute_with_trace(request, &self.trace)",
+            ("schedule_tool_evidence", "executor.execute_with_trace_and_handoff(request, &self.trace,",
              "executing prompt dispatcher"),
         ):
             with self.subTest(remove=remove):

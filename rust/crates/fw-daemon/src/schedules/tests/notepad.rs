@@ -179,15 +179,33 @@ fn saved_with_note(prefix: &str) -> (PathBuf, PathBuf, String) {
     (path, dir.join("schedule-state.sqlite3"), id)
 }
 
-const UNREADABLE: [&str; 2] = ["garbage", "newer"];
+const UNREADABLE: [&str; 5] = ["garbage", "newer", "read_only", "v1_without_tables", "directory"];
 
-/// Replace the database with garbage, or mark it as written by a newer build.
+fn set_read_only(db: &std::path::Path, read_only: bool) {
+    let mut permissions = fs::metadata(db).unwrap().permissions();
+    permissions.set_readonly(read_only);
+    fs::set_permissions(db, permissions).unwrap();
+}
+
+/// Break the database in one of the [`UNREADABLE`] ways.
 fn make_unreadable(db: &std::path::Path, how: &str) {
-    if how == "garbage" {
-        fs::write(db, b"not a database".repeat(100)).unwrap();
-    } else {
-        let conn = rusqlite::Connection::open(db).unwrap();
-        conn.pragma_update(None, "user_version", 99).unwrap();
+    match how {
+        "garbage" => fs::write(db, b"not a database".repeat(100)).unwrap(),
+        "newer" => {
+            let conn = rusqlite::Connection::open(db).unwrap();
+            conn.pragma_update(None, "user_version", 99).unwrap();
+        }
+        "read_only" => set_read_only(db, true),
+        "v1_without_tables" => {
+            fs::remove_file(db).unwrap();
+            let conn = rusqlite::Connection::open(db).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+        }
+        "directory" => {
+            fs::remove_file(db).unwrap();
+            fs::create_dir(db).unwrap();
+        }
+        other => panic!("unknown case {other}"),
     }
 }
 
@@ -196,11 +214,13 @@ fn an_unreadable_state_database_does_not_stop_the_store_from_opening() {
     for name in UNREADABLE {
         let (path, db, id) = saved_with_note("schedule-state-unreadable");
         make_unreadable(&db, name);
-        let before = fs::read(&db).unwrap();
+        // `None` for the directory case.
+        let before = fs::read(&db).ok();
         let store = ScheduleStore::open(&path).unwrap();
         assert_eq!(store.list().unwrap()[0].id, id, "{name}");
-        assert!(store.notepad(&id).is_err(), "{name}: notes still report the error");
-        assert_eq!(fs::read(&db).unwrap(), before, "{name}: the file is left alone");
+        // A read-only database can still be read.
+        assert_eq!(store.notepad(&id).is_err(), name != "read_only", "{name}");
+        assert_eq!(fs::read(&db).ok(), before, "{name}: the file is left alone");
     }
 }
 
@@ -252,7 +272,7 @@ fn an_unreadable_state_database_does_not_trap_schedules_or_monitors() {
         };
         let retired = one_shot("retired by a tick");
         make_unreadable(&db, how);
-        let before = fs::read(&db).unwrap();
+        let before = fs::read(&db).ok();
         let set = |monitor| UpdateScheduleRequest { monitor: Some(monitor), ..Default::default() };
 
         // A different monitor still needs its old baseline gone.
@@ -265,13 +285,16 @@ fn an_unreadable_state_database_does_not_trap_schedules_or_monitors() {
         let expired = one_shot("retired by a create");
         let created = store.create(interval_req("new", SIX_HOURS_SECS), later).unwrap().id;
         assert_eq!(store.get(&expired).unwrap(), None, "{how}");
-        assert_eq!(fs::read(&db).unwrap(), before, "{how}: the file is left alone");
+        assert_eq!(fs::read(&db).ok(), before, "{how}: the file is left alone");
 
         let reopened = ScheduleStore::open(&path).unwrap();
         let ids: Vec<_> = reopened.list().unwrap().into_iter().map(|row| row.id).collect();
         assert_eq!(ids.len(), 2, "{how}: {ids:?}");
         assert!(ids.contains(&monitored) && ids.contains(&created), "{how}");
         assert_eq!(reopened.get(&monitored).unwrap().unwrap().monitor, None);
+        if how == "read_only" {
+            set_read_only(&db, false);
+        }
     }
 }
 
@@ -293,11 +316,12 @@ fn reads_leave_an_empty_state_database_empty() {
     let (path, db, id) = saved_with_note("schedule-state-empty");
     fs::write(&db, b"").unwrap();
     let store = ScheduleStore::open(&path).unwrap();
-    assert!(store.notepad(&id).is_err());
+    assert!(store.notepad(&id).unwrap().entries.is_empty());
+    assert!(store.notepad_remove(&id, None).unwrap().entries.is_empty());
     let (service, dispatcher) = service(store);
     assert_eq!(service.tick(NOW_MS + SIX_HOURS_MS).succeeded, 1);
     let prompt = dispatcher.prompts()[0].clone();
-    assert!(prompt.contains(crate::schedules::prompt_context::NOTEPAD_UNAVAILABLE), "{prompt}");
+    assert!(!prompt.contains(crate::schedules::prompt_context::NOTEPAD_UNAVAILABLE), "{prompt}");
     assert_eq!(fs::metadata(&db).unwrap().len(), 0);
     // The next write sets it up again.
     service.store().notepad_set(&id, "k", "v", NOW_MS).unwrap();

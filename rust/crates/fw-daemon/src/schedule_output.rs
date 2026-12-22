@@ -405,6 +405,7 @@ impl ScheduleService {
                 }
                 if self.failover.get().is_some_and(|b|
                     !b.reserve_launch("schedules", &run.schedule_id, run.scheduled_for_ms)) {
+                    attempt.fence();
                     return Err("lease_fenced".into());
                 }
                 let run = &*match self.store.prepare_dispatch(run, now_ms, &attempt)? {
@@ -457,7 +458,12 @@ impl ScheduleService {
             self.lock_retries().running.remove(&run.occurrence_id);
             let mut journal_release_failed = false;
             if let Some(ticket) = ticket
-                && let Err(e) = receipts::settle(ticket, &dispatched, effective_mode, attempt.withheld())
+                && let Err(e) = receipts::settle(
+                    ticket,
+                    &dispatched,
+                    effective_mode,
+                    attempt.withheld() || !attempt.launched(),
+                )
             {
                 report.store_error = Some(format_error_outcome(&ScheduleError::from(e)));
                 if matches!(&dispatched, Ok(Err(reason)) if is_deferrable_admission(effective_mode, reason))

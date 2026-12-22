@@ -41,7 +41,9 @@
     const element = make("div", "fws-field");
     const monitorBox = make("fieldset", "fws-field");
     monitorBox.append(make("legend", "", "Monitor"),
-      make("span", "fws-hint", "Runs this command first and skips the run when its output has not changed. Leave empty to always run. The change joins the prompt, except for backlog schedules and fixed-prompt local jobs."));
+      make("span", "fws-hint", "Runs this command first and skips the run when its output has not changed. " +
+        "Leave empty to always run. The change joins the prompt, " +
+        "except for backlog schedules and fixed-prompt local jobs."));
     const command = field(monitorBox, "Command", "input", "fws-input mono");
     command.type = "text";
     command.placeholder = "git";
@@ -63,7 +65,8 @@
     const status = make("div", "fws-hint", "");
     status.setAttribute("role", "status");
     notesBox.append(make("legend", "", "Notepad"),
-      make("span", "fws-hint", "Notes the schedule keeps between runs. Each run sees them, except for backlog schedules and fixed-prompt local jobs. Changes here save at once."), usage, list);
+      make("span", "fws-hint", "Notes the schedule keeps between runs. Each run sees them, " +
+        "except for backlog schedules and fixed-prompt local jobs. Changes here save at once."), usage, list);
     const newKey = field(notesBox, "New note", "input", "fws-input mono");
     newKey.type = "text";
     newKey.placeholder = "Key";

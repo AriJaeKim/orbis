@@ -36,7 +36,7 @@ pub(super) fn settle(
     withheld: bool,
 ) -> std::io::Result<()> {
     match result {
-        // The monitor stopped the run before anything was submitted.
+        // The run stopped before anything was submitted.
         _ if withheld => ticket.release(),
         Ok(Ok(_)) => ticket.confirm(200),
         Ok(Err(reason))

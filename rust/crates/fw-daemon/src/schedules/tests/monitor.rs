@@ -130,6 +130,32 @@ fn a_manual_run_ignores_the_monitor_and_its_baseline() {
     assert!(f.dispatcher.prompts()[2].contains("MONITOR CHANGE DETECTED"));
 }
 
+/// Takes a durable receipt for every run.
+struct Durable(Arc<Observed>);
+
+impl ScheduleDispatcher for Durable {
+    fn durable_claim(&self) -> bool {
+        true
+    }
+
+    fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
+        self.0.dispatch(run)
+    }
+}
+
+/// Journal and archive files that record an unknown outcome.
+fn unknown_receipts(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| {
+            name.starts_with("execution-unknown-")
+                || name == "execution-journal.json"
+                    && fs::read_to_string(dir.join(name)).unwrap().contains("outcome_unknown")
+        })
+        .collect()
+}
+
 /// A check that gives no comparable output fails the run and launches nothing.
 fn assert_fails_closed(mut f: Fixture, reason: &str) {
     assert_eq!(f.fire().failed, 1);
@@ -355,6 +381,80 @@ fn an_unreadable_state_database_fails_closed() {
 }
 
 #[test]
+fn an_empty_state_database_counts_as_no_baseline() {
+    let mut f = Fixture::new(|_| {});
+    fs::write(f.source.with_file_name("schedule-state.sqlite3"), b"").unwrap();
+    assert_eq!(f.fire().succeeded, 1);
+    assert!(f.dispatcher.prompts()[0].contains("## Monitor Baseline (first run)"));
+    assert_eq!(f.fire().failed, 0);
+    assert_eq!(f.last_run().status, OccurrenceStatus::Skipped);
+    assert_eq!(f.dispatcher.launches(), 1);
+}
+
+#[test]
+fn a_new_monitored_schedule_is_accepted_on_an_unreadable_database_and_fails_closed() {
+    let dir = temp_test_dir("schedule-monitor-create");
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("source.ini");
+    put(&source, "alpha");
+    fs::write(dir.join("schedule-state.sqlite3"), b"not a database".repeat(100)).unwrap();
+    let (service, dispatcher) =
+        service(ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap());
+    let mut request = interval_req("monitored", SIX_HOURS_SECS);
+    request.monitor = Some(watch(&source));
+    let id = service.store().create(request, NOW_MS).unwrap().id;
+    let f = Fixture { service, dispatcher, id, source, now_ms: NOW_MS };
+    assert_fails_closed(f, "monitor_state_unavailable:");
+}
+
+/// The lease is lost while the monitor command is still running.
+#[test]
+fn a_lease_lost_during_the_monitor_launches_nothing_and_leaves_no_unknown_receipt() {
+    let dir = temp_test_dir("schedule-monitor-lease");
+    fs::create_dir_all(&dir).unwrap();
+    let (started, go) = (dir.join("started"), dir.join("go"));
+    let (a, b) = crate::failover_leases::tests::pair();
+    let dispatcher = Arc::new(Observed::default());
+    let service = ScheduleService::new(
+        ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap(),
+        Box::new(Durable(Arc::clone(&dispatcher))),
+    );
+    assert!(service.failover.set(a.clone()).is_ok());
+    let mut request = interval_req("monitored", SIX_HOURS_SECS);
+    // The alias says it runs, then waits to be released.
+    request.monitor = Some(ScheduleMonitor {
+        command: "git".into(),
+        args: vec![
+            "-c".into(),
+            "alias.wait=!: > started; while [ ! -f go ]; do sleep 0.1; done; echo out".into(),
+            "-C".into(),
+            dir.to_str().unwrap().into(),
+            "wait".into(),
+        ],
+        working_dir: Some(dir.to_str().unwrap().into()),
+        timeout_ms: None,
+    });
+    assert!(std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(&dir)
+        .status()
+        .unwrap()
+        .success());
+    let id = service.store().create(request, NOW_MS).unwrap().id;
+    thread::scope(|scope| {
+        let tick = scope.spawn(|| service.tick(NOW_MS + SIX_HOURS_MS));
+        assert!(wait_until(|| started.exists()), "the monitor started");
+        crate::failover_leases::tests::transfer(&a, &b);
+        fs::write(&go, "").unwrap();
+        assert_eq!(tick.join().unwrap().failed, 1);
+    });
+    let run = record(&service, &id).run_history[0].clone();
+    assert!(run.summary.unwrap().contains("lease_fenced"));
+    assert_eq!(dispatcher.launches(), 0);
+    assert_eq!(unknown_receipts(&dir), Vec::<String>::new());
+}
+
+#[test]
 fn reopening_keeps_the_current_baseline_and_drops_one_of_another_monitor() {
     let mut f = Fixture::new(|_| {});
     f.fire();
@@ -435,15 +535,6 @@ fn a_backlog_run_is_gated_by_its_monitor_but_keeps_the_saved_prompt() {
 
 #[test]
 fn a_run_stopped_by_unreadable_state_leaves_no_unknown_receipt() {
-    struct Durable(Arc<Observed>);
-    impl ScheduleDispatcher for Durable {
-        fn durable_claim(&self) -> bool {
-            true
-        }
-        fn dispatch(&self, run: &DueScheduleRun) -> Result<String, String> {
-            self.0.dispatch(run)
-        }
-    }
     let f = Fixture::new(|_| {});
     let path = f.source.with_file_name(SCHEDULES_FILE_NAME);
     let service = ScheduleService::new(
@@ -457,12 +548,7 @@ fn a_run_stopped_by_unreadable_state_leaves_no_unknown_receipt() {
     let summary = record(&service, &f.id).run_history[0].summary.clone().unwrap();
     assert!(summary.contains("schedule_state_unavailable"), "{summary}");
     assert_eq!(f.dispatcher.launches(), 0);
-    let unknown: Vec<_> = fs::read_dir(path.parent().unwrap())
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name.starts_with("execution-unknown-"))
-        .collect();
-    assert_eq!(unknown, Vec::<String>::new());
+    assert_eq!(unknown_receipts(path.parent().unwrap()), Vec::<String>::new());
 }
 
 #[test]

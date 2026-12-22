@@ -73,7 +73,8 @@ impl Access {
 }
 
 enum StateError {
-    /// Damaged, or written by another version. Waiting does not help.
+    /// The database cannot be used: damaged, written by another version, or
+    /// not an accessible file. Waiting does not help.
     Unreadable(ScheduleError),
     Failed(ScheduleError),
 }
@@ -81,10 +82,8 @@ enum StateError {
 impl From<rusqlite::Error> for StateError {
     fn from(err: rusqlite::Error) -> Self {
         match err.sqlite_error_code() {
-            Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt) => {
-                Self::Unreadable(db_error(err))
-            }
-            _ => Self::Failed(db_error(err)),
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => Self::Failed(db_error(err)),
+            _ => Self::Unreadable(db_error(err)),
         }
     }
 }
@@ -103,6 +102,13 @@ impl From<StateError> for ScheduleError {
     }
 }
 
+fn unreadable<E>(err: E) -> StateError
+where
+    ScheduleError: From<E>,
+{
+    StateError::Unreadable(err.into())
+}
+
 fn initialize(conn: &Connection, access: Access) -> Result<(), StateError> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     match version {
@@ -116,31 +122,32 @@ fn initialize(conn: &Connection, access: Access) -> Result<(), StateError> {
     }
 }
 
-/// Open the database next to `schedules.json`. `None` when it does not exist
-/// and `access` does not create it.
+/// Open the database next to `schedules.json`. `None` when it is missing or
+/// empty and `access` does not create it.
 fn open(path: &Path, access: Access) -> Result<Option<Connection>, StateError> {
     static OPENS: OnceLock<crate::concurrency::FileMutationQueue> = OnceLock::new();
     let create = access == Access::Create;
     if let Some(dir) = path.parent() {
         if create {
-            crate::storage::ensure_dir_no_reparse(dir).map_err(ScheduleError::from)?;
+            crate::storage::ensure_dir_no_reparse(dir).map_err(unreadable)?;
         } else if !dir.exists() {
             return Ok(None);
         }
-        crate::storage::verify_dir_no_reparse(dir).map_err(ScheduleError::from)?;
+        crate::storage::verify_dir_no_reparse(dir).map_err(unreadable)?;
     }
     let _guard = OPENS
         .get_or_init(Default::default)
         .lock_file(path)
         .map_err(|_| ScheduleError::Io("schedule state database is busy".into()))?;
-    if !crate::storage::regular_exists_no_follow(path).map_err(ScheduleError::from)? && !create {
+    let exists = crate::storage::regular_exists_no_follow(path).map_err(unreadable)?;
+    // An empty file holds nothing yet, so only `Create` writes to it.
+    if !create && (!exists || std::fs::symlink_metadata(path).map_err(unreadable)?.len() == 0) {
         return Ok(None);
     }
     for suffix in ["-wal", "-shm", "-journal"] {
         let mut sidecar = path.as_os_str().to_owned();
         sidecar.push(suffix);
-        crate::storage::regular_exists_no_follow(Path::new(&sidecar))
-            .map_err(ScheduleError::from)?;
+        crate::storage::regular_exists_no_follow(Path::new(&sidecar)).map_err(unreadable)?;
     }
     let conn = Connection::open_with_flags(path, access.flags())?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
@@ -198,8 +205,8 @@ impl ScheduleStore {
     ///
     /// An unreadable database must not trap a schedule. Removing one, or its
     /// monitor, goes ahead without it, and [`Self::prune_orphan_state`] drops the
-    /// rows if the database is ever repaired. A new or different monitor needs
-    /// the database, so that change is refused.
+    /// rows if the database is ever repaired. Adding or changing a monitor on an
+    /// existing schedule is refused. Creating a schedule does not come here.
     pub(super) fn cascade_state(
         &self,
         old: &BTreeMap<String, ScheduleRecord>,

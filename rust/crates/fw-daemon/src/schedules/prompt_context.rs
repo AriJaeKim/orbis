@@ -50,6 +50,7 @@ pub(super) struct Attempt {
     tool_calls: Cell<Option<u64>>,
     no_change: Cell<bool>,
     refused: Cell<bool>,
+    fenced: Cell<bool>,
     seen: RefCell<Option<Seen>>,
 }
 
@@ -76,9 +77,21 @@ impl Attempt {
         observed.result
     }
 
+    /// The failover fence refused this run, so another machine may have launched it.
+    pub(super) fn fence(&self) {
+        self.fenced.set(true);
+    }
+
+    pub(super) fn launched(&self) -> bool {
+        self.launched.get()
+    }
+
     /// Zero only when it is proven: nothing was launched, or the dispatcher saw none.
+    /// A fenced run proves neither.
     pub(super) fn tool_calls_attempted(&self) -> Option<u64> {
-        if self.launched.get() {
+        if self.fenced.get() {
+            None
+        } else if self.launched.get() {
             self.tool_calls.get()
         } else {
             Some(0)
