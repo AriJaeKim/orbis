@@ -396,7 +396,16 @@ pub(super) fn map_effort_levels(
     if let Some(levels) = hinted
         && !levels.is_empty()
     {
-        return levels;
+        let filtered: Vec<String> = levels
+            .iter()
+            .filter(|lvl| {
+                fw_core::direct_cli_runner::effort_allowed_with_catalog(model_id, lvl, &levels)
+            })
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            return filtered;
+        }
     }
     if supports_thinking {
         let lower = model_id.to_ascii_lowercase();

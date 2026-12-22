@@ -15,28 +15,21 @@ use super::{
 };
 use crate::{
     model_catalog_routes::is_denied_model,
-    provider_ingest::{
-        CANONICAL_EFFORT_LEVELS, HttpMethod, LoopbackIngestTransport, ProviderIngestTransport,
-        TransportRequest, validate_model_id,
-    },
+    provider_ingest::{CANONICAL_EFFORT_LEVELS, LoopbackIngestTransport, validate_model_id},
     sse::{EventBus, LiveEvent},
-    storage::{read, regular_exists_no_follow, verify_dir_no_reparse},
 };
 use chrono::{DateTime, Utc};
-use fw_core::{
-    connectors::{ConnectorConfig, ConnectorKind, prepare_outbound_notification},
-    direct_cli_runner::is_valid_effort_slug,
-    json::{Limits, parse_strict},
-    secrets::{has_url_credentials, looks_like_raw_secret},
-};
+use fw_core::{direct_cli_runner::is_valid_effort_slug, secrets::looks_like_raw_secret};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeSet,
-    path::Path,
-    time::Duration,
-};
+use std::{collections::BTreeSet, time::Instant};
+
+#[path = "catalog_webhook.rs"]
+mod webhook;
+pub(crate) use webhook::validate_webhook_url;
+#[cfg(test)]
+pub(crate) use webhook::MAX_WEBHOOK_TARGETS_PER_NOTIFICATION;
 
 /// Maximum persisted catalog drift records retained in `model_drift_state.json`.
 pub const MAX_CATALOG_DRIFT_ENTRIES: usize = 256;
@@ -52,12 +45,6 @@ const MAX_DRIFT_EFFORTS: usize = 16;
 const MAX_DRIFT_OPTIONS: usize = 32;
 /// Maximum length of an option token or actor identifier.
 const MAX_OPTION_TOKEN_LEN: usize = 64;
-/// Short outbound webhook timeout so hook delivery never stalls discovery.
-const WEBHOOK_NOTIFY_TIMEOUT: Duration = Duration::from_millis(1500);
-/// Maximum response bytes read back from a webhook notification target (4 KiB).
-const WEBHOOK_NOTIFY_MAX_RESPONSE_BYTES: usize = 4 * 1024;
-/// Maximum size of `<state_dir>/connectors.json` inspected by the default webhook hook (256 KiB).
-const MAX_CONNECTORS_FILE_BYTES: usize = 256 * 1024;
 
 /// Whether a live catalog observation is a brand-new model ID or a schema change
 /// on an already-known static model.
@@ -290,39 +277,6 @@ fn compute_entry_id(provider: &str, model_id: &str, option_signature: &str) -> S
     format!("{DRIFT_ID_PREFIX}{}", hex::encode(&digest[..8]))
 }
 
-/// Validate an optional `catalog_drift_webhook_url` setting.
-///
-/// Accepts only `http://` loopback targets (`127.0.0.1`, `localhost`, `[::1]`)
-/// or `https://` targets without credentials, query strings, fragments,
-/// backslashes, control characters, or raw secrets.
-pub(crate) fn validate_webhook_url(raw: &str) -> Result<String, DriftError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 256
-        || trimmed.contains(['?', '#', '@', '\\'])
-        || trimmed
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-        || has_url_credentials(trimmed)
-        || looks_like_raw_secret(trimmed, false)
-    {
-        return Err(DriftError::InvalidInput("invalid_catalog_drift_webhook_url"));
-    }
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
-        return Err(DriftError::InvalidInput("invalid_catalog_drift_webhook_url"));
-    };
-    let host = rest.split('/').next().unwrap_or_default();
-    let valid_host = match scheme {
-        "https" => crate::http::parse_authority(host).is_some(),
-        "http" => crate::http::is_strict_loopback_host(Some(host)),
-        _ => false,
-    };
-    if !valid_host {
-        return Err(DriftError::InvalidInput("invalid_catalog_drift_webhook_url"));
-    }
-    Ok(trimmed.to_owned())
-}
-
 impl CatalogDriftEntry {
     pub(crate) fn validate(&self) -> Result<(), DriftError> {
         let hex_ok = |s: &str, len: usize| {
@@ -476,133 +430,6 @@ fn make_catalog_room(entries: &mut Vec<CatalogDriftEntry>) {
     }
 }
 
-/// Fail-safe delivery of a catalog drift alert to configured webhook endpoints
-/// (`DriftConfig.catalog_drift_webhook_url` and enabled, non-approval-gated
-/// notification connectors in `<state_dir>/connectors.json`).
-fn dispatch_configured_webhooks(
-    state_dir: &Path,
-    configured_url: Option<&str>,
-    entry: &CatalogDriftEntry,
-    transport: &dyn ProviderIngestTransport,
-) {
-    let mut urls: Vec<String> = Vec::new();
-    if let Some(url) = configured_url.filter(|u| !u.is_empty())
-        && validate_webhook_url(url).is_ok()
-    {
-        urls.push(url.to_owned());
-    }
-    urls.extend(load_auto_connector_webhook_urls(state_dir, entry));
-
-    if urls.is_empty() {
-        return;
-    }
-
-    let payload = json!({
-        "event": "model_catalog_drift",
-        "id": entry.id,
-        "provider": entry.provider,
-        "model_id": entry.model_id,
-        "option_signature": entry.option_signature,
-        "kind": entry.kind,
-        "missing_efforts": entry.missing_efforts,
-        "new_options": entry.new_options,
-        "detected_at": entry.detected_at,
-    });
-    let Ok(body) = serde_json::to_vec(&payload) else {
-        return;
-    };
-
-    let mut seen = BTreeSet::new();
-    for url in urls {
-        if !seen.insert(url.clone()) {
-            continue;
-        }
-        let req = TransportRequest {
-            method: HttpMethod::Post,
-            url,
-            headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
-            body: body.clone(),
-            timeout: WEBHOOK_NOTIFY_TIMEOUT,
-            max_response_bytes: WEBHOOK_NOTIFY_MAX_RESPONSE_BYTES,
-        };
-        // Fail-safe: webhook transport errors or non-2xx statuses must never break discovery.
-        let _ = transport.execute(&req);
-    }
-}
-
-/// Read `<state_dir>/connectors.json` for enabled `notification_sink` entries
-/// with `requireHumanApproval == false` and validate them through
-/// [`prepare_outbound_notification`] before returning their endpoint URLs.
-fn load_auto_connector_webhook_urls(state_dir: &Path, entry: &CatalogDriftEntry) -> Vec<String> {
-    if verify_dir_no_reparse(state_dir).is_err() {
-        return Vec::new();
-    }
-    let path = state_dir.join("connectors.json");
-    if !regular_exists_no_follow(&path).unwrap_or(false) {
-        return Vec::new();
-    }
-    let Ok(bytes) = read(&path, MAX_CONNECTORS_FILE_BYTES) else {
-        return Vec::new();
-    };
-    let limits = Limits {
-        max_bytes: MAX_CONNECTORS_FILE_BYTES,
-        ..Limits::default()
-    };
-    let Ok(doc) = parse_strict(&bytes, limits) else {
-        return Vec::new();
-    };
-    let Some(items) = doc.get("connectors").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-
-    let title = format!("Model catalog drift: {}/{}", entry.provider, entry.model_id);
-    let summary = format!(
-        "kind={} missing_efforts={:?} new_options={:?}",
-        entry.kind.as_str(),
-        entry.missing_efforts,
-        entry.new_options
-    );
-    let mut urls = Vec::new();
-    for item in items {
-        if item["kind"].as_str() != Some("notification_sink")
-            || item["enabled"].as_bool() != Some(true)
-            || item["requireHumanApproval"].as_bool() != Some(false)
-        {
-            continue;
-        }
-        let Some(url) = item["endpointUrl"].as_str().filter(|u| !u.is_empty()) else {
-            continue;
-        };
-        let Some(id) = item["id"].as_str() else {
-            continue;
-        };
-        let Some(adapter) = item["providerId"].as_str() else {
-            continue;
-        };
-        let cfg = ConnectorConfig {
-            id: id.to_owned(),
-            kind: ConnectorKind::Messaging,
-            adapter: adapter.to_owned(),
-            enabled: true,
-            require_human_approval: false,
-            endpoint_url: Some(url.to_owned()),
-            secret_env_var: item["credentialEnv"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            events: vec!["model_catalog_drift".to_owned()],
-            redact_payloads: item["redactPayloads"].as_bool().unwrap_or(true),
-        };
-        if prepare_outbound_notification(&cfg, "model_catalog_drift", &title, &summary, false, None)
-            .is_ok()
-            && validate_webhook_url(url).is_ok()
-        {
-            urls.push(url.to_owned());
-        }
-    }
-    urls
-}
-
 impl ModelDriftStore {
     /// Inspect live-discovered catalog models, persist any newly detected
     /// `(provider, model_id, option_signature)` entries atomically, emit
@@ -661,27 +488,37 @@ impl ModelDriftStore {
             (newly_recorded, webhook_url)
         };
 
+        let webhook_deadline = Instant::now() + webhook::MAX_OBSERVE_WEBHOOK_DEADLINE;
         for entry in &recorded {
             if let Some(bus) = events {
                 bus.publish(entry.to_live_event());
             }
-            self.notify_catalog_hook(entry, webhook_url.as_deref());
+            self.notify_catalog_hook(entry, webhook_url.as_deref(), webhook_deadline);
         }
         Ok(recorded)
     }
 
-    fn notify_catalog_hook(&self, entry: &CatalogDriftEntry, webhook_url: Option<&str>) {
+    fn notify_catalog_hook(
+        &self,
+        entry: &CatalogDriftEntry,
+        webhook_url: Option<&str>,
+        webhook_deadline: Instant,
+    ) {
         if let Some(hook) = self.catalog_hook() {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 hook.notify(entry);
             }));
         }
         let default_transport = LoopbackIngestTransport;
-        let transport = self
-            .webhook_transport()
-            .unwrap_or(&default_transport);
+        let transport = self.webhook_transport().unwrap_or(&default_transport);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            dispatch_configured_webhooks(self.state_dir(), webhook_url, entry, transport);
+            webhook::dispatch_configured_webhooks(
+                self.state_dir(),
+                webhook_url,
+                entry,
+                transport,
+                webhook_deadline,
+            );
         }));
     }
 
