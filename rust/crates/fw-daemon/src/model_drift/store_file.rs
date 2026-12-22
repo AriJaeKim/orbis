@@ -8,7 +8,9 @@ use super::{HistoryEvent, ModelEntry, TransitionCause, model_key};
 use crate::model_drift::{
     DriftError,
     canary::{CanaryBudget, NONCE_HEX_LEN},
-    catalog::{CatalogDriftEntry, MAX_CATALOG_DRIFT_ENTRIES},
+    catalog::{
+        CatalogDriftEntry, MAX_CATALOG_DRIFT_ENTRIES, MAX_CATALOG_DRIFT_SEEN_IDS, is_valid_entry_id,
+    },
     config::{DriftConfig, MAX_CANARY_COOLDOWN_SECS, MS_PER_DAY},
     routing::LiveSnapshot,
     state::Transition,
@@ -50,6 +52,10 @@ pub struct DriftFile {
     /// Deduplicated live-catalog new-model and schema-drift notifications.
     #[serde(default)]
     pub catalog_drift: Vec<CatalogDriftEntry>,
+    /// Bounded deduplication ledger of previously observed catalog drift entry IDs
+    /// so replaying >256-model catalogs never re-triggers alerts after rotation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub catalog_drift_seen_ids: Vec<String>,
 }
 
 impl DriftFile {
@@ -61,6 +67,7 @@ impl DriftFile {
             || self.history.len() > MAX_HISTORY_EVENTS
             || self.canary_budgets.len() > MAX_CANARY_BUDGETS
             || self.catalog_drift.len() > MAX_CATALOG_DRIFT_ENTRIES
+            || self.catalog_drift_seen_ids.len() > MAX_CATALOG_DRIFT_SEEN_IDS
             || !valid_timestamp_ms(self.updated_at_ms)
             || self.history.iter().any(|h| !valid_timestamp_ms(h.at_ms))
         {
@@ -101,6 +108,12 @@ impl DriftFile {
                     entry.option_signature.as_str(),
                 ))
             {
+                return Err(DriftError::StoreUnavailable);
+            }
+        }
+        let mut dedup_seen = HashSet::with_capacity(self.catalog_drift_seen_ids.len());
+        for id in &self.catalog_drift_seen_ids {
+            if !is_valid_entry_id(id) || !dedup_seen.insert(id.as_str()) {
                 return Err(DriftError::StoreUnavailable);
             }
         }

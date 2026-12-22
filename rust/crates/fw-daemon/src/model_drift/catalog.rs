@@ -33,6 +33,9 @@ pub(crate) use webhook::MAX_WEBHOOK_TARGETS_PER_NOTIFICATION;
 
 /// Maximum persisted catalog drift records retained in `model_drift_state.json`.
 pub const MAX_CATALOG_DRIFT_ENTRIES: usize = 256;
+/// Maximum persisted deduplication IDs retained across catalog rotations so
+/// replaying >256-model catalogs never re-triggers alerts or notifications.
+pub const MAX_CATALOG_DRIFT_SEEN_IDS: usize = 4096;
 /// Upper bound on `POST /v1/models/drift/catalog/ack` request bodies (4 KiB).
 pub const MAX_CATALOG_ACK_BODY_BYTES: usize = 4 * 1024;
 /// Length of the hex option-signature fingerprint (64 bits = 16 lowercase hex chars).
@@ -277,15 +280,18 @@ fn compute_entry_id(provider: &str, model_id: &str, option_signature: &str) -> S
     format!("{DRIFT_ID_PREFIX}{}", hex::encode(&digest[..8]))
 }
 
+pub(crate) fn is_valid_entry_id(id: &str) -> bool {
+    id.strip_prefix(DRIFT_ID_PREFIX).is_some_and(|h| {
+        h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 impl CatalogDriftEntry {
     pub(crate) fn validate(&self) -> Result<(), DriftError> {
         let hex_ok = |s: &str, len: usize| {
             s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         };
-        if !self
-            .id
-            .strip_prefix(DRIFT_ID_PREFIX)
-            .is_some_and(|h| hex_ok(h, 16))
+        if !is_valid_entry_id(&self.id)
             || !is_valid_provider_token(&self.provider)
             || validate_model_id(&self.model_id).is_err()
             || !hex_ok(&self.option_signature, OPTION_SIGNATURE_HEX_LEN)
@@ -406,24 +412,40 @@ fn dedup_matches(existing: &CatalogDriftEntry, candidate: &CatalogDriftEntry) ->
         && existing.option_signature == candidate.option_signature
 }
 
-fn make_catalog_room(entries: &mut Vec<CatalogDriftEntry>) {
+fn is_catalog_drift_seen(
+    entries: &[CatalogDriftEntry],
+    seen_ids: &[String],
+    candidate: &CatalogDriftEntry,
+) -> bool {
+    entries.iter().any(|e| dedup_matches(e, candidate))
+        || seen_ids.iter().any(|id| id == &candidate.id)
+}
+
+fn record_seen_id(seen_ids: &mut Vec<String>, id: &str) {
+    if seen_ids.iter().any(|existing| existing == id) {
+        return;
+    }
+    if seen_ids.len() >= MAX_CATALOG_DRIFT_SEEN_IDS {
+        seen_ids.remove(0);
+    }
+    seen_ids.push(id.to_owned());
+}
+
+fn make_catalog_room(entries: &mut Vec<CatalogDriftEntry>, seen_ids: &mut Vec<String>) {
     while entries.len() >= MAX_CATALOG_DRIFT_ENTRIES {
+        // Never preferentially evict acknowledged entries: evict the oldest
+        // unacknowledged entry first, falling back to oldest acknowledged only
+        // when every retained entry is acknowledged, and record every evicted
+        // ID in `seen_ids` so replaying >256-model catalogs never re-alerts.
         let evict_idx = entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.acknowledged)
-            .min_by_key(|(_, e)| e.detected_at_ms)
-            .map(|(i, _)| i)
-            .or_else(|| {
-                entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.detected_at_ms)
-                    .map(|(i, _)| i)
-            });
+            .min_by_key(|(_, e)| (e.acknowledged, e.detected_at_ms))
+            .map(|(i, _)| i);
         match evict_idx {
             Some(idx) => {
-                entries.remove(idx);
+                let evicted = entries.remove(idx);
+                record_seen_id(seen_ids, &evicted.id);
             }
             None => return,
         }
@@ -460,11 +482,11 @@ impl ModelDriftStore {
         }
 
         // Fast lock-free preflight: avoid acquiring the sidecar write lock when
-        // every candidate signature is already persisted.
+        // every candidate signature is already persisted or previously seen.
         if let Ok(existing) = self.load()
-            && candidates
-                .iter()
-                .all(|c| existing.catalog_drift.iter().any(|e| dedup_matches(e, c)))
+            && candidates.iter().all(|c| {
+                is_catalog_drift_seen(&existing.catalog_drift, &existing.catalog_drift_seen_ids, c)
+            })
         {
             return Ok(Vec::new());
         }
@@ -474,10 +496,15 @@ impl ModelDriftStore {
             let mut file = self.load_unlocked()?;
             let mut newly_recorded = Vec::new();
             for candidate in candidates {
-                if file.catalog_drift.iter().any(|e| dedup_matches(e, &candidate)) {
+                if is_catalog_drift_seen(
+                    &file.catalog_drift,
+                    &file.catalog_drift_seen_ids,
+                    &candidate,
+                ) {
                     continue;
                 }
-                make_catalog_room(&mut file.catalog_drift);
+                make_catalog_room(&mut file.catalog_drift, &mut file.catalog_drift_seen_ids);
+                record_seen_id(&mut file.catalog_drift_seen_ids, &candidate.id);
                 file.catalog_drift.push(candidate.clone());
                 newly_recorded.push(candidate);
             }

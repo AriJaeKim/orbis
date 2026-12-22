@@ -79,20 +79,17 @@ fn notification_texts(entry: &CatalogDriftEntry) -> (String, String) {
 }
 
 fn connector_events(item: &Value) -> Option<Vec<String>> {
-    match item.get("events") {
-        None => Some(vec![CATALOG_DRIFT_EVENT.to_owned()]),
-        Some(raw) => raw
-            .as_array()?
-            .iter()
-            .map(|v| v.as_str().map(str::to_owned))
-            .collect(),
-    }
+    item.get("events")?
+        .as_array()?
+        .iter()
+        .map(|v| v.as_str().map(str::to_owned))
+        .collect()
 }
 
 /// Read `<state_dir>/connectors.json` for enabled `notification_sink` entries
-/// with `requireHumanApproval == false` and explicit `redactPayloads == true`,
-/// honoring any configured `events` allowlist and returning scrubbed
-/// [`OutboundNotification`] payloads.
+/// with `requireHumanApproval == false`, explicit `redactPayloads == true`,
+/// and an explicit `events` allowlist opting into `model_catalog_drift`,
+/// returning scrubbed [`OutboundNotification`] payloads.
 fn load_auto_connector_targets(
     state_dir: &Path,
     entry: &CatalogDriftEntry,

@@ -161,6 +161,54 @@ test("reports errors and hides outcome submission when monitoring is off", async
   assert.match(root.textContent, /No observed turns/);
 });
 
+test("shows unavailable state and retains last alerts when catalog drift request fails", async t => {
+  const data = view();
+  let catalogReply = {error: {code: "catalog_store_unavailable"}};
+  const {root, tick} = await open(t, path =>
+    path === "/v1/models/drift/catalog" ? catalogReply : data);
+
+  // Initial failure must never report zero and must show an explicit unavailable notice.
+  assert.match(root.textContent, /Unacknowledged catalog drift unavailable/);
+  assert.doesNotMatch(root.textContent, /Unacknowledged catalog drift 0/);
+  assert.match(root.textContent, /Catalog drift alerts unavailable \([^)]*catalog_store_unavailable\)/);
+
+  // Successful load populates alerts.
+  catalogReply = {
+    total_count: 1,
+    unacknowledged_count: 1,
+    unacknowledged: [{
+      id: "mcd-1111222233334444",
+      provider: "claudeAgent",
+      model_id: "claude-opus-5-6",
+      option_signature: "1111222233334444",
+      kind: "new_model",
+      missing_efforts: ["ultracode"],
+      new_options: [],
+      detected_at: "2026-12-21T10:00:00Z",
+      acknowledged: false
+    }],
+    items: []
+  };
+  await tick();
+  assert.match(root.textContent, /Unacknowledged catalog drift 1/);
+  assert.match(root.textContent, /claude-opus-5-6/);
+  assert.doesNotMatch(root.textContent, /unavailable/);
+
+  // Subsequent failure retains previously rendered alerts and flags refresh as unavailable.
+  catalogReply = {error: {code: "transient_timeout"}};
+  await tick();
+  assert.match(root.textContent, /Unacknowledged catalog drift 1 \(stale, refresh unavailable\)/);
+  assert.doesNotMatch(root.textContent, /Unacknowledged catalog drift 0/);
+  assert.match(root.textContent, /Catalog drift refresh unavailable \([^)]*transient_timeout\); showing last known alerts/);
+  assert.match(root.textContent, /claude-opus-5-6/);
+
+  // Recovery clears the unavailable notice and restores fresh state.
+  catalogReply = emptyCatalog();
+  await tick();
+  assert.match(root.textContent, /Unacknowledged catalog drift 0/);
+  assert.doesNotMatch(root.textContent, /unavailable/);
+});
+
 test("window.fwPrivateFetch allows model drift and catalog routes and blocks unknown model paths", async () => {
   const html = fs.readFileSync("web/index.html", "utf8");
   const start = html.indexOf("window.fwPrivateFetch =");

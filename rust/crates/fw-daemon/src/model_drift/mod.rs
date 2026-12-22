@@ -25,6 +25,8 @@ pub mod store;
 pub mod telemetry;
 
 #[cfg(test)]
+mod catalog_retention_tests;
+#[cfg(test)]
 mod catalog_tests;
 #[cfg(test)]
 mod tests_engine;

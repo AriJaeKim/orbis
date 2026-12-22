@@ -67,6 +67,8 @@ pub struct DiscoveredModel {
     pub capabilities: crate::model_registry::Capabilities,
     #[serde(skip)]
     pub option_keys: Vec<String>,
+    #[serde(skip)]
+    pub raw_observed_efforts: Option<Vec<String>>,
 }
 
 /// Discovery output returned by a [`ModelCatalogProbe`] for one provider.
@@ -229,6 +231,7 @@ fn build_model(
         tier,
         capabilities: crate::provider_ingest::catalog_capabilities(item),
         option_keys,
+        raw_observed_efforts,
     })
 }
 

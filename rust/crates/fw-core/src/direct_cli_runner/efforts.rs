@@ -29,7 +29,7 @@ pub fn is_valid_effort_slug(effort: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
-fn normalized_model_base(model: &str) -> String {
+pub(super) fn normalized_model_base(model: &str) -> String {
     let lower = model.trim().to_ascii_lowercase();
     let tail = lower.rsplit('/').next().unwrap_or(&lower);
     tail.split(':').next().unwrap_or(tail).to_owned()
@@ -81,7 +81,7 @@ fn is_newer_gpt_minor(base: &str, min_minor: u32) -> bool {
 
 /// Explicit hard effort caps for known legacy models. Enforced before static
 /// family admission AND before live catalog-reported effort slugs.
-fn legacy_effort_cap(model: &str) -> Option<&'static [&'static str]> {
+pub(super) fn legacy_effort_cap(model: &str) -> Option<&'static [&'static str]> {
     if is_carbon(model) {
         return Some(&CARBON_EFFORTS);
     }
