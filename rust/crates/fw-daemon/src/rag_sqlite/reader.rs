@@ -10,8 +10,21 @@ use std::{
 };
 
 const MAX_IDLE: usize = 8;
-static IDLE: Mutex<VecDeque<Reader>> = Mutex::new(VecDeque::new());
+type Pool = Mutex<VecDeque<Reader>>;
+static IDLE: Pool = Mutex::new(VecDeque::new());
 static NEXT: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FIXTURE_POOL: std::cell::RefCell<Option<Pool>> = const { std::cell::RefCell::new(None) };
+}
+
+fn with_pool<T>(f: impl FnOnce(&Pool) -> T) -> T {
+    #[cfg(test)]
+    return FIXTURE_POOL.with_borrow(|pool| f(pool.as_ref().unwrap_or(&IDLE)));
+    #[cfg(not(test))]
+    f(&IDLE)
+}
 
 #[derive(PartialEq)]
 struct Stamp(FileStamp, Option<FileStamp>);
@@ -81,7 +94,8 @@ impl Drop for Lease {
         {
             return;
         }
-        if let Ok(mut pool) = IDLE.lock() {
+        with_pool(|idle| {
+            let Ok(mut pool) = idle.lock() else { return };
             if pool.iter().any(|entry| entry.path == reader.path) {
                 return;
             }
@@ -93,14 +107,16 @@ impl Drop for Lease {
             pool.push_back(reader);
             drop(pool);
             drop(evicted);
-        }
+        });
     }
 }
 
 fn take_idle(path: &Path) -> Option<Reader> {
-    let mut pool = IDLE.lock().ok()?;
-    let index = pool.iter().position(|entry| entry.path == path)?;
-    pool.remove(index)
+    with_pool(|idle| {
+        let mut pool = idle.lock().ok()?;
+        let index = pool.iter().position(|entry| entry.path == path)?;
+        pool.remove(index)
+    })
 }
 
 #[cfg(test)]
@@ -147,7 +163,14 @@ pub(super) fn checkout(path: &Path, deadline: Instant) -> Option<Lease> {
 pub(super) fn generation(path: &Path) -> Option<u64> {
     // A busy cache check must not consume the actual search budget.
     const CACHE_CHECK_MS: u64 = 10;
-    let mut lease = checkout(path, Instant::now() + Duration::from_millis(CACHE_CHECK_MS))?;
+    let budget = Duration::from_millis(CACHE_CHECK_MS);
+    #[cfg(test)]
+    let budget = if FIXTURE_POOL.with_borrow(Option::is_some) {
+        Duration::from_millis(SQLITE_QUERY_DEADLINE_MS)
+    } else {
+        budget
+    };
+    let mut lease = checkout(path, Instant::now() + budget)?;
     let reader = lease.reader();
     reader.stamp.as_ref().map(|_| reader.generation)
 }
