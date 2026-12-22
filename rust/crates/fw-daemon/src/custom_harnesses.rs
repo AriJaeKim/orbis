@@ -33,6 +33,7 @@ const MAX_NAME_BYTES: usize = 96;
 const MAX_COMMAND_BYTES: usize = 1024;
 const MAX_PROMPT_ARG_BYTES: usize = 8192;
 pub(crate) const MAX_BODY_BYTES: usize = 16 * 1024;
+pub(crate) const CUSTOM_HARNESS_PERMISSION_ERROR: &str = "custom_harness_requires_full_access";
 const MAX_FILE_BYTES: usize = MAX_HARNESSES * MAX_BODY_BYTES;
 const POLL: Duration = Duration::from_millis(20);
 static STORE: Mutex<()> = Mutex::new(());
@@ -386,6 +387,11 @@ impl PromptExecutor for Harness {
         _policy: Option<&crate::auto_router::AutoRoutePolicy>,
         handoff: &mut dyn FnMut(),
     ) -> Result<PromptExecutionOutput, PromptError> {
+        if !r.agy_mode.skip_permissions() {
+            return Err(PromptError::InvalidInput(
+                CUSTOM_HARNESS_PERMISSION_ERROR.into(),
+            ));
+        }
         let model = r.model.as_deref().or(self.default_model.as_deref());
         // Stdin has no argv ceiling. Arg mode checks the complete packet in run().
         let prompt = crate::web_host_routes::format_history_with_budget(&r.prompt, &r.history, usize::MAX);

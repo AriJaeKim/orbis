@@ -35,7 +35,8 @@ fn print_help() {
            --max-output-bytes N   Maximum bytes per JSON-RPC output line (default: 4194304)\n\
            --defer-tools          Discover additional tools with tool_search (opt-in)\n\
            --tool-profile NAME    Catalog scope: implementation (all tools), research or review\n\
-                                  (read-only tools only; also {TOOL_PROFILE_ENV})\n\
+                                  (read-only tools only; the stricter of this and\n\
+                                  {TOOL_PROFILE_ENV} applies)\n\
            --compact-default      Default tools to compact answers (also {COMPACT_ENV}=1)\n\
            --max-tool-text-bytes N  Cap one tool answer; a cut answer ends in [truncated] (default: {DEFAULT_MAX_TOOL_TEXT_BYTES})\n\
            --keep-delivery-receipts  Keep collab delivery receipt lines (default: stripped)\n\
@@ -228,14 +229,17 @@ fn parse_args() -> Result<Option<ServerConfig>, String> {
     cfg.max_output_bytes = max_output_bytes;
     cfg.compact = compact;
     cfg.tool_exposure = tool_exposure;
-    cfg.tool_profile = tool_profile.unwrap_or_else(|| {
-        let (profile, warning) =
-            ToolProfile::from_env_value(env::var(TOOL_PROFILE_ENV).ok().as_deref());
-        if let Some(warning) = warning {
-            eprintln!("fw-mcp: {warning}");
-        }
-        profile
-    });
+    // Lossy: a value that is not Unicode counts as unrecognized, not as unset.
+    let env_profile = env::var_os(TOOL_PROFILE_ENV);
+    let (profile, warning) = ToolProfile::resolve(
+        tool_profile,
+        env_profile.as_deref().map(|raw| raw.to_string_lossy()).as_deref(),
+        cfg.permission_mode.as_deref(),
+    );
+    if let Some(warning) = warning {
+        eprintln!("fw-mcp: {warning}");
+    }
+    cfg.tool_profile = profile;
     Ok(Some(cfg))
 }
 

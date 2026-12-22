@@ -94,7 +94,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("thread_bookmarks", "sessions/bookmarks/*", CanonicalJson, "threads::bookmark", None),
     store!("thread_profiles", "sessions/profiles/*", CanonicalJson, "threads::profile", None),
     store!("threads", "sessions/threads/*", CanonicalJson, "threads::store", None),
-    store!("ceilings", "sessions/permission-ceilings/*", CanonicalJson, "threads::store", None),
+    store!("ceilings", "sessions/permission-ceilings/*", CanonicalJson, "threads::permission_ceiling", None),
     store!("team_collab", "team_collab.json", CanonicalJson, "team_collab", None),
     store!("rag_engine", "rag-engine.json", CanonicalJson, "modular_choices::store", None),
     store!("loops_config", "loops-config.json", CanonicalJson, "modular_choices::store", None),

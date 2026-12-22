@@ -34533,7 +34533,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     (function fwClaudePermissionModeInit() {
       const STORAGE_KEY = "fw_orch_claude_permission_mode_v1";
       const MODES = Object.freeze({
-        default: "Asks before risky actions. In a non-interactive chat, anything not already allowed is denied.",
+        default: "Uses this thread's permission and any managed limit. With neither set, every tool runs without asking.",
         acceptEdits: "Auto-approves file edits. Other risky commands are still denied.",
         dontAsk: "Never prompts. Only pre-approved tools run; everything else is denied.",
         bypassPermissions: "Runs every tool without asking. Use only in a workspace you trust."
@@ -34542,7 +34542,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const UNSUPPORTED_HINT = "Daemon doesn't support Claude permission modes yet";
       // Set for the page session once an older daemon rejected `permission_mode`; never persisted.
       let unsupported = false;
-      // "default" is the CLI's own behaviour and is never sent, so older daemons keep working.
+      // "default" sets no extra limit and is never sent, so older daemons keep working.
       const stored = () => {
         try { const v = localStorage.getItem(STORAGE_KEY); return isMode(v) ? v : ""; } catch (_) { return ""; }
       };

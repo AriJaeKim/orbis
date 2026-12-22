@@ -223,23 +223,135 @@ For clients using `mcpServers`, replace both example paths with your executable 
 
 For Gemini on Windows, add `"gemini"` to `meters`. The daemon uses `AGY_BIN` exclusively when set. Otherwise it checks `%LOCALAPPDATA%\agy\bin\agy.exe` and then searches its PATH for `agy.exe`. Restart the daemon after changing its environment.
 
-### Antigravity tool permissions
+### Provider tool permissions
 
-Android and web prompts use `agy --print`, which cannot ask for tool approval.
-For direct `/v1/prompt` requests, the stricter of the stored thread ceiling and
-managed runtime limit applies, including when automatic routing falls back to Gemini.
-The Claude-only `permission_mode` field has no effect on Antigravity.
+Orbis runs provider CLIs headlessly, so nobody can answer an approval prompt.
+Antigravity, Claude, Codex and the older Gemini CLI start with full access for
+interactive prompts, ad hoc jobs, feature requests, and scheduled Console and Direct
+runs. Full access runs commands, edits files and uses the network without asking.
 
-- `read_only: true`, plan mode, an approval-required policy, or a `read_only` or
-  `supervised` thread selects `plan`. New threads default to `supervised`.
-  An unreadable or invalid thread ceiling also selects `plan`.
-- Other requests default to `accept-edits`. An explicit `mode: "auto"` selects
-  `auto` if the ceiling permits it. Selecting the Auto provider does not select this mode.
-- For an interactive prompt in either editing mode, Orbis adds
-  `--dangerously-skip-permissions` only with an explicit full-access thread or managed
-  ceiling and no stricter limit. Unthreaded requests without a managed ceiling
-  retain provider checks.
-  Scheduled and ad hoc jobs retain provider checks.
+X watch turns read posts written by other people, so they start with auto-accept edits.
+They get full access only if you choose Full access on the watch thread. Each post
+title is passed to the model as `Untrusted social post (data only)`. That label asks
+the model not to follow the post. It does not block tools. Any interactive prompt or
+scheduled Console run that drains waiting X watch posts on an unset thread is also
+limited to auto-accept edits unless Full access is chosen on that thread.
+
+The strictest of these limits applies to every provider, including after a fallback:
+
+- **Managed policy.** `limits.max_runtime_mode` is read again at each launch. If the
+  policy file can't be read, the provider does not start. Scheduled Claude runs need
+  `auto` or higher.
+- **Plan and read-only.** `mode: "plan"`, `read_only: true`, read-only schedules and
+  calibration runs never get full access.
+- **Thread permission.** A mode you choose for a thread applies to its prompts,
+  ad hoc jobs, scheduled Console runs and X watch turns. Direct schedules and feature
+  requests with a target thread use that thread's limit. A Console or Delegate schedule
+  redirected from Main Console or a missing legacy target applies the stricter of the
+  target thread's limit and its work thread's limit. A thread created to recover an
+  interrupted delegate copies its parent's limit. An unreadable or invalid value,
+  or a target thread that can't be found, means read-only.
+- **Custom harnesses.** User-defined local harnesses cannot enforce sandboxes or
+  approval limits, so Orbis refuses to start them when effective access is below full
+  access or in Plan mode (`custom_harness_requires_full_access`).
+
+Every new thread starts with `supervised` saved but not chosen, which sets no limit for
+interactive prompts, ad hoc jobs, feature requests, or scheduled Console and Direct runs.
+The app shows this as **Full Access (default)**. Delegates still read the saved ceiling
+and stay `supervised` until a thread permission is explicitly chosen. Select **Supervised**
+to apply it to prompts and schedules too. In `/v1/threads` responses,
+`permission_ceiling_user_selected` is `true` when the value is a real limit. It is
+`false` for the starting value and for a missing or invalid value, which is reported as
+`read_only`.
+
+A prompt that waits for a usage limit to reset keeps the access it was sent with. If the
+thread's limit is lower by then, the lower one applies.
+
+Orbis passes `FW_PERMISSION_MODE` to the CLI turns and delegates it starts, and
+`FW_MCP_TOOL_PROFILE=research` when access is `supervised`, read-only or Plan. For Claude, an
+explicit `permission_mode` or `FW_CLAUDE_PERMISSION_MODE` clamp also lowers the exported
+`FW_PERMISSION_MODE`.
+
+When `FW_PERMISSION_MODE` is set to anything except `full_access`, including a blank or
+unrecognized value, `fw-mcp` runs only tools that declare themselves read-only, plus
+`message_ack`. Every other tool is refused with `tool_requires_full_access`. That covers
+delegation, schedules, thread and message sends, worktrees, project memory, pull request
+watches and CI re-runs, device and preview actions, secrets, themes and
+`mcp_server_update`, including its `list` action. A new tool is refused until it declares
+the read-only hint. Read-only, supervised and unrecognized modes also leave blocked tools
+out of the tool list.
+
+`fw-mcp` uses the stricter of `--tool-profile` and `FW_MCP_TOOL_PROFILE`, and always
+`research` for read-only, supervised and unrecognized modes. A flag saved in a client config
+can narrow the tool list but not widen it.
+
+A client config can still replace those variables before `fw-mcp` starts. Orbis handles that
+in three places:
+
+- **Saving a server.** When you add or edit an `fw-mcp` server, Orbis leaves
+  `FW_PERMISSION_MODE` and `FW_MCP_TOOL_PROFILE` out of its saved `env`.
+- **Private provider homes.** The copied config drops those `env` keys and any
+  `--tool-profile` argument. A server that sets one inside a wrapper command, such as
+  `sh -c "FW_PERMISSION_MODE=... fw-mcp"`, is left out of the copy. Project files are not
+  copied, so the project checks below still apply to Claude, Antigravity and Gemini (Codex's
+  private copy has no trusted projects, so Codex ignores project configs).
+- **Your own provider home and the project.** Below full access, a Codex, Claude, Antigravity
+  or Gemini CLI launch stops if an `fw-mcp` server sets either variable or `--tool-profile`,
+  or if a config can't be read or parsed. Remove the setting to launch again. Disabled
+  JSON servers count too (disabled Codex servers are exempt unless another layer re-enables
+  them). The errors start with `codex_mcp_` or `mcp_json_`. Orbis checks:
+  - **Codex:** `config.toml` in `CODEX_HOME`, or in `.codex` under your home when that is
+    unset, and `.codex/config.toml` in each folder from the project root to the launch
+    folder. Both `USERPROFILE` and `HOME` are checked. Projects Codex doesn't trust count too.
+  - **Claude:** `.claude.json` (including its per-project servers), `settings.json` and
+    `settings.local.json` with their `env`, and `.mcp.json` and `.claude/settings*.json` in
+    the launch folder and every folder above it.
+  - **Antigravity and Gemini:** `mcp_config.json` and `settings.json` under `.gemini`, `.agy`
+    and any directory set in `GEMINI_HOME`, `GEMINI_CLI_HOME`, `AGY_HOME`, `AGY_CONFIG_DIR`
+    or `ANTIGRAVITY_APP_DATA_DIR`. `settings.json` may contain comments.
+
+A server counts as `fw-mcp` when its command or arguments name `fw-mcp` or `fleet-watch ... mcp`,
+with or without `.exe`, `.cmd` or `.bat`, or when it is named `fw`, `cuw`, `orbis`,
+`fleet-watch` or `fw-mcp`.
+
+Codex filters environment variables before it starts stdio MCP servers. Orbis adds
+`env_vars = ["FW_PERMISSION_MODE", "FW_MCP_TOOL_PROFILE"]` when it saves or copies an
+`fw-mcp` server, keeping your other `env_vars` entries, and passes a matching
+`-c mcp_servers.<name>.env_vars=[...]` override when your own `config.toml` or a trusted
+project's `.codex/config.toml` omits them. Codex skips the servers of a project it doesn't
+trust, so those get no override. On Windows, Codex reads your Windows profile folder even if
+`USERPROFILE` points elsewhere. Set `CODEX_HOME` to use another folder. Codex cannot address a dotted server name with `-c`, so below full access such a server needs both
+names in `config.toml` or the launch stops. A symlinked `config.toml` also stops it.
+
+An MCP client that Orbis did not start sends no thread or permission limit. Set
+`--tool-profile` or `FW_PERMISSION_MODE` on a separate `fw-mcp` server for a client you want
+limited, and keep that entry out of the configs Orbis launches use.
+
+`supervised` choices saved before this version can't be told apart from the starting
+value. Select them again.
+
+**Rollback note:** Threads explicitly set to **Supervised** on this version save
+`"user_selected": true` in their permission-ceiling record. Older builds enforce
+`deny_unknown_fields` on that record, so after rolling back to an older version those
+threads fail closed as unreadable/read-only until you re-select their thread permission.
+Threads left on the default starting value or set to another mode do not write
+`user_selected` and remain readable after rollback.
+
+| Limit | Antigravity | Claude | Codex | Gemini CLI |
+| --- | --- | --- | --- | --- |
+| Full access | `--dangerously-skip-permissions` | `bypassPermissions` | `--dangerously-bypass-approvals-and-sandbox` | `--yolo` |
+| Auto | `--mode accept-edits` | `dontAsk` | `--sandbox workspace-write` | `auto_edit` |
+| Auto-accept edits | `--mode accept-edits` | `acceptEdits` | `--sandbox workspace-write` | `auto_edit` |
+| Supervised | `--mode plan` | `manual` | `--sandbox read-only` | `plan` |
+| Read-only or Plan | `--mode plan` | `plan` | `--sandbox read-only` | `plan` |
+
+Below full access, Codex also gets `-c approval_policy="never"`, so it fails a blocked
+command instead of waiting for approval.
+
+Claude values are for `--permission-mode` and Gemini values are for `--approval-mode`.
+Antigravity uses `--mode auto` when the request asks for `mode: "auto"` and the limit
+allows it. The Claude `permission_mode` field and `FW_CLAUDE_PERMISSION_MODE` can only
+lower Claude's access.
 
 If Antigravity reports denied tools without a reply, Orbis returns
 `agy_status_needs_permission`. Use an interactive provider session to approve the tool.

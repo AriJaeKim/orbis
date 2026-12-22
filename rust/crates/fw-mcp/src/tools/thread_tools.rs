@@ -1,6 +1,6 @@
 use super::daemon_client::{
-    boolean, descriptor, id, integer, output, string, tool_error, valid_id, validate, DaemonClient,
-    WEB_PROMPT_PATH,
+    boolean, caller_requires_full_access, descriptor, id, integer, output, string, tool_error,
+    valid_id, validate, DaemonClient, PERMISSION_MODE_ENV, WEB_PROMPT_PATH,
 };
 use super::{BadArguments, ToolOutput};
 use fw_contract::thread_api::{MAX_THREAD_ID_LEN, OUTPUT_ID_PATTERN};
@@ -64,15 +64,40 @@ pub(super) fn tool(name: &str) -> Value {
     }
 }
 
+fn caller_thread_prompt_blocker(permission_mode: Option<&str>) -> Option<ToolOutput> {
+    caller_requires_full_access(
+        permission_mode,
+        "thread_prompt_requires_full_access",
+        "Limited agent sessions cannot dispatch thread prompts via thread_send, thread_launch, or create_threads because target threads can execute outside the caller's permission limit.",
+    )
+}
+
 pub(super) fn handle_call(
     name: &str,
     args: &Map<String, Value>,
     skill_dir: &Path,
 ) -> Result<ToolOutput, BadArguments> {
+    let caller_mode = std::env::var(PERMISSION_MODE_ENV).ok();
+    handle_call_with_permission(name, args, skill_dir, caller_mode.as_deref())
+}
+
+fn handle_call_with_permission(
+    name: &str,
+    args: &Map<String, Value>,
+    skill_dir: &Path,
+    caller_permission_mode: Option<&str>,
+) -> Result<ToolOutput, BadArguments> {
     if name == "create_threads" {
-        return create_threads(args, skill_dir);
+        return create_threads(args, skill_dir, caller_permission_mode);
     }
     validate_call(name, args)?;
+    let dispatches_prompt =
+        name == "thread_send" || (name == "thread_launch" && args.contains_key("prompt"));
+    if dispatches_prompt {
+        if let Some(blocker) = caller_thread_prompt_blocker(caller_permission_mode) {
+            return Ok(blocker);
+        }
+    }
     Ok(output((|| {
         let client = DaemonClient::connect(skill_dir)?;
         let id = args.get("id").and_then(Value::as_str).unwrap_or_default();
@@ -253,7 +278,11 @@ fn launch(client: &DaemonClient, args: &Map<String, Value>) -> Result<Value, Too
     Ok(created)
 }
 
-fn create_threads(args: &Map<String, Value>, skill_dir: &Path) -> Result<ToolOutput, BadArguments> {
+fn create_threads(
+    args: &Map<String, Value>,
+    skill_dir: &Path,
+    caller_permission_mode: Option<&str>,
+) -> Result<ToolOutput, BadArguments> {
     let items = args
         .get("threads")
         .and_then(Value::as_array)
@@ -275,6 +304,11 @@ fn create_threads(args: &Map<String, Value>, skill_dir: &Path) -> Result<ToolOut
             return Err(BadArguments("duplicate thread id".into()));
         }
         launches.push(fields);
+    }
+    if launches.iter().any(|fields| fields.contains_key("prompt")) {
+        if let Some(blocker) = caller_thread_prompt_blocker(caller_permission_mode) {
+            return Ok(blocker);
+        }
     }
     let client = match DaemonClient::connect(skill_dir) {
         Ok(client) => client,

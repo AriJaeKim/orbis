@@ -258,7 +258,7 @@ pub(crate) fn build_cli_command_spec_for_mode(
             Ok(("claude", args))
         }
         "codex" => {
-            let mut args = vec!["exec".to_owned(), "--skip-git-repo-check".to_owned()];
+            let mut args = codex_exec_args(request.agy_mode.access);
             if stream_json {
                 args.push("--json".to_owned());
             }
@@ -267,6 +267,7 @@ pub(crate) fn build_cli_command_spec_for_mode(
                 args.push(model);
             }
             append_prompt_effort(request, &mut args);
+            push_codex_permission(request.agy_mode.access, &mut args);
             for path in cli_image_paths(request)? {
                 args.extend(["--image".to_owned(), path.to_owned()]);
             }
@@ -280,6 +281,7 @@ pub(crate) fn build_cli_command_spec_for_mode(
                 args.push("--model".to_owned());
                 args.push(model);
             }
+            push_gemini_permission(request.agy_mode.access, &mut args);
             Ok(("gemini", args))
         }
         _ => Err(PromptError::Unavailable(format!(
@@ -327,7 +329,7 @@ pub(crate) fn build_cli_stdin_command_spec_for_mode(
             Ok(("claude", args, stdin_prompt))
         }
         "codex" => {
-            let mut args = vec!["exec".to_owned(), "--skip-git-repo-check".to_owned()];
+            let mut args = codex_exec_args(request.agy_mode.access);
             if stream_json {
                 args.push("--json".to_owned());
             }
@@ -336,6 +338,7 @@ pub(crate) fn build_cli_stdin_command_spec_for_mode(
                 args.push(model);
             }
             append_prompt_effort(request, &mut args);
+            push_codex_permission(request.agy_mode.access, &mut args);
             for path in cli_image_paths(request)? {
                 args.extend(["--image".to_owned(), path.to_owned()]);
             }
@@ -348,6 +351,7 @@ pub(crate) fn build_cli_stdin_command_spec_for_mode(
                 args.push("--model".to_owned());
                 args.push(model);
             }
+            push_gemini_permission(request.agy_mode.access, &mut args);
             Ok(("gemini", args, stdin_prompt))
         }
         _ => Err(PromptError::Unavailable(format!(

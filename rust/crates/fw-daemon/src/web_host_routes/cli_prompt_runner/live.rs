@@ -295,7 +295,8 @@ impl Session {
                     1 => {
                         send(json!({"method":"initialized"}))?;
                         send(json!({"id":2,"method":"thread/start","params":{
-                            "ephemeral":true,"model":model,"approvalPolicy":"never"
+                            "ephemeral":true,"model":model,"approvalPolicy":"never",
+                            "sandbox":codex_app_server_sandbox(request.agy_mode.access)
                         }}))?;
                     }
                     2 => {

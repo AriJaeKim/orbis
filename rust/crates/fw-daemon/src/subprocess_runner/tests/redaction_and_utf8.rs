@@ -188,13 +188,8 @@ fn slot_kill_releases_child_mutex_before_waiting_and_cancel_completes_promptly()
     let plan = helper_plan("hang", "x");
     let resolved = canonicalize_allowed_executable(Path::new(&plan.program)).unwrap();
     let plan_env = normalized_plan_env(&plan.env).unwrap();
-    let mut cmd = build_std_command(
-        &resolved,
-        None,
-        &plan,
-        plan_env.as_ref(),
-        PermissionMode::default(),
-    );
+    let child_env = prepare_delegate_env(&plan, plan_env.as_ref(), PermissionMode::default());
+    let mut cmd = build_std_command(&resolved, None, &plan, &[], child_env);
     let guard = ChildGuard::spawn_in_tree(&mut cmd).unwrap();
     let child_lock = Arc::new(Mutex::new(Some(guard)));
 

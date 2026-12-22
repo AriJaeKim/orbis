@@ -87,7 +87,7 @@ pub(super) struct PromptTarget {
     pub resolved_model: Option<String>,
     pub effort: Option<String>,
     pub permission_mode: Option<ClaudePermissionMode>,
-    pub agy_mode: AgyPromptMode,
+    pub agy_mode: HeadlessMode,
 }
 
 pub(super) struct SelectedProvider {
@@ -110,30 +110,49 @@ pub(super) struct ProviderContext<'a> {
     pub orchestrator: bool,
 }
 
-// Thread ceilings apply even when Auto reaches agy only after a fallback.
-// Missing or invalid state cannot authorize unattended tools.
-fn agy_prompt_mode(
+/// The limit a prompt's thread sets, whichever provider ends up running it.
+/// Missing or invalid state cannot authorize unattended tools.
+pub(super) fn thread_permission_limit_with_unset(
+    thread_id: Option<&str>,
+    config: Option<&WebHostConfig>,
+    unset: PermissionMode,
+) -> PermissionMode {
+    let Some(id) = thread_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return unset;
+    };
+    config
+        .and_then(|cfg| cfg.prompt_threads.as_ref())
+        .and_then(|store| store.lock().ok()?.headless_permission_limit(id, unset).ok())
+        .unwrap_or(PermissionMode::ReadOnly)
+}
+
+/// The limit a prompt's thread sets, whichever provider ends up running it.
+/// Missing or invalid state cannot authorize unattended tools.
+pub(crate) fn thread_permission_limit(
+    thread_id: Option<&str>,
+    config: Option<&WebHostConfig>,
+) -> PermissionMode {
+    let unset = if config.is_some_and(|cfg| cfg.account_watch) {
+        PermissionMode::AutoAcceptEdits
+    } else {
+        PermissionMode::FullAccess
+    };
+    thread_permission_limit_with_unset(thread_id, config, unset)
+}
+
+fn headless_mode(
     req: &PromptRequest,
     config: Option<&WebHostConfig>,
     managed: Option<RuntimeMode>,
-) -> AgyPromptMode {
-    use crate::runner::PermissionMode;
-    let thread = req.thread_id.as_deref().map(str::trim).filter(|id| !id.is_empty()).map(|id| {
-        config.and_then(|cfg| cfg.prompt_threads.as_ref())
-            .and_then(|store| store.lock().ok()?.permission_ceiling(id).ok())
-            .and_then(|raw| PermissionMode::parse(&raw).ok())
-            .unwrap_or(PermissionMode::ReadOnly)
-            .dispatch_modes().runtime_mode
-    });
-    let ceiling = managed.into_iter().chain(thread).min();
-    let mut mode = AgyPromptMode::resolve(
-        req.mode.as_deref(),
-        req.read_only == Some(true),
-        ceiling,
-        config.is_some_and(|cfg| !cfg.scheduled_turn),
-    );
-    mode.thread_full_access = thread == Some(RuntimeMode::FullAccess);
-    mode
+) -> HeadlessMode {
+    let read_only = req.read_only == Some(true)
+        || config.is_some_and(|cfg| cfg.scheduled_turn && !cfg.schedule_unattended);
+    let mode = HeadlessMode::resolve(req.mode.as_deref(), read_only, managed)
+        .limit(thread_permission_limit(req.thread_id.as_deref(), config));
+    match config.and_then(|cfg| cfg.schedule_target_limit) {
+        Some(limit) => mode.limit(limit),
+        None => mode,
+    }
 }
 
 pub(super) fn effective_auto_policy(
@@ -404,18 +423,16 @@ pub(super) fn select_provider(
     {
         return Err(error(403, code));
     }
-    // Provider Auto is not agy's sandbox-enabling execution mode. Carry the
-    // choice even if a different provider is tried first.
+    // Provider Auto is not agy's sandbox-enabling execution mode. Carry both
+    // choices even if a different provider is tried first.
     let ceiling = managed.and_then(|p| p.limits.max_runtime_mode);
-    let agy_mode = agy_prompt_mode(req, config, ceiling);
-    let permission_mode = if provider == "claude" {
-        match enforce_claude_mode_ceiling(permission_mode, explicit_permission_mode, ceiling) {
-            ClaudeModeCeiling::Allowed(mode) => mode,
-            ClaudeModeCeiling::Refused => return Err(error(403, "runtime_mode_ceiling")),
-        }
-    } else {
-        None
-    };
+    let agy_mode = headless_mode(req, config, ceiling);
+    if provider == "claude"
+        && explicit_permission_mode
+        && exceeds_managed_ceiling(permission_mode, ceiling)
+    {
+        return Err(error(403, "runtime_mode_ceiling"));
+    }
 
     let effort = match resolved_model.as_deref() {
         Some(model) if fw_core::direct_cli_runner::is_carbon(model) =>

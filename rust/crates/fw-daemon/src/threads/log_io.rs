@@ -4,7 +4,7 @@ use super::{
     model::{
         MAX_MESSAGE_CONTENT_BYTES, MAX_THREAD_FILE_BYTES, NewMessage, NewThread,
         STORE_SCHEMA_VERSION, StoreError, StoredPermissionCeiling, StoredThread, StoredThreadBody,
-        ThreadMessage, ThreadRecord,
+        ThreadCeiling, ThreadMessage, ThreadRecord,
     },
     store::ThreadStore,
     validation::{
@@ -89,13 +89,16 @@ impl ThreadStore {
         }
     }
 
-    pub(super) fn parse_permission_ceiling_safe(raw: Option<&[u8]>) -> String {
+    pub(super) fn parse_permission_ceiling_safe(raw: Option<&[u8]>) -> ThreadCeiling {
+        use crate::runner::PermissionMode;
         raw.and_then(|bytes| parse_strict_record::<StoredPermissionCeiling>(bytes, 64 * 1024).ok())
             .filter(|stored| stored.schema_version == STORE_SCHEMA_VERSION)
-            .and_then(|stored| crate::runner::PermissionMode::parse(&stored.permission_ceiling).ok())
-            .unwrap_or(crate::runner::PermissionMode::ReadOnly)
-            .as_str()
-            .to_owned()
+            .and_then(|stored| {
+                let mode = PermissionMode::parse(&stored.permission_ceiling).ok()?;
+                let selected = stored.user_selected || mode != PermissionMode::Supervised;
+                Some(ThreadCeiling::new(mode, selected))
+            })
+            .unwrap_or_else(|| ThreadCeiling::new(PermissionMode::ReadOnly, false))
     }
 
     // Serialize metadata in the base on-disk format so rolled-back readers still parse it.
@@ -422,7 +425,7 @@ impl ThreadStore {
     pub(super) fn thread_record(
         stored: StoredThread,
         preferences: super::model::ThreadPreferences,
-        permission_ceiling: String,
+        permission_ceiling: ThreadCeiling,
     ) -> (ThreadRecord, Option<usize>) {
         let StoredThread {
             thread: body,

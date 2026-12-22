@@ -185,3 +185,161 @@
            "['test-1', 'a & b {model}']"
        );
    }
+
+   #[test]
+   fn refuses_restricted_modes_without_spawning() {
+       use crate::{
+           runner::PermissionMode,
+           threads::{NewThread, ThreadStore},
+           web_host_routes::HeadlessMode,
+       };
+
+       let dir = crate::storage::tests::TempDir::new("custom-harness-policy");
+       let marker = dir.path().join("spawned.txt");
+       let script = format!(
+           "import pathlib, sys; pathlib.Path({:?}).write_text('ran'); print('ok:' + sys.stdin.read())",
+           marker.to_string_lossy()
+       );
+       let mut spec = fixture();
+       spec["args"][2] = json!(script);
+       let providers = CustomProviderStore::new(dir.path());
+       assert_eq!(
+           respond(Some(&providers), "POST", None, spec.to_string().as_bytes()).status,
+           200
+       );
+
+       // Direct PromptExecutor calls refuse any mode below FullAccess or Plan.
+       let harness: Harness = serde_json::from_value(spec).unwrap();
+       for restricted in [
+           HeadlessMode::default(),
+           HeadlessMode::resolve(Some("plan"), false, None),
+           HeadlessMode::resolve(None, true, None),
+           HeadlessMode::resolve(None, false, None).limit(PermissionMode::Auto),
+           HeadlessMode::resolve(None, false, None).limit(PermissionMode::Supervised),
+       ] {
+           let req = ResolvedPromptRequest {
+               prompt: "hello".into(),
+               provider: "harness:my-aider".into(),
+               model: None,
+               effort: None,
+               project: None,
+               attachments: Vec::new(),
+               history: Vec::new(),
+               prompt_id: None,
+               permission_mode: None,
+               agy_mode: restricted,
+           };
+           assert_eq!(
+               harness.execute(&req).unwrap_err(),
+               PromptError::InvalidInput(CUSTOM_HARNESS_PERMISSION_ERROR.into())
+           );
+           assert!(!marker.exists(), "restricted harness must never spawn");
+       }
+
+       // HTTP route enforces Plan, read_only, thread ceiling, and managed policy limits.
+       let now = chrono::Utc::now();
+       let store = std::sync::Arc::new(Mutex::new(ThreadStore::open(dir.path()).unwrap()));
+       store
+           .lock()
+           .unwrap()
+           .create_thread(
+               NewThread {
+                   id: Some("thr-limited".into()),
+                   title: "Limited".into(),
+                   provider: "codex".into(),
+                   model: "gpt-6-luna".into(),
+                   project_id: None,
+               },
+               now,
+           )
+           .unwrap();
+       let policy_path = dir.path().join("policy.json");
+       let mut cfg = WebHostConfig::new()
+           .with_managed_policy_path(policy_path.clone())
+           .with_prompt_threads(store.clone());
+       cfg.harness_dir = Some(dir.path().into());
+       let snap = Snapshot {
+           status: &json!({}),
+           providers: &json!({}),
+       };
+
+       let assert_refused = |body: Value, label: &str| {
+           let resp = respond_api_prompt(None, body.to_string().as_bytes(), &snap, Some(&cfg), now);
+           let data: Value = serde_json::from_slice(&resp.body).unwrap();
+           assert_eq!(resp.status, 403, "{label}: {data}");
+           assert_eq!(data["error"]["code"], CUSTOM_HARNESS_PERMISSION_ERROR, "{label}: {data}");
+           assert!(
+               data["error"]["message"].as_str().is_some_and(|m| !m.is_empty()),
+               "{label}: {data}"
+           );
+           assert!(!marker.exists(), "{label}: harness must not spawn");
+       };
+
+       assert_refused(json!({"provider":"harness:my-aider","prompt":"hi","mode":"plan"}), "plan");
+       // read_only=true is intercepted before harness execution and fails closed without spawning.
+       let ro = respond_api_prompt(
+           None,
+           json!({"provider":"harness:my-aider","prompt":"hi","read_only":true})
+               .to_string()
+               .as_bytes(),
+           &snap,
+           Some(&cfg),
+           now,
+       );
+       assert_eq!(ro.status, 409, "{}", String::from_utf8_lossy(&ro.body));
+       assert!(!marker.exists(), "read_only: harness must not spawn");
+
+       // Read-only scheduled turn targeting a custom harness is refused by the harness check.
+       let sched_ro_cfg = cfg.clone().for_schedule();
+       let sched_ro = respond_api_prompt(
+           None,
+           json!({"provider":"harness:my-aider","prompt":"hi"})
+               .to_string()
+               .as_bytes(),
+           &snap,
+           Some(&sched_ro_cfg),
+           now,
+       );
+       let sched_ro_data: Value = serde_json::from_slice(&sched_ro.body).unwrap();
+       assert_eq!(sched_ro.status, 403, "sched-ro: {sched_ro_data}");
+       assert_eq!(sched_ro_data["error"]["code"], CUSTOM_HARNESS_PERMISSION_ERROR);
+       assert!(!marker.exists(), "sched-ro: harness must not spawn");
+
+       for limit in [
+           PermissionMode::ReadOnly,
+           PermissionMode::Supervised,
+           PermissionMode::AutoAcceptEdits,
+           PermissionMode::Auto,
+       ] {
+           store.lock().unwrap().set_permission_ceiling("thr-limited", limit).unwrap();
+           assert_refused(
+               json!({"provider":"harness:my-aider","prompt":"hi","thread_id":"thr-limited"}),
+               &format!("thread-{limit:?}"),
+           );
+       }
+       store.lock().unwrap().set_permission_ceiling("thr-limited", PermissionMode::FullAccess).unwrap();
+
+       std::fs::write(
+           &policy_path,
+           r#"{"schema_version":1,"organization":"Example","limits":{"max_runtime_mode":"auto"}}"#,
+       )
+       .unwrap();
+       assert_refused(
+           json!({"provider":"harness:my-aider","prompt":"hi","thread_id":"thr-limited"}),
+           "managed-policy",
+       );
+
+       // Removing the managed policy restores FullAccess and allows the harness to run.
+       std::fs::remove_file(&policy_path).unwrap();
+       let ok = respond_api_prompt(
+           None,
+           json!({"provider":"harness:my-aider","prompt":"hi","thread_id":"thr-limited"})
+               .to_string()
+               .as_bytes(),
+           &snap,
+           Some(&cfg),
+           now,
+       );
+       assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
+       assert!(marker.exists());
+   }

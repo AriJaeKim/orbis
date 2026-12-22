@@ -13,7 +13,7 @@ use crate::tool_exposure::{SearchableTool, ToolExposure, ToolExposureMode, TOOL_
 use crate::tool_profile::ToolProfile;
 use crate::tools::{
     call_tool_with_context, collab_tools, lesson_tools, list_tools_with_context, message_tools,
-    raw_tool_descriptor_with_context,
+    permission_gate, raw_tool_descriptor_with_context,
 };
 #[cfg(test)]
 use crate::tools::{BadArguments, ToolOutput};
@@ -67,6 +67,8 @@ pub struct ServerConfig {
     pub tool_exposure: bool,
     /// Role scope for the catalog; tools outside it are neither listed nor callable.
     pub tool_profile: ToolProfile,
+    /// Caller's `FW_PERMISSION_MODE`. `None` means no limit was set for this session.
+    pub permission_mode: Option<String>,
 }
 
 impl ServerConfig {
@@ -83,6 +85,7 @@ impl ServerConfig {
             compact: CompactOptions::default(),
             tool_exposure: false,
             tool_profile: ToolProfile::default(),
+            permission_mode: permission_gate::mode_from_env(),
         }
     }
 }
@@ -138,17 +141,26 @@ impl McpServer {
         text
     }
 
+    /// Whether this session lists the tool: inside the role profile, and not hidden from a
+    /// caller limited to reading.
+    fn exposes(&self, descriptor: &Value) -> bool {
+        self.config.tool_profile.allows(descriptor)
+            && (!permission_gate::read_only_catalog(self.config.permission_mode.as_deref())
+                || permission_gate::open_to_limited_callers(descriptor))
+    }
+
     fn tool_catalog(&self) -> Vec<Value> {
-        let catalog = self.config.tool_profile.filter(list_tools_with_context(
+        let mut catalog = list_tools_with_context(
             &self.config.skill_dir,
             self.config.collab_file.as_deref(),
             self.config.pinned_agent.as_deref(),
-        ));
+        );
+        catalog.retain(|tool| self.exposes(tool));
         #[cfg(test)]
         let catalog = {
             let mut catalog = catalog;
             for (raw_desc, _) in &self.test_tools {
-                if self.config.tool_profile.allows(raw_desc) {
+                if self.exposes(raw_desc) {
                     catalog.push(sanitize_mcp_tool_descriptor(raw_desc));
                 }
             }
@@ -164,11 +176,7 @@ impl McpServer {
             .iter()
             .find(|(desc, _)| desc["name"] == tool_name)
         {
-            return self
-                .config
-                .tool_profile
-                .allows(raw_desc)
-                .then(|| raw_desc.clone());
+            return self.exposes(raw_desc).then(|| raw_desc.clone());
         }
         let descriptor = raw_tool_descriptor_with_context(
             tool_name,
@@ -176,10 +184,7 @@ impl McpServer {
             self.config.collab_file.as_deref(),
             self.config.pinned_agent.as_deref(),
         )?;
-        self.config
-            .tool_profile
-            .allows(&descriptor)
-            .then_some(descriptor)
+        self.exposes(&descriptor).then_some(descriptor)
     }
 
     fn deferred_tool_page(&self, id: Value, cursor: Option<&Value>) -> Value {
@@ -427,6 +432,7 @@ impl McpServer {
                         self.config.collab_file.as_deref(),
                         self.config.pinned_agent.as_deref(),
                         now,
+                        self.config.permission_mode.as_deref(),
                     )
                 };
                 #[cfg(not(test))]
@@ -438,6 +444,7 @@ impl McpServer {
                     self.config.collab_file.as_deref(),
                     self.config.pinned_agent.as_deref(),
                     now,
+                    self.config.permission_mode.as_deref(),
                 );
                 match call_outcome {
                     Ok(output) => {

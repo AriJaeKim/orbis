@@ -170,8 +170,8 @@ pub(super) fn validate_prompt(
     let wants_adhoc = req.ad_hoc == Some(true);
     let wants_backlog = req.save_to_backlog == Some(true);
     // Validate the explicit request mode before any branch so ad-hoc and backlog sends cannot
-    // smuggle an invalid value. Ad-hoc runs have no permission-mode plumbing, so a non-default
-    // mode there is refused instead of silently ignored.
+    // smuggle an invalid value. Ad-hoc runs have no permission-mode plumbing, so naming any
+    // mode there, even `default`, is refused instead of silently ignored.
     match resolve_claude_permission_mode(req.permission_mode.as_deref(), None) {
         Err(()) => return Break(error(400, INVALID_PERMISSION_MODE_ERROR)),
         Ok(Some(_)) if wants_adhoc => {
@@ -214,6 +214,7 @@ pub(super) fn validate_prompt(
     }
     if wants_adhoc {
         let adhoc_req = crate::ad_hoc::AdHocCreateRequest {
+            thread_limit: Some(thread_permission_limit(req.thread_id.as_deref(), config)),
             prompt: req.prompt,
             provider: req.provider,
             model: req.model.or(req.resolved_model),

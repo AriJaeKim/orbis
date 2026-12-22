@@ -1,7 +1,11 @@
 //! Config parsing, redacted inventory, atomic edits, and rollback for CLI MCP configs.
 
 use super::{
-    MAX_CONFIG_BYTES, REDACTED_VALUE, Target, Transport, Upsert, redact_map, summary,
+    MAX_CONFIG_BYTES, REDACTED_VALUE, Target, Transport, Upsert, redact_map,
+    stage::{
+        forward_permission_env_vars, is_codex_fw_mcp_stdio, is_permission_env_key,
+    },
+    summary,
 };
 use crate::{
     http::{Response, SCHEMA_VERSION, error},
@@ -209,13 +213,28 @@ fn resolve_redacted_toml(
     Ok(resolved)
 }
 
+/// The requested env without the permission variables when the entry starts `fw-mcp`. Orbis
+/// sets those for each launch, and a saved value would replace that launch's limit.
+fn requested_env(name: &str, input: &Upsert) -> BTreeMap<String, String> {
+    let args: Vec<&str> = input.args.iter().map(String::as_str).collect();
+    let mut env = input.env.clone();
+    if input.transport == Transport::Stdio
+        && is_codex_fw_mcp_stdio(name, input.command.as_deref(), &args)
+    {
+        env.retain(|key, _| !is_permission_env_key(key));
+    }
+    env
+}
+
 fn build_json_entry(
     target: Target,
+    name: &str,
     input: &Upsert,
     existing: Option<&Map<String, Value>>,
 ) -> Result<Value, ConfigError> {
     let allow_preserve = existing.is_some_and(|ex| json_matches_destination(target, input, ex));
-    let env = resolve_redacted_json(&input.env, existing, "env", allow_preserve)?;
+    let env =
+        resolve_redacted_json(&requested_env(name, input), existing, "env", allow_preserve)?;
     let mut obj = Map::new();
     match input.transport {
         Transport::Stdio => {
@@ -254,11 +273,13 @@ fn build_json_entry(
 }
 
 fn build_toml_entry(
+    name: &str,
     input: &Upsert,
     existing: Option<&dyn TableLike>,
 ) -> Result<InlineTable, ConfigError> {
     let allow_preserve = existing.is_some_and(|ex| toml_matches_destination(input, ex));
-    let env = resolve_redacted_toml(&input.env, existing, &["env"], allow_preserve)?;
+    let env =
+        resolve_redacted_toml(&requested_env(name, input), existing, &["env"], allow_preserve)?;
     let mut server = InlineTable::new();
     match input.transport {
         Transport::Stdio => {
@@ -270,6 +291,19 @@ fn build_toml_entry(
             server.insert("command", input.command.as_deref().unwrap_or_default().into());
             server.insert("args", args.into());
             server.insert("env", env_tbl.into());
+            let prior_env_vars = existing
+                .filter(|_| allow_preserve)
+                .and_then(|ex| ex.get("env_vars"))
+                .and_then(Item::as_array);
+            let arg_refs: Vec<&str> = input.args.iter().map(String::as_str).collect();
+            let env_vars = if is_codex_fw_mcp_stdio(name, input.command.as_deref(), &arg_refs) {
+                forward_permission_env_vars(prior_env_vars)
+            } else {
+                prior_env_vars.cloned().unwrap_or_default()
+            };
+            if !env_vars.is_empty() {
+                server.insert("env_vars", env_vars.into());
+            }
         }
         Transport::Http | Transport::Sse => {
             let headers = resolve_redacted_toml(
@@ -417,7 +451,7 @@ impl Config {
                     .ok_or(ConfigError::InvalidConfig)?;
                 if let Some(input) = upsert {
                     let existing = servers.get(name).and_then(Value::as_object);
-                    let entry = build_json_entry(target, input, existing)?;
+                    let entry = build_json_entry(target, name, input, existing)?;
                     if servers.get(name) == Some(&entry) {
                         return Ok(false);
                     }
@@ -439,7 +473,7 @@ impl Config {
                     .ok_or(ConfigError::InvalidConfig)?;
                 if let Some(input) = upsert {
                     let existing = servers.get(name).and_then(Item::as_table_like);
-                    let server = build_toml_entry(input, existing)?;
+                    let server = build_toml_entry(name, input, existing)?;
                     servers.insert(name, value(server));
                     Ok(true)
                 } else {

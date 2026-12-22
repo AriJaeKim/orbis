@@ -86,12 +86,12 @@ impl From<fw_contract::work::PermissionMode> for PermissionMode {
     }
 }
 
-/// `fw-mcp` catalog scope for a worker: a read-only run gets the read-only catalog.
-fn mcp_tool_profile(mode: PermissionMode) -> &'static str {
+/// `fw-mcp` catalog scope for a launch. Read-only and supervised runs get the read-only
+/// catalog: nobody is there to approve a change in a headless supervised run.
+pub(crate) fn mcp_tool_profile(mode: PermissionMode) -> &'static str {
     match mode {
-        PermissionMode::ReadOnly => tool_profile::RESEARCH,
-        PermissionMode::Supervised
-        | PermissionMode::AutoAcceptEdits
+        PermissionMode::ReadOnly | PermissionMode::Supervised => tool_profile::RESEARCH,
+        PermissionMode::AutoAcceptEdits
         | PermissionMode::Auto
         | PermissionMode::FullAccess => tool_profile::IMPLEMENTATION,
     }
@@ -159,6 +159,36 @@ impl PermissionMode {
             Self::AutoAcceptEdits => "auto_accept_edits",
             Self::Auto => "auto",
             Self::FullAccess => "full_access",
+        }
+    }
+
+    /// The broadest mode a managed `limits.max_runtime_mode` allows. No limit allows all.
+    pub(crate) fn from_ceiling(ceiling: Option<RuntimeMode>) -> Self {
+        match ceiling {
+            Some(RuntimeMode::ApprovalRequired) => Self::Supervised,
+            Some(RuntimeMode::AutoAcceptEdits) => Self::AutoAcceptEdits,
+            Some(RuntimeMode::Auto) => Self::Auto,
+            Some(RuntimeMode::FullAccess) | None => Self::FullAccess,
+        }
+    }
+
+    /// Value for Claude Code's `--permission-mode`.
+    pub(crate) fn claude_mode(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "plan",
+            Self::Supervised => "manual",
+            Self::AutoAcceptEdits => "acceptEdits",
+            Self::Auto => "dontAsk",
+            Self::FullAccess => "bypassPermissions",
+        }
+    }
+
+    /// Codex sandbox policy. `None` runs without a sandbox or approvals.
+    pub(crate) fn codex_sandbox(self) -> Option<&'static str> {
+        match self {
+            Self::ReadOnly | Self::Supervised => Some("read-only"),
+            Self::AutoAcceptEdits | Self::Auto => Some("workspace-write"),
+            Self::FullAccess => None,
         }
     }
 
@@ -306,13 +336,7 @@ pub(super) fn build_command_plan_with_effort(
     };
     let (program, args, stdin_prompt) = match request.provider {
         AgentProvider::Claude => {
-            let claude_mode = match request.permission_mode {
-                PermissionMode::ReadOnly => "plan",
-                PermissionMode::Supervised => "manual",
-                PermissionMode::AutoAcceptEdits => "acceptEdits",
-                PermissionMode::Auto => "dontAsk",
-                PermissionMode::FullAccess => "bypassPermissions",
-            };
+            let claude_mode = request.permission_mode.claude_mode();
             let dispatch = ModelFamily::Anthropic.render(&packet, effort, claude_mode);
             let mut args = vec![
                 "--print".into(),
@@ -340,19 +364,10 @@ pub(super) fn build_command_plan_with_effort(
             if let Some((_, effort)) = dispatch.effort_option {
                 effort.append_cli_args("codex", &mut args);
             }
-            // Approval is a global Codex option, before exec. Never grant an
+            // Approval is a global Codex config override before exec. Never grant an
             // unsandboxed retry for unattended workspace edits.
-            let sandbox = match request.permission_mode {
-                PermissionMode::ReadOnly | PermissionMode::Supervised => {
-                    Some(("read-only", "never"))
-                }
-                PermissionMode::AutoAcceptEdits | PermissionMode::Auto => {
-                    Some(("workspace-write", "never"))
-                }
-                PermissionMode::FullAccess => None,
-            };
-            if let Some((sandbox, approval)) = sandbox {
-                args.splice(..0, ["--ask-for-approval".into(), approval.into()]);
+            if let Some(sandbox) = request.permission_mode.codex_sandbox() {
+                args.splice(..0, ["-c".into(), "approval_policy=\"never\"".into()]);
                 args.extend(["--sandbox".into(), sandbox.into()]);
             } else {
                 args.push("--dangerously-bypass-approvals-and-sandbox".into());

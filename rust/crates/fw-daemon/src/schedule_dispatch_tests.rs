@@ -501,3 +501,157 @@ fn scheduled_runs_share_a_stable_prefix_and_end_with_the_occurrence() {
     assert!(first.ends_with("[Scheduled occurrence: occ-2026-12-18T09:00:00+09:00]"));
     assert!(second.ends_with("[Scheduled occurrence: occ-2026-12-19T09:00:00+09:00]"));
 }
+
+#[test]
+fn redirected_delegate_schedule_honors_read_only_and_missing_legacy_target_ceilings() {
+    use crate::runner::{PermissionMode, StubAgentRunner, StubBehavior};
+    use crate::schedules::{DueScheduleRun, ExecutionMode, ScheduleCategory, ScheduleRouting};
+    use crate::threads::ThreadStore;
+
+    let dir = crate::storage::tests::temp_root("sched-redirected-delegate-ceiling");
+    let now = Utc::now();
+    let store = ThreadStore::open(&dir).unwrap();
+    store
+        .set_permission_ceiling("main-console", PermissionMode::ReadOnly)
+        .unwrap();
+
+    let stub = Arc::new(StubAgentRunner::with_behavior(
+        StubBehavior::CompleteImmediately {
+            summary: "done".into(),
+        },
+    ));
+    let mut svc = SessionService::new(store, stub.clone());
+    svc.managed_policy_path = dir.join("no-policy.json");
+    let svc = Arc::new(svc);
+    let completions = Arc::new(Completions::default());
+    svc.subscribe(completions.clone());
+    let routes = ScheduleRoutes {
+        balancer: None,
+        telemetry: None,
+        sessions: Arc::clone(&svc),
+        web: WebHostConfig::new()
+            .with_managed_policy_path(dir.join("no-policy.json"))
+            .with_prompt_threads(svc.thread_store()),
+        policy: Some(AutoPolicyStore::new(&dir)),
+        live: Some(super::delegate_guards::healthy()),
+        eval: None,
+        toggles: Some(ToggleStore::new(&dir)),
+        slots: Arc::new(AtomicUsize::new(0)),
+        completions,
+    };
+
+    let as_of = now.to_rfc3339();
+    let reset = (now + chrono::Duration::hours(4)).to_rfc3339();
+    let status = json!({
+        "ok": true,
+        "snapshot_at": as_of,
+        "provider_pacing_modes": {},
+        "meters": {
+            "claude": {
+                "ok": true,
+                "as_of": as_of,
+                "five_hour": { "pct": 10.0, "resets_at": reset },
+                "weekly": { "pct": 10.0, "window_min": 10080, "resets_at": reset }
+            }
+        }
+    });
+    let providers = json!({
+        "claude": {"enabled": true, "available": true, "installed": true, "authenticated": true}
+    });
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let make_run = |id: &str, target: &str, legacy_target: bool| DueScheduleRun {
+        category: ScheduleCategory::Custom,
+        core_id: None,
+        schedule_id: id.into(),
+        occurrence_id: format!("occ-{id}"),
+        name: id.into(),
+        prompt: "check repo".into(),
+        provider: Some("claude".into()),
+        model: Some("claude-sonnet-5-5".into()),
+        reasoning_effort: None,
+        execution_mode: ExecutionMode::Delegate,
+        target_thread_id: Some(target.into()),
+        use_schedule_provider: true,
+        legacy_target,
+        compute: None,
+        routing: ScheduleRouting::default(),
+        scheduled_for_ms: now.timestamp_millis(),
+        run_number: 1,
+    };
+    let make_req = || ResolvedPromptRequest {
+        prompt: "check repo".into(),
+        provider: "claude".into(),
+        model: Some("claude-sonnet-5-5".into()),
+        effort: None,
+        project: None,
+        history: Vec::new(),
+        attachments: Vec::new(),
+        prompt_id: None,
+        permission_mode: None,
+        agy_mode: crate::web_host_routes::HeadlessMode::resolve(None, false, None),
+    };
+
+    // 1. Redirected from ReadOnly main-console -> must run as ReadOnly (Claude plan + research).
+    let run_ro = make_run("sch-ro-main", "main-console", false);
+    assert_eq!(
+        routes
+            .dispatch(&run_ro, &make_req(), false, false, ComputeAttempts::default(), &snap)
+            .unwrap(),
+        "done"
+    );
+    // 2. Redirected from missing legacy target -> fails closed to ReadOnly.
+    let run_missing = make_run("sch-missing-legacy", "legacy-deleted-thread", true);
+    assert_eq!(
+        routes
+            .dispatch(&run_missing, &make_req(), false, false, ComputeAttempts::default(), &snap)
+            .unwrap(),
+        "done"
+    );
+    // 3. Redirected from FullAccess main-console -> default work-thread ceiling (Supervised).
+    svc.thread_store()
+        .lock()
+        .unwrap()
+        .set_permission_ceiling("main-console", PermissionMode::FullAccess)
+        .unwrap();
+    let run_full = make_run("sch-full-main", "main-console", false);
+    assert_eq!(
+        routes
+            .dispatch(&run_full, &make_req(), false, false, ComputeAttempts::default(), &snap)
+            .unwrap(),
+        "done"
+    );
+
+    let plans = stub.recorded_plans();
+    assert_eq!(plans.len(), 3);
+    fn claude_mode(plan: &crate::runner::CommandPlan) -> Option<&str> {
+        plan.args
+            .windows(2)
+            .find(|w| w[0] == "--permission-mode")
+            .map(|w| w[1].as_str())
+    }
+    assert_eq!(claude_mode(&plans[0]), Some("plan"));
+    assert_eq!(
+        plans[0].env.get(fw_contract::tool_profile::TOOL_PROFILE_ENV).map(String::as_str),
+        Some(fw_contract::tool_profile::RESEARCH),
+        "redirected ReadOnly main-console must clamp delegate to ReadOnly: {:?}",
+        plans[0].args
+    );
+    assert_eq!(claude_mode(&plans[1]), Some("plan"));
+    assert_eq!(
+        plans[1].env.get(fw_contract::tool_profile::TOOL_PROFILE_ENV).map(String::as_str),
+        Some(fw_contract::tool_profile::RESEARCH),
+        "redirected missing legacy target must fail closed to ReadOnly: {:?}",
+        plans[1].args
+    );
+    assert_eq!(claude_mode(&plans[2]), Some("manual"));
+    assert_eq!(
+        plans[2].env.get(fw_contract::tool_profile::TOOL_PROFILE_ENV).map(String::as_str),
+        Some(fw_contract::tool_profile::RESEARCH),
+        "redirected FullAccess main-console keeps default work-thread Supervised ceiling: {:?}",
+        plans[2].args
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

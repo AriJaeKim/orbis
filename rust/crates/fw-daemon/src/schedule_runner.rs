@@ -143,7 +143,13 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             history: Vec::new(),
             prompt_id: Some(crate::execution_journal::schedule_root(&run.occurrence_id)),
             permission_mode: None,
-            agy_mode: Default::default(),
+            // Only Direct runs execute this request's mode. Console runs resolve theirs
+            // from the target thread. The CLI runner applies managed policy at launch.
+            agy_mode: HeadlessMode::resolve(None, calibration || run.routing.read_only, None)
+                .limit(crate::http::schedule_dispatch::target_thread_limit(
+                    &self.routes,
+                    run.target_thread_id.as_deref(),
+                )),
         };
         let is_auto = req.provider == "auto";
         // A schedule pinned to an ML-capable provider (e.g. `codex` or `agy`) without
@@ -402,6 +408,40 @@ mod tests {
                 reply: format!("ok-from-{}", request.provider),
                 latency_ms: Some(1),
             })
+        }
+    }
+
+    #[test]
+    fn schedule_dispatch_direct_gives_every_provider_full_access_except_read_only_and_calibration() {
+        use crate::runner::PermissionMode::{FullAccess, ReadOnly};
+        let exec = Arc::new(QuotaFallbackExecutor {
+            fail_provider: None,
+            recorded: Mutex::new(Vec::new()),
+        });
+        let (status, providers) = test_snapshot();
+        let dispatcher = PromptExecutorScheduleDispatcher::new(exec.clone())
+            .with_schedule_test_memory()
+            .with_now_fn(test_now)
+            .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), providers.clone()))));
+        for provider in ["antigravity", "claude", "codex", "gemini"] {
+            let mut run = test_run(provider, "Summarize today's commits");
+            dispatcher.dispatch(&run).unwrap();
+            run.routing.read_only = true;
+            dispatcher.dispatch(&run).unwrap();
+            run.routing.read_only = false;
+            run.category = crate::schedules::ScheduleCategory::ModelCalibration;
+            // Claude never runs calibration. The others run, then fail to save their
+            // report because this fixture has no store.
+            let (error, expected): (_, &[_]) = if provider == "claude" {
+                ("claude_ml_context_excluded", &[FullAccess, ReadOnly])
+            } else {
+                ("calibration_store_unavailable", &[FullAccess, ReadOnly, ReadOnly])
+            };
+            assert_eq!(dispatcher.dispatch(&run).unwrap_err(), error);
+            let calls = std::mem::take(&mut *exec.recorded.lock().unwrap());
+            assert_eq!(calls[0].provider, provider);
+            let access: Vec<_> = calls.iter().map(|call| call.agy_mode.access).collect();
+            assert_eq!(access, expected, "{provider}");
         }
     }
 
