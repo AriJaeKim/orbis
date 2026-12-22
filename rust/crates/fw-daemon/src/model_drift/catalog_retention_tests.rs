@@ -576,12 +576,7 @@ fn stale_withdrawn_efforts_are_pruned_and_re_added_accurately() {
     assert!(astra.observed_efforts.iter().any(|e| e == "ultracode"));
 }
 
-#[test]
-fn drift_store_enforces_max_drift_file_bytes_on_write_and_read() {
-    let dir = temp_root("catalog_drift_max_bytes");
-    let store = ModelDriftStore::new(&dir);
-    let now = fixed_now();
-
+fn large_catalog_batch() -> Vec<CatalogObservation> {
     // Build 256 maximally-sized catalog drift entries (16 long efforts + 32 long options each)
     // that would naively exceed MAX_DRIFT_FILE_BYTES (1 MiB) when serialized alongside seen_ids.
     let long_efforts: Vec<String> = (0..16)
@@ -590,7 +585,7 @@ fn drift_store_enforces_max_drift_file_bytes_on_write_and_read() {
     let long_options: Vec<String> = (0..32)
         .map(|i| format!("option_key_{i:02}_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJ"))
         .collect();
-    let batch: Vec<CatalogObservation> = (0..300)
+    (0..300)
         .map(|i| CatalogObservation {
             provider: "provider_with_a_very_long_name_for_budget_testing_0123456789".into(),
             model_id: format!(
@@ -599,8 +594,108 @@ fn drift_store_enforces_max_drift_file_bytes_on_write_and_read() {
             observed_efforts: long_efforts.clone(),
             observed_options: long_options.clone(),
         })
-        .collect();
+        .collect()
+}
 
+fn drift_connector() -> Value {
+    json!({
+        "id":"drift", "providerId":"generic_webhook", "kind":"notification_sink",
+        "builtin":false, "label":"Drift", "enabled":true, "requireHumanApproval":false,
+        "redactPayloads":true, "credentialEnv":"HOOK_TOKEN", "target":"ops",
+        "endpointUrl":"http://127.0.0.1:18903/drift"
+    })
+}
+
+#[test]
+fn failed_events_only_put_blocks_observation_until_recovery() {
+    use crate::web_host_routes::connectors_routes::save_with_events_using;
+    let dir = temp_root("catalog_put_race");
+    let now = fixed_now();
+    let mut body = json!({"connectors":[drift_connector()]});
+    std::fs::write(dir.join("connectors.json"), body.to_string()).unwrap();
+    body["connectors"][0]["events"] = json!(["model_catalog_drift"]);
+    let transport = RecordingTransport::new();
+    let observer = ModelDriftStore::new(&dir).with_webhook_transport(transport.clone());
+    let reader = ModelDriftStore::new(&dir);
+    let (started, ready) = std::sync::mpsc::channel();
+    let mut worker = None;
+    let result = save_with_events_using(&dir, &body, now.timestamp_millis(), |_, _| {
+        assert!(reader.load_catalog_drift().unwrap().connector_events.contains_key("drift"));
+        worker = Some(std::thread::spawn(move || {
+            started.send(()).unwrap();
+            observer.observe_catalog_models(&[unknown_model(999)], now, None).unwrap()
+        }));
+        ready.recv().unwrap();
+        let wait = std::time::Duration::from_millis(50);
+        let lock = dir.join("catalog_drift_state.json.lock");
+        assert!(fw_core::storage::lock_sidecar(&lock, wait, wait).is_err());
+        Err(std::io::Error::other("base save failed"))
+    });
+    assert_eq!(result.unwrap_err().status, 503);
+    assert_eq!(worker.unwrap().join().unwrap().len(), 1);
+    assert_eq!(transport.calls(), 0);
+    assert!(reader.load_catalog_drift().unwrap().connector_events.is_empty());
+}
+
+#[test]
+fn failed_connector_save_restores_evicted_history_exactly() {
+    use crate::web_host_routes::connectors_routes::save_with_events_using;
+    use fw_core::catalog_drift_state::MAX_CATALOG_DRIFT_OVERFLOW_IDS;
+    use std::fmt::Write;
+    let dir = temp_root("catalog_put_eviction");
+    let store = ModelDriftStore::new(&dir);
+    let now = fixed_now();
+    let mut file = store.load_catalog_drift().unwrap();
+    let mut overflow = String::new();
+    for id in 0..MAX_CATALOG_DRIFT_OVERFLOW_IDS {
+        write!(overflow, "{id:016x}").unwrap();
+    }
+    file.catalog_drift_seen_overflow = Some(overflow);
+    store.save_catalog_unlocked(&mut file, now.timestamp_millis()).unwrap();
+    store.observe_catalog_models(&large_catalog_batch(), now, None).unwrap();
+    let before = std::fs::read(store.catalog_path()).unwrap();
+    let original = store.load_catalog_drift().unwrap();
+    let events: Vec<_> = (0..32).map(|i| format!("catalog.updated.custom.event.{i}")).collect();
+    let connectors: Vec<_> = (0..32).map(|i| {
+        let mut item = drift_connector();
+        item["id"] = json!(format!("sink-{i}"));
+        item["events"] = json!(events);
+        item
+    }).collect();
+    let body = json!({"connectors":connectors});
+    let mut attempted = false;
+    let result = save_with_events_using(&dir, &body, now.timestamp_millis(), |_, _| {
+        let staged = store.load_catalog_drift().unwrap();
+        assert_eq!(staged.connector_events.len(), 32);
+        assert_ne!(staged.catalog_drift_seen_overflow, original.catalog_drift_seen_overflow);
+        attempted = true;
+        Err(std::io::Error::other("base save failed"))
+    });
+    assert_eq!(result.unwrap_err().status, 503);
+    assert!(attempted);
+    assert_eq!(std::fs::read(store.catalog_path()).unwrap(), before);
+}
+
+#[test]
+fn restore_absent_catalog_rejects_redirected_state_dir() {
+    let dir = temp_root("catalog_restore_redirect");
+    let outside = dir.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let link = crate::storage::tests::RedirectGuard::new(dir.join("state"), &outside);
+    let path = outside.join("catalog_drift_state.json");
+    std::fs::write(&path, b"keep").unwrap();
+    let store = ModelDriftStore::new(&link.0);
+    assert!(store.restore_catalog_bytes_unlocked(None).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"keep");
+}
+
+#[test]
+fn drift_store_enforces_max_drift_file_bytes_on_write_and_read() {
+    let dir = temp_root("catalog_drift_max_bytes");
+    let store = ModelDriftStore::new(&dir);
+    let now = fixed_now();
+
+    let batch = large_catalog_batch();
     let recorded = store.observe_catalog_models(&batch, now, None).unwrap();
     assert_eq!(recorded.len(), 300);
     let on_disk_len = std::fs::metadata(store.catalog_path()).unwrap().len() as usize;

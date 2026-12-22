@@ -54,6 +54,14 @@ pub fn default_provider_instance_ids() -> BTreeMap<String, String> {
 /// `daemon_http.t3_provider_instance_ids`, or top-level `t3_provider_instance_ids`)
 /// from a parsed `config.json` document. Invalid shapes or values fail closed.
 pub fn parse_provider_instance_ids(config: &Value) -> io::Result<BTreeMap<String, String>> {
+    if !config.is_object() {
+        return Err(invalid("config.json must be a JSON object"));
+    }
+    for section in ["t3_quota_source", "daemon_http"] {
+        if config.get(section).is_some_and(|v| !v.is_null() && !v.is_object()) {
+            return Err(invalid("invalid provider configuration section"));
+        }
+    }
     let mut out = default_provider_instance_ids();
     let sources = [
         config
@@ -93,7 +101,7 @@ fn apply_provider_instance_ids(
             ));
         };
         let trimmed = val.trim();
-        if trimmed.is_empty()
+        if !is_valid_t3_cache_instance_id(trimmed)
             || trimmed.len() > MAX_PROVIDER_INSTANCE_ID_LEN
             || trimmed.chars().any(char::is_control)
             || secrets::looks_like_raw_secret(trimmed, false)

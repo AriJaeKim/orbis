@@ -262,18 +262,21 @@ fn custom_provider_record_scoped(
 }
 
 fn collect_custom_provider_efforts(
-    path: &Path,
+    state_dir: &Path,
     provider: Provider,
     model_prefix: Option<&str>,
     target_base: &str,
     out: &mut BTreeSet<String>,
-) -> bool {
-    let Some(bytes) = read_bytes_bounded(path, MAX_CUSTOM_PROVIDERS_FILE_BYTES) else {
-        return false;
+) -> io::Result<bool> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid custom provider catalog");
+    let bytes = match VerifiedDir::strict(state_dir)
+        .and_then(|dir| dir.bounded_read(CUSTOM_PROVIDERS_FILE_NAME, MAX_CUSTOM_PROVIDERS_FILE_BYTES))
+    {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(invalid()),
     };
-    let Ok(doc) = parse_custom_providers_document(&bytes) else {
-        return false;
-    };
+    let doc = parse_custom_providers_document(&bytes).map_err(|_| invalid())?;
     // An explicit custom catalog also owns withdrawals of entire records.
     let mut found = model_prefix.is_some_and(|id| !drift_provider_matches(provider, id));
     for record in &doc.providers {
@@ -292,7 +295,7 @@ fn collect_custom_provider_efforts(
             }
         }
     }
-    found
+    Ok(found)
 }
 
 /// Select the authoritative valid live catalog snapshot by timestamp BEFORE
@@ -353,7 +356,7 @@ fn read_provider_t3_snapshot(
         Provider::Bonsai => return Ok(None),
     };
     if !is_valid_t3_cache_instance_id(cache_id) {
-        return Ok(None);
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid t3 cache instance id"));
     }
     let Some(t3_home) = env_lookup("T3CODE_HOME")
         .filter(|v| !v.is_empty())
@@ -450,13 +453,15 @@ pub(super) fn discover_catalog_efforts(
     if !has_authoritative_live_cache
         && let Some(state_dir) = skill_dir.map(|dir| dir.join(DAEMON_STATE_SUBDIR))
     {
-        let custom_authoritative = collect_custom_provider_efforts(
-            &state_dir.join(CUSTOM_PROVIDERS_FILE_NAME),
+        let Ok(custom_authoritative) = collect_custom_provider_efforts(
+            &state_dir,
             provider,
             model_prefix.as_deref(),
             &target_base,
             &mut found,
-        );
+        ) else {
+            return Vec::new();
+        };
         // Only fall back to historical drift state when no live provider cache
         // currently covers this provider/model, preventing stale drift entries
         // from resurrecting models or efforts a live catalog already withdrew.
