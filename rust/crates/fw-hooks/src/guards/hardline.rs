@@ -42,7 +42,7 @@ impl HardlineKind {
     }
 }
 
-const SHELL_CARRIERS: &[&str] = &[
+pub(super) const SHELL_CARRIERS: &[&str] = &[
     "iex",
     "invoke-expression",
     "trap",
@@ -276,7 +276,7 @@ fn tokenize_for_hardline(text: &str, ps: bool) -> Result<Vec<Vec<String>>, Failu
     let home_re = HOME_BRACE_RE.get_or_init(|| Regex::new(r"(?i)\$\{home\}").unwrap());
     let folded_home = home_re.replace_all(text, regex::NoExpand("$HOME"));
     let normalized_breaks = folded_home.replace(['\r', '\u{0085}', '\u{2028}', '\u{2029}'], "\n");
-    super::shell::split_lenient(&normalized_breaks, ps)
+    super::shell::split_scoped(&normalized_breaks, ps)
 }
 
 /// Full budgeted hardline, Windows/PowerShell destructive, and fetch-exec inspection.
@@ -429,8 +429,7 @@ pub(super) fn inspect_hardline(
             }
         }
         for variant in &seen_variants {
-            let mut dir = cwd.map(str::to_owned);
-            let mut previous_dir = None;
+            let mut dirs = directories::Tracker::new(cwd.map(Into::into));
             let mut vars = std::collections::HashMap::new();
             let mut scriptblock = false;
             if ps_text::dotnet_calls(variant)?
@@ -439,10 +438,18 @@ pub(super) fn inspect_hardline(
             {
                 return Ok(Some(HardlineKind::WindowsDestructive));
             }
-            for raw_words in tokenize_for_hardline(variant, is_ps)?
-                .into_iter()
-                .flat_map(|words| context::readings(words, &mut budget_hit))
+            for (nth, raw_words) in
+                tokenize_for_hardline(variant, is_ps)?
+                    .into_iter()
+                    .flat_map(|words| {
+                        context::readings(words, &mut budget_hit)
+                            .into_iter()
+                            .enumerate()
+                    })
             {
+                if dirs.command(nth, &raw_words) {
+                    continue;
+                }
                 if scriptblock {
                     queue.push((raw_words.join(" "), depth + 1, true, false));
                     scriptblock = false;
@@ -498,19 +505,11 @@ pub(super) fn inspect_hardline(
                     let exe = windows_hardline::normalize_exe(program);
                     let all_args = args;
                     let args = redirects::plain(all_args);
-                    if directories::is_change(&exe) {
-                        if args.iter().any(|a| a == "-") {
-                            std::mem::swap(&mut dir, &mut previous_dir);
-                        } else {
-                            let target = directories::target(args).unwrap_or("~");
-                            let next = directories::resolve(dir.as_deref(), target);
-                            previous_dir = dir.replace(next);
-                        }
-                    }
+                    dirs.follow(&exe, args);
                     let local = words
                         .iter()
                         .find_map(|w| w.strip_prefix("--chdir="))
-                        .or(dir.as_deref());
+                        .or(dirs.dir());
                     let scoped = context::scope_args(&exe, args, local);
                     let preview = stmt_whatif_ok
                         && (is_ps || !matches!(exe.as_str(), "rm" | "rd" | "rmdir"))

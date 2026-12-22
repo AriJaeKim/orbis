@@ -1,14 +1,17 @@
 //! Read-only classification of sensitive paths and command chains.
 #![forbid(unsafe_code)]
 use super::{
-    redirects,
+    command_context::short_value,
+    directories, redirects, self_repo,
     shell::Finding,
     windows_hardline::{self as win, normalize_exe},
 };
 
 #[derive(Default)]
 pub(super) struct Policy {
-    /// A command named a credential.
+    /// A command named a credential, if only to list it.
+    named: bool,
+    /// A command named a credential in a way that needs review.
     credential: bool,
     /// A command could read the credential itself, not only its name or mode.
     content: bool,
@@ -25,7 +28,12 @@ const NETWORK: &[&str] = &[
     "wget",
     "ssh",
     "scp",
+    "sftp",
+    "rsync",
     "nc",
+    "ncat",
+    "netcat",
+    "socat",
     "iwr",
     "irm",
     "invoke-webrequest",
@@ -56,41 +64,155 @@ fn reads_metadata_only(exe: &str) -> bool {
     )
 }
 
-fn is_ssh_folder(path: &str) -> bool {
-    path.replace('\\', "/")
-        .trim_end_matches('/')
-        .ends_with("/.ssh")
+/// Whether an `rsync` command names another host.
+fn is_remote_copy(args: &[String]) -> bool {
+    redirects::plain(args).iter().any(|arg| {
+        let host = arg.split('/').next().unwrap_or("");
+        !arg.starts_with('-')
+            && !arg.contains(char::is_whitespace)
+            // One letter before the colon is a drive.
+            && host.find(':').is_some_and(|at| at > 1)
+    })
+}
+
+/// Whether a command connects to another host.
+fn is_network(exe: &str, args: &[String]) -> bool {
+    NETWORK.contains(&exe) && (exe != "rsync" || is_remote_copy(args))
+}
+
+/// Commands that send what they read from a pipe without an option that says so.
+fn sends_stdin(exe: &str) -> bool {
+    matches!(
+        exe,
+        "ssh"
+            | "sftp"
+            | "nc"
+            | "ncat"
+            | "netcat"
+            | "socat"
+            | "iwr"
+            | "irm"
+            | "invoke-webrequest"
+            | "invoke-restmethod"
+    )
+}
+
+/// Whether a PowerShell web command ends with an option whose value is an expression, such as
+/// `-Headers @{X=(...)}` or `-Uri (...)`. The lexer reads the expression as other commands.
+fn takes_expression(args: &[String]) -> bool {
+    let words = redirects::plain(args);
+    let Some(last) = words.last() else {
+        return true;
+    };
+    let last = last.to_ascii_lowercase();
+    let option = match last.as_str() {
+        "@" => words
+            .len()
+            .checked_sub(2)
+            .map(|i| words[i].to_ascii_lowercase()),
+        _ => Some(last),
+    };
+    option.is_some_and(|name| {
+        ["-uri", "-headers", "-body", "-form"]
+            .iter()
+            .any(|full| name.len() >= 3 && full.starts_with(&name))
+    })
+}
+
+/// Whether a curl option reads its value, or a part of it, from a file.
+fn curl_sends_file(args: &[String], at: usize) -> bool {
+    let arg = &args[at];
+    let next = || args.get(at + 1).map_or("", String::as_str);
+    if let Some(long) = arg.strip_prefix("--") {
+        return [
+            "data",
+            "form",
+            "upload-file",
+            "json",
+            "config",
+            "expand-",
+            "variable",
+        ]
+        .iter()
+        .any(|name| long.starts_with(name))
+            || (matches!(long, "header" | "proxy-header") && next().starts_with('@'))
+            || (long == "url-query" && next().contains('@'));
+    }
+    match short_value(arg, "AbcCdDeEFhHKmoPQrtTuUwxXyYz") {
+        Some(('d' | 'F' | 'T' | 'K', _)) => true,
+        Some(('H', "")) => next().starts_with('@'),
+        Some(('H', value)) => value.starts_with('@'),
+        _ => false,
+    }
 }
 
 /// Whether a network command sends more than its own literal arguments: an upload option, a
 /// file copy, or an expansion. Takes the arguments in their original case.
 fn sends_data(exe: &str, args: &[String]) -> bool {
-    if exe == "scp" || args.iter().any(|a| a.contains(['$', '\x60'])) {
+    if matches!(exe, "scp" | "rsync") || args.iter().any(|a| a.contains(['$', '\x60'])) {
         return true;
     }
-    args.iter().any(|arg| {
-        let low = arg.to_ascii_lowercase();
-        let long = |names: &[&str]| names.iter().any(|name| low.starts_with(name));
-        match exe {
-            "curl" => {
-                long(&["--data", "--form", "--upload-file", "--json", "--config"])
-                    || super::command_context::short_value(arg, "AbcCdDeEFhHKmoPQrtTuUwxXyYz")
-                        .is_some_and(|(option, _)| matches!(option, 'd' | 'F' | 'T' | 'K'))
+    if sends_stdin(exe)
+        && redirects::replaces_stdin(args)
+        && redirects::stdin_file(args) != Some("/dev/null")
+    {
+        return true;
+    }
+    let web = matches!(
+        exe,
+        "iwr" | "irm" | "invoke-webrequest" | "invoke-restmethod"
+    );
+    (web && takes_expression(args))
+        || args.iter().enumerate().any(|(at, arg)| {
+            let low = arg.to_ascii_lowercase();
+            let long = |names: &[&str]| names.iter().any(|name| low.starts_with(name));
+            match exe {
+                "curl" => curl_sends_file(args, at),
+                // `--input-file` requests each line of a file.
+                "wget" => {
+                    long(&["--post", "--body", "--input-file"])
+                        || short_value(arg, "aABDeiIloOPQRtTUwX").is_some_and(|(o, _)| o == 'i')
+                }
+                "sftp" => short_value(arg, "BbcDFiJloPRSsX").is_some_and(|(o, _)| o == 'b'),
+                "socat" => long(&["file:", "open:", "gopen:", "exec:", "system:"]),
+                _ if web => {
+                    long(&["-b", "-inf", "-fo"]) || (low.starts_with("@{") && low.contains('('))
+                }
+                _ => false,
             }
-            "wget" => long(&["--post", "--body"]),
-            "iwr" | "irm" | "invoke-webrequest" | "invoke-restmethod" => {
-                long(&["-b", "-inf", "-fo"])
-            }
-            _ => false,
-        }
-    })
+        })
+}
+
+/// Whether a pattern in a credential folder can match a file whose name starts with `name`.
+fn may_match(pattern: &str, name: &str) -> bool {
+    let Some(at) = pattern.find(['*', '?', '[', '{']) else {
+        return false;
+    };
+    let literal = &pattern[..at];
+    (literal.starts_with(name) || name.starts_with(literal)) && !pattern.ends_with(".pub")
+}
+
+/// The SSH folder itself, or a pattern for the files in it.
+fn is_ssh_listing(path: &str) -> bool {
+    let path = directories::normalize(path);
+    let path = path.trim_end_matches('/');
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    name == ".ssh" || (may_match(name, "id_") && (dir == ".ssh" || dir.ends_with("/.ssh")))
 }
 
 fn credential_path(path: &str) -> bool {
-    let path = path.replace('\\', "/");
-    let p = path.trim_end_matches('/');
-    p.ends_with("/.ssh")
+    // The part suffixes of `curl -F 'x=@FILE;type=TYPE'`.
+    let end = [";type=", ";filename=", ";headers=", ";encoder="]
+        .iter()
+        .filter_map(|suffix| path.find(suffix))
+        .min();
+    let path = &path[..end.unwrap_or(path.len())];
+    let normal = directories::normalize(path);
+    let p = normal.trim_end_matches('/');
+    let (dir, name) = p.rsplit_once('/').unwrap_or(("", p));
+    is_ssh_listing(p)
         || p.contains(".ssh/id_") && !p.ends_with(".pub")
+        || (dir.ends_with(".aws") && may_match(name, "credentials"))
         || [
             ".aws/credentials",
             ".claude/.credentials.json",
@@ -99,9 +221,10 @@ fn credential_path(path: &str) -> bool {
         .iter()
         .any(|suffix| p.ends_with(suffix))
 }
+
 /// Shell startup files, Git hooks, and agent instructions. Expects a lowercase path.
 pub(super) fn is_startup_path(path: &str) -> bool {
-    let path = path.replace('\\', "/");
+    let path = directories::normalize(path);
     let name = path.rsplit('/').next().unwrap_or("");
     matches!(
         name,
@@ -113,7 +236,9 @@ pub(super) fn is_startup_path(path: &str) -> bool {
             | ".zshrc"
             | "$profile"
             | "authorized_keys"
-    ) || path.contains(".git/hooks/")
+    ) || name.starts_with("$profile.")
+        || path.contains(".git/hooks/")
+        || path.ends_with(".git/hooks")
 }
 fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
     let (mut pi, mut ti) = (0, 0);
@@ -219,25 +344,46 @@ fn is_ps_binary_op(arg: &str) -> bool {
             .is_some_and(|op| PS_BINARY_OPS.contains(&op))
 }
 
+/// Whether an argument names a credential. The key that SSH itself signs in with is not sent.
 fn has_credential_arg(exe: &str, args: &[String]) -> bool {
-    let is_ssh = matches!(exe, "ssh" | "scp");
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
+    let is_ssh = matches!(exe, "ssh" | "scp" | "sftp");
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
         if is_ssh {
-            if a == "-i" {
-                i += 2;
+            if matches!(arg.as_str(), "-i" | "-o") {
+                let value = it.next().map_or("", String::as_str);
+                if arg == "-i" || value.starts_with("identityfile") {
+                    continue;
+                }
+                if credential_path(value) {
+                    return true;
+                }
                 continue;
             }
-            if a.starts_with("-i") && a.len() > 2 {
-                i += 1;
+            if (arg.starts_with("-i") && arg.len() > 2) || arg.starts_with("-oidentityfile") {
                 continue;
             }
         }
-        if credential_path(a) {
+        if exe == "rsync" {
+            // `-e 'ssh -i KEY'` is an SSH command line.
+            let shell = match arg.as_str() {
+                "-e" | "--rsh" => it.next().map(String::as_str),
+                _ => arg.strip_prefix("--rsh="),
+            };
+            if let Some(shell) = shell {
+                let words: Vec<String> = shell.split_whitespace().map(str::to_owned).collect();
+                if has_credential_arg("ssh", &words) {
+                    return true;
+                }
+                continue;
+            }
+        }
+        if credential_path(arg)
+            // A list of files, or the options of a `socat` address.
+            || (!arg.contains(char::is_whitespace) && arg.split([',', ';']).any(credential_path))
+        {
             return true;
         }
-        i += 1;
     }
     false
 }
@@ -375,24 +521,24 @@ impl Policy {
         let preview = whatif_ok && args.iter().any(|a| a.eq_ignore_ascii_case("-whatif"));
         let has = |word: &str| args.iter().any(|a| a == word);
         self.fed |= matches!(exe, "xargs" | "parallel");
-        let network = NETWORK.contains(&exe);
+        let network = is_network(exe, raw_args);
         if !matches!(exe, "echo" | "printf" | "write-output") && has_credential_arg(exe, all_args) {
             if network {
                 return Some(Finding::SensitiveTransfer);
             }
             let metadata = reads_metadata_only(exe);
+            self.named = true;
             self.content |= !metadata;
             // Listing or fixing the mode of `~/.ssh` itself reveals no key.
             self.credential |= !metadata
                 || all_args
                     .iter()
-                    .any(|a| credential_path(a) && !is_ssh_folder(a));
+                    .any(|a| credential_path(a) && !is_ssh_listing(a));
         }
-        self.sends |= network
-            && (self.fed
-                || (self.piped && matches!(exe, "ssh" | "nc"))
-                || sends_data(exe, raw_args));
-        if self.content && self.sends {
+        self.sends |=
+            network && (self.fed || (self.piped && sends_stdin(exe)) || sends_data(exe, raw_args));
+        // `ls KEY | xargs cat` reads what another command only named.
+        if (self.content || (self.named && self.fed)) && self.sends {
             return Some(Finding::SensitiveTransfer);
         }
         if self.credential {
@@ -404,19 +550,7 @@ impl Policy {
                 && args
                     .iter()
                     .any(|a| a.ends_with("\\run") || a.ends_with("\\runonce")))
-            || (matches!(
-                exe,
-                "cp" | "mv"
-                    | "copy"
-                    | "copy-item"
-                    | "install"
-                    | "add-content"
-                    | "set-content"
-                    | "out-file"
-                    | "tee"
-                    | "touch"
-                    | "rm"
-            ) && args.iter().any(|a| is_startup_path(a)))
+            || self_repo::writes_to(exe, args, &is_startup_path)
         {
             return Some(Finding::Startup);
         }

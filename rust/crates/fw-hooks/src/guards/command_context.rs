@@ -345,7 +345,7 @@ pub(super) fn fork_loop(text: &str) -> bool {
     .any(|cap| (2..=4).all(|n| cap[n] == cap[1]))
 }
 
-fn is_interpreter_name(exe: &str) -> bool {
+pub(super) fn is_interpreter_name(exe: &str) -> bool {
     matches!(
         exe,
         "node" | "deno" | "bun" | "py" | "pypy" | "perl" | "awk" | "ruby" | "php"
@@ -476,6 +476,7 @@ pub(super) fn scope_args(exe: &str, args: &[String], cwd: Option<&str>) -> Vec<S
             | "ri"
             | "rmdir"
             | "del"
+            | "erase"
             | "find"
             | "chmod"
             | "chown"

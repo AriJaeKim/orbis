@@ -1,18 +1,17 @@
 //! Self-repository and Orbis control-file protection helpers for `shell::inspect`.
 #![forbid(unsafe_code)]
 
-use super::{command_policy, fetch_exec, shell::PARAM_PREFIX, windows_hardline};
+use super::{command_policy, directories, fetch_exec, shell::PARAM_PREFIX, windows_hardline};
 
-#[derive(Clone, Copy, Default)]
-pub(super) enum Location {
-    #[default]
+enum Location {
     Ordinary,
     Controls,
     Claude,
     Grants,
 }
 
-pub(super) fn location(path: &str) -> Location {
+/// Expects a normalized path.
+fn location(path: &str) -> Location {
     if path
         .split('/')
         .any(|p| matches!(p, ".fleet-watch" | ".orbis" | "c-watchdog"))
@@ -27,13 +26,14 @@ pub(super) fn location(path: &str) -> Location {
     }
 }
 
-pub(super) fn protected(path: &str, local: Location) -> bool {
-    let unwrapped = match windows_hardline::ps_param_value(path) {
-        Some((_, val)) => val,
-        None => path,
-    };
-    let path = unwrapped.replace('\\', "/");
-    let path = path.trim_end_matches('/');
+/// Whether a directory holds protected files.
+pub(super) fn is_control_dir(path: &str) -> bool {
+    let path = directories::normalize(path).to_ascii_lowercase();
+    !matches!(location(path.trim_end_matches('/')), Location::Ordinary)
+}
+
+/// Whether a normalized path names a protected file or folder.
+fn names_control(path: &str) -> bool {
     let (dir, leaf) = path.rsplit_once('/').unwrap_or(("", path));
     let name = leaf
         .split(':')
@@ -41,20 +41,41 @@ pub(super) fn protected(path: &str, local: Location) -> bool {
         .unwrap_or("")
         .trim_end_matches(['.', ' ']);
     let glob = name.contains(['*', '?', '[']);
-    let relative = !path.starts_with('/') && !dir.contains(':') && !path.starts_with("~/");
-    let parent = match location(dir) {
-        Location::Ordinary if relative && matches!(dir, "" | ".") => local,
-        other => other,
-    };
     matches!(
         name,
         ".fleet-watch" | ".orbis" | "c-watchdog" | ".claude" | "grants_approved.sha256"
-    ) || matches!(parent, Location::Controls)
-        || (relative && matches!(local, Location::Controls))
-        || (matches!(parent, Location::Claude)
-            && (matches!(name, "settings.json" | "settings.local.json") || glob))
-        || (matches!(parent, Location::Grants) && (name == "grants.md" || glob))
-        || (glob && name.starts_with("grant"))
+    ) || (glob && name.starts_with("grant"))
+        || match location(dir) {
+            Location::Controls => true,
+            Location::Claude => matches!(name, "settings.json" | "settings.local.json") || glob,
+            Location::Grants => name == "grants.md" || glob,
+            Location::Ordinary => false,
+        }
+}
+
+/// Whether an argument names a protected file or folder, read in the directory `local`.
+pub(super) fn protected(path: &str, local: Option<&str>) -> bool {
+    let unwrapped = match windows_hardline::ps_param_value(path) {
+        Some((_, val)) => val,
+        None => path,
+    };
+    let path = directories::normalize(unwrapped);
+    let path = path.trim_end_matches('/');
+    if names_control(path) {
+        return true;
+    }
+    let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let relative = !path.starts_with('/') && !dir.contains(':') && !path.starts_with("~/");
+    let Some(local) = local.filter(|_| relative) else {
+        return false;
+    };
+    let local = directories::normalize(local);
+    matches!(location(local.trim_end_matches('/')), Location::Controls)
+        || (!matches!(path, "" | ".")
+            && !path.starts_with(['~', '$', '%'])
+            && names_control(
+                directories::normalize(&format!("{local}/{path}")).trim_end_matches('/'),
+            ))
 }
 
 /// Files a download command writes. Arguments are already lowercase.
@@ -127,27 +148,30 @@ pub(super) fn is_dotnet_file_op(exe: &str) -> bool {
     )
 }
 
-pub(super) fn self_repo_guard(exe: &str, args: &[String], local: Location) -> bool {
+pub(super) fn self_repo_guard(exe: &str, args: &[String], local: Option<&str>) -> bool {
     if exe == "pkill" {
         return args.iter().any(|a| command_policy::process_pattern(a));
     }
     if matches!(exe, "stop-process" | "taskkill" | "killall") {
         return args.iter().any(|a| command_policy::process_name(a));
     }
+    writes_to(exe, args, &|path| protected(path, local))
+}
+
+/// Whether a command can change a file that `selects` accepts. Arguments are already lowercase.
+pub(super) fn writes_to(exe: &str, args: &[String], selects: &dyn Fn(&str) -> bool) -> bool {
     if fetch_exec::is_fetch_command(exe) {
-        return download_outputs(exe, args)
-            .iter()
-            .any(|p| protected(p, local));
+        return download_outputs(exe, args).into_iter().any(selects);
     }
     if is_dotnet_file_op(exe) {
         return args
             .iter()
-            .any(|a| a.split([',', '\'', '"']).any(|p| protected(p.trim(), local)));
+            .any(|a| a.split([',', '\'', '"']).any(|p| selects(p.trim())));
     }
     if matches!(exe, "python" | "python3" | "py") {
         return args.iter().any(|a| {
             a.contains("open(")
-                && a.split(['\'', '"']).any(|p| protected(p, local))
+                && a.split(['\'', '"']).any(selects)
                 && a.split(['\'', '"'])
                     .any(|p| matches!(p, "a" | "w" | "wb" | "x"))
         });
@@ -156,7 +180,7 @@ pub(super) fn self_repo_guard(exe: &str, args: &[String], local: Location) -> bo
         return args
             .iter()
             .filter_map(|a| a.strip_prefix("of="))
-            .any(|p| protected(p, local));
+            .any(selects);
     }
     let write = matches!(
         exe,
@@ -201,8 +225,6 @@ pub(super) fn self_repo_guard(exe: &str, args: &[String], local: Location) -> bo
             }));
     write
         && args.iter().any(|p| {
-            protected(p, local)
-                || (p.contains(',')
-                    && windows_hardline::ps_array_items(p).any(|item| protected(item, local)))
+            selects(p) || (p.contains(',') && windows_hardline::ps_array_items(p).any(selects))
         })
 }

@@ -1,7 +1,9 @@
 //! Git subcommand and refspec inspection for `protected_branches`.
 #![forbid(unsafe_code)]
 
-use super::{command_context::short_value, Checked, Failure::Invalid};
+use super::{
+    command_context::short_value, wrappers::may_expand_to_nothing, Checked, Failure::Invalid,
+};
 
 /// Whether `arg` is the long option `name` or an abbreviation of at least `min` bytes, with or
 /// without an attached value. Git accepts any unambiguous abbreviation.
@@ -299,7 +301,7 @@ fn check_branch(
         if options && a.starts_with('-') && a.len() > 1 {
             if matches!(
                 a.as_str(),
-                "-u" | "--set-upstream-to" | "--format" | "--sort" | "--points-at"
+                "--set-upstream-to" | "--format" | "--sort" | "--points-at"
             ) {
                 it.next();
                 continue;
@@ -317,10 +319,20 @@ fn check_branch(
                 rename |= is_long(a, "--move", 4);
                 copy |= is_long(a, "--copy", 5);
             } else {
-                delete |= a.contains(['d', 'D']);
-                force |= a.contains('f');
-                rename |= a.contains(['m', 'M']);
-                copy |= a.contains(['c', 'C']);
+                // The value of `-u` may be attached, and its letters are not options.
+                let letters = match short_value(a, "u") {
+                    Some((_, upstream)) => {
+                        if upstream.is_empty() {
+                            it.next();
+                        }
+                        &a[..a.len() - upstream.len()]
+                    }
+                    None => a,
+                };
+                delete |= letters.contains(['d', 'D']);
+                force |= letters.contains('f');
+                rename |= letters.contains(['m', 'M']);
+                copy |= letters.contains(['c', 'C']);
             }
         } else if !a.is_empty() {
             operands.push(normalize_ref(a));
@@ -346,9 +358,15 @@ fn check_branch(
     )
 }
 
-fn check_update_ref(args: &[String], protected: &dyn Fn(&str) -> bool) -> Option<&'static str> {
+fn check_update_ref(
+    args: &[String],
+    protected: &dyn Fn(&str) -> bool,
+    current: &str,
+) -> Option<&'static str> {
     let mut it = args.iter();
     let mut options = true;
+    let mut target = None;
+    let mut deref = true;
     while let Some(a) = it.next() {
         if options && a == "--" {
             options = false;
@@ -356,14 +374,20 @@ fn check_update_ref(args: &[String], protected: &dyn Fn(&str) -> bool) -> Option
             if is_long(a, "--stdin", 3) {
                 return Some("dynamic-refspec");
             }
+            deref &= !is_long(a, "--no-deref", 6);
             if a == "-m" {
                 it.next();
             }
         } else if !a.is_empty() {
-            return check_ref(normalize_ref(a), protected, "protected-branch");
+            target = target.or(Some(normalize_ref(a)));
         }
     }
-    None
+    let target = target?;
+    if target == "@" || target.eq_ignore_ascii_case("HEAD") {
+        // `HEAD` is written through to the branch that is checked out.
+        return (deref && protected(current)).then_some("protected-branch");
+    }
+    check_ref(target, protected, "protected-branch")
 }
 
 /// Refspecs of `git fetch` and `git pull` that write a local branch.
@@ -482,6 +506,7 @@ struct Checkout<'a> {
 fn parse_checkout<'a>(verb: &str, args: &'a [String]) -> Checkout<'a> {
     let switch = verb == "switch";
     let mut operand = None;
+    let mut paths = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == "--" {
@@ -492,6 +517,8 @@ fn parse_checkout<'a>(verb: &str, args: &'a [String]) -> Checkout<'a> {
             break;
         }
         if !a.starts_with('-') || a == "-" {
+            // `git checkout main file` restores a path. An expansion may be no operand at all.
+            paths |= !switch && operand.is_some() && !may_expand_to_nothing(a);
             operand = operand.or(Some(a.as_str()));
             continue;
         }
@@ -525,7 +552,7 @@ fn parse_checkout<'a>(verb: &str, args: &'a [String]) -> Checkout<'a> {
         };
     }
     Checkout {
-        branch: operand,
+        branch: operand.filter(|_| !paths),
         forced: false,
     }
 }
@@ -626,7 +653,7 @@ fn check_verb(
     match verb {
         "push" | "send-pack" => check_push(rest, protected, unqualified),
         "branch" => Ok(check_branch(rest, protected, current)),
-        "update-ref" => Ok(check_update_ref(rest, protected)),
+        "update-ref" => Ok(check_update_ref(rest, protected, current)),
         "fetch" | "pull" => Ok(check_fetch(rest, protected)),
         "subtree" => check_subtree(rest, protected, unqualified),
         "worktree" => Ok(check_worktree(rest, protected)),

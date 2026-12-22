@@ -1,12 +1,13 @@
 //! Synthetic command_regex replay. Compile each pattern once with the native hook engine.
 //! Shares the deobfuscated command-guard engine with `fw-hooks` (`guard_commands`).
 use super::*;
-use fw_hooks::guards::{self, BuiltinPreviewVerdict, Failure, COMMANDS};
+use fw_hooks::guards::{
+    self, BuiltinPreviewVerdict, COMMANDS, Failure, PREVIEW_POWERSHELL_TOOL, PREVIEW_TOOL,
+};
 
 const MAX_EXAMPLES: usize = 32;
 const MAX_COMMAND_CHARS: usize = 4096;
 const MAX_SCAN_CHARS: usize = 65_536;
-const PREVIEW_TOOL: &str = "Preview";
 pub(super) const ACTIONS: [&str; 3] = ["block", "require_approval", "warn"];
 
 pub(super) fn tool(value: &Value) -> bool {
@@ -62,7 +63,7 @@ impl<'a> Rule<'a> {
         }
         let config = guards::config(
             &json!({"enabled":true,"modules":{(COMMANDS):{
-                "enabled":true,"rules":[{"id":"preview","tools":[PREVIEW_TOOL],
+                "enabled":true,"rules":[{"id":"preview","tools":[PREVIEW_TOOL,PREVIEW_POWERSHELL_TOOL],
                     "pattern":rule["pattern"],"action":"deny"}]
             }}}),
             COMMANDS,
@@ -75,7 +76,12 @@ impl<'a> Rule<'a> {
                 matches.push(None);
                 continue;
             }
-            let event = json!({"hook_event_name":"PreToolUse","tool_name":PREVIEW_TOOL,
+            let tool = if example_powershell(example)? {
+                PREVIEW_POWERSHELL_TOOL
+            } else {
+                PREVIEW_TOOL
+            };
+            let event = json!({"hook_event_name":"PreToolUse","tool_name":tool,
                 "tool_input":{"command":example["command"]}});
             let matched = match guards::evaluate(COMMANDS, &config, &event) {
                 Ok(response) if response == hit => true,

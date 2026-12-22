@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use super::*;
-use crate::guards::{config, evaluate, ALLOW};
+use crate::guards::{config, evaluate, ALLOW, COMMANDS};
 use serde_json::{json, Value};
 
 fn decision(tool: &str, cmd: &str) -> Value {

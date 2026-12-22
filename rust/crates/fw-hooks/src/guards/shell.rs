@@ -1,15 +1,19 @@
 //! Literal shell inspection only. No expansion, filesystem access or subprocesses.
 #![forbid(unsafe_code)]
 use super::{
-    directories, envelope, hardline, heredoc,
+    command_context::readings,
+    directories::{self, Tracker},
+    hardline, heredoc,
     lex_words::{self, is_windows_backslash, take_descriptor},
     ps_parens, ps_text,
     redirects::{self, Redirect},
-    self_repo::{is_dotnet_file_op, location, protected, self_repo_guard, Location},
+    self_repo::{is_dotnet_file_op, protected, self_repo_guard},
     unicode,
     wrappers::shell_command,
-    Checked, Failure, COMMANDS,
+    Checked, Failure,
 };
+
+pub(super) use super::finding::Finding;
 
 pub(super) const PARAM_PREFIX: [char; 5] = ['-', '/', '\u{2013}', '\u{2014}', '\u{2015}'];
 const BYTES: usize = 64 * 1024;
@@ -17,70 +21,13 @@ const STEPS: usize = 48 * 1024;
 const TOKENS: usize = 4096;
 pub(super) const NESTING: usize = 32;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Finding {
-    ParserBudgetExceeded,
-    Invisible,
-    Escape,
-    Windows,
-    SelfRepo,
-    SensitiveTransfer,
-    SensitiveRead,
-    Startup,
-    Hardline(hardline::HardlineKind),
-    Syntax,
-}
-
-impl Finding {
-    pub(super) fn is_deny(self) -> bool {
-        matches!(
-            self,
-            Self::SensitiveTransfer | Self::SelfRepo | Self::Hardline(_)
-        )
-    }
-
-    pub(super) fn code(self) -> &'static str {
-        match self {
-            Self::ParserBudgetExceeded => "ParserBudgetExceeded",
-            Self::Invisible => "invisible-control",
-            Self::Escape => "shell-escape",
-            Self::Windows => "windows-evasion",
-            Self::SelfRepo => "self_repo_guard",
-            Self::SensitiveTransfer => "credential-transfer",
-            Self::SensitiveRead => "credential-read",
-            Self::Startup => "startup-write",
-            Self::Hardline(kind) => kind.code(),
-            Self::Syntax => "shell-syntax",
-        }
-    }
-
-    pub(super) fn response(self) -> String {
-        let message = match self {
-            Self::ParserBudgetExceeded => "Shell inspection exceeded its work limit.",
-            Self::Invisible => "Hidden Unicode control in shell input.",
-            Self::Escape => "Encoded shell escape requires review.",
-            Self::Windows => "Shell indirection or escaped command requires review.",
-            Self::SensitiveTransfer => "Command may transmit credentials.",
-            Self::SensitiveRead => "Credential access requires review.",
-            Self::Startup => "Startup or agent instruction changes require review.",
-            Self::SelfRepo => "Command may modify protected Orbis controls.",
-            Self::Hardline(kind) => kind.message(),
-            Self::Syntax => "Incomplete shell quoting requires review.",
-        };
-        envelope(
-            COMMANDS,
-            if self.is_deny() { "deny" } else { "ask" },
-            self.code(),
-            message,
-        )
-    }
-}
-
 struct Budget {
     steps: usize,
     tokens: usize,
     /// Substitutions inside `${...}` that are being read.
     nested: usize,
+    /// Report where a subshell starts and ends, for [`Tracker::command`].
+    scopes: bool,
 }
 
 impl Default for Budget {
@@ -89,6 +36,7 @@ impl Default for Budget {
             steps: STEPS,
             tokens: TOKENS,
             nested: 0,
+            scopes: false,
         }
     }
 }
@@ -391,8 +339,13 @@ fn lex(
                     }
                     .word(&fd),
                 );
-            } else if !matches!(c, ' ' | '\t') && !words.is_empty() {
-                cmds.push(redirects::order(std::mem::take(&mut words)));
+            } else if !matches!(c, ' ' | '\t') {
+                if !words.is_empty() {
+                    cmds.push(redirects::order(std::mem::take(&mut words)));
+                }
+                if budget.scopes && !powershell {
+                    cmds.extend(directories::boundary(text, index));
+                }
             }
         } else {
             started = true;
@@ -432,22 +385,30 @@ pub(super) fn split_lenient(text: &str, powershell: bool) -> Checked<Vec<Vec<Str
     })
 }
 
+/// [`split_lenient`] with the subshell boundaries that [`Tracker::command`] reads.
+pub(super) fn split_scoped(text: &str, powershell: bool) -> Checked<Vec<Vec<String>>> {
+    let mut budget = Budget {
+        scopes: true,
+        ..Budget::default()
+    };
+    lex(text, &mut budget, &mut None, true, powershell).map_err(|reason| match reason {
+        Finding::ParserBudgetExceeded => Failure::ParserBudgetExceeded,
+        _ => Failure::Invalid,
+    })
+}
+
 fn budget_or_hardline(text: &str) -> Finding {
     hardline::fallback_inspect(text).map_or(Finding::ParserBudgetExceeded, Finding::Hardline)
 }
 
 pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option<Finding> {
-    let local = cwd
+    let cwd_dir: directories::Dir = cwd
         .filter(|p| p.len() <= 16384)
-        .map(|p| {
-            location(
-                p.to_ascii_lowercase()
-                    .replace('\\', "/")
-                    .trim_end_matches('/'),
-            )
-        })
-        .unwrap_or_default();
-    let mut budget = Budget::default();
+        .map(|p| p.to_ascii_lowercase().replace('\\', "/").into());
+    let mut budget = Budget {
+        scopes: true,
+        ..Budget::default()
+    };
     if text.len() > BYTES {
         return Some(budget_or_hardline(text));
     }
@@ -467,13 +428,14 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
         pending.extend(
             variants
                 .into_iter()
-                .map(|v| (v, 0, local, powershell, true)),
+                .map(|v| (v, 0, cwd_dir.clone(), powershell, true)),
         );
     }
-    pending.push((lex_root, 0, local, powershell, false));
+    pending.push((lex_root, 0, cwd_dir, powershell, false));
     // Text over a limit is reported only when nothing else decides the command.
     let mut budget_hit = false;
-    while let Some((raw_body, depth, mut local, powershell, detection_only)) = pending.pop() {
+    while let Some((raw_body, depth, local, powershell, detection_only)) = pending.pop() {
+        let mut dirs = Tracker::new(local.clone());
         // Rewritten text can lose escape characters. Only the original source
         // determines syntax review, but any variant can trigger a control deny.
         let mut review = original_review;
@@ -495,7 +457,9 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
             body
         };
         match lex_words::expose_param_hashes(&body, powershell) {
-            Ok(Some(exposed)) => pending.push((exposed, depth, local, powershell, detection_only)),
+            Ok(Some(exposed)) => {
+                pending.push((exposed, depth, local.clone(), powershell, detection_only));
+            }
             Ok(None) => {}
             Err(_) => budget_hit = true,
         }
@@ -503,12 +467,12 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
             .then(|| ps_text::strip_glued_comments(&body))
             .flatten()
         {
-            pending.push((stripped, depth, local, powershell, true));
+            pending.push((stripped, depth, local.clone(), powershell, true));
         }
         // Detection-only text has lost the quotes that tell a value from a command.
         if powershell && !detection_only {
             if let Some(flat) = ps_parens::flatten(&body) {
-                pending.push((flat, depth, local, powershell, true));
+                pending.push((flat, depth, local.clone(), powershell, true));
             }
         }
         let piped = body.replace("||", "").contains('|');
@@ -517,13 +481,13 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
         let Ok(dotnet) = ps_text::dotnet_calls(&body) else {
             return Some(budget_or_hardline(text));
         };
-        let writes_controls = |local: Location| {
+        let writes_controls = |dir: Option<&str>| {
             dotnet
                 .iter()
                 .filter(|call| is_dotnet_file_op(&call.name))
-                .any(|call| call.literals().any(|item| protected(&item, local)))
+                .any(|call| call.literals().any(|item| protected(&item, dir)))
         };
-        if writes_controls(local) {
+        if writes_controls(dirs.dir()) {
             return Some(Finding::SelfRepo);
         }
         if !detection_only {
@@ -539,13 +503,13 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                 pending.extend(
                     literal
                         .iter()
-                        .map(|v| (v.clone(), depth + 1, local, false, true)),
+                        .map(|v| (v.clone(), depth + 1, local.clone(), false, true)),
                 );
             }
             pending.extend(
                 literal
                     .into_iter()
-                    .map(|v| (v, depth + 1, local, powershell, false)),
+                    .map(|v| (v, depth + 1, local.clone(), powershell, false)),
             );
             if body.contains("& (") || body.contains("&(") {
                 review.get_or_insert(Finding::Windows);
@@ -560,7 +524,7 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
             Ok(subs) => {
                 pending.extend(
                     subs.into_iter()
-                        .map(|v| (v, depth + 1, local, powershell, detection_only)),
+                        .map(|v| (v, depth + 1, local.clone(), powershell, detection_only)),
                 );
             }
             Err(Failure::ParserBudgetExceeded) => return Some(budget_or_hardline(text)),
@@ -571,7 +535,7 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                 Ok(hidden) => pending.extend(
                     hidden
                         .into_iter()
-                        .map(|v| (v, depth + 1, local, powershell, true)),
+                        .map(|v| (v, depth + 1, local.clone(), powershell, true)),
                 ),
                 Err(_) => return Some(budget_or_hardline(text)),
             }
@@ -584,14 +548,17 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
         let creates_script = body.to_ascii_lowercase().contains("[scriptblock]::create");
         let whatif_ok = body.to_ascii_lowercase().contains("whatif")
             && super::whatif::whatif_preview_is_real(&body, powershell);
-        for raw_words in commands
+        for (nth, raw_words) in commands
             .into_iter()
-            .flat_map(|words| super::command_context::readings(words, &mut budget_hit))
+            .flat_map(|words| readings(words, &mut budget_hit).into_iter().enumerate())
         {
+            if dirs.command(nth, &raw_words) {
+                continue;
+            }
             let lower_words: Vec<String> =
                 raw_words.iter().map(|w| w.to_ascii_lowercase()).collect();
             for target in redirects::outputs(&lower_words) {
-                if protected(target, local) {
+                if protected(target, dirs.dir()) {
                     return Some(Finding::SelfRepo);
                 }
                 if super::command_policy::is_startup_path(target) {
@@ -640,7 +607,7 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                             | "grep"
                             | "ls"
                             | "git"
-                    ) && all_args.iter().any(|a| protected(a, local))
+                    ) && all_args.iter().any(|a| protected(a, dirs.dir()))
                     {
                         review.get_or_insert(Finding::Syntax);
                     }
@@ -657,7 +624,7 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                         original_review.get_or_insert(reason);
                     }
                 }
-                if self_repo_guard(exe, args, local) {
+                if self_repo_guard(exe, args, dirs.dir()) {
                     return Some(Finding::SelfRepo);
                 }
                 if let Ok(inners) =
@@ -665,32 +632,27 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                 {
                     for inner in inners {
                         if inner != body {
-                            pending.push((inner, depth + 1, local, false, detection_only));
+                            pending.push((inner, depth + 1, dirs.shared(), false, detection_only));
                         }
                     }
                 }
                 match exe {
-                    e if directories::is_change(e) => {
-                        if let Some(dir) = directories::target(args) {
-                            let path = dir.replace('\\', "/");
-                            let dest = location(path.trim_end_matches('/'));
-                            if !matches!(dest, Location::Ordinary)
-                                || path.starts_with('/')
-                                || path.starts_with("~/")
-                                || path.contains(':')
-                            {
-                                local = dest;
-                                if writes_controls(local) {
-                                    return Some(Finding::SelfRepo);
-                                }
-                            }
+                    e if dirs.follow(e, args) => {
+                        if writes_controls(dirs.dir()) {
+                            return Some(Finding::SelfRepo);
                         }
                     }
                     "iex" | "invoke-expression" => {
                         review = Some(Finding::Windows);
                         if let Ok(inner) = shell_command(exe, raw_args) {
                             if !inner.is_empty() && inner != body {
-                                pending.push((inner, depth + 1, local, true, detection_only));
+                                pending.push((
+                                    inner,
+                                    depth + 1,
+                                    dirs.shared(),
+                                    true,
+                                    detection_only,
+                                ));
                             }
                         }
                     }
@@ -705,17 +667,29 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                         if let Ok(inner) = shell_command(exe, raw_args) {
                             if let Some(paths) = super::windows_hardline::cmd_literal_paths(&inner)
                             {
-                                pending.push((paths, depth + 1, local, false, true));
+                                pending.push((paths, depth + 1, dirs.shared(), false, true));
                             }
                             if !inner.is_empty() && inner != body {
-                                pending.push((inner, depth + 1, local, false, detection_only));
+                                pending.push((
+                                    inner,
+                                    depth + 1,
+                                    dirs.shared(),
+                                    false,
+                                    detection_only,
+                                ));
                             }
                         }
                     }
                     e if super::wrappers::is_command_carrier(e, raw_args) => {
                         match shell_command(e, raw_args) {
                             Ok(inner) if !inner.is_empty() && inner != body => {
-                                pending.push((inner, depth + 1, local, false, detection_only));
+                                pending.push((
+                                    inner,
+                                    depth + 1,
+                                    dirs.shared(),
+                                    false,
+                                    detection_only,
+                                ));
                             }
                             Ok(_) => {}
                             Err(_) => {
@@ -736,7 +710,7 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                                 pending.push((
                                     inner,
                                     depth + 1,
-                                    local,
+                                    dirs.shared(),
                                     matches!(exe, "pwsh" | "powershell"),
                                     detection_only,
                                 ));
@@ -750,7 +724,13 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                     e if super::tmux::is_send_keys(e) => {
                         if let Ok(inner) = shell_command(e, raw_args) {
                             if !inner.is_empty() && inner != body {
-                                pending.push((inner, depth + 1, local, false, detection_only));
+                                pending.push((
+                                    inner,
+                                    depth + 1,
+                                    dirs.shared(),
+                                    false,
+                                    detection_only,
+                                ));
                             }
                         }
                     }

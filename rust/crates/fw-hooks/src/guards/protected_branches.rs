@@ -114,8 +114,11 @@ impl Guard<'_> {
                         .flatten()
                     {
                         // Text that does not parse is reported for the original below.
-                        if let Ok(Some(rule)) = self.inspect(&paths, depth + 1, false) {
-                            return Ok(Some(rule));
+                        match self.inspect(&paths, depth + 1, false) {
+                            Ok(Some(rule)) if !git_branches::is_ask_rule(rule) => {
+                                return Ok(Some(rule));
+                            }
+                            _ => {}
                         }
                     }
                     if let Some(rule) = self.inspect(
@@ -244,8 +247,10 @@ impl Guard<'_> {
             if ps {
                 // `sh` may read it instead of PowerShell, whose reading decides the review.
                 let mut sub_guard = self.nested(&entry_current);
-                if let Ok(Some(rule)) = sub_guard.inspect(&body, depth + 1, false) {
-                    return Ok(Some(rule));
+                if let Ok(found) = sub_guard.inspect(&body, depth + 1, false) {
+                    if let Some(rule) = pending.add(Ok(found)) {
+                        return Ok(Some(rule));
+                    }
                 }
             }
             let result = self.inspect(&body, depth + 1, ps);
