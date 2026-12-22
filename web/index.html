@@ -70597,7 +70597,7 @@ function fwRecentWork(host, work) {
       .map(card => card.dataset.subagentId));
     for (const delegate of items) {
       const id = delegate.id || delegate.task_id || delegate.delegate_id;
-      if (delegate.parent_thread_id !== activeThreadId || !(shown.has(id) || isInlineSubagent(delegate))) continue;
+      if (!id || delegate.parent_thread_id !== activeThreadId || !(shown.has(id) || isInlineSubagent(delegate))) continue;
       refreshNativeDelegateCard(id).catch(() => {});
     }
   }

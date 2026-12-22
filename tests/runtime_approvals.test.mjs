@@ -227,3 +227,43 @@ test("open secret prompts are polled while open and once more after they close",
   assert.equal(synced.length, 5);
   createOpenRequests(null, () => {}).apply({ approvals: refs([]), secrets: { status: "ok", items: [] } });
 });
+
+test("truncated prefix shift reloads an open panel even when shown already contains the shifted items", async t => {
+  const two = { ...item, id: "apr-2" }, three = { ...item, id: "apr-3" };
+  let requests = [item, two, three];
+  const { panel, list, calls, bound } = setup(t, () => Response.json({ ok: true, requests }));
+  panel.open = true;
+  await bound.sync(refs([item, two], { truncated: true }));
+  assert.deepEqual([calls.length, ids(list)], [1, 3]);
+  // Identical truncated prefix does not reload.
+  await bound.sync(refs([item, two], { truncated: true }));
+  assert.equal(calls.length, 1);
+  // apr-1 closed elsewhere, shifting the truncated prefix to [apr-2, apr-3], both already in shown.
+  requests = [two, three];
+  await bound.sync(refs([two, three], { truncated: true }));
+  assert.deepEqual([calls.length, ids(list)], [2, 2]);
+});
+
+test("reconcile recovers after a failed update when the stream reconnects with the same items", async t => {
+  let fail = false;
+  const { panel, refresh, list, calls, status, bound } = setup(t, () => {
+    if (fail) throw Error("offline");
+    return Response.json({ ok: true, requests: [item] });
+  });
+  panel.open = true;
+  await bound.sync(refs([item]));
+  assert.equal(calls.length, 1);
+  assert.ok(list.querySelectorAll("button").every(button => !button.disabled));
+  // Manual refresh fails while panel stays open: current becomes false and buttons lock.
+  fail = true;
+  await refresh.click();
+  assert.equal(calls.length, 2);
+  assert.match(status.textContent, /unavailable/);
+  assert.ok(list.querySelectorAll("button").every(button => button.disabled));
+  // SSE reconnects with the same items: reconcile must reload and recover automatically.
+  fail = false;
+  await bound.sync(refs([item]));
+  assert.equal(calls.length, 3);
+  assert.equal(status.textContent, "1 pending");
+  assert.ok(list.querySelectorAll("button").every(button => !button.disabled));
+});

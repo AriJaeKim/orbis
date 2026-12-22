@@ -85,8 +85,13 @@ function bindInbox(panel, refresh, status, list, count) {
   // Never take the list away from someone who is typing or about to press a button.
   function reconcile() {
     if (busy || !panel.open || !latest || latest === covered) return;
-    const same = latest.items.every(entry => shown.has(refKey(entry)))
-      && (latest.truncated ? shown.size > latest.items.length : latest.items.length === shown.size);
+    const same = current && latest.items.every(entry => shown.has(refKey(entry)))
+      && (latest.truncated
+        ? shown.size > latest.items.length
+          && Boolean(covered?.truncated)
+          && covered.items.length === latest.items.length
+          && covered.items.every((entry, i) => refKey(entry) === refKey(latest.items[i]))
+        : latest.items.length === shown.size);
     if (same) covered = latest;
     else if (list.contains(document.activeElement)) status.textContent = "Requests changed. Refresh to view.";
     else return update();
