@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AckMessageResponse, MessageEnvelope, PollMessagesResponse } from "../../generated/v1-mailbox";
 import type { ThreadProfileResponse } from "../../generated/v1-work";
@@ -7,6 +7,7 @@ import { WorkbenchChatContext } from "../live-chat/WorkbenchChatContext";
 import { ThreadMailboxPanel, WITHHELD_PAYLOAD_TEXT } from "./ThreadMailboxPanel";
 import type { MailboxClient, MailboxDirectorySources } from "./mailboxClient";
 import { isClaudeText, isMlIsolationEnabled, prepareMailboxSend, verifiedBinding } from "./mailboxIsolation";
+import { useThreadMailbox } from "./useThreadMailbox";
 
 afterEach(() => {
   cleanup();
@@ -668,5 +669,136 @@ describe("ThreadMailboxPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(screen.getByTestId("msg-payload-msg_1").textContent).toBe(WITHHELD_PAYLOAD_TEXT));
     expect((document.querySelector('option[value="orbis:claude-chat"]') as HTMLOptionElement).disabled).toBe(true);
+  });
+
+  it("resets mlIsolationEnabled fail-closed immediately across active-thread and binding transitions", async () => {
+    const toggleOff = { toggles: { safety_guardrails: { claude_ml_context_isolation: false } } };
+    let resolveNextDir!: (val: MailboxDirectorySources) => void;
+    let dirCalls = 0;
+    const client = makeClient({
+      loadDirectorySources: vi.fn(() => {
+        dirCalls++;
+        if (dirCalls === 1) return Promise.resolve(makeDir({ togglesRes: toggleOff }));
+        return new Promise<MailboxDirectorySources>((res) => { resolveNextDir = res; });
+      }),
+    });
+
+    const baseThread = {
+      id: "main-console",
+      title: "Main",
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      messages: [],
+    };
+    const { rerender } = render(
+      <WorkbenchChatContext.Provider value={{ thread: baseThread, live: true }}>
+        <ThreadMailboxPanel client={client} />
+      </WorkbenchChatContext.Provider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("msg-payload-msg_1").textContent).toContain("Sensitive ML payload"));
+
+    const mlCheckbox = document.querySelector('input[name="ml_tainted"]') as HTMLInputElement;
+    const select = document.querySelector('select[name="recipient_select"]') as HTMLSelectElement;
+    fireEvent.click(mlCheckbox);
+    fireEvent.change(select, { target: { value: "orbis:claude-chat" } });
+    expect((document.querySelector('option[value="orbis:claude-chat"]') as HTMLOptionElement).disabled).toBe(false);
+    expect(select.value).toBe("orbis:claude-chat");
+
+    // 1. Same-thread binding transition (codex -> claude) while next directory load stays pending.
+    rerender(
+      <WorkbenchChatContext.Provider
+        value={{ thread: { ...baseThread, provider: "claude", model: "claude-opus-5-5" }, live: true }}
+      >
+        <ThreadMailboxPanel client={client} />
+      </WorkbenchChatContext.Provider>,
+    );
+    expect(screen.getByTestId("msg-payload-msg_1").textContent).toBe(WITHHELD_PAYLOAD_TEXT);
+    expect((document.querySelector('option[value="orbis:claude-chat"]') as HTMLOptionElement).disabled).toBe(true);
+    expect(select.value).toBe("");
+
+    // Attempting to send to a Claude target during pending revalidation is blocked client-side.
+    fireEvent.change(document.querySelector('input[name="custom_to"]')!, { target: { value: "orbis:claude-chat" } });
+    fireEvent.change(document.querySelector('input[name="subject"]')!, { target: { value: "ML note" } });
+    fireEvent.change(document.querySelector('textarea[name="body"]')!, { target: { value: "Weights" } });
+    fireEvent.submit(document.querySelectorAll("form")[1]!);
+    await waitFor(() => expect(screen.getByTestId("mailbox-status").textContent).toContain("Claude-bound recipient is disabled"));
+    expect(client.sendMessage).not.toHaveBeenCalled();
+
+    // Resolve pending load with toggle still off so we can test active-thread transition next.
+    resolveNextDir(makeDir({ togglesRes: toggleOff }));
+    await waitFor(() => expect((document.querySelector('option[value="orbis:claude-chat"]') as HTMLOptionElement).disabled).toBe(false));
+    fireEvent.change(document.querySelector('input[name="custom_to"]')!, { target: { value: "" } });
+    fireEvent.change(select, { target: { value: "orbis:claude-chat" } });
+    expect(select.value).toBe("orbis:claude-chat");
+
+    // 2. Active-thread ID transition while directory load stays pending restores fail-closed restrictions immediately.
+    rerender(
+      <WorkbenchChatContext.Provider
+        value={{ thread: { ...baseThread, id: "claude-chat", provider: "claude", model: "claude-opus-5-5" }, live: true }}
+      >
+        <ThreadMailboxPanel client={client} />
+      </WorkbenchChatContext.Provider>,
+    );
+    expect((document.querySelector('option[value="orbis:claude-chat"]') as HTMLOptionElement).disabled).toBe(true);
+    expect(select.value).toBe("");
+    fireEvent.change(document.querySelector('input[name="custom_to"]')!, { target: { value: "orbis:claude-chat" } });
+    fireEvent.submit(document.querySelectorAll("form")[1]!);
+    await waitFor(() => expect(screen.getByTestId("mailbox-status").textContent).toContain("Claude-bound recipient is disabled"));
+    expect(client.sendMessage).not.toHaveBeenCalled();
+
+    // 3. Direct hook render snapshot verifies first transition render (pre-effect) uses effectiveMlIsolation = true.
+    cleanup();
+    const snapshots: Array<{ mlIsolationEnabled: boolean; recipientSelect: string; claudeView: boolean }> = [];
+    let latestState!: ReturnType<typeof useThreadMailbox>;
+    const hookClient = makeClient({
+      loadDirectorySources: vi.fn(async () => makeDir({ togglesRes: toggleOff })),
+    });
+    function Harness(props: { liveActiveId: string; activeThreadProvider: string; activeThreadModel: string }) {
+      const st = useThreadMailbox({ client: hookClient, ...props });
+      latestState = st;
+      snapshots.push({
+        mlIsolationEnabled: st.mlIsolationEnabled,
+        recipientSelect: st.recipientSelect,
+        claudeView: st.claudeView,
+      });
+      return null;
+    }
+    const hookView = render(
+      <Harness liveActiveId="main-console" activeThreadProvider="codex" activeThreadModel="gpt-6.3-astra" />,
+    );
+    await waitFor(() => expect(latestState.mlIsolationEnabled).toBe(false));
+    act(() => {
+      latestState.onRecipientSelectChange("orbis:claude-chat");
+      latestState.setMlToggle(true);
+    });
+    await waitFor(() => expect(latestState.recipientSelect).toBe("orbis:claude-chat"));
+
+    const beforeBindingCount = snapshots.length;
+    hookView.rerender(
+      <Harness liveActiveId="main-console" activeThreadProvider="claude" activeThreadModel="claude-opus-5-5" />,
+    );
+    expect(snapshots[beforeBindingCount]).toEqual({
+      mlIsolationEnabled: true,
+      recipientSelect: "",
+      claudeView: true,
+    });
+
+    await waitFor(() => expect(latestState.mlIsolationEnabled).toBe(false));
+    act(() => {
+      latestState.onRecipientSelectChange("orbis:claude-chat");
+    });
+    await waitFor(() => expect(latestState.recipientSelect).toBe("orbis:claude-chat"));
+
+    const beforeActiveCount = snapshots.length;
+    hookView.rerender(
+      <Harness liveActiveId="claude-chat" activeThreadProvider="claude" activeThreadModel="claude-opus-5-5" />,
+    );
+    expect(snapshots[beforeActiveCount]).toEqual({
+      mlIsolationEnabled: true,
+      recipientSelect: "",
+      claudeView: true,
+    });
   });
 });

@@ -103,20 +103,23 @@ export function useThreadMailbox(opts: {
   const displayMlToggle = mlToggle || replyMlTainted;
   const effectiveMlTainted = displayMlToggle || senderMlExcluded;
 
+  const inTransition = liveActiveId !== lastActiveRef.current || bindingKey !== lastBindingRef.current;
+  const effectiveMlIsolation = mlIsolationEnabled || inTransition;
+
   const selectedRecipient = recipientSelect ? recipientMap.get(recipientSelect) : undefined;
   const effectiveRecipientSelect =
-    mlIsolationEnabled && effectiveMlTainted && selectedRecipient && isClaudeRecipient(selectedRecipient)
+    effectiveMlIsolation && effectiveMlTainted && selectedRecipient && isClaudeRecipient(selectedRecipient)
       ? ""
       : recipientSelect;
 
   const claudeView = isClaudeBoundView({
-    directoryVerified: directoryVerified && liveActiveId === lastActiveRef.current && bindingKey === lastBindingRef.current,
+    directoryVerified: directoryVerified && !inTransition,
     toFilter: toFilterRef.current,
     activeThreadId: liveActiveId,
     activeThreadProvider,
     activeThreadModel,
     recipientMap,
-    mlIsolationEnabled: mlIsolationEnabled || liveActiveId !== lastActiveRef.current || bindingKey !== lastBindingRef.current,
+    mlIsolationEnabled: effectiveMlIsolation,
   });
 
   const invalidateInbox = useCallback((summary: string | null, resetDir: boolean) => {
@@ -299,8 +302,8 @@ export function useThreadMailbox(opts: {
     } else if (bindingRef.current !== lastBindingRef.current) {
       lastBindingRef.current = bindingRef.current;
       dirSeqRef.current++;
-      directoryVerifiedRef.current = false;
-      setDirectoryVerified(false);
+      directoryVerifiedRef.current = false; mlIsolationRef.current = true;
+      setDirectoryVerified(false); setMlIsolationEnabled(true);
     }
     const gen = viewGenRef.current;
     const activeAtStart = activeRef.current;
@@ -357,8 +360,8 @@ export function useThreadMailbox(opts: {
     } else if (bindingKey !== lastBindingRef.current) {
       lastBindingRef.current = bindingKey;
       dirSeqRef.current++;
-      directoryVerifiedRef.current = false;
-      setDirectoryVerified(false);
+      directoryVerifiedRef.current = false; mlIsolationRef.current = true;
+      setDirectoryVerified(false); setMlIsolationEnabled(true);
     }
     void runAction(() => verifyAndLoad("refresh"));
   }, [liveActiveId, bindingKey, invalidateInbox, runAction, verifyAndLoad]);
@@ -417,13 +420,15 @@ export function useThreadMailbox(opts: {
     void runAction(async () => {
       setRefusalNotice("");
       const submittedDraftRev = draftRevRef.current;
+      const transitioning = liveActiveId !== lastActiveRef.current || bindingKey !== lastBindingRef.current
+        || activeRef.current !== lastActiveRef.current || bindingRef.current !== lastBindingRef.current;
       const target = customTo.trim() || effectiveRecipientSelect.trim();
       const tainted = displayMlToggle || replyParentIsTainted(replyTo, messageByIdRef.current) || senderMlExcluded;
       const { fingerprint, payload } = prepareMailboxSend({
         target, kind, urgency, subject, body, refsText, replyTo, tainted,
         recipientMap: recipientMapRef.current,
-        directoryVerified: directoryVerifiedRef.current,
-        mlIsolationEnabled: mlIsolationRef.current,
+        directoryVerified: directoryVerifiedRef.current && !transitioning,
+        mlIsolationEnabled: mlIsolationRef.current || transitioning,
       });
       const dedupeKey = pendingDedupeRef.current?.fingerprint === fingerprint
         ? pendingDedupeRef.current.key
@@ -457,7 +462,7 @@ export function useThreadMailbox(opts: {
 
   return {
     toFilterInput, includeRefusedInput, messages, inboxSummary, discardedNotice, hasMore,
-    statusText, busy, senderMlExcluded, mlIsolationEnabled, refusalNotice, deliverableRecipients,
+    statusText, busy, senderMlExcluded, mlIsolationEnabled: effectiveMlIsolation, refusalNotice, deliverableRecipients,
     recipientSelect: effectiveRecipientSelect, customTo, kind, urgency, subject, body, bodyBytes, bodyOverCap,
     replyTo, refsText, mlToggle: displayMlToggle, effectiveMlTainted, claudeView,
     setToFilterInput, setIncludeRefusedInput,
@@ -474,7 +479,9 @@ export function useThreadMailbox(opts: {
     setMlToggle: (checked: boolean) => {
       markDraftEdited();
       setMlToggle(checked);
-      if (checked && mlIsolationRef.current && recipientSelect) {
+      const iso = mlIsolationRef.current || liveActiveId !== lastActiveRef.current || bindingKey !== lastBindingRef.current
+        || activeRef.current !== lastActiveRef.current || bindingRef.current !== lastBindingRef.current;
+      if (checked && iso && recipientSelect) {
         const sel = recipientMapRef.current.get(recipientSelect);
         if (sel && isClaudeRecipient(sel)) setRecipientSelect("");
       }

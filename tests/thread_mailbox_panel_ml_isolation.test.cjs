@@ -181,3 +181,75 @@ test("switching to a different active thread ID restores fail-closed recipient r
   assert.match(panel.status(), /Claude-bound recipient is disabled/);
   assert.equal(sent.length, 0);
 });
+
+test("loadDirectory reset and stale-return paths restore recipient restrictions synchronously", async () => {
+  let deferFirstBatch = false, resolveFirstBatch = null;
+  let deferProfileFetch = false, resolveProfileFetch = null;
+  const sent = [];
+  const panel = await openMailbox((path, method, body) => {
+    if (path === "/v1/toggles") {
+      const res = {schema_version: 1, toggles: {safety_guardrails: {claude_ml_context_isolation: false}}};
+      if (deferFirstBatch) {
+        deferFirstBatch = false;
+        return new Promise(r => { resolveFirstBatch = () => r(res); });
+      }
+      return res;
+    }
+    if (path.startsWith("/v1/threads?view=summary")) {
+      return {schema_version: 1, has_more: false, threads: [
+        {id: "codex-main", title: "Codex", provider: "codex", model: "gpt-6.3-astra"},
+        {id: "opus-review", title: "Opus", provider: "claude", model: "claude-opus-5-5"},
+      ]};
+    }
+    if (path === "/v1/integrations/t3/threads") return {threads: [], next_offset: null};
+    if (path === "/v1/delegates") return {delegates: [{id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"}]};
+    if (path.endsWith("/profile")) {
+      const res = profRes(path);
+      if (deferProfileFetch && path.includes("opus-review")) {
+        deferProfileFetch = false;
+        return new Promise(r => { resolveProfileFetch = () => r(res); });
+      }
+      return res;
+    }
+    if (path.startsWith("/v1/messages?")) return mlMsgPage("m-dir", "orbis:opus-review", "Dir ML Secret");
+    if (path === "/v1/messages" && method === "POST") {
+      sent.push({to: body.to, ml_tainted: body.ml_tainted});
+      return {schema_version: 1, message: {id: "m-sent-" + sent.length, to: body.to, state: "queued"}};
+    }
+    throw new Error("Unexpected: " + method + " " + path);
+  }, {activeThreadId: "opus-review"});
+
+  // Initial load with claude_ml_context_isolation=false enables Claude options and permits selection.
+  await panel.refresh();
+  const select = panel.findAll(n => n.name === "recipient_select")[0];
+  const mlToggle = panel.findAll(n => n.name === "ml_tainted")[0];
+  mlToggle.checked = true;
+  mlToggle.listeners.change();
+  select.value = "orbis:opus-review";
+  assert.ok(select.children.filter(o => o.dataset?.claudeBound === "true").every(o => o.disabled === false));
+
+  // 1. Starting a new refresh resets mlIsolationEnabled=true and syncs recipient restrictions synchronously before awaits resolve.
+  deferFirstBatch = true;
+  const pendingRefresh = panel.refresh();
+  assert.equal(select.value, "");
+  assert.ok(select.children.filter(o => o.dataset?.claudeBound === "true").every(o => o.disabled === true));
+  resolveFirstBatch();
+  await pendingRefresh;
+  assert.ok(select.children.filter(o => o.dataset?.claudeBound === "true").every(o => o.disabled === false));
+
+  // 2. Stale-return path after view-key profile fetch restores mlIsolationEnabled=true and syncs recipient restrictions synchronously.
+  deferProfileFetch = true;
+  const staleRefresh = panel.refresh();
+  await new Promise(r => setImmediate(r));
+  assert.ok(typeof resolveProfileFetch === "function");
+  // Newer refresh completes with isolation=false and re-enables Claude options.
+  await panel.refresh();
+  select.value = "orbis:opus-review";
+  assert.ok(select.children.filter(o => o.dataset?.claudeBound === "true").every(o => o.disabled === false));
+  // Now resolve the stale profile fetch -> stale-return branch restores fail-closed restrictions synchronously.
+  resolveProfileFetch();
+  await staleRefresh;
+  assert.equal(select.value, "");
+  assert.ok(select.children.filter(o => o.dataset?.claudeBound === "true").every(o => o.disabled === true));
+  assert.equal(sent.length, 0);
+});

@@ -288,7 +288,14 @@ fn restricted_direct_send_requires_writable_profile_before_transport() {
         let head = crate::http::parse_head(raw.as_bytes()).unwrap();
         for store in [None, Some(profiles)] {
             let response = respond(
-                |_, _, _, _, _| panic!("unpersisted exclusion reached transport"),
+                |_, verb, id, input, options| {
+                    assert!(!options.recheck.unwrap()(), "unpersisted exclusion must fail recheck");
+                    deliver_with(
+                        verb, id, input, options,
+                        |_| Err(DeliveryError::Runtime),
+                        |_| panic!("unpersisted exclusion reached transport"),
+                    )
+                },
                 &head, Target::Thread("one"), Some(live), Some(dir), store, |_| panic!(),
             );
             assert_eq!(response.status, 409);
@@ -407,17 +414,6 @@ fn blocked_recheck_and_delivery_never_persist_ml_claude_excluded() {
         .unwrap();
         let response = respond(
             |_, _, _, _, options| {
-                // Reset profile exclusion so we observe whether the failed recheck mutates it.
-                profiles
-                    .lock()
-                    .unwrap()
-                    .patch_thread_profile(
-                        &key,
-                        serde_json::from_value(json!({"bindings":{"ml_claude_excluded":false}}))
-                            .unwrap(),
-                        chrono::Utc::now(),
-                    )
-                    .unwrap();
                 db.execute_batch(
                     r#"UPDATE orchestration_v2_projection_runs
                        SET provider='claudeAgent',provider_instance_id='claudeAgent',
@@ -435,9 +431,9 @@ fn blocked_recheck_and_delivery_never_persist_ml_claude_excluded() {
             |_| panic!(),
         );
         assert_eq!(response.status, 409);
-        assert_eq!(
+        assert_ne!(
             profiles.lock().unwrap().thread_profile(&key).unwrap().bindings.ml_claude_excluded,
-            Some(false),
+            Some(true),
             "blocked recheck must not persist ml_claude_excluded=true"
         );
 
@@ -449,16 +445,6 @@ fn blocked_recheck_and_delivery_never_persist_ml_claude_excluded() {
         .unwrap();
         let response = respond(
             |_, _, _, _, options| {
-                profiles
-                    .lock()
-                    .unwrap()
-                    .patch_thread_profile(
-                        &key,
-                        serde_json::from_value(json!({"bindings":{"ml_claude_excluded":false}}))
-                            .unwrap(),
-                        chrono::Utc::now(),
-                    )
-                    .unwrap();
                 db.execute_batch("UPDATE orchestration_v2_projection_runs SET status='waiting'")
                     .unwrap();
                 assert!(!options.recheck.unwrap()(), "waiting thread must fail recheck");
@@ -472,10 +458,74 @@ fn blocked_recheck_and_delivery_never_persist_ml_claude_excluded() {
             |_| panic!(),
         );
         assert_eq!(response.status, 409);
-        assert_eq!(
+        assert_ne!(
             profiles.lock().unwrap().thread_profile(&key).unwrap().bindings.ml_claude_excluded,
-            Some(false),
+            Some(true),
             "waiting recheck must not persist ml_claude_excluded=true"
+        );
+
+        // 4. Waiting thread with DeliveryMode::Steer rejects with 409 before transport and leaves profile unchanged.
+        let steer_text = json!({"message":"review embeddings","mode":"steer"}).to_string();
+        let steer_raw = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{steer_text}",
+            steer_text.len()
+        );
+        let steer_head = crate::http::parse_head(steer_raw.as_bytes()).unwrap();
+        let steer_blocked = respond(
+            |_, _, _, _, _| panic!("waiting steer must be rejected before transport"),
+            &steer_head,
+            Target::Thread("one"),
+            Some(live),
+            Some(dir),
+            Some(profiles),
+            |_| panic!(),
+        );
+        assert_eq!(steer_blocked.status, 409);
+        assert!(String::from_utf8_lossy(&steer_blocked.body).contains("t3_thread_not_sendable"));
+        assert_ne!(
+            profiles.lock().unwrap().thread_profile(&key).unwrap().bindings.ml_claude_excluded,
+            Some(true),
+            "waiting steer rejection must not persist ml_claude_excluded=true"
+        );
+
+        // 5. Pre-delivery failure before recheck (e.g. MCP transport unavailable) leaves profile unchanged.
+        db.execute_batch("UPDATE orchestration_v2_projection_runs SET status='running'").unwrap();
+        let unavailable = respond(
+            |_, _, _, _, _| Err(DeliveryError::Unavailable),
+            &head,
+            Target::Thread("one"),
+            Some(live),
+            Some(dir),
+            Some(profiles),
+            |_| panic!(),
+        );
+        assert_eq!(unavailable.status, 503);
+        assert_ne!(
+            profiles.lock().unwrap().thread_profile(&key).unwrap().bindings.ml_claude_excluded,
+            Some(true),
+            "pre-delivery failure before recheck must not persist ml_claude_excluded=true"
+        );
+
+        // 6. Thread becoming non-sendable (drain starts before recheck) rejects with 409 and leaves profile unchanged.
+        let drained = respond(
+            |_, _, _, _, options| {
+                crate::t3_handoff::tests::start_drain(dir, "one");
+                assert!(!options.recheck.unwrap()(), "drained thread must fail recheck");
+                Err(DeliveryError::NotSendable)
+            },
+            &head,
+            Target::Thread("one"),
+            Some(live),
+            Some(dir),
+            Some(profiles),
+            |_| panic!(),
+        );
+        assert_eq!(drained.status, 409);
+        assert!(String::from_utf8_lossy(&drained.body).contains("t3_thread_not_sendable"));
+        assert_ne!(
+            profiles.lock().unwrap().thread_profile(&key).unwrap().bindings.ml_claude_excluded,
+            Some(true),
+            "non-sendable drain failure must not persist ml_claude_excluded=true"
         );
     });
 }

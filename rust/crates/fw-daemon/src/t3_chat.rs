@@ -407,13 +407,14 @@ pub(crate) fn respond(
     if !allowed(false) {
         return error(409, "claude_ml_context_excluded");
     }
-    let recheck = || {
-        id.is_none_or(|thread| {
+    let eligible = || {
+        !(waiting && mode == DeliveryMode::Steer) && id.is_none_or(|thread| {
             (mode == DeliveryMode::Steer || waiting || open(dir)
                 .is_ok_and(|db| matches!(active_question(&db, thread), Ok(false))))
                 && state.is_none_or(|root| sendable(root, thread))
-        }) && allowed(true)
+        })
     };
+    let recheck = || eligible() && allowed(true);
     let options = Delivery {
         port: service.port, mode, request_id, retry_only: push.retry_only, waiting,
         recheck: Some(&recheck),
@@ -422,7 +423,7 @@ pub(crate) fn respond(
         return error(503, "t3_local_runtime_unavailable");
     }
     journal::once(state, &target, input, options, |bytes| {
-        if !allowed(true) {
+        if !eligible() || !allowed(false) {
             return Err(DeliveryError::NotSendable);
         }
         deliver(dir, verb, &target, bytes, options)

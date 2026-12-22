@@ -241,7 +241,7 @@
     async function loadDirectory() {
       const dirGen = viewGen, seq = ++dirSeq, activeAtStart = currentActiveThreadId(), filterAtStart = toFilter.trim(), list = [];
       directoryVerified = false; mlIsolationEnabled = true;
-      syncRenderedPayloads(true);
+      syncRecipientRestrictions(); syncRenderedPayloads(true);
       const [threadsRes, t3Res, delRes, profileRes, togglesRes] = await Promise.all([
         request(V1_ROUTES.getThreads + "?view=summary").catch(() => null),
         request(V1_ROUTES.getIntegrationsT3Threads).catch(() => null),
@@ -250,7 +250,7 @@
         request(V1_ROUTES.getToggles).catch(() => null),
       ]);
       if (dirGen !== viewGen || seq !== dirSeq || currentActiveThreadId() !== activeAtStart || toFilter.trim() !== filterAtStart) {
-        directoryVerified = false; mlIsolationEnabled = true; return false;
+        directoryVerified = false; mlIsolationEnabled = true; syncRecipientRestrictions(); return false;
       }
       const delItems = delRes?.delegates || delRes?.items;
       const nextMlIsolation = isMlIsolationEnabled(togglesRes);
@@ -300,7 +300,7 @@
           ? Promise.resolve(profileRes)
           : Promise.resolve().then(() => request(v1Route("getThreadsIdProfile", k))).catch(() => null)));
         if (dirGen !== viewGen || seq !== dirSeq || currentActiveThreadId() !== activeAtStart || toFilter.trim() !== filterAtStart) {
-          directoryVerified = false; return false;
+          directoryVerified = false; mlIsolationEnabled = true; syncRecipientRestrictions(); return false;
         }
         keys.forEach((k, i) => {
           if (isProfileExcluded(profs[i], k)) {
