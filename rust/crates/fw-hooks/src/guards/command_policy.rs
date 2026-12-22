@@ -97,10 +97,54 @@ fn sends_stdin(exe: &str) -> bool {
     )
 }
 
-/// Whether a PowerShell web command ends with an option whose value is an expression, such as
-/// `-Headers @{X=(...)}` or `-Uri (...)`. The lexer reads the expression as other commands.
+/// Whether a PowerShell web command names its address. A word after an option other than a
+/// switch is the value of that option.
+fn names_address(words: &[String]) -> bool {
+    const SWITCHES: &[&str] = &[
+        "allowinsecureredirect",
+        "allowunencryptedauthentication",
+        "debug",
+        "disablekeepalive",
+        "followrellink",
+        "noproxy",
+        "passthru",
+        "preserveauthorizationonredirect",
+        "preservehttpmethodonredirect",
+        "proxyusedefaultcredentials",
+        "resume",
+        "skipcertificatecheck",
+        "skipheadervalidation",
+        "skiphttperrorcheck",
+        "usebasicparsing",
+        "usedefaultcredentials",
+        "verbose",
+    ];
+    let mut it = words.iter();
+    while let Some(word) = it.next() {
+        let Some(option) = word.strip_prefix(win::PS_DASH_PREFIX) else {
+            return true;
+        };
+        let option = option.to_ascii_lowercase();
+        let (name, attached) = option.split_once(':').unwrap_or((&option, ""));
+        if name != "proxy" && SWITCHES.iter().any(|switch| switch.starts_with(name)) {
+            continue;
+        }
+        let value = !attached.is_empty() || it.next().is_some();
+        if value && "uri".starts_with(name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether an argument of a PowerShell web command is an expression: its address, or the value
+/// of its last option, as in `-Headers @{X=(...)}`. The lexer reads the expression as other
+/// commands.
 fn takes_expression(args: &[String]) -> bool {
     let words = redirects::plain(args);
+    if !names_address(words) {
+        return true;
+    }
     let Some(last) = words.last() else {
         return true;
     };
@@ -124,6 +168,7 @@ fn curl_sends_file(args: &[String], at: usize) -> bool {
     let arg = &args[at];
     let next = || args.get(at + 1).map_or("", String::as_str);
     if let Some(long) = arg.strip_prefix("--") {
+        let (name, value) = long.split_once('=').unwrap_or_else(|| (long, next()));
         return [
             "data",
             "form",
@@ -135,8 +180,8 @@ fn curl_sends_file(args: &[String], at: usize) -> bool {
         ]
         .iter()
         .any(|name| long.starts_with(name))
-            || (matches!(long, "header" | "proxy-header") && next().starts_with('@'))
-            || (long == "url-query" && next().contains('@'));
+            || (matches!(name, "header" | "proxy-header") && value.starts_with('@'))
+            || (name == "url-query" && value.contains('@'));
     }
     match short_value(arg, "AbcCdDeEFhHKmoPQrtTuUwxXyYz") {
         Some(('d' | 'F' | 'T' | 'K', _)) => true,
@@ -222,9 +267,42 @@ fn credential_path(path: &str) -> bool {
         .any(|suffix| p.ends_with(suffix))
 }
 
-/// Shell startup files, Git hooks, and agent instructions. Expects a lowercase path.
-pub(super) fn is_startup_path(path: &str) -> bool {
-    let path = directories::normalize(path);
+/// The credentials that one argument names, read in the directory `local`.
+fn credentials(arg: &str, local: Option<&str>) -> Vec<String> {
+    let mut names = vec![arg.to_owned()];
+    if !arg.contains(char::is_whitespace) {
+        // A list of files, or the options of a `socat` address.
+        names.extend(arg.split([',', ';']).map(str::to_owned));
+    }
+    if let Some(dir) = local {
+        // A relative name can follow `-T`, `-d @`, `--upload-file=`, or `-Path:`.
+        let value = win::ps_param_value(arg).map(|(_, value)| value);
+        let attached = arg
+            .strip_prefix('-')
+            .filter(|flag| !flag.starts_with('-'))
+            .and_then(|flag| flag.get(1..));
+        names.extend(
+            arg.split(['=', '@', ',', ';'])
+                .chain(value)
+                .chain(attached.map(|text| text.trim_start_matches('@')))
+                .filter(|name| !name.is_empty())
+                .map(|name| directories::resolve(Some(dir), name)),
+        );
+    }
+    names.retain(|name| credential_path(name));
+    names
+}
+
+/// Shell startup files, Git hooks, and agent instructions, read in the directory `local`.
+/// Expects a lowercase path.
+pub(super) fn is_startup_path(path: &str, local: Option<&str>) -> bool {
+    let path = win::ps_param_value(path).map_or(path, |(_, value)| value);
+    let path = match local {
+        Some(_) if !path.is_empty() && !path.starts_with('-') => {
+            directories::normalize(&directories::resolve(local, path))
+        }
+        _ => directories::normalize(path),
+    };
     let name = path.rsplit('/').next().unwrap_or("");
     matches!(
         name,
@@ -232,8 +310,11 @@ pub(super) fn is_startup_path(path: &str) -> bool {
             | "claude.md"
             | ".bashrc"
             | ".bash_profile"
+            | ".bash_login"
             | ".profile"
             | ".zshrc"
+            | ".zshenv"
+            | ".zprofile"
             | "$profile"
             | "authorized_keys"
     ) || name.starts_with("$profile.")
@@ -345,7 +426,7 @@ fn is_ps_binary_op(arg: &str) -> bool {
 }
 
 /// Whether an argument names a credential. The key that SSH itself signs in with is not sent.
-fn has_credential_arg(exe: &str, args: &[String]) -> bool {
+fn has_credential_arg(exe: &str, args: &[String], local: Option<&str>) -> bool {
     let is_ssh = matches!(exe, "ssh" | "scp" | "sftp");
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -355,7 +436,7 @@ fn has_credential_arg(exe: &str, args: &[String]) -> bool {
                 if arg == "-i" || value.starts_with("identityfile") {
                     continue;
                 }
-                if credential_path(value) {
+                if !credentials(value, local).is_empty() {
                     return true;
                 }
                 continue;
@@ -372,16 +453,13 @@ fn has_credential_arg(exe: &str, args: &[String]) -> bool {
             };
             if let Some(shell) = shell {
                 let words: Vec<String> = shell.split_whitespace().map(str::to_owned).collect();
-                if has_credential_arg("ssh", &words) {
+                if has_credential_arg("ssh", &words, local) {
                     return true;
                 }
                 continue;
             }
         }
-        if credential_path(arg)
-            // A list of files, or the options of a `socat` address.
-            || (!arg.contains(char::is_whitespace) && arg.split([',', ';']).any(credential_path))
-        {
+        if !credentials(arg, local).is_empty() {
             return true;
         }
     }
@@ -503,12 +581,14 @@ fn feeds_recursive_rm(exe: &str, args: &[String]) -> bool {
 }
 
 impl Policy {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn inspect(
         &mut self,
         program: &str,
         exe: &str,
         all_args: &[String],
         raw_args: &[String],
+        local: Option<&str>,
         ps: bool,
         whatif_ok: bool,
     ) -> Option<Finding> {
@@ -522,7 +602,9 @@ impl Policy {
         let has = |word: &str| args.iter().any(|a| a == word);
         self.fed |= matches!(exe, "xargs" | "parallel");
         let network = is_network(exe, raw_args);
-        if !matches!(exe, "echo" | "printf" | "write-output") && has_credential_arg(exe, all_args) {
+        if !matches!(exe, "echo" | "printf" | "write-output")
+            && has_credential_arg(exe, all_args, local)
+        {
             if network {
                 return Some(Finding::SensitiveTransfer);
             }
@@ -533,7 +615,8 @@ impl Policy {
             self.credential |= !metadata
                 || all_args
                     .iter()
-                    .any(|a| credential_path(a) && !is_ssh_listing(a));
+                    .flat_map(|a| credentials(a, local))
+                    .any(|name| !is_ssh_listing(&name));
         }
         self.sends |=
             network && (self.fed || (self.piped && sends_stdin(exe)) || sends_data(exe, raw_args));
@@ -550,7 +633,7 @@ impl Policy {
                 && args
                     .iter()
                     .any(|a| a.ends_with("\\run") || a.ends_with("\\runonce")))
-            || self_repo::writes_to(exe, args, &is_startup_path)
+            || self_repo::writes_to(exe, args, &|path| is_startup_path(path, local))
         {
             return Some(Finding::Startup);
         }

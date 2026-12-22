@@ -106,7 +106,7 @@ pub(super) fn is_cmd_delete(exe: &str) -> bool {
 }
 
 /// Separate cmd switches from the drive, UNC, rooted, or `%VARIABLE%` path written against them, so that
-/// `/s/q"C:\"` reads as `/s /q C:\`.
+/// `/s/q"C:\"` reads as `/s /q C:\`, and `/s/q*` as `/s /q *`.
 pub(super) fn split_cmd_switches(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     for arg in args {
@@ -125,6 +125,12 @@ pub(super) fn split_cmd_switches(args: &[String]) -> Vec<String> {
         let is_path = path.starts_with('\\')
             || (path.starts_with('%') && path[1..].contains('%'))
             || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':');
+        // `/a/b.` can be a POSIX path, unless it has a switch of these commands.
+        let is_path = is_path
+            || (matches!(path, "." | "*" | "*.*")
+                && switches
+                    .iter()
+                    .any(|s| matches!(s.to_ascii_lowercase().as_str(), "/s" | "/q" | "/f")));
         if !switches.is_empty() && is_path {
             out.append(&mut switches);
             out.push(path.to_owned());

@@ -375,7 +375,7 @@ fn check_update_ref(
                 return Some("dynamic-refspec");
             }
             deref &= !is_long(a, "--no-deref", 6);
-            if a == "-m" {
+            if short_value(a, "m").is_some_and(|(_, value)| value.is_empty()) {
                 it.next();
             }
         } else if !a.is_empty() {
@@ -507,6 +507,7 @@ fn parse_checkout<'a>(verb: &str, args: &'a [String]) -> Checkout<'a> {
     let switch = verb == "switch";
     let mut operand = None;
     let mut paths = false;
+    let mut track = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == "--" {
@@ -528,6 +529,7 @@ fn parse_checkout<'a>(verb: &str, args: &'a [String]) -> Checkout<'a> {
             // `--force` alone is a different option.
             let forces = switch && is_long(a, "--force-create", 8);
             if !creates && !forces && !is_long(a, "--orphan", 4) {
+                track = is_long(a, "--track", 4) || (track && !is_long(a, "--no-track", 6));
                 if attached.is_none() && is_long(a, "--conflict", 5) {
                     it.next();
                 }
@@ -543,7 +545,10 @@ fn parse_checkout<'a>(verb: &str, args: &'a [String]) -> Checkout<'a> {
                         forced: letter.is_ascii_uppercase(),
                     };
                 }
-                None => continue,
+                None => {
+                    track |= a.contains('t');
+                    continue;
+                }
             }
         };
         return Checkout {
@@ -551,8 +556,17 @@ fn parse_checkout<'a>(verb: &str, args: &'a [String]) -> Checkout<'a> {
             forced,
         };
     }
+    let mut branch = operand.filter(|_| !paths);
+    if track {
+        // The new branch takes its name from the remote one, without the remote.
+        branch = branch.map(|name| {
+            let name = name.strip_prefix("refs/").unwrap_or(name);
+            let name = name.strip_prefix("remotes/").unwrap_or(name);
+            name.split_once('/').map_or(name, |(_, branch)| branch)
+        });
+    }
     Checkout {
-        branch: operand.filter(|_| !paths),
+        branch,
         forced: false,
     }
 }

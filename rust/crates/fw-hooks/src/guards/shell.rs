@@ -7,9 +7,9 @@ use super::{
     lex_words::{self, is_windows_backslash, take_descriptor},
     ps_parens, ps_text,
     redirects::{self, Redirect},
-    self_repo::{is_dotnet_file_op, protected, self_repo_guard},
+    self_repo::{is_dotnet_file_op, names_controls, protected, self_repo_guard},
     unicode,
-    wrappers::shell_command,
+    wrappers::{shell_command, wrapper_dir},
     Checked, Failure,
 };
 
@@ -38,6 +38,17 @@ impl Default for Budget {
             nested: 0,
             scopes: false,
         }
+    }
+}
+
+/// Text to read, with its depth, directory, whether PowerShell reads it, and whether it was
+/// rewritten and so only shows denied commands.
+type Pending = (String, usize, directories::Dir, bool, bool);
+
+/// Read the command text that a command of `body` carries.
+fn nest(pending: &mut Vec<Pending>, body: &str, inner: Pending) {
+    if !inner.0.is_empty() && inner.0 != body {
+        pending.push(inner);
     }
 }
 
@@ -212,8 +223,11 @@ fn lex(
                 if budget.nested > NESTING {
                     return Err(Exhausted);
                 }
+                let scoped = budget.scopes && !powershell;
                 for body in param.bodies {
+                    cmds.extend(directories::boundary("(", 0).filter(|_| scoped));
                     cmds.extend(lex(&text[body], budget, review, scan, powershell)?);
+                    cmds.extend(directories::boundary(")", 0).filter(|_| scoped));
                 }
                 budget.nested -= 1;
                 continue;
@@ -561,7 +575,7 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                 if protected(target, dirs.dir()) {
                     return Some(Finding::SelfRepo);
                 }
-                if super::command_policy::is_startup_path(target) {
+                if super::command_policy::is_startup_path(target, dirs.dir()) {
                     if detection_only {
                         original_review.get_or_insert(Finding::Startup);
                     } else {
@@ -571,6 +585,8 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
             }
             let end = redirects::plain(&lower_words).len();
             let mut offset = 0usize;
+            // The directory that the options of a wrapper such as `env -C` name.
+            let mut wrapped: directories::Dir = None;
             while offset < end {
                 let program = &lower_words[offset];
                 let args = &lower_words[offset + 1..end];
@@ -587,33 +603,27 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                 if exe.contains('^') && exe.replace('^', "") == "cmd" {
                     review = Some(Finding::Windows);
                 }
+                let here = wrapped.clone().or_else(|| dirs.shared());
+                let local = here.as_deref();
+                let rules = if detection_only {
+                    &mut det_policy
+                } else {
+                    &mut policy
+                };
+                let reason = rules.inspect(
+                    program, exe, all_args, raw_args, local, powershell, whatif_ok,
+                );
                 if !detection_only {
-                    if let Some(reason) =
-                        policy.inspect(program, exe, all_args, raw_args, powershell, whatif_ok)
-                    {
+                    if let Some(reason) = reason {
                         if reason.is_deny() {
                             return Some(reason);
                         }
                         review.get_or_insert(reason);
                     }
-                    if !matches!(
-                        exe,
-                        "cat"
-                            | "get-content"
-                            | "gc"
-                            | "echo"
-                            | "printf"
-                            | "rg"
-                            | "grep"
-                            | "ls"
-                            | "git"
-                    ) && all_args.iter().any(|a| protected(a, dirs.dir()))
-                    {
+                    if names_controls(exe, all_args, local) {
                         review.get_or_insert(Finding::Syntax);
                     }
-                } else if let Some(reason) =
-                    det_policy.inspect(program, exe, all_args, raw_args, powershell, whatif_ok)
-                {
+                } else if let Some(reason) = reason {
                     if reason.is_deny() {
                         return Some(reason);
                     }
@@ -624,16 +634,18 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                         original_review.get_or_insert(reason);
                     }
                 }
-                if self_repo_guard(exe, args, dirs.dir()) {
+                if self_repo_guard(exe, args, local) {
                     return Some(Finding::SelfRepo);
                 }
                 if let Ok(inners) =
                     super::command_context::embedded(exe, redirects::plain(raw_args))
                 {
                     for inner in inners {
-                        if inner != body {
-                            pending.push((inner, depth + 1, dirs.shared(), false, detection_only));
-                        }
+                        nest(
+                            &mut pending,
+                            &body,
+                            (inner, depth + 1, here.clone(), false, detection_only),
+                        );
                     }
                 }
                 match exe {
@@ -645,15 +657,11 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                     "iex" | "invoke-expression" => {
                         review = Some(Finding::Windows);
                         if let Ok(inner) = shell_command(exe, raw_args) {
-                            if !inner.is_empty() && inner != body {
-                                pending.push((
-                                    inner,
-                                    depth + 1,
-                                    dirs.shared(),
-                                    true,
-                                    detection_only,
-                                ));
-                            }
+                            nest(
+                                &mut pending,
+                                &body,
+                                (inner, depth + 1, here, true, detection_only),
+                            );
                         }
                     }
                     "invoke-command" | "icm" if creates_script => review = Some(Finding::Windows),
@@ -667,31 +675,22 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                         if let Ok(inner) = shell_command(exe, raw_args) {
                             if let Some(paths) = super::windows_hardline::cmd_literal_paths(&inner)
                             {
-                                pending.push((paths, depth + 1, dirs.shared(), false, true));
+                                pending.push((paths, depth + 1, here.clone(), false, true));
                             }
-                            if !inner.is_empty() && inner != body {
-                                pending.push((
-                                    inner,
-                                    depth + 1,
-                                    dirs.shared(),
-                                    false,
-                                    detection_only,
-                                ));
-                            }
+                            nest(
+                                &mut pending,
+                                &body,
+                                (inner, depth + 1, here, false, detection_only),
+                            );
                         }
                     }
                     e if super::wrappers::is_command_carrier(e, raw_args) => {
                         match shell_command(e, raw_args) {
-                            Ok(inner) if !inner.is_empty() && inner != body => {
-                                pending.push((
-                                    inner,
-                                    depth + 1,
-                                    dirs.shared(),
-                                    false,
-                                    detection_only,
-                                ));
-                            }
-                            Ok(_) => {}
+                            Ok(inner) => nest(
+                                &mut pending,
+                                &body,
+                                (inner, depth + 1, here, false, detection_only),
+                            ),
                             Err(_) => {
                                 review.get_or_insert(Finding::Syntax);
                             }
@@ -706,16 +705,14 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                             review = Some(Finding::Windows);
                         }
                         match shell_command(exe, raw_args) {
-                            Ok(inner) if !inner.is_empty() && inner != body => {
-                                pending.push((
-                                    inner,
-                                    depth + 1,
-                                    dirs.shared(),
-                                    matches!(exe, "pwsh" | "powershell"),
-                                    detection_only,
-                                ));
+                            Ok(inner) => {
+                                let ps = matches!(exe, "pwsh" | "powershell");
+                                nest(
+                                    &mut pending,
+                                    &body,
+                                    (inner, depth + 1, here, ps, detection_only),
+                                );
                             }
-                            Ok(_) => {}
                             Err(_) => {
                                 review.get_or_insert(Finding::Syntax);
                             }
@@ -723,15 +720,11 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                     }
                     e if super::tmux::is_send_keys(e) => {
                         if let Ok(inner) = shell_command(e, raw_args) {
-                            if !inner.is_empty() && inner != body {
-                                pending.push((
-                                    inner,
-                                    depth + 1,
-                                    dirs.shared(),
-                                    false,
-                                    detection_only,
-                                ));
-                            }
+                            nest(
+                                &mut pending,
+                                &body,
+                                (inner, depth + 1, here, false, detection_only),
+                            );
                         }
                     }
                     e if super::wrappers::is_wrapper(e) => {
@@ -742,7 +735,9 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                                 super::wrappers::fallback_wrapper_tail(exe, raw_args)
                             }
                         };
-                        offset = raw_words.len() - rest.len();
+                        let next = raw_words.len() - rest.len();
+                        wrapped = wrapper_dir(&raw_words[offset..next], local).or(wrapped);
+                        offset = next;
                         continue;
                     }
                     _ => {}

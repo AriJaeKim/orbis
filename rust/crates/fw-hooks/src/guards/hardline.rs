@@ -11,6 +11,7 @@ use super::{
     lex_words, ps_parens, ps_text, redirects, windows_hardline,
     wrappers::{
         extract_env_split_payload, is_env_assignment, may_expand_to_nothing, peel_wrappers,
+        wrapper_dir,
     },
     Failure,
 };
@@ -295,45 +296,58 @@ pub(super) fn inspect_hardline(
         && super::whatif::whatif_preview_is_real(raw_command, powershell);
 
     let shadowed = heredoc::redefines_commands(raw_command)?;
-    let mut queue = vec![(raw_command.to_owned(), 0usize, powershell, whatif_ok)];
+    let dir: directories::Dir = cwd.map(Into::into);
+    let mut queue = vec![(
+        raw_command.to_owned(),
+        0usize,
+        powershell,
+        whatif_ok,
+        dir.clone(),
+    )];
     if raw_command.contains('\x1b') {
         // The shell parses the bytes of an escape sequence that a terminal would hide.
-        queue.push((raw_command.replace('\x1b', ""), 0, powershell, whatif_ok));
+        queue.push((
+            raw_command.replace('\x1b', ""),
+            0,
+            powershell,
+            whatif_ok,
+            dir,
+        ));
     }
     let mut inspected = std::collections::HashMap::new();
     // Text over a limit is reported only when nothing else decides the command.
     let mut budget_hit = false;
-    while let Some((current, depth, is_ps, stmt_whatif_ok)) = queue.pop() {
+    while let Some((current, depth, is_ps, stmt_whatif_ok, dir)) = queue.pop() {
         if depth > 4 {
             return Err(Failure::ParserBudgetExceeded);
         }
         // Repeated bodies add nothing unless they are seen again at a shallower depth.
         let seen = inspected
-            .entry((current.clone(), is_ps, stmt_whatif_ok))
+            .entry((current.clone(), is_ps, stmt_whatif_ok, dir.clone()))
             .or_insert(usize::MAX);
         if *seen <= depth {
             continue;
         }
         *seen = depth;
         match lex_words::expose_param_hashes(&current, is_ps) {
-            Ok(Some(exposed)) => queue.push((exposed, depth, is_ps, stmt_whatif_ok)),
+            Ok(Some(exposed)) => queue.push((exposed, depth, is_ps, stmt_whatif_ok, dir.clone())),
             Ok(None) => {}
             Err(_) => budget_hit = true,
         }
         if let Some(flat) = is_ps.then(|| ps_parens::flatten(&current)).flatten() {
-            queue.push((flat, depth, is_ps, stmt_whatif_ok));
+            queue.push((flat, depth, is_ps, stmt_whatif_ok, dir.clone()));
         }
         if let Some(stripped) = is_ps
             .then(|| ps_text::strip_glued_comments(&current))
             .flatten()
         {
-            queue.push((stripped, depth, is_ps, stmt_whatif_ok));
+            queue.push((stripped, depth, is_ps, stmt_whatif_ok, dir.clone()));
         }
         if let Some(paths) = (!is_ps)
             .then(|| windows_hardline::cmd_literal_paths(&current))
             .flatten()
         {
-            queue.push((paths, depth, is_ps, stmt_whatif_ok));
+            queue.push((paths, depth, is_ps, stmt_whatif_ok, dir.clone()));
         }
         let mixed_preview = !stmt_whatif_ok && current.to_ascii_lowercase().contains("-whatif");
         let heredoc_masked = if depth == 0 {
@@ -353,19 +367,19 @@ pub(super) fn inspect_hardline(
                 true,
                 &mut budget,
             )? {
-                queue.push((body, depth + 1, true, false));
+                queue.push((body, depth + 1, true, false, dir.clone()));
             }
         }
         for literal in bodies {
             if is_ps {
                 // `sh` may read it instead of PowerShell.
-                queue.push((literal.clone(), depth + 1, false, false));
+                queue.push((literal.clone(), depth + 1, false, false, dir.clone()));
             }
-            queue.push((literal, depth + 1, is_ps, false));
+            queue.push((literal, depth + 1, is_ps, false, dir.clone()));
         }
         if !is_ps {
             for hidden in heredoc::hidden_commands(&heredoc_masked, &mut budget)? {
-                queue.push((hidden, depth + 1, is_ps, false));
+                queue.push((hidden, depth + 1, is_ps, false, dir.clone()));
             }
         }
         let expanded = ansi_c::expand_ansi_c_quotes(&heredoc_masked, &mut budget)?;
@@ -387,7 +401,13 @@ pub(super) fn inspect_hardline(
         let fetch_surface =
             deobfuscate::mask_quoted_prose(&unquoted, &mut budget, &mut substitutions)?;
         for range in substitutions {
-            queue.push((unquoted[range].to_owned(), depth + 1, is_ps, false));
+            queue.push((
+                unquoted[range].to_owned(),
+                depth + 1,
+                is_ps,
+                false,
+                dir.clone(),
+            ));
         }
         // Keep prose masked globally. Only actual command-position carriers
         // below can reintroduce their arguments as executable text.
@@ -429,7 +449,7 @@ pub(super) fn inspect_hardline(
             }
         }
         for variant in &seen_variants {
-            let mut dirs = directories::Tracker::new(cwd.map(Into::into));
+            let mut dirs = directories::Tracker::new(dir.clone());
             let mut vars = std::collections::HashMap::new();
             let mut scriptblock = false;
             if ps_text::dotnet_calls(variant)?
@@ -451,7 +471,7 @@ pub(super) fn inspect_hardline(
                     continue;
                 }
                 if scriptblock {
-                    queue.push((raw_words.join(" "), depth + 1, true, false));
+                    queue.push((raw_words.join(" "), depth + 1, true, false, dirs.shared()));
                     scriptblock = false;
                 }
                 let mut words = raw_words;
@@ -506,11 +526,14 @@ pub(super) fn inspect_hardline(
                     let all_args = args;
                     let args = redirects::plain(all_args);
                     dirs.follow(&exe, args);
-                    let local = words
-                        .iter()
-                        .find_map(|w| w.strip_prefix("--chdir="))
-                        .or(dirs.dir());
-                    let scoped = context::scope_args(&exe, args, local);
+                    // The options of `env -S` follow it, and those of a peeled wrapper come first.
+                    let options = if exe == "env" {
+                        words
+                    } else {
+                        &words[..words.len() - all_args.len() - 1]
+                    };
+                    let here = wrapper_dir(options, dirs.dir()).or_else(|| dirs.shared());
+                    let scoped = context::scope_args(&exe, args, here.as_deref());
                     let preview = stmt_whatif_ok
                         && (is_ps || !matches!(exe.as_str(), "rm" | "rd" | "rmdir"))
                         && args.iter().any(|a| a.eq_ignore_ascii_case("-whatif"));
@@ -521,7 +544,7 @@ pub(super) fn inspect_hardline(
                         return Ok(Some(HardlineKind::Destructive));
                     };
                     for inner in embedded {
-                        queue.push((inner, depth + 1, false, false));
+                        queue.push((inner, depth + 1, false, false, here.clone()));
                     }
                     if exe == "[scriptblock]::create" {
                         scriptblock = true;
@@ -538,12 +561,12 @@ pub(super) fn inspect_hardline(
                         if let Some(decoded) = windows_hardline::extract_encoded_ps_payload(args) {
                             let inner_whatif = decoded.to_ascii_lowercase().contains("whatif")
                                 && super::whatif::whatif_preview_is_real(&decoded, true);
-                            queue.push((decoded, depth + 1, true, inner_whatif));
+                            queue.push((decoded, depth + 1, true, inner_whatif, here.clone()));
                         }
                     }
                     if exe == "env" {
                         if let Some(payload) = extract_env_split_payload(args) {
-                            queue.push((payload, depth + 1, false, false));
+                            queue.push((payload, depth + 1, false, false, here.clone()));
                         }
                     }
                     if fetch_exec::inline_fetch_exec(&exe, args) {
@@ -551,16 +574,28 @@ pub(super) fn inspect_hardline(
                     }
                     if SHELL_CARRIERS.contains(&exe.as_str()) {
                         if let Some(inner) = extract_carrier_payload(&exe, all_args) {
-                            if inner != current && payloads.insert(inner.clone()) {
+                            if inner != current && payloads.insert((inner.clone(), here.clone())) {
                                 let inner_ps =
                                     matches!(exe.as_str(), "pwsh" | "powershell") || is_ps;
                                 let inner_whatif = inner.to_ascii_lowercase().contains("whatif")
                                     && super::whatif::whatif_preview_is_real(&inner, inner_ps);
                                 if is_ps && !matches!(exe.as_str(), "pwsh" | "powershell") {
                                     // PowerShell can start a shell with other quoting rules.
-                                    queue.push((inner.clone(), depth + 1, false, false));
+                                    queue.push((
+                                        inner.clone(),
+                                        depth + 1,
+                                        false,
+                                        false,
+                                        here.clone(),
+                                    ));
                                 }
-                                queue.push((inner, depth + 1, inner_ps, inner_whatif));
+                                queue.push((
+                                    inner,
+                                    depth + 1,
+                                    inner_ps,
+                                    inner_whatif,
+                                    here.clone(),
+                                ));
                             }
                         }
                     }

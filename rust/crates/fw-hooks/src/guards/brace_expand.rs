@@ -2,8 +2,11 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    command_context::is_interpreter_name, hardline::SHELL_CARRIERS,
-    windows_hardline::normalize_exe, wrappers::peel_wrappers, Failure,
+    command_context::is_interpreter_name,
+    hardline::SHELL_CARRIERS,
+    windows_hardline::normalize_exe,
+    wrappers::{extract_env_split_payload, peel_wrappers},
+    Failure,
 };
 
 fn is_brace_win_backslash(prefix: &str, next: Option<char>) -> bool {
@@ -219,18 +222,28 @@ fn carries_text(words: &[String], next: &str) -> bool {
         return next.contains("=!");
     }
     program.as_deref() == Some(".")
-        || words.iter().filter(|w| *w != ".").any(|w| {
+        || words.iter().enumerate().any(|(at, w)| {
             let exe = normalize_exe(w);
-            exe == "env" || SHELL_CARRIERS.contains(&exe.as_str()) || is_interpreter_name(&exe)
+            if exe == "env" {
+                // Only `env -S` splits text into a command.
+                let mut args = words[at + 1..].to_vec();
+                args.push(next.to_owned());
+                return extract_env_split_payload(&args).is_some();
+            }
+            w != "." && SHELL_CARRIERS.contains(&exe.as_str())
+                || (w != "." && is_interpreter_name(&exe))
         })
 }
 
 /// Brace words of one command that are also read as text of an earlier program.
 const TEXT_READINGS: usize = 4;
+/// Brace words of one command that are looked at for such text.
+const BRACED_WORDS: usize = 128;
 
 /// The readings of a command: with its braces expanded, and as written when a word such as
 /// the script of `sh -c` was quoted and so reaches the command with its braces. `exhausted`
-/// is set when the expansion is too large, and then only the written words are returned.
+/// is set when the expansion is too large, and then only the written words are returned. It
+/// is also set when more words could carry text than are read.
 pub(super) fn readings(words: Vec<String>, exhausted: &mut bool) -> Vec<Vec<String>> {
     if !words.iter().any(|w| w.contains('{')) {
         return vec![words];
@@ -243,17 +256,34 @@ pub(super) fn readings(words: Vec<String>, exhausted: &mut bool) -> Vec<Vec<Stri
     if words.iter().any(|w| keeps_braces(w)) {
         all.push(words.clone());
     }
-    let braced = words.iter().enumerate().filter(|(_, w)| w.contains('{'));
-    for (at, word) in braced.take(TEXT_READINGS) {
-        // `{sh,-c} 'script'` names the program itself with braces.
-        if let Ok(mut reading) = expand(&words[..at]) {
-            if carries_text(&reading, word) {
-                reading.extend_from_slice(&words[at..]);
-                if !all.contains(&reading) {
-                    all.push(reading);
-                }
-            }
+    // Only a list or a range changes when it is expanded.
+    let braced = words
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.contains('{') && (w.contains(',') || w.contains("..")));
+    let mut emitted = 0usize;
+    for (seen, (at, word)) in braced.enumerate() {
+        if seen == BRACED_WORDS {
+            *exhausted = true;
+            break;
         }
+        // `{sh,-c} 'script'` names the program itself with braces.
+        let Ok(mut reading) = expand(&words[..at]) else {
+            continue;
+        };
+        if !carries_text(&reading, word) {
+            continue;
+        }
+        reading.extend_from_slice(&words[at..]);
+        if all.contains(&reading) {
+            continue;
+        }
+        if emitted == TEXT_READINGS {
+            *exhausted = true;
+            break;
+        }
+        emitted += 1;
+        all.push(reading);
     }
     all
 }
