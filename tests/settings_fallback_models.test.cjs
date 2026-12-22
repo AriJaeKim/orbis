@@ -233,7 +233,7 @@ test("Claude 5.6 models keep medium default effort, ultrathink support and 5.5 c
     const entry = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === id);
     assert.equal(entry.default_effort, "medium", id);
     assert.equal(entry.option_key, "effort", id);
-    assert.deepEqual([...entry.ultracode], [false, true], id);
+    assert.equal(entry.ultracode, undefined, id);
     assert.deepEqual([...window.fwModelEfforts("Claude", id)], ["Auto", "Low", "Medium", "High", "XHigh", "Max", "Ultrathink"]);
   }
   for (const id of ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-haiku-5-5"]) {
@@ -248,7 +248,7 @@ test("Claude 5.6 models keep medium default effort, ultrathink support and 5.5 c
     const merged = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === id);
     assert.equal(merged.default_effort, "medium", id);
     assert.equal(merged.option_key, "effort", id);
-    assert.deepEqual([...merged.ultracode], [false, true], id);
+    assert.equal(merged.ultracode, undefined, id);
     assert.deepEqual([...window.fwModelEfforts("Claude", id)], ["Low", "Medium", "High", "XHigh", "Max", "Ultrathink"]);
   }
 
@@ -430,4 +430,124 @@ test("registry refresh callback preserves user_custom capabilities and does not 
   assert.equal(carbon.option_key, undefined);
   assert.deepEqual([...window.fwModelEfforts("Antigravity", "gemini-4-carbon")], ["Auto"]);
   assert.deepEqual([...window.fwModelEfforts("Gemini", "gemini-4-carbon")], ["Auto"]);
+
+  // Also honor pinned_by_user edits on auto_ingested models without resurrecting unavailable or disabled providers.
+  onSnapshot({
+    data: {
+      providers: [
+        {
+          provider: "claudeAgent",
+          available: true,
+          models: [
+            { id: "claude-opus-5-6", label: "Claude Opus 5.6", supported_effort_levels: ["low", "medium", "high", "ultrathink"] },
+            { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6", supported_effort_levels: ["low", "medium", "high"] },
+            { id: "claude-haiku-5-5", label: "Claude Haiku 5.5", supports_reasoning_effort: false, supported_effort_levels: [] },
+          ],
+        },
+        {
+          provider: "codex",
+          available: true,
+          models: [
+            { id: "gpt-6.3-astra", label: "GPT-6.3 Astra", supported_effort_levels: ["low", "medium"] },
+          ],
+        },
+        {
+          provider: "antigravity",
+          available: false,
+          models: [{ id: "gemini-4-carbon", label: "Gemini 4 Carbon" }],
+        },
+      ],
+    },
+    providers: {
+      providers: {
+        claudeAgent: { enabled: true },
+        codex: { enabled: true },
+        antigravity: { enabled: true },
+        disabled_prov: { enabled: false },
+      },
+    },
+    capabilities: {},
+    custom: {
+      providers: [{ id: "disabled_custom", display_name: "Disabled Custom", enabled: false }],
+    },
+    registry: {
+      models: [
+        {
+          source: "auto_ingested",
+          provider_id: "claudeAgent",
+          model_id: "claude-opus-5-6",
+          efficiency_profile: { pinned_by_user: true },
+          capabilities: { supports_reasoning_effort: true, supported_effort_levels: ["low", "high"] },
+        },
+        {
+          source: "auto_ingested",
+          provider_id: "claudeAgent",
+          model_id: "claude-sonnet-5-6",
+          efficiency_profile: { pinned_by_user: true },
+          capabilities: { supports_reasoning_effort: false },
+        },
+        {
+          source: "auto_ingested",
+          provider_id: "claudeAgent",
+          model_id: "claude-haiku-5-5",
+          efficiency_profile: { pinned_by_user: true },
+          capabilities: { supports_reasoning_effort: true },
+        },
+        {
+          source: "auto_ingested",
+          provider_id: "codex",
+          model_id: "gpt-6.3-astra",
+          efficiency_profile: { pinned_by_user: true },
+          capabilities: { supports_tools: false },
+        },
+        {
+          source: "auto_ingested",
+          provider_id: "antigravity",
+          model_id: "gemini-4-carbon",
+          efficiency_profile: { pinned_by_user: true },
+          capabilities: { supports_reasoning_effort: false },
+        },
+        {
+          source: "auto_ingested",
+          provider_id: "disabled_prov",
+          model_id: "ghost-model",
+          efficiency_profile: { pinned_by_user: true },
+          capabilities: { supports_reasoning_effort: false },
+        },
+        {
+          source: "user_custom",
+          provider_id: "disabled_custom",
+          model_id: "ghost-custom",
+          capabilities: { supports_reasoning_effort: false },
+        },
+      ],
+    },
+  });
+
+  const pinnedOpus = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === "claude-opus-5-6");
+  assert.ok(pinnedOpus);
+  assert.equal(pinnedOpus.label, "Claude Opus 5.6");
+  assert.deepEqual([...pinnedOpus.efforts], ["low", "high"]);
+  assert.equal(pinnedOpus.default_effort, "low");
+  assert.equal(pinnedOpus.ultracode, undefined);
+  assert.deepEqual([...window.fwModelEfforts("Claude", "claude-opus-5-6")], ["Low", "High"]);
+
+  const pinnedSonnet = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === "claude-sonnet-5-6");
+  assert.ok(pinnedSonnet);
+  assert.deepEqual([...pinnedSonnet.efforts], ["auto"]);
+  assert.equal(pinnedSonnet.default_effort, "auto");
+  assert.equal(pinnedSonnet.option_key, undefined);
+  assert.equal(pinnedSonnet.ultracode, undefined);
+
+  const pinnedHaiku = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Claude" && m.id === "claude-haiku-5-5");
+  assert.ok(pinnedHaiku);
+  assert.ok(pinnedHaiku.efforts.includes("ultrathink"));
+
+  const pinnedAstra = window.FW_T3_MODEL_CATALOG.find(m => m.provider === "Codex" && m.id === "gpt-6.3-astra");
+  assert.ok(pinnedAstra);
+  assert.deepEqual([...pinnedAstra.efforts], ["low", "medium"]);
+
+  assert.equal(window.FW_T3_MODEL_CATALOG.some(m => m.id === "gemini-4-carbon"), false);
+  assert.equal(window.FW_T3_MODEL_CATALOG.some(m => m.id === "ghost-model"), false);
+  assert.equal(window.FW_T3_MODEL_CATALOG.some(m => m.id === "ghost-custom"), false);
 });

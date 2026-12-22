@@ -649,13 +649,19 @@ pub(crate) fn discover(
     if refresh && let Some(store) = models {
         let _ = store.probe_pending(selected.as_deref(), now);
     }
-    let stored_caps: std::collections::HashMap<(String, String), crate::model_registry::Capabilities> =
-        models
-            .and_then(|store| store.list().ok())
-            .into_iter()
-            .flatten()
-            .map(|m| ((m.provider_id, m.model_id), m.capabilities))
-            .collect();
+    let stored_caps: std::collections::HashMap<
+        (String, String),
+        (crate::model_registry::Capabilities, bool),
+    > = models
+        .and_then(|store| store.list().ok())
+        .into_iter()
+        .flatten()
+        .map(|m| {
+            let locked = m.efficiency_profile.pinned_by_user
+                || m.source == crate::model_registry::Source::UserCustom;
+            ((m.provider_id, m.model_id), (m.capabilities, locked))
+        })
+        .collect();
     let providers: Vec<Value> = results
         .into_iter()
         .map(|(provider, entry)| match entry {
@@ -666,21 +672,31 @@ pub(crate) fn discover(
                 "fetched_at": fetched_at,
                 "models": allowed_models.iter().map(|model| {
                     let mut row = json!(model);
-                    let stored = model
-                        .inferred_effort_defaults
-                        .then(|| stored_caps.get(&(provider.to_owned(), model.id.clone())))
-                        .flatten();
-                    if let Some(caps) = stored {
-                        if caps.supports_reasoning_effort == Some(false) {
-                            row["supports_reasoning_effort"] = json!(false);
-                        } else if let Some(ref levels) = caps.supported_effort_levels {
-                            row["supported_effort_levels"] = json!(levels);
+                    let stored = stored_caps
+                        .get(&(provider.to_owned(), model.id.clone()))
+                        .filter(|(_, locked)| model.inferred_effort_defaults || *locked);
+                    let effective_caps = match stored {
+                        Some((caps, locked)) => {
+                            if caps.supports_reasoning_effort == Some(false) {
+                                row["supports_reasoning_effort"] = json!(false);
+                            } else {
+                                if *locked
+                                    && let Some(obj) = row.as_object_mut()
+                                {
+                                    obj.remove("supports_reasoning_effort");
+                                }
+                                if let Some(ref levels) = caps.supported_effort_levels {
+                                    row["supported_effort_levels"] = json!(levels);
+                                }
+                            }
+                            caps
                         }
-                    }
+                        None => &model.capabilities,
+                    };
                     crate::model_registry::apply_model_options(
                         provider,
                         &model.id,
-                        stored.unwrap_or(&model.capabilities),
+                        effective_caps,
                         &mut row,
                     );
                     row

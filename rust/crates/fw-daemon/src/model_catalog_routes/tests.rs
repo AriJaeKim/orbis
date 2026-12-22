@@ -5,7 +5,7 @@ use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]
-fn claude_56_catalog_defaults_include_efforts_and_ultracode() {
+fn claude_56_catalog_defaults_include_efforts_without_unwired_ultracode() {
     for (id, expected_label) in [
         ("claude-opus-5-6", "Claude Opus 5.6"),
         ("claude-sonnet-5-6", "Claude Sonnet 5.6"),
@@ -25,7 +25,7 @@ fn claude_56_catalog_defaults_include_efforts_and_ultracode() {
         );
         assert_eq!(row["default_effort"], "medium");
         assert_eq!(row["option_key"], "effort");
-        assert_eq!(row["ultracode"], json!([false, true]));
+        assert!(row.get("ultracode").is_none());
     }
 }
 
@@ -134,7 +134,7 @@ fn claude_56_catalog_and_registry_preserve_restrictions_and_scope_to_claude_prov
     );
     assert_eq!(ca_opus["default_effort"], "medium");
     assert_eq!(ca_opus["option_key"], "effort");
-    assert_eq!(ca_opus["ultracode"], json!([false, true]));
+    assert!(ca_opus.get("ultracode").is_none());
 
     let ca_sonnet = ca_models
         .iter()
@@ -182,7 +182,7 @@ fn claude_56_catalog_and_registry_preserve_restrictions_and_scope_to_claude_prov
     );
     assert_eq!(c_opus["default_effort"], "medium");
     assert_eq!(c_opus["option_key"], "effort");
-    assert_eq!(c_opus["ultracode"], json!([false, true]));
+    assert!(c_opus.get("ultracode").is_none());
 
     // (a2) thinking:false on anthropic does not expose ultrathink
     let anthropic = providers
@@ -220,7 +220,7 @@ fn claude_56_catalog_and_registry_preserve_restrictions_and_scope_to_claude_prov
         json!(["low", "medium", "high"])
     );
     assert_eq!(reg_ca_opus["option_key"], "effort");
-    assert_eq!(reg_ca_opus["ultracode"], json!([false, true]));
+    assert!(reg_ca_opus.get("ultracode").is_none());
 
     let reg_ca_sonnet = view_for("claudeAgent", "claude-sonnet-5-6");
     assert!(reg_ca_sonnet.get("supported_effort_levels").is_none());
@@ -233,7 +233,7 @@ fn claude_56_catalog_and_registry_preserve_restrictions_and_scope_to_claude_prov
     );
     assert_eq!(reg_claude_opus["default_effort"], "medium");
     assert_eq!(reg_claude_opus["option_key"], "effort");
-    assert_eq!(reg_claude_opus["ultracode"], json!([false, true]));
+    assert!(reg_claude_opus.get("ultracode").is_none());
 
     let reg_or_opus = view_for("openrouter", "claude-opus-5-6");
     assert!(reg_or_opus.get("supported_effort_levels").is_none());
@@ -746,233 +746,4 @@ fn refresh_reaps_on_success_failure_and_timeout() {
     assert!(!run("--list", Duration::ZERO));
 }
 
-#[test]
-fn hintless_rediscovery_preserves_stored_caps_and_carbon_clamps_registry_efforts() {
-    struct RediscoveryProbe;
-    impl ModelCatalogProbe for RediscoveryProbe {
-        fn providers(&self) -> Vec<String> {
-            vec!["claudeAgent".into(), "claude".into(), "antigravity".into()]
-        }
-        fn discover(&self, provider: &str, _refresh: bool) -> Option<ProviderDiscovery> {
-            match provider {
-                "claudeAgent" => project_t3(
-                    provider,
-                    &json!({
-                        "enabled": true, "installed": true, "status": "ready",
-                        "checkedAt": "2026-12-07T10:00:00Z",
-                        "models": [
-                            { "slug": "claude-sonnet-5-6" },
-                            { "slug": "claude-opus-5-6" }
-                        ]
-                    }),
-                ),
-                "claude" => project_t3(
-                    provider,
-                    &json!({
-                        "enabled": true, "installed": true, "status": "ready",
-                        "checkedAt": "2026-12-07T10:00:00Z",
-                        "models": [{ "slug": "claude-opus-5-6" }]
-                    }),
-                ),
-                "antigravity" => project_t3(
-                    provider,
-                    &json!({
-                        "enabled": true, "installed": true, "status": "ready",
-                        "checkedAt": "2026-12-07T10:00:00Z",
-                        "models": [{
-                            "slug": "gemini-4-carbon",
-                            "supported_effort_levels": ["xhigh"],
-                            "capabilities": {
-                                "optionDescriptors": [{
-                                    "id": "thought_level",
-                                    "options": [{"id": "xhigh"}]
-                                }]
-                            }
-                        }]
-                    }),
-                ),
-                _ => None,
-            }
-        }
-    }
-
-    let root = crate::storage::tests::temp_root("catalog-hintless-rediscovery");
-    let registry = crate::model_registry::ModelRegistry::new(root);
-    registry
-        .ingest_discovered_models(
-            "claudeAgent",
-            [
-                (
-                    "claude-sonnet-5-6",
-                    crate::model_registry::Capabilities {
-                        supports_reasoning_effort: Some(false),
-                        ..Default::default()
-                    },
-                ),
-                (
-                    "claude-opus-5-6",
-                    crate::model_registry::Capabilities {
-                        supports_reasoning_effort: Some(true),
-                        supported_effort_levels: Some(vec![
-                            "low".into(),
-                            "medium".into(),
-                            "high".into(),
-                        ]),
-                        ..Default::default()
-                    },
-                ),
-            ],
-            Utc::now(),
-        )
-        .unwrap();
-
-    let resp = discover(&RediscoveryProbe, false, b"", Some(&registry), Utc::now());
-    assert_eq!(resp.status, 200);
-    let body: Value = serde_json::from_slice(&resp.body).unwrap();
-    let providers = body["providers"].as_array().unwrap();
-    let ca = providers.iter().find(|p| p["provider"] == "claudeAgent").unwrap();
-    let ca_models = ca["models"].as_array().unwrap();
-    let cat_sonnet = ca_models.iter().find(|m| m["id"] == "claude-sonnet-5-6").unwrap();
-    assert_eq!(cat_sonnet["supports_reasoning_effort"], json!(false));
-    assert_eq!(cat_sonnet["supported_effort_levels"], json!([]));
-    assert!(cat_sonnet.get("option_key").is_none());
-    assert!(cat_sonnet.get("ultracode").is_none());
-
-    let cat_opus = ca_models.iter().find(|m| m["id"] == "claude-opus-5-6").unwrap();
-    assert_eq!(cat_opus["supported_effort_levels"], json!(["low", "medium", "high"]));
-    assert_eq!(cat_opus["default_effort"], "medium");
-
-    let stored = registry.list().unwrap();
-    let reg_sonnet = stored
-        .iter()
-        .find(|m| m.provider_id == "claudeAgent" && m.model_id == "claude-sonnet-5-6")
-        .unwrap();
-    assert_eq!(reg_sonnet.capabilities.supports_reasoning_effort, Some(false));
-    assert_eq!(reg_sonnet.capabilities.supported_effort_levels, None);
-
-    let reg_opus = stored
-        .iter()
-        .find(|m| m.provider_id == "claudeAgent" && m.model_id == "claude-opus-5-6")
-        .unwrap();
-    assert_eq!(
-        reg_opus.capabilities.supported_effort_levels,
-        Some(vec!["low".into(), "medium".into(), "high".into()])
-    );
-
-    let reg_fresh_claude = stored
-        .iter()
-        .find(|m| m.provider_id == "claude" && m.model_id == "claude-opus-5-6")
-        .unwrap();
-    assert_eq!(reg_fresh_claude.probe_status, crate::model_registry::Status::Pending);
-    assert_eq!(
-        reg_fresh_claude.capabilities.supported_effort_levels,
-        Some(
-            fw_core::direct_cli_runner::CLAUDE_56_EFFORTS
-                .into_iter()
-                .map(str::to_owned)
-                .collect()
-        )
-    );
-
-    let reg_carbon = stored
-        .iter()
-        .find(|m| m.provider_id == "antigravity" && m.model_id == "gemini-4-carbon")
-        .unwrap();
-    assert_eq!(
-        reg_carbon.capabilities.supported_effort_levels,
-        Some(vec!["low".into(), "medium".into(), "high".into()])
-    );
-}
-
-#[test]
-fn hintless_rediscovery_preserves_disabled_reasoning_for_helium_and_carbon() {
-    struct GeminiProbe(bool);
-    impl ModelCatalogProbe for GeminiProbe {
-        fn providers(&self) -> Vec<String> { vec!["antigravity".into()] }
-        fn discover(&self, provider: &str, _refresh: bool) -> Option<ProviderDiscovery> {
-            if provider != "antigravity" { return None; }
-            let models = if self.0 {
-                json!([
-                    {"slug": "gemini-4-carbon", "capabilities": {
-                        "optionDescriptors": [{"id": "thought_level", "options": [{"id": "xhigh"}]}]
-                    }},
-                    {"slug": "gemini-helium", "capabilities": {
-                        "optionDescriptors": [{"id": "thought_level", "options": [{"id": "low"}, {"id": "high"}]}]
-                    }}
-                ])
-            } else {
-                json!([{"slug": "gemini-4-carbon"}, {"slug": "gemini-helium"}])
-            };
-            project_t3(provider, &json!({
-                "enabled": true, "installed": true, "status": "ready",
-                "checkedAt": "2026-12-07T10:00:00Z", "models": models
-            }))
-        }
-    }
-
-    for pinned in [false, true] {
-        let tag = if pinned { "gemini-pinned" } else { "gemini-unpinned" };
-        let store = crate::provider_ingest::CustomProviderStore::new(
-            crate::storage::tests::temp_root(tag),
-        );
-        let disabled = crate::model_registry::Capabilities {
-            supports_reasoning_effort: Some(false), ..Default::default()
-        };
-        store.registry.ingest_discovered_models(
-            "antigravity",
-            [("gemini-4-carbon", disabled.clone()), ("gemini-helium", disabled)],
-            Utc::now(),
-        ).unwrap();
-        if pinned {
-            let empty = json!({});
-            let snap = Snapshot { status: &empty, providers: &empty };
-            let token = BearerToken::new("test-secret-token-0123456789abcdef01").unwrap();
-            let body = r#"{"capabilities":{"supports_reasoning_effort":false},"pinned_by_user":true}"#;
-            for id in ["gemini-4-carbon", "gemini-helium"] {
-                let req = format!(
-                    "PUT /v1/models/registry/{id}?provider_id=antigravity HTTP/1.1\r\n\
-                     Host: 127.0.0.1\r\nAuthorization: Bearer test-secret-token-0123456789abcdef01\r\n\
-                     Content-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                let res = crate::http::route_with_custom_providers(
-                    req.as_bytes(), &snap, Some(&store), None, None, Some(&token), Utc::now(),
-                );
-                assert_eq!(res.status, 200, "{id}");
-            }
-        }
-
-        let resp = discover(&GeminiProbe(false), false, b"", Some(&store.registry), Utc::now());
-        assert_eq!(resp.status, 200);
-        let body: Value = serde_json::from_slice(&resp.body).unwrap();
-        let ag_models = body["providers"].as_array().unwrap().iter()
-            .find(|p| p["provider"] == "antigravity").unwrap()["models"].as_array().unwrap();
-        let stored = store.registry.list().unwrap();
-        for (id, label) in [("gemini-4-carbon", "Gemini 4 Carbon"), ("gemini-helium", "Gemini Helium")] {
-            let cat = ag_models.iter().find(|m| m["id"] == id).unwrap();
-            assert_eq!(cat["label"], label, "pinned={pinned} {id}");
-            assert_eq!(cat["supports_reasoning_effort"], json!(false), "pinned={pinned} {id}");
-            assert_eq!(cat["supported_effort_levels"], json!([]), "pinned={pinned} {id}");
-            assert!(cat.get("default_effort").is_none() && cat.get("option_key").is_none());
-
-            let reg = stored.iter().find(|m| m.provider_id == "antigravity" && m.model_id == id).unwrap();
-            assert_eq!(reg.efficiency_profile.pinned_by_user, pinned);
-            assert_eq!(reg.capabilities.supports_reasoning_effort, Some(false));
-            assert_eq!(reg.capabilities.supported_effort_levels, None);
-            let view = reg.view();
-            assert!(view.get("default_effort").is_none() && view.get("option_key").is_none());
-        }
-
-        // Explicit upstream effort lists stay non-inferred and update unpinned rows only.
-        assert_eq!(discover(&GeminiProbe(true), false, b"", Some(&store.registry), Utc::now()).status, 200);
-        let after = store.registry.list().unwrap();
-        for (id, efforts) in [
-            ("gemini-4-carbon", vec!["low".into(), "medium".into(), "high".into()]),
-            ("gemini-helium", vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
-        ] {
-            let reg = after.iter().find(|m| m.provider_id == "antigravity" && m.model_id == id).unwrap();
-            assert_eq!(reg.capabilities.supports_reasoning_effort, Some(!pinned), "{id}");
-            assert_eq!(reg.capabilities.supported_effort_levels, (!pinned).then_some(efforts), "{id}");
-        }
-    }
-}
+mod overrides;

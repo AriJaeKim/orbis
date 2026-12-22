@@ -54,7 +54,7 @@ fn claude_56_view_after_discovery() {
             fw_core::direct_cli_runner::CLAUDE_56_DEFAULT
         );
         assert_eq!(row["option_key"], "effort");
-        assert_eq!(row["ultracode"], json!([false, true]));
+        assert!(row.get("ultracode").is_none());
     }
 }
 
@@ -105,7 +105,7 @@ fn claude_56_view_respects_capability_restrictions_and_provider_scope() {
     );
     assert_eq!(restricted["default_effort"], "medium");
     assert_eq!(restricted["option_key"], "effort");
-    assert_eq!(restricted["ultracode"], json!([false, true]));
+    assert!(restricted.get("ultracode").is_none());
 
     let disabled = rows
         .iter()
@@ -923,6 +923,28 @@ fn put_disabling_reasoning_clears_persisted_effort_levels_and_validates_lines() 
     assert_eq!(s.registry.list().unwrap()[0].capabilities.supported_effort_levels, None);
     request(&s, "PUT", &path, r#"{"capabilities":{"supports_reasoning_effort":true}}"#, 200);
     assert_eq!(s.registry.list().unwrap()[0].capabilities.supported_effort_levels, None);
+
+    // Empty supported_effort_levels must be rejected with HTTP 400 (disable reasoning with supports_reasoning_effort: false).
+    let empty_caps = Capabilities {
+        supported_effort_levels: Some(vec![]),
+        ..Default::default()
+    };
+    assert!(!empty_caps.valid());
+    request(&s, "PUT", &path, r#"{"capabilities":{"supported_effort_levels":[]}}"#, 400);
+    request(
+        &s,
+        "PUT",
+        &path,
+        r#"{"capabilities":{"supports_reasoning_effort":false,"supported_effort_levels":[]}}"#,
+        400,
+    );
+    request(
+        &s,
+        "POST",
+        ROOT,
+        r#"{"provider_id":"claudeAgent","model_id":"claude-sonnet-5-6","capabilities":{"supported_effort_levels":[]}}"#,
+        400,
+    );
 
     for bad in ["", " high", "high ", "high\n", "high\u{0007}", "high\u{2028}", "high\u{2029}"] {
         let caps = Capabilities {

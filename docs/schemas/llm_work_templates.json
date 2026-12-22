@@ -109,7 +109,7 @@
             "supports_vision": {"type": ["boolean", "null"]},
             "supports_reasoning_effort": {"type": ["boolean", "null"]},
             "supports_prompt_cache": {"type": ["boolean", "null"]},
-            "supported_effort_levels": {"type": ["array", "null"], "items": {"$ref": "#/$defs/line"}}
+            "supported_effort_levels": {"type": ["array", "null"], "items": {"$ref": "#/$defs/line"}, "minItems": 1}
           }
         },
         "efficiency_profile": {

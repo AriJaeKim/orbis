@@ -23,13 +23,14 @@ impl Capabilities {
         self.context_window_tokens != Some(0)
             && self.max_output_tokens != Some(0)
             && self.supported_effort_levels.as_ref().is_none_or(|levels| {
-                levels.iter().all(|s| {
-                    !s.is_empty()
-                        && s == s.trim()
-                        && !s
-                            .chars()
-                            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-                })
+                !levels.is_empty()
+                    && levels.iter().all(|s| {
+                        !s.is_empty()
+                            && s == s.trim()
+                            && !s
+                                .chars()
+                                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                    })
             })
     }
     pub(super) fn fill(&mut self, c: Self) {

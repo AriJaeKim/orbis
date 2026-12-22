@@ -197,7 +197,8 @@ class LlmWorkTemplateTests(unittest.TestCase):
                            ("provenance", "pinned"), ("model_id", "bad..id"), ("provider_id", "bad/route")):
             self.check(dict(m, **{key: value}), False)
         for field, value in (("context_window_tokens", 0), ("max_output_tokens", 2**64), ("supports_tools", 1),
-                             ("supported_effort_levels", [""]), ("supported_effort_levels", "low")):
+                             ("supported_effort_levels", []), ("supported_effort_levels", [""]),
+                             ("supported_effort_levels", "low")):
             self.check(dict(m, capabilities=dict(m["capabilities"], **{field: value})), False)
         for key, value in (("sample_count", 33), ("sample_count", 2), ("recommended_roles", ["orchestration"]),
                            ("cache_hit_rate", 1.01), ("worker_success_rate", 1.01),

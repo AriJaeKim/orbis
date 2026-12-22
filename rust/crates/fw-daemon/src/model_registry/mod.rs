@@ -196,7 +196,9 @@ pub(crate) fn apply_model_options(
         };
         row["default_effort"] = json!(default_effort);
         row["option_key"] = json!("effort");
-        row["ultracode"] = json!([false, true]);
+        if let Some(obj) = row.as_object_mut() {
+            obj.remove("ultracode");
+        }
     } else if capabilities.supports_reasoning_effort == Some(false) {
         clear_reasoning_options(row);
     }
