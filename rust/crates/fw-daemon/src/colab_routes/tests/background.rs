@@ -29,6 +29,7 @@ fn setup_headroom_fw_dir(label: &str) -> (PathBuf, PathBuf, PathBuf) {
     let root = crate::storage::tests::temp_root(label);
     let fw_dir = root.join("fw");
     let toggles_path = fw_dir.join("personal-live").join("toggles.json");
+    fs::create_dir_all(toggles_path.parent().unwrap()).unwrap();
     let l4_dir = fw_dir.join("qwen4-abliterated-colab-l4-warm");
     fs::create_dir_all(&l4_dir).unwrap();
     let today_str = chrono::Utc::now().format("%Y-%m-%d").to_string();
