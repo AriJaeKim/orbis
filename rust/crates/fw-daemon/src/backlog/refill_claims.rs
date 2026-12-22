@@ -186,7 +186,7 @@ fn reconcile(tx: &Transaction, store: &ThreadStore, now: DateTime<Utc>) -> Resul
                 ("in_review", "auto_refill_completed")
             }
             Some(DelegateState::Cancelled) => ("blocked", "auto_refill_cancelled"),
-            Some(DelegateState::Blocked) => ("blocked", "auto_refill_blocked"),
+            Some(DelegateState::Blocked | DelegateState::Continued) => ("blocked", "auto_refill_blocked"),
             _ if ambiguous => ("blocked", "auto_refill_uncertain"),
             _ => ("todo", "auto_refill_recovered"),
         };

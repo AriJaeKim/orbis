@@ -95,7 +95,7 @@ HOOK_DOCTOR_TYPES = {
 
 DELEGATION_TYPES = {
     "AuthorProvider", "DispatchTaskKind", "RiskLevel", "ScopeSize",
-    "CapabilityGrant", "CheckStatus", "Delegate", "DelegateRequest", "DelegateResponse", "DelegateRouting",
+    "CapabilityGrant", "CheckStatus", "Delegate", "DelegateCheckpoint", "DelegateRequest", "DelegateResponse", "DelegateRouting",
     "DelegatesResponse", "ExecutionRole", "PeerReceipt", "PermissionMode", "ReceiptCheck", "ReceiptStatus",
     "ResultReceipt", "TaskBudget", "TaskConstraints", "TaskIsolation", "TaskKind", "TaskPacket",
     "TaskScope",

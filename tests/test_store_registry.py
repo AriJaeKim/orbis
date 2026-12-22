@@ -152,6 +152,7 @@ class StoreRegistry(unittest.TestCase):
         for entry in (
             ("execution_unknown", "execution-unknown-*.json", "CanonicalJson", "execution_journal"),
             ("delegates", "sessions/delegates/*", "CanonicalJson", "threads::store"),
+            ("child_checkpoints", "child-checkpoints/*", "CanonicalJson", "runner::service::checkpoint"),
             ("restart_runs", "sessions/restart-runs/*", "CanonicalJson", "threads::store"),
             ("clear_events", "sessions/clear-events/*", "CanonicalJson", "threads::store"),
             ("context_policy", "sessions/context-policy.json", "CanonicalJson", "threads::store"),

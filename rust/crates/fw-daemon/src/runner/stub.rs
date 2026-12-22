@@ -97,6 +97,26 @@ impl StubAgentRunner {
         run_id: &str,
         summary: impl Into<String>,
     ) -> Result<CompletionEvent, RunnerError> {
+        self.finish_success_inner(run_id, summary.into(), None)
+    }
+
+    /// Deterministically complete an active stub run with structured survivor state.
+    #[cfg(test)]
+    pub(crate) fn finish_success_with_survivors(
+        &self,
+        run_id: &str,
+        summary: impl Into<String>,
+        survivors: fw_meters::Survivors,
+    ) -> Result<CompletionEvent, RunnerError> {
+        self.finish_success_inner(run_id, summary.into(), Some(survivors))
+    }
+
+    fn finish_success_inner(
+        &self,
+        run_id: &str,
+        summary: String,
+        survivors: Option<fw_meters::Survivors>,
+    ) -> Result<CompletionEvent, RunnerError> {
         // The sink can read settings. Never call it while holding the runs lock.
         let (provider, sink) = {
             let runs = self.runs.lock()
@@ -105,9 +125,8 @@ impl StubAgentRunner {
                 .ok_or_else(|| RunnerError::NotFound(run_id.to_owned()))?;
             (entry.record.provider, entry.sink.clone())
         };
-        let summary = summary.into();
         let state = sink.successful_state(provider.as_str(), &summary);
-        self.finish_terminal(run_id, state, Some(summary))
+        self.finish_terminal(run_id, state, Some(summary), survivors)
     }
 
     /// Deterministically fail an active stub run and emit its parent wakeup event.
@@ -116,7 +135,7 @@ impl StubAgentRunner {
         run_id: &str,
         summary: impl Into<String>,
     ) -> Result<CompletionEvent, RunnerError> {
-        self.finish_terminal(run_id, DelegateState::Failed, Some(summary.into()))
+        self.finish_terminal(run_id, DelegateState::Failed, Some(summary.into()), None)
     }
 
     fn finish_terminal(
@@ -124,6 +143,7 @@ impl StubAgentRunner {
         run_id: &str,
         state: DelegateState,
         summary: Option<String>,
+        survivors: Option<fw_meters::Survivors>,
     ) -> Result<CompletionEvent, RunnerError> {
         let (event, sink) = {
             let mut runs = self
@@ -146,6 +166,7 @@ impl StubAgentRunner {
                 state,
                 summary,
                 emitted_at: Utc::now().to_rfc3339(),
+                survivors,
             };
             (event, entry.sink.clone())
         };
@@ -235,6 +256,7 @@ impl AgentRunner for StubAgentRunner {
                 state,
                 summary: summary.clone(),
                 emitted_at: Utc::now().to_rfc3339(),
+                survivors: None,
             });
         }
 
@@ -268,6 +290,7 @@ impl AgentRunner for StubAgentRunner {
                 state: DelegateState::Cancelled,
                 summary: entry.record.summary.clone(),
                 emitted_at: Utc::now().to_rfc3339(),
+                survivors: None,
             };
             (event, entry.sink.clone())
         };

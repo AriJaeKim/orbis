@@ -795,3 +795,57 @@ fn cleanup_preserves_file_held_for_writing() {
         .path();
     assert!(hidden.join("README.md").is_file());
 }
+
+#[test]
+fn pending_continued_handover_excludes_worktree_from_idle_cleanup() {
+    let (f, svc, path) = fixture();
+    let store = crate::threads::ThreadStore::open(&f.base).unwrap();
+    let now = chrono::Utc::now();
+    store
+        .create_thread(
+            crate::threads::NewThread {
+                id: Some("parent".into()),
+                title: "Parent".into(),
+                provider: "codex".into(),
+                model: "gpt-5.3-codex".into(),
+                project_id: None,
+            },
+            now,
+        )
+        .unwrap();
+    store
+        .create_delegate(
+            crate::threads::NewDelegate {
+                id: Some("del-handover".into()),
+                parent_thread_id: "parent".into(),
+                provider: "codex".into(),
+                model: "gpt-5.3-codex".into(),
+                worktree: Some(path.to_string_lossy().into_owned()),
+            },
+            now,
+        )
+        .unwrap();
+    let view = fw_contract::work::DelegateCheckpoint {
+        relaunched_as: Some("del-next".into()),
+        checkpoint_sequence: Some(1),
+        ..Default::default()
+    };
+    store
+        .transition_with_checkpoint(
+            "del-handover",
+            crate::threads::DelegateState::Continued,
+            Some("CONTINUE".into()),
+            Some(view),
+            now,
+        )
+        .unwrap();
+    let _handover_lock =
+        crate::storage::lock(&store.delegate_handover_path("del-handover").unwrap())
+            .unwrap()
+            .unwrap();
+    let sessions = Arc::new(SessionService::without_runner(store));
+    let service = Arc::new(svc);
+    service.start_cleanup(&f.base, &sessions, false).unwrap();
+    assert_eq!(prune(&service, false).skipped_active, 1);
+    assert!(path.exists());
+}

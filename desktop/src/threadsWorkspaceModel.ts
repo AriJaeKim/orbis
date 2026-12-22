@@ -128,6 +128,7 @@ export function normalizeRunState(value: unknown): ThreadRunState {
     case "waiting":
       return "waiting";
     case "no_change":
+    case "continued":
     case "completed":
       return "completed";
     case "blocked":

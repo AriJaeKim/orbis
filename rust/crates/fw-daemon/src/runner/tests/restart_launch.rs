@@ -110,6 +110,7 @@ fn cancelled_delivery_keeps_launch_fenced_until_persistence() {
         run_id: req.run_id.clone(), parent_thread_id: "wrong".into(),
         state: DelegateState::Cancelled, provider: "codex".into(),
         model: req.model.clone(), summary: None, emitted_at: Utc::now().to_rfc3339(),
+        survivors: None,
     });
     assert_eq!(svc.get_delegate(&req.run_id).unwrap().state, DelegateState::Starting);
     assert!(sink.launch_guard(&req).is_err());

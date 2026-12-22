@@ -1,5 +1,6 @@
 use super::*;
 use crate::threads::StoreError;
+use fw_core::child_checkpoint::MAX_CHILD_CHECKPOINT_RELAUNCHES;
 
 pub(super) enum Delivery {
     Duplicate,
@@ -83,6 +84,8 @@ impl CoordinatedSink {
         if !store.delivery_pending(&run.id)? {
             return Ok(Delivery::Duplicate);
         }
+        // Before the parent hears about the run, so it is never sent a path that is gone.
+        run = checkpoint::retire(&store, run);
         *event = from_run(&run);
         let at = DateTime::parse_from_rfc3339(&run.updated_at)
             .map_err(|_| StoreError::Corrupt("invalid completion timestamp".into()))?
@@ -116,12 +119,17 @@ impl CoordinatedSink {
             Err(StoreError::NotFound(_)) => None,
             Err(e) => return Err(e),
         };
+        let mut payload =
+            completion_payload(event, run.worktree.as_deref(), message_id.as_deref());
+        if let Some(checkpoint) = &run.checkpoint {
+            payload["checkpoint"] = serde_json::json!(checkpoint);
+        }
         let saved = self
             .inbox
             .complete_delegate(
                 &run.parent_thread_id,
                 &run.id,
-                completion_payload(event, run.worktree.as_deref(), message_id.as_deref()),
+                payload,
                 run.updated_at.clone(),
             )
             .map_err(StoreError::from)
@@ -129,7 +137,10 @@ impl CoordinatedSink {
                 // The inbox lock is released here. The hook's journal write runs
                 // under the thread store lock only: store, then journal.
                 if let Some(hook) = &self.delivered {
-                    hook(&run.id);
+                    for (pred, next) in &handovers(&store, &run) {
+                        hook(ChildEvent::HandedOver { pred, next });
+                    }
+                    hook(ChildEvent::Delivered(&run.id));
                 }
                 store.acknowledge_delivery(&run)
             });
@@ -140,7 +151,30 @@ impl CoordinatedSink {
     }
 }
 
-fn from_run(run: &DelegateRun) -> CompletionEvent {
+/// The replacement links of this run's chain, oldest first. A fresh child can finish before
+/// the run it replaced is delivered, so its own delivery repeats the earlier links.
+fn handovers(store: &ThreadStore, run: &DelegateRun) -> Vec<(String, String)> {
+    let mut links = Vec::new();
+    let mut current = run.clone();
+    for _ in 0..MAX_CHILD_CHECKPOINT_RELAUNCHES {
+        let Some(pred) = current.checkpoint.as_ref().and_then(|c| c.continued_from.clone()) else {
+            break;
+        };
+        links.push((pred.clone(), current.id.clone()));
+        match store.get_delegate(&pred) {
+            Ok(run) => current = run,
+            Err(_) => break,
+        }
+    }
+    links.reverse();
+    let next = run.checkpoint.as_ref().and_then(|c| c.relaunched_as.clone());
+    if let (DelegateState::Continued, Some(next)) = (run.state, next) {
+        links.push((run.id.clone(), next));
+    }
+    links
+}
+
+pub(super) fn from_run(run: &DelegateRun) -> CompletionEvent {
     CompletionEvent {
         run_id: run.id.clone(),
         parent_thread_id: run.parent_thread_id.clone(),
@@ -149,6 +183,7 @@ fn from_run(run: &DelegateRun) -> CompletionEvent {
         state: run.state,
         summary: run.summary.clone(),
         emitted_at: run.updated_at.clone(),
+        survivors: None,
     }
 }
 
@@ -188,8 +223,14 @@ impl CoordinatedSink {
                 failure = Some(e);
             }
         }
-        store.pending_completions(|run| {
-            if let Err(e) = self.attempt(from_run(&run), None) {
+        store.pending_completions(|run| match self.recoverable(run) {
+            Ok(Some(run)) => {
+                if let Err(e) = self.attempt(from_run(&run), None) {
+                    failure = Some(e);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
                 failure = Some(e);
             }
         })?;

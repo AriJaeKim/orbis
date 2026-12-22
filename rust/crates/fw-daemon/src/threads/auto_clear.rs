@@ -238,7 +238,11 @@ impl ThreadStore {
         };
         let idle = self.all_delegates(
             || true,
-            |run| run.parent_thread_id != thread.id || run.state.is_terminal(),
+            |run| {
+                run.parent_thread_id != thread.id
+                    || run.state.is_terminal()
+                        && !self.is_pending_handover(&run).unwrap_or(true)
+            },
         );
         (dirty().unwrap_or(true), !matches!(idle, Ok(true)))
     }

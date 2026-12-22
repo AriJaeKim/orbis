@@ -43,6 +43,10 @@ impl ThreadStore {
         Ok(self.delegate_path(id)?.with_extension("live.lock"))
     }
 
+    pub(crate) fn delegate_handover_path(&self, id: &str) -> Result<PathBuf, StoreError> {
+        Ok(self.delegate_path(id)?.with_extension("handover.lock"))
+    }
+
     pub(super) fn messages_path(&self, id: &str) -> PathBuf {
         self.threads_dir.join(format!("{id}.messages.jsonl"))
     }

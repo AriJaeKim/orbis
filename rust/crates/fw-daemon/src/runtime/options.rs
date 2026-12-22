@@ -229,7 +229,10 @@ impl Options {
         } else {
             HookTimerConfig::default()
         };
-        let delegate_runner = DelegateRunnerConfig::from_config(&config)?;
+        // The same directory the web hook settings write to.
+        let hooks_dir = default_runtime_fw_dir().unwrap_or_else(|| skill.to_path_buf());
+        let delegate_runner =
+            DelegateRunnerConfig::from_config(&config)?.follow_hook(&config, &hooks_dir);
         let slot_refill = match crate::toggles::ToggleStore::new(dir).load() {
             Err(_) => false,
             Ok(t) => t.engine_settings.map_or_else(

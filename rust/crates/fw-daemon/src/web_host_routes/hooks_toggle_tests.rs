@@ -366,6 +366,7 @@ fn all_mode_edits_merge_into_consumer_files_by_atomic_replacement() {
         let settings = match mode.name {
             "guard_paths" => json!({"enabled":true,"rules":[{"id":"dir","prefixes":["/data"]}]}),
             "guard_protected_branches" => json!({"enabled":true,"branches":["main"]}),
+            "child_checkpoint" => json!({"enabled":true,"threshold_tokens":120_000}),
             _ => json!({"enabled":true}),
         };
         let body = json!({"hook":mode.name,"config":settings});
@@ -421,11 +422,19 @@ fn invalid_edits_and_unreadable_state_leave_files_untouched() {
         );
     }
     assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
-    let bad_guard = r#"{"hook":"guard_paths","config":{"enabled":true,"rules":"wrong"}}"#;
-    assert_eq!(
-        post(&services, API_HOOKS_CONFIG_PATH, bad_guard).status,
-        400
-    );
+    for bad_module in [
+        r#"{"hook":"guard_paths","config":{"enabled":true,"rules":"wrong"}}"#,
+        r#"{"hook":"child_checkpoint","config":{"threshold_tokens":9999}}"#,
+        r#"{"hook":"child_checkpoint","config":{"threshold_tokens":"100000"}}"#,
+    ] {
+        let response = post(&services, API_HOOKS_CONFIG_PATH, bad_module);
+        assert_eq!(response.status, 400, "{bad_module}");
+    }
+    assert!(!dir.join("hooks-config.json").exists());
+    // `null` means the default threshold to the hook, the daemon and this check alike.
+    let reset = r#"{"hook":"child_checkpoint","config":{"threshold_tokens":null}}"#;
+    assert_eq!(post(&services, API_HOOKS_CONFIG_PATH, reset).status, 200);
+    fs::remove_file(dir.join("hooks-config.json")).unwrap();
     let edit = r#"{"hook":"rag_inject","config":{"enabled":true}}"#;
     let file = dir.join("hooks-config.json");
     for invalid in [

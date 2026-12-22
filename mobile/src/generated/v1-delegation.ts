@@ -12,6 +12,7 @@ export type CapabilityGrant = {
 export type CheckStatus = "passed" | "failed" | "skipped";
 export type Delegate = {
   capability_grant?: CapabilityGrant | null;
+  checkpoint?: DelegateCheckpoint | null;
   delegation_depth?: number | null;
   error?: string | null;
   execution_role?: ExecutionRole;
@@ -35,6 +36,15 @@ export type Delegate = {
   truncated?: boolean | null;
   updated_at: string;
   worktree?: string | null;
+};
+export type DelegateCheckpoint = {
+  checkpoint_sequence?: number | null;
+  checkpoint_tokens?: number | null;
+  continued_from?: string | null;
+  latest_checkpoint_path?: string | null;
+  relaunch_count: number;
+  relaunched_as?: string | null;
+  terminal_reason?: string | null;
 };
 export type DelegateRequest = {
   author_provider?: AuthorProvider | null;

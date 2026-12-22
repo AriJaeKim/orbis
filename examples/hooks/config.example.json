@@ -125,6 +125,10 @@
       "observation_keep_recent": 2,
       "max_context_chars": 10000
     },
+    "child_checkpoint": {
+      "enabled": false,
+      "threshold_tokens": 100000
+    },
     "handoff_snapshot": {
       "enabled": false,
       "handoff_path": "",

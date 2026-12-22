@@ -125,6 +125,10 @@ impl AgentRunner for SubprocessAgentRunner {
                 .is_ok_and(|(exe, shim)| shim.is_none() && verified_agy(&exe)))
     }
 
+    fn child_checkpoint_tokens(&self) -> Option<u64> {
+        self.config.child_checkpoint_tokens.or_else(|| self.config.hook_checkpoint_tokens())
+    }
+
     fn refill_occupancy(&self, persisted: usize, own_permit: bool) -> Option<usize> {
         let runs = self.runs.lock().ok()?;
         let pending = runs.reserved_slots.checked_sub(usize::from(own_permit))?;
@@ -640,6 +644,7 @@ impl AgentRunner for SubprocessAgentRunner {
                     state,
                     summary,
                     emitted_at: Utc::now().to_rfc3339(),
+                    survivors: Some(survivors),
                 };
 
                 if let Ok(mut ctrl) = monitor_entry.control.lock() {

@@ -159,9 +159,9 @@ const T3_AUTO_THREAD: &str = "auto";
 /// Sentinel value for automatic T3 source binding (`hooks-pack/runtime.py` `T3_AUTO_SOURCE`).
 const T3_AUTO_SOURCE: &str = "auto";
 /// Subagent thread ID prefix excluded from root thread binding (`hooks-pack/runtime.py`).
-const T3_SUBAGENT_PREFIX: &str = "thread:subagent:";
+pub(crate) const T3_SUBAGENT_PREFIX: &str = "thread:subagent:";
 /// Optional environment hint verified against resolved T3 thread (`hooks-pack/runtime.py`).
-const T3_THREAD_ENV: &str = "T3CODE_THREAD_ID";
+pub(crate) const T3_THREAD_ENV: &str = "T3CODE_THREAD_ID";
 /// FAT filesystem mtime granularity tolerance (seconds) in `manual_kept` (`handoff_snapshot.py`).
 const MANUAL_HANDOFF_FAT_TOLERANCE_SECS: f64 = 2.0;
 /// Ellipsis suffix for truncated fields and lines.
@@ -599,6 +599,14 @@ pub fn parse_config(value: &Value) -> Option<HandoffSnapshotConfig> {
 }
 
 // ---- Section Builders -----------------------------------------------------------------------
+
+/// The checked-out branch of the repository holding `cwd`, read without the `git` CLI.
+/// The whole volume is in scope because a linked worktree keeps its `HEAD` elsewhere.
+pub(crate) fn git_branch(cwd: &str) -> Option<String> {
+    let volume = Path::new(cwd).ancestors().last()?.to_path_buf();
+    let (branch, _) = read_git_state(cwd, &[volume], DEFAULT_REFERENCE_BYTES)?;
+    Some(branch).filter(|branch| branch != "detached")
+}
 
 fn read_git_state(cwd: &str, roots: &[PathBuf], ref_limit: usize) -> Option<(String, String)> {
     let cwd = cwd.trim();

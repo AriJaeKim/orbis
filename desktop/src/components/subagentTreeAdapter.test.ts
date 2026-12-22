@@ -4,6 +4,7 @@ import { buildSubagentInspectorTree, countWorkingSubagents } from "./subagentTre
 it.each([
   ["blocked", "failed"],
   ["no_change", "completed"],
+  ["continued", "completed"],
 ] as const)("renders %s as terminal", (state, status) => {
   const delegates = [{
     id: "child", parent_thread_id: "parent", provider: "codex", model: "test", state,

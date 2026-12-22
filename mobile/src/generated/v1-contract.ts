@@ -11,16 +11,18 @@ export type {
   RuntimeRequestResponse, RuntimeRequestsResponse
 };
 import type {
-  AuthorProvider, CapabilityGrant, CheckStatus, Delegate, DelegateRequest,
-  DelegateResponse, DelegateRouting, DelegatesResponse, DispatchTaskKind, ExecutionRole,
-  PeerReceipt, PermissionMode, ReceiptCheck, ReceiptStatus, ResultReceipt, RiskLevel,
-  ScopeSize, TaskBudget, TaskConstraints, TaskIsolation, TaskKind, TaskPacket, TaskScope
+  AuthorProvider, CapabilityGrant, CheckStatus, Delegate, DelegateCheckpoint,
+  DelegateRequest, DelegateResponse, DelegateRouting, DelegatesResponse,
+  DispatchTaskKind, ExecutionRole, PeerReceipt, PermissionMode, ReceiptCheck,
+  ReceiptStatus, ResultReceipt, RiskLevel, ScopeSize, TaskBudget, TaskConstraints,
+  TaskIsolation, TaskKind, TaskPacket, TaskScope
 } from "./v1-delegation";
 export type {
-  AuthorProvider, CapabilityGrant, CheckStatus, Delegate, DelegateRequest,
-  DelegateResponse, DelegateRouting, DelegatesResponse, DispatchTaskKind, ExecutionRole,
-  PeerReceipt, PermissionMode, ReceiptCheck, ReceiptStatus, ResultReceipt, RiskLevel,
-  ScopeSize, TaskBudget, TaskConstraints, TaskIsolation, TaskKind, TaskPacket, TaskScope
+  AuthorProvider, CapabilityGrant, CheckStatus, Delegate, DelegateCheckpoint,
+  DelegateRequest, DelegateResponse, DelegateRouting, DelegatesResponse,
+  DispatchTaskKind, ExecutionRole, PeerReceipt, PermissionMode, ReceiptCheck,
+  ReceiptStatus, ResultReceipt, RiskLevel, ScopeSize, TaskBudget, TaskConstraints,
+  TaskIsolation, TaskKind, TaskPacket, TaskScope
 };
 import type {
   ThreadLifecycleCacheImpact, ThreadLifecycleCosts, ThreadLifecycleDecision,

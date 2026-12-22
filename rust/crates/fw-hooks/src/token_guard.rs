@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 const MAX_HISTORY_ROWS: usize = 128;
+/// Enough for the opening prompt and the metadata rows before it.
+const HEAD_BYTES: usize = 256 * 1024;
 
 /// Visit the active session newest first. A damaged record or a
 /// compaction boundary ends the evidence window rather than joining two runs.
@@ -18,6 +20,7 @@ pub(crate) struct History<'a> {
     bytes: Vec<u8>,
     start: usize,
     truncated: bool,
+    path: &'a Path,
 }
 
 impl<'a> History<'a> {
@@ -45,7 +48,151 @@ impl<'a> History<'a> {
             bytes,
             start,
             truncated,
+            path,
         })
+    }
+
+    /// The active session's opening rows, oldest first. Fails closed (`None`) on
+    /// unreadable head, corrupt JSONL lines, or foreign `session_meta`.
+    pub(crate) fn session_head_records(&self) -> Option<Vec<Value>> {
+        let dir = VerifiedDir::strict(self.path.parent()?).ok()?;
+        let mut head = dir
+            .bounded_head(self.path.file_name()?.to_str()?, HEAD_BYTES)
+            .ok()?;
+        // Drop only a trailing row cut by the byte cap.
+        if head.len() == HEAD_BYTES {
+            head.truncate(head.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1));
+        }
+        let mut rows = Vec::new();
+        let mut active_meta: Option<String> = None;
+        for line in head.split(|b| *b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let row = parse(line).ok()?;
+            if row["type"] == "session_meta" {
+                active_meta = Self::session_meta_id(&row).map(str::to_owned);
+                if active_meta.as_deref() == Some(self.session) {
+                    rows.clear();
+                }
+                continue;
+            }
+            if active_meta.as_deref().is_some_and(|id| id != self.session) {
+                continue;
+            }
+            if row["isSidechain"] == true || Self::is_error_row(&row) {
+                continue;
+            }
+            if self.row_session_matches(&row) {
+                rows.push(row);
+            }
+        }
+        Some(rows)
+    }
+
+    /// The active session's tail rows, newest first, stopping at `session_meta`.
+    /// Fails closed (`None`) on corrupt lines or a foreign `session_meta`.
+    pub(crate) fn session_tail_records(&self) -> Option<Vec<Value>> {
+        let mut rows = Vec::new();
+        for line in self.bytes[self.start..].rsplit(|b| *b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let row = parse(line).ok()?;
+            if row["type"] == "session_meta" {
+                if Self::session_meta_id(&row).is_some_and(|id| id != self.session) {
+                    return None;
+                }
+                break;
+            }
+            if row["isSidechain"] == true || Self::is_error_row(&row) {
+                continue;
+            }
+            if self.row_session_matches(&row) {
+                rows.push(row);
+            }
+        }
+        Some(rows)
+    }
+
+    /// Input tokens of the newest model request for the active session.
+    /// Reuses [`Self::context`] so corrupt lines, error rows, compaction boundaries,
+    /// foreign sessions and partial tails all fail closed.
+    pub(crate) fn context_tokens(&self) -> Option<u64> {
+        let sample = self.context()?;
+        if sample.after_error || sample.partial_tail {
+            return None;
+        }
+        // A foreign `session_meta` always disqualifies the count. A row that names no session
+        // of its own also needs one that names this session.
+        let owned = sample.claude
+            || match self.codex_session()? {
+                Some(id) => id == self.session,
+                None => sample.attributed,
+            };
+        owned.then_some(sample.input_tokens)
+    }
+
+    /// The session named by the newest `session_meta` row: `Some(None)` when there is no such
+    /// row or it has no id, `None` when the transcript cannot be read.
+    fn codex_session(&self) -> Option<Option<String>> {
+        for line in self.bytes[self.start..].rsplit(|b| *b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let row = parse(line).ok()?;
+            if row["type"] == "session_meta" {
+                return Some(Self::session_meta_id(&row).map(str::to_owned));
+            }
+        }
+        let dir = VerifiedDir::strict(self.path.parent()?).ok()?;
+        let mut head = dir
+            .bounded_head(self.path.file_name()?.to_str()?, HEAD_BYTES)
+            .ok()?;
+        if head.len() == HEAD_BYTES {
+            head.truncate(head.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1));
+        }
+        let mut session = None;
+        for line in head.split(|b| *b == b'\n') {
+            if line.is_empty() {
+                continue;
+            }
+            let row = parse(line).ok()?;
+            if row["type"] == "session_meta" {
+                session = Self::session_meta_id(&row).map(str::to_owned);
+            }
+        }
+        Some(session)
+    }
+
+    fn session_meta_id(row: &Value) -> Option<&str> {
+        label(&row["payload"]["id"]).or_else(|| label(&row["payload"]["session_id"]))
+    }
+
+    fn is_error_row(row: &Value) -> bool {
+        row["type"] == "error"
+            || row["isApiErrorMessage"] == true
+            || (row["type"] == "system" && row["subtype"] == "api_error")
+            || has_error_field(row)
+            || row["message"]["model"] == SYNTHETIC_MODEL
+    }
+
+    fn row_session_matches(&self, row: &Value) -> bool {
+        if let Some(session) = row.get("sessionId").filter(|v| !v.is_null()) {
+            return session == self.session;
+        }
+        if let Some(session) = row.get("session_id").filter(|v| !v.is_null()) {
+            return session == self.session;
+        }
+        let payload = &row["payload"];
+        if let Some(session) = payload.get("session_id").filter(|v| !v.is_null()) {
+            return session == self.session;
+        }
+        if let Some(thread) = payload.get("thread_id").filter(|v| !v.is_null()) {
+            return thread == self.session;
+        }
+        // Claude rows must always carry an explicit matching session identifier.
+        !matches!(row["type"].as_str(), Some("assistant" | "user" | "system"))
     }
 
     fn records(&self) -> impl Iterator<Item = Value> + '_ {
@@ -93,14 +240,18 @@ impl<'a> History<'a> {
             match self.usage_row(&row) {
                 UsageRow::Usage {
                     tokens,
+                    input_tokens,
                     claude,
+                    attributed,
                     id,
                     model,
                 } => {
                     let sample = ContextSample {
                         tokens,
+                        input_tokens,
                         unsent_bytes,
                         claude,
+                        attributed,
                         after_error,
                         partial_tail,
                         model,
@@ -272,7 +423,10 @@ impl<'a> History<'a> {
         };
         UsageRow::Usage {
             tokens,
+            input_tokens: usage.input_tokens,
             claude,
+            // Only a `token_count` event leaves its session out.
+            attributed: row["type"] != "event_msg",
             id,
             model,
         }
@@ -371,7 +525,9 @@ impl<'a> History<'a> {
 enum UsageRow {
     Usage {
         tokens: u64,
+        input_tokens: u64,
         claude: bool,
+        attributed: bool,
         id: Option<String>,
         model: Option<String>,
     },
@@ -385,10 +541,14 @@ enum UsageRow {
 pub(crate) struct ContextSample {
     /// Prompt tokens, including cache reads and writes, plus the response.
     pub(crate) tokens: u64,
+    /// Prompt input tokens (including cache reads and writes), excluding response output tokens.
+    pub(crate) input_tokens: u64,
     /// Transcript bytes written after or interleaved inside that response.
     pub(crate) unsent_bytes: u64,
     /// Measured from Claude Code rows.
     pub(crate) claude: bool,
+    /// The usage row itself names the active session.
+    pub(crate) attributed: bool,
     /// An API error followed the response.
     pub(crate) after_error: bool,
     /// The transcript ended with an unparseable/mid-flush partial line.

@@ -684,10 +684,10 @@ impl ThreadStore {
             if !present && !has_reference {
                 return Err(StoreError::NotFound(format!("thread {id}")));
             }
-            if self.list_delegates()?.iter().any(|run| {
-                run.parent_thread_id == id && !run.state.is_terminal()
-            }) {
-                return Err(StoreError::AlreadyExists("thread has active delegates".into()));
+            for run in self.list_delegates()?.iter().filter(|run| run.parent_thread_id == id) {
+                if !run.state.is_terminal() || self.is_pending_handover(run)? {
+                    return Err(StoreError::AlreadyExists("thread has active delegates".into()));
+                }
             }
             if !present {
                 // Repair only the stale references left by an earlier daemon.

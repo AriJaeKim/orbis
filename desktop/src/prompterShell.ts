@@ -154,6 +154,8 @@ function normalizeDelegateState(raw: string): DelegateState {
       return "blocked";
     case "no_change":
       return "no_change";
+    case "continued":
+      return "continued";
     case "completed":
       return "completed";
     case "failed":

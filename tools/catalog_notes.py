@@ -156,6 +156,33 @@ def handoff_lifecycle(wiring_status):
     )
 
 
+def child_checkpoint_relaunch(wiring_status):
+    daemon = "rust/crates/fw-daemon/src/"
+    status = wiring_status((
+        ("rust/crates/fw-core/src/child_checkpoint.rs",
+         "pub const DEFAULT_CHILD_CHECKPOINT_TOKENS: u64 = 100_000"),
+        ("rust/crates/fw-hooks/src/registry.rs", "child_checkpoint::MODULE_NAME"),
+        ("rust/crates/fw-hooks/src/main.rs", "child_checkpoint::run("),
+        (daemon + "runtime/daemon_loop.rs", "sessions.into_shared()"),
+        (daemon + "runner/service/dispatch.rs", "self.track_checkpoints("),
+        (daemon + "runner/service.rs", "self.hand_over(&mut event)"),
+        (daemon + "runner/service/checkpoint.rs", "ChildCheckpoint::load("),
+        (daemon + "subprocess_runner/runner.rs", "self.config.child_checkpoint_tokens"),
+    ))
+    return (
+        f"**Delegated child checkpoints & relaunch** \u00b7 {status}. "
+        "The opt-in `child_checkpoint` hook writes a redacted checkpoint of at most "
+        "2,500 tokens when a delegated Claude or Codex child reaches 100,000 context "
+        "tokens, and asks it to end with `CONTINUE`. The "
+        "[daemon](../rust/crates/fw-daemon/src/runner/service/checkpoint.rs) verifies "
+        "the checkpoint, ends the run as `continued` and starts a fresh child in the "
+        "same worktree with the original task, at most three times per task. "
+        "The delegates API reports the chain under `checkpoint`. Relaunches need the "
+        "hook installed and `delegate_runner` enabled. Scheduled, refill, peer-owned, "
+        "Antigravity and local model runs are excluded."
+    )
+
+
 def context_precedence(wiring_status):
     checks = (
         (

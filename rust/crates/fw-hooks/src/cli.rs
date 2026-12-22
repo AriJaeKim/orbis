@@ -1,7 +1,7 @@
 //! Shared shim argument validation for execution and registration discovery.
 use crate::guards::{BRANCHES, COMMANDS, GuardCli, PATHS};
 use crate::{
-    handoff_snapshot, lesson_prompt_inject, prompt_cache_guard, rag_inject, surgical_read_guard,
+    child_checkpoint, handoff_snapshot, lesson_prompt_inject, prompt_cache_guard, rag_inject, surgical_read_guard,
 };
 use std::path::PathBuf;
 
@@ -32,6 +32,10 @@ pub enum Mode {
         skill_dir: Option<PathBuf>,
     },
     HandoffSnapshot {
+        config: Option<PathBuf>,
+        skill_dir: Option<PathBuf>,
+    },
+    ChildCheckpoint {
         config: Option<PathBuf>,
         skill_dir: Option<PathBuf>,
     },
@@ -144,6 +148,15 @@ pub fn parse_cli(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<(
                 return None;
             }
             Some(Mode::HandoffSnapshot { config, skill_dir })
+        }
+        child_checkpoint::MODULE_NAME => {
+            if quiet || wrap || compact {
+                return None;
+            }
+            if config.is_none() && skill_dir.is_none() {
+                return None;
+            }
+            Some(Mode::ChildCheckpoint { config, skill_dir })
         }
         _ => None,
     }?;

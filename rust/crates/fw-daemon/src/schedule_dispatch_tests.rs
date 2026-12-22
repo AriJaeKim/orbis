@@ -29,6 +29,7 @@ fn schedule_delegate_routes_captured_reply_beyond_event_summary() {
         state: crate::threads::DelegateState::Completed,
         summary: Some("short".into()),
         emitted_at: Utc::now().to_rfc3339(),
+        survivors: None,
     };
     for state in [Completed, NoChange, Blocked] {
         let (tx, rx) = mpsc::channel();
