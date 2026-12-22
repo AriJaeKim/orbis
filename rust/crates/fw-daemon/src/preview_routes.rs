@@ -709,7 +709,7 @@ mod tests {
     use super::*;
     use crate::storage::tests::temp_root;
     use crate::subprocess_runner::tests::{
-        GRANDCHILD_READY_ENV, assert_port_closed_promptly, helper_plan, wait_for_ready_port,
+        assert_port_closed_promptly, helper_plan, wait_for_ready_port,
     };
 
     /// A stand-in browser that starts a child process holding a socket open.
@@ -718,8 +718,9 @@ mod tests {
         let mut command = Command::new(plan.program);
         command
             .args(plan.args)
-            .envs(plan.env)
-            .env(GRANDCHILD_READY_ENV, ready_file)
+            // Literal `HELPER_ENV` and `GRANDCHILD_READY_ENV`: the size gate must read them.
+            .env("FW_TEST_SUBPROC_MODE", mode)
+            .env("FW_TEST_GRANDCHILD_READY", ready_file)
             .current_dir(ready_file.parent().unwrap())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
