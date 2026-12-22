@@ -267,33 +267,56 @@ to apply it to prompts and schedules too. In `/v1/threads` responses,
 A prompt that waits for a usage limit to reset keeps the access it was sent with. If the
 thread's limit is lower by then, the lower one applies.
 
-Orbis passes `FW_PERMISSION_MODE` (and `FW_MCP_TOOL_PROFILE=research` in read-only/Plan
-mode) to spawned CLI turns and delegates. For Claude, an explicit `permission_mode` or
-`FW_CLAUDE_PERMISSION_MODE` clamp also lowers the exported `FW_PERMISSION_MODE`. `fw-mcp`
-refuses `delegate_task` (single and batched), mutating `schedule_task` (creation and
-compute edits) and `schedule_delete`, `message_send`, mutating `mcp_server_update` actions
-(`upsert`, `toggle`, `remove`), and prompt dispatch via `thread_send`, `thread_launch`
-(when `prompt` is provided), and `create_threads` (when any thread carries `prompt`) when
-`FW_PERMISSION_MODE` is set below `full_access` or to an unrecognized value. Read-only
-queries (`schedule_list`, `message_poll`, `message_ack`, `mcp_server_update` `list`,
-`task_status`, `task_list`, `rules`, `thread_list`, and `thread_read`) remain available.
+Orbis passes `FW_PERMISSION_MODE` to the CLI turns and delegates it starts, and
+`FW_MCP_TOOL_PROFILE=research` when access is `supervised`, read-only or Plan. For Claude, an
+explicit `permission_mode` or `FW_CLAUDE_PERMISSION_MODE` clamp also lowers the exported
+`FW_PERMISSION_MODE`.
 
-Because Codex filters environment variables before spawning stdio MCP servers, Orbis adds
-`env_vars = ["FW_PERMISSION_MODE", "FW_MCP_TOOL_PROFILE"]` when registering or staging
-`fw-mcp` / `orbis` / `fleet-watch` entries in Codex `config.toml`, strips any static
-`FW_PERMISSION_MODE` or `FW_MCP_TOOL_PROFILE` keys from staged `fw-mcp` `env` tables
-(across Codex, Claude, and Antigravity), and passes matching
-`-c mcp_servers.<name>.env_vars=[...]` overrides at launch for standalone Codex configs
-that omit them. When effective access is below full access, a standalone Codex launch
-fails closed if `config.toml` is unreadable, symlinked/redirected, or corrupt, if a
-matching `fw-mcp` entry statically sets `FW_PERMISSION_MODE` or `FW_MCP_TOOL_PROFILE` in
-`env`, or if a matching `fw-mcp` / `orbis` / `fleet-watch` server uses a dotted name
-(which Codex `-c` cannot address) without `env_vars = ["FW_PERMISSION_MODE",
-"FW_MCP_TOOL_PROFILE"]` already configured in `config.toml`. Claude, Antigravity, and the
-older Gemini CLI inherit the spawned process environment for stdio MCP servers unless their
-own client config overrides those variables. External MCP clients that connect to a
-standalone `fw-mcp` process do not send a per-session thread or permission limit over MCP;
-set `--tool-profile` or `FW_PERMISSION_MODE` on `fw-mcp` if that client should be limited.
+When `FW_PERMISSION_MODE` is set to anything except `full_access`, including a blank or
+unrecognized value, `fw-mcp` runs only tools that declare themselves read-only, plus
+`message_ack`. Every other tool is refused with `tool_requires_full_access`. That covers
+delegation, schedules, thread and message sends, worktrees, project memory, pull request
+watches and CI re-runs, device and preview actions, secrets, themes and
+`mcp_server_update`, including its `list` action. A new tool is refused until it declares
+the read-only hint. Read-only, supervised and unrecognized modes also leave blocked tools
+out of the tool list.
+
+`fw-mcp` uses the stricter of `--tool-profile` and `FW_MCP_TOOL_PROFILE`, and always
+`research` for read-only, supervised and unrecognized modes. A flag saved in a client config
+can narrow the tool list but not widen it.
+
+A client config can still replace those variables before `fw-mcp` starts. Orbis handles that
+in three places:
+
+- **Saving a server.** When you add or edit an `fw-mcp` server, Orbis leaves
+  `FW_PERMISSION_MODE` and `FW_MCP_TOOL_PROFILE` out of its saved `env`.
+- **Private provider homes.** The copied config drops those `env` keys and any
+  `--tool-profile` argument. A server that sets one inside a wrapper command, such as
+  `sh -c "FW_PERMISSION_MODE=... fw-mcp"`, is left out of the copy.
+- **Your own provider home.** Below full access, a Codex, Claude, Antigravity or Gemini CLI
+  launch stops if an `fw-mcp` server sets either variable or `--tool-profile`, or if the
+  config can't be read or parsed. Remove the setting to launch again. For Claude this covers
+  `.claude.json` (including its per-project servers), `settings.json` and its `env`, and the
+  project's `.mcp.json` and `.claude/settings*.json`. For Antigravity and Gemini it covers
+  `mcp_config.json` and `settings.json` under `.gemini`, `.agy` and any directory set in
+  `GEMINI_HOME`, `GEMINI_CLI_HOME`, `AGY_HOME`, `AGY_CONFIG_DIR` or
+  `ANTIGRAVITY_APP_DATA_DIR`. Disabled servers count too. The errors start with
+  `codex_mcp_` or `mcp_json_`.
+
+A server counts as `fw-mcp` when its command or arguments name `fw-mcp` or `fleet-watch ... mcp`,
+with or without `.exe`, `.cmd` or `.bat`, or when it is named `fw`, `cuw`, `orbis`,
+`fleet-watch` or `fw-mcp`.
+
+Codex filters environment variables before it starts stdio MCP servers. Orbis adds
+`env_vars = ["FW_PERMISSION_MODE", "FW_MCP_TOOL_PROFILE"]` when it saves or copies an
+`fw-mcp` server, keeping your other `env_vars` entries, and passes a matching
+`-c mcp_servers.<name>.env_vars=[...]` override when your own `config.toml` omits them. Codex
+cannot address a dotted server name with `-c`, so below full access such a server needs both
+names in `config.toml` or the launch stops. A symlinked `config.toml` also stops it.
+
+An MCP client that Orbis did not start sends no thread or permission limit. Set
+`--tool-profile` or `FW_PERMISSION_MODE` on a separate `fw-mcp` server for a client you want
+limited, and keep that entry out of the configs Orbis launches use.
 
 `supervised` choices saved before this version can't be told apart from the starting
 value. Select them again.

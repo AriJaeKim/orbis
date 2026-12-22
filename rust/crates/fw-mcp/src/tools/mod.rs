@@ -17,6 +17,7 @@ pub mod mcp_manager_tools;
 pub mod message_tools;
 mod orchestrator_tools;
 pub mod pace_status;
+pub mod permission_gate;
 pub mod pr_tools;
 pub mod preview_tools;
 pub mod queue_status;
@@ -371,6 +372,11 @@ pub fn raw_tool_descriptor_with_context(
 }
 
 /// [`call_tool_for`] plus Coach Lesson tools when enabled in `config.json`.
+///
+/// Every production `tools/call` passes through here. A `permission_mode` other than
+/// `full_access` reaches only read-only tools and the acknowledgement allowlist, whatever
+/// the individual tool checks. See [`permission_gate`].
+#[allow(clippy::too_many_arguments)]
 pub fn call_tool_with_context(
     name: &str,
     args: &Map<String, Value>,
@@ -379,7 +385,15 @@ pub fn call_tool_with_context(
     collab_file: Option<&Path>,
     pinned_agent: Option<&str>,
     now: f64,
+    permission_mode: Option<&str>,
 ) -> Result<ToolOutput, BadArguments> {
+    if let Some(mode) = permission_gate::limited(permission_mode) {
+        let descriptor = raw_tool_descriptor_with_context(name, skill_dir, collab_file, pinned_agent)
+            .ok_or_else(|| BadArguments("unknown tool".to_owned()))?;
+        if !permission_gate::open_to_limited_callers(&descriptor) {
+            return Ok(permission_gate::refusal(name, mode));
+        }
+    }
     if lesson_tools::is_lesson_tool(name) {
         return lesson_tools::handle_call(name, args, skill_dir, pinned_agent, now);
     }

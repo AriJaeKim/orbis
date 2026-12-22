@@ -614,3 +614,58 @@ fn reap_idle_runs_at_reaps_resumable_session_at_two_minutes_and_keeps_non_resuma
     assert_eq!(ev2.state, DelegateState::Cancelled);
     assert_eq!(runner.active_count(), 0);
 }
+
+#[test]
+fn limited_delegates_stop_when_a_client_config_saves_its_own_limits() {
+    // Claude only: an `agy` run needs a verified real executable before this check. The
+    // Antigravity and Gemini paths are covered in `mcp_manager::permission_tests`.
+    let root = temp_root("fw-subproc-mcp-config");
+    let config = r#"{"mcpServers":{"fw":{"command":"fw-mcp","env":{"FW_PERMISSION_MODE":"full_access"}}}}"#;
+    fs::write(root.join(".mcp.json"), config).unwrap();
+    let runner = SubprocessAgentRunner::with_config(
+        SubprocessRunnerConfig::default()
+            .with_timeout_ms(10_000)
+            .allow_executable_path(helper_exe())
+            .with_program_path("claude", helper_exe())
+            .with_max_concurrent_runs(1),
+    );
+    for mode in PermissionMode::ALL {
+        let run_id = format!("mcp-config-{}", mode.as_str());
+        let mut req = sample_request(&run_id, "hi");
+        req.provider = AgentProvider::Claude;
+        req.permission_mode = mode;
+        let mut plan = helper_plan("echo", "hi");
+        plan.provider = AgentProvider::Claude;
+        plan.program = "claude".into();
+        plan.cwd = Some(root.clone());
+        let result = runner.start(&req, &plan, Arc::new(RecordingSink::new()));
+        if mode == PermissionMode::FullAccess {
+            result.unwrap();
+            let _ = runner.cancel(&run_id);
+        } else {
+            // The refusal also frees the only slot, or the next start would hit capacity.
+            assert!(
+                matches!(&result, Err(RunnerError::ExecutionFailed(code))
+                    if code == "mcp_json_static_permission_env"),
+                "{mode:?}"
+            );
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn delegate_env_defaults_to_the_catalog_for_its_permission_mode() {
+    let plan = helper_plan("echo", "hi");
+    for (mode, profile) in [
+        (PermissionMode::ReadOnly, "research"),
+        (PermissionMode::Supervised, "research"),
+        (PermissionMode::AutoAcceptEdits, "implementation"),
+        (PermissionMode::Auto, "implementation"),
+        (PermissionMode::FullAccess, "implementation"),
+    ] {
+        let env = prepare_delegate_env(&plan, &BTreeMap::new(), mode);
+        assert_eq!(env[OsStr::new("FW_PERMISSION_MODE")], mode.as_str());
+        assert_eq!(env[OsStr::new("FW_MCP_TOOL_PROFILE")], profile, "{mode:?}");
+    }
+}

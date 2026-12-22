@@ -78,6 +78,9 @@ fn prepare_delegate_env(
     plan_env
         .entry("FW_PERMISSION_MODE".to_owned())
         .or_insert_with(|| permission_mode.as_str().to_owned());
+    plan_env
+        .entry(fw_contract::tool_profile::TOOL_PROFILE_ENV.to_owned())
+        .or_insert_with(|| crate::runner::mcp_tool_profile(permission_mode).to_owned());
     env::build_child_env(plan.provider, &plan_env, |key| std::env::var_os(key))
 }
 

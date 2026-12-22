@@ -15,10 +15,12 @@ use std::{
 mod config;
 mod stage;
 #[cfg(test)]
+mod permission_tests;
+#[cfg(test)]
 mod tests;
 
 pub(crate) use stage::{
-    codex_fw_mcp_env_var_args_from_env, stage_enabled_for_provider,
+    codex_fw_mcp_env_var_args_from_env, stage_enabled_for_provider, validate_standalone_json_mcp,
 };
 
 pub(crate) const COLLECTION: &str = "/v1/mcp";

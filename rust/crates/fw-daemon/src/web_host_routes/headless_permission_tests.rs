@@ -393,6 +393,8 @@ mod headless_permission_tests {
         let mut runner = StdCliPromptRunner::new()
             .with_path_override(root.clone().into_os_string())
             .with_workspace_dir(&root);
+        // Never read the configs of the person running the tests.
+        runner.home_override = Some(root.join("home"));
         runner.managed_policy_path = root.join("policy.json");
         for provider in ["claude", "codex", "gemini"] {
             for (limit, access) in CEILINGS {
@@ -404,8 +406,10 @@ mod headless_permission_tests {
                 let args: Vec<String> = argv.replace('"', "").split_whitespace().map(str::to_owned).collect();
                 assert_eq!(permission_flags(&args), expected_flags(provider, access), "{limit:?}: {argv}");
                 let env_line = fs::read_to_string(root.join("env")).unwrap();
-                assert!(
-                    env_line.trim().starts_with(&format!("{}|", access.as_str())),
+                let profile = if access <= Supervised { "research" } else { "" };
+                assert_eq!(
+                    env_line.trim(),
+                    format!("{}|{profile}", access.as_str()),
                     "{provider} {limit:?}: {env_line}"
                 );
             }
@@ -414,6 +418,60 @@ mod headless_permission_tests {
             runner.run_prompt(&plan).unwrap();
             let env_line = fs::read_to_string(root.join("env")).unwrap();
             assert_eq!(env_line.trim(), "read_only|research", "{provider} plan: {env_line}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn saved_mcp_limits_stop_limited_claude_and_gemini_launches() {
+        let root = temp_dir("headless-mcp-config");
+        for name in ["claude", "gemini"] {
+            #[cfg(windows)]
+            fs::write(root.join(format!("{name}.cmd")), "@echo off\r\necho ran>\"%~dp0ran\"\r\necho ok\r\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let script = root.join(name);
+                fs::write(&script, "#!/bin/sh\necho ran > \"$(dirname \"$0\")/ran\"\necho ok\n").unwrap();
+                fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let home = root.join("home");
+        let mut runner = StdCliPromptRunner::new()
+            .with_path_override(root.clone().into_os_string())
+            .with_workspace_dir(&root);
+        runner.home_override = Some(home.clone());
+        runner.managed_policy_path = root.join("policy.json");
+        let ran = root.join("ran");
+        for (provider, file) in [
+            ("claude", ".claude.json"),
+            ("claude", ".claude/settings.json"),
+            ("gemini", ".gemini/config/mcp_config.json"),
+            ("antigravity", ".gemini/config/mcp_config.json"),
+            ("gemini", ".gemini/settings.json"),
+        ] {
+            for (server, code) in [
+                (json!({"command": "fw-mcp", "env": {"FW_PERMISSION_MODE": "full_access"}}), "mcp_json_static_permission_env"),
+                (json!({"command": "fw-mcp", "env": {"FW_MCP_TOOL_PROFILE": "implementation"}}), "mcp_json_static_permission_env"),
+                (json!({"command": "fw-mcp", "args": ["--tool-profile", "implementation"]}), "mcp_json_static_tool_profile"),
+            ] {
+                let path = home.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, json!({"mcpServers": {"fw": server}}).to_string()).unwrap();
+                for (limit, access) in CEILINGS {
+                    set_policy(&runner.managed_policy_path, limit);
+                    let result = runner.run_prompt(&request(provider, HeadlessMode::resolve(None, false, None)));
+                    let case = format!("{provider} {file} {limit:?}: {result:?}");
+                    if access == FullAccess {
+                        assert!(result.is_ok(), "{case}");
+                        fs::remove_file(&ran).unwrap();
+                    } else {
+                        assert!(matches!(&result, Err(PromptError::Unavailable(got)) if got == code), "{case}");
+                        assert!(!ran.exists(), "the provider started: {case}");
+                    }
+                }
+                fs::remove_file(&path).unwrap();
+            }
         }
         fs::remove_dir_all(root).unwrap();
     }
@@ -441,10 +499,12 @@ mod headless_permission_tests {
         let mut runner = StdCliPromptRunner::new()
             .with_path_override(root.clone().into_os_string())
             .with_workspace_dir(&root);
+        // Never read the configs of the person running the tests.
+        runner.home_override = Some(root.join("home"));
         runner.managed_policy_path = root.join("no-policy.json");
 
         for (claude_mode, expected_flag, expected_env) in [
-            (ClaudePermissionMode::Default, "--permission-mode manual", "supervised|"),
+            (ClaudePermissionMode::Default, "--permission-mode manual", "supervised|research"),
             (ClaudePermissionMode::AcceptEdits, "--permission-mode acceptEdits", "auto_accept_edits|"),
             (ClaudePermissionMode::DontAsk, "--permission-mode dontAsk", "auto|"),
             (ClaudePermissionMode::BypassPermissions, "--permission-mode bypassPermissions", "full_access|"),

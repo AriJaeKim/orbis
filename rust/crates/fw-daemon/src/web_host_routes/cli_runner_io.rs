@@ -54,6 +54,9 @@ pub struct StdCliPromptRunner {
     pub(super) agy_timeout: Duration,
     pub(super) max_output_bytes: usize,
     pub(super) path_override: Option<OsString>,
+    /// Home whose provider configs are checked before launch, instead of the real one.
+    #[cfg(test)]
+    pub(super) home_override: Option<PathBuf>,
     pub(super) workspace_dir_override: Option<PathBuf>,
     pub(super) scheduled: bool,
     pub(super) managed_policy_path: PathBuf,
@@ -84,6 +87,8 @@ impl StdCliPromptRunner {
             agy_timeout: effective_cli_prompt_timeout(Duration::ZERO),
             max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
             path_override: None,
+            #[cfg(test)]
+            home_override: None,
             workspace_dir_override: None,
             scheduled: false,
             managed_policy_path: managed_policy_path(PolicyPlatform::current()),
@@ -127,14 +132,8 @@ impl StdCliPromptRunner {
         Self {
             timeout: effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT),
             agy_timeout: effective_cli_prompt_timeout(SCHEDULED_CLI_PROMPT_TIMEOUT),
-            max_output_bytes: MAX_CLI_PROMPT_OUTPUT_BYTES,
-            path_override: None,
-            workspace_dir_override: None,
             scheduled: true,
-            managed_policy_path: managed_policy_path(PolicyPlatform::current()),
-            media_state: None,
-            codex_api_dir: None,
-            trace_store: None,
+            ..Self::new()
         }
     }
 

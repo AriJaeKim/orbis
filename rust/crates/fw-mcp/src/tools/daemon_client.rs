@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 /// Canonical daemon prompt dispatch route (shares the extended prompt timeout).
 pub(super) const WEB_PROMPT_PATH: &str = "/v1/prompt";
-pub(super) const PERMISSION_MODE_ENV: &str = "FW_PERMISSION_MODE";
+pub(super) use super::permission_gate::PERMISSION_MODE_ENV;
 
 /// Refuse callers whose `FW_PERMISSION_MODE` is set below `full_access` or unrecognized.
 /// Unset or blank means no per-session limit was injected.

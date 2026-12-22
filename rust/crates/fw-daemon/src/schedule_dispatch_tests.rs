@@ -647,7 +647,7 @@ fn redirected_delegate_schedule_honors_read_only_and_missing_legacy_target_ceili
         plans[1].args
     );
     assert_eq!(claude_mode(&plans[2]), Some("manual"));
-    assert_ne!(
+    assert_eq!(
         plans[2].env.get(fw_contract::tool_profile::TOOL_PROFILE_ENV).map(String::as_str),
         Some(fw_contract::tool_profile::RESEARCH),
         "redirected FullAccess main-console keeps default work-thread Supervised ceiling: {:?}",

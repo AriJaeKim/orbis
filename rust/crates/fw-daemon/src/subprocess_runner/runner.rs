@@ -308,6 +308,18 @@ impl AgentRunner for SubprocessAgentRunner {
         } else {
             Vec::new()
         };
+        // Only the provider CLIs themselves read these configs; any other program is a no-op.
+        crate::mcp_manager::validate_standalone_json_mcp(
+            &plan.program,
+            auth.as_ref(),
+            plan.cwd.as_deref(),
+            |key| child_env.get(std::ffi::OsStr::new(key)).cloned(),
+            request.permission_mode,
+        )
+        .map_err(|code| {
+            abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
+            RunnerError::ExecutionFailed(code.into())
+        })?;
         let mut cmd = build_std_command(
             &resolved_program,
             shim_script.as_deref(),

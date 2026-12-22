@@ -743,8 +743,10 @@ fn handle_call_with_permission(
     Ok(dispatch(request.expect("non-batch parsed request"), &dir))
 }
 
-/// Handle one `tools/call` for a delegate tool against an explicit `daemon_dir`.
-pub fn handle_call_in(
+/// Test entry against an explicit `daemon_dir`. It skips the permission check, so production
+/// calls must go through [`handle_call_with_permission`].
+#[cfg(test)]
+fn handle_call_in(
     name: &str,
     args: &Map<String, Value>,
     daemon_dir: &Path,

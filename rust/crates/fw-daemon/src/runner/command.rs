@@ -86,12 +86,12 @@ impl From<fw_contract::work::PermissionMode> for PermissionMode {
     }
 }
 
-/// `fw-mcp` catalog scope for a worker: a read-only run gets the read-only catalog.
-fn mcp_tool_profile(mode: PermissionMode) -> &'static str {
+/// `fw-mcp` catalog scope for a launch. Read-only and supervised runs get the read-only
+/// catalog: nobody is there to approve a change in a headless supervised run.
+pub(crate) fn mcp_tool_profile(mode: PermissionMode) -> &'static str {
     match mode {
-        PermissionMode::ReadOnly => tool_profile::RESEARCH,
-        PermissionMode::Supervised
-        | PermissionMode::AutoAcceptEdits
+        PermissionMode::ReadOnly | PermissionMode::Supervised => tool_profile::RESEARCH,
+        PermissionMode::AutoAcceptEdits
         | PermissionMode::Auto
         | PermissionMode::FullAccess => tool_profile::IMPLEMENTATION,
     }

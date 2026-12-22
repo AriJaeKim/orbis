@@ -5,6 +5,15 @@ use super::*;
 pub(super) mod live;
 
 impl StdCliPromptRunner {
+    /// Environment used to find the provider's own config files.
+    fn config_env(&self, key: &str) -> Option<OsString> {
+        #[cfg(test)]
+        if let Some(home) = &self.home_override {
+            return (key == "HOME").then(|| home.clone().into_os_string());
+        }
+        std::env::var_os(key)
+    }
+
     fn provider_auth(&self, program: &str) -> Result<Option<crate::t3_provider::Auth>, PromptError> {
         let quota = match (&self.path_override, self.codex_api_dir.as_deref()) {
             (Some(_), _) => None,
@@ -183,7 +192,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             }
             let codex_mcp_args = if program == "codex" && auth.is_none() {
                 crate::mcp_manager::codex_fw_mcp_env_var_args_from_env(
-                    |key| std::env::var_os(key),
+                    |key| self.config_env(key),
                     effective_cli_permission_mode(program, request),
                 )
                 .map_err(|code| PromptError::Unavailable(code.into()))?
@@ -264,13 +273,22 @@ impl CliPromptRunner for StdCliPromptRunner {
 
         let effective_mode = effective_cli_permission_mode(program, request);
         cmd.env("FW_PERMISSION_MODE", effective_mode.as_str());
-        if effective_mode == PermissionMode::ReadOnly {
+        let tool_profile = crate::runner::mcp_tool_profile(effective_mode);
+        if tool_profile != fw_contract::tool_profile::IMPLEMENTATION {
             debug_assert_eq!(
                 fw_contract::tool_profile::TOOL_PROFILE_ENV,
                 "FW_MCP_TOOL_PROFILE"
             );
-            cmd.env("FW_MCP_TOOL_PROFILE", fw_contract::tool_profile::RESEARCH);
+            cmd.env("FW_MCP_TOOL_PROFILE", tool_profile);
         }
+        crate::mcp_manager::validate_standalone_json_mcp(
+            program,
+            auth.as_ref(),
+            cmd.get_current_dir().map(Path::to_path_buf).or_else(|| std::env::current_dir().ok()).as_deref(),
+            |key| self.config_env(key),
+            effective_mode,
+        )
+        .map_err(|code| PromptError::Unavailable(code.into()))?;
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         {
