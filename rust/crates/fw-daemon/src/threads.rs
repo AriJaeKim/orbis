@@ -29,6 +29,7 @@ mod model;
 mod restart;
 mod restart_lineage;
 mod scheduled;
+mod permission_ceiling;
 mod store;
 mod patch;
 mod tail;
