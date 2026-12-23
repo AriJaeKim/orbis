@@ -167,7 +167,7 @@ fn decode_ansi_c_body(body: &str, budget: &mut ScanBudget) -> Result<String, Fai
     Ok(out)
 }
 
-fn find_ansi_c_span_end(command: &str, quote_pos: usize) -> Option<usize> {
+pub(super) fn find_ansi_c_span_end(command: &str, quote_pos: usize) -> Option<usize> {
     let bytes = command.as_bytes();
     let mut i = quote_pos + 1;
     while i < bytes.len() {

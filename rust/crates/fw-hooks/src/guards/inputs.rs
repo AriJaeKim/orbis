@@ -4,8 +4,9 @@
 
 use super::{
     ansi_c, directories, fetch_exec, fetch_subst,
-    listings::{parse, Listing},
-    redirects,
+    file_removal::SORT_VALUES,
+    listings::{parse, Listing, GREP_VALUES},
+    script_text::{redirection, skip, unquote, Document, Script, Separator},
     variables::Variables,
     windows_hardline::normalize_exe,
     wrappers,
@@ -92,119 +93,154 @@ fn device(path: &str) -> Option<u8> {
     Some(entry(fd).map_or(OTHERS | 1, |at| 1 << at))
 }
 
-/// The offset after the quote, the expansion, or the character at `i`.
-fn skip(text: &str, i: usize) -> usize {
-    let bytes = text.as_bytes();
-    let next = bytes.get(i + 1).copied();
-    let end = match bytes[i] {
-        b'\\' => i + 2,
-        b'\'' => i + 2 + text[i + 1..].find('\'').unwrap_or(text.len()),
-        b'$' | b'<' | b'>' if next == Some(b'(') => fetch_subst::body_end(text, i + 2) + 1,
-        quote @ (b'"' | b'`') => {
-            let mut at = i + 1;
-            while at < bytes.len() && bytes[at] != quote {
-                at = match bytes[at] {
-                    b'\\' => at + 2,
-                    b'$' if quote == b'"' => skip(text, at),
-                    _ => at + 1,
-                };
-            }
-            at + 1
-        }
-        b'$' if next == Some(b'{') => {
-            let mut at = i + 2;
-            while at < bytes.len() && bytes[at] != b'}' {
-                at = skip(text, at);
-            }
-            at + 1
-        }
-        _ => i + 1,
-    };
-    end.min(text.len())
-}
-
-/// The word after a redirection operator.
-fn target(text: &str, mut i: usize) -> std::ops::Range<usize> {
-    let bytes = text.as_bytes();
-    loop {
-        match bytes.get(i..) {
-            Some([b' ' | b'\t' | b'\r', ..]) => i += 1,
-            Some([b'\\', b'\n', ..]) => i += 2,
-            Some([b'\\', b'\r', b'\n', ..]) => i += 3,
-            _ => break,
-        }
-    }
-    let start = i;
-    while let Some(b) = bytes.get(i) {
-        let substitution = matches!(b, b'<' | b'>') && bytes.get(i + 1) == Some(&b'(');
-        if !substitution && (b.is_ascii_whitespace() || b";|&()<>".contains(b)) {
-            break;
-        }
-        i = skip(text, i);
-    }
-    start..i
-}
-
-fn unquote(word: &str) -> String {
-    word.replace(['\'', '"', '\\'], "")
-}
-
-/// The lines of the here-document that starts after the line at `from`.
-fn document<'a>(text: &'a str, from: usize, delimiter: &str) -> &'a str {
-    let Some(start) = text[from..].find('\n').map(|at| from + at + 1) else {
-        return "";
-    };
-    let mut end = start;
-    for line in text[start..].split_inclusive('\n') {
-        if line.trim_end().trim_start_matches('\t') == delimiter {
-            break;
-        }
-        end += line.len();
-    }
-    &text[start..end]
-}
-
 /// Whether a command can write what it reads from standard input.
 fn reads_input(exe: &str, args: &[String]) -> bool {
-    let (options, first) = match exe {
+    // The options that take a value, and the number of operands that are no file.
+    let (short, long, first): (_, &[&str], _) = match exe {
         "echo" | "printf" | "ls" | "dir" | "find" | "fd" | "fdfind" | "git" | "date" | "seq"
         | "pwd" | "true" | "false" | "test" | "[" | "[[" | ":" | "basename" | "dirname"
         | "realpath" | "readlink" | "stat" | "du" | "df" | "ps" | "cd" | "set" | "export"
         | "local" | "declare" | "compgen" | "type" | "which" | "mktemp" | "curl" | "docker"
-        | "npm" | "cargo" | "break" | "continue" | "exit" | "return" | "sleep" => return false,
-        "cat" | "tac" | "nl" | "rev" => ("", 0),
-        "head" | "tail" => ("nc", 0),
-        "cut" => ("dfcb", 0),
-        "sort" => ("ktSTo", 0),
-        "uniq" => ("fsw", 0),
-        "fold" => ("w", 0),
-        "jq" => ("L", 1),
-        "sed" | "grep" | "egrep" | "fgrep" => ("efmABC", 1),
-        "awk" | "gawk" | "mawk" => ("fFv", 1),
+        | "npm" | "cargo" | "break" | "continue" | "exit" | "return" | "sleep" | "for" | "case" => {
+            return false
+        }
+        "cat" | "rev" => ("", &[], 0),
+        "tac" => ("s", &["separator"], 0),
+        "nl" => (
+            "bdfhilnsvw",
+            &[
+                "body-numbering",
+                "section-delimiter",
+                "footer-numbering",
+                "header-numbering",
+                "line-increment",
+                "join-blank-lines",
+                "number-format",
+                "number-separator",
+                "starting-line-number",
+                "number-width",
+            ],
+            0,
+        ),
+        "head" => ("nc", &["lines", "bytes"], 0),
+        "tail" => (
+            "ncs",
+            &[
+                "lines",
+                "bytes",
+                "pid",
+                "sleep-interval",
+                "max-unchanged-stats",
+            ],
+            0,
+        ),
+        "cut" => (
+            "dfcb",
+            &[
+                "delimiter",
+                "fields",
+                "characters",
+                "bytes",
+                "output-delimiter",
+            ],
+            0,
+        ),
+        "sort" => ("ktSTo", SORT_VALUES, 0),
+        "uniq" => ("fsw", &["skip-fields", "skip-chars", "check-chars"], 0),
+        "fold" => ("w", &["width"], 0),
+        "jq" => ("Lf", &["indent", "from-file", "library-path"], 1),
+        "sed" => ("efl", &["expression", "file", "line-length"], 1),
+        "grep" | "egrep" | "fgrep" => ("efmABCdD", GREP_VALUES, 1),
+        "awk" | "gawk" | "mawk" => (
+            "fFvieEl",
+            &[
+                "file",
+                "field-separator",
+                "assign",
+                "include",
+                "source",
+                "exec",
+                "load",
+            ],
+            1,
+        ),
         _ => return true,
     };
-    let (options, operands) = parse(args, options, &[]);
-    let script = |(name, _): &(&str, &str)| matches!(*name, "e" | "f" | "regexp" | "file");
+    // These options of `jq` take two values.
+    let pairs = |arg: &String| {
+        ["--arg", "--slurpfile", "--rawfile"]
+            .iter()
+            .any(|p| arg.starts_with(p))
+    };
+    if exe == "jq" && args.iter().any(pairs) {
+        return true;
+    }
+    // A long option can be abbreviated.
+    let full = |arg: &String| {
+        let name = arg.strip_prefix("--").filter(|name| !name.is_empty());
+        let named = |option: &&&str| {
+            let option = option.trim_start_matches('-');
+            name.is_some_and(|name| option.starts_with(name))
+        };
+        let option = long.iter().find(named);
+        option.map_or_else(
+            || arg.clone(),
+            |option| format!("--{}", option.trim_start_matches('-')),
+        )
+    };
+    let args: Vec<String> = args.iter().map(full).collect();
+    let long: Vec<&str> = long
+        .iter()
+        .map(|option| option.trim_start_matches('-'))
+        .collect();
+    let (options, operands) = parse(&args, short, &long);
+    let script = |(name, _): &(&str, &str)| {
+        matches!(
+            *name,
+            "e" | "f" | "regexp" | "file" | "expression" | "from-file" | "source" | "exec"
+        ) || (*name == "E" && exe.ends_with("awk"))
+    };
     // The script or the pattern is no file.
     let first = first * usize::from(!options.iter().any(script));
+    // `tail +3` starts at a line.
+    let count = |operand: &&&str| exe == "tail" && operand.starts_with('+');
+    let first = first + operands.iter().take_while(count).count();
     operands.len() <= first || operands[first..].contains(&"-")
+}
+
+/// The words of a command without the braces of a group, and the number of compound commands that
+/// it closes and opens.
+fn edges(words: &[String]) -> (Vec<String>, usize, usize) {
+    let (mut closed, mut opened) = (0, 0);
+    let mut leading = true;
+    let mut plain = words.to_vec();
+    plain.retain(|word| {
+        closed += usize::from(leading && word == "}");
+        opened += usize::from(leading && word == "{");
+        let brace = leading && matches!(word.as_str(), "{" | "}");
+        leading &= brace || wrappers::is_shell_keyword(word) || word == "time";
+        !brace
+    });
+    let (more_closed, more_opened) = fetch_exec::compound_edges(&plain);
+    (plain, closed + more_closed, opened + more_opened)
 }
 
 /// Reads redirections with what is known at one place of a script.
 #[derive(Clone, Copy)]
 pub(super) struct Reader<'a> {
+    pub script: &'a Script<'a>,
     pub variables: &'a Variables,
     pub dir: Option<&'a str>,
 }
 
 impl Reader<'_> {
     /// The descriptors of the command at `start`, where `inputs` are the ones around it.
-    pub(super) fn redirected(self, text: &str, start: usize, inputs: Inputs) -> Inputs {
-        self.redirect(text, start, inputs, 0)
+    pub(super) fn redirected(self, start: usize, inputs: Inputs) -> Inputs {
+        self.redirect(start, inputs, 0)
     }
 
-    fn redirect(self, text: &str, start: usize, mut inputs: Inputs, depth: usize) -> Inputs {
-        const OPERATORS: [&str; 10] = ["<<<", "<<-", "<<", "<&", "<>", "<", ">>", ">|", ">&", ">"];
+    fn redirect(self, start: usize, mut inputs: Inputs, depth: usize) -> Inputs {
+        let text = self.script.text;
         let bytes = text.as_bytes();
         let mut i = start;
         while let Some(&b) = bytes.get(i) {
@@ -213,11 +249,9 @@ impl Reader<'_> {
                 b'&' if next == Some(&b'>') => i += 1,
                 b';' | b'\n' | b'|' | b'&' | b')' => break,
                 b'#' if ansi_c::is_shell_comment_start(text, i) => break,
-                b'(' => i = fetch_subst::body_end(text, i + 1) + 1,
+                b'(' => i = (fetch_subst::body_end(text, i + 1) + 1).min(text.len()),
                 b'<' | b'>' if next != Some(&b'(') => {
-                    let rest = &text[i..];
-                    let operator = OPERATORS.into_iter().find(|op| rest.starts_with(op));
-                    let operator = operator.unwrap_or("<");
+                    let (operator, word) = redirection(text, i);
                     let before = text[start..i]
                         .rsplit(|c: char| c.is_whitespace() || "<>&|;()".contains(c))
                         .next()
@@ -229,14 +263,11 @@ impl Reader<'_> {
                         _ if b == b'<' => "0",
                         _ => "1",
                     };
-                    let word = target(text, i + operator.len());
-                    i = word.end.max(i + operator.len());
+                    let at = std::mem::replace(&mut i, word.end);
                     let word = &text[word];
                     let input = match operator {
                         "<<<" => self.text(word, &inputs, depth),
-                        "<<" | "<<-" => {
-                            self.text(document(text, i, &unquote(word)), &inputs, depth)
-                        }
+                        "<<" | "<<-" => self.document(&self.script.document(at), &inputs, depth),
                         "<&" | ">&" => match unquote(word).trim_end_matches('-') {
                             "" => Input::default(),
                             fd => select(&inputs, entries(fd)),
@@ -265,14 +296,43 @@ impl Reader<'_> {
         device(&unquote(word)).map_or(Input::default(), |entries| select(inputs, entries))
     }
 
-    /// What the text of `<<<` or of a here-document gives.
+    /// What the text of `<<<` gives.
     fn text(self, text: &str, inputs: &Inputs, depth: usize) -> Input {
+        let parts = fetch_subst::outer_substitutions(text).into_iter();
+        self.expanded(
+            text,
+            parts.map(|part| (part.open, part.body)),
+            inputs,
+            depth,
+        )
+    }
+
+    /// What the lines of a here-document give. Quotes and `#` have no meaning there.
+    fn document(self, document: &Document, inputs: &Inputs, depth: usize) -> Input {
+        let text = &self.script.text[document.body.clone()];
+        if document.quoted {
+            let mut found = Input::default();
+            found.files.grants = Listing::text(text, self.dir).grants;
+            return found;
+        }
+        let parts = fetch_subst::document_substitutions(text);
+        self.expanded(text, parts.into_iter(), inputs, depth)
+    }
+
+    /// What a text gives. `parts` are the start and the commands of each substitution in it.
+    fn expanded(
+        self,
+        text: &str,
+        parts: impl Iterator<Item = (usize, std::ops::Range<usize>)>,
+        inputs: &Inputs,
+        depth: usize,
+    ) -> Input {
         let mut found = self.variables.named(text, self.dir);
         let mut end = 0;
-        for part in fetch_subst::outer_substitutions(text) {
-            found.files.grants |= Listing::text(&text[end..part.open], self.dir).grants;
-            end = (part.body.end + 1).min(text.len());
-            found.add(self.output(&text[part.body], inputs, depth));
+        for (open, body) in parts {
+            found.files.grants |= Listing::text(&text[end..open], self.dir).grants;
+            end = (body.end + 1).min(text.len());
+            found.add(self.output(&text[body], inputs, depth));
         }
         found.files.grants |= Listing::text(&text[end..], self.dir).grants;
         found
@@ -288,48 +348,46 @@ impl Reader<'_> {
         for part in fetch_subst::outer_substitutions(body) {
             found.add(self.output(&body[part.body], inputs, depth + 1));
         }
-        // Whether each open group, and the next command, reads a pipe.
-        let mut groups = Vec::new();
-        let mut piped = false;
-        for stage in fetch_exec::split_pipe_stages(body, false) {
-            let around = groups.last().copied().unwrap_or(false);
-            match stage {
-                "(" => {
-                    groups.push(piped);
-                    continue;
-                }
-                ")" => {
-                    groups.pop();
-                    piped = true;
-                    continue;
-                }
-                ";" | "||" => {
-                    piped = around;
-                    continue;
-                }
-                _ => {}
+        let script = Script::new(body);
+        let reader = Reader {
+            script: &script,
+            ..self
+        };
+        // For each open compound command: whether it reads a pipe, and whether it is in `(...)`.
+        let mut groups: Vec<(bool, bool)> = Vec::new();
+        let (mut reads_pipe, mut after_group) = (false, false);
+        for command in script.commands(0..body.len()) {
+            let (words, closed, opened) = edges(&command.words);
+            for _ in 0..closed {
+                groups.pop_if(|(_, parentheses)| !*parentheses);
             }
-            let reads_pipe = std::mem::replace(&mut piped, true);
-            let commands = super::shell::split_lenient(stage, false).unwrap_or_default();
-            let words = commands.first().map_or(&[][..], Vec::as_slice);
-            let (closed, opened) = fetch_exec::compound_edges(words);
-            groups.truncate(groups.len().saturating_sub(closed));
-            groups.extend(std::iter::repeat_n(reads_pipe, opened));
-            let Some((program, args)) = wrappers::peel_wrappers(words) else {
-                continue;
-            };
-            let mut own = *inputs;
+            groups.extend(std::iter::repeat_n((reads_pipe, false), opened));
             // The end of a compound command only reads what it redirects.
-            if reads_pipe || closed > 0 {
-                own[0] = Input::default();
+            let closes = closed > 0 || (after_group && command.words.is_empty());
+            let peeled = wrappers::peel_wrappers(&words);
+            if closes || peeled.is_some() {
+                let mut own = *inputs;
+                if reads_pipe || closes {
+                    own[0] = Input::default();
+                }
+                let own = reader.redirect(command.start, own, depth + 1);
+                let (program, args) = peeled.unwrap_or(("", &[]));
+                if closes || reads_input(&normalize_exe(program), args) {
+                    found.add(own[0]);
+                }
+                for entries in args.iter().filter_map(|arg| device(arg)) {
+                    found.add(select(&own, entries));
+                }
             }
-            let own = self.redirect(body, offset(body, stage).unwrap_or(0), own, depth + 1);
-            let args = redirects::plain(args);
-            if reads_input(&normalize_exe(program), args) {
-                found.add(own[0]);
-            }
-            for entries in args.iter().filter_map(|arg| device(arg)) {
-                found.add(select(&own, entries));
+            after_group = false;
+            match command.separator {
+                Separator::Pipe => reads_pipe = true,
+                Separator::Open => groups.push((reads_pipe, true)),
+                Separator::Close | Separator::Other => {
+                    after_group = command.separator == Separator::Close
+                        && groups.pop_if(|(_, parentheses)| *parentheses).is_some();
+                    reads_pipe = groups.last().is_some_and(|(piped, _)| *piped);
+                }
             }
         }
         found

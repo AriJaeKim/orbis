@@ -51,6 +51,8 @@ mod command_regressions_r17;
 #[cfg(test)]
 mod command_regressions_r18;
 #[cfg(test)]
+mod command_regressions_r19;
+#[cfg(test)]
 mod command_regressions_r2;
 #[cfg(test)]
 mod command_regressions_r3;
@@ -92,6 +94,7 @@ mod protected_branches;
 mod ps_parens;
 mod ps_text;
 mod redirects;
+mod script_text;
 mod self_repo;
 mod shell;
 mod start_process;

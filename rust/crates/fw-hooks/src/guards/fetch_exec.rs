@@ -168,6 +168,10 @@ pub(super) fn split_pipe_stages(text: &str, ps: bool) -> Vec<&str> {
             i += 1;
             continue;
         }
+        if !ps && bytes[i..].starts_with(b"$'") {
+            i = super::script_text::skip(text, i);
+            continue;
+        }
         if matches!(b, b'\'' | b'"') {
             quote = Some(b);
             i += 1;

@@ -52,7 +52,13 @@ pub(super) struct Substitution {
     process: bool,
 }
 
-fn skip_single_quote(bytes: &[u8], i: usize) -> usize {
+/// The offset after the `'...'` or `$'...'` with its quote at `i`.
+fn skip_single_quote(text: &str, i: usize) -> usize {
+    let bytes = text.as_bytes();
+    let escapes = i > 0 && bytes[i - 1] == b'$' && !(i > 1 && matches!(bytes[i - 2], b'$' | b'\\'));
+    if escapes {
+        return ansi_c::find_ansi_c_span_end(text, i).unwrap_or(bytes.len());
+    }
     bytes[i + 1..]
         .iter()
         .position(|&b| b == b'\'')
@@ -76,7 +82,7 @@ pub(super) fn body_end(text: &str, start: usize) -> usize {
             *double = !*double;
             i += 1;
         } else if b == b'\'' && !*double {
-            i = skip_single_quote(bytes, i);
+            i = skip_single_quote(text, i);
         } else if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
             if !*double {
                 state.note_word_at(text, i);
@@ -96,6 +102,41 @@ pub(super) fn body_end(text: &str, start: usize) -> usize {
     bytes.len()
 }
 
+/// The substitutions in the lines of a here-document, where quotes and `#` have no meaning: the
+/// start and the commands of each one.
+pub(super) fn document_substitutions(text: &str) -> Vec<(usize, std::ops::Range<usize>)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut end = i + 1;
+        let start = match bytes[i] {
+            b'\\' => {
+                i += 2;
+                continue;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                end = body_end(text, i + 2);
+                i + 2
+            }
+            b'`' => {
+                while end < bytes.len() && bytes[end] != b'`' {
+                    end += if bytes[end] == b'\\' { 2 } else { 1 };
+                }
+                end = end.min(bytes.len());
+                i + 1
+            }
+            _ => {
+                i = end;
+                continue;
+            }
+        };
+        out.push((i, start..end));
+        i = end + 1;
+    }
+    out
+}
+
 pub(super) fn outer_substitutions(text: &str) -> Vec<Substitution> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
@@ -107,7 +148,7 @@ pub(super) fn outer_substitutions(text: &str) -> Vec<Substitution> {
         if b == b'\\' {
             i += 2;
         } else if b == b'\'' && !double {
-            i = skip_single_quote(bytes, i);
+            i = skip_single_quote(text, i);
         } else if b == b'#' && !double && ansi_c::is_shell_comment_start(text, i) {
             i += text[i..].find('\n').unwrap_or(bytes.len() - i);
         } else if (b == b'$' && next == Some(b'(')) || process {

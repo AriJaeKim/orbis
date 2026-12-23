@@ -135,8 +135,10 @@ pub(super) struct Variables {
     waiting: HashMap<String, u128>,
     /// The commands that can remove files through them, with the variables that each one uses.
     commands: Vec<(Vec<String>, HashMap<String, u128>)>,
-    /// The files on the descriptors that `exec` redirected.
-    opened: [Listing; inputs::DESCRIPTORS],
+    /// What the descriptors give that `exec` redirected.
+    opened: Inputs,
+    /// Whether values were read inside more compound commands than are followed.
+    pub too_deep: bool,
 }
 
 impl Variables {
@@ -203,7 +205,8 @@ impl Variables {
             match piped.filter(|_| at == 0) {
                 Some(piped) => files.add(piped),
                 None => {
-                    files.add(*opened);
+                    files.add(opened.files);
+                    waits |= opened.waits;
                     if depth > 0 {
                         waits |= waits_at(depth, at);
                     }
@@ -227,6 +230,7 @@ impl Variables {
         let input = inputs::select(inputs, read_entries(exe, args));
         let piped = Some(piped).filter(|piped| !piped.is_empty());
         let (listed, waits) = self.resolve(input, piped, depth);
+        self.too_deep |= depth >= LEVELS && waits != 0;
         for name in read_names(exe, args) {
             self.set(&name, listed, waits, false);
         }
@@ -234,17 +238,26 @@ impl Variables {
 
     /// Record the descriptors that `exec` redirects for all later commands.
     pub(super) fn redirect_shell(&mut self, inputs: &Inputs, depth: usize) {
+        let mut opened = self.opened;
         for (at, input) in inputs.iter().enumerate() {
-            if input.around == 1 << at {
+            if input.around == 1 << at && input.files.is_empty() && input.waits == 0 {
                 continue;
             }
-            let files = self.resolve(*input, None, 0).0;
+            // Another descriptor can get its files when a command around closes.
+            let (files, waits) = self.resolve(*input, None, depth);
+            self.too_deep |= depth >= LEVELS && waits != 0;
+            let given = Input {
+                files,
+                waits,
+                ..Input::default()
+            };
             if depth == 0 && at + 1 < inputs.len() {
-                self.opened[at] = files;
+                opened[at] = given;
             } else {
-                self.opened[at].add(files);
+                opened[at].add(given);
             }
         }
+        self.opened = opened;
     }
 
     /// Give a variable the files that some words name.
@@ -305,10 +318,26 @@ impl Variables {
         piped: Option<Listing>,
         depth: usize,
     ) -> Option<Finding> {
-        if self.waiting.is_empty() && self.commands.is_empty() {
+        let waits = self.opened.iter().any(|opened| opened.waits != 0);
+        if self.waiting.is_empty() && self.commands.is_empty() && !waits {
             return None;
         }
         let closed: u128 = (0..inputs.len()).map(|at| inside(depth, at)).sum();
+        // A descriptor can be a copy of another one that is a copy itself.
+        for _ in 0..if waits { inputs.len() } else { 0 } {
+            for (at, input) in inputs.iter().enumerate() {
+                let (files, waits) = self.resolve(*input, piped, depth);
+                for opened in &mut self.opened {
+                    if opened.waits & inside(depth, at) != 0 {
+                        opened.files.add(files);
+                        opened.waits |= waits;
+                    }
+                }
+            }
+        }
+        for opened in &mut self.opened {
+            opened.waits &= !closed;
+        }
         let resolved: Vec<(u128, Listing, u128)> = (0..inputs.len())
             .map(|at| {
                 let (files, waits) = self.resolve(inputs[at], piped, depth);
@@ -357,6 +386,38 @@ impl Variables {
         });
         finding
     }
+}
+
+/// Whether a command is `exec` without a program, which redirects the shell itself.
+pub(super) fn redirects_shell(words: &[String]) -> bool {
+    let mut words = redirects::plain(words).iter().map(String::as_str);
+    let mut wrapped = false;
+    loop {
+        match words.next() {
+            Some("exec") => break,
+            Some("command" | "builtin") => wrapped = true,
+            Some("--" | "-p") if wrapped => {}
+            Some("time" | "-p" | "{") => {}
+            Some(word) if !wrapped && is_prefix(word) => {}
+            _ => return false,
+        }
+    }
+    while let Some(word) = words.next() {
+        match word {
+            // The name that `exec -a` gives to a program.
+            "-a" | "-ca" | "-la" | "-cla" | "-lca" => drop(words.next()),
+            _ if word.starts_with('-') => {}
+            // `{fd}<` stores the number of a new descriptor.
+            _ if word.starts_with('{') && word.ends_with('}') => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether a word can come before a command that runs in the same shell.
+fn is_prefix(word: &str) -> bool {
+    wrappers::is_shell_keyword(word) || wrappers::is_env_assignment(word)
 }
 
 /// Commands that assign values to variables.
