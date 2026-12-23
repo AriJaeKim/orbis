@@ -455,7 +455,7 @@ mod tests {
 
     #[test]
     fn supervision_needs_the_exact_unit() {
-        let cgroup = "0::/user.slice/user@1000.service/app.slice/fleet-watch-ab.service\n";
+        let cgroup = "0::/user.slice/user-1000.slice/app.slice/fleet-watch-ab.service\n";
         assert!(in_unit(cgroup, "fleet-watch-ab.service"));
         assert!(!in_unit(cgroup, "fleet-watch-a.service"));
         assert!(!supervised(&temp_root("fw-relaunch-unregistered")));

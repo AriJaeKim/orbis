@@ -42,16 +42,24 @@ impl HookTimerExecutor for Announced {
     }
 }
 
+const BLOCK_VAR: &str = "FW_TEST_BLOCK_CHILD";
+
+/// The child of the next test. Hook timers refuse symlinked programs, and some systems
+/// install `sleep` as one, so the test binary runs itself.
+#[test]
+fn blocked_child() {
+    if std::env::var_os(BLOCK_VAR).is_some() {
+        thread::sleep(Duration::from_secs(120));
+    }
+}
+
 #[test]
 fn a_restart_ends_a_blocked_hook_timer() {
-    let (command, args) = if cfg!(windows) {
-        ("ping", json!(["-n", "120", "127.0.0.1"]))
-    } else {
-        ("sleep", json!(["120"]))
-    };
     let store = HookTimerStore::in_memory();
     let request = json!({
-        "name": "blocked", "command": command, "args": args, "timeout_ms": 120_000,
+        "name": "blocked", "command": std::env::current_exe().unwrap(),
+        "args": ["--exact", "runtime::shutdown::tests::blocked_child"],
+        "env": { BLOCK_VAR: "1" }, "timeout_ms": 120_000,
         "cadence": HookTimerCadence::Interval { interval_secs: 60 },
     });
     let id = store
