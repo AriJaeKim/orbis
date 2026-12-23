@@ -69,9 +69,16 @@ fn is_external(url: &url::Url) -> bool {
             name.contains('.') && !name.ends_with(".local") && !name.ends_with(".internal")
                 && !name.ends_with(".ts.net") && !name.ends_with(".localhost")
         }
-        Some(url::Host::Ipv4(ip)) => !(ip.is_loopback() || ip.is_private() || ip.is_link_local()),
+        Some(url::Host::Ipv4(ip)) => is_public(ip),
         _ => false,
     }
+}
+
+/// False for this host, private networks and the shared range that tailnets use.
+fn is_public(ip: std::net::Ipv4Addr) -> bool {
+    let [first, second, ..] = ip.octets();
+    let shared = first == 100 && second & 0b1100_0000 == 64;
+    !(ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || shared)
 }
 
 #[cfg(test)]
@@ -118,6 +125,22 @@ mod tests {
         assert!(skips("Heartbeat for /healthz, reply OK", true));
         assert!(!skips("Health check: run the pytest module and list any regression", true));
         assert!(!skips("Write the daily summary", true));
+    }
+
+    #[test]
+    fn rag_bypass_treats_only_public_addresses_as_external() {
+        for (octets, public) in [
+            ([0, 0, 0, 0], false),
+            ([100, 64, 0, 1], false),
+            ([100, 127, 255, 254], false),
+            ([100, 63, 255, 254], true),
+            ([100, 128, 0, 1], true),
+            ([8, 8, 8, 8], true),
+        ] {
+            let ip = std::net::Ipv4Addr::from(octets);
+            assert_eq!(is_public(ip), public, "{ip}");
+            assert_eq!(skips(&format!("Read http://{ip}/status"), false), public, "{ip}");
+        }
     }
 
     #[test]

@@ -14,11 +14,16 @@ enum Fake {
     Breaks,
     /// Reports a conversation other than the requested one.
     OtherId,
+    /// Leaves the conversation id out after the first turn.
+    OmitsId,
+    /// Answers this many turns, then reports only a failed result.
+    Fails { after: u64, status: &'static str, message: &'static str },
 }
 
 #[derive(Default)]
 struct Log {
     launches: Vec<Vec<String>>,
+    modes: Vec<Option<OsString>>,
     prompts: Vec<String>,
 }
 
@@ -28,6 +33,7 @@ struct Rig {
     traces: PromptTraceStore,
     log: Arc<Mutex<Log>>,
     live: Arc<AtomicUsize>,
+    handoffs: AtomicUsize,
 }
 
 struct Alive(Arc<AtomicUsize>);
@@ -52,7 +58,16 @@ fn answer(fake: Fake, turn: u64, out: &mpsc::SyncSender<Vec<u8>>) -> bool {
     match fake {
         Fake::Refuses => {}
         Fake::Breaks => events.push(step),
-        Fake::Works | Fake::OtherId => events.extend([step, result(turn, &format!("reply {turn}"))]),
+        Fake::Fails { after, status, message } if turn > after => events.push(json!({
+            "event":"result","result":{"conversation_id":id,"status":status,"error":{"message":message}}})),
+        Fake::OmitsId if turn > 1 => {
+            let mut done = result(turn, &format!("reply {turn}"));
+            done["result"].as_object_mut().unwrap().remove("conversation_id");
+            events = vec![done];
+        }
+        Fake::Works | Fake::OtherId | Fake::OmitsId | Fake::Fails { .. } => {
+            events.extend([step, result(turn, &format!("reply {turn}"))]);
+        }
     }
     events.iter().all(|event| out.send(event.to_string().into_bytes()).is_ok())
         && !matches!(fake, Fake::Refuses | Fake::Breaks)
@@ -71,6 +86,8 @@ impl Rig {
             let launch = {
                 let mut log = seen.lock().unwrap();
                 log.launches.push(args);
+                log.modes.push(cmd.get_envs().find(|(name, _)| *name == "FW_PERMISSION_MODE")
+                    .and_then(|(_, value)| value.map(OsStr::to_owned)));
                 log.launches.len() - 1
             };
             let fake = *fakes.get(launch).or(fakes.last()).unwrap();
@@ -96,7 +113,7 @@ impl Rig {
         }));
         let rig = Self {
             runner: StdCliPromptRunner::new().with_media_state(root.clone()).with_agy_sessions(sessions),
-            traces: PromptTraceStore::new(), root, log, live,
+            traces: PromptTraceStore::new(), root, log, live, handoffs: AtomicUsize::new(0),
         };
         rig.toggle(true);
         rig
@@ -115,15 +132,42 @@ impl Rig {
     fn turn_on(&self, thread: &str, request: &ResolvedPromptRequest)
         -> Option<Result<PromptExecutionOutput, PromptError>>
     {
+        self.plan(thread, request, &request.prompt, &[], |plan, turn| {
+            plan?.run(turn, &mut || { self.handoffs.fetch_add(1, Ordering::SeqCst); })
+        })
+    }
+
+    /// Plan a turn whose thread recorded `recorded` and whose cold command sets `envs`.
+    fn plan<T>(
+        &self, thread: &str, request: &ResolvedPromptRequest, recorded: &str, envs: &[(&str, &str)],
+        run: impl FnOnce(Option<Plan>, &Turn<'_>) -> T,
+    ) -> T {
         let cfg = WebHostConfig::new();
-        let _live = live::Scope::enter(Some(&cfg), Some(thread.into()), request.prompt_id.clone());
+        let _live = live::Scope::enter(
+            Some(&cfg), Some(thread.into()), request.prompt_id.clone(), recorded,
+        );
         let mut cmd = Command::new("agy");
         cmd.args(["--output-format", "stream-json", "--effort", "low", "--print=cold"]);
+        cmd.envs(envs.iter().copied());
         let turn = Turn {
             runner: &self.runner, request, cmd: &cmd, auth: None, model: "gemini-helium",
             store: &self.traces, prompt_id: "turn", started: Instant::now(),
         };
-        Plan::new(&turn)?.run(&turn, &mut || {})
+        run(Plan::new(&turn), &turn)
+    }
+
+    /// Start the trace, so that a blocked replay differs from a missing trace.
+    fn open_trace(&self) {
+        self.traces.push_event("turn", PromptTraceEvent::new("status", "Queued", "", "running", 0));
+        assert!(!self.traces.replay_blocked("turn"));
+    }
+
+    fn wait_for_live(&self, count: usize) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while self.live.load(Ordering::SeqCst) > count && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(self.live.load(Ordering::SeqCst), count);
     }
 
     fn turn(&self, request: &ResolvedPromptRequest)
@@ -138,7 +182,9 @@ impl Rig {
 
     fn drop_processes(&self) {
         let later = Instant::now() + IDLE_TTL;
-        process::retire(self.sessions().expired(later));
+        let (gone, has_warm) = self.sessions().expired(later);
+        assert!(!has_warm);
+        process::retire(gone);
     }
 }
 
@@ -210,16 +256,10 @@ fn agy_cold_launch_records_a_conversation_to_resume() {
     let rig = Rig::new("cold", &[Fake::Refuses, Fake::Works]);
     let first = request("first", &[]);
     assert!(rig.turn(&first).is_none());
-    let cfg = WebHostConfig::new();
-    let _live = live::Scope::enter(Some(&cfg), Some("thread".into()), first.prompt_id.clone());
-    let mut cmd = Command::new("agy");
-    cmd.args(["--output-format", "stream-json", "--effort", "low", "--print=cold"]);
-    let turn = Turn {
-        runner: &rig.runner, request: &first, cmd: &cmd, auth: None, model: "gemini-helium",
-        store: &rig.traces, prompt_id: "turn", started: Instant::now(),
-    };
     let output = format!("{}\n", json!({"event":"init","conversation_id":ID}));
-    Plan::new(&turn).unwrap().remember_cold(&first, &output, "cold reply");
+    rig.plan("thread", &first, "first", &[], |plan, _| {
+        plan.unwrap().remember_cold(&first, &output, "cold reply");
+    });
     reply(rig.turn(&request("second", &[("first", "cold reply")])));
     assert!(rig.launches()[1].iter().any(|arg| arg == ID));
 }
@@ -252,8 +292,128 @@ fn agy_failed_warm_start_falls_back_and_pauses_warm_starts() {
 #[test]
 fn agy_turn_that_started_work_is_not_repeated() {
     let rig = Rig::new("breaks", &[Fake::Breaks]);
+    rig.open_trace();
     assert!(matches!(rig.turn(&request("first", &[])), Some(Err(_))));
     assert!(rig.sessions().take("thread").is_none());
+    assert!(rig.traces.replay_blocked("turn"));
+}
+
+#[test]
+fn agy_output_cap_after_work_started_blocks_replay() {
+    let mut rig = Rig::new("cap", &[Fake::Works]);
+    rig.runner.max_output_bytes = 1;
+    rig.open_trace();
+    let result = rig.turn(&request("first", &[]));
+    assert!(matches!(&result, Some(Err(PromptError::Backend(code))) if code == "cli_output_too_large"));
+    assert!(rig.traces.replay_blocked("turn"));
+}
+
+#[test]
+fn agy_failed_result_settles_on_a_reused_process() {
+    let rig = Rig::new("reused-fails", &[Fake::Fails { after: 1, status: "FAILED", message: "" }]);
+    reply(rig.turn(&request("first", &[])));
+    let result = rig.turn(&request("second", &[("first", "reply 1")]));
+    assert!(matches!(result, Some(Err(PromptError::Backend(_)))));
+    assert!(rig.traces.replay_blocked("turn"));
+    assert_eq!(rig.launches().len(), 1);
+    rig.wait_for_live(0);
+}
+
+#[test]
+fn agy_final_results_settle_on_the_first_turn() {
+    const QUOTA: &[Fake] = &[Fake::Fails { after: 0, status: "ERROR", message: "quota exceeded" }];
+    const DENIED: &[Fake] = &[Fake::Fails { after: 0, status: "NEEDS_PERMISSION", message: "" }];
+    const TIMEOUT: &[Fake] = &[Fake::Fails { after: 0, status: "PRINT_TIMEOUT", message: "" }];
+    const CANCELLED: &[Fake] = &[Fake::Fails { after: 0, status: "CANCELLED", message: "" }];
+    for (label, fakes, code) in [
+        ("quota", QUOTA, None),
+        ("denied", DENIED, Some(AGY_NEEDS_PERMISSION)),
+        ("timeout", TIMEOUT, Some("agy_status_print_timeout")),
+        ("cancelled", CANCELLED, Some("agy_status_cancelled")),
+    ] {
+        let rig = Rig::new(label, fakes);
+        rig.open_trace();
+        match (rig.turn(&request("first", &[])), code) {
+            (Some(Err(PromptError::QuotaExhausted(_))), None) => {}
+            (Some(Err(PromptError::Backend(got))), Some(code)) => assert_eq!(got, code),
+            (other, _) => panic!("{label}: {:?}", other.map(|r| r.map(|out| out.reply))),
+        }
+        assert!(rig.traces.replay_blocked("turn"), "{label}");
+        assert_eq!(rig.handoffs.load(Ordering::SeqCst), 1, "{label}");
+    }
+}
+
+#[test]
+fn agy_unstarted_turn_leaves_the_launch_to_the_cold_path() {
+    for (label, fakes) in [
+        ("silent", &[Fake::Refuses] as &[Fake]),
+        ("failed", &[Fake::Fails { after: 0, status: "FAILED", message: "" }]),
+    ] {
+        let rig = Rig::new(label, fakes);
+        rig.open_trace();
+        assert!(rig.turn(&request("first", &[])).is_none(), "{label}");
+        assert_eq!(rig.traces.cli_starts("turn"), 0, "{label}");
+        assert_eq!(rig.handoffs.load(Ordering::SeqCst), 0, "{label}");
+        assert!(!rig.traces.replay_blocked("turn"), "{label}");
+    }
+}
+
+#[test]
+fn agy_process_is_kept_when_later_turns_omit_the_conversation_id() {
+    let rig = Rig::new("omits", &[Fake::OmitsId]);
+    reply(rig.turn(&request("first", &[])));
+    reply(rig.turn(&request("second", &[("first", "reply 1")])));
+    let third = request("third", &[("first", "reply 1"), ("second", "reply 2")]);
+    assert_eq!(reply(rig.turn(&third)), "reply 3");
+    assert_eq!(rig.launches().len(), 1);
+}
+
+#[test]
+fn agy_history_must_match_the_recorded_message_exactly() {
+    for (label, sent, launches) in [("same", " fix the bug\n", 1), ("part", "fix", 2), ("added", "notes", 2)] {
+        let rig = Rig::new(label, &[Fake::Works]);
+        let first = request("notes for the model\n\nfix the bug", &[]);
+        reply(rig.plan("thread", &first, "fix the bug", &[], |plan, turn| plan?.run(turn, &mut || {})));
+        reply(rig.turn(&request("next", &[(sent, "reply 1")])));
+        assert_eq!(rig.launches().len(), launches, "{label}");
+    }
+}
+
+#[test]
+fn agy_warm_launch_repeats_only_known_environment() {
+    let rig = Rig::new("env", &[Fake::Works]);
+    let first = request("first", &[]);
+    let mode = [("FW_PERMISSION_MODE", "plan")];
+    reply(rig.plan("thread", &first, "first", &mode, |plan, turn| plan?.run(turn, &mut || {})));
+    assert_eq!(rig.log.lock().unwrap().modes, [Some(OsString::from("plan"))]);
+    let other = [mode[0], ("OTHER", "1")];
+    assert!(rig.plan("thread", &first, "first", &other, |plan, _| plan.is_none()));
+}
+
+#[test]
+fn agy_estop_stops_processes_and_refuses_new_ones() {
+    let rig = Rig::new("estop", &[Fake::Works]);
+    let events = crate::sse::EventBus::new();
+    rig.sessions().stop_on_estop(&events);
+    let first = request("first", &[]);
+    reply(rig.turn(&first));
+    crate::estop::poll(&rig.root, &events);
+    assert_eq!(rig.live.load(Ordering::SeqCst), 1);
+    crate::estop::engage(&rig.root, None, chrono::Utc::now()).unwrap();
+    crate::estop::poll(&rig.root, &events);
+    assert!(rig.sessions().take("thread").is_none());
+    rig.wait_for_live(0);
+    assert!(rig.turn(&first).is_none());
+    assert_eq!(rig.launches().len(), 1);
+    crate::estop::clear(&rig.root).unwrap();
+    // A turn that is running when the stop arrives finishes, but its process is not kept.
+    let second = rig.plan("thread", &first, "first", &[], |plan, turn| {
+        plan?.run(turn, &mut || crate::estop::engage(&rig.root, None, chrono::Utc::now()).unwrap())
+    });
+    reply(second);
+    assert!(rig.sessions().take("thread").is_none());
+    rig.wait_for_live(0);
+    crate::estop::clear(&rig.root).unwrap();
 }
 
 #[test]
@@ -275,17 +435,13 @@ fn agy_idle_processes_are_bounded_and_shutdown_is_final() {
     for thread in ["a", "b", "c"] {
         reply(rig.turn_on(thread, &request("first", &[])));
     }
-    let until = Instant::now() + Duration::from_secs(10);
-    while rig.live.load(Ordering::SeqCst) > MAX_IDLE_PROCESSES && Instant::now() < until {
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(rig.live.load(Ordering::SeqCst), MAX_IDLE_PROCESSES);
+    rig.wait_for_live(MAX_IDLE_PROCESSES);
     let resumable = rig.sessions().take("a").unwrap();
     assert!(resumable.warm.is_none());
     rig.sessions().shutdown();
     assert_eq!(rig.live.load(Ordering::SeqCst), 0);
     assert!(rig.turn(&request("first", &[])).is_none());
-    rig.sessions().put(resumable);
+    rig.sessions().put(resumable, false);
     assert!(rig.sessions().take("a").is_none());
 }
 

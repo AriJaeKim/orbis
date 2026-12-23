@@ -164,7 +164,7 @@ def contract_types(spec, routes):
     # each schema as a separate alias in the shared contract entry point.
     declarations = []
     for module, names in sorted(exports.items()):
-        members = textwrap.fill(", ".join(names), width=88, initial_indent="  ",
+        members = textwrap.fill(", ".join(names), width=100, initial_indent="  ",
                                 subsequent_indent="  ", break_long_words=False)
         declarations.append(f'import type {{\n{members}\n}} from "./{module}";\n')
         declarations.append(f"export type {{\n{members}\n}};\n")

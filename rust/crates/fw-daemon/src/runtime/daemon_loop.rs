@@ -160,7 +160,7 @@ where
         Arc::new(StdColabProcessRunner),
     ));
     let shared_local_concurrency = Arc::new(crate::auto_router::LocalConcurrencyTracker::default());
-    let agy_sessions = crate::web_host_routes::AgySessions::default();
+    let agy_sessions = crate::web_host_routes::AgySessions::stopped_by(http.as_ref().map(|s| s.event_bus()));
     let shared_harness = harness_service.as_ref().map(|service| {
         let mut executor = HarnessPromptExecutor::from_service(Arc::clone(service))
             .with_cli_runner(Arc::new(

@@ -11,140 +11,130 @@ export type {
   RuntimeRequestResponse, RuntimeRequestsResponse
 };
 import type {
-  AuthorProvider, CapabilityGrant, CheckStatus, Delegate, DelegateCheckpoint,
-  DelegateRequest, DelegateResponse, DelegateRouting, DelegatesResponse,
-  DispatchTaskKind, ExecutionRole, PeerReceipt, PermissionMode, ReceiptCheck,
-  ReceiptStatus, ResultReceipt, RiskLevel, ScopeSize, TaskBudget, TaskConstraints,
-  TaskIsolation, TaskKind, TaskPacket, TaskScope
+  AuthorProvider, CapabilityGrant, CheckStatus, Delegate, DelegateCheckpoint, DelegateRequest,
+  DelegateResponse, DelegateRouting, DelegatesResponse, DispatchTaskKind, ExecutionRole,
+  PeerReceipt, PermissionMode, ReceiptCheck, ReceiptStatus, ResultReceipt, RiskLevel, ScopeSize,
+  TaskBudget, TaskConstraints, TaskIsolation, TaskKind, TaskPacket, TaskScope
 } from "./v1-delegation";
 export type {
-  AuthorProvider, CapabilityGrant, CheckStatus, Delegate, DelegateCheckpoint,
-  DelegateRequest, DelegateResponse, DelegateRouting, DelegatesResponse,
-  DispatchTaskKind, ExecutionRole, PeerReceipt, PermissionMode, ReceiptCheck,
-  ReceiptStatus, ResultReceipt, RiskLevel, ScopeSize, TaskBudget, TaskConstraints,
-  TaskIsolation, TaskKind, TaskPacket, TaskScope
+  AuthorProvider, CapabilityGrant, CheckStatus, Delegate, DelegateCheckpoint, DelegateRequest,
+  DelegateResponse, DelegateRouting, DelegatesResponse, DispatchTaskKind, ExecutionRole,
+  PeerReceipt, PermissionMode, ReceiptCheck, ReceiptStatus, ResultReceipt, RiskLevel, ScopeSize,
+  TaskBudget, TaskConstraints, TaskIsolation, TaskKind, TaskPacket, TaskScope
 };
 import type {
   DependencyKind, DependencyStatus, SettlementState, ThreadLifecycleCacheImpact,
   ThreadLifecycleCosts, ThreadLifecycleDecision, ThreadLifecycleEvaluation,
-  ThreadLifecycleObservation, TurnDependency, TurnEvent, TurnEventKind,
-  TurnEventPayload, TurnEventsResponse, TurnSettlementResponse
+  ThreadLifecycleObservation, TurnDependency, TurnEvent, TurnEventKind, TurnEventPayload,
+  TurnEventsResponse, TurnSettlementResponse
 } from "./v1-lifecycle";
 export type {
   DependencyKind, DependencyStatus, SettlementState, ThreadLifecycleCacheImpact,
   ThreadLifecycleCosts, ThreadLifecycleDecision, ThreadLifecycleEvaluation,
-  ThreadLifecycleObservation, TurnDependency, TurnEvent, TurnEventKind,
-  TurnEventPayload, TurnEventsResponse, TurnSettlementResponse
+  ThreadLifecycleObservation, TurnDependency, TurnEvent, TurnEventKind, TurnEventPayload,
+  TurnEventsResponse, TurnSettlementResponse
 };
 import type {
   AckMessageRequest, AckMessageResponse, DeadTarget, DeadTargetsClearRequest,
-  DeadTargetsClearResponse, DeadTargetsResponse, DeliveriesResponse,
-  DeliveryActionResponse, DeliveryCode, DeliveryCounts, DeliveryDiscardRequest,
-  DeliveryHold, DeliveryHoldReason, DeliveryLedgerStatus, DeliveryRecord,
-  DeliveryReplayRequest, DeliveryState, LoopGuardResponse, LoopGuardSettings,
-  MessageEnvelope, MessageKind, MessageState, MessageUrgency, PollMessagesResponse,
-  RefusedMessageResponse, SendMessageRequest, SendMessageResponse
+  DeadTargetsClearResponse, DeadTargetsResponse, DeliveriesResponse, DeliveryActionResponse,
+  DeliveryCode, DeliveryCounts, DeliveryDiscardRequest, DeliveryHold, DeliveryHoldReason,
+  DeliveryLedgerStatus, DeliveryRecord, DeliveryReplayRequest, DeliveryState, LoopGuardResponse,
+  LoopGuardSettings, MessageEnvelope, MessageKind, MessageState, MessageUrgency,
+  PollMessagesResponse, RefusedMessageResponse, SendMessageRequest, SendMessageResponse
 } from "./v1-mailbox";
 export type {
   AckMessageRequest, AckMessageResponse, DeadTarget, DeadTargetsClearRequest,
-  DeadTargetsClearResponse, DeadTargetsResponse, DeliveriesResponse,
-  DeliveryActionResponse, DeliveryCode, DeliveryCounts, DeliveryDiscardRequest,
-  DeliveryHold, DeliveryHoldReason, DeliveryLedgerStatus, DeliveryRecord,
-  DeliveryReplayRequest, DeliveryState, LoopGuardResponse, LoopGuardSettings,
-  MessageEnvelope, MessageKind, MessageState, MessageUrgency, PollMessagesResponse,
-  RefusedMessageResponse, SendMessageRequest, SendMessageResponse
+  DeadTargetsClearResponse, DeadTargetsResponse, DeliveriesResponse, DeliveryActionResponse,
+  DeliveryCode, DeliveryCounts, DeliveryDiscardRequest, DeliveryHold, DeliveryHoldReason,
+  DeliveryLedgerStatus, DeliveryRecord, DeliveryReplayRequest, DeliveryState, LoopGuardResponse,
+  LoopGuardSettings, MessageEnvelope, MessageKind, MessageState, MessageUrgency,
+  PollMessagesResponse, RefusedMessageResponse, SendMessageRequest, SendMessageResponse
 };
 import type {
   AuthInitRequest, AuthInitResponse, AuthStatus, ClientHealth, DoctorCli, DoctorDaemon,
   DoctorResource, DoctorResponse, EfficiencyApply, EfficiencyChange, EfficiencyClaude,
-  EfficiencyCodex, EfficiencyDiff, EfficiencyDrift, EfficiencyEffort,
-  EfficiencyInspection, EfficiencyProvider, EfficiencyReport, EfficiencyRestored,
-  EfficiencyRollback, EfficiencyStatus, Finding, Health, HealthReport,
-  HookRepairRequest, Issue, LoginRequest, PaceModel, PairingApproveRequest,
-  PairingApproved, PairingBeginRequest, PairingDisconnectRequest, PairingDisconnected,
-  PairingGrant, PairingSession, PairingSessions, Provider, ProviderAuth,
-  ProviderAuthResponse, ProviderPacingMode, ProviderPacingRequest,
-  ProviderPacingResponse, ProviderRegistry, ProviderSettings, ProvidersResponse,
-  RepairChange, RepairError, RepairReport, Scope, SessionResponse, Unrepairable
+  EfficiencyCodex, EfficiencyDiff, EfficiencyDrift, EfficiencyEffort, EfficiencyInspection,
+  EfficiencyProvider, EfficiencyReport, EfficiencyRestored, EfficiencyRollback, EfficiencyStatus,
+  Finding, Health, HealthReport, HookRepairRequest, Issue, LoginRequest, PaceModel,
+  PairingApproveRequest, PairingApproved, PairingBeginRequest, PairingDisconnectRequest,
+  PairingDisconnected, PairingGrant, PairingSession, PairingSessions, Provider, ProviderAuth,
+  ProviderAuthResponse, ProviderPacingMode, ProviderPacingRequest, ProviderPacingResponse,
+  ProviderRegistry, ProviderSettings, ProvidersResponse, RepairChange, RepairError, RepairReport,
+  Scope, SessionResponse, Unrepairable
 } from "./v1-onboarding";
 export type {
   AuthInitRequest, AuthInitResponse, AuthStatus, ClientHealth, DoctorCli, DoctorDaemon,
   DoctorResource, DoctorResponse, EfficiencyApply, EfficiencyChange, EfficiencyClaude,
-  EfficiencyCodex, EfficiencyDiff, EfficiencyDrift, EfficiencyEffort,
-  EfficiencyInspection, EfficiencyProvider, EfficiencyReport, EfficiencyRestored,
-  EfficiencyRollback, EfficiencyStatus, Finding, Health, HealthReport,
-  HookRepairRequest, Issue, LoginRequest, PaceModel, PairingApproveRequest,
-  PairingApproved, PairingBeginRequest, PairingDisconnectRequest, PairingDisconnected,
-  PairingGrant, PairingSession, PairingSessions, Provider, ProviderAuth,
-  ProviderAuthResponse, ProviderPacingMode, ProviderPacingRequest,
-  ProviderPacingResponse, ProviderRegistry, ProviderSettings, ProvidersResponse,
-  RepairChange, RepairError, RepairReport, Scope, SessionResponse, Unrepairable
+  EfficiencyCodex, EfficiencyDiff, EfficiencyDrift, EfficiencyEffort, EfficiencyInspection,
+  EfficiencyProvider, EfficiencyReport, EfficiencyRestored, EfficiencyRollback, EfficiencyStatus,
+  Finding, Health, HealthReport, HookRepairRequest, Issue, LoginRequest, PaceModel,
+  PairingApproveRequest, PairingApproved, PairingBeginRequest, PairingDisconnectRequest,
+  PairingDisconnected, PairingGrant, PairingSession, PairingSessions, Provider, ProviderAuth,
+  ProviderAuthResponse, ProviderPacingMode, ProviderPacingRequest, ProviderPacingResponse,
+  ProviderRegistry, ProviderSettings, ProvidersResponse, RepairChange, RepairError, RepairReport,
+  Scope, SessionResponse, Unrepairable
 };
 import type {
-  CreateProjectMemory, PatchProjectMemory, ProjectMemory, ProjectMemoryDeleted,
-  ProjectMemoryList, ProjectMemoryResponse
+  CreateProjectMemory, PatchProjectMemory, ProjectMemory, ProjectMemoryDeleted, ProjectMemoryList,
+  ProjectMemoryResponse
 } from "./v1-project-memory";
 export type {
-  CreateProjectMemory, PatchProjectMemory, ProjectMemory, ProjectMemoryDeleted,
-  ProjectMemoryList, ProjectMemoryResponse
+  CreateProjectMemory, PatchProjectMemory, ProjectMemory, ProjectMemoryDeleted, ProjectMemoryList,
+  ProjectMemoryResponse
 };
 import type {
   CreateScheduleRequest, ExecutionMode, InitialScheduleStatus, NotepadEntry, RunRoute,
-  RunScheduleRequest, Schedule, ScheduleCadence, ScheduleCategory, ScheduleCounts,
-  ScheduleMonitor, ScheduleNotepad, ScheduleNotepadResponse, ScheduleQueued,
-  ScheduleResponse, ScheduleStatus, Scheduler, SchedulesResponse, SetScheduleNote
+  RunScheduleRequest, Schedule, ScheduleCadence, ScheduleCategory, ScheduleCounts, ScheduleMonitor,
+  ScheduleNotepad, ScheduleNotepadResponse, ScheduleQueued, ScheduleResponse, ScheduleStatus,
+  Scheduler, SchedulesResponse, SetScheduleNote
 } from "./v1-schedules";
 export type {
   CreateScheduleRequest, ExecutionMode, InitialScheduleStatus, NotepadEntry, RunRoute,
-  RunScheduleRequest, Schedule, ScheduleCadence, ScheduleCategory, ScheduleCounts,
-  ScheduleMonitor, ScheduleNotepad, ScheduleNotepadResponse, ScheduleQueued,
-  ScheduleResponse, ScheduleStatus, Scheduler, SchedulesResponse, SetScheduleNote
+  RunScheduleRequest, Schedule, ScheduleCadence, ScheduleCategory, ScheduleCounts, ScheduleMonitor,
+  ScheduleNotepad, ScheduleNotepadResponse, ScheduleQueued, ScheduleResponse, ScheduleStatus,
+  Scheduler, SchedulesResponse, SetScheduleNote
 };
 import type {
-  BookmarkPaths, BookmarkRestoreBundle, BookmarkRestoreState, BookmarkSaveSource,
-  BookmarkSource, ClearThreadBody, T3Accepted, T3Attachment, T3CreateRequest,
-  T3DetachedSummary, T3Message, T3Output, T3OutputsResponse, T3RecentOutput,
-  T3SendRequest, T3Subagent, T3ThreadResponse, T3ThreadSummary, T3ThreadsResponse,
-  T3Timestamp, T3Trace, ThreadAppendRequest, ThreadAppendResponse, ThreadAssistantTrace,
-  ThreadBookmark, ThreadBookmarkResponse, ThreadBookmarkRestoreRequest,
-  ThreadBookmarkSaveRequest, ThreadBookmarkSaveResponse, ThreadClearResponse,
-  ThreadInterruptRequest, ThreadInterruptResponse, ThreadListChild, ThreadListResponse,
-  ThreadOutputMessage, ThreadOutputResponse, ThreadReceipt, ThreadSummary,
+  BookmarkPaths, BookmarkRestoreBundle, BookmarkRestoreState, BookmarkSaveSource, BookmarkSource,
+  ClearThreadBody, T3Accepted, T3Attachment, T3CreateRequest, T3DetachedSummary, T3Message,
+  T3Output, T3OutputsResponse, T3RecentOutput, T3SendRequest, T3Subagent, T3ThreadResponse,
+  T3ThreadSummary, T3ThreadsResponse, T3Timestamp, T3Trace, ThreadAppendRequest,
+  ThreadAppendResponse, ThreadAssistantTrace, ThreadBookmark, ThreadBookmarkResponse,
+  ThreadBookmarkRestoreRequest, ThreadBookmarkSaveRequest, ThreadBookmarkSaveResponse,
+  ThreadClearResponse, ThreadInterruptRequest, ThreadInterruptResponse, ThreadListChild,
+  ThreadListResponse, ThreadOutputMessage, ThreadOutputResponse, ThreadReceipt, ThreadSummary,
   ThreadToolResult
 } from "./v1-threads";
 export type {
-  BookmarkPaths, BookmarkRestoreBundle, BookmarkRestoreState, BookmarkSaveSource,
-  BookmarkSource, ClearThreadBody, T3Accepted, T3Attachment, T3CreateRequest,
-  T3DetachedSummary, T3Message, T3Output, T3OutputsResponse, T3RecentOutput,
-  T3SendRequest, T3Subagent, T3ThreadResponse, T3ThreadSummary, T3ThreadsResponse,
-  T3Timestamp, T3Trace, ThreadAppendRequest, ThreadAppendResponse, ThreadAssistantTrace,
-  ThreadBookmark, ThreadBookmarkResponse, ThreadBookmarkRestoreRequest,
-  ThreadBookmarkSaveRequest, ThreadBookmarkSaveResponse, ThreadClearResponse,
-  ThreadInterruptRequest, ThreadInterruptResponse, ThreadListChild, ThreadListResponse,
-  ThreadOutputMessage, ThreadOutputResponse, ThreadReceipt, ThreadSummary,
+  BookmarkPaths, BookmarkRestoreBundle, BookmarkRestoreState, BookmarkSaveSource, BookmarkSource,
+  ClearThreadBody, T3Accepted, T3Attachment, T3CreateRequest, T3DetachedSummary, T3Message,
+  T3Output, T3OutputsResponse, T3RecentOutput, T3SendRequest, T3Subagent, T3ThreadResponse,
+  T3ThreadSummary, T3ThreadsResponse, T3Timestamp, T3Trace, ThreadAppendRequest,
+  ThreadAppendResponse, ThreadAssistantTrace, ThreadBookmark, ThreadBookmarkResponse,
+  ThreadBookmarkRestoreRequest, ThreadBookmarkSaveRequest, ThreadBookmarkSaveResponse,
+  ThreadClearResponse, ThreadInterruptRequest, ThreadInterruptResponse, ThreadListChild,
+  ThreadListResponse, ThreadOutputMessage, ThreadOutputResponse, ThreadReceipt, ThreadSummary,
   ThreadToolResult
 };
 import type {
-  ActionsMode, AdHocStatus, AdHocThreadRecord, AutoClearTrigger, BacklogClosed,
-  BacklogCounts, BacklogEntry, BacklogItem, BacklogMutationResponse, BacklogRequest,
-  BacklogResponse, BindingPatch, CloseBacklogRequest, CloseStatus, OverridePatch,
-  PromptRequest, PromptResponse, RagEngineConfig, RagEngineOption, RagEngineResponse,
-  RagEngineType, RagEngineUpdate, RagEngineUpdated, ReceiptKind, TerminalReceipt,
-  ThreadBindings, ThreadClearEvent, ThreadDeleted, ThreadHealthResponse, ThreadMessage,
-  ThreadMetadata, ThreadOverrides, ThreadPatch, ThreadPatched, ThreadProfilePatch,
-  ThreadProfileResponse, ThreadRagHit, ThreadRagQuery, ThreadRagSearchResult,
-  ThreadRecord, ThreadResponse, ThreadRuntime, TokenSource
+  ActionsMode, AdHocStatus, AdHocThreadRecord, AutoClearTrigger, BacklogClosed, BacklogCounts,
+  BacklogEntry, BacklogItem, BacklogMutationResponse, BacklogRequest, BacklogResponse, BindingPatch,
+  CloseBacklogRequest, CloseStatus, OverridePatch, PromptRequest, PromptResponse, RagEngineConfig,
+  RagEngineOption, RagEngineResponse, RagEngineType, RagEngineUpdate, RagEngineUpdated, ReceiptKind,
+  TerminalReceipt, ThreadBindings, ThreadClearEvent, ThreadDeleted, ThreadHealthResponse,
+  ThreadMessage, ThreadMetadata, ThreadOverrides, ThreadPatch, ThreadPatched, ThreadProfilePatch,
+  ThreadProfileResponse, ThreadRagHit, ThreadRagQuery, ThreadRagSearchResult, ThreadRecord,
+  ThreadResponse, ThreadRuntime, TokenSource
 } from "./v1-work";
 export type {
-  ActionsMode, AdHocStatus, AdHocThreadRecord, AutoClearTrigger, BacklogClosed,
-  BacklogCounts, BacklogEntry, BacklogItem, BacklogMutationResponse, BacklogRequest,
-  BacklogResponse, BindingPatch, CloseBacklogRequest, CloseStatus, OverridePatch,
-  PromptRequest, PromptResponse, RagEngineConfig, RagEngineOption, RagEngineResponse,
-  RagEngineType, RagEngineUpdate, RagEngineUpdated, ReceiptKind, TerminalReceipt,
-  ThreadBindings, ThreadClearEvent, ThreadDeleted, ThreadHealthResponse, ThreadMessage,
-  ThreadMetadata, ThreadOverrides, ThreadPatch, ThreadPatched, ThreadProfilePatch,
-  ThreadProfileResponse, ThreadRagHit, ThreadRagQuery, ThreadRagSearchResult,
-  ThreadRecord, ThreadResponse, ThreadRuntime, TokenSource
+  ActionsMode, AdHocStatus, AdHocThreadRecord, AutoClearTrigger, BacklogClosed, BacklogCounts,
+  BacklogEntry, BacklogItem, BacklogMutationResponse, BacklogRequest, BacklogResponse, BindingPatch,
+  CloseBacklogRequest, CloseStatus, OverridePatch, PromptRequest, PromptResponse, RagEngineConfig,
+  RagEngineOption, RagEngineResponse, RagEngineType, RagEngineUpdate, RagEngineUpdated, ReceiptKind,
+  TerminalReceipt, ThreadBindings, ThreadClearEvent, ThreadDeleted, ThreadHealthResponse,
+  ThreadMessage, ThreadMetadata, ThreadOverrides, ThreadPatch, ThreadPatched, ThreadProfilePatch,
+  ThreadProfileResponse, ThreadRagHit, ThreadRagQuery, ThreadRagSearchResult, ThreadRecord,
+  ThreadResponse, ThreadRuntime, TokenSource
 };
 export type CoreMode = "bundled" | "custom";
 export type CustomCorePatch = {

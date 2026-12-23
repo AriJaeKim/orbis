@@ -62,6 +62,7 @@ struct Conversation {
     id: String,
     /// What the provider already holds: this history, then `prompt`, then `reply`.
     history: Vec<ChatMessage>,
+    /// The user's message as the thread recorded it, without the context added for the provider.
     prompt: String,
     reply: String,
     /// False when the conversation was stored in a private home that is deleted with its process.
@@ -75,7 +76,8 @@ struct Key {
     thread: String,
     program: OsString,
     args: Vec<OsString>,
-    envs: Vec<(OsString, Option<OsString>)>,
+    permission_mode: Option<OsString>,
+    tool_profile: Option<OsString>,
     dir: Option<PathBuf>,
     project: Option<String>,
     auth: String,
@@ -91,7 +93,7 @@ impl Conversation {
         seen.iter().zip(&self.history).all(|(a, b)| a.role == b.role && a.content == b.content)
             && user.role == ChatRole::User
             && !sent.is_empty()
-            && self.prompt.contains(sent)
+            && self.prompt.trim() == sent
             && assistant.role == ChatRole::Assistant
             && assistant.content.trim() == self.reply.trim()
     }
@@ -107,10 +109,33 @@ impl AgySessions {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Sessions that stop whenever `events` reports an active ESTOP.
+    pub(crate) fn stopped_by(events: Option<&crate::sse::EventBus>) -> Self {
+        let sessions = Self::default();
+        if let Some(events) = events {
+            sessions.stop_on_estop(events);
+        }
+        sessions
+    }
+
+    fn stop_on_estop(&self, events: &crate::sse::EventBus) {
+        let sessions = self.clone();
+        crate::estop::on_active(events, move || {
+            let gone = sessions.forget_all();
+            if !gone.is_empty() {
+                thread::spawn(move || process::retire(gone));
+            }
+        });
+    }
+
+    fn forget_all(&self) -> Vec<Proc> {
+        let gone = std::mem::take(&mut self.lock().conversations);
+        gone.into_iter().filter_map(|c| c.warm).map(|(proc, _)| proc).collect()
+    }
+
     /// Stop every process and forget every conversation.
     fn clear(&self) {
-        let gone = std::mem::take(&mut self.lock().conversations);
-        process::retire(gone.into_iter().filter_map(|c| c.warm).map(|(proc, _)| proc).collect());
+        process::retire(self.forget_all());
     }
 
     /// Stop every process for good. A turn that is still running stops its own when it ends.
@@ -125,9 +150,10 @@ impl AgySessions {
         state.conversations.remove(at)
     }
 
-    fn put(&self, conversation: Conversation) {
+    /// Keep a conversation, or stop its process when `stopped` or after a shutdown.
+    fn put(&self, conversation: Conversation, stopped: bool) {
         let mut state = self.lock();
-        if state.closed {
+        if state.closed || stopped {
             drop(state);
             process::retire(conversation.warm.into_iter().map(|(proc, _)| proc).collect());
             return;
@@ -155,7 +181,9 @@ impl AgySessions {
     }
 
     /// Take processes idle since before `now - IDLE_TTL`. Their conversations stay resumable.
-    fn expired(&self, now: Instant) -> Vec<Proc> {
+    /// Also tells whether a process remains. If none does, the reaper must end, because the
+    /// next [`Self::put`] starts another one.
+    fn expired(&self, now: Instant) -> (Vec<Proc>, bool) {
         let mut state = self.lock();
         let gone = state.conversations.iter_mut()
             .filter(|c| c.warm.as_ref()
@@ -163,8 +191,9 @@ impl AgySessions {
             .filter_map(|c| c.warm.take())
             .map(|(proc, _)| proc)
             .collect();
-        state.reaping = state.conversations.iter().any(|c| c.warm.is_some());
-        gone
+        let has_warm = state.conversations.iter().any(|c| c.warm.is_some());
+        state.reaping = has_warm;
+        (gone, has_warm)
     }
 
     fn start_reaper(&self) {
@@ -173,8 +202,9 @@ impl AgySessions {
             thread::sleep(REAP_INTERVAL);
             let Some(state) = state.upgrade() else { return };
             let sessions = AgySessions { state, spawner: Arc::clone(&spawner) };
-            process::retire(sessions.expired(Instant::now()));
-            if !sessions.lock().reaping {
+            let (gone, has_warm) = sessions.expired(Instant::now());
+            process::retire(gone);
+            if !has_warm {
                 return;
             }
         });
@@ -204,6 +234,9 @@ pub(super) struct Plan {
     sessions: AgySessions,
     key: Key,
     resumable: bool,
+    /// The user's message as the thread recorded it.
+    recorded: String,
+    state_dir: PathBuf,
 }
 
 impl Plan {
@@ -212,21 +245,36 @@ impl Plan {
         if turn.runner.scheduled {
             return None;
         }
-        if !turn.runner.media_state.as_deref().is_some_and(crate::toggles::agy_warm_sessions_enabled) {
+        let state_dir = turn.runner.media_state.clone().filter(|dir| {
+            crate::toggles::agy_warm_sessions_enabled(dir) && !crate::estop::active(dir)
+        });
+        let Some(state_dir) = state_dir else {
             sessions.clear();
             return None;
+        };
+        // Only these two variables can be repeated on a later launch.
+        let (mut permission_mode, mut tool_profile) = (None, None);
+        for (name, value) in turn.cmd.get_envs() {
+            let value = Some(value?.to_owned());
+            match name.to_str()? {
+                "FW_PERMISSION_MODE" => permission_mode = value,
+                "FW_MCP_TOOL_PROFILE" => tool_profile = value,
+                _ => return None,
+            }
         }
+        let (thread, recorded) = live::thread_of(turn.request)?;
         let key = Key {
-            thread: live::thread_of(turn.request)?,
+            thread,
             program: turn.cmd.get_program().to_owned(),
             args: turn.cmd.get_args().filter(|arg| !is_print(arg)).map(OsStr::to_owned).collect(),
-            envs: turn.cmd.get_envs()
-                .map(|(key, value)| (key.to_owned(), value.map(OsStr::to_owned))).collect(),
+            permission_mode,
+            tool_profile,
             dir: turn.cmd.get_current_dir().map(Path::to_path_buf),
             project: turn.request.project.clone(),
             auth: turn.auth.map(Auth::fingerprint).unwrap_or_default(),
         };
-        Some(Self { sessions, key, resumable: !matches!(turn.auth, Some(Auth::T3 { .. })) })
+        let resumable = !matches!(turn.auth, Some(Auth::T3 { .. }));
+        Some(Self { sessions, key, resumable, recorded, state_dir })
     }
 
     /// Run the turn, or return `None` to use the cold launch.
@@ -281,21 +329,21 @@ impl Plan {
             key: self.key.clone(),
             id,
             history: request.history.clone(),
-            prompt: request.prompt.clone(),
+            prompt: self.recorded.clone(),
             reply: reply.to_owned(),
             resumable: self.resumable,
             warm: proc.map(|proc| (proc, Instant::now())),
-        });
+        }, crate::estop::active(&self.state_dir));
     }
 
     fn command(&self) -> Command {
         let mut cmd = Command::new(&self.key.program);
         cmd.args(&self.key.args);
-        for (key, value) in &self.key.envs {
-            match value {
-                Some(value) => cmd.env(key, value),
-                None => cmd.env_remove(key),
-            };
+        if let Some(mode) = &self.key.permission_mode {
+            cmd.env("FW_PERMISSION_MODE", mode);
+        }
+        if let Some(profile) = &self.key.tool_profile {
+            cmd.env("FW_MCP_TOOL_PROFILE", profile);
         }
         if let Some(dir) = &self.key.dir {
             cmd.current_dir(dir);
@@ -359,12 +407,12 @@ impl Plan {
         let outputs = generated_media::Outputs::new(
             "agy", None, proc.home.as_ref().map(|home| home.path()),
         ).ignoring_existing();
-        turn.announce(match (keep, expected) {
+        let reused = keep && expected.is_some();
+        let label = match (keep, expected) {
             (true, None) => "warm session started",
             (true, Some(_)) => "warm session reused",
             (false, _) => "conversation resumed",
-        });
-        handoff();
+        };
         proc.clear_stderr();
         match prompt {
             Some(prompt) => if !proc.send(&prompt) { return Outcome::NotStarted },
@@ -379,14 +427,23 @@ impl Plan {
         let (mut held, mut working) = (Vec::<Vec<u8>>::new(), false);
         let mut kept = Vec::<u8>::new();
         loop {
-            if thread_prompt_interrupted() {
+            let interrupted = thread_prompt_interrupted();
+            let expired = if deadline.is_some_and(|at| Instant::now() >= at) {
+                Some("cli_timeout")
+            } else if deadline.is_some() && last.unwrap_or(sent).elapsed() >= idle_limit {
+                Some("cli_idle_timeout")
+            } else {
+                None
+            };
+            // The process holds the prompt, so a turn that ends here still counts as launched.
+            if (interrupted || expired.is_some()) && !working {
+                turn.accept(label, handoff);
+            }
+            if interrupted {
                 return Outcome::Settled(Err(PromptError::InvalidInput("prompt_interrupted".into())));
             }
-            if deadline.is_some_and(|at| Instant::now() >= at) {
-                return turn.fail(PromptError::Timeout("cli_timeout".into()), &saw_terminal);
-            }
-            if deadline.is_some() && last.unwrap_or(sent).elapsed() >= idle_limit {
-                return turn.fail(PromptError::Timeout("cli_idle_timeout".into()), &saw_terminal);
+            if let Some(code) = expired {
+                return turn.fail(PromptError::Timeout(code.into()), &saw_terminal);
             }
             if !working && (last.is_none() && sent.elapsed() >= FIRST_EVENT_LIMIT
                 || stderr_indicates_auth_prompt(&proc.stderr()))
@@ -398,7 +455,6 @@ impl Plan {
                 process::Read::Waiting => continue,
                 process::Read::Closed if !working => return Outcome::NotStarted,
                 process::Read::Closed => {
-                    turn.store.block_replay(turn.prompt_id);
                     let error = cli_runner_io::cli_exit_failure("agy", None, &proc.stderr(), &kept);
                     return turn.refuse(&proc, &kept, error, &saw_terminal);
                 }
@@ -415,7 +471,6 @@ impl Plan {
                     if !working {
                         return Outcome::NotStarted;
                     }
-                    turn.store.block_replay(turn.prompt_id);
                     let error = PromptError::Backend("agy_conversation_mismatch".into());
                     return turn.fail(error, &saw_terminal);
                 }
@@ -432,10 +487,13 @@ impl Plan {
                     if held.len() > 64 { return Outcome::NotStarted; }
                     continue;
                 }
-                if matches!(kind, Event::Error) || error.is_some() {
+                if matches!(kind, Event::Error) || error.as_ref().is_some_and(|e| !reused && !is_final(e)) {
                     return Outcome::NotStarted;
                 }
                 working = true;
+                turn.accept(label, handoff);
+                // Any later failure ends the turn. No other launch may repeat its work.
+                turn.store.block_replay(turn.prompt_id);
                 for line in held.drain(..) {
                     turn.emit(&line, &saw_terminal);
                 }
@@ -474,7 +532,8 @@ impl Plan {
             cli_runner_io::report_account(
                 turn.runner.media_state.as_deref(), "agy", false, (&[], &[]), None,
             );
-            if let Some(id) = id {
+            // Later turns of a session may leave the id out.
+            if let Some(id) = id.or_else(|| expected.map(str::to_owned)) {
                 self.remember(turn.request, id, &reply, keep.then_some(proc));
             }
             return Outcome::Settled(Ok(PromptExecutionOutput {
@@ -494,6 +553,12 @@ impl Turn<'_> {
 
     fn emit(&self, line: &[u8], saw_terminal: &AtomicBool) {
         emit_stream_line_to_trace(line, self.prompt_id, self.store, self.started, saw_terminal);
+    }
+
+    /// The process owns this turn from here on, so queued input is spent.
+    fn accept(&self, detail: &str, handoff: &mut dyn FnMut()) {
+        self.announce(detail);
+        handoff();
     }
 
     fn announce(&self, detail: &str) {
@@ -525,6 +590,17 @@ impl Turn<'_> {
             self.runner.media_state.as_deref(), "agy", false, (&proc.stderr(), output), Some(&error),
         );
         self.fail(error, saw_terminal)
+    }
+}
+
+/// A result that a fresh launch would only repeat, or that may follow unreported work.
+fn is_final(error: &PromptError) -> bool {
+    match error {
+        PromptError::QuotaExhausted(_) | PromptError::ProviderOutage(_) => true,
+        PromptError::Backend(code) => [
+            AGY_NEEDS_PERMISSION, "agy_status_print_timeout", "agy_status_cancelled",
+        ].contains(&code.as_str()),
+        _ => false,
     }
 }
 
