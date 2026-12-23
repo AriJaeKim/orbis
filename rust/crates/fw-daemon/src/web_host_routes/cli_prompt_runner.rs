@@ -162,18 +162,18 @@ impl CliPromptRunner for StdCliPromptRunner {
                 .ok_or_else(|| PromptError::Unavailable("cli_not_found".into()))?;
             let mut cmd = match target {
                 ResolvedCliTarget::Direct(exe) => {
-                    let mut cmd = Command::new(exe);
+                    let mut cmd = cli_command(exe, program);
                     cmd.args(&args);
                     cmd
                 }
                 #[cfg(windows)]
                 ResolvedCliTarget::NodeScript { node_exe, script } => {
-                    let mut cmd = Command::new(node_exe);
+                    let mut cmd = cli_command(node_exe, program);
                     cmd.arg(script).args(&args);
                     cmd
                 }
                 #[cfg(windows)]
-                ResolvedCliTarget::CmdShim(path) => cmd_shim_command(&path, &args)?,
+                ResolvedCliTarget::CmdShim(path) => cmd_shim_command(&path, &args, program)?,
             };
             api_key = Some(profile.configure(dir, id, &mut cmd)
                 .map_err(|code| PromptError::Unavailable(code.into()))?);
@@ -193,7 +193,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 program = "agy";
                 is_agy_json = true;
                 resolved_model_override = Some(agy_model);
-                let mut cmd = Command::new(exe);
+                let mut cmd = cli_command(exe, program);
                 auth = Some(home_dir);
                 cmd.args(&agy_args).stdin(Stdio::null());
                 (cmd, None)
@@ -206,13 +206,13 @@ impl CliPromptRunner for StdCliPromptRunner {
                 };
                 match target {
                     ResolvedCliTarget::Direct(exe) => {
-                        let mut cmd = Command::new(exe);
+                        let mut cmd = cli_command(exe, program);
                         cmd.args(&direct_args).stdin(Stdio::null());
                         (cmd, None)
                     }
                     #[cfg(windows)]
                     ResolvedCliTarget::NodeScript { node_exe, script } => {
-                        let mut cmd = Command::new(node_exe);
+                        let mut cmd = cli_command(node_exe, program);
                         cmd.arg(script).args(&direct_args).stdin(Stdio::null());
                         (cmd, None)
                     }
@@ -220,7 +220,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                     ResolvedCliTarget::CmdShim(cmd_path) => {
                         let (_, stdin_args, stdin_prompt) =
                             build_cli_stdin_command_spec_for_mode(request, stream_json)?;
-                        let mut cmd = cmd_shim_command(&cmd_path, &stdin_args)?;
+                        let mut cmd = cmd_shim_command(&cmd_path, &stdin_args, program)?;
                         cmd.stdin(Stdio::piped());
                         (cmd, Some(stdin_prompt))
                     }
@@ -254,13 +254,13 @@ impl CliPromptRunner for StdCliPromptRunner {
             };
             match target {
                 ResolvedCliTarget::Direct(exe) => {
-                    let mut cmd = Command::new(exe);
+                    let mut cmd = cli_command(exe, program);
                     cmd.args(&direct_args).stdin(Stdio::null());
                     (cmd, None)
                 }
                 #[cfg(windows)]
                 ResolvedCliTarget::NodeScript { node_exe, script } => {
-                    let mut cmd = Command::new(node_exe);
+                    let mut cmd = cli_command(node_exe, program);
                     cmd.arg(script).args(&direct_args).stdin(Stdio::null());
                     (cmd, None)
                 }
@@ -273,7 +273,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                     } else if !codex_mcp_args.is_empty() {
                         stdin_args.splice(..0, codex_mcp_args.iter().cloned());
                     }
-                    let mut cmd = cmd_shim_command(&cmd_path, &stdin_args)?;
+                    let mut cmd = cmd_shim_command(&cmd_path, &stdin_args, program)?;
                     cmd.stdin(Stdio::piped());
                     (cmd, Some(stdin_prompt))
                 }

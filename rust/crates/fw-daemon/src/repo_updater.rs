@@ -485,7 +485,7 @@ impl CurlGitHubTransport {
     fn command(&self, url: &str) -> Command {
         let user_agent = format!("fleet-watch-updater/{}", env!("CARGO_PKG_VERSION"));
         let timeout_arg = self.timeout_secs.to_string();
-        let mut cmd = Command::new(fw_core::windows_host::curl_program());
+        let mut cmd = fw_core::child_env::command(fw_core::windows_host::curl_program(), fw_core::child_env::Child::Tool);
         cmd.arg("-q").args([
             "--silent",
             "--show-error",

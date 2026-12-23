@@ -426,6 +426,66 @@ mod headless_permission_tests {
     }
 
     #[test]
+    fn installed_cli_processes_never_inherit_daemon_or_foreign_secrets() {
+        let name = "installed_cli_processes_never_inherit_daemon_or_foreign_secrets";
+        let secrets = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GH_TOKEN", "ORBIS_API_TOKEN", "FW_DAEMON_TOKEN"];
+        if std::env::var_os("FW_TEST_CLI_ENV_CHILD").is_none() {
+            // Rerun with secrets in the parent environment, without touching this process.
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([name, "--nocapture"])
+                .env("ANTHROPIC_API_KEY", "seeded")
+                .env("OPENAI_API_KEY", "seeded")
+                .env("GEMINI_API_KEY", "seeded")
+                .env("GH_TOKEN", "seeded")
+                .env("ORBIS_API_TOKEN", "seeded")
+                .env("FW_DAEMON_TOKEN", "seeded")
+                .env("FW_TEST_CLI_ENV_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let root = temp_dir("headless-env");
+        for name in ["claude", "codex", "gemini"] {
+            #[cfg(windows)]
+            fs::write(root.join(format!("{name}.cmd")), "@echo off\r\nset>\"%~dp0env\"\r\necho ok\r\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let script = root.join(name);
+                fs::write(&script, "#!/bin/sh\nenv > \"$(dirname \"$0\")/env\"\necho ok\n").unwrap();
+                fs::set_permissions(script, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let mut runner = StdCliPromptRunner::new()
+            .with_path_override(root.clone().into_os_string())
+            .with_workspace_dir(&root);
+        // Never read the configs of the person running the tests.
+        runner.home_override = Some(root.join("home"));
+        runner.managed_policy_path = root.join("policy.json");
+        set_policy(&runner.managed_policy_path, None);
+        for (provider, own) in [
+            ("claude", "ANTHROPIC_API_KEY"),
+            ("codex", "OPENAI_API_KEY"),
+            ("gemini", "GEMINI_API_KEY"),
+        ] {
+            runner.run_prompt(&request(provider, HeadlessMode::resolve(None, false, None))).unwrap();
+            let dump = fs::read_to_string(root.join("env")).unwrap();
+            let keys: Vec<String> = dump
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(key, _)| key.to_ascii_uppercase())
+                .collect();
+            let has = |key: &str| keys.iter().any(|name| name == key);
+            assert!(has("PATH") && has("FW_PERMISSION_MODE"), "{provider}: {keys:?}");
+            for secret in secrets {
+                assert_eq!(has(secret), secret == own, "{provider} {secret}");
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn saved_mcp_limits_stop_limited_claude_and_gemini_launches() {
         let root = temp_dir("headless-mcp-config");
         for name in ["claude", "gemini"] {

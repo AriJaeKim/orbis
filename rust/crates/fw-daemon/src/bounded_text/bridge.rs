@@ -2,7 +2,7 @@
 //! The process receives no prompt on its command line or before its readiness receipt.
 use super::*;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{Receiver, sync_channel};
 
 const FAILED: &str = "bounded_manager_unavailable";
@@ -38,7 +38,7 @@ impl Managed {
         {
             return Err(FAILED);
         }
-        let mut cmd = Command::new(PYTHON);
+        let mut cmd = fw_core::child_env::command(PYTHON, fw_core::child_env::Child::ModelRuntime);
         cmd.args([
             "-I",
             "-B",

@@ -14,7 +14,7 @@ use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -688,7 +688,7 @@ impl Drop for WinJob {
 fn taskkill_tree(pid: u32, drain_deadline: Instant) {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-    let Ok(mut tk) = Command::new(fw_core::windows_host::system_tool("taskkill.exe").unwrap_or_default())
+    let Ok(mut tk) = fw_core::child_env::command(fw_core::windows_host::system_tool("taskkill.exe").unwrap_or_default(), fw_core::child_env::Child::Tool)
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -756,7 +756,7 @@ fn run_wrapped_with_limits(
     kill_drain: Duration,
 ) -> Option<Vec<u8>> {
     let (program, args) = shell_for_wrap(cmd);
-    let mut command = Command::new(program);
+    let mut command = fw_core::child_env::command(program, fw_core::child_env::Child::Operator);
     command
         .args(args)
         .stdin(Stdio::piped())

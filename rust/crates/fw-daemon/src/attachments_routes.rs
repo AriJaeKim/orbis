@@ -26,7 +26,7 @@ use serde_json::json;
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -320,7 +320,7 @@ fn respond_transcribe(dir: &Path, data_url: &str, now: DateTime<Utc>) -> Respons
 }
 
 fn run_transcriber(cmd: &str, audio: &Path) -> Result<String, &'static str> {
-    let mut command = Command::new(cmd);
+    let mut command = fw_core::child_env::command(cmd, fw_core::child_env::Child::Operator);
     command
         .arg(audio)
         .stdin(Stdio::null())

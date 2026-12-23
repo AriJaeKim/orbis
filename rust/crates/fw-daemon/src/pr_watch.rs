@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use std::{
     io::{self, Read},
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -255,7 +255,7 @@ impl GhCli {
     /// success flag with the captured text. Stderr is discarded (it can carry tokens).
     fn run(&self, args: &[&str], max_bytes: usize) -> Result<(bool, GhText), GhError> {
         let program = if cfg!(windows) { "gh.exe" } else { "gh" };
-        let mut command = Command::new(program);
+        let mut command = fw_core::child_env::command(program, fw_core::child_env::Child::Github);
         command
             .args(args)
             .env("GH_PROMPT_DISABLED", "1")

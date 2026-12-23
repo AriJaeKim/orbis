@@ -48,7 +48,7 @@ pub use stub::{RecordedRun, StubAgentRunner, StubBehavior};
 impl CommandPlan {
     /// Materialize this plan into a headless [`std::process::Command`] without spawning it.
     pub fn to_std_command(&self) -> Command {
-        let mut cmd = Command::new(&self.program);
+        let mut cmd = fw_core::child_env::command(&self.program, fw_core::child_env::Child::for_program(&self.program));
         cmd.args(&self.args)
             .stdin(if self.stdin_prompt.is_some() {
                 Stdio::piped()

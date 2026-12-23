@@ -70,10 +70,14 @@ pub fn batch_command_line(shim: &str, args: &[&str]) -> Result<String> {
     Ok(line)
 }
 
-/// Construct a command for a resolved, trusted batch shim.
+/// Construct a command for a resolved, trusted batch shim, scrubbed for `child`.
 #[cfg(windows)]
-pub(crate) fn batch_command(shim: &std::path::Path, args: &[&str]) -> Result<std::process::Command> {
-    use std::{os::windows::process::CommandExt, process::Command};
+pub(crate) fn batch_command(
+    shim: &std::path::Path,
+    args: &[&str],
+    child: fw_core::child_env::Child,
+) -> Result<std::process::Command> {
+    use std::os::windows::process::CommandExt;
 
     let shim = shim
         .to_str()
@@ -82,7 +86,7 @@ pub(crate) fn batch_command(shim: &std::path::Path, args: &[&str]) -> Result<std
             Error::new(ErrorKind::InvalidInput, "expected an absolute Unicode shim path")
         })?;
     let tail = batch_command_line(shim, args)?;
-    let mut command = Command::new(fw_core::windows_host::system_tool("cmd.exe")?);
+    let mut command = fw_core::child_env::command(fw_core::windows_host::system_tool("cmd.exe")?, child);
     command.raw_arg(tail);
     Ok(command)
 }
@@ -189,7 +193,7 @@ mod tests {
             "\"\"",
             "snow 雪",
         ];
-        let output = batch_command(&shim, &args).unwrap().output().unwrap();
+        let output = batch_command(&shim, &args, fw_core::child_env::Child::Tool).unwrap().output().unwrap();
         fs::remove_file(shim).unwrap();
         fs::remove_dir(dir).unwrap();
         assert!(

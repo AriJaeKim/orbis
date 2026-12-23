@@ -19,7 +19,7 @@ use std::{
     env,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::Mutex,
     thread,
     time::{Duration, Instant},
@@ -301,7 +301,7 @@ impl Harness {
         }
         let program = resolve(&self.command)
             .ok_or_else(|| PromptError::Unavailable("harness not installed".into()))?;
-        let mut cmd = Command::new(program);
+        let mut cmd = fw_core::child_env::command(program, fw_core::child_env::Child::Operator);
         cmd.args(self.args.iter().map(|a| {
             a.replace("{model}", model.unwrap_or_default())
                 .replace("{prompt}", prompt)

@@ -18,6 +18,7 @@ use crate::{
     },
 };
 use chrono::Utc;
+use fw_core::child_env::BASELINE_ENV_VARS;
 use fw_meters::ChildGuard;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -172,58 +173,6 @@ const FORBIDDEN_ENV_KEYS: [&str; 19] = [
     "PERL5OPT",
     "JAVA_TOOL_OPTIONS",
     "SHELL",
-];
-
-/// Minimal OS baseline environment variables allowed through `env_clear()` for spawned
-/// hook-timer subprocesses so daemon secrets and unrelated credentials are never inherited.
-#[cfg(windows)]
-const BASELINE_ALLOWED_ENV_VARS: &[&str] = &[
-    "PATH",
-    "SYSTEMROOT",
-    "WINDIR",
-    "SYSTEMDRIVE",
-    "USERPROFILE",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "PROGRAMDATA",
-    "TEMP",
-    "TMP",
-    "HOME",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TZ",
-    "TERM",
-    "NO_COLOR",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "NUMBER_OF_PROCESSORS",
-    "PROCESSOR_ARCHITECTURE",
-];
-
-/// Minimal OS baseline environment variables allowed through `env_clear()` for spawned
-/// hook-timer subprocesses so daemon secrets and unrelated credentials are never inherited.
-#[cfg(not(windows))]
-const BASELINE_ALLOWED_ENV_VARS: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "TMPDIR",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TZ",
-    "TERM",
-    "NO_COLOR",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
 ];
 
 /// Opt-in configuration for the background hook-timer worker

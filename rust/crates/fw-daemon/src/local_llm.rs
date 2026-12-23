@@ -739,7 +739,7 @@ fn build_command(binary: &Path, model: &Path, config: &Config, endpoint: Endpoin
 
 // The capability probe and managed launch must see the same sanitized environment.
 fn server_command(binary: &Path) -> Command {
-    let mut command = Command::new(binary);
+    let mut command = fw_core::child_env::command(binary, fw_core::child_env::Child::LlamaServer);
     for (key, _) in std::env::vars_os() {
         if key
             .to_string_lossy()
