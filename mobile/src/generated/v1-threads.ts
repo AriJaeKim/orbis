@@ -333,6 +333,7 @@ export type ThreadToolResult = {
   project_id: string;
   stderr?: string | null;
   tool: string;
+  tool_call_id?: string | null;
   verdict?: string | null;
 };
 export type TurnDependency = {

@@ -109,6 +109,13 @@ fn connect(dir: &std::path::Path) -> rusqlite::Result<Connection> {
                     WHERE name='halt_note_appended_at'")?.exists([])? {
         db.execute_batch("ALTER TABLE continuation_runs ADD COLUMN halt_note_appended_at TEXT")?;
     }
+    // Likewise nullable: ids and names of the attempt's tool calls, as JSON.
+    if !db
+        .prepare("SELECT 1 FROM pragma_table_info('turns') WHERE name='tool_calls'")?
+        .exists([])?
+    {
+        db.execute_batch("ALTER TABLE turns ADD COLUMN tool_calls TEXT")?;
+    }
     db.execute_batch("CREATE INDEX IF NOT EXISTS turn_events_lookup
                       ON turn_events(thread_id, prompt_id, kind, seq)")?;
     // SQLite stores rowid after thread_id. A reverse scan yields the newest
@@ -221,6 +228,7 @@ impl Journal {
                 owner,
                 finished: false,
                 reply_id: None,
+                tool_calls: None,
             });
         }
         let (response, status) = stored_receipt(&db, id, thread, payload).map_err(|_| unavailable())?;
@@ -256,6 +264,12 @@ impl Journal {
                     "reply_id",
                 ] {
                     result[name] = json!(row.get::<_, Option<String>>(name)?);
+                }
+                if let Some(calls) = row
+                    .get::<_, Option<String>>("tool_calls")?
+                    .and_then(|calls| serde_json::from_str::<Value>(&calls).ok())
+                {
+                    result["tool_calls"] = calls;
                 }
                 Ok(result)
             })
@@ -316,6 +330,8 @@ pub(super) struct Running {
     owner: String,
     finished: bool,
     pub(super) reply_id: Option<String>,
+    /// Serialized `ToolCallRecord` list of the attempt.
+    pub(super) tool_calls: Option<String>,
 }
 impl Running {
     /// `accepted -> running`, immediately before execution starts. Refused
@@ -360,10 +376,11 @@ impl Running {
     ) -> rusqlite::Result<bool> {
         let db = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let changed = db.execute(
-            "UPDATE turns SET status=?, error=?, reply_id=?, updated_at=?
+            "UPDATE turns SET status=?, error=?, reply_id=?, tool_calls=?, updated_at=?
              WHERE prompt_id=? AND owner=?
              AND status NOT IN ('completed','failed','cancelled')",
-            params![status, code, self.reply_id, Utc::now().to_rfc3339(), self.id, self.owner],
+            params![status, code, self.reply_id, self.tool_calls, Utc::now().to_rfc3339(),
+                self.id, self.owner],
         )?;
         if changed != 1 {
             return Ok(false);

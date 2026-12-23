@@ -30,6 +30,8 @@ pub(super) struct PassiveThreadLog<'a> {
     /// Latest clear of the thread when the prompt was saved, so an outcome
     /// still in flight is never written into history the user cleared since.
     clear_generation: Option<String>,
+    /// Tool calls the turn made, saved with its reply or note.
+    pub(super) tool_calls: Option<Value>,
 }
 
 /// Text as it is stored in the thread: credentials redacted, then bounded.
@@ -84,7 +86,8 @@ impl<'a> PassiveThreadLog<'a> {
             append_thread_prompt_message(&threads, thread_id, "user", &prompt, now).ok()?;
         }
         let clear_generation = clear_generation(&thread);
-        Some(Self { store, thread_id: thread_id.to_owned(), created_at: thread.created_at, clear_generation })
+        Some(Self { store, thread_id: thread_id.to_owned(), created_at: thread.created_at, clear_generation,
+            tool_calls: None })
     }
 
     /// Saves the outcome of the prompt, stamped with the completion time.
@@ -104,15 +107,16 @@ impl<'a> PassiveThreadLog<'a> {
         } else {
             (NOTE_ROLE, failure_note(&body, code, response.status))
         };
-        let metadata = (role == "assistant").then(|| {
-            let mut fields = serde_json::Map::new();
+        let mut fields = serde_json::Map::new();
+        if role == "assistant" {
             for key in ["provider", "model", "effort", "usage"] {
                 if let Some(value) = body.get(key) {
                     fields.insert(key.to_owned(), value.clone());
                 }
             }
-            Value::Object(fields)
-        });
+        }
+        crate::threads::attach_tool_calls(&mut fields, self.tool_calls.as_ref());
+        let metadata = (role == "assistant" || !fields.is_empty()).then_some(Value::Object(fields));
         self.append(role, &redact_text(&content), metadata, Utc::now())
     }
 

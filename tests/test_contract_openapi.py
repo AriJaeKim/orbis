@@ -302,6 +302,7 @@ class ContractTests(unittest.TestCase):
             self.assertNotIn(field, tool["properties"])
         result = self.schemas["ThreadToolResult"]
         self.assertCountEqual(result["required"], ["project_id", "tool"])
+        self.assertIn("tool_call_id", result["properties"])
         self.assertFalse(result["additionalProperties"])
         self.assertEqual(plain["properties"]["response_view"]["enum"], ["full", "receipt"])
         self.assertNotIn("response_view", plain["required"])

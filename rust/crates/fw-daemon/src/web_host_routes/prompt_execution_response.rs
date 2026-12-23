@@ -4,6 +4,10 @@ use super::*;
 
 use super::prompt_preparation::PromptAugmentation;
 
+#[cfg(test)]
+mod tool_call_tests;
+pub(super) mod tool_calls;
+
 pub(super) struct PromptExecution {
     pub result: Result<PromptExecutionOutput, PromptError>,
     pub attempts: Vec<PromptAttemptRecord>,
@@ -43,6 +47,16 @@ pub(super) fn execution_response(
     let prompt_id = &options.prompt_id;
     let thread_id = &options.thread_id;
     let trace_store = config.map(|cfg| cfg.prompt_trace_store.as_ref());
+    // The trace is bounded and in memory. Keep the turn's tool-call ids with every outcome.
+    let tool_calls = trace_store
+        .zip(prompt_id.as_deref())
+        .and_then(|(store, id)| tool_calls::collect(store, id));
+    if let Some(running) = turn.durable.as_mut() {
+        running.tool_calls = tool_calls.as_ref().map(Value::to_string);
+    }
+    if let Some(log) = turn.log.as_mut() {
+        log.tool_calls.clone_from(&tool_calls);
+    }
     // Steers posted against this prompt_id mid-turn were never read by the CLI. Never drop them:
     // carry them to the thread queue (applied by the next turn, on every outcome) or, without a
     // thread, return them as `drained_steers` on success and otherwise leave them queued for
@@ -104,6 +118,7 @@ pub(super) fn execution_response(
                 wake_seqs.sort_unstable();
                 persisted_metadata.insert(APPLIED_WAKE_SEQUENCES_META_KEY.into(), json!(wake_seqs));
             }
+            crate::threads::attach_tool_calls(&mut persisted_metadata, tool_calls.as_ref());
             let mut settlement_pending = false;
             let thread_reply_truncated = match recording {
                 Some((store_handle, id)) => {
