@@ -47611,6 +47611,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       sw.style.background = shape === "ring" ? "transparent" : color;
       if (shape === "ring") { sw.style.border = "2px solid " + color; sw.style.borderRadius = "50%"; }
       if (shape === "line") { sw.style.height = "3px"; }
+      if (shape === "gap") { sw.style.background = "transparent"; sw.style.border = "1px dashed " + color; }
       it.append(sw, document.createTextNode(label));
       row.append(it);
     }
@@ -47713,7 +47714,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const items = [["Tokens (left axis)", "var(--accent, #38bdf8)", "box"]];
     if (anyCost) items.push(["Cost USD (right axis)", COLORS.cost, "line"]);
     if (costs.some((k) => k.kind === "partial")) items.push(["Priced subset only", COLORS.cost, "ring"]);
-    if (gaps) items.push(["Blank column: day not reported", "transparent", "box"]);
+    if (gaps) items.push(["Blank column: day not reported", "var(--ink-2, #94a3b8)", "gap"]);
     if (costs.some((k) => k.kind === "unknown")) items.push(["× Unpriced day (no cost plotted)", "var(--ink-2, #94a3b8)", "box"]);
     c.append(legend(items));
     return c;
@@ -48330,9 +48331,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
       }
 
-      if (scope.daily.length > 0) {
+      const days = window.fwTokenEconFillDayGaps?.(scope.daily) ?? scope.daily;
+      if (days.length > 0) {
         const sec = el("div", "tok-subsec");
-        const days = window.fwTokenEconFillDayGaps?.(scope.daily) ?? scope.daily;
         sec.append(el("div", "tok-section-title", "Daily activity (" + days.length + " days)"));
         const chart = el("div", "tok-daily-chart");
         const maxTok = Math.max(...scope.daily.map(d => measured(d.processed_tokens) ? d.processed_tokens : 0), 1);
@@ -83994,8 +83995,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
   /* ── T3-Style Inline Execution Timeline Renderer (Zero Fake Data) ─────── */
 
   /* Execution start of a delegate; queue time (created_at) is only a fallback. */
-  function delegateStartedMs(rec) {
-    const raw = rec.started_at_ms ?? rec.started_at;
+  function delegateStampMs(raw) {
     if (raw == null || raw === "") return null;
     const epoch = typeof raw === "number" || /^\d+$/.test(raw) ? Number(raw) : NaN;
     const ms = Number.isFinite(epoch) ? (epoch < 1e11 ? epoch * 1000 : epoch) : Date.parse(raw);
@@ -84197,8 +84197,8 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         summary: String(rec.summary || rec.reply || rec.detail || "").trim(),
         isRunning: isRun,
         isDone: isDone,
-        createdAtMs: typeof rec.created_at_ms === "number" ? rec.created_at_ms : null,
-        startedAtMs: delegateStartedMs(rec),
+        createdAtMs: delegateStampMs(rec.created_at_ms ?? rec.created_at),
+        startedAtMs: delegateStampMs(rec.started_at_ms ?? rec.started_at),
         elapsedMs: typeof rec.elapsed_ms === "number"
           ? rec.elapsed_ms
           : (typeof rec.duration_ms === "number"

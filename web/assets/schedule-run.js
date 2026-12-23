@@ -28,7 +28,7 @@
   // How long after its scheduled time the scheduler actually fired a run. Unknown or manual runs read "".
   function lateness(run) {
     const due = run?.scheduled_for_ms, fired = run?.fired_at_ms;
-    if (!(due > 0) || !(fired > due)) return "";
+    if (!Number.isFinite(due) || !Number.isFinite(fired) || !(due > 0) || !(fired > due)) return "";
     const seconds = Math.floor((fired - due) / 1000);
     if (seconds < 1) return "fired on time";
     const minutes = Math.floor(seconds / 60), hours = Math.floor(minutes / 60), days = Math.floor(hours / 24);

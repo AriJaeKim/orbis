@@ -19,6 +19,7 @@ test("schedule lateness is shown only when a run fired after its scheduled time"
   assert.equal(after(-5_000), "");
   assert.equal(lateness({ fired_at_ms: due }), "");
   assert.equal(lateness({ scheduled_for_ms: due }), "");
+  assert.equal(after(Infinity), "");
 });
 
 test("schedule history rows carry the fire lateness", () => {
@@ -54,5 +55,6 @@ test("Timeline delegate cards count elapsed time from started_at, not queue time
   assert.equal(label({ created_at_ms: queued, started_at_ms: NOW - 5000 }), "Working 5s");
   assert.equal(label({ created_at_ms: queued }), "Working 600s");
   assert.equal(label({ created_at_ms: queued, started_at: "not a date" }), "Working 600s");
+  assert.equal(label({ created_at: "2026-12-20T09:59:00Z" }), "Working 60s");
   assert.equal(label({}), "Working live");
 });
