@@ -829,7 +829,8 @@ where
 }
 
 /// Like [`run_os_args`], but `watch` streams its frames to `out` as they are produced
-/// (the returned `CliOutput` then carries only help / argument errors).
+/// (the returned `CliOutput` then carries only help / argument errors), and `compact-output`
+/// in text wrap mode writes its `Raw log:` line to `out` before the command starts.
 pub fn run_os_args_streaming<I>(iter: I, out: &mut dyn std::io::Write) -> CliOutput
 where
     I: IntoIterator<Item = OsString>,
