@@ -1,5 +1,6 @@
 import { useState } from "react";
 
+import { BurnMinStreamsField } from "./BurnMinStreamsField";
 import "./refillHook.css";
 import {
   applyDraft,
@@ -18,6 +19,7 @@ import {
   resetDraft,
   restoreDefaults,
   UNLIMITED_LABEL,
+  validateBurnMinStreams,
   validateMaxActiveStreams,
   validateMinActiveStreams,
   validateRamCeilingPct,
@@ -37,6 +39,7 @@ export interface RefillHookPanelViewProps {
   onMinActiveStreamsChange: (raw: string) => void;
   onMaxActiveStreamsChange: (raw: string) => void;
   onMaxUnlimitedToggle: (unlimited: boolean) => void;
+  onBurnMinStreamsChange: (raw: string) => void;
   onRamCeilingChange: (raw: string) => void;
   onApply: () => void;
   onReset: () => void;
@@ -52,12 +55,14 @@ export function RefillHookPanelView(props: RefillHookPanelViewProps) {
   const errors: RefillHookFieldErrors = {
     minActiveStreams: rawErrors.minActiveStreams ?? validation.errors.minActiveStreams,
     maxActiveStreams: rawErrors.maxActiveStreams ?? validation.errors.maxActiveStreams,
+    burnMinStreams: rawErrors.burnMinStreams ?? validation.errors.burnMinStreams,
     ramCeilingPct: rawErrors.ramCeilingPct ?? validation.errors.ramCeilingPct,
   };
 
   const hasAnyErrors =
     errors.minActiveStreams !== null ||
     errors.maxActiveStreams !== null ||
+    errors.burnMinStreams !== null ||
     errors.ramCeilingPct !== null;
   const showActionBar = dirty;
   const isMaxUnlimited = draft.maxActiveStreams === null && errors.maxActiveStreams === null;
@@ -225,6 +230,13 @@ export function RefillHookPanelView(props: RefillHookPanelViewProps) {
             )}
           </div>
 
+          <BurnMinStreamsField
+            value={draft.burnMinStreams}
+            raw={rawInputs.burnMinStreams}
+            error={errors.burnMinStreams}
+            onChange={props.onBurnMinStreamsChange}
+          />
+
           {/* RAM Ceiling % */}
           <div
             className={`rh-field-card${errors.ramCeilingPct ? " is-invalid" : ""}`}
@@ -332,6 +344,7 @@ export function RefillHookPanel(props: RefillHookPanelProps) {
   const hasRawErrors =
     rawErrors.minActiveStreams !== null ||
     rawErrors.maxActiveStreams !== null ||
+    rawErrors.burnMinStreams !== null ||
     rawErrors.ramCeilingPct !== null;
 
   const handleToggleEnabled = (enabled: boolean) => {
@@ -397,6 +410,18 @@ export function RefillHookPanel(props: RefillHookPanelProps) {
     }));
   };
 
+  const handleBurnMinStreamsChange = (raw: string) => {
+    setRawInputs((prev) => ({ ...prev, burnMinStreams: raw }));
+    // The cross-field limit against the maximum is checked on the whole draft.
+    const res = validateBurnMinStreams(raw);
+    if (res.valid) {
+      setRawErrors((prev) => ({ ...prev, burnMinStreams: null }));
+      setState((prev) => ({ ...prev, draft: { ...prev.draft, burnMinStreams: res.value } }));
+    } else {
+      setRawErrors((prev) => ({ ...prev, burnMinStreams: res.error }));
+    }
+  };
+
   const handleRamCeilingChange = (raw: string) => {
     setRawInputs((prev) => ({ ...prev, ramCeilingPct: raw }));
     const res = validateRamCeilingPct(raw);
@@ -448,6 +473,7 @@ export function RefillHookPanel(props: RefillHookPanelProps) {
       onMinActiveStreamsChange={handleMinActiveStreamsChange}
       onMaxActiveStreamsChange={handleMaxActiveStreamsChange}
       onMaxUnlimitedToggle={handleMaxUnlimitedToggle}
+      onBurnMinStreamsChange={handleBurnMinStreamsChange}
       onRamCeilingChange={handleRamCeilingChange}
       onApply={handleApply}
       onReset={handleReset}

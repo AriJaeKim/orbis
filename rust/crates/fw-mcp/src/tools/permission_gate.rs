@@ -6,6 +6,8 @@
 //! [`LIMITED_CALLER_ALLOWLIST`], can run. New tools are refused until they declare the hint.
 //! An unset variable means no limit was set for this process, such as a user's own client.
 
+#![forbid(unsafe_code)]
+
 use super::ToolOutput;
 use serde_json::{json, Value};
 
