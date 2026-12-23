@@ -167,6 +167,27 @@ fn ends_in_plain_dollar(text: &str) -> bool {
     (text.len() - before.len()) % 2 != escapes % 2 && text.len() > before.len()
 }
 
+/// Whether `strip_ansi_invisible_and_fold` drops the character. A shell reads it as plain text.
+fn is_dropped(ch: char) -> bool {
+    is_always_invisible_or_bidi(ch)
+        || matches!(
+            ch,
+            '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'
+        )
+}
+
+/// The text with every fullwidth or invisible character replaced by one that no shell or rule gives
+/// a meaning, if it has any. Folding or dropping them can turn plain text such as `；` into syntax
+/// that hides a command.
+pub(super) fn without_folding(text: &str, ps: bool) -> Option<String> {
+    let folded = |ch: char| {
+        // PowerShell reads an ideographic space as a space.
+        matches!(ch, '\u{ff01}'..='\u{ff5e}') || (ch == '\u{3000}' && !ps) || is_dropped(ch)
+    };
+    text.contains(folded)
+        .then(|| text.replace(folded, "\u{fffd}"))
+}
+
 /// Strip well-formed ANSI CSI/OSC escape sequences, invisible/bidi/tag/variation-selector code
 /// points, and fold fullwidth ASCII / ideographic space so obfuscated commands normalize cleanly.
 /// Malformed or unterminated escape sequences drop only `ESC` (`0x1b`), preserving all following text.
@@ -190,13 +211,7 @@ pub(super) fn strip_ansi_invisible_and_fold(input: &str) -> String {
         }
         let ch = input[i..].chars().next().unwrap();
         i += ch.len_utf8();
-        if ch == '\0'
-            || is_always_invisible_or_bidi(ch)
-            || matches!(
-                ch,
-                '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'
-            )
-        {
+        if ch == '\0' || is_dropped(ch) {
             changed = Some(out.len());
             continue;
         }
@@ -214,8 +229,14 @@ pub(super) fn strip_ansi_invisible_and_fold(input: &str) -> String {
             // The shell does not read these two as the start of an expansion.
             out.insert(out.len() - 1, '\\');
         }
-        // Fold fullwidth ASCII (U+FF01..=U+FF5E) and ideographic space (U+3000).
-        if ('\u{ff01}'..='\u{ff5e}').contains(&ch) {
+        // Fold fullwidth ASCII (U+FF01..=U+FF5E) and ideographic space (U+3000), but not into a
+        // quote, a comment, an escape, or a backtick, which would hide the text after it.
+        if ('\u{ff01}'..='\u{ff5e}').contains(&ch)
+            && !matches!(
+                ch,
+                '\u{ff02}' | '\u{ff03}' | '\u{ff07}' | '\u{ff3c}' | '\u{ff40}'
+            )
+        {
             let folded = char::from_u32(u32::from(ch) - 0xfee0).unwrap_or(ch);
             out.push(folded);
             changed = Some(out.len());

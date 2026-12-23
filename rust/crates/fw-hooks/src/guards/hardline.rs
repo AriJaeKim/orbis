@@ -85,7 +85,12 @@ const RISKY: char = '\u{1}';
 /// path. `rm -rf "$(mktemp -d)"` is reviewed, while `rm -rf $(echo /)` is destructive.
 /// Returns the text after each pass, because a `$(` that is only printed can pair with a later `)`.
 /// The same goes for a backtick, so text with one is also read without pairing them.
-fn collapse_substitutions(text: &str, ps: bool) -> Vec<String> {
+/// Each pass is paid for from `budget`. The flag tells whether all of them were made.
+fn collapse_substitutions(
+    text: &str,
+    ps: bool,
+    budget: &mut deobfuscate::ScanBudget,
+) -> (Vec<String>, bool) {
     static ESCAPED: OnceLock<Regex> = OnceLock::new();
     static PARENS: OnceLock<Regex> = OnceLock::new();
     static ALL: OnceLock<Regex> = OnceLock::new();
@@ -109,6 +114,9 @@ fn collapse_substitutions(text: &str, ps: bool) -> Vec<String> {
         let mut current = plain.clone();
         // Innermost first. The caller has already bounded substitution depth.
         for _ in 0..=deobfuscate::MAX_SUBSTITUTION_DEPTH {
+            if budget.spend(current.len()).is_err() {
+                return (passes, false);
+            }
             let next = re.replace_all(&current, |cap: &regex::Captures<'_>| {
                 let body = cap.get(1).or_else(|| cap.get(2)).map_or("", |m| m.as_str());
                 if names_protected_path(body) {
@@ -126,7 +134,7 @@ fn collapse_substitutions(text: &str, ps: bool) -> Vec<String> {
         // Anything left could not be resolved.
         passes.push(restore(&current.replace("$(", &format!("${RISKY}("))));
     }
-    passes
+    (passes, true)
 }
 
 fn names_protected_path(body: &str) -> bool {
@@ -335,6 +343,8 @@ pub(super) fn inspect_hardline(
         ));
     }
     let mut inspected = std::collections::HashMap::new();
+    // The passes over substitutions have their own limit, so they leave enough for the other checks.
+    let mut pass_budget = deobfuscate::ScanBudget::default();
     // Text over a limit is reported only when nothing else decides the command.
     let mut budget_hit = false;
     while let Some((current, depth, is_ps, stmt_whatif_ok, dir)) = queue.pop() {
@@ -450,31 +460,29 @@ pub(super) fn inspect_hardline(
             }
         }
 
-        let mut seen_variants = Vec::new();
+        let mut variants = Vec::new();
+        let mut sources = std::collections::HashSet::new();
         // Inspect the outer invocation as well as each command substitution.
         let rewritten = readings
             .iter()
             .flat_map(|(normalized, unquoted)| [normalized, unquoted]);
         for text in std::iter::once(&expanded).chain(rewritten) {
-            if text.contains("$(") || (!is_ps && text.contains('`')) {
-                for collapsed in collapse_substitutions(text, is_ps) {
-                    if !seen_variants.contains(&collapsed) {
-                        seen_variants.push(collapsed);
-                    }
-                }
+            let substitutes = text.contains("$(") || (!is_ps && text.contains('`'));
+            if substitutes && sources.insert(text) {
+                let (passes, complete) = collapse_substitutions(text, is_ps, &mut pass_budget);
+                variants.extend(passes);
+                budget_hit |= !complete;
             }
         }
         let mut payloads = std::collections::HashSet::new();
         let rewritten = readings
             .into_iter()
             .flat_map(|(normalized, unquoted)| [unquoted, normalized]);
-        let variants = std::iter::once(expanded).chain(rewritten);
-        for variant in variants.chain([newline_masked, windows]) {
-            if !seen_variants.contains(&variant) {
-                seen_variants.push(variant);
-            }
-        }
-        for variant in &seen_variants {
+        variants.extend(std::iter::once(expanded).chain(rewritten));
+        variants.extend([newline_masked, windows]);
+        let mut seen = std::collections::HashSet::new();
+        variants.retain(|variant| seen.insert(variant.clone()));
+        for variant in &variants {
             let mut dirs = directories::Tracker::new(dir.clone());
             let mut vars = std::collections::HashMap::new();
             let mut scriptblock = false;
