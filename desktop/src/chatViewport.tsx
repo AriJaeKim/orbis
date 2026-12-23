@@ -84,6 +84,8 @@ export function TailList<T>({
   // reveal at least the prepended span and keep the reader's rows where they were.
   useDomLayoutEffect(() => {
     const prior = last.current;
+    // The previous thread's scroll position must not release rows revealed in this one.
+    if (prior && prior.scope !== scope) wasNearBottom.current = true;
     const shifted = prior && prior.scope === scope && prior.first && prior.first !== first
       ? items.findIndex((item) => identity(item) === prior.first) : -1;
     if (prior && shifted > 0) {

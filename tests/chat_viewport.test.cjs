@@ -219,3 +219,24 @@ test("an early flush cancels the scheduled frame and a failing deferred job does
   ctx.document.dispatchEvent(new ctx.Event("visibilitychange"));
   assert.deepEqual([ran, errors], [["row", "good"], ["boom"]]);
 });
+
+test("reloading a long Main Console neither saves nor keeps a stale window bar", t => {
+  const ctx = client(t);
+  ctx.MAIN_CONSOLE_ID = "main";
+  ctx.renderGeminiEmptyState = () => {};
+  vm.runInContext(section("function saveMainConsoleSnapshot()", "// Card time in the message-history format") +
+    section("function paintMainHistory(", "function threadHistoryUrl("), ctx);
+  const bars = () => [...ctx.stream.querySelectorAll(".fw-chat-window-bar")];
+  render(ctx, messages(0, 60), "main");
+  assert.equal(bars().length, 1);
+  ctx.saveMainConsoleSnapshot();
+  assert.ok(ctx.__fwSavedMainConsoleHtml.length);
+  assert.ok(!ctx.__fwSavedMainConsoleHtml.some(el => el.matches(".fw-chat-window-bar")));
+
+  const older = ctx.document.createElement("div");
+  older.className = "fw-thread-older-bar";
+  ctx.stream.prepend(older);
+  ctx.paintMainHistory(ctx.stream, messages(0, 60));
+  assert.equal(bars().length, 1);
+  assert.notEqual(ctx.stream.lastElementChild, bars()[0], "no stale bar below the newest row");
+});

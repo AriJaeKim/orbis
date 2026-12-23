@@ -69492,7 +69492,7 @@ function fwRecentWork(host, work) {
     if (!ts) return;
     // Keep the original nodes, including disclosure controls and decoded images.
     // Their private blob URLs may already be revoked. New Chat clears this slot.
-    const nodes = Array.from(ts.children).filter(el => !el.matches("#fwOrchWorkingBubble, #fwMainConsoleLiveFeed, .fw-thread-older-bar"));
+    const nodes = Array.from(ts.children).filter(el => !el.matches("#fwOrchWorkingBubble, #fwMainConsoleLiveFeed, .fw-thread-older-bar, .fw-chat-window-bar"));
     const content = ".orch-entry, .fw-chat-msg, .fw-chat-subagent-card";
     window.__fwSavedMainConsoleHtml = nodes.some(el => el.matches(content) || el.querySelector(content)) ? nodes : null;
   }
@@ -70242,7 +70242,7 @@ function fwRecentWork(host, work) {
     // Re-read mounted live nodes after the await. They own send receipts, working
     // controls and blob URLs, and may have arrived after the request started.
     const live = Array.from(stream.children).filter(el =>
-      !el.matches("[data-main-history], .fw-gemini-empty, .fw-thread-older-bar"));
+      !el.matches("[data-main-history], .fw-gemini-empty, .fw-thread-older-bar, .fw-chat-window-bar"));
     const mounted = live.filter(el => el.matches(".orch-entry[data-kind]"));
     const byId = new Map(mounted.filter(el => el.dataset.replyId).map(el => [el.dataset.replyId, el]));
     // Passive user log entries have no ID in the composer. Match only the

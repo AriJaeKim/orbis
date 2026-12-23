@@ -4,7 +4,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDeltaBatcher, SkipWhileHidden, TailList, useStickToBottom, WindowedList } from "./chatViewport";
 import { DelegateActivityRow } from "./components/orchestrator-page/DelegateActivityRow";
-import type { ParsedSseEvent } from "./daemonApi";
+import type { DaemonThreadRecord, ParsedSseEvent } from "./daemonApi";
+import { threadMessagesToStreamEntries } from "./prompterStream";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -108,6 +109,24 @@ describe("bounded tail", () => {
     expect(feed().scrollTop).toBeGreaterThan(before);
     scrollTo(feed().scrollHeight);
     expect(rows()[0]).toBe("old0");
+  });
+
+  it("does not let the previous thread's scroll position collapse a prepended page", () => {
+    render(<Feed scope="a" items={many(20)} />);
+    scrollTo(40);
+    render(<Feed scope="b" items={many(20, "b")} />);
+    render(<Feed scope="b" items={[...many(28, "old"), ...many(20, "b")]} />);
+    scrollTo(feed().scrollHeight);
+    expect(rows()[0]).toBe("old0");
+    expect(rows()).toHaveLength(48);
+  });
+
+  it("gives same-timestamp system messages distinct row ids", () => {
+    const at = "2026-12-23T00:00:00Z";
+    const messages = ["one", "two"].map((id) => ({ id, role: "system" as const, content: id, created_at: at }));
+    const entries = threadMessagesToStreamEntries(
+      { id: "t", title: "T", model: "auto", provider: "auto", created_at: at, updated_at: at, messages } as DaemonThreadRecord);
+    expect(new Set(entries.map((entry) => entry.replyId)).size).toBe(2);
   });
 
   it("reveals a whole prepended page that is larger than one window step", () => {

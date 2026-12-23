@@ -76,10 +76,9 @@ export function threadMessagesToStreamEntries(
     entries.push({
       seq,
       kind: mapRoleToStreamKind(msg.role),
-      // Keep user previews mounted when older history shifts the sequence number.
-      ...(msg.role === "assistant" || msg.role === "user" ? {
-        replyId: JSON.stringify([thread.id, msg.id]),
-      } : {}),
+      // Stable row identity: keeps previews mounted when older history shifts `seq`,
+      // and keeps same-timestamp system rows apart.
+      replyId: JSON.stringify([thread.id, msg.id]),
       ...(msg.role === "assistant" ? {
         streaming: Boolean((msg.streaming || msg.status === "streaming" || msg.status === "running" ||
           (delta && delta.length > msg.content.length)) && !msg.finish_reason && !isPartial),
