@@ -45,7 +45,7 @@ export function parseBlueprints(reply: unknown): { blueprints: Blueprint[]; cust
     customUnavailable: custom_status !== "ok",
     blueprints: blueprints.map(value => {
       const { key, title, description, fields } = record(value);
-      if (typeof key !== "string" || !/^[a-z0-9_-]{1,64}$/.test(key) || typeof title !== "string" || !Array.isArray(fields)) {
+      if (typeof key !== "string" || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(key) || typeof title !== "string" || !Array.isArray(fields)) {
         throw new Error("Invalid blueprint list");
       }
       return { key, title, description: typeof description === "string" ? description : "", fields: fields.map(readField) };

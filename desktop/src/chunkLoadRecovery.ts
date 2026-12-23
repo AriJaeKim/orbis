@@ -4,7 +4,9 @@ import { isLiveTauri } from "./api";
 // and only when the served entry script really changed.
 
 const KEY = "fwChunkReload:";
-const IMPORT_FAILURE = /dynamically imported module|Importing a module script failed|Unable to preload/i;
+const IMPORT_FAILURE = /dynamically imported module|Unable to preload/i;
+// WebKit's message names no URL.
+const WEBKIT_IMPORT_FAILURE = /Importing a module script failed/i;
 
 export interface RecoveryHost {
   online: boolean;
@@ -26,7 +28,7 @@ export function entryScript(html: string, baseUrl: string): string | null {
 
 export function isChunkFailure(reason: unknown): boolean {
   const message = reason instanceof Error ? reason.message : String(reason);
-  return IMPORT_FAILURE.test(message) && message.includes("/assets/");
+  return WEBKIT_IMPORT_FAILURE.test(message) || (IMPORT_FAILURE.test(message) && message.includes("/assets/"));
 }
 
 export async function recoverFromChunkFailure(host: RecoveryHost): Promise<boolean> {
@@ -43,8 +45,9 @@ export async function recoverFromChunkFailure(host: RecoveryHost): Promise<boole
   // Without a working record of the attempt a broken deploy could loop, so do not reload.
   try {
     if (host.storage.getItem(KEY + next)) return false;
-    if (host.hasUnsentText() && !host.confirm("Orbis was updated. Reload now? Unsent text will be lost.")) return false;
+    // Recorded before asking, so a declined prompt is not shown again for this build.
     host.storage.setItem(KEY + next, "1");
+    if (host.hasUnsentText() && !host.confirm("Orbis was updated. Reload now? Unsent text will be lost.")) return false;
   } catch {
     return false;
   }

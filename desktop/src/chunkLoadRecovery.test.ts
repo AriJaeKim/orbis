@@ -42,8 +42,18 @@ describe("chunk load recovery", () => {
     }
   });
 
+  it("asks only once per build after a declined reload", async () => {
+    const confirm = vi.fn(() => false);
+    const h = host({ hasUnsentText: () => true, confirm });
+    expect(await recoverFromChunkFailure(h)).toBe(false);
+    expect(await recoverFromChunkFailure(h)).toBe(false);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(h.reload).not.toHaveBeenCalled();
+  });
+
   it("only treats asset import errors as chunk failures", () => {
     expect(isChunkFailure(new TypeError("Failed to fetch dynamically imported module: http://h/assets/x.js"))).toBe(true);
+    expect(isChunkFailure(new TypeError("Importing a module script failed."))).toBe(true);
     expect(isChunkFailure(new Error("Failed to fetch"))).toBe(false);
   });
 });

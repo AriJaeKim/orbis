@@ -47,7 +47,7 @@
     }
     if (typeof fallback === "string") control.value = fallback;
     control.required = fallback === undefined;
-    label.append(control, field.type === "time" ? document.createTextNode(" UTC unless the blueprint sets a time zone") : "");
+    label.append(control, field.type === "time" && !/\bUTC\b/.test(field.label) ? " UTC" : "");
     return { node: label, read: () => control.value };
   }
 

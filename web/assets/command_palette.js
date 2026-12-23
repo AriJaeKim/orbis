@@ -51,6 +51,7 @@
       const title = (el.querySelector(".fw-chats-thread-title")?.textContent || "").trim();
       if (!title) return;
       items.push({
+        thread: true,
         label: "Thread: " + title,
         kbd: "Chat",
         run: () => {
@@ -62,8 +63,13 @@
     return items;
   }
 
+  /** A "/" palette must not take a typed command: no thread rows and no scattered-letter (tier 6) matches. */
   function filterActions(all, query) {
-    if (window.fwSlashScore) return window.fwSlashScore.rankSlash(all, query);
+    const scorer = window.fwSlashScore;
+    if (scorer) {
+      const ranked = scorer.rankSlash(all, query);
+      return composer ? ranked.filter((it) => scorer.slashTier(query, it) < 6) : ranked;
+    }
     const q = query.trim().replace(/^\//, "").toLowerCase();
     return all.filter((it) => it.label.toLowerCase().includes(q));
   }
@@ -71,7 +77,8 @@
   function renderCmdList() {
     const q = (cmdInput.value || "").trim().replace(/^\//, "");
     const all = buildActions();
-    currentItems = q ? filterActions(all, q) : all.slice(0, 14);
+    const offered = composer ? all.filter((it) => !it.thread) : all;
+    currentItems = q ? filterActions(offered, q) : offered.slice(0, 14);
     selIdx = Math.max(0, Math.min(selIdx, Math.max(0, currentItems.length - 1)));
     cmdInput.removeAttribute("aria-activedescendant");
     if (!currentItems.length) {

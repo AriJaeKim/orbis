@@ -1,13 +1,18 @@
 """Reverse ratchet: every served /v1 operation is in the contract or the shrinking baseline."""
 
 import json
-import unittest
 from pathlib import Path
-
-from tools.daemon_routes import operations
-from tools.feature_reality import DAEMON, routing_source
+import sys
+import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+try:
+    from tools.daemon_routes import operations
+    from tools.feature_reality import DAEMON, routing_source
+finally:
+    sys.path.pop(0)
+
 BASELINE = ROOT / "docs/contract_gap_baseline.json"
 VERBS = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
 

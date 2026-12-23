@@ -59,3 +59,29 @@ test("Escape returns the typed text to the composer without sending", (t) => {
   assert.equal(w.composerTextarea.value, "/the");
   assert.equal(w.sent.length, 0);
 });
+
+test("a slash palette sends commands instead of picking a thread or a scattered-letter match", (t) => {
+  const titles = ["Compact the logs", "Clean old manifests, prune all cached things", "Steer the release"];
+  for (const command of ["/compact", "/steer", "/cmp"]) {
+    const w = fixture(t);
+    w.document.body.insertAdjacentHTML("beforeend", '<div id="chatsThreadList">' + titles.map((title) =>
+      '<button data-chat-tid="x"><span class="fw-chats-thread-title">' + title + "</span></button>").join("") + "</div>");
+    let opened = 0;
+    w.chatsThreadList.addEventListener("click", () => { opened += 1; });
+    w.press(w.composerTextarea, "/");
+    w.type(command);
+    w.press(w.fwCmdInput, "Enter");
+    assert.deepEqual([...w.sent], [command]);
+    assert.equal(opened, 0);
+  }
+});
+
+test("Ctrl+K still finds threads", (t) => {
+  const w = fixture(t);
+  w.document.body.insertAdjacentHTML("beforeend", '<div id="chatsThreadList"><button data-chat-tid="x">' +
+    '<span class="fw-chats-thread-title">Compact the logs</span></button></div>');
+  w.press(w.document.body, "k", { ctrlKey: true });
+  w.type("compact");
+  assert.match(w.fwCmdList.textContent, /Compact the logs/);
+});
+

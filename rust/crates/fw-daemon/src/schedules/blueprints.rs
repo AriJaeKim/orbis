@@ -201,12 +201,14 @@ fn placeholders(template: &str) -> Vec<&str> {
     let mut found = Vec::new();
     let mut rest = template;
     while let Some(start) = rest.find("{{") {
-        rest = &rest[start + 2..];
-        if let Some(end) = rest.find("}}")
-            && slot_name(&rest[..end])
-        {
-            found.push(&rest[..end]);
-            rest = &rest[end + 2..];
+        let after = &rest[start + 2..];
+        match after.find("}}").filter(|end| slot_name(&after[..*end])) {
+            Some(end) => {
+                found.push(&after[..end]);
+                rest = &after[end + 2..];
+            }
+            // As in `substitute`, so `{{{name}}` still finds the inner slot.
+            None => rest = &rest[start + 1..],
         }
     }
     found
@@ -248,7 +250,7 @@ fn strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
 
 pub(crate) fn validate(blueprint: &Blueprint) -> Result<(), BlueprintError> {
     let invalid = Err(BlueprintError::Invalid);
-    let key_ok = !blueprint.key.is_empty()
+    let key_ok = blueprint.key.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
         && blueprint.key.len() <= 64
         && blueprint
             .key

@@ -42,6 +42,16 @@ fn substitution_is_single_pass_and_exact() {
 }
 
 #[test]
+fn undeclared_slots_and_leading_punctuation_keys_are_rejected() {
+    assert!(validate(&custom("{{{missing}}}")).is_err());
+    for key in ["-lead", "_lead"] {
+        let mut blueprint = custom("{{a}}");
+        blueprint.key = key.into();
+        assert!(validate(&blueprint).is_err(), "{key}");
+    }
+}
+
+#[test]
 fn time_and_weekdays_render_for_cron() {
     let blueprint = builtins().into_iter().find(|b| b.key == "morning-review-digest").unwrap();
     let slots = values(&[
