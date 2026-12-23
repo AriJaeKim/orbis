@@ -298,7 +298,7 @@ test("blocked and no_change delegates are terminal and cannot be cancelled", asy
 test("Inspect shows the provider outage and the structured result", async () => {
   const outage = { state: "waiting", attempts_used: null, max_attempts: 7, next_attempt_at_ms: null, parked: null };
   let extra = { provider_outage: outage, structured_output: { status: "invalid", schema_valid: false, attempts: 2 } };
-  const { win, monitor, api } = mountPanels(url => ({ status: 200, body: url === "/v1/delegates"
+  const { win, monitor, api } = mountPanels(url => ({ status: 200, body: url === "/v1/delegates?limit=200"
     ? { delegates: [{ id: "del_1", provider: "claude", state: "working" }] }
     : { delegate: { id: "del_1" }, ...extra } }));
   win.FwChatsDelegateRecovery = require("../web/assets/chats_delegate_recovery.js");

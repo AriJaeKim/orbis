@@ -443,6 +443,7 @@ test("pinned threads render above recent T3 threads in All and Running views and
     bareSubagentId: vm.runInNewContext(section("function bareSubagentId(", "function mergeSubagents(") + "bareSubagentId"),
     loadThread: (_, __, record) => { ctx.opened = record; },
     THREAD_LIST_LIMIT: 50,
+    MAIN_CONSOLE_ID: "main-console",
     esc: String,
   });
   vm.runInNewContext(
