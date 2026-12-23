@@ -31,7 +31,7 @@ pub(super) fn preflight_head<'a>(
     }
     // Hook repair rewrites this machine's client configs: a peer session gets an
     // explicit 403 before any other auth rule, never a generic 401.
-    if matches!(res, Resource::HooksRepair | Resource::EfficiencyStatus
+    if matches!(res, Resource::Estop | Resource::HooksRepair | Resource::EfficiencyStatus
         | Resource::EfficiencyApply | Resource::EfficiencyRollback)
         && (auth::peer_id(head).is_some()
             || matches!(token.map(|t| &t.browser), Some(auth::Browser::Peer(..))))
@@ -47,6 +47,7 @@ pub(super) fn preflight_head<'a>(
             | Resource::ModelDrift(crate::model_drift::routes::DriftRoute::Config)
             | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
             | Resource::ReviewProcess(_)
+            | Resource::Estop
             | Resource::WakePoll
             | Resource::WakeDelivery
             | Resource::McpConfigs

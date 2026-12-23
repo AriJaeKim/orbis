@@ -4,6 +4,8 @@ fn preview_url_policy_applies_over_http_to_open_and_screenshot() {
         status: &status(),
         providers: &providers(),
     };
+    let dir = crate::storage::tests::TempDir::new("preview-url-policy");
+    let live = crate::live_routes::LiveServices::new().with_daemon_dir(dir.path());
     let store = PreviewSessionStore::new();
     let hdr = auth(&format!("Bearer {TOKEN}"));
     let send = |path: &str, headers: &str, payload: &Value| {
@@ -13,6 +15,7 @@ fn preview_url_policy_applies_over_http_to_open_and_screenshot() {
             &snapshot,
             RouteServices {
                 preview_sessions: Some(&store),
+                live_services: Some(&live),
                 ..RouteServices::default()
             },
             Some(&bearer()),
@@ -66,4 +69,22 @@ fn preview_url_policy_applies_over_http_to_open_and_screenshot() {
         assert_eq!(response.status, 200, "{url}");
         assert_eq!(body(&response)["url"], url);
     }
+
+    // Global ESTOP still gates /v1/preview/screenshot without weakening URL policy after clear.
+    crate::estop::engage(dir.path(), Some("pause".into()), Utc::now()).unwrap();
+    let blocked = send(
+        "/v1/preview/screenshot",
+        &hdr,
+        &json!({"url": "http://169.254.169.254/latest/meta-data/", "width": 1}),
+    );
+    assert_eq!(blocked.status, 503);
+    assert_eq!(body(&blocked)["error"]["code"], crate::estop::BLOCKED);
+    crate::estop::clear(dir.path()).unwrap();
+    let resumed = send(
+        "/v1/preview/screenshot",
+        &hdr,
+        &json!({"url": "http://169.254.169.254/latest/meta-data/", "width": 1}),
+    );
+    assert_eq!(resumed.status, 400);
+    assert_eq!(body(&resumed)["error"]["code"], "preview_url_metadata_blocked");
 }

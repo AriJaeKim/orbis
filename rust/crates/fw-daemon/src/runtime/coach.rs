@@ -135,7 +135,9 @@ impl Runner {
                     let mut interval = Duration::from_secs(COACH_TICK_DEFAULT_INTERVAL_SECS);
                     if let Some(cfg) = Config::load(&runner.skill) {
                         interval = cfg.interval;
-                        if let Err(TickError::Write) = runner.run(&cfg, None) {
+                        if !crate::estop::active(&runner.dir)
+                            && let Err(TickError::Write) = runner.run(&cfg, None)
+                        {
                             eprintln!("coach: automatic tick telemetry write failed");
                         }
                     }

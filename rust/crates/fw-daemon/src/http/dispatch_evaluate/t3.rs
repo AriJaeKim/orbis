@@ -87,6 +87,12 @@ pub(super) fn respond(
                 Admission::Busy => return Err(error(503, "execution_journal_full")),
                 Admission::New(ticket) => ticket,
             };
+            // Replay, not_started, started and complete settle existing tickets.
+            // Never leave a new journal entry behind for a paused launch.
+            if crate::estop::active(dir) {
+                ticket.release().map_err(unavailable)?;
+                return Err(error(503, crate::estop::BLOCKED));
+            }
             let mut plan = match evaluate(evaluation) {
                 Ok(plan) => plan,
                 Err(response) => {

@@ -67,7 +67,7 @@ pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn to_absolute_no_collapse(dir: &Path) -> io::Result<PathBuf> {
+pub(crate) fn to_absolute_no_collapse(dir: &Path) -> io::Result<PathBuf> {
     if dir.is_absolute() {
         return Ok(dir.to_path_buf());
     }
@@ -187,7 +187,7 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
 /// Directory fsync can fail on read-restricted dirs or filesystems without dir sync
 /// even after the rename itself has already succeeded.
 #[cfg(unix)]
-fn is_ignorable_dir_sync_error(err: &io::Error) -> bool {
+pub(crate) fn is_ignorable_dir_sync_error(err: &io::Error) -> bool {
     if err.kind() == io::ErrorKind::PermissionDenied {
         return true;
     }

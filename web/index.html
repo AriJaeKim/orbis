@@ -22007,16 +22007,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const url = new URL(path, location.origin);
     const controlRoute = /^\/v1\/(?:wake\/(?:status|inbox|poll|delivery)|harnesses|experiments(?:\/[^/]+)?|reviews(?:\/[^/]+)?|media\/local|workspace\/file|attachments)$/.test(url.pathname)
       || /^\/v1\/mcp(?:\/servers(?:\/[A-Za-z0-9._-]{1,64})?)?$/.test(url.pathname);
-    const panelRoute = /^\/v1\/capabilities$/.test(url.pathname)
+    const panelRoute = /^\/v1\/(?:capabilities|estop|status)$/.test(url.pathname)
       || /^\/v1\/prs(?:\/(?:settings|watch(?:\/pr_[a-zA-Z0-9_-]+)?|pr_[a-zA-Z0-9_-]+\/ci-(?:logs|rerun)))?$/.test(url.pathname)
       || /^\/v1\/projects\/[a-z0-9][a-z0-9_-]{0,63}\/memory(?:\/[a-zA-Z0-9_-]+)?$/.test(url.pathname);
     const imageRoute = /^\/v1\/(?:uploads\/att-[a-z0-9_-]{1,85}\.(?:png|jpe?g|gif|webp)|integrations\/t3\/attachments\/[a-z0-9][a-z0-9_-]{0,255})$/i.test(url.pathname);
     if (url.origin !== location.origin || !(controlRoute || panelRoute || imageRoute)) {
       throw new Error("Unexpected private API route");
     }
-    const headers = new Headers(options.headers);
-    if (harnessBearer) headers.set("Authorization", harnessHeaders().Authorization);
-    return fetch(url.pathname + url.search, { ...options, headers, credentials: "same-origin", redirect: "error" });
+    const { omitBearer, ...init } = options, headers = new Headers(init.headers);
+    if (harnessBearer && !omitBearer) headers.set("Authorization", harnessHeaders().Authorization);
+    return fetch(url.pathname + url.search, { ...init, headers, credentials: "same-origin", redirect: "error" });
   };
   window.fwPrivateFetch.hasBearer = () => Boolean(harnessBearer);
   window.sendProjectPrompt = body => fetch("/v1/prompt", {
@@ -22360,7 +22360,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     $("harnessConnect").onclick = () => {
       harnessBearer = $("harnessBearer").value.trim();
       if (window.fwPrivateFetch) window.fwPrivateFetch.mediaAuthEpoch = {};
-      window.fwOpsPanels?.refreshPrivate();
+      window.fwOpsPanels?.refreshPrivate(); window.fwEstopBanner?.refresh?.();
       mcpPanelController?.refresh();
       $("harnessBearer").value = "";
       add.disabled = true;
@@ -23656,7 +23656,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     setBearer: (token) => {
       harnessBearer = token;
       if (window.fwPrivateFetch) window.fwPrivateFetch.mediaAuthEpoch = {};
-      window.fwOpsPanels?.refreshPrivate();
+      window.fwOpsPanels?.refreshPrivate(); window.fwEstopBanner?.refresh?.();
     }
   });
   setupAutomation();
@@ -70579,6 +70579,7 @@ function fwRecentWork(host, work) {
   // Events were lost. Re-read the canonical list, and reject when that fails so the
   // stream client retries instead of moving its cursor past the gap.
   async function onStreamResync(delegatesRoute) {
+    window.fwEstopBanner?.refresh?.({ preserveError: true }).catch?.(() => {});
     const url = delegatesRoute + "?limit=500";
     // A read that started before the gap was reported can be older than the gap.
     fwPanelReadsInvalidate(url);
@@ -70608,6 +70609,15 @@ function fwRecentWork(host, work) {
     window.__fwOpenRequestsPayload = payload;
     window.fwOpenRequests?.apply(payload);
   }
+  function onLocalReading(payload) {
+    if (payload?.snapshot?.estop || payload?.snapshot?.reason === "estop_changed") {
+      window.__fwLastEstopEvent = payload;
+      window.fwEstopBanner?.handleSseEvent?.(payload);
+    }
+  }
+  function onStreamHeartbeat() {
+    window.fwEstopBanner?.handleHeartbeat?.();
+  }
   if (!window.FW_DEMO && window.fwDelegateEvents) {
     (async () => {
       const { V1_ROUTES } = await import("./assets/generated/v1-routes.js");
@@ -70616,6 +70626,8 @@ function fwRecentWork(host, work) {
         onChange: onDelegateEvents,
         onResync: () => onStreamResync(V1_ROUTES.getDelegates),
         onOpenRequests,
+        onLocalReading,
+        onHeartbeat: onStreamHeartbeat,
       });
     })().catch(() => {});
   }
@@ -88217,6 +88229,7 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
 <script defer src="assets/monitor_visibility_gate.js"></script>
 <script defer src="assets/ops_panels.js"></script>
 <script defer src="assets/safety_hooks_panel.js"></script>
+<script defer src="assets/estop_banner.js"></script>
 <script defer src="assets/chats_delegate_recovery.js"></script>
 <script defer src="assets/settings_persistence_bridge.js"></script>
 <script defer src="assets/customizability_router.js"></script>

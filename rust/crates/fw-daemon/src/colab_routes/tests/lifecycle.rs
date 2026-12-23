@@ -215,10 +215,11 @@ fn start_fails_closed_when_cu_cap_reached_or_unknown_or_controller_unavailable()
     let auth = format!("Bearer {TEST_TOKEN}");
 
     // 1. Controller unavailable.
-    let resp_unavail = route_with_colab(
+    let dir = crate::storage::tests::TempDir::new("no-colab-controller");
+    let resp_unavail = crate::http::route_with_toggles(
         &req_bytes("POST", COLAB_START_PATH, Some(&auth), r#"{"tier":"t4"}"#),
         &snap,
-        None,
+        Some(&crate::toggles::ToggleStore::new(dir.path())),
         Some(&tok),
         Utc::now(),
     );

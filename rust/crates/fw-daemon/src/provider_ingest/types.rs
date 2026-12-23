@@ -275,6 +275,8 @@ pub struct ProviderIngestReport {
 /// Errors produced by custom provider CRUD or capability ingestion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderIngestError {
+    /// Global stop blocks new probes (HTTP 503).
+    EstopActive,
     /// Persisted store is corrupt, redirected, unreadable, or unwritable (HTTP 503).
     StoreUnavailable,
     /// Caller supplied an invalid field, forbidden secret, or bad URL (HTTP 400).
@@ -290,6 +292,7 @@ pub enum ProviderIngestError {
 impl fmt::Display for ProviderIngestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::EstopActive => f.write_str(crate::estop::BLOCKED),
             Self::StoreUnavailable => f.write_str("custom provider store unavailable"),
             Self::InvalidInput(code) => f.write_str(code),
             Self::NotFound => f.write_str("provider_not_found"),

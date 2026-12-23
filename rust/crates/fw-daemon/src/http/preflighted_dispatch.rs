@@ -5,6 +5,7 @@ use super::*;
 #[allow(clippy::too_many_arguments)]
 pub(super) fn respond_preflighted(
     res: Resource<'_>,
+    estop_store: resource::EstopStore<'_>,
     head: &Head,
     rw: Option<&RwOptions>,
     snap: &Snapshot,
@@ -624,6 +625,9 @@ pub(super) fn respond_preflighted(
         }
     }
     if !demo && res == Resource::Status {
+        if let Some(active) = estop_store.active() {
+            value["estop"] = json!({"active": active});
+        }
         value["tls_group"] = json!(head.tls_group);
         if let Some(store) = toggles && let Ok(state) = store.load() {
             value["toggles"] = json!({

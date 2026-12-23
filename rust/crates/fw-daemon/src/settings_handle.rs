@@ -20,6 +20,7 @@ impl OrbisSettings {
 #[serde(rename_all = "snake_case")]
 pub enum BlockingReason {
     None,
+    EstopActive,
     BlockedRamCeiling,
     BlockedQuota,
     BlockedMissingInput,
@@ -63,18 +64,22 @@ impl SettingsHandle {
         let result = self.reload();
         let snapshot = result.as_ref().ok();
         let requested = snapshot.map(OrbisSettings::auto_dispatch_feature_requests);
+        let paused = requested == Some(true) && crate::estop::active(self.store.state_dir());
         let runtime = SubsystemRuntimeState {
             requested,
             persisted_revision: snapshot.map(OrbisSettings::persisted_revision),
-            effective: requested == Some(true),
+            effective: requested == Some(true) && !paused,
             last_evaluation_at: now_ms,
             last_action: match requested {
+                Some(true) if paused => crate::estop::BLOCKED,
                 Some(true) => "allow_dispatch",
                 Some(false) => "skip_disabled",
                 None => "skip_unavailable",
             }
             .into(),
-            blocking_reason: if requested.is_some() {
+            blocking_reason: if paused {
+                BlockingReason::EstopActive
+            } else if requested.is_some() {
                 BlockingReason::None
             } else {
                 BlockingReason::BlockedMissingInput
@@ -88,6 +93,24 @@ impl SettingsHandle {
 mod tests {
     use super::*;
     use crate::storage::tests::TempDir;
+
+    #[test]
+    fn estop_defers_feature_dispatch_without_changing_settings() {
+        let dir = TempDir::new("estop-features");
+        let handle = SettingsHandle::new(ToggleStore::new(dir.path()));
+        handle.apply_patch(&TogglePatch {
+            auto_dispatch_feature_requests: Some(true),
+            ..Default::default()
+        }, 100).unwrap();
+        crate::estop::engage(dir.path(), None, chrono::Utc::now()).unwrap();
+        let (state, err) = handle.evaluate_dispatch(101);
+        assert_eq!(err, None);
+        assert_eq!(state.requested, Some(true));
+        assert!(!state.effective);
+        assert_eq!(state.blocking_reason, BlockingReason::EstopActive);
+        crate::estop::clear(dir.path()).unwrap();
+        assert!(handle.evaluate_dispatch(102).0.effective);
+    }
 
     #[test]
     fn write_reload_and_evaluate_across_handles() {

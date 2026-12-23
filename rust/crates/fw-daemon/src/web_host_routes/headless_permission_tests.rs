@@ -216,7 +216,10 @@ mod headless_permission_tests {
             .with_managed_policy_path(policy.clone())
             .with_prompt_threads(store.clone())
             .with_prompt_executor(exec.clone());
-        let ad_hoc = crate::ad_hoc::AdHocStore::new(root.join("ad-hoc"));
+        // ESTOP fails closed on a missing state directory; production passes the existing daemon dir.
+        let ad_hoc_dir = root.join("ad-hoc");
+        std::fs::create_dir(&ad_hoc_dir).unwrap();
+        let ad_hoc = crate::ad_hoc::AdHocStore::new(ad_hoc_dir);
         let (status, providers) = cloud_snapshot_for_test()().unwrap();
         let snap = Snapshot { status: &status, providers: &providers };
         for provider in PROVIDERS {

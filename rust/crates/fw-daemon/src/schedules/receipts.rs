@@ -7,9 +7,7 @@ impl ScheduleStore {
         run: &DueScheduleRun,
     ) -> Result<Option<Ticket>, ScheduleError> {
         let dir = self
-            .path
-            .as_deref()
-            .and_then(std::path::Path::parent)
+            .state_dir()
             .ok_or_else(|| ScheduleError::Io("missing schedule directory".into()))?;
         let builtin = run.schedule_id.starts_with(BUILTIN_LOOP_SCHEDULE_PREFIX);
         let root = schedule_root(&run.occurrence_id);

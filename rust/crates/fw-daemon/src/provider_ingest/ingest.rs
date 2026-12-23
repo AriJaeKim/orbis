@@ -173,6 +173,9 @@ pub fn ingest_provider_models(
     now: DateTime<Utc>,
 ) -> Result<ProviderIngestReport, ProviderIngestError> {
     validate_custom_provider_id(&req.provider_id)?;
+    if crate::estop::active(store.state_dir()) {
+        return Err(ProviderIngestError::EstopActive);
+    }
 
     let (cap, provided_models) = match (req.sample_models, req.model_ids) {
         (Some(SampleModelsSpec::Models(_)), Some(_)) => {

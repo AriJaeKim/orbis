@@ -209,6 +209,8 @@ impl Drop for Daemon {
 
 fn spawn_daemon(config: HarnessConfig, token: Option<&str>, attach: bool) -> Daemon {
     let server = LoopbackServer::bind(0, token.map(|t| BearerToken::new(t).unwrap())).unwrap();
+    let dir = crate::storage::tests::TempDir::new("harness-server");
+    let server = server.with_toggle_store(crate::toggles::ToggleStore::new(dir.path()));
     let bus = server.event_bus().clone();
     let events = Mutex::new(bus.subscribe(None).unwrap());
     let service = Arc::new(HarnessService::from_config(config).with_events(bus));
@@ -221,6 +223,7 @@ fn spawn_daemon(config: HarnessConfig, token: Option<&str>, attach: bool) -> Dae
     let stop = Arc::new(AtomicBool::new(false));
     let halt = Arc::clone(&stop);
     let handle = thread::spawn(move || {
+        let _dir = dir;
         let (status, providers) = (json!({}), json!({}));
         while !halt.load(Ordering::Acquire) {
             let snap = Snapshot {

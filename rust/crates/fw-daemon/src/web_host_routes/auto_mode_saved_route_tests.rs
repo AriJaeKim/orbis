@@ -265,7 +265,7 @@ fn auto_prompt_saved_route_respects_holds_corrupt_toggles_and_quota_caps() {
     let mut corrupt_cfg = WebHostConfig::new()
         .with_prompt_threads(store.clone())
         .with_prompt_executor(exec.clone());
-    corrupt_cfg.task_routing_toggles = Some(ToggleStore::new(toggle_path));
+    corrupt_cfg.task_routing_toggles = Some(ToggleStore::new(&root));
     let resp = route_with_web_host(
         &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
         &Snapshot {

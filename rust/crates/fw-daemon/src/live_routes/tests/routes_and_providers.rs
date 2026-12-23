@@ -130,7 +130,8 @@ fn providers_test_enforces_allowlist_and_body_bounds() {
         providers: &providers,
     };
     let token = BearerToken::new(TOKEN).unwrap();
-    let services = LiveServices::new().with_provider_tester(Arc::new(StubTester));
+    let dir = crate::storage::tests::TempDir::new("test-provider");
+    let services = LiveServices::new().with_provider_tester(Arc::new(StubTester)).with_daemon_dir(dir.path());
 
     // Allowed provider on the test route
     {
@@ -348,7 +349,9 @@ fn provider_script_route_returns_steps_and_validates_provider() {
         status: &status,
         providers: &providers,
     };
+    let dir = crate::storage::tests::TempDir::new("script-provider");
     let live = LiveServices {
+        daemon_dir: Some(dir.path().to_owned()),
         provider_tester: Some(Arc::new(StubTester)),
         ..LiveServices::default()
     };
