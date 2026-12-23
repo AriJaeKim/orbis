@@ -82,8 +82,9 @@ fn durable_turn_dependency_migration_v3_to_v4_is_additive() {
     let db = Connection::open(&path).unwrap();
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
     assert_eq!(version, 4);
-    // v3 columns retain their positions. Old inserts omit the nullable receipt.
+    // v3 columns retain their positions. Old inserts omit the nullable additions.
     let mut before = before;
+    before[0].push(("tool_calls".into(), "TEXT".into()));
     before[1].push(("halt_note_appended_at".into(), "TEXT".into()));
     assert_eq!(["turns", "continuation_runs", "turn_events"].map(|t| columns(&db, t)), before);
     assert!(!columns(&db, "turn_dependencies").is_empty());
@@ -309,6 +310,7 @@ fn settlement_cancelled_turn_closes_dependencies_with_its_status() {
         owner,
         finished: false,
         reply_id: None,
+        tool_calls: None,
     };
     run.update("cancelled", Some("prompt_cancelled"));
     assert!(run.finished);
@@ -601,4 +603,19 @@ fn dependency_handover_survives_a_restart_before_delivery() {
     let (svc, _stub) = delegate_service(&root, Some(&journal));
     assert_eq!(status_of(&journal, PROMPT, Kind::ChildDelegate, "d-a").as_deref(), Some("delivered"));
     consume_chain(&journal, &svc);
+}
+
+#[test]
+fn an_open_turn_with_an_unreadable_owner_makes_the_count_unknown() {
+    let (_root, journal) = journal("open-count-owner");
+    assert_eq!(journal.open_count(), Some(0));
+    let db = journal.0.lock().unwrap();
+    db.execute(
+        "INSERT INTO turns(prompt_id,thread_id,status,started_at,updated_at,owner)
+         VALUES('p','t','running','s','s','not json')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(journal.open_count(), None);
 }

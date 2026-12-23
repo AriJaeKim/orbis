@@ -9,9 +9,23 @@ const SCOPE: &str = "t3-thread-send";
 pub(crate) fn pending_mailbox_keys(
     dir: &Path,
 ) -> std::io::Result<std::collections::HashSet<String>> {
-    crate::wake_inbox::WakeInbox::queued_t3_ids(dir)?
-        .into_iter()
-        .map(|id| digest(&(SCOPE, format!("mbx:{id}"))))
+    let queued: std::collections::HashSet<_> =
+        crate::wake_inbox::WakeInbox::queued_t3_ids(dir)?.into_iter().collect();
+    // Operator replays use their own keys. An unreadable ledger fails the whole
+    // read, so the caller keeps every receipt.
+    let replayed = match crate::delivery_ledger::Ledger::open_existing(dir) {
+        Ok(Some(ledger)) => ledger.replayed().map_err(std::io::Error::other)?,
+        Ok(None) => Vec::new(),
+        Err(err) => return Err(std::io::Error::other(err)),
+    };
+    let replayed = replayed.into_iter().filter(|(id, _)| queued.contains(id));
+    queued
+        .iter()
+        .map(|id| (id.clone(), 0))
+        .chain(replayed)
+        .map(|(id, generation)| {
+            digest(&(SCOPE, crate::delivery_ledger::request_key(&id, generation)))
+        })
         .collect()
 }
 
@@ -159,6 +173,7 @@ mod tests {
                         subject: "update".into(),
                         body: "ready".into(),
                         ml_tainted: false,
+                        operator_originated: false,
                         refs: vec![],
                         dedupe_key: None,
                         reply_to: None,

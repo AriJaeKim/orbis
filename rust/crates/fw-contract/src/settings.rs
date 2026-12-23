@@ -38,6 +38,8 @@ pub struct EngineSettings {
     pub parallel_streams: Option<NonZeroU32>,
     pub slot_refill: SlotRefillSettings,
     pub limits: EngineLimits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_stagger_ms: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

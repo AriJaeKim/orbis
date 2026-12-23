@@ -1,6 +1,7 @@
 //! Scheduler, backlog and delegation wire types. Store validation stays in the daemon.
 use crate::delegation_contract::{CapabilityGrant, ExecutionRole, ResultReceipt, TaskPacket};
 use crate::dispatch::{AuthorProvider, DispatchTaskKind, RiskLevel, ScopeSize};
+use crate::schedule_state::ScheduleMonitor;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -158,6 +159,8 @@ pub struct CreateScheduleRequest {
     pub actions_mode: Option<ActionsMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compute: Option<BTreeMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<ScheduleMonitor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backlog_repo: Option<String>,
     #[serde(
@@ -486,6 +489,9 @@ pub struct DelegateRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Text targets accept bounded prompts only. No worktree, edit grant, tools or MCP.
     pub text_only: Option<bool>,
+    /// JSON Schema for the final reply. One read-only repair attempt when it does not match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub risk_level: Option<RiskLevel>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -124,12 +124,16 @@ pub const V1_PROMPT_PATH: &str = "/v1/prompt";
 pub const API_HOOKS_CONFIG_PATH: &str = "/v1/hooks/config";
 /// Persistent, user-defined hook declarations.
 pub const API_HOOKS_CUSTOM_PATH: &str = "/v1/hooks/custom";
+/// Accepted findings for the write security scan hook.
+pub const API_HOOKS_WRITE_SCAN_PATH: &str = "/v1/hooks/write-scan";
 /// Per-client hook health from the shared doctor.
 pub const API_HOOKS_HEALTH_PATH: &str = "/v1/hooks/health";
 /// Local-session dry-run or apply of the shared hook repair.
 pub const API_HOOKS_REPAIR_PATH: &str = "/v1/hooks/repair";
 /// Bound JSON edits, including the custom hook script field.
 pub(crate) const MAX_HOOKS_EDIT_BODY_BYTES: usize = 64 * 1024;
+/// A full waiver list replaces the stored one.
+pub(crate) const MAX_HOOKS_WRITE_SCAN_BODY_BYTES: usize = 256 * 1024;
 /// Canonical v1 route path for Safety tab hook module toggles.
 pub const V1_HOOK_MODULES_TOGGLE_PATH: &str = "/v1/hook-modules/toggle";
 /// File name inside `<daemon_dir>` where Safety tab hook toggles are persisted.
@@ -446,6 +450,7 @@ pub struct WebHostConfig {
     pub(crate) schedule_pinned_quota_fallback: bool,
     pub(crate) scheduled_compute: Option<Arc<crate::http::schedule_dispatch::ScheduledConsole>>,
     held_prompts: Option<Arc<Mutex<BTreeMap<String, HeldPrompt>>>>,
+    pub(crate) outages: Option<Arc<crate::provider_outage::ProviderOutages>>,
     prompt_threads: Option<Arc<Mutex<ThreadStore>>>,
     prompt_wake_inbox: Arc<WakeInbox>,
     pub dynamic_rag: Option<Arc<DynamicRagStage>>,
@@ -455,8 +460,7 @@ pub struct WebHostConfig {
     pub(crate) cache_monitor: Arc<crate::cache_advice::Monitor>,
     pub(crate) local_llm: Arc<crate::local_llm::LocalLlm>,
     index_cache: Arc<Mutex<WebUiIndexCacheState>>,
-    /// Managed policy file read for the `limits.max_runtime_mode` ceiling on Claude permission
-    /// modes; injectable for tests.
+    /// Managed policy file with the `limits.max_runtime_mode` ceiling. Tests inject their own.
     pub(crate) managed_policy_path: PathBuf,
 }
 
@@ -580,6 +584,8 @@ mod hooks_config;
 mod hooks_custom;
 mod hooks_health;
 pub(crate) use hooks_health::{HookHosts, respond_hooks_health};
+mod hooks_write_scan;
+pub(crate) use hooks_write_scan::respond_hooks_write_scan;
 mod hooks_toggle;
 pub use hooks_toggle::*;
 
@@ -3686,7 +3692,7 @@ pub(crate) mod tests {
             assert_eq!(report.selected_count, Some(2));
             assert_eq!(report.total_count, ALLOWED_HOOK_NAMES.len());
             assert!(report.modules.iter().all(|m| is_valid_hook_name(&m.key)));
-            for key in ["prompt_cache_guard", "surgical_read_guard"] {
+            for key in ["prompt_cache_guard", "surgical_read_guard", "write_security_scan"] {
                 assert!(report.modules.iter().any(|m| m.key == key && !m.enabled));
             }
             assert_eq!(report.active_count, None);
@@ -5847,7 +5853,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         ] {
             let input = format!("{noise}{frame}");
             assert!(input.len() > limit);
-            let (out, _) = read_and_stream_stdout(
+            let (out, ..) = read_and_stream_stdout(
                 input.as_bytes(),
                 limit,
                 true,
@@ -5855,7 +5861,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
                 || panic!("non-response frames must not trigger repetition"),
                 Instant::now(),
                 &activity,
-            );
+            ).unwrap();
             assert!(out.len() <= limit);
             assert_eq!(
                 extract_cli_stream_reply(std::str::from_utf8(&out).unwrap()).unwrap(),
@@ -5864,7 +5870,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         }
         let failed = format!(r#"{noise}{{"type":"result","result":"stale"}}
 {{"type":"turn.failed","error":{{"message":"failed"}}}}"#);
-        let (out, _) = read_and_stream_stdout(
+        let (out, ..) = read_and_stream_stdout(
             failed.as_bytes(),
             limit,
             true,
@@ -5872,14 +5878,14 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             || panic!("non-response frames must not trigger repetition"),
             Instant::now(),
             &activity,
-        );
+        ).unwrap();
         let err = extract_cli_stream_reply(std::str::from_utf8(&out).unwrap()).unwrap_err();
         assert!(err.to_string().contains("failed"));
 
         let huge = "x".repeat(limit + 1);
         let input = format!("{huge}\n{event}");
         let mut traced = Vec::new();
-        let (out, _) = read_and_stream_stdout(
+        let (out, _, cut) = read_and_stream_stdout(
             input.as_bytes(),
             limit,
             true,
@@ -5887,14 +5893,14 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             || panic!("non-response frames must not trigger repetition"),
             Instant::now(),
             &activity,
-        );
-        assert_eq!(out.len(), limit + 1);
+        ).unwrap();
+        assert_eq!((out.len(), cut), (limit + 1, true));
         assert_eq!(traced, event.trim().as_bytes());
 
         let mut plain = noise.as_bytes();
-        let (out, _) = read_and_stream_stdout(
+        let (out, ..) = read_and_stream_stdout(
             &mut plain, limit, false, None, || {}, Instant::now(), &activity,
-        );
+        ).unwrap();
         assert_eq!(out.len(), limit + 1);
         assert!(plain.is_empty());
     }

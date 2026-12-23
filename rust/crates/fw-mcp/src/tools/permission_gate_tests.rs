@@ -11,13 +11,13 @@ const LIMITED: [&str; 7] =
     ["read_only", "supervised", "auto_accept_edits", "auto", "unknown", "", "  "];
 
 /// Tools that change state. The list is explicit so a wrong `readOnlyHint` fails here too.
-const MUTATING: [&str; 34] = [
+const MUTATING: [&str; 35] = [
     "ci_rerun", "collab_post", "create_threads", "delegate_task", "device_action",
     "device_screenshot", "dispatch_t3", "environment_link", "html_render", "lesson_propose",
     "lesson_verify", "link_pull_request", "mcp_server_update", "message_send", "pr_unwatch",
     "pr_watch", "preview_open", "preview_screenshot", "project_memory_delete",
-    "project_memory_upsert", "request_secret", "schedule_delete", "schedule_task", "task_cancel",
-    "theme_set", "thread_interrupt", "thread_launch", "thread_organize", "thread_send",
+    "project_memory_upsert", "request_secret", "schedule_delete", "schedule_notepad",
+    "schedule_task", "task_cancel", "theme_set", "thread_interrupt", "thread_launch", "thread_organize", "thread_send",
     "unlink_pull_request", "unwatch_pull_request", "watch_pull_request", "worktree_create",
     "worktree_remove",
 ];
@@ -114,6 +114,27 @@ fn every_tool_without_a_read_only_hint_is_refused_to_limited_callers() {
     }
     refused.sort();
     assert_eq!(refused, MUTATING);
+}
+
+#[test]
+fn every_notepad_action_is_refused_to_limited_callers() {
+    let fixture = FullCatalog::new();
+    let actions = [
+        json!({"id": "sch-1", "action": "get"}),
+        json!({"id": "sch-1", "action": "set", "key": "k", "value": "v"}),
+        json!({"id": "sch-1", "action": "delete", "key": "k"}),
+    ];
+    for mode in LIMITED {
+        for args in &actions {
+            let out = call_tool_with_context(
+                "schedule_notepad", args.as_object().unwrap(), &fixture.0, None,
+                Some(&fixture.collab()), Some("N"), 0.0, Some(mode),
+            )
+            .unwrap_or_else(|_| panic!("{args} {mode:?}"));
+            assert!(out.is_error, "{args} {mode:?}");
+            assert_eq!(out.payload["reason"], "tool_requires_full_access", "{args} {mode:?}");
+        }
+    }
 }
 
 #[test]

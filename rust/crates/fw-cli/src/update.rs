@@ -337,7 +337,7 @@ fn verify_manifest(opts: &VerifyOptions) -> Result<Value, Refusal> {
         if let Some(extra) = doc.keys().find(|k| !NATIVE_FIELDS.contains(&k.as_str())) {
             return refuse("manifest_invalid", format!("native manifest has unknown field {extra:?}"));
         }
-        let target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+        let target = format!("{}-{}", fw_core::windows_host::process_arch().target_name(), std::env::consts::OS);
         if str_field(&doc, "target") != Some(target.as_str()) {
             return refuse("manifest_invalid", "update target platform mismatch");
         }

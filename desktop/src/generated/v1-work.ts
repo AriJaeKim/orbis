@@ -94,32 +94,6 @@ export type CloseBacklogRequest = {
   status: CloseStatus;
 };
 export type CloseStatus = "done" | "dropped";
-export type CreateScheduleRequest = {
-  actions_mode?: ActionsMode;
-  auto_retire?: boolean;
-  backlog_repo?: string | null;
-  cadence: ScheduleCadence;
-  category?: ScheduleCategory | null;
-  client_request_id?: string;
-  compute?: Record<string, unknown> | null;
-  core_id?: string | null;
-  execution_mode?: ExecutionMode;
-  max_iterations?: number | null;
-  model?: string | null;
-  name: string;
-  prompt: string;
-  provider?: string | null;
-  read_only?: boolean;
-  reasoning_effort?: string | null;
-  route?: RunRoute;
-  status?: InitialScheduleStatus | null;
-  target_node?: string | null;
-  target_thread_id?: string | null;
-  timezone?: string | null;
-  use_schedule_provider?: boolean;
-};
-export type ExecutionMode = "console" | "delegate" | "direct";
-export type InitialScheduleStatus = "active" | "paused";
 export type OverridePatch = {
   auto_bookmark_enabled?: boolean | null;
   auto_clear_enabled?: boolean | null;
@@ -247,65 +221,6 @@ export type RagEngineUpdated = {
   updated_at_ms: number;
 };
 export type ReceiptKind = "merged_pr" | "already_merged_history" | "dropped_by_owner" | "superseded_by";
-export type RunRoute = "thread" | "work_thread" | "backlog";
-export type RunScheduleRequest = Record<string, never>;
-export type Schedule = {
-  cadence: ScheduleCadence;
-  category: ScheduleCategory;
-  created_at_ms: number;
-  execution_mode: ExecutionMode;
-  id: string;
-  model?: string | null;
-  name: string;
-  next_run_at_ms?: number | null;
-  prompt?: string | null;
-  prompt_len?: number | null;
-  prompt_preview?: string | null;
-  provider?: string | null;
-  run_count: number;
-  status: ScheduleStatus;
-  [key: string]: unknown;
-};
-export type ScheduleCadence = {
-  interval_secs: number;
-  kind: "interval";
-} | {
-  expression: string;
-  kind: "cron";
-};
-export type ScheduleCategory = "autopilot" | "custom_loop_improvement" | "custom_loop_autopilot" | "model_calibration" | "custom";
-export type ScheduleCounts = {
-  active: number;
-  completed: number;
-  paused: number;
-  total: number;
-};
-export type ScheduleQueued = {
-  occurrence_id?: string | null;
-  queued: boolean;
-  run_status: string;
-  schedule: Schedule;
-  schema_version: number;
-};
-export type ScheduleResponse = {
-  schedule: Schedule;
-  schema_version: number;
-};
-export type ScheduleStatus = "active" | "paused" | "completed";
-export type Scheduler = {
-  degraded: boolean;
-  executes: boolean;
-  last_tick?: unknown;
-  mode: string;
-  reason?: string | null;
-};
-export type SchedulesResponse = {
-  compact?: boolean | null;
-  counts: ScheduleCounts;
-  scheduler: Scheduler;
-  schedules: Array<Schedule>;
-  schema_version: number;
-};
 export type TerminalReceipt = {
   at: string;
   kind: ReceiptKind;

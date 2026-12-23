@@ -4,7 +4,8 @@
 
 use fw_contract::{
     AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
-    hook_health::*, mailbox::*, operations::*, pairing::*, payload::*, project_memory::*, settings::*, turn_events::*, turn_settlement::*,
+    delivery::*, hook_health::*, mailbox::*, operations::*, pairing::*, payload::*, project_memory::*,
+    schedule_state::{self, ScheduleNotepadResponse, SetScheduleNote}, settings::*, turn_events::*, turn_settlement::*,
     token_efficiency::*, work::*,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
@@ -78,6 +79,13 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         ("POST", "/v1/schedules/{id}/run") => write(
             content::<RunScheduleRequest>(schemas),
             content::<ScheduleQueued>(schemas),
+        ),
+        ("GET" | "DELETE", schedule_state::NOTEPAD) => {
+            read(content::<ScheduleNotepadResponse>(schemas))
+        }
+        ("PUT", schedule_state::NOTEPAD) => write(
+            content::<SetScheduleNote>(schemas),
+            content::<ScheduleNotepadResponse>(schemas),
         ),
         ("GET", "/v1/projects/{project_id}/memory") => read(content::<ProjectMemoryList>(schemas)),
         ("POST", "/v1/projects/{project_id}/memory") => write(
@@ -180,6 +188,25 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
             content::<AckMessageRequest>(schemas),
             content::<AckMessageResponse>(schemas),
         ),
+        ("GET", DELIVERIES) => read(content::<DeliveriesResponse>(schemas)),
+        ("POST", DELIVERY_REPLAY) => write(
+            content::<DeliveryReplayRequest>(schemas),
+            content::<DeliveryActionResponse>(schemas),
+        ),
+        ("POST", DELIVERY_DISCARD) => write(
+            content::<DeliveryDiscardRequest>(schemas),
+            content::<DeliveryActionResponse>(schemas),
+        ),
+        ("GET", DEAD_TARGETS) => read(content::<DeadTargetsResponse>(schemas)),
+        ("POST", DEAD_TARGETS_CLEAR) => write(
+            content::<DeadTargetsClearRequest>(schemas),
+            content::<DeadTargetsClearResponse>(schemas),
+        ),
+        ("GET", LOOP_GUARD) => read(content::<LoopGuardResponse>(schemas)),
+        ("PUT", LOOP_GUARD) => write(
+            content::<LoopGuardSettings>(schemas),
+            content::<LoopGuardResponse>(schemas),
+        ),
         _ => (None, None),
     }
 }
@@ -226,6 +253,7 @@ fn main() {
                 | "/v1/threads/{id}"
                 | "/v1/backlog/{id}/close"
                 | "/v1/schedules/{id}/run"
+                | schedule_state::NOTEPAD
         ) {
             // Web hosts also accept session cookies, with Origin checks on mutations.
             vec![
@@ -318,17 +346,24 @@ fn main() {
                     ).into(),
                 );
             }
+            ("DELETE", schedule_state::NOTEPAD) => {
+                operation.insert(
+                    "description",
+                    "Supply exactly one of key or all=true. A delete without either is refused.".into(),
+                );
+            }
             _ => {}
         }
         if let Some(request) = request {
-            let required = !matches!(route.path, "/v1/estop" | "/v1/schedules/{id}/run" | "/v1/hooks/repair" | MESSAGE_ACK);
+            let required = !matches!(route.path, "/v1/estop" | "/v1/schedules/{id}/run" | "/v1/hooks/repair"
+                | MESSAGE_ACK | DELIVERY_REPLAY | DELIVERY_DISCARD | DEAD_TARGETS_CLEAR);
             operation.insert(
                 "requestBody",
                 json!({"required": required, "content": request}),
             );
         }
         let mut parameters = Vec::new();
-        for name in ["project_id", "id"] {
+        for name in ["project_id", "id", "run"] {
             if route.path.contains(&format!("{{{name}}}")) {
                 parameters.push(object([
                     ("name", name.into()),
@@ -344,8 +379,10 @@ fn main() {
                 "schema": {"type": "string"}
             }));
         }
-        if route.method == "GET" {
+        let removes_note = route.method == "DELETE" && route.path == schedule_state::NOTEPAD;
+        if route.method == "GET" || removes_note {
             let query: &[(&str, &str)] = match route.path {
+                schedule_state::NOTEPAD if removes_note => &[("key", "string"), ("all", "boolean")],
                 EVENT_STREAM => &[("since", "string")],
                 ROUTE_MEDIA_LOCAL => &[("path", "string")],
                 "/v1/projects/{project_id}/memory" => &[("q", "string"), ("limit", "integer")],
@@ -359,6 +396,12 @@ fn main() {
                     ("since", "integer"),
                     ("limit", "integer"),
                     ("include_refused", "boolean"),
+                ],
+                DELIVERIES => &[
+                    ("state", "string"),
+                    ("target", "string"),
+                    ("limit", "integer"),
+                    ("before", "integer"),
                 ],
                 TURN_SETTLEMENT => &[("thread_id", "string"), ("prompt_id", "string")],
                 "/v1/threads/{id}" => &[

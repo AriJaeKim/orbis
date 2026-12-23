@@ -114,13 +114,12 @@
     ]), ...(known ? [note(known[1])] : []));
   }
 
-  async function showDetail(pre, fn) {
+  async function showDetail(pre, fn, heading) {
     try {
       const data = await fn();
-      if (data !== undefined) { pre.hidden = false; pre.textContent = JSON.stringify(data, null, 2); }
+      if (data !== undefined) { pre.hidden = false; pre.textContent = [heading?.(data), JSON.stringify(data, null, 2)].filter(Boolean).join("\n\n"); }
     } catch (err) {
-      pre.hidden = false;
-      pre.textContent = formatErr(err);
+      pre.hidden = false; pre.textContent = formatErr(err);
     }
   }
 
@@ -167,7 +166,9 @@
     }
     // 2. Wake Router & Inbox (/v1/wake/status, /v1/wake/inbox, /v1/wake/poll, /v1/wake/delivery)
     const wakeCard = makeCard("fwOpsWake", "Wake Router & Inbox", () => loadWake());
+    const deliveries = window.fwDeliveryPanel?.mount(wakeCard.card);
     async function loadWake() {
+      void deliveries?.load();
       const [statusRes, inboxRes] = await Promise.allSettled([
         request("/v1/wake/status"),
         request("/v1/wake/inbox")
@@ -189,6 +190,7 @@
           catch (err) { wakeCard.body.append(note(formatErr(err))); }
         })
       ])];
+      if (st && st.delivery_holds === null) rows.push(kv("Holds", UNKNOWN));
       for (const h of (st && Array.isArray(st.delivery_holds) ? st.delivery_holds : [])) {
         rows.push(el("div", { className: "list-row" }, [
           el("span", { className: "mono", textContent: "Hold: " + fmtText(h.target) + " (" + fmtText(h.reason) + ")" }),
@@ -269,8 +271,9 @@
         for (const d of list.slice(0, 12)) {
           const actions = [btn("Inspect", () => showDetail(delegateDetail, async () => {
             const res = await request("/v1/delegates/" + encodeURIComponent(d.id));
-            return res && res.delegate ? res.delegate : res;
-          }))];
+            const { delegate, structured_output, provider_outage } = res || {};
+            return delegate ? { ...delegate, structured_output, provider_outage } : res;
+          }, d => window.FwChatsDelegateRecovery?.outageText(d?.provider_outage)))];
           if (ACTIVE_STATES.has(String(d && d.state || "").toLowerCase()) && d.id) {
             actions.push(btn("Cancel", () => showDetail(delegateDetail, async () => {
               await request("/v1/delegates/" + encodeURIComponent(d.id) + "/cancel", { method: "POST", body: {} });

@@ -25,6 +25,21 @@
       "mount(\"modelDriftPanel\", async (content, run)",
       "/v1/models/drift"
     ],
+    "Restart Daemon": [
+      "restartPanel",
+      "mount(\"restartPanel\", async (content, run)",
+      "/v1/updater/restart-when-idle"
+    ],
+    "Prompt Budget": [
+      "promptBudgetPanel",
+      "mount(\"promptBudgetPanel\", async (content)",
+      "/v1/prompt/budget"
+    ],
+    "Automation Blueprints": [
+      "blueprintsPanel",
+      "mount(\"blueprintsPanel\", async (content, run)",
+      "/v1/schedules/blueprints"
+    ],
     "PR Watch & CI Logs": [
       "prWatchPanel",
       "mount(\"prWatchPanel\", async (content, run)",
@@ -34,6 +49,11 @@
       "xWatchPanel",
       "mount(\"xWatchPanel\", async (content, run)",
       "/v1/x-watch"
+    ],
+    "Write Scan Waivers": [
+      "writeScanPanel",
+      "mount(\"writeScanPanel\", async (content, run)",
+      "/v1/hooks/write-scan"
     ],
     "Turn Events": [
       "turnEventsPanel",

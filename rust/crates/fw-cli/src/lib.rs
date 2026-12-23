@@ -198,7 +198,7 @@ fn run_version(args: &[String]) -> CliOutput {
             "version": PKG_VERSION,
             "runtime": "rust",
             "os": std::env::consts::OS,
-            "arch": std::env::consts::ARCH,
+            "arch": std::env::consts::ARCH, "architecture": fw_core::windows_host::architecture(),
         });
         let text = json_strict::to_pretty_sorted_json(&payload).unwrap_or_default();
         ok_out(text)

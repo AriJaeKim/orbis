@@ -131,10 +131,11 @@ impl ScheduleStore {
             record.last_run_at_ms = Some(now_ms);
             if record
                 .max_iterations
-                .is_some_and(|max| record.run_count >= max)
+                .is_some_and(|max| record.counted_runs() >= max)
             {
                 record.status = ScheduleStatus::Completed;
                 record.next_run_at_ms = None;
+                record.retry = None;
             }
             let occurrence_id = occurrence_id_for(&record.id, record.run_count, now_ms);
             record.run_history.push(ScheduleRunRecord {
@@ -145,6 +146,8 @@ impl ScheduleStore {
                 finished_at_ms: None,
                 status: OccurrenceStatus::Pending,
                 summary: None,
+                manual: true,
+                tool_calls_attempted: None,
             });
             let run = DueScheduleRun {
                 core_id: record.core_id.clone(),
@@ -312,8 +315,12 @@ impl ScheduleStore {
                     entry.status = OccurrenceStatus::Failed;
                     entry.finished_at_ms = Some(now_ms.max(entry.fired_at_ms));
                     entry.summary = Some(reason.into());
-                    if entry.run_number == record.run_count {
-                        record.last_outcome = entry.summary.clone();
+                    let is_manual = entry.manual;
+                    let run_number = entry.run_number;
+                    let summary = entry.summary.clone();
+                    record.drop_retry_after(is_manual, run_number);
+                    if run_number == record.run_count {
+                        record.last_outcome = summary;
                     }
                     failed += 1;
                 }
@@ -355,7 +362,10 @@ impl ScheduleStore {
                 entry.status = OccurrenceStatus::Failed;
                 entry.finished_at_ms = Some(now_ms);
                 entry.summary = Some(reason.clone());
-                if record.run_count == entry.run_number {
+                let is_manual = entry.manual;
+                let run_number = entry.run_number;
+                record.drop_retry_after(is_manual, run_number);
+                if record.run_count == run_number {
                     record.last_outcome = Some(reason);
                 }
                 return Ok((true, None));
@@ -420,6 +430,13 @@ impl ScheduleStore {
             run.summary = summary;
             let run = run.clone();
             stall::terminal(record, run.run_number, run.status, run.summary.as_deref().unwrap_or_default());
+            retry_ladder::terminal(record, retry_ladder::Finished {
+                run_number: run.run_number,
+                status: run.status,
+                finished_at_ms: outcome.finished_at_ms,
+                tool_calls_attempted: None,
+                no_change: false,
+            });
             Ok((
                 true,
                 OccurrenceOutcomeDisposition::Recorded { run },
@@ -511,6 +528,8 @@ impl ScheduleStore {
                     record.execution_role(),
                 ) {
                     record.next_run_at_ms = Some(recovery_ms);
+                    // The booked rung no longer names the next fire.
+                    record.retry = None;
                     changed = true;
                     continue;
                 }
@@ -522,7 +541,7 @@ impl ScheduleStore {
                     .any(|entry| entry.run_number == next_run_count);
                 let (next_status, next_run_at_ms) = if record
                     .max_iterations
-                    .is_some_and(|max| next_run_count >= max)
+                    .is_some_and(|max| next_run_count.saturating_sub(record.free_runs) >= max)
                 {
                     (ScheduleStatus::Completed, None)
                 } else {
@@ -531,6 +550,7 @@ impl ScheduleStore {
                         Err(err) => {
                             record.status = ScheduleStatus::Paused;
                             record.next_run_at_ms = None;
+                            record.retry = None;
                             record.last_outcome = Some(format_error_outcome(&err));
                             changed = true;
                             continue;
@@ -575,6 +595,8 @@ impl ScheduleStore {
                     finished_at_ms: None,
                     status: OccurrenceStatus::Pending,
                     summary: None,
+                    manual: false,
+                    tool_calls_attempted: None,
                 });
                 changed = true;
                 due.push(DueScheduleRun {

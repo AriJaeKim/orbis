@@ -922,7 +922,7 @@ fn parse_object_exchange_bounded(
         return Err(DaemonClientError::new(DaemonErrorCode::ResponseTooLarge));
     }
     match code {
-        HTTP_OK | HTTP_CREATED => {}
+        HTTP_OK | HTTP_CREATED | 202 => {}
         HTTP_UNAUTHORIZED => return Err(DaemonClientError::new(DaemonErrorCode::Unauthorized)),
         _ => return Err(DaemonClientError::from_http_error(code, body)),
     }

@@ -13,6 +13,8 @@ pub struct PromptTraceEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rag_engine: Option<String>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub(super) execution: Option<Value>,
@@ -27,6 +29,27 @@ pub struct PromptTraceEvent {
 }
 
 impl PromptTraceEvent {
+    /// Identify the tool call an event belongs to. `source` is the provider's own
+    /// block, whose plain `id` names the call unless a result points at one.
+    pub(super) fn with_tool(mut self, source: &Map<String, Value>, name: Option<&str>) -> Self {
+        self.tool_call_id = ["tool_call_id", "tool_use_id", "call_id", "id"]
+            .iter()
+            .find_map(|key| source.get(*key)?.as_str().filter(|id| !id.is_empty()))
+            .map(str::to_owned);
+        self.tool_name = name.map(str::to_owned);
+        self
+    }
+
+    /// As [`Self::with_tool`]. AGY can omit ids, so its step index stands in for one.
+    pub(super) fn with_agy_tool(self, step: &Map<String, Value>, name: Option<&str>) -> Self {
+        let mut event = self.with_tool(step, name);
+        event.tool_call_id = event.tool_call_id.or_else(|| {
+            let index = step.get("step_index")?.as_u64()?;
+            Some(format!("agy-step-{index}"))
+        });
+        event
+    }
+
     pub(super) fn with_execution(mut self, data: Value) -> Self {
         let mut fields = Map::new();
         for key in ["provider", "model", "effort"] {
@@ -66,6 +89,7 @@ impl PromptTraceEvent {
             status: norm_status.to_owned(),
             elapsed_ms,
             tool_call_id: None,
+            tool_name: None,
             execution: None,
             rag_engine: None,
             rag_hits: None,
@@ -118,6 +142,7 @@ impl PromptTraceEvent {
             base = base.with_execution(fields);
         }
         base.tool_call_id = self.tool_call_id.map(|id| bound_redacted_text(&id, MAX_TRACE_TITLE_CHARS));
+        base.tool_name = self.tool_name.map(|name| bound_redacted_text(&name, MAX_TRACE_TITLE_CHARS));
         base.rag_engine = self
             .rag_engine
             .map(|v| bound_redacted_text(&v, MAX_TRACE_TITLE_CHARS));

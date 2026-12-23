@@ -24,7 +24,8 @@ LICENSE_PUBKEY_FILE = os.path.join(PKG, 'rust', 'assets', 'license_key.pub')
 LIVE_LANE_PUBKEY_FILE = os.path.join(PKG, 'rust', 'assets', 'live_lane_key.pub')  # trusted when present
 DEFAULT_OUT = os.path.join(PKG, 'releases')
 RELEASE_DOCS = ('LICENSE', 'NOTICE', 'README.md', 'AGENTS.md', 'CONTRIBUTING.md',
-                'CODE_OF_CONDUCT.md', 'SECURITY.md', 'CHANGELOG.md')
+                'CODE_OF_CONDUCT.md', 'SECURITY.md', 'CHANGELOG.md',
+                'docs/licenses/Apache-2.0-security-guidance.txt')
 
 # Load the guard by filename so it cannot come from another checkout.
 _sibling_imports = _run_path(str(Path(__file__).resolve().parent / "checkout_imports.py"))["sibling_imports"]

@@ -58,6 +58,7 @@ fn concurrent_first_open_and_terminal_updates() {
                         owner: owner.clone(),
                         finished: false,
                         reply_id: None,
+                        tool_calls: None,
                     };
                     run.update("completed", None);
                     assert!(run.finished);
@@ -187,6 +188,7 @@ mod attempt_tests {
                 owner: run.owner.clone(),
                 finished: false,
                 reply_id: Some("late".into()),
+                tool_calls: None,
             };
             run.finish(&response, false);
             assert_eq!(status(&journal, id), (terminal.into(), code.map(str::to_owned)));
@@ -284,6 +286,7 @@ mod attempt_tests {
             owner: serde_json::to_string(&Owner::new().unwrap()).unwrap(),
             finished: false,
             reply_id: Some("stale".into()),
+            tool_calls: None,
         };
         let mut other = stale(&journal);
         assert_eq!(other.launch().unwrap_err().status, 409);
@@ -365,7 +368,8 @@ mod attempt_tests {
             assert_eq!(
                 columns,
                 ["prompt_id", "thread_id", "provider", "model", "status", "started_at",
-                 "updated_at", "error", "reply_id", "owner", "payload_sha256", "launched_at"]
+                 "updated_at", "error", "reply_id", "owner", "payload_sha256", "launched_at",
+                 "tool_calls"]
             );
             assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), TURNS_USER_VERSION);
         }

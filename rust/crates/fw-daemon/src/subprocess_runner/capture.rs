@@ -198,9 +198,10 @@ impl StreamCapture {
         }
     }
 
-    pub(super) fn wait_and_snapshot(&self, deadline: Instant, max_bytes: usize) -> (String, bool) {
+    /// Text, whether the byte cap cut it, and whether it is all that the process wrote.
+    pub(super) fn wait_and_snapshot(&self, deadline: Instant, max_bytes: usize) -> (String, bool, bool) {
         let Ok(mut state) = self.buf.lock() else {
-            return (String::new(), false);
+            return (String::new(), false, false);
         };
         while !state.eof {
             let now = Instant::now();
@@ -210,7 +211,7 @@ impl StreamCapture {
             let remaining = deadline.saturating_duration_since(now);
             match self.cvar.wait_timeout(state, remaining) {
                 Ok((guard, _)) => state = guard,
-                Err(_) => return (String::new(), false),
+                Err(_) => return (String::new(), false, false),
             }
         }
         let (decoded, mut truncated) =
@@ -218,19 +219,20 @@ impl StreamCapture {
         // Drop any incomplete trailing line when capture aborted, was truncated or the
         // drain deadline expired before EOF so a cut-off token prefix is never
         // flushed unredacted.
-        let flush_partial_tail = state.eof && !state.aborted && !truncated;
+        let complete = state.eof && !state.aborted && !truncated;
         let sanitized = sanitize_stream_text_with_eof_and_secrets(
             &decoded,
-            flush_partial_tail,
+            complete,
             &self.exact_secrets,
         );
         if sanitized.len() <= max_bytes {
-            (sanitized, truncated)
+            (sanitized, truncated, complete)
         } else {
             truncated = true;
             (
                 truncate_utf8_str(&sanitized, max_bytes).to_owned(),
                 truncated,
+                false,
             )
         }
     }

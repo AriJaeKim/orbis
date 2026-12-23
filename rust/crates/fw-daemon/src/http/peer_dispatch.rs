@@ -191,7 +191,7 @@ mod tests {
 
     #[test]
     fn spillover_only_before_execution_and_reconcile_on_original_peer() {
-        for scenario in ["refused", "saturated", "ambiguous", "proxy_503", "unlisted_503", "local"] {
+        for scenario in ["refused", "saturated", "draining", "ambiguous", "proxy_503", "unlisted_503", "local"] {
             let root = crate::storage::tests::temp_root(scenario);
             let balancer = WorkloadBalancer::new(root.clone());
             let reserve = || {
@@ -245,6 +245,8 @@ mod tests {
                         (503, json!({"error":{"code":"service_unavailable"}}))
                     } else if scenario == "saturated" {
                         (503, json!({"error":{"code":"delegation_saturated"}}))
+                    } else if scenario == "draining" {
+                        (503, json!({"error":{"code":"daemon_draining"},"drain_remaining_ms":60_000}))
                     } else {
                         (if scenario == "ambiguous" { 502 } else { 503 }, json!({}))
                     };
@@ -263,7 +265,7 @@ mod tests {
                 panic!()
             };
             match scenario {
-                "refused" | "saturated" => {
+                "refused" | "saturated" | "draining" => {
                     assert_eq!(response.status, 201);
                     assert_eq!(attempts, ["a.tailnet.example", "b.tailnet.example"]);
                     assert_eq!(row.peer.unwrap().0, "b.tailnet.example");

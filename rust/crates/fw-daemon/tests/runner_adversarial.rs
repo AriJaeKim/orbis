@@ -57,6 +57,7 @@ fn request() -> StartDelegateRequest {
         worktree: None,
         permission_mode: None,
         parent_permission_ceiling: None,
+        output_schema: None,
     }
 }
 

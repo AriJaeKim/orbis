@@ -140,7 +140,8 @@ fn recorded_intent_blocks_a_later_launch() {
     }, Utc::now()).unwrap();
     // Written by another daemon: this service holds no in-memory cancel state.
     store.request_delegate_cancel(&req.run_id, "peer stop", Utc::now()).unwrap();
-    assert!(svc.coordinated_sink().launch_guard(&req).is_err());
+    let sink = svc.coordinated_sink();
+    assert!(sink.launch_guard(&req).is_err() && sink.relaunch_guard(&req.run_id, &req).is_err());
     assert_eq!(svc.honor_cancel_intents(Utc::now()), 1);
     assert_eq!(svc.get_delegate(&req.run_id).unwrap().state, DelegateState::Cancelled);
 }

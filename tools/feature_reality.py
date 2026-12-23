@@ -87,8 +87,8 @@ def web_requests(script):
             if key in routes:
                 paths.add(routes[key])
         # Substituting an encoded ID proves use of the item prefix, not a static route.
-        items = dict(re.findall(r'^  (\w+): "(' + ROUTE + r')\{id\}/[a-z0-9_-]+",$', exports, re.M))
-        replace_id = r'V1_ROUTES\.(\w+)\.replace\("\{id\}",\s*encodeURIComponent\(\w+\)\)(?=\s*[,)])'
+        items = dict(re.findall(r'^  (\w+): "(' + ROUTE + r')\{id\}(?:/[a-z0-9_-]+)?",$', exports, re.M))
+        replace_id = r'V1_ROUTES\.(\w+)\.replace\("\{id\}",\s*encodeURIComponent\([\w.]+\)\)(?=\s*[,)])'
         for key in re.findall(CALL + replace_id, script):
             if key in items:
                 paths.add(items[key])

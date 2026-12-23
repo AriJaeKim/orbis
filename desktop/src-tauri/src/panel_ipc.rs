@@ -20,12 +20,16 @@ const RUNTIME_CANCEL: &str = "/v1/runtime-requests/{id}/cancel";
 const WORKTREE: &str = "/v1/worktrees/{id}";
 const AGENT_MEMORY: &str = "/v1/memory-files/global__agent__{id}";
 const CONNECTOR_TEST: &str = "/v1/connectors/{id}/test";
+const RESTART_WHEN_IDLE: &str = "/v1/updater/restart-when-idle";
+const RESTART_CANCEL: &str = "/v1/updater/restart-cancel";
+const RESTART_FORCE: &str = "/v1/updater/restart-force";
 const PROVIDERS: &[&str] = &["claude", "codex", "codex_api", "gemini", "bonsai", "ollama"];
 const MAX_MEMORY_FILE_BYTES: usize = 32 * 1024;
 const MAX_MEMORY_PUT_BODY_BYTES: usize = 48 * 1024;
 const SKILLS: &str = "/v1/skills";
 const CONNECTORS: &str = "/v1/connectors";
 const PRETOOL_RULES: &str = "/v1/hooks/pretool-rules";
+const BLUEPRINT_INSTANTIATE: &str = "/v1/schedules/blueprints/{id}/instantiate";
 
 fn panel_deadline(route: &str) -> std::time::Duration {
     match route {
@@ -58,7 +62,7 @@ fn matches_route(pattern: &str, route: &str) -> bool {
     match pattern {
         DECIDE | RUNTIME_CANCEL => id.starts_with("apr-") && id.len() > 4 && valid_identifier(id),
         WORKTREE => item_id(id) && id != "prune",
-        CONNECTOR_TEST => item_id(id),
+        CONNECTOR_TEST | BLUEPRINT_INSTANTIATE => item_id(id),
         AGENT_MEMORY => memory_id(id),
         _ => false,
     }
@@ -81,6 +85,9 @@ pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("GET", "/v1/updater/status", true),
     ("POST", "/v1/updater/remove", true),
     ("POST", "/v1/updater/restore", true),
+    ("POST", RESTART_WHEN_IDLE, false),
+    ("POST", RESTART_CANCEL, false),
+    ("POST", RESTART_FORCE, false),
     ("GET", "/v1/providers/auth", true),
     ("GET", "/v1/backlog", false),
     ("GET", "/v1/approvals", true),
@@ -122,6 +129,9 @@ pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("PUT", CONNECTORS, true),
     ("GET", PRETOOL_RULES, true),
     ("PUT", PRETOOL_RULES, true),
+    // Automation blueprints: list them, and create a paused schedule from one.
+    ("GET", "/v1/schedules/blueprints", true),
+    ("POST", BLUEPRINT_INSTANTIATE, true),
 ];
 
 #[derive(Debug, serde::Deserialize)]
@@ -239,6 +249,14 @@ fn valid_settings_put(route: &str, payload: &Value) -> Option<usize> {
     (body.len() == 1 && items.len() <= max_items && ids.len() == items.len() && items.iter().all(valid_item)).then_some(limit)
 }
 
+// Slot values only: the panel cannot choose a status, so the daemon creates the schedule paused.
+fn valid_instantiate(body: &serde_json::Map<String, Value>) -> bool {
+    let value = |v: &Value| v.is_string() || v.as_array().is_some_and(|items| items.len() <= 7 && items.iter().all(Value::is_string));
+    body.len() == 2
+        && body.get("client_request_id").and_then(Value::as_str).is_some_and(valid_identifier)
+        && body.get("values").and_then(Value::as_object).is_some_and(|values| values.len() <= 12 && values.values().all(value))
+}
+
 fn valid_post(route: &str, payload: &Value) -> bool {
     let Some(body) = payload.as_object() else { return false };
     let fields = |keys: &[&str]| body.len() == keys.len() && keys.iter().all(|key| {
@@ -264,7 +282,17 @@ fn valid_post(route: &str, payload: &Value) -> bool {
             && payload["draft"]["kind"].is_string()
             && payload["draft"]["id"].as_str().is_some_and(valid_identifier),
         CONNECTOR_TEST => body.is_empty(),
+        BLUEPRINT_INSTANTIATE => valid_instantiate(body),
         "/v1/diagnostics/export" | "/v1/updater/remove" | "/v1/updater/restore" => body.is_empty(),
+        RESTART_WHEN_IDLE => body.iter().all(|(key, value)| match key.as_str() {
+            "deadline_s" => value.as_u64().is_some_and(|s| (10..=1800).contains(&s)),
+            "on_deadline" => matches!(value.as_str(), Some("reopen" | "restart")),
+            _ => false,
+        }),
+        RESTART_CANCEL => fields(&["request_id"]),
+        RESTART_FORCE => body.len() == 2
+            && payload["request_id"].as_str().is_some_and(valid_identifier)
+            && payload["interrupt_running_work"] == true,
         "/v1/worktrees/prune" => payload == &serde_json::json!({"dry_run": true}),
         _ => false,
     }
@@ -504,6 +532,33 @@ mod tests {
     }
 
     #[test]
+    fn restarts_the_daemon_with_strict_bodies() {
+        for (route, body) in [
+            (RESTART_WHEN_IDLE, json!({})),
+            (RESTART_WHEN_IDLE, json!({"deadline_s":120,"on_deadline":"reopen"})),
+            (RESTART_CANCEL, json!({"request_id":"0a1b"})),
+            (RESTART_FORCE, json!({"request_id":"0a1b","interrupt_running_work":true})),
+        ] {
+            let reply = r#"{"request_id":"0a1b","restart":{"state":"draining"}}"#;
+            let (port, handle) = serve_once(ok_reply(reply).replacen("200 OK", "202 Accepted", 1).leak());
+            let req = request(json!({"method":"POST","route":route,"body":body}));
+            assert_eq!(daemon_request(&api(port), req).unwrap()["restart"]["state"], "draining");
+            assert!(handle.join().unwrap().starts_with(&format!("POST {route} HTTP/1.1\r\n")));
+        }
+        for (route, body) in [
+            (RESTART_WHEN_IDLE, json!({"deadline_s":5})),
+            (RESTART_WHEN_IDLE, json!({"on_deadline":"now"})),
+            (RESTART_WHEN_IDLE, json!({"force":true})),
+            (RESTART_CANCEL, json!({})),
+            (RESTART_FORCE, json!({"request_id":"0a1b"})),
+            (RESTART_FORCE, json!({"request_id":"0a1b","interrupt_running_work":false})),
+        ] {
+            let req = request(json!({"method":"POST","route":route,"body":body}));
+            assert_eq!(daemon_request(&api(unused_port()), req).unwrap_err().code, DaemonErrorCode::InvalidInput);
+        }
+    }
+
+    #[test]
     fn removes_one_worktree_and_saves_agent_memory_with_cas() {
         let (port, handle) = serve_once(ok_reply(r#"{"schema_version":1,"worktree":{"id":"wt-1","removed":true}}"#));
         let reply = daemon_request(&api(port), request(json!({"method":"DELETE","route":"/v1/worktrees/wt-1"}))).unwrap();
@@ -605,6 +660,22 @@ mod tests {
         for (route, body) in cases {
             let err = daemon_request(&api(unused_port()), request(json!({"method":"PUT","route":route,"body":body}))).unwrap_err();
             assert_eq!(err.code, DaemonErrorCode::InvalidInput, "{route}");
+        }
+    }
+
+    #[test]
+    fn instantiates_a_blueprint_with_slot_values_only() {
+        let route = "/v1/schedules/blueprints/morning-review-digest/instantiate";
+        assert!(matches_route(BLUEPRINT_INSTANTIATE, route));
+        assert!(!matches_route(BLUEPRINT_INSTANTIATE, "/v1/schedules/blueprints/../instantiate"));
+        let ok = serde_json::json!({"client_request_id": "blueprint-1", "values": {"time": "07:05", "days": ["mon"]}});
+        assert!(valid_post(BLUEPRINT_INSTANTIATE, &ok));
+        for bad in [
+            serde_json::json!({"client_request_id": "blueprint-1", "values": {}, "status": "active"}),
+            serde_json::json!({"client_request_id": "blueprint-1", "values": {"days": [1]}}),
+            serde_json::json!({"values": {}}),
+        ] {
+            assert!(!valid_post(BLUEPRINT_INSTANTIATE, &bad), "{bad}");
         }
     }
 }

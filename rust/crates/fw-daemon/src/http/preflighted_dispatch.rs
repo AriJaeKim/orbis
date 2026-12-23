@@ -196,6 +196,9 @@ pub(super) fn respond_preflighted(
     if res == Resource::HooksCustom {
         return respond_hooks_custom(head.method, head.query, head.body, effective_daemon_dir);
     }
+    if res == Resource::HooksWriteScan {
+        return respond_hooks_write_scan(head.method, head.query, head.body, effective_daemon_dir);
+    }
     if res == Resource::HooksToggle {
         return respond_hooks_toggle(
             head.query,
@@ -269,6 +272,13 @@ pub(super) fn respond_preflighted(
             _ => None,
         };
         return crate::packs::respond(custom_providers, head.method, id, head.body);
+    }
+    if let Resource::PackWaivers(id) = res {
+        return crate::packs::respond_waivers(custom_providers, id, head.body);
+    }
+    if let Resource::PackRemovals | Resource::PackRemoval(_) = res {
+        let id = if let Resource::PackRemoval(id) = res { Some(id) } else { None };
+        return crate::packs::respond_removals(custom_providers, head.method, id, head.body);
     }
     if let Resource::Experiments(route) = res {
         let dir = live_services.and_then(|services| services.daemon_dir.as_deref());
@@ -375,6 +385,9 @@ pub(super) fn respond_preflighted(
         return misc_routes::respond_messages(
             res, head, sessions, token, live_services, web_host, now,
         );
+    }
+    if let Resource::Deliveries(route) = res {
+        return misc_routes::respond_deliveries(route, head, sessions, token, live_services, now);
     }
     if matches!(
         res,
@@ -511,8 +524,13 @@ pub(super) fn respond_preflighted(
     if res == Resource::ColabSettings {
         return respond_colab_settings(head, colab);
     }
+    let restart = rw.map(|rw| (rw.restart.as_ref(), rw.daemon_dir.as_path()));
     if res == Resource::UpdaterStatus {
-        return respond_updater(UpdaterRoute::Status, head, repo_updater, schedules, now);
+        let status = respond_updater(UpdaterRoute::Status, head, repo_updater, schedules, now);
+        return crate::updater_restart_routes::with_restart(status, restart);
+    }
+    if let Resource::UpdaterRestart(route) = res {
+        return crate::updater_restart_routes::respond(route, head, restart);
     }
     if res == Resource::UpdaterCheck {
         return respond_updater(UpdaterRoute::Check, head, repo_updater, schedules, now);

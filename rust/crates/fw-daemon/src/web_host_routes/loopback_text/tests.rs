@@ -424,6 +424,7 @@ fn cancelling_a_stalled_delegate_closes_its_socket_and_releases_the_slot() {
             None,
             None,
             "test".into(),
+            None,
             Some((executor, DEFAULT_QWEN4_LOCAL_MODEL.into())),
             Some(1),
             None,
@@ -536,7 +537,7 @@ fn rejected_loopback_launch_leaves_terminal_delivery_to_cancellation() {
     assert!(svc.create_loopback_delegate(NewDelegate {
         id: Some("child".into()), parent_thread_id: MAIN_CONSOLE_THREAD_ID.into(),
         provider: "qwen4".into(), model: "auto".into(), worktree: None,
-    }, None, None, "test".into(), Some((executor, DEFAULT_QWEN4_LOCAL_MODEL.into())),
+    }, None, None, "test".into(), None, Some((executor, DEFAULT_QWEN4_LOCAL_MODEL.into())),
         None, None, Utc::now()).is_err());
     assert!(svc.wakeup_events().is_empty());
     assert_eq!(svc.cancel_delegate("child", None, Utc::now()).unwrap().state, DelegateState::Cancelled);

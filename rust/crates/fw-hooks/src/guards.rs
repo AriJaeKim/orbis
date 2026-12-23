@@ -3,7 +3,7 @@
 use crate::core_compat::json::{
     parse_strict, to_python_json_string_literal, JsonLimits, NonFinitePolicy,
 };
-use crate::{prompt_cache_guard, registry, surgical_read_guard};
+use crate::{prompt_cache_guard, registry, surgical_read_guard, write_security_scan};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::fs::File;
@@ -118,6 +118,12 @@ fn guard(name: &str, opts: &mut Value) -> Checked<()> {
     if name == surgical_read_guard::MODULE_NAME {
         return Ok(());
     }
+    if name == write_security_scan::MODULE_NAME {
+        return require(matches!(
+            opts["action"].as_str(),
+            Some("warn" | "ask" | "deny")
+        ));
+    }
     if name == BRANCHES {
         names(&opts["tools"], false)?;
         names(&opts["branches"], true)?;
@@ -176,6 +182,7 @@ pub struct Config {
     pub opts: Value,
     patterns: Vec<regex::Regex>,
     pub input_limit: usize,
+    pub(crate) waivers: write_security_scan::Waivers,
 }
 
 pub fn config(doc: &Value, module: &str) -> Checked<Config> {
@@ -201,6 +208,9 @@ fn config_with_switch(doc: &Value, module: &str, switch: Option<bool>) -> Checke
             serde_json::json!({"enabled":false,"strict":false,"on_error":"ask"})
         }
         surgical_read_guard::MODULE_NAME => serde_json::json!({"enabled":false,"on_error":"allow"}),
+        write_security_scan::MODULE_NAME => {
+            serde_json::json!({"enabled":false,"action":"warn","on_error":"allow"})
+        }
         PATHS => serde_json::json!({"enabled":false,"rules":[],"on_error":"ask"}),
         COMMANDS => {
             serde_json::json!({"enabled":false,"rules":[],"on_error":"ask","coach_decision":"deny"})
@@ -229,6 +239,7 @@ fn config_with_switch(doc: &Value, module: &str, switch: Option<bool>) -> Checke
         opts,
         input_limit: limit as usize,
         patterns,
+        waivers: Default::default(),
     })
 }
 
@@ -514,6 +525,9 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
     if module == surgical_read_guard::MODULE_NAME {
         return surgical_read_guard::evaluate(tool, input, event);
     }
+    if module == write_security_scan::MODULE_NAME {
+        return write_security_scan::evaluate(tool, input, event, cfg);
+    }
     for key in ["command", "file_path", "notebook_path"] {
         let field = &input[key];
         require(
@@ -545,6 +559,23 @@ pub fn evaluate(module: &str, cfg: &Config, event: &Value) -> Checked<String> {
     }
 }
 
+/// Add a Safety warning to a guard's own output without changing its decision.
+fn with_warning(output: String, warning: Option<String>) -> String {
+    let Some(warning) = warning else {
+        return output;
+    };
+    let mut doc: Value = serde_json::from_str(&output).unwrap_or_default();
+    let Some(result) = doc.get_mut("hookSpecificOutput") else {
+        return advisory("PreToolUse", &warning);
+    };
+    let context = match result["additionalContext"].as_str() {
+        Some(own) => format!("{warning}\n{own}"),
+        None => warning,
+    };
+    result["additionalContext"] = context.into();
+    format!("{doc}\n")
+}
+
 pub fn run(cli: &GuardCli) -> String {
     run_with_reader(cli, io::stdin().lock())
 }
@@ -562,14 +593,19 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
         .map_err(|_| Invalid)?;
         require(bytes.len() <= MAX_CONFIG_BYTES)?;
         let doc = parse(&bytes)?;
-        let cfg = config_with_switch(&doc, &cli.module, overlay.enabled)?;
+        let mut cfg = config_with_switch(&doc, &cli.module, overlay.enabled)?;
+        if cfg.enabled && cli.module == write_security_scan::MODULE_NAME {
+            cfg.waivers = desktop::waivers(cli);
+        }
         Ok((cfg, overlay))
     });
     let mut data = Vec::new();
+    let scanner = cli.module == write_security_scan::MODULE_NAME;
     let (cfg, overlay) = match cfg {
         Ok((c, _)) if !c.enabled => return ALLOW.to_owned(),
         Ok(pair) => pair,
         Err(_) if cli.module == surgical_read_guard::MODULE_NAME => return ALLOW.to_owned(),
+        Err(_) if scanner => return write_security_scan::not_scanned("invalid settings", "allow"),
         Err(_) => {
             if cli.module == prompt_cache_guard::MODULE_NAME {
                 // Even a partial event can identify an advisory-only submission.
@@ -583,8 +619,13 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
     };
     let advisory_only = cli.module == surgical_read_guard::MODULE_NAME
         || cli.module == prompt_cache_guard::MODULE_NAME && cfg.opts["strict"] != true;
+    let not_scanned = |reason: &str| {
+        write_security_scan::not_scanned(reason, cfg.opts["on_error"].as_str().unwrap_or("allow"))
+    };
     let input_error = |data: &[u8]| {
-        if advisory_only
+        if scanner {
+            not_scanned("the hook input is too large or unreadable")
+        } else if advisory_only
             || cli.module == prompt_cache_guard::MODULE_NAME
                 && prompt_cache_guard::is_prompt_submit(data)
         {
@@ -600,7 +641,7 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
         return input_error(&data);
     }
     let Ok(event) = parse(&data) else {
-        return if cfg.opts["on_error"] == "allow" {
+        return if !scanner && cfg.opts["on_error"] == "allow" {
             ALLOW.to_owned()
         } else {
             input_error(&data)
@@ -609,16 +650,16 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
     let warning = match overlay.evaluate(&event) {
         Ok(desktop::Verdict::Block(id)) => return envelope(&cli.module, "deny", id, ""),
         Ok(desktop::Verdict::Warn(id)) => {
-            Some(advisory("PreToolUse", &format!("Guard warning: {id}")))
+            Some(format!("Guard warning: {id}"))
         }
         Ok(desktop::Verdict::Allow) => None,
         Err(_) => return ask(&cli.module),
     };
-    match evaluate(&cli.module, &cfg, &event) {
+    let output = match evaluate(&cli.module, &cfg, &event) {
+        Err(_) if scanner => not_scanned("the hook input is not a valid tool call"),
         Err(_) if advisory_only || event["hook_event_name"] == "UserPromptSubmit" => {
             ALLOW.to_owned()
         }
-        Ok(s) if s == ALLOW => warning.unwrap_or(s),
         Ok(s) => s,
         Err(Failure::ParserBudgetExceeded) => envelope(
             &cli.module,
@@ -628,5 +669,6 @@ pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
         ),
         Err(_) if cfg.opts["on_error"] == "allow" => ALLOW.to_owned(),
         Err(_) => ask(&cli.module),
-    }
+    };
+    with_warning(output, warning)
 }

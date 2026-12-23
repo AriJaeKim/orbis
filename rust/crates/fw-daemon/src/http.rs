@@ -27,6 +27,7 @@ mod auth;
 mod peers;
 mod peer_source;
 mod authority;
+mod delegate_schema;
 mod dispatch_pool;
 pub(crate) mod project_counts;
 pub(crate) mod projects;
@@ -44,6 +45,7 @@ pub(crate) mod peer_export;
 mod connection;
 mod head;
 mod hook_timer_routes;
+mod schedule_notepad_routes;
 mod interaction_routes;
 mod live_rag_routes;
 mod pairing_routes;
@@ -226,17 +228,17 @@ use crate::{
     },
     toggles::{MAX_TOGGLES_BODY_BYTES, TOGGLES_PATH, ToggleStore, respond_toggles},
     web_host_routes::{
-        API_HOOKS_CONFIG_PATH, API_HOOKS_CUSTOM_PATH, API_HOOKS_HEALTH_PATH, API_HOOKS_REPAIR_PATH,
+        API_HOOKS_CONFIG_PATH, API_HOOKS_CUSTOM_PATH, API_HOOKS_HEALTH_PATH, API_HOOKS_REPAIR_PATH, API_HOOKS_WRITE_SCAN_PATH,
         DesktopRoute, V1_HOOK_MODULES_TOGGLE_PATH, V1_THREAD_OUTPUT_PATH,
         APK_DOWNLOAD_PATH, APK_DOWNLOAD_PREFIX, APK_MANIFEST_PATH, HEALTHZ_PATH,
-        MAX_HOOKS_EDIT_BODY_BYTES, MAX_HOOKS_TOGGLE_BODY_BYTES,
+        MAX_HOOKS_EDIT_BODY_BYTES, MAX_HOOKS_TOGGLE_BODY_BYTES, MAX_HOOKS_WRITE_SCAN_BODY_BYTES,
         MAX_PROMPT_BODY_BYTES, MAX_PROMPT_STEER_BODY_BYTES,
         MAX_PROMPT_WITH_IMAGES_BODY_BYTES, PromptExecutor, ThreadOutputReader,
         V1_PROMPT_HISTORY_PATH, V1_PROMPT_PATH, V1_PROMPT_STEER_PATH, V1_PROMPT_TRACE_PATH, V1_TURNS_EVENTS_PATH, V1_TURNS_SETTLEMENT_PATH, WEB_UI_ASSETS_PREFIX,
         WEB_UI_INDEX_PATH, WEB_UI_VENDOR_THREE_PREFIX, WebHostConfig, is_spa_fallback_path, parse_prompt_trace_query,
         respond_with_delegation, respond_apk_download,
         respond_apk_download_for_filename, respond_apk_manifest, respond_healthz,
-        respond_hooks_config, respond_hooks_custom, respond_hooks_toggle,
+        respond_hooks_config, respond_hooks_custom, respond_hooks_toggle, respond_hooks_write_scan,
         respond_prompt_history, respond_prompt_steer, respond_prompt_trace,
         durable_turn::{respond_turn_events, respond_turn_settlement},
         respond_thread_output, respond_vendor_three, respond_web_ui_asset_conditional, respond_web_ui_index_with_token,
@@ -276,6 +278,7 @@ const SCHEDULES_PATH: &str = "/v1/schedules";
 const SCHEDULE_ITEM_PREFIX: &str = "/v1/schedules/";
 const SCHEDULE_PREVIEW_PATH: &str = "/v1/schedules/preview";
 const SCHEDULE_RUN_SUFFIX: &str = "/run";
+const SCHEDULE_NOTEPAD_SUFFIX: &str = "/notepad";
 const PROJECTS_PREFIX: &str = "/v1/projects/";
 const DESIGN_DOC_SUFFIX: &str = "/design-doc";
 
@@ -404,6 +407,10 @@ mod tests {
     mod dispatch_plan_delegate_tests {
         use super::*;
         include!("http/dispatch_plan_delegate_tests.rs");
+    }
+    mod schedule_notepad_routes_tests {
+        use super::*;
+        include!("http/schedule_notepad_routes_tests.rs");
     }
     include!("http/dispatch_receipt_tests.rs");
     include!("http/project_memory_tests.rs");
@@ -551,6 +558,10 @@ mod tests {
             ("PUT", "/v1/packs/music", Resource::Pack("music")),
             ("DELETE", "/v1/packs/music", Resource::Pack("music")),
             ("POST", "/v1/packs/music/export", Resource::PackExport("music")),
+            ("PUT", "/v1/packs/music/waivers", Resource::PackWaivers("music")),
+            ("GET", "/v1/pack-removals", Resource::PackRemovals),
+            ("POST", "/v1/pack-removals", Resource::PackRemovals),
+            ("DELETE", "/v1/pack-removals/one", Resource::PackRemoval("one")),
             ("GET", "/v1/review-process", Resource::ReviewProcess(crate::review_process_routes::Target::Root)),
             ("PUT", "/v1/review-process", Resource::ReviewProcess(crate::review_process_routes::Target::Root)),
             ("POST", "/v1/review-process/profiles", Resource::ReviewProcess(crate::review_process_routes::Target::Profiles)),
@@ -7389,6 +7400,10 @@ mod tests {
         assert!(
             resource("/v1/schedules/sched_1/run") == Some(Resource::ScheduleRun("sched_1"))
         );
+        assert!(
+            resource("/v1/schedules/sched_1/notepad")
+                == Some(Resource::ScheduleNotepad("sched_1"))
+        );
         assert!(resource("/v1/schedules/").is_none());
         assert!(resource("/v1/schedules/a/b").is_none());
         assert!(
@@ -8971,6 +8986,7 @@ mod tests {
             .store()
             .create(
                 crate::schedules::CreateScheduleRequest {
+                    monitor: None,
                     read_only: false, target_node: None,
                     route: Default::default(),
                     actions_mode: Default::default(),

@@ -204,12 +204,13 @@ fn mailbox_obeys_local_deletion_while_projection_is_active() {
     with_bridge(|dir, live, _, _, _| {
         // Stop at the last authorization step, before any real transport.
         let reached = std::cell::Cell::new(false);
-        let attempt = |key| {
+        let attempt = |key: &str| {
             reached.set(false);
-            assert!(!mailbox_send(live, "one", key, b"reply".to_vec(), DeliveryMode::Queue, &|_| {
+            let outcome = mailbox_send(live, "one", key.into(), b"reply".to_vec(), DeliveryMode::Queue, &|_| {
                 reached.set(true);
                 false
-            }));
+            });
+            assert_eq!(outcome, SendOutcome::NotAuthorized);
             reached.get()
         };
         assert!(attempt("mbx:active"));

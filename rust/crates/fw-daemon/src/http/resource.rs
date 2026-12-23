@@ -64,6 +64,9 @@ pub(super) enum Resource<'a> {
     Packs,
     Pack(&'a str),
     PackExport(&'a str),
+    PackWaivers(&'a str),
+    PackRemovals,
+    PackRemoval(&'a str),
     ReviewProcess(crate::review_process_routes::Target<'a>),
     Experiments(ExperimentRoute<'a>),
     CustomHarnesses,
@@ -116,8 +119,18 @@ pub(super) enum Resource<'a> {
     Schedule(&'a str),
     /// `POST /v1/schedules/{id}/run`.
     ScheduleRun(&'a str),
+    /// `GET`/`PUT`/`DELETE /v1/schedules/{id}/notepad`.
+    ScheduleNotepad(&'a str),
     /// `GET /v1/schedules/{id}/runs/{number}/artifact`.
     ScheduleArtifact(&'a str, u64),
+    /// `GET`/`POST /v1/schedules/blueprints`.
+    ScheduleBlueprints,
+    /// `PUT`/`DELETE /v1/schedules/blueprints/{id}`.
+    ScheduleBlueprint(&'a str),
+    /// `POST /v1/schedules/blueprints/{id}/instantiate`.
+    ScheduleBlueprintInstantiate(&'a str),
+    /// `GET /v1/prompt/budget`.
+    PromptBudget,
     /// `GET`/`POST /v1/hook-timers`.
     HookTimers,
     /// `GET`/`PATCH`/`DELETE /v1/hook-timers/{id}`.
@@ -147,6 +160,7 @@ pub(super) enum Resource<'a> {
     HooksToggle,
     HooksConfig,
     HooksCustom,
+    HooksWriteScan,
     EfficiencyStatus,
     EfficiencyApply,
     EfficiencyRollback,
@@ -218,6 +232,7 @@ pub(super) enum Resource<'a> {
     UpdaterCheck,
     UpdaterRemove,
     UpdaterRestore,
+    UpdaterRestart(crate::updater_restart_routes::RestartRoute),
     DispatchLedger,
     SecretsRequest,
     SecretsPending,
@@ -239,6 +254,8 @@ pub(super) enum Resource<'a> {
     Messages,
     /// `POST /v1/messages/{id}/ack`: acknowledge a mailbox envelope.
     MessageAck(&'a str),
+    /// Delivery ledger, dead targets and loop limits under `/v1/messages/`.
+    Deliveries(misc_routes::DeliveryRoute<'a>),
     /// `GET /v1/prs`.
     PrWatches,
     /// `PUT /v1/prs/settings`.

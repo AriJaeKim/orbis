@@ -137,7 +137,7 @@ class HookLoopProofTests(unittest.TestCase):
             ("web", "category: toDaemonScheduleCategory(opts.category)", "custom loop creation"),
             (runtime, ".with_schedules(schedule_access.clone())", "scheduler attachment"),
             ("http/server", "self.modular_choices = Some(ModularChoicesStore::new(&daemon_dir))", "scheduler attachment"),
-            (runtime, "SchedulerWorker::spawn(", "scheduler attachment"),
+            (runtime, "SchedulerWorker::spawn_gated(", "scheduler attachment"),
             ("schedules/service/worker", ".with_modular_choices(", "scheduler attachment"),
             ("schedules/service/worker", "worker_service.tick(", "scheduler attachment"),
             (service, "            dispatcher,", "scheduler attachment"),
@@ -145,10 +145,13 @@ class HookLoopProofTests(unittest.TestCase):
             (service, "self.collect_due_catalog_loops(", "due collection"),
             (service, "runs.extend(loop_runs)", "due collection"),
             (service, "self.dispatch_runs(runs,", "due collection"),
-            ("schedule_output", "self.dispatcher.dispatch(run)", "executing prompt dispatcher"),
+            ("schedule_output", "self.dispatcher.dispatch_observed(run)", "executing prompt dispatcher"),
             (runtime, "        open_schedules()\n", "executing prompt dispatcher"),
             (runtime, "PromptExecutorScheduleDispatcher::for_harness", "executing prompt dispatcher"),
-            ("schedule_runner", "self.executor.execute(&req)", "executing prompt dispatcher"),
+            ("schedule_runner", "self.run_schedule(run, &evidence)", "executing prompt dispatcher"),
+            ("schedule_runner", "evidence.execute(&self.executor, &req)", "executing prompt dispatcher"),
+            ("schedule_tool_evidence", "executor.execute_with_trace_and_handoff(request, &self.trace,",
+             "executing prompt dispatcher"),
         ):
             with self.subTest(remove=remove):
                 replacement = "RecordOnlyDispatcher" if file == runtime else ""

@@ -21,9 +21,11 @@ thread_local! {
 }
 
 pub(super) fn thread_prompt_interrupted() -> bool {
-    PROMPT_INTERRUPT.with_borrow(|signal| {
-        signal.as_ref().is_some_and(|signal| signal.load(Ordering::Acquire) == PROMPT_INTERRUPTED)
-    })
+    // A committed restart ends every prompt, including one without its own signal.
+    crate::runtime::interrupt::thread_interrupted()
+        || PROMPT_INTERRUPT.with_borrow(|signal| {
+            signal.as_ref().is_some_and(|signal| signal.load(Ordering::Acquire) == PROMPT_INTERRUPTED)
+        })
 }
 
 pub(super) struct ThreadPromptState {

@@ -293,7 +293,7 @@ pub(crate) fn dispatch_auto(
                 // Once cloud refuses on capacity, retries stay strictly within cloud.
                 cloud_capacity |= current_is_cloud && oversized;
                 let cloud_first = cloud_capacity || (current_is_cloud && match &err {
-                    PromptError::QuotaExhausted(_) => true,
+                    PromptError::QuotaExhausted(_) | PromptError::ProviderOutage(_) => true,
                     PromptError::Backend(raw) => BackendFailure::classify(raw).permits_cloud_to_loopback_retry(),
                     _ => false,
                 });

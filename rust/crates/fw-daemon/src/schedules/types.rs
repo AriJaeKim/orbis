@@ -11,6 +11,10 @@ pub enum ScheduleError {
     PinnedBonsaiQwen,
     NotFound(String),
     CapacityExceeded,
+    /// Size in bytes of a refused notepad value.
+    NotepadValueTooLarge(usize),
+    /// Size in bytes the notepad would have reached; it is unchanged.
+    NotepadFull(usize),
     /// The manual-run backlog is full; the scheduler tick has not drained it yet.
     Backlogged,
     Io(String),
@@ -24,6 +28,14 @@ impl std::fmt::Display for ScheduleError {
             Self::PinnedBonsaiQwen => write!(f, "Bonsai cannot be pinned to a Qwen model"),
             Self::NotFound(id) => write!(f, "schedule not found: {id}"),
             Self::CapacityExceeded => write!(f, "schedule limit ({MAX_SCHEDULES}) reached"),
+            Self::NotepadValueTooLarge(size) => write!(
+                f,
+                "notepad value is {size} bytes; the limit is {MAX_NOTEPAD_VALUE_BYTES}"
+            ),
+            Self::NotepadFull(size) => write!(
+                f,
+                "notepad would hold {size} bytes; the limit is {MAX_NOTEPAD_TOTAL_BYTES}"
+            ),
             Self::Backlogged => {
                 write!(f, "manual run backlog ({MAX_PENDING_MANUAL_RUNS}) is full")
             }
@@ -71,6 +83,9 @@ pub struct CreateScheduleRequest {
     pub target_node: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute: Option<ComputeContext>,
+    /// Command checked before each cadence run; see [`ScheduleMonitor`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<ScheduleMonitor>,
     #[serde(default)]
     pub execution_mode: ExecutionMode,
     /// Where each occurrence goes; see [`RunRoute`]. Absent means `thread`.
@@ -126,6 +141,13 @@ pub struct UpdateScheduleRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub compute: Option<Option<ComputeContext>>,
+    /// Replace the monitor, or remove it with JSON null.
+    #[serde(
+        default,
+        deserialize_with = "schedule_output::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub monitor: Option<Option<ScheduleMonitor>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(
@@ -183,6 +205,14 @@ pub struct ScheduleRecord {
     pub auto_retire: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) stall: Option<super::stall::StallState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<StoredMonitor>,
+    /// Early retry booked after a run that failed before any tool call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<ScheduleRetryState>,
+    /// Fired runs that do not count toward `max_iterations`.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub free_runs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute: Option<ComputeContext>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -244,6 +274,12 @@ pub struct CompactScheduleRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_retire: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<StoredMonitor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<ScheduleRetryState>,
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    pub free_runs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute: Option<ComputeContext>,
     #[serde(default)]
     pub execution_mode: ExecutionMode,
@@ -286,6 +322,10 @@ pub struct CompactScheduleRecord {
     pub last_outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run_history: Vec<ScheduleRunRecord>,
+}
+
+fn u64_is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// Normalize control characters/whitespace and bound a prompt preview to
@@ -384,6 +424,9 @@ impl ScheduleRecord {
             read_only: self.read_only,
             target_node: self.target_node.clone(),
             auto_retire: self.auto_retire,
+            monitor: self.monitor.clone(),
+            retry: self.retry.clone(),
+            free_runs: self.free_runs,
             core_id: self.core_id.clone(),
             id: self.id.clone(),
             name: self.name.clone(),

@@ -5,12 +5,16 @@
 
 use std::process::{Command, Stdio};
 
+mod cancel_watch;
 mod command;
 mod completion;
 mod execution;
 mod logs;
+mod outage_sink;
+mod prefix_gate;
 mod request;
 mod service;
+mod structured;
 mod stub;
 pub(crate) mod targets;
 #[cfg(test)]
@@ -29,6 +33,8 @@ pub use execution::{
 };
 pub use logs::{DelegateLogPage, LogCursor};
 pub(crate) use logs::{DelegateLogTail, LogText};
+pub(crate) use outage_sink::replayable_outage;
+pub(crate) use prefix_gate::MAX_PREFIX_STAGGER_MS;
 pub(crate) use request::{delegate_provider, validate_delegate_fields};
 pub use request::{
     DelegateWorktrees, ProvisionedWorktree, ServiceError, StartDelegateRequest, WorktreeIsolation,

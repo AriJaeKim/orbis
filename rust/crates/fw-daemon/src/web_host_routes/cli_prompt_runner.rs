@@ -3,6 +3,8 @@
 use super::*;
 
 pub(super) mod live;
+mod pipes;
+use pipes::{NonWsTracker, confirm_input, pump_stdout_pipe, record_cli_stream_outcome, write_input};
 
 impl StdCliPromptRunner {
     /// Environment used to find the provider's own config files.
@@ -369,6 +371,8 @@ impl CliPromptRunner for StdCliPromptRunner {
             }
         };
 
+        // Only these CLIs report every tool start as its own stream event.
+        let reports_tools = stream_json && api_key.is_none() && matches!(program, "claude" | "codex");
         // An argv prompt is delivered by spawn. A piped prompt remains
         // recoverable until a writer can start sending it.
         if live.is_none() && stdin_prompt.is_none() {
@@ -396,6 +400,9 @@ impl CliPromptRunner for StdCliPromptRunner {
         push_trace(PromptTraceEvent::new(
             "status", &format!("Running {} CLI", request.provider), "", "running", 0,
         ).with_execution(route));
+        if let (Some(pid), Some(store)) = (trace_prompt_id.as_deref(), effective_trace) {
+            store.cli_started(pid);
+        }
 
         if let (Some(session), Some(prompt), Some(store)) = (live, live_prompt, effective_trace) {
             return session.run(self, &mut child, request, prompt, store, started, handoff, outputs);
@@ -427,26 +434,10 @@ impl CliPromptRunner for StdCliPromptRunner {
         let out_activity = Arc::clone(&last_activity_ms);
         let out_non_ws = Arc::clone(&saw_stdout_non_ws);
         thread::spawn(move || {
-            let mut send_line = |line: &[u8]| {
-                let _ = out_tx.send(StdoutMsg::Line(line.to_vec()));
-            };
-            let on_line: Option<&mut LineSink<'_>> =
-                if streaming { Some(&mut send_line) } else { None };
-            let report_repetition = || {
-                let _ = out_tx.send(StdoutMsg::Repetition);
-            };
-            let capture = read_and_stream_stdout(
-                NonWsTracker { inner: stdout, flag: out_non_ws },
-                max_out,
-                stream_json,
-                on_line,
-                report_repetition,
-                started,
-                &out_activity,
-            );
-            let _ = out_tx.send(StdoutMsg::Done(capture));
+            let reader = NonWsTracker { inner: stdout, flag: out_non_ws };
+            pump_stdout_pipe(reader, max_out, stream_json, streaming, started, &out_activity, &out_tx);
         });
-        let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+        let (err_tx, err_rx) = mpsc::channel::<(Vec<u8>, bool, bool)>();
         // Background server diagnostics do not constitute interactive Gemini progress.
         let interactive_gemini = !self.scheduled && matches!(program, "agy" | "gemini");
         let err_activity = if interactive_gemini {
@@ -456,14 +447,16 @@ impl CliPromptRunner for StdCliPromptRunner {
         };
         let err_auth = Arc::clone(&saw_stderr_auth);
         thread::spawn(move || {
-            let mut out = Vec::with_capacity(MAX_CLI_STDERR_BYTES);
-            drain_cli_pipe(stderr, started, &err_activity, |bytes| {
-                out.extend_from_slice(&bytes[..bytes.len().min(MAX_CLI_STDERR_BYTES - out.len())]);
+            let (mut out, mut cut) = (Vec::with_capacity(MAX_CLI_STDERR_BYTES), false);
+            let clean_eof = drain_cli_pipe(stderr, started, &err_activity, |bytes| {
+                let kept = bytes.len().min(MAX_CLI_STDERR_BYTES - out.len());
+                cut |= kept < bytes.len();
+                out.extend_from_slice(&bytes[..kept]);
                 if is_agy_json && !err_auth.load(Ordering::Relaxed) && stderr_indicates_auth_prompt(&out) {
                     err_auth.store(true, Ordering::Release);
                 }
             });
-            let _ = err_tx.send(out);
+            let _ = err_tx.send((out, cut || !clean_eof, clean_eof));
         });
         let emit_line = |line: &[u8]| {
             if let (Some(pid), Some(store)) = (trace_prompt_id.as_deref(), effective_trace) {
@@ -471,10 +464,14 @@ impl CliPromptRunner for StdCliPromptRunner {
                     store.block_replay(pid);
                 } else if api_key.is_none() {
                     emit_stream_line_to_trace(line, pid, store, started, &saw_terminal);
-                } else if parse_cli_stream_line(&String::from_utf8_lossy(line)).iter()
-                    .any(|ev| matches!(ev.kind.as_str(), "tool_call" | "tool_result"))
-                {
-                    store.block_replay(pid);
+                } else {
+                    let (events, unknown) =
+                        stream_json::parse_cli_stream_line_observed(&String::from_utf8_lossy(line));
+                    if unknown || events.iter()
+                        .any(|ev| matches!(ev.kind.as_str(), "tool_call" | "tool_result"))
+                    {
+                        store.block_replay(pid);
+                    }
                 }
             }
         };
@@ -500,8 +497,8 @@ impl CliPromptRunner for StdCliPromptRunner {
             ));
             PromptError::Timeout(code.into())
         };
-        let (out_bytes, images) = (|| -> Result<CliCapture, PromptError> {
-            let mut stdout_done: Option<CliCapture> = None;
+        let (out_bytes, images, _) = (|| -> Result<CliCapture, PromptError> {
+            let mut stdout_done: Option<(CliCapture, bool)> = None;
             let mut auth_detected_at: Option<Instant> = None;
             let status = loop {
                 if thread_prompt_interrupted() {
@@ -511,7 +508,8 @@ impl CliPromptRunner for StdCliPromptRunner {
                     match msg {
                         StdoutMsg::Repetition => emit_repetition(),
                         StdoutMsg::Line(l) => emit_line(&l),
-                        StdoutMsg::Done(b) => stdout_done = Some(b),
+                        StdoutMsg::Done(b) => stdout_done = Some((b, true)),
+                        StdoutMsg::ReadError(b) => stdout_done = Some((b, false)),
                     }
                 }
                 match child.try_wait_exited() {
@@ -580,8 +578,8 @@ impl CliPromptRunner for StdCliPromptRunner {
                 }
             };
 
-            let (out_bytes, images) = match stdout_done {
-                Some(b) => b,
+            let ((out_bytes, images, out_cut), stdout_complete) = match stdout_done {
+                Some(done) => done,
                 None => loop {
                     let Some((timeout_code, wait_dur)) = remaining_wait() else {
                         return Err(timeout_err("cli_idle_timeout"));
@@ -589,7 +587,8 @@ impl CliPromptRunner for StdCliPromptRunner {
                     match out_rx.recv_timeout(wait_dur) {
                         Ok(StdoutMsg::Repetition) => emit_repetition(),
                         Ok(StdoutMsg::Line(l)) => emit_line(&l),
-                        Ok(StdoutMsg::Done(b)) => break b,
+                        Ok(StdoutMsg::Done(b)) => break (b, true),
+                        Ok(StdoutMsg::ReadError(b)) => break (b, false),
                         Err(mpsc::RecvTimeoutError::Timeout) => return Err(timeout_err(timeout_code)),
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
                             return Err(PromptError::Backend("cli_stdout_read_failed".into()));
@@ -597,27 +596,35 @@ impl CliPromptRunner for StdCliPromptRunner {
                     }
                 },
             };
-            let err_bytes = {
+            let (err_bytes, err_cut, stderr_complete) = {
                 let Some((timeout_code, wait_dur)) = remaining_wait() else {
                     return Err(timeout_err("cli_idle_timeout"));
                 };
                 match err_rx.recv_timeout(wait_dur) {
-                    Ok(b) => b,
+                    Ok(done) => done,
                     Err(mpsc::RecvTimeoutError::Timeout) => return Err(timeout_err(timeout_code)),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => (Vec::new(), true, false),
                 }
             };
+            record_cli_stream_outcome(
+                trace_prompt_id.as_deref().zip(effective_trace),
+                reports_tools, stdout_complete, stderr_complete,
+            );
+            if !stdout_complete {
+                push_trace(PromptTraceEvent::new(
+                    "error", "CLI stdout read failed", "cli_stdout_read_failed",
+                    "error", elapsed_millis_u64(started),
+                ));
+                return Err(PromptError::Backend("cli_stdout_read_failed".into()));
+            }
 
-            let code = status.and_then(|s| s.code());
-            let agy_error = if is_agy_json {
-                cli_runner_io::agy_exit_error(code, &err_bytes, &out_bytes)
-            } else {
-                None
-            };
-            if let Some(error) = agy_error.or_else(|| {
-                (!status.is_some_and(|s| s.success()))
-                    .then(|| cli_exit_failure(program, code, &err_bytes, &out_bytes))
-            }) {
+            let blocked = trace_prompt_id.as_deref().zip(effective_trace)
+                .is_some_and(|(pid, store)| store.replay_blocked(pid));
+            let complete = !(out_cut || err_cut || blocked);
+            if let Some(error) = cli_runner_io::prompt_exit_error(
+                (program, is_agy_json), status, &err_bytes, &out_bytes, complete,
+            ) {
+                cli_runner_io::report_account(self.media_state.as_deref(), program, api_key.is_some(), (&err_bytes, &out_bytes), Some(&error));
                 push_trace(PromptTraceEvent::new(
                     "error",
                     "CLI failed",
@@ -631,7 +638,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             if let Some(input) = input
                 && let Err(err) = confirm_input(input, remaining_wait, timeout_err)
             {
-                if matches!(err, PromptError::Backend(_)) {
+                if matches!(err, PromptError::Backend(_) | PromptError::ProviderOutage(_)) {
                     push_trace(PromptTraceEvent::new(
                         "error",
                         "CLI input incomplete",
@@ -654,7 +661,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 return Err(PromptError::Backend("cli_output_too_large".into()));
             }
 
-            Ok((out_bytes, images))
+            Ok((out_bytes, images, out_cut))
         })()?;
 
         let raw_out = String::from_utf8_lossy(&out_bytes);
@@ -696,7 +703,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             };
             outputs.merge(parsed, &images, self.media_state.as_deref())?
         };
-        let reply = match api_key {
+        let reply = match &api_key {
             Some(key) => reply.replace(key.expose(), secrets::REDACTED),
             None => reply,
         };
@@ -720,71 +727,13 @@ impl CliPromptRunner for StdCliPromptRunner {
             ).with_execution(api_usage));
         }
 
+        cli_runner_io::report_account(self.media_state.as_deref(), program, api_key.is_some(), (&[], &[]), None);
         Ok(PromptExecutionOutput {
             reply,
             provider: request.provider.clone(),
             model,
             latency_ms: Some(latency_ms),
         })
-    }
-}
-
-fn write_input(
-    stdin: Option<impl Write + Send + 'static>,
-    prompt: String,
-    handoff: &mut dyn FnMut(),
-) -> Result<mpsc::Receiver<io::Result<()>>, PromptError> {
-    let mut stdin = stdin.ok_or_else(|| PromptError::Backend("cli_stdin_unavailable".into()))?;
-    let (tx, rx) = mpsc::sync_channel(1);
-    thread::Builder::new()
-        .spawn(move || {
-            let result = stdin.write_all(prompt.as_bytes());
-            drop(stdin);
-            let _ = tx.send(result);
-        })
-        .map_err(|_| PromptError::Backend("cli_stdin_write_failed".into()))?;
-    handoff();
-    Ok(rx)
-}
-
-fn confirm_input(
-    input: mpsc::Receiver<io::Result<()>>,
-    remaining_wait: impl Fn() -> Option<(&'static str, Duration)>,
-    timeout_err: impl Fn(&'static str) -> PromptError,
-) -> Result<(), PromptError> {
-    loop {
-        if thread_prompt_interrupted() {
-            return Err(PromptError::InvalidInput("prompt_interrupted".into()));
-        }
-        let Some((code, remaining)) = remaining_wait() else {
-            return Err(timeout_err("cli_idle_timeout"));
-        };
-        let interval = remaining.min(Duration::from_millis(20));
-        match input.recv_timeout(interval) {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(PromptError::Backend("cli_stdin_write_failed".into()));
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) if interval == remaining => {
-                return Err(timeout_err(code));
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
-    }
-}
-
-struct NonWsTracker<R> {
-    inner: R,
-    flag: Arc<AtomicBool>,
-}
-
-impl<R: Read> Read for NonWsTracker<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        if n > 0 && !self.flag.load(Ordering::Relaxed) && buf[..n].iter().any(|b| !b.is_ascii_whitespace()) {
-            self.flag.store(true, Ordering::Release);
-        }
-        Ok(n)
     }
 }
 

@@ -39,6 +39,25 @@ pub struct RunOverrides {
     pub web_index: Option<PathBuf>,
 }
 
+impl RunOverrides {
+    /// The replacement started after a restart only keeps `--staging`.
+    fn relaunch_plan(&self) -> Option<super::RelaunchPlan> {
+        let one_off = self.shared_state
+            || self.demo
+            || self.web
+            || self.port.is_some()
+            || self.config.is_some()
+            || self.web_index.is_some();
+        if one_off {
+            return None;
+        }
+        Some(super::RelaunchPlan {
+            runner: std::env::current_exe().ok()?,
+            staging: self.staging,
+        })
+    }
+}
+
 /// Everything [`super::run_with_options`] needs beyond the poll. `Default` is the plain daemon.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -110,6 +129,9 @@ pub struct Options {
     /// `FW_RAG_AUTO_SYNC_SECS` or `daemon_rag_sync`, clamped to 60..=86400 s; needs the HTTP API.
     /// Only the starting cadence: `POST /v1/rag/sync/config` changes it live.
     pub rag_auto_sync: Option<Duration>,
+    /// How to start the replacement after a requested restart. `None` when this run has
+    /// one-off overrides that a fresh start would lose.
+    pub relaunch: Option<super::RelaunchPlan>,
 }
 impl Options {
     /// Load options from the installed skill's config.json (HTTP switch, Phone PWA switch,
@@ -124,6 +146,7 @@ impl Options {
 
     pub(super) fn for_run(dir: &Path, args: &RunOverrides) -> io::Result<Self> {
         let mut options = Self::load_for_run(dir, args)?;
+        options.relaunch = args.relaunch_plan();
         if args.web && !args.demo {
             options.web_host.enabled = true;
             options.http.enabled = true;
@@ -347,6 +370,7 @@ impl Options {
             colab_fw_dir: default_runtime_fw_dir(),
             bridge_userdata: crate::t3_integration::userdata(),
             workspace_roots,
+            relaunch: None,
             rag_auto_sync: if http.enabled {
                 crate::rag_indexer::auto_sync_interval(
                     &config,

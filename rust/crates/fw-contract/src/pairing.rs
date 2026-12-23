@@ -93,6 +93,8 @@ pub struct DoctorResource {
     pub total_bytes: Option<u64>,
     pub available_bytes: Option<u64>,
     pub used_percent: Option<f64>,
+    /// Pressure level: `ok`, `warning`, `critical` or `unknown`.
+    pub level: String,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -103,6 +105,8 @@ pub struct DoctorDaemon {
     pub environment: String,
     /// `ready`, `not_ready` or `unknown`.
     pub snapshot: String,
+    /// When this daemon process started; `null` when the host could not report it.
+    pub started_at_ms: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
