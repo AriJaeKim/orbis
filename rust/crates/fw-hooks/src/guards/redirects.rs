@@ -2,7 +2,8 @@
 
 use super::bash_escapes::unescape;
 use super::bash_quotes::{
-    descriptor_name, first_expansion, is_assignment, is_name, requote, Heredocs, Rules,
+    descriptor_name, first_expansion, is_assignment, is_name, requote_all, strip_quotes, Heredocs,
+    Rules,
 };
 use super::git_names::MAX_DEPTH;
 
@@ -14,6 +15,9 @@ const OPERATORS: [&str; 12] = [
 /// Stands for a `<<<` that has no quotes. The next word is its text. No other text keeps
 /// this character, so `'<<<'` is a plain word.
 pub(super) const HERE_STRING: &str = "\u{e000}";
+
+/// How deep quotes in the name of a file are read, as in `"$(a "$(b)")"`.
+const MAX_QUOTED: usize = 8;
 
 const BREAKS: &str = " \t\r\n;|&()<>";
 
@@ -63,7 +67,9 @@ impl Reading {
         } else if self == Self::Typed && (text.contains("$(") || text.contains('`')) {
             self
         } else if self != Self::Bash
-            && (text.contains(['[', '{']) || text.as_bytes().windows(2).any(digits))
+            && (text.contains(['[', '{', '`'])
+                || text.contains("$(")
+                || text.as_bytes().windows(2).any(digits))
         {
             Self::Dash
         } else {
@@ -78,7 +84,8 @@ impl Reading {
         if self != Self::Bash {
             return digits && word.len() == 1;
         }
-        descriptor_name(word) == Some(word.len()) || (digits && word.parse::<i32>().is_ok())
+        let named = !word.is_empty() && descriptor_name(word).0 == word.len();
+        named || (digits && word.parse::<i32>().is_ok())
     }
 }
 
@@ -394,31 +401,43 @@ impl Reader<'_> {
 
     /// Adds the commands in `text`, which stood in quotes.
     fn quoted_commands(&mut self, text: &str) {
-        let (mut rest, depth, reading) = (text, self.depth + 1, self.reading);
+        self.commands_within(text, self.depth + 1);
+    }
+
+    fn commands_within(&mut self, text: &str, depth: usize) {
+        let (mut rest, reading) = (text, self.reading);
         let (bash, heredocs) = (reading == Reading::Bash, Heredocs::Commands);
         let rules = Rules { bash, heredocs };
         let mut steps = text.len().saturating_mul(16);
         while let Some(at) = rest.find(['$', '`']) {
-            rest = &rest[at..];
-            let (commands, len) = if rest.starts_with('`') {
+            // PowerShell has no such escape.
+            let escaped = reading != Reading::Typed
+                && rest[..at].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1;
+            rest = &rest[at + usize::from(escaped)..];
+            if escaped {
+                continue;
+            }
+            let (mut commands, mut within, mut len) = (String::new(), Vec::new(), 1);
+            if rest.starts_with('`') {
                 // In `"..."` a shell drops the backslash of `\"`, too.
-                let (commands, len) = backticks(rest, &['`', '\\', '$', '"']);
-                if reading == Reading::Typed {
-                    (commands, len)
-                } else {
-                    (requote(&commands, rules).0, len)
+                (commands, len) = backticks(rest, &['`', '\\', '$', '"']);
+                if reading != Reading::Typed {
+                    // It has quotes of its own, as in `"$(a "b")"`.
+                    (commands, within) = requote_all(&commands, rules);
                 }
-            } else if !rest.starts_with("$(") {
-                (String::new(), 1)
-            } else if reading == Reading::Typed {
-                let (commands, len) = read(&rest[2..], true, depth, reading);
+            } else if rest.starts_with("$(") && reading == Reading::Typed {
+                let (commands, end) = read(&rest[2..], true, depth, reading);
                 self.add(commands, false);
-                (String::new(), len + 2)
-            } else {
-                // It has quotes of its own, as in `"$(a "b")"`.
-                first_expansion(rest, rules, &mut steps)
-            };
+                len = end + 2;
+            } else if rest.starts_with("$(") {
+                (commands, within, len) = first_expansion(rest, rules, &mut steps);
+            }
             self.add(read(&commands, false, depth, reading).0, false);
+            if depth < MAX_QUOTED {
+                for text in within {
+                    self.commands_within(&text, depth + 1);
+                }
+            }
             rest = &rest[len..];
         }
     }
@@ -550,8 +569,11 @@ impl Reader<'_> {
         let (text, reading) = (self.text, self.reading);
         let top = self.top();
         if !operator.starts_with('&') && reading.takes_descriptor(&top.out[top.word..]) {
-            top.out.truncate(top.word);
+            let word = top.out.split_off(top.word);
+            // The commands in its subscript run before the one with the redirect.
+            self.quoted_commands(&strip_quotes(&word, Heredocs::Text));
         }
+        let top = self.top();
         top.end_word();
         top.out.push(' ');
         if operator == "<<<" {

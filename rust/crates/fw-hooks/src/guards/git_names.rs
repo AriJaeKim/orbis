@@ -167,7 +167,10 @@ fn names_shell(word: &str) -> bool {
             name,
             "su" | "sudo" | "doas" | "wsl" | "ssh" | "cmd" | "eval" | "source" | "xargs"
         )
-        || matches!(&variable[..end.unwrap_or(variable.len())], "SHELL" | "BASH")
+        || matches!(
+            &variable[..end.unwrap_or(variable.len())],
+            "SHELL" | "BASH" | "BASH_ARGV0"
+        )
 }
 
 /// Whether `word` is the name of the running shell, as in `$0` and `${0}`.

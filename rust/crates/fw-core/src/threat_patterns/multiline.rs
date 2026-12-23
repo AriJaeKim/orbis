@@ -412,6 +412,8 @@ pub(super) fn multiline_spans(
         if matches!(b, b';' | b'|' | b'&' | b'\n') {
             seg_start = i + 1;
             marks.operator(b as char);
+        } else if matches!(b, b'(' | b')') && !is_escaped(bytes, i) {
+            marks.operator(b as char);
         }
         i += 1;
         if b == b')' {

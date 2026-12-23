@@ -12,6 +12,8 @@ pub(super) struct Marks {
     tests: Vec<(usize, usize)>,
     /// Where a `[[` without its `]]` starts.
     open: Option<usize>,
+    /// The open parentheses since then.
+    depth: usize,
     /// Whether another command may have started since then.
     divided: bool,
 }
@@ -20,7 +22,7 @@ impl Marks {
     /// A word without quotes ends at `end`.
     pub fn word(&mut self, word: &str, end: usize) {
         if word == "[[" && (self.open.is_none() || self.divided) {
-            (self.open, self.divided) = (end.checked_sub(2), false);
+            (self.open, self.depth, self.divided) = (end.checked_sub(2), 0, false);
         } else if word == "]]"
             && let Some(start) = self.open.take()
         {
@@ -42,10 +44,14 @@ impl Marks {
         }
     }
 
-    /// Reads a `c` that is no part of a word. A test may hold any of these but a `;`.
+    /// Reads a `c` that is no part of a word. A test may hold any of these but a `;`. A
+    /// `)` without its `(` ends a pattern of `case`, as in `[[)`.
     pub fn operator(&mut self, c: char) {
-        if c == ';' {
-            self.open = None;
+        match c {
+            '(' => self.depth += 1,
+            ')' if self.depth > 0 => self.depth -= 1,
+            ')' | ';' => self.open = None,
+            _ => {}
         }
         self.divided |= matches!(c, '\n' | '|' | '&');
     }

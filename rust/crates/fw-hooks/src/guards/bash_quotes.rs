@@ -1,13 +1,13 @@
 //! Reads the quotes and escapes of Bash, and writes them so that every shell agrees.
 
-use super::bash_escapes::{ansi_end, ansi_escape, unescape};
+use super::bash_escapes::{ansi_end, ansi_escape, unescape, unescape_quotes};
 use super::git_names::runs_text;
 use super::heredocs::{heredoc, Bodies, Heredoc};
 
 mod names;
 mod written;
 pub(super) use names::{descriptor_name, is_assignment, is_name};
-pub(super) use written::{first_expansion, requote, strip_quotes};
+pub(super) use written::{first_expansion, requote, requote_all, strip_quotes};
 
 /// How many texts within a text, such as the lines of a heredoc, are read on their own.
 const NESTING: usize = 8;
@@ -565,7 +565,7 @@ impl<'a> Reader<'a> {
         };
         self.at += end + 1;
         if double {
-            self.put_raw(&self.text[from..self.at]);
+            self.put_raw(&unescape_quotes(&self.text[from..self.at]));
         } else if self.raw.is_none() {
             let body = unescape(&rest[..end], &['`', '\\', '$']);
             // Backticks cannot stand in others without an escape.
@@ -591,11 +591,6 @@ impl<'a> Reader<'a> {
         let (text, bash, raw) = (self.text, self.rules.bash, self.raw.is_some());
         let rest = &text[self.at..];
         let test = self.top().test;
-        let named = |len: &usize| text[from + len..].starts_with(['<', '>']);
-        let descriptor = match descriptor_name(&text[from..]).filter(named) {
-            Some(len) if bash && !test && self.top().start => len,
-            _ => 0,
-        };
         match c {
             // Quotes in a comment mean nothing.
             '#' if self.top().start => {
@@ -603,11 +598,7 @@ impl<'a> Reader<'a> {
                 return;
             }
             '#' => return self.put(Piece::Quoted(c)),
-            '{' if descriptor > 0 => {
-                self.begin_word(from);
-                self.at = from + descriptor;
-                return self.put_text(&text[from..self.at], |_| false);
-            }
+            '{' if bash && !test && self.top().start && self.descriptor(from) => return,
             // A brace within a word starts or ends no group.
             '{' | '}' if !self.top().start || !ends_word(rest) => {
                 self.begin_word(from);
@@ -691,6 +682,27 @@ impl<'a> Reader<'a> {
         if c == '\n' {
             self.lines(from);
         }
+    }
+
+    /// Reads the `{a}` or `{a[1]}` at `from` if it names the descriptor of a redirect.
+    fn descriptor(&mut self, from: usize) -> bool {
+        let text = &self.text[from..];
+        let (len, read) = descriptor_name(text);
+        self.steps = self.steps.saturating_sub(read);
+        if len == 0 || !text[len..].starts_with(['<', '>']) {
+            return false;
+        }
+        self.begin_word(from);
+        self.at = from + len;
+        // Only its form matters, and the commands in its subscript, which run.
+        self.put_text("{_", |_| false);
+        if let Some(at) = text[..len].find('[') {
+            self.put(Piece::Plain('['));
+            self.put_raw(&text[at + 1..len - 2]);
+            self.put(Piece::Plain(']'));
+        }
+        self.put(Piece::Plain('}'));
+        true
     }
 
     fn parenthesis(&mut self, from: usize) {
