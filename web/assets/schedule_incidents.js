@@ -21,15 +21,10 @@
     return parts.join(" · ");
   }
 
-  if (typeof module === "object" && module.exports) {
-    module.exports = { incidentTitle, incidentDetail };
-    return;
-  }
-  const { mount, el, button, request } = host.FWOperatorPanel;
-  const at = (ms) => new Date(ms).toLocaleString();
+  const at = (ms) => (typeof ms === "number" && Number.isFinite(ms) ? new Date(ms).toLocaleString() : "at an unknown time");
 
-  mount("scheduleIncidentsPanel", async (content, run) => {
-    const { V1_ROUTES } = await import("./generated/v1-routes.js");
+  /** Build the card in `content` and return the function that reloads it. */
+  function incidentsPanel(content, run, { el, button, request }, V1_ROUTES) {
     const note = el("p", "", "setting-desc"), list = el("div");
     content.append(note, list);
 
@@ -39,6 +34,7 @@
       const update = (label, status, done) => button(label, () => run(async () => {
         const path = V1_ROUTES.patchSchedulesIncidentsId.replace("{id}", encodeURIComponent(row.id));
         await request(path, "PATCH", { status });
+        await refresh();
         return done;
       }));
       if (row.status === "open") node.append(update("Acknowledge", "acknowledged", "Incident acknowledged"));
@@ -47,16 +43,29 @@
     }
 
     let shown;
-    return async () => {
+    async function refresh() {
       const data = await request(V1_ROUTES.getSchedulesIncidents);
       if (!Array.isArray(data.incidents)) throw new Error("Invalid incident list");
+      const unresolved = typeof data.unresolved_count === "number"
+        ? data.unresolved_count
+        : data.incidents.filter((row) => row.status !== "resolved").length;
       note.textContent = data.incidents.length
-        ? data.unresolved_count + " unresolved"
+        ? unresolved + " unresolved"
         : "No schedule incidents recorded.";
       const next = JSON.stringify(data.incidents);
       if (next === shown) return;
       shown = next;
       list.replaceChildren(...data.incidents.map(card));
-    };
+    }
+    return refresh;
+  }
+
+  if (typeof module === "object" && module.exports) {
+    module.exports = { incidentTitle, incidentDetail, incidentsPanel };
+    return;
+  }
+  host.FWOperatorPanel.mount("scheduleIncidentsPanel", async (content, run) => {
+    const { V1_ROUTES } = await import("./generated/v1-routes.js");
+    return incidentsPanel(content, run, host.FWOperatorPanel, V1_ROUTES);
   });
 })(typeof window === "object" ? window : globalThis);

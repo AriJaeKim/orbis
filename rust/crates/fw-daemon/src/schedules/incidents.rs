@@ -218,13 +218,15 @@ pub(super) fn apply(conn: &Connection, changes: &[Change]) -> rusqlite::Result<(
             Effect::Failed { kind, reason, opens } => {
                 let kind = kind_name(*kind);
                 // A monitor failure does not replace the failure a run already reported:
-                // a healthy monitor would then resolve it.
+                // a healthy monitor would then resolve it. An older run that finishes late only counts.
                 let updated = conn.execute(
                     "UPDATE schedule_incidents SET
-                        reason = CASE WHEN ?2 = 'monitor_failure' AND kind <> ?2 THEN reason ELSE ?3 END,
-                        kind = CASE WHEN ?2 = 'monitor_failure' THEN kind ELSE ?2 END,
-                        occurrence_id = ?4, run_number = ?5, failure_count = failure_count + 1,
-                        last_failure_at_ms = ?6
+                        reason = CASE WHEN ?5 < run_number OR (?2 = 'monitor_failure' AND kind <> ?2)
+                            THEN reason ELSE ?3 END,
+                        kind = CASE WHEN ?5 < run_number OR ?2 = 'monitor_failure' THEN kind ELSE ?2 END,
+                        occurrence_id = CASE WHEN ?5 < run_number THEN occurrence_id ELSE ?4 END,
+                        run_number = MAX(run_number, ?5), failure_count = failure_count + 1,
+                        last_failure_at_ms = MAX(last_failure_at_ms, ?6)
                      WHERE job_id = ?1 AND resolved_at_ms IS NULL",
                     params![id, kind, reason, change.occurrence_id, change.run_number, change.at_ms],
                 )?;

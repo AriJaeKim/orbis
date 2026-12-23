@@ -68,6 +68,33 @@ fn failures_share_one_incident_until_a_run_succeeds() {
 }
 
 #[test]
+fn an_older_run_that_fails_late_only_adds_to_the_count() {
+    let store = ScheduleStore::in_memory();
+    let id = create(&store, "sweep");
+    let runs = [1, 2, 3].map(|n| store.run_now(&id, NOW_MS + n).unwrap().1.occurrence_id);
+    let record = |run: usize, at: i64, status: OccurrenceStatus, text: &str| {
+        let receipt = DispatchedOccurrenceOutcome {
+            tool_calls_attempted: None,
+            no_change: false,
+            schedule_id: id.clone(),
+            occurrence_id: runs[run].clone(),
+            status,
+            finished_at_ms: at,
+            outcome: text.into(),
+        };
+        store.record_tick_outcomes(&[receipt]).unwrap();
+        only(&store)
+    };
+    let newest = record(2, NOW_MS + 100, Failed, "error: provider_error: x");
+    assert_eq!((newest.run_number, newest.failure_count), (3, 1));
+
+    let late = record(0, NOW_MS + 50, Failed, "error: timed out");
+    assert_eq!(late, ScheduleIncident { failure_count: 2, ..newest.clone() });
+    // Had the run number gone back to 1, this older success would count as a recovery.
+    assert_eq!(record(1, NOW_MS + 200, Succeeded, "ok"), late);
+}
+
+#[test]
 fn only_a_reason_code_is_stored() {
     let dir = temp_test_dir("incident-secrets");
     let store = ScheduleStore::open(dir.join(SCHEDULES_FILE_NAME)).unwrap();
