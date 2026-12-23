@@ -311,7 +311,9 @@ fn config_sync_one_bad_peer_does_not_block_the_others() {
     let c = Cluster::new();
     c[MAIN].sync_config();
     let ours = snapshot(&c[MAIN]);
-    for revision in [ours.config_revision + MAX_REVISION_JUMP + 1, MAX_REVISION] {
+    // The edit below gives Main one more revision before it compares.
+    let too_far = ours.config_revision + 1 + MAX_REVISION_JUMP + 1;
+    for revision in [too_far, MAX_REVISION] {
         let far = Snapshot::seal(ours.config.clone(), revision, 1, &ours.source_node_id).unwrap();
         rewrite(&c[BACKUP], |state| state.snapshot = Some(far));
         let model = format!("org-{revision}");
