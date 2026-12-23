@@ -57,6 +57,8 @@ mod command_regressions_r2;
 #[cfg(test)]
 mod command_regressions_r20;
 #[cfg(test)]
+mod command_regressions_r21;
+#[cfg(test)]
 mod command_regressions_r3;
 #[cfg(test)]
 mod command_regressions_r4;
@@ -81,6 +83,7 @@ mod file_removal;
 mod finding;
 mod git_branches;
 mod git_commands;
+mod groups;
 mod hardline;
 mod heredoc;
 mod heredoc_commit;

@@ -68,6 +68,9 @@ fn own_code(
                 }
                 continue;
             }
+            b'$' if ansi_c::skip_dollar(text, i, true).is_some() => {
+                ansi_c::skip_dollar(text, i, true).unwrap_or(i + 1)
+            }
             _ if substitution => {
                 emit(out, "$");
                 i = own_code(text, i + 2, Until::Paren, nesting + 1, steps, &mut None)?;

@@ -35,6 +35,8 @@ fn skip_double_quoted(command: &str, start: usize) -> Option<usize> {
             i += 1 + next.len_utf8();
         } else if b == b'"' {
             return Some(i + 1);
+        } else if let Some(end) = super::ansi_c::skip_dollar(command, i, true) {
+            i = end;
         } else if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
             i = super::fetch_subst::body_end(command, i + 2) + 1;
         } else if b == b'`' {
