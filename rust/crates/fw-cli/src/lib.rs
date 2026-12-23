@@ -836,6 +836,7 @@ where
 {
     match utf8_args(iter) {
         Ok(args) if args.first().map(String::as_str) == Some("watch") => watch::run_streaming(&args[1..], out),
+        Ok(args) if args.first().map(String::as_str) == Some("compact-output") => compact_output::run_streaming(&args[1..], out),
         Ok(args) => run_args(&args),
         Err(o) => o,
     }
