@@ -22,10 +22,12 @@ use crate::{is_dir_non_reparse, is_regular_non_reparse, open_no_follow, provider
 pub(crate) mod media;
 mod peer_config;
 pub(crate) mod steer;
+mod delegate_directory;
 mod thread_summaries;
 #[cfg(test)]
 mod receipt_tests;
 pub use peer_config::{change_peer_config, get_peers};
+pub use delegate_directory::list_delegate_directory;
 pub use thread_summaries::list_thread_summaries;
 
 /// Folder under the skill directory that holds the daemon's private state.
@@ -1912,7 +1914,7 @@ mod tests {
             DaemonErrorCode::InvalidInput
         );
 
-        let (port, heads) = serve(9, |head| {
+        let (port, heads) = serve(10, |head| {
             if head.starts_with("GET /v1/threads HTTP/1.1") {
                 http("200 OK", br#"{"schema_version":1,"threads":[{"id":"thr_1","title":"T","provider":"claude","model":"opus","created_at":"2026-12-07T00:00:00Z","updated_at":"2026-12-07T00:00:00Z","messages":[]}]}"#)
             } else if head.starts_with("POST /v1/threads HTTP/1.1") {
@@ -1929,6 +1931,8 @@ mod tests {
                 http("201 Created", br#"{"schema_version":1,"message":{"id":"msg_1","role":"user","content":"hi","created_at":"2026-12-07T00:00:01Z"},"thread":{"id":"thr_1","title":"T","provider":"claude","model":"opus","created_at":"2026-12-07T00:00:00Z","updated_at":"2026-12-07T00:00:01Z","messages":[]}}"#)
             } else if head.starts_with("GET /v1/delegates HTTP/1.1") {
                 http("200 OK", br#"{"schema_version":1,"delegates":[{"id":"del_1","parent_thread_id":"thr_1","provider":"claude","model":"opus","state":"working","updated_at":"2026-12-07T00:00:03Z"}]}"#)
+            } else if head.starts_with("GET /v1/delegates?limit=200 HTTP/1.1") {
+                http("200 OK", br#"{"schema_version":1,"delegates":[{"id":"del_1"}],"total":201,"has_more":true,"next_cursor":"aa"}"#)
             } else if head.starts_with("POST /v1/delegates HTTP/1.1") {
                 http("201 Created", br#"{"schema_version":1,"delegate":{"id":"del_1","parent_thread_id":"thr_1","provider":"claude","model":"opus","state":"starting","updated_at":"2026-12-07T00:00:02Z"},"command_plan":{"argv":["claude"]}}"#)
             } else if head.starts_with("GET /v1/delegates/del_1 HTTP/1.1") {
@@ -1963,9 +1967,12 @@ mod tests {
         assert_eq!(del_res["delegate"]["id"], "del_1");
         assert_eq!(get_delegate(&a, "del_1").unwrap()["state"], "working");
         assert_eq!(list_delegates(&a).unwrap()[0]["id"], "del_1");
+        assert_eq!(list_delegate_directory(&a, 0).unwrap_err().code, DaemonErrorCode::InvalidInput);
+        let directory = list_delegate_directory(&a, 200).unwrap();
+        assert_eq!((&directory["has_more"], &directory["next_cursor"]), (&true.into(), &"aa".into()));
         assert_eq!(cancel_delegate(&a, "del_1", Some("stop")).unwrap()["state"], "cancelled");
 
-        let received: Vec<String> = heads.iter().take(9).collect();
+        let received: Vec<String> = heads.iter().take(10).collect();
         assert!(received.iter().all(|h| h.contains(&format!("Authorization: Bearer {TOKEN}\r\n"))));
     }
 

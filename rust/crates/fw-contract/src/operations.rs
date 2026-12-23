@@ -277,8 +277,15 @@ pub struct PromptRequest {
 
 #[derive(JsonSchema)]
 pub struct ThreadResponse {
-    /// Present on full and paged reads unless preview or a delegate opt-out is requested.
+    /// Running subthreads, then the newest finished ones, as shortened list rows.
+    /// Older ones need `subthreads_cursor`. Absent when preview or a delegate
+    /// opt-out is requested without a subthread parameter.
     pub delegates: Option<Vec<crate::work::Delegate>>,
+    /// Exact number of subthreads, including those not listed.
+    pub subthread_total: Option<usize>,
+    pub subthread_running: Option<usize>,
+    pub subthreads_has_more: Option<bool>,
+    pub subthreads_next_cursor: Option<String>,
     /// True when the transcript was read but the delegate lookup failed.
     #[serde(default)]
     #[schemars(with = "bool", extend("const" = true))]

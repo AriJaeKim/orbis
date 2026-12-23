@@ -1,10 +1,10 @@
 //! Local observations use one shared pool because backlog rows have no provider affinity.
 use super::*;
 use crate::toggles::{ToggleState, ToggleStore};
-use crate::slot_refill_concurrency::{burn_raises_quota_cap, host_constrained, stream_concurrency};
+use crate::slot_refill_concurrency::{host_constrained, stream_concurrency};
 use fw_core::pacing_concurrency::StreamConcurrency;
 use fw_core::slot_refill::{ProviderGateDecision, SlotRefillPolicy, plan_refills};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 
 #[path = "slot_refill_jobs.rs"]
 mod jobs;
@@ -12,8 +12,17 @@ mod jobs;
 mod cached;
 pub(crate) use cached::summary;
 use cached::allowed_providers;
+#[path = "slot_refill_pacing.rs"]
+mod pacing;
+#[cfg(test)]
+use {crate::slot_refill_concurrency::burn_raises_quota_cap, pacing::pacing_gate};
+pub(crate) use pacing::pacing_gate_with_toggles;
+use pacing::ProviderStreams;
+#[path = "slot_refill_pools.rs"]
+pub(crate) mod pools;
 
 const MAX_SCAN_ROWS: usize = 256;
+const MAX_POOL_ROWS: usize = 4096;
 const LOCAL_POOL: &str = "local";
 
 fn read_config(dir: &Path) -> Option<Value> {
@@ -34,11 +43,17 @@ fn settings(dir: &Path) -> Option<(ToggleState, SlotRefillPolicy, Value)> {
     Some((t, policy, config))
 }
 
+/// A host guard for this computer replaces the general limits.
+fn apply_refill(saved: &fw_core::slot_refill::SlotRefill, policy: &mut SlotRefillPolicy) {
+    saved.apply_to(policy);
+    saved.guard_host(policy, &[fw_core::elastic_pools::LOCAL_HOST, crate::host::name()]);
+}
+
 /// Scale-up needs both the config flag and the Auto Mode policy to allow it.
 fn effective_policy(dir: &Path, t: &ToggleState, config: &Value) -> Option<SlotRefillPolicy> {
     let mut policy = fw_hooks::auto_refill::policy(config)?;
     if let Some(engine) = &t.engine_settings {
-        engine.slot_refill.apply_to(&mut policy);
+        apply_refill(&engine.slot_refill, &mut policy);
         if let Some(limit) = engine.limits.max_open_prs.map(std::num::NonZeroU32::get) {
             policy.max_open_prs = Some(policy.max_open_prs.map_or(limit, |max| max.min(limit)));
         }
@@ -56,7 +71,7 @@ pub(crate) fn effective_policy_for_state(dir: &Path, t: &ToggleState) -> SlotRef
         .unwrap_or_else(|| {
             let mut policy = SlotRefillPolicy::default();
             if let Some(engine) = &t.engine_settings {
-                engine.slot_refill.apply_to(&mut policy);
+                apply_refill(&engine.slot_refill, &mut policy);
             }
             policy
         })
@@ -87,6 +102,16 @@ pub(crate) fn prompt_count(web: Option<&crate::web_host_routes::WebHostConfig>) 
 mod routing;
 use routing::Routes;
 
+/// Open the backlog read-only. The inner None means there is no backlog yet.
+fn open_backlog(dir: &Path) -> Option<Option<Connection>> {
+    use crate::backlog::{Error, Ledger};
+    match Ledger::open_readonly(dir, 100) {
+        Ok(db) => Some(Some(db)),
+        Err(Error::Missing) => Some(None),
+        Err(_) => None,
+    }
+}
+
 fn backlog(
     dir: &Path,
     t: &ToggleState,
@@ -96,21 +121,7 @@ fn backlog(
     routes: &mut Routes,
     input: &mut Input,
 ) -> Option<()> {
-    use crate::storage::regular_exists_no_follow;
-    let path = dir.join("backlog.sqlite3");
-    if !regular_exists_no_follow(&path).ok()? {
-        return Some(());
-    }
-    for suffix in ["-wal", "-shm", "-journal"] {
-        regular_exists_no_follow(&dir.join(format!("backlog.sqlite3{suffix}"))).ok()?;
-    }
-    let mut db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .ok()?;
-    db.busy_timeout(std::time::Duration::from_millis(100))
-        .ok()?;
+    let Some(mut db) = open_backlog(dir)? else { return Some(()) };
     let tx = db.transaction().ok()?;
     let mut keys = tx.prepare("SELECT DISTINCT worktree FROM backlog_items WHERE status='in_progress' AND worktree IS NOT NULL LIMIT ?").ok()?;
     input.snapshot.active_conflict_keys = keys
@@ -136,16 +147,32 @@ fn backlog(
         WHERE status='todo' AND terminal_receipt_json IS NULL
         AND NOT EXISTS (SELECT 1 FROM refill_claims WHERE item_id=q.id)
         AND (priority,seq) > (?1,?2)
+        AND repo NOT IN (SELECT value FROM json_each(?4))
         ORDER BY priority,seq LIMIT ?3",
         )
         .ok()?;
     // Resume after the last probe even if its row was removed between ticks.
     let repos = routes.checks.repos.clone();
-    let cursor = routes.cursor.take().unwrap_or_default();
+    let cursor = routes.cursor.take();
+    // A partial scan cannot tell whether a project has nothing to start.
+    let mut complete = cursor.is_none();
+    let cursor = cursor.unwrap_or_default();
+    let budget = routes.budget.take();
+    // Rows past a project's budget cost no checks, so read more of them.
+    let (limit, closed) = budget.as_ref()
+        .map_or((routes.rows_left, "[]"), |budget| (MAX_POOL_ROWS, budget.closed_repos.as_str()));
+    let mut scanned = 0;
     let rows = rows
-        .query_map(rusqlite::params![cursor.0, cursor.1, routes.rows_left as i64], |row| {
+        .query_map(rusqlite::params![cursor.0, cursor.1, limit as i64, closed], |row| {
             let id: String = row.get(0)?;
             let repo: String = row.get(4)?;
+            let project = match &budget {
+                Some(budget) => match budget.admits(&repo, &id) {
+                    Some(project) => Some(project),
+                    None => return Ok(None),
+                },
+                None => None,
+            };
             let title: String = row.get(5)?;
             let notes: String = row.get(6)?;
             let mut branch: Option<String> = row.get(7)?;
@@ -158,7 +185,7 @@ fn backlog(
                 path = Some(plan.path);
             }
             let prompt = crate::backlog::refill_prompt(&row.get::<_, String>(9)?, &repo, branch.as_deref().unwrap_or_default(), &title, &notes);
-            Ok((RefillCandidate {
+            Ok(Some((RefillCandidate {
                 task_id: id,
                 priority: match row.get::<_, String>(1)?.as_str() {
                     "P0" => 4,
@@ -173,15 +200,22 @@ fn backlog(
                 is_heavy_local: true,
                 remote_eligible: false,
                 conflict_key: path,
-            }, provision, row.get::<_,bool>(12)?.then_some((repo, branch, head, pr)), prompt, row.get::<_,String>(3)?, (row.get(1)?, row.get(8)?)))
+            }, provision, row.get::<_,bool>(12)?.then_some((repo, branch, head, pr)), prompt, row.get::<_,String>(3)?, (row.get(1)?, row.get(8)?), project)))
         }).ok()?;
     let mut skipped_for_capacity = false;
     let mut last_position = None;
     for row in rows {
-        if routes.checks.exhausted() || input.candidates.len() >= MAX_CANDIDATES {
+        if routes.checks.exhausted() || input.candidates.len() >= MAX_CANDIDATES || routes.rows_left == 0 {
+            complete = false;
             break;
         }
-        let (mut candidate, provision, imported, prompt, revision, position) = row.ok()?;
+        if budget.as_ref().is_some_and(pools::Budget::filled) {
+            break;
+        }
+        scanned += 1;
+        let Some((mut candidate, provision, imported, prompt, revision, position, project)) = row.ok()? else {
+            continue;
+        };
         routes.rows_left -= 1;
         last_position = Some(position.clone());
         let Some(path) = candidate.conflict_key.as_deref() else { continue };
@@ -225,12 +259,23 @@ fn backlog(
         }
         if !checkout {
             routes.selected.remove(&candidate.task_id);
+            if let Some(budget) = &budget {
+                budget.rest_task(&candidate.task_id);
+            }
             continue;
         }
         routes.burn_queued |= input.snapshot.burn_mode_providers.contains(&provider);
         routes.cursor = None;
         candidate.provider = provider;
+        if let (Some(budget), Some(project)) = (&budget, project) {
+            budget.offer(&project);
+        }
         input.candidates.push(candidate);
+    }
+    if let Some(budget) = &budget
+        && complete && scanned < MAX_POOL_ROWS && !skipped_for_capacity
+    {
+        budget.rest_idle_projects();
     }
     // Even rejected rows consume the tick budget, including during refresh,
     // unless a higher-priority valid candidate was skipped solely for capacity.
@@ -238,164 +283,6 @@ fn backlog(
         routes.cursor = last_position;
     }
     Some(())
-}
-
-fn flag_not_false(value: &Value) -> bool {
-    !matches!(value, Value::Null | Value::Bool(false))
-}
-
-fn reset_expired_or_invalid(value: &Value, now_epoch_secs: f64) -> bool {
-    let epoch = &value["resets_at_epoch"];
-    if !epoch.is_null() {
-        let Some(ts) = epoch.as_f64().filter(|v| v.is_finite()) else {
-            return true;
-        };
-        if ts <= now_epoch_secs {
-            return true;
-        }
-    }
-    let iso = &value["resets_at"];
-    if !iso.is_null() {
-        let Some(ts) = iso
-            .as_str()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
-            .map(|dt| dt.timestamp() as f64)
-        else {
-            return true;
-        };
-        if ts <= now_epoch_secs {
-            return true;
-        }
-    }
-    false
-}
-
-fn invalid_usage(value: &Value, now_epoch_secs: f64) -> bool {
-    flag_not_false(&value["reset_invalid"])
-        || flag_not_false(&value["reset_passed"])
-        || reset_expired_or_invalid(value, now_epoch_secs)
-        || match &value["limit_reached"] {
-            Value::Null | Value::Bool(false) => false,
-            Value::String(s) => !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("none"),
-            _ => true,
-        }
-}
-
-fn meter_within_caps(meter: &Value, hard_cap: f64, five_h_cap: f64, now_epoch_secs: f64) -> bool {
-    if invalid_usage(meter, now_epoch_secs) {
-        return false;
-    }
-    let mut observed = false;
-    for key in ["five_hour", "weekly", "seven_day", "primary", "secondary"] {
-        let window = &meter[key];
-        if window.is_null() {
-            continue;
-        }
-        if !window.is_object() || invalid_usage(window, now_epoch_secs) {
-            return false;
-        }
-        let cap = match key {
-            "five_hour" => five_h_cap,
-            "primary" | "secondary" if window["window_min"].as_f64() == Some(300.0) => five_h_cap,
-            _ => hard_cap,
-        };
-        if !window["pct"]
-            .as_f64()
-            .is_some_and(|pct| (0.0..cap).contains(&pct))
-        {
-            return false;
-        }
-        observed = true;
-    }
-    observed
-}
-
-#[cfg(test)]
-fn pacing_gate(status: &Value, modes: &Value, provider: &str) -> ProviderGateDecision {
-    pacing_gate_with_toggles(status, modes, None, provider)
-}
-
-pub(crate) fn pacing_gate_with_toggles(
-    status: &Value,
-    modes: &Value,
-    toggles: Option<&ToggleState>,
-    provider: &str,
-) -> ProviderGateDecision {
-    use crate::web_host_routes::provider_name_aliases;
-    let never_hold = crate::web_host_routes::never_hold(modes, toggles, provider);
-    if crate::web_host_routes::held_with_modes(status, &Value::Null, toggles, provider, modes)
-    {
-        return ProviderGateDecision::Hold;
-    }
-    const DEFAULT_HARD_CAP_PCT: f64 = 85.0;
-    let mut names = std::iter::once(provider).chain(
-        provider_name_aliases(provider)
-            .iter()
-            .copied()
-            .filter(|&k| k != provider),
-    );
-    let mut configured_cap: Option<f64> = None;
-    let mut reserve: f64 = 0.0;
-    if let Some(t) = toggles {
-        for pacing in names.clone().filter_map(|k| t.provider_pacing.get(k)) {
-            if pacing.validate().is_err() {
-                return ProviderGateDecision::Hold;
-            }
-            if let Some(cap) = pacing.hard_cap_pct {
-                configured_cap = Some(configured_cap.map_or(cap, |old| old.min(cap)));
-            }
-            reserve = reserve.max(pacing.reserve_5h_pct.unwrap_or_default());
-        }
-    }
-    let burn = burn_raises_quota_cap(modes, toggles, provider);
-    let hard_cap = configured_cap.unwrap_or(DEFAULT_HARD_CAP_PCT).min(if burn {
-        100.0
-    } else {
-        DEFAULT_HARD_CAP_PCT
-    });
-    let five_h_cap = (100.0 - reserve).min(hard_cap);
-
-    let now_epoch_secs = chrono::Utc::now().timestamp() as f64;
-    let mut live = false;
-    let mut step_down = false;
-    for name in names.clone() {
-        let meter = &status["meters"][name];
-        if !meter.is_null() {
-            if !meter.is_object()
-                || meter["ok"] != true
-                || flag_not_false(&meter["stale"])
-                || !meter_within_caps(meter, hard_cap, five_h_cap, now_epoch_secs)
-            {
-                return ProviderGateDecision::Hold;
-            }
-            live = true;
-        }
-        let mode = &status["provider_pacing_modes"][name];
-        step_down |= [
-            mode,
-            &meter["pacing_mode"],
-            &modes["provider_pacing_modes"][name],
-        ]
-        .iter()
-        .any(|m| matches!(m.as_str(), Some("slow" | "step_down")));
-    }
-    if step_down && !never_hold {
-        return ProviderGateDecision::StepDown;
-    }
-    if live {
-        return ProviderGateDecision::Allow;
-    }
-    // Only a live mode can supply evidence in the absence of all alias meters.
-    if names.any(|name| {
-        matches!(
-            status["provider_pacing_modes"][name].as_str(),
-            Some("normal" | "burn" | "catch_up")
-        )
-    }) {
-        ProviderGateDecision::Allow
-    } else {
-        ProviderGateDecision::Hold
-    }
 }
 
 fn pacing_modes(status: &Value, config: &Value, t: &ToggleState) -> Value {
@@ -416,17 +303,10 @@ fn local(
     open_prs: Option<u32>,
     routes: &mut Routes,
 ) -> Option<Input> {
-    let modes = pacing_modes(status, config, t);
-    let mut gates = BTreeMap::new();
-    for key in modes["provider_pacing_modes"]
-        .as_object()
-        .into_iter()
-        .flat_map(|map| map.keys())
-        .map(String::as_str)
-        .chain(["codex", "claude", "gemini", "antigravity"])
-    {
-        gates.insert(key.to_owned(), pacing_gate_with_toggles(status, &modes, Some(t), key));
-    }
+    let policy = effective_policy(dir, t, config);
+    let streams = ProviderStreams::read(t, policy.as_ref(), config, status, routes.providers, ram, cpu);
+    let headroom = streams.headroom(active);
+    let burn = streams.allows_burn();
     let mut input = Input {
         snapshot: SlotSnapshot {
             active_slots_per_pool: active.map(|n| (LOCAL_POOL.into(), n)).into_iter().collect(),
@@ -434,24 +314,25 @@ fn local(
             current_ram_pct: ram,
             current_cpu_pct: cpu,
             active_heavy_local: (routes.sample_heavy)()?,
-            provider_gates: gates,
-            burn_mode_providers: Default::default(),
-            serial_providers: Default::default(),
+            provider_gates: streams.gates,
+            burn_mode_providers: streams.parallel,
+            serial_providers: streams.serial,
             active_conflict_keys: Default::default(),
             open_prs_count: open_prs,
         },
         candidates: vec![],
     };
-    let policy = effective_policy(dir, t, config);
-    let constrained = policy.as_ref().is_some_and(|p| host_constrained(p, ram, cpu));
-    let now = chrono::Utc::now();
-    for provider in input.snapshot.provider_gates.keys().chain(t.providers.keys()) {
-        let group = match stream_concurrency(status, &modes, routes.providers, Some(t), provider, constrained, now) {
-            StreamConcurrency::Parallel => &mut input.snapshot.burn_mode_providers,
-            StreamConcurrency::Serial => &mut input.snapshot.serial_providers,
-            StreamConcurrency::Normal => continue,
+    routes.budget = None;
+    if automatic_refill(t)
+        && let Some(policy) = policy.as_ref().filter(|p| p.elastic)
+    {
+        // Unknown occupancy already blocks every start.
+        let live = pools::Live {
+            t, policy, active: active.unwrap_or(usize::MAX), provider_headroom: headroom, burn, ram, cpu,
         };
-        group.insert(provider.clone());
+        let budget = live.budget(dir, &routes.resting)?;
+        routes.burn_queued |= burn && budget.queued;
+        routes.budget = Some(budget);
     }
     backlog(dir, t, policy.as_ref(), automatic_refill(t), active, routes, &mut input)?;
     Some(input)
@@ -507,6 +388,7 @@ pub(crate) struct SlotRefillRuntime {
     providers: Value,
     store: crate::auto_policy::AutoPolicyStore,
     cursor: Option<(String, i64)>,
+    resting: pools::Resting,
 }
 
 impl SlotRefillRuntime {
@@ -525,6 +407,7 @@ impl SlotRefillRuntime {
             store,
             providers,
             cursor: None,
+            resting: Default::default(),
             queue: Default::default(),
             worktrees: None,
             pr_snapshot: None,
@@ -566,6 +449,7 @@ pub(crate) fn tick(
     let automatic = automatic_refill(&t);
     let mut routes = Routes::with_store(runtime.store.clone(), &t, status, &runtime.providers, sessions);
     routes.sample_heavy = runtime.sample_heavy;
+    routes.resting = runtime.resting.clone();
     if automatic {
         if let Some(service) = runtime.worktrees.take() {
             runtime.repos = crate::worktrees::RefillRepos::new(service);
@@ -663,6 +547,10 @@ pub(crate) fn tick(
                                     {
                                         return Err("refill_disabled");
                                     }
+                                    // The plan used the previous budgets. The next tick plans again.
+                                    if pools::saved_pools(settings) != pools::saved_pools(&t) {
+                                        return Err("project_budget");
+                                    }
                                     let modes = pacing_modes(status, &config, settings);
                                     if pacing_gate_with_toggles(status, &modes, Some(settings), &candidate.provider)
                                         != ProviderGateDecision::Allow
@@ -719,6 +607,9 @@ pub(crate) fn tick(
                     if approval_held {
                         held.record(&route.position);
                     }
+                    if policy.elastic && (approval_held || matches!(outcome, "conflict" | "provision_failed")) {
+                        routes.resting.rest_task(&candidate.task_id);
+                    }
                     if outcome == "launched" {
                         launched += 1;
                         current = current.map(|n| n.saturating_add(1));
@@ -736,7 +627,7 @@ pub(crate) fn tick(
                         launched, routes.checks.exhausted() || checks.exhausted() || routes.rows_left == 0,
                     )
                 };
-                if launched > 0 && matches!(outcome, "conflict" | "stream_limit" | "provider_held") {
+                if launched > 0 && matches!(outcome, "conflict" | "stream_limit" | "provider_held" | "project_budget") {
                     "launched"
                 } else {
                     outcome
@@ -787,6 +678,9 @@ pub(crate) fn tick(
     summary["burn_active"] = json!(burn_active);
     summary["parallel_providers"] = json!(allowed_providers(&snapshot, &snapshot.burn_mode_providers));
     summary["serial_providers"] = json!(allowed_providers(&snapshot, &snapshot.serial_providers));
+    if policy.elastic {
+        summary["unlaunchable_projects"] = json!(routes.resting.project_ids());
+    }
     for (key, value) in cached::capacity_settings(&t, &policy) {
         summary[key] = value;
     }

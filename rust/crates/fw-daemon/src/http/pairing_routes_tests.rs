@@ -335,6 +335,8 @@ fn paired_scope_denies_every_sensitive_resource() {
         Resource::Schedules,
         Resource::ScheduleRun("sched_1"),
         Resource::ScheduleNotepad("sched_1"),
+        Resource::ScheduleIncidents,
+        Resource::ScheduleIncident(1),
         Resource::HookTimers,
         Resource::HookTimerRun("h1"),
         Resource::HarnessPrompt,

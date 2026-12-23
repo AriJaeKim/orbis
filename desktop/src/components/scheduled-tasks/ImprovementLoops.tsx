@@ -1,3 +1,5 @@
+import { useOnReshow } from "../../KeepAlive";
+import { readView, writeView } from "../../viewCache";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { loopsClient as defaultClient, type LoopCatalog, type LoopChange, type LoopEntry, type LoopsClient } from "./loopsClient";
 
@@ -49,7 +51,7 @@ function LoopRow({ loop, busy, onChange }: { loop: LoopEntry; busy: boolean; onC
 }
 
 export function ImprovementLoops({ client = defaultClient }: ImprovementLoopsProps) {
-  const [catalog, setCatalog] = useState<LoopCatalog | null>(null);
+  const [catalog, setCatalog] = useState<LoopCatalog | null>(() => readView<LoopCatalog>(client));
   const [failed, setFailed] = useState(false);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
@@ -63,9 +65,11 @@ export function ImprovementLoops({ client = defaultClient }: ImprovementLoopsPro
     try {
       const next = await client.list();
       if (seq !== requestSeq.current) return;
+      writeView(client, next);
       setCatalog(next);
     } catch {
       if (seq !== requestSeq.current) return;
+      writeView(client, null);
       setCatalog(null);
       setFailed(true);
     } finally {
@@ -78,18 +82,29 @@ export function ImprovementLoops({ client = defaultClient }: ImprovementLoopsPro
     return () => { requestSeq.current += 1; };
   }, [load]);
 
+  // Shown again: reconcile behind the cached rows, unless a change is still waiting for the daemon.
+  useOnReshow(() => { if (busy === null) void load(); });
+
+  function showLoop(entry: LoopEntry) {
+    setCatalog((current) => current && { ...current, loops: current.loops.map((l) => (l.id === entry.id ? entry : l)) });
+  }
+
   async function update(id: string, change: LoopChange) {
     const seq = ++requestSeq.current;
     setBusy(id);
     setLoading(false);
     setMessage(null);
+    const before = catalog?.loops.find((l) => l.id === id);
+    if (before && change.enabled !== undefined) showLoop({ ...before, enabled: change.enabled });
     try {
       const loop = await client.update(id, change);
       if (seq !== requestSeq.current) return;
-      setCatalog((current) => current && { ...current, loops: current.loops.map((l) => (l.id === id ? loop : l)) });
+      showLoop(loop);
+      if (catalog) writeView(client, { ...catalog, loops: catalog.loops.map((l) => (l.id === id ? loop : l)) });
       setMessage(`${loop.name} updated.`);
     } catch {
       if (seq !== requestSeq.current) return;
+      if (before) showLoop(before);
       setMessage("The daemon did not confirm the loop change. Nothing was changed here.");
     } finally {
       if (seq === requestSeq.current) setBusy(null);

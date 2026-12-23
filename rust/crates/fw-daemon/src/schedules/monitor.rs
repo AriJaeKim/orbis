@@ -20,7 +20,7 @@ const MAX_DIFF_BYTES: usize = 4_000;
 const MAX_SHOWN_OUTPUT_BYTES: usize = 4_000;
 const MAX_STDERR_SUMMARY_BYTES: usize = 160;
 const SHORT_HASH_CHARS: usize = 12;
-const NO_CHANGE_PREFIX: &str = "no_change";
+pub(super) const NO_CHANGE_PREFIX: &str = "no_change";
 const CUT_MARKER: &str = "\n... [cut]";
 
 pub use fw_contract::schedule_state::ScheduleMonitor;

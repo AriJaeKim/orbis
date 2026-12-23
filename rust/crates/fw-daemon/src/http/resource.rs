@@ -45,6 +45,7 @@ pub(super) enum Resource<'a> {
     Peers,
     DelegationBalance,
     DelegationBalancePolicy,
+    SlotRefillPools,
     TailscaleStatus,
     Doctor,
     StandaloneCutover,
@@ -121,6 +122,10 @@ pub(super) enum Resource<'a> {
     ScheduleRun(&'a str),
     /// `GET`/`PUT`/`DELETE /v1/schedules/{id}/notepad`.
     ScheduleNotepad(&'a str),
+    /// `GET /v1/schedules/incidents`.
+    ScheduleIncidents,
+    /// `PATCH /v1/schedules/incidents/{id}`.
+    ScheduleIncident(i64),
     /// `GET /v1/schedules/{id}/runs/{number}/artifact`.
     ScheduleArtifact(&'a str, u64),
     /// `GET`/`POST /v1/schedules/blueprints`.

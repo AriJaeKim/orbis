@@ -386,6 +386,10 @@ export type ThreadResponse = {
   older_cursor?: string | null;
   preview?: boolean | null;
   schema_version: number;
+  subthread_running?: number | null;
+  subthread_total?: number | null;
+  subthreads_has_more?: boolean | null;
+  subthreads_next_cursor?: string | null;
   thread: ThreadRecord;
 };
 export type ThreadRuntime = {

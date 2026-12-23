@@ -1,3 +1,5 @@
+import { useOnReshow } from "../../KeepAlive";
+import { readView, writeView } from "../../viewCache";
 import { useEffect, useId, useRef, useState } from "react";
 import type { LoopScheduler } from "./loopsClient";
 import { ScheduleForm } from "./ScheduleForm";
@@ -27,9 +29,9 @@ export function ScheduledTasksPanel(props: ScheduledTasksPanelProps) {
   const { client } = props;
   const headingId = useId();
   const [filter, setFilter] = useState<ScheduledTaskFilter>("All");
-  const [data, setData] = useState<ScheduleList | null>(null);
+  const [data, setData] = useState<ScheduleList | null>(() => client ? readView<ScheduleList>(client) : null);
   const [fallbackScheduler, setFallbackScheduler] = useState<LoopScheduler | null>(null);
-  const [loading, setLoading] = useState(Boolean(client));
+  const [loading, setLoading] = useState(() => Boolean(client && !readView(client)));
   const [reload, setReload] = useState(0);
   const [editor, setEditor] = useState<Editor | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
@@ -38,14 +40,20 @@ export function ScheduledTasksPanel(props: ScheduledTasksPanelProps) {
   const [notice, setNotice] = useState("");
   const opener = useRef<HTMLButtonElement | null>(null);
   const refreshButton = useRef<HTMLButtonElement | null>(null);
+  const saveRevision = useRef(0);
 
   useEffect(() => {
     if (!client) return;
     let current = true;
+    const revision = saveRevision.current;
     client.list().then(list => {
-      if (current) setData(list);
+      // A list read before a save began must not overwrite that save.
+      if (!current || revision !== saveRevision.current) return;
+      writeView(client, list);
+      setData(list);
     }).catch(async () => {
-      if (!current) return;
+      if (!current || revision !== saveRevision.current) return;
+      writeView(client, null);
       setData(null);
       setFallbackScheduler(null);
       const scheduler = await client.scheduler?.().catch(() => null) ?? null;
@@ -53,6 +61,9 @@ export function ScheduledTasksPanel(props: ScheduledTasksPanelProps) {
     }).finally(() => { if (current) setLoading(false); });
     return () => { current = false; };
   }, [client, reload]);
+
+  // Shown again: keep the list on screen and reconcile it behind.
+  useOnReshow(() => { if (client && !pending) setReload(n => n + 1); });
 
   function refresh() {
     setLoading(true);
@@ -67,11 +78,19 @@ export function ScheduledTasksPanel(props: ScheduledTasksPanelProps) {
     });
   }
 
-  async function mutate(key: string, action: () => Promise<unknown>, success: string) {
+  function showEnabled(id: string, enabled: boolean) {
+    setData(list => list?.snapshot ? { ...list, snapshot: { ...list.snapshot,
+      tasks: list.snapshot.tasks.map(task => task.id === id ? { ...task, enabled } : task) } } : list);
+  }
+
+  async function mutate(key: string, action: () => Promise<unknown>, success: string,
+    optimistic?: { apply: () => void; undo: () => void }) {
     if (pending || loading) return;
+    saveRevision.current += 1;
     setPending(key);
     setError("");
     setNotice("");
+    optimistic?.apply();
     try {
       await action();
       if (editor) closeEditor();
@@ -79,6 +98,7 @@ export function ScheduledTasksPanel(props: ScheduledTasksPanelProps) {
       setNotice(success);
       refresh();
     } catch {
+      optimistic?.undo();
       setError("The daemon could not confirm this action. Refresh schedules to check the result before trying again.");
     } finally {
       setPending(null);
@@ -111,13 +131,13 @@ export function ScheduledTasksPanel(props: ScheduledTasksPanelProps) {
           }}>Refresh</button>
         </div>}
       </div>
-      {client && !loading && <SchedulerStatus scheduler={data ? data.scheduler : fallbackScheduler} />}
+      {client && (!loading || data) && <SchedulerStatus scheduler={data ? data.scheduler : fallbackScheduler} />}
       {error && <p role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
       {client && editor && <ScheduleForm key={editor.kind === "edit" ? editor.id : "new"}
         initial={editor.kind === "edit" ? editor.initial : undefined} preview={client.preview}
         busy={pending === "save"} save={save} cancel={closeEditor} />}
-      {loading && <p role="status">Loading schedules…</p>}
+      {loading && !data && <p role="status">Loading schedules…</p>}
       {!snapshot || !visibleTasks ? (
         !loading && <p role="status">Scheduled tasks are unavailable.{client && " Check that the daemon is running and supports schedules, then refresh."}</p>
       ) : (
@@ -141,7 +161,8 @@ export function ScheduledTasksPanel(props: ScheduledTasksPanelProps) {
                   <span className="scheduled-tasks__badge" data-status={task.status}>{scheduledTaskStatusLabels[task.status]}</span>
                   {props.client ? <button type="button" disabled={locked || task.completed}
                     onClick={() => void mutate(task.id, () => props.client.edit(task.id, { status: task.enabled ? "paused" : "active" }),
-                      task.enabled ? "Schedule paused." : "Schedule resumed.")}>
+                      task.enabled ? "Schedule paused." : "Schedule resumed.",
+                      { apply: () => showEnabled(task.id, !task.enabled), undo: () => showEnabled(task.id, task.enabled) })}>
                     {task.completed ? "Completed" : task.enabled ? "Pause" : "Resume"}
                   </button> : <label>
                     <input type="checkbox" checked={task.enabled} aria-label={`Enabled for ${task.title}`}

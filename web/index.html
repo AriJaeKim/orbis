@@ -285,7 +285,7 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
   .fw-hold-pressing { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;
     outline: 2px solid transparent; outline-offset: 2px; animation: fwHoldProgress var(--fw-hold-ms, 450ms) linear forwards; }
   @keyframes fwHoldProgress { from { outline-color: transparent; transform: scale(1); } to { outline-color: var(--accent, #a855f7); transform: scale(0.97); } }
-  .fw-hold-fired { animation: fwHoldFired 360ms ease-out; } @keyframes fwHoldFired { from { box-shadow: 0 0 0 3px var(--accent, #a855f7); } to { box-shadow: 0 0 0 12px transparent; } }
+  .fw-hold-fired { animation: fwHoldFired 360ms ease-out; } @keyframes fwHoldFired { from { opacity: .55; transform: scale(.96); } to { opacity: 1; transform: none; } }
   @media (prefers-reduced-motion: reduce) { .fw-hold-pressing { animation: none; outline-color: var(--accent, #a855f7); } .fw-hold-fired { animation: none; } }
 </style>
 <script id="fwPressHold">
@@ -1871,7 +1871,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
     align-items: center;
     gap: 6px;
     white-space: nowrap;
-    transition: border-color var(--t-fast), background var(--t-fast), transform var(--t-fast), box-shadow var(--t-fast);
+    transition: border-color var(--t-fast), background var(--t-fast), transform var(--t-fast);
   }
 
   .orbit-open-btn:hover {
@@ -3771,7 +3771,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
     padding: 4px 20px 4px 8px;
     font-size: 11.5px;
     font-family: var(--font-mono);
-    transition: border-color var(--t-fast), box-shadow var(--t-fast), background-color var(--t-fast);
+    transition: border-color var(--t-fast), background-color var(--t-fast);
   }
 
   .quota-pace-select.is-auto-mode {
@@ -3814,7 +3814,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
     height: 100%;
     border-radius: 3px;
     background: var(--accent);
-    transition: width 240ms ease;
+    transition: none;
   }
   .meter-fill.ok { background: var(--ok); }
   .meter-fill.amber { background: var(--amber); }
@@ -4142,7 +4142,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
     display: grid;
     place-items: center;
     color: var(--ink);
-    transition: transform var(--t-fast), border-color var(--t-fast), box-shadow var(--t-fast), color var(--t-fast), background var(--t-fast);
+    transition: transform var(--t-fast), border-color var(--t-fast), color var(--t-fast), background var(--t-fast);
   }
 
   .orbit-medallion::after {
@@ -5125,7 +5125,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
     height: 100%;
     border-radius: 4px;
     background: linear-gradient(90deg, var(--accent) 0%, var(--ok) 100%);
-    transition: width 240ms ease;
+    transition: none;
   }
 
   .maxu-fill.is-baseline {
@@ -6029,7 +6029,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
     border-radius: 50%;
     background: var(--line-strong);
     padding: 0;
-    transition: background var(--t-fast), width var(--t-fast);
+    transition: background var(--t-fast);
   }
 
   .machine-swipe-dot.is-active {
@@ -6415,7 +6415,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
     background: var(--bg-well);
     color: var(--ink);
     cursor: pointer;
-    transition: border-color var(--t-fast), background var(--t-fast), box-shadow var(--t-fast);
+    transition: border-color var(--t-fast), background var(--t-fast);
     min-width: 0;
   }
   .enc-option-btn:hover {
@@ -6508,7 +6508,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
     color: var(--ink);
     white-space: nowrap;
     cursor: pointer;
-    transition: background var(--t-fast), border-color var(--t-fast), box-shadow var(--t-fast);
+    transition: background var(--t-fast), border-color var(--t-fast);
   }
 
   .mode-switcher-btn:hover {
@@ -6759,7 +6759,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
     display: flex;
     flex-direction: column;
     gap: 5px;
-    transition: border-color var(--t-fast), background var(--t-fast), box-shadow var(--t-fast);
+    transition: border-color var(--t-fast), background var(--t-fast);
   }
 
   .ob-mode-card:hover {
@@ -8602,7 +8602,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
     border-radius: var(--radius-sm);
     background: var(--accent-soft);
     box-shadow: 0 0 0 1px var(--accent-line);
-    transition: background 0.35s ease, box-shadow 0.35s ease;
+    transition: background 0.35s ease;
   }
   .orb-feed-drawer {
     margin: 0;
@@ -12483,7 +12483,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
     0 10px 28px -14px color-mix(in srgb, var(--tone) 60%, transparent);
   text-align: start;
   overflow-wrap: anywhere;
-  transition: transform 180ms var(--flow-ease), border-color 180ms ease, box-shadow 180ms ease;
+  transition: transform 180ms var(--flow-ease), border-color 180ms ease;
 }
 
 .orbis-flow__card:hover {
@@ -14459,7 +14459,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
   background: color-mix(in srgb, var(--bg-card, #1e1f20) 92%, #ffffff 8%) !important;
   border: 1px solid rgba(255, 255, 255, 0.11) !important;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.06) !important;
-  transition: border-color 150ms ease, box-shadow 150ms ease;
+  transition: border-color 150ms ease;
 }
 #orchPage.is-docked-main .orch-compose-card:focus-within {
   border-color: rgba(138, 180, 248, 0.45) !important;
@@ -16050,7 +16050,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
                   <span class="tag mono" id="fwProjMsProgressTag">0/0 Done</span>
                 </div>
                 <div style="height:6px;border-radius:999px;background:var(--line-subtle);overflow:hidden;margin:4px 0 8px;">
-                  <div id="fwProjMsProgressBar" style="height:100%;width:0%;background:var(--accent);transition:width 220ms ease;"></div>
+                  <div id="fwProjMsProgressBar" style="height:100%;width:0%;background:var(--accent);transition:none;"></div>
                 </div>
                 <div id="fwProjMsList" class="stack" style="gap:6px;"></div>
                 <div class="fw-proj-inline-form" style="margin-top:8px;">
@@ -16217,6 +16217,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
     </details>
     <pre data-output hidden aria-live="polite" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></template>
         <script defer src="/assets/peer_nodes.js"></script>
+        <script defer src="/assets/project_pools.js"></script>
         <div class="panel" id="overviewParallelLanesPanel" data-overview-block="parallelLanes" data-min-id="overview-parallel-lanes">
           <div class="panel-head">
             <div class="panel-title">
@@ -19193,6 +19194,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
           <details class="setting-group fw-monitor" id="prWatchPanel"><summary class="setting-group-label">PR Watch &amp; CI Logs</summary></details>
           <details class="setting-group fw-monitor" id="promptBudgetPanel"><summary class="setting-group-label">Prompt Budget</summary></details>
           <details class="setting-group fw-monitor" id="blueprintsPanel"><summary class="setting-group-label">Automation Blueprints</summary></details>
+          <details class="setting-group fw-monitor" id="scheduleIncidentsPanel"><summary class="setting-group-label">Schedule Incidents</summary></details>
           <details class="setting-group fw-monitor" id="xWatchPanel"><summary class="setting-group-label">Account Watch</summary></details>
           <details class="setting-group fw-monitor" id="writeScanPanel"><summary class="setting-group-label">Write Scan Waivers</summary></details>
           <details class="setting-group fw-monitor" id="turnEventsPanel"><summary class="setting-group-label">Turn Events</summary></details>
@@ -21738,6 +21740,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="/assets/chat_viewport.js"></script>
 <script src="/assets/thread_transcript.js"></script>
 <script src="/assets/subthreads_tray.js"></script>
+<script src="/assets/thread_pages.js"></script>
 <script src="/assets/event_stream_cursor.js"></script>
 <script src="/assets/delegate_events.js"></script>
 <script src="/assets/schedule-compute.js"></script>
@@ -21754,6 +21757,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="/assets/pr_watch_panel.js"></script>
 <script src="/assets/prompt_budget_panel.js"></script>
 <script src="/assets/automation_blueprints.js"></script>
+<script src="/assets/schedule_incidents.js"></script>
 <script src="/assets/memory_pressure_banner.js"></script>
 <script src="/assets/x_watch_panel.js"></script><script src="/assets/restart_panel.js"></script><script src="/assets/gpu_memory.js"></script>
 <script src="/assets/write_scan_panel.js"></script>
@@ -28286,7 +28290,6 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     }
     const navTabKey = targetTab === "overview" ? "chats" : (targetTab === "quotas" ? "project" : targetTab);
     state.tab = targetTab;
-    invalidateLiveRenderFingerprints(targetTab);
     document.querySelectorAll(".tab-panel").forEach((p) => {
       p.classList.toggle("is-active", p.id === "tab-" + targetTab);
     });
@@ -28303,12 +28306,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     if (orbitEngine) {
       orbitEngine.setActive(targetTab === "constellation");
     }
-    if (liveData) {
-      if (targetTab === "overview") renderOverviewStatus(true);
-      else if (targetTab === "quotas") renderQuotas(true);
-      else if (targetTab === "fleet") renderFleet(true);
-      else if (targetTab === "monitor") { renderQuotas(true); renderFleet(true); }
-    }
+    if (liveData) fwAfterPaint(() => {
+      if (state.tab !== targetTab) return;
+      if (targetTab === "overview") renderOverviewStatus(false);
+      else if (targetTab === "quotas") renderQuotas(false);
+      else if (targetTab === "fleet") renderFleet(false);
+      else if (targetTab === "monitor") { renderQuotas(false); renderFleet(false); }
+    });
     if ((targetTab === "fleet" || targetTab === "monitor") && typeof syncMachineCardDefaultPanes === "function") {
       window.requestAnimationFrame(() => syncMachineCardDefaultPanes(false));
     }
@@ -28671,7 +28675,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             track.setAttribute("aria-valuenow", String(pct));
             track.style.cssText = "margin-top:6px;height:4px;border-radius:999px;background:rgba(255,255,255,0.08);overflow:hidden;width:100%;";
             const fill = document.createElement("div");
-            fill.style.cssText = "height:100%;border-radius:999px;background:var(--accent,#5aa9ff);transition:width 150ms ease;width:" + pct + "%;";
+            fill.style.cssText = "height:100%;border-radius:999px;background:var(--accent,#5aa9ff);transition:none;width:" + pct + "%;";
             track.appendChild(fill);
             main.appendChild(track);
           }
@@ -42188,6 +42192,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     if (!ae || !ae.tagName) return false;
     const tag = ae.tagName.toUpperCase();
     if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT") return false;
+    if (ae.closest("#settingsBackdrop.is-open")) return true;
     const activePanel = document.querySelector(".tab-panel.is-active");
     return Boolean(!activePanel || activePanel.contains(ae));
   }
@@ -45976,9 +45981,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     html[data-mode] #tab-overview #overviewLiveWorkStack > * { break-inside: avoid; margin: 0 0 var(--fw-bento-gap, 14px); width: 100%; }
     html[data-mode] #tab-overview #overviewLiveWorkStack > [data-overview-block="backlog"] { column-span: all; }
   }
-  .fwx-holding { transition: transform 0.35s ease, box-shadow 0.35s ease; transform: scale(0.985); }
+  .fwx-holding { transition: transform 0.35s ease; transform: scale(0.985); }
   .fwx-lifted { position: relative; z-index: 60; transform: translate(var(--fwx-dx, 0px), var(--fwx-dy, 0px)) scale(1.025) !important;
-    box-shadow: 0 18px 42px rgb(0 0 0 / 45%), 0 0 0 2px var(--accent, #60a5fa) !important; cursor: grabbing; transition: box-shadow 0.15s ease; }
+    box-shadow: 0 18px 42px rgb(0 0 0 / 45%), 0 0 0 2px var(--accent, #60a5fa) !important; cursor: grabbing; transition: none; }
   .fwx-drop-before { box-shadow: 0 -4px 0 0 var(--accent, #60a5fa) !important; }
   .fwx-drop-after { box-shadow: 0 4px 0 0 var(--accent, #60a5fa) !important; }
   body.fwx-grid-dragging, body.fwx-grid-dragging * { user-select: none !important; -webkit-user-select: none !important; }
@@ -52450,7 +52455,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     border: 1px solid rgb(255 255 255 / 9%);
     box-shadow: 0 1px 0 inset rgb(255 255 255 / 6%), 0 10px 30px -16px rgb(0 0 0 / 55%);
     overflow: visible;
-    transition: border-color 180ms ease, box-shadow 180ms ease;
+    transition: border-color 180ms ease;
   }
   #promptComposer.composer:focus-within {
     border-color: color-mix(in srgb, var(--accent, #60a5fa) 48%, rgb(255 255 255 / 14%));
@@ -52598,7 +52603,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     font-weight: 600;
     letter-spacing: -0.01em;
     box-shadow: 0 4px 14px -4px color-mix(in srgb, var(--accent, #60a5fa) 55%, transparent);
-    transition: transform 120ms ease, filter 140ms ease, box-shadow 140ms ease;
+    transition: transform 120ms ease, filter 140ms ease;
   }
   #promptComposer .send-btn:hover {
     filter: brightness(1.08);
@@ -53196,7 +53201,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       ".frv-fact b { color: var(--frv-ink); font-weight: 650; }",
       ".frv-controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }",
       ".frv-presets { display: flex; gap: 6px; flex-wrap: wrap; }",
-      ".frv-chip, .frv-go, .frc-btn { min-height: 40px; padding: 0 14px; border-radius: 12px; border: 1px solid var(--frv-line); background: var(--frv-glass); color: var(--frv-ink); font: inherit; font-size: 12.5px; cursor: pointer; transition: border-color .15s, background .15s, box-shadow .15s; }",
+      ".frv-chip, .frv-go, .frc-btn { min-height: 40px; padding: 0 14px; border-radius: 12px; border: 1px solid var(--frv-line); background: var(--frv-glass); color: var(--frv-ink); font: inherit; font-size: 12.5px; cursor: pointer; transition: border-color .15s, background .15s; }",
       ".frv-chip:hover, .frv-go:hover, .frc-btn:hover { border-color: rgba(56,189,248,.55); }",
       ".frv-chip[aria-pressed='true'] { border-color: var(--frv-acc); background: rgba(56,189,248,.16); box-shadow: 0 0 0 2px rgba(56,189,248,.14), 0 0 18px rgba(56,189,248,.18); }",
       ".frv-chip:focus-visible, .frv-go:focus-visible, .frc-btn:focus-visible, .frv-input:focus-visible, .frc-input:focus-visible, .frc-select:focus-visible, .frc-src:focus-visible { outline: 2px solid var(--frv-acc); outline-offset: 2px; }",
@@ -53206,7 +53211,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       ".frv-stages { display: grid; grid-template-columns: minmax(0,1fr); gap: 12px; }",
       "@container (min-width: 540px) { .frv-stages { grid-template-columns: repeat(2, minmax(0,1fr)); } .frv-stage-map, .frv-stage-ctx { grid-column: 1 / -1; } }",
       "@container (min-width: 960px) { .frv-stages { grid-template-columns: minmax(0,1fr) minmax(0,1fr) minmax(0,2.6fr) minmax(0,1.15fr); gap: 14px; } .frv-stage-map, .frv-stage-ctx { grid-column: auto; } }",
-      ".frv-stage { position: relative; min-width: 0; display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 14px; border: 1px solid var(--frv-line); background: linear-gradient(160deg, rgba(30,41,59,.55), rgba(2,6,23,.6)); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); transition: border-color .25s, box-shadow .25s; }",
+      ".frv-stage { position: relative; min-width: 0; display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 14px; border: 1px solid var(--frv-line); background: linear-gradient(160deg, rgba(30,41,59,.55), rgba(2,6,23,.6)); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); transition: border-color .25s; }",
       ".frv-stage.is-hot { border-color: rgba(56,189,248,.7); box-shadow: 0 0 0 1px rgba(56,189,248,.25), 0 0 26px rgba(56,189,248,.2); }",
       ".frv-stage.is-done { border-color: rgba(52,211,153,.4); }",
       ".frv-stage-head { display: flex; align-items: center; gap: 8px; min-width: 0; }",
@@ -53260,7 +53265,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       ".frv-gauge-fg { fill: none; stroke: var(--frv-ok); stroke-width: 14; stroke-linecap: round; transition: stroke-dasharray .8s cubic-bezier(.2,.8,.2,1); filter: drop-shadow(0 0 6px rgba(52,211,153,.55)); }",
       ".frv-big { fill: var(--frv-ink); font-size: 24px; font-weight: 800; font-variant-numeric: tabular-nums; }",
       ".frv-mbar-bg { fill: rgba(148,163,184,.14); }",
-      ".frv-mbar-k { fill: var(--frv-ok); transition: width .8s; }",
+      ".frv-mbar-k { fill: var(--frv-ok); transition: none; }",
       ".frv-mbar-f { fill: rgba(167,139,250,.75); }",
       ".frv-lat { fill: var(--frv-acc); font-size: 11px; font-weight: 700; }",
       ".frc { display: flex; flex-direction: column; gap: 12px; padding: 14px; border-radius: 16px; border: 1px solid var(--frv-line); background: linear-gradient(165deg, rgba(30,41,59,.5), rgba(2,6,23,.55)); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }",
@@ -59538,7 +59543,7 @@ function subsCardPreview(item) {
     if (!status && Array.isArray(node.messages)) {
       const latest = node.messages[node.messages.length - 1];
       if (latest && latest.role === "assistant" && !latest.partial) return "completed";
-    }
+    } else if (!status && Number(node.message_count) > 0) return "completed"; // slim list row
     return "waiting";
   }
 
@@ -60127,13 +60132,15 @@ function subsCardPreview(item) {
   };
 
   let inspectorVersion;
+  // Shared by the inspector and the strip, so both join one read.
+  const DELEGATE_LIST_URL = "/v1/delegates?limit=" + 100;
   async function loadThreads() {
     const request = ++threadLoadSequence;
     if (meta) meta.textContent = "Refreshing…";
     if (!body.firstChild) body.textContent = "Loading threads…";
     try {
       const [threadsRead, delegatesRead] = await Promise.allSettled([
-        fwPanelRead("/v1/threads?limit=40"), fwPanelRead("/v1/delegates?limit=500")
+        fwPanelRead("/v1/threads?limit=40"), fwPanelRead(DELEGATE_LIST_URL)
       ]);
       if (request !== threadLoadSequence || !dlg.open) return;
       const data = threadsRead.value?.data || {};
@@ -60155,7 +60162,8 @@ function subsCardPreview(item) {
         if (!byParent.has(parent)) byParent.set(parent, []);
         byParent.get(parent).push(d);
       }
-      currentThreads = (data.threads || []).map((thread) => {
+      const listed = data.threads || [];
+      currentThreads = (globalThis.fwThreadPages?.attach(listed) ?? listed).map((thread) => {
         const id = thread.thread_id || thread.id;
         const children = new Map((thread.children || []).map((child) => [child.thread_id || child.id, child]));
         (byParent.get(id) || []).forEach((d) => {
@@ -60293,7 +60301,7 @@ function subsCardPreview(item) {
       const adhocEpoch = (window.__fwAdhocFetchEpoch ??= 0);
       const [threadsRead, delegatesRead, adhocRead, t3Read] = await Promise.allSettled([
         fwPanelRead("/v1/threads?limit=20"),
-        fwPanelRead("/v1/delegates?limit=500"),
+        fwPanelRead(DELEGATE_LIST_URL),
         fwReadAdhoc(),
         window.__fwReadT3Subs?.()
       ]);
@@ -62351,7 +62359,7 @@ function subsCardPreview(item) {
   .fwt-card-text { margin: 0; font-size: 14px; line-height: 1.55; color: var(--ink-2, #C9CDD3); }
   .fwt-dots { display: flex; flex-wrap: wrap; justify-content: center; }
   .fwt-dot { width: 40px; height: 40px; padding: 0; border: 0; background: transparent; cursor: pointer; display: grid; place-items: center; touch-action: manipulation; }
-  .fwt-dot::before { content: ""; width: 8px; height: 8px; border-radius: 4px; background: var(--ink-4, rgba(255,255,255,.28)); transition: width var(--t-fast, 130ms), background var(--t-fast, 130ms); }
+  .fwt-dot::before { content: ""; width: 8px; height: 8px; border-radius: 4px; background: var(--ink-4, rgba(255,255,255,.28)); transition: background var(--t-fast, 130ms); }
   .fwt-dot[aria-current="step"]::before { width: 22px; background: var(--accent, #5A8DEE); }
   .fwt-deck-nav, .fwt-pager { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .fwt-pager-label { font-size: 12px; color: var(--ink-3, #9097A1); text-align: center; }
@@ -64766,10 +64774,6 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.35);
   animation: fwMicPulse 1.15s ease-in-out infinite;
 }
-@keyframes fwMicPulse {
-  0%, 100% { box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.45); }
-  50% { box-shadow: 0 0 0 6px rgba(239, 68, 68, 0.12); }
-}
 </style>
 <script id="fwOrbisUxFixesScript" src="assets/orbis_ux_fixes.js"></script>
 <style id="fwUxPolish20261208bCss">
@@ -67097,7 +67101,8 @@ function fwRecentWork(host, work) {
   const LONG_PRESS_MS = 450;
   const LONG_PRESS_MOVE_THRESHOLD_PX = 10;
   const THREAD_TITLE_MAX_BYTES = 256;
-  const THREAD_LIST_LIMIT = 60;
+  const THREAD_LIST_PAGE = 60, THREAD_LIST_MAX = 250; // the daemon's page cap
+  let THREAD_LIST_LIMIT = THREAD_LIST_PAGE; // grows by a page with "Load more threads"
   const threadActionDialog = document.createElement("dialog");
   threadActionDialog.className = "fw-thread-actions-dialog";
   threadActionDialog.setAttribute("aria-label", "Thread actions");
@@ -68741,6 +68746,12 @@ function fwRecentWork(host, work) {
     if (!isSearch && activeFilter === "all" && (allDelegates.length || filtered.some(t => t.parent_thread_id))) {
       ({ rows: filtered, controls: childControls, childCounts } = drawerThreadRows(filtered));
     }
+    // Rows the daemon holds beyond this window. Older ephemeral rows already loaded come first.
+    const listTotal = !isSearch && (viewingArchive || activeFilter === "all") && !hiddenEphemeralCount
+      ? window.__fwThreadListTotals?.[viewingArchive ? "archived" : "active"] || 0 : 0;
+    const moreThreadsHtml = !listTotal ? "" : THREAD_LIST_LIMIT < THREAD_LIST_MAX
+      ? '<button type="button" class="mini-btn" data-chat-threads-more style="width:100%;margin-top:6px;justify-content:center;">Load more threads (' + listTotal + ' total)</button>'
+      : '<div class="live-empty-note">Showing the newest ' + THREAD_LIST_MAX + ' of ' + listTotal + ' threads. Search to find older ones.</div>';
     const markup = filtered.slice(0, THREAD_LIST_LIMIT).map((t) => {
       const tid = String(t.thread_id || t.id || "");
       const record = persistedById.get(tid);
@@ -68795,7 +68806,7 @@ function fwRecentWork(host, work) {
       return childToggleHtml
         ? ('<div class="fw-chats-thread-wrap">' + rowBtnHtml + childToggleHtml + '</div>')
         : rowBtnHtml;
-    }).join("") + childControls + olderToggleHtml;
+    }).join("") + childControls + olderToggleHtml + moreThreadsHtml;
 
     // Preserve focus and handlers on identical polls. Empty and T3 views
     // replace these buttons independently. Recent T3 rows refresh separately.
@@ -68825,6 +68836,13 @@ function fwRecentWork(host, work) {
       toggle.addEventListener("keydown", (ev) => {
         if (ev.key === "Enter" || ev.key === " ") onToggle(ev);
       });
+    });
+    listEl.querySelector("[data-chat-threads-more]")?.addEventListener("click", event => {
+      event.currentTarget.disabled = true;
+      event.currentTarget.textContent = "Loading threads…";
+      lastThreadMarkup = ""; // repaint even if the next page adds no visible row
+      THREAD_LIST_LIMIT = Math.min(THREAD_LIST_MAX, THREAD_LIST_LIMIT + THREAD_LIST_PAGE);
+      fetchThreads(true);
     });
     const toggleOlderBtn = listEl.querySelector("#fwToggleOlderThreadsBtn");
     if (toggleOlderBtn) {
@@ -70525,7 +70543,8 @@ function fwRecentWork(host, work) {
     const data = chat.tail;
     const messages = chat.ranges.slice().reverse().flatMap(p => p.messages).map(m => t3ExpandedMessage(chat, m));
     const snapshot = JSON.stringify([messages, chat.ranges[0].before, data.traces || [], data.subagents || [],
-      data.subagents_total ?? null, data.subagents_truncated === true, chat.thread.parent_thread_id, data.detached === true]);
+      data.subagents_total ?? null, data.subagents_truncated === true,
+      data.subthread_running ?? null, data.subthreads_next_cursor ?? null, chat.thread.parent_thread_id, data.detached === true]);
     if (chat.snapshot === snapshot) return;
     const stream = activeChatStream();
     // A background refresh of a hidden page waits until it can be seen.
@@ -70538,7 +70557,10 @@ function fwRecentWork(host, work) {
     renderConversation(chat.tid, { ...chat.thread, source: chat.deliveryLabel || chat.sourceLabel }, messages,
       Array.isArray(data.subagents) ? data.subagents : [], true, data.traces,
       (message, button) => expandT3Message(chat, message, button),
-      { total: data.subagents_total, truncated: data.subagents_truncated === true });
+      { total: data.subagents_total, truncated: data.subagents_truncated === true,
+        running: data.subthread_running, next: data.subthreads_next_cursor,
+        older: data.subthreads_next_cursor && (cursor => t3Request(chat.path + "?limit=1&subthreads_limit=50&subthreads_cursor=" + encodeURIComponent(cursor), null, chat.signal)
+          .then(page => ({ agents: page.subagents, next: page.subthreads_next_cursor }))) });
     chat.messages = messages;
     reattachWorkingTurn(stream, { ...chat.work, messages }, messages.at(-1));
     t3HistoryBar(chat, stream);
@@ -70704,7 +70726,7 @@ function fwRecentWork(host, work) {
   // stream client retries instead of moving its cursor past the gap.
   async function onStreamResync(delegatesRoute) {
     window.fwEstopBanner?.refresh?.({ preserveError: true }).catch?.(() => {});
-    const url = delegatesRoute + "?limit=500";
+    const url = delegatesRoute + "?limit=100";
     // A read that started before the gap was reported can be older than the gap.
     fwPanelReadsInvalidate(url);
     const { data } = await fwPanelRead(url);
@@ -70996,7 +71018,7 @@ function fwRecentWork(host, work) {
       if (target && prevTid !== tid) target.textContent = "Loading subagents…";
       fwAfterPaint(() => {
         if (activeThreadId !== tid) return;
-        void pollChatList("delegates", "/v1/delegates?limit=" + DELEGATE_LIST_LIMIT, false);
+        void pollDelegateList(false);
         renderSubsConsoleStream(target);
         window.__fwFetchSubs?.();
         renderThreadList(allThreads, false);
@@ -71055,9 +71077,11 @@ function fwRecentWork(host, work) {
     }
     if (String(tid).startsWith("t3del_") || String(tid).startsWith("delegate:")) {
       const fastSub = findSubagentById(tid);
-      if (fastSub && renderSubagentThreadFallback(fastSub, tsDirect)) return;
-      if (String(tid).startsWith("delegate:")) {
-        const delId = String(known?.delegate_id || tid.slice(9)).trim();
+      const shown = fastSub && renderSubagentThreadFallback(fastSub, tsDirect);
+      // List rows leave out the brief and long summaries. Show the row, then the whole run.
+      if (shown && (fastSub.task_packet || !fastSub.execution_role)) return;
+      if (shown || String(tid).startsWith("delegate:")) {
+        const delId = String(known?.delegate_id || String(tid).replace(/^delegate:/, "")).trim();
         if (delId) {
           try {
             const routes = await loadV1Routes();
@@ -71074,6 +71098,7 @@ function fwRecentWork(host, work) {
           } catch (_) {}
           if (activeThreadId !== tid || (ctrl && loadThread._abort !== ctrl)) return;
         }
+        if (shown) return;
         if (known && renderSubagentThreadFallback(known, tsDirect)) return;
       }
     }
@@ -71152,7 +71177,11 @@ function fwRecentWork(host, work) {
       work = { ...(thread.status || thread.state ? thread : work), messages: msgs };
       last = msgs.at(-1);
       renderConversation(tid, thread, msgs, unavailable ? [] : delegates || [], false, data.traces || thread.traces,
-        null, { keepDelegates, unavailable });
+        null, { keepDelegates, unavailable, total: data.subthread_total, running: data.subthread_running,
+          next: data.subthreads_next_cursor,
+          older: subCursor => fetchChatList(threadsRouteBase() + "/" + encodeURIComponent(tid)
+            + "?preview=1&subthreads_limit=50&subthreads_cursor=" + encodeURIComponent(subCursor), null)
+            .then(page => ({ agents: page.delegates, next: page.subthreads_next_cursor })) });
       const olderCursor = data.has_more === true && typeof data.older_cursor === "string" && data.older_cursor ? data.older_cursor : null;
       if (olderCursor && tsDirect && typeof document !== "undefined" && typeof document.createElement === "function") {
         const olderBar = document.createElement("div");
@@ -71444,6 +71473,7 @@ function fwRecentWork(host, work) {
       total: subMeta.total, truncated: subMeta.truncated === true,
       describe: describeTrayAgent,
       open: isT3 ? openT3Subthread : openNativeSubthread,
+      running: subMeta.running, next: subMeta.next, older: subMeta.older,
     };
   }
 
@@ -71509,7 +71539,7 @@ function fwRecentWork(host, work) {
   };
 
   const THREAD_FETCH_TIMEOUT_MS = 12000;
-  const DELEGATE_LIST_LIMIT = 500;
+  const DELEGATE_LIST_LIMIT = 100;
   const THREAD_POLL_GRACE_MS = 2500;
   const THREADS_QUERY_PREFIX = "/v1/threads?";
   let v1RoutesCache = window.V1_ROUTES || null;
@@ -71610,6 +71640,19 @@ function fwRecentWork(host, work) {
     }
   }
 
+  // Slim rows have no messages. Follow the newest threads for the feed, cards and bubbles.
+  let followedThreads = [];
+  function followThreadTails(items) {
+    followedThreads = items;
+    void window.fwThreadPages?.hydrate(items, path => fetchChatList(threadsRouteBase() + path, null)).then(changed => {
+      if (!changed) return;
+      window.__fwMessageBubblePoll?.(window.fwThreadPages.attach(followedThreads));
+      allThreads = window.fwThreadPages.attach(allThreads);
+      window.__fwAllThreads = allThreads;
+      updateFloatingPill();
+    });
+  }
+
   // Join overlapping reads of the same list. Only a successful mutation invalidates them.
   async function pollChatList(key, url, force, reason, fallbacks, childrenUrl) {
     const current = threadPolls.get(key);
@@ -71634,6 +71677,10 @@ function fwRecentWork(host, work) {
       let items = key === "delegates" ? data?.delegates ?? data?.items ?? data : data?.threads ?? data;
       if (!Array.isArray(items) || items.some(item => !item || typeof item !== "object")) {
         throw new Error("Invalid chat list");
+      }
+      if (key !== "delegates") {
+        (window.__fwThreadListTotals ??= {})[key] = data?.has_more === true ? Number(data.total) || 0 : 0;
+        items = window.fwThreadPages?.attach(items) ?? items;
       }
       if (childrenPromise) {
         const summaryData = await childrenPromise;
@@ -71660,6 +71707,7 @@ function fwRecentWork(host, work) {
         window.fwHost?.learn(items);
         window.fwHost?.header(activeThreadId);
         window.__fwMessageBubblePoll?.(items);
+        followThreadTails(items);
         const current = items.find(t => String(t.thread_id || t.id) === activeThreadId);
         window.chatContext?.refresh(current);
         if (current?.status || current?.state) syncRemoteWork(current);
@@ -71690,10 +71738,13 @@ function fwRecentWork(host, work) {
     }
   }
 
+  function pollDelegateList(force, reason) {
+    return pollChatList("delegates", "/v1/delegates?limit=" + DELEGATE_LIST_LIMIT, force, reason);
+  }
   function fetchThreads(force, reason) {
     const activeReq = buildThreadsListRequest(false);
     const active = pollChatList("active", activeReq.url, force, reason, activeReq.fallbacks, activeReq.childrenUrl);
-    void pollChatList("delegates", "/v1/delegates?limit=" + DELEGATE_LIST_LIMIT, force, reason);
+    void pollDelegateList(force, reason);
     if (activeFilter === "archived") {
       const archivedReq = buildThreadsListRequest(true);
       void pollChatList("archived", archivedReq.url, force, reason, archivedReq.fallbacks);
@@ -75960,6 +76011,7 @@ function openServerOrigin(raw) {
 
     const detail = formatLoopApiError(res);
     setBothLoopBanners("Toggle failed for " + label + ": " + detail, "is-err");
+    renderAllLoops();
   }
 
   function toDaemonScheduleCategory(category) {
@@ -76363,7 +76415,12 @@ function openServerOrigin(raw) {
     sw.setAttribute("aria-checked", item.enabled === true ? "true" : "false");
     sw.setAttribute("aria-label", "Toggle " + item.name);
     sw.setAttribute("data-loop-id", item.id);
-    sw.addEventListener("click", () => toggleLoop(item.id, item.enabled !== true));
+    sw.addEventListener("click", () => {
+      const next = item.enabled !== true;
+      sw.setAttribute("aria-checked", next ? "true" : "false");
+      sw.disabled = true;
+      toggleLoop(item.id, next).catch(() => renderAllLoops());
+    });
 
     return sw;
   }
@@ -78287,7 +78344,7 @@ function openServerOrigin(raw) {
 
   renderCustomConfigLists();
   window.addEventListener("fw-tab-change", () => {
-    renderCustomConfigLists();
+    (window.requestIdleCallback || window.requestAnimationFrame)(() => renderCustomConfigLists());
   });
 })();
 </script>
@@ -85387,7 +85444,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 .fw-seg button {
   min-height: 34px; padding: 6px 10px; border: 0; border-radius: 999px; cursor: pointer;
   background: transparent; color: var(--ink-2, #cbd5e1); font: 600 12px/1 inherit; font-family: inherit;
-  transition: background .15s, color .15s, box-shadow .15s;
+  transition: background .15s, color .15s;
 }
 .fw-seg button.is-on {
   background: var(--accent, #ec4899); color: #fff;
@@ -85672,6 +85729,11 @@ html.fw-pip-mode body { font-size: 13px; }
     for (const t of threads) {
       const id = t?.thread_id || t?.id;
       if (!id || t.archived) continue;
+      if (!adhoc && !Array.isArray(t.messages)) {
+        // Not read yet. Keep the baseline so the first read cannot repeat old replies.
+        if (previous?.has(id)) next.set(id, previous.get(id));
+        continue;
+      }
       const messages = adhoc ? [{ id: t.reply_id || (t.reply ? `${id}:${t.finished_at_ms || t.updated_at_ms || t.completed_at || t.updated_at || t.reply.length}` : id),
         role: "assistant", content: t.reply, status: t.status, created_at: t.completed_at || t.updated_at, finishedAtMs: t.finished_at_ms }] : (Array.isArray(t.messages) ? t.messages : []);
       const old = previous?.get(id);
@@ -86427,7 +86489,7 @@ html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
 #studioSample span {display:inline-block; margin-inline-start:12px}
 #fwThinkingAnimCard .setting-desc {padding:8px 12px}
 :root[data-fw-thinking] .fw-gem-dot.is-working {background:var(--accent); animation:studioOrbit 1.6s ease-out infinite}
-@keyframes studioOrbit {from {box-shadow:0 0 0 0 var(--accent)} to {box-shadow:0 0 0 7px transparent}}
+@keyframes studioOrbit {from {transform:scale(.8);opacity:1} to {transform:scale(1.35);opacity:.45}}
 :root[data-fw-thinking="trace"] .fw-gem-dot.is-working {
   width:30px; background:linear-gradient(100deg,var(--accent),var(--bg-card),var(--accent)) 0 0 / 200% 100%;
   animation:studioTrace 1.4s linear infinite;
@@ -88280,7 +88342,7 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
     const request = ++laneRequest;
     if (refreshBtn) refreshBtn.disabled = true;
     const [delRes, wtRes, balRes] = await Promise.all([
-      readJson(V1_ROUTES.getDelegates),
+      readJson(V1_ROUTES.getDelegates + "?limit=200"),
       readJson("/v1/worktrees"),
       readJson("/v1/delegation/balance")
     ]);
@@ -88399,5 +88461,18 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
 <script defer src="assets/ui_theme_sync.js"></script>
 <link id="fwSettingsOverhaulCss" rel="stylesheet" href="assets/styles/settings-overhaul.css">
 <script id="fwRemoteAccessStatusScript" defer src="assets/remote_access_status.js"></script>
+<style id="fwPerfP4Css">
+/* Perf P-4: skip off-screen list work, and keep blur off lists, cards and phones. */
+.fw-loop-card, .fws-list > li { content-visibility: auto; contain: layout style; contain-intrinsic-size: auto 120px; }
+.card, .panel, .setting-group, .orch-msg, .fw-proj-card, .fw-p3-row, .fw-p3-delegate-card, .fw5-tile { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+@media (pointer: coarse), (max-width: 768px) {
+  *, *::before, *::after, ::backdrop { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+  #settingsSheet, .bottom-nav, .app-header, .composer-target-menu, .fw-attach-popover, #orchToolsMenu, #composerToolsMenu,
+  #fwModelSheet { -webkit-backdrop-filter: blur(6px) !important; backdrop-filter: blur(6px) !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
+}
+</style>
 </body>
 </html>

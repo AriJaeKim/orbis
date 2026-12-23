@@ -199,6 +199,16 @@ pub struct EngineLimits {
 }
 
 impl EngineSettings {
+    /// Older clients resend the whole object without these lists. Only an explicit list changes one.
+    pub(super) fn keeping_lists(mut self, old: &Option<Self>) -> Self {
+        if let Some(old) = old.as_ref().map(|old| &old.slot_refill) {
+            let refill = &mut self.slot_refill;
+            refill.project_pools = refill.project_pools.take().or_else(|| old.project_pools.clone());
+            refill.host_guards = refill.host_guards.take().or_else(|| old.host_guards.clone());
+        }
+        self
+    }
+
     fn validate(&self) -> Result<(), ToggleError> {
         let counts = [
             self.parallel_streams,

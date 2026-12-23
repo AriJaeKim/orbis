@@ -132,7 +132,7 @@ function airGapSetting(state: Json, requested?: boolean): Setting<boolean> {
 
 export const loadAirGap = async () => airGapSetting(await toggles());
 
-function engineSettings(state: Json): Engine {
+export function engineSettings(state: Json): Engine {
   if (state.engine_settings === undefined) return EMPTY_ENGINE;
   const engine = object(state.engine_settings);
   const slot = object(engine.slot_refill);
@@ -164,14 +164,22 @@ type Engine = {
   limits: Record<keyof typeof EMPTY_ENGINE.limits, number | null>;
 };
 
+/// The daemon keeps omitted pool and guard lists, so other panels neither compare nor resend them.
+function withoutPools(engine: Engine): Engine {
+  const { project_pools: _pools, host_guards: _guards, ...slot_refill } = engine.slot_refill;
+  return { ...engine, slot_refill };
+}
+const engineText = (state: Json) => state.engine_settings === undefined
+  ? undefined : JSON.stringify(withoutPools(engineSettings(state)));
+
 async function patchEngine(state: Json, next: Engine, rules?: StoredRule[]) {
   const current = await toggles();
-  if (JSON.stringify(current.engine_settings) !== JSON.stringify(state.engine_settings) ||
+  if (engineText(current) !== engineText(state) ||
       (rules && JSON.stringify(current.auto_routing_rules) !== JSON.stringify(state.auto_routing_rules))) {
     throw new Error("Settings changed");
   }
   return toggles({
-    ...(JSON.stringify(next) === JSON.stringify(engineSettings(state)) ? {} : { engine_settings: next }),
+    ...(JSON.stringify(next) === JSON.stringify(engineSettings(state)) ? {} : { engine_settings: withoutPools(next) }),
     ...(rules && { auto_routing_rules: rules }),
   });
 }

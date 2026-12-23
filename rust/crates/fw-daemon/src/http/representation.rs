@@ -107,6 +107,7 @@ pub(super) fn representation_for(
         | Resource::TelemetryResources
         | Resource::Peers
         | Resource::DelegationBalance
+        | Resource::SlotRefillPools
         | Resource::DelegationBalancePolicy
         | Resource::TailscaleStatus
         | Resource::Doctor
@@ -192,6 +193,8 @@ pub(super) fn representation_for(
         | Resource::Schedule(_)
         | Resource::ScheduleRun(_)
         | Resource::ScheduleNotepad(_)
+        | Resource::ScheduleIncidents
+        | Resource::ScheduleIncident(_)
         | Resource::ScheduleArtifact(..)
         | Resource::ScheduleBlueprints
         | Resource::ScheduleBlueprint(_)

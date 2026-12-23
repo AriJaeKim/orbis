@@ -128,6 +128,8 @@ export interface DaemonDelegateRun {
   host_name?: string;
   state: DelegateState;
   summary?: string | null;
+  /** Set on list rows whose summary was shortened. The detail read has all of it. */
+  summary_truncated?: boolean;
   updated_at: string;
 }
 

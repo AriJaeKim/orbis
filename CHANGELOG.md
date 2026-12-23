@@ -10,6 +10,8 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 - **Faster dashboard polling:** `GET /v1/peers` and repeat `GET /v1/live` polls answer from memory and refresh in the background, so what they show can be one poll old. Settings changes, other mutations and `refresh=1` still rebuild first. `GET /v1/live?view=summary` returns status and counts for lightweight clients, with `304` while nothing has changed.
 - **Faster first page load:** The daemon compresses the dashboard page at startup instead of during the first request.
 - **RAG statement reuse:** Pooled SQLite readers keep a bounded set of prepared statements (16 on desktop, 8 on mobile, 4 on smart glasses).
+- **Faster thread and delegate lists:** `GET /v1/threads` and `GET /v1/delegates` now return slim, paged rows from a cached index and no longer read every message log or delegate file. Thread rows leave out messages. Delegate rows leave out task packets, receipts and logs, and shorten the summary. Read `/v1/threads/{id}` or `/v1/delegates/{id}` for the rest, or pass `view=full`.
+- **Subthreads are paged:** Thread lists and thread details return exact subthread totals, the running subthreads and the 20 newest others. Read older ones with `subthreads_limit` and `subthreads_cursor`, or with "Load older subthreads" on the web.
 
 ## [0.5.1] - 2026-12-22
 

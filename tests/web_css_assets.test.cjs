@@ -24,7 +24,7 @@ test("the embedded dashboard includes every local stylesheet, script and dynamic
     assets.set(name, { type, file: join(source, file) });
   }
   const refs = new Set([...html.matchAll(/["'](?:\.?\/)?assets\/([^"']+)["']/g)].map(m => m[1]));
-  for (const name of ["peer_nodes.js", "generated/pacing-modes.js", "generated/v1-routes.js", "styles/projects-overhaul.css"]) {
+  for (const name of ["peer_nodes.js", "project_pools.js", "generated/pacing-modes.js", "generated/v1-routes.js", "styles/projects-overhaul.css"]) {
     assert.ok(refs.has(name), "expected dashboard dependency " + name);
   }
   for (const name of refs) {

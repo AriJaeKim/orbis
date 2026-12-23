@@ -261,7 +261,7 @@
     async function loadDelegates() {
       const gen = (delegatesCard.gen = (delegatesCard.gen || 0) + 1);
       try {
-        const data = await request("/v1/delegates");
+        const data = await request("/v1/delegates" + "?limit=200");
         const list = Array.isArray(data && data.delegates) ? data.delegates : null;
         if (!list) throw new Error("invalid_delegates_payload");
         const states = list.map(d => String(d?.state || "").toLowerCase());

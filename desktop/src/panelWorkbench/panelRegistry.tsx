@@ -11,6 +11,7 @@ import {
   loadAirGap, loadContextPolicy, loadHardware, loadProviderAuth, loadRagFeed,
   loadRefill, loadRouting, type Setting,
 } from "./panelFeeds";
+import { loadPools, loadPoolSettings } from "./poolFeeds";
 import { loadPacing } from "./pacingFeed";
 import { HostSummary } from "./HostSummary";
 import {
@@ -30,7 +31,11 @@ import {
 } from "../panelSettingsActions";
 import type { HealthProbeAndSupportCardProps } from "../components/commercial-ops/HealthProbeAndSupportCard";
 import type { ByokByoSubPanelProps } from "../components/commercial-ops/ByokByoSubPanel";
+import type { PoolSettings, ProjectPoolsSection } from "../components/refill-hook";
+import type { ProjectPoolsResponse } from "../generated/v1-contract";
 import type { StorageSweeperTelemetry } from "../components/pro-power/types";
+
+const POOLS_POLL_MS = 5_000;
 
 // These panels commit their drafts synchronously. Hide optimistic confirmations until the daemon replies.
 function Editor<T>({ setting, render }: {
@@ -49,6 +54,20 @@ function Editor<T>({ setting, render }: {
   if (state === "saving") return <p role="status">Saving settings…</p>;
   if (state === "error") return <p role="alert">Could not confirm all changes. Refresh to check saved settings.</p>;
   return <>{current.note && <p className="muted">{current.note}</p>}{render(current.value, save)}</>;
+}
+
+/// Keeps the draft on screen when a save fails, and saves again from the last confirmed state.
+function PoolsEditor({ setting, live, Section }: {
+  setting: Setting<PoolSettings>;
+  live: ProjectPoolsResponse | null;
+  Section: typeof ProjectPoolsSection;
+}) {
+  const [current, setCurrent] = useState(setting);
+  return <Section settings={current.value} live={live} onSave={async (next) => {
+    const confirmed = await current.save(next);
+    setCurrent(confirmed);
+    return confirmed.value;
+  }} />;
 }
 
 /// A whole-list settings panel whose daemon GET failed or is still in flight. Its Apply would PUT the full list,
@@ -235,11 +254,16 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
       })),
     "The guard preview is evaluated read-only by the daemon's guard preview route. Approve saves the rule through the daemon's guard rule route."),
   def("refill-hook", "Refill hook", "operator", "Keep a minimum number of agent streams active.",
-    () => import("../components/refill-hook/RefillHookPanel")
-      .then(({ RefillHookPanel }) => ({
-        default: () => <LiveFeed source="Refill settings" load={loadRefill}
-          render={setting => setting && <Editor setting={setting} render={(config, save) =>
-            <RefillHookPanel initialConfig={config} onApply={save} />} />} />,
+    () => import("../components/refill-hook")
+      .then(({ RefillHookPanel, ProjectPoolsSection }) => ({
+        default: () => <>
+          <LiveFeed source="Refill settings" load={loadRefill}
+            render={setting => setting && <Editor setting={setting} render={(config, save) =>
+              <RefillHookPanel initialConfig={config} onApply={save} />} />} />
+          <LiveFeed source="Project pools" load={loadPoolSettings}
+            render={setting => setting && <LiveFeed source="Worker budgets" load={loadPools} pollMs={POOLS_POLL_MS}
+              render={live => <PoolsEditor setting={setting} live={live} Section={ProjectPoolsSection} />} />} />
+        </>,
       })),
     "Refill stops at the stream maximum and pauses when RAM reaches the ceiling."),
   def("pro-routing", "Routing and limits", "operator", "Fleet limits, routing rules and a local dry-run.",

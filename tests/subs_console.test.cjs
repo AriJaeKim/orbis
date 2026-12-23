@@ -69,7 +69,7 @@ test("Subs refresh renders real Ad-Hoc cards, dispatches and clears stale failed
       { threads: url === "/v1/adhoc" ? [{ id: "adhoc_7", updated_at_ms: Date.now(), status: "completed", reply: "OK" }] : [] }
   });
   new Function("window", "document", "fetch", "loadThread", "streamEl", [
-    'let orchThreadsLastActive, orchThreadsLastCount; const activeThreadId = "subs-console", isDockedOrch = false, allDelegates = [];',
+    'let orchThreadsLastActive, orchThreadsLastCount; const activeThreadId = "subs-console", isDockedOrch = false, allDelegates = [], DELEGATE_LIST_URL = "/v1/delegates?limit=100";',
     between("function classifySubStatus", "</script>"),
     between("function collectSubagentEntries", "function findSubagentById"),
     between("function renderSubsConsoleStream", "window.__fwRefreshSubsConsole ="),

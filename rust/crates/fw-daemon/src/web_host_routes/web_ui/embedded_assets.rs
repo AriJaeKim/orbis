@@ -59,6 +59,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/automation_blueprints.js"),
     ),
     (
+        "schedule_incidents.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/schedule_incidents.js"),
+    ),
+    (
         "memory_pressure_banner.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/memory_pressure_banner.js"),
@@ -197,6 +202,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "subthreads_tray.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/subthreads_tray.js"),
+    ),
+    (
+        "thread_pages.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/thread_pages.js"),
     ),
     (
         "event_stream_cursor.js",
@@ -664,6 +674,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/peer_nodes.js"),
     ),
     (
+        "project_pools.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/project_pools.js"),
+    ),
+    (
         "ui_theme_sync.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/ui_theme_sync.js"),
@@ -717,8 +732,8 @@ mod tests {
     }
 
     #[test]
-    fn embedded_assets_include_peer_nodes_and_ui_theme_sync_js() {
-        for asset in ["peer_nodes.js", "ui_theme_sync.js"] {
+    fn embedded_assets_include_standalone_panel_scripts() {
+        for asset in ["peer_nodes.js", "project_pools.js", "ui_theme_sync.js"] {
             let entry = EMBEDDED_WEB_UI_ASSETS
                 .iter()
                 .find(|(path, _, _)| *path == asset)

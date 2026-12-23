@@ -147,12 +147,7 @@ fn retained_delegate_reserves_deleted_parent_id_even_at_the_same_timestamp() {
     new_thread(&store, "unrelated");
     store.delete_thread("unrelated").unwrap();
     new_thread(&store, "unrelated");
-    assert!(
-        store
-            .latest_delegates_for_parent("unrelated", 1)
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(store.delegate_index().unwrap().counts("unrelated"), (0, 0));
     let _ = fs::remove_dir_all(root);
 }
 
@@ -165,10 +160,8 @@ fn scheduled_work_reuses_the_existing_parent_but_cannot_replace_it_with_history(
     let id = ensure().unwrap();
     let done = complete_delegate(&store, &id, now);
     assert_eq!(ensure().unwrap(), id);
-    assert_eq!(
-        store.latest_delegates_for_parent(&id, 1).unwrap(),
-        std::slice::from_ref(&done)
-    );
+    let index = store.delegate_index().unwrap();
+    assert_eq!(index.children(&id, None, 1, 1).rows[0].id, done.id);
     store.delete_thread(&id).unwrap();
     assert!(matches!(ensure(), Err(StoreError::AlreadyExists(_))));
     assert!(matches!(

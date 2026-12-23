@@ -33,7 +33,7 @@ const DEFAULT_NEW_FILE_MODE: u32 = 0o600;
 const UNIX_PERM_MASK: u32 = 0o777;
 
 mod file_stamp;
-pub(crate) use file_stamp::{FileStamp, file_stamp};
+pub(crate) use file_stamp::{FileStamp, dir_stamp, file_stamp};
 mod private_file;
 pub(crate) use private_file::private_dir;
 mod local_paths;

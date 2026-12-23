@@ -1,3 +1,4 @@
+import { useOnReshow } from "../../KeepAlive";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 import { CollapsibleCard } from "../../CollapsibleCard";
 import {
@@ -91,6 +92,14 @@ export function BurnModeModelsCard(props: BurnModeModelsCardProps) {
       active = false;
     };
   }, [initialModels, loadModels]);
+
+  useOnReshow(() => {
+    if (initialModels) return;
+    const revision = saveRevision.current;
+    void loadModels()
+      .then((res) => { if (revision === saveRevision.current) setModels(normalizeBurnModeModels(res.burn_mode_models)); })
+      .catch(() => undefined);
+  });
 
   const commitChange = useCallback(
     async (next: BurnModeModelsMap, patch: BurnModeModelsPatch) => {

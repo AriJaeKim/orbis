@@ -5,6 +5,8 @@
  * lifecycle for `slot_refill` desktop settings. No I/O, no React.
  */
 
+import type { HostGuard, ProjectPool } from "../../generated/v1-contract";
+
 export const MIN_ACTIVE_STREAMS_MIN = 1;
 export const MIN_ACTIVE_STREAMS_MAX = 64;
 export const DEFAULT_MIN_ACTIVE_STREAMS = 4;
@@ -36,6 +38,8 @@ export interface SlotRefillWireConfig {
   max_active_streams: number | null;
   max_ram_pct: number;
   burn_min_streams?: number | null;
+  project_pools?: ProjectPool[];
+  host_guards?: HostGuard[];
 }
 
 export const DEFAULT_REFILL_HOOK_CONFIG: Readonly<RefillHookConfig> = Object.freeze({

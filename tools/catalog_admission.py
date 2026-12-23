@@ -73,7 +73,7 @@ def notes(wiring_status):
         ("rust/crates/fw-mcp/src/tools/mod.rs", "environment_link::handle_call("),
         ("rust/crates/fw-daemon/src/http/preflighted_dispatch.rs", "peers::respond("),
         ("rust/crates/fw-daemon/src/delegate_placement.rs", "filtered_snapshot("),
-        ("rust/crates/fw-daemon/src/http/session_routes.rs", "extend_delegates("),
+        ("rust/crates/fw-daemon/src/http/session_routes/delegate_pages.rs", "extend_delegates("),
     ))
     yield (
         f"**Peer computers** \u00b7 {peer_status}. Open Parallel Work Lanes, then Peer computers. "
@@ -118,4 +118,22 @@ def notes(wiring_status):
     yield (
         f"**Computer labels** \u00b7 {host_status}. Running now, thread rows and thread headers on web and desktop name the "
         "computer that runs the work. Thread and delegate API replies carry the same name in the optional `host_name` field."
+    )
+    pool_status = wiring_status((
+        ("web/index.html", "/assets/project_pools.js"),
+        ("web/assets/project_pools.js", 'request("getSlotRefillPools")'),
+        ("desktop/src/panelWorkbench/poolFeeds.ts", "V1_CLIENT.getSlotRefillPools("),
+        ("rust/crates/fw-daemon/src/slot_refill_pools.rs", "allocate_elastic_budgets("),
+        ("rust/crates/fw-daemon/src/slot_refill_live.rs", 'Err("project_budget")'),
+        ("rust/crates/fw-daemon/src/http/dispatch_evaluate.rs", "plan.project_budget"),
+    ))
+    yield (
+        f"**Dynamic multi-project elastic worker pools** \u00b7 {pool_status}. Set each project's minimum, optional maximum, "
+        "priority, stretching and preferred computers under Multi-Project Elastic Pools in web Engine settings or the desktop "
+        "Refill Hook panel. A busy project borrows idle slots. When another project gets work, budgets change and extra workers "
+        "finish normally. Computer limits hold new work at a CPU or RAM percentage. An unknown reading also holds new work when a "
+        "limit is set. GET /v1/slot-refill/pools reports budgets, stretched slots, limits and placement recommendations for local "
+        "and linked computers. PATCH /v1/toggles saves `project_pools` and `host_guards` in `engine_settings.slot_refill`. "
+        "Automatic refill starts work on the local computer only. Dispatch evaluation can place work on linked computers. "
+        "Without saved pools, refill keeps its normal target."
     )

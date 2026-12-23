@@ -48,10 +48,17 @@
     list.className = "fw-subthreads-list";
     const note = doc.createElement("div");
     note.className = "fw-subthreads-note";
-    body.append(search, list, note);
+    const more = doc.createElement("button");
+    more.type = "button";
+    more.className = "mini-btn fw-subthreads-more";
+    more.hidden = true;
+    body.append(search, list, note, more);
     el.append(toggle, body);
     const state = { el, tid: String(tid ?? ""), agents: new Map(), opts: {}, live: new Set(), groups: new Map(),
-      toggle, count, running, body, search, list, note };
+      toggle, count, running, body, search, list, note, more,
+      // Cursor of the next older page, and whether the reader already asked for one.
+      next: null, paged: false, loading: false, unlisted: 0 };
+    more.addEventListener("click", () => loadOlder(state));
     const setOpen = open => {
       el.classList.toggle("is-open", open);
       toggle.setAttribute("aria-expanded", String(open));
@@ -179,6 +186,32 @@
     return wrap;
   }
 
+  // Running children the daemon counted but no loaded page lists yet.
+  function countUnlisted(state) {
+    state.unlisted = Math.max(0, (Number(state.opts.running) || 0) - state.live.size);
+  }
+
+  async function loadOlder(state) {
+    if (state.loading || !state.next || !state.opts.older) return;
+    state.loading = true;
+    let failed = false;
+    paint(state);
+    try {
+      const page = await state.opts.older(state.next);
+      if (!Array.isArray(page?.agents)) throw new Error("Invalid subthread page");
+      state.paged = true;
+      state.next = page.next || null;
+      for (const agent of page.agents) {
+        const key = agentId(agent) || Symbol();
+        if (!state.agents.has(key)) put(state, key, agent, null);
+      }
+      countUnlisted(state);
+    } catch { failed = true; }
+    state.loading = false;
+    paint(state);
+    if (failed) text(state.more, "Older subthreads unavailable. Retry");
+  }
+
   const bucket = info => info.running ? "Running" : info.idle ? "Idle" : "Completed";
   function put(state, key, agent, previous) {
     const info = state.opts.describe?.(agent) || {};
@@ -192,7 +225,7 @@
   function paint(state, changed = null) {
     const size = state.agents.size;
     const total = Math.max(Number(state.opts.total) || 0, size);
-    const running = state.live.size;
+    const running = state.live.size + state.unlisted;
     text(state.count, String(total));
     text(state.running, running ? running + " running" : "");
     if (state.running.hidden !== !running) state.running.hidden = !running;
@@ -220,9 +253,12 @@
     place(state.list, groups);
     const notes = [];
     if (query && !groups.length) notes.push("No subthreads match \u201c" + state.search.value.trim() + "\u201d.");
-    if (state.opts.truncated || total > size) notes.push("Showing the newest " + size + " of " + total + ".");
+    if ((state.opts.truncated && !state.paged) || total > size) notes.push("Showing the newest " + size + " of " + total + ".");
     text(state.note, notes.join(" "));
     if (state.note.hidden !== !notes.length) state.note.hidden = !notes.length;
+    state.more.hidden = !state.next || !state.opts.older;
+    state.more.disabled = state.loading;
+    text(state.more, state.loading ? "Loading older subthreads\u2026" : "Load older subthreads");
   }
 
   // Build or reuse the tray for this stream and thread. Call before the stream is
@@ -248,6 +284,13 @@
       const key = agentId(agent) || Symbol();
       put(state, key, agent, previous.get(key));
     }
+    if (state.paged) {
+      // Keep pages the reader loaded. A refresh only returns running and newest rows.
+      for (const [key, entry] of previous) {
+        if (!state.agents.has(key)) put(state, key, entry.agent, entry);
+      }
+    } else state.next = opts.next || null;
+    countUnlisted(state);
     paint(state);
     return state.el;
   }

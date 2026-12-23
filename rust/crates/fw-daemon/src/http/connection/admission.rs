@@ -76,7 +76,8 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         // An instantiated blueprint only saves a schedule; the gated worker runs it.
         | Resource::ScheduleBlueprints | Resource::ScheduleBlueprint(_) | Resource::ScheduleBlueprintInstantiate(_)
         | Resource::PromptBudget
-        | Resource::ScheduleArtifact(_, _) | Resource::ScheduleNotepad(_) | Resource::HookTimers | Resource::HookTimer(_)
+        | Resource::ScheduleArtifact(_, _) | Resource::ScheduleNotepad(_)
+        | Resource::ScheduleIncidents | Resource::ScheduleIncident(_) | Resource::HookTimers | Resource::HookTimer(_)
         | Resource::HookTimerLogs(_) | Resource::EventsStream | Resource::WebUiIndex
         | Resource::WebUiSpaFallback | Resource::WebUiAsset(_) | Resource::WebUiVendorThree(_)
         | Resource::ApkDownload | Resource::ApkDownloadNamed(_) | Resource::ApkManifest | Resource::Healthz
@@ -104,7 +105,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::SecretsConsume(_) | Resource::Devices
         | Resource::PreviewStatus | Resource::PreviewHtmlValidate
         | Resource::ThreadTail(_) | Resource::WakeInbox | Resource::Messages | Resource::MessageAck(_)
-        | Resource::Deliveries(_)
+        | Resource::Deliveries(_) | Resource::SlotRefillPools
         | Resource::PrWatches | Resource::PrWatchSettings | Resource::PrWatchCreate | Resource::PrUnwatch(_)
         | Resource::PrLinkCreate | Resource::PrUnlink(_) | Resource::PrCiLogs(_)
             => WorkKind::Callback,

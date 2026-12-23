@@ -750,7 +750,7 @@ test("RAG GET reads the daemon's external_url field", () => {
 test("removed unmatched targets stay removed and the delegate list uses the real route", () => {
   assert.doesNotMatch(html, /\/api\/providers\/install|\/api\/t3-schedules|\/api\/delegates/);
   assert.match(httpRs, /"\/v1\/delegates" => Some\(Resource::Delegates\)/);
-  assert.match(between("async function refreshOrchSubagentStrip()", "]);"), /fwPanelRead\("\/v1\/delegates\?limit=500"\)/);
+  assert.match(between("async function refreshOrchSubagentStrip()", "]);"), /fwPanelRead\(DELEGATE_LIST_URL\)/);
   for (const dead of ["/api/providers/install", "/api/t3-schedules", "/api/delegates"]) assert.ok(!httpRs.includes('"' + dead), dead + " has no daemon route; the web must not call it");
 });
 

@@ -307,7 +307,7 @@ test("the subagent-strip /v1/adhoc reader honours the same epoch", async () => {
   const adhocWindow = { __fwSyncAdhocThreads(list) { adhocWindow.__fwAllAdhocThreads = list; } };
   const reply = (body) => ({ ok: true, json: async () => body });
   const ctx = vm.createContext({
-    window: adhocWindow, Array, Number, Promise, AbortController, setTimeout, clearTimeout,
+    window: adhocWindow, DELEGATE_LIST_URL: "/v1/delegates?limit=100", Array, Number, Promise, AbortController, setTimeout, clearTimeout,
     fetch: (url) => url === "/v1/adhoc" ? gates.adhoc.p : Promise.resolve(reply({}))
   });
   vm.runInContext(section("async function fwTimedRequest", "function fwOnReconnect") + "let stripRequest = 0;\nasync function strip() {\nconst request = ++stripRequest;\n" + strip + "\n}", ctx);

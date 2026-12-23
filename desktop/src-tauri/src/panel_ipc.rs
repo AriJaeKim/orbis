@@ -30,6 +30,7 @@ const SKILLS: &str = "/v1/skills";
 const CONNECTORS: &str = "/v1/connectors";
 const PRETOOL_RULES: &str = "/v1/hooks/pretool-rules";
 const BLUEPRINT_INSTANTIATE: &str = "/v1/schedules/blueprints/{id}/instantiate";
+const SCHEDULE_INCIDENT: &str = "/v1/schedules/incidents/{id}";
 
 fn panel_deadline(route: &str) -> std::time::Duration {
     match route {
@@ -64,6 +65,7 @@ fn matches_route(pattern: &str, route: &str) -> bool {
         WORKTREE => item_id(id) && id != "prune",
         CONNECTOR_TEST | BLUEPRINT_INSTANTIATE => item_id(id),
         AGENT_MEMORY => memory_id(id),
+        SCHEDULE_INCIDENT => id.parse::<i64>().is_ok_and(|n| n > 0 && n.to_string() == id),
         _ => false,
     }
 }
@@ -90,6 +92,7 @@ pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("POST", RESTART_FORCE, false),
     ("GET", "/v1/providers/auth", true),
     ("GET", "/v1/backlog", false),
+    ("GET", "/v1/slot-refill/pools", true),
     ("GET", "/v1/approvals", true),
     ("POST", DECIDE, true),
     ("GET", "/v1/runtime-requests", true),
@@ -132,6 +135,9 @@ pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     // Automation blueprints: list them, and create a paused schedule from one.
     ("GET", "/v1/schedules/blueprints", true),
     ("POST", BLUEPRINT_INSTANTIATE, true),
+    // Schedule incidents: list them, and acknowledge or resolve one.
+    ("GET", "/v1/schedules/incidents", true),
+    ("PATCH", SCHEDULE_INCIDENT, true),
 ];
 
 #[derive(Debug, serde::Deserialize)]
@@ -298,6 +304,10 @@ fn valid_post(route: &str, payload: &Value) -> bool {
     }
 }
 
+fn valid_incident_patch(payload: &Value) -> bool {
+    ["acknowledged", "resolved"].iter().any(|status| payload == &serde_json::json!({"status": status}))
+}
+
 /// Sends one allowlisted panel request and returns the daemon's JSON object.
 pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, DaemonClientError> {
     let Some(&(method, route, schema)) = PANEL_ROUTES
@@ -308,6 +318,9 @@ pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, Da
     };
     let body = match (method, request.body) {
         ("PATCH", Some(ref payload)) if route == WATCH && monitoring::watch_patch(payload) => {
+            Some(encode_json_body(payload)?)
+        }
+        ("PATCH", Some(ref payload)) if route == SCHEDULE_INCIDENT && valid_incident_patch(payload) => {
             Some(encode_json_body(payload)?)
         }
         ("GET" | "DELETE", None) => None,
@@ -660,6 +673,24 @@ mod tests {
         for (route, body) in cases {
             let err = daemon_request(&api(unused_port()), request(json!({"method":"PUT","route":route,"body":body}))).unwrap_err();
             assert_eq!(err.code, DaemonErrorCode::InvalidInput, "{route}");
+        }
+    }
+
+    #[test]
+    fn updates_an_incident_by_number_with_a_known_status_only() {
+        let (port, handle) = serve_once(ok_reply(r#"{"schema_version":1,"incident":{}}"#));
+        let patch = |id: &str, body: Value| request(json!({"method":"PATCH","route":format!("/v1/schedules/incidents/{id}"),"body":body}));
+        daemon_request(&api(port), patch("7", json!({"status":"resolved"}))).unwrap();
+        assert!(handle.join().unwrap().starts_with("PATCH /v1/schedules/incidents/7 HTTP/1.1"));
+        for (id, body) in [
+            ("7", json!({"status":"open"})),
+            ("7", json!({"status":"resolved","note":"x"})),
+            ("0", json!({"status":"resolved"})),
+            ("+7", json!({"status":"resolved"})),
+            ("7/../8", json!({"status":"resolved"})),
+        ] {
+            let err = daemon_request(&api(unused_port()), patch(id, body)).unwrap_err();
+            assert_eq!(err.code, DaemonErrorCode::InvalidInput, "{id}");
         }
     }
 

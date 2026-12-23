@@ -134,7 +134,7 @@ When the child's context reaches the threshold (100,000 tokens by default), the 
 
 The daemon verifies the checkpoint of a child it started, ends that run as `continued`, and starts a fresh child in the same worktree with the original task and the checkpoint. The parent thread is told once the fresh child exists, and gets that child's result separately. In a delegate batch, the `continued` run counts as finished, so the fresh child's result arrives outside the batch.
 
-A task may use three fresh children. The `checkpoint` field on `GET /v1/delegates` shows `relaunch_count`, `continued_from`, `relaunched_as` and, when a chain stops early, `terminal_reason`:
+A task may use three fresh children. The `checkpoint` field on `GET /v1/delegates/{id}` shows `relaunch_count`, `continued_from`, `relaunched_as` and, when a chain stops early, `terminal_reason`:
 
 | `terminal_reason` | Meaning |
 | --- | --- |

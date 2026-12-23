@@ -25,6 +25,8 @@ import { DYNAMIC_RAG_CARD_ID } from "./components/dynamic-rag";
 import {
   applyThemeVarsToElement, loadThemeStudioState, themeTokensToCssVars, type ThemeStudioState,
 } from "./components/theme-studio/themeStudioState";
+import { KeepAlive } from "./KeepAlive";
+import { useIdlePreload } from "./useIdlePreload";
 import { scheduleClient } from "./components/scheduled-tasks/scheduleClient";
 import {
   FRESHNESS_LABEL, TRANSPORT_LABEL, connectionStatus, connectionStatusText, createConnectionRuntime,
@@ -78,6 +80,7 @@ import { isChildLinkId } from "./threadChildLinks";
 import { mapThreadRunStateToSideChatStatus, type SideChatItem } from "./components/orchestrator-page/SideChatsStrip";
 import { ProvidersPacing } from "./ProvidersPacingPanel";
 import { usePersistedDaemonLists } from "./usePersistedDaemonLists";
+import { useFullDelegate } from "./useFullDelegate";
 import { changePacing } from "./providersPacing";
 import {
   countActiveHooks, getBrowserStorage, loadGuideDismissed, loadMinimizedMap, loadMode, loadOnboardingState,
@@ -89,19 +92,19 @@ import type {
 } from "./types";
 
 import {
-  TimelinePanel, preloadTimeline,
-  FleetGraphPanel, preloadGraph,
-  ScheduledTasksPanel, preloadSchedules,
-  ImprovementLoops, preloadLoops,
-  OrbisFlowchartView, preloadFlowchart,
-  preloadDiagnostics,
-  preloadUpdates,
-  preloadThemeStudio,
+  TimelinePanel, 
+  FleetGraphPanel, 
+  ScheduledTasksPanel, 
+  ImprovementLoops, 
+  OrbisFlowchartView, 
+  
+  
+  
   ThreadsWorkspaceDrawer, preloadThreads,
   OrchestratorPage, preloadPrompter,
   OnboardingModal, preloadOnboarding,
   SubagentInspectorDrawer, preloadSubagents,
-  PanelWorkbench, preloadWorkbench,
+  PanelWorkbench, IDLE_PRELOADS, preloadView,
 } from "./lazyPanels";
 import { WorkbenchChatContext } from "./components/live-chat/WorkbenchChatContext";
 import { FleetSettingsView } from "./settings/FleetSettingsView";
@@ -110,20 +113,6 @@ import { SafetySettingsView } from "./settings/SafetySettingsView";
 import { useCustomThreadLayout, useThreadDensity } from "./threadDensity";
 
 export type View = "overview" | "providers" | "graph" | "flowchart" | "diagnostics" | "updates" | "schedules" | "panels";
-
-const viewPreloaders: Partial<Record<View, () => void>> = {
-  providers: preloadTimeline,
-  graph: preloadGraph,
-  flowchart: preloadFlowchart,
-  diagnostics: preloadDiagnostics,
-  updates: () => { preloadUpdates(); preloadThemeStudio(); },
-  schedules: () => { preloadSchedules(); preloadLoops(); },
-  panels: preloadWorkbench,
-};
-
-function preloadView(view: View) {
-  viewPreloaders[view]?.();
-}
 
 export { refreshLoadedThreadPage, type ThreadPageWindowState, type CompletionPageRefresh } from "./workspaceSnapshots";
 export const VIEWS: { id: View; label: string }[] = [
@@ -258,6 +247,7 @@ export function App(
   }, []);
   const lastEventIdRef = useRef<string | null>(null);
   const delegateSeqRef = useRef(0);
+  useFullDelegate(selectedSubagentId, workspace, setWorkspace, delegateSeqRef);
   const [mode, setMode] = useState<ExperienceMode>(() => loadMode());
   const [onboarding, setOnboarding] = useState<OnboardingState>(() => loadOnboardingState());
   // Keep the modal mounted after its first open so it can restore focus on close.
@@ -508,6 +498,7 @@ export function App(
     return () => { current = false; };
   }, [now, releasePanels.tokenEconomics, releasePanels.license, releasePanels.orbisSnapshot]);
 
+  useIdlePreload(IDLE_PRELOADS);
   const live = prompterLive(source, connStatus);
   // Lazily mount each composer once, then retain its drafts, files and pending
   // receipts across navigation. Closing during preparation cancels that send.
@@ -1318,7 +1309,7 @@ export function App(
               onOpenProject={handleSelectThread}
             />
           )}
-          {view === "providers" && (
+          <KeepAlive active={view === "providers" && !prompter.open}>
             <div className="stack">
               <div className="np-cta-row">
                 <button
@@ -1354,18 +1345,18 @@ export function App(
                 }
               />
             </div>
-          )}
+          </KeepAlive>
           {view === "graph" && (
             <Suspense fallback={null}>
               <FleetGraphPanel snap={snap} source={source} />
             </Suspense>
           )}
-          {view === "schedules" && (
+          <KeepAlive active={view === "schedules" && !prompter.open} deps={[]}>
             <Suspense fallback={null}>
               <ScheduledTasksPanel client={scheduleClient} />
               <ImprovementLoops />
             </Suspense>
-          )}
+          </KeepAlive>
           {(view === "panels" || visited.current.workbench) && (
             <Suspense fallback={null}>
               <WorkbenchChatContext.Provider value={{ thread: activeThread, live }}>
@@ -1383,7 +1374,8 @@ export function App(
               />
             </Suspense>
           )}
-          {view === "diagnostics" && (
+          <KeepAlive active={view === "diagnostics" && !prompter.open}
+            deps={[licenseSnapshot, Math.floor(now / 60_000), onboarding.proEnvelope, minimized]}>
             <SafetySettingsView
               licenseSnapshot={licenseSnapshot}
               nowUnixSecs={Math.floor(now / 1000)}
@@ -1403,8 +1395,8 @@ export function App(
               }
               onOpenOnboarding={() => setOnboardingOpen(true)}
             />
-          )}
-          {view === "updates" && (
+          </KeepAlive>
+          <KeepAlive active={view === "updates" && !prompter.open} deps={[onboarding.proEnvelope, minimized, themeState, mode]}>
             <FleetSettingsView
               envelope={onboarding.proEnvelope}
               minimized={minimized}
@@ -1421,7 +1413,7 @@ export function App(
                 />
               }
             />
-          )}
+          </KeepAlive>
         </main>
         <nav className="bottom-nav" aria-label="Mobile navigation">
           {VIEWS.map((t) => {

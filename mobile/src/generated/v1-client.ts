@@ -170,6 +170,8 @@ export const V1_ROUTES = Object.freeze({
   deleteSchedulesBlueprintsId: "/v1/schedules/blueprints/{id}",
   putSchedulesBlueprintsId: "/v1/schedules/blueprints/{id}",
   postSchedulesBlueprintsIdInstantiate: "/v1/schedules/blueprints/{id}/instantiate",
+  getSchedulesIncidents: "/v1/schedules/incidents",
+  patchSchedulesIncidentsId: "/v1/schedules/incidents/{id}",
   deleteSchedulesId: "/v1/schedules/{id}",
   getSchedulesId: "/v1/schedules/{id}",
   patchSchedulesId: "/v1/schedules/{id}",
@@ -183,6 +185,7 @@ export const V1_ROUTES = Object.freeze({
   postSecretsIdSubmit: "/v1/secrets/{id}/submit",
   getSkills: "/v1/skills",
   putSkills: "/v1/skills",
+  getSlotRefillPools: "/v1/slot-refill/pools",
   getStandaloneCutover: "/v1/standalone/cutover",
   getStatus: "/v1/status",
   getTailscaleStatus: "/v1/tailscale/status",
@@ -447,6 +450,8 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", bind(V1_ROUTES.postSecretsIdCancel, id)); },
   async postSecretsIdSubmit<T>(request: Request<"POST", string, T>, id: string) {
     return request("POST", bind(V1_ROUTES.postSecretsIdSubmit, id)); },
+  async getSlotRefillPools<T>(request: Request<"GET", typeof V1_ROUTES.getSlotRefillPools, T>) {
+    return request("GET", V1_ROUTES.getSlotRefillPools); },
   async getStandaloneCutover<T>(request: Request<"GET", typeof V1_ROUTES.getStandaloneCutover, T>) {
     return request("GET", V1_ROUTES.getStandaloneCutover); },
   async getStatus<T>(request: Request<"GET", typeof V1_ROUTES.getStatus, T>) {

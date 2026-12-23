@@ -5,7 +5,8 @@
 use fw_contract::{
     AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
     delivery::*, hook_health::*, mailbox::*, operations::*, pairing::*, payload::*, project_memory::*,
-    schedule_state::{self, ScheduleNotepadResponse, SetScheduleNote}, settings::*, turn_events::*, turn_settlement::*,
+    schedule_incidents::{self, ScheduleIncidentResponse, ScheduleIncidentsResponse, UpdateScheduleIncident},
+    schedule_state::{self, ScheduleNotepadResponse, SetScheduleNote}, settings::*, slot_refill::*, turn_events::*, turn_settlement::*,
     token_efficiency::*, work::*,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
@@ -47,6 +48,7 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         ("POST", "/v1/token-efficiency/rollback") => write(
             content::<EfficiencyRollback>(schemas), content::<EfficiencyRestored>(schemas),
         ),
+        ("GET", "/v1/slot-refill/pools") => read(content::<ProjectPoolsResponse>(schemas)),
         ("GET", "/v1/hooks/health") => read(content::<HealthReport>(schemas)),
         ("POST", "/v1/hooks/repair") => write(
             content::<HookRepairRequest>(schemas),
@@ -86,6 +88,11 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         ("PUT", schedule_state::NOTEPAD) => write(
             content::<SetScheduleNote>(schemas),
             content::<ScheduleNotepadResponse>(schemas),
+        ),
+        ("GET", schedule_incidents::INCIDENTS) => read(content::<ScheduleIncidentsResponse>(schemas)),
+        ("PATCH", schedule_incidents::INCIDENT) => write(
+            content::<UpdateScheduleIncident>(schemas),
+            content::<ScheduleIncidentResponse>(schemas),
         ),
         ("GET", "/v1/projects/{project_id}/memory") => read(content::<ProjectMemoryList>(schemas)),
         ("POST", "/v1/projects/{project_id}/memory") => write(
@@ -254,6 +261,8 @@ fn main() {
                 | "/v1/backlog/{id}/close"
                 | "/v1/schedules/{id}/run"
                 | schedule_state::NOTEPAD
+                | schedule_incidents::INCIDENTS
+                | schedule_incidents::INCIDENT
         ) {
             // Web hosts also accept session cookies, with Origin checks on mutations.
             vec![
@@ -350,7 +359,9 @@ fn main() {
                         "Returns up to 20 messages by default. Use cursor for older messages ",
                         "with or without max_bytes. Setting max_bytes replaces the row limit. ",
                         "Use full=1 alone for a full export or preview=1 for a single truncated ",
-                        "message preview. Preview accepts cursor but excludes max_bytes."
+                        "message preview. Preview accepts cursor but excludes max_bytes. ",
+                        "subthread_total and subthread_running are exact. delegates holds the ",
+                        "running subthreads and the newest finished ones."
                     ).into(),
                 );
             }

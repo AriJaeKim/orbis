@@ -95,6 +95,12 @@ HOOK_DOCTOR_TYPES = {
 }
 
 
+POOL_TYPES = {
+    "ElasticPoolsReason", "EngineLimits", "HostGuard", "HostPlacement", "PoolHost", "ProjectPool",
+    "ProjectPoolReason", "ProjectPoolStatus", "ProjectPoolsResponse", "SlotRefill",
+}
+
+
 DELEGATION_TYPES = {
     "AuthorProvider", "DispatchTaskKind", "RiskLevel", "ScopeSize",
     "CapabilityGrant", "CheckStatus", "Delegate", "DelegateCheckpoint", "DelegateRequest", "DelegateResponse", "DelegateRouting",
@@ -115,7 +121,7 @@ def contract_types(spec, routes):
     threads = HEADER + 'import type { ThreadMessage, ThreadRecord } from "./v1-work";\n'
     mailbox = HEADER + 'import type { ErrorDetail } from "./v1-contract";\n'
     schedules = HEADER + 'import type { V1Queries } from "./v1-threads";\nimport type { ActionsMode } from "./v1-work";\n'
-    memory = delegation = onboarding = approvals = lifecycle = HEADER
+    memory = delegation = onboarding = approvals = lifecycle = pools = HEADER
     for name, schema in sorted(spec["components"]["schemas"].items()):
         definition = f"export type {name} = {ts_type(schema)};\n"
         if "enum" in schema and len(definition) > MAX_ENUM_LINE:
@@ -132,6 +138,9 @@ def contract_types(spec, routes):
         }:
             onboarding += definition
             module = "v1-onboarding"
+        elif name in POOL_TYPES:
+            pools += definition
+            module = "v1-pools"
         elif name in DELEGATION_TYPES:
             delegation += definition
             module = "v1-delegation"
@@ -160,15 +169,6 @@ def contract_types(spec, routes):
             output += definition
             continue
         exports.setdefault(module, []).append(name)
-    # Keep the public type names and local references, without duplicating
-    # each schema as a separate alias in the shared contract entry point.
-    declarations = []
-    for module, names in sorted(exports.items()):
-        members = textwrap.fill(", ".join(names), width=88, initial_indent="  ",
-                                subsequent_indent="  ", break_long_words=False)
-        declarations.append(f'import type {{\n{members}\n}} from "./{module}";\n')
-        declarations.append(f"export type {{\n{members}\n}};\n")
-    output = HEADER + "".join(declarations) + output
     requests, responses = {}, {}
     for name, (verb, path) in routes.items():
         operation = spec["paths"][path][verb.lower()]
@@ -189,7 +189,17 @@ def contract_types(spec, routes):
         output += f"\nexport type {name} = {{\n"
         output += "".join(f"  {op}: {value};\n" for op, value in table.items())
         output += "};\n"
-    return output, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle, schedules
+    # Re-export every public type name, but import only those used here.
+    used = set(re.findall(r"\w+", output))
+    declarations = []
+    for module, names in sorted(exports.items()):
+        for keyword, listed in (("import", [n for n in names if n in used]), ("export", names)):
+            if listed:
+                members = textwrap.fill(", ".join(listed), width=88, initial_indent="  ",
+                                        subsequent_indent="  ", break_long_words=False)
+                declarations.append(f'{keyword} type {{\n{members}\n}} from "./{module}";\n')
+    output = HEADER + "".join(declarations) + output
+    return output, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle, schedules, pools
 
 
 QUERY_PATHS = {
@@ -211,9 +221,13 @@ def query_types(spec, routes):
             continue
         fields = [p for p in spec["paths"][path][method.lower()].get("parameters", []) if p["in"] == "query"]
         if fields:
-            result[name] = "{ " + " ".join(
+            parts = [
                 f'{p["name"]}{"" if p["required"] else "?"}: {ts_type(p["schema"])};' for p in fields
-            ) + " }"
+            ]
+            value = "{ " + " ".join(parts) + " }"
+            if len(name) + len(value) > 180:  # the file-size gate caps line length
+                value = "{\n" + "".join(f"    {part}\n" for part in parts) + "  }"
+            result[name] = value
     return result
 
 
@@ -281,7 +295,7 @@ def generate(root):
     spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
     routes = operations(spec)
     (payloads, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle,
-     schedules) = contract_types(spec, routes)
+     schedules, pools) = contract_types(spec, routes)
     queries = query_types(spec, routes)
     entries = "".join(f'  {name}: "{path}",\n' for name, (_, path) in routes.items())
     shared = HEADER + "export const V1_ROUTES = Object.freeze({\n" + entries
@@ -447,36 +461,26 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
     authoring += "  };\n}\n"
     client += "});\n"
     pacing_web, pacing_ts = pacing_modes(spec)
-    for target, content in (
-        ("web/assets/generated/pacing-modes.js", pacing_web),
-        ("desktop/src/generated/pacing-modes.ts", pacing_ts),
-        ("mobile/src/generated/pacing-modes.ts", pacing_ts),
-        ("desktop/src/generated/v1-mailbox.ts", mailbox),
-        ("mobile/src/generated/v1-mailbox.ts", mailbox),
-        ("desktop/src/generated/v1-threads.ts", threads),
-        ("mobile/src/generated/v1-threads.ts", threads),
-        ("desktop/src/generated/v1-approvals.ts", approvals),
-        ("mobile/src/generated/v1-approvals.ts", approvals),
-        ("desktop/src/generated/v1-onboarding.ts", onboarding),
-        ("mobile/src/generated/v1-onboarding.ts", onboarding),
-        ("desktop/src/generated/v1-lifecycle.ts", lifecycle),
-        ("mobile/src/generated/v1-lifecycle.ts", lifecycle),
-        ("desktop/src/generated/v1-schedules.ts", schedules),
-        ("mobile/src/generated/v1-schedules.ts", schedules),
-        ("desktop/src/generated/v1-work.ts", work),
-        ("mobile/src/generated/v1-work.ts", work),
-        ("desktop/src/generated/v1-delegation.ts", delegation),
-        ("mobile/src/generated/v1-delegation.ts", delegation),
-        ("desktop/src/generated/v1-project-memory.ts", memory),
-        ("mobile/src/generated/v1-project-memory.ts", memory),
-        ("desktop/src/generated/v1-contract.ts", payloads),
-        ("mobile/src/generated/v1-contract.ts", payloads),
-        ("desktop/src/generated/v1-authoring.ts", authoring),
-        ("mobile/src/generated/v1-authoring.ts", authoring),
-        ("desktop/src/generated/v1-client.ts", client),
-        ("mobile/src/generated/v1-client.ts", client),
-        ("web/assets/generated/v1-routes.js", web),
-    ):
+    modules = {
+        "pacing-modes": pacing_ts,
+        "v1-mailbox": mailbox,
+        "v1-threads": threads,
+        "v1-approvals": approvals,
+        "v1-onboarding": onboarding,
+        "v1-lifecycle": lifecycle,
+        "v1-schedules": schedules,
+        "v1-work": work,
+        "v1-delegation": delegation,
+        "v1-pools": pools,
+        "v1-project-memory": memory,
+        "v1-contract": payloads,
+        "v1-authoring": authoring,
+        "v1-client": client,
+    }
+    targets = {f"{app}/src/generated/{name}.ts": text for name, text in modules.items() for app in ("desktop", "mobile")}
+    targets["web/assets/generated/pacing-modes.js"] = pacing_web
+    targets["web/assets/generated/v1-routes.js"] = web
+    for target, content in targets.items():
         output = root / target
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(content.encode("utf-8"))

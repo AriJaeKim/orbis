@@ -203,3 +203,54 @@ test("collapsed updates stay current across filters, group changes, reopen and r
   assert.deepEqual(rows(), ["s1", "s2"]);
   assert.equal(el.querySelector(".fw-subthreads-running").textContent, "1 running");
 });
+
+test("older subthreads load a page at a time and survive a refresh", async t => {
+  const { win, stream } = load(t);
+  const T = win.fwSubthreadsTray, cursors = [];
+  const older = async cursor => {
+    cursors.push(cursor);
+    if (cursors.length === 1) throw new Error("offline");
+    return { agents: agents(6).slice(4), next: null };
+  };
+  // Five are running in total, but this page lists only two of them.
+  const opts = { describe, open: () => () => {}, total: 9333, running: 5, next: "c1", older };
+  const el = T.render(stream, "t3:p", agents(4), opts);
+  T.mount(stream, el);
+  el.querySelector(".fw-subthreads-toggle").click();
+  const more = el.querySelector(".fw-subthreads-more");
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  assert.equal(el.querySelector(".fw-subthreads-count").textContent, "9333");
+  assert.equal(el.querySelector(".fw-subthreads-running").textContent, "5 running");
+  assert.match(el.querySelector(".fw-subthreads-note").textContent, /newest 4 of 9333/);
+  more.click();
+  assert.equal(more.disabled, true);
+  more.click(); // ignored while loading
+  await settle();
+  assert.match(more.textContent, /Retry/);
+  assert.equal(more.disabled, false);
+  more.click();
+  await settle();
+  assert.deepEqual(cursors, ["c1", "c1"]);
+  assert.equal(el.querySelectorAll(".fw-subthreads-row").length, 6);
+  assert.equal(more.hidden, true);
+  // A poll returns the first page again. The pages already read stay listed.
+  T.render(stream, "t3:p", agents(4), opts);
+  assert.equal(el.querySelectorAll(".fw-subthreads-row").length, 6);
+  assert.equal(more.hidden, true);
+});
+
+test("running children found on an older page are not counted twice", async t => {
+  const { win, stream } = load(t);
+  const [a, b, c, d] = agents(4).map(agent => ({ ...agent, status: "running" }));
+  const opts = { describe, open: () => () => {}, total: 5, running: 4, next: "c1",
+    older: async () => ({ agents: [c, d], next: null }) };
+  const el = win.fwSubthreadsTray.render(stream, "t3:p", [a, b], opts);
+  win.fwSubthreadsTray.mount(stream, el);
+  el.querySelector(".fw-subthreads-toggle").click();
+  const running = () => el.querySelector(".fw-subthreads-running").textContent;
+  assert.equal(running(), "4 running");
+  el.querySelector(".fw-subthreads-more").click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(el.querySelectorAll(".fw-subthreads-row").length, 4);
+  assert.equal(running(), "4 running");
+});

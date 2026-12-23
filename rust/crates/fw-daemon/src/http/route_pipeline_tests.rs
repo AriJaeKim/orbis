@@ -284,3 +284,61 @@ fn route_pipeline_peers_list_answers_while_discovery_is_blocked() {
     assert!(begun.elapsed() < LIMIT);
     drop(release);
 }
+
+#[test]
+fn project_pool_routes_report_budgets_and_hold_paused_projects() {
+    let (root, svc, _) = session_harness();
+    let toggles = ToggleStore::new(&root);
+    let policy = AutoPolicyStore::new(&root);
+    let telemetry =
+        crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(24.0, 8.0);
+    let live = delegate_guards::healthy();
+    let pools = json!([{"project_id":"orbis","enabled":false}, {"project_id":"elnath"},
+        {"project_id":"remote","preferred_hosts":["linked.example.org"]}]);
+    let patch = json!({"engine_settings":{
+        "disk_free_gb":50, "tailscale_enabled":false, "tailscale_hosts":"",
+        "phone_https_bridge":false, "parallel_streams":null,
+        "slot_refill":{"enabled":false, "min_active_streams":1, "max_active_streams":4, "project_pools":pools},
+        "limits":{"max_concurrent_agents":null, "max_open_prs":null, "max_backlog_items":null}
+    }});
+    toggles.apply_patch(&serde_json::from_value(patch).unwrap(), 1).unwrap();
+    let send = |raw: &[u8]| {
+        let response = route_full(
+            raw,
+            &Snapshot { status: &live_delegate_status(), providers: &providers() },
+            RouteServices {
+                sessions: Some(&svc),
+                toggles: Some(&toggles),
+                auto_policy: Some(&policy),
+                live_services: Some(&live),
+                resource_telemetry: Some(&telemetry),
+                ..Default::default()
+            },
+            Some(&bearer()),
+            &T3QuotaConfig::default(),
+            Utc::now(),
+        );
+        (response.status, serde_json::from_slice::<Value>(&response.body).unwrap())
+    };
+    const PATH: &str = "/v1/slot-refill/pools";
+    let header = auth(&format!("Bearer {TOKEN}"));
+    assert_eq!(send(&get(PATH, "")).0, 401);
+    assert_eq!(send(&post(PATH, &header, b"{}")).0, 405);
+    let (status, body) = send(&get(PATH, &header));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["projects"].as_array().unwrap().len(), 3);
+    assert_eq!(body["hosts"][0]["host_id"], "local");
+
+    let evaluate = |project: Value| {
+        let input = json!({"task_kind":"review","risk_level":"low","prompt":"Adjust the palette","project_id":project});
+        send(&post("/v1/dispatch/evaluate", &header, input.to_string().as_bytes()))
+    };
+    let (_, open) = evaluate(json!("elnath"));
+    assert_eq!(open["action"], "delegate", "{open}");
+    assert_eq!(open["project_budget"]["new_starts"], 1);
+    let (_, paused) = evaluate(json!("orbis"));
+    assert_eq!((&paused["action"], &paused["reason"]), (&json!("hold"), &json!("project_budget")));
+    assert_eq!(evaluate(json!("remote")).1["reason"], "project_budget");
+    assert_eq!(evaluate(json!(" ")).0, 400);
+    assert!(evaluate(Value::Null).1.get("project_budget").is_none());
+}
