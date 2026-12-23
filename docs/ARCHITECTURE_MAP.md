@@ -38,7 +38,7 @@ Line counts include inline tests.
 | --- | --- | --- | --- |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 25 | `lib.rs (1141)`, `main.rs (15)`, `doctor.rs (2050)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
 | fw-contract | `lib fw_contract` | 19 | `lib.rs (299)`, `work.rs (662)`, `thread_api.rs (640)`, `delegation_contract.rs (545)` |
-| fw-core | `lib fw_core` | 95 | `lib.rs (64)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (1933)` |
+| fw-core | `lib fw_core` | 95 | `lib.rs (64)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (2133)` |
 | fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 917 | `lib.rs (176)`, `main.rs (450)`, `web_host_routes.rs (10421)`, `http.rs (9963)`, `rag_sqlite.rs (2932)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 38 | `lib.rs (31)`, `main.rs (135)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2155)`, `core_compat/storage.rs (1599)` |
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 67 | `lib.rs (47)`, `main.rs (297)`, `tools/team_gate.rs (1807)`, `tools/delegate_tools.rs (1577)`, `tools/usage_history.rs (1434)` |
@@ -430,36 +430,36 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L15294`, `proj
 | fwOrchThinkingPipelineScript | 73019–73019 | `__fwRefreshOrchPipeline`, `__fwSyncFloatingAgentPill` |
 | fwServerOrigins | 73050–73070 | — |
 | fwWaveDEControlsScript | 73071–73558 | — |
-| fwWaveABCLogoScript | 73640–76922 | `__fwRefreshVectorCatalog` |
-| fwCustomConfigScript | 76962–78137 | `__fwOpenCustomConfigModal`, `__fwRenderCustomConfigs` |
-| fwAutoModePr4UiScript | 78226–78678 | `__fwAutoModePr4Wired`, `__fwRenderAdhocChips` |
-| fwUiPolishPass2Script | 79724–79801 | `__fwUiPolishPass2Wired` |
-| fwOrbisTraceOrbitScript | 79804–83420 | — |
-| fwPass3OrbitTimelineScript | 83423–84942 | `__fwFlushOfflinePrompts`, `__fwIsConnectionOffline`, `__fwPass3OrbitTimelineWired`, `__fwPendingOfflinePrompts`, `__fwQueueOfflinePrompt`, `__fwTailscaleOffline` |
-| fwPass4PhonePolishScript | 84944–85062 | — |
-| fwFinalBootRevealScript | 85063–85087 | — |
-| fwToolsMicAttach20261210Script | 85246–85246 | `__fwSaveBacklogOn` |
-| fwMessageBubbles | 85406–85540 | `__fwMessageBubblePoll` |
-| pqTlsSettings | 85541–85581 | — |
-| fwPhoneSettings20261210 | 85582–85699 | — |
-| fwDesktopDrawersResizerScript | 85758–85946 | `__fwResetDrawerWidths` |
-| fwPolishBatch10Items20261210Script | 85949–86040 | `__fwSyncScrollBottomBtn` |
-| fwHeaderAndGesturesPolish20261210Script | 86043–86043 | — |
-| fwFourItemMicropass20261210Script | 86152–86235 | — |
-| fwOrbisKpiCompactObserver20261210 | 86238–86258 | — |
-| fwEightItemPolish20261210Script | 86261–86261 | `__fwSyncCompactChatsBubble` |
-| fwSettingsSectionsScript | 86262–86262 | — |
-| studioWallpaperControls | 86494–86518 | — |
-| fwLiveWallpaper20261210Script | 86519–87264 | — |
-| fwAutoReloadWatcher | 87265–87336 | — |
-| fwT3VisualsAndSecretsScript | 87337–87337 | `__fwPollPendingSecrets` |
-| orchReplyDisclosure | 87408–87543 | — |
-| userCoreEditor | 87544–87669 | — |
-| environmentProfiles | 87896–88015 | — |
-| fwSettingsSearchScript | 88017–88065 | — |
-| fwParallelLanesScript | 88067–88228 | — |
-| fwAgentRulesEditorScript | 88238–88238 | — |
-| fwRemoteAccessStatusScript | 88243–88243 | — |
+| fwWaveABCLogoScript | 73640–76927 | `__fwRefreshVectorCatalog` |
+| fwCustomConfigScript | 76967–78142 | `__fwOpenCustomConfigModal`, `__fwRenderCustomConfigs` |
+| fwAutoModePr4UiScript | 78231–78683 | `__fwAutoModePr4Wired`, `__fwRenderAdhocChips` |
+| fwUiPolishPass2Script | 79729–79806 | `__fwUiPolishPass2Wired` |
+| fwOrbisTraceOrbitScript | 79809–83425 | — |
+| fwPass3OrbitTimelineScript | 83428–84947 | `__fwFlushOfflinePrompts`, `__fwIsConnectionOffline`, `__fwPass3OrbitTimelineWired`, `__fwPendingOfflinePrompts`, `__fwQueueOfflinePrompt`, `__fwTailscaleOffline` |
+| fwPass4PhonePolishScript | 84949–85067 | — |
+| fwFinalBootRevealScript | 85068–85092 | — |
+| fwToolsMicAttach20261210Script | 85251–85251 | `__fwSaveBacklogOn` |
+| fwMessageBubbles | 85411–85545 | `__fwMessageBubblePoll` |
+| pqTlsSettings | 85546–85586 | — |
+| fwPhoneSettings20261210 | 85587–85704 | — |
+| fwDesktopDrawersResizerScript | 85763–85951 | `__fwResetDrawerWidths` |
+| fwPolishBatch10Items20261210Script | 85954–86045 | `__fwSyncScrollBottomBtn` |
+| fwHeaderAndGesturesPolish20261210Script | 86048–86048 | — |
+| fwFourItemMicropass20261210Script | 86157–86240 | — |
+| fwOrbisKpiCompactObserver20261210 | 86243–86263 | — |
+| fwEightItemPolish20261210Script | 86266–86266 | `__fwSyncCompactChatsBubble` |
+| fwSettingsSectionsScript | 86267–86267 | — |
+| studioWallpaperControls | 86499–86523 | — |
+| fwLiveWallpaper20261210Script | 86524–87269 | — |
+| fwAutoReloadWatcher | 87270–87341 | — |
+| fwT3VisualsAndSecretsScript | 87342–87342 | `__fwPollPendingSecrets` |
+| orchReplyDisclosure | 87413–87548 | — |
+| userCoreEditor | 87549–87674 | — |
+| environmentProfiles | 87901–88020 | — |
+| fwSettingsSearchScript | 88022–88070 | — |
+| fwParallelLanesScript | 88072–88233 | — |
+| fwAgentRulesEditorScript | 88243–88243 | — |
+| fwRemoteAccessStatusScript | 88248–88248 | — |
 
 ### Settings groups
 
@@ -526,7 +526,7 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L15294`, `proj
 | Import & Export | 62167 |
 | Reset Layout (Per Page) | 72479 |
 | Drawer Swipes | 72618 |
-| Auto Mode Policy & Routing Matrix | 78352 |
+| Auto Mode Policy & Routing Matrix | 78357 |
 
 ### Global contracts
 
@@ -620,7 +620,7 @@ Native prompts and recorded web prompts both use `assemble_thread_messages`.
 | Web | 135 files matching `tests/*.test.*` |
 | Android web settings | `tests/fw_android/phone_settings.test.js` is counted separately from Web. |
 | Live daemon E2E | `tests/test_live_daemon_regression.py` starts a built `fw-daemon` on a loopback port with a temporary state directory and checks the HTTP and dashboard contract |
-| Desktop | 192 files matching `desktop/src/**/*.test.*` |
+| Desktop | 193 files matching `desktop/src/**/*.test.*` |
 | OSS metadata and privacy | 2 files matching `tests/test_oss_*.py` |
 | CORE | `python -I -B -X utf8 tools/verify.py --suite core` on the proposed commit |
 
