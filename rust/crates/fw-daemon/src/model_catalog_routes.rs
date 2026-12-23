@@ -271,6 +271,7 @@ fn refresh_codex(quota: &T3QuotaConfig, fallback: &Path) -> Option<ProviderDisco
         command.args(ARGS);
         command
     };
+    fw_core::child_env::scrub(&mut cmd, fw_core::child_env::Child::Codex);
     let private = crate::t3_provider::configure(&mut cmd, "codex", Some(quota)).ok()?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())

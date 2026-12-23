@@ -19,7 +19,7 @@ pub(crate) fn codex(
 ) -> Result<(Vec<u8>, Duration), MeterError> {
     let start = Instant::now();
     let deadline = deadline(start, timeout)?;
-    let mut child = spawn(executable, &["app-server"], Stdio::piped(), codex_home)?;
+    let mut child = spawn(executable, &["app-server"], Stdio::piped(), fw_core::child_env::Child::Codex, codex_home)?;
     let mut input = child.child.stdin.take().ok_or(MeterError::Unavailable)?;
     let stdout = child.child.stdout.take().ok_or(MeterError::Unavailable)?;
     let (sender, receiver) = sync_channel(4);
@@ -140,7 +140,7 @@ pub(crate) fn antigravity(
             "json",
         ]
     };
-    let mut child = spawn(executable, args, Stdio::null(), None)?;
+    let mut child = spawn(executable, args, Stdio::null(), fw_core::child_env::Child::Agy, None)?;
     let stdout = child.child.stdout.take().ok_or(MeterError::Unavailable)?;
     let (sender, receiver) = sync_channel(1);
     thread::Builder::new()
@@ -191,7 +191,7 @@ fn deadline(start: Instant, timeout: Duration) -> Result<Instant, MeterError> {
     start.checked_add(timeout).ok_or(MeterError::InvalidClock)
 }
 
-fn spawn(executable: &Path, args: &[&str], stdin: Stdio, codex_home: Option<&Path>) -> Result<ChildGuard, MeterError> {
+fn spawn(executable: &Path, args: &[&str], stdin: Stdio, child: fw_core::child_env::Child, codex_home: Option<&Path>) -> Result<ChildGuard, MeterError> {
     // Use explicit native binaries. A Windows batch wrapper would require a shell.
     if !executable.is_absolute()
         || (cfg!(windows)
@@ -202,7 +202,7 @@ fn spawn(executable: &Path, args: &[&str], stdin: Stdio, codex_home: Option<&Pat
     {
         return Err(MeterError::Unavailable);
     }
-    let mut cmd = Command::new(executable);
+    let mut cmd = fw_core::child_env::command(executable, child);
     if let Some(home) = codex_home {
         cmd.env("CODEX_HOME", home);
     }
@@ -465,13 +465,16 @@ impl Drop for ChildGuard {
 }
 
 #[cfg(test)]
+mod child_env_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn meter_spawn_requires_tree_containment() {
         let exe = std::env::current_exe().unwrap();
-        let mut guard = spawn(&exe, &["--list"], Stdio::null(), None).unwrap();
+        let mut guard = spawn(&exe, &["--list"], Stdio::null(), fw_core::child_env::Child::Tool, None).unwrap();
         #[cfg(windows)]
         assert!(guard.job.is_some());
         #[cfg(unix)]

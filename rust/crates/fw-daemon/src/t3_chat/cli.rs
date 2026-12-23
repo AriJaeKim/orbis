@@ -23,7 +23,7 @@ pub(super) fn client(dir: &Path) -> std::io::Result<Command> {
             .into_iter()
             .find(|path| path.is_file())
             .ok_or_else(|| std::io::Error::other("missing T3 client"))?;
-        let mut client = Command::new(exe);
+        let mut client = fw_core::child_env::command(exe, fw_core::child_env::Child::Tool);
         client
             .env("ELECTRON_RUN_AS_NODE", "1")
             .env("T3CODE_DESKTOP_CLI_LAUNCHER", "1")
@@ -32,7 +32,7 @@ pub(super) fn client(dir: &Path) -> std::io::Result<Command> {
         client
     };
     #[cfg(not(windows))]
-    let mut cmd = Command::new("t3");
+    let mut cmd = fw_core::child_env::command("t3", fw_core::child_env::Child::Tool);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

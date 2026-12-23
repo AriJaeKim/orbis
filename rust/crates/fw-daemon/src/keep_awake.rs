@@ -72,12 +72,12 @@ impl SleepInhibitor for PlatformSleepInhibitor {
 #[cfg(target_os = "macos")]
 impl SleepInhibitor for PlatformSleepInhibitor {
     fn acquire(&mut self) -> Result<(), String> {
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
         if self.child.is_some() {
             return Ok(());
         }
         let pid = std::process::id().to_string();
-        let child = Command::new("/usr/bin/caffeinate")
+        let child = fw_core::child_env::command("/usr/bin/caffeinate", fw_core::child_env::Child::Tool)
             .args(["-i", "-w", &pid])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -128,7 +128,7 @@ fn is_wsl() -> bool {
 #[cfg(target_os = "linux")]
 impl SleepInhibitor for PlatformSleepInhibitor {
     fn acquire(&mut self) -> Result<(), String> {
-        use std::process::{Command, Stdio};
+        use std::process::Stdio;
         if self.child.is_some() {
             return Ok(());
         }
@@ -136,7 +136,7 @@ impl SleepInhibitor for PlatformSleepInhibitor {
             // logind inside WSL cannot block Windows sleep; hold via powershell.exe
             // until its stdin pipe closes (including if this daemon exits).
             let script = "$t = Add-Type -Name Power -Namespace Orbis -PassThru -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint f);'; [void]$t::SetThreadExecutionState([uint32]2147483649); [void][Console]::In.ReadToEnd()";
-            Command::new("powershell.exe")
+            fw_core::child_env::command("powershell.exe", fw_core::child_env::Child::Tool)
                 .args(WSL_ARGS).arg(script)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -145,7 +145,7 @@ impl SleepInhibitor for PlatformSleepInhibitor {
                 .map_err(|e| format!("failed to spawn WSL powershell.exe keep-awake: {e}"))?
         } else {
             let pid = std::process::id().to_string();
-            Command::new("systemd-inhibit")
+            fw_core::child_env::command("systemd-inhibit", fw_core::child_env::Child::Tool)
                 .args([
                     "--what=sleep",
                     &format!("--who={KEEP_AWAKE_WHO}"),

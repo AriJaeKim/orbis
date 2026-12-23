@@ -14,7 +14,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -264,7 +264,7 @@ fn regression(body: &str, head: &str) -> Regression {
 
 fn fetch_prs(repo: &str) -> io::Result<Vec<GithubPr>> {
     let program = if cfg!(windows) { "gh.exe" } else { "gh" };
-    let mut command = Command::new(program);
+    let mut command = fw_core::child_env::command(program, fw_core::child_env::Child::Github);
     command
         .args([
             "pr",

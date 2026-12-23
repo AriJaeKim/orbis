@@ -11,58 +11,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Minimal OS baseline environment variables allowed through `env_clear()` for spawned
-/// provider subprocesses. No daemon secrets or unrelated provider credentials are inherited.
-#[cfg(windows)]
-const BASELINE_ALLOWED_ENV_VARS: &[&str] = &[
-    "PATH",
-    "SYSTEMROOT",
-    "WINDIR",
-    "SYSTEMDRIVE",
-    "USERPROFILE",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "PROGRAMDATA",
-    "TEMP",
-    "TMP",
-    "HOME",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TZ",
-    "TERM",
-    "NO_COLOR",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "NUMBER_OF_PROCESSORS",
-    "PROCESSOR_ARCHITECTURE",
-];
-
-/// Minimal OS baseline environment variables allowed through `env_clear()` for spawned
-/// provider subprocesses. No daemon secrets or unrelated provider credentials are inherited.
-#[cfg(not(windows))]
-const BASELINE_ALLOWED_ENV_VARS: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "TMPDIR",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TZ",
-    "TERM",
-    "NO_COLOR",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-];
-
 /// Provider-specific environment variables allowed through `env_clear()` for a single
 /// [`AgentProvider`]. Cross-provider credentials are strictly isolated.
 pub(crate) fn provider_allowed_env_vars(provider: AgentProvider) -> &'static [&'static str] {
@@ -125,7 +73,7 @@ pub(crate) fn build_child_env(
     lookup: impl Fn(&str) -> Option<OsString>,
 ) -> BTreeMap<OsString, OsString> {
     let mut env_map = BTreeMap::new();
-    for &key in BASELINE_ALLOWED_ENV_VARS {
+    for &key in fw_core::child_env::BASELINE_ENV_VARS {
         if let Some(val) = lookup(key) {
             if key.eq_ignore_ascii_case("PATH") {
                 if let Some(clean_path) = sanitize_path_env(&val) {

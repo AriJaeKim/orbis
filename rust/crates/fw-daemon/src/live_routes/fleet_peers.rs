@@ -15,7 +15,7 @@ use std::io::Read;
 use std::net::{SocketAddr, TcpStream};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -233,7 +233,7 @@ pub fn parse_tailscale_status_json(bytes: &[u8]) -> Vec<FleetPeer> {
 }
 
 fn run_tailscale_status_command() -> Option<Vec<u8>> {
-    let mut cmd = Command::new("tailscale");
+    let mut cmd = fw_core::child_env::command("tailscale", fw_core::child_env::Child::Tool);
     cmd.args(["status", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

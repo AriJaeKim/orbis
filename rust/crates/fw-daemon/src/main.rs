@@ -5,7 +5,7 @@ use std::{
     ffi::OsString,
     io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
+    process::{ExitCode, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -18,7 +18,7 @@ fn default_dir() -> io::Result<PathBuf> {
 }
 
 fn health(binary: &Path, version: &str) -> io::Result<()> {
-    let mut cmd = Command::new(binary);
+    let mut cmd = fw_core::child_env::command(binary, fw_core::child_env::Child::Tool);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

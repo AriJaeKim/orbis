@@ -255,7 +255,7 @@ fn maximum_size_prompt_stays_in_stdin_and_immediate_completion_emits_once() {
     assert!(
         command
             .get_envs()
-            .all(|(_, value)| !value.unwrap().to_string_lossy().contains(prefix))
+            .all(|(_, value)| value.is_none_or(|v| !v.to_string_lossy().contains(prefix)))
     );
     let packet = plan.stdin_prompt.as_deref().unwrap();
     assert!(packet.starts_with("Worker only."));

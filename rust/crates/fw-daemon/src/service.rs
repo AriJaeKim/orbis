@@ -60,7 +60,7 @@ fn control(dir: &Path) -> io::Result<crate::storage::FileLock> {
 
 fn command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
     #[allow(unused_mut)]
-    let mut c = Command::new(exe);
+    let mut c = fw_core::child_env::command(exe, fw_core::child_env::Child::Tool);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -524,7 +524,8 @@ fn launch(
     let mut child = {
         use std::{os::unix::process::CommandExt, process::Stdio};
         verify_file_no_reparse(runner)?;
-        command(runner)
+        // The daemon itself: it keeps the full environment, as on Windows.
+        Command::new(runner)
             .process_group(0)
             .args(run_child_args(dir, staging))
             .stdin(Stdio::null())

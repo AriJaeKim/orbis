@@ -293,6 +293,7 @@ impl CliPromptRunner for StdCliPromptRunner {
         }
 
         let effective_mode = effective_cli_permission_mode(program, request);
+        fw_core::child_env::scrub(&mut cmd, fw_core::child_env::Child::for_program(program));
         cmd.env("FW_PERMISSION_MODE", effective_mode.as_str());
         let tool_profile = crate::runner::mcp_tool_profile(effective_mode);
         if tool_profile != fw_contract::tool_profile::IMPLEMENTATION {

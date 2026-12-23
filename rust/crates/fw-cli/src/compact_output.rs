@@ -10,7 +10,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fw_core::output_compactor::{
@@ -355,7 +355,7 @@ fn run_wrap_mode(
         }
     };
 
-    let mut cmd = Command::new(&cmd_args[0]);
+    let mut cmd = fw_core::child_env::command(&cmd_args[0], fw_core::child_env::Child::UserCommand);
     cmd.args(&cmd_args[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_file))
