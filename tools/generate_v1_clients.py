@@ -461,38 +461,26 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
     authoring += "  };\n}\n"
     client += "});\n"
     pacing_web, pacing_ts = pacing_modes(spec)
-    for target, content in (
-        ("web/assets/generated/pacing-modes.js", pacing_web),
-        ("desktop/src/generated/pacing-modes.ts", pacing_ts),
-        ("mobile/src/generated/pacing-modes.ts", pacing_ts),
-        ("desktop/src/generated/v1-mailbox.ts", mailbox),
-        ("mobile/src/generated/v1-mailbox.ts", mailbox),
-        ("desktop/src/generated/v1-threads.ts", threads),
-        ("mobile/src/generated/v1-threads.ts", threads),
-        ("desktop/src/generated/v1-approvals.ts", approvals),
-        ("mobile/src/generated/v1-approvals.ts", approvals),
-        ("desktop/src/generated/v1-onboarding.ts", onboarding),
-        ("mobile/src/generated/v1-onboarding.ts", onboarding),
-        ("desktop/src/generated/v1-lifecycle.ts", lifecycle),
-        ("mobile/src/generated/v1-lifecycle.ts", lifecycle),
-        ("desktop/src/generated/v1-schedules.ts", schedules),
-        ("mobile/src/generated/v1-schedules.ts", schedules),
-        ("desktop/src/generated/v1-work.ts", work),
-        ("mobile/src/generated/v1-work.ts", work),
-        ("desktop/src/generated/v1-delegation.ts", delegation),
-        ("mobile/src/generated/v1-delegation.ts", delegation),
-        ("desktop/src/generated/v1-pools.ts", pools),
-        ("mobile/src/generated/v1-pools.ts", pools),
-        ("desktop/src/generated/v1-project-memory.ts", memory),
-        ("mobile/src/generated/v1-project-memory.ts", memory),
-        ("desktop/src/generated/v1-contract.ts", payloads),
-        ("mobile/src/generated/v1-contract.ts", payloads),
-        ("desktop/src/generated/v1-authoring.ts", authoring),
-        ("mobile/src/generated/v1-authoring.ts", authoring),
-        ("desktop/src/generated/v1-client.ts", client),
-        ("mobile/src/generated/v1-client.ts", client),
-        ("web/assets/generated/v1-routes.js", web),
-    ):
+    modules = {
+        "pacing-modes": pacing_ts,
+        "v1-mailbox": mailbox,
+        "v1-threads": threads,
+        "v1-approvals": approvals,
+        "v1-onboarding": onboarding,
+        "v1-lifecycle": lifecycle,
+        "v1-schedules": schedules,
+        "v1-work": work,
+        "v1-delegation": delegation,
+        "v1-pools": pools,
+        "v1-project-memory": memory,
+        "v1-contract": payloads,
+        "v1-authoring": authoring,
+        "v1-client": client,
+    }
+    targets = {f"{app}/src/generated/{name}.ts": text for name, text in modules.items() for app in ("desktop", "mobile")}
+    targets["web/assets/generated/pacing-modes.js"] = pacing_web
+    targets["web/assets/generated/v1-routes.js"] = web
+    for target, content in targets.items():
         output = root / target
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(content.encode("utf-8"))
