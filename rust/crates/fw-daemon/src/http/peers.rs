@@ -436,6 +436,11 @@ pub(super) fn respond(
     let Some(b) = balancer else {
         return error(503, "balance_unavailable");
     };
+    // The dashboard polls this. Answer from memory, before any settings read.
+    if head.method == "GET" && head.query.is_none() {
+        return json_response(200, &json!({"schema_version":SCHEMA_VERSION,"peers":b.views(),
+            "t3":live.and_then(|l| crate::t3_handoff::view(l, b.linked()))}));
+    }
     let sharing = crate::toggles::FleetSharingConfig::from_store(toggles);
     if local_transfer(head) {
         if token.is_none_or(|t| matches!(t.browser, auth::Browser::Peer(..))) {
@@ -450,11 +455,6 @@ pub(super) fn respond(
         let owner = || auth::peer_id(head).ok_or_else(|| error(403, "peer_session_required"));
         let service = || sessions.ok_or_else(|| error(503, "sessions_unavailable"));
         match (head.method, head.query) {
-            ("GET", None) => Ok(json_response(
-                200,
-                &json!({"schema_version":SCHEMA_VERSION,"peers":b.views(),
-                    "t3":live.and_then(|l|crate::t3_handoff::view(l,b.linked()).ok())}),
-            )),
             // Direct in-process callers. Socket requests use the bounded worker.
             ("POST", None) => change(head.body, b),
             ("GET", Some("scope=lease")) | ("POST", Some("scope=lease_handoff")) => {

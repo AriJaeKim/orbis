@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 mod runtime;
-pub(crate) use runtime::{action, receive, shutdown, start, view};
+mod view;
+pub(crate) use runtime::{shutdown, start};
+pub(crate) use view::{ViewCache, action, receive, reload, view};
 #[cfg(test)]
 pub(crate) mod tests;
 

@@ -248,3 +248,51 @@ fn tier_resolution_prefers_env_override_then_rag_policy_then_desktop() {
     assert_eq!(resolve_tier(&dir, None), SqliteMemoryTier::Desktop);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn statement_cache_is_bounded_per_tier() {
+    let caps = ALL_TIERS.map(|t| SqliteMemoryProfile::for_device_tier(t).statement_cache_capacity);
+    assert_eq!(caps, [16, 8, 4]);
+}
+
+#[test]
+fn reused_statements_match_a_fresh_reader_across_commits_and_schema_changes() {
+    use crate::rag_sqlite::reader;
+    let dir = crate::storage::tests::temp_root("rag-statement-cache");
+    let db_path = dir.join("symbols.sqlite3");
+    let fixture = crate::rag_indexer::Fixture::new();
+    build_realistic_symbols_db(&db_path, 200, &fixture.0);
+    let ask = |query: &[String]| {
+        let hits = query_terms_native(&db_path, None, query, RANKING_TOP_K).expect("query");
+        format!("{hits:?}")
+    };
+    // An empty pool makes every reader, and so every statement, new.
+    let fresh = |query: &[String]| {
+        reader::FIXTURE_POOL.set(Some(Default::default()));
+        ask(query)
+    };
+    let queries = [
+        vec!["process_worker_task".to_owned()],
+        vec!["queue".to_owned(), "dispatch".to_owned(), "batch".to_owned()],
+    ];
+    let check = |stage: &str| {
+        let expected = queries.each_ref().map(|q| fresh(q));
+        assert!(expected.iter().all(|hits| hits != "[]"), "{stage}: queries must match rows");
+        reader::FIXTURE_POOL.set(Some(Default::default()));
+        // More rounds than the smallest cache holds, alternating the bound values.
+        for round in 0..6 {
+            for (query, expected) in queries.iter().zip(&expected) {
+                assert_eq!(&ask(query), expected, "{stage}, round {round}");
+            }
+        }
+    };
+    check("initial");
+    let writer = Connection::open(&db_path).unwrap();
+    writer.execute_batch("PRAGMA journal_mode=WAL; DELETE FROM symbols WHERE rowid % 2 = 0;").unwrap();
+    check("after a commit");
+    writer.execute_batch("CREATE INDEX extra_index ON symbols(name); ALTER TABLE symbols ADD COLUMN extra;").unwrap();
+    check("after a schema change");
+    reader::FIXTURE_POOL.take();
+    drop(writer);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -130,3 +130,10 @@ source_thread_id and the displayed epoch (zero for a new mirror). Supply standby
 auto_failover for a toggle or project_id to select an explicit local project when the origin
 has no unique match. Only reciprocal peer sessions can push t3_checkpoints. A peer cannot
 enable auto-resume or initiate a launch.
+
+## Polling the peer list
+
+`GET /v1/peers` answers from memory. It never contacts a peer, opens a database or runs a
+command while the client waits. A background refresh updates the T3 section once it is five
+seconds old, or later when the last scan was slow. `t3` is null until the first refresh after a
+daemon start completes. Changes made through `POST /v1/peers` are visible to the next read.

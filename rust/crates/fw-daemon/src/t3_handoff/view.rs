@@ -1,0 +1,147 @@
+//! In-memory `t3` section of `GET /v1/peers`. The request thread never opens a file or a database:
+//! it returns the last snapshot and, when that is old, starts one background refresh.
+use super::{
+    Message, Record, Result, load,
+    runtime::{self, Action, local, root},
+};
+use crate::{live_routes::LiveServices, t3_chat::transfer, workload_balancer::WorkloadBalancer};
+use serde_json::{Value, json};
+use std::{
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+/// A poll starts a refresh once the snapshot is this old.
+const POLL_REFRESH: Duration = Duration::from_secs(5);
+/// With nobody polling, the checkpoint thread still rescans threads this often.
+const IDLE_REFRESH: Duration = Duration::from_secs(60);
+/// Scanning a large T3 database may use at most a tenth of one core.
+const COST_FACTOR: u32 = 10;
+
+#[derive(Default)]
+struct State {
+    /// `None` until the first load, and when the checkpoint store is unreadable.
+    rows: Option<Vec<Record>>,
+    node: Option<String>,
+    threads: Option<Value>,
+    scanned: Option<(Instant, Duration)>,
+}
+
+#[derive(Default)]
+pub(crate) struct ViewCache {
+    state: Mutex<State>,
+    // Held across load and publish so that an older file read never lands last.
+    writer: Mutex<()>,
+    refreshing: AtomicBool,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl ViewCache {
+    fn due(&self, max_age: Duration) -> bool {
+        lock(&self.state).scanned.is_none_or(|(at, cost)| {
+            at.elapsed() >= max_age.max(cost.saturating_mul(COST_FACTOR))
+        })
+    }
+
+    fn render(&self, has_links: bool) -> Option<Value> {
+        let state = lock(&self.state);
+        let rows = state.rows.as_ref()?;
+        if !has_links && rows.is_empty() {
+            return None;
+        }
+        let threads = state.threads.as_ref().filter(|_| has_links);
+        Some(json!({"local_node":state.node.as_ref()?,"checkpoints":rows,"threads":threads}))
+    }
+}
+
+/// Serve the snapshot. Unknown is null, exactly as before the first refresh completes.
+pub(crate) fn view(live: &LiveServices, has_links: bool) -> Option<Value> {
+    let cache = &live.t3_view;
+    if live.daemon_dir.is_some()
+        && cache.due(POLL_REFRESH)
+        && !cache.refreshing.swap(true, Ordering::AcqRel)
+    {
+        let owned = live.clone();
+        // A failed spawn drops the closure, and the guard with it.
+        let guard = Refreshing(live.clone());
+        let _ = std::thread::Builder::new()
+            .name("fw-t3-view".into())
+            .spawn(move || {
+                let _guard = guard;
+                reload(&owned, has_links);
+            });
+    }
+    cache.render(has_links)
+}
+
+struct Refreshing(LiveServices);
+impl Drop for Refreshing {
+    fn drop(&mut self) {
+        self.0.t3_view.refreshing.store(false, Ordering::Release);
+    }
+}
+
+/// Reload the cheap part, so that a mutation is visible to the caller's next read.
+fn reload_rows(live: &LiveServices) {
+    let cache = &live.t3_view;
+    let _writer = lock(&cache.writer);
+    let rows = root(live).and_then(load).ok();
+    let node = local(live).ok();
+    let mut state = lock(&cache.state);
+    state.rows = rows;
+    state.node = node;
+}
+
+/// Reload everything on the calling thread. Never call this from a GET handler.
+pub(crate) fn reload(live: &LiveServices, has_links: bool) {
+    reload_rows(live);
+    let started = Instant::now();
+    let threads = live
+        .bridge_userdata
+        .as_deref()
+        .filter(|_| has_links)
+        .and_then(transfer::discover);
+    let mut state = lock(&live.t3_view.state);
+    state.threads = threads.map(|threads| json!(threads));
+    state.scanned = Some((Instant::now(), started.elapsed()));
+}
+
+/// Called by the checkpoint thread after each tick, which may itself have changed rows.
+pub(super) fn keep_warm(live: &LiveServices, has_links: bool) {
+    if live.t3_view.due(IDLE_REFRESH) {
+        reload(live, has_links);
+    } else {
+        reload_rows(live);
+    }
+}
+
+pub(crate) fn action(
+    live: &LiveServices,
+    b: &WorkloadBalancer,
+    scope: &str,
+    action: Action,
+) -> Result<Value> {
+    let result = runtime::action(live, b, scope, action);
+    reload_rows(live);
+    result
+}
+
+pub(crate) fn receive(
+    live: &LiveServices,
+    b: &WorkloadBalancer,
+    sender: &str,
+    message: Message,
+) -> Result<()> {
+    let result = runtime::receive(live, b, sender, message);
+    reload_rows(live);
+    result
+}
+
+#[cfg(test)]
+mod tests;

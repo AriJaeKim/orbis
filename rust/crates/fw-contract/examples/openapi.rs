@@ -305,6 +305,16 @@ fn main() {
                     ).into(),
                 );
             }
+            ("GET", "/v1/live") => {
+                operation.insert(
+                    "description",
+                    concat!(
+                        "Served from a short-lived snapshot. Send its ETag in If-None-Match to get ",
+                        "304 while it is current. Use view=summary for counts and status only. Its ",
+                        "tag ignores generated_at. Use refresh=1 to rerun every probe first."
+                    ).into(),
+                );
+            }
             ("GET", "/v1/threads/{id}") => {
                 operation.insert(
                     "description",
@@ -345,6 +355,7 @@ fn main() {
         if route.method == "GET" {
             let query: &[(&str, &str)] = match route.path {
                 EVENT_STREAM => &[("since", "string")],
+                "/v1/live" => &[("view", "string"), ("refresh", "integer")],
                 ROUTE_MEDIA_LOCAL => &[("path", "string")],
                 "/v1/projects/{project_id}/memory" => &[("q", "string"), ("limit", "integer")],
                 TURN_EVENTS => &[
@@ -379,6 +390,10 @@ fn main() {
             for &(name, kind) in query {
                 let schema = if name == "max_bytes" {
                     json!({"type": kind, "minimum": 1, "maximum": 768 * 1024})
+                } else if name == "view" {
+                    json!({"type": kind, "enum": ["full", "summary"], "default": "full"})
+                } else if name == "refresh" {
+                    json!({"type": kind, "enum": [0, 1]})
                 } else if matches!(name, "full" | "preview") {
                     json!({"type": kind, "enum": [1]})
                 } else {

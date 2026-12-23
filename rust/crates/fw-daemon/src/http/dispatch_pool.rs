@@ -79,6 +79,11 @@ impl LoopbackServer {
         verifier: Option<Arc<dyn VerifyBackend>>,
     ) -> io::Result<Dispatch> {
         let server = self.clone();
+        // Best effort: without it the first page load compresses the index itself.
+        let web_host = self.web_host.clone();
+        let _ = thread::Builder::new()
+            .name("fw-web-prewarm".into())
+            .spawn(move || web_host.prewarm_index());
         let status = Arc::new(Mutex::new(Arc::new(initial.status.clone())));
         let current = status.clone();
         let providers = initial.providers.clone();

@@ -218,3 +218,53 @@ fn route_pipeline_peers_enforce_policy_on_authenticated_source() {
     );
     assert_eq!(send(&raw).status, 403);
 }
+
+#[test]
+fn route_pipeline_peers_list_answers_while_discovery_is_blocked() {
+    use std::sync::{Mutex, mpsc};
+    const LIMIT: Duration = Duration::from_secs(10);
+    struct Blocked(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+    impl crate::live_routes::FleetPeersBackend for Blocked {
+        fn list_peers(&self) -> Vec<crate::live_routes::FleetPeer> {
+            let _ = self.0.send(());
+            // Held until the test drops its sender.
+            let _ = self.1.lock().unwrap().recv_timeout(LIMIT);
+            Vec::new()
+        }
+    }
+    let (entered, started) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let (root, svc, _) = session_harness();
+    let mut live = crate::live_routes::LiveServices::default()
+        .with_fleet_peers(Arc::new(Blocked(entered, Mutex::new(gate))));
+    live.daemon_dir = Some(root.clone());
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(root.clone());
+    let snap = Snapshot {
+        status: &status(),
+        providers: &providers(),
+    };
+    let begun = std::time::Instant::now();
+    for _ in 0..20 {
+        let response = route_full(
+            &get("/v1/peers", &auth(&format!("Bearer {TOKEN}"))),
+            &snap,
+            RouteServices {
+                sessions: Some(&svc),
+                live_services: Some(&live),
+                workload_balancer: Some(&balancer),
+                ..Default::default()
+            },
+            Some(&bearer()),
+            &T3QuotaConfig::default(),
+            Utc::now(),
+        );
+        assert_eq!(response.status, 200);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!((&body["peers"], &body["t3"]), (&json!([]), &Value::Null));
+    }
+    // Discovery did start, on another thread, and is still blocked.
+    started.recv_timeout(LIMIT).unwrap();
+    assert!(started.try_recv().is_err(), "polls must share one refresh");
+    assert!(begun.elapsed() < LIMIT);
+    drop(release);
+}
