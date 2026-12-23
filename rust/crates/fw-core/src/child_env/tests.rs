@@ -138,8 +138,8 @@ fn runtime_and_configuration_variables_are_kept() {
         }
     }
     // A PATH entry that resembles a token must not cost the child its PATH.
-    let path = "/opt/ghp_abcdefghijklmnopqrstuvwxyz0123456789/bin";
-    assert!(!withholds(Child::Tool, &[("PATH", path)], "PATH"));
+    let path = format!("/opt/{}{}/bin", "ghp_", "a".repeat(36));
+    assert!(!withholds(Child::Tool, &[("PATH", &path)], "PATH"));
 }
 
 #[test]

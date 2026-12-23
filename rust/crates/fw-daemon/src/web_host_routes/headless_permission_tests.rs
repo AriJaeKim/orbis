@@ -427,15 +427,19 @@ mod headless_permission_tests {
 
     #[test]
     fn installed_cli_processes_never_inherit_daemon_or_foreign_secrets() {
-        const SEEDED: &str = "FW_TEST_CLI_ENV_CHILD";
         let name = "installed_cli_processes_never_inherit_daemon_or_foreign_secrets";
         let secrets = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GH_TOKEN", "ORBIS_API_TOKEN", "FW_DAEMON_TOKEN"];
-        if std::env::var_os(SEEDED).is_none() {
+        if std::env::var_os("FW_TEST_CLI_ENV_CHILD").is_none() {
             // Rerun with secrets in the parent environment, without touching this process.
             let status = Command::new(std::env::current_exe().unwrap())
                 .args([name, "--nocapture"])
-                .envs(secrets.map(|key| (key, "seeded")))
-                .env(SEEDED, "1")
+                .env("ANTHROPIC_API_KEY", "seeded")
+                .env("OPENAI_API_KEY", "seeded")
+                .env("GEMINI_API_KEY", "seeded")
+                .env("GH_TOKEN", "seeded")
+                .env("ORBIS_API_TOKEN", "seeded")
+                .env("FW_DAEMON_TOKEN", "seeded")
+                .env("FW_TEST_CLI_ENV_CHILD", "1")
                 .status()
                 .unwrap();
             assert!(status.success());
