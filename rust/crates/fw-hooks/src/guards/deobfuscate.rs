@@ -42,6 +42,11 @@ impl ScanBudget {
         Self::for_fallback(command.len().max(2 * MAX_DEOBF_BYTES))
     }
 
+    /// The steps that are left, for a reader that takes them itself.
+    pub(super) fn steps(&mut self) -> &mut usize {
+        &mut self.steps
+    }
+
     pub(super) fn spend(&mut self, units: usize) -> Result<(), Failure> {
         self.steps = self
             .steps
@@ -528,6 +533,7 @@ pub(super) fn normalize_for_detection(
     let bytes = joined.as_bytes();
     let mut windows_path = false;
     let mut no_closing_brace = false;
+    let mut dollars = ansi_c::Dollars::default();
     let mut i = 0;
     while i < bytes.len() {
         budget.spend(1)?;
@@ -565,17 +571,25 @@ pub(super) fn normalize_for_detection(
                 if !ps && bytes.get(i) == Some(&b'\\') {
                     out.push('/');
                     i += 1;
+                } else if !ps && bytes.get(i) == Some(&b'$') {
+                    dollars.push(&mut out, "$");
+                    i += 1;
                 }
                 continue;
             }
             if i + 1 < bytes.len() && bytes[i + 1] != b'\n' {
                 let next = joined[i + 1..].chars().next().unwrap();
-                out.push(next);
+                dollars.push_char(&mut out, next, ps);
                 i += 1 + next.len_utf8();
                 continue;
             }
         }
         if bytes[i] == b'$' {
+            if !ps && bytes.get(i + 1) == Some(&b'$') {
+                dollars.push(&mut out, "$$");
+                i += 2;
+                continue;
+            }
             if matches!(bytes.get(i + 1), Some(b'@' | b'*' | b'1'..=b'9')) {
                 i += 2;
                 continue;
@@ -613,7 +627,7 @@ pub(super) fn normalize_for_detection(
             }
         }
         let ch = joined[i..].chars().next().unwrap();
-        out.push(ch);
+        dollars.push_char(&mut out, ch, ps);
         i += ch.len_utf8();
     }
     Ok(out)

@@ -70,7 +70,9 @@ pub(super) fn param(
                 frames.push(false);
                 i += 2;
             }
-            (b'$', Some(b'(')) | (b'<' | b'>', Some(b'(')) => {
+            // A process substitution does not run inside double quotes.
+            (b'<' | b'>', Some(b'(')) if quoted || frames.contains(&true) => i += 1,
+            (b'$' | b'<' | b'>', Some(b'(')) => {
                 let close = super::fetch_subst::body_end(text, i + 2);
                 bodies.push(i + 2..close);
                 i = close + 1;

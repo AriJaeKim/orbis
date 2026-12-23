@@ -3,8 +3,11 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    ansi_c, fetch_exec, fetch_subst, inputs, lex_words, script_text::skip, shell::NESTING,
-    subst_state::SubstParenState, wrappers,
+    ansi_c, fetch_exec, fetch_subst, inputs, lex_words,
+    script_text::{skip, Script},
+    shell::NESTING,
+    subst_state::SubstParenState,
+    wrappers,
 };
 use std::ops::Range;
 
@@ -15,12 +18,14 @@ pub(super) const INNER: &str = "\0(";
 /// Finds where groups open and close.
 struct Walk<'a> {
     text: &'a str,
+    /// Gives the steps for the text of each expansion, which is read more than once.
+    script: &'a Script<'a>,
     /// The offset of each brace or parenthesis of a group, and whether it opens the group.
     edges: Vec<(usize, bool)>,
 }
 
 impl Walk<'_> {
-    /// Read the commands in a part of the text.
+    /// Read the commands in a part of the text, as long as the script has steps left.
     fn read(&mut self, part: Range<usize>, depth: usize) {
         let base = part.start;
         let text = &self.text[part];
@@ -41,21 +46,31 @@ impl Walk<'_> {
             let bodies = match (b, next) {
                 _ if quoted => Vec::new(),
                 (b'$' | b'<' | b'>', Some(b'(')) => one(i + 2..fetch_subst::body_end(text, i + 2)),
-                (b'`', _) => one(i + 1..skip(text, i).saturating_sub(1).max(i + 1)),
-                (b'$', Some(b'{')) => lex_words::param(text, i + 1, false, false, &mut text.len())
-                    .ok()
+                (b'`', _) => {
+                    let end = skip(text, i);
+                    // One that does not end has no last backtick.
+                    let closed = end > i + 1 && bytes[end - 1] == b'`';
+                    one(i + 1..end - usize::from(closed))
+                }
+                (b'$', Some(b'{')) => self
+                    .script
+                    .charged(|steps| lex_words::param(text, i + 1, false, false, steps))
                     .flatten()
                     .map_or_else(Vec::new, |param| param.bodies),
                 _ => Vec::new(),
             };
             if quoted || matches!(b, b'$' | b'`') || !bodies.is_empty() {
+                let end = skip(text, i);
+                if !self.script.spend(end - i) {
+                    return;
+                }
                 state.note_word_at(text, i);
                 for body in bodies {
                     if depth < NESTING {
                         self.read(base + body.start..base + body.end, depth + 1);
                     }
                 }
-                i = skip(text, i);
+                i = end;
                 continue;
             }
             let (starts, pattern) = (state.starts_command(), state.in_pattern());
@@ -122,16 +137,25 @@ pub(super) fn stages(text: &str, ps: bool) -> Vec<&str> {
 }
 
 /// The stages of a text with the groups that its structure has, or `None` when these are the same.
-/// `stages` are parts of the text, and `(` and `)` for the groups that start a stage.
-pub(super) fn structured<'a>(text: &'a str, stages: &[&'a str]) -> Option<Vec<&'a str>> {
+/// `stages` are parts of the text, and `(` and `)` for the groups that start a stage. The text has
+/// the offsets of the script.
+pub(super) fn structured<'a>(
+    text: &'a str,
+    stages: &[&'a str],
+    script: &Script,
+) -> Option<Vec<&'a str>> {
     if stages.is_empty() {
         return None;
     }
     let mut walk = Walk {
         text,
+        script,
         edges: Vec::new(),
     };
     walk.read(0..text.len(), 0);
+    if script.exhausted() {
+        return None;
+    }
     let mut edges = walk.edges.into_iter().peekable();
     let mut out = Vec::with_capacity(stages.len());
     for &stage in stages {

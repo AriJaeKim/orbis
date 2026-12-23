@@ -201,6 +201,34 @@ pub(super) fn skip_dollar(text: &str, i: usize, quoted: bool) -> Option<usize> {
     }
 }
 
+/// Writes the `$` signs of a text from which quotes and escapes are taken out. Only the ones that
+/// the shell reads as the process ID may stand next to each other there.
+#[derive(Default)]
+pub(super) struct Dollars {
+    /// The length of the output after a `$` that is not a part of `$$`.
+    single: Option<usize>,
+}
+
+impl Dollars {
+    /// Add `$` or `$$`. A single `$` right before it is plain text and gets a backslash.
+    pub(super) fn push(&mut self, out: &mut String, dollars: &str) {
+        if self.single == Some(out.len()) {
+            out.insert(out.len() - 1, '\\');
+        }
+        out.push_str(dollars);
+        self.single = (dollars.len() == 1).then_some(out.len());
+    }
+
+    /// Add one character. In PowerShell a `$` is like any other one.
+    pub(super) fn push_char(&mut self, out: &mut String, ch: char, ps: bool) {
+        if ch == '$' && !ps {
+            self.push(out, "$");
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
 /// Rewrite shell-recognized ANSI-C `$'...'` spans into plain single-quoted decoded literals
 /// (and drop the `$` of `$"..."`). Non-executing and strictly budgeted.
 pub(super) fn expand_ansi_c_quotes(

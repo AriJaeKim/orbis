@@ -160,6 +160,13 @@ fn try_strip_osc(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+/// Whether the last character is a `$` that is neither escaped nor a part of `$$`.
+fn ends_in_plain_dollar(text: &str) -> bool {
+    let before = text.trim_end_matches('$');
+    let escapes = before.len() - before.trim_end_matches('\\').len();
+    (text.len() - before.len()) % 2 != escapes % 2 && text.len() > before.len()
+}
+
 /// Strip well-formed ANSI CSI/OSC escape sequences, invisible/bidi/tag/variation-selector code
 /// points, and fold fullwidth ASCII / ideographic space so obfuscated commands normalize cleanly.
 /// Malformed or unterminated escape sequences drop only `ESC` (`0x1b`), preserving all following text.
@@ -167,14 +174,18 @@ pub(super) fn strip_ansi_invisible_and_fold(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
+    // The length of the output where the text was last changed.
+    let mut changed = None;
     while i < bytes.len() {
         if bytes[i] == 0x1b {
             if let Some(next) = try_strip_csi(bytes, i).or_else(|| try_strip_osc(bytes, i)) {
                 i = next;
+                changed = Some(out.len());
                 continue;
             }
             // Unterminated or invalid escape sequence: drop only ESC, keep remaining bytes.
             i += 1;
+            changed = Some(out.len());
             continue;
         }
         let ch = input[i..].chars().next().unwrap();
@@ -186,12 +197,21 @@ pub(super) fn strip_ansi_invisible_and_fold(input: &str) -> String {
                 '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}'
             )
         {
+            changed = Some(out.len());
             continue;
+        }
+        if matches!(ch, '$' | '\u{ff04}')
+            && changed == Some(out.len())
+            && ends_in_plain_dollar(&out)
+        {
+            // The shell does not read these two as the process ID.
+            out.insert(out.len() - 1, '\\');
         }
         // Fold fullwidth ASCII (U+FF01..=U+FF5E) and ideographic space (U+3000).
         if ('\u{ff01}'..='\u{ff5e}').contains(&ch) {
             let folded = char::from_u32(u32::from(ch) - 0xfee0).unwrap_or(ch);
             out.push(folded);
+            changed = Some(out.len());
         } else if ch == '\u{3000}' {
             out.push(' ');
         } else {
