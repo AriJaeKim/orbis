@@ -24,7 +24,8 @@ function mount(hasBackdrop = true) {
   const options = make();
   const configArea = make();
   const projectForm = {querySelector: key => key === "button" ? {} : options};
-  const selectors = {"[data-options]":options, "[data-projects]":projectForm, "[data-output]":output, "form":form, "[role=status]":status, "[data-share]":share, "[data-linked]":list, "[data-config-sync]":configArea};
+  const selectors = {"[data-options]":options, "[data-projects]":projectForm, "[data-output]":output, "form":form, "[role=status]":status,
+    "[data-share]":share, "[data-linked]":list, "[data-config-sync]":configArea};
   const section = {querySelector: key => selectors[key], open:true};
   const document = {
     getElementById: id => ({overviewParallelLanesPanel:panel,settingsPageGeneral:settings,settingsBackdrop:hasBackdrop ? backdrop : null})[id],
@@ -50,7 +51,8 @@ function mount(hasBackdrop = true) {
     filename, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
   });
   assert.equal(panel.children[0],section);
-  return {button, output, backdrop, calls, options, projectForm, status, form, share, boxes, window, section, list, configArea, fail: () => {ok = false;}, set: (rows, data, config) => {peers = rows; t3 = data; config_sync = config;}};
+  return {button, output, backdrop, calls, options, projectForm, status, form, share, boxes, window, section, list, configArea,
+    fail: () => {ok = false;}, set: (rows, data, config) => {peers = rows; t3 = data; config_sync = config;}};
 }
 test("settings without a backdrop skip the close observer", () => {
   assert.equal(mount(false).backdrop.close, undefined);
