@@ -25,6 +25,8 @@ pub enum WorkKind {
     Refill,
     Watch,
     Mailbox,
+    /// Any other request that starts a job, such as a check, a rebuild or a probe.
+    Job,
     /// A request that completes running work, such as an approval or a message.
     Callback,
 }
@@ -39,6 +41,8 @@ pub struct Draining {
 #[derive(Debug, Default)]
 struct State {
     closed_until: Option<Instant>,
+    /// Set once, when the process is certain to exit for a restart.
+    interrupted: bool,
     held: BTreeMap<WorkKind, usize>,
 }
 
@@ -51,6 +55,14 @@ pub struct AdmissionGate(Arc<Mutex<State>>);
 pub struct Permit {
     gate: AdmissionGate,
     kind: WorkKind,
+}
+
+impl Clone for Permit {
+    /// Counts the same admitted work once more, for a thread that carries part of it. Works
+    /// on a closed gate.
+    fn clone(&self) -> Self {
+        self.gate.enter_accepted(self.kind)
+    }
 }
 
 impl Drop for Permit {
@@ -102,8 +114,17 @@ impl AdmissionGate {
         self.state().closed_until = Some(Instant::now() + remaining);
     }
 
-    pub(crate) fn open(&self) {
+    pub(crate) fn reopen(&self) {
         self.state().closed_until = None;
+    }
+
+    /// Tells the threads that run admitted work to end it. Never undone.
+    pub(crate) fn interrupt(&self) {
+        self.state().interrupted = true;
+    }
+
+    pub(crate) fn is_interrupted(&self) -> bool {
+        self.state().interrupted
     }
 
     /// Permits held for `kind`.
@@ -147,8 +168,20 @@ mod tests {
         assert_eq!(gate.held(WorkKind::Mailbox), 1);
         drop((running, accepted, callback, send));
         assert_eq!(gate.held_work(), 0);
-        gate.open();
+        gate.reopen();
         assert!(gate.is_open() && gate.try_enter(WorkKind::Delegate).is_ok());
+    }
+
+    #[test]
+    fn a_cloned_permit_is_counted_until_it_is_dropped() {
+        let gate = AdmissionGate::default();
+        let permit = gate.try_enter(WorkKind::Watch).unwrap();
+        gate.close(Duration::ZERO);
+        let in_thread = permit.clone();
+        drop(permit);
+        assert_eq!(gate.held(WorkKind::Watch), 1);
+        drop(in_thread);
+        assert_eq!(gate.held_work(), 0);
     }
 
     #[test]

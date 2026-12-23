@@ -615,7 +615,7 @@ fn start_inner(
 }
 
 /// Marker file `stop` writes into the state directory.
-const STOP_MARKER_FILE: &str = "stopped.json";
+pub(crate) const STOP_MARKER_FILE: &str = "stopped.json";
 
 /// What a foreground `--run` found about the `--stop` marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

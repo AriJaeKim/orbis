@@ -7,7 +7,9 @@ use crate::runtime::admission::{Draining, Permit, WorkKind};
 /// Clients that honor `Retry-After` should not sleep through a cancelled drain.
 const MAX_RETRY_AFTER_S: u64 = 30;
 
-/// `None` means the request neither starts nor completes work.
+/// `None` means the request neither starts nor completes work. The match names every
+/// resource, so a new route must be classified before it can start work during a drain.
+#[rustfmt::skip]
 fn work_kind(res: &Resource<'_>, method: &str) -> Option<WorkKind> {
     if matches!(method, "GET" | "HEAD" | "OPTIONS") {
         return None;
@@ -21,11 +23,78 @@ fn work_kind(res: &Resource<'_>, method: &str) -> Option<WorkKind> {
         Resource::ScheduleRun(_) => WorkKind::Schedule,
         Resource::HookTimerRun(_) => WorkKind::HookTimer,
         Resource::CoachTick => WorkKind::Coach,
+        // These start a job, a provider call or a child process of their own.
+        Resource::CoachLessonsVerify | Resource::ColabStart | Resource::CoreVerify
+        | Resource::DeviceAction(_) | Resource::ImportService | Resource::LocalLlmStart
+        | Resource::ModelRefresh | Resource::PrCiRerun(_) | Resource::PreviewOpen
+        | Resource::ProviderEval | Resource::ProvidersScript | Resource::ProvidersTest
+        | Resource::RagRebuild | Resource::RagSync | Resource::RegistryProbe
+        | Resource::T3Send(_) | Resource::T3Threads | Resource::Transcribe
+        | Resource::UpdaterCheck | Resource::Verify | Resource::WorktreePrune => WorkKind::Job,
         // These wait for a person or another agent, and the client repeats them.
         Resource::SecretsRequest | Resource::WakePoll | Resource::UpdaterRestart(_) => {
             return None;
         }
-        _ => WorkKind::Callback,
+        // Reads, settings, and requests that end or feed running work.
+        Resource::Approvals | Resource::ApprovalDecide(_) | Resource::RuntimeRequests
+        | Resource::RuntimeRequestCancel(_) | Resource::RuntimeRequestConsume(_) | Resource::Bookmarks
+        | Resource::Skills | Resource::UiTheme | Resource::RagTelemetry | Resource::TeamRoster
+        | Resource::TeamInvite | Resource::TeamRole | Resource::GlassesHud | Resource::Health
+        | Resource::Capabilities | Resource::WakeStatus | Resource::WakeDelivery | Resource::Status
+        | Resource::Pacing | Resource::Providers | Resource::DashboardSnapshot | Resource::Ready
+        | Resource::T3Quota | Resource::IntegrationStatus | Resource::T3Read(_) | Resource::ColabPacing
+        | Resource::ColabStatus | Resource::ColabStop | Resource::ColabClearLock | Resource::ColabSettings
+        | Resource::RegressionSummary | Resource::TokenEconomics | Resource::TelemetryResources
+        | Resource::Peers | Resource::DelegationBalance | Resource::DelegationBalancePolicy
+        | Resource::TailscaleStatus | Resource::Doctor | Resource::StandaloneCutover
+        | Resource::CoachLessons | Resource::CoachLessonsPropose | Resource::License
+        | Resource::LicenseImport | Resource::Toggles | Resource::McpConfigs | Resource::McpServers
+        | Resource::McpServer(_) | Resource::CodexApiSettings | Resource::ProviderPacingMode
+        | Resource::ProviderAuth | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
+        | Resource::ReviewProcess(_) | Resource::Experiments(_) | Resource::CustomHarnesses
+        | Resource::CustomProviders | Resource::CustomProvider(_) | Resource::ProviderIngest
+        | Resource::CutoverReadiness | Resource::SafeConsoleCheck | Resource::Threads | Resource::Thread(_)
+        | Resource::ThreadMessages(_) | Resource::ThreadClear(_) | Resource::ThreadProfile(_)
+        | Resource::ThreadHealth(_) | Resource::ThreadBookmark(_) | Resource::ThreadLifecycle(_)
+        | Resource::ThreadRestore(_) | Resource::ThreadHandoff(_) | Resource::ImportHandoff
+        | Resource::ThreadArchive(_) | Resource::ThreadInterrupt(_) | Resource::ContextPolicy
+        | Resource::Delegate(_) | Resource::DelegateCancel(_) | Resource::DelegateLogs(_)
+        | Resource::Worktrees | Resource::Worktree(_) | Resource::WorktreeDiff(_) | Resource::Reviews
+        | Resource::Review(_) | Resource::Backlog | Resource::BacklogClose | Resource::BacklogSummary
+        | Resource::FeatureRequests | Resource::FeatureRequest(_) | Resource::ModelRegistry
+        | Resource::RegistryItem | Resource::ModelCatalog | Resource::DispatchEvaluate
+        | Resource::SchedulePreview | Resource::Schedules | Resource::Schedule(_)
+        | Resource::ScheduleArtifact(_, _) | Resource::HookTimers | Resource::HookTimer(_)
+        | Resource::HookTimerLogs(_) | Resource::EventsStream | Resource::WebUiIndex
+        | Resource::WebUiSpaFallback | Resource::WebUiAsset(_) | Resource::WebUiVendorThree(_)
+        | Resource::ApkDownload | Resource::ApkDownloadNamed(_) | Resource::ApkManifest | Resource::Healthz
+        | Resource::LocalLlmStatus | Resource::LocalLlmStop | Resource::LocalLlmConfig
+        | Resource::Attachments | Resource::Desktop(_) | Resource::HooksToggle | Resource::HooksConfig
+        | Resource::HooksCustom | Resource::EfficiencyStatus | Resource::EfficiencyApply
+        | Resource::EfficiencyRollback | Resource::HooksHealth | Resource::HooksRepair | Resource::Clarify
+        | Resource::PromptHistory | Resource::PromptTrace | Resource::TurnEvents | Resource::TurnSettlement
+        | Resource::PromptSteer | Resource::ThreadOutput | Resource::Projects | Resource::Project(_)
+        | Resource::ProjectMemories(_) | Resource::ProjectMemory(_, _) | Resource::ProjectRules(_)
+        | Resource::ProjectDesignDoc(_) | Resource::MemoryFiles | Resource::MemoryFile(_)
+        | Resource::FilePolicy | Resource::FileCheck | Resource::FileSession | Resource::WorkspaceTree
+        | Resource::LocalMedia | Resource::T3Attachment(_) | Resource::WorkspaceFile
+        | Resource::WorkspaceGit | Resource::Live | Resource::FleetPeers | Resource::RagContents
+        | Resource::RagProbe | Resource::RagQuery | Resource::RagDocument | Resource::RagThreadsSearch
+        | Resource::RagEngine | Resource::RagCollections | Resource::RagSyncConfig | Resource::RagPolicy
+        | Resource::Cores | Resource::Grants | Resource::AgentRules | Resource::XWatch
+        | Resource::LoopsCatalog | Resource::LoopsToggle | Resource::AutoPolicy | Resource::AutoClassify
+        | Resource::AdHocThreads | Resource::AdHocThread(_) | Resource::CustomScripts
+        | Resource::CustomScriptsConfig | Resource::CustomScript(_) | Resource::ProviderCapabilities
+        | Resource::ProviderOutcome | Resource::ModelDrift(_) | Resource::ExportConfigsMd
+        | Resource::ExportInfo | Resource::DiagnosticsExport | Resource::UpdaterStatus
+        | Resource::UpdaterRemove | Resource::UpdaterRestore | Resource::DispatchLedger
+        | Resource::SecretsPending | Resource::SecretsSubmit(_) | Resource::SecretsCancel(_)
+        | Resource::SecretsConsume(_) | Resource::Devices | Resource::DeviceScreenshot(_)
+        | Resource::PreviewStatus | Resource::PreviewScreenshot | Resource::PreviewHtmlValidate
+        | Resource::ThreadTail(_) | Resource::WakeInbox | Resource::Messages | Resource::MessageAck(_)
+        | Resource::PrWatches | Resource::PrWatchSettings | Resource::PrWatchCreate | Resource::PrUnwatch(_)
+        | Resource::PrLinkCreate | Resource::PrUnlink(_) | Resource::PrCiLogs(_)
+            => WorkKind::Callback,
     })
 }
 
@@ -63,6 +132,13 @@ impl LoopbackServer {
         gate.try_enter(kind).map(Some).map_err(refusal)
     }
 
+    /// Lets a committed restart end the prompts that run on this handler thread.
+    pub(in crate::http) fn install_interrupt(&self) {
+        if let Some(rw) = &self.rw_options {
+            crate::runtime::interrupt::install(rw.restart.gate());
+        }
+    }
+
     /// Shared by the HTTP handlers and the daemon loop.
     pub(crate) fn restart_control(&self) -> Option<Arc<crate::runtime::restart::RestartControl>> {
         self.rw_options.as_ref().map(|rw| Arc::clone(&rw.restart))
@@ -96,6 +172,20 @@ mod tests {
             (Resource::ScheduleRun("s"), WorkKind::Schedule),
             (Resource::HookTimerRun("s"), WorkKind::HookTimer),
             (Resource::CoachTick, WorkKind::Coach),
+            (Resource::Verify, WorkKind::Job),
+            (Resource::WorktreePrune, WorkKind::Job),
+            (Resource::LocalLlmStart, WorkKind::Job),
+            (Resource::ColabStart, WorkKind::Job),
+            (Resource::RagRebuild, WorkKind::Job),
+            (Resource::RagSync, WorkKind::Job),
+            (Resource::T3Send("t"), WorkKind::Job),
+            (Resource::T3Threads, WorkKind::Job),
+            (Resource::PrCiRerun("p"), WorkKind::Job),
+            (Resource::DeviceAction("d"), WorkKind::Job),
+            (Resource::LocalLlmStop, WorkKind::Callback),
+            (Resource::ColabStop, WorkKind::Callback),
+            (Resource::SecretsSubmit("s"), WorkKind::Callback),
+            (Resource::RuntimeRequestCancel("r"), WorkKind::Callback),
             (Resource::Messages, WorkKind::Callback),
             (Resource::WakeDelivery, WorkKind::Callback),
             (Resource::ApprovalDecide("a"), WorkKind::Callback),

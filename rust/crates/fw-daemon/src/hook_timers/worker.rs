@@ -2,7 +2,10 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::runtime::admission::{AdmissionGate, WorkKind};
+use crate::runtime::{
+    admission::{AdmissionGate, WorkKind},
+    interrupt,
+};
 
 const HOOK_TIMER_THREAD_NAME: &str = "fw-hook-timers";
 
@@ -31,6 +34,7 @@ impl HookTimerWorker {
         let handle = thread::Builder::new()
             .name(HOOK_TIMER_THREAD_NAME.into())
             .spawn(move || {
+                interrupt::install(&gate);
                 while !worker_stop.load(Ordering::Relaxed) {
                     let now = Utc::now().timestamp_millis();
                     let report = match gate.try_enter(WorkKind::HookTimer) {
@@ -53,9 +57,14 @@ impl HookTimerWorker {
         })
     }
 
-    pub fn shutdown(&mut self) {
+    /// Asks the worker to stop after its current run, without waiting.
+    pub(crate) fn request_stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
         self.service.wake_waiter();
+    }
+
+    pub fn shutdown(&mut self) {
+        self.request_stop();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }

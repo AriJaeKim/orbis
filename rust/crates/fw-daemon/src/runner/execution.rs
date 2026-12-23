@@ -315,6 +315,9 @@ pub trait AgentRunner: Send + Sync {
         self.start(request, plan, sink)
     }
 
+    /// Ask every active run to stop, without waiting for any of them.
+    fn cancel_all(&self) {}
+
     /// Request cancellation of an active delegate run.
     fn cancel(&self, run_id: &str) -> Result<CancelOutcome, RunnerError>;
 }

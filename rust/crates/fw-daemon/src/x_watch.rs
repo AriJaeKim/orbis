@@ -714,7 +714,12 @@ impl XWatcher {
 
     /// Start a worker when `TICK_CHECK_INTERVAL` has passed and none is running.
     /// Never blocks the caller; per-account intervals decide what is fetched.
-    pub(crate) fn spawn_tick_if_due(self: &Arc<Self>, inbox: &Arc<WakeInbox>) -> bool {
+    /// The worker holds `permit` until it ends.
+    pub(crate) fn spawn_tick_if_due(
+        self: &Arc<Self>,
+        inbox: &Arc<WakeInbox>,
+        permit: impl Send + 'static,
+    ) -> bool {
         {
             let mut last = self
                 .last_tick
@@ -728,7 +733,7 @@ impl XWatcher {
             }
             *last = Some(Instant::now());
         }
-        let slot = TickSlot(Arc::clone(self));
+        let slot = (TickSlot(Arc::clone(self)), permit);
         let inbox = Arc::clone(inbox);
         thread::Builder::new()
             .name("fw-x-watch-tick".into())
@@ -737,8 +742,8 @@ impl XWatcher {
                     let now = Utc::now();
                     let mut deliver = |batch: &PendingWakes| batch.submit(&inbox);
                     run_tick(
-                        &slot.0.fw_dir,
-                        slot.0.fetcher.as_ref(),
+                        &slot.0.0.fw_dir,
+                        slot.0.0.fetcher.as_ref(),
                         &process_env,
                         &mut deliver,
                         now,

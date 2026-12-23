@@ -20,6 +20,9 @@ const RUNTIME_CANCEL: &str = "/v1/runtime-requests/{id}/cancel";
 const WORKTREE: &str = "/v1/worktrees/{id}";
 const AGENT_MEMORY: &str = "/v1/memory-files/global__agent__{id}";
 const CONNECTOR_TEST: &str = "/v1/connectors/{id}/test";
+const RESTART_WHEN_IDLE: &str = "/v1/updater/restart-when-idle";
+const RESTART_CANCEL: &str = "/v1/updater/restart-cancel";
+const RESTART_FORCE: &str = "/v1/updater/restart-force";
 const PROVIDERS: &[&str] = &["claude", "codex", "codex_api", "gemini", "bonsai", "ollama"];
 const MAX_MEMORY_FILE_BYTES: usize = 32 * 1024;
 const MAX_MEMORY_PUT_BODY_BYTES: usize = 48 * 1024;
@@ -81,6 +84,9 @@ pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("GET", "/v1/updater/status", true),
     ("POST", "/v1/updater/remove", true),
     ("POST", "/v1/updater/restore", true),
+    ("POST", RESTART_WHEN_IDLE, false),
+    ("POST", RESTART_CANCEL, false),
+    ("POST", RESTART_FORCE, false),
     ("GET", "/v1/providers/auth", true),
     ("GET", "/v1/backlog", false),
     ("GET", "/v1/approvals", true),
@@ -265,6 +271,15 @@ fn valid_post(route: &str, payload: &Value) -> bool {
             && payload["draft"]["id"].as_str().is_some_and(valid_identifier),
         CONNECTOR_TEST => body.is_empty(),
         "/v1/diagnostics/export" | "/v1/updater/remove" | "/v1/updater/restore" => body.is_empty(),
+        RESTART_WHEN_IDLE => body.iter().all(|(key, value)| match key.as_str() {
+            "deadline_s" => value.as_u64().is_some_and(|s| (10..=1800).contains(&s)),
+            "on_deadline" => matches!(value.as_str(), Some("reopen" | "restart")),
+            _ => false,
+        }),
+        RESTART_CANCEL => fields(&["request_id"]),
+        RESTART_FORCE => body.len() == 2
+            && payload["request_id"].as_str().is_some_and(valid_identifier)
+            && payload["interrupt_running_work"] == true,
         "/v1/worktrees/prune" => payload == &serde_json::json!({"dry_run": true}),
         _ => false,
     }
@@ -500,6 +515,33 @@ mod tests {
             let raw = handle.join().unwrap();
             assert!(raw.starts_with(&format!("{method} {route} HTTP/1.1\r\n")));
             assert!(raw.ends_with("{}"));
+        }
+    }
+
+    #[test]
+    fn restarts_the_daemon_with_strict_bodies() {
+        for (route, body) in [
+            (RESTART_WHEN_IDLE, json!({})),
+            (RESTART_WHEN_IDLE, json!({"deadline_s":120,"on_deadline":"reopen"})),
+            (RESTART_CANCEL, json!({"request_id":"0a1b"})),
+            (RESTART_FORCE, json!({"request_id":"0a1b","interrupt_running_work":true})),
+        ] {
+            let reply = r#"{"request_id":"0a1b","restart":{"state":"draining"}}"#;
+            let (port, handle) = serve_once(ok_reply(reply).replacen("200 OK", "202 Accepted", 1).leak());
+            let req = request(json!({"method":"POST","route":route,"body":body}));
+            assert_eq!(daemon_request(&api(port), req).unwrap()["restart"]["state"], "draining");
+            assert!(handle.join().unwrap().starts_with(&format!("POST {route} HTTP/1.1\r\n")));
+        }
+        for (route, body) in [
+            (RESTART_WHEN_IDLE, json!({"deadline_s":5})),
+            (RESTART_WHEN_IDLE, json!({"on_deadline":"now"})),
+            (RESTART_WHEN_IDLE, json!({"force":true})),
+            (RESTART_CANCEL, json!({})),
+            (RESTART_FORCE, json!({"request_id":"0a1b"})),
+            (RESTART_FORCE, json!({"request_id":"0a1b","interrupt_running_work":false})),
+        ] {
+            let req = request(json!({"method":"POST","route":route,"body":body}));
+            assert_eq!(daemon_request(&api(unused_port()), req).unwrap_err().code, DaemonErrorCode::InvalidInput);
         }
     }
 

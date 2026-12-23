@@ -188,6 +188,9 @@ class StoreRegistry(unittest.TestCase):
             ("failover_leases_lock", "failover-leases.json.lock", "LockOrLog", "failover_leases"),
             # Written on the first outbound remote delegate claim only.
             ("delegation_placement_claims", "delegation-placement-claims.json", "CanonicalJson", "workload_balancer::claims"),
+            # Written by a requested restart only.
+            ("restart_intent", "restart-intent.json", "LockOrLog", "service::relaunch"),
+            ("restart_result", "restart-result.json", "LockOrLog", "service::relaunch"),
         ):
             self.assertIn(entry, stores())
             paths.remove(entry[1])

@@ -1,7 +1,10 @@
 //! Scheduler access and background worker lifecycle.
 
 use super::*;
-use crate::runtime::admission::{AdmissionGate, WorkKind};
+use crate::runtime::{
+    admission::{AdmissionGate, WorkKind},
+    interrupt,
+};
 use chrono::Utc;
 use std::{
     io,
@@ -436,7 +439,8 @@ impl SchedulerWorker {
         Self::spawn_gated(service, interval, AdmissionGate::default())
     }
 
-    /// While `gate` is closed, only manual runs that were already accepted are run.
+    /// While `gate` is closed, only manual runs that were already accepted are run. Once it
+    /// is interrupted, queued runs stay stored for the next daemon.
     pub fn spawn_gated(
         service: Arc<ScheduleService>,
         interval: Duration,
@@ -465,6 +469,7 @@ impl SchedulerWorker {
                             });
                         }
                     };
+                interrupt::install(&gate);
                 while !worker_stop.load(Ordering::Relaxed) {
                     run_guarded(&|| {
                         let now = Utc::now().timestamp_millis();
@@ -480,7 +485,7 @@ impl SchedulerWorker {
                     });
                     worker_service.wait_for_work(interval, &worker_stop);
                 }
-                while !worker_service.lock_pending().is_empty() {
+                while !gate.is_interrupted() && !worker_service.lock_pending().is_empty() {
                     run_guarded(&|| worker_service.drain_pending(Utc::now().timestamp_millis()));
                 }
                 run_guarded(&|| {
@@ -588,9 +593,14 @@ impl SchedulerWorker {
         })
     }
 
-    pub fn shutdown(&mut self) {
+    /// Asks the worker to stop after its queued runs, without waiting.
+    pub(crate) fn request_stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
         self.service.wake_waiter();
+    }
+
+    pub fn shutdown(&mut self) {
+        self.request_stop();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }

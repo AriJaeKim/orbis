@@ -10,6 +10,7 @@ mod idle_census;
 mod options;
 pub(crate) mod paths;
 mod phone_pwa;
+pub(crate) mod interrupt;
 pub(crate) mod restart;
 mod shutdown;
 mod signals;
@@ -56,9 +57,9 @@ use std::{
 pub const EXIT_ALREADY_RUNNING: u8 = 75;
 
 /// Process exit code of `--run` after a requested restart. It is a failure code so that
-/// a supervisor which restarts on failure also brings the daemon back. The value equals
-/// [`EXIT_ALREADY_RUNNING`]: both mean "try again shortly".
-pub const EXIT_RESTART_REQUESTED: u8 = 75;
+/// a supervisor which restarts on failure also brings the daemon back, and it differs from
+/// [`EXIT_ALREADY_RUNNING`] so that a watchdog can tell the two apart.
+pub const EXIT_RESTART_REQUESTED: u8 = 76;
 
 /// How a daemon run ended without an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

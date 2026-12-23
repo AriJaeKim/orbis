@@ -102,7 +102,12 @@ impl RestartControl {
             }
             Action::ReopenAdmission(reason) => {
                 inner.last_outcome = Some(reason);
-                self.gate.open();
+                self.gate.reopen();
+            }
+            Action::PrepareRelaunch => {
+                // The restart is certain now, so clients get no remaining drain time.
+                self.gate.close(Duration::ZERO);
+                inner.next_tick_ms = now;
             }
             _ => {}
         }
@@ -129,17 +134,24 @@ impl RestartControl {
         census: impl FnOnce() -> Census,
         prepare: impl FnOnce(&str, &RelaunchPlan) -> io::Result<()>,
     ) -> bool {
-        {
+        let request_id = {
             let mut inner = self.inner();
             let now = self.now_ms();
             if inner.drain.state() == State::Serving || now < inner.next_tick_ms {
                 return false;
             }
             inner.next_tick_ms = now + CENSUS_INTERVAL_MS;
-        }
+            inner.drain.request().map(|request| request.id.clone())
+        };
         // Taken without the lock: a reading can open the journal database.
         let reading = census();
         let mut inner = self.inner();
+        // The drain was cancelled, or replaced by a newer request, during the reading.
+        if inner.drain.state() == State::Serving
+            || inner.drain.request().map(|request| &request.id) != request_id.as_ref()
+        {
+            return false;
+        }
         inner.census = reading;
         match self.step(&mut inner, Event::Tick) {
             Action::Stop => true,
@@ -172,12 +184,17 @@ impl RestartControl {
         let state = inner.drain.state();
         let request = inner.drain.request();
         let now = self.now_ms();
+        let committed = matches!(state, State::Cutover | State::Stopping);
+        let remaining_ms = request.map(|r| match committed {
+            true => 0,
+            false => r.deadline_ms.saturating_sub(now),
+        });
         json!({
             "supported": unsupported.is_none(),
             "unsupported_reason": unsupported,
             "state": state,
             "request_id": request.map(|r| &r.id),
-            "remaining_ms": request.map(|r| r.deadline_ms.saturating_sub(now)),
+            "remaining_ms": remaining_ms,
             "on_deadline": request.map(|r| r.on_deadline),
             "census": (state != State::Serving).then_some(inner.census),
             "last_outcome": inner.last_outcome,
@@ -259,10 +276,13 @@ mod tests {
             assert_eq!(id, "r1");
             Ok(())
         }));
-        assert!(!control.poll_with(|| unreachable!("not due yet"), |_, _| Ok(())));
-        control.inner().next_tick_ms = 0;
+        assert_eq!(control.view(None)["remaining_ms"], 0);
+        let refused = control.gate().try_enter(WorkKind::Prompt).unwrap_err();
+        assert_eq!(refused.remaining_ms, 0);
+        // The next tick is due at once.
         assert!(control.poll_with(Census::idle, |_, _| unreachable!("prepared once")));
-        assert_eq!(control.view(None)["state"], "stopping");
+        let view = control.view(None);
+        assert_eq!((&view["state"], &view["remaining_ms"]), (&json!("stopping"), &json!(0)));
         assert!(!control.gate().is_open());
 
         let control = armed();
@@ -271,5 +291,34 @@ mod tests {
         assert!(!control.poll_with(Census::idle, |_, _| Err(io::Error::other("no helper"))));
         assert!(control.gate().is_open());
         assert_eq!(control.view(None)["last_outcome"], "relaunch_unavailable");
+    }
+
+    #[test]
+    fn a_reading_of_an_older_request_is_discarded() {
+        let cancel = |control: &RestartControl| {
+            let request_id = "r1".into();
+            control.request(Event::Cancel { request_id }).unwrap();
+        };
+        let control = armed();
+        control.request(begin()).unwrap();
+        let reading = || {
+            cancel(&control);
+            Census::idle()
+        };
+        assert!(!control.poll_with(reading, |_, _| panic!("cancelled")));
+        assert_eq!(control.view(None)["state"], "serving");
+
+        control.request(begin()).unwrap();
+        let reading = || {
+            cancel(&control);
+            let (deadline_s, on_deadline) = (60, OnDeadline::Reopen);
+            let request_id = "r2".into();
+            control.request(Event::Begin { request_id, deadline_s, on_deadline }).unwrap();
+            Census::idle()
+        };
+        assert!(!control.poll_with(reading, |_, _| panic!("replaced")));
+        let view = control.view(None);
+        assert_eq!(view["request_id"], "r2");
+        assert!(view["census"]["delegates"].is_null(), "the old reading was kept");
     }
 }

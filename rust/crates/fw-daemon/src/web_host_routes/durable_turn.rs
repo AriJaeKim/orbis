@@ -188,8 +188,9 @@ impl Journal {
             .ok()?
             .collect::<rusqlite::Result<Vec<_>>>()
             .ok()?;
-        let open = owners.iter().filter_map(|owner| serde_json::from_str::<Owner>(owner).ok());
-        Some(open.filter(|owner| (owner.pid, owner.start_s) == (mine.pid, mine.start_s)).count())
+        // An unreadable owner could be this process, so the count is unknown.
+        let owners = owners.iter().map(|owner| serde_json::from_str::<Owner>(owner).ok()).collect::<Option<Vec<_>>>()?;
+        Some(owners.iter().filter(|owner| (owner.pid, owner.start_s) == (mine.pid, mine.start_s)).count())
     }
     /// One bounded page of lifecycle events after `after_seq`, oldest first.
     pub(crate) fn events(&self, after_seq: i64, limit: usize, thread: Option<&str>) -> Option<Value> {

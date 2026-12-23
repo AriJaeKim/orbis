@@ -96,6 +96,7 @@ where
     let Some(_owner) = lock(&dir.join(lock_name))? else {
         return Ok(RunOutcome::AlreadyRunning);
     };
+    if !options.shared_state { crate::service::relaunch::finalize(dir); }
     if regular_exists_no_follow(&stopped)? {
         return Ok(RunOutcome::Finished);
     }
@@ -646,10 +647,10 @@ where
         if stop_check_due(&mut stop_check, Instant::now()) && regular_exists_no_follow(&stopped)? {
             break;
         }
-        restarting = restart.poll(dir, || {
+        if restart.poll(dir, || {
             shutdown::census(&restart, http.as_ref(), sessions.as_ref(), journal.as_ref())
-        });
-        if restarting {
+        }) {
+            restarting = !shutdown::stop_requested(stop, dir);
             break;
         }
         if !options.shared_state && Instant::now() >= next_lease_poll {
@@ -757,13 +758,14 @@ where
             next_cancel_poll = Instant::now() + CANCEL_INTENT_POLL_INTERVAL;
         }
         api.serve_one(&status)?;
-        if !options.shared_state && let Ok(_permit) = gate.try_enter(WorkKind::Watch) {
-            db_maintenance.spawn_tick_if_due();
+        if !options.shared_state && let Ok(permit) = gate.try_enter(WorkKind::Watch) {
+            // Each started thread keeps its own permit until it ends.
+            db_maintenance.spawn_tick_if_due(permit.clone());
             if let Some(watcher) = sessions.as_ref().and_then(|svc| svc.pr_watcher()) {
-                watcher.spawn_tick_if_due(crate::pr_watch::DEFAULT_TICK_INTERVAL);
+                watcher.spawn_tick_if_due(crate::pr_watch::DEFAULT_TICK_INTERVAL, permit.clone());
             }
             if let Some(svc) = sessions.as_ref() {
-                x_watcher.spawn_tick_if_due(&svc.wake_inbox());
+                x_watcher.spawn_tick_if_due(&svc.wake_inbox(), permit.clone());
                 if let Some(server) = &http {
                     server.tick_account_watch_drain(
                         &account_watch_drainer,
@@ -785,12 +787,7 @@ where
         .as_ref()
         .filter(|_| !options.shared_state)
         .and_then(|b| b.drain_lease());
-    Ok(shutdown::finish(
-        dir,
-        restarting,
-        handoff,
-        http.as_ref(),
-        (coach_worker, dispatch),
-        workers,
-    ))
+    let (sessions, http) = (sessions.as_ref(), http.as_ref());
+    let exit = shutdown::Exit { dir, stop, restarting, gate, sessions, http, handoff };
+    Ok(shutdown::finish(exit, (coach_worker, dispatch), workers))
 }

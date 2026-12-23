@@ -47,9 +47,9 @@ test("restarting now needs confirmation", async t => {
 
 test("shows the restart state beside an updater error", async t => {
   const {root} = await open(t, () => ({error: {code: "managed_updates_disabled"},
-    ...view({last_restart: {outcome: "launch_failed", error: "<img src=x>"}})}));
-  assert.match(root.textContent, /could not start\. <img src=x>/);
-  assert.equal(root.querySelector("img"), null);
+    ...view({last_restart: {outcome: "launch_failed", error: "launch_failed"}})}));
+  assert.match(root.textContent, /could not start\./);
+  assert.doesNotMatch(root.textContent, /launch_failed/);
   assert.deepEqual(visible(root), ["Restart when idle"]);
 });
 

@@ -103,6 +103,23 @@ fn dropping_runner_with_active_run_verifies_tree_cleanly() {
     assert_eq!(event.summary.as_deref(), Some("cancelled"));
 }
 
+/// A restart cancels every run at once and must not wait for them in turn.
+#[test]
+fn cancel_all_ends_every_run_without_waiting() {
+    let (tx, rx) = mpsc::channel();
+    let runner = runner_for_helper(30_000);
+    for run_id in ["run-restart-a", "run-restart-b"] {
+        let sink = Arc::new(ChannelSink::new(tx.clone()));
+        runner.start(&sample_request(run_id, "x"), &helper_plan("hang", "x"), sink).unwrap();
+    }
+    assert_eq!(runner.active_delegate_count(), Some(2));
+    runner.cancel_all();
+    for _ in 0..2 {
+        let event = rx.recv_timeout(Duration::from_secs(10)).expect("cancelled event");
+        assert_eq!(event.state, DelegateState::Cancelled);
+    }
+}
+
 /// The run must reach its own shutdown code, and one that ignores the request must still
 /// end inside the cancel deadline.
 #[cfg(unix)]

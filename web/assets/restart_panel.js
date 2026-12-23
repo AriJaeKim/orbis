@@ -92,8 +92,7 @@
           (view.on_deadline === "restart" ? "the restart interrupts it." : "the request is dropped.")
         : ENDED_TEXT[view.last_outcome] || "";
       last.textContent = view.last_restart
-        ? (RESULT_TEXT[view.last_restart.outcome] || view.last_restart.outcome) +
-          (view.last_restart.error ? " " + view.last_restart.error : "")
+        ? RESULT_TEXT[view.last_restart.outcome] || view.last_restart.outcome
         : "";
       restart.hidden = !serving;
       restart.disabled = !view.supported;

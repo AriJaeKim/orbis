@@ -602,3 +602,18 @@ fn dependency_handover_survives_a_restart_before_delivery() {
     assert_eq!(status_of(&journal, PROMPT, Kind::ChildDelegate, "d-a").as_deref(), Some("delivered"));
     consume_chain(&journal, &svc);
 }
+
+#[test]
+fn an_open_turn_with_an_unreadable_owner_makes_the_count_unknown() {
+    let (_root, journal) = journal("open-count-owner");
+    assert_eq!(journal.open_count(), Some(0));
+    let db = journal.0.lock().unwrap();
+    db.execute(
+        "INSERT INTO turns(prompt_id,thread_id,status,started_at,updated_at,owner)
+         VALUES('p','t','running','s','s','not json')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(journal.open_count(), None);
+}

@@ -383,9 +383,11 @@ impl LoopbackServer {
                 let ad_hoc_owned = self.ad_hoc.clone();
                 let feature_requests_owned = self.feature_requests.clone();
                 let raw_owned = raw;
+                let gate = self.rw_options.as_ref().map(|rw| rw.restart.gate().clone());
                 if std::thread::Builder::new()
                     .name("fw-web-prompt".into())
                     .spawn(move || {
+                        if let Some(gate) = &gate { crate::runtime::interrupt::install(gate); }
                         let _conn_slot = conn_slot;
                         let _slot = slot;
                         let _shared_slot = shared_slot;

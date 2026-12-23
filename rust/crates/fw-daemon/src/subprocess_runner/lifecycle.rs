@@ -165,32 +165,34 @@ impl SubprocessAgentRunner {
     }
 }
 
-impl Drop for SubprocessAgentRunner {
-    fn drop(&mut self) {
+impl SubprocessAgentRunner {
+    /// Marks every unfinished run as cancelled and returns those runs. Their monitors stop
+    /// the children; this does not wait.
+    pub(super) fn request_cancel_all(&self) -> Vec<Arc<ActiveRun>> {
         let active: Vec<Arc<ActiveRun>> = self
             .runs
             .lock()
             .map(|g| g.entries.values().cloned().collect())
             .unwrap_or_default();
-        let mut to_wait = Vec::new();
-        for entry in active {
-            let should_wait = {
+        active
+            .into_iter()
+            .filter(|entry| {
                 let Ok(mut ctrl) = entry.control.lock() else {
-                    continue;
+                    return false;
                 };
-                if ctrl.done {
-                    false
-                } else {
+                if !ctrl.done {
                     ctrl.cancel_requested = true;
                     entry.cvar.notify_all();
-                    true
                 }
-            };
-            if should_wait {
-                to_wait.push(entry);
-            }
-        }
+                !ctrl.done
+            })
+            .collect()
+    }
+}
 
+impl Drop for SubprocessAgentRunner {
+    fn drop(&mut self) {
+        let to_wait = self.request_cancel_all();
         let started = Instant::now();
         let force_at = started + Duration::from_millis(CANCEL_FORCE_AFTER_MS);
         let deadline = started + Duration::from_millis(CANCEL_WAIT_DEADLINE_MS);

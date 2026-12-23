@@ -256,6 +256,7 @@ impl ScheduleService {
         let mut outputs = Vec::new();
         let mut outcomes = Vec::with_capacity(runs.len());
         for run in &runs {
+            if crate::runtime::interrupt::thread_interrupted() { break; } // The next daemon runs the rest.
             let backlog = run.routing.route == crate::schedules::RunRoute::Backlog;
             let effective_mode = if run.core_id.is_some() || backlog {
                 ExecutionMode::Direct

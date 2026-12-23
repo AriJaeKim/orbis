@@ -3,6 +3,10 @@
 //! The old daemon records `restart-intent.json` and starts this helper, then exits. The
 //! helper waits for that exact process to end and starts the next one. A supervisor may
 //! restart the daemon first; `daemon.lock` decides, so only one replacement runs.
+//!
+//! Under launchd or systemd there is no helper: the supervisor restarts the daemon because
+//! of its exit code, and the replacement records the result with [`finalize`]. A helper
+//! would race the supervisor, and systemd ends it with the unit.
 #![forbid(unsafe_code)]
 
 use super::{STOP_MARKER_FILE, command, control, launch};
@@ -30,6 +34,7 @@ const POLL: Duration = Duration::from_millis(100);
 const INTENT_FILE: &str = "restart-intent.json";
 const RESULT_FILE: &str = "restart-result.json";
 const MAX_RECORD_BYTES: usize = 4096;
+const LAUNCH_FAILED: &str = "launch_failed";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Intent {
@@ -37,6 +42,9 @@ struct Intent {
     pid: u32,
     start_time_s: Option<u64>,
     written: String,
+    /// The supervisor starts the replacement, so no helper is waiting.
+    #[serde(default)]
+    supervised: bool,
 }
 
 impl Intent {
@@ -46,6 +54,7 @@ impl Intent {
             pid: std::process::id(),
             start_time_s: own_start_time_s(),
             written: chrono::Utc::now().to_rfc3339(),
+            supervised: false,
         }
     }
 
@@ -57,6 +66,12 @@ impl Intent {
     fn process_gone(&self) -> bool {
         process_dead(self.pid)
             || start_time_mismatch(self.start_time_s, process_start_time_s(self.pid))
+    }
+
+    /// A new daemon can get the PID of the old one, so the start time counts as well.
+    fn replaced_by(&self, status: &Value) -> bool {
+        status["pid"].as_u64() != Some(self.pid.into())
+            || start_time_mismatch(self.start_time_s, status["start_time_s"].as_u64())
     }
 }
 
@@ -83,14 +98,51 @@ fn intent(dir: &Path) -> io::Result<Option<Intent>> {
     )?)?))
 }
 
-/// Records which process is being replaced and starts the helper that replaces it.
+/// True when launchd or systemd runs this process and restarts it after a failure exit. A
+/// registered daemon that was started by hand is not supervised.
+fn supervised(dir: &Path) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Ok(Some(id)) = super::registration(dir) {
+        #[cfg(target_os = "linux")]
+        return std::fs::read_to_string("/proc/self/cgroup")
+            .is_ok_and(|cgroup| in_unit(&cgroup, &format!("{id}.service")));
+        #[cfg(target_os = "macos")]
+        return std::env::var("XPC_SERVICE_NAME")
+            .is_ok_and(|label| label == format!("com.orbis.{id}"));
+    }
+    let _ = dir;
+    false
+}
+
+/// True when a `/proc/<pid>/cgroup` listing places the process in `unit`.
+#[cfg(any(target_os = "linux", test))]
+fn in_unit(cgroup: &str, unit: &str) -> bool {
+    cgroup
+        .lines()
+        .any(|line| line.split('/').any(|part| part == unit))
+}
+
+/// Records which process is being replaced and, without a supervisor, starts the helper
+/// that replaces it.
 pub(crate) fn prepare(dir: &Path, request_id: &str, plan: &RelaunchPlan) -> io::Result<()> {
+    prepare_with(dir, request_id, plan, supervised(dir))
+}
+
+fn prepare_with(
+    dir: &Path,
+    request_id: &str,
+    plan: &RelaunchPlan,
+    supervised: bool,
+) -> io::Result<()> {
     let dir = std::path::absolute(dir)?;
-    atomic(
-        &dir.join(INTENT_FILE),
-        &serde_json::to_vec(&Intent::of_this_process(request_id))?,
-        None,
-    )?;
+    let intent = Intent {
+        supervised,
+        ..Intent::of_this_process(request_id)
+    };
+    atomic(&dir.join(INTENT_FILE), &serde_json::to_vec(&intent)?, None)?;
+    if supervised {
+        return Ok(());
+    }
     let mut helper = command(&plan.runner);
     helper
         .args(["--relaunch-after", request_id, "--state-dir"])
@@ -119,6 +171,45 @@ pub(crate) fn withdraw(dir: &Path) {
     }
 }
 
+/// Records the end of a supervised restart. Called by the replacement once it owns
+/// `daemon.lock`, before it honors a stop marker.
+pub(crate) fn finalize(dir: &Path) {
+    let result = (|| {
+        let Some(found) = intent(dir)?.filter(|i| i.supervised && !i.is_this_process()) else {
+            return Ok(());
+        };
+        let stopped = regular_exists_no_follow(&dir.join(STOP_MARKER_FILE))?;
+        let outcome = if stopped { Outcome::Stopped } else { Outcome::Restarted };
+        record(dir, &found, outcome, None).map(drop)
+    })();
+    if let Err::<(), io::Error>(error) = result {
+        eprintln!("fw-daemon: cannot record the finished restart: {error}");
+    }
+}
+
+/// Writes the result and drops its intent.
+fn record(
+    dir: &Path,
+    done: &Intent,
+    outcome: Outcome,
+    error: Option<&io::Error>,
+) -> io::Result<Value> {
+    // `detail` stays in this local file; [`last_restart`] exposes only the fixed code.
+    let result = json!({
+        "request_id": done.request_id,
+        "outcome": outcome,
+        "error": error.map(|_| LAUNCH_FAILED),
+        "detail": error.map(|error| error.to_string().chars().take(512).collect::<String>()),
+        "finished_at": chrono::Utc::now().to_rfc3339(),
+    });
+    atomic(&dir.join(RESULT_FILE), &serde_json::to_vec(&result)?, None)?;
+    // A newer request may have replaced the intent while a helper was waiting.
+    if intent(dir)?.is_some_and(|found| found == *done) {
+        remove_if_present(&dir.join(INTENT_FILE))?;
+    }
+    Ok(result)
+}
+
 /// The latest finished restart, or `None` when there was none.
 pub(crate) fn last_restart(dir: &Path) -> Option<Value> {
     // An intent from another process, read by a running daemon: that process was
@@ -133,7 +224,15 @@ pub(crate) fn last_restart(dir: &Path) -> Option<Value> {
             "finished_at": null,
         }));
     }
-    serde_json::from_slice(&read(&dir.join(RESULT_FILE), MAX_RECORD_BYTES).ok()?).ok()
+    let bytes = read(&dir.join(RESULT_FILE), MAX_RECORD_BYTES).ok()?;
+    let mut result: Value = serde_json::from_slice(&bytes).ok()?;
+    let fields = result.as_object_mut()?;
+    fields.remove("detail");
+    // A file from an older version holds the message here.
+    if fields.get("error").is_some_and(|error| !error.is_null()) {
+        fields.insert("error".into(), LAUNCH_FAILED.into());
+    }
+    Some(result)
 }
 
 /// Body of the hidden `--relaunch-after` action.
@@ -142,7 +241,9 @@ pub fn run(dir: &Path, runner: &Path, request_id: &str, staging: bool) -> io::Re
         dir,
         request_id,
         Duration::from_secs(RELAUNCH_WAIT_S),
-        || launch(dir, runner, false, staging).map(drop),
+        // On Unix a registered supervisor may already be starting the replacement, and going
+        // through it would stop that one. `daemon.lock` still allows only one.
+        || launch(dir, runner, cfg!(unix), staging).map(drop),
     )
 }
 
@@ -155,22 +256,10 @@ fn run_with(
     let intent = intent(dir)?
         .filter(|found| found.request_id == request_id)
         .ok_or_else(|| invalid("no matching restart intent"))?;
-    let (outcome, error) = match replace(dir, &intent, wait, start) {
-        Ok(outcome) => (outcome, None),
-        Err(error) => (Outcome::LaunchFailed, Some(error.to_string())),
-    };
-    let result = json!({
-        "request_id": request_id,
-        "outcome": outcome,
-        "error": error,
-        "finished_at": chrono::Utc::now().to_rfc3339(),
-    });
-    atomic(&dir.join(RESULT_FILE), &serde_json::to_vec(&result)?, None)?;
-    // A newer request may have replaced the intent while this helper was waiting.
-    if self::intent(dir)?.is_some_and(|found| found == intent) {
-        remove_if_present(&dir.join(INTENT_FILE))?;
+    match replace(dir, &intent, wait, start) {
+        Ok(outcome) => record(dir, &intent, outcome, None),
+        Err(error) => record(dir, &intent, Outcome::LaunchFailed, Some(&error)),
     }
-    Ok(result)
 }
 
 fn replace(
@@ -209,13 +298,14 @@ fn replace(
     if free {
         start()?;
     }
+    // Released before the heartbeat wait, so `--stop` is never refused meanwhile.
+    drop(control);
     let until = Instant::now() + wait;
     loop {
-        if live_status(dir).is_ok_and(|status| status["pid"].as_u64() != Some(old.pid.into())) {
+        if live_status(dir).is_ok_and(|status| old.replaced_by(&status)) {
             return Ok(Outcome::Restarted);
         }
         if Instant::now() >= until {
-            drop(control);
             return Ok(Outcome::PendingHeartbeat);
         }
         thread::sleep(POLL);
@@ -263,7 +353,7 @@ mod tests {
         write(&dir, &Intent::of_this_process("r1"));
         let result = run_with(&dir, "r1", SHORT, || panic!("old process is alive")).unwrap();
         assert_eq!(result["outcome"], "old_process_still_running");
-        assert_eq!(last_restart(&dir).unwrap(), result);
+        assert_eq!(last_restart(&dir).unwrap()["outcome"], result["outcome"]);
     }
 
     #[test]
@@ -287,7 +377,10 @@ mod tests {
         write(&dir, &gone());
         let result = run_with(&dir, "r1", SHORT, || Err(io::Error::other("no runner"))).unwrap();
         assert_eq!(result["outcome"], "launch_failed");
-        assert_eq!(result["error"], "no runner");
+        assert_eq!((&result["error"], &result["detail"]), (&json!("launch_failed"), &json!("no runner")));
+        let shown = last_restart(&dir).unwrap();
+        assert_eq!(shown["error"], "launch_failed");
+        assert!(!shown.to_string().contains("no runner"));
         assert!(intent(&dir).unwrap().is_none());
 
         write(&dir, &gone());
@@ -298,6 +391,74 @@ mod tests {
         })
         .unwrap();
         assert_eq!((starts, &result["outcome"]), (1, &json!("pending_heartbeat")));
+    }
+
+    #[test]
+    fn a_stop_is_possible_while_the_helper_waits_for_the_heartbeat() {
+        let dir = temp_root("fw-relaunch-control");
+        write(&dir, &gone());
+        let (started, waiting) = std::sync::mpsc::channel();
+        let helper = {
+            let dir = dir.clone();
+            thread::spawn(move || {
+                let start = move || started.send(()).map_err(io::Error::other);
+                run_with(&dir, "r1", Duration::from_secs(5), start)
+            })
+        };
+        waiting.recv().unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while let Err(error) = control(&dir) {
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert!(Instant::now() < until, "the helper kept the control lock");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!helper.is_finished(), "the lock was free only after the wait");
+        assert_eq!(helper.join().unwrap().unwrap()["outcome"], "pending_heartbeat");
+    }
+
+    #[test]
+    fn a_heartbeat_with_a_reused_pid_counts_as_the_replacement() {
+        let old = Intent { start_time_s: Some(1_000), ..gone() };
+        let status = |pid: u32, start: Value| json!({"pid": pid, "start_time_s": start});
+        assert!(!old.replaced_by(&status(old.pid, json!(1_000))));
+        assert!(!old.replaced_by(&status(old.pid, Value::Null)), "an unknown start proves nothing");
+        assert!(old.replaced_by(&status(old.pid, json!(9_000))));
+        assert!(old.replaced_by(&status(old.pid + 1, json!(1_000))));
+    }
+
+    #[test]
+    fn a_supervised_restart_has_no_helper_and_the_replacement_records_it() {
+        let dir = temp_root("fw-relaunch-launchd");
+        let plan = RelaunchPlan { runner: dir.join("missing-runner"), staging: false };
+        prepare_with(&dir, "r1", &plan, true).unwrap();
+        let own = intent(&dir).unwrap().unwrap();
+        assert!(own.supervised);
+        finalize(&dir);
+        assert!(intent(&dir).unwrap().is_some(), "this process was not replaced yet");
+
+        for (stopped, outcome) in [(false, "restarted"), (true, "stopped")] {
+            if stopped {
+                atomic(&dir.join(STOP_MARKER_FILE), b"{}", None).unwrap();
+            }
+            write(&dir, &Intent { start_time_s: Some(1), ..own.clone() });
+            finalize(&dir);
+            assert!(intent(&dir).unwrap().is_none());
+            let last = last_restart(&dir).unwrap();
+            assert_eq!((&last["request_id"], &last["outcome"]), (&json!("r1"), &json!(outcome)));
+        }
+
+        // Without a supervisor the helper records the result.
+        write(&dir, &gone());
+        finalize(&dir);
+        assert!(intent(&dir).unwrap().is_some());
+    }
+
+    #[test]
+    fn supervision_needs_the_exact_unit() {
+        let cgroup = "0::/user.slice/user@1000.service/app.slice/fleet-watch-ab.service\n";
+        assert!(in_unit(cgroup, "fleet-watch-ab.service"));
+        assert!(!in_unit(cgroup, "fleet-watch-a.service"));
+        assert!(!supervised(&temp_root("fw-relaunch-unregistered")));
     }
 
     #[test]

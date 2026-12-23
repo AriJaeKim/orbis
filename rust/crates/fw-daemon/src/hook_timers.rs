@@ -1510,7 +1510,7 @@ impl HookTimerExecutor for SubprocessHookTimerExecutor {
         let mut wait_error = None;
 
         loop {
-            match child_guard.try_wait_exited() {
+            match crate::runtime::interrupt::try_wait_exited(&mut child_guard) {
                 Ok(Some(status)) => {
                     exit_code = status.code();
                     break;
