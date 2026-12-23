@@ -388,6 +388,7 @@
     const thr = hist.map((b) => (num(b.cached_input) == null && num(b.uncached_and_output) == null ? null : (b.cached_input || 0) + (b.uncached_and_output || 0)));
     const hit = hist.map((b) => { const c = num(b.cached_input), r = num(b.uncached_and_output); return c == null || r == null || c + r === 0 ? null : c / (c + r) * 100; });
     const conc = state.samples.map((s) => s.concurrency);
+    const measured = conc.filter((v) => num(v) != null).length;
     const m = d ? metrics(d) : {};
     const unit = br && br.window && br.window.resolution === "hour" ? "hour" : "day";
     const rlabel = br ? (RANGES.find((r) => r[0] === br.range) || [0, br.range])[1] : "";
@@ -397,7 +398,7 @@
       card("Throughput", m.throughput == null ? "unknown" : fmtTok(m.throughput) + " tok/min",
         hist.length ? "Processed tokens per " + unit + " · " + rlabel + " · " + hist.length + " buckets" : "No token buckets reported", sparkSvg(thr, "#38bdf8", fmtTok)) +
       card("Concurrency", m.concurrency == null ? "unknown" : String(m.concurrency),
-        "Active agents + running gates · " + conc.length + " live sample" + (conc.length === 1 ? "" : "s"), sparkSvg(conc, "#34d399", (v) => String(Math.round(v)))) +
+        "Active agents + running gates · " + measured + " live sample" + (measured === 1 ? "" : "s"), sparkSvg(conc, "#34d399", (v) => String(Math.round(v)))) +
       card("Cache hit ratio", m.cacheHit == null ? "unknown" : fmtPct(m.cacheHit),
         hist.length ? "Cached input share per " + unit + " · " + rlabel : "No token buckets reported", sparkSvg(hit, "#10b981", fmtPct));
   }

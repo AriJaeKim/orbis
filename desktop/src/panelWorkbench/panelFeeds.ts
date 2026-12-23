@@ -480,7 +480,7 @@ export async function loadHud(): Promise<XrealHudTelemetry> {
       return { provider, verified: p.verified === true, usedPct: percent(p.usedPct), statusLabel: text(p.statusLabel) ?? "Unknown" };
     }),
     ramHeadroomPct: percent(hud.ramHeadroomPct), ramVerified: hud.ramVerified === true,
-    diskHeadroomGb: typeof hud.diskHeadroomGb === "number" && hud.diskHeadroomGb >= 0 ? hud.diskHeadroomGb : null,
+    diskHeadroomGb: typeof hud.diskHeadroomGb === "number" && Number.isFinite(hud.diskHeadroomGb) ? hud.diskHeadroomGb : null,
     diskVerified: hud.diskVerified === true, approvalsVerified: hud.approvalsVerified === true,
     nextApprovalAlert: text(hud.nextApprovalAlert),
   };

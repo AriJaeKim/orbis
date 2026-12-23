@@ -35,6 +35,13 @@ export interface XrealGlassesHudPanelViewProps {
   onSafeInsetChange: (insetPct: number) => void;
 }
 
+/** Rounding must not turn a small or negative reading into "0 GB". */
+function formatDiskHeadroomGb(gb: number): string {
+  if (gb > 0 && gb < 0.5) return "<0.5 GB";
+  if (gb < 0 && gb >= -0.5) return "-<0.5 GB";
+  return `${Math.round(gb)} GB`;
+}
+
 export function XrealGlassesHudPanelView({
   state,
   telemetry,
@@ -54,7 +61,7 @@ export function XrealGlassesHudPanelView({
   const ramLabel = formatHonestQuotaPct(telemetry.ramHeadroomPct, telemetry.ramVerified);
   const diskLabel =
     telemetry.diskVerified && telemetry.diskHeadroomGb !== null && Number.isFinite(telemetry.diskHeadroomGb)
-      ? `${Math.max(0, Math.round(telemetry.diskHeadroomGb))} GB`
+      ? formatDiskHeadroomGb(telemetry.diskHeadroomGb)
       : "Unknown";
   const nextApprovalLabel =
     telemetry.approvalsVerified !== true

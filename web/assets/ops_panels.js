@@ -282,6 +282,7 @@
             el("span", {}, actions)
           ]));
         }
+        if (list.length > 12) nodes.push(note("Showing 12 of " + list.length + " delegates."));
         renderList(delegatesCard, active + " active / " + list.length, nodes, unknown, gen);
       } catch (err) { showFetchError(delegatesCard, err, loadDelegates, gen); }
     }
