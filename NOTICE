@@ -99,3 +99,14 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Security guidance patterns (Apache License 2.0)
+-----------------------------------------------
+rust/crates/fw-hooks/src/write_security_scan/rules.rs is derived from the
+security-guidance plugin in anthropics/claude-plugins-official
+(plugins/security-guidance/hooks/patterns.py, commit
+c9308d8f85c0dd11919e9c9620743e5246980241), licensed under the Apache License,
+Version 2.0. Orbis changed it: the patterns were ported to Rust, the advice was
+shortened, some matches were narrowed, and some rules were left out.
+
+The license text is in docs/licenses/Apache-2.0-security-guidance.txt.

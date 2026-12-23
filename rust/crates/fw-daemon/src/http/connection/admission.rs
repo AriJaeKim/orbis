@@ -59,6 +59,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::LicenseImport | Resource::Toggles | Resource::McpConfigs | Resource::McpServers
         | Resource::McpServer(_) | Resource::CodexApiSettings | Resource::ProviderPacingMode
         | Resource::ProviderAuth | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
+        | Resource::PackWaivers(_) | Resource::PackRemovals | Resource::PackRemoval(_) | Resource::HooksWriteScan
         | Resource::ReviewProcess(_) | Resource::Experiments(_) | Resource::CustomHarnesses
         | Resource::CustomProviders | Resource::CustomProvider(_) | Resource::ProviderIngest
         | Resource::CutoverReadiness | Resource::SafeConsoleCheck | Resource::Threads | Resource::Thread(_)

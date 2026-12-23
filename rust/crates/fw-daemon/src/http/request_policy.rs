@@ -94,9 +94,11 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::CustomScriptRun(_) => "POST",
         Resource::CoreVerify => "POST",
         Resource::Cores => "GET, POST, PATCH, DELETE",
-        Resource::Packs => "GET, POST",
+        Resource::Packs | Resource::PackRemovals => "GET, POST",
         Resource::Pack(_) => "PUT, DELETE",
         Resource::PackExport(_) => "POST",
+        Resource::PackWaivers(_) => "PUT",
+        Resource::PackRemoval(_) => "DELETE",
         Resource::ReviewProcess(target) => target.allowed_methods(),
         Resource::Experiments(route) => route.allow(),
         Resource::CustomHarnesses => "GET, POST, DELETE",
@@ -202,6 +204,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::ScheduleNotepad(_) => "GET, HEAD, PUT, DELETE",
         Resource::Desktop(route) => route.methods(),
         Resource::HookTimers | Resource::HooksCustom => "GET, HEAD, POST",
+        Resource::HooksWriteScan => "GET, HEAD, PUT",
         Resource::HookTimer(_) => "GET, HEAD, PATCH, DELETE",
         Resource::HookTimerRun(_) => "POST",
         Resource::HookTimerLogs(_) | Resource::ScheduleArtifact(..) => ALLOW,
@@ -282,6 +285,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::PromptSteer => MAX_PROMPT_STEER_BODY_BYTES,
         Resource::Desktop(route) => route.body_limit(),
         Resource::HooksToggle => MAX_HOOKS_TOGGLE_BODY_BYTES,
+        Resource::HooksWriteScan => MAX_HOOKS_WRITE_SCAN_BODY_BYTES,
         Resource::HooksConfig | Resource::HooksCustom | Resource::HooksRepair
             | Resource::EfficiencyApply | Resource::EfficiencyRollback => MAX_HOOKS_EDIT_BODY_BYTES,
         Resource::Clarify => crate::clarify::MAX_CLARIFY_BODY_BYTES,
@@ -309,7 +313,8 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         }
         Resource::Backlog | Resource::BacklogClose | Resource::FeatureRequests | Resource::FeatureRequest(_) => MAX_FEATURE_REQUEST_BODY_BYTES,
         Resource::CodexApiSettings => crate::codex_api::MAX_BODY_BYTES,
-        Resource::Packs | Resource::Pack(_) | Resource::PackExport(_) => crate::packs::MAX_BODY_BYTES,
+        Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
+        | Resource::PackWaivers(_) | Resource::PackRemovals | Resource::PackRemoval(_) => crate::packs::MAX_BODY_BYTES,
         Resource::ReviewProcess(_) => crate::review_process_routes::MAX_BODY_BYTES,
         Resource::Experiments(_) => crate::experiment_routes::MAX_EXPERIMENT_BODY_BYTES,
         Resource::CustomHarnesses => crate::custom_harnesses::MAX_BODY_BYTES,

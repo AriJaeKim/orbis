@@ -127,6 +127,7 @@ pub(super) fn representation_for(
         | Resource::Experiments(_)
         | Resource::CustomHarnesses
         | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
+        | Resource::PackWaivers(_) | Resource::PackRemovals | Resource::PackRemoval(_)
         | Resource::ReviewProcess(_)
         | Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe
 
@@ -210,6 +211,7 @@ pub(super) fn representation_for(
         | Resource::HooksToggle
         | Resource::HooksConfig
         | Resource::HooksCustom
+        | Resource::HooksWriteScan
         | Resource::EfficiencyStatus
         | Resource::EfficiencyApply
         | Resource::EfficiencyRollback

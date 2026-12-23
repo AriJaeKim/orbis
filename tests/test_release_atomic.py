@@ -35,6 +35,7 @@ class ReleaseAtomicTests(unittest.TestCase):
         for binary in release.UU.GOLDEN_BINS:
             (self.package / binary).write_bytes(binary.encode() + release.UU.FRAME_START + identity + release.UU.FRAME_END)
         for doc in release.RELEASE_DOCS:
+            (self.package / doc).parent.mkdir(parents=True, exist_ok=True)
             (self.package / doc).write_bytes((ROOT / doc).read_bytes())
         # The fixture package is not a git checkout. tests/test_release_gates.py covers the gates.
         release_gates = patch.object(release, "check_release")

@@ -40,6 +40,11 @@
       "mount(\"xWatchPanel\", async (content, run)",
       "/v1/x-watch"
     ],
+    "Write Scan Waivers": [
+      "writeScanPanel",
+      "mount(\"writeScanPanel\", async (content, run)",
+      "/v1/hooks/write-scan"
+    ],
     "Turn Events": [
       "turnEventsPanel",
       "mount(\"turnEventsPanel\", async (content, run)",

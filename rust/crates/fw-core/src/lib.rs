@@ -3,6 +3,7 @@ pub mod arg_coercion;
 pub mod backoff;
 pub mod cache_warming;
 pub mod child_checkpoint;
+pub mod commit_pin;
 pub mod compact_log;
 pub mod connectors;
 pub mod context_precedence;

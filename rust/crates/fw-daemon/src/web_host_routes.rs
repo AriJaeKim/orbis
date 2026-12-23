@@ -124,12 +124,16 @@ pub const V1_PROMPT_PATH: &str = "/v1/prompt";
 pub const API_HOOKS_CONFIG_PATH: &str = "/v1/hooks/config";
 /// Persistent, user-defined hook declarations.
 pub const API_HOOKS_CUSTOM_PATH: &str = "/v1/hooks/custom";
+/// Accepted findings for the write security scan hook.
+pub const API_HOOKS_WRITE_SCAN_PATH: &str = "/v1/hooks/write-scan";
 /// Per-client hook health from the shared doctor.
 pub const API_HOOKS_HEALTH_PATH: &str = "/v1/hooks/health";
 /// Local-session dry-run or apply of the shared hook repair.
 pub const API_HOOKS_REPAIR_PATH: &str = "/v1/hooks/repair";
 /// Bound JSON edits, including the custom hook script field.
 pub(crate) const MAX_HOOKS_EDIT_BODY_BYTES: usize = 64 * 1024;
+/// A full waiver list replaces the stored one.
+pub(crate) const MAX_HOOKS_WRITE_SCAN_BODY_BYTES: usize = 256 * 1024;
 /// Canonical v1 route path for Safety tab hook module toggles.
 pub const V1_HOOK_MODULES_TOGGLE_PATH: &str = "/v1/hook-modules/toggle";
 /// File name inside `<daemon_dir>` where Safety tab hook toggles are persisted.
@@ -580,6 +584,8 @@ mod hooks_config;
 mod hooks_custom;
 mod hooks_health;
 pub(crate) use hooks_health::{HookHosts, respond_hooks_health};
+mod hooks_write_scan;
+pub(crate) use hooks_write_scan::respond_hooks_write_scan;
 mod hooks_toggle;
 pub use hooks_toggle::*;
 
@@ -3686,7 +3692,7 @@ pub(crate) mod tests {
             assert_eq!(report.selected_count, Some(2));
             assert_eq!(report.total_count, ALLOWED_HOOK_NAMES.len());
             assert!(report.modules.iter().all(|m| is_valid_hook_name(&m.key)));
-            for key in ["prompt_cache_guard", "surgical_read_guard"] {
+            for key in ["prompt_cache_guard", "surgical_read_guard", "write_security_scan"] {
                 assert!(report.modules.iter().any(|m| m.key == key && !m.enabled));
             }
             assert_eq!(report.active_count, None);

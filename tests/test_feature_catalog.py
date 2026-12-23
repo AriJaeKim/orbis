@@ -242,7 +242,7 @@ class FeatureCatalogTests(unittest.TestCase):
         families = reality.atlas.route_groups()
         self.assertEqual(entries["API route families"], {name[1:] for name in families})
         self.assertEqual(entries["Hook modes"], set(reality.hooks()))
-        self.assertTrue({"prompt_cache_guard", "surgical_read_guard"} <= entries["Hook modes"])
+        self.assertTrue({"prompt_cache_guard", "surgical_read_guard", "write_security_scan"} <= entries["Hook modes"])
         self.assertEqual(entries["Curated loops"], set(reality.loops()))
         self.assertEqual(entries["Mobile shells and screens"], set(reality.mobile()))
 

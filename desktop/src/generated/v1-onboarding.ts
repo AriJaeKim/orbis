@@ -278,6 +278,10 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
       return request("GET", V1_ROUTES.getHooksHealth); },
     async postHooksRepair<T>(request: Request<"POST", typeof V1_ROUTES.postHooksRepair, T>) {
       return request("POST", V1_ROUTES.postHooksRepair); },
+    async getHooksWriteScan<T>(request: Request<"GET", typeof V1_ROUTES.getHooksWriteScan, T>) {
+      return request("GET", V1_ROUTES.getHooksWriteScan); },
+    async putHooksWriteScan<T>(request: Request<"PUT", typeof V1_ROUTES.putHooksWriteScan, T>) {
+      return request("PUT", V1_ROUTES.putHooksWriteScan); },
     async postPairingApprove<T>(request: Request<"POST", typeof V1_ROUTES.postPairingApprove, T>) {
       return request("POST", V1_ROUTES.postPairingApprove); },
     async postPairingBegin<T>(request: Request<"POST", typeof V1_ROUTES.postPairingBegin, T>) {

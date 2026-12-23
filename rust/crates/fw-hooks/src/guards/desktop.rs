@@ -50,20 +50,48 @@ fn read(dir: &VerifiedDir, file: &str, limit: usize) -> Checked<Option<Value>> {
     }
 }
 
-pub(super) fn load(cli: &GuardCli) -> Checked<Overlay> {
-    let mut overlay = Overlay::default();
+/// The daemon folder beside an installed guard config, when there is one.
+fn daemon_dir(cli: &GuardCli) -> Checked<Option<VerifiedDir>> {
     if !registry::is_overlay_config(&cli.config) {
-        return Ok(overlay);
+        return Ok(None);
     }
     let path = std::path::absolute(&cli.config).map_err(|_| Invalid)?;
     let daemon = path
         .parent()
         .ok_or(Invalid)?
         .join(registry::DAEMON_DIR_NAME);
-    let dir = match open_verified_dir(&daemon) {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(overlay),
-        Err(_) => return Err(Invalid),
+    match open_verified_dir(&daemon) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(Invalid),
+    }
+}
+
+/// Saved write-scan waivers. A bad store waives nothing and is reported with the findings.
+pub(super) fn waivers(cli: &GuardCli) -> write_security_scan::Waivers {
+    let stored = daemon_dir(cli).and_then(|dir| match dir {
+        Some(dir) => read(
+            &dir,
+            write_security_scan::STORE_FILE_NAME,
+            write_security_scan::MAX_STORE_BYTES,
+        ),
+        None => Ok(None),
+    });
+    let entries = match stored {
+        Ok(None) => Some(Vec::new()),
+        Ok(Some(doc)) => write_security_scan::parse_store(doc),
+        Err(_) => None,
+    };
+    write_security_scan::Waivers {
+        unavailable: entries.is_none(),
+        entries: entries.unwrap_or_default(),
+    }
+}
+
+pub(super) fn load(cli: &GuardCli) -> Checked<Overlay> {
+    let mut overlay = Overlay::default();
+    let Some(dir) = daemon_dir(cli)? else {
+        return Ok(overlay);
     };
     let module = cli.module.as_str();
     let safety: Safety = read(&dir, "hooks_safety.json", MAX_SAFETY_BYTES)?
@@ -380,6 +408,57 @@ mod tests {
         )
         .unwrap();
         assert!(run("echo demo now").contains("additionalContext"));
+        fs::remove_dir_all(daemon.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_safety_warning_is_kept_beside_the_guard_decision() {
+        let (cli, daemon) = fixture("merge");
+        fs::write(daemon.join("pretool_rules.json"), json!({"rules":[
+            {"id":"heads-up","enabled":true,"action":"warn","matchTools":["Bash"],"patterns":["demo"]}
+        ]}).to_string()).unwrap();
+        let output: Value =
+            serde_json::from_str(&run_event(&cli, "Bash", json!({"command":"publish demo"})))
+                .unwrap();
+        let result = &output["hookSpecificOutput"];
+        assert_eq!(result["permissionDecision"], "deny");
+        assert_eq!(result["additionalContext"], "Guard warning: heads-up");
+        let both = with_warning(advisory("PreToolUse", "own"), Some("safety".into()));
+        let both: Value = serde_json::from_str(&both).unwrap();
+        assert_eq!(both["hookSpecificOutput"]["additionalContext"], "safety\nown");
+        fs::remove_dir_all(daemon.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn write_scan_reads_waivers_and_says_when_it_did_not_scan() {
+        let (mut cli, daemon) = fixture("write-scan");
+        cli.module = write_security_scan::MODULE_NAME.into();
+        let path = if cfg!(windows) { "C:/work/a.py" } else { "/work/a.py" };
+        let write = json!({"file_path":path,"content":"eval(x)"});
+        let run = |cli: &GuardCli| run_event(cli, "Write", write.clone());
+        assert_eq!(run(&cli), ALLOW);
+        let set = |extra: &str| {
+            let doc = format!(r#"{{"enabled":true,"modules":{{"write_security_scan":{{"enabled":true{extra}}}}}}}"#);
+            fs::write(&cli.config, doc).unwrap();
+        };
+        set("");
+        assert!(run(&cli).contains("eval_injection"));
+        let store = daemon.join(write_security_scan::STORE_FILE_NAME);
+        fs::write(&store, json!({"schema_version":1,"waivers":[{"rule_id":"eval_injection",
+            "path":path,"line":1,"line_sha256":write_security_scan::line_sha256("eval(x)"),
+            "reason":"Constant input"}]}).to_string()).unwrap();
+        assert_eq!(run(&cli), ALLOW);
+        fs::write(&store, "{").unwrap();
+        assert!(run(&cli).contains("waivers could not be read"));
+
+        let big = vec![b' '; 2 * 1024 * 1024];
+        for data in [big.as_slice(), b"{", br#"{"hook_event_name":"PreToolUse"}"#] {
+            assert!(run_with_reader(&cli, data).contains("not scanned"));
+        }
+        set(r#","on_error":"ask""#);
+        assert!(run_with_reader(&cli, b"{".as_slice()).contains("\"ask\""));
+        set(r#","action":"block""#);
+        assert!(run(&cli).contains("not scanned"));
         fs::remove_dir_all(daemon.parent().unwrap()).unwrap();
     }
 }

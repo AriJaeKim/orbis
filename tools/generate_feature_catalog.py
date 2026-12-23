@@ -42,7 +42,7 @@ DOMAINS = {  # Specific prefixes win regardless of order.
         "Global emergency stop": "estop",
         "Model drift": "models/drift", "Custom cores": "cores",
         "Multi-provider adapters & models": "providers models local-llm",
-        "Custom harnesses": "harness harnesses", "Polymath Packs": "packs",
+        "Custom harnesses": "harness harnesses", "Polymath Packs": "packs pack-removals",
         "Schedules": "schedules fw-schedules",
         "24/7 improvement loops": "loops",
         "Coach lessons (L2.5)": "coach",

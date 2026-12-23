@@ -53,6 +53,7 @@ Huge thank-you to everyone who tested, gave feedback, and helped shape Orbis:
 ## Guardrails & Token Efficiency
 
 - **[zackruce/antigravity-token-guard](https://github.com/zackruce/antigravity-token-guard)** (MIT) — Prompt-cache warming, rule editing, command-output limits, and surgical read guards. See [NOTICE](NOTICE) for the MIT permission notice.
+- **[anthropics/claude-plugins-official](https://github.com/anthropics/claude-plugins-official)** (Apache-2.0) — The `security-guidance` plugin's dangerous-code patterns, adapted for the write security scan. See [NOTICE](NOTICE).
 
 ## Infrastructure & Design Inspiration
 

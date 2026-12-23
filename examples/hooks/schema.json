@@ -392,6 +392,19 @@
             }
           }
         },
+        "write_security_scan": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {"type": "boolean", "default": false},
+            "action": {"enum": ["warn", "ask", "deny"], "default": "warn"},
+            "on_error": {
+              "enum": ["ask", "allow"],
+              "default": "allow",
+              "description": "What to do when a write could not be scanned. The default lets it through with a warning."
+            }
+          }
+        },
         "guard_commands": {
           "type": "object",
           "additionalProperties": false,
