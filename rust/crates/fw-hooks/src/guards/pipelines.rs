@@ -9,11 +9,11 @@ use super::{
     deobfuscate::ScanBudget,
     directories::{Dir, Tracker},
     fetch_exec, file_removal, hardline,
-    inputs::{self, Inputs, Reader},
+    inputs::{self, Reader},
     listings::{self, Listing},
     printf, ps_text,
     redirects::{self, plain},
-    script_text::Script,
+    script_text::{Places, Script},
     shell::{self, Finding},
     variables::{redirects_shell, Variables},
     windows_hardline::{self as win, normalize_exe},
@@ -425,6 +425,9 @@ pub(super) fn stdin_commands(text: &str, ps: bool, dir: &Dir) -> (Vec<String>, O
             finding = finding.or(win_finding);
         }
     }
+    if script.exhausted() {
+        finding.get_or_insert(Finding::ParserBudgetExceeded);
+    }
     let mut out: Vec<String> = Vec::with_capacity(bodies.len());
     for body in bodies {
         if !out.iter().any(|seen| **seen == *body) {
@@ -432,28 +435,6 @@ pub(super) fn stdin_commands(text: &str, ps: bool, dir: &Dir) -> (Vec<String>, O
         }
     }
     (out, finding)
-}
-
-/// Where the command with these words starts, in the part of a script from `at` to `end`. `runs`
-/// tells whether a command is of the same kind, when the words there are written another way.
-fn command_start(
-    script: &Script,
-    at: &mut usize,
-    end: usize,
-    words: &[String],
-    runs: impl Fn(&[String]) -> bool,
-) -> usize {
-    let mut like = None;
-    for command in script.commands(*at..end) {
-        if command.words == plain(words) {
-            *at = command.end;
-            return command.start;
-        }
-        if like.is_none() && runs(&command.words) {
-            like = Some(command.start);
-        }
-    }
-    like.unwrap_or(*at)
 }
 
 /// `text` has the same offsets as `script`, which has the lines of all here-documents.
@@ -491,14 +472,6 @@ fn scan_pipelines(
         group.piped
     };
     let mut variables = Variables::default();
-    let redirected = |variables: &Variables, dir: Option<&str>, start: usize| -> Inputs {
-        let reader = Reader {
-            script,
-            variables,
-            dir,
-        };
-        reader.redirected(start, inputs::shared())
-    };
     let place = |stage: &str| inputs::offset(text, stage).unwrap_or(text.len());
     let mut dirs = Tracker::new(dir.clone());
     let whatif_real = super::whatif::whatif_preview_is_real(text, ps);
@@ -537,7 +510,8 @@ fn scan_pipelines(
             let input = close(&mut groups, &mut objects);
             // The redirections of the group follow it.
             let after = stages.peek().copied().unwrap_or("");
-            let own = redirected(&variables, dirs.dir(), place(after));
+            let own = Reader::new(script, &variables, dirs.dir())
+                .redirected(place(after), inputs::shared());
             if let Some(finding) = variables.close(&own, input, groups.len()) {
                 return Some(finding);
             }
@@ -565,9 +539,9 @@ fn scan_pipelines(
         let Ok(commands) = shell::split_lenient(decoded.as_deref().unwrap_or(stage), ps) else {
             continue;
         };
-        // Where the text of the next command starts, and where the stage ends.
-        let mut at = place(stage);
+        let at = place(stage);
         let end = at + if at < text.len() { stage.len() } else { 0 };
+        let mut places = Places::new(script, at..end);
         // The variable of an array whose values are the next command.
         let mut array = None::<(String, bool)>;
         for raw_words in commands {
@@ -606,8 +580,11 @@ fn scan_pipelines(
             }
             array = variables.follow(&words, dirs.dir());
             if redirects_shell(&words) {
-                let start = command_start(script, &mut at, end, &words, redirects_shell);
-                let own = redirected(&variables, dirs.dir(), start);
+                let own = Reader::new(script, &variables, dirs.dir()).command(
+                    &mut places,
+                    &words,
+                    redirects_shell,
+                );
                 variables.redirect_shell(&own, groups.len());
             }
             let Some((p, args)) = peel_wrappers(&words) else {
@@ -618,8 +595,7 @@ fn scan_pipelines(
             let reads = matches!(exe.as_str(), "read" | "mapfile" | "readarray");
             let own = if ends || reads {
                 let runs = |words: &[String]| peel_wrappers(words).is_some_and(|(q, _)| q == p);
-                let start = command_start(script, &mut at, end, &words, runs);
-                redirected(&variables, dirs.dir(), start)
+                Reader::new(script, &variables, dirs.dir()).command(&mut places, &words, runs)
             } else {
                 inputs::shared()
             };

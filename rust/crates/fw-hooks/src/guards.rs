@@ -55,6 +55,8 @@ mod command_regressions_r19;
 #[cfg(test)]
 mod command_regressions_r2;
 #[cfg(test)]
+mod command_regressions_r20;
+#[cfg(test)]
 mod command_regressions_r3;
 #[cfg(test)]
 mod command_regressions_r4;

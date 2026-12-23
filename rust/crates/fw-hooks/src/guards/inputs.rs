@@ -6,7 +6,7 @@ use super::{
     ansi_c, directories, fetch_exec, fetch_subst,
     file_removal::SORT_VALUES,
     listings::{parse, Listing, GREP_VALUES},
-    script_text::{redirection, skip, unquote, Document, Script, Separator},
+    script_text::{redirection, skip, unquote, Document, Places, Script, Separator},
     variables::Variables,
     windows_hardline::normalize_exe,
     wrappers,
@@ -228,15 +228,44 @@ fn edges(words: &[String]) -> (Vec<String>, usize, usize) {
 /// Reads redirections with what is known at one place of a script.
 #[derive(Clone, Copy)]
 pub(super) struct Reader<'a> {
-    pub script: &'a Script<'a>,
-    pub variables: &'a Variables,
-    pub dir: Option<&'a str>,
+    script: &'a Script<'a>,
+    variables: &'a Variables,
+    dir: Option<&'a str>,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    pub(super) fn new(
+        script: &'a Script<'a>,
+        variables: &'a Variables,
+        dir: Option<&'a str>,
+    ) -> Self {
+        Self {
+            script,
+            variables,
+            dir,
+        }
+    }
+
     /// The descriptors of the command at `start`, where `inputs` are the ones around it.
     pub(super) fn redirected(self, start: usize, inputs: Inputs) -> Inputs {
         self.redirect(start, inputs, 0)
+    }
+
+    /// The descriptors of the next command with these words. See [`Places::next`].
+    pub(super) fn command(
+        self,
+        places: &mut Places,
+        words: &[String],
+        runs: impl Fn(&[String]) -> bool,
+    ) -> Inputs {
+        let mut found = Inputs::default();
+        for start in places.next(words, runs) {
+            let own = self.redirected(*start, shared());
+            for (found, own) in found.iter_mut().zip(own) {
+                found.add(own);
+            }
+        }
+        found
     }
 
     fn redirect(self, start: usize, mut inputs: Inputs, depth: usize) -> Inputs {
@@ -348,7 +377,7 @@ impl Reader<'_> {
         for part in fetch_subst::outer_substitutions(body) {
             found.add(self.output(&body[part.body], inputs, depth + 1));
         }
-        let script = Script::new(body);
+        let script = self.script.nested(body);
         let reader = Reader {
             script: &script,
             ..self

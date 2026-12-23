@@ -2,10 +2,12 @@
 //! executed.
 #![forbid(unsafe_code)]
 
-use super::{ansi_c, fetch_subst, heredoc};
-use std::ops::Range;
+use super::{ansi_c, deobfuscate::ScanBudget, fetch_subst, heredoc, lex_words, redirects};
+use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
 
 const OPERATORS: [&str; 10] = ["<<<", "<<-", "<<", "<&", "<>", "<", ">>", ">|", ">&", ">"];
+/// Expansions inside others whose commands are read.
+const MAX_NESTED: usize = 8;
 
 /// The offset after the quote, the expansion, or the character at `i`. One that does not end takes
 /// the rest of the text.
@@ -29,16 +31,17 @@ pub(super) fn skip(text: &str, i: usize) -> usize {
                 let end = text[at + 1..].find('\'');
                 end.map_or(text.len(), |end| at + end + 2)
             }
-            b'$' if next == Some(b'\'') && doubles == 0 => {
-                ansi_c::find_ansi_c_span_end(text, at + 1).unwrap_or(text.len())
-            }
-            b'$' if next == Some(b'(') => fetch_subst::body_end(text, at + 2) + 1,
+            b'$' => match (ansi_c::skip_dollar(text, at, doubles > 0), next) {
+                (Some(end), _) => end,
+                (_, Some(b'(')) => fetch_subst::body_end(text, at + 2) + 1,
+                (_, Some(b'{')) => {
+                    open.push(b'}');
+                    at + 2
+                }
+                _ => at + 1,
+            },
             b'<' | b'>' if next == Some(b'(') && doubles == 0 => {
                 fetch_subst::body_end(text, at + 2) + 1
-            }
-            b'$' if next == Some(b'{') => {
-                open.push(b'}');
-                at + 2
             }
             b'"' | b'`' => {
                 open.push(b);
@@ -66,12 +69,13 @@ fn continuation(bytes: &[u8]) -> usize {
     }
 }
 
-/// The word at `i`, or after the blanks there.
-fn word(text: &str, mut i: usize) -> Range<usize> {
+/// The word at `i`, or after the blanks there. With `inline` it ends where the commands of a
+/// substitution start, and the ones inside `${...}` are added to the list.
+fn word(text: &str, mut i: usize, mut inline: Option<&mut Vec<Range<usize>>>) -> Range<usize> {
     let bytes = text.as_bytes();
     while let Some(b) = bytes.get(i) {
         i += match b {
-            b' ' | b'\t' | b'\r' => 1,
+            b' ' | b'\t' | b'\r' | b'\x0c' => 1,
             _ => match continuation(&bytes[i..]) {
                 0 => break,
                 length => length,
@@ -80,8 +84,27 @@ fn word(text: &str, mut i: usize) -> Range<usize> {
     }
     let start = i;
     while let Some(b) = bytes.get(i) {
-        let substitution = matches!(b, b'<' | b'>') && bytes.get(i + 1) == Some(&b'(');
-        if *b == b'(' && text[start..i].ends_with('=') {
+        let next = bytes.get(i + 1);
+        let substitution = matches!(b, b'<' | b'>') && next == Some(&b'(');
+        if let Some(bodies) = &mut inline {
+            if b.is_ascii_whitespace() || b";|&()<>`".contains(b) {
+                break;
+            }
+            if *b == b'$' && next == Some(&b'(') {
+                i += 1;
+                continue;
+            }
+            if *b == b'$' && next == Some(&b'{') {
+                let param = lex_words::param(text, i + 1, false, false, &mut text.len());
+                let Some(param) = param.ok().flatten() else {
+                    // A stage can end inside it. The lexer then reads on after the `$`.
+                    i += 1;
+                    continue;
+                };
+                bodies.extend(param.bodies);
+            }
+            i = skip(text, i);
+        } else if *b == b'(' && text[start..i].ends_with('=') {
             // The values of an array.
             i = (fetch_subst::body_end(text, i + 1) + 1).min(text.len());
         } else if !substitution && (b.is_ascii_whitespace() || b";|&()<>".contains(b)) {
@@ -95,20 +118,33 @@ fn word(text: &str, mut i: usize) -> Range<usize> {
 
 /// A word without its quotes.
 pub(super) fn unquote(word: &str) -> String {
-    word.replace("\\\r\n", "")
+    let decoded = word
+        .contains('$')
+        .then(|| ansi_c::expand_ansi_c_quotes(word, &mut ScanBudget::default()).ok())
+        .flatten();
+    decoded
+        .as_deref()
+        .unwrap_or(word)
+        .replace("\\\r\n", "")
         .replace("\\\n", "")
-        .replace("$'", "'")
-        .replace("$\"", "\"")
         .replace(['\'', '"', '\\'], "")
 }
 
 /// A redirection operator at `i` and the word after it.
 pub(super) fn redirection(text: &str, i: usize) -> (&'static str, Range<usize>) {
+    let operator = operator(text, i);
+    (operator, word(text, i + operator.len(), None))
+}
+
+fn operator(text: &str, i: usize) -> &'static str {
     let rest = &text[i..];
     let operator = OPERATORS.into_iter().find(|op| rest.starts_with(op));
-    let operator = operator.unwrap_or(">");
-    (operator, word(text, i + operator.len()))
+    operator.unwrap_or(">")
 }
+
+/// The steps that are left to look for the ends of here-documents, or `None` after a search that
+/// needed more.
+type Steps = Rc<RefCell<Option<ScanBudget>>>;
 
 /// The lines that a `<<` gives.
 pub(super) struct Document {
@@ -123,7 +159,7 @@ pub(super) struct Document {
 
 impl Document {
     /// The document for the operator at `at`, with lines that start at `line`.
-    fn read(text: &str, at: usize, line: usize) -> Self {
+    fn read(text: &str, at: usize, line: usize, steps: &Steps) -> Self {
         let open = Self {
             at,
             body: line..text.len(),
@@ -138,9 +174,21 @@ impl Document {
             // The shell reads the end of a Windows line as a part of the word.
             delimiter.push('\r');
         }
-        let end =
-            heredoc::find_heredoc_close(text, line, &delimiter, op.strip_tabs, !op.quoted, None);
-        match end.ok().flatten() {
+        let mut steps = steps.borrow_mut();
+        let end = steps.as_mut().map(|steps| {
+            heredoc::find_heredoc_close(
+                text,
+                line,
+                &delimiter,
+                op.strip_tabs,
+                !op.quoted,
+                Some(steps),
+            )
+        });
+        if matches!(end, Some(Err(_))) {
+            *steps = None;
+        }
+        match end.and_then(Result::ok).flatten() {
             Some(end) => Self {
                 body: line..end,
                 closed: true,
@@ -168,7 +216,8 @@ pub(super) enum Separator {
 /// A command, or the empty text between two separators.
 pub(super) struct Command {
     pub start: usize,
-    pub end: usize,
+    /// Where the command starts that goes on here after a substitution, if these are its last words.
+    around: Option<usize>,
     /// The words without quotes and redirections.
     pub words: Vec<String>,
     pub separator: Separator,
@@ -178,10 +227,25 @@ pub(super) struct Command {
 pub(super) struct Script<'a> {
     pub text: &'a str,
     documents: Vec<Document>,
+    steps: Steps,
 }
 
 impl<'a> Script<'a> {
     pub(super) fn new(text: &'a str) -> Self {
+        Self::with_steps(text, Rc::new(RefCell::new(Some(ScanBudget::default()))))
+    }
+
+    /// A text inside this one. Both share the steps that are left.
+    pub(super) fn nested<'b>(&self, text: &'b str) -> Script<'b> {
+        Script::with_steps(text, Rc::clone(&self.steps))
+    }
+
+    /// Whether the end of a here-document was not found because the search took too long.
+    pub(super) fn exhausted(&self) -> bool {
+        self.steps.borrow().is_none()
+    }
+
+    fn with_steps(text: &'a str, steps: Steps) -> Self {
         let mut documents = Vec::new();
         let bytes = text.as_bytes();
         // The operators of this line.
@@ -191,7 +255,7 @@ impl<'a> Script<'a> {
             if b == b'\n' {
                 i += 1;
                 for at in pending.drain(..) {
-                    let document = Document::read(text, at, i);
+                    let document = Document::read(text, at, i, &steps);
                     if document.closed {
                         i = document.body.end;
                     }
@@ -209,7 +273,11 @@ impl<'a> Script<'a> {
                 i = skip(text, i);
             }
         }
-        Self { text, documents }
+        Self {
+            text,
+            documents,
+            steps,
+        }
     }
 
     /// The document for the operator at `at`.
@@ -227,6 +295,7 @@ impl<'a> Script<'a> {
             self.text,
             at,
             line.map_or(self.text.len(), |end| at + end + 1),
+            &self.steps,
         )
     }
 
@@ -251,6 +320,27 @@ impl<'a> Script<'a> {
             script: self,
             text: &self.text[..part.end],
             at: Some(part.start),
+            inline: None,
+        }
+    }
+
+    /// The commands in a part of the text in the order in which the lexer gives them. It also reads
+    /// the ones inside substitutions that are not in quotes.
+    fn inline(&self, part: Range<usize>, depth: usize, found: &mut VecDeque<Command>) {
+        let mut commands = Commands {
+            inline: Some(Inline::default()),
+            ..self.commands(part)
+        };
+        while let Some(command) = commands.next() {
+            let bodies = commands.inline.as_mut().map(|inline| &mut inline.bodies);
+            for body in bodies.map(std::mem::take).unwrap_or_default() {
+                if depth < MAX_NESTED {
+                    self.inline(body, depth + 1, found);
+                }
+            }
+            if !command.words.is_empty() {
+                found.push_back(command);
+            }
         }
     }
 
@@ -269,11 +359,71 @@ impl<'a> Script<'a> {
     }
 }
 
+/// Finds the places of the commands that the lexer gives for a part of a script.
+pub(super) struct Places<'a> {
+    script: &'a Script<'a>,
+    part: Range<usize>,
+    /// The commands that were not found yet.
+    commands: Option<VecDeque<Command>>,
+    last: Vec<usize>,
+}
+
+impl<'a> Places<'a> {
+    pub(super) fn new(script: &'a Script<'a>, part: Range<usize>) -> Self {
+        Self {
+            script,
+            last: vec![part.start],
+            part,
+            commands: None,
+        }
+    }
+
+    /// Where the next command with these words can start. `runs` tells whether a command is of the
+    /// same kind, when the words there are written another way.
+    pub(super) fn next(&mut self, words: &[String], runs: impl Fn(&[String]) -> bool) -> &[usize] {
+        let words = redirects::plain(words);
+        let commands = self.commands.get_or_insert_with(|| {
+            let mut commands = VecDeque::new();
+            self.script.inline(self.part.clone(), 0, &mut commands);
+            commands
+        });
+        let like = commands
+            .iter()
+            .position(|command| command.words == words || runs(&command.words));
+        // Without a place that is left, the lexer read a command from a text that is not read here.
+        if let Some(like) = like {
+            let same = commands.iter().skip(like).find(|c| c.words == words);
+            self.last = [commands.get(like), same]
+                .into_iter()
+                .flatten()
+                .flat_map(|command| [Some(command.start), command.around])
+                .flatten()
+                .collect();
+            self.last.dedup();
+            commands.drain(..=like);
+        }
+        &self.last
+    }
+}
+
+/// What is known when the commands inside substitutions are read with the ones around them.
+#[derive(Default)]
+struct Inline {
+    /// For each open parenthesis or backtick: where the command around it starts, and whether it is
+    /// a backtick.
+    open: Vec<(usize, bool)>,
+    /// Where the command starts that goes on after the last substitution.
+    around: Option<usize>,
+    /// The commands inside each `${...}` that was read.
+    bodies: Vec<Range<usize>>,
+}
+
 pub(super) struct Commands<'a> {
     script: &'a Script<'a>,
     /// The text up to the end of the part.
     text: &'a str,
     at: Option<usize>,
+    inline: Option<Inline>,
 }
 
 impl Iterator for Commands<'_> {
@@ -282,7 +432,8 @@ impl Iterator for Commands<'_> {
     fn next(&mut self) -> Option<Command> {
         let text = self.text;
         let bytes = text.as_bytes();
-        let start = word(text, self.at.take()?).start;
+        let start = word(text, self.at.take()?, None).start;
+        let around = self.inline.as_mut().and_then(|inline| inline.around.take());
         let mut words: Vec<String> = Vec::new();
         // Where the last word ends.
         let mut last = None;
@@ -302,15 +453,21 @@ impl Iterator for Commands<'_> {
                 if last == Some(i) {
                     words.pop_if(descriptor);
                 }
-                i = redirection(text, i).1.end;
-            } else if b == b'&' && next == Some(b'>') {
+                let bodies = self.inline.as_mut().map(|inline| &mut inline.bodies);
+                i = word(text, i + operator(text, i).len(), bodies).end;
+            } else if (b == b'&' && next == Some(b'>'))
+                || (self.inline.is_some() && matches!(b, b'<' | b'>'))
+            {
                 i += 1;
-            } else if b";|&()\n".contains(&b) {
+            } else if b";|&()\n".contains(&b) || (self.inline.is_some() && b == b'`') {
+                let ticks = self.inline.as_ref().and_then(|inline| inline.open.last());
+                let closes = ticks.is_some_and(|(_, tick)| *tick);
                 let (separator, length) = match (b, next) {
                     (b'|', Some(b'|')) | (b'&', Some(b'&')) => (Separator::Other, 2),
                     (b'|', Some(b'&')) => (Separator::Pipe, 2),
                     (b'|', _) => (Separator::Pipe, 1),
-                    (b'(', _) => (Separator::Open, 1),
+                    (b'`', _) if closes => (Separator::Close, 1),
+                    (b'(' | b'`', _) => (Separator::Open, 1),
                     (b')', _) => (Separator::Close, 1),
                     _ => (Separator::Other, 1),
                 };
@@ -318,20 +475,36 @@ impl Iterator for Commands<'_> {
                 if b == b'\n' {
                     after = self.script.after_documents(after);
                 }
+                if let Some(inline) = &mut self.inline {
+                    match separator {
+                        Separator::Open => inline.open.push((around.unwrap_or(start), b == b'`')),
+                        Separator::Close if closes == (b == b'`') => {
+                            inline.around = inline.open.pop().map(|(start, _)| start);
+                        }
+                        _ => {}
+                    }
+                }
                 self.at = Some(after).filter(|after| *after < text.len());
                 break separator;
             } else {
-                let found = word(text, i);
-                if !found.is_empty() {
-                    words.push(unquote(&text[found.clone()]));
+                let inline = self.inline.is_some();
+                let bodies = self.inline.as_mut().map(|inline| &mut inline.bodies);
+                let found = word(text, i, bodies);
+                let raw = &text[found.clone()];
+                if !raw.is_empty() {
+                    // The lexer reads the brace of a group as a separator.
+                    if !(inline && words.is_empty() && matches!(raw, "{" | "}")) {
+                        words.push(unquote(raw));
+                    }
                     last = Some(found.end);
                 }
-                i = found.end;
+                // Each step goes on in the text, also at a character that no rule here expects.
+                i = found.end.max(i + 1);
             }
         };
         Some(Command {
             start,
-            end: i,
+            around,
             words,
             separator,
         })
