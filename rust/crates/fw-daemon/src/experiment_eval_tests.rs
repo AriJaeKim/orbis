@@ -3,6 +3,7 @@ use super::*;
 const POLICY: RatchetPolicy = RatchetPolicy {
     min_heldout_delta: 0.01,
     budget_cap_usd: 1.0,
+    heldout_floor: None,
 };
 const BASE: SplitScores = SplitScores {
     search: 0.5,
@@ -73,6 +74,7 @@ fn zero_delta_still_needs_improvement_and_decimal_charges_respect_the_cap() {
     let policy = RatchetPolicy {
         min_heldout_delta: 0.0,
         budget_cap_usd: 0.3,
+        heldout_floor: None,
     };
     let flat = SplitScores {
         search: 0.7,
@@ -213,4 +215,51 @@ fn experiment_eval_requires_matching_case_sets() {
     let b = cases(&[("q1", 0.3), ("q3", 0.2)]);
     assert_eq!(require_same_cases(&a, &b), Err(EvalError::CaseSetMismatch));
     assert_eq!(require_same_cases(&a, &a), Ok(()));
+}
+
+#[test]
+fn split_means_do_not_depend_on_which_case_has_which_score() {
+    // Summed in the given order these round to 0.6000000000000001 and 0.6 before dividing.
+    assert_ne!((0.1 + 0.2) + 0.3, (0.3 + 0.2) + 0.1);
+    let heldout = ["h1", "h2", "h3"].map(String::from);
+    let scores = |a: f64, b: f64, c: f64| {
+        let all = cases(&[
+            ("s1", a),
+            ("s2", b),
+            ("s3", c),
+            ("h1", c),
+            ("h2", b),
+            ("h3", a),
+        ]);
+        split_scores(&all, &heldout).unwrap()
+    };
+    let first = scores(0.1, 0.2, 0.3);
+    assert_eq!(first.search.to_bits(), first.heldout.to_bits());
+    for other in [
+        scores(0.3, 0.2, 0.1),
+        scores(0.2, 0.3, 0.1),
+        scores(0.3, 0.1, 0.2),
+    ] {
+        assert_eq!(other, first);
+    }
+}
+
+#[test]
+fn heldout_floor_blocks_a_keep_but_not_a_budget_stop() {
+    let better = SplitScores {
+        search: 0.6,
+        heldout: 0.6,
+    };
+    let verdict = |score, min_score, cost| {
+        let policy = RatchetPolicy {
+            heldout_floor: Some(FloorCheck { score, min_score }),
+            ..POLICY
+        };
+        ratchet(BASE, better, 0.0, cost, policy).map(|outcome| outcome.verdict)
+    };
+    assert_eq!(verdict(0.4, 0.4, 0.1), Ok(Verdict::Keep));
+    assert_eq!(verdict(0.39, 0.4, 0.1), Ok(Verdict::Discard));
+    assert_eq!(verdict(0.39, 0.4, 2.0), Ok(Verdict::BudgetStop));
+    assert_eq!(verdict(0.4, f64::NAN, 0.1), Err(EvalError::InvalidPolicy));
+    assert_eq!(verdict(f64::NAN, 0.4, 0.1), Err(EvalError::NonFiniteScore));
 }

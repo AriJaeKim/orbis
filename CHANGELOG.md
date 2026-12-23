@@ -2,6 +2,14 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
+## [Unreleased]
+
+- **Experiment evaluation:** Epochs can pin their evaluation inputs with `eval_inputs_sha256`, and `heldout_case_floor` sets a minimum score for one held-out case. Split means no longer depend on score order.
+- **Regression receipts:** Shard reports and cancellation records no longer take up places in the 25-receipt sample. The summary and panel show pass and fail counts by test lane, with `unknown` for receipts that name none.
+- **Latency accuracy:** Doctor's soak percentiles use the same nearest-rank method as Orbis telemetry. Provider profiles report a missing timing as `null` and keep a measured 0 ms as `0`; zeros saved by earlier versions become `null`.
+- **Retrieval telemetry:** Completed TreeIndex searches are now counted.
+- **Model Drift:** Settings accept an exact five-point gap between enter and exit thresholds, and telemetry adds `baseline_samples`.
+
 ## [0.5.1] - 2026-12-22
 
 - **Background permissions now default to full access:** Scheduled, direct, ad hoc and interactive runs start Antigravity, Claude, Codex and Gemini CLIs with full access unless a managed limit, a permission you chose for the thread, Plan, read-only or calibration lowers it. X watch turns start with auto-accept edits. Scheduled Antigravity runs no longer stall on unanswerable tool prompts. `supervised` saved before 0.5.1 no longer limits these runs, even if you chose it. Select Supervised again on each thread you want limited.

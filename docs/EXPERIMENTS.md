@@ -34,6 +34,8 @@ Edit the seeded `thread-rag-ranking` pilot or create a custom experiment. IDs ac
 
 Supply a suite, command or both as metadata. An empty string clears either field. Explicit held-out IDs take priority over `search_split_ratio`. With no explicit IDs, the daemon deterministically partitions the first complete case set using that ratio (default 0.7 for search). Each split needs at least one case. The first accepted epoch pins the domain, suite, command, ratio, both case sets and source for comparability. Create a separate experiment to change the evaluation protocol while retaining history.
 
+Set `heldout_case_floor` to `{"case_id": "case-c", "min_score": 0.5}` to protect one held-out case. A candidate that scores below the minimum on that case is discarded even if both means improve. The case must be in the held-out set. An empty `case_id` clears the floor. It cannot change once history exists.
+
 ## Submit an epoch
 
 Enable the global switch, then replace the example revision with the current item revision. This example uses an explicit test fixture. Use `eval_run` for externally measured results and keep fixtures in a separate definition.
@@ -49,6 +51,8 @@ Enable the global switch, then replace the example revision with the current ite
 }
 ```
 
-Supply baseline scores only on the first submission, for the starting parameters in the definition. Every later submission uses the stored baseline. Scores are arithmetic means per split, with higher values preferred. A `keep` promotes the candidate parameters and scores only if search and held-out scores both rise, the held-out gain meets the minimum, and total spend stays within the cap. A `discard` leaves the baseline unchanged.
+Case IDs alone do not show that the cases themselves stayed the same. Send `eval_inputs_sha256`, a lowercase SHA-256 of the evaluation inputs such as prompts and expected answers, to pin them. If the first epoch sends it, every later epoch must send the same value. If the first epoch omits it, later epochs must omit it too. A difference returns HTTP 409 with `eval_inputs_mismatch` and records nothing.
+
+Supply baseline scores only on the first submission, for the starting parameters in the definition. Every later submission uses the stored baseline. Scores are arithmetic means per split, with higher values preferred. A `keep` promotes the candidate parameters and scores only if search and held-out scores both rise, the held-out gain meets the minimum, the held-out floor (if set) is met, and total spend stays within the cap. A `discard` leaves the baseline unchanged.
 
 All accepted epochs count toward the limit and spend, including a `budget_stop` when measured cost exceeds the cap. Further submissions then require a sufficient budget increase. USD amounts accept up to nine fractional digits. The caller controls external spending before evaluation.

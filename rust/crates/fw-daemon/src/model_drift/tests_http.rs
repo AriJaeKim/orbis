@@ -221,6 +221,34 @@ fn outcome_post_records_and_validates() {
 }
 
 #[test]
+fn telemetry_reports_the_frozen_baseline_sample_count() {
+    let h = Harness::new("baseline_samples");
+    h.enable();
+    let send = |status: u16| {
+        let body = format!(
+            r#"{{"provider":"anthropic","model":"claude-sonnet-4","ttft_ms":400,"http_status":{status}}}"#
+        );
+        h.ok("POST", "/v1/models/drift/outcome", Some(&body));
+    };
+    let ttft =
+        || h.ok("GET", "/v1/models/drift", None)["models"][0]["telemetry"]["ttft_ms"].clone();
+    send(200);
+    assert_eq!(ttft()["samples"], 1);
+    assert_eq!(ttft()["baseline_samples"], 1);
+    // Rate limiting makes the model unhealthy, which freezes the baseline only.
+    for _ in 0..40 {
+        send(429);
+    }
+    let frozen = ttft();
+    assert_eq!(frozen["samples"], 41);
+    let baseline = frozen["baseline_samples"].as_u64().unwrap();
+    assert!((1..41).contains(&baseline), "{frozen}");
+    send(429);
+    assert_eq!(ttft()["samples"], 42);
+    assert_eq!(ttft()["baseline_samples"], baseline);
+}
+
+#[test]
 fn provider_outcome_path_feeds_drift_passively() {
     let h = Harness::new("wiring");
     let outcome = r#"{"provider":"anthropic","model":"claude-sonnet-4","category":"coding","outcome":"pass","latency_ms":100}"#;

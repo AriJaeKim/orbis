@@ -56,6 +56,15 @@ pub struct SplitScores {
 pub struct RatchetPolicy {
     pub min_heldout_delta: f64,
     pub budget_cap_usd: f64,
+    /// Optional minimum for one held-out case, whatever the split means say.
+    pub heldout_floor: Option<FloorCheck>,
+}
+
+/// A candidate's score on the floored held-out case and the minimum it must reach.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloorCheck {
+    pub score: f64,
+    pub min_score: f64,
 }
 
 /// Outcome of evaluating one candidate against the baseline.
@@ -176,8 +185,11 @@ pub fn freeze_heldout(
 }
 
 fn mean(values: &[f64]) -> f64 {
-    // Callers guarantee a non-empty slice of finite values.
-    values.iter().sum::<f64>() / values.len() as f64
+    // Callers guarantee a non-empty slice of finite values. Summing in sorted order keeps
+    // the rounding, and so an exact ratchet comparison, independent of case order.
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    sorted.iter().sum::<f64>() / sorted.len() as f64
 }
 
 /// Split per-case scores into search and held-out aggregates (arithmetic mean).
@@ -278,6 +290,15 @@ pub fn ratchet(
     if !policy.min_heldout_delta.is_finite() || policy.min_heldout_delta < 0.0 {
         return Err(EvalError::InvalidPolicy);
     }
+    if let Some(floor) = policy.heldout_floor {
+        if !floor.min_score.is_finite() {
+            return Err(EvalError::InvalidPolicy);
+        }
+        if !floor.score.is_finite() {
+            return Err(EvalError::NonFiniteScore);
+        }
+    }
+    let floor_met = policy.heldout_floor.is_none_or(|f| f.score >= f.min_score);
     nanos(policy.budget_cap_usd)?;
     let cumulative_cost_usd = accumulate_cost(spent_usd, cost_usd)?;
     let search_delta = candidate.search - baseline.search;
@@ -290,6 +311,7 @@ pub fn ratchet(
     } else if search_delta > 0.0
         && candidate.heldout > baseline.heldout
         && candidate.heldout >= baseline.heldout + policy.min_heldout_delta
+        && floor_met
     {
         Verdict::Keep
     } else {

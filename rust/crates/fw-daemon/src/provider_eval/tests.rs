@@ -30,19 +30,19 @@ fn all_pass_runner() -> Arc<dyn ProbeRunner> {
     Arc::new(MockProbeRunner {
         ping: ProbeOutcome {
             reachable: true,
-            latency_ms: 42,
+            latency_ms: Some(42),
             response_text: Some("pong".into()),
             error: None,
         },
         json: ProbeOutcome {
             reachable: true,
-            latency_ms: 85,
+            latency_ms: Some(85),
             response_text: Some(r#"{"tool":"read_file","args":{"path":"README.md"}}"#.into()),
             error: None,
         },
         coding: ProbeOutcome {
             reachable: true,
-            latency_ms: 120,
+            latency_ms: Some(120),
             response_text: Some(
                 "fn add(a: i32, b: i32) -> i32 { return a + b; } // because sum".into(),
             ),
@@ -93,7 +93,7 @@ fn smoke_eval_all_pass_scores_one_and_persists_atomically() {
 
     assert_eq!(profile.provider, "anthropic");
     assert_eq!(profile.model, "claude-sonnet-4");
-    assert_eq!(profile.latency_ms, 120);
+    assert_eq!(profile.latency_ms, Some(120));
     assert!((profile.json_tool_score - 1.0).abs() < 1e-9);
     assert!((profile.coding_score - 1.0).abs() < 1e-9);
     assert!((profile.reasoning_score - 1.0).abs() < 1e-9);
@@ -111,19 +111,19 @@ fn smoke_eval_partial_json_fail_and_unreachable_fail() {
     let partial_runner = Arc::new(MockProbeRunner {
         ping: ProbeOutcome {
             reachable: true,
-            latency_ms: 50,
+            latency_ms: Some(50),
             response_text: Some("ok".into()),
             error: None,
         },
         json: ProbeOutcome {
             reachable: true,
-            latency_ms: 60,
+            latency_ms: Some(60),
             response_text: Some(r#"{"hello":"world"}"#.into()),
             error: None,
         },
         coding: ProbeOutcome {
             reachable: true,
-            latency_ms: 70,
+            latency_ms: Some(70),
             response_text: Some("short".into()),
             error: None,
         },
@@ -146,19 +146,19 @@ fn smoke_eval_partial_json_fail_and_unreachable_fail() {
     let unreachable_sub_probes_runner = Arc::new(MockProbeRunner {
         ping: ProbeOutcome {
             reachable: true,
-            latency_ms: 40,
+            latency_ms: Some(40),
             response_text: Some("ok".into()),
             error: None,
         },
         json: ProbeOutcome {
             reachable: false,
-            latency_ms: 0,
+            latency_ms: None,
             response_text: None,
             error: Some("timeout".into()),
         },
         coding: ProbeOutcome {
             reachable: false,
-            latency_ms: 0,
+            latency_ms: None,
             response_text: None,
             error: Some("timeout".into()),
         },
@@ -306,7 +306,7 @@ fn rejects_invalid_ids_and_non_finite_scores() {
     let bad_profile = ProviderCapabilityProfile {
         provider: "anthropic".into(),
         model: "claude-sonnet-4".into(),
-        latency_ms: 10,
+        latency_ms: Some(10),
         json_tool_score: f64::NAN,
         coding_score: 0.5,
         reasoning_score: 0.5,
@@ -573,7 +573,7 @@ fn denied_model_in_persisted_store_does_not_brick_load() {
         ProviderCapabilityProfile {
             provider: "antigravity".into(),
             model: denied_model.into(),
-            latency_ms: 150,
+            latency_ms: Some(150),
             json_tool_score: 0.8,
             coding_score: 0.8,
             reasoning_score: 0.8,
@@ -644,7 +644,7 @@ fn denied_model_in_persisted_store_does_not_brick_load() {
         ProviderCapabilityProfile {
             provider: "antigravity".into(),
             model: "../escape".into(),
-            latency_ms: 10,
+            latency_ms: Some(10),
             json_tool_score: 0.5,
             coding_score: 0.5,
             reasoning_score: 0.5,
@@ -727,13 +727,116 @@ fn rejects_latency_ms_above_max_bound() {
             200,
         )
         .unwrap();
-    assert_eq!(ok.latency_ms, MAX_LATENCY_MS);
+    assert_eq!(ok.latency_ms, Some(MAX_LATENCY_MS));
 
     // ProviderCapabilityProfile::validate rejects latency_ms > MAX_LATENCY_MS.
     let mut bad_profile = ok;
-    bad_profile.latency_ms = MAX_LATENCY_MS + 1;
+    bad_profile.latency_ms = Some(MAX_LATENCY_MS + 1);
     assert_eq!(
         bad_profile.validate(),
         Err(ProviderEvalError::InvalidInput("invalid_latency_ms"))
+    );
+}
+
+#[test]
+fn measured_zero_latency_differs_from_a_missing_timing() {
+    let dir = temp_dir("zero_latency");
+    let store = ProviderEvalStore::with_runner(&dir, all_pass_runner());
+    let record = |model: &str, latency_ms: Option<u64>| {
+        store
+            .record_outcome(
+                &RecordOutcomeRequest {
+                    provider: "openai".into(),
+                    model: model.into(),
+                    category: None,
+                    outcome: TaskOutcome::Pass,
+                    latency_ms,
+                },
+                100,
+            )
+            .unwrap()
+            .latency_ms
+    };
+    assert_eq!(record("untimed", None), None);
+    assert_eq!(record("instant", Some(0)), Some(0));
+    // A missing timing keeps the last measurement; a measured zero is blended, not replaced.
+    assert_eq!(record("instant", None), Some(0));
+    let blended = record("instant", Some(1_000)).unwrap();
+    assert!((1..1_000).contains(&blended), "{blended}");
+    assert_eq!(record("untimed", Some(1_000)), Some(1_000));
+
+    let skipped = store
+        .run_smoke_eval(
+            &SmokeEvalRequest {
+                provider: "openai".into(),
+                model: "skipped".into(),
+                skip: true,
+            },
+            100,
+        )
+        .unwrap();
+    assert_eq!(skipped.latency_ms, None);
+    // Unknown is stored and served as an explicit null.
+    let raw: Value = serde_json::from_slice(&fs::read(store.capabilities_path()).unwrap()).unwrap();
+    assert!(raw["profiles"][profile_key("openai", "skipped")]["latency_ms"].is_null());
+    assert_eq!(store.load_profiles().unwrap().schema_version, 2);
+}
+
+#[test]
+fn smoke_eval_keeps_unknown_probe_timings_out_of_the_latency() {
+    let probe = |latency_ms, text: &str| ProbeOutcome {
+        reachable: true,
+        latency_ms,
+        response_text: Some(text.into()),
+        error: None,
+    };
+    let latency = |ping, json, coding| {
+        let runner = MockProbeRunner {
+            ping: probe(ping, "ok"),
+            json: probe(json, "{}"),
+            coding: probe(coding, "ok"),
+        };
+        evaluate_with_runner(&runner, "openai", "gpt-5", 1)
+            .unwrap()
+            .latency_ms
+    };
+    assert_eq!(latency(None, None, None), None);
+    assert_eq!(latency(Some(0), None, None), Some(0));
+    assert_eq!(latency(Some(0), Some(30), None), Some(30));
+}
+
+#[test]
+fn version_one_zero_latencies_load_as_unknown() {
+    let dir = temp_dir("latency_migration");
+    let store = ProviderEvalStore::with_runner(&dir, all_pass_runner());
+    let profile = |model: &str, latency_ms: u64| {
+        json!({
+            "provider": "openai", "model": model, "latency_ms": latency_ms,
+            "json_tool_score": 0.5, "coding_score": 0.5, "reasoning_score": 0.5,
+            "overall_score": 0.5, "benchmark_source": BenchmarkSource::Manual,
+            "evaluated_at_ms": 1, "pass_count": 3, "revise_count": 0, "fail_count": 0,
+        })
+    };
+    let write = |version: u8| {
+        let file = json!({
+            "schema_version": version,
+            "updated_at_ms": 1,
+            "profiles": {
+                profile_key("openai", "zero"): profile("zero", 0),
+                profile_key("openai", "timed"): profile("timed", 75),
+            },
+        });
+        fs::write(store.capabilities_path(), serde_json::to_vec(&file).unwrap()).unwrap();
+    };
+    let latency = |model: &str| store.list_profiles(None, Some(model)).unwrap()[0].latency_ms;
+    write(1);
+    assert_eq!(latency("zero"), None);
+    assert_eq!(latency("timed"), Some(75));
+    write(2);
+    assert_eq!(latency("zero"), Some(0));
+    write(3);
+    assert_eq!(
+        store.load_profiles().unwrap_err(),
+        ProviderEvalError::StoreUnavailable
     );
 }

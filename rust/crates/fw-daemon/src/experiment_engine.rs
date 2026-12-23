@@ -9,7 +9,8 @@
 #![forbid(unsafe_code)]
 
 use crate::experiment_eval::{
-    self, EvalError, MAX_CASES_PER_EPOCH, RatchetPolicy, ScoreSource, SplitScores, Verdict,
+    self, EvalError, FloorCheck, MAX_CASES_PER_EPOCH, RatchetPolicy, ScoreSource, SplitScores,
+    Verdict,
 };
 use crate::storage::{
     atomic, ensure_dir_no_reparse, read, regular_exists_no_follow, verify_dir_no_reparse,
@@ -288,6 +289,9 @@ impl ExperimentStore {
             }
             experiment_eval::validate_case_scores(&input.candidate_case_scores)?;
             validate_params(&input.candidate_params)?;
+            if let Some(digest) = &input.eval_inputs_sha256 {
+                validate_inputs_digest(digest)?;
+            }
             if let Some(first) = exp.history.first() {
                 if input.source != first.source {
                     return Err(ExperimentError::Conflict("source_mismatch"));
@@ -295,7 +299,11 @@ impl ExperimentStore {
                 if !exp.case_ids.iter().eq(input.candidate_case_scores.keys()) {
                     return Err(EvalError::CaseSetMismatch.into());
                 }
+                if input.eval_inputs_sha256 != exp.eval_inputs_sha256 {
+                    return Err(ExperimentError::Conflict("eval_inputs_mismatch"));
+                }
             } else {
+                exp.eval_inputs_sha256 = input.eval_inputs_sha256;
                 exp.case_ids = input.candidate_case_scores.keys().cloned().collect();
             }
             let mut heldout = exp.heldout_cases.clone();
@@ -321,7 +329,19 @@ impl ExperimentStore {
                     }
                 }
             };
+            let heldout_floor = match &exp.heldout_case_floor {
+                Some(floor) => {
+                    require_heldout_floor_case(floor, &heldout)?;
+                    let score = input.candidate_case_scores.get(&floor.case_id);
+                    Some(FloorCheck {
+                        score: *score.ok_or(EvalError::MissingHeldoutCase)?,
+                        min_score: floor.min_score,
+                    })
+                }
+                None => None,
+            };
             let policy = RatchetPolicy {
+                heldout_floor,
                 min_heldout_delta: exp.min_heldout_delta,
                 budget_cap_usd: exp.budget_cap_usd,
             };
@@ -350,6 +370,7 @@ impl ExperimentStore {
                 cumulative_cost_usd: outcome.cumulative_cost_usd,
                 budget_cap_usd: policy.budget_cap_usd,
                 min_heldout_delta: policy.min_heldout_delta,
+                heldout_floor_score: heldout_floor.map(|floor| floor.score),
                 verdict: outcome.verdict,
                 source: input.source,
                 candidate_params: input.candidate_params,
