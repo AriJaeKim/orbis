@@ -35,7 +35,7 @@ export interface ColabStatusSnapshot {
   cap_cu: number | null;
   daily_cu_cap: number | null;
   idle_timeout_s: number | null;
-  always_active: boolean;
+  always_active: boolean | null;
 }
 
 export const UNKNOWN_COLAB_STATUS: Readonly<ColabStatusSnapshot> = {
@@ -47,7 +47,7 @@ export const UNKNOWN_COLAB_STATUS: Readonly<ColabStatusSnapshot> = {
   cap_cu: null,
   daily_cu_cap: null,
   idle_timeout_s: null,
-  always_active: false,
+  always_active: null,
 };
 
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -162,7 +162,7 @@ export function normalizeColabStatus(raw: unknown): ColabStatusSnapshot {
       typeof raw.idle_timeout_s === "number" && Number.isInteger(raw.idle_timeout_s) && raw.idle_timeout_s >= 0
         ? raw.idle_timeout_s
         : null,
-    always_active: raw.always_active === true,
+    always_active: typeof raw.always_active === "boolean" ? raw.always_active : null,
   };
 }
 

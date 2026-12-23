@@ -6,6 +6,7 @@ import {
   COLAB_START_PATH,
   COLAB_STOP_PATH,
   ColabControlsCard,
+  normalizeColabStatus,
   startColabRuntime,
   stopColabRuntime,
   unwrapDaemonError,
@@ -149,5 +150,28 @@ describe("ColabControlsCard", () => {
     } finally {
       globalFetchSpy.mockRestore();
     }
+  });
+});
+
+describe("BL-0089: unknown Colab GPU tier and 24/7 state", () => {
+  it("stays Unknown when the daemon omits them", () => {
+    const status = normalizeColabStatus({ status: "running" });
+    expect(status.gpu_tier).toBeNull();
+    expect(status.always_active).toBeNull();
+
+    const { container } = render(<ColabControlsCard initialStatus={status} />);
+    expect(container.textContent).toContain("Active GPU tierUnknown");
+    const toggle = screen.getByRole("checkbox", { name: /24\/7 Always Active.*Unknown/ }) as HTMLInputElement;
+    expect(toggle.indeterminate).toBe(true);
+
+    cleanup();
+    const minimized = render(<ColabControlsCard initialStatus={status} minimized />);
+    expect(minimized.container.textContent).toContain("GPU Unknown · 24/7 Unknown");
+  });
+
+  it("keeps an explicit false as Off", () => {
+    const status = normalizeColabStatus({ status: "stopped", gpu_tier: "l4", always_active: false });
+    const { container } = render(<ColabControlsCard initialStatus={status} minimized />);
+    expect(container.textContent).toContain("24/7 Off");
   });
 });
