@@ -160,11 +160,13 @@ where
         Arc::new(StdColabProcessRunner),
     ));
     let shared_local_concurrency = Arc::new(crate::auto_router::LocalConcurrencyTracker::default());
+    let agy_sessions = crate::web_host_routes::AgySessions::default();
     let shared_harness = harness_service.as_ref().map(|service| {
         let mut executor = HarnessPromptExecutor::from_service(Arc::clone(service))
             .with_cli_runner(Arc::new(
                 crate::web_host_routes::StdCliPromptRunner::new()
                     .with_media_state(dir.to_path_buf())
+                    .with_agy_sessions(agy_sessions.clone())
                     .with_codex_api_dir(skill_dir.clone()),
             ))
             .with_fw_dir(&fw_dir)
@@ -634,6 +636,7 @@ where
         hook_timers: hook_timer_worker,
         scheduler,
         phone_pwa: phone_pwa_worker,
+        agy_sessions,
     };
     let mut poll = start_poll();
     let mut telemetry = crate::telemetry_sqlite::Store::from_env(dir);

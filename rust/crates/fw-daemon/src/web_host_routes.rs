@@ -378,6 +378,7 @@ mod cli_runner_io;
 pub use cli_runner_io::*;
 
 mod cli_prompt_runner;
+pub(crate) use cli_prompt_runner::warm::AgySessions;
 
 mod harness_executor;
 pub use harness_executor::*;
@@ -560,6 +561,7 @@ mod prompt_dispatch;
 mod prompt_request_validation;
 mod prompt_provider_selection;
 mod prompt_preparation;
+mod prompt_fast_path;
 mod prompt_execution_response;
 
 use prompt_request_validation::{PromptOptions, ValidatedPrompt, validate_prompt};

@@ -57,6 +57,13 @@ pub(super) fn current(
     })
 }
 
+/// The interactive thread that owns `request`, or `None` for a scheduled or detached prompt.
+pub(super) fn thread_of(request: &ResolvedPromptRequest) -> Option<String> {
+    ACTIVE.with_borrow(|scope| {
+        scope.as_ref().filter(|s| request.prompt_id.as_ref() == Some(&s.prompt))?.thread.clone()
+    })
+}
+
 // A correction can change scope, routing eligibility or ask the provider to stop.
 // Replaying the original request on a new provider would ignore that correction.
 pub(in crate::web_host_routes) fn was_steered(prompt: Option<&str>) -> bool {

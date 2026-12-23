@@ -64,6 +64,12 @@ pub(crate) fn ml_isolation_enabled(state_dir: &Path) -> bool {
         .is_none_or(|state| state.safety_guardrails.claude_ml_context_isolation)
 }
 
+/// Off unless `toggles.json` loads cleanly and turns warm `agy` sessions on.
+#[must_use]
+pub(crate) fn agy_warm_sessions_enabled(state_dir: &Path) -> bool {
+    ToggleStore::new(state_dir).load().is_ok_and(|state| state.agy_warm_sessions_enabled)
+}
+
 /// Route path for reading and updating live daemon/provider toggles.
 pub const TOGGLES_PATH: &str = "/v1/toggles";
 /// Current persisted and response schema version for `/v1/toggles`.

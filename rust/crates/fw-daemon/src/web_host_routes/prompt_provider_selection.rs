@@ -450,6 +450,10 @@ pub(super) fn select_provider(
     {
         return Err(error(400, "invalid_effort"));
     }
+    let effort = effort.or_else(|| {
+        prompt_fast_path::default_effort(req.thread_id.as_deref(), &provider, resolved_model.as_deref())
+            .map(str::to_owned)
+    });
     let effort = match resolved_model.as_deref() {
         Some(model) if fw_core::direct_cli_runner::is_carbon(model) =>
             fw_core::direct_cli_runner::agy_effort(model, effort.as_deref()).map(str::to_owned),

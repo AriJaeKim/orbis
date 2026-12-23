@@ -1,6 +1,7 @@
 //! Provider CLI runner I/O, timeouts and output collection.
 
 use super::*;
+use super::cli_prompt_runner::warm::AgySessions;
 use fw_core::repetition_guard::RepetitionGuard;
 
 mod exit;
@@ -65,6 +66,8 @@ pub struct StdCliPromptRunner {
     pub(super) media_state: Option<PathBuf>,
     pub(super) codex_api_dir: Option<PathBuf>,
     pub(super) trace_store: Option<Arc<PromptTraceStore>>,
+    /// Set only on the daemon's interactive runner.
+    pub(super) agy_sessions: Option<AgySessions>,
 }
 
 impl Default for StdCliPromptRunner {
@@ -97,11 +100,17 @@ impl StdCliPromptRunner {
             media_state: None,
             codex_api_dir: None,
             trace_store: None,
+            agy_sessions: None,
         }
     }
 
     pub(crate) fn with_media_state(mut self, dir: PathBuf) -> Self {
         self.media_state = Some(dir);
+        self
+    }
+
+    pub(crate) fn with_agy_sessions(mut self, sessions: AgySessions) -> Self {
+        self.agy_sessions = Some(sessions);
         self
     }
 

@@ -240,6 +240,9 @@ pub struct ToggleState {
     pub gate_queue_enabled: bool,
     #[serde(default)]
     pub token_cache_economics_enabled: bool,
+    /// Keep an `agy` process and resume its conversation between turns of a thread.
+    #[serde(default)]
+    pub agy_warm_sessions_enabled: bool,
     #[serde(default = "default_true")]
     pub auto_dispatch_feature_requests: bool,
     #[serde(default = "default_true")]
@@ -305,6 +308,7 @@ impl Default for ToggleState {
             air_gap_mode: false,
             gate_queue_enabled: false,
             token_cache_economics_enabled: false,
+            agy_warm_sessions_enabled: false,
             auto_dispatch_feature_requests: true,
             oss_reuse_check: true,
             oss_reuse_licenses: crate::oss_reuse::defaults(),
@@ -480,6 +484,8 @@ pub struct TogglePatch {
     pub gate_queue_enabled: Option<bool>,
     #[serde(default)]
     pub token_cache_economics_enabled: Option<bool>,
+    #[serde(default)]
+    pub agy_warm_sessions_enabled: Option<bool>,
     #[serde(default)]
     pub auto_dispatch_feature_requests: Option<bool>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]

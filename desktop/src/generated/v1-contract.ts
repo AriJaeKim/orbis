@@ -303,6 +303,7 @@ export type StatusSnapshot = {
 export type TlsMode = "hybrid_preferred" | "hybrid_required" | "standard";
 export type TogglePatch = {
   ad_hoc_mode?: boolean | null;
+  agy_warm_sessions_enabled?: boolean | null;
   air_gap_mode?: boolean;
   auto_clear?: boolean | null;
   auto_delegation?: unknown;
@@ -336,6 +337,7 @@ export type TogglePatch = {
 };
 export type ToggleSettings = {
   ad_hoc_mode: boolean;
+  agy_warm_sessions_enabled: boolean;
   air_gap_mode: boolean;
   auto_clear: boolean;
   auto_restore: boolean;

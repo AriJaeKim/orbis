@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) mod live;
 mod pipes;
+pub(crate) mod warm;
 use pipes::{NonWsTracker, confirm_input, pump_stdout_pipe, record_cli_stream_outcome, write_input};
 
 impl StdCliPromptRunner {
@@ -330,6 +331,17 @@ impl CliPromptRunner for StdCliPromptRunner {
 
         if thread_prompt_interrupted() {
             return Err(PromptError::InvalidInput("prompt_interrupted".into()));
+        }
+        let warm_turn = trace_prompt_id.as_deref().zip(effective_trace).filter(|_| is_agy_json)
+            .map(|(prompt_id, store)| warm::Turn {
+                runner: self, request, cmd: &cmd, auth: auth.as_ref(), store, prompt_id, started,
+                model: resolved_model_override.as_deref().unwrap_or_default(),
+            });
+        let warm = warm_turn.as_ref().and_then(warm::Plan::new);
+        if let Some((plan, turn)) = warm.as_ref().zip(warm_turn.as_ref())
+            && let Some(result) = plan.run(turn, handoff)
+        {
+            return result;
         }
         let private_home = auth.as_ref().map(|a| a.configure(&mut cmd)).transpose().map(Option::flatten)
             .map_err(|_| PromptError::Unavailable("provider_home_unavailable".into()))?;
@@ -728,6 +740,9 @@ impl CliPromptRunner for StdCliPromptRunner {
         }
 
         cli_runner_io::report_account(self.media_state.as_deref(), program, api_key.is_some(), (&[], &[]), None);
+        if let Some(plan) = &warm {
+            plan.remember_cold(request, &raw_out, &reply);
+        }
         Ok(PromptExecutionOutput {
             reply,
             provider: request.provider.clone(),
