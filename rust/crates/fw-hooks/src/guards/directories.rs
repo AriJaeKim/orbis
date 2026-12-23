@@ -7,7 +7,7 @@ use super::{
     windows_hardline::{
         is_ps_non_path_value_flag, is_ps_path_param, protected_root, ps_param_value, PS_DASH_PREFIX,
     },
-    wrappers::is_shell_keyword,
+    wrappers::after_keywords,
 };
 use std::rc::Rc;
 
@@ -222,11 +222,7 @@ impl Tracker {
         }
         self.before = self.state.clone();
         self.open &= words.is_empty();
-        match words
-            .iter()
-            .find(|w| !is_shell_keyword(w))
-            .map(|w| w.as_str())
-        {
+        match after_keywords(words).first().map(String::as_str) {
             Some("case") => self.cases += 1,
             Some("esac") => self.cases = self.cases.saturating_sub(1),
             _ => {}

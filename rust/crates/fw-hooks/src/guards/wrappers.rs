@@ -21,13 +21,25 @@ pub(super) fn is_shell_keyword(word: &str) -> bool {
 
 /// The number of words of a command before the program that it runs: a keyword, or `for name do`,
 /// which loops over the arguments of the script.
-pub(super) fn keywords(words: &[String]) -> usize {
-    let is = |at: usize, names: &[&str]| words.get(at).is_some_and(|w| names.contains(&w.as_str()));
+pub(super) fn keywords<S: AsRef<str>>(words: &[S]) -> usize {
+    let is = |at: usize, names: &[&str]| words.get(at).is_some_and(|w| names.contains(&w.as_ref()));
     if is(0, &["for", "select"]) && is(2, &["do"]) {
         3
     } else {
-        usize::from(words.first().is_some_and(|word| is_shell_keyword(word)))
+        usize::from(
+            words
+                .first()
+                .is_some_and(|word| is_shell_keyword(word.as_ref())),
+        )
     }
+}
+
+/// The words of a command after its leading keywords.
+pub(super) fn after_keywords(mut words: &[String]) -> &[String] {
+    while let count @ 1.. = keywords(words) {
+        words = &words[count..];
+    }
+    words
 }
 
 pub(super) fn is_env_assignment(word: &str) -> bool {

@@ -149,7 +149,7 @@ impl Given {
         let here = ["./", "$PWD/", "${PWD}/", "$(pwd)/", "`pwd`/"];
         let mut word = word;
         while let Some(rest) = here.iter().find_map(|here| word.strip_prefix(here)) {
-            word = rest;
+            word = rest.trim_start_matches('/');
         }
         if matches!(word, "{}" | "%1") {
             return true;
@@ -206,16 +206,17 @@ impl Given {
     /// Record the variables that a command of a script fills with the files.
     fn learn(&mut self, command: &[String]) {
         let words = redirects::plain(command);
+        // `for f do g=$f` fills the variable before the assignment.
+        if let Some((name, values)) = listings::loop_values(words) {
+            if values.is_none_or(|values| values.iter().any(|value| self.stands(value))) {
+                self.names.insert(name.to_owned());
+            }
+        }
         for word in words {
             let Some((name, value)) = word.split_once('=') else {
                 continue;
             };
             if wrappers::is_env_assignment(word) && self.stands(value) {
-                self.names.insert(name.to_owned());
-            }
-        }
-        if let Some((name, values)) = listings::loop_values(words) {
-            if values.is_none_or(|values| values.iter().any(|value| self.stands(value))) {
                 self.names.insert(name.to_owned());
             }
         }
@@ -250,6 +251,15 @@ fn overwrites(exe: &str, args: &[String], given: &Given) -> bool {
             // The names that `xargs` adds come last, where the target is.
             !args.iter().any(into) && copies_over && last.is_none_or(|word| given.stands(word))
         }
+        "uniq" => {
+            let operands = uniq_operands(args);
+            // The names that `xargs` adds come last, where the output is.
+            match operands[..] {
+                [input] => !given.stands(input),
+                [_, output, ..] => given.stands(output),
+                [] => false,
+            }
+        }
         _ => {
             output_file(exe, args).is_some_and(|path| path.is_empty() || given.stands(path))
                 || edits_in_place(exe, args)
@@ -257,14 +267,19 @@ fn overwrites(exe: &str, args: &[String], given: &Given) -> bool {
     }
 }
 
+/// The input and the output of `uniq`.
+fn uniq_operands(args: &[String]) -> Vec<&str> {
+    listings::parse(args, "fsw", &["skip-fields", "skip-chars", "check-chars"]).1
+}
+
 /// The file that `sort` or `uniq` writes to. It is empty when the option of `sort` has no value yet.
 pub(super) fn output_file<'a>(exe: &str, args: &'a [String]) -> Option<&'a str> {
     if exe == "uniq" {
-        let long = ["skip-fields", "skip-chars", "check-chars"];
-        return listings::parse(args, "fsw", &long).1.get(1).copied();
+        return uniq_operands(args).get(1).copied();
     }
-    let mut it = args.iter().take_while(|arg| *arg != "--");
-    while let Some(arg) = it.next().filter(|_| exe == "sort") {
+    let mut output = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next().filter(|arg| exe == "sort" && *arg != "--") {
         let attached = match command_context::short_value(arg, "ktSTo") {
             Some(('o', attached)) => attached,
             Some((_, "")) => {
@@ -276,14 +291,13 @@ pub(super) fn output_file<'a>(exe: &str, args: &'a [String]) -> Option<&'a str> 
             }
             _ => continue,
         };
-        let next = || it.next().map_or("", String::as_str);
-        return Some(
-            Some(attached)
-                .filter(|a| !a.is_empty())
-                .unwrap_or_else(next),
-        );
+        let mut next = || it.next().map_or("", String::as_str);
+        // The last one counts for the `sort` of BSD.
+        output = Some(attached)
+            .filter(|a| !a.is_empty())
+            .or_else(|| Some(next()));
     }
-    None
+    output
 }
 
 /// Whether options make `awk` load its extension that writes to the files that it reads.
@@ -291,12 +305,14 @@ fn loads_inplace(args: &[String]) -> bool {
     let loads = |arg: &str| {
         let long = arg.split('=').next().unwrap_or("");
         let named = |name: &str| long.len() > 3 && name.starts_with(long);
-        // The options before `i`, `f`, and `W` in a cluster take no value.
+        // The options before these in a cluster take no value.
         let short = command_context::short_value(arg, "ifWFveEdDLlop");
         arg.contains("@include")
-            || (long.len() > 2 && "--include".starts_with(long))
+            || arg.contains("@load")
+            || (long.len() > 2 && ["--include", "--exec"].iter().any(|o| o.starts_with(long)))
             || named("--file")
-            || short.is_some_and(|(option, _)| "ifW".contains(option))
+            || named("--load")
+            || short.is_some_and(|(option, _)| "ifWEl".contains(option))
     };
     args.iter().enumerate().any(|(at, arg)| {
         let before = at.checked_sub(1).map(|at| args[at].as_str());
@@ -315,8 +331,8 @@ pub(super) fn edits_in_place(exe: &str, args: &[String]) -> bool {
         "awk" | "gawk" => return loads_inplace(args),
         _ => return false,
     };
-    let mut it = args.iter().take_while(|arg| *arg != "--");
-    while let Some(arg) = it.next() {
+    let mut it = args.iter();
+    while let Some(arg) = it.next().filter(|arg| *arg != "--") {
         if exe == "sed"
             && arg.len() > 2
             && "--in-place".starts_with(arg.split('=').next().unwrap_or(""))
@@ -337,7 +353,7 @@ pub(super) fn edits_in_place(exe: &str, args: &[String]) -> bool {
                 '0' if exe == "perl" && rest.starts_with(['x', 'X']) => {
                     rest[1..].trim_start_matches(|c: char| c.is_ascii_hexdigit())
                 }
-                'C' => rest.trim_start_matches(|c: char| "0123456789IOESDALoa".contains(c)),
+                'C' => rest.trim_start_matches(|c: char| "0123456789IOEioSDAaL".contains(c)),
                 _ => rest,
             };
         }
