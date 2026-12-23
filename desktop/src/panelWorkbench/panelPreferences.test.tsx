@@ -25,7 +25,7 @@ afterEach(() => {
   writeView(loadGuardrails, null);
 });
 
-const skill = { id: "skill-a", name: "a", path: ".agents/skills/a/SKILL.md", triggerDescription: "Analyze", enabled: false };
+const skill = { id: "skill-a", trustTier: "untrusted_external", name: "a", path: ".agents/skills/a/SKILL.md", triggerDescription: "Analyze", enabled: false };
 const skillsReply = { schema_version: 1, ok: true, configured: true, skills: [skill] };
 const airGap = { name: "Offline Air-Gap Mode" };
 
@@ -75,7 +75,11 @@ describe("Agent brain skill settings", () => {
     expect(apply.disabled).toBe(true);
   });
 
-  it.each([null, { ...skillsReply, skills: [{ ...skill, path: "../SKILL.md" }] }])("blocks apply after an unavailable or unsafe read", async (reply) => {
+  it.each([
+    null,
+    { ...skillsReply, skills: [{ ...skill, trustTier: "other" }] },
+    { ...skillsReply, skills: [{ ...skill, path: "../SKILL.md" }] },
+  ])("blocks apply after an unavailable or unsafe read", async (reply) => {
     const fetch = vi.spyOn(globalThis, "fetch");
     if (reply) fetch.mockResolvedValueOnce(Response.json(reply));
     else fetch.mockRejectedValueOnce(new Error("offline"));

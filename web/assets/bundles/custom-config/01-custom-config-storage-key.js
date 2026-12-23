@@ -380,6 +380,7 @@
       const id = previous?.id || entry.id || "installed-" + Date.now().toString(36);
       const next = { id, name, enabled: entry.enabled, path: ".agents/skills/" + name + "/SKILL.md",
         triggerDescription: installed ? (previous?.triggerDescription ?? entry.description.replace(/\s+/g, " ")) : entry.description };
+      if (previous?.trustTier !== undefined) next.trustTier = previous.trustTier;
       if (previous) skills[index] = next;
       else skills.push(next);
       if (!installed) instructions[id] = entry.instructions;

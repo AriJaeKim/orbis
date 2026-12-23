@@ -8,7 +8,7 @@ const script = html.match(/<script id="fwCustomConfigScript">([\s\S]*?)<\/script
 const entry = { id:"custom-1", name:"notes", description:"Write notes", instructions:"Review notes", enabled:true };
 const data = {
   skills: [{ id:"custom-1", name:"notes", path:".agents/skills/notes/SKILL.md",
-    enabled:true, triggerDescription:"Write notes" }],
+    enabled:true, trustTier:"untrusted_external", triggerDescription:"Write notes" }],
   instructions: { "custom-1":"Review notes" },
   catalog: [
     { name:"release", desc:"<b>Review</b>", source:"Claude", root:".claude/skills", enabled:false, providers:[] },
@@ -71,6 +71,7 @@ test("create, edit, toggle and delete use daemon bodies keyed by stable ID", asy
   await sync({ ...entry, instructions:"Changed", enabled:false }, "custom");
   const edited = JSON.parse(requests.at(-1).body);
   assert.equal(edited.skills.length, 1);
+  assert.equal(edited.skills[0].trustTier, "untrusted_external");
   assert.equal(edited.skills[0].enabled, false);
   assert.equal(edited.instructions[entry.id], "Changed");
   await sync(entry, "delete");

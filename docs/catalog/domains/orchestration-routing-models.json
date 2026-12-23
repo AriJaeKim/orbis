@@ -100,6 +100,59 @@
       "title": "Never hold pacing"
     },
     {
+      "id": "shared-skills-threat-patterns",
+      "status": "Live & Wired",
+      "summary": "**Shared skills & threat patterns ({status}).** Fleet > Skills manages sharing via /v1/skills. `fw-core::threat_patterns` is the single canonical threat-pattern registry shared across [skills_guard](../rust/crates/fw-core/src/skills_guard.rs) and [fw-hooks](../rust/crates/fw-hooks/src/guards/threats.rs). `PUT /v1/skills` screens custom and enabled installed skills fail-closed before activation, records SHA-256 provenance digests and external trust tiers in the sibling `skills_provenance.json`, and returns redacted findings and verdicts. The desktop and web editors preserve trust tiers. A blocked saved skill is excluded from staging individually. The manifest covers only stageable files. Shell hooks request approval for standalone authentication headers sent outside loopback and block persistence writes to agent instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `SKILL.md`) and credential-store exfiltration. When `claude_ml_context_isolation` is enabled, Claude skips skills with ML markers in any staged file.",
+      "title": "Shared skills & threat patterns",
+      "wiring_checks": [
+        [
+          "rust/crates/fw-core/src/skills_guard.rs",
+          "threat_patterns::scan_text_bytes("
+        ],
+        [
+          "rust/crates/fw-core/src/skills_guard.rs",
+          "sha256_manifest("
+        ],
+        [
+          "rust/crates/fw-hooks/src/guards/threats.rs",
+          "threat_patterns::scan_shell_command_after("
+        ],
+        [
+          "rust/crates/fw-hooks/src/guards/shell.rs",
+          "threat_patterns::is_agent_persistence_target("
+        ],
+        [
+          "rust/crates/fw-hooks/src/guards/shell.rs",
+          "threats::inspect_executable_commands("
+        ],
+        [
+          "rust/crates/fw-daemon/src/live_routes/workspace.rs",
+          "scan_skill("
+        ],
+        [
+          "rust/crates/fw-daemon/src/shared_skills.rs",
+          "scan_skill_directory_with_files("
+        ],
+        [
+          "rust/crates/fw-daemon/src/shared_skills.rs",
+          "SkillProvenanceLedger"
+        ],
+        [
+          "rust/crates/fw-daemon/src/shared_skills/bundle.rs",
+          "scan_skill_bundle("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/panels/skills.rs",
+          "verify_before_save("
+        ],
+        [
+          "rust/crates/fw-daemon/src/http/panels.rs",
+          "skills::respond("
+        ]
+      ],
+      "wiring_mode": "production_compact"
+    },
+    {
       "id": "model-discovery",
       "status": "Live & Wired",
       "summary": "**Model discovery (Live & Wired).** Web and Desktop use the provider catalog. Reported capabilities and successful prompt or delegate completions confirm provider-specific models. Only measured samples contribute to performance profiles. A name alone stays pending. Lightweight Antigravity tasks use Helium. Explicit Hydrogen and Fable pins remain available.",

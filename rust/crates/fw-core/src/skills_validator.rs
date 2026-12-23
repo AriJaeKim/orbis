@@ -189,6 +189,36 @@ pub fn validate_skill(bytes: &[u8], parent_directory_name: Option<&str>) -> Skil
     result
 }
 
+/// Extract decoded frontmatter `name` and `description` scalars for threat scanning,
+/// even if the Markdown body has structural issues.
+pub fn extract_frontmatter_metadata(bytes: &[u8]) -> Option<SkillMetadata> {
+    if bytes.len() > MAX_SKILL_FILE_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text.lines();
+    if lines.next().map(str::trim_end) != Some(FRONTMATTER_DELIMITER) {
+        return None;
+    }
+    let mut frontmatter = Vec::new();
+    loop {
+        match lines.next() {
+            Some(line) if line.trim_end() == FRONTMATTER_DELIMITER => break,
+            Some(line) => frontmatter.push(line),
+            None => return None,
+        }
+    }
+    let [name, description] = fields(&frontmatter)?;
+    if name.is_none() && description.is_none() {
+        return None;
+    }
+    Some(SkillMetadata {
+        name: name.unwrap_or_default(),
+        description: description.unwrap_or_default(),
+    })
+}
+
 fn missing_frontmatter(text: &str) -> SkillValidationResult {
     let mut issues = vec![SkillValidationIssue::MissingFrontmatter];
     push_unsafe_references(text, &mut issues);

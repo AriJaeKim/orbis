@@ -1,7 +1,7 @@
 import { useEffect, useState, type Dispatch } from "react";
 import { V1_ROUTES } from "../../generated/v1-client";
 import { asObject, s4Json, type Json } from "../../panelS4Feeds";
-import type { AgentBrainAction, SkillEntry } from "./agentBrainState";
+import { isSkillTrustTier, type AgentBrainAction, type SkillEntry } from "./agentBrainState";
 
 const identifier = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 
@@ -11,8 +11,10 @@ function parseSkills(items: unknown): SkillEntry[] {
   const names = new Set<string>();
   return items.map((value) => {
     const item = asObject(value, "skill");
-    const { id, name, path, triggerDescription, enabled } = item;
-    if (Object.keys(item).length !== 5 || typeof id !== "string" || !identifier.test(id) || ids.has(id) ||
+    const { id, name, path, triggerDescription, enabled, trustTier } = item;
+    if (Object.keys(item).length !== (trustTier === undefined ? 5 : 6) ||
+        !isSkillTrustTier(trustTier) ||
+        typeof id !== "string" || !identifier.test(id) || ids.has(id) ||
         typeof name !== "string" || !identifier.test(name) || names.has(name.toLowerCase()) ||
         typeof path !== "string" || path !== `.agents/skills/${name}/SKILL.md` || typeof enabled !== "boolean" ||
         typeof triggerDescription !== "string" || [...triggerDescription].length > 1024 || /[\x00-\x1f\x7f-\x9f]/.test(triggerDescription)) {
@@ -20,7 +22,7 @@ function parseSkills(items: unknown): SkillEntry[] {
     }
     ids.add(id);
     names.add(name.toLowerCase());
-    return { id, name, path, triggerDescription, enabled };
+    return { id, name, path, triggerDescription, enabled, ...(trustTier === undefined ? {} : { trustTier }) };
   });
 }
 
