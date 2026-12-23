@@ -45808,7 +45808,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     fetchLive(false).finally(() => scheduleNextLivePoll());
     fetchLiveTailscaleStatus();
     fetchLiveRegressionSummary();
-    refreshOrchLiveStatus?.();
+    if (!document.hidden) refreshOrchLiveStatus?.("boot");
 
     if (liveTailscaleTimerId) fwStopInterval(liveTailscaleTimerId);
     liveTailscaleTimerId = fwVisibleInterval(() => {
