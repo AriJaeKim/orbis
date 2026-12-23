@@ -51,6 +51,7 @@ mod gemini;
 pub mod glasses_hud;
 pub mod harness_api;
 pub mod handoff_budget;
+pub mod headless_doctor;
 mod portable_handoff;
 mod t3_chat;
 mod t3_handoff;

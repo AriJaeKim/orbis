@@ -290,19 +290,67 @@ fn auto_classify_loads_configured_model_and_recovers_after_shape_mismatch() {
     });
 }
 
+// The real tokenizer with the GRAPH fixture's arithmetic: the IDs of the tokens after
+// each of the first two label markers.
+fn fixture_model() -> OnnxGliClassClassifier {
+    OnnxGliClassClassifier(Ok(Model {
+        tokenizer: Tokenizer::from_bytes(JSON).unwrap(),
+        scorer: Scorer::Fixture(|ids| vec![ids[1] as f32, ids[3] as f32]),
+    }))
+}
+
 #[test]
 fn auto_classify_dispatches_to_gliclass_and_abstains_on_low_confidence() {
-    use crate::auto_policy::{
-        AutoPolicy, AutoPolicyStore, CATEGORY_HIGH_RISK_SENSITIVE, tests::post_classify,
-    };
     let f = RedirectFixture::new("gli-http");
     fs::write(f.target.join("tokenizer.json"), JSON).unwrap();
     fs::write(f.target.join("model.onnx"), hex::decode(GRAPH).unwrap()).unwrap();
+    assert_auto_classify_route(
+        &f,
+        OnnxGliClassClassifier::load(&f.target, None, None),
+        std::env::var_os("ORT_DYLIB_PATH").is_some(),
+    );
+}
+
+#[test]
+fn auto_classify_route_uses_the_enabled_model_without_onnx_runtime() {
+    let f = RedirectFixture::new("gli-http-fixture");
+    assert_auto_classify_route(&f, fixture_model(), true);
+}
+
+#[test]
+fn auto_classify_route_falls_back_when_model_output_does_not_match_the_policy() {
+    use crate::auto_policy::{AutoPolicyStore, CATEGORY_GENERAL_CHAT, tests::post_classify};
+
+    let f = RedirectFixture::new("gli-http-shape");
     let store = AutoPolicyStore::new(&f.target);
-    store
-        .model
-        .set(OnnxGliClassClassifier::load(&f.target, None, None))
-        .unwrap();
+    store.model.set(fixture_model()).unwrap();
+    let classify = || {
+        let response = post_classify(&store, br#"{"prompt":"notes"}"#);
+        assert_eq!(response.status, 200);
+        serde_json::from_slice::<serde_json::Value>(&response.body).unwrap()
+    };
+    // Two logits cannot be matched to the default policy's categories.
+    let fallback = classify();
+    assert_eq!(fallback["backend"], "deterministic_heuristic");
+    assert_eq!(fallback["fallback_reason"], "prediction_unavailable");
+    assert_eq!(fallback["suggested_category"], CATEGORY_GENERAL_CHAT);
+    assert_eq!(fallback.get("confidence"), Some(&serde_json::Value::Null));
+    write_two_label_policy(&store);
+    let recovered = classify();
+    assert_eq!(recovered["backend"], "local_onnx");
+    assert_eq!(recovered["suggested_category"], "high");
+}
+
+fn assert_auto_classify_route(
+    f: &RedirectFixture,
+    model: OnnxGliClassClassifier,
+    model_available: bool,
+) {
+    use crate::auto_policy::{
+        AutoPolicy, AutoPolicyStore, CATEGORY_HIGH_RISK_SENSITIVE, tests::post_classify,
+    };
+    let store = AutoPolicyStore::new(&f.target);
+    store.model.set(model).unwrap();
     let classify = |first: &str, label: &str| {
         let mut policy = AutoPolicy::default();
         const FIXTURE_LABELS: usize = 2;
@@ -329,7 +377,7 @@ fn auto_classify_dispatches_to_gliclass_and_abstains_on_low_confidence() {
         result
     };
     let result = classify("low", "high");
-    if std::env::var_os("ORT_DYLIB_PATH").is_some() {
+    if model_available {
         assert_eq!(result["backend"], "local_onnx");
         assert_eq!(result["suggested_category"], "high");
         assert_eq!(
@@ -349,7 +397,7 @@ fn auto_classify_dispatches_to_gliclass_and_abstains_on_low_confidence() {
     assert_eq!(abstained["backend"], "deterministic_heuristic");
     assert_eq!(abstained["suggested_category"], "low");
     assert_eq!(abstained.get("confidence"), Some(&serde_json::Value::Null));
-    if std::env::var_os("ORT_DYLIB_PATH").is_some() {
+    if model_available {
         assert_eq!(abstained["fallback_reason"], "low_confidence");
         let rejected = post_classify(&store, br#"{"prompt":"notes <<SEP>>"}"#);
         assert_eq!(rejected.status, 200);
