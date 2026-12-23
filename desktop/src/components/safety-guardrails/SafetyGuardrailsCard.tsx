@@ -43,7 +43,7 @@ function GuardrailSwitches({ initial }: { initial: Guardrails }) {
   );
 }
 
-/** Anti-sabotage guardrail switches, read from and saved to `/v1/toggles`. */
+/** Anti-sabotage guardrail switches, read from and saved to the daemon toggles. */
 export function SafetyGuardrailsCard() {
   return (
     <section data-testid="safety-guardrails-card" aria-label="Safety guardrails">

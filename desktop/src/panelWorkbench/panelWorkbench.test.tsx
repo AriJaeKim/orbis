@@ -335,7 +335,7 @@ describe("live workbench writes", () => {
     }
   });
 
-  it("sets and clears the burn-mode minimum through /v1/toggles", async () => {
+  it("sets and clears the burn-mode minimum through the daemon toggles", async () => {
     const patches = daemon({ engine_settings: engine });
     const refill = await loadRefill();
     const set = await refill.save({ ...refill.value, burnMinStreams: 5 });

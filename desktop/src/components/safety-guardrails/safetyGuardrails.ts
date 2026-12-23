@@ -1,6 +1,6 @@
 import { toggles } from "../../panelWorkbench/panelFeeds";
 
-/** The `safety_guardrails` switches of `GET`/`PATCH /v1/toggles`, labelled as in the web panel. */
+/** The `safety_guardrails` switches of the daemon toggle state, labelled as in the web panel. */
 export const GUARDRAILS = [
   { key: "protected_path_overlay_and_diff_gate", label: "Protected-path overlay & AST diff gate" },
   { key: "signed_junit_merge_receipts", label: "Runner-signed JUnit merge receipts" },
