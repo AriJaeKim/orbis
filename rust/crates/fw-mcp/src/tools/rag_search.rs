@@ -1107,7 +1107,7 @@ pub(super) fn exchange_json(
     read_http_response(&mut stream, deadline, max_bytes)
 }
 
-fn validated_run_id(value: Option<&std::ffi::OsStr>) -> Result<Option<&str>, DaemonError> {
+pub(super) fn validated_run_id(value: Option<&std::ffi::OsStr>) -> Result<Option<&str>, DaemonError> {
     let Some(value) = value.filter(|v| !v.is_empty()) else {
         return Ok(None);
     };

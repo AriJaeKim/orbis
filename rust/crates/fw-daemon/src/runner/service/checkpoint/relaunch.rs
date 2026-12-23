@@ -223,6 +223,13 @@ impl SessionService {
         _handover_lock: &crate::storage::FileLock,
     ) -> Result<(), Stop> {
         let deadline = Instant::now() + RELAUNCH_CAPACITY_WAIT;
+        let inherited = service
+            .upgrade()
+            .map_or(Ok(None), |service| {
+                service.read_store().and_then(|store| Ok(store.structured_schema(&run.id)?))
+            })
+            .map_err(|err| Stop::blocked(RELAUNCH_FAILED, err.to_string()))?
+            .map(|schema| schema.source().clone());
         loop {
             if crate::runtime::shutdown_requested() {
                 return Err(Stop::blocked(
@@ -320,6 +327,7 @@ impl SessionService {
                     worktree: run.worktree.clone(),
                     permission_mode: Some(launch.permission_mode),
                     parent_permission_ceiling: None,
+                    output_schema: inherited.clone(),
                 },
                 Some(next_lineage(run)),
                 None,

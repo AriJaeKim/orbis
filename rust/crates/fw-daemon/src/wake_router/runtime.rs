@@ -321,10 +321,10 @@ fn read_channel(path: &Path) -> io::Result<String> {
 pub(crate) struct WakeRouter {
     config: WakeConfig,
     dir: VerifiedDir,
+    /// Also holds the delivery ledger, which keeps authentication and billing holds.
     state_dir: PathBuf,
     state: Mutex<State>,
     issues: Mutex<Vec<String>>,
-    delivery_holds: Mutex<BTreeMap<String, DeliveryHold>>,
     running: AtomicBool,
 }
 
@@ -365,7 +365,6 @@ impl WakeRouter {
             state_dir,
             state: Mutex::new(state),
             issues: Mutex::new(Vec::new()),
-            delivery_holds: Mutex::new(BTreeMap::new()),
             running: AtomicBool::new(false),
         })))
     }
@@ -446,7 +445,7 @@ impl WakeRouter {
     pub(crate) fn delivery_feedback(
         &self,
         feedback: WakeDeliveryFeedback,
-        now: Instant,
+        now_ms: i64,
     ) -> Result<(), &'static str> {
         let (target, provider, reason, clear) = match feedback {
             WakeDeliveryFeedback::Failed {
@@ -471,29 +470,18 @@ impl WakeRouter {
         {
             return Err("unknown_wake_delivery_scope");
         }
-        let mut holds = self
-            .delivery_holds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        holds.retain(|_, hold| hold.until > now);
-        if clear {
-            holds.remove(&target);
-        } else if let Some(reason) = reason {
-            // Duplicate reports from deliveries already in flight do not
-            // extend an active cooldown.
-            holds.entry(target).or_insert(DeliveryHold {
-                reason,
-                until: now + Duration::from_secs(AUTH_BILLING_HOLD_COOLDOWN_SECS),
-            });
+        if !clear && reason.is_none() {
+            return Ok(());
         }
-        Ok(())
+        delivery_ledger::report(&self.state_dir, &target, &provider, reason, now_ms)
+            .map_err(|_| "delivery_ledger_unavailable")
     }
 
     pub(crate) fn status(&self) -> Value {
-        self.status_at(Instant::now(), Utc::now().timestamp_millis())
+        self.status_at(Utc::now().timestamp_millis())
     }
 
-    fn status_at(&self, now: Instant, now_ms: i64) -> Value {
+    fn status_at(&self, now_ms: i64) -> Value {
         let running = self.running.load(Ordering::Acquire);
         let state = self
             .state
@@ -503,22 +491,27 @@ impl WakeRouter {
             .issues
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut holds = self
-            .delivery_holds
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        holds.retain(|_, hold| hold.until > now);
-        let delivery_holds: Vec<_> = holds
+        // Null means the holds could not be read, not that there are none.
+        let holds = delivery_ledger::active_holds(&self.state_dir, now_ms).ok();
+        let issues: Vec<&str> = issues
             .iter()
-            .map(|(target, hold)| {
-                serde_json::json!({
-                    "target": target,
-                    "provider": self.config.subscribers[target].provider,
-                    "reason": hold.reason,
-                    "remaining_ms": hold.until.saturating_duration_since(now).as_millis(),
-                })
-            })
+            .map(String::as_str)
+            .chain(holds.is_none().then_some("delivery_ledger_unavailable"))
             .collect();
+        let holds = holds.map(|holds| {
+            let scoped = holds.into_iter().filter_map(|hold| {
+                let provider = self.config.subscribers.get(&hold.target)?.provider.as_deref()?;
+                (delivery_ledger::provider_name(provider) == hold.provider)
+                    .then_some((hold.target, (provider, hold.reason, hold.until_ms.saturating_sub(now_ms))))
+            });
+            scoped.collect::<BTreeMap<_, _>>()
+        });
+        let delivery_holds = holds.as_ref().map(|holds| {
+            let rows = holds.iter().map(|(target, (provider, reason, remaining_ms))| {
+                serde_json::json!({"target": target, "provider": provider, "reason": reason, "remaining_ms": remaining_ms})
+            });
+            rows.collect::<Vec<_>>()
+        });
         let events: Vec<_> = state
             .events
             .iter()
@@ -527,7 +520,7 @@ impl WakeRouter {
                 if !event.human_originated {
                     event
                         .recipients
-                        .retain(|target| !holds.contains_key(target));
+                        .retain(|target| !holds.as_ref().is_some_and(|h| h.contains_key(target)));
                 }
                 (!event.recipients.is_empty()).then_some(event)
             })
@@ -538,7 +531,7 @@ impl WakeRouter {
             "latest_sequence": state.sequence,
             "discarded_through": state.events.front().map_or(state.sequence, |event| event.sequence - 1),
             "events": events,
-            "issues": *issues,
+            "issues": issues,
             "bot_loop_holds": state.bot_loops.active_holds(now_ms),
             "delivery_holds": delivery_holds,
         })

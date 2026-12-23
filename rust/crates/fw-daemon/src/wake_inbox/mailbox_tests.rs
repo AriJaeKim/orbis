@@ -16,6 +16,7 @@ fn sample_msg(from: &str, to: &str, kind: MessageKind, body: &str) -> NewMessage
         refs: vec!["pr:567".to_owned()],
         reply_to: None,
         ml_tainted: false,
+        operator_originated: false,
         dedupe_key: None,
     }
 }
@@ -177,9 +178,9 @@ fn full_queue_rejection_preserves_bot_loop_state_across_reopen() {
     let tmp = TempDir::new("fw-mailbox-full-guard");
     let inbox = WakeInbox::open(tmp.path()).unwrap();
     let now = Utc::now();
-    let msg = sample_msg("a", "b", MessageKind::Note, "hi");
-    for _ in 0..MAX_MESSAGES_PER_RECIPIENT {
-        inbox.send_message(msg.clone(), now).unwrap();
+    for i in 0..MAX_MESSAGES_PER_RECIPIENT {
+        let msg = sample_msg("a", "b", MessageKind::Note, &format!("hi {i}"));
+        inbox.send_message(msg, now).unwrap();
     }
     let path = tmp.path().join(mailbox::FILE);
     let before = std::fs::read(&path).unwrap();
@@ -340,10 +341,11 @@ fn wake_events_and_mailbox_messages_share_monotonic_sequence_order() {
 fn refusal_flood_preserves_full_queue_and_delivered_notice_until_explicit_ack() {
     let inbox = WakeInbox::new();
     let now = Utc::now();
-    let body = "x".repeat(MAX_MAILBOX_BODY_BYTES);
-    for _ in 0..MAX_MESSAGES_PER_RECIPIENT {
+    // Distinct full-size bodies, so the repeat guard does not refuse them.
+    let body = |i: usize| format!("{i:x>MAX_MAILBOX_BODY_BYTES$}");
+    for i in 0..MAX_MESSAGES_PER_RECIPIENT {
         inbox
-            .send_message(sample_msg("a", "orbis:b", MessageKind::Note, &body), now)
+            .send_message(sample_msg("a", "orbis:b", MessageKind::Note, &body(i)), now)
             .unwrap();
     }
     inbox.mark_applied_to_prompt(&HashSet::from([1]));
@@ -368,7 +370,7 @@ fn refusal_flood_preserves_full_queue_and_delivered_notice_until_explicit_ack() 
     let active = inbox.messages_for("b", false);
     assert_eq!(active.len(), MAX_MESSAGES_PER_RECIPIENT);
     assert_eq!(active[0].state, MessageState::Delivered);
-    assert_eq!(active[0].body, body);
+    assert_eq!(active[0].body, body(0));
     assert!(active[1..].iter().all(|m| m.state == MessageState::Queued));
     assert_eq!(
         inbox.pending_for_prompt("b").len(),

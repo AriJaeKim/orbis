@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod deliveries;
+pub(super) use deliveries::{DeliveryRoute, respond_deliveries};
 mod messages;
 pub(super) use messages::{
     MAX_MESSAGE_ACK_BODY_BYTES, MAX_MESSAGE_HTTP_BODY_BYTES, respond_messages,

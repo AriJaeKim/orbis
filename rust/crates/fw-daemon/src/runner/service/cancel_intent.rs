@@ -239,6 +239,13 @@ impl SessionService {
         Ok((run, intent.map_or_else(|| reason.to_owned(), |intent| intent.reason)))
     }
 
+    /// Asks every running delegate to stop before a restart, without waiting.
+    pub(crate) fn cancel_all_running(&self) {
+        if let Some(runner) = &self.runner {
+            runner.cancel_all();
+        }
+    }
+
     /// The recorded cancel request for `id`, if any. Read failures report none.
     pub fn delegate_cancel_intent(&self, id: &str) -> Option<CancelIntent> {
         self.store.lock().ok()?.delegate_cancel_intent(id).ok().flatten()

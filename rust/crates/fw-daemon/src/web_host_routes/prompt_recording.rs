@@ -225,10 +225,9 @@ pub(super) fn record_prompt<'a>(
     };
     if recovery.is_none() && !config.is_some_and(|cfg| cfg.scheduled_turn)
         && user_message.is_some()
-        && let Some((id, held)) = thread_id.zip(config.and_then(|cfg| cfg.held_prompts.as_ref()))
-        && let Ok(mut held) = held.lock()
+        && let Some((id, cfg)) = thread_id.zip(config)
     {
-        held.remove(id);
+        cfg.drop_held_prompt(id);
     }
     Ok(user_message)
 }

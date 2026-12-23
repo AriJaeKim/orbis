@@ -21,6 +21,7 @@ pub const ALLOWED_HOOK_NAMES: &[&str] = &[
     fw_hooks::guards::COMMANDS,
     fw_hooks::prompt_cache_guard::MODULE_NAME,
     fw_hooks::surgical_read_guard::MODULE_NAME,
+    fw_hooks::write_security_scan::MODULE_NAME,
 ];
 /// Only supported `hooks_toggles.json` schema.
 const TOGGLES_SCHEMA_VERSION: u8 = 1;
@@ -530,6 +531,7 @@ pub(crate) fn respond_hooks_config(
         | "guard_protected_branches"
         | "prompt_cache_guard"
         | "surgical_read_guard"
+        | "write_security_scan"
         | "rag_inject"
         | "lesson_prompt_inject"
         | "handoff_snapshot"

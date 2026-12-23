@@ -115,8 +115,9 @@ def scheduler(daemon):
                 and ("schedule_access .service() .map(|service| "
                      "SchedulerWorker::spawn(Arc::clone(service)" in runtime
                      or "if let Some(service) = schedule_access.service() { "
-                        "Some(SchedulerWorker::spawn( Arc::clone(service)," in runtime)
-                and has(fn(worker, "spawn"), "let worker_service = Arc::clone(&service)", "worker_service.tick("))
+                        "Some(SchedulerWorker::spawn_gated( Arc::clone(service)," in runtime)
+                and has(fn(worker, "spawn_gated"), "let worker_service = Arc::clone(&service)",
+                        "worker_service.tick("))
     due, tick = fn(service, "collect_due_catalog_loops"), fn(service, "tick")
     prompt = (has(due, "due.push(DueScheduleRun {", "let mut loop_prompt = entry .prompt",
                  "loop_prompt_header(&entry.name, &entry.id), loop_prompt,", "loop_dispatch_prompt(&entry)")
@@ -163,10 +164,12 @@ def scheduler(daemon):
         and has(
             fn(daemon("schedule_output"), "dispatch_runs"),
             "for run in &runs",
-            "self.dispatcher.dispatch(run)",
+            "self.dispatcher.dispatch_observed(run)",
         )
         and "ScheduleDispatcher for PromptExecutorScheduleDispatcher" in runner
-        and has(fn(runner, "dispatch"), "run.prompt.clone()", "self.executor.execute(&req)")
+        and "self.run_schedule(run, &evidence)" in fn(runner, "dispatch_observed")
+        and has(fn(runner, "run_schedule"), "run.prompt.clone()", "evidence.execute(&self.executor, &req)")
+        and "executor.execute_with_trace_and_handoff(request, &self.trace," in daemon("schedule_tool_evidence")
     )
     return {"scheduler attachment": attached, "opted-in due collection and prompt delivery": collected,
             "executing prompt dispatcher": executing}
@@ -244,6 +247,7 @@ GUARD_EVALUATORS = {
 EVENTS = {
     "guard_paths": "PreToolUse", "guard_commands": "PreToolUse", "guard_protected_branches": "PreToolUse",
     "prompt_cache_guard": "PreToolUse UserPromptSubmit", "surgical_read_guard": "PreToolUse",
+    "write_security_scan": "PreToolUse",
     "usage_hook": "UserPromptSubmit SessionStart PostToolUse", "usage_statusline": "statusLine",
     "dispatch_gate_hook": "PreToolUse", "auto_refill": "PreToolUse", "rag_inject": "UserPromptSubmit",
     "lesson_prompt_inject": "UserPromptSubmit",
@@ -306,6 +310,8 @@ def consumer(name, guard, cli, registry, hook):
         if "mod desktop;" in guards:
             guards += "\n" + hook("guards/desktop")
         switch = fn(guards, "load") or fn(guards, "installed_switch")
+        if "= daemon_dir(cli)?" in switch:
+            switch += " " + fn(guards, "daemon_dir")
         if registry:
             path = (has(registry, f'CANONICAL_CONFIG_FILE: &str = "{HOOKS_CONFIG_FILE}"', 'ShimArg::Config => "--config"',
                         "ShimArg::Config => canonical_config_path(skill_dir)", "skill_dir.join(CANONICAL_CONFIG_FILE)",
@@ -426,7 +432,7 @@ def hooks(hook, cli, daemon, page, scripts, cli_connected):
     result = {}
     for name in sorted(set(EVENTS) | modes.keys() | registered.keys()):
         mode = modes.get(name)
-        guard = name.startswith("guard_") or name.endswith("_guard")
+        guard = name.startswith("guard_") or name.endswith("_guard") or name == "write_security_scan"
         module = "guards" if guard else name
         method = HOOK_METHODS.get(name, "run")
         arm = run.partition(f"Some(Mode::{mode}")[2].partition("Some(Mode::")[0]
@@ -474,22 +480,3 @@ def token_efficiency(wiring_status):
         "Each restore saves the previous state. Orbis keeps the latest 20 backups per provider "
         "and destination. Claude launches default to `MAX_MCP_OUTPUT_TOKENS=12000` unless overridden."
     )
-
-
-T3_DELIVERY_AND_RESTORE = (
-    "**T3 delivery and mailbox** — Live & Wired. The bridge reads SQLite projections in read-only mode. "
-    "Auto and Queue can use the installed T3 CLI after an explicit MCP runtime refusal. Steer keeps its "
-    "runtime restriction. Restricted transfers return HTTP 403. Check T3 runtime permissions before "
-    "retrying the same takeover. An uncertain send stays in the delivery journal. POST /v1/messages "
-    "queues T3 delivery independently of admission. The daemon retries queued envelopes in batches of "
-    "eight and rechecks restricted recipients. Urgent messages notify verified native threads and "
-    "delegates without copying the body into a wake.",
-    "**Bookmark restore** — Live & Wired. With automatic restore enabled, the next recorded prompt uses "
-    "the verified bookmark once and saves its digest with the user turn. An existing clear snapshot can "
-    "supply the same summary. Auto routing can replace older conversation with a verified summary. It "
-    "preserves system instructions, pinned turns and handoffs, and stops if required context exceeds "
-    "the model or CLI budget. T3 checkpoints carry up to 4 KiB of portable summary with the full "
-    "bookmark digest and generation. After launch, the receiving node retries pending profile writes on "
-    "reopen and during recovery without relaunching. The profile retains inherited ML restrictions even "
-    "without a bookmark.",
-)

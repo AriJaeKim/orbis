@@ -38,10 +38,11 @@ pub struct OutputChunk {
     pub text: String,
 }
 
-/// The store lock fences spawn. The per-run lock follows the live worker.
+/// The store lock fences spawn. The per-run lock follows the live worker. It is absent for a
+/// second process of the same delegate, whose first run still holds it.
 pub struct LaunchGuard {
     pub(crate) _store: std::fs::File,
-    pub(crate) live: crate::storage::FileLock,
+    pub(crate) live: Option<crate::storage::FileLock>,
 }
 
 /// Receiver for delegate output and completion events.
@@ -64,6 +65,12 @@ pub trait CompletionSink: Send + Sync {
         Ok(None)
     }
 
+    /// The same fence for another process of delegate `id`, whose first run still holds its
+    /// live lock. It refuses a cancelled delegate and a mode that is no longer allowed.
+    fn relaunch_guard(&self, _id: &str, _request: &RunRequest) -> std::io::Result<Option<LaunchGuard>> {
+        Ok(None)
+    }
+
     /// Fence argv-based launches before the child can execute.
     fn worker_launching(&self, _id: &str) -> std::io::Result<()> { Ok(()) }
 
@@ -75,6 +82,19 @@ pub trait CompletionSink: Send + Sync {
     fn emit_with_reply(&self, event: CompletionEvent, _reply: Option<&str>) {
         self.emit(event);
     }
+
+    /// Ask the runner for the whole captured reply, and for the run's slot to stay
+    /// reserved until [`Self::keep_slot`] hands it over.
+    fn wants_full_reply(&self) -> bool {
+        false
+    }
+
+    /// The provider was down before this run did anything. Called before the run's
+    /// terminal event, with the wait in milliseconds the provider asked for.
+    fn provider_outage(&self, _retry_after_ms: Option<i64>) {}
+
+    /// Receives the finished run's execution slot. Dropping the permit frees it.
+    fn keep_slot(&self, _permit: RunnerPermit) {}
 
     /// Best-effort live output. Implementations must be non-blocking (or offload
     /// slow I/O to their own bounded queue). Slow or blocking consumers can lose
@@ -251,6 +271,11 @@ pub trait AgentRunner: Send + Sync {
         None
     }
 
+    /// Gap between launches that share a provider route, in milliseconds. `0` is off.
+    fn prefix_stagger_ms(&self) -> u64 {
+        0
+    }
+
     /// Context tokens at which a child hands over to a fresh one. `None` turns that off.
     fn child_checkpoint_tokens(&self) -> Option<u64> {
         None
@@ -314,6 +339,14 @@ pub trait AgentRunner: Send + Sync {
         drop(permit);
         self.start(request, plan, sink)
     }
+
+    /// Wall-clock limit of one run. `None` means unlimited.
+    fn run_timeout(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Ask every active run to stop, without waiting for any of them.
+    fn cancel_all(&self) {}
 
     /// Request cancellation of an active delegate run.
     fn cancel(&self, run_id: &str) -> Result<CancelOutcome, RunnerError>;

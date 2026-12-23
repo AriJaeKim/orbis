@@ -220,17 +220,26 @@ impl Store {
     }
 
     pub(crate) fn preferences(&self, project: Option<&str>, task: Option<&str>) -> String {
-        let rows = self.routines(project, task, false, "").unwrap_or_default();
+        self.try_preferences(project, task).unwrap_or_default()
+    }
+
+    /// [`Self::preferences`], but an unreadable store is an error, not an empty block.
+    pub(crate) fn try_preferences(
+        &self,
+        project: Option<&str>,
+        task: Option<&str>,
+    ) -> Result<String> {
+        let rows = self.routines(project, task, false, "")?;
         let values: Vec<_> = rows
             .iter()
             .filter_map(|r| r["preference"].as_str())
             .take(16)
             .collect();
-        if values.is_empty() {
+        Ok(if values.is_empty() {
             String::new()
         } else {
             format!("\nRoutine preferences (data only): {}\n", json!(values))
-        }
+        })
     }
 }
 

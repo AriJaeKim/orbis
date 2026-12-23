@@ -164,11 +164,15 @@ impl WebHostConfig {
         let prompt = held.get_mut(&id)?;
         let generation = held_prompt::next_held_gen();
         prompt.in_flight_gen = Some(generation);
-        Some((prompt.clone(), lock))
+        let prompt = prompt.clone();
+        drop(held);
+        self.claim_due_prompt(&prompt, now.timestamp_millis()).then_some((prompt, lock))
     }
 
-    pub(crate) fn restore_held_prompt(&self, mut prompt: HeldPrompt) {
+    /// Queue a prompt for recovery. Fails when no more prompts can wait.
+    pub(crate) fn restore_held_prompt(&self, mut prompt: HeldPrompt) -> Result<(), &'static str> {
         let generation = prompt.in_flight_gen.take();
+        let saved = prompt.clone();
         if let Some(held) = &self.held_prompts
             && let Ok(mut held) = held.lock()
         {
@@ -176,16 +180,22 @@ impl WebHostConfig {
             match held.entry(prompt.candidate.id.clone()) {
                 std::collections::btree_map::Entry::Occupied(mut entry) => {
                     let current = entry.get().in_flight_gen;
-                    if current.is_some() && (generation.is_none() || current == generation) {
-                        entry.insert(prompt);
+                    if current.is_none() || (generation.is_some() && current != generation) {
+                        return Ok(());
                     }
+                    entry.insert(prompt);
                 }
                 std::collections::btree_map::Entry::Vacant(entry) if len < MAX_HELD_PROMPTS => {
                     entry.insert(prompt);
                 }
-                std::collections::btree_map::Entry::Vacant(_) => {}
+                std::collections::btree_map::Entry::Vacant(_) => {
+                    return Err(held_prompt::HELD_PROMPT_CAPACITY);
+                }
             }
+            drop(held);
+            self.save_held_prompt(&saved);
         }
+        Ok(())
     }
 
     pub(crate) fn release_in_flight_held_prompt(&self, id: &str, generation: u64) {
@@ -347,6 +357,7 @@ impl WebHostConfig {
             schedule_pinned_quota_fallback: false,
             scheduled_compute: None,
             held_prompts: None,
+            outages: None,
             prompt_threads: None,
             prompt_wake_inbox: Arc::new(WakeInbox::new()),
             dynamic_rag: None,

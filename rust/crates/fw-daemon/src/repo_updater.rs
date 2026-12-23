@@ -485,8 +485,8 @@ impl CurlGitHubTransport {
     fn command(&self, url: &str) -> Command {
         let user_agent = format!("fleet-watch-updater/{}", env!("CARGO_PKG_VERSION"));
         let timeout_arg = self.timeout_secs.to_string();
-        let mut cmd = Command::new("curl");
-        cmd.args([
+        let mut cmd = Command::new(fw_core::windows_host::curl_program());
+        cmd.arg("-q").args([
             "--silent",
             "--show-error",
             "--proto",
@@ -1263,6 +1263,7 @@ mod tests {
             store
                 .create(
                     CreateScheduleRequest {
+                        monitor: None,
                         read_only: false, target_node: None,
                         route: Default::default(),
                         actions_mode: Default::default(),
@@ -1489,6 +1490,7 @@ mod tests {
         let keep_sched = schedule_store
             .create(
                 CreateScheduleRequest {
+                    monitor: None,
                     read_only: false, target_node: None,
                     route: Default::default(),
                     actions_mode: Default::default(),
@@ -1641,6 +1643,7 @@ mod tests {
         disk_store
             .create(
                 CreateScheduleRequest {
+                    monitor: None,
                     read_only: false, target_node: None,
                     route: Default::default(),
                     actions_mode: Default::default(),

@@ -300,6 +300,34 @@ test("the burn stream floor stays unset until edited, saves, clears and cannot e
   assert.equal(next.$("fwxBurnStreams").value, "3");
 });
 
+test("the launch gap stays unset until edited, survives other saves and is bounded", async () => {
+  const h = engineHarness();
+  await h.hydrate(serverEngine());
+  const gap = h.$("fwxPrefixStagger");
+  assert.equal(gap.value, "");
+  for (const bad of ["-1", "1.5", "30001"]) {
+    gap.edit(bad);
+    h.ap.click();
+    await flush();
+    assert.deepEqual(h.posts, [], bad);
+  }
+  for (const [value, sent] of [["5000", 5000], ["0", 0], ["", null]]) {
+    gap.edit(value);
+    h.ap.click();
+    await flush();
+    assert.equal(h.posts.at(-1).engine_settings.prefix_stagger_ms, sent);
+  }
+  const saved = serverEngine();
+  saved.engine_settings.prefix_stagger_ms = 4000;
+  const next = engineHarness();
+  await next.hydrate(saved);
+  assert.equal(next.$("fwxPrefixStagger").value, "4000");
+  next.disk.edit("50");
+  next.ap.click();
+  await flush();
+  assert.equal(next.posts[0].engine_settings.prefix_stagger_ms, 4000);
+});
+
 test("unrelated Engine saves preserve legacy refill policy inheritance", async () => {
   const h = engineHarness();
   const saved = serverEngine();

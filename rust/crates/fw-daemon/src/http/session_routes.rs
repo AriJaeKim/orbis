@@ -1,6 +1,7 @@
 //! HTTP session routes (extracted from `http.rs`).
 
 use super::*;
+use crate::provider_outage::Owner;
 
 #[path = "child_links.rs"]
 mod child_links;
@@ -29,6 +30,13 @@ fn attach_parent_delegates(
     match svc.list_delegates_for_parent(id, limit) {
         Ok(runs) => body[field] = json!(runs),
         Err(_) => body[format!("{field}_unavailable")] = json!(true),
+    }
+}
+
+/// Absent when nothing is waiting, or when outage recovery is off.
+fn attach_outage(body: &mut Value, svc: &SessionService, owner: Owner<'_>) {
+    if let Some(view) = svc.outages.as_ref().and_then(|outages| outages.view(owner, outages.now())) {
+        body["provider_outage"] = json!(view);
     }
 }
 
@@ -274,6 +282,7 @@ pub(super) fn respond_session(
                                 if !preview && include_delegates {
                                     attach_parent_delegates(&mut body, svc, id, "delegates", 100);
                                 }
+                                attach_outage(&mut body, svc, Owner::Thread(id));
                                 json_etag_response(&body, head)
                             }
                             Err(response) => response,
@@ -295,6 +304,7 @@ pub(super) fn respond_session(
                     Ok(thread) => {
                         let mut body = json!({"schema_version": SCHEMA_VERSION, "thread": thread});
                         attach_parent_delegates(&mut body, svc, id, "delegates", 100);
+                        attach_outage(&mut body, svc, Owner::Thread(id));
                         json_etag_response(&body, head)
                     }
                     Err(e) => map_service_error(e),
@@ -394,11 +404,21 @@ pub(super) fn respond_session(
                     || message.finish_reason.is_some()
                     || message.id.is_some()
                     || output.tool.trim().is_empty()
+                    || output
+                        .tool_call_id
+                        .as_deref()
+                        .is_some_and(|id| !crate::threads::valid_tool_call_id(id))
                     || message.content.contains('\0')
                 {
                     return error(400, "invalid_tool_output");
                 }
                 let redact = crate::harness_api::redact_text;
+                let mut fields = json!({"tool":redact(&output.tool), "exit_status":output.exit_status,
+                    "verdict":output.verdict.as_deref().map(redact),
+                    "stderr":output.stderr.as_deref().map(redact)});
+                if let Some(id) = &output.tool_call_id {
+                    fields["tool_call_id"] = json!(redact(id));
+                }
                 let store = svc.thread_store();
                 let Ok(store) = store.lock() else {
                     return error(500, "internal_error");
@@ -408,9 +428,7 @@ pub(super) fn respond_session(
                         id,
                         &output.project_id,
                         &redact(&message.content),
-                        json!({"tool":redact(&output.tool), "exit_status":output.exit_status,
-                        "verdict":output.verdict.as_deref().map(redact),
-                        "stderr":output.stderr.as_deref().map(redact)}),
+                        fields,
                         now,
                     )
                     .map_err(ServiceError::from)
@@ -510,10 +528,15 @@ pub(super) fn respond_session(
                 return error(400, "invalid_id");
             }
             match svc.get_delegate(id) {
-                Ok(delegate) => json_response(
-                    200,
-                    &sanitize(&json!({"schema_version": SCHEMA_VERSION, "delegate": delegate})),
-                ),
+                Ok(delegate) => {
+                    let structured = svc.structured_output(&delegate);
+                    let mut body = json!({"schema_version": SCHEMA_VERSION, "delegate": delegate});
+                    if let Some(view) = structured {
+                        body["structured_output"] = json!(view);
+                    }
+                    attach_outage(&mut body, svc, Owner::Delegate(id));
+                    json_response(200, &sanitize(&body))
+                }
                 Err(e) => map_service_error(e),
             }
         }

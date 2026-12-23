@@ -6,9 +6,17 @@ use crate::{
     },
 };
 use serde_json::{Value, json};
-use std::{path::Path, sync::LazyLock};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::OpenOptions,
+    io::{self, Read},
+    path::Path,
+    sync::LazyLock,
+};
 pub(crate) const LIMIT: usize = 65536;
 pub(crate) const VERIFY_LIMIT: usize = 4096;
+/// Largest binary hashed for an `expected_sha256` check.
+const MAX_CORE_HASH_BYTES: u64 = 512 * 1024 * 1024;
 const MAX: usize = 64;
 static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../../../docs/custom-core.schema.json")).unwrap()
@@ -174,20 +182,27 @@ fn local_endpoint(path: &Path) -> bool {
 }
 
 /// Checks a local core endpoint without running it: an absolute binary path must be an
-/// executable regular file, and a `unix://` socket must accept a connection.
+/// executable regular file, and a `unix://` socket must accept a connection. An optional
+/// `expected_sha256` also compares the binary's content.
 fn verify_endpoint(body: &[u8]) -> Response {
     let bad = || error(400, "invalid_endpoint");
     let patch: Value = match parse_json_body_with_limit(body, VERIFY_LIMIT) {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let Some(endpoint) = patch
-        .as_object()
-        .filter(|o| o.len() == 1)
-        .and_then(|o| o.get("endpoint"))
-        .and_then(Value::as_str)
-    else {
+    let known = |o: &&serde_json::Map<String, Value>| {
+        o.keys().all(|k| matches!(k.as_str(), "endpoint" | "expected_sha256"))
+    };
+    let Some(request) = patch.as_object().filter(known) else {
         return bad();
+    };
+    let Some(endpoint) = request.get("endpoint").and_then(Value::as_str) else {
+        return bad();
+    };
+    let expected = match request.get("expected_sha256").map(Value::as_str) {
+        None => None,
+        Some(Some(digest)) if is_sha256(digest) => Some(digest),
+        Some(_) => return error(400, "invalid_expected_sha256"),
     };
     if endpoint.is_empty()
         || endpoint.len() > 1024
@@ -201,6 +216,9 @@ fn verify_endpoint(body: &[u8]) -> Response {
         Some(rest) => ("unix_socket", rest),
         None => ("binary", endpoint),
     };
+    if kind == "unix_socket" && expected.is_some() {
+        return error(400, "digest_needs_binary");
+    }
     if raw.starts_with("//")
         || (raw.starts_with(r"\\") && !raw.starts_with(r"\\?\"))
         || raw.ends_with(['/', '\\']) {
@@ -225,8 +243,11 @@ fn verify_endpoint(body: &[u8]) -> Response {
         }
         step("exists", true);
         if kind == "binary" {
-            let _ =
-                step("regular_file", meta.is_file()) && step("executable", executable(path, &meta));
+            let regular = step("regular_file", meta.is_file());
+            let _ = regular && step("executable", executable(path, &meta));
+            if let Some(expected) = expected.filter(|_| regular) {
+                checks.push(digest_check(path, expected, MAX_CORE_HASH_BYTES));
+            }
         } else {
             let _ = step("socket", is_socket(&meta))
                 && step("accepts_connection", socket_connects(path));
@@ -237,6 +258,29 @@ fn verify_endpoint(body: &[u8]) -> Response {
         200,
         &json!({"ok": ok, "kind": kind, "executed": false, "checks": checks}),
     )
+}
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+/// Hash through one no-follow handle, so the bytes come from a single opened file.
+fn digest_check(path: &Path, expected: &str, limit: u64) -> Value {
+    let hash = || -> io::Result<Option<String>> {
+        let (file, meta) = crate::storage::regular(path, OpenOptions::new().read(true))?;
+        if meta.len() > limit {
+            return Ok(None);
+        }
+        let mut hasher = Sha256::new();
+        // The file can grow after the size check, so the read is capped too.
+        let copied = io::copy(&mut file.take(limit + 1), &mut hasher)?;
+        Ok((copied <= limit).then(|| hex::encode(hasher.finalize())))
+    };
+    let reason = match hash() {
+        Ok(Some(actual)) if actual == expected => return json!({"check": "sha256", "ok": true}),
+        Ok(Some(_)) => "mismatch",
+        Ok(None) => "too_large",
+        Err(_) => "unreadable",
+    };
+    json!({"check": "sha256", "ok": false, "reason": reason})
 }
 #[cfg(unix)]
 fn executable(_: &Path, meta: &std::fs::Metadata) -> bool {
@@ -466,10 +510,44 @@ mod tests {
             json!({"endpoint": ""}),
             json!({"endpoint": 7}),
             json!({"endpoint": "/x", "extra": 1}),
+            json!({"expected_sha256": "a".repeat(64)}),
         ] {
             let res = verify_endpoint(&serde_json::to_vec(&body).unwrap());
             assert_eq!(res.status, 400, "{body}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn verify_compares_an_expected_digest() {
+        let dir = crate::storage::tests::temp_root("fw-core-digest");
+        let bin = dir.join("fw-core.exe");
+        std::fs::write(&bin, b"abc").unwrap();
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let verify = |endpoint: &str, digest: Value| {
+            let body = json!({"endpoint": endpoint, "expected_sha256": digest});
+            let res = verify_endpoint(&serde_json::to_vec(&body).unwrap());
+            (res.status, serde_json::from_slice::<Value>(&res.body).unwrap())
+        };
+        let last = |v: &Value| v["checks"].as_array().unwrap().last().unwrap().clone();
+        let path = bin.to_str().unwrap();
+        let (status, same) = verify(path, json!(abc));
+        assert_eq!((status, last(&same)), (200, json!({"check": "sha256", "ok": true})));
+        let (_, other) = verify(path, json!("0".repeat(64)));
+        assert_eq!(other["ok"], false);
+        assert_eq!(last(&other), json!({"check": "sha256", "ok": false, "reason": "mismatch"}));
+        assert!(!other.to_string().contains(abc), "the actual digest is not disclosed");
+        let large = json!({"check": "sha256", "ok": false, "reason": "too_large"});
+        assert_eq!(digest_check(&bin, abc, 2), large);
+        assert_eq!(digest_check(&bin, abc, 3)["ok"], true);
+        for digest in [json!(abc.to_uppercase()), json!(&abc[1..]), json!(""), json!(7), Value::Null] {
+            let (status, body) = verify(path, digest);
+            assert_eq!((status, &body["error"]["code"]), (400, &json!("invalid_expected_sha256")));
+        }
+        let (status, body) = verify("unix:///tmp/fw.sock", json!(abc));
+        assert_eq!((status, &body["error"]["code"]), (400, &json!("digest_needs_binary")));
+        let (_, folder) = verify(dir.to_str().unwrap(), json!(abc));
+        assert_eq!(last(&folder), json!({"check": "regular_file", "ok": false}));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

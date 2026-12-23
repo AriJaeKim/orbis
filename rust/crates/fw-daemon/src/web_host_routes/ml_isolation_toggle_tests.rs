@@ -188,6 +188,7 @@ fn orbis_prompt_wake_delivery_honors_claude_ml_context_isolation_toggle() {
                     refs: vec![],
                     reply_to: None,
                     ml_tainted: true,
+                    operator_originated: false,
                     dedupe_key: None,
                 },
                 fixed_now(),

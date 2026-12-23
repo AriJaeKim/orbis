@@ -278,7 +278,7 @@ fn wire_boundary_persistence_only_commits_immediately_before_mcp_or_cli_send() {
         let msg = inbox.send_message(NewMessage {
             from: "orbis:sender".into(), to: "t3:one".into(), kind: MessageKind::Note,
             urgency: MessageUrgency::Queue, subject: "review".into(), body: "continue".into(),
-            ml_tainted: true, refs: vec![], dedupe_key: None, reply_to: None,
+            ml_tainted: true, operator_originated: false, refs: vec![], dedupe_key: None, reply_to: None,
         }, chrono::Utc::now()).unwrap().message;
         let key = ThreadKey::parse(&msg.to).unwrap();
         let profile = || profiles.lock().unwrap().thread_profile(&key).unwrap();

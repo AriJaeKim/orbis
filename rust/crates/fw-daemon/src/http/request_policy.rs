@@ -51,6 +51,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::Healthz
         | Resource::PromptHistory
         | Resource::PromptTrace
+        | Resource::PromptBudget
         | Resource::TurnEvents
         | Resource::TurnSettlement
         | Resource::ThreadOutput
@@ -94,9 +95,11 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::CustomScriptRun(_) => "POST",
         Resource::CoreVerify => "POST",
         Resource::Cores => "GET, POST, PATCH, DELETE",
-        Resource::Packs => "GET, POST",
+        Resource::Packs | Resource::PackRemovals => "GET, POST",
         Resource::Pack(_) => "PUT, DELETE",
         Resource::PackExport(_) => "POST",
+        Resource::PackWaivers(_) => "PUT",
+        Resource::PackRemoval(_) => "DELETE",
         Resource::ReviewProcess(target) => target.allowed_methods(),
         Resource::Experiments(route) => route.allow(),
         Resource::CustomHarnesses => "GET, POST, DELETE",
@@ -165,6 +168,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::UpdaterCheck
         | Resource::UpdaterRemove
         | Resource::UpdaterRestore
+        | Resource::UpdaterRestart(_)
         | Resource::CoachLessonsPropose
         | Resource::CoachTick
         | Resource::CoachLessonsVerify
@@ -195,17 +199,21 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::WakePoll | Resource::WakeDelivery => "POST",
         Resource::T3Read(_) => ALLOW,
         Resource::T3Send(_) => "POST",
-        Resource::T3Threads | Resource::Schedules => "GET, HEAD, POST",
+        Resource::T3Threads | Resource::Schedules | Resource::ScheduleBlueprints => "GET, HEAD, POST",
         Resource::Schedule(_) => "GET, HEAD, PATCH, DELETE",
-        Resource::ScheduleRun(_) => "POST",
+        Resource::ScheduleRun(_) | Resource::ScheduleBlueprintInstantiate(_) => "POST",
+        Resource::ScheduleBlueprint(_) => "PUT, DELETE",
+        Resource::ScheduleNotepad(_) => "GET, HEAD, PUT, DELETE",
         Resource::Desktop(route) => route.methods(),
         Resource::HookTimers | Resource::HooksCustom => "GET, HEAD, POST",
+        Resource::HooksWriteScan => "GET, HEAD, PUT",
         Resource::HookTimer(_) => "GET, HEAD, PATCH, DELETE",
         Resource::HookTimerRun(_) => "POST",
         Resource::HookTimerLogs(_) | Resource::ScheduleArtifact(..) => ALLOW,
         Resource::WakeInbox | Resource::PrWatches | Resource::PrCiLogs(_) => ALLOW,
         Resource::Messages => "GET, HEAD, POST",
         Resource::MessageAck(_) => "POST",
+        Resource::Deliveries(route) => route.allow(),
         Resource::PrWatchSettings => "PUT",
         Resource::XWatch => "GET, HEAD, PATCH",
         Resource::PrWatchCreate | Resource::PrLinkCreate | Resource::PrCiRerun(_) => "POST",
@@ -241,7 +249,9 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::Estop => crate::estop::MAX_REQUEST_BYTES,
         Resource::WakeDelivery => crate::wake_router::MAX_WAKE_DELIVERY_BODY_BYTES,
         Resource::SchedulePreview => MAX_SCHEDULE_PREVIEW_BODY_BYTES,
-        Resource::Schedules | Resource::Schedule(_) => MAX_SCHEDULE_WRITE_BODY_BYTES,
+        Resource::Schedules | Resource::Schedule(_) | Resource::ScheduleBlueprints => MAX_SCHEDULE_WRITE_BODY_BYTES,
+        Resource::ScheduleBlueprint(_) | Resource::ScheduleBlueprintInstantiate(_) => MAX_SCHEDULE_WRITE_BODY_BYTES,
+        Resource::ScheduleNotepad(_) => schedule_notepad_routes::MAX_NOTEPAD_WRITE_BODY_BYTES,
         Resource::ScheduleRun(_) | Resource::CoachTick => MAX_SCHEDULE_RUN_BODY_BYTES,
         Resource::HookTimers | Resource::HookTimer(_) => MAX_HOOK_TIMER_WRITE_BODY_BYTES,
         Resource::HookTimerRun(_) => MAX_HOOK_TIMER_RUN_BODY_BYTES,
@@ -253,9 +263,10 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         | Resource::ColabSettings => {
             MAX_COLAB_BODY_BYTES
         }
-        Resource::UpdaterCheck | Resource::UpdaterRemove | Resource::UpdaterRestore => {
-            MAX_UPDATER_BODY_BYTES
-        }
+        Resource::UpdaterCheck
+        | Resource::UpdaterRemove
+        | Resource::UpdaterRestore
+        | Resource::UpdaterRestart(_) => MAX_UPDATER_BODY_BYTES,
         Resource::CoachLessonsPropose | Resource::CoachLessonsVerify => MAX_COACH_WRITE_BODY_BYTES,
         Resource::SecretsRequest => MAX_SECRET_REQUEST_BODY_BYTES,
         Resource::SecretsSubmit(_) => MAX_SECRET_SUBMIT_BODY_BYTES,
@@ -277,6 +288,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::PromptSteer => MAX_PROMPT_STEER_BODY_BYTES,
         Resource::Desktop(route) => route.body_limit(),
         Resource::HooksToggle => MAX_HOOKS_TOGGLE_BODY_BYTES,
+        Resource::HooksWriteScan => MAX_HOOKS_WRITE_SCAN_BODY_BYTES,
         Resource::HooksConfig | Resource::HooksCustom | Resource::HooksRepair
             | Resource::EfficiencyApply | Resource::EfficiencyRollback => MAX_HOOKS_EDIT_BODY_BYTES,
         Resource::Clarify => crate::clarify::MAX_CLARIFY_BODY_BYTES,
@@ -304,7 +316,8 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         }
         Resource::Backlog | Resource::BacklogClose | Resource::FeatureRequests | Resource::FeatureRequest(_) => MAX_FEATURE_REQUEST_BODY_BYTES,
         Resource::CodexApiSettings => crate::codex_api::MAX_BODY_BYTES,
-        Resource::Packs | Resource::Pack(_) | Resource::PackExport(_) => crate::packs::MAX_BODY_BYTES,
+        Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
+        | Resource::PackWaivers(_) | Resource::PackRemovals | Resource::PackRemoval(_) => crate::packs::MAX_BODY_BYTES,
         Resource::ReviewProcess(_) => crate::review_process_routes::MAX_BODY_BYTES,
         Resource::Experiments(_) => crate::experiment_routes::MAX_EXPERIMENT_BODY_BYTES,
         Resource::CustomHarnesses => crate::custom_harnesses::MAX_BODY_BYTES,
@@ -350,6 +363,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         }
         Resource::Messages => misc_routes::MAX_MESSAGE_HTTP_BODY_BYTES,
         Resource::MessageAck(_) => misc_routes::MAX_MESSAGE_ACK_BODY_BYTES,
+        Resource::Deliveries(route) => route.max_body_bytes(),
         _ => MAX_BODY_BYTES,
     }
 }

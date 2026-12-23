@@ -184,6 +184,10 @@ pub struct EngineSettings {
     pub parallel_streams: Option<std::num::NonZeroU32>,
     pub slot_refill: SlotRefill,
     pub limits: EngineLimits,
+    /// Gap between delegate launches on one provider route, in milliseconds. `0` is off.
+    /// Absent leaves the choice to `delegate_runner.prefix_stagger_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_stagger_ms: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -203,6 +207,7 @@ impl EngineSettings {
             self.limits.max_backlog_items,
         ];
         if !self.slot_refill.valid()
+            || self.prefix_stagger_ms.is_some_and(|ms| u64::from(ms) > crate::runner::MAX_PREFIX_STAGGER_MS)
             || counts
                 .into_iter()
                 .flatten()

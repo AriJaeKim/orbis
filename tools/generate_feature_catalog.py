@@ -42,7 +42,7 @@ DOMAINS = {  # Specific prefixes win regardless of order.
         "Global emergency stop": "estop",
         "Model drift": "models/drift", "Custom cores": "cores",
         "Multi-provider adapters & models": "providers models local-llm",
-        "Custom harnesses": "harness harnesses", "Polymath Packs": "packs",
+        "Custom harnesses": "harness harnesses", "Polymath Packs": "packs pack-removals",
         "Schedules": "schedules fw-schedules",
         "24/7 improvement loops": "loops",
         "Coach lessons (L2.5)": "coach",
@@ -170,6 +170,7 @@ def evidence(settings, tools):
         "The first poll records existing posts. New alerts wait in the saved configuration until the target thread’s inbox "
         "accepts the batch. Restarting retries the same batch without fetching those posts again."
     )
+    details[PLATFORM].append(catalog_notes.restart_when_idle(wiring_status))
     classification_status = wiring_status((
         (f"{daemon}/auto_policy.rs", "store.classify_with_backend(&req)"),
         (f"{daemon}/auto_policy.rs", "policy.classify_for_auto(Some(self)"),
@@ -195,6 +196,7 @@ def evidence(settings, tools):
     details[ROUTING].extend([
         catalog_notes.tool_schema_sanitization(wiring_status),
         catalog_notes.child_checkpoint_relaunch(wiring_status),
+        catalog_notes.delegate_hardening(wiring_status),
         f"**OSS reuse check** \u00b7 {reuse_status}. Settings > General saves `oss_reuse_check` (default on) "
         "through /v1/toggles. Implementation and fix workers receive a pre-build search directive. "
         "Workers perform the search, locally only in air-gap mode. The daemon does not download code. "
@@ -254,7 +256,7 @@ def evidence(settings, tools):
         "`fw_core::routing_receipt::prepare_eligible_menu`. "
         "`revalidate_and_decide` handles provider selections, which GLiClass "
         "never makes.",
-        *catalog_wiring.T3_DELIVERY_AND_RESTORE,
+        *catalog_notes.T3_DELIVERY_AND_RESTORE,
         "Native chat polls send the active thread ETag and skip transcript parsing and rendering on HTTP 304. "
         "The web client displays the last transcript for up to 16 recently viewed T3 threads "
         "while refreshing from the daemon. This cache lives only in page memory.",

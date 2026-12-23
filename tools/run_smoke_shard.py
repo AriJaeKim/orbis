@@ -35,6 +35,7 @@ PURE = (
     "test_coauthors.py",
     "test_colab_pool.py",
     "test_commercial_name_neutrality.py",
+    "test_contract_gap.py",
     "test_docs_links.py",
     "test_feature_catalog.py",
     "test_feature_reality_callers.py",

@@ -68,6 +68,11 @@ impl Endpoint {
     }
 }
 
+/// Fixed-prompt local jobs are matched by their exact prompt, so it must not change.
+pub(crate) fn claims(run: &DueScheduleRun) -> bool {
+    resolve(run).is_some()
+}
+
 pub(crate) fn is_skip(run: &DueScheduleRun, detail: &str) -> bool {
     matches!(detail, HELD | BUSY | NO_INPUT) && matches!(resolve(run), Some(Ok(_)))
 }

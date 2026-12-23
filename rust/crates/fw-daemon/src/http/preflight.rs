@@ -23,7 +23,7 @@ pub(super) fn preflight_head<'a>(
     };
     // A paired browser token is confined to its allowlist before any other auth rule.
     pairing_routes::check_paired_route(token, res, head.method)?;
-    let mailbox = matches!(res, Resource::Messages | Resource::MessageAck(_));
+    let mailbox = matches!(res, Resource::Messages | Resource::MessageAck(_) | Resource::Deliveries(_));
     if mailbox && (auth::peer_id(head).is_some()
         || matches!(token.map(|t| &t.browser), Some(auth::Browser::Peer(..))))
     {
@@ -46,6 +46,7 @@ pub(super) fn preflight_head<'a>(
         Resource::WorktreePrune
             | Resource::ModelDrift(crate::model_drift::routes::DriftRoute::Config)
             | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
+            | Resource::PackWaivers(_) | Resource::PackRemovals | Resource::PackRemoval(_)
             | Resource::ReviewProcess(_)
             | Resource::Estop
             | Resource::WakePoll
@@ -126,6 +127,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::HooksToggle
                 | Resource::HooksConfig
                 | Resource::HooksCustom
+                | Resource::HooksWriteScan
                 | Resource::EfficiencyStatus
                 | Resource::EfficiencyApply
                 | Resource::EfficiencyRollback
@@ -136,6 +138,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::WakeStatus | Resource::Experiments(_)
                 | Resource::CustomHarnesses
                 | Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
+                | Resource::PackWaivers(_) | Resource::PackRemovals | Resource::PackRemoval(_)
                 | Resource::ReviewProcess(_)
                 | Resource::ModelRegistry | Resource::RegistryItem | Resource::RegistryProbe
                 | Resource::CustomProviders
@@ -199,7 +202,12 @@ pub(super) fn preflight_head<'a>(
                 | Resource::Schedules
                 | Resource::Schedule(_)
                 | Resource::ScheduleRun(_)
+                | Resource::ScheduleNotepad(_)
                 | Resource::ScheduleArtifact(..)
+                | Resource::ScheduleBlueprints
+                | Resource::ScheduleBlueprint(_)
+                | Resource::ScheduleBlueprintInstantiate(_)
+                | Resource::PromptBudget
                 | Resource::HookTimers
                 | Resource::HookTimer(_)
                 | Resource::HookTimerRun(_)
@@ -209,6 +217,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::UpdaterCheck
                 | Resource::UpdaterRemove
                 | Resource::UpdaterRestore
+                | Resource::UpdaterRestart(_)
                 | Resource::SecretsRequest
                 | Resource::SecretsPending
                 | Resource::SecretsSubmit(_)
@@ -379,7 +388,7 @@ mod tests {
         let mut peer = BearerToken::new(TOK).unwrap();
         peer.browser = auth::Browser::Peer([0; 32], None);
         let local = BearerToken::new(TOK).unwrap();
-        for route in ["GET /v1/messages", "POST /v1/messages", "POST /v1/messages/msg-1/ack"] {
+        for route in ["GET /v1/messages", "POST /v1/messages", "POST /v1/messages/msg-1/ack", "GET /v1/messages/deliveries", "PUT /v1/messages/loop-guard"] {
             for (token, header, status) in [
                 (&peer, "Peer synthetic", 403),
                 (&peer, "Bearer invalid", 403),

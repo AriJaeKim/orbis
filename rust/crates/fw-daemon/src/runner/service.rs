@@ -21,6 +21,7 @@ mod cancel_intent;
 mod checkpoint;
 mod dispatch;
 mod delivery;
+mod launch;
 mod packet;
 
 /// Per-subscriber bounded queue capacity for live [`OutputChunk`] fan-out.
@@ -107,6 +108,14 @@ impl CompletionSink for CoordinatedSink {
         ).map(Some).map_err(std::io::Error::other)
     }
 
+    fn relaunch_guard(
+        &self, id: &str, request: &super::RunRequest,
+    ) -> std::io::Result<Option<super::LaunchGuard>> {
+        self.guard_relaunch(
+            id, &request.parent_thread_id, request.provider.as_str(), request.permission_mode,
+        ).map(Some).map_err(std::io::Error::other)
+    }
+
     fn worker_launching(&self, id: &str) -> std::io::Result<()> {
         if id.starts_with("refill-BL-") {
             let dir = self.store.lock().map_err(|_| std::io::Error::other("store poisoned"))?
@@ -175,7 +184,10 @@ pub struct SessionService {
     pub(crate) project_rules: Option<crate::project_rules::Source>,
     store: Arc<Mutex<ThreadStore>>,
     pub(crate) loopback_executor: Option<Arc<crate::web_host_routes::HarnessPromptExecutor>>,
+    /// Outage budgets shared with held prompts. `None` unless recovery is on.
+    pub(crate) outages: Option<Arc<crate::provider_outage::ProviderOutages>>,
     loopback_cancels: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
+    prefix_gate: super::prefix_gate::PrefixGate,
     pub(crate) delegate_logs_enabled: bool,
     pub(crate) verify_endpoint_enabled: bool,
     runner: Option<Arc<dyn AgentRunner>>,
@@ -195,6 +207,8 @@ pub struct SessionService {
     pub(crate) pr_watch_config: Option<PathBuf>,
     pub(crate) pr_watch_enabled: std::sync::atomic::AtomicBool,
     policy_host_home: Option<PathBuf>,
+    /// Open unless the daemon loop shares its restart gate.
+    pub(crate) admission: crate::runtime::admission::AdmissionGate,
 }
 
 impl SessionService {
@@ -234,6 +248,8 @@ impl SessionService {
             store: Arc::new(Mutex::new(store)),
             project_rules: None,
             loopback_executor: None,
+            outages: None,
+            prefix_gate: Default::default(),
             delegate_logs_enabled: false,
             verify_endpoint_enabled: false,
             runner,
@@ -254,6 +270,7 @@ impl SessionService {
             pr_watch_config: None,
             pr_watch_enabled: Default::default(),
             policy_host_home: None,
+            admission: Default::default(),
         };
         let sink = service.coordinated_sink();
         service.retry.start(requests, sink);
@@ -261,17 +278,6 @@ impl SessionService {
             eprintln!("completion recovery failed: {e}");
         }
         service
-    }
-
-    pub(crate) fn check_delegate_transport(&self, provider: &str) -> Result<(), ServiceError> {
-        let runner = self.runner.as_ref().ok_or(ServiceError::RunnerUnconfigured)?;
-        if let Ok(cli) = super::AgentProvider::parse(provider)
-            && cli != super::AgentProvider::Bonsai
-            && !runner.supports_program(cli.as_str())
-        {
-            return Err(ServiceError::Unavailable("delegate_program_disabled"));
-        }
-        Ok(())
     }
 
     /// Shared wake inbox receiving delegate completions and PR watch transitions.
@@ -587,6 +593,19 @@ impl SessionService {
     /// Each live native delegate consumes one heavy job slot.
     pub(crate) fn active_delegate_count(&self) -> Option<usize> {
         self.runner.as_ref()?.active_delegate_count()
+    }
+
+    /// Running delegates for the restart census; `None` when the runner cannot tell.
+    pub(crate) fn drain_delegate_count(&self) -> Option<usize> {
+        // A run that waits for its launch, a provider or an HTTP reply has no child to count.
+        let waiting = self.loopback_cancels.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).len();
+        let Some(runner) = &self.runner else {
+            return Some(waiting);
+        };
+        // A checkpoint handover has no live child between the two runs.
+        let handover = usize::from(self.checkpoints.has_active_handover());
+        Some(runner.active_delegate_count()?.max(handover).max(waiting))
     }
 
     pub(crate) fn set_relaunch_context(

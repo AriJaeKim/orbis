@@ -20,10 +20,12 @@ def method_name(verb, path):
 def operations(spec):
     result = {}
     for path, item in sorted(spec["paths"].items()):
-        if not re.fullmatch(V1_PREFIX + r"[a-z0-9_-]+(?:/(?:[a-z0-9_-]+|\{id\}|\{project_id\}|\{message_id\}))*", path):
+        if not re.fullmatch(V1_PREFIX + r"[a-z0-9_-]+(?:/(?:[a-z0-9_-]+|\{id\}|\{project_id\}|\{message_id\}|\{run\}))*", path):
             raise ValueError(f"Unsupported route (check parameter encoding): {path}")
         if "{message_id}" in path and path != "/v1/integrations/t3/threads/{id}/messages/{message_id}":
             raise ValueError(f"Unsupported message path: {path}")
+        if "{run}" in path and path != "/v1/schedules/{id}/runs/{run}/artifact":
+            raise ValueError(f"Unsupported run path: {path}")
         for verb in sorted(item):
             if verb in {"parameters", "summary", "description", "servers", "$ref"} or verb.startswith("x-"):
                 continue
@@ -38,7 +40,7 @@ def operations(spec):
 
 def ts_type(schema):
     """Translate the JSON Schema subset emitted by fw-contract, failing on new constructs."""
-    if schema is True or schema == {}:
+    if schema is True or (isinstance(schema, dict) and schema.keys() <= {"description"}):
         return "unknown"
     if schema is False:
         return "never"
@@ -102,15 +104,23 @@ DELEGATION_TYPES = {
 }
 
 
+# Longer string unions are written one choice per line (file-size gate line limit).
+MAX_ENUM_LINE = 200
+
+
 def contract_types(spec, routes):
     output = ""
     exports = {}
     work = HEADER + 'import type { Delegate, TaskPacket } from "./v1-delegation";\n'
     threads = HEADER + 'import type { ThreadMessage, ThreadRecord } from "./v1-work";\n'
     mailbox = HEADER + 'import type { ErrorDetail } from "./v1-contract";\n'
+    schedules = HEADER + 'import type { V1Queries } from "./v1-threads";\nimport type { ActionsMode } from "./v1-work";\n'
     memory = delegation = onboarding = approvals = lifecycle = HEADER
     for name, schema in sorted(spec["components"]["schemas"].items()):
         definition = f"export type {name} = {ts_type(schema)};\n"
+        if "enum" in schema and len(definition) > MAX_ENUM_LINE:
+            choices = "".join(f"\n  | {json.dumps(value)}" for value in schema["enum"])
+            definition = f"export type {name} ={choices};\n"
         if "ProjectMemory" in name:
             memory += definition
             module = "v1-project-memory"
@@ -125,21 +135,24 @@ def contract_types(spec, routes):
         elif name in DELEGATION_TYPES:
             delegation += definition
             module = "v1-delegation"
-        elif name.startswith(("Message", "AckMessage", "PollMessages", "SendMessage", "RefusedMessage")):
+        elif name.startswith(("Message", "AckMessage", "PollMessages", "SendMessage", "RefusedMessage",
+                              "Deliver", "DeadTarget", "LoopGuard")):
             mailbox += definition
             module = "v1-mailbox"
-        elif name.startswith("ThreadLifecycle"):
+        elif name.startswith(("ThreadLifecycle", "Turn", "Dependency", "Settlement")):
             lifecycle += definition
             module = "v1-lifecycle"
-        elif name.startswith(("T3", "Turn", "Dependency", "Settlement", "Bookmark", "ClearThread",
+        elif name.startswith(("T3", "Bookmark", "ClearThread",
                               "ThreadBookmark", "ThreadClearResponse", "ThreadAppend", "ThreadAssistant",
                               "ThreadReceipt", "ThreadSummary", "ThreadList", "ThreadOutput",
                               "ThreadInterrupt", "ThreadTool")):
             threads += definition
             module = "v1-threads"
-        elif name.startswith(("AdHoc", "Backlog", "Prompt", "RagEngine", "Thread")) or "Schedule" in name or name in {
-            "ActionsMode", "CloseBacklogRequest", "CloseStatus", "ExecutionMode", "ReceiptKind",
-            "RunRoute", "TerminalReceipt", "AutoClearTrigger", "TokenSource", "BindingPatch", "OverridePatch",
+        elif "Schedule" in name or name in {"ExecutionMode", "NotepadEntry", "RunRoute"}:
+            schedules += definition
+            module = "v1-schedules"
+        elif name.startswith(("AdHoc", "Backlog", "Prompt", "RagEngine", "Thread")) or name in {
+            "ActionsMode", "CloseBacklogRequest", "CloseStatus", "ReceiptKind", "TerminalReceipt", "AutoClearTrigger", "TokenSource", "BindingPatch", "OverridePatch",
         }:
             work += definition
             module = "v1-work"
@@ -176,22 +189,27 @@ def contract_types(spec, routes):
         output += f"\nexport type {name} = {{\n"
         output += "".join(f"  {op}: {value};\n" for op, value in table.items())
         output += "};\n"
-    return output, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle
+    return output, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle, schedules
 
 
 QUERY_PATHS = {
-    "/v1/messages",
-    "/v1/threads", "/v1/threads/{id}", "/v1/integrations/t3/threads",
-    "/v1/integrations/t3/threads/{id}", "/v1/integrations/t3/outputs",
+    ("GET", "/v1/messages"),
+    ("GET", "/v1/messages/deliveries"),
+    ("GET", "/v1/threads"),
+    ("GET", "/v1/threads/{id}"),
+    ("GET", "/v1/integrations/t3/threads"),
+    ("GET", "/v1/integrations/t3/threads/{id}"),
+    ("GET", "/v1/integrations/t3/outputs"),
+    ("DELETE", "/v1/schedules/{id}/notepad"),
 }
 
 
 def query_types(spec, routes):
     result = {}
     for name, (method, path) in routes.items():
-        if method != "GET" or path not in QUERY_PATHS:
+        if (method, path) not in QUERY_PATHS:
             continue
-        fields = [p for p in spec["paths"][path]["get"].get("parameters", []) if p["in"] == "query"]
+        fields = [p for p in spec["paths"][path][method.lower()].get("parameters", []) if p["in"] == "query"]
         if fields:
             result[name] = "{ " + " ".join(
                 f'{p["name"]}{"" if p["required"] else "?"}: {ts_type(p["schema"])};' for p in fields
@@ -203,7 +221,7 @@ def route_helpers(typescript):
     """Share URL encoding between browser JS and both TypeScript clients."""
     query = "Record<string, string | number | boolean | undefined>"
     signature = (
-        f"function withQuery(path: string, query?: {query})" if typescript else
+        f"export function withQuery(path: string, query?: {query})" if typescript else
         "/** @param {string} path @param {" + query + "} [query] */\nfunction withQuery(path, query)"
     )
     identifier = (
@@ -262,7 +280,8 @@ def pacing_modes(spec):
 def generate(root):
     spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
     routes = operations(spec)
-    payloads, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle = contract_types(spec, routes)
+    (payloads, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle,
+     schedules) = contract_types(spec, routes)
     queries = query_types(spec, routes)
     entries = "".join(f'  {name}: "{path}",\n' for name, (_, path) in routes.items())
     shared = HEADER + "export const V1_ROUTES = Object.freeze({\n" + entries
@@ -297,11 +316,18 @@ export function v1Route(operation, id, itemId, query) {
   }
   if (!path.includes("{id}")) return withQuery(path, query);
   if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
-  return withQuery(path.replace("{id}", id), query);
+  path = path.replace("{id}", id);
+  if (path.includes("{run}")) {
+    if (!itemId || !/^[a-zA-Z0-9_-]+$/.test(itemId)) throw new Error("Invalid resource identifier");
+    path = path.replace("{run}", itemId);
+  }
+  return withQuery(path, query);
 }
 """
     client = HEADER + 'import { onboardingClient } from "./v1-onboarding";\n'
-    client += 'import { threadClient } from "./v1-threads";\n'
+    client += 'import { authoringClient } from "./v1-authoring";\n'
+    client += 'import { scheduleClient } from "./v1-schedules";\n'
+    client += 'import { threadClient, withQuery } from "./v1-threads";\n'
     client += 'export type { V1Queries } from "./v1-threads";\n'
     client += shared.removeprefix(HEADER) + """} as const);
 
@@ -328,9 +354,26 @@ type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES) {
   return {
 """
+    schedules += """
+type Query = Record<string, string | number | boolean | undefined>;
+type Request<M, P, T> = (method: M, path: P) => Promise<T>;
+export function scheduleClient(
+  V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
+  bind: (path: string, id: string) => string,
+  withQuery: (path: string, query?: Query) => string,
+) {
+  return {
+"""
+    authoring = HEADER + """type Request<M, P, T> = (method: M, path: P) => Promise<T>;
+export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
+  bind: (path: string, id: string, project?: boolean) => string) {
+  return {
+"""
     client += """export const V1_CLIENT = Object.freeze({
   ...threadClient(V1_ROUTES, bind),
   ...onboardingClient(V1_ROUTES),
+  ...scheduleClient(V1_ROUTES, bind, withQuery),
+  ...authoringClient(V1_ROUTES, bind),
 """
     for name, (verb, path) in routes.items():
         target = f"V1_ROUTES.{name}"
@@ -353,6 +396,9 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
             else:
                 target = f"bind({target}, id)"
             parameters += ", id: string"
+        if "{run}" in path:
+            target += '.replace("{run}", bind("{id}", runId))'
+            parameters += ", runId: string"
         if "{message_id}" in path:
             target += '.replace("{message_id}", t3Id(messageId, true))'
             parameters += ", messageId: string"
@@ -380,15 +426,25 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
                 f'    if (args.length === 1) return args[0]("{verb}", V1_ROUTES.{name});\n'
                 f'    return args[0]("{verb}", withQuery(V1_ROUTES.{name}, args[1])); }},\n'
             )
-        if (profile or name in queries or path.startswith(("/v1/messages", "/v1/threads", "/v1/integrations/t3/threads"))
+        if path.startswith("/v1/schedules"):
+            schedules += "".join("  " + line for line in method.splitlines(keepends=True))
+        elif (profile or name in queries or path.startswith(
+                    ("/v1/messages", "/v1/pack", "/v1/threads", "/v1/integrations/t3/threads"))
                 or name in {"getMediaLocal", "getThreadOutput"}):
             threads += "".join("  " + line for line in method.splitlines(keepends=True))
-        elif path.startswith(("/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/")) or path in {"/v1/doctor", "/v1/estop"}:
+        elif (path.startswith(("/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/", "/v1/updater/"))
+                or path in {"/v1/doctor", "/v1/estop"}):
             onboarding += "".join("  " + line for line in method.splitlines(keepends=True))
+        # The caller scan reads only v1-client.ts, so keep methods that desktop views call there.
+        elif path.startswith(("/v1/agent-rules", "/v1/cores", "/v1/custom-scripts", "/v1/feature-requests",
+                              "/v1/memory-files", "/v1/projects", "/v1/prompt", "/v1/skills")):
+            authoring += "".join("  " + line for line in method.splitlines(keepends=True))
         else:
             client += method
     onboarding += "  };\n}\n"
+    schedules += "  };\n}\n"
     threads += "  };\n}\n"
+    authoring += "  };\n}\n"
     client += "});\n"
     pacing_web, pacing_ts = pacing_modes(spec)
     for target, content in (
@@ -405,6 +461,8 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
         ("mobile/src/generated/v1-onboarding.ts", onboarding),
         ("desktop/src/generated/v1-lifecycle.ts", lifecycle),
         ("mobile/src/generated/v1-lifecycle.ts", lifecycle),
+        ("desktop/src/generated/v1-schedules.ts", schedules),
+        ("mobile/src/generated/v1-schedules.ts", schedules),
         ("desktop/src/generated/v1-work.ts", work),
         ("mobile/src/generated/v1-work.ts", work),
         ("desktop/src/generated/v1-delegation.ts", delegation),
@@ -413,6 +471,8 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
         ("mobile/src/generated/v1-project-memory.ts", memory),
         ("desktop/src/generated/v1-contract.ts", payloads),
         ("mobile/src/generated/v1-contract.ts", payloads),
+        ("desktop/src/generated/v1-authoring.ts", authoring),
+        ("mobile/src/generated/v1-authoring.ts", authoring),
         ("desktop/src/generated/v1-client.ts", client),
         ("mobile/src/generated/v1-client.ts", client),
         ("web/assets/generated/v1-routes.js", web),

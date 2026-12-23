@@ -110,8 +110,8 @@ fn wake_router_collab_guard_recognizes_aliases_and_human_reset() {
 fn wake_router_holds_automated_retries_by_target_and_provider() {
     let dir = crate::storage::tests::temp_root("fw-wake-delivery-hold");
     let router = guarded_router(&dir);
-    let now = Instant::now();
-    let cooldown = Duration::from_secs(AUTH_BILLING_HOLD_COOLDOWN_SECS);
+    let now = 1_800_000_000_000_i64;
+    let cooldown = 900_000;
     let report =
         |provider: &str, http_status, code: Option<&str>| WakeDeliveryFeedback::Failed {
             target: "alpha".into(),
@@ -137,14 +137,14 @@ fn wake_router_holds_automated_retries_by_target_and_provider() {
             .delivery_feedback(report("codex", status, code), now)
             .unwrap();
         assert_eq!(
-            router.status_at(now, 0)["events"].as_array().unwrap().len(),
+            router.status_at(now)["events"].as_array().unwrap().len(),
             2
         );
     }
     router
         .delivery_feedback(report("codex", Some(HTTP_UNAUTHORIZED), None), now)
         .unwrap();
-    let held = router.status_at(now, 0);
+    let held = router.status_at(now);
     assert_eq!(held["delivery_holds"][0]["reason"], "authentication");
     assert_eq!(held["delivery_holds"][0]["target"], "alpha");
     assert_eq!(held["events"].as_array().unwrap().len(), 1);
@@ -156,7 +156,7 @@ fn wake_router_holds_automated_retries_by_target_and_provider() {
         )
         .unwrap();
     assert_eq!(
-        router.status_at(now + cooldown, 0)["events"]
+        router.status_at(now + cooldown)["events"]
             .as_array()
             .unwrap()
             .len(),
@@ -169,7 +169,7 @@ fn wake_router_holds_automated_retries_by_target_and_provider() {
         )
         .unwrap();
     assert_eq!(
-        router.status_at(now + cooldown, 0)["delivery_holds"][0]["reason"],
+        router.status_at(now + cooldown)["delivery_holds"][0]["reason"],
         "billing"
     );
     router
@@ -182,20 +182,20 @@ fn wake_router_holds_automated_retries_by_target_and_provider() {
         )
         .unwrap();
     assert_eq!(
-        router.status_at(now + cooldown, 0)["delivery_holds"],
+        router.status_at(now + cooldown)["delivery_holds"],
         json!([])
     );
     assert_eq!(
         auth_billing_failure(Some(HTTP_FORBIDDEN), None),
-        Some(WakeHoldReason::Authentication)
+        Some(DeliveryHoldReason::Authentication)
     );
     assert_eq!(
         auth_billing_failure(Some(HTTP_PAYMENT_REQUIRED), None),
-        Some(WakeHoldReason::Billing)
+        Some(DeliveryHoldReason::Billing)
     );
     assert_eq!(
         auth_billing_failure(None, Some("invalid_api_key")),
-        Some(WakeHoldReason::Authentication)
+        Some(DeliveryHoldReason::Authentication)
     );
     drop(router);
     std::fs::remove_dir_all(dir).unwrap();

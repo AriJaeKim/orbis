@@ -456,6 +456,8 @@ fn saved_direct_schedule_binds_and_pauses_after_same_failure_twice() {
         assert_eq!(resolve(&due), Some(Ok(Task::Coach)));
         store
             .record_tick_outcomes(&[DispatchedOccurrenceOutcome {
+                tool_calls_attempted: None,
+                no_change: false,
                 schedule_id: id.clone(),
                 occurrence_id: due.occurrence_id,
                 status: OccurrenceStatus::Failed,

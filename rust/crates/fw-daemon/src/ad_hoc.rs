@@ -999,7 +999,7 @@ impl AdHocStore {
         let store_clone = self.clone();
         let spawn_result = thread::Builder::new()
             .name(ADHOC_WORKER_THREAD_NAME.to_owned())
-            .spawn(move || {
+            .spawn(crate::runtime::interrupt::inherit(move || {
                 let _guard = worker_guard;
                 let started = Instant::now();
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
@@ -1096,7 +1096,7 @@ impl AdHocStore {
                         );
                     }
                 }
-            });
+            }));
 
         if let Err(err) = spawn_result {
             self.finalize_record(

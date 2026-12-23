@@ -26,6 +26,7 @@ fn place_delegate(
 ) -> Result<DelegatePlacement, Response> {
     use crate::execution_journal::{Admission, Ticket};
     let mut input: CreateDelegateBody = parse_json_body(body)?;
+    delegate_schema::validate(&input)?;
     let mut ticket = None;
     let is_keyed = input.client_request_id.is_some();
     // Legacy mesh callers may omit both ids. Scope an implicit peer claim to the
@@ -213,11 +214,11 @@ fn place_admitted_delegate(
     // Check caller intent before the lineage ceiling can turn a write request into read-only.
     let handoff = input.remote_project_id.is_some();
     let implicit_link = input.provider == "auto" && input.target_node.is_none();
-    let requested_link = (handoff || implicit_link || input.target_node.as_deref() == Some("auto"))
+    let requested_link = input.output_schema.is_none() && (handoff || implicit_link || input.target_node.as_deref() == Some("auto"))
         && peers::portable_request(&input);
     lineage.enforce_on(&mut input)?;
     let mut lineage = lineage.into_lineage();
-    lineage.prompt_fingerprint = balance.prompt_fingerprint.map(str::to_owned);
+    lineage.prompt_fingerprint = delegate_schema::fingerprint(balance.prompt_fingerprint, &input);
     if input.worktree.is_none()
         && input.task_kind.is_some_and(|kind| kind.requires_worktree(input.text_only.unwrap_or(false)))
     {
@@ -375,6 +376,7 @@ fn place_admitted_delegate(
         && isolation.is_none() && input.worktree.is_none() && input.repo_path.is_none()
         && batch.is_none() && input.parent_run_id.is_none() && balance.caller_run_id.is_none()
         && input.text_only != Some(true) && input.base_branch.is_none();
+    if handoff { delegate_schema::refuse_peer(&input)?; }
     if handoff && (!can_link || input.target_node.as_deref().is_none_or(|node| !crate::workload_balancer::linked::valid_host(node))
         || input.task_kind.is_none() || input.provider == "auto" || explicit_text
         || parent.archived || input.id.is_none()) {
@@ -679,7 +681,7 @@ fn place_admitted_delegate(
             provider,
             model,
             worktree: None,
-        }, custom, Some(lineage), dispatch.prompt, pinned, local_limit, batch, now).map_err(map_service_error)?;
+        }, custom, Some(lineage), dispatch.prompt, input.output_schema.as_ref(), pinned, local_limit, batch, now).map_err(map_service_error)?;
         if let Some(balancer) = balance.balancer {
             balancer.record_dispatch("local");
         }
@@ -720,6 +722,7 @@ fn place_admitted_delegate(
             worktree: input.worktree,
             permission_mode: Some(mode),
             parent_permission_ceiling: None,
+            output_schema: input.output_schema,
         },
         Some(lineage), isolation, effort, batch, None, Some(ml_isolation), now,
     ) {

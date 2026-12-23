@@ -3,6 +3,9 @@
 use super::*;
 
 pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
+    if let Some(route) = crate::updater_restart_routes::RestartRoute::from_path(path) {
+        return Some(Resource::UpdaterRestart(route));
+    }
     if let Some(route) = DesktopRoute::resolve(path) {
         return Some(Resource::Desktop(route));
     }
@@ -64,6 +67,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         V1_HOOK_MODULES_TOGGLE_PATH => Some(Resource::HooksToggle),
         API_HOOKS_CONFIG_PATH => Some(Resource::HooksConfig),
         API_HOOKS_CUSTOM_PATH => Some(Resource::HooksCustom),
+        API_HOOKS_WRITE_SCAN_PATH => Some(Resource::HooksWriteScan),
         "/v1/token-efficiency/status" => Some(Resource::EfficiencyStatus),
         "/v1/token-efficiency/apply" => Some(Resource::EfficiencyApply),
         "/v1/token-efficiency/rollback" => Some(Resource::EfficiencyRollback),
@@ -74,6 +78,8 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         crate::clarify::CLARIFY_PATH => Some(Resource::Clarify),
         V1_PROMPT_HISTORY_PATH => Some(Resource::PromptHistory),
         V1_PROMPT_TRACE_PATH => Some(Resource::PromptTrace),
+        "/v1/prompt/budget" => Some(Resource::PromptBudget),
+        "/v1/schedules/blueprints" => Some(Resource::ScheduleBlueprints),
         V1_TURNS_EVENTS_PATH => Some(Resource::TurnEvents),
         V1_TURNS_SETTLEMENT_PATH => Some(Resource::TurnSettlement),
         V1_PROMPT_STEER_PATH => Some(Resource::PromptSteer),
@@ -148,12 +154,19 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/packs" => Some(Resource::Packs),
         _ if path.starts_with("/v1/packs/") => {
             let rest = path.strip_prefix("/v1/packs/")?;
-            let (id, export) = rest.strip_suffix("/export").map_or((rest, false), |id| (id, true));
-            crate::packs::valid_id(id).then_some(if export {
-                Resource::PackExport(id)
-            } else {
-                Resource::Pack(id)
-            })
+            let (id, action) = rest.split_once('/').map_or((rest, None), |(id, a)| (id, Some(a)));
+            let resource = match action {
+                None => Resource::Pack(id),
+                Some("export") => Resource::PackExport(id),
+                Some("waivers") => Resource::PackWaivers(id),
+                Some(_) => return None,
+            };
+            crate::packs::valid_id(id).then_some(resource)
+        }
+        "/v1/pack-removals" => Some(Resource::PackRemovals),
+        _ if path.starts_with("/v1/pack-removals/") => {
+            let id = path.strip_prefix("/v1/pack-removals/")?;
+            crate::packs::valid_id(id).then_some(Resource::PackRemoval(id))
         }
         "/v1/harnesses" => Some(Resource::CustomHarnesses),
         "/v1/models/registry" => Some(Resource::ModelRegistry),
@@ -306,6 +319,9 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
                 }
                 return None;
             }
+            if let Some(route) = misc_routes::DeliveryRoute::parse(path) {
+                return Some(Resource::Deliveries(route));
+            }
             if let Some(rest) = path.strip_prefix("/v1/messages/") {
                 if let Some(id) = rest.strip_suffix("/ack") {
                     return (!id.is_empty() && !id.contains('/')).then_some(Resource::MessageAck(id));
@@ -415,6 +431,13 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
                 }
                 return None;
             }
+            if let Some(rest) = path.strip_prefix("/v1/schedules/blueprints/") {
+                let single_segment = |id: &str| !id.is_empty() && !id.contains('/');
+                if let Some(id) = rest.strip_suffix("/instantiate") {
+                    return single_segment(id).then_some(Resource::ScheduleBlueprintInstantiate(id));
+                }
+                return single_segment(rest).then_some(Resource::ScheduleBlueprint(rest));
+            }
             // The preview route matched above, so preview is never parsed as an id.
             if let Some(rest) = path.strip_prefix(SCHEDULE_ITEM_PREFIX) {
                 let single_segment = |id: &str| !id.is_empty() && !id.contains('/');
@@ -427,6 +450,9 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
                 }
                 if let Some(id) = rest.strip_suffix(SCHEDULE_RUN_SUFFIX) {
                     return single_segment(id).then_some(Resource::ScheduleRun(id));
+                }
+                if let Some(id) = rest.strip_suffix(SCHEDULE_NOTEPAD_SUFFIX) {
+                    return single_segment(id).then_some(Resource::ScheduleNotepad(id));
                 }
                 return single_segment(rest).then_some(Resource::Schedule(rest));
             }

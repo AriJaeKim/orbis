@@ -562,6 +562,8 @@ function modalFixture(t) {
   w.HTMLElement.prototype.scrollIntoView = () => {};
   w.__fwCloseLeftDrawer = () => w.fwChatsSidebar.classList.remove("is-open");
   w.eval(read("assets/webview_quick_wins.js"));
+  w.eval(read("assets/slash_score.js"));
+  w.eval(read("assets/command_palette.js"));
   w.press = (target, key, opts) => target.dispatchEvent(new w.KeyboardEvent("keydown",
     { key, bubbles: true, cancelable: true, ...opts }));
   return w;
