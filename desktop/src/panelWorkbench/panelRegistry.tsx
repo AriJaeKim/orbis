@@ -9,8 +9,9 @@ import {
   cancelRuntimeRequest, decideApproval, inviteTeammate, loadApprovals, loadHud, loadQueue, loadRagSnapshot, loadTeam, reconcileApproval,
   saveBookmarks, updateRole,
   loadAirGap, loadContextPolicy, loadHardware, loadProviderAuth, loadRagFeed,
-  loadPools, loadPoolSettings, loadRefill, loadRouting, type Setting,
+  loadRefill, loadRouting, type Setting,
 } from "./panelFeeds";
+import { loadPools, loadPoolSettings } from "./poolFeeds";
 import { loadPacing } from "./pacingFeed";
 import { HostSummary } from "./HostSummary";
 import {

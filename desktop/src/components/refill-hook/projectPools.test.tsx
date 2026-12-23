@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProjectPoolsResponse } from "../../generated/v1-contract";
-import { loadPoolSettings } from "../../panelWorkbench/panelFeeds";
+import { loadPoolSettings } from "../../panelWorkbench/poolFeeds";
 import { ProjectPoolsSection } from "./ProjectPoolsSection";
 import { fromDraft, newGuard, newPool, projectSlug, toDraft, type PoolSettings } from "./projectPoolsModel";
 
