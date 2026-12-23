@@ -81,12 +81,12 @@ export type {
   RepairChange, RepairError, RepairReport, Scope, SessionResponse, Unrepairable
 };
 import type {
-  ElasticPoolsReason, HostGuard, HostPlacement, PoolHost, ProjectPool,
-  ProjectPoolReason, ProjectPoolStatus, ProjectPoolsResponse
+  ElasticPoolsReason, EngineLimits, HostGuard, HostPlacement, PoolHost, ProjectPool,
+  ProjectPoolReason, ProjectPoolStatus, ProjectPoolsResponse, SlotRefill
 } from "./v1-pools";
 export type {
-  ElasticPoolsReason, HostGuard, HostPlacement, PoolHost, ProjectPool,
-  ProjectPoolReason, ProjectPoolStatus, ProjectPoolsResponse
+  ElasticPoolsReason, EngineLimits, HostGuard, HostPlacement, PoolHost, ProjectPool,
+  ProjectPoolReason, ProjectPoolStatus, ProjectPoolsResponse, SlotRefill
 };
 import type {
   CreateProjectMemory, PatchProjectMemory, ProjectMemory, ProjectMemoryDeleted,
@@ -158,11 +158,6 @@ export type CoreMode = "bundled" | "custom";
 export type CustomCorePatch = {
   endpoint?: string;
   mode: CoreMode;
-};
-export type EngineLimits = {
-  max_backlog_items?: number | null;
-  max_concurrent_agents?: number | null;
-  max_open_prs?: number | null;
 };
 export type EngineSettings = {
   disk_free_gb?: number | null;
@@ -285,15 +280,6 @@ export type SafetyGuardrailsPatch = {
   mutation_and_drift_canaries?: boolean;
   protected_path_overlay_and_diff_gate?: boolean;
   signed_junit_merge_receipts?: boolean;
-};
-export type SlotRefill = {
-  burn_min_streams?: number | null;
-  enabled: boolean;
-  host_guards?: Array<HostGuard> | null;
-  max_active_streams?: number | null;
-  max_ram_pct?: number | null;
-  min_active_streams: number;
-  project_pools?: Array<ProjectPool> | null;
 };
 export type StatusResponse = {
   environment: string;

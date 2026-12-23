@@ -1,6 +1,11 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 export type ElasticPoolsReason = "ok" | "ram_gated" | "ram_unknown" | "cpu_gated" | "provider_held" | "global_limit";
+export type EngineLimits = {
+  max_backlog_items?: number | null;
+  max_concurrent_agents?: number | null;
+  max_open_prs?: number | null;
+};
 export type HostGuard = {
   host: string;
   max_cpu_pct?: number | null;
@@ -78,4 +83,13 @@ export type ProjectPoolsResponse = {
   refill_enabled: boolean;
   schema_version: number;
   unattributed_workers: number;
+};
+export type SlotRefill = {
+  burn_min_streams?: number | null;
+  enabled: boolean;
+  host_guards?: Array<HostGuard> | null;
+  max_active_streams?: number | null;
+  max_ram_pct?: number | null;
+  min_active_streams: number;
+  project_pools?: Array<ProjectPool> | null;
 };
