@@ -96,8 +96,10 @@ impl PromptDelegation<'_> {
             ..Default::default()
         };
         let (response, event) = portable::place(&input, self.sessions, snap, toggles, policy, balance, now)?;
-        let payload: Value = serde_json::from_slice(&response.body).map_err(|_| error(503, "delegate_receipt_unavailable"))?;
-        serde_json::from_value(payload["delegate"].clone()).map(|worker| (worker, event)).map_err(|_| error(503, "delegate_receipt_unavailable"))
+        let mut payload: Value = serde_json::from_slice(&response.body).map_err(|_| error(503, "delegate_receipt_unavailable"))?;
+        // The computer label belongs to the reply, not to the saved run.
+        if let Some(run) = payload["delegate"].as_object_mut() { run.remove("host_name"); }
+        serde_json::from_value(payload["delegate"].take()).map(|worker| (worker, event)).map_err(|_| error(503, "delegate_receipt_unavailable"))
     }
 }
 

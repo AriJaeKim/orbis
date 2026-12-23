@@ -88,7 +88,7 @@ fn place_delegate(
                 }
                 let response = match svc.get_delegate(&receipt.root) {
                     Ok(run) if run.parent_thread_id == input.parent_thread_id =>
-                        json_response(200, &json!({"schema_version": SCHEMA_VERSION, "delegate": run, "replayed": true, "routing": receipt.routing})),
+                        json_response(200, &json!({"schema_version": SCHEMA_VERSION, "delegate": crate::host_label::here(run), "replayed": true, "routing": receipt.routing})),
                     Ok(_) => return Err(error(409, "delegate_id_already_exists")),
                     Err(ServiceError::NotFound(_)) => json_response(202, &json!({
                         "schema_version":SCHEMA_VERSION,"run_id":receipt.root,"phase":receipt.phase,"replayed":true,
@@ -685,7 +685,7 @@ fn place_admitted_delegate(
         }
         return Ok(DelegatePlacement::Local(json_response(201, &json!({
             "schema_version": SCHEMA_VERSION,
-            "delegate": delegate,
+            "delegate": crate::host_label::here(&delegate),
             "command_plan": null,
             "routing": receipt,
             "routing_reason": receipt.reason,
@@ -743,7 +743,7 @@ fn place_admitted_delegate(
             };
             let mut payload = json!({
                 "schema_version": SCHEMA_VERSION,
-                "delegate": delegate,
+                "delegate": crate::host_label::here(&delegate),
                 "command_plan": command_plan,
                 "routing": receipt,
                 "isolation": isolation,

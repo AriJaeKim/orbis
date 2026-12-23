@@ -62,6 +62,41 @@ The current thread supplies the parent ID. Its history stays local. The sender p
 `/v1/delegates` with a named target node and `remote_project_id`. An unavailable target
 fails the request. The daemon never retries the work on a different computer.
 
+## Main and backup configuration
+
+One computer can be Main and one can be Backup. The others are Workers, which is the default.
+Main shares four groups of settings with its linked peers:
+
+- Auto routing rules
+- Safety guardrails
+- Slot refill settings
+- Provider pacing, including per-model rules
+
+Other settings stay local. Passwords, tokens, cookies, TLS keys, account data and local file paths
+are never included. Main leaves out rules that contain a path or something that looks like a secret.
+
+To set it up:
+
+1. Link the computers in both directions and keep fleet service sharing enabled.
+2. On each computer, open Peer computers on the web or Fleet settings on desktop. Choose the same
+   Main and Backup on all of them. A role is a local choice. A peer cannot change it or make itself Main.
+3. Select **Sync Now** or wait for the next refresh. In Sync means that this computer has the
+   latest revision it could verify.
+
+Change shared settings on Main. Main replaces changes that you make to those four groups on a Backup or
+Worker. Each snapshot has a schema version, revision, update time, SHA-256 hash, source node and source role.
+A follower rejects a snapshot with a wrong hash, an older revision, an unknown field or a source that
+is not the selected computer. It then keeps its current settings.
+
+When Main is offline, Backup serves its last verified snapshot and Workers show **Fallback Active**.
+Backup never creates a new revision. When Main returns, the higher revision wins. If Main was
+restored with an older revision, it continues after the newest revision that its peers hold.
+If two computers are both set to Main, sharing stops and the status asks you to choose one.
+
+The state is in `config-sync.json` in the daemon state directory. Do not copy it to another
+computer. `GET /v1/peers` returns the status under `config_sync`. `POST /v1/peers` accepts the
+actions `set_role` and `sync_config`. Peer sessions use `/v1/peers?scope=config_sync`.
+
 ## Schedule and backlog failover
 
 Link each computer to every other member in both directions. Allow service sharing

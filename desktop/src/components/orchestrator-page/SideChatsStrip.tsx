@@ -1,5 +1,6 @@
 import "./sideChatsStrip.css";
 import type { ThreadRunState } from "../../threadsWorkspaceModel";
+import { HostBadge } from "../../HostBadge";
 import { redactLogStream } from "../SubagentInspectorDrawer";
 
 export const SIDE_CHAT_MAX_LABEL_CHARS = 18;
@@ -17,6 +18,7 @@ export interface SideChatItem {
   kind: SideChatKind;
   status: SideChatStatus;
   model?: string | null;
+  hostName?: string | null;
   unreadCount?: number;
 }
 
@@ -88,6 +90,7 @@ export function formatSideChatTooltip(item: SideChatItem): string {
   if (item.model && item.model.trim().length > 0) {
     metaParts.push(item.model.trim());
   }
+  if (item.hostName) metaParts.push(`on ${item.hostName}`);
   const detail = rawSubtitle ? ` — ${redactLogStream(rawSubtitle)}` : "";
   return `${heading}${detail} — ${metaParts.join(" · ")}`;
 }
@@ -130,6 +133,7 @@ export function SideChatsStrip({
                 aria-hidden="true"
               />
               <span className="orch-sidechat-label">{label}</span>
+              <HostBadge name={item.hostName} className="orch-sidechat-host" />
               {typeof item.unreadCount === "number" && item.unreadCount > 0 ? (
                 <span className="orch-sidechat-unread" aria-label={`${item.unreadCount} unread`}>
                   {item.unreadCount}

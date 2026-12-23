@@ -88,3 +88,34 @@ def notes(wiring_status):
         "Mirror a T3 thread to one standby. Cancel before stopping. After release, resume manually or opt in to auto-resume. Forget finished checkpoints or let them expire after 30 days. "
         "On disconnect, web and Android try saved peers. Use the banner to switch back. See [peer setup](PEER_NODES.md)."
     )
+    config_status = wiring_status((
+        ("web/index.html", "data-config-sync"),
+        ("web/assets/peer_nodes.js", "set_role"),
+        ("web/assets/peer_nodes.js", "sync_config"),
+        ("desktop/src/settings/FleetSettingsView.tsx", "PeerConfigSyncCard"),
+        ("desktop/src-tauri/src/daemon_client.rs", "change_peer_config"),
+        ("rust/crates/fw-daemon/src/http/peers.rs", "config_sync"),
+        ("rust/crates/fw-daemon/src/http/auth.rs", "config_sync"),
+        ("rust/crates/fw-daemon/src/runtime/daemon_loop.rs", "config_sync"),
+        ("rust/crates/fw-daemon/src/toggles/store.rs", "mod config_sync"),
+    ))
+    yield (
+        f"**Main and backup configuration** \u00b7 {config_status}. Choose Main, Backup or Worker for each computer in "
+        "Peer computers on the web or Fleet settings on desktop. Main shares auto routing rules, safety guardrails, slot refill "
+        "and provider pacing with linked peers. Credentials, account data and local paths are never included. Followers reject "
+        "changed, stale or conflicting snapshots. Backup serves its last verified copy while Main is offline. "
+        "Use POST /v1/peers with `set_role` or `sync_config`. GET /v1/peers reports the revision and sync status. "
+        "See [Main and backup configuration](PEER_NODES.md)."
+    )
+    host_status = wiring_status((
+        ("web/index.html", "/assets/host_labels.js"),
+        ("web/index.html", "window.fwHost?.node(it)"),
+        ("desktop/src/ThreadsWorkspaceRows.tsx", "<HostBadge"),
+        ("desktop/src/components/SubagentInspectorDrawer.tsx", "<HostBadge"),
+        ("rust/crates/fw-daemon/src/http/session_routes.rs", "host_label::"),
+        ("rust/crates/fw-daemon/src/workload_balancer/linked.rs", "host_name"),
+    ))
+    yield (
+        f"**Computer labels** \u00b7 {host_status}. Running now, thread rows and thread headers on web and desktop name the "
+        "computer that runs the work. Thread and delegate API replies carry the same name in the optional `host_name` field."
+    )

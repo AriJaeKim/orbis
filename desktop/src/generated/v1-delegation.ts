@@ -17,6 +17,7 @@ export type Delegate = {
   error?: string | null;
   execution_role?: ExecutionRole;
   exit_code?: number | null;
+  host_name?: string | null;
   id: string;
   model: string;
   parent_run_id?: string | null;

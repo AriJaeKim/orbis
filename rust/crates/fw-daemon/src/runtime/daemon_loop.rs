@@ -632,7 +632,7 @@ where
             }
         }
         if !options.shared_state && Instant::now() >= next_lease_poll {
-            if let Some(b) = &failover { b.poll_lease(); }
+            if let Some(b) = &failover { b.poll_lease(); b.poll_config_sync(); }
             next_lease_poll = Instant::now() + Duration::from_secs(10);
         }
         if Instant::now() >= next {

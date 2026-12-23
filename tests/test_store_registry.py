@@ -192,6 +192,8 @@ class StoreRegistry(unittest.TestCase):
             # Created only when a failover group is configured.
             ("failover_leases", "failover-leases.json", "CanonicalJson", "failover_leases"),
             ("failover_leases_lock", "failover-leases.json.lock", "LockOrLog", "failover_leases"),
+            ("config_sync", "config-sync.json", "CanonicalJson", "config_sync"),
+            ("config_sync_lock", "config-sync.json.lock", "LockOrLog", "config_sync"),
             # Written on the first outbound remote delegate claim only.
             ("delegation_placement_claims", "delegation-placement-claims.json", "CanonicalJson", "workload_balancer::claims"),
         ):

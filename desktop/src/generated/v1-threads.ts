@@ -65,6 +65,7 @@ export type T3CreateRequest = {
 export type T3DetachedSummary = {
   archived?: boolean | null;
   detached: true;
+  host_name?: string | null;
   id: string;
   pinned?: boolean | null;
   project_id?: string | null;
@@ -128,6 +129,7 @@ export type T3Subagent = {
 };
 export type T3ThreadResponse = {
   detached?: true;
+  host_name?: string | null;
   id: string;
   messages: Array<T3Message>;
   next_before_id: string | null;
@@ -143,6 +145,7 @@ export type T3ThreadResponse = {
 };
 export type T3ThreadSummary = {
   archived?: boolean | null;
+  host_name?: string | null;
   id: string;
   model: string | null;
   parent_thread_id?: string | null;
@@ -278,6 +281,7 @@ export type ThreadInterruptResponse = {
 };
 export type ThreadListChild = {
   delegate_id?: string | null;
+  host_name?: string | null;
   id: string;
   model: string | null;
   parent_thread_id: string;
@@ -314,6 +318,7 @@ export type ThreadReceipt = {
 export type ThreadSummary = {
   archived: boolean;
   created_at: string;
+  host_name?: string | null;
   id: string;
   message_count: number | null;
   model: string;

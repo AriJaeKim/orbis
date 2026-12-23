@@ -91,6 +91,9 @@ pub enum Nullable<T> {
 
 #[derive(JsonSchema)]
 pub struct ThreadSummary {
+    /// The computer that runs this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
     pub id: String,
     pub title: String,
     pub provider: String,
@@ -122,6 +125,9 @@ pub enum ThreadListItem<T> {
 
 #[derive(JsonSchema)]
 pub struct ThreadListChild {
+    /// The computer that runs this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
     pub id: String,
     #[schemars(extend("enum" = ["t3", "delegate"]))]
     pub source: String,
@@ -305,6 +311,9 @@ pub struct T3RecentOutput {
 
 #[derive(JsonSchema)]
 pub struct T3ThreadSummary {
+    /// The computer that runs this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
     pub parent_thread_id: Option<String>,
     pub pinned: Option<bool>,
     pub archived: Option<bool>,
@@ -326,6 +335,9 @@ pub struct T3ThreadSummary {
 
 #[derive(JsonSchema)]
 pub struct T3DetachedSummary {
+    /// The computer that runs this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
     #[schemars(extend("const" = "t3"))]
     pub source: String,
     pub id: String,
@@ -407,6 +419,9 @@ pub struct T3Trace {
 
 #[derive(JsonSchema)]
 pub struct T3ThreadResponse {
+    /// The computer that runs this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
     /// The live read succeeded, but the saved copy could not be refreshed.
     #[serde(default)]
     #[schemars(with = "String", extend("const" = "degraded"))]

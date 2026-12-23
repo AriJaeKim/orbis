@@ -130,6 +130,7 @@ fn lookup_response(result: Option<(u16, Vec<u8>)>, endpoint: &PeerEndpoint, id: 
         && data["delegate"]["id"] == id && data["delegate"]["parent_thread_id"] == parent {
         let mut safe=crate::http::peer_export::receipt(&data);
         safe["target_node"]=json!(endpoint.name);
+        safe["delegate"]["host_name"]=json!(crate::host_label::short(&endpoint.name));
         safe["replayed"]=json!(true);
         return json_response(HTTPS_OK,&safe);
     }
@@ -161,6 +162,7 @@ fn map_dispatch_response(
     // Older peers may still serialize their private runner packet.
     response = crate::http::peer_export::receipt(&response);
     response["target_node"] = json!(endpoint.name);
+    response["delegate"]["host_name"] = json!(crate::host_label::short(&endpoint.name));
     response["routing_reason"] = json!("prefer_mesh_peer");
     json_response(HTTPS_CREATED, &response)
 }
@@ -256,6 +258,18 @@ pub(crate) fn lease(
     if !sharing.failover_peer(&endpoint.name, &endpoint.ip) { return Some((403, Vec::new())); }
     let scope = if payload.is_some() { "lease_handoff" } else { "lease" };
     request(store, endpoint, &format!("/v1/peers?scope={scope}"), payload, || Some(()))
+}
+
+/// `None` means unreachable. A refusal returns its HTTP status.
+pub(crate) fn config_sync(
+    store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, payload: Option<&crate::config_sync::Snapshot>,
+) -> Option<(u16, Vec<u8>)> {
+    if endpoint.session.is_none() { return Some((401, Vec::new())); }
+    let sharing = crate::toggles::FleetSharingConfig::from_store(Some(store));
+    if !sharing.effective(&[&endpoint.name, &endpoint.ip], crate::toggles::FleetCapability::Services) {
+        return Some((403, Vec::new()));
+    }
+    request(store, endpoint, "/v1/peers?scope=config_sync", payload, || Some(()))
 }
 
 fn exchange<T: serde::Serialize>(
@@ -474,6 +488,7 @@ mod tests {
         assert_eq!(ok.status, 201);
         let ok_json: Value = serde_json::from_slice(&ok.body).expect("json");
         assert_eq!(ok_json["target_node"], endpoint.name);
+        assert_eq!(ok_json["delegate"]["host_name"], endpoint.name.split('.').next().unwrap());
         assert_eq!(ok_json["routing_reason"], "prefer_mesh_peer");
 
         let mismatched_id = serde_json::to_vec(&json!({

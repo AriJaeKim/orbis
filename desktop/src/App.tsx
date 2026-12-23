@@ -912,7 +912,7 @@ export function App(
           subtitle: !isThread ? (delegate?.summary ?? null) : null,
           kind: delegateIdSet.has(summary.id) || summary.parentThreadId !== null ? "subagent" : "thread",
           status: mapThreadRunStateToSideChatStatus(summary.runState),
-          model: summary.model,
+          model: summary.model, hostName: summary.hostName,
           unreadCount: summary.unreadCount,
         };
       })

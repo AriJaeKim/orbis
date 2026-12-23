@@ -1,0 +1,220 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { CollapsibleCard } from "../CollapsibleCard";
+import {
+  changePeerConfigSync,
+  fetchPeerConfigSync,
+  peerRole,
+  type PeerConfigSync,
+  type PeerConfigSyncAction,
+  type PeerRole,
+} from "../peerConfigSyncApi";
+import "./fleetMeshSharing.css";
+
+export const PEER_CONFIG_SYNC_CARD_ID = "peer-config-sync";
+const REFRESH_MS = 10_000;
+
+const ROLE_LABELS: Record<PeerRole, string> = { main: "Main", backup: "Backup", worker: "Worker" };
+const ROLES = Object.keys(ROLE_LABELS) as PeerRole[];
+const STATUS_LABELS: Record<string, string> = {
+  in_sync: "In Sync",
+  fallback_active: "Fallback Active",
+  stale: "Stale",
+  unconfigured: "Not set up",
+  unknown: "Not checked",
+  offline: "Offline",
+  refused: "Refused",
+};
+const ERROR_TEXT: Record<string, string> = {
+  main_not_selected: "Choose the Main computer.",
+  main_not_linked: "Link the Main computer again.",
+  main_refused: "Main refused this computer. Link it again on both computers.",
+  main_not_ready: "Choose Main on that computer too.",
+  main_offline: "Main is offline and no verified backup is available.",
+  main_and_backup_offline: "Main and Backup are offline. This computer keeps its last verified settings.",
+  another_main: "Another computer is also set as Main. Keep only one.",
+};
+
+function statusLabel(status: string): string {
+  return STATUS_LABELS[status] ?? "Unknown";
+}
+
+export interface PeerConfigSyncCardProps {
+  minimized?: boolean;
+  onToggleMinimize?: (id: string) => void;
+  load?: () => Promise<PeerConfigSync>;
+  save?: (payload: PeerConfigSyncAction) => Promise<PeerConfigSync>;
+}
+
+interface NodeRowProps {
+  label: string;
+  role: PeerRole;
+  status: string;
+  disabled: boolean;
+  onRole: (role: PeerRole) => void;
+}
+
+function NodeRow({ label, role, status, disabled, onRole }: NodeRowProps) {
+  return (
+    <tr>
+      <td className="fms-col-machine">
+        <span className="fms-machine-name">{label}</span>
+      </td>
+      <td>
+        <span className={`fms-badge${role === "worker" ? "" : " fms-badge-self"}`}>{ROLE_LABELS[role]}</span>
+      </td>
+      <td>
+        <span className={`fms-pill${status === "in_sync" ? " fms-pill-ok" : ""}`}>{statusLabel(status)}</span>
+      </td>
+      <td>
+        <select
+          aria-label={`Config role for ${label}`}
+          value={role}
+          disabled={disabled}
+          onChange={(event) => onRole(peerRole(event.target.value))}
+        >
+          {ROLES.map((value) => (
+            <option key={value} value={value}>
+              {ROLE_LABELS[value]}
+            </option>
+          ))}
+        </select>
+      </td>
+    </tr>
+  );
+}
+
+export function PeerConfigSyncCard({
+  minimized: controlledMinimized,
+  onToggleMinimize,
+  load = fetchPeerConfigSync,
+  save = changePeerConfigSync,
+}: PeerConfigSyncCardProps) {
+  const [ownMinimized, setOwnMinimized] = useState(false);
+  const minimized = controlledMinimized ?? ownMinimized;
+  const [data, setData] = useState<PeerConfigSync | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // A read that started before a change, or after unmount, must not replace newer state.
+  const version = useRef(0);
+  const busy = useRef(false);
+
+  const refresh = useCallback(async () => {
+    if (busy.current) return;
+    const current = ++version.current;
+    try {
+      const next = await load();
+      if (current !== version.current) return;
+      setData(next);
+      setError(null);
+    } catch {
+      if (current !== version.current) return;
+      setData(null);
+      setError("Config sync status is unavailable.");
+    }
+  }, [load]);
+
+  // eslint-disable-next-line no-restricted-syntax -- polls the daemon while the card is open
+  useEffect(() => {
+    if (minimized) return;
+    void refresh();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void refresh();
+    }, REFRESH_MS);
+    return () => {
+      window.clearInterval(timer);
+      version.current += 1;
+    };
+  }, [minimized, refresh]);
+
+  const change = async (payload: PeerConfigSyncAction) => {
+    if (busy.current) return;
+    busy.current = true;
+    const current = ++version.current;
+    setSaving(true);
+    setError(null);
+    try {
+      const next = await save(payload);
+      if (current === version.current) setData(next);
+    } catch {
+      if (current === version.current) {
+        setError("Could not update config sync. Check that the computers are linked and online.");
+      }
+    } finally {
+      busy.current = false;
+      setSaving(false);
+    }
+  };
+
+  const config = data?.config;
+  const summary = config ? `${ROLE_LABELS[config.local_role]} · ${statusLabel(config.status)}` : "Status unavailable";
+
+  return (
+    <CollapsibleCard
+      id={PEER_CONFIG_SYNC_CARD_ID}
+      title="Main / Backup Config Sync"
+      summary={summary}
+      minimized={minimized}
+      onToggleMinimize={onToggleMinimize ?? (() => setOwnMinimized((value) => !value))}
+    >
+      <div className="fms-card-body">
+        {error && (
+          <div className="banner error" role="alert">
+            {error}
+          </div>
+        )}
+        {!data && !error && <p className="fms-note">Loading config sync…</p>}
+        {config && (
+          <>
+            <p className="fms-note" role="status">
+              {statusLabel(config.status)} · Revision {config.config_revision} · Last sync{" "}
+              {config.last_sync_at_ms ? new Date(config.last_sync_at_ms).toLocaleString() : "never"}
+            </p>
+            {config.error && (
+              <p className="fms-note">
+                {ERROR_TEXT[config.error] ?? `Config sync needs attention: ${config.error}`}
+              </p>
+            )}
+            <div className="fms-matrix-wrap">
+              <table className="fms-matrix" aria-label="Config sync roles">
+                <thead>
+                  <tr>
+                    <th scope="col" className="fms-col-machine">
+                      Computer
+                    </th>
+                    <th scope="col">Role</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Change role</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <NodeRow
+                    label="This computer"
+                    role={config.local_role}
+                    status={config.status}
+                    disabled={saving}
+                    onRole={(role) => void change({ action: "set_role", role })}
+                  />
+                  {data.peers.map((peer) => (
+                    <NodeRow
+                      key={peer.node_id}
+                      label={peer.node_id}
+                      role={peer.role}
+                      status={peer.sync_status}
+                      disabled={saving}
+                      onRole={(role) => void change({ action: "set_role", role, node_id: peer.node_id })}
+                    />
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div>
+              <button type="button" disabled={saving} onClick={() => void change({ action: "sync_config" })}>
+                {saving ? "Syncing…" : "Sync Now"}
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    </CollapsibleCard>
+  );
+}

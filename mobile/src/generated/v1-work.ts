@@ -448,6 +448,7 @@ export type ThreadRecord = {
   archived?: boolean;
   clear_events?: Array<ThreadClearEvent>;
   created_at: string;
+  host_name?: string | null;
   id: string;
   messages: Array<ThreadMessage>;
   model: string;

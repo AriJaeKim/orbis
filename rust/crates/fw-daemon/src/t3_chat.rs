@@ -181,6 +181,7 @@ fn list(db: &Connection, offset: u32) -> rusqlite::Result<Value> {
         "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id=?1",
     )?;
     for thread in &mut threads {
+        crate::host_label::stamp(thread);
         if let Some(id) = thread["id"].as_str()
             && let Ok(raw) = binding_stmt.query_row([id], |row| row.get::<_, String>(0))
             && let Some((provider, model)) = binding::binding(&raw)
