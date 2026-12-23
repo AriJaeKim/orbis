@@ -7,6 +7,7 @@ test('BL-0083: a capped backlog list says how many of the total are shown', () =
   assert.equal(formatListTruncation(20, 20), null);
   assert.equal(formatListTruncation(0, 0), null);
   assert.equal(formatListTruncation(20, null), null);
+  for (const shown of [NaN, Infinity, -5]) assert.equal(formatListTruncation(shown, 57), null);
 });
 
 test('BL-0087: empty capabilities are distinct from unknown capabilities', () => {

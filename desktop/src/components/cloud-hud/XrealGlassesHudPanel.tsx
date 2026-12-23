@@ -38,8 +38,8 @@ export interface XrealGlassesHudPanelViewProps {
 /** Rounding must not turn a small or negative reading into "0 GB". */
 function formatDiskHeadroomGb(gb: number): string {
   if (gb > 0 && gb < 0.5) return "<0.5 GB";
-  if (gb < 0 && gb >= -0.5) return "-<0.5 GB";
-  return `${Math.round(gb)} GB`;
+  if (gb < 0 && gb > -0.5) return "-<0.5 GB";
+  return `${gb < 0 ? -Math.round(-gb) : Math.round(gb)} GB`;
 }
 
 export function XrealGlassesHudPanelView({

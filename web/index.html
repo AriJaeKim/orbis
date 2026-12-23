@@ -37880,7 +37880,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     // 3. Real /v1/live CORE Gate runner(s)
     if (running.length > 0) {
       running.slice(0, 2).forEach((r) => {
-        const elap = typeof r.elapsed_s === "number"
+        const elap = Number.isFinite(r.elapsed_s) && r.elapsed_s >= 0
           ? ((secs) => Math.floor(secs / 60) + "m " + (secs % 60) + "s")(Math.round(r.elapsed_s))
           : "active";
         host.appendChild(pcCreateAgentCard(

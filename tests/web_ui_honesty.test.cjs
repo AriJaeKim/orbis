@@ -54,5 +54,6 @@ test("BL-0093: CORE Gate elapsed time rounds total seconds before splitting", ()
   assert.equal(elapsed(59.6), "1m 0s");
   assert.equal(elapsed(119.5), "2m 0s");
   assert.equal(elapsed(59.4), "0m 59s");
-  assert.equal(elapsed(undefined), "active");
+  for (const unmeasured of [undefined, NaN, Infinity, -5]) assert.equal(elapsed(unmeasured), "active");
+  assert.equal(elapsed(0), "0m 0s");
 });

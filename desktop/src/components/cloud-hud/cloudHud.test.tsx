@@ -578,7 +578,7 @@ describe("cloud-hud.css — mobile-first, #000000 lens, and forced-colors safety
 describe("BL-0095: XREAL HUD disk headroom", () => {
   it("keeps sub-0.5 GB and negative readings distinct from 0 GB", () => {
     const cases: ReadonlyArray<[number, string]> = [
-      [0, "0 GB"], [0.2, "<0.5 GB"], [0.5, "1 GB"], [-0.2, "-<0.5 GB"], [-0.5, "-<0.5 GB"], [-3.6, "-4 GB"],
+      [0, "0 GB"], [0.2, "<0.5 GB"], [0.5, "1 GB"], [-0.2, "-<0.5 GB"], [-0.5, "-1 GB"], [-1.5, "-2 GB"], [-3.6, "-4 GB"],
     ];
     for (const [diskHeadroomGb, label] of cases) {
       const html = renderToStaticMarkup(

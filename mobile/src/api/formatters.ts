@@ -33,7 +33,8 @@ export function formatReset(epochSeconds: unknown, now: number): string {
 
 export function formatListTruncation(shown: number, total: number | null | undefined): string | null {
   const count = finite(total);
-  return count !== null && count > shown ? 'Showing ' + shown + ' of ' + count : null;
+  const visible = finite(shown);
+  return visible !== null && visible >= 0 && count !== null && count > visible ? 'Showing ' + visible + ' of ' + count : null;
 }
 
 export function formatCapabilities(capabilities: readonly string[] | null | undefined): string {
