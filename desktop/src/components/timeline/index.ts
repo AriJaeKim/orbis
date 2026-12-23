@@ -94,6 +94,7 @@ export type {
   MaximizeUsageModules,
   MaximizeUsageState,
   MaximizeUsageMode,
+  MaximizeUsageHoldReason,
   MaximizeUsageProjection,
   ProviderQuotaPill,
   StorageLike,
