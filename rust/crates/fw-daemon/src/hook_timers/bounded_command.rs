@@ -110,7 +110,7 @@ pub(crate) fn run(spec: &BoundedCommand<'_>) -> Result<RawCommandOutput, String>
     let timeout = Duration::from_millis(spec.timeout_ms);
     let mut out = RawCommandOutput::default();
     loop {
-        match guard.try_wait_exited() {
+        match crate::runtime::interrupt::try_wait_exited(&mut guard) {
             Ok(Some(status)) => {
                 out.exit_code = status.code();
                 break;

@@ -62,6 +62,10 @@ impl AgentRunner for ScriptRunner {
         self.stagger_ms
     }
 
+    fn active_delegate_count(&self) -> Option<usize> {
+        Some(self.live.load(Ordering::SeqCst))
+    }
+
     fn reserve_capacity(&self) -> Result<RunnerPermit, RunnerError> {
         let limit = self.limit.load(Ordering::SeqCst);
         if self.live.load(Ordering::SeqCst) >= limit {

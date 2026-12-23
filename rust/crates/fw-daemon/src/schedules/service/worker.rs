@@ -1,6 +1,10 @@
 //! Scheduler access and background worker lifecycle.
 
 use super::*;
+use crate::runtime::{
+    admission::{AdmissionGate, WorkKind},
+    interrupt,
+};
 use chrono::Utc;
 use std::{
     io,
@@ -458,6 +462,16 @@ pub struct SchedulerWorker {
 
 impl SchedulerWorker {
     pub fn spawn(service: Arc<ScheduleService>, interval: Duration) -> io::Result<Self> {
+        Self::spawn_gated(service, interval, AdmissionGate::default())
+    }
+
+    /// While `gate` is closed, only manual runs that were already accepted are run. Once it
+    /// is interrupted, queued runs stay stored for the next daemon.
+    pub fn spawn_gated(
+        service: Arc<ScheduleService>,
+        interval: Duration,
+        gate: AdmissionGate,
+    ) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let worker_service = Arc::clone(&service);
@@ -481,13 +495,25 @@ impl SchedulerWorker {
                             });
                         }
                     };
+                interrupt::install(&gate);
                 while !worker_stop.load(Ordering::Relaxed) {
-                    run_guarded(&|| worker_service.tick(Utc::now().timestamp_millis()));
+                    run_guarded(&|| {
+                        let now = Utc::now().timestamp_millis();
+                        if let Ok(_permit) = gate.try_enter(WorkKind::Schedule) {
+                            return worker_service.tick(now);
+                        }
+                        // `tick` checks the failover lease itself; draining does not.
+                        if worker_service.check_lease().is_err() {
+                            return ScheduleTickReport::default();
+                        }
+                        let _permit = gate.enter_accepted(WorkKind::Schedule);
+                        worker_service.drain_pending(now)
+                    });
                     worker_service.wait_for_work(interval, &worker_stop);
                 }
                 loop {
                     let pending = worker_service.lock_pending().len();
-                    if pending == 0 || worker_service.estopped() {
+                    if pending == 0 || worker_service.estopped() || gate.is_interrupted() {
                         break;
                     }
                     run_guarded(&|| worker_service.drain_pending(Utc::now().timestamp_millis()));
@@ -513,6 +539,15 @@ impl SchedulerWorker {
     /// scheduler's `schedules.worker.lock`, never reconciles another daemon's
     /// pending entries, and never polls cadence-due schedules or catalog loops.
     pub fn spawn_manual(service: Arc<ScheduleService>) -> io::Result<Self> {
+        Self::spawn_manual_gated(service, AdmissionGate::default())
+    }
+
+    /// Every queued run was accepted before it reached this worker, so a closed
+    /// `gate` only counts them.
+    pub fn spawn_manual_gated(
+        service: Arc<ScheduleService>,
+        gate: AdmissionGate,
+    ) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let worker_service = Arc::clone(&service);
@@ -538,6 +573,7 @@ impl SchedulerWorker {
                     if worker_stop.load(Ordering::Relaxed) {
                         break;
                     }
+                    let _permit = gate.enter_accepted(WorkKind::Schedule);
                     run_guarded(&|| worker_service.drain_manual(Utc::now().timestamp_millis()));
                 }
                 while worker_service.has_ready_manual_work(Utc::now().timestamp_millis()) {
@@ -590,9 +626,14 @@ impl SchedulerWorker {
         })
     }
 
-    pub fn shutdown(&mut self) {
+    /// Asks the worker to stop after its queued runs, without waiting.
+    pub(crate) fn request_stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
         self.service.wake_waiter();
+    }
+
+    pub fn shutdown(&mut self) {
+        self.request_stop();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }

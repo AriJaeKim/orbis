@@ -193,6 +193,9 @@ export const V1_ROUTES = Object.freeze({
   patchUiTheme: "/v1/ui/theme",
   postUpdaterCheck: "/v1/updater/check",
   postUpdaterRemove: "/v1/updater/remove",
+  postUpdaterRestartCancel: "/v1/updater/restart-cancel",
+  postUpdaterRestartForce: "/v1/updater/restart-force",
+  postUpdaterRestartWhenIdle: "/v1/updater/restart-when-idle",
   postUpdaterRestore: "/v1/updater/restore",
   getUpdaterStatus: "/v1/updater/status",
   getWakeInbox: "/v1/wake/inbox",
@@ -482,14 +485,6 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getUiTheme); },
   async patchUiTheme<T>(request: Request<"PATCH", typeof V1_ROUTES.patchUiTheme, T>) {
     return request("PATCH", V1_ROUTES.patchUiTheme); },
-  async postUpdaterCheck<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterCheck, T>) {
-    return request("POST", V1_ROUTES.postUpdaterCheck); },
-  async postUpdaterRemove<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterRemove, T>) {
-    return request("POST", V1_ROUTES.postUpdaterRemove); },
-  async postUpdaterRestore<T>(request: Request<"POST", typeof V1_ROUTES.postUpdaterRestore, T>) {
-    return request("POST", V1_ROUTES.postUpdaterRestore); },
-  async getUpdaterStatus<T>(request: Request<"GET", typeof V1_ROUTES.getUpdaterStatus, T>) {
-    return request("GET", V1_ROUTES.getUpdaterStatus); },
   async getWakeInbox<T>(request: Request<"GET", typeof V1_ROUTES.getWakeInbox, T>) {
     return request("GET", V1_ROUTES.getWakeInbox); },
   async postWorktreesPrune<T>(request: Request<"POST", typeof V1_ROUTES.postWorktreesPrune, T>) {

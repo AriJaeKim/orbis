@@ -202,6 +202,9 @@ class StoreRegistry(unittest.TestCase):
             ("provider_outages", "provider-outages.sqlite3", "CanonicalSqlite", "provider_outage::store"),
             # Written on the first outbound remote delegate claim only.
             ("delegation_placement_claims", "delegation-placement-claims.json", "CanonicalJson", "workload_balancer::claims"),
+            # Written by a requested restart only.
+            ("restart_intent", "restart-intent.json", "LockOrLog", "service::relaunch"),
+            ("restart_result", "restart-result.json", "LockOrLog", "service::relaunch"),
         ):
             self.assertIn(entry, stores())
             paths.remove(entry[1])

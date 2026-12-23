@@ -158,7 +158,7 @@ impl CurlFetch {
             IpAddr::V4(v4) => format!("{host}:{port}:{v4}"),
             IpAddr::V6(v6) => format!("{host}:{port}:[{v6}]"),
         };
-        let mut cmd = Command::new("curl");
+        let mut cmd = Command::new(fw_core::windows_host::curl_program());
         cmd.args([
             "-q",
             "--silent",

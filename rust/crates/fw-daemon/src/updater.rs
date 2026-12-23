@@ -152,7 +152,7 @@ fn point(bytes: [u8; 32]) -> bool {
         .is_some_and(|p| p.compress() == enc && !p.is_small_order() && p.is_torsion_free())
 }
 pub fn platform() -> String {
-    format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS)
+    format!("{}-{}", fw_core::windows_host::process_arch().target_name(), std::env::consts::OS)
 }
 fn verify_manifest(m: &Manifest, key: [u8; 32]) -> io::Result<()> {
     let sig = hex::decode(&m.signature)

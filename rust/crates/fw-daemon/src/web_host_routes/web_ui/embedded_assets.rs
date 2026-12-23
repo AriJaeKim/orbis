@@ -229,6 +229,16 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/x_watch_panel.js"),
     ),
     (
+        "restart_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/restart_panel.js"),
+    ),
+    (
+        "gpu_memory.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/gpu_memory.js"),
+    ),
+    (
         "turn_events_panel.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/turn_events_panel.js"),

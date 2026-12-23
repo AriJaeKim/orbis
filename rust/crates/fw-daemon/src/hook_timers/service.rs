@@ -75,7 +75,7 @@ impl HookTimerService {
         self.tick_with_stop(now_ms, None)
     }
 
-    fn tick_with_stop(&self, now_ms: i64, stop: Option<&AtomicBool>) -> HookTimerTickReport {
+    pub(super) fn tick_with_stop(&self, now_ms: i64, stop: Option<&AtomicBool>) -> HookTimerTickReport {
         if self.store.paused() {
             return HookTimerTickReport::default();
         }
@@ -221,7 +221,7 @@ impl HookTimerService {
         }
     }
 
-    fn wake_waiter(&self) {
+    pub(super) fn wake_waiter(&self) {
         if let Ok(_guard) = self.wakeup_lock.lock() {
             self.wakeup.notify_all();
         }
@@ -262,52 +262,5 @@ impl HookTimerAccess {
             Self::Ready(service) => Some(service),
             Self::Disabled | Self::StoreUnavailable => None,
         }
-    }
-}
-
-/// Background worker thread that ticks [`HookTimerService`] on an interval and
-/// wakes immediately when a manual run is queued.
-pub struct HookTimerWorker {
-    service: Arc<HookTimerService>,
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-impl HookTimerWorker {
-    pub fn spawn(service: Arc<HookTimerService>, interval: Duration) -> io::Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop);
-        let worker_service = Arc::clone(&service);
-        let handle = thread::Builder::new()
-            .name(HOOK_TIMER_THREAD_NAME.into())
-            .spawn(move || {
-                while !worker_stop.load(Ordering::Relaxed) {
-                    let report =
-                        worker_service.tick_with_stop(Utc::now().timestamp_millis(), Some(&worker_stop));
-                    if let Some(err) = &report.store_error {
-                        eprintln!("fw-daemon: hook timer tick store error: {err}");
-                    }
-                    worker_service.wait_for_work(interval, &worker_stop, report.retry_queue_len);
-                }
-            })?;
-        Ok(Self {
-            service,
-            stop,
-            handle: Some(handle),
-        })
-    }
-
-    pub fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.service.wake_waiter();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for HookTimerWorker {
-    fn drop(&mut self) {
-        self.shutdown();
     }
 }

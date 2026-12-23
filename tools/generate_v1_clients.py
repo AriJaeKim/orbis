@@ -414,7 +414,8 @@ export function scheduleClient(
         elif (profile or name in queries or path.startswith(("/v1/messages", "/v1/threads", "/v1/integrations/t3/threads"))
                 or name in {"getMediaLocal", "getThreadOutput"}):
             threads += "".join("  " + line for line in method.splitlines(keepends=True))
-        elif path.startswith(("/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/")) or path in {"/v1/doctor", "/v1/estop"}:
+        elif (path.startswith(("/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/", "/v1/updater/"))
+                or path in {"/v1/doctor", "/v1/estop"}):
             onboarding += "".join("  " + line for line in method.splitlines(keepends=True))
         else:
             client += method

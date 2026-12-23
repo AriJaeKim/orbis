@@ -160,6 +160,7 @@ pub mod toggles;
 mod tokens;
 pub mod ui_theme;
 pub mod updater;
+mod updater_restart_routes;
 pub mod usage_limit_recovery;
 pub mod user_facing_errors;
 pub mod wake_inbox;

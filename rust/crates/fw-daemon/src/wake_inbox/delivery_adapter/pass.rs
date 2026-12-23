@@ -3,6 +3,7 @@ use super::{LiveServices, MessageEnvelope, Mutex, ThreadStore, WakeInbox, attemp
 use crate::{
     delivery_ledger::{Ledger, request_key},
     execution_journal::Owner,
+    runtime::admission::{AdmissionGate, WorkKind},
     t3_chat::{self, DeliveryMode, Request, SendOutcome, TargetState},
 };
 use fw_contract::delivery::{DeliveryCode, DeliveryState};
@@ -18,6 +19,8 @@ pub(super) struct Context<'a> {
     pub inbox: &'a WakeInbox,
     pub profiles: &'a Mutex<ThreadStore>,
     pub live: &'a LiveServices,
+    /// Closed while a restart drains.
+    pub gate: &'a AdmissionGate,
 }
 
 impl Context<'_> {
@@ -90,6 +93,8 @@ impl Worker {
                 self.after = msg.seq;
                 continue;
             }
+            // A refused message stays queued and is retried on a later pass.
+            let Ok(_permit) = ctx.gate.try_enter(WorkKind::Mailbox) else { break };
             let outcome = attempt(ctx.inbox, ctx.profiles, ctx.live, &msg, |live, id, key, input, mode, auth| {
                 send(live, id, key.into(), input, mode, auth)
             });
@@ -138,6 +143,10 @@ impl Worker {
                 // The rest of the queue has not been checked yet.
                 return Ok(Some(clock()));
             }
+            // Refused before the claim, so a drain never costs an attempt.
+            let Ok(_permit) = ctx.gate.try_enter(WorkKind::Mailbox) else {
+                return Ok(Some(clock().saturating_add(MAX_WAIT_MS)));
+            };
             if self.step(ctx, &mut ledger, &me, userdata, msg, clock, send)? {
                 self.after = msg.seq;
                 sent += 1;

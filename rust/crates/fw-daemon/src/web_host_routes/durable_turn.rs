@@ -183,6 +183,22 @@ impl Journal {
         db.commit()?;
         Ok(Self(Mutex::new(connection), dir.to_path_buf(), Default::default()))
     }
+    /// Open turns owned by this process; `None` when the journal cannot be read.
+    pub(crate) fn open_count(&self) -> Option<usize> {
+        let mine = Owner::new().ok()?;
+        let db = self.0.lock().ok()?;
+        let mut query = db
+            .prepare("SELECT owner FROM turns WHERE status IN ('accepted','running')")
+            .ok()?;
+        let owners = query
+            .query_map([], |row| row.get::<_, String>(0))
+            .ok()?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .ok()?;
+        // An unreadable owner could be this process, so the count is unknown.
+        let owners = owners.iter().map(|owner| serde_json::from_str::<Owner>(owner).ok()).collect::<Option<Vec<_>>>()?;
+        Some(owners.iter().filter(|owner| (owner.pid, owner.start_s) == (mine.pid, mine.start_s)).count())
+    }
     /// One bounded page of lifecycle events after `after_seq`, oldest first.
     pub(crate) fn events(&self, after_seq: i64, limit: usize, thread: Option<&str>) -> Option<Value> {
         let db = self.0.lock().ok()?;

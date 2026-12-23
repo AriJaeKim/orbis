@@ -5,7 +5,7 @@
 //! Only a run that did nothing before the outage is started again.
 #![forbid(unsafe_code)]
 
-use super::cancel_watch::{CancelWatch, Stop, wait_while};
+use super::cancel_watch::{CancelWatch, Stop};
 use super::{
     AgentRunner, CommandPlan, CompletionEvent, CompletionSink, LaunchGuard, OutputChunk,
     RunRequest, RunnerPermit,
@@ -136,7 +136,7 @@ impl OutageSink {
 
     /// `None` when cancelled, no longer allowed, out of time, or the daemon is stopping.
     fn wait_for_turn(&self, scope_id: &str, flag: &AtomicBool) -> Option<RunnerPermit> {
-        let wait_until = |at: i64| wait_while(flag, || self.outages.now() < at);
+        let wait_until = |at: i64| self.watch.wait_while(flag, || self.outages.now() < at);
         loop {
             match self.outages.admit(&self.route, scope_id, self.outages.now()) {
                 Admission::Parked => return None,

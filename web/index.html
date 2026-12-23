@@ -18406,7 +18406,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
               </div>
             </details>
           </div>
-
+          <details class="setting-group fw-monitor" id="restartPanel"><summary class="setting-group-label">Restart Daemon</summary></details>
           <!-- Overview Visibility Blocks (synced 2-way with Customize FW) -->
           <div class="setting-group" id="settingsLoginAccessGroup" data-settings-open
             data-settings-subtitle="Login status and what remote (Tailscale) access needs.">
@@ -21687,7 +21687,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="/assets/operator_panel.js"></script>
 <script src="/assets/model_drift_panel.js"></script>
 <script src="/assets/pr_watch_panel.js"></script>
-<script src="/assets/x_watch_panel.js"></script>
+<script src="/assets/x_watch_panel.js"></script><script src="/assets/restart_panel.js"></script><script src="/assets/gpu_memory.js"></script>
 <script src="/assets/turn_events_panel.js"></script>
 <script src="/assets/context_lifecycle_panel.js"></script>
 <script src="/assets/thread_main_model.js"></script>
@@ -43407,10 +43407,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             cpu: cpuStr,
             ram: ramStr,
             disk: diskStr,
-            gpu: svcStr,
+            gpu: window.fwGpuMemoryText(hw.gpu),
             os: hw.os_name || n.os || "Windows",
             uptime: hw.uptime_s != null ? fmtDurShort(hw.uptime_s) : "Unknown",
-            jobs: jobStr
+            jobs: jobStr + " · " + svcStr
           }
         };
       }

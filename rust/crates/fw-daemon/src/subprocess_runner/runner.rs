@@ -166,6 +166,10 @@ impl AgentRunner for SubprocessAgentRunner {
         persisted.max(count_in_flight(&runs)).checked_add(pending)
     }
 
+    fn cancel_all(&self) {
+        self.request_cancel_all();
+    }
+
     fn active_delegate_count(&self) -> Option<usize> {
         let runs = self.runs.lock().ok()?;
         Some(count_in_flight(&runs) + runs.reserved_slots)

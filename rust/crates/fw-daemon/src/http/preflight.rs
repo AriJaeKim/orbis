@@ -210,6 +210,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::UpdaterCheck
                 | Resource::UpdaterRemove
                 | Resource::UpdaterRestore
+                | Resource::UpdaterRestart(_)
                 | Resource::SecretsRequest
                 | Resource::SecretsPending
                 | Resource::SecretsSubmit(_)

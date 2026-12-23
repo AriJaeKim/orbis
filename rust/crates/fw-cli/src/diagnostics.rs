@@ -593,7 +593,7 @@ pub fn run_diagnostics(
             },
             "os": {
                 "os": std::env::consts::OS,
-                "arch": std::env::consts::ARCH,
+                "arch": std::env::consts::ARCH, "architecture": fw_core::windows_host::architecture(),
                 "family": std::env::consts::FAMILY,
             },
         }),

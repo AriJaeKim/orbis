@@ -320,6 +320,11 @@ def helper_operations(root, dispatch, constants):
         for action, variant in re.findall(r'"([\w-]+)" => Some\(Self::(\w+)\(id\)\)', source):
             for verb in policy[variant]:
                 yield verb, paths["DELIVERIES"] + "/{id}/" + action
+    if "updater_restart_routes::RestartRoute::from_path(path)" in dispatch:
+        source = rust(root / "updater_restart_routes.rs")
+        verb = re.search(r'head\.method != "(\w+)"', source)[1]
+        for key in re.findall(r"(\w+_PATH) => Self::\w+,", source):
+            yield verb, constants["crate::updater_restart_routes::" + key]
     if "cores::suffix(p)" in dispatch:
         source = rust(root / "cores.rs")
         prefix = re.search(r'path.strip_prefix\("([^"]+)"\)', source)[1]

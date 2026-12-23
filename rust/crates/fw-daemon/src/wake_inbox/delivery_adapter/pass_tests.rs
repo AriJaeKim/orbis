@@ -17,6 +17,7 @@ struct Fixture {
     inbox: WakeInbox,
     profiles: Mutex<ThreadStore>,
     live: LiveServices,
+    gate: AdmissionGate,
     worker: Worker,
     now: Cell<i64>,
 }
@@ -31,6 +32,7 @@ impl Fixture {
             inbox: WakeInbox::open(dir.path()).unwrap(),
             profiles: Mutex::new(ThreadStore::open(dir.path()).unwrap()),
             live,
+            gate: AdmissionGate::default(),
             worker: Worker::default(),
             now: Cell::new(chrono::Utc::now().timestamp_millis() + 1_000),
             dir,
@@ -73,7 +75,7 @@ impl Fixture {
     fn pass(&mut self, wait_ms: i64, outcome: SendOutcome) -> Vec<Sent> {
         self.now.set(self.now.get() + wait_ms);
         let mut sent = Vec::new();
-        let ctx = Context { inbox: &self.inbox, profiles: &self.profiles, live: &self.live };
+        let ctx = Context { inbox: &self.inbox, profiles: &self.profiles, live: &self.live, gate: &self.gate };
         let now = &self.now;
         self.worker.run_with(&ctx, &|| now.get(), &mut |_, id, request, input, _, _| {
             assert_eq!(id, "one");
@@ -246,7 +248,7 @@ fn a_full_batch_is_followed_by_another_pass_at_once() {
     }
     let now = fx.now.get();
     let run = |fx: &mut Fixture| {
-        let ctx = Context { inbox: &fx.inbox, profiles: &fx.profiles, live: &fx.live };
+        let ctx = Context { inbox: &fx.inbox, profiles: &fx.profiles, live: &fx.live, gate: &fx.gate };
         let mut sent = 0;
         let wait = fx.worker.run_with(&ctx, &|| now, &mut |_, _, _, _, _, _| {
             sent += 1;
@@ -284,7 +286,7 @@ fn estop_pauses_ledger_and_fallback_without_spending_attempts() {
         crate::estop::clear(&root).unwrap();
 
         // ESTOP starts and clears while one send is being authorized.
-        let ctx = Context { inbox: &fx.inbox, profiles: &fx.profiles, live: &fx.live };
+        let ctx = Context { inbox: &fx.inbox, profiles: &fx.profiles, live: &fx.live, gate: &fx.gate };
         let now = &fx.now;
         fx.worker.run_with(&ctx, &|| now.get(), &mut |_, _, _, _, _, authorized| {
             crate::estop::engage(&root, None, chrono::Utc::now()).unwrap();
@@ -299,5 +301,26 @@ fn estop_pauses_ledger_and_fallback_without_spending_attempts() {
         }
         assert_eq!(fx.pass(30_000, SENT).len(), 1, "broken={broken}");
         assert_eq!(fx.state(&msg), MessageState::Delivered);
+    }
+}
+
+#[test]
+fn a_draining_restart_holds_ledger_and_fallback_without_spending_attempts() {
+    for broken in [false, true] {
+        let mut fx = Fixture::new("pass-drain");
+        let msg = fx.queue("orbis:a", "hello");
+        drop(Ledger::open(fx.dir.path()).unwrap());
+        if broken {
+            fx.break_ledger();
+        }
+        fx.gate.close(Duration::from_secs(60));
+        assert!(fx.pass(0, SENT).is_empty());
+        assert_eq!(fx.state(&msg), MessageState::Queued);
+        fx.gate.reopen();
+        assert_eq!(fx.pass(0, SENT).len(), 1, "broken={broken}");
+        assert_eq!(fx.state(&msg), MessageState::Delivered);
+        if !broken {
+            assert_eq!(fx.row().attempts, 1);
+        }
     }
 }

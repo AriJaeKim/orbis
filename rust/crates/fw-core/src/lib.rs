@@ -12,6 +12,7 @@ pub mod diagnostics;
 pub mod diff_helpers;
 pub mod direct_cli_runner;
 pub mod family_adapter;
+pub mod gpu_memory;
 pub mod feedback_scrub;
 pub mod harness_adapter;
 pub mod headless_doctor;
@@ -63,5 +64,6 @@ pub mod tool_sequence_repair;
 pub mod turn_meter;
 pub mod usage_merge;
 pub mod usage_pricing;
+pub mod windows_host;
 
 pub mod coach_sqlite;

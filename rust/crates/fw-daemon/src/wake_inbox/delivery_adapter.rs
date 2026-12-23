@@ -65,6 +65,7 @@ pub(crate) fn dispatch(svc: &SessionService, live: Option<&LiveServices>) {
     let profiles = svc.thread_store();
     let weak = Arc::downgrade(&inbox);
     let live = live.clone();
+    let gate = svc.admission.clone();
     if std::thread::Builder::new()
         .name("mailbox-t3".into())
         .spawn(move || {
@@ -75,6 +76,7 @@ pub(crate) fn dispatch(svc: &SessionService, live: Option<&LiveServices>) {
                     inbox: &inbox,
                     profiles: &profiles,
                     live: &live,
+                    gate: &gate,
                 });
                 drop(inbox);
                 if let Err(mpsc::RecvTimeoutError::Disconnected) = rx.recv_timeout(wait) {

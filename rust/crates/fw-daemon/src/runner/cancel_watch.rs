@@ -1,6 +1,7 @@
 //! Lets work that has no process of its own yet be cancelled like a running delegate.
 #![forbid(unsafe_code)]
 
+use crate::runtime::admission::AdmissionGate;
 use crate::threads::ThreadStore;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +17,7 @@ pub(super) type CancelFlags = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
 pub(super) struct CancelWatch {
     store: Arc<Mutex<ThreadStore>>,
     flags: CancelFlags,
+    gate: AdmissionGate,
 }
 
 pub(super) enum Stop {
@@ -26,8 +28,8 @@ pub(super) enum Stop {
 }
 
 impl CancelWatch {
-    pub(super) fn new(store: Arc<Mutex<ThreadStore>>, flags: CancelFlags) -> Self {
-        Self { store, flags }
+    pub(super) fn new(store: Arc<Mutex<ThreadStore>>, flags: CancelFlags, gate: AdmissionGate) -> Self {
+        Self { store, flags, gate }
     }
 
     /// A cancel records its intent first, then looks for the flag. Checking in the opposite
@@ -48,11 +50,16 @@ impl CancelWatch {
     pub(super) fn end(&self, id: &str) -> bool {
         self.flags.lock().unwrap_or_else(PoisonError::into_inner).remove(id).is_some()
     }
-}
 
-/// Sleeps while `waiting` holds. `false` when cancelled or the daemon is stopping.
-pub(super) fn wait_while(flag: &AtomicBool, waiting: impl Fn() -> bool) -> bool {
-    wait_unless(|| flag.load(Ordering::Acquire) || crate::runtime::shutdown_requested(), waiting)
+    /// The daemon is stopping, or a committed restart ends all work.
+    pub(super) fn stopping(&self) -> bool {
+        crate::runtime::shutdown_requested() || self.gate.is_interrupted()
+    }
+
+    /// Sleeps while `waiting` holds. `false` when cancelled or [`Self::stopping`].
+    pub(super) fn wait_while(&self, flag: &AtomicBool, waiting: impl Fn() -> bool) -> bool {
+        wait_unless(|| flag.load(Ordering::Acquire) || self.stopping(), waiting)
+    }
 }
 
 fn wait_unless(stopped: impl Fn() -> bool, waiting: impl Fn() -> bool) -> bool {
@@ -80,6 +87,5 @@ mod tests {
         assert_eq!(polls.get(), 2);
         assert!(!wait_unless(|| true, || false));
         assert!(wait_unless(|| false, || false));
-        assert!(!wait_while(&AtomicBool::new(true), || false));
     }
 }

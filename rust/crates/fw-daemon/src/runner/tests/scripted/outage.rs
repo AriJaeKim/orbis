@@ -76,6 +76,20 @@ fn a_waiting_run_shows_its_budget_and_can_be_cancelled() {
 }
 
 #[test]
+fn a_waiting_run_holds_a_drain_and_a_committed_restart_ends_it() {
+    let (svc, runner, _) = with_outages("outage-restart", ScriptRunner::new(&[Step::Outage]), false);
+    start(&svc);
+    wait_for("the run waits", || view(&svc).is_some() && runner.live.load(Ordering::SeqCst) == 0);
+    assert_eq!(svc.drain_delegate_count(), Some(1));
+    svc.admission.interrupt();
+    let done = ended(&svc, "child");
+    assert_eq!((done.state, done.summary.as_deref()), (DelegateState::Failed, Some("provider was down")));
+    assert_told_once(&svc, DelegateState::Failed);
+    assert_eq!(runner.requests().len(), 1);
+    wait_for("the drain is idle", || svc.drain_delegate_count() == Some(0));
+}
+
+#[test]
 fn a_cancel_reaches_the_run_that_was_started_again() {
     let steps = [Step::Outage, Step::Hang];
     let (svc, runner, _) = with_outages("outage-cancel-run", ScriptRunner::new(&steps), true);
@@ -135,7 +149,7 @@ fn a_slot_is_passed_on_before_the_ending_unless_there_was_an_outage() {
     let inner = Arc::new(Slots::default());
     let sink = OutageSink::new(
         inner.clone(),
-        CancelWatch::new(svc.thread_store(), Arc::default()),
+        CancelWatch::new(svc.thread_store(), Arc::default(), svc.admission.clone()),
         svc.outages.clone().unwrap(),
         Replay { runner: runner.clone(), request, plan, may_run: Arc::new(|_| true) },
     );

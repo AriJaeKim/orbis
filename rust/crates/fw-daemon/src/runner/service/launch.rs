@@ -1,5 +1,5 @@
 //! Starts a stored delegate: builds its completion sink, waits for its route, then launches.
-use super::super::cancel_watch::{CancelWatch, wait_while};
+use super::super::cancel_watch::CancelWatch;
 use super::super::completion::truncate_at_char_boundary;
 use super::super::outage_sink::{MayRun, OutageSink, Replay};
 use super::super::structured::{Corrector, StructuredSink};
@@ -88,9 +88,9 @@ impl Launch {
         let ending = watch.clone();
         let due = Instant::now() + wait;
         let waiter = std::thread::Builder::new().name("delegate-prefix-wait".into()).spawn(move || {
-            wait_while(&flag, || Instant::now() < due);
+            watch.wait_while(&flag, || Instant::now() < due);
             let ours = watch.end(&self.created.id);
-            let stopping = crate::runtime::shutdown_requested();
+            let stopping = watch.stopping();
             if ours && !stopping {
                 // A failure is stored and delivered to the parent by `start`.
                 let _ = self.start(Utc::now());
@@ -137,7 +137,7 @@ impl SessionService {
                 return Err(e);
             }
         };
-        let watch = CancelWatch::new(self.store.clone(), self.loopback_cancels.clone());
+        let watch = CancelWatch::new(self.store.clone(), self.loopback_cancels.clone(), self.admission.clone());
         // The backlog tracks one worker process for each refill and has its own retries.
         if let Some(outages) = self.outages.clone().filter(|_| !refilled && !created.id.starts_with("refill-BL-")) {
             let replay = Replay { runner: runner.clone(), request: request.clone(), plan: plan.clone(), may_run };
@@ -188,7 +188,7 @@ impl SessionService {
             return Ok(sink);
         };
         self.read_store()?.write_structured(id, &StructuredRecord::pending(&schema))?;
-        let watch = CancelWatch::new(self.store.clone(), self.loopback_cancels.clone());
+        let watch = CancelWatch::new(self.store.clone(), self.loopback_cancels.clone(), self.admission.clone());
         Ok(Arc::new(StructuredSink::new(sink, self.store.clone(), watch, schema, corrector)))
     }
 

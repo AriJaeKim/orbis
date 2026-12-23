@@ -118,7 +118,6 @@ const HOOK_TIMER_ID_PREFIX: &str = "ht-";
 const HOOK_TIMER_ID_BYTES: usize = 8;
 const HOOK_TIMER_ID_MAX_ATTEMPTS: usize = 16;
 const HOOK_TIMER_RUN_ID_PREFIX: &str = "htr-";
-const HOOK_TIMER_THREAD_NAME: &str = "fw-hook-timers";
 const HOOK_TIMER_POLL_INTERVAL_MS: u64 = 10;
 const HOOK_TIMER_READ_CHUNK_BYTES: usize = 4 * 1024;
 const HOOK_TIMER_LOCK_WAIT: Duration = Duration::from_secs(2);
@@ -661,6 +660,9 @@ impl HookTimerStore {
         }
     }
 }
+
+mod worker;
+pub use worker::HookTimerWorker;
 
 #[cfg(test)]
 mod tests;

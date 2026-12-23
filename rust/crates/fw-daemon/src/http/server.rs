@@ -2,7 +2,12 @@
 
 use super::*;
 
-pub(super) struct ActiveSlotGuard(Arc<AtomicUsize>);
+/// Frees its slot on drop. A connection slot also carries the admission permit, so the
+/// permit follows the request into its worker thread.
+pub(super) struct ActiveSlotGuard(
+    Arc<AtomicUsize>,
+    pub(super) Option<crate::runtime::admission::Permit>,
+);
 
 impl Drop for ActiveSlotGuard {
     fn drop(&mut self) {
@@ -17,7 +22,7 @@ pub(super) fn try_acquire_slot(counter: &Arc<AtomicUsize>, limit: usize) -> Opti
             return None;
         }
         match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return Some(ActiveSlotGuard(Arc::clone(counter))),
+            Ok(_) => return Some(ActiveSlotGuard(Arc::clone(counter), None)),
             Err(observed) => cur = observed,
         }
     }
@@ -246,7 +251,11 @@ impl LoopbackServer {
             self.dispatch_ledger =
                 Some(DispatchLedgerStore::new(&daemon_dir).with_skill_dir(skill_dir.clone()));
         }
-        self.rw_options = Some(RwOptions { daemon_dir, skill_dir });
+        self.rw_options = Some(RwOptions {
+            daemon_dir,
+            skill_dir,
+            restart: Arc::default(),
+        });
         self
     }
     /// Attach a [`ToggleStore`] backing `GET`/`HEAD`/`POST`/`PATCH /v1/toggles`.
@@ -506,11 +515,15 @@ impl LoopbackServer {
         let status = snap.status.clone();
         let providers = snap.providers.clone();
         let recovery = held.clone();
+        let restart = self.restart_control();
         if std::thread::Builder::new()
             .name("fw-usage-limit-recovery".into())
             .spawn(move || {
                 let _slot = slot;
                 let _shared_slot = shared_slot;
+                if let Some(restart) = &restart {
+                    crate::runtime::interrupt::install(restart.gate());
+                }
                 recovery.resume_with_lock(
                     &Snapshot { status: &status, providers: &providers },
                     &config,
@@ -578,6 +591,7 @@ impl LoopbackServer {
             store,
             inbox,
             ctx,
+            self.restart_control().map(|restart| restart.gate().clone()),
         )
     }
 

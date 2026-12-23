@@ -94,6 +94,7 @@ impl LoopbackServer {
                         thread::Builder::new()
                             .name("fw-http-handler".into())
                             .spawn_scoped(scope, || {
+                                server.install_interrupt();
                                 loop {
                                     let job = rx.lock().unwrap().recv();
                                     let Ok((request, _interrupt)) = job else {
