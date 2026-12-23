@@ -78,6 +78,7 @@ PURE = (
     "test_rust_live_cutover_smoke.py",
     "test_rust_live_doctor.py",
     "test_sabotage_guards.py",
+    "test_security_workflows.py",
     "test_serde_compat.py",
     "test_smoke_shard.py",
     "test_storage_retention.py",
