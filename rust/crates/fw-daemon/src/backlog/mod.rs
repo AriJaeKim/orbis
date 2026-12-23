@@ -223,7 +223,7 @@ impl Ledger {
         let path = validate_ledger_dir(dir)?;
         Self::open_validated(&path)
     }
-    fn open_readonly(dir: &Path, busy_timeout_ms: u64) -> Result<Connection> {
+    pub(crate) fn open_readonly(dir: &Path, busy_timeout_ms: u64) -> Result<Connection> {
         crate::storage::verify_dir_no_reparse(dir).map_err(|_| Error::Unavailable)?;
         let path = dir.join("backlog.sqlite3");
         if !crate::storage::regular_exists_no_follow(&path).map_err(|_| Error::Unavailable)? {

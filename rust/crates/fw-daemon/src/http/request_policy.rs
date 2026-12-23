@@ -29,6 +29,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         | Resource::TokenEconomics
         | Resource::TelemetryResources
         | Resource::DelegationBalance
+        | Resource::SlotRefillPools
         | Resource::TailscaleStatus
         | Resource::Doctor
         | Resource::StandaloneCutover

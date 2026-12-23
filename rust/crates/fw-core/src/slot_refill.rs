@@ -1,6 +1,8 @@
 //! Deterministic slot refill planning for Fleet Watch dispatchers.
 #![forbid(unsafe_code)]
 
+use crate::elastic_pools::{ProjectPool, valid_pools};
+use crate::host_guards::{HostGuard, valid_guards};
 use crate::resource_scaling::{
     DEFAULT_MAX_CPU_PCT, MAX_SCALED_HEAVY_JOBS, ResourceScalingInput, ResourceScalingResult,
     combine_hard_caps, scale_slots, valid_gate_pct,
@@ -32,6 +34,12 @@ pub struct SlotRefill {
     /// Streams for a burn-mode provider. None keeps config.json's `burn_mode_floor` or the default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub burn_min_streams: Option<NonZeroU32>,
+    /// Per-project budgets. A patch without this field keeps the saved pools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_pools: Option<Vec<ProjectPool>>,
+    /// CPU and RAM limits by host. A patch without this field keeps the saved guards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_guards: Option<Vec<HostGuard>>,
 }
 
 impl Default for SlotRefill {
@@ -42,6 +50,8 @@ impl Default for SlotRefill {
             max_active_streams: None,
             max_ram_pct: None,
             burn_min_streams: None,
+            project_pools: None,
+            host_guards: None,
         }
     }
 }
@@ -59,12 +69,19 @@ impl SlotRefill {
                 burn.get() <= MAX_ENGINE_COUNT
                     && self.max_active_streams.is_none_or(|max| burn <= max)
             })
+            && valid_pools(self.pools())
+            && valid_guards(self.guards())
+    }
+
+    pub fn pools(&self) -> &[ProjectPool] {
+        self.project_pools.as_deref().unwrap_or_default()
     }
 
     pub fn apply_to(&self, policy: &mut SlotRefillPolicy) {
         policy.enabled = self.enabled && self.valid();
         policy.target_slots_per_pool = self.min_active_streams.get() as usize;
         policy.max_active_streams = self.max_active_streams.map(|n| n.get() as usize);
+        policy.elastic = !self.pools().is_empty();
         if let Some(pct) = self.max_ram_pct {
             policy.max_ram_pct = pct.into();
         }
@@ -97,6 +114,12 @@ pub struct SlotRefillPolicy {
     pub max_open_prs: Option<u32>,
     /// Total worker slots by eligible offload host.
     pub remote_hosts: BTreeMap<String, usize>,
+    /// Project budgets are active, so the target may stretch to `max_active_streams`.
+    #[serde(skip)]
+    pub elastic: bool,
+    /// Hold new starts while CPU is unknown. Set by an explicit CPU guard.
+    #[serde(skip)]
+    pub require_known_cpu: bool,
 }
 
 impl Default for SlotRefillPolicy {
@@ -112,6 +135,8 @@ impl Default for SlotRefillPolicy {
             max_heavy_local: 2,
             max_open_prs: None,
             remote_hosts: BTreeMap::new(),
+            elastic: false,
+            require_known_cpu: false,
         }
     }
 }
@@ -196,7 +221,7 @@ impl SlotRefillPolicy {
     pub fn allows_cpu(&self, current_pct: Option<f64>) -> bool {
         let max_cpu = self.effective_max_cpu_pct();
         valid_gate_pct(max_cpu)
-            && current_pct.is_none_or(|pct| (0.0..max_cpu).contains(&pct))
+            && current_pct.map_or(!self.require_known_cpu, |pct| (0.0..max_cpu).contains(&pct))
     }
 
     /// Compute effective target slots for a pool from live host RAM/CPU headroom.
@@ -213,6 +238,10 @@ impl SlotRefillPolicy {
         } else {
             self.target_slots_per_pool
         };
+        let base_target = match self.max_active_streams {
+            Some(max) if self.elastic => base_target.max(max),
+            _ => base_target,
+        };
         scale_slots(ResourceScalingInput {
             base_slots: base_target,
             min_step_down_floor: 1,
@@ -223,7 +252,7 @@ impl SlotRefillPolicy {
             max_cpu_pct: self.effective_max_cpu_pct(),
             allow_scale_up: self.dynamic_scaling_enabled,
             require_known_ram: true,
-            require_known_cpu: false,
+            require_known_cpu: self.require_known_cpu,
         })
     }
 
@@ -247,7 +276,7 @@ impl SlotRefillPolicy {
             max_cpu_pct: self.effective_max_cpu_pct(),
             allow_scale_up: self.dynamic_scaling_enabled,
             require_known_ram: true,
-            require_known_cpu: false,
+            require_known_cpu: self.require_known_cpu,
         })
     }
 }

@@ -17,6 +17,9 @@ struct Evaluation {
     text_only: bool,
     #[serde(default)]
     stall_count: u32,
+    /// Counts the worker against this project's pool. See `slot_refill.project_pools`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     task_packet: Option<fw_contract::delegation_contract::TaskPacket>,
     #[serde(flatten)]
@@ -48,6 +51,8 @@ struct DispatchPlan {
     review_panel: Vec<ModelFamily>,
     #[serde(skip_serializing_if = "Option::is_none")]
     placement: Option<crate::workload_balancer::BalanceDecision>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_budget: Option<fw_core::elastic_pools::ProjectBudget>,
     reason_codes: Vec<String>,
     policy_revision: i64,
     #[serde(flatten)]
@@ -115,6 +120,7 @@ impl DispatchPlan {
             isolation: if writes { "worktree" } else { "none" },
             review_panel,
             placement: None,
+            project_budget: None,
             reason_codes,
             policy_revision: policy.revision,
             decision,
@@ -197,12 +203,11 @@ pub(super) fn respond_dispatch_evaluate(
     now: DateTime<Utc>,
     host_memory: Option<MemorySnapshot>,
     store: Option<&AutoPolicyStore>,
-    toggles: Option<&ToggleStore>,
-    sessions: Option<&SessionService>,
-    live: Option<&crate::live_routes::LiveServices>,
-    balancer: Option<&crate::workload_balancer::WorkloadBalancer>,
-    telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
+    services: &crate::slot_refill_publisher::live::pools::Services<'_>,
 ) -> Response {
+    let &crate::slot_refill_publisher::live::pools::Services {
+        toggles, sessions, live, balancer, telemetry, ..
+    } = services;
     if head.method != "POST" {
         return error_with_allow(
             405,
@@ -232,6 +237,12 @@ pub(super) fn respond_dispatch_evaluate(
             Some(task.task_kind), input.task_packet.as_ref(),
         ) {
             return Err(error(400, "invalid_text_only"));
+        }
+        if input.project_id.as_deref().is_some_and(|id| {
+            id.trim().is_empty() || id.len() > fw_core::elastic_pools::MAX_PROJECT_ID_BYTES
+                || id.chars().any(char::is_control)
+        }) {
+            return Err(error(400, "invalid_project_id"));
         }
         let admitted = match store.map(AutoPolicyStore::load).transpose() {
             Ok(policy) => policy.unwrap_or_default(),
@@ -345,6 +356,14 @@ pub(super) fn respond_dispatch_evaluate(
             plan.decision.fallback = None;
             plan.decision.eligible_fallbacks.clear();
         }
+        let project = input.project_id.as_deref().and_then(|id| services.check_dispatch(snap, id));
+        if let Some(project) = &project {
+            plan.project_budget = project.budget.clone();
+            if matches!(plan.action, Action::Delegate) && let Some(reason) = project.hold {
+                plan.hold(reason);
+            }
+        }
+        let local_allowed = project.as_ref().is_none_or(|p| p.runs_locally());
         if head.path == "/v1/dispatch/evaluate" && matches!(plan.action, Action::Delegate)
             && endpoint.is_none() && plan.isolation == "none"
             && !input.task_packet.as_ref().is_some_and(|p| p.requires_worktree())
@@ -355,9 +374,17 @@ pub(super) fn respond_dispatch_evaluate(
             use crate::workload_balancer::{linked, PlacementScope};
             let provider = peers::provider_key(provider.as_str());
             let requirements = delegate_requirements(&[], provider)?;
-            plan.placement = Some(b.filtered_snapshot(None, sessions, telemetry, PlacementScope::Fleet,
+            let scope = if local_allowed { PlacementScope::Fleet } else { PlacementScope::Peers };
+            plan.placement = Some(b.filtered_snapshot(None, sessions, telemetry, scope,
                 &requirements, |name, report| linked::permitted(&admitted, &classification.suggested_category, name)
+                    && project.as_ref().is_none_or(|p| p.allows_peer(name))
                     && report.supports(provider, model))?.decision);
+        }
+        // Without a peer placement the caller would start the worker on this computer.
+        if !local_allowed && matches!(plan.action, Action::Delegate)
+            && !matches!(plan.placement, Some(crate::workload_balancer::BalanceDecision::Selected { .. }))
+        {
+            plan.hold("project_host_unavailable");
         }
         Ok(plan)
     };

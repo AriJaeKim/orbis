@@ -13,16 +13,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Key in the skill's `config.json` that holds the opt-in Stage-1 web host config.
+/// Key in the skill's `config.json` that holds the Stage-1 web host config.
 pub const WEB_HOST_CONFIG_KEY: &str = "daemon_web_host";
 
-/// Opt-in switch and validated asset paths for the Stage-1 web host
+/// Switch and validated asset paths for the Stage-1 web host
 /// (`daemon_web_host` in `config.json`, e.g.
 /// `{"enabled": true, "ui_dir": "...", "index_html_path": "...", "apk_path": "...", "uploads_dir": "..."}`,
 /// or `FW_WEB_UI_DIR` env override).
 ///
-/// Disabled by default so existing tests and daemons stay unchanged. When enabled,
-/// all configured paths are validated fail-closed (no `..` traversal, no symlinks or
+/// On unless `enabled` is `false`, so a fresh install with the HTTP API on serves its UI.
+/// An `enabled` value that is not a boolean leaves it off. When enabled, all configured paths are validated fail-closed (no `..` traversal, no symlinks or
 /// Windows reparse points, and regular-file / directory checks). Explicit
 /// `index_html_path` always takes top precedence; when `daemon_web_host` is enabled
 /// without an explicit `index_html_path` or `ui_dir`, bundled `web/index.html` is
@@ -217,25 +217,26 @@ impl WebHostRuntimeConfig {
         if section["enabled"] == Value::Bool(false) {
             return Ok(Self::default());
         }
-        let explicitly_enabled = section["enabled"] == Value::Bool(true);
-        if !explicitly_enabled && env_ui_dir.is_none() {
+        let config_enabled = (section.is_null() || section.is_object())
+            && matches!(section["enabled"], Value::Null | Value::Bool(true));
+        if !config_enabled && env_ui_dir.is_none() {
             return Ok(Self::default());
         }
         let obj = section.as_object();
         let explicit_index_html_path = match obj.and_then(|m| m.get("index_html_path")) {
-            Some(v) if explicitly_enabled => Self::resolve_path(skill_dir, "index_html_path", v)?,
+            Some(v) if config_enabled => Self::resolve_path(skill_dir, "index_html_path", v)?,
             _ => None,
         };
         let config_ui_dir = match obj.and_then(|m| m.get("ui_dir")) {
-            Some(v) if explicitly_enabled => Self::resolve_path(skill_dir, "ui_dir", v)?,
+            Some(v) if config_enabled => Self::resolve_path(skill_dir, "ui_dir", v)?,
             _ => None,
         };
         let apk_path = match obj.and_then(|m| m.get("apk_path")) {
-            Some(v) if explicitly_enabled => Self::resolve_path(skill_dir, "apk_path", v)?,
+            Some(v) if config_enabled => Self::resolve_path(skill_dir, "apk_path", v)?,
             _ => None,
         };
         let uploads_dir = match obj.and_then(|m| m.get("uploads_dir")) {
-            Some(v) if explicitly_enabled => Self::resolve_path(skill_dir, "uploads_dir", v)?,
+            Some(v) if config_enabled => Self::resolve_path(skill_dir, "uploads_dir", v)?,
             _ => None,
         };
         let ui_dir = env_ui_dir.or(config_ui_dir);

@@ -51,7 +51,14 @@ pub(super) fn parse_toggle_patch(body: &[u8]) -> Result<TogglePatch, Response> {
         "max_active_streams",
         "burn_min_streams",
         "max_ram_pct",
+        "project_pools",
+        "host_guards",
     ];
+    let pool = [
+        "project_id", "label", "enabled", "min_workers", "max_workers",
+        "priority_weight", "stretch_enabled", "preferred_hosts",
+    ];
+    let guard = ["host", "max_cpu_pct", "max_ram_pct"];
     let quote = [
         "provider", "model", "next_turn_probability", "refresh_output_tokens",
         "input_usd_per_token", "cache_read_usd_per_token", "output_usd_per_token",
@@ -62,6 +69,14 @@ pub(super) fn parse_toggle_patch(body: &[u8]) -> Result<TogglePatch, Response> {
     ] {
         if let Some(serde_json::Value::Object(obj)) = value.pointer(path)
             && obj.keys().any(|key| !fields.contains(&key.as_str()))
+        {
+            return Err(error(400, "invalid_request"));
+        }
+    }
+    for (list, allowed) in [("project_pools", pool.as_slice()), ("host_guards", &guard)] {
+        if let Some(rows) = value["engine_settings"]["slot_refill"][list].as_array()
+            && rows.iter().filter_map(|row| row.as_object()).flat_map(|row| row.keys())
+                .any(|key| !allowed.contains(&key.as_str()))
         {
             return Err(error(400, "invalid_request"));
         }

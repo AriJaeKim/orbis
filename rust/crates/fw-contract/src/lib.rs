@@ -14,6 +14,7 @@ pub mod payload;
 pub mod project_memory;
 pub mod schedule_state;
 pub mod settings;
+pub mod slot_refill;
 pub mod thread_api;
 pub mod thread_bookmark;
 pub mod thread_lifecycle;
@@ -109,6 +110,7 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("POST", "/v1/peers/pairing-code", Ui, "Generate a one-time peer pairing code", true),
     route("POST", "/v1/peers", Ui, "Manage peer links and submit scoped work", true),
     route("GET", "/v1/delegation/balance", Ui, "Read node capacity and balance policy", true),
+    route("GET", "/v1/slot-refill/pools", Ui, "Read live worker budgets for each project", true),
     route("PUT", "/v1/delegation/balance/policy", Ui, "Update the balance policy", true),
     route("POST", "/v1/attachments", Ui, "Upload a prompt attachment", true),
     route("POST", "/v1/transcribe", Ui, "Transcribe prompt audio", true),

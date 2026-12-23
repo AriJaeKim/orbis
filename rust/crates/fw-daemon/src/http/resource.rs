@@ -45,6 +45,7 @@ pub(super) enum Resource<'a> {
     Peers,
     DelegationBalance,
     DelegationBalancePolicy,
+    SlotRefillPools,
     TailscaleStatus,
     Doctor,
     StandaloneCutover,

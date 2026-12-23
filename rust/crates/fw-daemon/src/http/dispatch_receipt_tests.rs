@@ -414,10 +414,10 @@ fn dispatch_eval_shadow_routing_is_task_specific_and_preserves_pins() {
         now,
         None,
         Some(&store),
-        Some(&toggles),
-        Some(&svc),
-        Some(&delegate_guards::healthy()),
-        None, None,
+        &crate::slot_refill_publisher::live::pools::Services {
+            toggles: Some(&toggles), sessions: Some(&svc), web: None,
+            live: Some(&delegate_guards::healthy()), balancer: None, telemetry: None,
+        },
     ));
     // The saved hold removes Codex before probe reservation.
     assert_eq!(denied["launch"], false);

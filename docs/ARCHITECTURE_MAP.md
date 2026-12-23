@@ -293,6 +293,7 @@ concern upstream connections.
 | /v1/secrets | `/v1/secrets/{id}/cancel` | POST |
 | /v1/secrets | `/v1/secrets/{id}/consume` | POST |
 | /v1/secrets | `/v1/secrets/{id}/submit` | POST |
+| /v1/slot-refill | `/v1/slot-refill/pools` | GET |
 | /v1/standalone | `/v1/standalone/cutover` | GET |
 | /v1/tailscale | `/v1/tailscale/status` | GET |
 | /v1/team | `/v1/team/invite` | POST |

@@ -140,6 +140,8 @@ Source · [auth_store](../rust/crates/fw-daemon/src/auth_store.rs), [tailscale](
 
 **Peer computers** · Live & Wired. Open Parallel Work Lanes, then Peer computers. Choose providers and generate a single-use code under Settings > Peer Nodes. Enter the private HTTPS address and code or Orbis login on the sender or use environment_link with a code. Link in both directions for reciprocal work. Encrypted links survive restarts. Auto placement can retry confirmed pre-launch failures. Read-only prompts and delegate schedules support auto placement. GET /v1/peers reports capacity and worker metadata. POST /v1/delegates with target_node set to auto and permission_mode set to read_only can place portable tasks from project-free threads. Full Fleet with mesh preference also supports implicit auto placement. Reciprocal per-peer Schedules opt-in enables fenced schedule and backlog takeover after drain or lease expiry. Choose shared projects on the receiver. Send read-only tasks or view results on its peer card. Mirror a T3 thread to one standby. Cancel before stopping. After release, resume manually or opt in to auto-resume. Forget finished checkpoints or let them expire after 30 days. On disconnect, web and Android try saved peers. Use the banner to switch back. See [peer setup](PEER_NODES.md).
 
+**Dynamic multi-project elastic worker pools** · Live & Wired. Set each project's minimum, optional maximum, priority, stretching and preferred computers under Multi-Project Elastic Pools in web Engine settings or the desktop Refill Hook panel. A busy project borrows idle slots. When another project gets work, budgets change and extra workers finish normally. Computer limits hold new work at a CPU or RAM percentage. An unknown reading also holds new work when a limit is set. GET /v1/slot-refill/pools reports budgets, stretched slots, limits and placement recommendations for local and linked computers. PATCH /v1/toggles saves `project_pools` and `host_guards` in `engine_settings.slot_refill`. Automatic refill starts work on the local computer only. Dispatch evaluation can place work on linked computers. Without saved pools, refill keeps its normal target.
+
 **Auto classification** · Live & Wired. `POST /v1/auto/classify` uses local GLiClass when built with `onnx-decision` and started with `FW_DECISION_MODEL_DIR` and `ORT_DYLIB_PATH`. The model directory contains `model.onnx` and `tokenizer.json`. High-risk prompts bypass inference. Missing or incompatible models and uncertain predictions keep the policy category and report `fallback_reason` with null confidence.
 
 **Tool schema sanitization & argument coercion** · Live & Wired. Outbound OpenAI tool schemas in [native_harness/payload.rs](../rust/crates/fw-daemon/src/native_harness/payload.rs) and MCP descriptors in [fw-mcp/src/tools/mod.rs](../rust/crates/fw-mcp/src/tools/mod.rs) run through [schema_sanitizer.rs](../rust/crates/fw-core/src/schema_sanitizer.rs) to fill bare object schemas, drop `$ref`-adjacent `default` keywords, and deterministically rename property keys to `^[a-zA-Z0-9_-]{1,64}$` with reversible unrenaming, rewriting local `#/.../properties/...` `$ref` pointers to the new names (outbound schemas keep their `$ref`s). Incoming MCP tool calls in [protocol.rs](../rust/crates/fw-mcp/src/protocol.rs) resolve against each tool's raw unsanitized schema via [arg_coercion.rs](../rust/crates/fw-core/src/arg_coercion.rs), which follows local `#/...` JSON Pointers with cycle, depth and visit limits, restores original keys, coerces top-level stringified JSON scalars, and stringified objects and arrays, keeps numbers it cannot hold exactly as strings, and rejects NULs revealed by that parsing. Keys declared only under `contains`, `not`, `propertyNames` or `contentSchema` are not unrenamed.
@@ -292,6 +294,7 @@ Counts exclude inline Rust tests and nested integration helpers.
 | messages | `/v1/messages`, `/v1/messages/dead-targets`, `/v1/messages/dead-targets/clear`, `/v1/messages/deliveries`, `/v1/messages/deliveries/{id}/discard`, `/v1/messages/deliveries/{id}/replay`, `/v1/messages/loop-guard`, `/v1/messages/{id}/ack` |
 | runtime-requests | `/v1/runtime-requests`, `/v1/runtime-requests/{id}/cancel`, `/v1/runtime-requests/{id}/consume` |
 | skills | `/v1/skills` |
+| slot-refill | `/v1/slot-refill/pools` |
 | team | `/v1/team/invite`, `/v1/team/role`, `/v1/team/roster` |
 | turns | `/v1/turns/events`, `/v1/turns/settlement` |
 | ui | `/v1/ui/theme` |
@@ -355,7 +358,7 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 | components/rag-directory | `RagDirectoryPanel`, `RagDirectoryRows` |
 | components/rag-trace | `RagTraceCard` |
 | components/rag-visualizer | `RagVisualizerPanel` |
-| components/refill-hook | `RefillHookPanel` |
+| components/refill-hook | `ProjectPoolsSection`, `RefillHookPanel` |
 | components/rule-builder | `RuleBuilderPanel`, `RuleBuilderPreviews` |
 | components/scheduled-tasks | `AutomationBlueprints`, `ImprovementLoops`, `ScheduleForm`, `ScheduledTasksPanel`, `SchedulerStatus`, `SchedulesView` |
 | components/settings-shell | `WideSettingsShell` |

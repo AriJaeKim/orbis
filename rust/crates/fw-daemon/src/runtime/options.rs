@@ -180,6 +180,11 @@ impl Options {
         {
             let mut options = Self {
                 bridge_userdata: crate::t3_integration::userdata(),
+                web_host: WebHostRuntimeConfig::from_config_with_env(
+                    &Value::Null,
+                    skill,
+                    std::env::var_os(WEB_UI_DIR_ENV).as_deref(),
+                )?,
                 ..Self::default()
             };
             options.apply_runtime_overrides(args.staging, args.port);

@@ -12,11 +12,13 @@ pub mod curated_memory;
 pub mod diagnostics;
 pub mod diff_helpers;
 pub mod direct_cli_runner;
+pub mod elastic_pools;
 pub mod family_adapter;
 pub mod gpu_memory;
 pub mod feedback_scrub;
 pub mod harness_adapter;
 pub mod headless_doctor;
+pub mod host_guards;
 pub mod jira_adf;
 pub mod json;
 #[cfg(feature = "signing")]

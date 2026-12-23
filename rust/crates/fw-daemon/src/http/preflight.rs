@@ -112,6 +112,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::TelemetryResources
                 | Resource::Peers
                 | Resource::DelegationBalance
+                | Resource::SlotRefillPools
                 | Resource::DelegationBalancePolicy
                 | Resource::TailscaleStatus
                 | Resource::Doctor

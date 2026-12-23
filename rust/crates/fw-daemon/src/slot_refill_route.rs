@@ -27,6 +27,9 @@ pub(super) struct Routes<'a> {
     pub selected: BTreeMap<String, Selection>,
     /// Queued work goes to a burn provider, including work skipped because the pool is full.
     pub burn_queued: bool,
+    /// Set only when project pools are saved.
+    pub budget: Option<pools::Budget>,
+    pub resting: pools::Resting,
 }
 
 impl<'a> Routes<'a> {
@@ -64,6 +67,8 @@ impl<'a> Routes<'a> {
             checks: Default::default(),
             selected: BTreeMap::new(),
             burn_queued: false,
+            budget: None,
+            resting: Default::default(),
         }
     }
 

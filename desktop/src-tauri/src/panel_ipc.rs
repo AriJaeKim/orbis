@@ -90,6 +90,7 @@ pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("POST", RESTART_FORCE, false),
     ("GET", "/v1/providers/auth", true),
     ("GET", "/v1/backlog", false),
+    ("GET", "/v1/slot-refill/pools", true),
     ("GET", "/v1/approvals", true),
     ("POST", DECIDE, true),
     ("GET", "/v1/runtime-requests", true),

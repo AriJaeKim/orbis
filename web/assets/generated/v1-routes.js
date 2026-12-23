@@ -178,6 +178,7 @@ export const V1_ROUTES = Object.freeze({
   postSecretsIdSubmit: "/v1/secrets/{id}/submit",
   getSkills: "/v1/skills",
   putSkills: "/v1/skills",
+  getSlotRefillPools: "/v1/slot-refill/pools",
   getStandaloneCutover: "/v1/standalone/cutover",
   getStatus: "/v1/status",
   getTailscaleStatus: "/v1/tailscale/status",

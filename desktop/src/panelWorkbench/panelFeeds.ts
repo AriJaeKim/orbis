@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { V1_CLIENT, V1_ROUTES, type V1Requests } from "../generated/v1-client";
+import type { ProjectPoolsResponse } from "../generated/v1-contract";
+import type { PoolSettings } from "../components/refill-hook/projectPoolsModel";
 import { isLiveTauri } from "../api";
 import { browserDaemonFetchJson, shouldUseBrowserDaemonTransport } from "../browserDaemonTransport";
 import type { ContextWindowConfig, AutoClearPolicy } from "../components/operator-controls/contextWindowState";
@@ -164,14 +166,22 @@ type Engine = {
   limits: Record<keyof typeof EMPTY_ENGINE.limits, number | null>;
 };
 
+/// The daemon keeps omitted pool and guard lists, so other panels neither compare nor resend them.
+function withoutPools(engine: Engine): Engine {
+  const { project_pools: _pools, host_guards: _guards, ...slot_refill } = engine.slot_refill;
+  return { ...engine, slot_refill };
+}
+const engineText = (state: Json) => state.engine_settings === undefined
+  ? undefined : JSON.stringify(withoutPools(engineSettings(state)));
+
 async function patchEngine(state: Json, next: Engine, rules?: StoredRule[]) {
   const current = await toggles();
-  if (JSON.stringify(current.engine_settings) !== JSON.stringify(state.engine_settings) ||
+  if (engineText(current) !== engineText(state) ||
       (rules && JSON.stringify(current.auto_routing_rules) !== JSON.stringify(state.auto_routing_rules))) {
     throw new Error("Settings changed");
   }
   return toggles({
-    ...(JSON.stringify(next) === JSON.stringify(engineSettings(state)) ? {} : { engine_settings: next }),
+    ...(JSON.stringify(next) === JSON.stringify(engineSettings(state)) ? {} : { engine_settings: withoutPools(next) }),
     ...(rules && { auto_routing_rules: rules }),
   });
 }
@@ -201,6 +211,38 @@ function refillSetting(state: Json): Setting<Refill> {
   };
 }
 export const loadRefill = async () => refillSetting(await toggles());
+
+function poolSettings(state: Json): PoolSettings {
+  const { project_pools: pools = [], host_guards: guards = [] } = engineSettings(state).slot_refill;
+  if (!Array.isArray(pools) || !Array.isArray(guards)) throw new Error("Invalid pool settings");
+  return { pools, guards };
+}
+function poolSetting(state: Json): Setting<PoolSettings> {
+  const value = poolSettings(state);
+  return {
+    value,
+    async save(next) {
+      // Other engine settings may have changed since the load. Send their current values.
+      const current = await toggles();
+      if (JSON.stringify(poolSettings(current)) !== JSON.stringify(value)) {
+        throw new Error("Pools changed elsewhere. Refresh before saving.");
+      }
+      const engine = engineSettings(current);
+      const slot = current.engine_settings === undefined
+        ? { ...engine.slot_refill, enabled: (await loadPools()).refill_enabled } : engine.slot_refill;
+      return poolSetting(await toggles({ engine_settings: {
+        ...engine, slot_refill: { ...slot, project_pools: next.pools, host_guards: next.guards },
+      } }));
+    },
+  };
+}
+export const loadPoolSettings = async () => poolSetting(await toggles());
+
+export async function loadPools(): Promise<ProjectPoolsResponse> {
+  const reply = await V1_CLIENT.getSlotRefillPools(apiJson) as unknown as ProjectPoolsResponse;
+  if (!Array.isArray(reply.projects) || !Array.isArray(reply.hosts)) throw new Error("Invalid pool status");
+  return reply;
+}
 
 function hardwareSetting(state: Json, tail: Json): Setting<HardwareGatesConfig> {
   const engine = engineSettings(state);
