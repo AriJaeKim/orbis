@@ -1,20 +1,64 @@
 //! Inspect literal command text without opening a repository or executing a shell.
-use super::{envelope, Checked, Failure::Invalid, ALLOW, BRANCHES};
+use super::{
+    bash_quotes::{is_assignment, requote, Heredocs, Rules},
+    envelope,
+    git_names::{forms, is_git, mentions_git, runs_text, ESCAPES, MAX_DEPTH},
+    redirects::{drop_redirects, take_here_strings},
+    Checked,
+    Failure::Invalid,
+    ALLOW, BRANCHES,
+};
+use fw_core::threat_patterns::shell_args::{
+    after_dashes, is_posix_shell, is_powershell, powershell_args, shell_args, su_args,
+    PowerShellSource,
+};
 use serde_json::Value;
 
 struct Guard<'a> {
     opts: &'a Value,
     current: String,
     unqualified: bool,
+    /// How many readings were checked so far.
+    readings: usize,
+}
+
+/// How much a reading of a text counts.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Trust {
+    /// Only what it finds counts.
+    Guess,
+    Certain,
+    /// The text may mean something else, so finding nothing proves nothing.
+    Unsure,
+}
+
+/// Whether short flags in one word, as in `setsid -wf`, need the next argument. `None`
+/// when one of them is unknown.
+fn short_flags(exe: &str, arg: &str) -> Option<bool> {
+    let flags = arg.strip_prefix('-').filter(|flags| !flags.is_empty())?;
+    match (exe, flags.trim_start_matches('t')) {
+        ("setsid", _) => {
+            let known = flags.chars().all(|c| matches!(c, 'c' | 'f' | 'w'));
+            known.then_some(false)
+        }
+        ("ionice", "") => Some(false),
+        ("ionice", "c" | "n") => Some(true),
+        ("ionice", flags) => flags.starts_with(['c', 'n']).then_some(false),
+        _ => None,
+    }
 }
 
 pub(super) fn wrapper_args<'a>(exe: &str, mut args: &'a [String]) -> Checked<&'a [String]> {
     let (flags, values): (&[&str], &[&str]) = match exe {
         "env" => (&["-i", "--ignore-environment"], &["-u", "--unset"]),
         "sudo" => (&["-n", "-E", "-H"], &["-u", "-g"]),
+        "doas" => (&["-L", "-n", "-s"], &["-C", "-u"]),
+        "stdbuf" => (&[], &["-i", "-o", "-e", "--input", "--output", "--error"]),
         "command" => (&["-p"], &[]),
         "exec" => (&["-c", "-l"], &["-a"]),
         "nice" => (&[], &["-n", "--adjustment"]),
+        "ionice" => (&["--ignore"], &["--class", "--classdata"]),
+        "setsid" => (&["--ctty", "--fork", "--wait"], &[]),
         "timeout" => (
             &["--foreground", "--preserve-status"],
             &["-s", "--signal", "-k", "--kill-after"],
@@ -42,9 +86,16 @@ pub(super) fn wrapper_args<'a>(exe: &str, mut args: &'a [String]) -> Checked<&'a
             args = tail;
             break;
         }
-        if flags.contains(&arg.as_str()) || (exe == "env" && arg.contains('=')) {
+        if flags.contains(&arg.as_str())
+            || (exe == "env" && arg.contains('='))
+            || (exe == "stdbuf"
+                && arg.len() > 2
+                && (arg.starts_with("-i") || arg.starts_with("-o") || arg.starts_with("-e")))
+            || (exe == "ionice" && (arg.starts_with("--class=") || arg.starts_with("--classdata=")))
+            || short_flags(exe, arg) == Some(false)
+        {
             args = tail;
-        } else if values.contains(&arg.as_str()) {
+        } else if values.contains(&arg.as_str()) || short_flags(exe, arg) == Some(true) {
             args = tail.get(1..).ok_or(Invalid)?;
         } else if arg.starts_with('-') {
             return Err(Invalid);
@@ -59,45 +110,43 @@ pub(super) fn wrapper_args<'a>(exe: &str, mut args: &'a [String]) -> Checked<&'a
 }
 
 pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
+    let exe = exe.strip_suffix(".exe").unwrap_or(exe);
     if exe == "eval" {
-        return Ok(args.join(" "));
+        return Ok(after_dashes(args).join(" "));
     }
-    if matches!(exe, "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe") {
-        let mut rest = args;
-        while let Some((arg, tail)) = rest.split_first() {
-            match arg.to_ascii_lowercase().as_str() {
-                "-file" | "-f" => return Ok(String::new()),
-                "-c" | "-command" => return Ok(tail.join(" ")),
-                "-nologo" | "-noprofile" | "-noninteractive" | "-noexit" | "-sta" | "-mta" => {
-                    rest = tail
-                }
-                "-executionpolicy" | "-inputformat" | "-outputformat" | "-windowstyle"
-                | "-workingdirectory" | "-version" => rest = tail.get(1..).ok_or(Invalid)?,
-                s if s.starts_with('-') => return Err(Invalid),
-                _ => return Ok(rest.join(" ")),
-            }
-        }
-        return Err(Invalid);
+    if exe == "su" {
+        let args = su_args(args);
+        let text = args.shell.text().filter(|_| args.known);
+        return text.ok_or(Invalid);
     }
-    let options = match exe {
-        "sh" | "bash" | "dash" | "zsh" => {
-            &args[..args
-                .iter()
-                .take_while(|a| a.starts_with('-') && a.as_str() != "--")
-                .count()]
+    if is_powershell(exe) {
+        let args = powershell_args(exe, args);
+        return match args.source {
+            _ if !args.known => Err(Invalid),
+            PowerShellSource::Command(text) => Ok(text.join(" ")),
+            PowerShellSource::File(_) | PowerShellSource::Input => Ok(String::new()),
+            PowerShellSource::Encoded => Err(Invalid),
+        };
+    }
+    if is_posix_shell(exe) {
+        let args = shell_args(exe, args);
+        let text = args.text().filter(|_| args.known).ok_or(Invalid)?;
+        // Fish reads `\'` in single quotes as a quote, unlike other shells.
+        let quoted = text.split_once('\'').map(|(_, quoted)| quoted);
+        if exe == "fish" && quoted.is_some_and(|quoted| quoted.contains('\\')) {
+            return Err(Invalid);
         }
-        _ => args,
-    };
-    let i = options.iter().position(|a| match exe {
-        "cmd" | "cmd.exe" => a.eq_ignore_ascii_case("/c"),
-        "su" | "su.exe" => matches!(a.as_str(), "-c" | "--command"),
+        return Ok(text);
+    }
+    let i = args.iter().position(|a| match exe {
+        "cmd" => a.eq_ignore_ascii_case("/c"),
         _ => a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c'),
     });
     let Some(i) = i else {
         return Ok(String::new());
     };
     let tail = &args[i + 1..];
-    if matches!(exe, "cmd" | "cmd.exe") {
+    if exe == "cmd" {
         return Ok(tail.join(" "));
     }
     tail.first().cloned().ok_or(Invalid)
@@ -151,112 +200,205 @@ impl Guard<'_> {
         Ok(None)
     }
 
+    /// Bash and PowerShell read quotes, backslashes and `$'main'` in different ways, so
+    /// each reading is checked.
     fn inspect(&mut self, text: &str, depth: usize) -> Checked<Option<&'static str>> {
-        if depth > 3 {
+        let mut readings: Vec<(String, Trust)> = Vec::new();
+        let mut add = |reading: String, trust: Trust| match readings
+            .iter_mut()
+            .find(|(other, _)| *other == reading)
+        {
+            Some((_, most)) => *most = trust.max(*most),
+            None => readings.push((reading, trust)),
+        };
+        for form in forms(text) {
+            for heredocs in [Heredocs::Text, Heredocs::Commands, Heredocs::Ignored] {
+                let bash = true;
+                let (reading, sure) = requote(&form.text, Rules { bash, heredocs });
+                let trust = match (heredocs, form.exact, sure) {
+                    _ if form.changed => Trust::Guess,
+                    (Heredocs::Ignored, ..) | (_, false, false) => Trust::Guess,
+                    (_, _, true) => Trust::Certain,
+                    (_, true, false) => Trust::Unsure,
+                };
+                add(reading, trust);
+            }
+            let (bash, heredocs) = (false, Heredocs::Text);
+            let (reading, sure) = requote(&form.text, Rules { bash, heredocs });
+            // Dash is not the usual shell, so what it cannot read is no failure.
+            if sure {
+                add(reading, Trust::Guess);
+            }
+            let trust = if form.changed {
+                Trust::Guess
+            } else {
+                Trust::Certain
+            };
+            add(form.text, trust);
+        }
+        let start = self.current.clone();
+        let (mut found, mut current) = (Ok(None), None);
+        for (reading, trust) in readings {
+            self.readings += 1;
+            if self.readings > MAX_READINGS {
+                return Err(Invalid);
+            }
+            self.current.clone_from(&start);
+            match self.inspect_reading(&reading, depth) {
+                Ok(None) if trust == Trust::Unsure => found = Err(Invalid),
+                // A later commit counts if any reading is on a protected branch.
+                Ok(None)
+                    if self.protected(&self.current)
+                        || (current.is_none() && trust == Trust::Certain) =>
+                {
+                    current = Some(self.current.clone());
+                }
+                Ok(None) => {}
+                Ok(rule) => return Ok(rule),
+                Err(_) if trust == Trust::Guess => {}
+                failure => found = failure,
+            }
+        }
+        self.current = current.unwrap_or(start);
+        found
+    }
+
+    fn inspect_reading(&mut self, text: &str, depth: usize) -> Checked<Option<&'static str>> {
+        if depth > MAX_DEPTH {
             return Err(Invalid);
         }
-        for words in super::shell::split(text)? {
+        for mut words in super::shell::split(&drop_redirects(text))? {
+            let inputs = take_here_strings(&mut words);
+            if !inputs.is_empty() && runs_text(&words.join(" ")) {
+                for input in &inputs {
+                    if let Some(rule) = self.inspect(input, depth + 1)? {
+                        return Ok(Some(rule));
+                    }
+                }
+            }
             let mut args = words.as_slice();
             while let Some((program, tail)) = args.split_first() {
                 args = tail;
-                let exe = program
+                let name = program
                     .rsplit(['/', '\\'])
                     .next()
                     .unwrap_or(program)
                     .to_ascii_lowercase();
-                match exe.as_str() {
-                    "git" | "git.exe" => break,
-                    "then" | "else" | "elif" | "do" | "!" | "time" => continue,
-                    "sudo" | "env" | "nice" | "timeout" | "wsl" | "wsl.exe" | "xargs"
-                    | "command" | "exec" | "nohup" => {
-                        args = wrapper_args(&exe, args)?;
+                let exe = name.strip_suffix(".exe").unwrap_or(&name);
+                match exe {
+                    "git" => break,
+                    // `g\it` and `$'git'` run Git. The splitter keeps the backslash and the dollar.
+                    _ if is_git(&program.replace(ESCAPES, "").replace('$', "")) => break,
+                    "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "{" => {
+                        continue
+                    }
+                    "time" => {
+                        while args.first().is_some_and(|a| a == "-p" || a == "--") {
+                            args = &args[1..];
+                        }
                         continue;
                     }
-                    "sh" | "bash" | "dash" | "zsh" | "su" | "su.exe" | "cmd" | "cmd.exe"
-                    | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" | "eval" => {
-                        let command = shell_command(&exe, args)?;
+                    "sudo" | "doas" | "env" | "nice" | "ionice" | "timeout" | "wsl" | "xargs"
+                    | "command" | "builtin" | "exec" | "nohup" | "setsid" | "stdbuf" | "coproc" => {
+                        args = wrapper_args(exe, args)?;
+                        continue;
+                    }
+                    _ if is_posix_shell(exe)
+                        || is_powershell(exe)
+                        || matches!(exe, "su" | "cmd" | "eval") =>
+                    {
+                        let command = shell_command(exe, args)?;
                         if let Some(rule) = self.inspect(&command, depth + 1)? {
                             return Ok(Some(rule));
                         }
                     }
-                    _ if program.split_once('=').is_some_and(|(k, _)| {
-                        !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                    }) =>
-                    {
-                        continue;
-                    }
+                    _ if is_assignment(program) => continue,
                     "echo" | "printf" | "grep" | "rg" | "cat" => {}
-                    _ if args.iter().any(|a| mentions_git(a)) => return Err(Invalid),
+                    _ if args.iter().chain(&inputs).any(|a| mentions_git(a)) => {
+                        return Err(Invalid)
+                    }
                     _ => {}
                 }
                 args = &[];
             }
-            while let Some((a, tail)) = args.split_first() {
-                if !a.starts_with('-') {
-                    break;
-                }
-                args = if matches!(
-                    a.as_str(),
-                    "-c" | "-C" | "--work-tree" | "--git-dir" | "--config-env" | "--namespace"
-                ) {
-                    tail.get(1..).ok_or(Invalid)?
-                } else {
-                    tail
-                };
-            }
-            let Some((verb, rest)) = args.split_first() else {
+            if args.is_empty() {
                 continue;
-            };
-            match verb.to_ascii_lowercase().as_str() {
-                "push" => {
-                    if let Some(rule) = self.push(rest)? {
-                        return Ok(Some(rule));
-                    }
-                }
-                "commit" if self.protected(&self.current) => return Ok(Some("protected-commit")),
-                "checkout" | "switch" if !rest.iter().any(|a| a == "--") => {
-                    let i = rest.iter().position(|a| {
-                        matches!(
-                            a.as_str(),
-                            "-b" | "-B" | "-c" | "-C" | "--orphan" | "--create" | "--force-create"
-                        )
-                    });
-                    let target = if let Some(i) = i {
-                        rest.get(i + 1)
-                    } else {
-                        rest.iter().find(|a| !a.starts_with('-') || *a == "-")
-                    };
-                    if let Some(target) = target {
-                        self.current.clone_from(target);
-                    }
-                }
-                _ => {}
             }
+            let mut found = self.git(args);
+            if !matches!(found, Ok(Some(_))) && args.iter().any(|a| a.contains(ESCAPES)) {
+                // Shells drop the backslash of `pu\sh`, and the splitter keeps it.
+                let plain: Vec<_> = args.iter().map(|a| a.replace(ESCAPES, "")).collect();
+                let other = self.git(&plain);
+                if found.is_ok() || matches!(other, Ok(Some(_))) {
+                    found = other;
+                }
+            }
+            if let Some(rule) = found? {
+                return Ok(Some(rule));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Checks the arguments of `git`.
+    fn git(&mut self, mut args: &[String]) -> Checked<Option<&'static str>> {
+        while let Some((a, tail)) = args.split_first() {
+            if !a.starts_with('-') {
+                break;
+            }
+            args = if matches!(
+                a.as_str(),
+                "-c" | "-C" | "--work-tree" | "--git-dir" | "--config-env" | "--namespace"
+            ) {
+                tail.get(1..).ok_or(Invalid)?
+            } else {
+                tail
+            };
+        }
+        let Some((verb, rest)) = args.split_first() else {
+            return Ok(None);
+        };
+        match verb.to_ascii_lowercase().as_str() {
+            "push" => {
+                if let Some(rule) = self.push(rest)? {
+                    return Ok(Some(rule));
+                }
+            }
+            "commit" if self.protected(&self.current) => return Ok(Some("protected-commit")),
+            "checkout" | "switch" if !rest.iter().any(|a| a == "--") => {
+                let i = rest.iter().position(|a| {
+                    matches!(
+                        a.as_str(),
+                        "-b" | "-B" | "-c" | "-C" | "--orphan" | "--create" | "--force-create"
+                    )
+                });
+                let target = if let Some(i) = i {
+                    rest.get(i + 1)
+                } else {
+                    rest.iter().find(|a| !a.starts_with('-') || *a == "-")
+                };
+                if let Some(target) = target {
+                    self.current.clone_from(target);
+                }
+            }
+            _ => {}
         }
         Ok(None)
     }
 }
 
-// Pre-filter wrapper parsing using complete executable names.
-fn mentions_git(text: &str) -> bool {
-    text.split(|c: char| c.is_whitespace() || ";|&(){}`'\"".contains(c))
-        .any(|word| {
-            let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
-            base.eq_ignore_ascii_case("git") || base.eq_ignore_ascii_case("git.exe")
-        })
-}
+/// Each nested command has several readings, so their number can grow fast.
+const MAX_READINGS: usize = 4096;
 
 pub(super) fn evaluate(text: &str, opts: &Value) -> Checked<String> {
-    if !text.contains('\0')
-        && !mentions_git(text)
-        && !(text.contains(['\'', '"']) && mentions_git(&text.replace(['\'', '"'], "")))
-    {
+    if !text.contains('\0') && !mentions_git(text) {
         return Ok(ALLOW.into());
     }
     let mut guard = Guard {
         opts,
         current: String::new(),
         unqualified: false,
+        readings: 0,
     };
     let message = opts["message"].as_str().unwrap_or("");
     if text.contains('\0') {
@@ -283,4 +425,34 @@ pub(super) fn evaluate(text: &str, opts: &Value) -> Checked<String> {
         return Ok(envelope(BRANCHES, action, "unqualified-push", message));
     }
     Ok(ALLOW.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn option_names_do_not_hide_a_nested_push() {
+        let opts = json!({"branches": ["main"], "action": "deny", "unqualified_push": "allow",
+                          "message": ""});
+        let decide = |command: &str| evaluate(command, &opts).unwrap();
+        for shell in [
+            "bash -oe errexit -c",
+            "bash -oo pipefail errexit -c",
+            "bash -oec errexit",
+            "bash -c -e",
+            "/usr/bin/bash.exe -Oe extglob -c",
+            "ksh -c",
+            "ash -c",
+            "mksh -c",
+            "rbash -c",
+            "fish -c",
+        ] {
+            let push = format!("{shell} 'git push origin main'");
+            assert!(decide(&push).contains("protected-push"), "{push}");
+            let push = format!("{shell} 'git push origin feature'");
+            assert_eq!(decide(&push), ALLOW, "{push}");
+        }
+    }
 }

@@ -142,14 +142,6 @@
   "crates/fw-core/src/repo_integrity/tests.rs": [
     "b4adf8707cff8b671b3c"
   ],
-  "crates/fw-core/src/skills_guard.rs": [
-    "0de2fd00d21f3b41ac21",
-    "a0add9e506ba517ccdac",
-    "a0add9e506ba517ccdac",
-    "ca54190eb4b6b52b2ae9",
-    "97ef209cf070b40b6fd3",
-    "40cdf9ee719b42d2f005"
-  ],
   "crates/fw-core/src/storage/unix.rs": [
     "098984429b21fb3498cb"
   ],

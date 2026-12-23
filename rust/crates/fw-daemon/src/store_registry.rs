@@ -127,6 +127,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("pack_removals", "pack-removals.json", CanonicalJson, "packs::removals", None),
     store!("write_scan_waivers", "write_scan.json", CanonicalJson, "web_host_routes::hooks_write_scan", None),
     store!("hook_toggles", "hooks_toggles.json", CanonicalJson, "web_host_routes::hooks_toggle", None),
+    store!("skills_provenance", "skills_provenance.json", CanonicalJson, "shared_skills", None),
     store!("agent_rules", "<fw>/SHARED_AGENT_RULES.md", ExternalText, "agent_rules", None),
     store!("agent_rules_lock", "<fw>/agent-rules.lock", LockOrLog, "agent_rules", None),
     store!("x_watch_config", "<fw>/x-watch-config.json", ExternalJson, "x_watch", None),

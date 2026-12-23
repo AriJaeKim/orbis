@@ -1,5 +1,6 @@
 //! Command text rules are bounded and never start a shell.
 use super::{ask, envelope, guarded, Checked, Config, Failure::Invalid, ALLOW, COMMANDS};
+use fw_core::threat_patterns::shell_args::{is_posix_shell, is_powershell};
 use regex::Regex;
 use serde_json::Value;
 
@@ -131,26 +132,18 @@ fn coach_owner_request(command: &str, depth: usize) -> bool {
                     && !flag.is_empty()
                     && (flag == "ec" || "encodedcommand".starts_with(&flag))
             }) {
-                return args
+                // The option may be text instead, which is read below.
+                if args
                     .get(i + 1)
                     .and_then(|s| encoded_body(s))
-                    .is_none_or(|body| coach_owner_request(&body, depth + 1));
+                    .is_none_or(|body| coach_owner_request(&body, depth + 1))
+                {
+                    return true;
+                }
             }
         }
-        if matches!(
-            exe.as_str(),
-            "bash"
-                | "sh"
-                | "dash"
-                | "zsh"
-                | "cmd"
-                | "cmd.exe"
-                | "powershell"
-                | "powershell.exe"
-                | "pwsh"
-                | "pwsh.exe"
-                | "eval"
-        ) {
+        let shell = exe.strip_suffix(".exe").unwrap_or(&exe);
+        if is_posix_shell(shell) || is_powershell(shell) || matches!(shell, "cmd" | "eval") {
             return super::protected_branches::shell_command(&exe, args)
                 .map_or(literal, |body| coach_owner_request(&body, depth + 1));
         }
@@ -192,6 +185,36 @@ fn coach_owner_request(command: &str, depth: usize) -> bool {
     })
 }
 
+fn finding_rank(finding: super::shell::Finding) -> u8 {
+    use super::shell::Finding;
+    match finding {
+        Finding::SelfRepo => 3,
+        Finding::ThreatDeny(_, _) => 2,
+        Finding::ParserBudgetExceeded
+        | Finding::Invisible
+        | Finding::Escape
+        | Finding::Windows
+        | Finding::TokenTransfer
+        | Finding::Syntax => 1,
+    }
+}
+
+fn pick_stricter(
+    posix: Option<super::shell::Finding>,
+    powershell: Option<super::shell::Finding>,
+) -> Option<super::shell::Finding> {
+    match (posix, powershell) {
+        (Some(a), Some(b)) => Some(if finding_rank(b) > finding_rank(a) {
+            b
+        } else {
+            a
+        }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 pub(super) fn evaluate(
     cfg: &Config,
     tool: &str,
@@ -208,12 +231,20 @@ pub(super) fn evaluate(
         return Ok(ALLOW.into());
     }
     let cmd = input["command"].as_str().ok_or(Invalid)?;
-    let finding = if shell {
+    let finding = if tool == "Monitor" {
+        pick_stricter(
+            super::shell::inspect(cmd, cwd, false),
+            super::shell::inspect(cmd, cwd, true),
+        )
+    } else if shell {
         super::shell::inspect(cmd, cwd, tool == "PowerShell")
     } else {
         None
     };
-    if let Some(reason @ super::shell::Finding::SelfRepo) = finding {
+    if let Some(
+        reason @ (super::shell::Finding::SelfRepo | super::shell::Finding::ThreatDeny(_, _)),
+    ) = finding
+    {
         return Ok(reason.response());
     }
     // Bound both normalization and Coach parsing after lexer exhaustion.

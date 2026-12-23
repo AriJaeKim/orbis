@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 
 pub const COMMANDS: &str = "guard_commands";
@@ -26,11 +27,17 @@ pub enum Failure {
     ParserBudgetExceeded,
 }
 use Failure::Invalid;
+mod bash_escapes;
+mod bash_quotes;
 mod commands;
 mod desktop;
+mod git_names;
+mod heredocs;
 pub use desktop::valid_matcher;
 mod protected_branches;
+mod redirects;
 mod shell;
+mod threats;
 pub type Checked<T> = Result<T, Failure>;
 
 pub struct GuardCli {
@@ -580,95 +587,103 @@ pub fn run(cli: &GuardCli) -> String {
     run_with_reader(cli, io::stdin().lock())
 }
 
+/// A panic would print no decision, which lets the call through. Ask instead,
+/// even with `on_error: allow`, because the call may be built to cause the panic.
 pub fn run_with_reader(cli: &GuardCli, reader: impl Read) -> String {
-    let overlay = desktop::load(cli);
-    if matches!(&overlay, Ok(state) if state.enabled == Some(false)) {
-        return ALLOW.to_owned();
-    }
-    let cfg = overlay.and_then(|overlay| {
-        let bytes = bounded(
-            File::open(&cli.config).map_err(|_| Invalid)?,
-            MAX_CONFIG_BYTES,
-        )
-        .map_err(|_| Invalid)?;
-        require(bytes.len() <= MAX_CONFIG_BYTES)?;
-        let doc = parse(&bytes)?;
-        let mut cfg = config_with_switch(&doc, &cli.module, overlay.enabled)?;
-        if cfg.enabled && cli.module == write_security_scan::MODULE_NAME {
-            cfg.waivers = desktop::waivers(cli);
+    catch_unwind(AssertUnwindSafe(|| {
+        let overlay = desktop::load(cli);
+        if matches!(&overlay, Ok(state) if state.enabled == Some(false)) {
+            return ALLOW.to_owned();
         }
-        Ok((cfg, overlay))
-    });
-    let mut data = Vec::new();
-    let scanner = cli.module == write_security_scan::MODULE_NAME;
-    let (cfg, overlay) = match cfg {
-        Ok((c, _)) if !c.enabled => return ALLOW.to_owned(),
-        Ok(pair) => pair,
-        Err(_) if cli.module == surgical_read_guard::MODULE_NAME => return ALLOW.to_owned(),
-        Err(_) if scanner => return write_security_scan::not_scanned("invalid settings", "allow"),
-        Err(_) => {
-            if cli.module == prompt_cache_guard::MODULE_NAME {
-                // Even a partial event can identify an advisory-only submission.
-                let _ = reader.take(MAX_INPUT as u64).read_to_end(&mut data);
-                if prompt_cache_guard::is_prompt_submit(&data) {
-                    return ALLOW.to_owned();
-                }
+        let cfg = overlay.and_then(|overlay| {
+            let bytes = bounded(
+                File::open(&cli.config).map_err(|_| Invalid)?,
+                MAX_CONFIG_BYTES,
+            )
+            .map_err(|_| Invalid)?;
+            require(bytes.len() <= MAX_CONFIG_BYTES)?;
+            let doc = parse(&bytes)?;
+            let mut cfg = config_with_switch(&doc, &cli.module, overlay.enabled)?;
+            if cfg.enabled && cli.module == write_security_scan::MODULE_NAME {
+                cfg.waivers = desktop::waivers(cli);
             }
-            return envelope(&cli.module, "ask", "invalid_config", INVALID);
-        }
-    };
-    let advisory_only = cli.module == surgical_read_guard::MODULE_NAME
-        || cli.module == prompt_cache_guard::MODULE_NAME && cfg.opts["strict"] != true;
-    let not_scanned = |reason: &str| {
-        write_security_scan::not_scanned(reason, cfg.opts["on_error"].as_str().unwrap_or("allow"))
-    };
-    let input_error = |data: &[u8]| {
-        if scanner {
-            not_scanned("the hook input is too large or unreadable")
-        } else if advisory_only
-            || cli.module == prompt_cache_guard::MODULE_NAME
-                && prompt_cache_guard::is_prompt_submit(data)
-        {
-            ALLOW.to_owned()
-        } else {
-            ask(&cli.module)
-        }
-    };
-    let read = reader
-        .take((cfg.input_limit + 1) as u64)
-        .read_to_end(&mut data);
-    if read.is_err() || data.len() > cfg.input_limit {
-        return input_error(&data);
-    }
-    let Ok(event) = parse(&data) else {
-        return if !scanner && cfg.opts["on_error"] == "allow" {
-            ALLOW.to_owned()
-        } else {
-            input_error(&data)
+            Ok((cfg, overlay))
+        });
+        let mut data = Vec::new();
+        let scanner = cli.module == write_security_scan::MODULE_NAME;
+        let (cfg, overlay) = match cfg {
+            Ok((c, _)) if !c.enabled => return ALLOW.to_owned(),
+            Ok(pair) => pair,
+            Err(_) if cli.module == surgical_read_guard::MODULE_NAME => return ALLOW.to_owned(),
+            Err(_) if scanner => {
+                return write_security_scan::not_scanned("invalid settings", "allow")
+            }
+            Err(_) => {
+                if cli.module == prompt_cache_guard::MODULE_NAME {
+                    // Even a partial event can identify an advisory-only submission.
+                    let _ = reader.take(MAX_INPUT as u64).read_to_end(&mut data);
+                    if prompt_cache_guard::is_prompt_submit(&data) {
+                        return ALLOW.to_owned();
+                    }
+                }
+                return envelope(&cli.module, "ask", "invalid_config", INVALID);
+            }
         };
-    };
-    let warning = match overlay.evaluate(&event) {
-        Ok(desktop::Verdict::Block(id)) => return envelope(&cli.module, "deny", id, ""),
-        Ok(desktop::Verdict::Warn(id)) => {
-            Some(format!("Guard warning: {id}"))
+        let advisory_only = cli.module == surgical_read_guard::MODULE_NAME
+            || cli.module == prompt_cache_guard::MODULE_NAME && cfg.opts["strict"] != true;
+        let not_scanned = |reason: &str| {
+            write_security_scan::not_scanned(
+                reason,
+                cfg.opts["on_error"].as_str().unwrap_or("allow"),
+            )
+        };
+        let input_error = |data: &[u8]| {
+            if scanner {
+                not_scanned("the hook input is too large or unreadable")
+            } else if advisory_only
+                || cli.module == prompt_cache_guard::MODULE_NAME
+                    && prompt_cache_guard::is_prompt_submit(data)
+            {
+                ALLOW.to_owned()
+            } else {
+                ask(&cli.module)
+            }
+        };
+        let read = reader
+            .take((cfg.input_limit + 1) as u64)
+            .read_to_end(&mut data);
+        if read.is_err() || data.len() > cfg.input_limit {
+            return input_error(&data);
         }
-        Ok(desktop::Verdict::Allow) => None,
-        Err(_) => return ask(&cli.module),
-    };
-    let output = match evaluate(&cli.module, &cfg, &event) {
-        Err(_) if scanner => not_scanned("the hook input is not a valid tool call"),
-        Err(_) if advisory_only || event["hook_event_name"] == "UserPromptSubmit" => {
-            ALLOW.to_owned()
-        }
-        Ok(s) => s,
-        Err(Failure::ParserBudgetExceeded) => envelope(
-            &cli.module,
-            "ask",
-            "ParserBudgetExceeded",
-            "Shell inspection exceeded its work limit.",
-        ),
-        Err(_) if cfg.opts["on_error"] == "allow" => ALLOW.to_owned(),
-        Err(_) => ask(&cli.module),
-    };
-    with_warning(output, warning)
+        let Ok(event) = parse(&data) else {
+            return if !scanner && cfg.opts["on_error"] == "allow" {
+                ALLOW.to_owned()
+            } else {
+                input_error(&data)
+            };
+        };
+        let warning = match overlay.evaluate(&event) {
+            Ok(desktop::Verdict::Block(id)) => return envelope(&cli.module, "deny", id, ""),
+            Ok(desktop::Verdict::Warn(id)) => Some(format!("Guard warning: {id}")),
+            Ok(desktop::Verdict::Allow) => None,
+            Err(_) => return ask(&cli.module),
+        };
+        let output = match evaluate(&cli.module, &cfg, &event) {
+            Err(_) if scanner => not_scanned("the hook input is not a valid tool call"),
+            Err(_) if advisory_only || event["hook_event_name"] == "UserPromptSubmit" => {
+                ALLOW.to_owned()
+            }
+            Ok(s) => s,
+            Err(Failure::ParserBudgetExceeded) => envelope(
+                &cli.module,
+                "ask",
+                "ParserBudgetExceeded",
+                "Shell inspection exceeded its work limit.",
+            ),
+            Err(_) if cfg.opts["on_error"] == "allow" => ALLOW.to_owned(),
+            Err(_) => ask(&cli.module),
+        };
+        with_warning(output, warning)
+    }))
+    .unwrap_or_else(|_| ask(&cli.module))
 }

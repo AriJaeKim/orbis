@@ -1,4 +1,6 @@
-"""Feature catalog capability notes backed by live production wiring checks."""
+"""Feature catalog notes backed by real production call-site checks."""
+
+from tools import generate_architecture_map as atlas
 
 
 def provider_tool_permissions(wiring_status):
@@ -225,6 +227,45 @@ def handoff_lifecycle(wiring_status):
         "Opt-in settings hold one proactive Claude Code compaction per session, ask for a clean finish at 80% of the clear threshold, "
         "and restore only changed items after compaction (at most 2,500 tokens). "
         "See [Snapshot around compaction](hooks.md)."
+    )
+
+
+def _production_wired(checks):
+    """Verify every token appears in non-test production source."""
+    return all(
+        token in atlas.production(atlas.ROOT / path)
+        for path, token in checks
+    )
+
+
+def skills_guard(_wiring_status=None):
+    wired = _production_wired((
+        ("rust/crates/fw-core/src/skills_guard.rs", "threat_patterns::scan_text_bytes("),
+        ("rust/crates/fw-core/src/skills_guard.rs", "sha256_manifest("),
+        ("rust/crates/fw-hooks/src/guards/threats.rs", "threat_patterns::scan_shell_command_after("),
+        ("rust/crates/fw-hooks/src/guards/shell.rs", "threat_patterns::is_agent_persistence_target("),
+        ("rust/crates/fw-hooks/src/guards/shell.rs", "threats::inspect_executable_commands("),
+        ("rust/crates/fw-daemon/src/live_routes/workspace.rs", "scan_skill("),
+        ("rust/crates/fw-daemon/src/shared_skills.rs", "scan_skill_directory_with_files("),
+        ("rust/crates/fw-daemon/src/shared_skills.rs", "SkillProvenanceLedger"),
+        ("rust/crates/fw-daemon/src/shared_skills/bundle.rs", "scan_skill_bundle("),
+        ("rust/crates/fw-daemon/src/http/panels/skills.rs", "verify_before_save("),
+        ("rust/crates/fw-daemon/src/http/panels.rs", "skills::respond("),
+    ))
+    status = "Live & Wired" if wired else "Partially Wired / Drifted"
+    return (
+        f"**Shared skills & threat patterns ({status}).** Fleet > Skills manages sharing via /v1/skills. "
+        "`fw-core::threat_patterns` is the single canonical threat-pattern registry shared across "
+        "[skills_guard](../rust/crates/fw-core/src/skills_guard.rs) and "
+        "[fw-hooks](../rust/crates/fw-hooks/src/guards/threats.rs). "
+        "`PUT /v1/skills` screens custom and enabled installed skills fail-closed before activation, "
+        "records SHA-256 provenance digests and external trust tiers in the sibling "
+        "`skills_provenance.json`, and returns redacted findings and verdicts. "
+        "The desktop and web editors preserve trust tiers. A blocked saved skill is excluded from staging individually. "
+        "The manifest covers only stageable files. Shell hooks request approval for standalone authentication headers "
+        "sent outside loopback and block persistence writes to agent instruction files (`AGENTS.md`, `CLAUDE.md`, "
+        "`GEMINI.md`, `.cursorrules`, `SKILL.md`) and credential-store exfiltration. "
+        "When `claude_ml_context_isolation` is enabled, Claude skips skills with ML markers in any staged file."
     )
 
 

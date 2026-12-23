@@ -69,10 +69,10 @@ pub(super) struct Finding {
     asset: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     field: Option<Field>,
-    rule_id: &'static str,
+    rule_id: String,
     severity: &'static str,
     line: Option<usize>,
-    message: &'static str,
+    message: String,
     asset_sha256: String,
     waivable: bool,
     waived: bool,
@@ -89,7 +89,7 @@ impl Finding {
         Self {
             asset: part.asset,
             field: part.field,
-            rule_id: found.rule_id,
+            rule_id: found.rule_id.clone(),
             severity: match found.severity {
                 Low => "low",
                 Medium => "medium",
@@ -97,7 +97,7 @@ impl Finding {
                 Critical => "critical",
             },
             line: found.line,
-            message: found.message,
+            message: found.message.clone(),
             asset_sha256: part.digest.clone(),
             waivable: !coverage && found.severity != Critical && found.line.is_some(),
             waived: false,
