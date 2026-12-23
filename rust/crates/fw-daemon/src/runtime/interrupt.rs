@@ -17,6 +17,15 @@ pub(crate) fn install(gate: &AdmissionGate) {
     GATE.set(Some(gate.clone()));
 }
 
+/// Wraps `work` for a new thread, which then carries the gate of the current one.
+pub(crate) fn inherit<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let gate = GATE.with_borrow(Clone::clone);
+    move || {
+        GATE.set(gate);
+        work()
+    }
+}
+
 /// True once a restart has interrupted the work of this thread.
 pub(crate) fn thread_interrupted() -> bool {
     GATE.with_borrow(|gate| gate.as_ref().is_some_and(AdmissionGate::is_interrupted))

@@ -151,6 +151,7 @@ pub(super) fn finish<T: Send + 'static>(
         let settled = || {
             exit.gate.held_work() == 0
                 && sessions.is_none_or(|sessions| sessions.drain_delegate_count() == Some(0))
+                && exit.http.is_none_or(|server| server.running_work().0 == Some(0))
         };
         interrupt_and_join(exit.gate, RESTART_JOIN_BUDGET, cancel, work);
         wait_until(DETACHED_BUDGET, settled);

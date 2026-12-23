@@ -211,6 +211,7 @@ impl AccountWatchDrainer {
         store: Arc<Mutex<ThreadStore>>,
         inbox: Arc<WakeInbox>,
         ctx: DrainContext,
+        gate: Option<crate::runtime::admission::AdmissionGate>,
     ) -> bool {
         let drainer = Arc::clone(self);
         thread::Builder::new()
@@ -218,6 +219,9 @@ impl AccountWatchDrainer {
             .spawn(move || {
                 let _in_flight = in_flight;
                 let _slot_guards = slot_guards;
+                if let Some(gate) = &gate {
+                    crate::runtime::interrupt::install(gate);
+                }
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let outcome = drainer.drain_thread_sync(
                         &thread_id,

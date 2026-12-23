@@ -10,14 +10,18 @@ const MAX_RETRY_AFTER_S: u64 = 30;
 /// `None` means the request neither starts nor completes work. The match names every
 /// resource, so a new route must be classified before it can start work during a drain.
 #[rustfmt::skip]
-fn work_kind(res: &Resource<'_>, method: &str) -> Option<WorkKind> {
+fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<WorkKind> {
     if matches!(method, "GET" | "HEAD" | "OPTIONS") {
         return None;
     }
     Some(match res {
-        Resource::WebPrompt => WorkKind::Prompt,
+        Resource::WebPrompt | Resource::AdHocThreads => WorkKind::Prompt,
         Resource::HarnessPrompt => WorkKind::Harness,
         Resource::Delegates => WorkKind::Delegate,
+        // A linked peer places work here. Its other scopes, and local changes, do not start any.
+        Resource::Peers if matches!(query, Some("scope=delegate" | "scope=schedule" | "scope=handoff")) => {
+            WorkKind::Delegate
+        }
         Resource::DispatchT3 => WorkKind::Dispatch,
         Resource::CustomScriptRun(_) => WorkKind::Script,
         Resource::ScheduleRun(_) => WorkKind::Schedule,
@@ -25,7 +29,8 @@ fn work_kind(res: &Resource<'_>, method: &str) -> Option<WorkKind> {
         Resource::CoachTick => WorkKind::Coach,
         // These start a job, a provider call or a child process of their own.
         Resource::CoachLessonsVerify | Resource::ColabStart | Resource::CoreVerify
-        | Resource::DeviceAction(_) | Resource::ImportService | Resource::LocalLlmStart
+        | Resource::DeviceAction(_) | Resource::DeviceScreenshot(_) | Resource::ImportService
+        | Resource::LocalLlmStart | Resource::PreviewScreenshot
         | Resource::ModelRefresh | Resource::PrCiRerun(_) | Resource::PreviewOpen
         | Resource::ProviderEval | Resource::ProvidersScript | Resource::ProvidersTest
         | Resource::RagRebuild | Resource::RagSync | Resource::RegistryProbe
@@ -83,14 +88,14 @@ fn work_kind(res: &Resource<'_>, method: &str) -> Option<WorkKind> {
         | Resource::RagEngine | Resource::RagCollections | Resource::RagSyncConfig | Resource::RagPolicy
         | Resource::Cores | Resource::Grants | Resource::AgentRules | Resource::XWatch
         | Resource::LoopsCatalog | Resource::LoopsToggle | Resource::AutoPolicy | Resource::AutoClassify
-        | Resource::AdHocThreads | Resource::AdHocThread(_) | Resource::CustomScripts
+        | Resource::AdHocThread(_) | Resource::CustomScripts
         | Resource::CustomScriptsConfig | Resource::CustomScript(_) | Resource::ProviderCapabilities
         | Resource::ProviderOutcome | Resource::ModelDrift(_) | Resource::ExportConfigsMd
         | Resource::ExportInfo | Resource::DiagnosticsExport | Resource::UpdaterStatus
         | Resource::UpdaterRemove | Resource::UpdaterRestore | Resource::DispatchLedger
         | Resource::SecretsPending | Resource::SecretsSubmit(_) | Resource::SecretsCancel(_)
-        | Resource::SecretsConsume(_) | Resource::Devices | Resource::DeviceScreenshot(_)
-        | Resource::PreviewStatus | Resource::PreviewScreenshot | Resource::PreviewHtmlValidate
+        | Resource::SecretsConsume(_) | Resource::Devices
+        | Resource::PreviewStatus | Resource::PreviewHtmlValidate
         | Resource::ThreadTail(_) | Resource::WakeInbox | Resource::Messages | Resource::MessageAck(_)
         | Resource::PrWatches | Resource::PrWatchSettings | Resource::PrWatchCreate | Resource::PrUnwatch(_)
         | Resource::PrLinkCreate | Resource::PrUnlink(_) | Resource::PrCiLogs(_)
@@ -122,7 +127,7 @@ impl LoopbackServer {
         res: &Resource<'_>,
         head: &Head<'_>,
     ) -> Result<Option<Permit>, Response> {
-        let (Some(rw), Some(kind)) = (&self.rw_options, work_kind(res, head.method)) else {
+        let (Some(rw), Some(kind)) = (&self.rw_options, work_kind(res, head.method, head.query)) else {
             return Ok(None);
         };
         let gate = rw.restart.gate();
@@ -144,10 +149,13 @@ impl LoopbackServer {
         self.rw_options.as_ref().map(|rw| Arc::clone(&rw.restart))
     }
 
-    /// Prompts, harness runs, and scripts (with peer dispatches) that are still running, for the drain census.
+    /// Prompts (with detached ones), harness runs, and scripts (with peer dispatches) that are still running, for the drain census.
     pub(crate) fn running_work(&self) -> (Option<usize>, Option<usize>, Option<usize>) {
         (
-            Some(self.active_web_prompts.load(Ordering::Acquire)),
+            Some(
+                self.active_web_prompts.load(Ordering::Acquire)
+                    + self.ad_hoc.as_ref().map_or(0, AdHocStore::active_workers),
+            ),
             Some(self.harness.as_ref().map_or(0, |harness| harness.in_flight())),
             Some(
                 self.active_script_runs.load(Ordering::Acquire)
@@ -182,6 +190,10 @@ mod tests {
             (Resource::T3Threads, WorkKind::Job),
             (Resource::PrCiRerun("p"), WorkKind::Job),
             (Resource::DeviceAction("d"), WorkKind::Job),
+            (Resource::DeviceScreenshot("d"), WorkKind::Job),
+            (Resource::PreviewScreenshot, WorkKind::Job),
+            (Resource::AdHocThreads, WorkKind::Prompt),
+            (Resource::AdHocThread("a"), WorkKind::Callback),
             (Resource::LocalLlmStop, WorkKind::Callback),
             (Resource::ColabStop, WorkKind::Callback),
             (Resource::SecretsSubmit("s"), WorkKind::Callback),
@@ -192,10 +204,28 @@ mod tests {
             (Resource::DelegateCancel("d"), WorkKind::Callback),
             (Resource::PromptSteer, WorkKind::Callback),
         ] {
-            assert_eq!(work_kind(&res, "POST"), Some(kind));
-            assert_eq!(work_kind(&res, "GET"), None);
+            assert_eq!(work_kind(&res, "POST", None), Some(kind));
+            assert_eq!(work_kind(&res, "GET", None), None);
         }
-        assert_eq!(work_kind(&Resource::WakePoll, "POST"), None);
+        assert_eq!(work_kind(&Resource::WakePoll, "POST", None), None);
+        let ad_hoc = Resource::AdHocThread("a");
+        assert_eq!(work_kind(&ad_hoc, "DELETE", None), Some(WorkKind::Callback));
+    }
+
+    #[test]
+    fn only_peer_requests_that_place_work_are_refusable() {
+        for (query, kind) in [
+            (Some("scope=delegate"), WorkKind::Delegate),
+            (Some("scope=schedule"), WorkKind::Delegate),
+            (Some("scope=handoff"), WorkKind::Delegate),
+            (Some("scope=lease_handoff"), WorkKind::Callback),
+            (Some("scope=t3_checkpoints"), WorkKind::Callback),
+            (Some("scope=t3_drain"), WorkKind::Callback),
+            (None, WorkKind::Callback),
+        ] {
+            assert_eq!(work_kind(&Resource::Peers, "POST", query), Some(kind), "{query:?}");
+            assert_eq!(work_kind(&Resource::Peers, "GET", query), None);
+        }
     }
 
     #[test]

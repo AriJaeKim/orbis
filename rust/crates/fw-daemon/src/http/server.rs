@@ -487,11 +487,15 @@ impl LoopbackServer {
         let status = snap.status.clone();
         let providers = snap.providers.clone();
         let recovery = held.clone();
+        let restart = self.restart_control();
         if std::thread::Builder::new()
             .name("fw-usage-limit-recovery".into())
             .spawn(move || {
                 let _slot = slot;
                 let _shared_slot = shared_slot;
+                if let Some(restart) = &restart {
+                    crate::runtime::interrupt::install(restart.gate());
+                }
                 recovery.resume_with_lock(
                     &Snapshot { status: &status, providers: &providers },
                     &config,
@@ -559,6 +563,7 @@ impl LoopbackServer {
             store,
             inbox,
             ctx,
+            self.restart_control().map(|restart| restart.gate().clone()),
         )
     }
 

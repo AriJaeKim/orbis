@@ -7,13 +7,23 @@ use crate::{
     schedules::{
         DueScheduleRun, ScheduleCadence, ScheduleDispatcher, ScheduleService, ScheduleStore,
     },
+    http::{BearerToken, Snapshot},
+    runtime::interrupt,
     storage::{atomic, tests::temp_root},
+    web_host_routes::{
+        PromptError, PromptExecutionOutput, PromptExecutor, ResolvedPromptRequest, WebHostConfig,
+    },
 };
 use serde_json::json;
-use std::sync::{Mutex, mpsc::Sender};
+use std::{
+    io::{Read, Write},
+    net::TcpStream,
+    sync::{Mutex, mpsc::Sender},
+};
 
 const BUDGET: Duration = Duration::from_secs(30);
 const STARTED: Duration = Duration::from_secs(20);
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const TICK: Duration = Duration::from_millis(20);
 
 fn workers() -> Workers {
@@ -181,4 +191,70 @@ impl Drop for StopDuringDrop {
     fn drop(&mut self) {
         atomic(&self.0, b"{}", None).unwrap();
     }
+}
+
+/// Runs like a real provider process: until it ends or a restart interrupts its thread.
+struct UntilInterrupted;
+
+impl PromptExecutor for UntilInterrupted {
+    fn execute(&self, _: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+        let until = Instant::now() + BUDGET;
+        while !interrupt::thread_interrupted() && Instant::now() < until {
+            thread::sleep(TICK);
+        }
+        Err(PromptError::Backend("interrupted".into()))
+    }
+}
+
+fn post_ad_hoc(server: &LoopbackServer) -> (u16, String) {
+    let body = json!({"prompt": "wait", "provider": "qwen4_local"}).to_string();
+    let mut socket = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+    socket.set_read_timeout(Some(STARTED)).unwrap();
+    write!(
+        socket,
+        "POST /v1/adhoc HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let (status, providers) = (json!({}), json!({}));
+    let snap = Snapshot { status: &status, providers: &providers };
+    assert!(server.serve_one(&snap).unwrap());
+    let mut reply = String::new();
+    socket.read_to_string(&mut reply).unwrap();
+    let code = reply.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (code, reply)
+}
+
+#[test]
+fn a_running_ad_hoc_prompt_blocks_idle_and_a_drain_refuses_new_ones() {
+    let dir = temp_root("fw-shutdown-ad-hoc");
+    let server = LoopbackServer::bind(0, Some(BearerToken::new(TOKEN).unwrap()))
+        .unwrap()
+        .with_rw_options(dir.clone(), dir)
+        .with_web_host(WebHostConfig::new().with_prompt_executor(Arc::new(UntilInterrupted)));
+    let server = Arc::new(server);
+    let restart = server.restart_control().unwrap();
+    let reading = || census(&restart, Some(&server), None, None);
+    // The HTTP handlers carry the gate; here the test thread serves the requests.
+    interrupt::install(restart.gate());
+    assert!(reading().is_idle());
+
+    let (code, reply) = post_ad_hoc(&server);
+    assert_eq!(code, 202, "{reply}");
+    let running = reading();
+    assert_eq!((running.admission_permits, running.prompts), (Some(0), Some(1)));
+    assert!(!running.is_idle());
+
+    restart.gate().close(Duration::from_secs(60));
+    let (code, reply) = post_ad_hoc(&server);
+    assert_eq!(code, 503, "{reply}");
+    assert!(reply.contains("daemon_draining") && reply.contains("Retry-After: 30"), "{reply}");
+    assert_eq!(reading().prompts, Some(1));
+
+    let began = Instant::now();
+    restart.gate().interrupt();
+    wait_until(STARTED, || reading().is_idle());
+    assert!(reading().is_idle());
+    assert!(began.elapsed() < STARTED, "the worker did not see the restart");
 }

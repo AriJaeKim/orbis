@@ -41,6 +41,7 @@ impl FeatureRequestDispatcherWorker {
         let handle = thread::Builder::new()
             .name(FR_DISPATCHER_THREAD_NAME.into())
             .spawn(move || {
+                crate::runtime::interrupt::install(&gate);
                 while !worker_stop.load(Ordering::Relaxed) {
                     let now_ms = Utc::now().timestamp_millis();
                     if let Ok(_permit) = gate.try_enter(WorkKind::FeatureRequest)
