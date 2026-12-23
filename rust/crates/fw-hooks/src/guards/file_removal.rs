@@ -297,7 +297,7 @@ fn uniq_operands(args: &[String]) -> Vec<&str> {
 }
 
 /// The long options of `sort` that take a value, except the one for the output.
-const SORT_VALUES: &[&str] = &[
+pub(super) const SORT_VALUES: &[&str] = &[
     "--temporary-directory",
     "--compress-program",
     "--field-separator",

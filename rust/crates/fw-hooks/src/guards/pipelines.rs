@@ -3,17 +3,21 @@
 #![forbid(unsafe_code)]
 
 use super::{
+    ansi_c::expand_ansi_c_quotes,
     brace_expand, command_context,
     command_policy::process_name,
+    deobfuscate::ScanBudget,
     directories::{Dir, Tracker},
     fetch_exec, file_removal, hardline,
     inputs::{self, Inputs, Reader},
     listings::{self, Listing},
     printf, ps_text,
     redirects::{self, plain},
+    script_text::Script,
     shell::{self, Finding},
-    variables::Variables,
+    variables::{redirects_shell, Variables},
     windows_hardline::{self as win, normalize_exe},
+    wrappers::peel_wrappers,
 };
 use regex::Regex;
 use std::{collections::HashSet, rc::Rc, sync::OnceLock};
@@ -72,7 +76,7 @@ fn literal_output(exe: &str, all_args: &[String], ps: bool) -> Option<String> {
 
 /// The literal text that one command of a pipeline stage writes.
 fn stage_output(stage: &str, words: &[String], ps: bool) -> Option<String> {
-    let (program, args) = super::wrappers::peel_wrappers(words)?;
+    let (program, args) = peel_wrappers(words)?;
     if ps && plain(args).is_empty() && stage.trim_start().starts_with(['\'', '"', '@']) {
         return Some(program.to_owned());
     }
@@ -219,7 +223,7 @@ fn is_pipe_decoder(exe: &str) -> bool {
 /// The commands that `xargs` runs for its input. The script of a shell can be the input itself.
 fn xargs_commands(xargs_args: &[String], input: &str) -> Vec<String> {
     let tail = super::wrappers::wrapper_tail("xargs", xargs_args);
-    let Some((program, _)) = super::wrappers::peel_wrappers(tail) else {
+    let Some((program, _)) = peel_wrappers(tail) else {
         return Vec::new();
     };
     let shell = fetch_exec::is_shell_sink(&normalize_exe(program));
@@ -249,7 +253,7 @@ fn script_commands(tail: &[String], repl: Option<&str>, input: &str) -> Option<S
     let positional = POSITIONAL.get_or_init(|| {
         Regex::new(r#""\$\{?[@*]\}?"|\$(?:([0-9@*])|\{([0-9@*])[^}]*\})"#).unwrap()
     });
-    let (_, args) = super::wrappers::peel_wrappers(tail)?;
+    let (_, args) = peel_wrappers(tail)?;
     let is_script = |arg: &String| {
         arg.strip_prefix('-')
             .is_some_and(|flags| !flags.starts_with('-') && flags.contains('c'))
@@ -402,11 +406,19 @@ pub(super) fn stdin_commands(text: &str, ps: bool, dir: &Dir) -> (Vec<String>, O
     } else {
         text.into()
     };
-    let mut finding = scan_pipelines(&text, ps, dir, &mut bodies);
+    let script = Script::new(&text);
+    let mut finding = scan_pipelines(&text, &script, ps, dir, &mut bodies);
+    if !ps && !finding.is_some_and(Finding::is_deny) {
+        // Text that a here-document gives can look like the end of a quote or of a loop.
+        if let Some(text) = script.without_documents() {
+            let blanked = scan_pipelines(&text, &script, ps, dir, &mut Vec::new());
+            finding = blanked.filter(|f| f.is_deny()).or(finding);
+        }
+    }
     if !finding.is_some_and(Finding::is_deny) && (ps || text.contains(['`', '^'])) {
         let win = command_context::windows_variant(&text);
         if win != text {
-            let win_finding = scan_pipelines(&win, true, dir, &mut bodies);
+            let win_finding = scan_pipelines(&win, &Script::new(&win), true, dir, &mut bodies);
             if win_finding.is_some_and(Finding::is_deny) {
                 finding = win_finding;
             }
@@ -422,33 +434,44 @@ pub(super) fn stdin_commands(text: &str, ps: bool, dir: &Dir) -> (Vec<String>, O
     (out, finding)
 }
 
-/// Where the command of a stage starts that runs `program`, and where that word ends. The text
-/// before `from` was read.
-fn command_start(stage: &str, from: usize, program: &str) -> (usize, usize) {
-    let is_word = |c: char| c.is_alphanumeric() || "_-./$".contains(c);
-    let found = stage[from..].match_indices(program).find(|(at, _)| {
-        let (before, after) = (&stage[..from + at], &stage[from + at + program.len()..]);
-        !before.ends_with(is_word) && !after.starts_with(is_word)
-    });
-    let Some((at, _)) = found else {
-        return (from, from);
-    };
-    let end = from + at + program.len();
-    // Redirections can come before the program.
-    if stage[from..from + at].contains([';', '|', '&', '\n', '(', ')']) {
-        (from + at, end)
-    } else {
-        (from, end)
+/// Where the command with these words starts, in the part of a script from `at` to `end`. `runs`
+/// tells whether a command is of the same kind, when the words there are written another way.
+fn command_start(
+    script: &Script,
+    at: &mut usize,
+    end: usize,
+    words: &[String],
+    runs: impl Fn(&[String]) -> bool,
+) -> usize {
+    let mut like = None;
+    for command in script.commands(*at..end) {
+        if command.words == plain(words) {
+            *at = command.end;
+            return command.start;
+        }
+        if like.is_none() && runs(&command.words) {
+            like = Some(command.start);
+        }
     }
+    like.unwrap_or(*at)
 }
 
-fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) -> Option<Finding> {
+/// `text` has the same offsets as `script`, which has the lines of all here-documents.
+fn scan_pipelines(
+    text: &str,
+    script: &Script,
+    ps: bool,
+    dir: &Dir,
+    bodies: &mut Vec<Rc<str>>,
+) -> Option<Finding> {
     let mut review = None;
     let has = |marks: &[&str]| marks.iter().any(|mark| text.contains(mark));
     // `read` also takes the lines of a here-document.
-    if !has(&["|", "<(", "<<<"]) && !(has(&["<<"]) && has(&["read", "mapfile"])) {
+    if !has(&["|", "<(", "<<"]) {
         return None;
     }
+    // Other checks read the commands around a here-document. Only a `read` of it is for this one.
+    let only_documents = !has(&["|", "<(", "<<<", "read", "mapfile"]);
     let mut ran = false;
     let mut run = |body: Rc<str>| {
         ran = true;
@@ -468,13 +491,15 @@ fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) ->
         group.piped
     };
     let mut variables = Variables::default();
-    let redirected = |variables: &Variables, dir: Option<&str>, stage: &str, at: usize| -> Inputs {
-        let none = inputs::shared();
-        match inputs::offset(text, stage) {
-            Some(start) => Reader { variables, dir }.redirected(text, start + at, none),
-            None => none,
-        }
+    let redirected = |variables: &Variables, dir: Option<&str>, start: usize| -> Inputs {
+        let reader = Reader {
+            script,
+            variables,
+            dir,
+        };
+        reader.redirected(start, inputs::shared())
     };
+    let place = |stage: &str| inputs::offset(text, stage).unwrap_or(text.len());
     let mut dirs = Tracker::new(dir.clone());
     let whatif_real = super::whatif::whatif_preview_is_real(text, ps);
     // Open parentheses since a shell took `<(...)` as its script.
@@ -512,7 +537,7 @@ fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) ->
             let input = close(&mut groups, &mut objects);
             // The redirections of the group follow it.
             let after = stages.peek().copied().unwrap_or("");
-            let own = redirected(&variables, dirs.dir(), after, 0);
+            let own = redirected(&variables, dirs.dir(), place(after));
             if let Some(finding) = variables.close(&own, input, groups.len()) {
                 return Some(finding);
             }
@@ -533,11 +558,16 @@ fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) ->
             };
             continue;
         }
-        let Ok(commands) = shell::split_lenient(stage, ps) else {
+        // Only the words count here, so `$'...'` is read as the text that it stands for.
+        let decoded = (!ps && stage.contains("$'"))
+            .then(|| expand_ansi_c_quotes(stage, &mut ScanBudget::default()).ok())
+            .flatten();
+        let Ok(commands) = shell::split_lenient(decoded.as_deref().unwrap_or(stage), ps) else {
             continue;
         };
-        // Where the text of the next command starts.
-        let mut at = 0;
+        // Where the text of the next command starts, and where the stage ends.
+        let mut at = place(stage);
+        let end = at + if at < text.len() { stage.len() } else { 0 };
         // The variable of an array whose values are the next command.
         let mut array = None::<(String, bool)>;
         for raw_words in commands {
@@ -575,22 +605,21 @@ fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) ->
                 variables.copy(&name, plain(&words), dirs.dir(), adds);
             }
             array = variables.follow(&words, dirs.dir());
-            if matches!(super::wrappers::after_keywords(plain(&words)), [exec] if exec == "exec") {
-                let (start, end) = command_start(stage, at, "exec");
-                at = end;
-                let own = redirected(&variables, dirs.dir(), stage, start);
+            if redirects_shell(&words) {
+                let start = command_start(script, &mut at, end, &words, redirects_shell);
+                let own = redirected(&variables, dirs.dir(), start);
                 variables.redirect_shell(&own, groups.len());
             }
-            let Some((p, args)) = super::wrappers::peel_wrappers(&words) else {
+            let Some((p, args)) = peel_wrappers(&words) else {
                 continue;
             };
             let exe = normalize_exe(p);
             let ends = matches!(p, "fi" | "done" | "esac");
             let reads = matches!(exe.as_str(), "read" | "mapfile" | "readarray");
             let own = if ends || reads {
-                let (start, end) = command_start(stage, at, p);
-                at = end;
-                redirected(&variables, dirs.dir(), stage, start)
+                let runs = |words: &[String]| peel_wrappers(words).is_some_and(|(q, _)| q == p);
+                let start = command_start(script, &mut at, end, &words, runs);
+                redirected(&variables, dirs.dir(), start)
             } else {
                 inputs::shared()
             };
@@ -761,8 +790,8 @@ fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) ->
             }
         }
     }
-    if partial && ran {
+    if (partial && ran) || variables.too_deep {
         review.get_or_insert(Finding::ParserBudgetExceeded);
     }
-    review
+    review.filter(|_| variables.too_deep || !only_documents)
 }

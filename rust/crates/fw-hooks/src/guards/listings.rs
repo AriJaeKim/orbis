@@ -155,7 +155,7 @@ const RG_VALUES: &[&str] = &[
     "hyperlink-format",
 ];
 
-const GREP_VALUES: &[&str] = &[
+pub(super) const GREP_VALUES: &[&str] = &[
     "regexp",
     "file",
     "after-context",
