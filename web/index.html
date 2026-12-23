@@ -74653,10 +74653,15 @@ function openServerOrigin(raw) {
       }
       const compact = row.auto_compact_threshold_tokens ?? global.auto_compact_threshold_tokens;
       const clear = row.auto_clear_threshold_tokens ?? global.auto_clear_threshold_tokens;
-      if (clear != null && compact != null && clear + 40000 > compact) throw Error("Compact tokens must exceed clear tokens by at least 40,000.");
+      if (clear != null && compact != null && clear + MIN_CLEAR_TO_COMPACT_GAP_TOKENS > compact) {
+        const gap = MIN_CLEAR_TO_COMPACT_GAP_TOKENS.toLocaleString("en-US");
+        throw Error(`Compact tokens must exceed clear tokens by at least ${gap}.`);
+      }
     }
     return update;
   }
+
+  const MIN_CLEAR_TO_COMPACT_GAP_TOKENS = 40000;
 
   function bindContextWindows() {
     const panel = document.getElementById("fwWindows");
@@ -74679,8 +74684,8 @@ function openServerOrigin(raw) {
       if (clear == null && raw == null) return {};
       if (raw == null) return { auto_clear_threshold_tokens: clear };
       if (clear == null) return { auto_compact_threshold_tokens: raw };
-      const compact = Math.min(data.max_tokens, Math.max(clear + 40000, raw));
-      const bounded = Math.min(clear, compact - 40000);
+      const compact = Math.min(data.max_tokens, Math.max(clear + MIN_CLEAR_TO_COMPACT_GAP_TOKENS, raw));
+      const bounded = Math.min(clear, compact - MIN_CLEAR_TO_COMPACT_GAP_TOKENS);
       if (bounded < data.min_tokens) return { auto_clear_threshold_tokens: clear };
       return { auto_compact_threshold_tokens: compact, auto_clear_threshold_tokens: bounded };
     }

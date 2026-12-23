@@ -23,6 +23,7 @@ import {
   restoreDefaults,
   toSlotRefillConfig,
   UNLIMITED_LABEL,
+  validateBurnMinStreams,
   validateMaxActiveStreams,
   validateMinActiveStreams,
   validateRamCeilingPct,
@@ -48,6 +49,7 @@ const renderView = (
       onMinActiveStreamsChange={() => {}}
       onMaxActiveStreamsChange={() => {}}
       onMaxUnlimitedToggle={() => {}}
+      onBurnMinStreamsChange={() => {}}
       onRamCeilingChange={() => {}}
       onApply={() => {}}
       onReset={() => {}}
@@ -62,6 +64,7 @@ describe("defaults and slot_refill wire mapping", () => {
       enabled: false,
       minActiveStreams: 4,
       maxActiveStreams: null,
+      burnMinStreams: null,
       ramCeilingPct: 90,
     });
     expect(formatMaxActiveStreams(cfg.maxActiveStreams)).toBe("∞ Unlimited");
@@ -73,6 +76,7 @@ describe("defaults and slot_refill wire mapping", () => {
       enabled: true,
       minActiveStreams: 8,
       maxActiveStreams: 24,
+      burnMinStreams: null,
       ramCeilingPct: 85,
     };
     const wire = toSlotRefillConfig(cfg);
@@ -90,15 +94,18 @@ describe("defaults and slot_refill wire mapping", () => {
       enabled: true,
       minActiveStreams: 4,
       maxActiveStreams: null,
+      burnMinStreams: null,
       ramCeilingPct: 90,
     });
-    expect(toSlotRefillConfig(cfg, { burn_min_streams: 1 })).toEqual({
+    expect(toSlotRefillConfig({ ...cfg, burnMinStreams: 1 })).toEqual({
       enabled: true,
       min_active_streams: 8,
       max_active_streams: 24,
       max_ram_pct: 85,
       burn_min_streams: 1,
     });
+    expect(fromSlotRefillConfig({ burn_min_streams: 1 }).burnMinStreams).toBe(1);
+    expect(toSlotRefillConfig(cfg, { burn_min_streams: 1 })).not.toHaveProperty("burn_min_streams");
   });
 });
 
@@ -138,11 +145,25 @@ describe("field and cross-field validation", () => {
     }
   });
 
+  it("validates the optional burn-mode minimum within 1..64 and at most the maximum", () => {
+    expect(validateBurnMinStreams("  ", 8)).toEqual({ valid: true, value: null, error: null });
+    expect(validateBurnMinStreams("8", 8)).toEqual({ valid: true, value: 8, error: null });
+    expect(validateBurnMinStreams("9", null)).toEqual({ valid: true, value: 9, error: null });
+    for (const bad of ["0", "9", "65", "2.5", "many"]) {
+      expect(validateBurnMinStreams(bad, 8).valid, bad).toBe(false);
+    }
+    const draft = { ...createDefaultRefillHookConfig(), maxActiveStreams: 4, burnMinStreams: 5 };
+    expect(validateRefillHookConfig(draft).errors.burnMinStreams).toMatch(/cannot exceed Max Active Streams/);
+    expect(renderView(draft)).toContain("refill-hook-burn-error");
+    expect(renderView(draft)).not.toContain("burn_min_streams");
+  });
+
   it("enforces cross-field invariant maxActiveStreams >= minActiveStreams", () => {
     const invalid = validateRefillHookConfig({
       enabled: true,
       minActiveStreams: 12,
       maxActiveStreams: 8,
+      burnMinStreams: null,
       ramCeilingPct: 90,
     });
     expect(invalid.valid).toBe(false);
@@ -168,7 +189,7 @@ describe("structural isDirty, draft lifecycle, and cloning", () => {
 
     const edited = {
       ...initial,
-      draft: { enabled: true, minActiveStreams: 8, maxActiveStreams: 16, ramCeilingPct: 85 },
+      draft: { enabled: true, minActiveStreams: 8, maxActiveStreams: 16, burnMinStreams: null, ramCeilingPct: 85 },
     };
     expect(isDirty(edited.draft, edited.committed)).toBe(true);
 
@@ -197,6 +218,7 @@ describe("structural isDirty, draft lifecycle, and cloning", () => {
       enabled: true,
       minActiveStreams: 10,
       maxActiveStreams: 20,
+      burnMinStreams: null,
       ramCeilingPct: 80,
     });
     const modified = {
@@ -219,7 +241,7 @@ describe("refill policy preview", () => {
     const off = createDefaultRefillHookConfig();
     expect(evaluateRefillPreview(off, 0, 50).shouldRefill).toBe(false);
 
-    const on: RefillHookConfig = { enabled: true, minActiveStreams: 4, maxActiveStreams: null, ramCeilingPct: 90 };
+    const on: RefillHookConfig = { enabled: true, minActiveStreams: 4, maxActiveStreams: null, burnMinStreams: null, ramCeilingPct: 90 };
     expect(evaluateRefillPreview(on, 1, null).shouldRefill).toBe(false);
     expect(evaluateRefillPreview(on, 1, 90).shouldRefill).toBe(false);
     expect(evaluateRefillPreview(on, 1, 92).shouldRefill).toBe(false);
