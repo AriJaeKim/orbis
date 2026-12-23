@@ -260,6 +260,53 @@ fn hysteresis_band_prevents_flapping() {
 }
 
 #[test]
+fn cleared_errors_inside_health_band_leave_throttled_for_degraded() {
+    let cfg = DriftConfig::default();
+    let throttled = || LoadTracker {
+        state: LoadState::Throttled,
+        since_ms: T0,
+        consecutive_healthy: 0,
+    };
+    let later = T0 + DAY;
+    // Both band edges: the enter threshold is not yet low, just under exit is not yet healthy.
+    for h in [
+        cfg.degraded_enter_health,
+        0.70,
+        cfg.degraded_exit_health - 0.001,
+    ] {
+        let mut tr = throttled();
+        let t = tr
+            .step(&assessment(h, Some(0.05)), 50, &cfg, later)
+            .unwrap();
+        assert_eq!(
+            (t.from, t.to),
+            (LoadState::Throttled, LoadState::Degraded),
+            "{h}"
+        );
+        assert_eq!(tr.since_ms, later);
+        // Staying in the band does not flap; recovery still needs health and a new dwell.
+        let next = later + DAY;
+        assert_eq!(tr.step(&assessment(h, Some(0.05)), 50, &cfg, next), None);
+        let t = tr.step(&assessment(0.95, Some(0.05)), 50, &cfg, next);
+        assert_eq!(t.unwrap().to, LoadState::Recovering);
+    }
+    // Uncleared errors, an unfinished dwell, or unknown health keep it Throttled.
+    let unknown = Assessment {
+        health: None,
+        ..assessment(0.0, Some(0.05))
+    };
+    for (a, now) in [
+        (assessment(0.70, Some(0.2)), later),
+        (assessment(0.70, Some(0.05)), T0 + 1),
+        (unknown, later),
+    ] {
+        let mut tr = throttled();
+        assert_eq!(tr.step(&a, 50, &cfg, now), None);
+        assert_eq!(tr.state, LoadState::Throttled);
+    }
+}
+
+#[test]
 fn anomaly_triggers_one_canary_then_cooldown_then_recovery_probe() {
     let runner = ScriptedRunner::new(120, true);
     let store = enabled_store("canary", Some(runner.clone()), true);

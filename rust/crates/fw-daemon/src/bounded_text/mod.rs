@@ -238,18 +238,26 @@ fn execute(
 
 // The exclusive manager validates every daily ledger and the active lease twice.
 // Its "spent" is lifetime spend. Use the provider balance measured at acquisition
-// for monthly pacing and charge the outstanding reservation exactly once in admit.
+// for monthly pacing. The reservation counts toward the monthly cap here, while
+// admit charges it exactly once against the reported headroom.
 fn manager_pacing(ready: &Value, cap: f64, now: chrono::DateTime<chrono::Utc>) -> Option<Value> {
-    use crate::colab_pacing::{ColabPacingConfig, evaluate_colab_pacing, period_id_utc};
+    use crate::colab_pacing::{
+        ColabPacingConfig, evaluate_colab_pacing, monthly_cap_reached, period_id_utc,
+    };
     if ready["lease_verified"] != true || ready["period_id"] != period_id_utc(now) {
         return None;
     }
     let balance = ready["balance_before_cu"]
         .as_f64()
         .filter(|b| b.is_finite() && *b > 0.0)?;
+    let committed = ready["committed_cu"]
+        .as_f64()
+        .filter(|c| c.is_finite() && *c >= 0.0)?;
     let mut config = ColabPacingConfig::default();
     config.monthly_banked_cu = config.monthly_banked_cu.max(balance);
-    let report = evaluate_colab_pacing(config.monthly_banked_cu - balance, 1, &config, now);
+    let used = config.monthly_banked_cu - balance;
+    let mut report = evaluate_colab_pacing(used, 1, &config, now);
+    report.dispatch_recommended &= !monthly_cap_reached(used, committed, config.monthly_banked_cu);
     let mut value = serde_json::to_value(report).ok()?;
     value["daily_cu_cap"] = json!(cap);
     Some(value)

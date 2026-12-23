@@ -73,6 +73,23 @@ fn t4_manager_receipt_uses_verified_balance_and_current_period() {
 }
 
 #[test]
+fn t4_active_reservation_counts_toward_monthly_cap() {
+    // Late in the month 96.9% settled is still under pace, so only the reservation can hold it.
+    let now = "2026-12-31T23:59:00Z".parse().unwrap();
+    let mut live = ready(Endpoint::T4);
+    live["period_id"] = json!("2026-12");
+    live["balance_before_cu"] = json!(2974.0 * 0.031);
+    live["cap_cu"] = json!(200.0);
+    live["committed_cu"] = json!(30.0);
+    let report = manager_pacing(&live, 200.0, now).unwrap();
+    assert_eq!(admit(Endpoint::T4, &live, Some(&report)), Ok(()));
+    live["committed_cu"] = json!(40.0);
+    let report = manager_pacing(&live, 200.0, now).unwrap();
+    assert!(report["available_headroom_cu"].as_f64().unwrap() > 40.0);
+    assert_eq!(admit(Endpoint::T4, &live, Some(&report)), Err(HELD));
+}
+
+#[test]
 fn t4_reserves_unsettled_cu_and_holds_at_equality() {
     let mut live = ready(Endpoint::T4);
     let pacing = budget();
