@@ -89,6 +89,7 @@ function AutoUpdater() {
   }, []);
 
   useEffect(() => { void request(); }, [request]);
+  useOnReshow(() => { if (!busy) void request(); });
 
   return (
     <article className="card">

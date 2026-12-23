@@ -1,4 +1,5 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useOnReshow } from "../../KeepAlive";
 import { formatDaemonError } from "../../prompterShell";
 import {
   autoTaskRoutingClient, effortsByTier, isProRule, taskTiers,
@@ -42,6 +43,26 @@ export function AutoTaskRoutingSettings({ client = autoTaskRoutingClient }: { cl
   }, [client, loadAttempt]);
 
   const dirty = saved !== null && JSON.stringify(draft) !== JSON.stringify(toDraft(saved));
+  const latestDraft = useRef(draft);
+  latestDraft.current = draft;
+
+  // Shown again: reconcile behind the form. A reply that arrives after an edit is dropped.
+  useOnReshow(() => {
+    if (loading || dirty || saving) return;
+    if (!saved) {
+      setLoadAttempt((attempt) => attempt + 1);
+      return;
+    }
+    const before = draft;
+    void client.load().then((settings) => {
+      if (latestDraft.current !== before) return;
+      setSaved(settings);
+      setDraft(toDraft(settings));
+      setError("");
+    }).catch((cause: unknown) => {
+      if (latestDraft.current === before) setError(formatDaemonError(cause, "Could not load routing rules."));
+    });
+  });
 
   function edit(id: string, patch: Partial<DraftRule>) {
     setDraft((rules) => rules.map((rule) => rule.id === id ? { ...rule, ...patch } : rule));

@@ -37,7 +37,9 @@ export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) 
         writeView(load, data);
         if (alive) setState({ kind: "ready", data });
       } catch {
-        if (alive) setState((prev) => "data" in prev ? { kind: "stale", data: prev.data } : { kind: "error" });
+        writeView(load, null);
+        // Only data this mount saw live may show as stale; an unverified cached reading fails closed.
+        if (alive) setState((prev) => (prev.kind === "ready" || prev.kind === "stale") ? { kind: "stale", data: prev.data } : { kind: "error" });
       }
       if (alive && pollMs) timer = setTimeout(refresh, pollMs);
     }

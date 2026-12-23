@@ -40,16 +40,19 @@ export function ScheduledTasksPanel(props: ScheduledTasksPanelProps) {
   const [notice, setNotice] = useState("");
   const opener = useRef<HTMLButtonElement | null>(null);
   const refreshButton = useRef<HTMLButtonElement | null>(null);
+  const saveRevision = useRef(0);
 
   useEffect(() => {
     if (!client) return;
     let current = true;
+    const revision = saveRevision.current;
     client.list().then(list => {
-      if (!current) return;
+      // A list read before a save began must not overwrite that save.
+      if (!current || revision !== saveRevision.current) return;
       writeView(client, list);
       setData(list);
     }).catch(async () => {
-      if (!current) return;
+      if (!current || revision !== saveRevision.current) return;
       writeView(client, null);
       setData(null);
       setFallbackScheduler(null);
@@ -83,6 +86,7 @@ export function ScheduledTasksPanel(props: ScheduledTasksPanelProps) {
   async function mutate(key: string, action: () => Promise<unknown>, success: string,
     optimistic?: { apply: () => void; undo: () => void }) {
     if (pending || loading) return;
+    saveRevision.current += 1;
     setPending(key);
     setError("");
     setNotice("");

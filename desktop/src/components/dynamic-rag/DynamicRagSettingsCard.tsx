@@ -1,3 +1,4 @@
+import { useOnReshow } from "../../KeepAlive";
 import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
 import type { Setting } from "../../panelWorkbench/panelFeeds";
 import { CollapsibleCard } from "../../CollapsibleCard";
@@ -471,6 +472,15 @@ export function DynamicRagSettingsCard({
     ).finally(() => { if (live) setBusy(false); });
     return () => { live = false; };
   }, [feed, storage]);
+  // Shown again: re-read the daemon policy. Edits stay locked until it lands, so it cannot overwrite a save.
+  useOnReshow(() => {
+    if (!feed || busy) return;
+    setBusy(true);
+    feed().then(
+      saved => { setPolicy(saved); setConfig(saved.value); setFailed(false); },
+      () => undefined,
+    ).finally(() => setBusy(false));
+  });
   const [sourceDraft, setSourceDraft] = useState<CustomSourceDraft>(EMPTY_SOURCE_DRAFT);
   const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
   const [sourceError, setSourceError] = useState<string | null>(null);
