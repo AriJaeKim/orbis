@@ -840,3 +840,86 @@ fn version_one_zero_latencies_load_as_unknown() {
         ProviderEvalError::StoreUnavailable
     );
 }
+
+#[test]
+fn first_write_backs_up_a_version_one_store_once() {
+    let dir = temp_dir("v1_backup");
+    let store = ProviderEvalStore::with_runner(&dir, all_pass_runner());
+    let backup = dir.join(PROVIDER_CAPABILITIES_V1_BACKUP_FILE_NAME);
+    let v1 = |updated_at_ms: i64| {
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "updated_at_ms": updated_at_ms,
+            "profiles": { profile_key("openai", "zero"): {
+                "provider": "openai", "model": "zero", "latency_ms": 0,
+                "json_tool_score": 0.5, "coding_score": 0.5, "reasoning_score": 0.5,
+                "overall_score": 0.5, "benchmark_source": BenchmarkSource::Manual,
+                "evaluated_at_ms": 1, "pass_count": 3, "revise_count": 0, "fail_count": 0,
+            }},
+        }))
+        .unwrap()
+    };
+    let record = || {
+        store.record_outcome(
+            &RecordOutcomeRequest {
+                provider: "openai".into(),
+                model: "zero".into(),
+                category: None,
+                outcome: TaskOutcome::Pass,
+                latency_ms: None,
+            },
+            100,
+        )
+    };
+    let original = v1(1);
+    fs::write(store.capabilities_path(), &original).unwrap();
+    store.load_profiles().unwrap();
+    assert!(!backup.exists(), "a read must not write a backup");
+
+    // Without a usable backup path the version 1 store is left as it was.
+    fs::create_dir(&backup).unwrap();
+    assert_eq!(record().unwrap_err(), ProviderEvalError::StoreUnavailable);
+    assert_eq!(fs::read(store.capabilities_path()).unwrap(), original);
+    fs::remove_dir(&backup).unwrap();
+
+    record().unwrap();
+    assert_eq!(fs::read(&backup).unwrap(), original);
+    let raw: Value = serde_json::from_slice(&fs::read(store.capabilities_path()).unwrap()).unwrap();
+    assert_eq!(raw["schema_version"], 2);
+    assert!(raw.get("v1_source").is_none());
+    let reloaded = store.load_profiles().unwrap();
+    let profile = &reloaded.profiles[&profile_key("openai", "zero")];
+    assert_eq!((profile.latency_ms, profile.pass_count), (None, 4));
+
+    // Later version 2 writes and a second migration both keep the first backup.
+    record().unwrap();
+    fs::write(store.capabilities_path(), v1(2)).unwrap();
+    record().unwrap();
+    assert_eq!(fs::read(&backup).unwrap(), original);
+    assert_eq!(store.load_profiles().unwrap().schema_version, 2);
+}
+
+#[test]
+fn version_one_backup_never_follows_a_symlink() {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as symlink_file;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file;
+
+    let dir = temp_dir("v1_backup_symlink");
+    let outside = temp_dir("v1_backup_outside").join("target");
+    // Dangling, so following the link would create the target.
+    if symlink_file(&outside, dir.join(PROVIDER_CAPABILITIES_V1_BACKUP_FILE_NAME)).is_err() {
+        return; // Windows without the symlink privilege.
+    }
+    let mut file = ProviderCapabilitiesFile {
+        schema_version: 1,
+        ..ProviderCapabilitiesFile::default()
+    };
+    file.migrate(b"{}".to_vec());
+    assert_eq!(
+        ProviderEvalStore::new(&dir).save_unlocked(&file),
+        Err(ProviderEvalError::StoreUnavailable)
+    );
+    assert!(!outside.exists());
+}

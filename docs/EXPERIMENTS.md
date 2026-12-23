@@ -34,7 +34,7 @@ Edit the seeded `thread-rag-ranking` pilot or create a custom experiment. IDs ac
 
 Supply a suite, command or both as metadata. An empty string clears either field. Explicit held-out IDs take priority over `search_split_ratio`. With no explicit IDs, the daemon deterministically partitions the first complete case set using that ratio (default 0.7 for search). Each split needs at least one case. The first accepted epoch pins the domain, suite, command, ratio, both case sets and source for comparability. Create a separate experiment to change the evaluation protocol while retaining history.
 
-Set `heldout_case_floor` to `{"case_id": "case-c", "min_score": 0.5}` to protect one held-out case. A candidate that scores below the minimum on that case is discarded even if both means improve. The case must be in the held-out set. An empty `case_id` clears the floor. It cannot change once history exists.
+Set `heldout_case_floor` to `{"case_id": "case-c", "min_score": 0.5}` to protect one held-out case. A candidate that scores below the minimum on that case is discarded even if both means improve. The case must be in the held-out set. To clear the floor, send `{"case_id": "", "min_score": 0}`; both fields are required. The floor cannot change once history exists.
 
 ## Submit an epoch
 

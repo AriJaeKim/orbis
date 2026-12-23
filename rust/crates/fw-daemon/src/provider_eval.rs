@@ -45,8 +45,6 @@ pub const PROVIDER_OUTCOME_PATH: &str = "/v1/providers/outcome";
 pub const PROVIDER_CAPABILITIES_FILE_NAME: &str = "provider-capabilities.json";
 /// Current persisted schema version for `provider-capabilities.json`.
 pub const PROVIDER_CAPABILITIES_SCHEMA_VERSION: u8 = 2;
-/// Version 1 wrote `latency_ms: 0` both for a missing timing and for a measured 0 ms.
-const LEGACY_ZERO_LATENCY_SCHEMA_VERSION: u8 = 1;
 
 /// Upper bound on `POST /v1/providers/eval` request bodies (4 KiB).
 pub const MAX_EVAL_BODY_BYTES: usize = 4 * 1024;
@@ -193,6 +191,9 @@ pub struct ProviderCapabilitiesFile {
     pub profiles: BTreeMap<String, ProviderCapabilityProfile>,
     #[serde(default)]
     pub updated_at_ms: i64,
+    /// Original bytes when this was migrated from version 1; never persisted.
+    #[serde(skip)]
+    v1_source: Option<Vec<u8>>,
 }
 
 impl Default for ProviderCapabilitiesFile {
@@ -201,22 +202,12 @@ impl Default for ProviderCapabilitiesFile {
             schema_version: PROVIDER_CAPABILITIES_SCHEMA_VERSION,
             profiles: BTreeMap::new(),
             updated_at_ms: 0,
+            v1_source: None,
         }
     }
 }
 
 impl ProviderCapabilitiesFile {
-    /// Upgrade a version 1 file in memory. Its zero latencies cannot be told apart from
-    /// missing timings, so they become unknown; the next write stores the new version.
-    fn migrate(&mut self) {
-        if self.schema_version == LEGACY_ZERO_LATENCY_SCHEMA_VERSION {
-            for profile in self.profiles.values_mut() {
-                profile.latency_ms = profile.latency_ms.filter(|lat| *lat != 0);
-            }
-            self.schema_version = PROVIDER_CAPABILITIES_SCHEMA_VERSION;
-        }
-    }
-
     /// Validate schema version, profile count cap, key consistency, and each profile.
     pub fn validate(&self) -> Result<(), ProviderEvalError> {
         if self.schema_version != PROVIDER_CAPABILITIES_SCHEMA_VERSION {
@@ -398,7 +389,7 @@ impl ProviderEvalStore {
             parse_strict(&bytes, limits).map_err(|_| ProviderEvalError::StoreUnavailable)?;
         let mut file: ProviderCapabilitiesFile =
             serde_json::from_value(value).map_err(|_| ProviderEvalError::StoreUnavailable)?;
-        file.migrate();
+        file.migrate(bytes);
         file.validate()
             .map_err(|_| ProviderEvalError::StoreUnavailable)?;
         Ok(file)
@@ -413,6 +404,7 @@ impl ProviderEvalStore {
         if bytes.len() > MAX_CAPABILITIES_FILE_BYTES {
             return Err(ProviderEvalError::InvalidInput("store_capacity_exceeded"));
         }
+        migration::back_up_v1(&self.state_dir, file)?;
         atomic(&path, &bytes, None).map_err(|_| ProviderEvalError::StoreUnavailable)
     }
 
@@ -786,10 +778,12 @@ fn score_coding_reasoning_probe(outcome: &ProbeOutcome) -> (f64, f64) {
     (coding, reasoning)
 }
 
+mod migration;
 mod routes;
 mod validation;
 
 pub(crate) use routes::{respond_provider_capabilities, respond_provider_eval, respond_provider_outcome};
+pub use migration::PROVIDER_CAPABILITIES_V1_BACKUP_FILE_NAME;
 pub use validation::{validate_model_id, validate_model_id_format, validate_provider_id};
 use validation::validate_category;
 

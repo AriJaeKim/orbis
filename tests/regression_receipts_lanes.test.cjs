@@ -40,10 +40,12 @@ test("shows pass and fail counts for each lane", () => {
   assert.match(nodes.regressionReceiptsPills.children[0].textContent, /· unknown$/);
 });
 
-test("still renders a summary without lanes", () => {
-  const nodes = render({ ...base, receipts: [] });
-  assert.equal(
-    nodes.regressionReceiptsMeta.textContent,
-    "Passed: 2 · Failed: 1 · Total: 3 · Showing latest 5 receipts"
-  );
+test("still renders a summary without usable lanes", () => {
+  for (const lanes of [undefined, null, [{ passed: 1, failed: 0 }]]) {
+    const nodes = render({ ...base, lanes, receipts: [] });
+    assert.equal(
+      nodes.regressionReceiptsMeta.textContent,
+      "Passed: 2 · Failed: 1 · Total: 3 · Showing latest 5 receipts"
+    );
+  }
 });

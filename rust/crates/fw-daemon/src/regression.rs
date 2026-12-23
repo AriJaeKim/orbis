@@ -28,12 +28,16 @@ pub const MAX_RECEIPT_FILE_BYTES: usize = 512 * BYTES_PER_KIB;
 const GATES_DIR: &str = "gates";
 const RECEIPTS_DIR: &str = "receipts";
 const RECEIPT_EXTENSION: &str = ".json";
-const SIDECAR_SUFFIXES: [&str; 2] = [".sidecar.json", ".meta.json"];
+const SIDECAR_SUFFIXES: [&str; 3] = [".gate.json", ".sidecar.json", ".meta.json"];
 const HIDDEN_PREFIX: char = '.';
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 const STATUS_PASSED: &str = "passed";
 const STATUS_FAILED: &str = "failed";
 const CANCELLED_STATUSES: [&str; 2] = ["cancelled", "canceled"];
+/// Default gate queue `cancel_receipt_prefix`.
+const CANCEL_RECORD_PREFIX: &str = "cancel-";
+/// Fields only a gate queue cancellation record has.
+const CANCEL_RECORD_FIELDS: [&str; 2] = ["slot_released", "terminated_at"];
 /// Lane reported for receipts that do not name one.
 const LANE_UNKNOWN: &str = "unknown";
 const EPOCH_FALLBACK_MS: u64 = 0;
@@ -133,11 +137,15 @@ fn is_receipt_filename(name: &str) -> bool {
             .is_some_and(|stem| !stem.contains(RECEIPT_EXTENSION))
 }
 
-/// A JSON object that reports no test run, such as a gate queue cancellation record. An
-/// object with suites but no usable status is a damaged receipt instead.
-fn is_non_receipt_record(value: &Value) -> bool {
+/// A gate queue cancellation record, which reports no test run. Without a status it must be
+/// named or marked as one; any other object without a status is a damaged receipt.
+fn is_non_receipt_record(file: &str, value: &Value) -> bool {
     value.as_object().is_some_and(|obj| match obj.get("status") {
-        None => !obj.contains_key("suites"),
+        None => {
+            !obj.contains_key("suites")
+                && (file.starts_with(CANCEL_RECORD_PREFIX)
+                    || CANCEL_RECORD_FIELDS.iter().any(|f| obj.contains_key(*f)))
+        }
         Some(status) => status
             .as_str()
             .is_some_and(|s| CANCELLED_STATUSES.contains(&s)),
@@ -182,6 +190,7 @@ fn parse_receipt_summary(
     let core_lane = obj
         .get("core_lane")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let suites = match obj.get("suites") {
@@ -279,7 +288,7 @@ pub fn summarize_receipts(state_dir: Option<&Path>) -> RegressionSummaryResponse
             counts.skipped_corrupt += 1;
             continue;
         };
-        if is_non_receipt_record(&parsed) {
+        if is_non_receipt_record(&candidate.file, &parsed) {
             sampled -= 1;
             continue;
         }
@@ -465,6 +474,7 @@ mod tests {
             "a.json.core-shards.json",
             "a.json.core-timings.json",
             "a.json.gate.json",
+            "foo.gate.json",
             "a.sidecar.json",
             "a.meta.json",
         ]
@@ -508,6 +518,27 @@ mod tests {
     }
 
     #[test]
+    fn objects_without_status_are_corrupt_unless_marked_cancelled() {
+        let root = temp_root("fw-reg-no-status");
+        let dir = receipts_path(&root);
+        fs::create_dir_all(&dir).unwrap();
+        for (name, body) in [
+            ("empty.json", "{}"),
+            ("truncated.json", r#"{"head":"abc"}"#),
+            // Neither of these is a damaged receipt.
+            ("stopped.json", r#"{"pr":7,"slot_released":false,"terminated_at":null}"#),
+            ("cancel-7.json", r#"{"pr":7,"reason":"superseded"}"#),
+            ("foo.gate.json", "{}"),
+        ] {
+            fs::write(dir.join(name), body).unwrap();
+        }
+        let resp = summarize_receipts(Some(&root));
+        assert_eq!(resp.counts.skipped_corrupt, 2);
+        assert_eq!(resp.counts.total, ZERO_COUNT);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn lanes_split_pass_and_fail_counts() {
         let root = temp_root("fw-reg-lanes");
         let dir = receipts_path(&root);
@@ -518,6 +549,8 @@ mod tests {
             r#"{"status":"passed","core_lane":"full_core"}"#,
             r#"{"status":"passed","core_lane":"fast_docs"}"#,
             r#"{"status":"failed"}"#,
+            r#"{"status":"passed","core_lane":"  "}"#,
+            r#"{"status":"passed","core_lane":" fast_docs "}"#,
         ]
         .iter()
         .enumerate()
@@ -526,9 +559,9 @@ mod tests {
         }
         let resp = summarize_receipts(Some(&root));
         let expected = [
-            ("fast_docs", 1, 0),
+            ("fast_docs", 2, 0),
             ("full_core", 2, 1),
-            (LANE_UNKNOWN, 0, 1),
+            (LANE_UNKNOWN, 1, 1),
         ]
         .map(|(lane, passed, failed)| (lane.to_string(), LaneCounts { passed, failed }));
         assert_eq!(resp.lanes, BTreeMap::from(expected));
