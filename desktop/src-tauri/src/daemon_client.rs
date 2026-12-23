@@ -20,10 +20,12 @@ use crate::contract::{DashboardSnapshot, ShellError, ShellErrorCode};
 use crate::{is_dir_non_reparse, is_regular_non_reparse, open_no_follow, providers};
 
 pub(crate) mod media;
+mod peer_config;
 pub(crate) mod steer;
 mod thread_summaries;
 #[cfg(test)]
 mod receipt_tests;
+pub use peer_config::{change_peer_config, get_peers};
 pub use thread_summaries::list_thread_summaries;
 
 /// Folder under the skill directory that holds the daemon's private state.
@@ -49,8 +51,6 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 /// One absolute deadline for writing the request and reading the whole reply, even if the peer trickles bytes.
 pub const IO_DEADLINE: Duration = Duration::from_millis(1500);
 const GENERATION_DEADLINE: Duration = Duration::from_secs(120);
-/// The daemon may wait for several linked computers before it replies.
-const PEERS_DEADLINE: Duration = Duration::from_secs(60);
 /// Extended deadline for `POST /v1/diagnostics/export` (bounded file reads + redaction + zip compression).
 pub const DIAGNOSTICS_IO_DEADLINE: Duration = Duration::from_secs(15);
 const READ_CHUNK: usize = 16 * 1024;
@@ -77,8 +77,6 @@ pub const HARNESS_PROMPT_ROUTE: &str = "/v1/harness/prompt";
 pub const EVENTS_STREAM_ROUTE: &str = "/v1/events/stream";
 pub const TOGGLES_ROUTE: &str = "/v1/toggles";
 pub const FLEET_PEERS_ROUTE: &str = "/v1/fleet/peers";
-/// Linked computers with their config roles and sync status.
-pub const PEERS_ROUTE: &str = "/v1/peers";
 /// Matches `fw_daemon::toggles::MAX_TOGGLES_BODY_BYTES` (64 KiB).
 pub const MAX_TOGGLES_BODY_BYTES: usize = 64 * 1024;
 
@@ -1298,27 +1296,6 @@ pub fn get_fleet_peers(api: &LocalApi) -> Result<Value, DaemonClientError> {
     Ok(Value::Object(reply))
 }
 
-fn peers_reply(api: &LocalApi, method: &str, body: Option<&[u8]>) -> Result<Value, DaemonClientError> {
-    let reply = request_object_client_deadline(api, method, PEERS_ROUTE, body, true, PEERS_DEADLINE)?;
-    if !reply.get("peers").is_some_and(Value::is_array) {
-        return Err(DaemonClientError::new(DaemonErrorCode::MalformedResponse));
-    }
-    Ok(Value::Object(reply))
-}
-
-/// `GET /v1/peers` -> linked computers and `config_sync` status.
-pub fn get_peers(api: &LocalApi) -> Result<Value, DaemonClientError> {
-    peers_reply(api, "GET", None)
-}
-
-/// `POST /v1/peers` for config roles and sync only. Links carry credentials, so the window cannot send them here.
-pub fn change_peer_config(api: &LocalApi, payload: &Value) -> Result<Value, DaemonClientError> {
-    if !matches!(payload.get("action").and_then(Value::as_str), Some("set_role" | "sync_config")) {
-        return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
-    }
-    peers_reply(api, "POST", Some(&encode_json_body(payload)?))
-}
-
 /// One parsed SSE wire frame from `GET /v1/events/stream`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SseFrame {
@@ -1627,13 +1604,13 @@ mod tests {
         std::fs::write(skill.join(DAEMON_DIR).join(LOCAL_API_FILE), serde_json::to_vec(&value).unwrap()).unwrap();
     }
 
-    fn api(port: u16) -> LocalApi {
+    pub(super) fn api(port: u16) -> LocalApi {
         validate_local_api(&serde_json::json!({"port": 1, "token": TOKEN, "instance": "i", "http_port": port}))
             .unwrap()
             .unwrap()
     }
 
-    fn http(code: &str, body: &[u8]) -> Vec<u8> {
+    pub(super) fn http(code: &str, body: &[u8]) -> Vec<u8> {
         let mut r = format!(
             "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
@@ -1662,7 +1639,7 @@ mod tests {
     }
 
     /// Serve `n` connections on 127.0.0.1:0; `respond` maps each request head to a reply. Heads are sent back.
-    fn serve(n: usize, respond: fn(&str) -> Vec<u8>) -> (u16, mpsc::Receiver<String>) {
+    pub(super) fn serve(n: usize, respond: fn(&str) -> Vec<u8>) -> (u16, mpsc::Receiver<String>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = mpsc::channel();
@@ -2498,18 +2475,5 @@ mod tests {
         // Wrong schema_version fails closed with SchemaMismatch.
         let (port_schema, _) = serve(1, |_| http("200 OK", br#"{"schema_version":99,"ok":false,"peers":[]}"#));
         assert_eq!(get_fleet_peers(&api(port_schema)).unwrap_err().code, DaemonErrorCode::SchemaMismatch);
-    }
-
-    #[test]
-    fn peer_config_uses_the_peers_route_and_refuses_other_actions() {
-        const BODY: &[u8] = br#"{"schema_version":1,"peers":[],"config_sync":{"local_role":"main"}}"#;
-        let (port, heads) = serve(2, |_| http("200 OK", BODY));
-        assert_eq!(get_peers(&api(port)).unwrap()["config_sync"]["local_role"], "main");
-        assert!(heads.recv().unwrap().starts_with("GET /v1/peers HTTP/1.1\r\n"));
-        let role = serde_json::json!({"action": "set_role", "role": "main"});
-        change_peer_config(&api(port), &role).unwrap();
-        assert!(heads.recv().unwrap().starts_with("POST /v1/peers HTTP/1.1\r\n"));
-        let link = serde_json::json!({"action": "link", "url": "https://office.test"});
-        assert_eq!(change_peer_config(&api(port), &link).unwrap_err().code, DaemonErrorCode::InvalidInput);
     }
 }
