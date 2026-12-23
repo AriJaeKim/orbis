@@ -88,6 +88,7 @@ pub fn respond_prompt_trace(query: Option<&str>, config: Option<&WebHostConfig>)
             rag: None,
             rag_trace: None,
             attempts: Vec::new(),
+            accounting: None,
         },
     };
     let mut payload = json!({
@@ -135,6 +136,10 @@ pub fn respond_prompt_trace(query: Option<&str>, config: Option<&WebHostConfig>)
                 Value::String(preview.clone()),
             );
         }
+    }
+    if let Some(accounting) = snap.accounting {
+        payload["cache_divergence"] = json!(accounting.cache_divergence);
+        payload["usage_anchor"] = json!(accounting.usage_anchor);
     }
     json_response(200, &payload)
 }

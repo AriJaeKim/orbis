@@ -257,8 +257,9 @@ fn known_content_blocks(frame: &str) -> &'static [&'static str] {
 /// Deltas that never carry tool input.
 const KNOWN_DELTA_TYPES: &[&str] = &["text_delta", "thinking_delta", "signature_delta"];
 
-/// `step_type` values of an agy `step_update` that are traced.
+/// `step_type` values of an agy `step_update` that are traced, or that only echo the prompt.
 const KNOWN_AGY_STEPS: &[&str] = &[
+    "user_input",
     "agent_response",
     "thinking",
     "thought",

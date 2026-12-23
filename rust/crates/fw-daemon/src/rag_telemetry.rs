@@ -82,9 +82,11 @@ pub(crate) fn record_query(query: &str, hit: bool, timings: &RagStageTimings, el
 }
 
 fn observed_hit(engine: RagEngineKind, outcome: &RagRetrievalOutcome) -> Option<bool> {
-    use RagEngineKind::{DocThread, Hybrid, SymbolAst};
+    use RagEngineKind::{DocThread, Hybrid, SymbolAst, TreeIndex};
     match (engine, outcome) {
-        (SymbolAst | DocThread | Hybrid, RagRetrievalOutcome::Hits(hits)) => Some(!hits.is_empty()),
+        (SymbolAst | DocThread | Hybrid | TreeIndex, RagRetrievalOutcome::Hits(hits)) => {
+            Some(!hits.is_empty())
+        }
         _ => None,
     }
 }
@@ -201,12 +203,12 @@ mod tests {
         use RagEngineKind::*;
         use RagRetrievalOutcome::*;
         let empty = Hits(Vec::new());
-        for engine in [Hybrid, SymbolAst, DocThread] {
+        for engine in [Hybrid, SymbolAst, DocThread, TreeIndex] {
             assert_eq!(observed_hit(engine, &empty), Some(false));
             assert_eq!(observed_hit(engine, &Unavailable), Option::None);
             assert_eq!(observed_hit(engine, &Timeout), Option::None);
         }
-        for engine in [None, TreeIndex, Federated] {
+        for engine in [None, Federated] {
             assert_eq!(observed_hit(engine, &empty), Option::None);
         }
     }

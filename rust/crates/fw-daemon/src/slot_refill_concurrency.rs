@@ -1,5 +1,8 @@
 //! One answer to "how many streams may this provider run", shared by the published plan,
 //! locked refill admission and the delegate guard.
+
+#![forbid(unsafe_code)]
+
 use crate::toggles::ToggleState;
 use crate::web_host_routes::{never_hold, pacing_modes_in_effect, provider_name_aliases};
 use chrono::{DateTime, Utc};

@@ -44,7 +44,7 @@ pub const PROVIDER_OUTCOME_PATH: &str = "/v1/providers/outcome";
 /// Filename inside `<state_dir>` where capability profiles are persisted.
 pub const PROVIDER_CAPABILITIES_FILE_NAME: &str = "provider-capabilities.json";
 /// Current persisted schema version for `provider-capabilities.json`.
-pub const PROVIDER_CAPABILITIES_SCHEMA_VERSION: u8 = 1;
+pub const PROVIDER_CAPABILITIES_SCHEMA_VERSION: u8 = 2;
 
 /// Upper bound on `POST /v1/providers/eval` request bodies (4 KiB).
 pub const MAX_EVAL_BODY_BYTES: usize = 4 * 1024;
@@ -151,7 +151,8 @@ impl TaskOutcome {
 pub struct ProviderCapabilityProfile {
     pub provider: String,
     pub model: String,
-    pub latency_ms: u64,
+    /// `None` (JSON `null`) until a timing is measured; `Some(0)` is a measured sub-millisecond.
+    pub latency_ms: Option<u64>,
     pub json_tool_score: f64,
     pub coding_score: f64,
     pub reasoning_score: f64,
@@ -168,7 +169,7 @@ impl ProviderCapabilityProfile {
     pub fn validate(&self) -> Result<(), ProviderEvalError> {
         validate_provider_id(&self.provider)?;
         validate_model_id_format(&self.model)?;
-        if self.latency_ms > MAX_LATENCY_MS {
+        if self.latency_ms.is_some_and(|lat| lat > MAX_LATENCY_MS) {
             return Err(ProviderEvalError::InvalidInput("invalid_latency_ms"));
         }
         if !is_valid_score(self.json_tool_score)
@@ -190,6 +191,9 @@ pub struct ProviderCapabilitiesFile {
     pub profiles: BTreeMap<String, ProviderCapabilityProfile>,
     #[serde(default)]
     pub updated_at_ms: i64,
+    /// Original bytes when this was migrated from version 1; never persisted.
+    #[serde(skip)]
+    v1_source: Option<Vec<u8>>,
 }
 
 impl Default for ProviderCapabilitiesFile {
@@ -198,6 +202,7 @@ impl Default for ProviderCapabilitiesFile {
             schema_version: PROVIDER_CAPABILITIES_SCHEMA_VERSION,
             profiles: BTreeMap::new(),
             updated_at_ms: 0,
+            v1_source: None,
         }
     }
 }
@@ -243,7 +248,8 @@ pub struct ProbeRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeOutcome {
     pub reachable: bool,
-    pub latency_ms: u64,
+    /// `None` when the probe took no timing.
+    pub latency_ms: Option<u64>,
     pub response_text: Option<String>,
     pub error: Option<String>,
 }
@@ -261,7 +267,7 @@ impl ProbeRunner for UnavailableProbeRunner {
     fn run_probe(&self, _req: &ProbeRequest) -> ProbeOutcome {
         ProbeOutcome {
             reachable: false,
-            latency_ms: 0,
+            latency_ms: None,
             response_text: None,
             error: Some("probe_runner_unavailable".to_owned()),
         }
@@ -381,8 +387,9 @@ impl ProviderEvalStore {
         };
         let value =
             parse_strict(&bytes, limits).map_err(|_| ProviderEvalError::StoreUnavailable)?;
-        let file: ProviderCapabilitiesFile =
+        let mut file: ProviderCapabilitiesFile =
             serde_json::from_value(value).map_err(|_| ProviderEvalError::StoreUnavailable)?;
+        file.migrate(bytes);
         file.validate()
             .map_err(|_| ProviderEvalError::StoreUnavailable)?;
         Ok(file)
@@ -397,6 +404,7 @@ impl ProviderEvalStore {
         if bytes.len() > MAX_CAPABILITIES_FILE_BYTES {
             return Err(ProviderEvalError::InvalidInput("store_capacity_exceeded"));
         }
+        migration::back_up_v1(&self.state_dir, file)?;
         atomic(&path, &bytes, None).map_err(|_| ProviderEvalError::StoreUnavailable)
     }
 
@@ -476,7 +484,7 @@ impl ProviderEvalStore {
             let baseline = ProviderCapabilityProfile {
                 provider: req.provider.clone(),
                 model: req.model.clone(),
-                latency_ms: 0,
+                latency_ms: None,
                 json_tool_score: SKIP_DEFAULT_SCORE,
                 coding_score: SKIP_DEFAULT_SCORE,
                 reasoning_score: SKIP_DEFAULT_SCORE,
@@ -547,7 +555,7 @@ impl ProviderEvalStore {
             ProviderCapabilityProfile {
                 provider: req.provider.clone(),
                 model: req.model.clone(),
-                latency_ms: req.latency_ms.unwrap_or(0),
+                latency_ms: None,
                 json_tool_score: BASELINE_OUTCOME_SCORE,
                 coding_score: BASELINE_OUTCOME_SCORE,
                 reasoning_score: BASELINE_OUTCOME_SCORE,
@@ -588,13 +596,11 @@ impl ProviderEvalStore {
             TaskOutcome::Fail => profile.fail_count = profile.fail_count.saturating_add(1),
         }
         if let Some(lat) = req.latency_ms {
-            profile.latency_ms = if profile.latency_ms == 0 {
-                lat
-            } else {
+            profile.latency_ms = Some(profile.latency_ms.map_or(lat, |current| {
                 let blended =
-                    (profile.latency_ms as f64) * (1.0 - OUTCOME_ALPHA) + (lat as f64) * OUTCOME_ALPHA;
+                    (current as f64) * (1.0 - OUTCOME_ALPHA) + (lat as f64) * OUTCOME_ALPHA;
                 blended.round().max(0.0) as u64
-            };
+            }));
         }
         profile.benchmark_source = BenchmarkSource::OutcomeAdjusted;
         profile.evaluated_at_ms = now_ms;
@@ -686,6 +692,7 @@ fn evaluate_with_runner(
     let json_tool_score = score_json_probe(&json_probe);
     let (coding_score, reasoning_score) = score_coding_reasoning_probe(&coding_probe);
     let overall_score = compute_overall_score(json_tool_score, coding_score, reasoning_score);
+    // `None` orders below every measurement, so only measured probes count.
     let latency_ms = ping
         .latency_ms
         .max(json_probe.latency_ms)
@@ -771,10 +778,12 @@ fn score_coding_reasoning_probe(outcome: &ProbeOutcome) -> (f64, f64) {
     (coding, reasoning)
 }
 
+mod migration;
 mod routes;
 mod validation;
 
 pub(crate) use routes::{respond_provider_capabilities, respond_provider_eval, respond_provider_outcome};
+pub use migration::PROVIDER_CAPABILITIES_V1_BACKUP_FILE_NAME;
 pub use validation::{validate_model_id, validate_model_id_format, validate_provider_id};
 use validation::validate_category;
 

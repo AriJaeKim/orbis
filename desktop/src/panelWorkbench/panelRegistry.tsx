@@ -5,6 +5,7 @@ import { workbenchHistory } from "../components/live-chat/workbenchHistory";
 import { WorkbenchChatContext } from "../components/live-chat/WorkbenchChatContext";
 import { lazyPanel } from "../lazyPanels";
 import { LiveFeed } from "./LiveFeed";
+import { SafetyGuardrailsCard } from "../components/safety-guardrails/SafetyGuardrailsCard";
 import {
   cancelRuntimeRequest, decideApproval, inviteTeammate, loadApprovals, loadHud, loadQueue, loadRagSnapshot, loadTeam, reconcileApproval,
   saveBookmarks, updateRole,
@@ -229,6 +230,7 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
         default: () => <LiveFeed source="Hook timers, custom scripts and grants" load={loadSafetyHostFeed}
           render={(rows) => <>
             <HostSummary label="Daemon safety state" rows={rows} />
+            <SafetyGuardrailsCard />
             <ProSafetyHooksPanel onAuthorizeSafetyChange={(draft) => authorizeSafetyChange(draft)} />
           </>} />,
       })),

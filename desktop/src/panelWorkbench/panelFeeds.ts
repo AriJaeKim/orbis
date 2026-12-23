@@ -15,7 +15,7 @@ export { mapBacklog, mapProviderAuth, mapRagContents, type ProviderAuthFeed, typ
 import { createDefaultEngineMap, type DynamicRagConfig, type RagEngineId } from "../components/dynamic-rag/dynamicRagModel";
 import {
   DEFAULT_REFILL_HOOK_CONFIG, fromSlotRefillConfig, toSlotRefillConfig,
-  validateMaxActiveStreams, validateRamCeilingPct, type SlotRefillWireConfig,
+  validateBurnMinStreams, validateMaxActiveStreams, validateRamCeilingPct, type SlotRefillWireConfig,
 } from "../components/refill-hook/refillHookModel";
 import { normalizeHardwareGatesConfig, type HardwareGatesConfig } from "../components/operator-controls/hardwareGatesState";
 import { isProRule, taskTiers, type RoutingRule, type StoredRule } from "../components/auto-task-routing/autoTaskRoutingClient";
@@ -187,21 +187,11 @@ async function patchEngine(state: Json, next: Engine, rules?: StoredRule[]) {
 type Refill = ReturnType<typeof fromSlotRefillConfig>;
 function refillSetting(state: Json): Setting<Refill> {
   const engine = engineSettings(state);
-  const value = fromSlotRefillConfig(engine.slot_refill);
-  const burnMin = typeof engine.slot_refill.burn_min_streams === "number"
-    ? engine.slot_refill.burn_min_streams
-    : null;
   return {
-    value,
-    ...(burnMin !== null ? {
-      note: `Saved burn_min_streams (${burnMin}) is preserved; Max Active Streams cannot be lower than ${burnMin}.`,
-    } : {}),
+    value: fromSlotRefillConfig(engine.slot_refill),
     async save(next) {
-      if (next.maxActiveStreams !== null && burnMin !== null && next.maxActiveStreams < burnMin) {
-        throw new Error(
-          `Max Active Streams (${next.maxActiveStreams}) cannot be less than burn_min_streams (${burnMin}).`,
-        );
-      }
+      const burn = validateBurnMinStreams(next.burnMinStreams, next.maxActiveStreams);
+      if (!burn.valid) throw new Error(burn.error);
       return refillSetting(
         await patchEngine(state, { ...engine, slot_refill: toSlotRefillConfig(next, engine.slot_refill) }),
       );
@@ -488,7 +478,7 @@ export async function loadHud(): Promise<XrealHudTelemetry> {
       return { provider, verified: p.verified === true, usedPct: percent(p.usedPct), statusLabel: text(p.statusLabel) ?? "Unknown" };
     }),
     ramHeadroomPct: percent(hud.ramHeadroomPct), ramVerified: hud.ramVerified === true,
-    diskHeadroomGb: typeof hud.diskHeadroomGb === "number" && hud.diskHeadroomGb >= 0 ? hud.diskHeadroomGb : null,
+    diskHeadroomGb: typeof hud.diskHeadroomGb === "number" && Number.isFinite(hud.diskHeadroomGb) ? hud.diskHeadroomGb : null,
     diskVerified: hud.diskVerified === true, approvalsVerified: hud.approvalsVerified === true,
     nextApprovalAlert: text(hud.nextApprovalAlert),
   };

@@ -21,6 +21,8 @@ const SAMPLE_TRACE: RagTraceData = {
   hits: 2,
   latencyMs: 14,
   injectedBytes: 512,
+  modeLabel: "",
+  stages: [],
   sources: ["thread_rag:thread:thr-42", "docs:README.md"],
   items: [
     {
@@ -42,6 +44,19 @@ const SAMPLE_TRACE: RagTraceData = {
 };
 
 describe("ragTraceModel", () => {
+  it("keeps the retrieval mode and measured stage times in Copy Trace", () => {
+    const copy = (stage_timings?: unknown) =>
+      formatRagTraceClipboardText(normalizeRagTrace({ engine: "local", status: "ok", stage_timings })!).split("\n");
+    const hybrid = copy({ vector_mode: "hybrid_rrf", lexical_ms: 7, vector_ms: 3, fusion_ms: 1, total_ms: 11 });
+    expect(hybrid).toContain("retrieval_mode=Hybrid RRF");
+    expect(hybrid).toContain("stages: lexical 7ms · vector 3ms · fusion 1ms · total 11ms");
+    const fallback = copy({ vector_mode: "lexical_fallback", vector_fallback_reason: "stage_timeout", lexical_ms: 0, vector_ms: null, total_ms: 4 });
+    expect(fallback).toContain("retrieval_mode=Lexical fallback (stage timeout)");
+    expect(fallback).toContain("stages: lexical 0ms · total 4ms");
+    expect(copy({ vector_mode: "lexical_fallback", vector_fallback_reason: "constructor" })).toContain("retrieval_mode=Lexical fallback");
+    expect(copy().join("\n")).not.toMatch(/retrieval_mode|stages:/);
+  });
+
   it("normalizes daemon rag_trace payloads and legacy rag payloads without inventing missing fields", () => {
     const normalized = normalizeRagTrace({
       engine: "hybrid",
@@ -122,6 +137,8 @@ describe("RagTraceCard UI", () => {
           hits: 0,
           latencyMs: 1,
           injectedBytes: 0,
+          modeLabel: "",
+          stages: [],
           sources: [],
           items: [],
           retrievedContext: null,

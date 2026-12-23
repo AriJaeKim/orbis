@@ -21,10 +21,25 @@ export interface RagTraceData {
   hits: number | null;
   latencyMs: number | null;
   injectedBytes: number | null;
+  /** Retrieval mode as measured by the daemon; empty when it did not report one. */
+  modeLabel: string;
+  /** Measured stage times, e.g. "lexical 7ms"; unmeasured stages are omitted. */
+  stages: readonly string[];
   sources: readonly string[];
   items: readonly RagTraceItemData[];
   retrievedContext: string | null;
 }
+
+const VECTOR_FALLBACK_REASONS: Readonly<Record<string, string>> = {
+  no_query_embedding: "no query embedding",
+  embedder_unavailable: "embedder offline",
+  no_collection: "no vector index",
+  search_failed: "vector search failed",
+  stage_timeout: "stage timeout",
+  worker_saturated: "workers saturated",
+  provider_failed: "provider failed",
+};
+const RAG_TRACE_STAGES = ["lexical", "vector", "fusion", "total"] as const;
 
 type JsonObj = Record<string, unknown>;
 
@@ -65,6 +80,23 @@ function normalizeTraceItem(raw: unknown): RagTraceItemData | null {
     score,
     snippet: boundChars(rawSnippet, RAG_TRACE_MAX_SNIPPET_CHARS),
   };
+}
+
+function normalizeStageTimings(raw: unknown): { modeLabel: string; stages: string[] } {
+  if (!isObj(raw)) return { modeLabel: "", stages: [] };
+  let modeLabel = "";
+  if (raw.vector_mode === "hybrid_rrf") {
+    modeLabel = "Hybrid RRF";
+  } else if (raw.vector_mode === "lexical_fallback") {
+    const code = raw.vector_fallback_reason;
+    const known = typeof code === "string" && Object.prototype.hasOwnProperty.call(VECTOR_FALLBACK_REASONS, code);
+    modeLabel = known ? `Lexical fallback (${VECTOR_FALLBACK_REASONS[code]})` : "Lexical fallback";
+  }
+  const stages = RAG_TRACE_STAGES.flatMap((stage) => {
+    const ms = nonNegativeFinite(raw[`${stage}_ms`]);
+    return ms === null ? [] : [`${stage} ${ms}ms`];
+  });
+  return { modeLabel, stages };
 }
 
 /**
@@ -111,6 +143,7 @@ export function normalizeRagTrace(
     hits,
     latencyMs,
     injectedBytes,
+    ...normalizeStageTimings(raw.stage_timings),
     sources,
     items,
     retrievedContext,
@@ -156,6 +189,8 @@ export function formatRagTraceClipboardText(trace: RagTraceData): string {
     formatRagTraceSummary(trace),
     `injected_bytes=${trace.injectedBytes !== null ? Math.trunc(trace.injectedBytes) : RAG_TRACE_UNKNOWN_LABEL}`,
   ];
+  if (trace.modeLabel) lines.push(`retrieval_mode=${trace.modeLabel}`);
+  if (trace.stages.length > 0) lines.push(`stages: ${trace.stages.join(" · ")}`);
   if (trace.sources.length > 0) {
     lines.push(`sources=${trace.sources.join(", ")}`);
   }

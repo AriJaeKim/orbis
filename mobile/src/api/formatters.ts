@@ -30,3 +30,14 @@ export function formatReset(epochSeconds: unknown, now: number): string {
   if (hours) return hours + 'h ' + (minutes % MINUTES_PER_HOUR) + 'm';
   return minutes + 'm';
 }
+
+export function formatListTruncation(shown: number, total: number | null | undefined): string | null {
+  const count = finite(total);
+  const visible = finite(shown);
+  return visible !== null && visible >= 0 && count !== null && count > visible ? 'Showing ' + visible + ' of ' + count : null;
+}
+
+export function formatCapabilities(capabilities: readonly string[] | null | undefined): string {
+  if (capabilities == null) return UNKNOWN;
+  return capabilities.length ? capabilities.join(', ') : 'None';
+}

@@ -34,6 +34,19 @@ fn token_economics_requires_explicit_consent_and_can_be_revoked() {
 }
 
 #[test]
+fn warm_agy_sessions_are_opt_in_and_can_be_turned_off() {
+    let root = temp_root("fw-warm-agy-toggle");
+    let store = ToggleStore::new(&root);
+    assert!(!agy_warm_sessions_enabled(&root));
+    for enabled in [true, false] {
+        let patch = serde_json::from_value(json!({"agy_warm_sessions_enabled": enabled})).unwrap();
+        store.apply_patch(&patch, 1).unwrap();
+        assert_eq!(agy_warm_sessions_enabled(&root), enabled);
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn partial_patch_merges_and_persists_roundtrip() {
     let root = temp_root("fw-toggles-merge");
     let state_dir = root.join("state");

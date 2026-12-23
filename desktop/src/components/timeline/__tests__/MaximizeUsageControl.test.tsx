@@ -130,7 +130,7 @@ describe("MaximizeUsageControl rendering and fail-closed unknown behavior", () =
     expect(html).toContain("Quota &amp; Maximize Usage Details");
     expect(html).toContain("Maximize Usage: ON");
     expect(html).toContain("Illustrative preview: Warm-cache batching + spillover (Claude → Codex / Local)");
-    expect(html).toContain("Claude 62% · Codex 34% · Preview ~96%");
+    expect(html).toContain("Claude 5h 62% · Codex 7d 34% · Preview ~96%");
     expect(html).toContain("Preview ~40% → ~96%");
   });
 
@@ -157,7 +157,7 @@ describe("MaximizeUsageControl rendering and fail-closed unknown behavior", () =
 
     expect(html).toContain("Maximize Usage: HOLD");
     expect(html).toContain("UNKNOWN (≠ 0%)");
-    expect(html).toContain("Claude Unknown · Codex 34% · Unknown ≠ 0%");
+    expect(html).toContain("Claude Unknown · Codex 7d 34% · Unknown ≠ 0%");
     expect(html).toContain("HOLD · Quota Readings Unavailable");
     expect(html).not.toContain("Claude 0%");
     expect(html).not.toMatch(/>0%?</);
@@ -183,7 +183,7 @@ describe("MaximizeUsageControl rendering and fail-closed unknown behavior", () =
       />,
     );
     expect(html).toContain("Maximize Usage: ON");
-    expect(html).toContain("Claude 62% · Qwen Unmetered · Preview ~96%");
+    expect(html).toContain("Claude 5h 62% · Qwen Unmetered · Preview ~96%");
   });
 
   it("wires master toggle, lever toggles, and telemetry-unknown toggle handlers cleanly", () => {

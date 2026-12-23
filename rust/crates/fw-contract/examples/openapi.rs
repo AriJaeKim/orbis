@@ -329,6 +329,17 @@ fn main() {
             ("GET", "/v1/rag/threads/search") => {
                 operation.insert("description", "Supply q or its alias query.".into());
             }
+            ("GET", "/v1/token-economics") => {
+                operation.insert(
+                    "description",
+                    concat!(
+                        "The optional usage_anchor object compares local token estimates with ",
+                        "provider-reported prompt tokens for recent prompts. It is omitted until a ",
+                        "prompt completes. Its token and drift fields are null when status is ",
+                        "unknown, never zero."
+                    ).into(),
+                );
+            }
             ("GET", EVENT_STREAM) => {
                 operation.insert(
                     "description",

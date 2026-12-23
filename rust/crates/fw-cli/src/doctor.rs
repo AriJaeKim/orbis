@@ -1522,12 +1522,13 @@ fn has_valid_schema_version(body: &Value) -> bool {
         .is_some_and(|v| v == u64::from(DOCTOR_SCHEMA_VERSION))
 }
 
+/// Nearest-rank percentile, the same definition the daemon's telemetry uses.
 fn soak_percentile_ms(sorted_ms: &[u64], numerator: usize, denominator: usize) -> u64 {
     if sorted_ms.is_empty() {
         return 0;
     }
-    let idx = ((sorted_ms.len() - 1) * numerator) / denominator;
-    sorted_ms[idx]
+    let rank = (sorted_ms.len() * numerator).div_ceil(denominator).max(1);
+    sorted_ms[rank - 1]
 }
 
 #[cfg(target_os = "windows")]
@@ -2029,6 +2030,18 @@ mod tests {
         ] {
             assert_eq!(parse_local_api_record(&obj(bad.clone())), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn soak_percentiles_use_the_nearest_rank_like_daemon_telemetry() {
+        let ten = [10, 20, 30, 40, 50, 60, 70, 80, 90, 1_000];
+        assert_eq!(soak_percentile_ms(&ten, 95, 100), 1_000);
+        assert_eq!(soak_percentile_ms(&ten, 50, 100), 50);
+        let twenty: Vec<u64> = (1..=20).collect();
+        assert_eq!(soak_percentile_ms(&twenty, 95, 100), 19);
+        assert_eq!(soak_percentile_ms(&[7], 95, 100), 7);
+        assert_eq!(soak_percentile_ms(&[7], 0, 100), 7);
+        assert_eq!(soak_percentile_ms(&[], 95, 100), 0);
     }
 
     #[test]

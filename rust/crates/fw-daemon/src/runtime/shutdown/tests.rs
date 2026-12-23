@@ -34,6 +34,7 @@ fn workers() -> Workers {
         hook_timers: None,
         scheduler: None,
         phone_pwa: None,
+        agy_sessions: Default::default(),
     }
 }
 

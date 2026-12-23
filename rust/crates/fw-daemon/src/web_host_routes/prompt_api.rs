@@ -565,7 +565,9 @@ pub(super) fn respond_api_prompt_inner<'a>(
         }
     }
     let dispatch = prompt_dispatch::Dispatch {
-        recording: recording.is_some(), touched_paths: &touched_paths, explicit,
+        recording: recording.is_some(),
+        recorded_prompt: user_message.as_ref().map_or(&raw_prompt, |message| &message.content),
+        touched_paths: &touched_paths, explicit,
         executor, snap, managed: managed.as_ref(), assignment: assignment.as_deref(),
         toggle_state, toggle_unavailable, orchestrator, has_image, local_auto_fallback,
         requested_model, cloud_risk, configured_rule, touches_ml,
@@ -586,6 +588,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         evidence,
         has_image,
         user_message,
+        sent: Some(outcome.sent),
     };
     execution_response(execution, &options, services, snap, recording, recovery, turn)
 }

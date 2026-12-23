@@ -1,4 +1,4 @@
-use fw_daemon::{launcher_watch, live_status, runtime, service, shell_env, updater};
+use fw_daemon::{headless_doctor, launcher_watch, live_status, runtime, service, shell_env, updater};
 use serde_json::{Value, json};
 use std::{
     env,
@@ -95,6 +95,8 @@ fn exit_code(value: &Value) -> u8 {
 }
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 30;
 const DEFAULT_SERVICE_WAIT_SECS: u64 = 5;
+/// Result key for text that replaces the JSON on stdout (`--doctor` without `--json`).
+const TABLE_KEY: &str = "table";
 
 #[derive(Debug, PartialEq, Eq)]
 struct CliArgs {
@@ -112,6 +114,7 @@ struct CliArgs {
     web_index: Option<PathBuf>,
     deadline_s: Option<u64>,
     request_id: Option<String>,
+    json: bool,
 }
 
 fn parse_args<I>(args: I) -> io::Result<CliArgs>
@@ -132,6 +135,7 @@ where
     let mut web_index = None;
     let mut deadline_s = None;
     let mut request_id = None;
+    let mut json = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let flag = arg.to_str().ok_or_else(|| error("invalid option"))?;
@@ -179,11 +183,12 @@ where
                 request_id = Some(id.map_err(|_| error("invalid request id"))?);
                 action = Some(flag.to_owned());
             }
-            "--json" => {}
+            "--json" => json = true,
             "--run"
             | "--start"
             | "--stop"
             | "--status"
+            | "--doctor"
             | "--install-service"
             | "--restart-when-idle"
             | "--apply-update"
@@ -232,6 +237,7 @@ where
         web_index,
         deadline_s,
         request_id,
+        json,
     })
 }
 
@@ -337,6 +343,13 @@ fn execute() -> io::Result<Value> {
                 }
             });
         }
+        "--doctor" => {
+            let mut run = headless_doctor::run(&dir);
+            if !cli.json {
+                run.json[TABLE_KEY] = Value::String(run.table);
+            }
+            return Ok(run.json);
+        }
         "--stop" => {
             service::stop(&dir, wait)?;
             return Ok(json!({"ok":true,"action":"stop","daemon":{"running":false}}));
@@ -359,7 +372,10 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     release_background_console();
     let value = execute().unwrap_or_else(|e| json!({"ok":false,"error":e.to_string()}));
-    println!("{value}");
+    match value[TABLE_KEY].as_str() {
+        Some(table) => print!("{table}"),
+        None => println!("{value}"),
+    }
     ExitCode::from(exit_code(&value))
 }
 
@@ -469,6 +485,16 @@ mod tests {
             &["--restart-when-idle", "--port", "1"],
         ] {
             assert!(parse_args(os_args(args)).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn doctor_is_a_read_only_action_with_an_optional_json_form() {
+        let cli = parse_args(os_args(&["--doctor", "--state-dir", "/state"])).unwrap();
+        assert_eq!((cli.action.as_str(), cli.json), ("--doctor", false));
+        assert!(parse_args(os_args(&["--doctor", "--json"])).unwrap().json);
+        for extra in [&["--status"][..], &["--no-task"], &["--port", "1"], &["--web"]] {
+            assert!(parse_args(os_args(&[&["--doctor"][..], extra].concat())).is_err());
         }
     }
 

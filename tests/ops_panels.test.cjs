@@ -537,3 +537,17 @@ test("Wake Router & Experiments use session GETs while keeping bearer auth for m
     ["PUT", "/v1/experiments/settings"]
   ]);
 });
+
+test("BL-0084: more than 12 delegates shows a truncation note", async () => {
+  // The list is paged, so the daemon's exact total wins over the rows it returned.
+  for (const [count, total, noted] of [[12, 12, false], [15, undefined, true], [15, 340, true]]) {
+    const delegates = Array.from({ length: count }, (_, i) => ({ id: "del_" + i, provider: "codex", state: "completed" }));
+    const { monitor, api } = mountPanels(url => url === "/v1/delegates?limit=200"
+      ? { status: 200, body: { delegates, total } }
+      : { status: 404, body: {} });
+    await api.refreshAll();
+    const text = allText(findNode(monitor, n => n.id === "fwOpsDelegates"));
+    assert.equal(text.includes("Showing 12 of " + (total ?? count) + " delegates."), noted);
+    assert.equal(text.includes("del_12 "), false);
+  }
+});

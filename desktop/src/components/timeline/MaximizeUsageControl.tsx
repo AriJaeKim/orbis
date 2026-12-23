@@ -271,7 +271,8 @@ export function formatProviderQuotaSummary(
       } else if (p.live === false || p.usedPct === null || !Number.isFinite(p.usedPct)) {
         parts.push(`${p.name} Unknown`);
       } else {
-        parts.push(`${p.name} ${Math.round(p.usedPct)}%`);
+        const window = p.windowLabel ? ` ${p.windowLabel}` : "";
+        parts.push(`${p.name}${window} ${Math.round(p.usedPct)}%`);
       }
     }
   }

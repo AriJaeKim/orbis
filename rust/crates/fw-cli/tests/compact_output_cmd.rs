@@ -1,7 +1,7 @@
 //! Integration tests for `fleet-watch compact-output` (command-wrap and filter modes).
 
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -121,6 +121,37 @@ fn token_budget_limits_wrapped_text_without_changing_the_raw_log_or_exit_code() 
     assert_eq!(doc["was_truncated"], true);
     assert!(doc["text"].as_str().unwrap().len() <= 4);
     assert!(fs::read_to_string(path).unwrap().contains("complete-output"));
+}
+
+#[test]
+fn wrap_mode_prints_raw_log_path_while_the_child_is_still_running() {
+    let dir = TempDir::new("banner-first");
+    // The child waits (bounded) for `go`, which is created only after the path is read.
+    let script = if cfg!(windows) {
+        "(for /L %i in (1,1,30) do @if not exist go ping -n 2 127.0.0.1 >nul) & if exist go echo released"
+    } else {
+        "i=0; while [ ! -e go ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; [ -e go ] && echo released"
+    };
+    let mut args = vec!["compact-output", "--log", "run.log", "--"];
+    args.extend(shell_cmd(script));
+    let mut child = Command::new(BIN)
+        .args(args)
+        .current_dir(dir.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn fleet-watch");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+
+    let mut first = String::new();
+    stdout.read_line(&mut first).expect("read raw log line");
+    fs::write(dir.path().join("go"), b"").unwrap();
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).expect("read summary");
+
+    assert_eq!(child.wait().expect("wait").code(), Some(0));
+    assert!(first.starts_with("Raw log: ") && first.trim_end().ends_with("run.log"));
+    assert!(rest.contains("released"), "path arrived only after the child: {rest}");
+    assert!(!rest.contains("Raw log:"), "path printed twice: {rest}");
 }
 
 #[test]

@@ -63,3 +63,21 @@ test("skipped traces retain the exact reason in the summary", () => {
     rag_hits: 0, rag_latency_ms: 0, rag_reason: "casual_chat_no_repo_cue" });
   assert.match(card.children[0].children[0].children[1].textContent, /casual_chat_no_repo_cue/);
 });
+
+test("Copy Trace keeps the retrieval mode and measured stage times", () => {
+  let copied = "";
+  const context = { window: {}, navigator: { clipboard: { writeText: (t) => { copied = t; return Promise.resolve(); } } } };
+  context.window.setTimeout = () => {};
+  const clicks = [];
+  context.document = { createElement: (tag) => Object.assign(createElement(tag), { addEventListener(name, fn) { if (name === "click") clicks.push(fn); } }) };
+  vm.runInNewContext(script, context);
+  const copy = (stage_timings) => {
+    context.window.fwCreateRagTraceCard({ engine: "local", status: "ok", stage_timings });
+    clicks.at(-1)({ stopPropagation() {} });
+    return copied.split("\n");
+  };
+  const lines = copy({ vector_mode: "lexical_fallback", vector_fallback_reason: "stage_timeout", lexical_ms: 0, total_ms: 9 });
+  assert.ok(lines.includes("retrieval_mode=Lexical fallback (stage timeout)"));
+  assert.ok(lines.includes("stages: lexical 0ms · total 9ms"));
+  assert.doesNotMatch(copy(undefined).join("\n"), /retrieval_mode|stages:/);
+});

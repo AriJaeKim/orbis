@@ -34,6 +34,7 @@ fn fixture(exp: &Experiment, search: f64, heldout: f64) -> EpochResult {
         candidate_params: Map::from_iter([("weight".into(), json!(search))]),
         baseline_case_scores: exp.history.is_empty().then(|| scores(0.5, 0.5)),
         candidate_case_scores: scores(search, heldout),
+        eval_inputs_sha256: None,
     }
 }
 
@@ -209,4 +210,113 @@ fn concurrent_epoch_submissions_commit_once() {
     let persisted = store.get(&exp.id, now()).unwrap();
     assert_eq!(persisted.history.len(), 1);
     assert_eq!(persisted.spent_usd, 0.1);
+}
+
+#[test]
+fn evaluation_inputs_stay_pinned_to_the_first_epoch() {
+    let digest = |c: &str| Some(c.repeat(64));
+    let with = |exp: &Experiment, score, inputs| EpochResult {
+        eval_inputs_sha256: inputs,
+        ..fixture(exp, score, score)
+    };
+    let (store, exp) = setup();
+    let send = |input| store.record_epoch("climb", input, now());
+    for bad in ["", "abc", &"A".repeat(64), &"g".repeat(64)] {
+        assert_eq!(
+            send(with(&exp, 0.6, Some(bad.to_string()))).unwrap_err(),
+            ExperimentError::Invalid("invalid_eval_inputs_sha256")
+        );
+    }
+    let (exp, _) = send(with(&exp, 0.6, digest("a"))).unwrap();
+    assert_eq!(exp.eval_inputs_sha256, digest("a"));
+    let before = fs::read(&store.file_path).unwrap();
+    for changed in [digest("b"), None] {
+        assert_eq!(
+            send(with(&exp, 0.7, changed)).unwrap_err(),
+            ExperimentError::Conflict("eval_inputs_mismatch")
+        );
+    }
+    assert_eq!(fs::read(&store.file_path).unwrap(), before);
+    let (exp, _) = send(with(&exp, 0.7, digest("a"))).unwrap();
+    assert_eq!(exp.history.len(), 2);
+
+    // Unpinned history cannot be pinned later: its earlier inputs are unknown.
+    let (store, exp) = setup();
+    let (exp, _) = store
+        .record_epoch(&exp.id, fixture(&exp, 0.6, 0.6), now())
+        .unwrap();
+    assert!(
+        !fs::read_to_string(&store.file_path)
+            .unwrap()
+            .contains("eval_inputs_sha256")
+    );
+    assert_eq!(
+        store
+            .record_epoch(&exp.id, with(&exp, 0.7, digest("a")), now())
+            .unwrap_err(),
+        ExperimentError::Conflict("eval_inputs_mismatch")
+    );
+}
+
+#[test]
+fn heldout_case_floor_gates_keeps_and_freezes_with_history() {
+    let (store, exp) = setup();
+    let edit = |exp: &Experiment, floor: Value| {
+        let fields = serde_json::from_value(json!({"heldout_case_floor": floor})).unwrap();
+        store.update(&exp.id, exp.revision, fields, now())
+    };
+    assert_eq!(
+        edit(&exp, json!({"case_id":"search","min_score":0.6})).unwrap_err(),
+        ExperimentError::Invalid("floor_case_not_heldout")
+    );
+    let exp = edit(&exp, json!({"case_id":"hold","min_score":0.9})).unwrap();
+    let exp = edit(&exp, json!({"case_id":"","min_score":0})).unwrap();
+    assert_eq!(exp.heldout_case_floor, None);
+    let exp = edit(&exp, json!({"case_id":"hold","min_score":0.6})).unwrap();
+
+    // Both means improve, but the floored case stays below its minimum.
+    let (exp, record) = store
+        .record_epoch(&exp.id, fixture(&exp, 0.8, 0.59), now())
+        .unwrap();
+    assert_eq!(record.verdict, Verdict::Discard);
+    assert_eq!(record.heldout_floor_score, Some(0.59));
+    let (exp, record) = store
+        .record_epoch(&exp.id, fixture(&exp, 0.8, 0.6), now())
+        .unwrap();
+    assert_eq!(record.verdict, Verdict::Keep);
+    assert_eq!(
+        edit(&exp, json!({"case_id":"hold","min_score":0.1})).unwrap_err(),
+        ExperimentError::Conflict("heldout_frozen")
+    );
+    let reloaded = ExperimentStore::new(&store.state_dir);
+    assert_eq!(reloaded.get(&exp.id, now()).unwrap(), exp);
+
+    // A stored floor that no longer explains the verdicts is refused.
+    let mut doc = store.load(now()).unwrap();
+    let saved = doc.experiments.iter_mut().find(|e| e.id == exp.id).unwrap();
+    saved.heldout_case_floor.as_mut().unwrap().min_score = 0.1;
+    fs::write(&store.file_path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    assert!(store.get(&exp.id, now()).is_err());
+}
+
+#[test]
+fn heldout_floor_case_is_checked_against_an_automatic_split() {
+    let (store, exp) = setup();
+    let fields =
+        json!({"heldout_cases": [], "heldout_case_floor": {"case_id":"absent","min_score":0.1}});
+    let exp = store
+        .update(
+            &exp.id,
+            exp.revision,
+            serde_json::from_value(fields).unwrap(),
+            now(),
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .record_epoch(&exp.id, fixture(&exp, 0.6, 0.6), now())
+            .unwrap_err(),
+        ExperimentError::Invalid("floor_case_not_heldout")
+    );
+    assert!(store.get(&exp.id, now()).unwrap().history.is_empty());
 }

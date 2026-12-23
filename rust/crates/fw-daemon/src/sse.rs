@@ -292,6 +292,7 @@ struct BusInner {
 pub struct EventBus {
     inner: Arc<BusInner>,
     pub(crate) last_estop: Arc<Mutex<bool>>,
+    pub(crate) on_estop: Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl fmt::Debug for EventBus {
@@ -338,6 +339,7 @@ impl EventBus {
         }
         Ok(Self {
             last_estop: Arc::new(Mutex::new(false)),
+            on_estop: Arc::default(),
             inner: Arc::new(BusInner {
                 epoch: generate_bus_epoch(),
                 config,
