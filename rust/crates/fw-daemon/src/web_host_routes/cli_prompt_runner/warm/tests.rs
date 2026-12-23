@@ -16,8 +16,10 @@ enum Fake {
     OtherId,
     /// Leaves the conversation id out after the first turn.
     OmitsId,
-    /// Answers this many turns, then reports only a failed result.
+    /// Answers this many turns, then only echoes the prompt and reports a failed result.
     Fails { after: u64, status: &'static str, message: &'static str },
+    /// Runs out of quota after the model started to answer.
+    Exhausts,
 }
 
 #[derive(Default)]
@@ -50,6 +52,11 @@ fn result(turn: u64, reply: &str) -> Value {
     }})
 }
 
+fn failed(id: &str, status: &str, message: &str) -> Value {
+    json!({"event":"result","result":{
+        "conversation_id": id, "status": status, "error": {"message": message}}})
+}
+
 fn answer(fake: Fake, turn: u64, out: &mpsc::SyncSender<Vec<u8>>) -> bool {
     let id = if matches!(fake, Fake::OtherId) { "conv-2" } else { ID };
     let mut events = vec![json!({"event":"init","conversation_id":id})];
@@ -58,8 +65,12 @@ fn answer(fake: Fake, turn: u64, out: &mpsc::SyncSender<Vec<u8>>) -> bool {
     match fake {
         Fake::Refuses => {}
         Fake::Breaks => events.push(step),
-        Fake::Fails { after, status, message } if turn > after => events.push(json!({
-            "event":"result","result":{"conversation_id":id,"status":status,"error":{"message":message}}})),
+        Fake::Fails { after, status, message } if turn > after => events.extend([
+            json!({"event":"step_update","step_update":{
+                "conversation_id": id, "step_type":"user_input","state":"DONE","text":"prompt"}}),
+            failed(id, status, message),
+        ]),
+        Fake::Exhausts => events.extend([step, failed(id, "ERROR", "quota exceeded")]),
         Fake::OmitsId if turn > 1 => {
             let mut done = result(turn, &format!("reply {turn}"));
             done["result"].as_object_mut().unwrap().remove("conversation_id");
@@ -321,25 +332,55 @@ fn agy_failed_result_settles_on_a_reused_process() {
 
 #[test]
 fn agy_final_results_settle_on_the_first_turn() {
-    const QUOTA: &[Fake] = &[Fake::Fails { after: 0, status: "ERROR", message: "quota exceeded" }];
     const DENIED: &[Fake] = &[Fake::Fails { after: 0, status: "NEEDS_PERMISSION", message: "" }];
     const TIMEOUT: &[Fake] = &[Fake::Fails { after: 0, status: "PRINT_TIMEOUT", message: "" }];
     const CANCELLED: &[Fake] = &[Fake::Fails { after: 0, status: "CANCELLED", message: "" }];
     for (label, fakes, code) in [
-        ("quota", QUOTA, None),
-        ("denied", DENIED, Some(AGY_NEEDS_PERMISSION)),
-        ("timeout", TIMEOUT, Some("agy_status_print_timeout")),
-        ("cancelled", CANCELLED, Some("agy_status_cancelled")),
+        ("denied", DENIED, AGY_NEEDS_PERMISSION),
+        ("timeout", TIMEOUT, "agy_status_print_timeout"),
+        ("cancelled", CANCELLED, "agy_status_cancelled"),
     ] {
         let rig = Rig::new(label, fakes);
         rig.open_trace();
-        match (rig.turn(&request("first", &[])), code) {
-            (Some(Err(PromptError::QuotaExhausted(_))), None) => {}
-            (Some(Err(PromptError::Backend(got))), Some(code)) => assert_eq!(got, code),
-            (other, _) => panic!("{label}: {:?}", other.map(|r| r.map(|out| out.reply))),
+        match rig.turn(&request("first", &[])) {
+            Some(Err(PromptError::Backend(got))) => assert_eq!(got, code),
+            other => panic!("{label}: {:?}", other.map(|r| r.map(|out| out.reply))),
         }
         assert!(rig.traces.replay_blocked("turn"), "{label}");
         assert_eq!(rig.handoffs.load(Ordering::SeqCst), 1, "{label}");
+    }
+}
+
+/// Auto moves to the next provider only while the trace is safe to replay.
+#[test]
+fn agy_account_refusal_blocks_auto_only_after_work_started() {
+    const QUOTA: &str = "quota exceeded";
+    const OUTAGE: &str = "HTTP 503";
+    for (label, fakes, reused, quota, safe) in [
+        ("quota", &[Fake::Fails { after: 0, status: "ERROR", message: QUOTA }] as &[Fake], false, true, true),
+        ("outage", &[Fake::Fails { after: 0, status: "ERROR", message: OUTAGE }], false, false, true),
+        ("quota-reused", &[Fake::Fails { after: 1, status: "ERROR", message: QUOTA }], true, true, true),
+        ("outage-reused", &[Fake::Fails { after: 1, status: "ERROR", message: OUTAGE }], true, false, true),
+        ("quota-working", &[Fake::Exhausts], false, true, false),
+    ] {
+        let mut rig = Rig::new(label, fakes);
+        let first = request("first", &[]);
+        let second = request("second", &[("first", "reply 1")]);
+        if reused {
+            reply(rig.turn(&first));
+            rig.traces = PromptTraceStore::new();
+        }
+        rig.open_trace();
+        rig.traces.defer_terminal("turn", true);
+        let handoffs = rig.handoffs.load(Ordering::SeqCst);
+        match rig.turn(if reused { &second } else { &first }) {
+            Some(Err(PromptError::QuotaExhausted(_))) => assert!(quota, "{label}"),
+            Some(Err(PromptError::ProviderOutage(_))) => assert!(!quota, "{label}"),
+            other => panic!("{label}: {:?}", other.map(|r| r.map(|out| out.reply))),
+        }
+        assert_eq!(rig.traces.replay_safe("turn"), safe, "{label}");
+        assert_eq!(rig.handoffs.load(Ordering::SeqCst), handoffs + 1, "{label}");
+        assert_eq!(rig.launches().len(), 1, "{label}");
     }
 }
 

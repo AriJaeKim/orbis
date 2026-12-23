@@ -493,7 +493,10 @@ impl Plan {
                 working = true;
                 turn.accept(label, handoff);
                 // Any later failure ends the turn. No other launch may repeat its work.
-                turn.store.block_replay(turn.prompt_id);
+                // An account refused before work leaves nothing to repeat, so Auto may move on.
+                if !error.as_ref().is_some_and(is_account_refusal) {
+                    turn.store.block_replay(turn.prompt_id);
+                }
                 for line in held.drain(..) {
                     turn.emit(&line, &saw_terminal);
                 }
@@ -593,10 +596,14 @@ impl Turn<'_> {
     }
 }
 
+fn is_account_refusal(error: &PromptError) -> bool {
+    matches!(error, PromptError::QuotaExhausted(_) | PromptError::ProviderOutage(_))
+}
+
 /// A result that a fresh launch would only repeat, or that may follow unreported work.
 fn is_final(error: &PromptError) -> bool {
     match error {
-        PromptError::QuotaExhausted(_) | PromptError::ProviderOutage(_) => true,
+        error if is_account_refusal(error) => true,
         PromptError::Backend(code) => [
             AGY_NEEDS_PERMISSION, "agy_status_print_timeout", "agy_status_cancelled",
         ].contains(&code.as_str()),
