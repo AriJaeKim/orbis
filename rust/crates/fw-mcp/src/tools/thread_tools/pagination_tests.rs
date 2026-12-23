@@ -34,7 +34,7 @@ fn summary_child_links_are_explicit_and_repeatable() {
     let omit = json!({"view":"summary","include_children":false});
     assert_eq!(list_route(&validated(name, omit)), "/v1/threads?view=summary");
     for invalid in [
-        json!({"include_children":true}), json!({"view":"full","include_children":false}),
+        json!({"view":"full","include_children":true}), json!({"view":"full","include_children":false}),
         json!({"view":"summary","include_children":"1"}),
     ] {
         assert!(validate_call(name, invalid.as_object().unwrap()).is_err());
@@ -59,6 +59,27 @@ fn summary_round_trips_next_cursor_and_keeps_the_snapshot_filters() {
 }
 
 #[test]
+fn the_bare_list_pages_with_its_own_cursor() {
+    let token = format!("0000000000000064{}", "ab".repeat(32));
+    let page = json!({"schema_version":1,"threads":[{"id":"a"}],"next_cursor":token,"has_more":true});
+    let next = output(Ok(page)).payload["next_cursor"].clone();
+    for (args, path) in [
+        (json!({"cursor":next}), format!("/v1/threads?cursor={token}")),
+        (
+            json!({"cursor":next,"limit":2,"project":"a.b"}),
+            format!("/v1/threads?project=a.b&limit=2&cursor={token}"),
+        ),
+        (
+            json!({"cursor":next,"include_children":true}),
+            format!("/v1/threads?cursor={token}&include_children=1"),
+        ),
+        (json!({"include_children":true}), "/v1/threads?include_children=1".into()),
+    ] {
+        assert_eq!(list_route(&validated("thread_list", args)), path);
+    }
+}
+
+#[test]
 fn full_list_preserves_legacy_routes_and_accepts_explicit_full() {
     for (args, path) in [
         (json!({}), "/v1/threads"),
@@ -76,7 +97,8 @@ fn full_list_preserves_legacy_routes_and_accepts_explicit_full() {
 fn list_rejects_invalid_view_cursor_and_filters_before_connecting() {
     let token = "a".repeat(80);
     for args in [
-        json!({"cursor":token}),
+        json!({"cursor":"abcd"}),
+        json!({"cursor":"0".repeat(80)}),
         json!({"view":"full","cursor":token}),
         json!({"view":"summary&limit=2"}),
         json!({"view":"summary","cursor":""}),

@@ -531,6 +531,11 @@ async fn daemon_list_delegates() -> Result<serde_json::Value, daemon_client::Dae
 }
 
 #[tauri::command]
+async fn daemon_list_delegate_directory(limit: u16) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
+    blocking_daemon(move |api| daemon_client::list_delegate_directory(api, limit)).await
+}
+
+#[tauri::command]
 async fn daemon_create_delegate(payload: serde_json::Value) -> Result<serde_json::Value, daemon_client::DaemonClientError> {
     blocking_daemon(move |api| daemon_client::create_delegate(api, &payload)).await
 }
@@ -721,6 +726,7 @@ pub fn run() {
             daemon_get_thread_page,
             daemon_append_thread_message,
             daemon_list_delegates,
+            daemon_list_delegate_directory,
             daemon_create_delegate,
             daemon_get_delegate,
             daemon_cancel_delegate,

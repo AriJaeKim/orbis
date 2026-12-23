@@ -310,6 +310,23 @@ fn page_caps_rows_and_escaped_bytes_without_skipping_a_boundary() {
 }
 
 #[test]
+fn the_bare_list_resumes_from_its_own_cursor() {
+    let root = TempDir::new("fw-summary-bare");
+    let store = ThreadStore::open(root.path()).unwrap();
+    for id in ["one", "two"] {
+        store.create_thread(thread(id), Utc::now()).unwrap();
+    }
+    let svc = SessionService::without_runner(store);
+    for query in ["limit=1", "limit=1&include_children=1"] {
+        let first = body(&get(&svc, &format!("/v1/threads?{query}")));
+        let token = first["next_cursor"].as_str().unwrap();
+        let second = get(&svc, &format!("/v1/threads?{query}&cursor={token}"));
+        assert_eq!(second.status, 200);
+        assert_ne!(first["threads"][0]["id"], body(&second)["threads"][0]["id"]);
+    }
+}
+
+#[test]
 fn children_are_opt_in_and_never_load_parent_history() {
     let root = TempDir::new("fw-summary-delegate");
     let store = ThreadStore::open(root.path()).unwrap();

@@ -169,6 +169,11 @@
     return wrap;
   }
 
+  // Running children the daemon counted but no loaded page lists yet.
+  function countUnlisted(state) {
+    state.unlisted = Math.max(0, (Number(state.opts.running) || 0) - state.live.size);
+  }
+
   async function loadOlder(state) {
     if (state.loading || !state.next || !state.opts.older) return;
     state.loading = true;
@@ -183,6 +188,7 @@
         const key = agentId(agent) || Symbol();
         if (!state.agents.has(key)) put(state, key, agent, null);
       }
+      countUnlisted(state);
     } catch { failed = true; }
     state.loading = false;
     paint(state);
@@ -267,7 +273,7 @@
         if (!state.agents.has(key)) put(state, key, entry.agent, entry);
       }
     } else state.next = opts.next || null;
-    state.unlisted = Math.max(0, (Number(opts.running) || 0) - state.live.size);
+    countUnlisted(state);
     paint(state);
     return state.el;
   }

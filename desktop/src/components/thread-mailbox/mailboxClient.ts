@@ -5,9 +5,9 @@ import {
   browserSendMailboxMessage,
   shouldUseBrowserDaemonTransport,
 } from "../../browserDaemonTransport";
-import { listDaemonDelegates, listDaemonThreadSummaries } from "../../daemonThreads";
+import { listDaemonThreadSummaries } from "../../daemonThreads";
 import { isObj } from "../../daemonValues";
-import { V1_CLIENT } from "../../generated/v1-client";
+import { V1_CLIENT, V1_ROUTES } from "../../generated/v1-client";
 import type {
   AckMessageResponse,
   MessageEnvelope,
@@ -18,6 +18,7 @@ import type {
 import type { T3ThreadsResponse } from "../../generated/v1-threads";
 import type { ThreadProfileResponse } from "../../generated/v1-work";
 import { defaultLifecycleClient } from "../context-lifecycle/lifecycleClient";
+import { DELEGATES_CAP } from "./mailboxIsolation";
 
 export type SendMailboxOutcome =
   | {
@@ -55,6 +56,16 @@ export interface MailboxClient {
 }
 
 const useBrowser = () => shouldUseBrowserDaemonTransport(isLiveTauri());
+
+/** One page with its paging fields, so a cut-off directory is never taken for a complete one. */
+async function loadDelegateDirectory(): Promise<MailboxDirectorySources["delegatesRes"]> {
+  const page = useBrowser()
+    ? await browserDaemonFetchJson({
+        method: "GET", path: V1_ROUTES.getDelegates + "?limit=" + DELEGATES_CAP, requireSchemaVersion: true,
+      })
+    : await invoke<unknown>("daemon_list_delegate_directory", { limit: DELEGATES_CAP });
+  return isObj(page) ? page as MailboxDirectorySources["delegatesRes"] : null;
+}
 
 export const defaultMailboxClient: MailboxClient = {
   async listMessages(params) {
@@ -120,9 +131,7 @@ export const defaultMailboxClient: MailboxClient = {
         .then((page) => ({ threads: page.threads, has_more: page.has_more, next_cursor: page.next_cursor }))
         .catch(() => null),
       defaultMailboxClient.listT3Threads().catch(() => null),
-      listDaemonDelegates()
-        .then((rows) => ({ delegates: rows }))
-        .catch(() => null),
+      loadDelegateDirectory().catch(() => null),
       defaultLifecycleClient.getProfile("orbis:main-console").catch(() => null),
       (useBrowser()
         ? V1_CLIENT.getToggles((method: "GET", path: string) =>

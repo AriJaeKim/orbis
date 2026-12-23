@@ -13,6 +13,7 @@ export function useFullDelegate(
   eventSeq: { readonly current: number },
 ): void {
   const id = selectedId && workspace.delegates[selectedId]?.summary_truncated ? selectedId : null;
+  // eslint-disable-next-line no-restricted-syntax -- fetch the full delegate record from the daemon when the inspector opens a truncated list row, ignoring late replies.
   useEffect(() => {
     if (!id) return;
     let current = true;

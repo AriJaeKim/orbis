@@ -16,17 +16,27 @@ use std::{
     cmp::Reverse,
     collections::HashMap,
     fs,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant, SystemTime},
 };
 
 const MAX_TITLE_CHARS: usize = 160;
 const MAX_SUMMARY_CHARS: usize = 240;
-/// The store replaces files, which moves the directory stamp. Rescan this often
-/// anyway, so an edit made in place by hand still shows up.
+/// Writes from other processes replace files, which moves the directory stamp.
+/// Rescan this often anyway, so an edit made in place by hand still shows up.
 const MAX_SCAN_AGE: Duration = Duration::from_secs(30);
 
 pub(super) type IndexCache = Arc<Mutex<Cached>>;
+
+/// What a scan saw. The index stays current until one of these moves on.
+#[derive(Clone, Copy)]
+struct Scan {
+    dir: SystemTime,
+    /// `ThreadStore::delegate_writes`, so our own writes never depend on how
+    /// finely the filesystem stamps a directory.
+    writes: u64,
+    at: Instant,
+}
 
 #[derive(Default)]
 pub(super) struct Cached {
@@ -34,8 +44,8 @@ pub(super) struct Cached {
     index: Arc<DelegateIndex>,
     /// Entries differ from `index`. Survives a refresh that failed part way.
     dirty: bool,
-    /// Directory stamp and time of the last scan that found only settled files.
-    scanned: Option<(SystemTime, Instant)>,
+    /// The last scan that found only settled files.
+    scanned: Option<Scan>,
     #[cfg(test)]
     pub(super) scans: usize,
     #[cfg(test)]
@@ -308,12 +318,14 @@ impl ThreadStore {
             .unwrap_or_else(|e| e.into_inner());
         verify_dir_no_reparse(&self.delegates_dir)?;
         let now = SystemTime::now();
-        // Taken before the scan: a write during it moves the stamp again.
+        // Both taken before the scan: a write during it moves them again.
+        let writes = self.delegate_writes.load(Ordering::Acquire);
         let dir = dir_stamp(&self.delegates_dir, now);
         let started = Instant::now();
-        if let (Some(dir), Some((last, at))) = (dir, cache.scanned)
-            && dir == last
-            && started.duration_since(at) < MAX_SCAN_AGE
+        if let Some(last) = cache.scanned
+            && dir == Some(last.dir)
+            && writes == last.writes
+            && started.duration_since(last.at) < MAX_SCAN_AGE
         {
             return Ok(Arc::clone(&cache.index));
         }
@@ -391,7 +403,11 @@ impl ThreadStore {
             cache.index = Arc::new(DelegateIndex::build(rows.collect()));
             cache.dirty = false;
         }
-        cache.scanned = dir.filter(|_| settled).map(|dir| (dir, started));
+        cache.scanned = dir.filter(|_| settled).map(|dir| Scan {
+            dir,
+            writes,
+            at: started,
+        });
         Ok(Arc::clone(&cache.index))
     }
 }

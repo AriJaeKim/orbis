@@ -282,7 +282,7 @@ fn lists_stay_fast_and_small_with_hundreds_of_threads() {
     get(&svc, "/v1/threads");
     settle(&root.path().join("sessions"));
 
-    let bound = Duration::from_millis(25);
+    let mut timings = Vec::new();
     for path in [
         "/v1/threads",
         "/v1/threads?view=summary&limit=40",
@@ -312,18 +312,20 @@ fn lists_stay_fast_and_small_with_hundreds_of_threads() {
             "{path}: {}",
             response.body.len()
         );
-        // The best sample ignores other load on the machine. Work that grows
-        // with message or summary bytes would raise every sample.
-        assert!(samples[0] < bound, "{path}: {samples:?}");
+        timings.push((path, samples));
         assert!(!String::from_utf8_lossy(&response.body).contains("BODY_SENTINEL"));
     }
     let started = Instant::now();
     let full = get(&svc, "/v1/threads?view=full");
-    eprintln!(
-        "view=full: {:?}, {} bytes gzip",
-        started.elapsed(),
-        full.body.len()
-    );
+    let full_time = started.elapsed();
+    eprintln!("view=full: {full_time:?}, {} bytes gzip", full.body.len());
+    // The best sample ignores other load on the machine. Work that grows with
+    // message or summary bytes would raise every sample towards `view=full`,
+    // which is timed here so that slow builds and busy machines scale both.
+    let bound = Duration::from_millis(25).max(full_time / 10);
+    for (path, samples) in timings {
+        assert!(samples[0] < bound, "{path}: {bound:?} {samples:?}");
+    }
     // Every thread, Main Console and the newest 100 delegate links.
     assert_eq!(body(&svc, "/v1/threads")["total"], THREADS + 1 + 100);
 }

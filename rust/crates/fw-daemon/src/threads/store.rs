@@ -35,6 +35,8 @@ pub struct ThreadStore {
     pub(super) threads_dir: PathBuf,
     pub(super) delegate_cache: super::delegates::DelegateCache,
     pub(super) delegate_index: super::delegate_index::IndexCache,
+    /// Counts delegate writes by this store and its clones.
+    pub(super) delegate_writes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     pub(super) delegates_dir: PathBuf,
     pub(super) permission_ceilings_dir: PathBuf,
     pub(super) max_thread_log_bytes: u64,
@@ -78,6 +80,7 @@ impl ThreadStore {
             threads_dir,
             delegate_cache: Default::default(),
             delegate_index: Default::default(),
+            delegate_writes: Default::default(),
             delegates_dir,
             permission_ceilings_dir,
             max_thread_log_bytes: MAX_THREAD_LOG_BYTES,
@@ -732,7 +735,9 @@ impl ThreadStore {
                 "delegate record exceeds maximum storage size".into(),
             ));
         }
-        atomic(path, &bytes, None)?;
-        Ok(())
+        let written = atomic(path, &bytes, None);
+        // After the write, and even if it failed: the file may already be replaced.
+        self.delegate_writes.fetch_add(1, std::sync::atomic::Ordering::Release);
+        Ok(written?)
     }
 }

@@ -238,3 +238,19 @@ test("older subthreads load a page at a time and survive a refresh", async t => 
   assert.equal(el.querySelectorAll(".fw-subthreads-row").length, 6);
   assert.equal(more.hidden, true);
 });
+
+test("running children found on an older page are not counted twice", async t => {
+  const { win, stream } = load(t);
+  const [a, b, c, d] = agents(4).map(agent => ({ ...agent, status: "running" }));
+  const opts = { describe, open: () => () => {}, total: 5, running: 4, next: "c1",
+    older: async () => ({ agents: [c, d], next: null }) };
+  const el = win.fwSubthreadsTray.render(stream, "t3:p", [a, b], opts);
+  win.fwSubthreadsTray.mount(stream, el);
+  el.querySelector(".fw-subthreads-toggle").click();
+  const running = () => el.querySelector(".fw-subthreads-running").textContent;
+  assert.equal(running(), "4 running");
+  el.querySelector(".fw-subthreads-more").click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(el.querySelectorAll(".fw-subthreads-row").length, 4);
+  assert.equal(running(), "4 running");
+});

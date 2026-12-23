@@ -148,10 +148,30 @@ fn a_quiet_directory_is_not_scanned_again_until_a_write() {
     let before = scans();
     let at = Instant::now().checked_sub(MAX_SCAN_AGE);
     if let (Some(at), Some(last)) = (at, reader.delegate_index.lock().unwrap().scanned.as_mut()) {
-        last.1 = at;
+        last.at = at;
     }
     reader.delegate_index().unwrap();
     assert_eq!(scans(), before + usize::from(at.is_some()));
+}
+
+#[test]
+fn a_store_write_invalidates_even_if_the_directory_stamp_stands_still() {
+    let root = TempDir::new("delegate-index-epoch");
+    let reader = store(&root);
+    let writer = reader.clone();
+    spawn(&writer, "a", "2026-01-01T00:00:00Z");
+    std::thread::sleep(Duration::from_millis(2200));
+    assert_eq!(reader.delegate_index().unwrap().counts("parent"), (1, 1));
+
+    // Pretend the filesystem did not move the directory stamp for this write.
+    finish(&writer, "a", "done", "2026-01-02T00:00:00Z");
+    std::thread::sleep(Duration::from_millis(2200));
+    let stamp = dir_stamp(&reader.delegates_dir, SystemTime::now()).unwrap();
+    {
+        let mut cache = reader.delegate_index.lock().unwrap();
+        cache.scanned.as_mut().unwrap().dir = stamp;
+    }
+    assert_eq!(reader.delegate_index().unwrap().counts("parent"), (1, 0));
 }
 
 #[test]
