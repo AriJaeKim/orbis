@@ -5,7 +5,7 @@
 use fw_contract::{
     AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
     delivery::*, hook_health::*, mailbox::*, operations::*, pairing::*, payload::*, project_memory::*,
-    schedule_state::{self, ScheduleNotepadResponse, SetScheduleNote}, settings::*, turn_events::*, turn_settlement::*,
+    schedule_state::{self, ScheduleNotepadResponse, SetScheduleNote}, settings::*, slot_refill::*, turn_events::*, turn_settlement::*,
     token_efficiency::*, work::*,
 };
 use schemars::{JsonSchema, SchemaGenerator, generate::SchemaSettings};
@@ -47,6 +47,7 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         ("POST", "/v1/token-efficiency/rollback") => write(
             content::<EfficiencyRollback>(schemas), content::<EfficiencyRestored>(schemas),
         ),
+        ("GET", "/v1/slot-refill/pools") => read(content::<ProjectPoolsResponse>(schemas)),
         ("GET", "/v1/hooks/health") => read(content::<HealthReport>(schemas)),
         ("POST", "/v1/hooks/repair") => write(
             content::<HookRepairRequest>(schemas),

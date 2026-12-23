@@ -1,0 +1,59 @@
+//! Per-host CPU and RAM guards applied to placement.
+use super::{BalancePolicy, MAX_HEAVY_JOBS_PER_NODE};
+use fw_core::{
+    elastic_pools::LOCAL_HOST,
+    host_guards::{HostGuard, HostLimits, limits_for},
+    resource_scaling::ResourceScalingResult,
+};
+use std::{io, path::Path};
+
+/// Unreadable settings fail, so a guard is never skipped silently.
+pub(super) fn saved(dir: &Path) -> io::Result<Vec<HostGuard>> {
+    let state = crate::toggles::ToggleStore::new(dir)
+        .load()
+        .map_err(|_| io::Error::other("host guards unavailable"))?;
+    Ok(state.engine_settings.and_then(|engine| engine.slot_refill.host_guards).unwrap_or_default())
+}
+
+impl BalancePolicy {
+    fn guard(&self, id: &str) -> HostLimits {
+        let local = [LOCAL_HOST, crate::host::name()];
+        let peer = [id];
+        limits_for(&self.host_guards, if id == LOCAL_HOST { &local } else { &peer })
+    }
+
+    /// RAM and CPU limits for one node. A guard replaces the shared limit.
+    pub(crate) fn limits(&self, id: &str) -> (f64, f64) {
+        let guard = self.guard(id);
+        (
+            guard.max_ram_pct.map_or(self.max_ram_pct, f64::from),
+            guard.max_cpu_pct.map_or(self.max_cpu_pct, f64::from),
+        )
+    }
+
+    pub fn effective_max_heavy_jobs(
+        &self, ram_pct: Option<f64>, cpu_pct: Option<f64>, allow_scale_up: bool, require_known_cpu: bool,
+    ) -> fw_core::resource_scaling::ResourceScalingResult {
+        fw_core::resource_scaling::scale_slots(fw_core::resource_scaling::ResourceScalingInput {
+            base_slots: self.max_heavy_jobs, min_step_down_floor: 1,
+            hard_cap: Some(self.max_heavy_jobs.clamp(fw_core::resource_scaling::MAX_SCALED_HEAVY_JOBS, MAX_HEAVY_JOBS_PER_NODE)),
+            ram_pct, max_ram_pct: self.max_ram_pct, cpu_pct, max_cpu_pct: self.max_cpu_pct,
+            allow_scale_up, require_known_ram: true, require_known_cpu,
+        })
+    }
+
+    pub(super) fn node_slots(
+        &self,
+        id: &str,
+        ram_pct: Option<f64>,
+        cpu_pct: Option<f64>,
+        allow_scale_up: bool,
+        require_known_cpu: bool,
+    ) -> ResourceScalingResult {
+        let (max_ram_pct, max_cpu_pct) = self.limits(id);
+        // An explicit CPU guard cannot hold without a reading, so it always needs one.
+        let require_known_cpu = require_known_cpu || self.guard(id).max_cpu_pct.is_some();
+        Self { max_ram_pct, max_cpu_pct, ..self.clone() }
+            .effective_max_heavy_jobs(ram_pct, cpu_pct, allow_scale_up, require_known_cpu)
+    }
+}

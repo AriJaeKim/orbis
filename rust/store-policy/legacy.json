@@ -894,13 +894,6 @@
     "7584960d36a1a427902a"
   ],
   "crates/fw-daemon/src/runtime/tests/web_host.rs": [
-    "ead5ba421d13816f0984",
-    "533514074cd5a6e5187f",
-    "a8093ce8b97e998951e4",
-    "50709bc02ef8966d9a1b",
-    "50709bc02ef8966d9a1b",
-    "4dd5671a1d9d7b111625",
-    "50709bc02ef8966d9a1b",
     "583cc9775de0e5ed99a6",
     "ab6b907da42c7eba6ac0",
     "50b7fad24ec2f897d10d",
@@ -983,7 +976,6 @@
     "5d707d59501d081ac601"
   ],
   "crates/fw-daemon/src/slot_refill_live.rs": [
-    "87aa6b9a6b13da92de52",
     "fab8c1784f0dcf0bca82"
   ],
   "crates/fw-daemon/src/slot_refill_publisher.rs": [

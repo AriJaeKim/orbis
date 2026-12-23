@@ -77,7 +77,7 @@ fn web_dashboard_is_per_run_and_serves_first_run_without_a_config() {
         assert_eq!(raw_http_get(port, "/v1/projects", None).0, 401);
     });
     let normal = Options::for_daemon_dir(&dir).unwrap();
-    assert!(!normal.http.enabled && !normal.web_host.enabled);
+    assert!(!normal.http.enabled && normal.web_host.enabled);
     assert!(!root.join("config.json").exists());
 }
 

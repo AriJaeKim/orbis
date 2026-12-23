@@ -107,6 +107,7 @@ pub(super) fn representation_for(
         | Resource::TelemetryResources
         | Resource::Peers
         | Resource::DelegationBalance
+        | Resource::SlotRefillPools
         | Resource::DelegationBalancePolicy
         | Resource::TailscaleStatus
         | Resource::Doctor

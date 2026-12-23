@@ -282,7 +282,14 @@ impl ToggleStore {
             }
         }
         if let Some(settings) = &patch.engine_settings {
-            next.engine_settings = Some(settings.clone());
+            let mut settings = settings.clone();
+            // Older clients resend the whole object without these lists. Only an explicit list changes one.
+            if let Some(old) = next.engine_settings.take().map(|old| old.slot_refill) {
+                let refill = &mut settings.slot_refill;
+                refill.project_pools = refill.project_pools.take().or(old.project_pools);
+                refill.host_guards = refill.host_guards.take().or(old.host_guards);
+            }
+            next.engine_settings = Some(settings);
         }
         if let Some(mode) = patch.pq_tls {
             next.pq_tls = mode;

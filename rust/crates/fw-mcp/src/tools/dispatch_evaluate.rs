@@ -5,6 +5,7 @@ use serde_json::{Map, Value, json};
 use std::path::Path;
 
 pub(super) const MAX_BODY_BYTES: usize = 16 * 1024;
+const MAX_PROJECT_BYTES: usize = 128;
 const MAX_PATHS: usize = 256;
 const MAX_PATH_BYTES: usize = 512;
 
@@ -29,6 +30,8 @@ pub(super) fn tool() -> Value {
         {
             let mut props = task_properties();
             props["prompt"] = string(MAX_BODY_BYTES);
+            // The repository name. Its saved worker pool can hold the dispatch.
+            props["project_id"] = string(MAX_PROJECT_BYTES);
             props
         },
         &["task_kind", "risk_level"],

@@ -168,6 +168,7 @@ impl SessionService {
             &run.provider,
             &run.provider,
             permission_mode == PermissionMode::ReadOnly,
+            true,
             Utc::now(),
         )
         .map_err(|denial| match denial {
@@ -186,6 +187,9 @@ impl SessionService {
             }
             LaunchGateDenial::EngineCountUnavailable => {
                 GateDenial::AtCapacity("engine concurrency count unavailable".into())
+            }
+            LaunchGateDenial::HostGuard(reason) => {
+                GateDenial::AtCapacity(format!("this computer is at its saved limit ({reason})"))
             }
         })
     }

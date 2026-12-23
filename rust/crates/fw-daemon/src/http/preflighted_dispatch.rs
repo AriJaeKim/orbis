@@ -233,8 +233,12 @@ pub(super) fn respond_preflighted(
     if matches!(res, Resource::ModelCatalog | Resource::ModelRefresh) {
         return crate::model_catalog_routes::respond(res == Resource::ModelRefresh, head.body, t3_quota, snap.providers, registry().as_ref(), now);
     }
+    use crate::slot_refill_publisher::live::pools;
+    let pool_services = pools::Services {
+        toggles, sessions, web: web_host, live: live_services, balancer: workload_balancer, telemetry: resource_telemetry,
+    };
     if matches!(res, Resource::DispatchEvaluate | Resource::DispatchT3) {
-        return respond_dispatch_evaluate(head, snap, now, host_memory, auto_policy, toggles, sessions, live_services, workload_balancer, resource_telemetry);
+        return respond_dispatch_evaluate(head, snap, now, host_memory, auto_policy, &pool_services);
     }
     if res == Resource::SchedulePreview {
         return respond_schedule_preview(head, now);
@@ -580,6 +584,9 @@ pub(super) fn respond_preflighted(
         return crate::workload_balancer::respond(
             head, workload_balancer, live_services, sessions, resource_telemetry,
         );
+    }
+    if res == Resource::SlotRefillPools {
+        return pools::respond(head.query, snap, &pool_services);
     }
     if res == Resource::TelemetryResources {
         let value = resource_telemetry

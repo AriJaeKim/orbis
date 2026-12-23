@@ -225,12 +225,48 @@ fn a_saturated_host_holds_a_relaunch_like_any_other_launch() {
     let live = crate::runtime::load_live_status(&f.root).unwrap();
     let denial = admit_delegate_launch(
         Some(&toggles), &f.svc, None, Some(&telemetry), &live, &providers, "codex", "codex",
-        false, Utc::now(),
+        false, true, Utc::now(),
     );
     assert!(matches!(denial, Err(LaunchGateDenial::EngineLimitReached)));
     let next = successor(&calm);
     f.checkpoint(&next, 2);
     f.hand_over(&next);
+    assert_resumable(&f, &next, "checkpoint_relaunch_at_capacity");
+    let _ = fs::remove_dir_all(f.root);
+}
+
+#[test]
+fn a_host_guard_holds_a_relaunch() {
+    let f = fixture("ckpt-host-guard", Some(THRESHOLD));
+    let now = Utc::now();
+    let patch = serde_json::from_value(serde_json::json!({"engine_settings": {
+        "disk_free_gb": 50, "tailscale_enabled": false, "tailscale_hosts": "",
+        "phone_https_bridge": false, "parallel_streams": null, "limits": {},
+        "slot_refill": {"enabled": false, "min_active_streams": 1,
+            "host_guards": [{"host": "local", "max_cpu_pct": 70}]}
+    }}));
+    crate::toggles::ToggleStore::new(&f.root)
+        .apply_patch(&patch.unwrap(), now.timestamp_millis())
+        .unwrap();
+    let status = serde_json::json!({"meters": {"codex": {
+        "as_of": now.to_rfc3339(), "ok": true, "stale": false,
+        "five_hour": {"pct": 15.0, "window_min": 300},
+        "weekly": {"pct": 20.0, "window_min": 10_080,
+            "resets_at": (now + chrono::Duration::days(1)).to_rfc3339()}
+    }}});
+    fs::write(f.root.join("status.json"), status.to_string()).unwrap();
+    let telemetry = Arc::new(ResourceTelemetry::with_host_sample_for_test(20.0, 69.0));
+    f.svc.set_relaunch_context(serde_json::Value::Null, None, Some(telemetry.clone()));
+    f.start("open");
+    f.checkpoint("open", 1);
+    let open = f.hand_over("open");
+    assert_eq!(open.state, DelegateState::Continued, "{:?}", open.summary);
+
+    telemetry.set_host_sample_for_test(20.0, 70.0);
+    let next = successor(&open);
+    f.checkpoint(&next, 2);
+    let held = f.hand_over(&next);
+    assert!(held.summary.unwrap().contains("cpu_guard"));
     assert_resumable(&f, &next, "checkpoint_relaunch_at_capacity");
     let _ = fs::remove_dir_all(f.root);
 }

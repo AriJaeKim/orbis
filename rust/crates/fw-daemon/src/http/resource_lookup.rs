@@ -193,6 +193,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/telemetry/resources" => Some(Resource::TelemetryResources),
         "/v1/peers" => Some(Resource::Peers),
         "/v1/delegation/balance" => Some(Resource::DelegationBalance),
+        "/v1/slot-refill/pools" => Some(Resource::SlotRefillPools),
         "/v1/delegation/balance/policy" => Some(Resource::DelegationBalancePolicy),
         fw_contract::DOCTOR => Some(Resource::Doctor),
         crate::tailscale::TAILSCALE_STATUS_PATH => Some(Resource::TailscaleStatus),
