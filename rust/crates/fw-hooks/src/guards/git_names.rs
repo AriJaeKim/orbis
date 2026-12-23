@@ -1,7 +1,8 @@
 //! Finds the names of Git and of shells in a text, before the text is read in full.
 
 use super::bash_escapes::{decode_anywhere, AfterZero};
-use super::bash_quotes::{strip_quotes, Heredocs};
+use super::bash_quotes::{is_assignment, requote, strip_quotes, Heredocs, Rules};
+use super::redirects::{drop_redirects, HERE_STRING};
 use fw_core::threat_patterns::shell_args::{is_posix_shell, is_powershell};
 
 /// How deep commands within a command are read.
@@ -69,13 +70,14 @@ fn named(text: &str) -> bool {
     text.split(ends_name).any(is_git)
 }
 
-/// Whether a zero byte cuts a word that starts like the name of Git. The rest of the name
-/// may follow the closing quote.
+/// Whether a zero byte cuts a word that is the name of Git or starts like it. The rest of
+/// the name may follow the closing quote.
 fn cut_name(text: &str) -> bool {
     text.match_indices('\0').any(|(at, _)| {
         let word = text[..at].rsplit(ends_name).next().unwrap_or_default();
         let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
-        base.eq_ignore_ascii_case("g") || base.eq_ignore_ascii_case("gi")
+        let base = base.to_ascii_lowercase();
+        !base.is_empty() && "git.exe".starts_with(&base)
     })
 }
 
@@ -101,6 +103,11 @@ pub(super) fn names_git(text: &str) -> bool {
             && (either(decoded(AfterZero::ToQuote), named)
                 || either(decoded(AfterZero::ToBareQuote), named)
                 || either(decoded(AfterZero::Kept), cut_name)))
+}
+
+/// Like `names_git`, but the name may also stand on two lines.
+pub(super) fn joins_git(text: &str) -> bool {
+    forms(text).iter().any(|form| names_git(&form.text))
 }
 
 /// Whether quotes, escapes or line breaks can hide the name of Git in `text`.
@@ -144,37 +151,63 @@ pub(super) fn mentions_git(text: &str) -> bool {
     })
 }
 
+/// Stands for a blank or an operator within quotes.
+const QUOTED: char = '\u{e001}';
+
+/// Whether `word` names a program that runs what it reads, as in `/bin/sh` and `${SHELL}`.
+fn names_shell(word: &str) -> bool {
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let name = name.to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    let variable = word.trim_start_matches('$');
+    let end = variable.find(|c: char| c != '_' && !c.is_ascii_alphanumeric());
+    is_posix_shell(name)
+        || is_powershell(name)
+        || matches!(
+            name,
+            "su" | "sudo" | "doas" | "wsl" | "ssh" | "cmd" | "eval" | "source" | "xargs"
+        )
+        || matches!(&variable[..end.unwrap_or(variable.len())], "SHELL" | "BASH")
+}
+
+/// Whether a command with these words may run what it reads from its input, or another text.
+pub(super) fn runs_words<'a>(words: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut words = words.into_iter();
+    // Whether the next word is a command. `git add .` names a folder.
+    let mut starts = true;
+    while let Some(word) = words.next() {
+        if word == HERE_STRING {
+            words.next();
+            continue;
+        }
+        let blank = |c: char| c.is_whitespace() || c == QUOTED || ";|&(){}<>`".contains(c);
+        if (word == "." && starts) || word.split(blank).any(names_shell) {
+            return true;
+        }
+        let keyword = matches!(
+            word,
+            "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "time" | "coproc"
+        ) || matches!(word, "command" | "builtin" | "exec" | "env");
+        starts = keyword || (starts && (word.starts_with('-') || is_assignment(word)));
+    }
+    false
+}
+
 /// Whether a command in `text` may run what it reads from its input, or another text.
 pub(super) fn runs_text(text: &str) -> bool {
-    let text = strip_quotes(text, Heredocs::Ignored);
-    text.split(|c: char| ";|&(){}<>`\n".contains(c))
-        .any(|part| {
-            let mut before = "then";
-            part.split_whitespace().any(|word| {
-                let last = std::mem::replace(&mut before, word);
-                let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
-                let name = name.to_ascii_lowercase();
-                let name = name.strip_suffix(".exe").unwrap_or(&name);
-                let shell = is_posix_shell(name)
-                    || is_powershell(name)
-                    || matches!(
-                        name,
-                        "su" | "sudo"
-                            | "doas"
-                            | "wsl"
-                            | "ssh"
-                            | "cmd"
-                            | "eval"
-                            | "source"
-                            | "xargs"
-                    )
-                    || word.trim_start_matches('$') == "SHELL";
-                // `git add .` names a folder.
-                let starts = matches!(
-                    last,
-                    "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "time"
-                ) || matches!(last, "command" | "builtin" | "exec" | "env");
-                shell || (word == "." && starts)
-            })
-        })
+    let (bash, heredocs) = (true, Heredocs::Ignored);
+    let text = drop_redirects(&requote(text, Rules { bash, heredocs }).0);
+    // Each quote within quotes is `'"'"'`.
+    let (mut plain, mut open) = (String::with_capacity(text.len()), false);
+    for c in text.replace("'\"'\"'", "").chars() {
+        let breaks = c.is_whitespace() || ";|&(){}<>`".contains(c);
+        match c {
+            '\'' => open = !open,
+            _ if open && breaks => plain.push(QUOTED),
+            _ => plain.push(c),
+        }
+    }
+    plain
+        .split(|c: char| ";|&(){}<>`\n".contains(c))
+        .any(|part| runs_words(part.split_whitespace()))
 }

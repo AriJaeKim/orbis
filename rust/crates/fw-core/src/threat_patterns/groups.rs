@@ -1,9 +1,13 @@
 //! Tells from the text before a parenthesis whether it opens a group.
 #![forbid(unsafe_code)]
 
+use super::balanced::Lookahead;
+
 /// The `(` after `before` opens a group, so a `#` right after its `)` starts a comment.
-/// A word goes on after `a=(b)`, `@(b)` and the pattern in `=~ (b)`.
-pub(super) fn opens_group(before: &str) -> bool {
+/// A word goes on after `a=(b)`, `@(b)` and the pattern in `=~ (b)`. `words` holds, in
+/// order, the ends of such words and of `$(b)`. No command ends there.
+pub(super) fn opens_group(before: &str, words: &[usize], lookahead: &Lookahead) -> bool {
+    let ends_command = |text: &str| ends_command(text) && words.binary_search(&text.len()).is_err();
     let before = trim_joined_breaks(before);
     let (start, negated) = match before.strip_suffix('!') {
         Some(start) => (start, true),
@@ -15,7 +19,7 @@ pub(super) fn opens_group(before: &str) -> bool {
         return false;
     }
     if negated {
-        return may_negate(left);
+        return may_negate(left, ends_command, lookahead);
     }
     if adjacent && left.ends_with(['|', ')']) && !left.ends_with("||") {
         // The patterns in `=~ a|(b)`, `=~ (a)(b)` and `@(a|(b))` go on.
@@ -29,7 +33,7 @@ pub(super) fn opens_group(before: &str) -> bool {
 
 /// Whether a `!` after `left` negates a command or a test. In `ls !(a)` and
 /// `[[ b == !(a)` it starts a pattern.
-fn may_negate(mut left: &str) -> bool {
+fn may_negate(mut left: &str, ends_command: impl Fn(&str) -> bool, lookahead: &Lookahead) -> bool {
     // The word after `left`, if a keyword may follow it or it is an option of `time`.
     let mut next = "";
     loop {
@@ -45,10 +49,11 @@ fn may_negate(mut left: &str) -> bool {
             _ if options => return false,
             "if" | "elif" | "while" | "until" | "then" | "else" | "do" | "!" | "{" | "}" | "[["
             | "fi" | "done" | "esac" | "coproc" => {}
-            // The test may start before this text.
             "]]" if next == "then" || next == "do" => {
-                let Some(at) = rest.rfind("[[") else {
-                    return true;
+                let start = rest.rfind("[[");
+                lookahead.charge((rest.len() - start.unwrap_or(0)) / 64);
+                let Some(at) = start else {
+                    return false;
                 };
                 rest = &rest[..at];
             }

@@ -229,6 +229,8 @@ pub(super) fn multiline_spans(
     let mut arithmetic_end = 0usize;
     // Just after a parenthesis that closed a subshell.
     let mut after_group = usize::MAX;
+    // The ends of `$(a)`, `@(a)` and other words with parentheses.
+    let mut paren_words = Vec::new();
     let mut seg_start = 0usize;
     let mut no_block_comment = false;
     let mut i = 0usize;
@@ -319,8 +321,10 @@ pub(super) fn multiline_spans(
                 if text[i..end].contains('\n') {
                     spans.push(span(i..end, false));
                 }
-                if b == b'(' && opens_group(&text[seg_start..i]) {
+                if b == b'(' && opens_group(&text[..i], &paren_words, lookahead) {
                     after_group = end;
+                } else {
+                    paren_words.push(end);
                 }
                 i = end;
                 continue;
