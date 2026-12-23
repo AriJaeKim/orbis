@@ -207,7 +207,27 @@ function fwOnReconnect(recover) {
 const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
   const RESUME_DEBOUNCE_MS = 100;
   const RESUME_SPACING_MS = 35;
+  const INTERACTION_ACTIVE_MS = 15000;
   const tasks = new Set();
+  let lastInputMs = 0;
+
+  // Busy: the user touched the page recently, or agent work is in flight.
+  function fwBusy() {
+    if (Date.now() - lastInputMs < INTERACTION_ACTIVE_MS) return true;
+    const running = row => /^(running|queued|starting|in_progress)$/.test(row?.status || row?.state);
+    return !!(globalThis.__fwOrchIsRunning?.() || globalThis.__fwAllDelegates?.some(running)
+      || globalThis.__fwAllAdhocThreads?.some(running) || globalThis.__fwLiveSnapshot?.active_prompts?.length);
+  }
+  function noteInput() {
+    const wasIdle = Date.now() - lastInputMs >= INTERACTION_ACTIVE_MS;
+    lastInputMs = Date.now();
+    if (wasIdle) document.dispatchEvent(new Event("fw-wake"));
+  }
+  for (const type of ["pointerdown", "keydown", "wheel", "touchstart"]) {
+    document.addEventListener(type, noteInput, { capture: true, passive: true });
+  }
+  globalThis.addEventListener?.("focus", noteInput);
+  globalThis.addEventListener?.("online", noteInput);
 
   function pause(task) {
     clearTimeout(task.resume);
@@ -221,6 +241,7 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
     }
   }
   document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) lastInputMs = Date.now();
     let delay = RESUME_DEBOUNCE_MS;
     for (const task of tasks) {
       pause(task);
@@ -234,8 +255,15 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
     }
   });
 
-  function fwVisibleInterval(run, period) {
-    const task = { run, period };
+  // With idlePeriod, ticks are skipped down to that cadence while the page is idle.
+  function fwVisibleInterval(run, period, idlePeriod) {
+    let last = Date.now();
+    const paced = () => {
+      if (!fwBusy() && Date.now() - last < idlePeriod - period / 2) return;
+      last = Date.now();
+      run();
+    };
+    const task = { run: idlePeriod ? paced : run, period };
     tasks.add(task);
     if (!document.hidden) start(task);
     return task;
@@ -247,6 +275,7 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
   function fwOnResume(run) {
     tasks.add({ run });
   }
+  globalThis.fwBusy = fwBusy;
   return { fwVisibleInterval, fwStopInterval, fwOnResume };
 })();
 </script>
@@ -4720,19 +4749,19 @@ window.__fwCreatePressHold = fwCreatePressHold;
 
   .delegate-menu.is-open { display: flex; }
 
-  .card:has(:is(.delegate-menu.is-open, .composer-target-menu.is-open)),
-  .panel:has(:is(.delegate-menu.is-open, .composer-target-menu.is-open)),
-  .composer:has(:is(.delegate-menu.is-open, .composer-target-menu.is-open)),
-  .composer-card:has(:is(.delegate-menu.is-open, .composer-target-menu.is-open)),
-  #promptComposer:has(:is(.delegate-menu.is-open, .composer-target-menu.is-open)),
-  .composer-toolbar:has(:is(.delegate-menu.is-open, .composer-target-menu.is-open)),
-  .composer-row:has(:is(.delegate-menu.is-open, .composer-target-menu.is-open)),
-  .composer-target-wrap:has(.composer-target-menu.is-open),
-  .composer-toggles-bar:has(.delegate-menu.is-open),
-  .delegate-quick-wrap:has(.delegate-menu.is-open),
-  [data-overview-block]:has(:is(.delegate-menu.is-open, .composer-target-menu.is-open)),
-  .overview-block:has(:is(.delegate-menu.is-open, .composer-target-menu.is-open)),
-  section:has(:is(.delegate-menu.is-open, .composer-target-menu.is-open)) {
+  .card.fw-has-menu.fw-has-menu,
+  .panel.fw-has-menu.fw-has-menu,
+  .composer.fw-has-menu.fw-has-menu,
+  .composer-card.fw-has-menu.fw-has-menu,
+  #promptComposer.fw-has-menu.fw-has-menu,
+  .composer-toolbar.fw-has-menu.fw-has-menu,
+  .composer-row.fw-has-menu.fw-has-menu,
+  .composer-target-wrap.fw-has-target-menu.fw-has-target-menu,
+  .composer-toggles-bar.fw-has-delegate-menu.fw-has-delegate-menu,
+  .delegate-quick-wrap.fw-has-delegate-menu.fw-has-delegate-menu,
+  [data-overview-block].fw-has-menu.fw-has-menu,
+  .overview-block.fw-has-menu.fw-has-menu,
+  section.fw-has-menu.fw-has-menu {
     position: relative !important;
     z-index: 995 !important;
     overflow: visible !important;
@@ -8845,8 +8874,8 @@ window.__fwCreatePressHold = fwCreatePressHold;
       flex-wrap: nowrap;
       gap: 10px;
     }
-    .setting-row:has(.segmented),
-    .setting-row:has(select) {
+    .setting-row.fw-has-segmented,
+    .setting-row.fw-has-select {
       flex-wrap: wrap;
       gap: 8px;
     }
@@ -12818,15 +12847,15 @@ window.__fwCreatePressHold = fwCreatePressHold;
 }
 
 @media (max-width: 600px) {
-  .orb-mode-bar:has(#orb-mode-flowchart) {
+  .orb-mode-bar:where(.fw-has-flowchart):not(#_) {
     overflow-x: auto;
   }
 
-  .orb-mode-bar:has(#orb-mode-flowchart) .orb-mode-btn {
+  .orb-mode-bar:where(.fw-has-flowchart):not(#_) .orb-mode-btn {
     flex-shrink: 0;
   }
 
-  .orb-mode-bar:has(#orb-mode-flowchart) .orb-mode-pip {
+  .orb-mode-bar:where(.fw-has-flowchart):not(#_) .orb-mode-pip {
     display: none;
   }
 }
@@ -12903,7 +12932,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
       gap: var(--fw-bento-gap);
     }
     html[data-mode="default"] #tab-overview .overview-quota-pair,
-    #tab-overview .overview-quota-pair:has(> :empty) { grid-template-columns: minmax(0, 1fr); }
+    #tab-overview .overview-quota-pair.fw-pair-empty { grid-template-columns: minmax(0, 1fr); }
     #tab-overview .overview-quota-pair > [data-overview-block] {
       display: flex;
       flex-direction: column;
@@ -12932,7 +12961,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
       letter-spacing: 0.04em;
       line-height: 1.5;
     }
-    html:not([data-mode="default"]) #tab-overview .overview-quota-pair:not(:has(> :empty)) :is(.overview-providers-grid, .maxtoken-prov-grid) {
+    html:not([data-mode="default"]) #tab-overview .overview-quota-pair:not(.fw-pair-empty) :is(.overview-providers-grid, .maxtoken-prov-grid) {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
   }
@@ -14135,7 +14164,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
   }
 
   @media (width <= 720px) {
-    .composer-head:has(.orch-open:not([hidden])) #composerModeHint { display: none; }
+    .composer-head.fw-has-orch-open.fw-has-orch-open #composerModeHint { display: none; }
   }
 
 
@@ -14184,7 +14213,7 @@ window.__fwCreatePressHold = fwCreatePressHold;
       overflow: clip;
       overflow-clip-margin: 12px;
     }
-    #tab-overview .overview-quota-pair > [data-overview-block]:has(> .panel:is(.is-minimized, .fw-minimized)) {
+    #tab-overview .overview-quota-pair > [data-overview-block].fw-has-min-panel.fw-has-min-panel {
       align-self: start;
       height: auto;
     }
@@ -15207,6 +15236,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 }
 .fw-project-lead .tag,.fw-project-lead .fw-proj-row-sub {color:var(--accent,#66baff);font-weight:700}
 </style>
+<script src="/assets/state_classes.js"></script>
 </head>
 <body>
   <div class="fw-bg-backdrop" id="fwBgBackdrop" aria-hidden="true">
@@ -42160,6 +42190,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   const LIVE_SLOW_DOWNLINK_MBPS = 2;
   const LIVE_POLL_MS = LIVE_POLL_VISIBLE_MS;
   const LIVE_HEADER_TICK_MS = 1000;
+  const IDLE_POLL_MS = 60000;
   const TAILSCALE_STATUS_POLL_MS = 15000;
   const REGRESSION_SUMMARY_POLL_MS = 15000;
   const REGRESSION_RECEIPT_DISPLAY_CAP = 5;
@@ -42262,7 +42293,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const pill = $("fwTailscaleReconnectPill");
     if (!pill) return;
     const showPill = Boolean(liveUsingCachedSnapshot || liveFetchErr) && !window.fwPairing?.needsLogin?.();
-    pill.hidden = !showPill;
+    if (pill.hidden === showPill) pill.hidden = !showPill;
     if (!showPill) return;
     const textEl = $("fwTailscaleReconnectText");
     const ageEl = $("fwTailscaleReconnectAge");
@@ -44270,7 +44301,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (badge && badge.textContent !== "DEMO MODE") badge.textContent = "DEMO MODE";
       return;
     }
-    refreshOrchLiveStatus?.();
+    window.__fwRefreshOrchPipeline?.();
     updateProGuideCountdown();
     updateTailscaleReconnectPill();
     const badge = $("demoBrandBadge");
@@ -45751,6 +45782,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       } else if (isSlowNetworkConnection()) {
         nextDelayMs = Math.max(nextDelayMs, LIVE_POLL_SLOW_VISIBLE_MS);
       }
+      // Stays under the 20 s "LIVE · STALE" badge threshold.
+      if (globalThis.fwBusy?.() === false) nextDelayMs = Math.max(nextDelayMs, LIVE_POLL_SLOW_VISIBLE_MS);
       livePollTimerId = window.setTimeout(async () => {
         livePollTimerId = 0;
         if (document.hidden) return;
@@ -45777,19 +45810,24 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     if (liveTailscaleTimerId) fwStopInterval(liveTailscaleTimerId);
     liveTailscaleTimerId = fwVisibleInterval(() => {
       if (!document.hidden) fetchLiveTailscaleStatus();
-    }, TAILSCALE_STATUS_POLL_MS);
+    }, TAILSCALE_STATUS_POLL_MS, IDLE_POLL_MS);
 
     if (liveRegressionTimerId) fwStopInterval(liveRegressionTimerId);
     liveRegressionTimerId = fwVisibleInterval(() => {
       if (!document.hidden) fetchLiveRegressionSummary();
-    }, REGRESSION_SUMMARY_POLL_MS);
+    }, REGRESSION_SUMMARY_POLL_MS, IDLE_POLL_MS * 2);
 
     if (liveHeaderTickTimerId) fwStopInterval(liveHeaderTickTimerId);
     liveHeaderTickTimerId = fwVisibleInterval(() => {
       if (!document.hidden) updateLiveHeaderStatus();
     }, LIVE_HEADER_TICK_MS);
 
+    const STATUS_ACTIVE_POLL_MS = 10000;
+    const STATUS_IDLE_POLL_MS = 60000;
+    fwVisibleInterval(() => refreshOrchLiveStatus?.(), STATUS_ACTIVE_POLL_MS, STATUS_IDLE_POLL_MS);
     fwOnResume(() => fetchLive(false).finally(scheduleNextLivePoll));
+    // A user returning from idle should not wait out the slower idle delay.
+    document.addEventListener("fw-wake", () => fetchLive(false).finally(scheduleNextLivePoll));
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) scheduleNextLivePoll();
     });
@@ -45856,9 +45894,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     html[data-mode] #tab-overview .simple-shell > [data-min-id].is-minimized:not([data-overview-block="composer"]):not([data-overview-span="full"]),
     html[data-mode] #tab-overview > .pro-only.stack > [data-min-id].is-minimized:not([data-overview-block="composer"]):not([data-overview-span="full"]),
     html[data-mode] #tab-overview .overview-live-work-stack > [data-min-id].is-minimized:not([data-overview-block="backlog"]) { order: 10; }
-    #tab-overview .overview-quota-pair:has(> [data-overview-block] .is-minimized) { align-items: start; }
-    #tab-overview .overview-quota-pair:has(> [data-overview-block] .is-minimized):has(> [data-overview-block]:not(:has(.is-minimized)):not(:empty)) { grid-template-columns: minmax(0, 1fr); }
-    #tab-overview .overview-quota-pair > [data-overview-block]:not(:has(.is-minimized)) { order: -1; }
+    #tab-overview .overview-quota-pair.fw-pair-min.fw-pair-min { align-items: start; }
+    #tab-overview .overview-quota-pair > [data-overview-block]:not(.fw-has-minimized) { order: -1; }
   }
 </style>
 <style id="fwUxW2Style">
@@ -50556,7 +50593,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     renderQuick(); renderAdv(); setSub(store.get(KEYS.subtab, "quick")); loadAuth(); hydratePacing(); hydrateProviderStreams();
     const tab = $("settingsTabProviders");
     if (tab) tab.addEventListener("click", () => { if (!FWX_DEMO) { loadAuth(); hydratePacing(); } });
-    window.addEventListener("focus", hydratePacing); fwVisibleInterval(hydratePacing, 30000);
+    window.addEventListener("focus", hydratePacing); fwVisibleInterval(hydratePacing, 30000, 120000);
   }
 
   /* ═════════ 2. ENGINE: explicit Apply Changes / Reset bar ═════════ */
@@ -52330,7 +52367,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   .fw5-tile-body { position: relative; min-height: 300px; height: 340px; padding: 10px; overflow: auto; }
   .fw5-tile-body > svg { display: block; width: 100%; height: 100%; touch-action: none; user-select: none; }
   .fw5-tile-pulse { position: absolute; inset: 0; }
-  .fw5-tile-body:has(> .fw5-tile-pulse), .fw5-tile-body:has(> .fwx-graph) { padding: 0; overflow: hidden; }
+  .fw5-tile-body.fw-has-pulse, .fw5-tile-body.fw-has-graph { padding: 0; overflow: hidden; }
   .fw5-chart { display: grid; grid-template-columns: 1fr auto; gap: 6px; padding: 6px 0; }
   .fw5-chart svg { grid-column: 1 / -1; width: 100%; height: 35px; }
   .fw5-pipeline { list-style: none; display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 8px; padding: 0; margin: 0; }
@@ -60388,7 +60425,7 @@ function subsCardPreview(item) {
     const od = document.getElementById("orchPageOverlay");
     const op = document.getElementById("orchPage");
     if (window.__fwActiveChatThreadId === "subs-console" || (od && od.open) || (op && op.classList.contains("is-docked-main"))) refreshOrchSubagentStrip();
-  }, ORCH_SUBAGENT_POLL_MS);
+  }, ORCH_SUBAGENT_POLL_MS, 120000);
 
   // Long-press (press & hold) on any provider usage card -> show what that provider is currently used on
   const puDlg = document.getElementById("fwProvUsageDialog");
@@ -60751,7 +60788,7 @@ function subsCardPreview(item) {
     setTimeout(() => {
       if (!refreshing) return pollCoach(document.getElementById("fleet-coach")?.classList?.contains("is-active") === true);
     }, COACH_POLL_INITIAL_DELAY_MS);
-    fwVisibleInterval(() => pollCoach(), COACH_POLL_INTERVAL_MS);
+    fwVisibleInterval(() => pollCoach(), COACH_POLL_INTERVAL_MS, 120000);
   })();
 
   // TogglePatch has no per-lever fields. Keep switches read-only (never mutate),
@@ -66876,7 +66913,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     refreshMesh();
     fwVisibleInterval(() => {
       if (!document.hidden) refreshMesh();
-    }, POLL_INTERVAL_MS);
+    }, POLL_INTERVAL_MS, 60000);
   }
 
   init();
@@ -66950,6 +66987,8 @@ function fwRecentWork(host, work) {
     mainConsoleBtn.classList.toggle("is-active", isMain);
     if (isMain) mainConsoleBtn.setAttribute("aria-current", "page");
     else mainConsoleBtn.removeAttribute("aria-current");
+    // Drives the Main Console reading styles (the button lives inside the sidebar).
+    mainConsoleBtn.closest?.("#fwChatsSidebar")?.classList.toggle("fw-main-console", isMain);
     try {
       window.dispatchEvent(new CustomEvent("fw:active-thread-changed", {
         detail: { threadKey: String(tid || "") }
@@ -68043,6 +68082,8 @@ function fwRecentWork(host, work) {
   const T3_ROOT = "/v1/integrations/t3";
   const T3_THREADS = T3_ROOT + "/threads";
   const T3_REFRESH_MS = 15000;
+  const T3_IDLE_REFRESH_MS = 55000;
+  let t3IdleReadMs = 0;
   const t3Status = document.getElementById("t3Bridge");
   let t3Page = [], t3Next = null, t3Loading = false, t3Error = "";
   const T3_SEND_TIMEOUT_MS = 30_000; // Includes the daemon CLI deadline and network latency.
@@ -68380,8 +68421,11 @@ function fwRecentWork(host, work) {
   };
   fwVisibleInterval(() => {
     if (document.hidden) return;
-    if (["all", "t3"].includes(activeFilter) && listEl.offsetParent && !listEl.scrollTop && !searchInput.value) t3Load();
     const chat = typeof currentT3 === "function" ? currentT3() : null;
+    // An open T3 conversation is being watched: keep its cadence even without input.
+    if (!chat && globalThis.fwBusy?.() === false && Date.now() - t3IdleReadMs < T3_IDLE_REFRESH_MS) return;
+    t3IdleReadMs = Date.now();
+    if (["all", "t3"].includes(activeFilter) && listEl.offsetParent && !listEl.scrollTop && !searchInput.value) t3Load();
     if (chat) { refreshNativeT3(chat); t3Monitor({ polling: true }); }
     else if (!document.hidden && t3Status.offsetParent) t3Monitor({ polling: true });
   }, T3_REFRESH_MS);
@@ -72069,12 +72113,12 @@ function fwRecentWork(host, work) {
     }
   }
   pollAdhoc();
-  fwVisibleInterval(pollAdhoc, 3000);
+  fwVisibleInterval(pollAdhoc, 3000, 60000);
   fetchThreads();
   fwVisibleInterval(() => {
     fetchThreads();
     if (activeSidebarTab === "workers") window.__fwFetchSubs?.(true);
-  }, CHATS_THREADS_POLL_MS);
+  }, CHATS_THREADS_POLL_MS, 60000);
 })();
 </script>
 
@@ -79716,7 +79760,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 /* Floating draggable nav orb: on non-Chats tabs there is no composer, so park it low instead of
    mid-screen where it covers header buttons (user-dragged positions are untouched). */
 @media (max-width: 1023px) {
-  body:has(#tab-overview:not(.is-active)) .bottom-nav:not(.has-custom-pos):not(.is-pill-open) {
+  body:where(.fw-ov-inactive):not(#_._) .bottom-nav:not(.has-custom-pos):not(.is-pill-open) {
     bottom: calc(env(safe-area-inset-bottom, 0px) + 22px) !important;
   }
 }
@@ -79768,14 +79812,15 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
       var dst = byId(pairs[i][1]);
       if (src && dst) {
         var txt = (src.textContent || "").trim();
-        dst.textContent = txt && txt !== "—" ? txt : pairs[i][2];
+        var next = txt && txt !== "—" ? txt : pairs[i][2];
+        if (dst.textContent !== next) dst.textContent = next;
       }
     }
     var dirTitle = document.querySelector("#orbDirectoryPanel .orb-panel-title");
     var orbDirPill = byId("fwOrbDirCountPill");
     if (dirTitle && orbDirPill) {
       var m = (dirTitle.textContent || "").match(/\d+/);
-      if (m) orbDirPill.textContent = m[0] + " nodes";
+      if (m && orbDirPill.textContent !== m[0] + " nodes") orbDirPill.textContent = m[0] + " nodes";
     }
     // Hide noisy "path unavailable" backing-file chips while keeping real paths visible
     var chips = document.querySelectorAll(".fw-backing-file-info");
@@ -79789,7 +79834,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     wireProjectDirectoryAutoOpen();
     syncMirrorPills();
     const MIRROR_PILLS_SYNC_MS = 3500;
-    fwVisibleInterval(syncMirrorPills, MIRROR_PILLS_SYNC_MS);
+    fwVisibleInterval(syncMirrorPills, MIRROR_PILLS_SYNC_MS, 15000);
   }
 
   if (document.readyState === "loading") {
@@ -86052,7 +86097,7 @@ html.fw-pip-mode body { font-size: 13px; }
     max-height: 100dvh !important;
   }
   body.fw-on-chats-tab .app-main,
-  .app-main:has(#tab-overview.is-active) {
+  .app-main:where(.fw-ov-active):not(#_._) {
     padding: 12px 20px 12px !important;
     margin-top: 0 !important;
     height: calc(100dvh - var(--fw-desktop-header-h, 58px)) !important;
@@ -87331,7 +87376,7 @@ html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
   }
 
   pollUiVersion();
-  fwVisibleInterval(pollUiVersion, UI_VERSION_POLL_INTERVAL_MS);
+  fwVisibleInterval(pollUiVersion, UI_VERSION_POLL_INTERVAL_MS, 60000);
 })();
 </script>
 <script id="fwT3VisualsAndSecretsScript" src="assets/t3_visuals_and_secrets.js"></script>
@@ -87806,7 +87851,7 @@ html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
 }
 
 @media (max-width: 480px) {
-  #settingsSheetBody .setting-row:has(> .setting-control, > .setting-control-stack) { flex-wrap: wrap; }
+  #settingsSheetBody .setting-row.fw-has-control { flex-wrap: wrap; }
   #settingsSheetBody .setting-row > .setting-control,
   #settingsSheetBody .setting-row > .setting-control-stack {
     flex: 1 1 100%;
@@ -87967,7 +88012,7 @@ html:root[data-mode="vibe"] body #orchFloatingPill .orch-floating-badge { displa
     current.textContent = label + " · " + location.origin;
   }
   refresh();
-  fwVisibleInterval(() => { if (!document.hidden) refresh(); }, POLL_MS);
+  fwVisibleInterval(() => { if (!document.hidden) refresh(); }, POLL_MS, 60000);
   function select(index) {
     list.replaceChildren(...rows.map((row, i) => new Option(row.profileName + " · " + row.tag, i)), new Option("+ New profile", NEW));
     list.value = String(index);

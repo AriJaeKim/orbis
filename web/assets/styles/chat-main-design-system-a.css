@@ -30,7 +30,7 @@
     height: 100dvh !important;
   }
   body.fw-on-chats-tab .app-main,
-  .app-main:has(#tab-overview.is-active) {
+  .app-main:where(.fw-ov-active):not(#_._) {
     padding-top: calc(env(safe-area-inset-top, 0px) + 14px) !important;
     padding-bottom: 0 !important;
     margin-top: 0 !important;

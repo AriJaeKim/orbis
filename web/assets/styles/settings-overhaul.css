@@ -193,8 +193,8 @@
 
 /* The guide owns the retry action while setup is open. */
 #fwConnectPanel[hidden],
-body:has(#fwConnectPanel:not([hidden])) #fwTailscaleReconnectPill,
-body:has(#fwAuthLoginOverlay) #fwTailscaleReconnectPill {
+body:where(.fw-connect-open):not(#_._) #fwTailscaleReconnectPill,
+body:where(.fw-auth-open):not(#_) #fwTailscaleReconnectPill {
   display: none !important;
 }
 #fwConnectDismiss {
@@ -256,7 +256,7 @@ body:has(#fwAuthLoginOverlay) #fwTailscaleReconnectPill {
   color: var(--ink-2);
 }
 .fw-setup-steps li[aria-current] { color: inherit; border-color: var(--accent); font-weight: 650; }
-.fw-setup-steps li:has(.fw-step-done) { border-color: var(--ok); }
+.fw-setup-steps li.fw-has-step-done { border-color: var(--ok); }
 .fw-step-done { color: var(--ok); }
 .fw-setup-link, #fwLoginAccessHelp a {
   color: var(--accent);
