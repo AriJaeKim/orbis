@@ -51,6 +51,8 @@ mod command_regressions_r16;
 #[cfg(test)]
 mod command_regressions_r17;
 #[cfg(test)]
+mod command_regressions_r18;
+#[cfg(test)]
 mod command_regressions_r2;
 #[cfg(test)]
 mod command_regressions_r3;
@@ -81,6 +83,7 @@ mod hardline;
 mod heredoc;
 mod heredoc_commit;
 mod heredoc_shadow;
+mod inputs;
 mod lex_words;
 mod listings;
 pub use desktop::valid_matcher;
@@ -97,6 +100,7 @@ mod start_process;
 mod subst_state;
 mod tmux;
 mod unicode;
+mod variables;
 mod whatif;
 mod windows_hardline;
 mod wrapper_options;

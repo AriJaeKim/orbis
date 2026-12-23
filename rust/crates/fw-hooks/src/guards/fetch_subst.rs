@@ -44,11 +44,11 @@ pub(super) fn adjacent_re() -> &'static Regex {
     })
 }
 
-struct Substitution {
+pub(super) struct Substitution {
     /// Start of the simple command that contains it.
     statement: usize,
-    open: usize,
-    body: std::ops::Range<usize>,
+    pub open: usize,
+    pub body: std::ops::Range<usize>,
     process: bool,
 }
 
@@ -96,7 +96,7 @@ pub(super) fn body_end(text: &str, start: usize) -> usize {
     bytes.len()
 }
 
-fn outer_substitutions(text: &str) -> Vec<Substitution> {
+pub(super) fn outer_substitutions(text: &str) -> Vec<Substitution> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let (mut i, mut statement, mut double) = (0, 0, false);
