@@ -183,7 +183,7 @@ describe("MaximizeUsageControl rendering and fail-closed unknown behavior", () =
       />,
     );
     expect(html).toContain("Maximize Usage: ON");
-    expect(html).toContain("Claude 62% · Qwen Unmetered · Preview ~96%");
+    expect(html).toContain("Claude 5h 62% · Qwen Unmetered · Preview ~96%");
   });
 
   it("wires master toggle, lever toggles, and telemetry-unknown toggle handlers cleanly", () => {

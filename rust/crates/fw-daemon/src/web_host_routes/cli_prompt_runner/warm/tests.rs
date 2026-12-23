@@ -84,6 +84,8 @@ fn answer(fake: Fake, turn: u64, out: &mpsc::SyncSender<Vec<u8>>) -> bool {
         && !matches!(fake, Fake::Refuses | Fake::Breaks)
 }
 
+const WITHHELD: &str = "FW_DAEMON_TOKEN";
+
 impl Rig {
     /// Launch number `n` behaves as `fakes[n]`. Further launches repeat the last one.
     fn new(label: &str, fakes: &'static [Fake]) -> Self {
@@ -99,6 +101,7 @@ impl Rig {
                 log.launches.push(args);
                 log.modes.push(cmd.get_envs().find(|(name, _)| *name == "FW_PERMISSION_MODE")
                     .and_then(|(_, value)| value.map(OsStr::to_owned)));
+                assert!(cmd.get_envs().any(|(name, value)| name == WITHHELD && value.is_none()));
                 log.launches.len() - 1
             };
             let fake = *fakes.get(launch).or(fakes.last()).unwrap();
@@ -159,6 +162,8 @@ impl Rig {
         );
         let mut cmd = Command::new("agy");
         cmd.args(["--output-format", "stream-json", "--effort", "low", "--print=cold"]);
+        // Like a cold launch from a daemon whose environment holds another credential.
+        cmd.env_remove(WITHHELD);
         cmd.envs(envs.iter().copied());
         let turn = Turn {
             runner: &self.runner, request, cmd: &cmd, auth: None, model: "gemini-helium",

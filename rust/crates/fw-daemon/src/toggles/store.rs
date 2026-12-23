@@ -168,12 +168,8 @@ impl ToggleStore {
         if let Some(v) = patch.ad_hoc_mode {
             next.ad_hoc_mode = v;
         }
-        if let Some(v) = patch.token_cache_economics_enabled {
-            next.token_cache_economics_enabled = v;
-        }
-        if let Some(v) = patch.agy_warm_sessions_enabled {
-            next.agy_warm_sessions_enabled = v;
-        }
+        next.token_cache_economics_enabled = patch.token_cache_economics_enabled.unwrap_or(next.token_cache_economics_enabled);
+        next.agy_warm_sessions_enabled = patch.agy_warm_sessions_enabled.unwrap_or(next.agy_warm_sessions_enabled);
         if let Some(v) = patch.gate_queue_enabled {
             next.gate_queue_enabled = v;
         }

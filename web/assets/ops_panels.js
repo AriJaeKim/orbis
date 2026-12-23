@@ -282,10 +282,9 @@
           }
           nodes.push(el("div", { className: "list-row" }, [
             el("span", { className: "mono", textContent: fmtText(d.id) + " · " + fmtText(d.provider) + " · " + fmtText(d.state) }),
-            el("span", {}, actions)
-          ]));
+            el("span", {}, actions)]));
         }
-        if (list.length > 12) nodes.push(note("Showing 12 of " + list.length + " delegates."));
+        if (list.length > 12) nodes.push(note("Showing 12 of " + (data.total ?? list.length) + " delegates."));
         renderList(delegatesCard, active + " active / " + list.length, nodes, unknown, gen);
       } catch (err) { showFetchError(delegatesCard, err, loadDelegates, gen); }
     }

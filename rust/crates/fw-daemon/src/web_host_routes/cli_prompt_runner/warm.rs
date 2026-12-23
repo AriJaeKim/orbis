@@ -78,6 +78,8 @@ struct Key {
     args: Vec<OsString>,
     permission_mode: Option<OsString>,
     tool_profile: Option<OsString>,
+    /// Inherited variables the cold launch removes, such as other programs' credentials.
+    withheld: Vec<OsString>,
     dir: Option<PathBuf>,
     project: Option<String>,
     auth: String,
@@ -252,10 +254,16 @@ impl Plan {
             sessions.clear();
             return None;
         };
-        // Only these two variables can be repeated on a later launch.
+        // Only these two variables and the credentials withheld from the cold launch can be
+        // repeated on a later launch.
         let (mut permission_mode, mut tool_profile) = (None, None);
+        let mut withheld = Vec::new();
         for (name, value) in turn.cmd.get_envs() {
-            let value = Some(value?.to_owned());
+            let Some(value) = value else {
+                withheld.push(name.to_owned());
+                continue;
+            };
+            let value = Some(value.to_owned());
             match name.to_str()? {
                 "FW_PERMISSION_MODE" => permission_mode = value,
                 "FW_MCP_TOOL_PROFILE" => tool_profile = value,
@@ -269,6 +277,7 @@ impl Plan {
             args: turn.cmd.get_args().filter(|arg| !is_print(arg)).map(OsStr::to_owned).collect(),
             permission_mode,
             tool_profile,
+            withheld,
             dir: turn.cmd.get_current_dir().map(Path::to_path_buf),
             project: turn.request.project.clone(),
             auth: turn.auth.map(Auth::fingerprint).unwrap_or_default(),
@@ -337,8 +346,11 @@ impl Plan {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.key.program);
+        let mut cmd = fw_core::child_env::command(&self.key.program, fw_core::child_env::Child::Agy);
         cmd.args(&self.key.args);
+        for name in &self.key.withheld {
+            cmd.env_remove(name);
+        }
         if let Some(mode) = &self.key.permission_mode {
             cmd.env("FW_PERMISSION_MODE", mode);
         }
