@@ -7,7 +7,7 @@
 
 use super::deobfuscate::{self, ScanBudget, MAX_SUBSTITUTION_DEPTH};
 use super::subst_state::{QuoteCtx, SubstParenState};
-use super::{heredoc, Failure};
+use super::{heredoc, unicode, Failure};
 
 /// Whether `#` at `index` starts a shell comment (must begin a word and not follow an odd
 /// number of backslashes).
@@ -253,21 +253,24 @@ pub(super) fn open_escaped(text: &str) -> Option<String> {
 }
 
 /// The normalized text and its unquoted form. A second pair opens what the text only prints, because
-/// an outer backtick substitution or a second shell can run it.
+/// an outer backtick substitution or a second shell can run it. Text with fullwidth or
+/// invisible characters is also read with those as plain text.
 pub(super) fn readings(
     text: &str,
     ps: bool,
     budget: &mut ScanBudget,
 ) -> Result<Vec<(String, String)>, Failure> {
-    let normalized = deobfuscate::normalize_for_detection(text, ps, budget)?;
-    let opened = (!ps).then(|| open_escaped(&normalized)).flatten();
-    std::iter::once(normalized)
-        .chain(opened)
-        .map(|text| {
+    let plain = unicode::without_folding(text, ps);
+    let mut readings = Vec::new();
+    for text in std::iter::once(text).chain(plain.as_deref()) {
+        let normalized = deobfuscate::normalize_for_detection(text, ps, budget)?;
+        let opened = (!ps).then(|| open_escaped(&normalized)).flatten();
+        for text in std::iter::once(normalized).chain(opened) {
             let unquoted = deobfuscate::unquote_simple_words(&text, ps, budget)?;
-            Ok((text, unquoted))
-        })
-        .collect()
+            readings.push((text, unquoted));
+        }
+    }
+    Ok(readings)
 }
 
 /// Rewrite shell-recognized ANSI-C `$'...'` spans into plain single-quoted decoded literals
