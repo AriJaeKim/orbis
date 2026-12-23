@@ -16,7 +16,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 66 |
 | Desktop views | 8 |
 | Desktop panels | 33 |
-| Test suites (files) | 491 |
+| Test suites (files) | 492 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -276,7 +276,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Python | 76 | `tests/test_*.py` |
 | Web | 146 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
-| Rust integration | 56 | `rust/crates/*/tests/*.rs` |
+| Rust integration | 57 | `rust/crates/*/tests/*.rs` |
 | Desktop | 199 | `desktop/src/**/*.test.*` |
 | Mobile | 5 | `mobile/tests/*.test.*` |
 | Android Java | 7 | `android/*/test/**/*Test.java` |

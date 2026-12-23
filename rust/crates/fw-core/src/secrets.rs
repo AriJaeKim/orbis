@@ -8,8 +8,13 @@ use std::sync::LazyLock;
 /// Replacement for a string value that carries credential material.
 pub const REDACTED: &str = "<redacted>";
 
-static RAW_SECRETS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    [
+fn patterns(sources: &[&str]) -> Vec<Regex> {
+    sources.iter().map(|re| Regex::new(re).unwrap()).collect()
+}
+
+/// Issuer prefixes, JWTs and PEM private keys: a credential wherever they appear.
+static TOKEN_SHAPES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    patterns(&[
         r"(?:^|[^A-Za-z0-9_])sk-(?:ant-|proj-|or-v1-|svcacct-|admin-)?[A-Za-z0-9_-]{12,}",
         r"(?:^|[^A-Za-z0-9_])AIza[0-9A-Za-z_-]{16,}",
         r"(?:^|[^A-Za-z0-9_])GOCSPX-[A-Za-z0-9_-]{16,}",
@@ -20,12 +25,28 @@ static RAW_SECRETS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"(?:^|[^A-Za-z0-9_])(?:hf_[A-Za-z0-9]{16,}|gsk_[A-Za-z0-9]{16,}|pplx-[A-Za-z0-9]{16,}|xai-[A-Za-z0-9]{16,}|r8_[A-Za-z0-9]{16,}|csk-[A-Za-z0-9]{16,})",
         r"(?:^|[^A-Za-z0-9_])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}",
         &["-----BEGIN ", "[A-Z0-9 ]*PRIVATE ", "KEY-----"].concat(),
+    ])
+});
+
+/// `NAME=value` and `key=value` assignments.
+static ASSIGNMENTS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    patterns(&[
         r"(?:^|[^A-Za-z0-9_])[A-Z][A-Z0-9_]{1,127}=\S+",
         r"(?i)(?:^|[^A-Za-z0-9])(?:(?:api[_-]?)?key|secret(?:[_-]?key)?|token|password|passwd|private[_-]?key|authorization)[ \t]*=[ \t]*\S+",
-    ]
-    .iter()
-    .map(|re| Regex::new(re).unwrap())
-    .collect()
+    ])
+});
+
+/// An assignment whose own name says it is a credential, as in a connection string or
+/// query. Unlike [`ASSIGNMENTS`] it leaves build flags such as `-DCMAKE_BUILD_TYPE=x`.
+static SECRET_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        // Unambiguous words also match inside names such as `trustStorePassword`.
+        r"(?i)(?:(?:password|passwd|secret|token|(?:api|access|account|private|secret)[_-]?key)",
+        r"|(?:^|[^A-Za-z0-9])(?:key|pass|authorization|bearer|cookie)",
+        // SQL connection strings; a bare `PWD=` is the working directory.
+        r"|;[ \t]*pwd)[ \t]*=[ \t]*\S",
+    ))
+    .unwrap()
 });
 
 // Explicit authorization schemes can carry even very short opaque values.
@@ -182,7 +203,7 @@ pub fn redact_rule(value: &str) -> String {
 /// also rejects any `=` and short token prefixes, for fields that must hold an
 /// environment variable name.
 pub fn looks_like_raw_secret(value: &str, strict_env_field: bool) -> bool {
-    if RAW_SECRETS.iter().any(|r| r.is_match(value)) {
+    if TOKEN_SHAPES.iter().chain(ASSIGNMENTS.iter()).any(|r| r.is_match(value)) {
         return true;
     }
     if auth_credentials(value).next().is_some() {
@@ -193,6 +214,16 @@ pub fn looks_like_raw_secret(value: &str, strict_env_field: bool) -> bool {
         return trimmed.contains('=') || ENV_FIELD_SECRETS.iter().any(|r| r.is_match(trimmed));
     }
     false
+}
+
+/// True when an environment variable's value carries a credential: a known token shape, an
+/// authorization header, URL userinfo, or an assignment to a secret-named key. Ordinary
+/// `NAME=value` flags do not count, since build and runtime options are full of them.
+pub fn env_value_has_secret(value: &str) -> bool {
+    TOKEN_SHAPES.iter().any(|r| r.is_match(value))
+        || SECRET_ASSIGNMENT.is_match(value)
+        || auth_credentials(value).next().is_some()
+        || has_url_credentials(value)
 }
 
 /// True when `value` contains a URL with userinfo (`scheme://user:pass@host`).
@@ -222,6 +253,41 @@ pub fn redact_string(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn env_values_are_judged_by_credentials_not_by_assignments() {
+        for benign in [
+            "-DFOO=1",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DAPP_ENV=prod",
+            "FOO=bar",
+            "https://host/v1?API_VERSION=2024-02-01",
+            "--max_tokens=4096 -DMONKEY=1 -DBYPASS=1",
+            "PWD=/srv/app",
+        ] {
+            assert!(!env_value_has_secret(benign), "{benign}");
+        }
+        let token = format!("{}{}", "ghp_", "a".repeat(36));
+        let jwt = format!("{}.{}.sig", "eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0In0");
+        let pem = ["-----BEGIN RSA PRIVATE ", "KEY-----"].concat();
+        for secret in [
+            token.as_str(),
+            &jwt,
+            &pem,
+            "Authorization: Bearer abc123",
+            "postgres://u:p@host/db",
+            "https://host/v1?api_key=abc",
+            "https://host/v1?key=abc",
+            "-DAPI_KEY=abc",
+            "-Djavax.net.ssl.trustStorePassword=changeit",
+            "Server=db;Uid=app;Pwd=hunter2",
+            "AccountName=a;AccountKey=abc==",
+            "user=me pass=hunter2",
+            "session cookie=abc",
+        ] {
+            assert!(env_value_has_secret(secret), "{secret}");
+        }
+    }
 
     #[test]
     fn forbidden_fields_cover_separators_and_case() {

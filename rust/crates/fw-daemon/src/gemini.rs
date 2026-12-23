@@ -221,7 +221,7 @@ impl Cli for SystemCli {
         if !is_valid_cli_executable(exe) {
             return Err("cli_unavailable");
         }
-        let mut command = Command::new(exe);
+        let mut command = fw_core::child_env::command(exe, fw_core::child_env::Child::Agy);
         crate::t3_provider::discover("agy", None).map_err(|_| "cli_unavailable")?;
         command.arg("--help");
         let (ok, output) = command_output(command, HELP_TIMEOUT, true, HELP_MAX_BYTES)?;
@@ -235,7 +235,7 @@ impl Cli for SystemCli {
         if !is_valid_cli_executable(exe) {
             return Err(MeterError::Unavailable);
         }
-        let mut command = Command::new(exe);
+        let mut command = fw_core::child_env::command(exe, fw_core::child_env::Child::Agy);
         command.args(["usage", "--output-format", "json"]);
         let _home = crate::t3_provider::configure(&mut command, "agy", self.0.as_ref())
             .map_err(|_| MeterError::Unavailable)?;

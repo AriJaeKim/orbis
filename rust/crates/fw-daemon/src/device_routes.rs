@@ -24,7 +24,7 @@ use serde_json::json;
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -535,7 +535,7 @@ fn run_bounded_command(
     timeout: Duration,
     max_stdout: usize,
 ) -> Result<Vec<u8>, BoundedCmdError> {
-    let mut command = Command::new(program);
+    let mut command = fw_core::child_env::command(program, fw_core::child_env::Child::Tool);
     command
         .args(args)
         .stdin(Stdio::null())

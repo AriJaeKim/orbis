@@ -255,6 +255,22 @@ The strictest of these limits applies to every provider, including after a fallb
   approval limits, so Orbis refuses to start them when effective access is below full
   access or in Plan mode (`custom_harness_requires_full_access`).
 
+**Credentials in child processes.** Orbis removes inherited secrets before it starts a CLI,
+harness, script or tool. Each provider CLI keeps only its own keys, for example
+`ANTHROPIC_API_KEY` for Claude and `OPENAI_API_KEY` for Codex.
+
+To pass more, list the variable names, separated by commas, in `FW_CHILD_ENV_PASSTHROUGH`
+before you start `fw-daemon`. These children honor the list:
+
+- the Claude, Codex, Antigravity and Gemini CLIs, when Orbis runs them for chats, usage
+  readings and model lists
+- custom harnesses, audio transcribers, Coach scripts and wrapped statusline commands
+
+Everything else ignores it: `gh`, system tools such as `curl` and `tailscale`, `llama-server`,
+and the Colab and local-model Python runtimes. Delegated runs, hook timers and custom scripts
+also ignore it, because they start from an empty environment. Orbis's own tokens are never
+passed on, even if listed.
+
 Every new thread starts with `supervised` saved but not chosen, which sets no limit for
 interactive prompts, ad hoc jobs, feature requests, or scheduled Console and Direct runs.
 The app shows this as **Full Access (default)**. Delegates still read the saved ceiling

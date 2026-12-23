@@ -272,8 +272,8 @@ pub(super) fn build_hook_child_env(
     record_env: &BTreeMap<String, String>,
     lookup: impl Fn(&str) -> Option<OsString>,
 ) -> Vec<(OsString, OsString)> {
-    let mut out = Vec::with_capacity(BASELINE_ALLOWED_ENV_VARS.len() + record_env.len());
-    for key in BASELINE_ALLOWED_ENV_VARS {
+    let mut out = Vec::with_capacity(BASELINE_ENV_VARS.len() + record_env.len());
+    for key in BASELINE_ENV_VARS {
         if let Some(val) = lookup(key) {
             out.push((OsString::from(key), val));
         }

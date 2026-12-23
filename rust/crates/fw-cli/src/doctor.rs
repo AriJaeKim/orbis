@@ -28,8 +28,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, Utc};
@@ -1534,7 +1532,7 @@ fn soak_percentile_ms(sorted_ms: &[u64], numerator: usize, denominator: usize) -
 
 #[cfg(target_os = "windows")]
 fn read_process_rss_bytes(pid: u32) -> Option<u64> {
-    let output = Command::new(fw_core::windows_host::system_tool("tasklist.exe").ok()?)
+    let output = fw_core::child_env::command(fw_core::windows_host::system_tool("tasklist.exe").ok()?, fw_core::child_env::Child::Tool)
         .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
         .output()
         .ok()?;
@@ -1563,7 +1561,7 @@ fn read_process_rss_bytes(pid: u32) -> Option<u64> {
 
 #[cfg(target_os = "macos")]
 fn read_process_rss_bytes(pid: u32) -> Option<u64> {
-    let output = Command::new("ps")
+    let output = fw_core::child_env::command("ps", fw_core::child_env::Child::Tool)
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .output()
         .ok()?;

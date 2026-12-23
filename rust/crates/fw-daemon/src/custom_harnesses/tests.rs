@@ -57,6 +57,32 @@
    }
 
    #[test]
+   fn harness_children_lose_secrets_unless_the_operator_opts_in() {
+       const SEEDED: &str = "FW_TEST_HARNESS_ENV_CHILD";
+       let name = "harness_children_lose_secrets_unless_the_operator_opts_in";
+       if std::env::var_os(SEEDED).is_none() {
+           // Rerun with secrets in the parent environment, without touching this process.
+           let status = std::process::Command::new(std::env::current_exe().unwrap())
+               .args([name, "--nocapture"])
+               .envs(["OPENAI_API_KEY", "GH_TOKEN", "ORBIS_API_TOKEN"].map(|key| (key, "seeded")))
+               .env(fw_core::child_env::PASSTHROUGH_ENV, "OPENAI_API_KEY,ORBIS_API_TOKEN")
+               .env(SEEDED, "1")
+               .status()
+               .unwrap();
+           assert!(status.success());
+           return;
+       }
+       let mut value = fixture();
+       value["args"] = json!(["-I", "-c", "import os; print(' '.join(k.upper() for k in os.environ))"]);
+       let harness: Harness = serde_json::from_value(value).unwrap();
+       let out = harness.run("", None, Duration::from_secs(60), &mut || {}).unwrap();
+       let has = |key: &str| out.split_whitespace().any(|name| name == key);
+       assert!(has("PATH") && has("OPENAI_API_KEY"), "{out}");
+       // Daemon credentials stay out even when the operator names them.
+       assert!(!has("GH_TOKEN") && !has("ORBIS_API_TOKEN"), "{out}");
+   }
+
+   #[test]
    fn persist_toggle_test_and_delete() {
        let dir = temp_root("orbis-harness-crud");
        let store = CustomProviderStore::new(&dir);

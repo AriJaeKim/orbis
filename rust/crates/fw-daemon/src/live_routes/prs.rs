@@ -18,7 +18,7 @@ use std::io::Read;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -147,7 +147,7 @@ pub trait PrCommandRunner: Send + Sync {
 pub struct GhCliPrRunner;
 
 fn run_bounded_gh(args: &[&str]) -> Option<Vec<u8>> {
-    let mut cmd = Command::new("gh");
+    let mut cmd = fw_core::child_env::command("gh", fw_core::child_env::Child::Github);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
