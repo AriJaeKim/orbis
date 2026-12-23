@@ -588,6 +588,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         evidence,
         has_image,
         user_message,
+        sent: Some(outcome.sent),
     };
     execution_response(execution, &options, services, snap, recording, recovery, turn)
 }

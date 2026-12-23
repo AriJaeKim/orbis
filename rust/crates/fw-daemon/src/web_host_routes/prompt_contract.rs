@@ -444,6 +444,12 @@ pub trait PromptExecutor: Send + Sync {
         false
     }
 
+    /// Byte budget for history formatted by `format_history_with_budget`. `None`
+    /// means the transport sends the request's own history messages.
+    fn history_limit(&self, request: &ResolvedPromptRequest, task_routed: bool) -> Option<usize> {
+        self.uses_cli_arguments(request, task_routed).then(|| cli_history_limit(&request.prompt))
+    }
+
     /// Apply once before policy evaluation so retries use the same rule snapshot.
     fn append_project_rules(&self, _project: Option<&str>, _prompt: &mut String) {}
 

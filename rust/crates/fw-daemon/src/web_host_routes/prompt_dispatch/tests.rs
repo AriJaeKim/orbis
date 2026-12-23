@@ -61,7 +61,7 @@ fn classified_retry_records_each_attempt_and_emits_one_terminal_event() {
             permission_mode: None,
             agy_mode: Default::default(),
         };
-        let outcome = dispatch_classified(
+        let (result, attempts) = dispatch_classified(
             &FailedFirst(success),
             &mut req,
             Some(&store),
@@ -70,10 +70,10 @@ fn classified_retry_records_each_attempt_and_emits_one_terminal_event() {
             &mut || {},
             |_, _| true,
         );
-        assert_eq!(outcome.result.is_ok(), success);
+        assert_eq!(result.is_ok(), success);
         let trace = store.snapshot("classified", None);
         assert!(trace.done);
-        assert_eq!(trace.attempts, outcome.attempts);
+        assert_eq!(trace.attempts, attempts);
         assert_eq!(trace.attempts.len(), 2);
         assert_eq!(trace.attempts[1].provider, "codex");
         assert_eq!(trace.attempts[1].attempt, 2);

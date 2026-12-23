@@ -232,12 +232,15 @@ pub fn build_chat_completions_payload(
     Ok(Value::Object(obj))
 }
 
-/// Conservative token estimate for OpenAI-compatible chat messages (`ceil(utf8_bytes / 4) + 4`
-/// per message framing overhead), using saturating arithmetic.
+/// Conservative token estimate for one chat message: `ceil(utf8_bytes / 4)` plus 4 for framing.
+pub(crate) fn estimate_text_tokens(content: &str) -> u64 {
+    (content.len() as u64).div_ceil(4).saturating_add(4)
+}
+
+/// Sum [`estimate_text_tokens`] over OpenAI-compatible chat messages, using saturating arithmetic.
 pub fn estimate_chat_messages_tokens(messages: &[ChatMessage]) -> u64 {
     messages.iter().fold(0u64, |acc, msg| {
-        let content_tokens = (msg.content.len() as u64).div_ceil(4);
-        acc.saturating_add(content_tokens).saturating_add(4)
+        acc.saturating_add(estimate_text_tokens(&msg.content))
     })
 }
 

@@ -19,6 +19,8 @@ pub(super) struct PromptExecution {
     pub evidence: bool,
     pub has_image: bool,
     pub user_message: Option<ThreadMessage>,
+    /// `None` for a delegated turn, whose worker assembles its own prompt.
+    pub sent: Option<SentPrompt>,
 }
 
 pub(super) fn execution_response(
@@ -41,6 +43,7 @@ pub(super) fn execution_response(
         evidence,
         has_image,
         user_message,
+        sent,
     } = execution;
     let (applied_steers, applied_wakes, rag_trace, rag_trace_payload) = augmentation
         .map(|a| (a.applied_steers, a.applied_wakes, Some(a.rag_trace), Some(a.rag_trace_payload)))
@@ -113,6 +116,18 @@ pub(super) fn execution_response(
                 .map(|(store, id)| store.execution(id, &out.provider)).unwrap_or_default();
             execution.insert("provider".into(), json!(out.provider));
             execution.entry("model").or_insert_with(|| json!(out.model));
+            if let Some((store, sent)) = trace_store.zip(sent) {
+                store.record_accounting(
+                    prompt_id.as_deref(),
+                    &CompletedPrompt {
+                        thread_id: thread_id.as_deref(),
+                        request: &resolved,
+                        provider: &out.provider,
+                        model: execution["model"].as_str().unwrap_or(&out.model),
+                        sent,
+                    },
+                );
+            }
             let mut persisted_metadata = execution.clone();
             if !applied_wakes.is_empty() {
                 let mut wake_seqs: Vec<u64> = applied_wakes.iter().copied().collect();

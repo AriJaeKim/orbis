@@ -29,6 +29,7 @@ pub(super) struct Outcome {
     pub result: Result<PromptExecutionOutput, PromptError>,
     pub attempts: Vec<PromptAttemptRecord>,
     pub started: Instant,
+    pub sent: SentPrompt,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -240,6 +241,7 @@ fn read_only_console<'a>(
         result: outcome.result, attempts: outcome.attempts, resolved,
         augmentation: Some(augmentation), auto_route_policy: Some(policy),
         started: outcome.started, evidence: false, has_image: false, user_message,
+        sent: Some(outcome.sent),
     })
 }
 
@@ -389,6 +391,7 @@ pub(super) fn delegate_turn<'a>(
         evidence: false,
         has_image: false,
         user_message,
+        sent: None,
     };
     execution_response(
         execution,
@@ -469,6 +472,12 @@ pub(super) fn dispatch(
         provider: resolved.provider.clone(),
     }));
     // Socket writes and CLI startup signal dispatch, but can still be refused.
+    // Restoring for a concrete target can trim or replace history in a private copy,
+    // but leaves history without protected messages alone on the first attempt.
+    // The frozen core is protected too, as in `RestoreSource::prepare_candidate`.
+    let mut restores = restore.is_some() && resolved.history.iter().any(ChatMessage::protected);
+    let task_routed = auto_route_policy.or(inherited.as_ref()).is_some_and(|p| p.task_routing_applied);
+    let mut fell_back = false;
     let pinned_fallback = config.is_some_and(|cfg| cfg.schedule_pinned_quota_fallback);
     let mut handoff = || {
         if !turn.dispatched {
@@ -521,7 +530,7 @@ pub(super) fn dispatch(
             Vec::new(),
         )
     } else if let Some(compute) = config.and_then(|cfg| cfg.scheduled_compute.as_ref()) {
-        let outcome = dispatch_classified(
+        dispatch_classified(
             executor,
             resolved,
             trace_store,
@@ -545,14 +554,15 @@ pub(super) fn dispatch(
                     && assignment
                         .is_none_or(|ids| crate::threads::project_assignment::permits(ids, name))
             },
-        );
-        (outcome.result, outcome.attempts)
+        )
     } else {
         let mut policy = explicit;
         let endpoint_policy = restore.as_ref().filter(|_| {
             matches!(resolved.provider.as_str(), "local" | "colab")
                 || executor.loopback_default(&resolved.provider).is_some()
         });
+        // Other explicit targets receive `resolved` unchanged.
+        restores &= endpoint_policy.is_some();
         let first = endpoint_policy
             .map_or(Ok(()), |source| source.prepare(resolved, &mut policy))
             .and_then(|()| {
@@ -609,6 +619,7 @@ pub(super) fn dispatch(
                 true,
                 now,
             ) {
+                fell_back = true;
                 resolved.provider = next_provider;
                 resolved.model = next_model;
                 let fallback_ctx = AutoFallbackContext {
@@ -648,11 +659,11 @@ pub(super) fn dispatch(
             (first, Vec::new())
         }
     };
-    Ok(Outcome {
-        result: exec_result,
-        attempts: exec_attempts,
-        started,
-    })
+    let sent = SentPrompt {
+        as_prepared: !restores && !fell_back && exec_attempts.len() <= 1,
+        history_limit: executor.history_limit(resolved, task_routed),
+    };
+    Ok(Outcome { result: exec_result, attempts: exec_attempts, started, sent })
 }
 
 // A classified turn uses its own ordered alternatives, but like ordinary Auto
@@ -665,7 +676,7 @@ fn dispatch_classified(
     restore: Option<(&auto_fallback::RestoreSource, &AutoRoutePolicy)>,
     handoff: &mut dyn FnMut(),
     allowed: impl Fn(&str, &str) -> bool,
-) -> Outcome {
+) -> (Result<PromptExecutionOutput, PromptError>, Vec<PromptAttemptRecord>) {
     let started = Instant::now();
     let trace = store.zip(resolved.prompt_id.as_deref());
     if let Some((store, id)) = trace {
@@ -760,11 +771,7 @@ fn dispatch_classified(
             store.push_event(id, event);
         }
     }
-    Outcome {
-        result,
-        attempts,
-        started,
-    }
+    (result, attempts)
 }
 
 #[cfg(test)]

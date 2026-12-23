@@ -601,6 +601,12 @@ pub(super) fn respond_preflighted(
         } else {
             Arc::new(crate::token_economics::unavailable_value())
         };
+        if let Some(anchor) = web_host.and_then(|web| web.prompt_trace_store.usage_anchor_summary())
+        {
+            let mut value = Arc::unwrap_or_clone(value);
+            value["usage_anchor"] = json!(anchor);
+            return json_response(200, &value);
+        }
         return json_response(200, &value);
     }
     if res == Resource::Doctor {

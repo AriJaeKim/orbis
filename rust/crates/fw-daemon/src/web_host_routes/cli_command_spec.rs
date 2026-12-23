@@ -114,23 +114,41 @@ const HEADER: &str = "Conversation history (oldest to newest):\n";
 /// (`claude -p`, `codex exec`, `gemini -p`, `agy --print=...`). Returns `prompt` unchanged
 /// when `history` has no valid non-empty turns or when no turn fits within the argv budget.
 pub(crate) fn format_cli_prompt_with_history(prompt: &str, history: &[ChatMessage]) -> String {
-    let limit = MAX_CLI_ARGV_PROMPT_BYTES.saturating_sub(prompt.len());
-    format_history_with_budget(prompt, history, limit)
+    format_history_with_budget(prompt, history, cli_history_limit(prompt))
+}
+
+/// Argv bytes left for history once `prompt` is reserved.
+pub(crate) fn cli_history_limit(prompt: &str) -> usize {
+    MAX_CLI_ARGV_PROMPT_BYTES.saturating_sub(prompt.len())
 }
 
 /// Cap supplemental bytes separately. Delegates run on stdin with their own
 /// budget for project rules and context, independent of the CLI argv ceiling.
 pub(crate) fn format_history_with_budget(prompt: &str, history: &[ChatMessage], limit: usize) -> String {
     let (prefix, history) = crate::frozen_context::split_cli(history);
-    let plain = || format!("{prefix}{prompt}");
-    if history.is_empty() {
-        return plain();
+    let selected = select_cli_history(history, limit.saturating_sub(prefix.len()));
+    if selected.is_empty() {
+        return format!("{prefix}{prompt}");
     }
+    let mut out = format!("{prefix}{HEADER}");
+    for (idx, (_, turn)) in selected.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(turn);
+    }
+    out.push_str(CURRENT);
+    out.push_str(prompt);
+    out
+}
+
+/// The turns a CLI prompt carries, as rendered text with their index in `history`
+/// (which excludes the frozen prefix), oldest first. Empty when none fit `available` bytes.
+pub(super) fn select_cli_history(history: &[ChatMessage], available: usize) -> Vec<(usize, String)> {
     // Reserve every protected turn verbatim, then spend the remainder on recent history.
-    let available = limit.saturating_sub(prefix.len());
     let required = protected_bytes(history);
     if required > available {
-        return plain();
+        return Vec::new();
     }
     let mut selected: Vec<_> = history.iter().enumerate()
         .filter(|(_, m)| m.protected())
@@ -151,20 +169,8 @@ pub(crate) fn format_history_with_budget(prompt: &str, history: &[ChatMessage], 
         remaining -= extra;
         selected.push((index, turn));
     }
-    if selected.is_empty() {
-        return plain();
-    }
     selected.sort_unstable_by_key(|(index, _)| *index);
-    let mut out = format!("{prefix}{HEADER}");
-    for (idx, (_, turn)) in selected.iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        out.push_str(turn);
-    }
-    out.push_str(CURRENT);
-    out.push_str(prompt);
-    out
+    selected
 }
 
 pub(super) fn check_attempt_budget(request: &ResolvedPromptRequest) -> Result<(), PromptError> {
