@@ -165,6 +165,8 @@ export const V1_ROUTES = Object.freeze({
   deleteSchedulesBlueprintsId: "/v1/schedules/blueprints/{id}",
   putSchedulesBlueprintsId: "/v1/schedules/blueprints/{id}",
   postSchedulesBlueprintsIdInstantiate: "/v1/schedules/blueprints/{id}/instantiate",
+  getSchedulesIncidents: "/v1/schedules/incidents",
+  patchSchedulesIncidentsId: "/v1/schedules/incidents/{id}",
   deleteSchedulesId: "/v1/schedules/{id}",
   getSchedulesId: "/v1/schedules/{id}",
   patchSchedulesId: "/v1/schedules/{id}",

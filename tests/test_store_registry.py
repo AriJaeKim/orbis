@@ -183,7 +183,7 @@ class StoreRegistry(unittest.TestCase):
             ("agent_rules_lock", "<fw>/agent-rules.lock", "LockOrLog", "agent_rules"),
             ("x_watch_lock", "<fw>/x-watch-config.json.lock", "LockOrLog", "x_watch"),
             ("generated_media", "media/*.png", "StagedMedia", "storage::local_paths"),
-            # Created on the first schedule note or dispatched monitor change only.
+            # Created on the first schedule note, dispatched monitor change or incident only.
             ("schedule_state", "schedule-state.sqlite3",
              "CanonicalSqlite", "schedules::state_db"),
             # Written on the first custom schedule blueprint only.

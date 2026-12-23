@@ -86,6 +86,7 @@ def governance(wiring_status):
         process_tree_teardown(wiring_status),
         handoff_lifecycle(wiring_status),
         schedule_state(wiring_status),
+        schedule_incidents(wiring_status),
     ]
 
 
@@ -113,6 +114,28 @@ def schedule_state(wiring_status):
         "Backlog schedules and fixed-prompt local jobs keep their saved prompt: a monitor still decides whether they run, "
         "but its change and the notes are not added. "
         "Edit monitors and notes in the schedule editor. Monitors cannot be set over MCP."
+    )
+
+
+def schedule_incidents(wiring_status):
+    status = wiring_status((
+        ("rust/crates/fw-daemon/src/schedules/state_db.rs", "incidents::apply(conn, changes)"),
+        ("rust/crates/fw-daemon/src/schedule_dispatch.rs", "respond_schedule_incidents(res, head,"),
+        ("web/assets/schedule_incidents.js", 'mount("scheduleIncidentsPanel"'),
+        ("web/index.html", 'id="scheduleIncidentsPanel"'),
+        ("web/index.html", "/assets/schedule_incidents.js"),
+        ("desktop/src/components/scheduled-tasks/SchedulesView.tsx", "<ScheduleIncidents />"),
+        ("desktop/src-tauri/src/panel_ipc.rs", '("PATCH", SCHEDULE_INCIDENT, true)'),
+    ))
+    return (
+        f"**Schedule incidents** \u00b7 {status}. "
+        "A failed or timed-out run opens an incident for its schedule, and so do two monitor failures in a row. Later "
+        "failures join the open incident, so a schedule has at most one unresolved incident. It resolves when a later run "
+        "succeeds. A monitor incident also resolves when the monitor runs and finds no change, but not on a manual run, "
+        "which skips the monitor. A cancelled run opens none. Acknowledge or resolve an incident in Settings on the web, "
+        "in Scheduled Tasks on the desktop, or through the incidents route. An incident stores times, counts, the "
+        "run id and a short reason code, never prompts, output or error text. Each schedule keeps its 20 newest resolved "
+        "incidents, and deleting the schedule deletes them. Built-in improvement loops are not tracked."
     )
 
 

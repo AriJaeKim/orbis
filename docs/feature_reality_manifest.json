@@ -40,6 +40,11 @@
       "mount(\"blueprintsPanel\", async (content, run)",
       "/v1/schedules/blueprints"
     ],
+    "Schedule Incidents": [
+      "scheduleIncidentsPanel",
+      "mount(\"scheduleIncidentsPanel\", async (content, run)",
+      "/v1/schedules/incidents"
+    ],
     "PR Watch & CI Logs": [
       "prWatchPanel",
       "mount(\"prWatchPanel\", async (content, run)",

@@ -5,6 +5,7 @@
 use fw_contract::{
     AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
     delivery::*, hook_health::*, mailbox::*, operations::*, pairing::*, payload::*, project_memory::*,
+    schedule_incidents::{self, ScheduleIncidentResponse, ScheduleIncidentsResponse, UpdateScheduleIncident},
     schedule_state::{self, ScheduleNotepadResponse, SetScheduleNote}, settings::*, turn_events::*, turn_settlement::*,
     token_efficiency::*, work::*,
 };
@@ -86,6 +87,11 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         ("PUT", schedule_state::NOTEPAD) => write(
             content::<SetScheduleNote>(schemas),
             content::<ScheduleNotepadResponse>(schemas),
+        ),
+        ("GET", schedule_incidents::INCIDENTS) => read(content::<ScheduleIncidentsResponse>(schemas)),
+        ("PATCH", schedule_incidents::INCIDENT) => write(
+            content::<UpdateScheduleIncident>(schemas),
+            content::<ScheduleIncidentResponse>(schemas),
         ),
         ("GET", "/v1/projects/{project_id}/memory") => read(content::<ProjectMemoryList>(schemas)),
         ("POST", "/v1/projects/{project_id}/memory") => write(
@@ -254,6 +260,8 @@ fn main() {
                 | "/v1/backlog/{id}/close"
                 | "/v1/schedules/{id}/run"
                 | schedule_state::NOTEPAD
+                | schedule_incidents::INCIDENTS
+                | schedule_incidents::INCIDENT
         ) {
             // Web hosts also accept session cookies, with Origin checks on mutations.
             vec![

@@ -91,14 +91,20 @@ export type {
 import type {
   CreateScheduleRequest, ExecutionMode, InitialScheduleStatus, NotepadEntry, RunRoute,
   RunScheduleRequest, Schedule, ScheduleCadence, ScheduleCategory, ScheduleCounts,
-  ScheduleMonitor, ScheduleNotepad, ScheduleNotepadResponse, ScheduleQueued,
-  ScheduleResponse, ScheduleStatus, Scheduler, SchedulesResponse, SetScheduleNote
+  ScheduleIncident, ScheduleIncidentKind, ScheduleIncidentResolution,
+  ScheduleIncidentResponse, ScheduleIncidentStatus, ScheduleIncidentUpdate,
+  ScheduleIncidentsResponse, ScheduleMonitor, ScheduleNotepad, ScheduleNotepadResponse,
+  ScheduleQueued, ScheduleResponse, ScheduleStatus, Scheduler, SchedulesResponse,
+  SetScheduleNote, UpdateScheduleIncident
 } from "./v1-schedules";
 export type {
   CreateScheduleRequest, ExecutionMode, InitialScheduleStatus, NotepadEntry, RunRoute,
   RunScheduleRequest, Schedule, ScheduleCadence, ScheduleCategory, ScheduleCounts,
-  ScheduleMonitor, ScheduleNotepad, ScheduleNotepadResponse, ScheduleQueued,
-  ScheduleResponse, ScheduleStatus, Scheduler, SchedulesResponse, SetScheduleNote
+  ScheduleIncident, ScheduleIncidentKind, ScheduleIncidentResolution,
+  ScheduleIncidentResponse, ScheduleIncidentStatus, ScheduleIncidentUpdate,
+  ScheduleIncidentsResponse, ScheduleMonitor, ScheduleNotepad, ScheduleNotepadResponse,
+  ScheduleQueued, ScheduleResponse, ScheduleStatus, Scheduler, SchedulesResponse,
+  SetScheduleNote, UpdateScheduleIncident
 };
 import type {
   BookmarkPaths, BookmarkRestoreBundle, BookmarkRestoreState, BookmarkSaveSource,
@@ -390,6 +396,7 @@ export type V1Requests = {
   postRuntimeRequestsIdCancel: RuntimeRequestCancel;
   postRuntimeRequestsIdConsume: RuntimeRequestConsume;
   postSchedules: CreateScheduleRequest;
+  patchSchedulesIncidentsId: UpdateScheduleIncident;
   putSchedulesIdNotepad: SetScheduleNote;
   postSchedulesIdRun: RunScheduleRequest;
   patchThreadsId: ThreadPatch;
@@ -468,6 +475,8 @@ export type V1Responses = {
   postRuntimeRequestsIdConsume: RuntimeRequestResponse;
   getSchedules: SchedulesResponse;
   postSchedules: ScheduleResponse;
+  getSchedulesIncidents: ScheduleIncidentsResponse;
+  patchSchedulesIncidentsId: ScheduleIncidentResponse;
   deleteSchedulesIdNotepad: ScheduleNotepadResponse;
   getSchedulesIdNotepad: ScheduleNotepadResponse;
   putSchedulesIdNotepad: ScheduleNotepadResponse;

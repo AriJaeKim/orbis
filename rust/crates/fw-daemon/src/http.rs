@@ -45,6 +45,7 @@ pub(crate) mod peer_export;
 mod connection;
 mod head;
 mod hook_timer_routes;
+mod schedule_incident_routes;
 mod schedule_notepad_routes;
 mod interaction_routes;
 mod live_rag_routes;
@@ -407,6 +408,10 @@ mod tests {
     mod dispatch_plan_delegate_tests {
         use super::*;
         include!("http/dispatch_plan_delegate_tests.rs");
+    }
+    mod schedule_incident_routes_tests {
+        use super::*;
+        include!("http/schedule_incident_routes_tests.rs");
     }
     mod schedule_notepad_routes_tests {
         use super::*;
@@ -7404,6 +7409,9 @@ mod tests {
             resource("/v1/schedules/sched_1/notepad")
                 == Some(Resource::ScheduleNotepad("sched_1"))
         );
+        assert!(resource("/v1/schedules/incidents") == Some(Resource::ScheduleIncidents));
+        assert!(resource("/v1/schedules/incidents/7") == Some(Resource::ScheduleIncident(7)));
+        assert!(resource("/v1/schedules/incidents/x").is_none());
         assert!(resource("/v1/schedules/").is_none());
         assert!(resource("/v1/schedules/a/b").is_none());
         assert!(

@@ -67,6 +67,35 @@ export type ScheduleCounts = {
   paused: number;
   total: number;
 };
+export type ScheduleIncident = {
+  acknowledged_at_ms?: number | null;
+  failure_count: number;
+  id: number;
+  kind: ScheduleIncidentKind;
+  last_failure_at_ms: number;
+  occurrence_id: string;
+  opened_at_ms: number;
+  reason?: string | null;
+  resolution?: ScheduleIncidentResolution | null;
+  resolved_at_ms?: number | null;
+  run_number: number;
+  schedule_id: string;
+  schedule_name: string;
+  status: ScheduleIncidentStatus;
+};
+export type ScheduleIncidentKind = "failure" | "timeout" | "monitor_failure" | "stalled";
+export type ScheduleIncidentResolution = "recovered" | "manual";
+export type ScheduleIncidentResponse = {
+  incident: ScheduleIncident;
+  schema_version: number;
+};
+export type ScheduleIncidentStatus = "open" | "acknowledged" | "resolved";
+export type ScheduleIncidentUpdate = "acknowledged" | "resolved";
+export type ScheduleIncidentsResponse = {
+  incidents: Array<ScheduleIncident>;
+  schema_version: number;
+  unresolved_count: number;
+};
 export type ScheduleMonitor = {
   args?: Array<string>;
   command: string;
@@ -115,6 +144,9 @@ export type SetScheduleNote = {
   key: string;
   value: string;
 };
+export type UpdateScheduleIncident = {
+  status: ScheduleIncidentUpdate;
+};
 
 type Query = Record<string, string | number | boolean | undefined>;
 type Request<M, P, T> = (method: M, path: P) => Promise<T>;
@@ -138,6 +170,10 @@ export function scheduleClient(
       return request("PUT", bind(V1_ROUTES.putSchedulesBlueprintsId, id)); },
     async postSchedulesBlueprintsIdInstantiate<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", bind(V1_ROUTES.postSchedulesBlueprintsIdInstantiate, id)); },
+    async getSchedulesIncidents<T>(request: Request<"GET", typeof V1_ROUTES.getSchedulesIncidents, T>) {
+      return request("GET", V1_ROUTES.getSchedulesIncidents); },
+    async patchSchedulesIncidentsId<T>(request: Request<"PATCH", string, T>, id: string) {
+      return request("PATCH", bind(V1_ROUTES.patchSchedulesIncidentsId, id)); },
     async deleteSchedulesId<T>(request: Request<"DELETE", string, T>, id: string) {
       return request("DELETE", bind(V1_ROUTES.deleteSchedulesId, id)); },
     async getSchedulesId<T>(request: Request<"GET", string, T>, id: string) {

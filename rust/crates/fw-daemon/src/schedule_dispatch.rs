@@ -107,6 +107,9 @@ pub(super) fn respond_schedules(
         (Resource::ScheduleNotepad(id), _) => {
             schedule_notepad_routes::respond_schedule_notepad(id, head, service.store(), now_ms)
         }
+        (Resource::ScheduleIncidents | Resource::ScheduleIncident(_), _) => {
+            schedule_incident_routes::respond_schedule_incidents(res, head, service.store(), now_ms)
+        }
         (Resource::ScheduleRun(id), "POST") => {
             if let Err(r) = require_empty_run_body(head.body) {
                 return r;

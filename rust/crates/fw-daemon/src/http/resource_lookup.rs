@@ -80,6 +80,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         V1_PROMPT_TRACE_PATH => Some(Resource::PromptTrace),
         "/v1/prompt/budget" => Some(Resource::PromptBudget),
         "/v1/schedules/blueprints" => Some(Resource::ScheduleBlueprints),
+        "/v1/schedules/incidents" => Some(Resource::ScheduleIncidents),
         V1_TURNS_EVENTS_PATH => Some(Resource::TurnEvents),
         V1_TURNS_SETTLEMENT_PATH => Some(Resource::TurnSettlement),
         V1_PROMPT_STEER_PATH => Some(Resource::PromptSteer),
@@ -437,6 +438,11 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
                     return single_segment(id).then_some(Resource::ScheduleBlueprintInstantiate(id));
                 }
                 return single_segment(rest).then_some(Resource::ScheduleBlueprint(rest));
+            }
+            if let Some(id) = path.strip_prefix("/v1/schedules/incidents/") {
+                let raw = id;
+                let id = raw.parse::<i64>().ok()?;
+                return (id > 0 && raw == id.to_string()).then_some(Resource::ScheduleIncident(id));
             }
             // The preview route matched above, so preview is never parsed as an id.
             if let Some(rest) = path.strip_prefix(SCHEDULE_ITEM_PREFIX) {

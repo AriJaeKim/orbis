@@ -12,6 +12,7 @@ pub mod operations;
 pub mod pairing;
 pub mod payload;
 pub mod project_memory;
+pub mod schedule_incidents;
 pub mod schedule_state;
 pub mod settings;
 pub mod thread_api;
@@ -310,6 +311,8 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("PATCH", "/v1/schedules/{id}", Ui, "Edit a schedule", true),
     route("DELETE", "/v1/schedules/{id}", Ui, "Delete a schedule", true),
     route("GET", "/v1/schedules/{id}/runs/{run}/artifact", Ui, "Download a schedule run artifact", true),
+    route("GET", schedule_incidents::INCIDENTS, Ui, "List schedule incidents, unresolved first", true),
+    route("PATCH", schedule_incidents::INCIDENT, Ui, "Acknowledge or resolve one schedule incident", true),
     route("GET", "/v1/schedules/blueprints", Ui, "List automation blueprints", true),
     route("POST", "/v1/schedules/blueprints", Ui, "Create a custom blueprint", true),
     route("PUT", "/v1/schedules/blueprints/{id}", Ui, "Replace a custom blueprint", true),
