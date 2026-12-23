@@ -231,6 +231,21 @@ impl Dollars {
             out.push(ch);
         }
     }
+
+    /// Add the character at `at` of the text, and return its length. A `#` that starts no comment
+    /// there gets a backslash when the text before it was dropped or became a blank.
+    pub(super) fn push_from(&mut self, out: &mut String, text: &str, at: usize, ps: bool) -> usize {
+        let ch = text[at..].chars().next().unwrap();
+        self.push_char(out, ch, ps);
+        // In PowerShell a comment can follow a quoted string.
+        if ch == '#' && (!ps || text[..at].ends_with('\\')) && !is_shell_comment_start(text, at) {
+            let end = out.len() - 1;
+            if is_shell_comment_start(out, end) {
+                out.insert(end, '\\');
+            }
+        }
+        ch.len_utf8()
+    }
 }
 
 /// The text with every `\$(` and `` \` `` read as the start of a substitution, if it has one.
@@ -253,14 +268,15 @@ pub(super) fn open_escaped(text: &str) -> Option<String> {
 }
 
 /// The normalized text and its unquoted form. A second pair opens what the text only prints, because
-/// an outer backtick substitution or a second shell can run it. Text with fullwidth or
-/// invisible characters is also read with those as plain text.
+/// an outer backtick substitution or a second shell can run it. Text with characters that the
+/// normalized text folds, drops, or takes for a blank is also read with those as plain text.
 pub(super) fn readings(
     text: &str,
     ps: bool,
     budget: &mut ScanBudget,
 ) -> Result<Vec<(String, String)>, Failure> {
-    let plain = unicode::without_folding(text, ps);
+    // A quoted string can hold such a character as an escape.
+    let plain = unicode::as_plain(&expand_ansi_c_quotes(text, budget)?, ps);
     let mut readings = Vec::new();
     for text in std::iter::once(text).chain(plain.as_deref()) {
         let normalized = deobfuscate::normalize_for_detection(text, ps, budget)?;

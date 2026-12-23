@@ -421,7 +421,18 @@ fn budget_or_hardline(text: &str) -> Finding {
     hardline::fallback_inspect(text).map_or(Finding::ParserBudgetExceeded, Finding::Hardline)
 }
 
+/// Bash has fewer blanks than most of the checks know, so text with others is also inspected with
+/// those as plain text.
 pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option<Finding> {
+    let found = inspect_text(text, cwd, powershell);
+    if powershell || found.is_some_and(Finding::is_deny) {
+        return found;
+    }
+    let plain = unicode::as_plain(text, false).and_then(|v| inspect_text(&v, cwd, false));
+    plain.filter(|p| p.is_deny()).or(found).or(plain)
+}
+
+fn inspect_text(text: &str, cwd: Option<&str>, powershell: bool) -> Option<Finding> {
     let cwd_dir: directories::Dir = cwd
         .filter(|p| p.len() <= 16384)
         .map(|p| p.to_ascii_lowercase().replace('\\', "/").into());
@@ -461,6 +472,9 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
         let mut review = original_review;
         if depth > 4 {
             return Some(budget_or_hardline(text));
+        }
+        if let Some(plain) = unicode::decoded_plain(&raw_body, depth, powershell) {
+            pending.push((plain, depth, local.clone(), powershell, detection_only));
         }
         let body = if depth > 0 && !powershell && raw_body.contains("<<") {
             match heredoc::mask_nested_heredoc_bodies(&raw_body, shadowed) {

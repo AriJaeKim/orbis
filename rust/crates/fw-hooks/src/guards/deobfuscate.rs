@@ -578,9 +578,7 @@ pub(super) fn normalize_for_detection(
                 continue;
             }
             if i + 1 < bytes.len() && bytes[i + 1] != b'\n' {
-                let next = joined[i + 1..].chars().next().unwrap();
-                dollars.push_char(&mut out, next, ps);
-                i += 1 + next.len_utf8();
+                i += 1 + dollars.push_from(&mut out, &joined, i + 1, ps);
                 continue;
             }
         }
@@ -626,10 +624,9 @@ pub(super) fn normalize_for_detection(
                 }
             }
         }
-        let ch = joined[i..].chars().next().unwrap();
-        dollars.push_char(&mut out, ch, ps);
-        i += ch.len_utf8();
-        if ch == '$' && matches!(bytes.get(i), Some(b'{' | b'(')) {
+        let dollar = bytes[i] == b'$';
+        i += dollars.push_from(&mut out, &joined, i, ps);
+        if dollar && matches!(bytes.get(i), Some(b'{' | b'(')) {
             windows_path &= bytes[i] == b'{';
             out.push(bytes[i] as char);
             i += 1;

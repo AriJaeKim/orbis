@@ -292,3 +292,15 @@ fn existing_denies_win_over_review() {
         "coach-owner-decision",
     );
 }
+
+#[test]
+fn a_false_comment_hides_no_owner_decision() {
+    for blank in ["\r", "\u{c}", "\u{85}"] {
+        check(
+            "Bash",
+            &format!("echo a{blank}#; python tools/coach_lessons.py approve L1"),
+            "deny",
+            "coach-owner-decision",
+        );
+    }
+}

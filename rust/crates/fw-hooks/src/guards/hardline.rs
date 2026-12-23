@@ -8,7 +8,7 @@
 
 use super::{
     ansi_c, command_context as context, deobfuscate, directories, fetch_exec, fetch_subst, heredoc,
-    lex_words, ps_parens, ps_text, redirects, start_process, windows_hardline,
+    lex_words, ps_parens, ps_text, redirects, start_process, unicode, windows_hardline,
     wrappers::{
         extract_env_split_payload, is_env_assignment, may_expand_to_nothing, peel_wrappers,
         wrapper_dir,
@@ -359,6 +359,9 @@ pub(super) fn inspect_hardline(
             continue;
         }
         *seen = depth;
+        if let Some(plain) = unicode::decoded_plain(&current, depth, is_ps) {
+            queue.push((plain, depth, is_ps, stmt_whatif_ok, dir.clone()));
+        }
         match lex_words::expose_param_hashes(&current, is_ps) {
             Ok(Some(exposed)) => queue.push((exposed, depth, is_ps, stmt_whatif_ok, dir.clone())),
             Ok(None) => {}
@@ -480,6 +483,14 @@ pub(super) fn inspect_hardline(
             .flat_map(|(normalized, unquoted)| [unquoted, normalized]);
         variants.extend(std::iter::once(expanded).chain(rewritten));
         variants.extend([newline_masked, windows]);
+        if !is_ps {
+            // The lexer below reads a carriage return as a line break, also in a quoted command.
+            let plain: Vec<_> = variants
+                .iter()
+                .filter_map(|v| unicode::as_plain(v, false))
+                .collect();
+            variants.extend(plain);
+        }
         let mut seen = std::collections::HashSet::new();
         variants.retain(|variant| seen.insert(variant.clone()));
         for variant in &variants {

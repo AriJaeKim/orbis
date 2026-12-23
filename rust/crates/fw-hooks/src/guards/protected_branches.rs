@@ -226,7 +226,9 @@ impl Guard<'_> {
         });
         let flattened = ps.then(|| ps_parens::flatten(text)).flatten();
         let stripped = ps.then(|| ps_text::strip_glued_comments(text)).flatten();
-        for variant in exposed.into_iter().chain(flattened).chain(stripped) {
+        let plain = unicode::decoded_plain(text, depth, ps);
+        let variants = exposed.into_iter().chain(flattened).chain(stripped);
+        for variant in variants.chain(plain) {
             let mut sub_guard = self.nested(&entry_current);
             let result = sub_guard.inspect(&variant, depth, ps);
             self.unqualified |= sub_guard.unqualified;
@@ -337,7 +339,27 @@ impl Guard<'_> {
     }
 }
 
+/// The stricter decision for the text and, in Bash, for its plain reading.
 pub(super) fn evaluate(text: &str, opts: &Value, ps: bool) -> Checked<String> {
+    let found = evaluate_text(text, opts, ps);
+    let plain = (!ps).then(|| unicode::as_plain(text, false)).flatten();
+    let Some(plain) = plain else {
+        return found;
+    };
+    let denies = |decision: &Checked<String>| matches!(decision, Ok(raw) if raw.contains(r#""permissionDecision": "deny""#));
+    if denies(&found) {
+        return found;
+    }
+    let second = evaluate_text(&plain, opts, ps);
+    let allowed = matches!(&found, Ok(raw) if raw == ALLOW);
+    if allowed || denies(&second) {
+        second
+    } else {
+        found
+    }
+}
+
+fn evaluate_text(text: &str, opts: &Value, ps: bool) -> Checked<String> {
     let invisible = unicode::has_invisible_or_bidi(text);
     let masked = super::heredoc::mask_inert_heredoc_bodies(text)?;
     let mut deobf = deobfuscate::deobfuscated_variants(&masked, ps)?;
