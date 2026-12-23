@@ -1,0 +1,74 @@
+name: Refresh generated references
+
+on:
+  push:
+    branches: [dev]
+    # The job's own commit touches only these files.
+    paths-ignore:
+      - docs/ARCHITECTURE_MAP.md
+      - docs/FEATURE_CATALOG.md
+
+permissions:
+  contents: read
+
+concurrency:
+  group: refresh-dev-references
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    name: Refresh generated references
+    if: github.actor != 'github-actions[bot]'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out dev
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5.0.0
+        with:
+          ref: dev
+          # The wiring ratchet resolves its base from origin/dev.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c  # v6.0.0
+        with:
+          python-version: '3.12'
+      - name: Regenerate references
+        run: |
+          python -I -B -X utf8 tools/generate_architecture_map.py
+          python -I -B -X utf8 tools/generate_feature_catalog.py
+      - name: Check references
+        run: python -B -X utf8 -m unittest tests.test_architecture_map tests.test_feature_catalog -v
+      # No "[skip ci]" in the message: it would also skip the required checks on a
+      # dev-to-main pull request whose head is this commit. Pushes made with the
+      # job token do not start workflows.
+      - name: Commit and push changed references
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          files=(docs/ARCHITECTURE_MAP.md docs/FEATURE_CATALOG.md)
+          if git diff --quiet -- "${files[@]}"; then
+            echo "References are current."
+            exit 0
+          fi
+          base=$(git rev-parse HEAD)
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'docs: refresh generated references' -- "${files[@]}"
+          gh auth setup-git
+          if git push origin HEAD:dev; then
+            exit 0
+          fi
+          git fetch origin dev
+          if [[ "$(git rev-parse FETCH_HEAD)" != "$base" ]]; then
+            echo "::notice::dev advanced during the refresh; the run for the newer push covers it."
+            exit 0
+          fi
+          echo "::error::Push to dev was rejected. The dev ruleset must allow this workflow to push."
+          exit 1

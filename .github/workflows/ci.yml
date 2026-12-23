@@ -103,6 +103,13 @@ jobs:
             python: '3.12'
             group: native
             shard: '3/3'
+          # TLS compiles fw-daemon's test profile. Its own runner keeps it off
+          # the live-daemon shard, which was the slowest Windows job.
+          - check: Smoke (Windows, Python 3.12, TLS)
+            os: windows-latest
+            python: '3.12'
+            group: tls
+            shard: '1/1'
           # Temporarily skipped per Ariel; re-enable once macOS timing tests are hardened.
           # - check: Smoke (macOS, Python 3.12)
           #   os: macos-latest
@@ -127,14 +134,14 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Set up Node for generated TypeScript client checks
-        if: matrix.python != '3.9'
+        if: matrix.python != '3.9' && matrix.group != 'tls'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: desktop/package-lock.json
       - name: Install desktop TypeScript toolchain for generated client checks
-        if: matrix.python != '3.9'
+        if: matrix.python != '3.9' && matrix.group != 'tls'
         working-directory: desktop
         run: npm ci
       - name: Install LLVM linker
@@ -147,7 +154,7 @@ jobs:
           cache-on-failure: true
           workspaces: rust -> target
       - name: Check release documentation
-        if: matrix.python != '3.9'
+        if: matrix.python != '3.9' && matrix.group != 'tls'
         run: python tools/check_release_docs.py
       - name: Check documentation links
         if: matrix.python == '3.9'
@@ -163,12 +170,12 @@ jobs:
         if: runner.os == 'Windows' && matrix.shard == '2/3'
         run: cargo build --manifest-path rust/Cargo.toml --bin fw-daemon --locked
       - name: Test TLS 1.3 policy on Windows and Linux
-        if: matrix.python != '3.9' && (runner.os != 'Windows' || matrix.shard == '2/3')
+        if: matrix.python != '3.9' && (runner.os != 'Windows' || matrix.group == 'tls')
         run: |
           cargo test --manifest-path rust/Cargo.toml --locked -p fw-daemon --test pq_tls
           cargo test --manifest-path rust/Cargo.toml --locked -p fw-daemon --lib tls::tests::native_listener
       - name: Run product and release tests
-        if: matrix.python != '3.9'
+        if: matrix.python != '3.9' && matrix.group != 'tls'
         env:
           TMPDIR: ${{ runner.temp }}
           WIRING_BASE_SHA: ${{ github.event.pull_request.base.sha }}
