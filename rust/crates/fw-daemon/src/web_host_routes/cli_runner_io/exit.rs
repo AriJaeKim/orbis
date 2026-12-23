@@ -322,6 +322,34 @@ pub(crate) fn cli_exit_failure(
     stderr: &[u8],
     stdout: &[u8],
 ) -> PromptError {
+    captured_exit_failure(program, code, stderr, stdout, true)
+}
+
+/// The error of a finished prompt, or `None` when the CLI succeeded.
+pub(in crate::web_host_routes) fn prompt_exit_error(
+    (program, agy_json): (&'static str, bool),
+    status: Option<std::process::ExitStatus>,
+    stderr: &[u8],
+    stdout: &[u8],
+    complete: bool,
+) -> Option<PromptError> {
+    let code = status.and_then(|status| status.code());
+    let agy = agy_json.then(|| agy_exit_error(code, stderr, stdout)).flatten();
+    agy.or_else(|| {
+        (!status.is_some_and(|status| status.success()))
+            .then(|| captured_exit_failure(program, code, stderr, stdout, complete))
+    })
+}
+
+/// `complete` is false when output or a trace event was lost. The lost part can be work,
+/// so such an outage is never replayed.
+pub(crate) fn captured_exit_failure(
+    program: &'static str,
+    code: Option<i32>,
+    stderr: &[u8],
+    stdout: &[u8],
+    complete: bool,
+) -> PromptError {
     let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
     let raw_stdout = String::from_utf8_lossy(stdout);
     let stdout = raw_stdout.to_ascii_lowercase();
@@ -332,6 +360,9 @@ pub(crate) fn cli_exit_failure(
             // Quota, permission and sign-in failures come first. They need a person, not a replay.
             if *category == "process_error" {
                 found_outage = outage::detect(program, &stderr, &raw_stdout);
+                if let Some(found) = &mut found_outage {
+                    found.replay_safe &= complete;
+                }
                 if found_outage.is_some() {
                     return Some((PROVIDER_OUTAGE, OUTPUT_HINT));
                 }
@@ -382,6 +413,17 @@ mod tests {
     use super::*;
     use crate::web_host_routes::prompt_backend_error_response;
     use serde_json::{Value, json};
+
+    #[test]
+    fn an_incomplete_capture_is_never_replayable() {
+        for (complete, diagnostic) in [(true, "http_503"), (false, OUTPUT_HINT)] {
+            let error = captured_exit_failure("codex", Some(1), b"HTTP 503", b"", complete);
+            let PromptError::ProviderOutage(summary) = error else { panic!("{error:?}") };
+            let exit = CliExit::parse(&summary).unwrap();
+            assert_eq!(exit.diagnostic, diagnostic);
+            assert_eq!(exit.replay_safe_outage(), complete);
+        }
+    }
 
     #[test]
     fn agy_terminal_status_precedes_denied_actions() {

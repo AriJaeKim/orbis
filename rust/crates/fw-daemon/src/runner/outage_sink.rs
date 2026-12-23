@@ -58,7 +58,6 @@ pub(super) struct OutageSink {
     replay: Replay,
     route: String,
     outage: Mutex<Option<Option<i64>>>,
-    slot: Mutex<Option<RunnerPermit>>,
 }
 
 type Ending = (CompletionEvent, Option<String>);
@@ -71,7 +70,7 @@ impl OutageSink {
         replay: Replay,
     ) -> Self {
         let route = route_key(replay.request.provider.as_str(), &replay.request.model);
-        Self { inner, watch, outages, replay, route, outage: Mutex::default(), slot: Mutex::default() }
+        Self { inner, watch, outages, replay, route, outage: Mutex::default() }
     }
 
     fn recover(&self, mut event: CompletionEvent, retry_after_ms: Option<i64>) {
@@ -113,7 +112,8 @@ impl OutageSink {
                 return;
             }
             let Some(permit) = self.wait_for_turn(&scope_id, flag) else {
-                return;
+                // Nothing waits any more, so a restart must not show this budget as pending.
+                return self.outages.park(&scope_id, self.outages.now());
             };
             let Some((ending, outage)) = self.run_again(id, attempt, flag, permit) else {
                 self.outages.release_probe(&self.route);
@@ -134,7 +134,7 @@ impl OutageSink {
         }
     }
 
-    /// `None` when cancelled, no longer allowed, or out of time.
+    /// `None` when cancelled, no longer allowed, out of time, or the daemon is stopping.
     fn wait_for_turn(&self, scope_id: &str, flag: &AtomicBool) -> Option<RunnerPermit> {
         let wait_until = |at: i64| wait_while(flag, || self.outages.now() < at);
         loop {
@@ -177,7 +177,6 @@ impl OutageSink {
             inner: self.inner.clone(),
             id: id.to_owned(),
             outage: Mutex::default(),
-            slot: Mutex::default(),
             ended,
         });
         let runner = &self.replay.runner;
@@ -213,14 +212,8 @@ impl CompletionSink for OutageSink {
 
     fn emit_with_reply(&self, event: CompletionEvent, reply: Option<&str>) {
         let outage = self.outage.lock().unwrap_or_else(PoisonError::into_inner).take();
-        let slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(retry_after_ms) = outage.filter(|_| event.state == DelegateState::Failed) {
-            // The wait needs no slot, and the next run takes its own.
-            drop(slot);
             return self.recover(event, retry_after_ms);
-        }
-        if let Some(slot) = slot {
-            self.inner.keep_slot(slot);
         }
         if event.state.has_reply() {
             self.outages.succeeded(Some(&self.route), None);
@@ -234,6 +227,10 @@ impl CompletionSink for OutageSink {
 
     fn launch_guard(&self, request: &RunRequest) -> std::io::Result<Option<LaunchGuard>> {
         self.inner.launch_guard(request)
+    }
+
+    fn relaunch_guard(&self, id: &str, request: &RunRequest) -> std::io::Result<Option<LaunchGuard>> {
+        self.inner.relaunch_guard(id, request)
     }
 
     fn successful_state(&self, provider: &str, output: &str) -> DelegateState {
@@ -257,7 +254,7 @@ impl CompletionSink for OutageSink {
     }
 
     fn keep_slot(&self, permit: RunnerPermit) {
-        *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(permit);
+        pass_slot(self.inner.as_ref(), &self.outage, permit);
     }
 
     fn emit_output(&self, event: OutputChunk) {
@@ -265,14 +262,19 @@ impl CompletionSink for OutageSink {
     }
 }
 
+/// Passes the slot on at once, while the runner still holds the workspace. After an outage it
+/// is freed instead: the wait needs no slot, and the next run takes its own.
+fn pass_slot(inner: &dyn CompletionSink, outage: &Mutex<Option<Option<i64>>>, permit: RunnerPermit) {
+    if outage.lock().unwrap_or_else(PoisonError::into_inner).is_none() {
+        inner.keep_slot(permit);
+    }
+}
+
 /// Hands a replay's ending back to the waiting sink, under the delegate's own id.
-///
-/// It has no launch guard: the first run still holds the delegate's live lock.
 struct ReplaySink {
     inner: Arc<dyn CompletionSink>,
     id: String,
     outage: Mutex<Option<Option<i64>>>,
-    slot: Mutex<Option<RunnerPermit>>,
     ended: SyncSender<(Ending, Option<Option<i64>>)>,
 }
 
@@ -284,10 +286,6 @@ impl CompletionSink for ReplaySink {
     fn emit_with_reply(&self, mut event: CompletionEvent, reply: Option<&str>) {
         event.run_id.clone_from(&self.id);
         let outage = self.outage.lock().unwrap_or_else(PoisonError::into_inner).take();
-        let slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(slot) = slot.filter(|_| outage.is_none()) {
-            self.inner.keep_slot(slot);
-        }
         let _ = self.ended.try_send(((event, reply.map(str::to_owned)), outage));
     }
 
@@ -303,6 +301,10 @@ impl CompletionSink for ReplaySink {
         self.inner.intentional_exits_enabled()
     }
 
+    fn launch_guard(&self, request: &RunRequest) -> std::io::Result<Option<LaunchGuard>> {
+        self.inner.relaunch_guard(&self.id, request)
+    }
+
     fn worker_launching(&self, _id: &str) -> std::io::Result<()> {
         self.inner.worker_launching(&self.id)
     }
@@ -316,7 +318,7 @@ impl CompletionSink for ReplaySink {
     }
 
     fn keep_slot(&self, permit: RunnerPermit) {
-        *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(permit);
+        pass_slot(self.inner.as_ref(), &self.outage, permit);
     }
 
     fn emit_output(&self, mut event: OutputChunk) {

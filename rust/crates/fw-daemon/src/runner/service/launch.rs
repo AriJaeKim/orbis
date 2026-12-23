@@ -89,11 +89,17 @@ impl Launch {
         let due = Instant::now() + wait;
         let waiter = std::thread::Builder::new().name("delegate-prefix-wait".into()).spawn(move || {
             wait_while(&flag, || Instant::now() < due);
-            if watch.end(&self.created.id) {
+            let ours = watch.end(&self.created.id);
+            let stopping = crate::runtime::shutdown_requested();
+            if ours && !stopping {
                 // A failure is stored and delivered to the parent by `start`.
                 let _ = self.start(Utc::now());
-            } else {
-                release_worktree(self.worktrees.as_ref(), self.provisioned.as_ref());
+                return;
+            }
+            release_worktree(self.worktrees.as_ref(), self.provisioned.as_ref());
+            // A cancel reports its own ending.
+            if ours {
+                self.sink.launch_failed(&self.created, "daemon_stopping", Utc::now());
             }
         });
         if waiter.is_err() {
@@ -155,12 +161,14 @@ impl SessionService {
     }
 
     /// The saved setting wins over the config file. Unreadable settings leave the gate as configured.
-    fn prefix_stagger(&self, runner: &dyn AgentRunner) -> Duration {
+    pub(in crate::runner) fn prefix_stagger(&self, runner: &dyn AgentRunner) -> Duration {
         let saved = self.read_store().ok()
             .and_then(|store| crate::toggles::ToggleStore::new(store.state_dir()).load().ok())
             .and_then(|state| state.engine_settings)
             .and_then(|engine| engine.prefix_stagger_ms);
-        Duration::from_millis(saved.map_or_else(|| runner.prefix_stagger_ms(), u64::from))
+        // The settings file can be edited by hand, so the limit is applied here as well.
+        let stagger = saved.map_or_else(|| runner.prefix_stagger_ms(), u64::from);
+        Duration::from_millis(stagger.min(crate::runner::MAX_PREFIX_STAGGER_MS))
     }
 
     /// Schema state for a delegate that asked for one. None for every other delegate.

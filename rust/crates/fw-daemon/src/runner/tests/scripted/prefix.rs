@@ -18,10 +18,10 @@ fn launches_on_one_route_are_spaced_and_other_routes_are_not() {
     let gap = u64::try_from(GAP.as_millis()).unwrap();
     let (svc, runner, _) = staggered("prefix-gap", &[Step::Reply("ok"); 4], gap);
     let called = Instant::now();
-    assert_eq!(start(&svc, "a", "gpt-5.3-codex"), DelegateState::Working);
+    assert_ne!(start(&svc, "a", "gpt-5.3-codex"), DelegateState::Starting);
     assert_eq!(start(&svc, "b", "gpt-5.3-codex"), DelegateState::Starting);
     assert_eq!(start(&svc, "c", "gpt-5.3-codex"), DelegateState::Starting);
-    assert_eq!(start(&svc, "other", "gpt-6-sol"), DelegateState::Working);
+    assert_ne!(start(&svc, "other", "gpt-6-sol"), DelegateState::Starting);
     assert!(called.elapsed() < GAP * 2, "the caller never waits for the gate");
     for id in ["a", "b", "c", "other"] {
         assert_eq!(ended(&svc, id).state, DelegateState::Completed, "{id}");
@@ -38,7 +38,8 @@ fn launches_on_one_route_are_spaced_and_other_routes_are_not() {
 fn the_gate_is_off_by_default_and_the_saved_setting_wins() {
     let (svc, _, _) = staggered("prefix-off", &[Step::Reply("ok"); 2], 0);
     for id in ["a", "b"] {
-        assert_eq!(start(&svc, id, "gpt-5.3-codex"), DelegateState::Working);
+        // A short run may already have completed.
+        assert_ne!(start(&svc, id, "gpt-5.3-codex"), DelegateState::Starting);
     }
 
     let (svc, _, root) = staggered("prefix-saved", &[Step::Reply("ok"); 2], 30_000);
@@ -53,8 +54,33 @@ fn the_gate_is_off_by_default_and_the_saved_setting_wins() {
     }})).unwrap();
     toggles.apply_patch(&patch, 0).unwrap();
     for id in ["a", "b"] {
-        assert_eq!(start(&svc, id, "gpt-5.3-codex"), DelegateState::Working);
+        // A short run may already have completed.
+        assert_ne!(start(&svc, id, "gpt-5.3-codex"), DelegateState::Starting);
     }
+}
+
+#[test]
+fn a_hand_edited_setting_can_not_exceed_the_limit() {
+    let limit = Duration::from_millis(crate::runner::MAX_PREFIX_STAGGER_MS);
+    let (svc, runner, root) = staggered("prefix-limit", &[], 3_600_000);
+    assert_eq!(svc.prefix_stagger(runner.as_ref()), limit);
+    let state_dir = ThreadStore::open(&root).unwrap().state_dir().to_path_buf();
+    let toggles = crate::toggles::ToggleStore::new(&state_dir);
+    let patch: crate::toggles::TogglePatch = serde_json::from_value(serde_json::json!({"engine_settings": {
+        "disk_free_gb": null, "tailscale_enabled": false, "tailscale_hosts": "",
+        "phone_https_bridge": false, "parallel_streams": null,
+        "slot_refill": {"enabled": false, "min_active_streams": 4},
+        "limits": {"max_concurrent_agents": null, "max_open_prs": null, "max_backlog_items": null},
+        "prefix_stagger_ms": 5_000,
+    }})).unwrap();
+    toggles.apply_patch(&patch, 0).unwrap();
+    assert_eq!(svc.prefix_stagger(runner.as_ref()), Duration::from_secs(5));
+    let path = state_dir.join("toggles.json");
+    let text = fs::read_to_string(&path).unwrap();
+    let edited = text.replace("\"prefix_stagger_ms\": 5000", "\"prefix_stagger_ms\": 3600000");
+    assert_ne!(edited, text);
+    fs::write(&path, edited).unwrap();
+    assert_eq!(svc.prefix_stagger(runner.as_ref()), limit);
 }
 
 #[test]

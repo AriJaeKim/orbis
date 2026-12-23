@@ -4,7 +4,7 @@
 //! two prompts (the contract and the one repair request). Errors name a path and a rule. They
 //! never contain the rejected value, because a reply may hold private text.
 
-use crate::schema_sanitizer::resolve_local_schema_ref_checked;
+use crate::schema_sanitizer::{local_ref_target, resolve_local_schema_ref_checked};
 use serde_json::{Map, Number, Value, json};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -33,7 +33,7 @@ pub const MAX_CORRECTIVE_ATTEMPTS: u32 = 1;
 const MAX_VALIDATION_DEPTH: usize = 96;
 /// Openings tried while looking for JSON inside prose.
 const MAX_CANDIDATE_STARTS: usize = 1_024;
-/// Longest reply property name repeated in an error path, in bytes.
+/// Longest schema property name repeated in an error path, in bytes.
 const MAX_PATH_KEY_BYTES: usize = 64;
 const LIMIT_REACHED: &str = "is too complex to check against the schema";
 
@@ -67,9 +67,6 @@ impl std::error::Error for OutputSchemaError {}
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutputSchema {
     source: Value,
-    /// `source` with every `$ref` alone in its object, so resolving one can not drop a
-    /// constraint written next to it.
-    rules: Value,
 }
 
 impl OutputSchema {
@@ -91,12 +88,8 @@ pub fn parse_output_schema(schema: &Value) -> Result<OutputSchema, OutputSchemaE
     if schema.to_string().len() > MAX_OUTPUT_SCHEMA_BYTES {
         return Err(OutputSchemaError { code: "output_schema_too_large", path: "$".into() });
     }
-    // Checked first, so the rewrite below only recurses through a bounded tree.
-    let mut keywords = Keywords { root: schema, refs: BTreeSet::new() };
-    keywords.check(schema, "$", 0)?;
-    let mut rules = schema.clone();
-    isolate_refs(&mut rules);
-    Ok(OutputSchema { source: schema.clone(), rules })
+    Keywords { root: schema, refs: BTreeSet::new() }.check(schema, "$", 0)?;
+    Ok(OutputSchema { source: schema.clone() })
 }
 
 struct Keywords<'a> {
@@ -148,15 +141,16 @@ impl Keywords<'_> {
                     let Some(target) = rule.as_str() else {
                         return Err(OutputSchemaError::invalid(&at));
                     };
-                    let resolved = resolve_local_schema_ref_checked(
-                        &json!({"$ref": target}),
-                        self.root,
-                        MAX_OUTPUT_SCHEMA_DEPTH,
-                    )
-                    .map_err(|_| OutputSchemaError::invalid(&at))?;
-                    // The target may sit under an annotation, which the walk itself skips.
+                    let link = json!({"$ref": target});
+                    // Refuses a chain that is dangling, circular or too long.
+                    resolve_local_schema_ref_checked(&link, self.root, MAX_OUTPUT_SCHEMA_DEPTH)
+                        .map_err(|_| OutputSchemaError::invalid(&at))?;
+                    // The target may sit under an annotation, which the walk itself skips. Each
+                    // hop is checked as written, since a resolved chain drops what it overrides.
                     if self.refs.insert(target.to_owned()) {
-                        self.check(&resolved, &at, depth + 1)?;
+                        let next = local_ref_target(&link, self.root)
+                            .ok_or_else(|| OutputSchemaError::invalid(&at))?;
+                        self.check(next, &at, depth + 1)?;
                     }
                     true
                 }
@@ -180,29 +174,6 @@ fn valid_type(rule: &Value) -> bool {
     known(rule) || rule.as_array().is_some_and(|types| !types.is_empty() && types.iter().all(known))
 }
 
-/// Rewrites `{"$ref": R, ...}` to `{..., "allOf": [..., {"$ref": R}]}`. Existing pointers stay
-/// valid because the reference is appended.
-fn isolate_refs(node: &mut Value) {
-    match node {
-        Value::Array(items) => items.iter_mut().for_each(isolate_refs),
-        Value::Object(object) => {
-            object
-                .iter_mut()
-                .filter(|(key, _)| !matches!(key.as_str(), "enum" | "const"))
-                .for_each(|(_, child)| isolate_refs(child));
-            if object.len() > 1
-                && object.get("$ref").is_some_and(Value::is_string)
-                && object.get("allOf").is_none_or(Value::is_array)
-                && let Some(target) = object.remove("$ref")
-                && let Value::Array(all) = object.entry("allOf").or_insert_with(|| json!([]))
-            {
-                all.push(json!({"$ref": target}));
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Finds the JSON value in a reply: the whole reply, then a fenced block, then the earliest
 /// object or array that parses.
 pub fn extract_json_candidate(reply: &str) -> Option<Value> {
@@ -218,7 +189,8 @@ pub fn extract_json_candidate(reply: &str) -> Option<Value> {
         {
             return Some(value);
         }
-        rest = after;
+        // Every other mark on this line leads to the same body, so it is not parsed again.
+        rest = body;
     }
     text.match_indices(['{', '['])
         .take(MAX_CANDIDATE_STARTS)
@@ -244,9 +216,9 @@ pub fn check_reply(schema: &OutputSchema, reply: &str) -> Result<Value, Vec<Stri
 
 /// Checks `value`. An empty list means it matches. Each error reads `$.path[i]: message`.
 pub fn validate_output(schema: &OutputSchema, value: &Value) -> Vec<String> {
-    let mut walk = Walk { root: &schema.rules, visits: 0, exhausted: false };
+    let mut walk = Walk { root: &schema.source, visits: 0, exhausted: false };
     let mut errors = Vec::new();
-    walk.check(&schema.rules, value, "$", 0, &mut errors);
+    walk.check(&schema.source, value, "$", 0, &mut errors);
     if walk.exhausted {
         return vec![format!("$: {LIMIT_REACHED}")];
     }
@@ -275,13 +247,6 @@ impl Walk<'_> {
             Value::Bool(true) => return,
             _ => return report(errors, path, "is not allowed"),
         };
-        if object.contains_key("$ref") {
-            match resolve_local_schema_ref_checked(schema, self.root, MAX_OUTPUT_SCHEMA_DEPTH) {
-                Ok(target) => self.check(&target, value, path, depth + 1, errors),
-                Err(_) => report(errors, path, "has a schema reference that does not resolve"),
-            }
-            return;
-        }
         if let Some(rule) = object.get("type")
             && !matches_type(rule, value)
         {
@@ -347,13 +312,13 @@ impl Walk<'_> {
         let properties = schema.get("properties").and_then(Value::as_object);
         let additional = schema.get("additionalProperties");
         for (name, field) in fields {
-            let at = format!("{path}.{}", path_key(name));
             if let Some(rule) = properties.and_then(|p| p.get(name)) {
-                self.check(rule, field, &at, depth + 1, errors);
+                self.check(rule, field, &format!("{path}.{}", path_key(name)), depth + 1, errors);
             } else if additional == Some(&Value::Bool(false)) {
                 report(errors, path, "has a property the schema does not list");
             } else if let Some(rule) = additional {
-                self.check(rule, field, &at, depth + 1, errors);
+                // The reply chose this name, so the error must not repeat it.
+                self.check(rule, field, &format!("{path}.<key>"), depth + 1, errors);
             }
         }
     }
@@ -366,6 +331,13 @@ impl Walk<'_> {
         depth: usize,
         errors: &mut Vec<String>,
     ) {
+        // One hop at a time, so keywords written next to a reference still apply.
+        if let Some(target) = schema.get("$ref") {
+            match local_ref_target(&json!({"$ref": target}), self.root) {
+                Some(next) => self.check(next, value, path, depth + 1, errors),
+                None => report(errors, path, "has a schema reference that does not resolve"),
+            }
+        }
         let branches = |keyword: &str| schema.get(keyword).and_then(Value::as_array);
         for branch in branches("allOf").into_iter().flatten() {
             self.check(branch, value, path, depth + 1, errors);
@@ -496,7 +468,7 @@ pub fn build_correction_prompt(schema: &OutputSchema, previous_reply: &str, erro
     )
 }
 
-/// A property name for an error path. Unusual names are hidden, since a reply chooses them.
+/// A name from the schema for an error path. Unusual names are hidden to keep errors readable.
 fn path_key(name: &str) -> &str {
     let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'$');
     if !name.is_empty() && name.len() <= MAX_PATH_KEY_BYTES && name.bytes().all(plain) {

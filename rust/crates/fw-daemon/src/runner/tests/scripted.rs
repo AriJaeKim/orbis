@@ -29,6 +29,8 @@ struct ScriptRunner {
     live: Arc<AtomicUsize>,
     limit: AtomicUsize,
     stagger_ms: u64,
+    /// Runs between the service's own checks and the launch guard.
+    before_guard: Mutex<Option<OnStart>>,
     on_start: Mutex<Option<OnStart>>,
 }
 
@@ -41,6 +43,7 @@ impl ScriptRunner {
             live: Arc::default(),
             limit: AtomicUsize::new(usize::MAX),
             stagger_ms: 0,
+            before_guard: Mutex::default(),
             on_start: Mutex::default(),
         }
     }
@@ -87,6 +90,12 @@ impl AgentRunner for ScriptRunner {
         sink: Arc<dyn CompletionSink>,
         permit: RunnerPermit,
     ) -> Result<RunHandle, RunnerError> {
+        if let Some(before_guard) = &*self.before_guard.lock().unwrap() {
+            before_guard(request);
+        }
+        let live = sink.launch_guard(request)
+            .map_err(|err| RunnerError::ExecutionFailed(err.to_string()))?
+            .and_then(|guard| guard.live);
         if let Some(on_start) = &*self.on_start.lock().unwrap() {
             on_start(request);
         }
@@ -95,6 +104,7 @@ impl AgentRunner for ScriptRunner {
         let run_id = request.run_id.clone();
         let (request, cancelled) = (request.clone(), Arc::clone(&self.cancelled));
         std::thread::spawn(move || {
+            let _live = live;
             std::thread::sleep(Duration::from_millis(5));
             let (state, text) = match step {
                 Step::Reply(text) => (DelegateState::Completed, text),
@@ -150,6 +160,17 @@ fn service(label: &str, runner: ScriptRunner) -> (SessionService, Arc<ScriptRunn
     svc.managed_policy_path = root.join("policy.json");
     parent_thread(&svc, "parent");
     (svc, runner, root)
+}
+
+/// Refuses the delegate's provider from the first run that is not the delegate's own.
+fn deny_second_run(runner: &ScriptRunner, root: &std::path::Path) {
+    let path = root.join("policy.json");
+    *runner.before_guard.lock().unwrap() = Some(Box::new(move |request| {
+        if request.run_id != "child" {
+            let policy = r#"{"schema_version":1,"organization":"Org","limits":{"denied_providers":["codex"]}}"#;
+            fs::write(&path, policy).unwrap();
+        }
+    }));
 }
 
 fn wait_for(what: &str, done: impl Fn() -> bool) {

@@ -38,10 +38,11 @@ pub struct OutputChunk {
     pub text: String,
 }
 
-/// The store lock fences spawn. The per-run lock follows the live worker.
+/// The store lock fences spawn. The per-run lock follows the live worker. It is absent for a
+/// second process of the same delegate, whose first run still holds it.
 pub struct LaunchGuard {
     pub(crate) _store: std::fs::File,
-    pub(crate) live: crate::storage::FileLock,
+    pub(crate) live: Option<crate::storage::FileLock>,
 }
 
 /// Receiver for delegate output and completion events.
@@ -61,6 +62,12 @@ pub trait CompletionSink: Send + Sync {
 
     /// Hold the shared store lock across spawn for persisted delegates.
     fn launch_guard(&self, _request: &RunRequest) -> std::io::Result<Option<LaunchGuard>> {
+        Ok(None)
+    }
+
+    /// The same fence for another process of delegate `id`, whose first run still holds its
+    /// live lock. It refuses a cancelled delegate and a mode that is no longer allowed.
+    fn relaunch_guard(&self, _id: &str, _request: &RunRequest) -> std::io::Result<Option<LaunchGuard>> {
         Ok(None)
     }
 

@@ -1,5 +1,7 @@
 use super::*;
 use crate::provider_outage::{Owner, ProviderOutages, View};
+use crate::runner::cancel_watch::CancelWatch;
+use crate::runner::outage_sink::{OutageSink, Replay};
 
 /// Four hundred times faster than the wall clock, so a 30 second wait takes 75 ms.
 fn fast_clock() -> i64 {
@@ -104,6 +106,45 @@ fn a_run_waits_for_a_free_slot_and_stops_when_policy_changes() {
     start(&svc);
     assert_eq!(ended(&svc, "child").state, DelegateState::Failed);
     assert_eq!(runner.requests().len(), 1);
+}
+
+#[test]
+fn a_change_after_the_last_check_still_stops_the_next_run() {
+    let (svc, runner, root) = with_outages("outage-guard", ScriptRunner::new(&[Step::Outage]), true);
+    deny_second_run(&runner, &root);
+    start(&svc);
+    let done = ended(&svc, "child");
+    assert_eq!((done.state, done.summary.as_deref()), (DelegateState::Failed, Some("provider was down")));
+    assert_eq!(runner.requests().len(), 1);
+    wait_for("the slot is free", || runner.live.load(Ordering::SeqCst) == 0);
+}
+
+#[test]
+fn a_slot_is_passed_on_before_the_ending_unless_there_was_an_outage() {
+    #[derive(Default)]
+    struct Slots(Mutex<Vec<RunnerPermit>>);
+    impl CompletionSink for Slots {
+        fn emit(&self, _: CompletionEvent) {}
+        fn keep_slot(&self, permit: RunnerPermit) {
+            self.0.lock().unwrap().push(permit);
+        }
+    }
+    let (svc, runner, _) = with_outages("outage-keep-slot", ScriptRunner::new(&[]), true);
+    let request = sample_request(AgentProvider::Codex, "test");
+    let plan = crate::runner::build_command_plan(&request).unwrap();
+    let inner = Arc::new(Slots::default());
+    let sink = OutageSink::new(
+        inner.clone(),
+        CancelWatch::new(svc.thread_store(), Arc::default()),
+        svc.outages.clone().unwrap(),
+        Replay { runner: runner.clone(), request, plan, may_run: Arc::new(|_| true) },
+    );
+    sink.keep_slot(runner.reserve_capacity().unwrap());
+    assert_eq!(inner.0.lock().unwrap().len(), 1);
+    sink.provider_outage(None);
+    sink.keep_slot(runner.reserve_capacity().unwrap());
+    assert_eq!(inner.0.lock().unwrap().len(), 1);
+    assert_eq!(runner.live.load(Ordering::SeqCst), 1, "a waiting run frees its slot");
 }
 
 #[test]

@@ -76,6 +76,27 @@ fn an_unknown_or_expired_budget_is_never_replayed() {
 }
 
 #[test]
+fn a_breaker_wait_past_the_deadline_parks_the_budget() {
+    let dir = temp_root("outages-deadline");
+    let (outages, _) = ProviderOutages::open(&dir, NOW);
+    let delegate = |id: &'static str| Outage {
+        owner: Owner::Delegate(id), max_wait_ms: DELEGATE_OUTAGE_MAX_WAIT_MS, ..outage(id, "")
+    };
+    outages.failed(outage("chat", "t"), NOW).unwrap();
+    outages.failed(delegate("d"), NOW).unwrap();
+    // The other owner's probe would hold the route until after the delegate's deadline.
+    let due = NOW + DELEGATE_OUTAGE_MAX_WAIT_MS - PROBE_LEASE_MS + 1;
+    assert_eq!(outages.admit(ROUTE, "chat", due), Admission::Allow);
+    assert_eq!(outages.admit(ROUTE, "d", due), Admission::Parked);
+    assert_eq!(outages.view(Owner::Delegate("d"), due).unwrap().state, "parked");
+    // One that ends exactly at the deadline still waits.
+    outages.release_probe(ROUTE);
+    outages.failed(delegate("e"), NOW).unwrap();
+    assert_eq!(outages.admit(ROUTE, "chat", due - 1), Admission::Allow);
+    assert_eq!(outages.admit(ROUTE, "e", due - 1), Admission::Wait(due - 1 + PROBE_LEASE_MS));
+}
+
+#[test]
 fn a_broken_store_degrades_to_memory_and_reports_unknown() {
     let dir = temp_root("outages-broken");
     std::fs::create_dir(dir.join("provider-outages.sqlite3")).unwrap();

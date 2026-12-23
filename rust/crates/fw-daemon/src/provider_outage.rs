@@ -201,6 +201,7 @@ impl ProviderOutages {
 
     /// Decide whether the replay of `scope_id` may start now. `Allow` can hold the route's
     /// probe lease until [`Self::succeeded`], [`Self::failed`] or [`Self::release_probe`].
+    /// A wait that would end after the budget's deadline parks the budget instead.
     pub(crate) fn admit(&self, route: &str, scope_id: &str, now_ms: i64) -> Admission {
         let _updates = lock(&self.updates);
         let (budget, known) = {
@@ -214,9 +215,19 @@ impl ProviderOutages {
             self.park_locked(scope_id, now_ms);
             return Admission::Parked;
         };
-        if let Some(next) = budget.next_attempt_at_ms.filter(|next| *next > now_ms) {
-            return Admission::Wait(next);
+        let admission = match budget.next_attempt_at_ms.filter(|next| *next > now_ms) {
+            Some(next) => Admission::Wait(next),
+            None => self.admit_route_locked(route, known, now_ms),
+        };
+        if matches!(admission, Admission::Wait(at) if at > budget.deadline_at_ms) {
+            self.park_locked(scope_id, now_ms);
+            return Admission::Parked;
         }
+        admission
+    }
+
+    /// The breaker's decision for a budget that is due.
+    fn admit_route_locked(&self, route: &str, known: Option<Breaker>, now_ms: i64) -> Admission {
         if known.is_none() {
             return Admission::Allow;
         }

@@ -127,6 +127,16 @@ fn no_repair_runs_after_a_failure_or_once_policy_forbids_it() {
 }
 
 #[test]
+fn a_change_after_the_last_check_still_stops_the_repair() {
+    let (svc, runner, root) = service("structured-guard", ScriptRunner::new(&[Step::Reply(BAD)]));
+    deny_second_run(&runner, &root);
+    svc.create_delegate(request("child"), Utc::now()).unwrap();
+    assert_eq!(ended(&svc, "child").summary.as_deref(), Some(BAD));
+    assert_eq!(view(&svc, "child").schema_valid, Some(false));
+    assert_eq!(runner.requests().len(), 1);
+}
+
+#[test]
 fn a_request_without_a_schema_writes_nothing_and_keeps_its_prompt() {
     let (svc, runner, root) = service("structured-none", ScriptRunner::new(&[Step::Reply(BAD)]));
     svc.create_delegate(delegate_request("child", "parent"), Utc::now()).unwrap();

@@ -108,6 +108,14 @@ impl CompletionSink for CoordinatedSink {
         ).map(Some).map_err(std::io::Error::other)
     }
 
+    fn relaunch_guard(
+        &self, id: &str, request: &super::RunRequest,
+    ) -> std::io::Result<Option<super::LaunchGuard>> {
+        self.guard_relaunch(
+            id, &request.parent_thread_id, request.provider.as_str(), request.permission_mode,
+        ).map(Some).map_err(std::io::Error::other)
+    }
+
     fn worker_launching(&self, id: &str) -> std::io::Result<()> {
         if id.starts_with("refill-BL-") {
             let dir = self.store.lock().map_err(|_| std::io::Error::other("store poisoned"))?

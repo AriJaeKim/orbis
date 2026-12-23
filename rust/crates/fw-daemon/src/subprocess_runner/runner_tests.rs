@@ -175,20 +175,21 @@ fn only_an_untouched_provider_outage_is_reported_for_a_retry() {
         }
     }
     let overloaded = r#"API Error: 529 {"type":"error","error":{"type":"overloaded_error"}}"#;
-    for (stdout, stderr, stdout_truncated, stderr_truncated, expected) in [
-        ("", overloaded, false, false, 1),
-        ("", overloaded, true, false, 0),
-        ("", overloaded, false, true, 0),
-        ("I changed 529 lines.", overloaded, false, false, 0),
-        ("", "boom", false, false, 0),
-        ("", "connection refused", false, false, 0),
-        ("API Error: 529 overloaded_error", "", false, false, 0),
+    for (program, stdout, stderr, stdout_truncated, stderr_truncated, expected) in [
+        ("codex", "", overloaded, false, false, 1),
+        ("claude", "", overloaded, false, false, 0),
+        ("codex", "", overloaded, true, false, 0),
+        ("codex", "", overloaded, false, true, 0),
+        ("codex", "I changed 529 lines.", overloaded, false, false, 0),
+        ("codex", "", "boom", false, false, 0),
+        ("codex", "", "connection refused", false, false, 0),
+        ("codex", "API Error: 529 overloaded_error", "", false, false, 0),
     ] {
         let sink = Outages::default();
         let (state, ..) = resolve_exited_outcome(
             ExitedContext {
                 run_id: "del-outage",
-                program: "claude",
+                program,
                 success: false,
                 code: Some(1),
                 stdout,
@@ -200,6 +201,6 @@ fn only_an_untouched_provider_outage_is_reported_for_a_retry() {
             &sink,
         );
         assert_eq!(state, DelegateState::Failed);
-        assert_eq!(*sink.0.lock().unwrap(), expected, "{stdout:?} {stderr:?}");
+        assert_eq!(*sink.0.lock().unwrap(), expected, "{program} {stdout:?} {stderr:?}");
     }
 }

@@ -24,11 +24,11 @@ A peer computer cannot check a schema yet. A request that names a peer returns H
 
 This is part of `usage_limit_recovery`, which is off by default. It applies when a CLI reports HTTP 500, 502, 503, 504 or 529, or `overloaded_error`. A refused or reset connection does not count.
 
-Orbis retries only when the failed attempt produced no assistant text and no tool output. It waits 30 seconds, then 1, 2, 4, 8, 15 and 15 minutes. A thread gets up to seven retries in one hour. A delegate stops waiting after 15 minutes. A `Retry-After` value can make a wait longer, never shorter.
+Orbis retries only when the failed attempt produced no assistant text and no tool output, and its captured output is complete. It waits 30 seconds, then 1, 2, 4, 8, 15 and 15 minutes. A thread gets up to seven retries in one hour. A delegate stops waiting after 15 minutes. A `Retry-After` value can make a wait longer, never shorter.
 
 After two failures in a row on one provider route, automatic retries on that route take turns. Prompts you send and new delegates are never blocked by this.
 
-While a thread or delegate waits, its `GET` response includes `provider_outage` with `state`, `attempts_used`, `max_attempts`, `next_attempt_at_ms` and `parked`. Numbers that could not be read are `null`. `parked: true` means the automatic retries are used up. The state survives a restart for threads. A delegate that was waiting does not resume after a restart.
+While a thread or delegate waits, its `GET` response includes `provider_outage` with `state`, `attempts_used`, `max_attempts`, `next_attempt_at_ms` and `parked`. Numbers that could not be read are `null`. `parked: true` means there are no more automatic retries: they are used up, or the next one would come too late. The state survives a restart for threads. A delegate that was waiting does not resume after a restart.
 
 ## Space out similar launches
 

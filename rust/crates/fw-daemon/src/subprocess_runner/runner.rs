@@ -75,7 +75,8 @@ fn resolve_exited_outcome(
             ),
         }
     } else {
-        if !ctx.stdout_truncated && !ctx.stderr_truncated
+        let complete = !ctx.stdout_truncated && !ctx.stderr_truncated;
+        if complete
             && let Some(wait) = crate::runner::replayable_outage(ctx.program, ctx.code, ctx.stdout, ctx.stderr)
         {
             sink.provider_outage(wait);
@@ -83,12 +84,13 @@ fn resolve_exited_outcome(
         let summary = if ctx.run_id.starts_with("sched-") {
             // Preserve machine-read cli_failed {json} receipts intact; survivors are
             // recorded on RunOutput.survivors and logged to stderr.
-            // Pass actual stdout so cli_exit_failure refuses replay after output.
-            crate::web_host_routes::cli_exit_failure(
+            // Pass actual stdout so the classifier refuses replay after output.
+            crate::web_host_routes::captured_exit_failure(
                 ctx.program,
                 ctx.code,
                 ctx.stderr.as_bytes(),
                 ctx.stdout.as_bytes(),
+                complete,
             )
             .to_string()
         } else {
@@ -385,7 +387,7 @@ impl AgentRunner for SubprocessAgentRunner {
             if control.cancel_requested {
                 return Err(std::io::Error::other("delegate cancelled before spawn"));
             }
-            ChildGuard::spawn_in_tree(&mut cmd).map(|child| (child, guard.map(|g| g.live)))
+            ChildGuard::spawn_in_tree(&mut cmd).map(|child| (child, guard.and_then(|g| g.live)))
         });
         let (mut child_guard, live) = match spawned {
             Ok(guard) => guard,

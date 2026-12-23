@@ -664,6 +664,19 @@ impl super::CoordinatedSink {
     pub(super) fn guard_launch(
         &self, id: &str, parent: &str, provider: &str, mode: PermissionMode,
     ) -> Result<crate::runner::LaunchGuard, ServiceError> {
+        self.guard_spawn(id, parent, provider, mode, true)
+    }
+
+    /// For a second process of a delegate whose first run still holds its live lock.
+    pub(super) fn guard_relaunch(
+        &self, id: &str, parent: &str, provider: &str, mode: PermissionMode,
+    ) -> Result<crate::runner::LaunchGuard, ServiceError> {
+        self.guard_spawn(id, parent, provider, mode, false)
+    }
+
+    fn guard_spawn(
+        &self, id: &str, parent: &str, provider: &str, mode: PermissionMode, first: bool,
+    ) -> Result<crate::runner::LaunchGuard, ServiceError> {
         let store = self.store.lock().map_err(|_| ServiceError::Internal("store poisoned".into()))?;
         // Keep recovery and terminal writes excluded until the OS accepts the spawn.
         let (guard, ceiling) = store.locked_permission_ceiling(parent)?;
@@ -676,7 +689,9 @@ impl super::CoordinatedSink {
         } else {
             false
         };
-        if run.state != DelegateState::Starting || run.parent_thread_id != parent
+        let launchable = run.state == DelegateState::Starting
+            || (!first && run.state == DelegateState::Working);
+        if !launchable || run.parent_thread_id != parent
             || run.provider != provider
             || cancel_reasons.contains_key(id)
             || store.delegate_cancel_intent(id)?.is_some()
@@ -688,9 +703,13 @@ impl super::CoordinatedSink {
         if authorized_mode(&self.managed_policy_path, parent, Some(mode), Some(provider), ceiling)? != mode {
             return Err(ServiceError::RuntimeModeCeiling);
         }
-        let live = crate::storage::lock(&store.delegate_live_path(id)?)
-            .map_err(crate::threads::StoreError::Io)?
-            .ok_or_else(|| ServiceError::Conflict("delegate already launching".into()))?;
+        let live = if first {
+            Some(crate::storage::lock(&store.delegate_live_path(id)?)
+                .map_err(crate::threads::StoreError::Io)?
+                .ok_or_else(|| ServiceError::Conflict("delegate already launching".into()))?)
+        } else {
+            None
+        };
         Ok(crate::runner::LaunchGuard { _store: guard, live })
     }
 }

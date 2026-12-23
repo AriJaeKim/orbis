@@ -117,7 +117,7 @@ fn without_output(frame: &Value) -> bool {
         "result" => {
             frame["is_error"] == true
                 && frame["num_turns"].as_u64().is_some_and(|turns| turns <= 1)
-                && frame["usage"]["output_tokens"].as_u64().unwrap_or(0) == 0
+                && frame["usage"]["output_tokens"].as_u64() == Some(0)
         }
         "error" | "thread.started" | "turn.started" | "turn.failed" | "rate_limit_event" => true,
         "item.completed" => frame["item"]["type"] == "error",
@@ -132,7 +132,8 @@ fn replay_safe(program: &str, stderr: &str, stdout: &str) -> bool {
     }
     let mut lines = stdout.lines().filter(|line| !line.trim().is_empty()).peekable();
     if lines.peek().is_none() {
-        return stderr.lines().filter(|line| !line.trim().is_empty()).count() <= MAX_BARE_STDERR_LINES;
+        // Claude always reports a run on stdout, so silence there proves nothing.
+        return program == "codex" && stderr.lines().filter(|line| !line.trim().is_empty()).count() <= MAX_BARE_STDERR_LINES;
     }
     lines.all(|line| serde_json::from_str(line).is_ok_and(|frame| without_output(&frame)))
 }
@@ -233,7 +234,7 @@ mod tests {
         let safe = |program, stdout: &str| detect(program, "http 529", stdout).unwrap().replay_safe;
         let init = r#"{"type":"system","subtype":"init"}"#;
         let failed = r#"{"type":"result","is_error":true,"num_turns":1,"usage":{"output_tokens":0}}"#;
-        assert!(safe("codex", " \n"));
+        assert!(safe("codex", " \n") && !safe("claude", "") && !safe("claude", " \n"));
         assert!(safe("claude", &format!("{init}\n{failed}\n")));
         assert!(safe("codex", "{\"type\":\"thread.started\"}\n{\"type\":\"turn.failed\"}"));
         for stdout in [
@@ -243,6 +244,9 @@ mod tests {
             r#"{"type":"item.completed","item":{"type":"command_execution"}}"#,
             r#"{"type":"result","is_error":true,"num_turns":4}"#,
             r#"{"type":"result","is_error":true}"#,
+            r#"{"type":"result","is_error":true,"num_turns":1}"#,
+            r#"{"type":"result","is_error":true,"num_turns":1,"usage":{}}"#,
+            r#"{"type":"result","is_error":true,"num_turns":1,"usage":{"output_tokens":null}}"#,
             r#"{"type":"result","is_error":true,"num_turns":1,"usage":{"output_tokens":9}}"#,
             "{\"type\":\"system\",\"subtype\":\"init\"",
         ] {

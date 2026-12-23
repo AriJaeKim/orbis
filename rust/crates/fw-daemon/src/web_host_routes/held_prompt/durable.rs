@@ -181,6 +181,8 @@ impl WebHostConfig {
                     _ => {
                         eprintln!("warning: held prompt of thread {id} is invalid or too old; dropped");
                         outages.claim_held(&id);
+                        // Nothing can replay the turn now, so its budget must not look pending.
+                        outages.clear_owner(Owner::Thread(&id));
                     }
                 }
             }

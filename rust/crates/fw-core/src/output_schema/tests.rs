@@ -42,6 +42,15 @@ fn unsupported_and_malformed_schemas_name_the_place() {
         (json!({"properties":{"a":{"pattern":"x"}}}), "output_schema_unsupported", "$.properties.a.pattern"),
         (json!({"anyOf":[{"type":"string"},{"format":"date"}]}), "output_schema_unsupported", "$.anyOf[1].format"),
         (json!({"default":{"not":{}},"$ref":"#/default"}), "output_schema_unsupported", "$.$ref.not"),
+        (
+            json!({"default":{"$ref":"#/$defs/s","not":{}},"$defs":{"s":{}},"$ref":"#/default"}),
+            "output_schema_unsupported", "$.$ref.not",
+        ),
+        // The first hop overrides the bad type, but it is still part of the schema.
+        (
+            json!({"default":{"$ref":"#/examples/0","type":"string"},"examples":[{"type":"text"}],"$ref":"#/default"}),
+            "output_schema_invalid", "$.$ref.$ref.type",
+        ),
         (json!({"type":"text"}), "output_schema_invalid", "$.type"),
         (json!({"$ref":"https://example.com/s"}), "output_schema_invalid", "$.$ref"),
         (json!({"$ref":"#/$defs/none"}), "output_schema_invalid", "$.$ref"),
@@ -68,6 +77,20 @@ fn a_constraint_next_to_a_reference_is_kept() {
     assert!(errors(rule.clone(), json!("ab")).is_empty());
     assert!(!errors(rule.clone(), json!("abc")).is_empty());
     assert!(!errors(rule, json!(1)).is_empty());
+    // A property may be called like a keyword, and a reference may pass through others.
+    for name in ["enum", "const", "v"] {
+        let rule = json!({
+            "$defs":{
+                "s":{"type":"string","maxLength":10},
+                "enum":{"$ref":"#/$defs/s","maxLength":2},
+            },
+            "properties":{ name: {"$ref":"#/$defs/enum","minLength":1} },
+        });
+        assert!(errors(rule.clone(), json!({ name: "ab" })).is_empty(), "{name}");
+        for wrong in [json!(""), json!("abc"), json!(1)] {
+            assert_eq!(errors(rule.clone(), json!({ name: wrong })).len(), 1, "{name}");
+        }
+    }
 }
 
 #[test]
@@ -91,13 +114,13 @@ fn errors_are_bounded_and_never_repeat_the_reply() {
     assert_eq!(found.len(), MAX_VALIDATION_ERRORS);
     assert_eq!(found[1], "$[1]: must be number");
     let rule = json!({"additionalProperties":{"enum":["a"]}});
-    for key in ["private text".to_owned(), "k".repeat(5_000)] {
+    for key in ["private text".to_owned(), "plain_name".to_owned(), "k".repeat(5_000)] {
         let found = errors(rule.clone(), json!({ key: secret }));
-        assert_eq!(found, ["$.?: must be one of the values in the schema"]);
+        assert_eq!(found, ["$.<key>: must be one of the values in the schema"]);
     }
     let long = "k".repeat(MAX_PATH_KEY_BYTES);
     let nested = (0..8).fold(json!(1), |inner, _| json!({ long.clone(): inner }));
-    let rule = json!({"additionalProperties":{"$ref":"#"},"type":"object"});
+    let rule = json!({"properties":{ long.clone(): {"$ref":"#"} },"type":"object"});
     let found = errors(rule, nested);
     assert!(found[0].len() <= MAX_VALIDATION_ERROR_BYTES && found[0].ends_with("must be object"));
 }
@@ -115,6 +138,16 @@ fn the_json_value_is_found_in_common_replies() {
     ] {
         assert_eq!(extract_json_candidate(reply), expected, "{reply}");
     }
+}
+
+#[test]
+fn a_long_row_of_code_marks_is_scanned_once() {
+    let reply = format!("{}\n[{}", "`".repeat(65_536), "1,".repeat(32_768));
+    let started = std::time::Instant::now();
+    assert_eq!(extract_json_candidate(&reply), None);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    let reply = format!("{}\nnot json\n```json\n{{\"a\":1}}\n```", "`".repeat(6));
+    assert_eq!(extract_json_candidate(&reply), Some(json!({"a":1})));
 }
 
 #[test]

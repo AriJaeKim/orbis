@@ -137,9 +137,10 @@ impl StructuredSink {
             Err(Stop::Owned) => return Repair::CancelOwned,
             Err(Stop::Recorded(reason)) => return Repair::Cancelled(reason),
         };
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (reply, rx) = mpsc::sync_channel(1);
+        let sink = Arc::new(ReplySink { inner: self.inner.clone(), id: id.to_owned(), reply });
         let runner = &corrector.runner;
-        if let Err(err) = runner.start_reserved(&request, &plan, Arc::new(ReplySink(tx)), permit) {
+        if let Err(err) = runner.start_reserved(&request, &plan, sink, permit) {
             eprintln!("structured output repair of {id} did not start: {err}");
             return self.settle(id, Repair::Skipped("the repair could not start"));
         }
@@ -246,6 +247,10 @@ impl CompletionSink for StructuredSink {
         self.inner.launch_guard(request)
     }
 
+    fn relaunch_guard(&self, id: &str, request: &RunRequest) -> std::io::Result<Option<LaunchGuard>> {
+        self.inner.relaunch_guard(id, request)
+    }
+
     fn worker_launching(&self, id: &str) -> std::io::Result<()> {
         *self.started.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
         self.inner.worker_launching(id)
@@ -290,11 +295,19 @@ pub(super) fn correction_key(id: &str) -> String {
 }
 
 /// Hands the repair's reply back to the waiting sink. It never reaches the parent directly.
-struct ReplySink(SyncSender<Option<String>>);
+struct ReplySink {
+    inner: Arc<dyn CompletionSink>,
+    id: String,
+    reply: SyncSender<Option<String>>,
+}
 
 impl CompletionSink for ReplySink {
     fn emit(&self, event: CompletionEvent) {
         self.emit_with_reply(event, None);
+    }
+
+    fn launch_guard(&self, request: &RunRequest) -> std::io::Result<Option<LaunchGuard>> {
+        self.inner.relaunch_guard(&self.id, request)
     }
 
     fn successful_state(&self, _provider: &str, _output: &str) -> DelegateState {
@@ -306,6 +319,6 @@ impl CompletionSink for ReplySink {
     }
 
     fn emit_with_reply(&self, _event: CompletionEvent, reply: Option<&str>) {
-        let _ = self.0.try_send(reply.map(str::to_owned));
+        let _ = self.reply.try_send(reply.map(str::to_owned));
     }
 }

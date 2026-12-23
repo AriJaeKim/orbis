@@ -50,15 +50,36 @@ impl CancelWatch {
     }
 }
 
-/// Sleeps while `waiting` holds. `false` when cancelled first.
+/// Sleeps while `waiting` holds. `false` when cancelled or the daemon is stopping.
 pub(super) fn wait_while(flag: &AtomicBool, waiting: impl Fn() -> bool) -> bool {
+    wait_unless(|| flag.load(Ordering::Acquire) || crate::runtime::shutdown_requested(), waiting)
+}
+
+fn wait_unless(stopped: impl Fn() -> bool, waiting: impl Fn() -> bool) -> bool {
     loop {
-        if flag.load(Ordering::Acquire) {
+        if stopped() {
             return false;
         }
         if !waiting() {
             return true;
         }
         std::thread::sleep(POLL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_stop_ends_the_wait_even_when_it_is_already_over() {
+        let polls = Cell::new(0);
+        let stopped = || polls.replace(polls.get() + 1) == 1;
+        assert!(!wait_unless(stopped, || true));
+        assert_eq!(polls.get(), 2);
+        assert!(!wait_unless(|| true, || false));
+        assert!(wait_unless(|| false, || false));
+        assert!(!wait_while(&AtomicBool::new(true), || false));
     }
 }

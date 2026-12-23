@@ -162,6 +162,29 @@ fn a_full_queue_is_reported_and_parks_the_outage() {
 }
 
 #[test]
+fn a_dropped_prompt_leaves_no_pending_outage() {
+    for overdue in [false, true] {
+        let fixture = Fixture::new("dropped");
+        let cfg = fixture.start(Flaky::new(1, ""));
+        let due = fixture.ask(&cfg)["error"]["next_retry_at_ms"].as_i64().unwrap();
+        assert_eq!(view(&cfg, due - 1).unwrap().state, "waiting");
+        let outages = cfg.outages.as_ref().unwrap();
+        if overdue {
+            let thread = fixture.store.lock().unwrap().get_thread(ID).unwrap();
+            let past = fixture.now.timestamp_millis() - MAX_OVERDUE_ARM_MS - 60_000;
+            let (saved, payload) = make_held(&thread, "m", past).payload().unwrap();
+            outages.save_held(ID, &saved.class, &payload, past);
+        } else {
+            outages.save_held(ID, "provider_outage", "{}", due);
+        }
+        drop(cfg);
+        let cfg = fixture.start(Flaky::new(0, ""));
+        assert_eq!(view(&cfg, due - 1), None);
+        assert!(fixture.due(&cfg, due + 1).is_none());
+    }
+}
+
+#[test]
 fn a_saved_prompt_keeps_its_access_and_a_damaged_one_is_refused() {
     let fixture = Fixture::new("payload");
     let thread = fixture.store.lock().unwrap().get_thread(ID).unwrap();
