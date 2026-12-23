@@ -90,11 +90,14 @@ pub fn estimate_prompt(current: &PromptSnapshot, anchor: Option<&UsageAnchor>) -
         .and_then(|a| {
             let kept = a.priced.common_prefix(current);
             let replaced = &a.priced.pieces()[kept..];
+            let remaining = a.prompt_tokens.checked_sub(sum(replaced))?;
+            // The replaced estimates used up the whole count, so the kept
+            // pieces would be priced at nothing.
+            if kept > 0 && remaining == 0 {
+                return None;
+            }
             Some(TokenEstimate {
-                tokens: a
-                    .prompt_tokens
-                    .checked_sub(sum(replaced))?
-                    .saturating_add(sum(&current.pieces()[kept..])),
+                tokens: remaining.saturating_add(sum(&current.pieces()[kept..])),
                 basis: if replaced.is_empty() {
                     EstimateBasis::PreviousAnchor
                 } else {
@@ -332,6 +335,32 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn kept_prefix_is_never_priced_at_zero() {
+        // Replacing "b" (10) leaves nothing, then one token, for the kept "a".
+        let priced = snapshot("m", &["a", "b"]);
+        let current = snapshot("m", &["a", "x"]);
+        for (count, tokens, basis) in [
+            (10, 20, EstimateBasis::Local),
+            (11, 11, EstimateBasis::AdjustedAnchor),
+        ] {
+            let anchor = UsageAnchor::new(priced.clone(), count);
+            assert_eq!(
+                estimate_prompt(&current, anchor.as_ref()),
+                TokenEstimate { tokens, basis }
+            );
+        }
+        // With no kept piece, zero left over is exact.
+        let anchor = UsageAnchor::new(priced, 20);
+        assert_eq!(
+            estimate_prompt(&snapshot("m", &["x"]), anchor.as_ref()),
+            TokenEstimate {
+                tokens: 10,
+                basis: EstimateBasis::AdjustedAnchor
+            }
+        );
     }
 
     #[test]

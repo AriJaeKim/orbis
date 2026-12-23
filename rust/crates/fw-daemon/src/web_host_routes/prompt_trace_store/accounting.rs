@@ -31,19 +31,31 @@ pub(super) struct ThreadBaseline {
     updated_seq: u64,
 }
 
+/// How the executor received a prepared prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::web_host_routes) struct SentPrompt {
+    /// False if a fallback or restore could have rewritten a private copy.
+    pub as_prepared: bool,
+    /// Byte budget if history was formatted for a CLI, else `None`.
+    pub history_limit: Option<usize>,
+}
+
 /// A prompt that completed, and whether its digests describe what was sent.
 pub(in crate::web_host_routes) struct CompletedPrompt<'a> {
     pub thread_id: Option<&'a str>,
     pub request: &'a ResolvedPromptRequest,
     pub provider: &'a str,
     pub model: &'a str,
-    /// False if a fallback could have rewritten the request for this provider.
-    pub sent_as_prepared: bool,
+    pub sent: SentPrompt,
 }
 
 /// The frozen core is `system`, other system messages are `context`. Provider
-/// CLIs own their tool schemas, so no `tools` piece is claimed here.
-fn pieces(request: &ResolvedPromptRequest) -> Option<Vec<PromptPiece>> {
+/// CLIs own their tool schemas, so no `tools` piece is claimed here. With a
+/// `history_limit`, only the turns a CLI prompt carries count, as it renders them.
+fn pieces(
+    request: &ResolvedPromptRequest,
+    history_limit: Option<usize>,
+) -> Option<Vec<PromptPiece>> {
     // Attachment content is neither hashed nor estimated.
     if !request.attachments.is_empty() || request.history.len() >= MAX_PIECES {
         return None;
@@ -55,11 +67,21 @@ fn pieces(request: &ResolvedPromptRequest) -> Option<Vec<PromptPiece>> {
     if !core.is_empty() {
         pieces.push(piece(PieceKind::System, "system", core));
     }
-    pieces.extend(history.iter().map(|message| match message.role {
-        ChatRole::System => piece(PieceKind::Context, "system", &message.content),
-        ChatRole::User => piece(PieceKind::HistoryPrefix, "user", &message.content),
-        ChatRole::Assistant => piece(PieceKind::HistoryPrefix, "assistant", &message.content),
-    }));
+    let turn = |role, text: &str| match role {
+        ChatRole::System => piece(PieceKind::Context, "system", text),
+        ChatRole::User => piece(PieceKind::HistoryPrefix, "user", text),
+        ChatRole::Assistant => piece(PieceKind::HistoryPrefix, "assistant", text),
+    };
+    if let Some(limit) = history_limit {
+        let available = limit.saturating_sub(core.len());
+        pieces.extend(
+            cli_command_spec::select_cli_history(history, available)
+                .iter()
+                .map(|(index, text)| turn(history[*index].role, text)),
+        );
+    } else {
+        pieces.extend(history.iter().map(|m| turn(m.role, &m.content)));
+    }
     pieces.push(piece(PieceKind::MessageIndex, "user", &request.prompt));
     Some(pieces)
 }
@@ -105,8 +127,11 @@ impl PromptTraceStore {
         completed: &CompletedPrompt<'_>,
     ) {
         // Hash outside the lock.
-        let current = pieces(completed.request)
-            .filter(|_| completed.sent_as_prepared)
+        let current = completed
+            .sent
+            .as_prepared
+            .then(|| pieces(completed.request, completed.sent.history_limit))
+            .flatten()
             .map(|p| PromptSnapshot::new(completed.provider, completed.model, p));
         let mut guard = self
             .inner

@@ -48,6 +48,11 @@ impl PromptExecutor for Scripted {
 }
 
 fn setup(label: &str, turns: Vec<(Value, bool)>) -> WebHostConfig {
+    setup_on(label, turns, "claude", MODEL)
+}
+
+/// The saved provider and model route every turn sent to the thread.
+fn setup_on(label: &str, turns: Vec<(Value, bool)>, provider: &str, model: &str) -> WebHostConfig {
     let root = crate::storage::tests::temp_root(&format!("fw-prompt-accounting-{label}"));
     let store = ThreadStore::open(&root).unwrap();
     store
@@ -55,8 +60,8 @@ fn setup(label: &str, turns: Vec<(Value, bool)>) -> WebHostConfig {
             NewThread {
                 id: Some("thr_chat".into()),
                 title: "hello".into(),
-                provider: "claude".into(),
-                model: MODEL.into(),
+                provider: provider.into(),
+                model: model.into(),
                 project_id: None,
             },
             Utc::now(),
@@ -71,14 +76,43 @@ fn setup(label: &str, turns: Vec<(Value, bool)>) -> WebHostConfig {
 }
 
 fn send(config: &WebHostConfig, prompt: &str, id: &str) -> Value {
-    let providers = json!({"claude": {"enabled": true, "models": [MODEL]}});
-    let status = json!({});
+    send_to(config, prompt, id, "claude", None)
+}
+
+fn send_to(
+    config: &WebHostConfig,
+    prompt: &str,
+    id: &str,
+    provider: &str,
+    model: Option<&str>,
+) -> Value {
+    let providers = json!({
+        "claude": {"enabled": true, "models": [MODEL]}, "codex": {"enabled": true},
+        "antigravity": {"enabled": true}, "bonsai": {"enabled": true},
+    });
+    let status = if config.scheduled_turn {
+        let as_of = Utc::now().to_rfc3339();
+        let resets_at = (Utc::now() + chrono::Duration::hours(4)).to_rfc3339();
+        let meter = |pct| {
+            json!({
+                "ok": true, "as_of": as_of, "five_hour": {"pct": pct, "resets_at": resets_at},
+                "weekly": {"pct": pct, "window_min": 10_080, "resets_at": resets_at},
+            })
+        };
+        json!({
+            "snapshot_at": as_of,
+            "meters": {"claude": meter(5), "codex": meter(5), "antigravity": meter(5)},
+        })
+    } else {
+        json!({})
+    };
     let snap = Snapshot {
         status: &status,
         providers: &providers,
     };
     let body = json!({
-        "prompt": prompt, "thread_id": "thr_chat", "record_in_thread": true, "provider": "claude", "prompt_id": id,
+        "prompt": prompt, "thread_id": "thr_chat", "record_in_thread": true,
+        "provider": provider, "model": model, "prompt_id": id,
     })
     .to_string();
     let response = respond_api_prompt(None, body.as_bytes(), &snap, Some(config), Utc::now());
@@ -124,7 +158,10 @@ fn completed<'a>(request: &'a ResolvedPromptRequest, thread: &'a str) -> Complet
         request,
         provider: "claude",
         model: MODEL,
-        sent_as_prepared: true,
+        sent: SentPrompt {
+            as_prepared: true,
+            history_limit: None,
+        },
     }
 }
 
@@ -296,7 +333,7 @@ fn rewritten_or_attached_prompts_are_untracked_and_drop_the_baseline() {
     let mut attached = request(vec![], "one");
     attached.attachments.push("image.png".into());
     let mut rewritten = completed(&plain, "t");
-    rewritten.sent_as_prepared = false;
+    rewritten.sent.as_prepared = false;
     for skipped in [completed(&attached, "t"), rewritten] {
         store.record_accounting(None, &completed(&plain, "t"));
         assert_eq!(store.inner.lock().unwrap().baselines.len(), 1);
@@ -319,7 +356,13 @@ fn baselines_are_bounded_and_evict_the_oldest_thread() {
     assert!(!inner.baselines.contains_key("t0") && inner.baselines.contains_key("t1"));
     assert!(!format!("{inner:?}").contains("digest"));
     drop(inner);
-    assert!(pieces(&request(vec![ChatMessage::user("x"); MAX_PIECES], "one")).is_none());
+    assert!(
+        pieces(
+            &request(vec![ChatMessage::user("x"); MAX_PIECES], "one"),
+            None
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -405,4 +448,231 @@ fn token_economics_adds_the_anchor_summary_only_after_a_checked_prompt() {
     );
     known.as_object_mut().unwrap().remove("usage_anchor");
     assert_eq!(known, base);
+}
+
+/// Reports a served model, formats history like a CLI, and is out of quota on agy.
+struct Routed {
+    cli: bool,
+    served: Mutex<Option<&'static str>>,
+}
+
+impl Routed {
+    fn new(cli: bool) -> Arc<Self> {
+        Arc::new(Self {
+            cli,
+            served: Mutex::default(),
+        })
+    }
+}
+
+impl PromptExecutor for Routed {
+    fn loopback_default(&self, provider: &str) -> Option<(&str, &str)> {
+        (provider == "bonsai").then_some(("bonsai", "local-model"))
+    }
+
+    fn uses_cli_arguments(&self, _: &ResolvedPromptRequest, _: bool) -> bool {
+        self.cli
+    }
+
+    fn execute(&self, _: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+        unreachable!()
+    }
+
+    fn execute_with_trace(
+        &self,
+        request: &ResolvedPromptRequest,
+        store: Option<&PromptTraceStore>,
+    ) -> Result<PromptExecutionOutput, PromptError> {
+        if matches!(request.provider.as_str(), "agy" | "gemini") {
+            return Err(PromptError::QuotaExhausted("quota_exhausted".into()));
+        }
+        let (store, id) = store.zip(request.prompt_id.as_deref()).unwrap();
+        let start = json!({"provider": request.provider, "model": request.model});
+        let mut events = vec![start];
+        events.extend(self.served.lock().unwrap().map(|m| json!({"model": m})));
+        for fields in events {
+            store.push_event(
+                id,
+                PromptTraceEvent::new("status", "Run", "", "running", 0).with_execution(fields),
+            );
+        }
+        Ok(PromptExecutionOutput {
+            reply: "saved".into(),
+            provider: request.provider.clone(),
+            model: request.model.clone().unwrap_or_else(|| "default".into()),
+            latency_ms: None,
+        })
+    }
+}
+
+fn append(config: &WebHostConfig, content: &str, metadata: Option<Value>) {
+    let message = crate::threads::NewMessage {
+        id: None,
+        role: "assistant".into(),
+        content: content.into(),
+        finish_reason: None,
+        partial: false,
+    };
+    let store = config.prompt_threads.as_ref().unwrap().lock().unwrap();
+    store
+        .append_message_with_metadata("thr_chat", message, metadata, Utc::now())
+        .unwrap();
+}
+
+#[test]
+fn cli_pieces_are_the_trimmed_turns_the_cli_receives() {
+    let core = "Orbis frozen project context v1rules\nEnd frozen project context\n\n";
+    let mut history = vec![ChatMessage::system(core)];
+    history.extend((0..30).map(|n| ChatMessage::user(format!("turn {n}"))));
+    history.push(ChatMessage::assistant("x".repeat(4_500)));
+    let limit = cli_command_spec::cli_history_limit("next");
+    let sent = pieces(&request(history.clone(), "next"), Some(limit)).unwrap();
+    // Core, 16 turns and the new message, not all 33 inputs.
+    assert_eq!(sent.len(), 18);
+    let rendered = format_cli_prompt_with_history("next", &history);
+    let (head, body) = rendered
+        .split_once("Conversation history (oldest to newest):\n")
+        .unwrap();
+    let (turns, prompt) = body.split_once("\n\nCurrent user message:\n").unwrap();
+    let role = |turn: &str| match turn.starts_with("[User]") {
+        true => "user",
+        false => "assistant",
+    };
+    let mut expected = vec![("system", head)];
+    expected.extend(turns.lines().map(|turn| (role(turn), turn)));
+    expected.push(("user", prompt));
+    let snapshot = |pieces| PromptSnapshot::new("claude", MODEL, pieces);
+    let expected = snapshot(
+        expected
+            .into_iter()
+            .map(|(role, text)| {
+                PromptPiece::new(PieceKind::Context, role, text, estimate_text_tokens(text))
+            })
+            .collect(),
+    );
+    let sent = snapshot(sent);
+    let compared = compare_snapshots(Some(&expected), &sent);
+    assert_eq!(compared.preserved_prefix_pieces, Some(18));
+    assert_eq!(
+        estimate_prompt(&sent, None),
+        estimate_prompt(&expected, None)
+    );
+    let long = format!("\n[Assistant]: {}...\n\n", "x".repeat(4_000));
+    assert_eq!(rendered.matches(&long).count(), 1);
+
+    // A transport that sends its own history keeps every message whole.
+    let raw = pieces(&request(history.clone(), "next"), None).unwrap();
+    assert_eq!(raw.len(), 33);
+    let whole: u64 = history
+        .iter()
+        .map(|m| estimate_text_tokens(&m.content))
+        .sum();
+    assert_eq!(
+        estimate_prompt(&snapshot(raw), None).tokens,
+        whole + estimate_text_tokens("next")
+    );
+    // Nothing fits: the CLI gets the core and the prompt alone.
+    let none = pieces(&request(history, "next"), Some(core.len())).unwrap();
+    assert_eq!(none.len(), 2);
+}
+
+#[test]
+fn prompt_trace_counts_trimmed_history_only_for_cli_executors() {
+    for (cli, total) in [(true, 17), (false, 21)] {
+        let config = setup("cli", vec![]).with_prompt_executor(Routed::new(cli));
+        for n in 0..20 {
+            append(&config, &format!("reply {n}"), None);
+        }
+        let result = send(&config, "question", "p1");
+        assert_eq!(result["cache_divergence"]["total_pieces"], total, "{cli}");
+    }
+}
+
+#[test]
+fn prompt_trace_routes_by_the_model_the_cli_reports() {
+    let exec = Routed::new(true);
+    let config = setup("served", vec![]).with_prompt_executor(exec.clone());
+    for (id, served, reason) in [
+        ("p1", Some("claude-served-a"), "no_baseline"),
+        ("p2", Some("claude-served-a"), "content_changed"),
+        // The requested model is the same each time.
+        ("p3", Some("claude-served-b"), "route_changed"),
+        ("p4", None, "route_changed"),
+        ("p5", None, "content_changed"),
+    ] {
+        *exec.served.lock().unwrap() = served;
+        let result = send(&config, "question", id);
+        assert_eq!(
+            result["cache_divergence"]["divergence_reason"], reason,
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn prompt_trace_skips_routes_that_can_rewrite_a_private_copy() {
+    use crate::http::schedule_dispatch::{ComputeAttempts, ScheduledConsole};
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Route {
+        Direct,
+        Classified,
+        ScheduledAuto,
+        Endpoint,
+        PinnedFallback,
+    }
+    for (route, pinned, tracked) in [
+        (Route::Direct, false, true),
+        (Route::Direct, true, true),
+        (Route::Classified, false, true),
+        (Route::Classified, true, false),
+        (Route::ScheduledAuto, false, true),
+        (Route::ScheduledAuto, true, false),
+        (Route::Endpoint, false, true),
+        (Route::Endpoint, true, false),
+        (Route::PinnedFallback, false, false),
+        (Route::PinnedFallback, true, false),
+    ] {
+        let saved = match route {
+            Route::Endpoint => ("bonsai", "auto"),
+            _ => ("claude", MODEL),
+        };
+        let mut config =
+            setup_on("route", vec![], saved.0, saved.1).with_prompt_executor(Routed::new(false));
+        append(
+            &config,
+            "earlier reply",
+            pinned.then(|| json!({"pinned": true})),
+        );
+        let (mut provider, mut model) = ("codex", Some("gpt-6.3-astra"));
+        match route {
+            Route::Direct => {}
+            Route::Classified => {
+                config = config.for_schedule();
+                config.scheduled_compute = Some(Arc::new(ScheduledConsole {
+                    project: None,
+                    prompt: "question".into(),
+                    attempts: ComputeAttempts {
+                        local: None,
+                        alternatives: vec![],
+                    },
+                }));
+            }
+            Route::ScheduledAuto => {
+                config = config.for_schedule();
+                config.schedule_auto = true;
+            }
+            Route::Endpoint => (provider, model) = ("bonsai", None),
+            Route::PinnedFallback => {
+                config = config.for_schedule();
+                config.schedule_pinned_quota_fallback = true;
+                (provider, model) = ("agy", Some("gemini-4-neon"));
+            }
+        }
+        let result = send_to(&config, "question", "p1", provider, model);
+        assert_eq!(
+            result.get("cache_divergence").is_some(),
+            tracked,
+            "{route:?} pinned={pinned}: {result}"
+        );
+    }
 }

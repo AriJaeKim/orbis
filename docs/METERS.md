@@ -653,6 +653,19 @@ daemon adds text such as the workspace note or retrieved context to each new
 question, but history stores the original question. The next turn therefore
 normally reports a `history_prefix` change at the previous question.
 
+The comparison covers message pieces, not the final bytes on the wire. For a
+provider CLI, the history pieces are the turns that fit its history budget, cut
+to the length that is sent. The daemon joins them into one prompt under a
+`Conversation history` header. The first follow-up turn adds that header, so
+the CLI's text can change from its first byte even where
+`preserved_prefix_pieces` is above zero.
+
+Both objects are omitted when they would not describe what was sent. This
+covers turns handed to a worker, retries and fallbacks to another provider,
+prompts with attachments, and turns where a restore could rewrite pinned
+history. A worker turn leaves the thread's previous comparison point in place.
+The other cases clear it.
+
 `usage_anchor` compares the token estimate with the provider's prompt count.
 `estimate_basis` says how the estimate was made. `local` counts bytes only.
 `previous_anchor` starts from the provider count of an earlier prompt that is an
@@ -664,9 +677,6 @@ estimates for the pieces that changed.
 `usage_unavailable` when the provider sent no complete count. It is
 `multiple_requests` after tool use, because summed usage does not price a single
 prompt.
-
-Both objects are omitted for prompts with attachments and prompts that a
-fallback may have rewritten.
 
 `GET /v1/token-economics` adds a `usage_anchor` summary of the prompts still in
 the trace buffer. It is omitted until one has been checked. Token totals cover

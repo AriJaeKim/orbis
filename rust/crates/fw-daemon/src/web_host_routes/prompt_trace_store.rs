@@ -3,7 +3,7 @@
 use super::*;
 
 mod accounting;
-pub(super) use accounting::CompletedPrompt;
+pub(super) use accounting::{CompletedPrompt, SentPrompt};
 pub use accounting::PromptAccounting;
 
 /// Snapshot of buffered [`PromptTraceEvent`] entries for one `prompt_id`.
