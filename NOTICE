@@ -53,8 +53,10 @@ scrubbing (agent/redaction/exact_stream.py), URL sk- slug filtering
 spilling (agent/hook_output_spill.py, utils/spill_safety.py), process-tree
 stop order with a survivor check
 (terminal_backends/process_registry_termination.py), bounded event replay
-(tui_gateway/event_replay.py), and open server-request re-delivery
-(tui_gateway/server_requests.py) from Hermes Agent
+(tui_gateway/event_replay.py), open server-request re-delivery
+(tui_gateway/server_requests.py), prompt-cache divergence attribution
+(agent/prompt_cache_lifecycle/divergence.py), and usage-anchored token
+accounting (agent/usage_anchor.py) from Hermes Agent
 under the MIT License below. The upstream LICENSE credits
 Copyright (c) 2025 Nous Research.
 Its PTY query responder (terminal_backends/pty_query_responder.py) inspired

@@ -94,6 +94,23 @@ pub(super) fn execution_response(
             if is_forbidden_model(&out.model) {
                 return error(502, "forbidden_model");
             }
+            if let Some(store) = trace_store {
+                // A retry can trim or restore history in a private copy, as can Auto
+                // when history after the frozen core holds a protected message.
+                let (_, history) = crate::frozen_context::split_cli(&resolved.history);
+                let sent_as_prepared = exec_attempts.len() <= 1
+                    && !(auto_route_policy.is_some() && history.iter().any(ChatMessage::protected));
+                store.record_accounting(
+                    prompt_id.as_deref(),
+                    &CompletedPrompt {
+                        thread_id: thread_id.as_deref(),
+                        request: &resolved,
+                        provider: &out.provider,
+                        model: &out.model,
+                        sent_as_prepared,
+                    },
+                );
+            }
             let mut execution = trace_store.zip(prompt_id.as_deref())
                 .map(|(store, id)| store.execution(id, &out.provider)).unwrap_or_default();
             execution.insert("provider".into(), json!(out.provider));

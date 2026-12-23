@@ -629,3 +629,45 @@ rate document. This uses the existing `token_economics.enabled` and
 skill directory. The daemon reads rates from disk. Missing rates leave
 affected costs unknown, and the endpoint reports unavailable if it has no
 usable token summary.
+
+### Prompt cache divergence and usage anchors
+
+After a prompt completes, `GET /v1/prompt/trace?id=<prompt_id>` can include two
+more objects. The daemon keeps SHA-256 digests of the last completed prompt for
+up to 64 threads. The digests stay in memory. They are never logged or returned,
+and no prompt text is kept.
+
+`cache_divergence` compares the prompt with the previous one in its thread.
+
+| Field | Meaning |
+| --- | --- |
+| `divergence_reason` | `no_baseline`, `prefix_preserved`, `content_changed`, `truncated` or `route_changed` |
+| `first_diverged_kind` | `system`, `tools`, `context`, `history_prefix` or `message_index` (the new message) |
+| `first_diverged_index` | Zero-based position of the first changed piece |
+| `preserved_prefix_pieces` | Unchanged leading pieces, or `null` without a baseline |
+| `total_pieces` | Pieces in this prompt |
+
+The daemon sees only the prompt it assembles. A provider CLI adds its own system
+prompt and tool schemas, so `tools` is not reported for these prompts. The
+daemon adds text such as the workspace note or retrieved context to each new
+question, but history stores the original question. The next turn therefore
+normally reports a `history_prefix` change at the previous question.
+
+`usage_anchor` compares the token estimate with the provider's prompt count.
+`estimate_basis` says how the estimate was made. `local` counts bytes only.
+`previous_anchor` starts from the provider count of an earlier prompt that is an
+unchanged prefix. `adjusted_anchor` starts from that count and swaps in
+estimates for the pieces that changed.
+`anchor_drift_tokens` is the provider count minus the estimate, and
+`anchor_drift_ratio` divides it by the provider count. When `status` is
+`unknown`, provider and drift fields are `null`. `unknown_reason` is
+`usage_unavailable` when the provider sent no complete count. It is
+`multiple_requests` after tool use, because summed usage does not price a single
+prompt.
+
+Both objects are omitted for prompts with attachments and prompts that a
+fallback may have rewritten.
+
+`GET /v1/token-economics` adds a `usage_anchor` summary of the prompts still in
+the trace buffer. It is omitted until one has been checked. Token totals cover
+anchored prompts only.

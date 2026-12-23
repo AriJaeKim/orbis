@@ -2,6 +2,10 @@
 
 use super::*;
 
+mod accounting;
+pub(super) use accounting::CompletedPrompt;
+pub use accounting::PromptAccounting;
+
 /// Snapshot of buffered [`PromptTraceEvent`] entries for one `prompt_id`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PromptTraceSnapshot {
@@ -16,6 +20,8 @@ pub struct PromptTraceSnapshot {
     pub rag_trace: Option<RagTracePayload>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<PromptAttemptRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounting: Option<PromptAccounting>,
 }
 
 #[derive(Debug, Default)]
@@ -31,11 +37,14 @@ pub(super) struct PromptTraceEntry {
     rag: Option<RagTraceRecord>,
     rag_trace: Option<RagTracePayload>,
     attempts: Vec<PromptAttemptRecord>,
+    accounting: Option<PromptAccounting>,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct PromptTraceInner {
     entries: BTreeMap<String, PromptTraceEntry>,
+    /// Digests of the last completed prompt, keyed by thread.
+    baselines: BTreeMap<String, accounting::ThreadBaseline>,
     seq_counter: u64,
 }
 
@@ -299,6 +308,7 @@ impl PromptTraceStore {
                 rag: None,
                 rag_trace: None,
                 attempts: Vec::new(),
+                accounting: None,
             };
         };
         let skip = after.unwrap_or(0).saturating_sub(entry.base_seq);
@@ -321,6 +331,7 @@ impl PromptTraceStore {
             } else {
                 Vec::new()
             },
+            accounting: entry.accounting.clone().filter(|_| detail),
         }
     }
 

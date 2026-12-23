@@ -14348,6 +14348,7 @@
     },
     "/v1/token-economics": {
       "get": {
+        "description": "The optional usage_anchor object compares local token estimates with provider-reported prompt tokens for recent prompts. It is omitted until a prompt completes. Its token and drift fields are null when status is unknown, never zero.",
         "responses": {
           "2XX": {
             "description": "Successful operation"
