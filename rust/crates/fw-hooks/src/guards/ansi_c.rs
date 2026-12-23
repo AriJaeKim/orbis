@@ -185,6 +185,22 @@ pub(super) fn find_ansi_c_span_end(command: &str, quote_pos: usize) -> Option<us
     None
 }
 
+/// The offset after the `$$` or the `$'...'` at `i`, if one is there. The second `$` of `$$` never
+/// starts an expansion. A quote that does not end takes the rest of the text, and `$'` has no
+/// meaning when `i` is `quoted` with `"`.
+pub(super) fn skip_dollar(text: &str, i: usize, quoted: bool) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if bytes.get(i) != Some(&b'$') {
+        return None;
+    }
+    let after = skip_continuations(bytes, i + 1);
+    match bytes.get(after)? {
+        b'$' => Some(after + 1),
+        b'\'' if !quoted => Some(find_ansi_c_span_end(text, after).unwrap_or(text.len())),
+        _ => None,
+    }
+}
+
 /// Rewrite shell-recognized ANSI-C `$'...'` spans into plain single-quoted decoded literals
 /// (and drop the `$` of `$"..."`). Non-executing and strictly budgeted.
 pub(super) fn expand_ansi_c_quotes(

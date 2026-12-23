@@ -52,17 +52,11 @@ pub(super) struct Substitution {
     process: bool,
 }
 
-/// The offset after the `'...'` or `$'...'` with its quote at `i`.
+/// The offset after the `'...'` at `i`.
 fn skip_single_quote(text: &str, i: usize) -> usize {
-    let bytes = text.as_bytes();
-    let escapes = i > 0 && bytes[i - 1] == b'$' && !(i > 1 && matches!(bytes[i - 2], b'$' | b'\\'));
-    if escapes {
-        return ansi_c::find_ansi_c_span_end(text, i).unwrap_or(bytes.len());
-    }
-    bytes[i + 1..]
-        .iter()
-        .position(|&b| b == b'\'')
-        .map_or(bytes.len(), |rel| i + rel + 2)
+    text[i + 1..]
+        .find('\'')
+        .map_or(text.len(), |rel| i + rel + 2)
 }
 
 /// End of the substitution body that starts at `start`: the offset of its closing `)`.
@@ -83,6 +77,11 @@ pub(super) fn body_end(text: &str, start: usize) -> usize {
             i += 1;
         } else if b == b'\'' && !*double {
             i = skip_single_quote(text, i);
+        } else if let Some(end) = ansi_c::skip_dollar(text, i, *double) {
+            if !*double {
+                state.note_word_at(text, i);
+            }
+            i = end;
         } else if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
             if !*double {
                 state.note_word_at(text, i);
@@ -149,6 +148,8 @@ pub(super) fn outer_substitutions(text: &str) -> Vec<Substitution> {
             i += 2;
         } else if b == b'\'' && !double {
             i = skip_single_quote(text, i);
+        } else if let Some(end) = ansi_c::skip_dollar(text, i, double) {
+            i = end;
         } else if b == b'#' && !double && ansi_c::is_shell_comment_start(text, i) {
             i += text[i..].find('\n').unwrap_or(bytes.len() - i);
         } else if (b == b'$' && next == Some(b'(')) || process {

@@ -168,8 +168,8 @@ pub(super) fn split_pipe_stages(text: &str, ps: bool) -> Vec<&str> {
             i += 1;
             continue;
         }
-        if !ps && bytes[i..].starts_with(b"$'") {
-            i = super::script_text::skip(text, i);
+        if let Some(end) = super::ansi_c::skip_dollar(text, i, false).filter(|_| !ps) {
+            i = end;
             continue;
         }
         if matches!(b, b'\'' | b'"') {
