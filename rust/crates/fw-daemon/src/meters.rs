@@ -192,29 +192,32 @@ fn claude_shadow_diagnostic(
         None if written.is_some() => "LegacyWriteFallback",
         None => "Unknown",
     };
-    let observation_age_min = if provenance == "TranscriptMtimeProxy" {
+    // Judge freshness on the raw age. Rounding is for display only, so an age just past
+    // the bound is stale even when it prints as the bound itself.
+    let raw_age_min = if provenance == "TranscriptMtimeProxy" {
         observed
             .filter(|(t, _)| *t != 0.0 && *t - now <= FUTURE_SKEW_S)
-            .map(|(t, _)| round_to(((now - t).max(0.0)) / 60.0, 1))
+            .map(|(t, _)| (now - t).max(0.0) / 60.0)
     } else {
         None
     };
+    let would_reject = raw_age_min.map(|age| age > max_age_min);
     let cache_write_age_min = written
         .filter(|(t, _)| *t - now <= FUTURE_SKEW_S)
         .map(|(t, _)| round_to(((now - t).max(0.0)) / 60.0, 1));
-    let shadow_freshness = match observation_age_min {
-        Some(age) if age > max_age_min => "stale",
-        Some(_) => "within_bound",
+    let shadow_freshness = match would_reject {
+        Some(true) => "stale",
+        Some(false) => "within_bound",
         None => "unknown",
     };
     json!({
         "shadow_only": true,
         "observation_age_provenance": provenance,
-        "observation_age_min": observation_age_min,
+        "observation_age_min": raw_age_min.map(|age| round_to(age, 1)),
         "cache_write_age_min": cache_write_age_min,
         "freshness_bound_min": max_age_min,
         "freshness": shadow_freshness,
-        "would_reject": (observation_age_min.map(|age| age > max_age_min)),
+        "would_reject": would_reject,
     })
 }
 
@@ -565,6 +568,35 @@ mod tests {
         assert_eq!(meter["shadow_diagnostic"]["freshness"], "stale");
         assert_eq!(meter["shadow_diagnostic"]["would_reject"], true);
         assert_eq!(meter["error"], "stale");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_staleness_uses_raw_age_not_the_rounded_display() {
+        let dir = temp_root("fw-meters-claude-shadow-boundary");
+        // (bound, age, displayed age, stale?), all in minutes.
+        for (max, age, shown, stale) in [
+            (30.0, 30.04, 30.0, true),
+            (30.0, 30.0, 30.0, false),
+            (30.0, 29.96, 30.0, false),
+            // Rounding up must not make a fresh sample stale either.
+            (29.97, 29.96, 30.0, false),
+        ] {
+            saved(
+                &dir,
+                &json!({"observed_at": NOW - age * 60.0, "written_at": NOW,
+                        "observation_provenance": "TranscriptMtimeProxy",
+                        "rate_limits": {"five_hour": {"used_percentage": 42}}}),
+            );
+            let meter = claude_meter(&dir, &la(), max, NOW);
+            let shadow = &meter["shadow_diagnostic"];
+            assert_eq!(shadow["observation_age_min"], shown, "{age}");
+            assert_eq!(shadow["would_reject"], stale, "{age}");
+            let freshness = if stale { "stale" } else { "within_bound" };
+            assert_eq!(shadow["freshness"], freshness, "{age}");
+            // The diagnostic agrees with the live meter decision at the boundary.
+            assert_eq!(meter["ok"], !stale, "{age}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
