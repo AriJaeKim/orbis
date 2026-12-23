@@ -122,3 +122,19 @@ fn only_one_daemon_claims_a_saved_prompt() {
     assert_eq!(first.claim_held("t"), Claim::Taken);
     assert_eq!(second.claim_held("t"), Claim::Gone);
 }
+
+#[test]
+fn clearing_an_owner_waits_for_a_budget_that_is_being_saved() {
+    let (outages, _) = ProviderOutages::open(&temp_root("outages-clear-race"), NOW);
+    assert!(outages.failed(outage("s", "t"), NOW).is_some());
+    let row = lock(&outages.memory).budgets.remove("s").unwrap();
+    std::thread::scope(|scope| {
+        let saving = lock(&outages.updates);
+        let clearing = scope.spawn(|| outages.clear_owner(Owner::Thread("t")));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!clearing.is_finished());
+        lock(&outages.memory).budgets.insert("s".into(), row);
+        drop(saving);
+    });
+    assert_eq!(outages.view(Owner::Thread("t"), NOW), None);
+}

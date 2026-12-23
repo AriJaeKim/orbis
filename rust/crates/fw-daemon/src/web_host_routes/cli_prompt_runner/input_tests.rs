@@ -131,3 +131,29 @@ fn an_outage_with_cut_output_or_a_blocked_trace_is_not_replayed() {
     traces.block_replay("outage-turn");
     assert!(!stub_outage_is_replayable("blocked", outage, Some(&traces)));
 }
+
+#[test]
+fn a_read_error_marks_the_output_as_cut() {
+    struct Fails(Option<std::io::ErrorKind>);
+    impl std::io::Read for Fails {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            self.0.take().map_or(Ok(0), |kind| Err(kind.into()))
+        }
+    }
+    let line = b"{\"type\":\"turn.started\"}\n";
+    let activity = std::sync::atomic::AtomicU64::new(0);
+    for (error, lost) in [
+        (None, false),
+        (Some(std::io::ErrorKind::Interrupted), false),
+        (Some(std::io::ErrorKind::Other), true),
+    ] {
+        let reader = || std::io::Read::chain(line.as_slice(), Fails(error));
+        assert_eq!(drain_cli_pipe(reader(), Instant::now(), &activity, |_| {}), !lost);
+        for json in [false, true] {
+            let (out, _, cut) = read_and_stream_stdout(
+                reader(), 1024, json, None, || {}, Instant::now(), &activity,
+            );
+            assert_eq!((out.as_slice(), cut), (line.as_slice(), lost), "{error:?} {json}");
+        }
+    }
+}

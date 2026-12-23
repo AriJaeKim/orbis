@@ -299,11 +299,11 @@ fn only_clean_pump_eof_flushes_partial_tail() {
         });
         assert_eq!(result.is_err(), panic);
         assert!(cap.buf.lock().unwrap().eof);
-        assert_eq!(cap.wait_and_snapshot(Instant::now(), 1024).0, "complete\n");
+        assert_eq!(cap.wait_and_snapshot(Instant::now(), 1024), ("complete\n".into(), false, false));
     }
     let cap = StreamCapture::new();
     cap.pump(bytes.as_slice(), 1024, streaming_and_lifecycle::test_stream_output());
-    assert_eq!(cap.wait_and_snapshot(Instant::now(), 1024).0, "complete\npartial");
+    assert_eq!(cap.wait_and_snapshot(Instant::now(), 1024), ("complete\npartial".into(), false, true));
 }
 
 #[test]
@@ -319,9 +319,9 @@ fn wait_and_snapshot_drops_partial_tail_when_truncated_or_before_eof() {
         state.truncated = true;
         state.eof = true;
     }
-    let (out, truncated) =
+    let (out, truncated, complete) =
         truncated_cap.wait_and_snapshot(Instant::now() + Duration::from_secs(1), 1024);
-    assert!(truncated);
+    assert!(truncated && !complete);
     assert_eq!(out, "ok line\n");
     assert!(!out.contains("ghp_partial"));
 
@@ -335,7 +335,8 @@ fn wait_and_snapshot_drops_partial_tail_when_truncated_or_before_eof() {
         state.truncated = false;
         state.eof = false;
     }
-    let (out, _truncated) = pre_eof_cap.wait_and_snapshot(Instant::now(), 1024);
+    let (out, truncated, complete) = pre_eof_cap.wait_and_snapshot(Instant::now(), 1024);
+    assert!(!truncated && !complete);
     assert_eq!(out, "ok line\n");
     assert!(!out.contains("ghp_partial"));
 
@@ -347,10 +348,50 @@ fn wait_and_snapshot_drops_partial_tail_when_truncated_or_before_eof() {
         state.truncated = false;
         state.eof = true;
     }
-    let (out, truncated) =
+    let (out, truncated, complete) =
         complete_cap.wait_and_snapshot(Instant::now() + Duration::from_secs(1), 1024);
-    assert!(!truncated);
+    assert!(!truncated && complete);
     assert_eq!(out, "ok line\nfinal partial");
+}
+
+#[test]
+fn an_outage_is_replayable_only_when_the_pipe_was_read_to_its_end() {
+    struct FailedRead;
+    impl Read for FailedRead {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("synthetic read failure"))
+        }
+    }
+
+    let replay_safe = |cap: &StreamCapture| {
+        let (stderr, truncated, complete) = cap.wait_and_snapshot(Instant::now(), 1024);
+        assert!(!truncated, "only the byte cap counts as truncation");
+        let error = crate::web_host_routes::captured_exit_failure(
+            "codex", Some(1), format!("HTTP 503\n{stderr}").as_bytes(), b"", complete,
+        );
+        crate::web_host_routes::CliExit::parse(&error.to_string()).unwrap().replay_safe_outage()
+    };
+    let output = streaming_and_lifecycle::test_stream_output;
+    let cap = StreamCapture::new();
+    cap.pump(b"HTTP 503\n".as_slice(), 1024, output());
+    assert!(replay_safe(&cap));
+
+    let aborted = StreamCapture::new();
+    aborted.pump(b"HTTP 503\n".as_slice().chain(FailedRead), 1024, output());
+    assert!(!replay_safe(&aborted));
+
+    let still_open = StreamCapture::new();
+    still_open.buf.lock().unwrap().bytes.extend_from_slice(b"HTTP 503\n");
+    assert!(!replay_safe(&still_open));
+
+    std::thread::scope(|scope| {
+        let holder = scope.spawn(|| {
+            let _held = cap.buf.lock().unwrap();
+            panic!("synthetic holder panic");
+        });
+        assert!(holder.join().is_err());
+    });
+    assert!(!replay_safe(&cap), "a poisoned capture proves nothing");
 }
 
 #[test]
@@ -454,7 +495,7 @@ fn stream_capture_with_exact_secrets_masks_opaque_values_on_snapshot() {
         state.truncated = false;
         state.eof = true;
     }
-    let (out, truncated) = cap.wait_and_snapshot(Instant::now() + Duration::from_secs(1), 4096);
+    let (out, truncated, _) = cap.wait_and_snapshot(Instant::now() + Duration::from_secs(1), 4096);
     assert!(!truncated);
     assert!(!out.contains(exact), "StreamCapture leaked exact secret: {out:?}");
     assert_eq!(out, "line1 <redacted>\ntrail <redacted>");

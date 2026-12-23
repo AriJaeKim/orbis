@@ -44,7 +44,7 @@ fn exited_outcome_appends_survivor_note_without_mutating_reply_source() {
             code: Some(0),
             stdout: "all good",
             stdout_truncated: false,
-            stderr_truncated: false,
+            complete: true,
             stderr: "",
             survivors: fw_meters::Survivors::Some(2),
         },
@@ -70,7 +70,7 @@ fn exited_outcome_appends_survivor_note_without_mutating_reply_source() {
             code: Some(0),
             stdout: "   \n",
             stdout_truncated: false,
-            stderr_truncated: false,
+            complete: true,
             stderr: "",
             survivors: fw_meters::Survivors::Unknown,
         },
@@ -91,7 +91,7 @@ fn exited_outcome_appends_survivor_note_without_mutating_reply_source() {
             code: Some(2),
             stdout: "",
             stdout_truncated: false,
-            stderr_truncated: false,
+            complete: true,
             stderr: "boom",
             survivors: fw_meters::Survivors::Some(1),
         },
@@ -122,7 +122,7 @@ fn scheduled_nonzero_exit_preserves_cli_failed_receipt_with_survivors() {
                 code: Some(1),
                 stdout: "",
                 stdout_truncated: false,
-                stderr_truncated: false,
+                complete: true,
                 stderr: "authentication required",
                 survivors,
             },
@@ -146,7 +146,7 @@ fn scheduled_nonzero_exit_preserves_cli_failed_receipt_with_survivors() {
                 code: Some(101),
                 stdout: "",
                 stdout_truncated: false,
-                stderr_truncated: false,
+                complete: true,
                 stderr: "connection reset",
                 survivors,
             },
@@ -175,15 +175,15 @@ fn only_an_untouched_provider_outage_is_reported_for_a_retry() {
         }
     }
     let overloaded = r#"API Error: 529 {"type":"error","error":{"type":"overloaded_error"}}"#;
-    for (program, stdout, stderr, stdout_truncated, stderr_truncated, expected) in [
-        ("codex", "", overloaded, false, false, 1),
-        ("claude", "", overloaded, false, false, 0),
+    for (program, stdout, stderr, stdout_truncated, complete, expected) in [
+        ("codex", "", overloaded, false, true, 1),
+        ("claude", "", overloaded, false, true, 0),
         ("codex", "", overloaded, true, false, 0),
-        ("codex", "", overloaded, false, true, 0),
-        ("codex", "I changed 529 lines.", overloaded, false, false, 0),
-        ("codex", "", "boom", false, false, 0),
-        ("codex", "", "connection refused", false, false, 0),
-        ("codex", "API Error: 529 overloaded_error", "", false, false, 0),
+        ("codex", "", overloaded, false, false, 0),
+        ("codex", "I changed 529 lines.", overloaded, false, true, 0),
+        ("codex", "", "boom", false, true, 0),
+        ("codex", "", "connection refused", false, true, 0),
+        ("codex", "API Error: 529 overloaded_error", "", false, true, 0),
     ] {
         let sink = Outages::default();
         let (state, ..) = resolve_exited_outcome(
@@ -194,7 +194,7 @@ fn only_an_untouched_provider_outage_is_reported_for_a_retry() {
                 code: Some(1),
                 stdout,
                 stdout_truncated,
-                stderr_truncated,
+                complete,
                 stderr,
                 survivors: fw_meters::Survivors::Some(0),
             },

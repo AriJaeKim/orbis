@@ -457,7 +457,7 @@ impl CliPromptRunner for StdCliPromptRunner {
         let err_auth = Arc::clone(&saw_stderr_auth);
         thread::spawn(move || {
             let (mut out, mut cut) = (Vec::with_capacity(MAX_CLI_STDERR_BYTES), false);
-            drain_cli_pipe(stderr, started, &err_activity, |bytes| {
+            let eof = drain_cli_pipe(stderr, started, &err_activity, |bytes| {
                 let kept = bytes.len().min(MAX_CLI_STDERR_BYTES - out.len());
                 cut |= kept < bytes.len();
                 out.extend_from_slice(&bytes[..kept]);
@@ -465,7 +465,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                     err_auth.store(true, Ordering::Release);
                 }
             });
-            let _ = err_tx.send((out, cut));
+            let _ = err_tx.send((out, cut || !eof));
         });
         let emit_line = |line: &[u8]| {
             if let (Some(pid), Some(store)) = (trace_prompt_id.as_deref(), effective_trace) {

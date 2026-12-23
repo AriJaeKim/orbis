@@ -180,17 +180,17 @@ pub(super) fn drain_cli_pipe(
     started: Instant,
     last_activity_ms: &std::sync::atomic::AtomicU64,
     mut consume: impl FnMut(&[u8]),
-) {
+) -> bool {
     let mut chunk = [0u8; PROMPT_STDOUT_READ_CHUNK_BYTES];
     loop {
         match reader.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => return true,
             Ok(n) => {
                 last_activity_ms.store(elapsed_millis_u64(started), Ordering::Release);
                 consume(&chunk[..n]);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(_) => return false, // The rest of the output is lost.
         }
     }
 }
@@ -352,7 +352,7 @@ pub(super) fn read_and_stream_stdout(
     if !stream_json {
         let mut out = Vec::with_capacity(hard_cap.min(MAX_CLI_STDERR_BYTES));
         let mut observed = 0;
-        drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
+        let eof = drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
             out.extend_from_slice(&bytes[..bytes.len().min(hard_cap - out.len())]);
             // Borrow the capture buffer so a split UTF-8 scalar waits for its next byte.
             while observed < out.len() {
@@ -375,7 +375,7 @@ pub(super) fn read_and_stream_stdout(
                 }
             }
         });
-        let cut = out.len() > limit;
+        let cut = !eof || out.len() > limit;
         return (out, Vec::new(), cut);
     }
 
@@ -444,7 +444,7 @@ pub(super) fn read_and_stream_stdout(
             }
         }
     };
-    drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
+    let eof = drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
         out.extend_from_slice(&bytes[..bytes.len().min(hard_cap - out.len())]);
         for part in bytes.split_inclusive(|&b| b == b'\n') {
             let content = part.strip_suffix(b"\n").unwrap_or(part);
@@ -461,7 +461,7 @@ pub(super) fn read_and_stream_stdout(
         }
     });
     finish_line(&line, overflowed);
-    let cut = out.len() > limit || lost_frame;
+    let cut = !eof || out.len() > limit || lost_frame;
     // An image-only completion can have no agent_message at all. Never
     // use an image to turn a discarded oversized frame into success.
     if out.len() > limit && (!reply.is_empty() || (!lost_frame && !images.is_empty())) {

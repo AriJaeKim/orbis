@@ -135,7 +135,12 @@ fn replay_safe(program: &str, stderr: &str, stdout: &str) -> bool {
         // Claude always reports a run on stdout, so silence there proves nothing.
         return program == "codex" && stderr.lines().filter(|line| !line.trim().is_empty()).count() <= MAX_BARE_STDERR_LINES;
     }
-    lines.all(|line| serde_json::from_str(line).is_ok_and(|frame| without_output(&frame)))
+    // Only Claude's result frame counts its output tokens. A stream without one was cut off.
+    let mut proven = program == "codex";
+    lines.all(|line| serde_json::from_str::<Value>(line).is_ok_and(|frame| {
+        proven |= frame["type"] == "result";
+        without_output(&frame)
+    })) && proven
 }
 
 /// Seconds after "retry-after", in milliseconds. An HTTP date is ignored.
@@ -236,6 +241,9 @@ mod tests {
         let failed = r#"{"type":"result","is_error":true,"num_turns":1,"usage":{"output_tokens":0}}"#;
         assert!(safe("codex", " \n") && !safe("claude", "") && !safe("claude", " \n"));
         assert!(safe("claude", &format!("{init}\n{failed}\n")));
+        let retry = r#"{"type":"system","subtype":"api_retry"}"#;
+        assert!(!safe("claude", init) && !safe("claude", retry));
+        assert!(!safe("claude", &format!("{init}\n{retry}\n")));
         assert!(safe("codex", "{\"type\":\"thread.started\"}\n{\"type\":\"turn.failed\"}"));
         for stdout in [
             "partial reply",

@@ -41,7 +41,8 @@ struct ExitedContext<'a> {
     stdout: &'a str,
     stdout_truncated: bool,
     stderr: &'a str,
-    stderr_truncated: bool,
+    /// Both streams were read to their end and nothing was cut.
+    complete: bool,
     survivors: fw_meters::Survivors,
 }
 
@@ -75,8 +76,7 @@ fn resolve_exited_outcome(
             ),
         }
     } else {
-        let complete = !ctx.stdout_truncated && !ctx.stderr_truncated;
-        if complete
+        if ctx.complete
             && let Some(wait) = crate::runner::replayable_outage(ctx.program, ctx.code, ctx.stdout, ctx.stderr)
         {
             sink.provider_outage(wait);
@@ -90,7 +90,7 @@ fn resolve_exited_outcome(
                 ctx.code,
                 ctx.stderr.as_bytes(),
                 ctx.stdout.as_bytes(),
-                complete,
+                ctx.complete,
             )
             .to_string()
         } else {
@@ -584,9 +584,9 @@ impl AgentRunner for SubprocessAgentRunner {
                 let (reason, survivors) = monitor_child(&monitor_entry, deadline);
 
                 let drain_deadline = Instant::now() + Duration::from_millis(PIPE_DRAIN_GRACE_MS);
-                let (stdout, stdout_truncated) =
+                let (stdout, stdout_truncated, stdout_complete) =
                     stdout_capture.wait_and_snapshot(drain_deadline, max_capture);
-                let (stderr, stderr_truncated) =
+                let (stderr, stderr_truncated, stderr_complete) =
                     stderr_capture.wait_and_snapshot(drain_deadline, max_capture);
 
                 // After a normal exit the guard is still in its slot: kill any grandchildren left
@@ -646,7 +646,7 @@ impl AgentRunner for SubprocessAgentRunner {
                                 stdout: &stdout,
                                 stdout_truncated,
                                 stderr: &stderr,
-                                stderr_truncated,
+                                complete: stdout_complete && stderr_complete,
                                 survivors,
                             },
                             sink.as_ref(),

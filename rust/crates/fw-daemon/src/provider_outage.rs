@@ -302,10 +302,11 @@ impl ProviderOutages {
     pub(crate) fn clear_owner(&self, owner: Owner<'_>) {
         let (kind, id) = owner.parts();
         let owned = |row: &BudgetRow| row.owner_kind == kind && row.owner_id == id;
+        // A budget that is being saved right now must be seen, so wait for the writer first.
+        let _updates = lock(&self.updates);
         if !lock(&self.memory).budgets.values().any(owned) {
             return;
         }
-        let _updates = lock(&self.updates);
         let _ = self.note(self.store.delete_budgets(kind, id));
         lock(&self.memory).budgets.retain(|_, row| !owned(row));
     }
