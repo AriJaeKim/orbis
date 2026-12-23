@@ -147,6 +147,7 @@ mod results {
                 .unwrap()
                 .project("office.test");
             assert_eq!(result["id"], "office.test:worker");
+            assert_eq!(result["host_name"], "office");
             assert_eq!(result["summary"], "answer");
             assert_eq!(result["error"], "failed");
             assert_eq!(result["peer_receipt"]["summary"], "worker receipt");
@@ -537,6 +538,7 @@ impl WorkloadBalancer {
 fn project(name: &str, agent: &Agent) -> Value {
     let mut row = json!(agent);
     row["target_node"] = json!(name);
+    row["host_name"] = json!(crate::host_label::short(name));
     row["remote_id"] = json!(agent.id);
     row["id"] = json!(format!("{name}:{}", agent.id));
     row

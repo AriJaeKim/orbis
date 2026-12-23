@@ -52,6 +52,7 @@
   const share = section.querySelector("[data-share]");
   const status = section.querySelector("[role=status]");
   const list = section.querySelector("[data-linked]");
+  const configArea = section.querySelector("[data-config-sync]");
   const boxes = Array.from(share.querySelectorAll("input"));
   const projectForm = section.querySelector("[data-projects]");
   const output = section.querySelector("[data-output]");
@@ -238,8 +239,60 @@
     list.append(area);
   }
 
-  function render(peers, t3) {
+  const roleNames = {main: "Main", backup: "Backup", worker: "Worker"};
+  const syncNames = {in_sync: "In Sync", fallback_active: "Fallback Active", stale: "Stale",
+    unconfigured: "Not set up", unknown: "Not checked", offline: "Offline", refused: "Refused"};
+  const syncErrors = {
+    main_not_selected: "Choose the Main computer.",
+    main_not_linked: "Link the Main computer again.",
+    main_refused: "Main refused this computer. Link it again on both computers.",
+    main_not_ready: "Choose Main on that computer too.",
+    main_offline: "Main is offline and no verified backup is available.",
+    main_not_verified: "Main is offline. This computer must sync with Main once before it can use Backup.",
+    main_and_backup_offline: "Main and Backup are offline. This computer keeps its last verified settings.",
+    another_main: "Another computer is also set as Main. Keep only one."
+  };
+  let lastConfig = null;
+  let lastConfigPeers = [];
+  function roleSelect(label, role, node_id) {
+    const select = element("select", "", "");
+    select.setAttribute("aria-label", "Config role for " + label);
+    for (const [value, text] of Object.entries(roleNames)) {
+      const option = element("option", text, "");
+      option.value = value;
+      option.selected = value === role;
+      select.append(option);
+    }
+    select.value = role;
+    select.onchange = () => change({action: "set_role", role: select.value, ...(node_id ? {node_id} : {})});
+    return select;
+  }
+  function renderConfig(config, peers) {
+    if (!configArea) return;
+    lastConfig = config;
+    lastConfigPeers = peers;
+    configArea.replaceChildren();
+    if (!config) return;
+    const line = (label, role, state, node_id) => {
+      const row = element("div", "", "stack");
+      row.append(element("strong", label, "lane-title"),
+        element("span", (roleNames[role] || "Worker") + " \u00b7 " + (syncNames[state] || "Unknown"), "lane-sub"),
+        roleSelect(label, role || "worker", node_id));
+      configArea.append(row);
+    };
+    const synced = config.last_sync_at_ms ? new Date(config.last_sync_at_ms).toLocaleString() : "never";
+    configArea.append(element("strong", "Config sync", "lane-title"),
+      element("div", (syncNames[config.status] || "Unknown") + " \u00b7 Revision " + (config.config_revision || 0) +
+        " \u00b7 Last sync " + synced, "lane-sub"));
+    if (config.error) configArea.append(element("div", syncErrors[config.error] || "Config sync needs attention: " + config.error, "lane-sub"));
+    line("This computer", config.local_role, config.status);
+    for (const peer of peers) if (peer.role) line(peer.node_id, peer.role, peer.sync_status, peer.node_id);
+    configArea.append(button("Sync Now", () => change({action: "sync_config"})));
+  }
+
+  function render(peers, t3, config) {
     window.fwPairing?.failover?.remember(peers);
+    renderConfig(config, peers);
     list.replaceChildren();
     if (!peers.length) list.append(element("p", "No computers linked.", "lane-sub"));
     for (const peer of peers) {
@@ -289,16 +342,22 @@
     generation++;
     viewing++;
     if (output) { output.hidden = true; output.textContent = ""; }
-    status.textContent = "Connecting…";
+    const configChange = body.action === "set_role" || body.action === "sync_config";
+    status.textContent = configChange ? "Updating config sync…" : "Connecting…";
     try {
       const { V1_ROUTES } = await import("./generated/v1-routes.js");
       const result = await request(V1_ROUTES.postPeers, body);
-      render(result.peers);
-      status.textContent = result.revoked === false ? "Unlinked locally. Remote sign-out unconfirmed." :
+      render(result.peers, result.t3, result.config_sync);
+      if (configChange) status.textContent = result.config_sync?.error ? "Config sync needs attention." :
+        body.action === "set_role" ? "Computer role saved." : "Config sync checked.";
+      else status.textContent = result.revoked === false ? "Unlinked locally. Remote sign-out unconfirmed." :
         body.action === "link" ? "Computer linked." : "Unlinked.";
       window.refreshParallelWorkLanes?.();
     } catch {
-      status.textContent = "Could not update peer. Check the private HTTPS address, certificate and code or login.";
+      if (configChange) {
+        renderConfig(lastConfig, lastConfigPeers);
+        status.textContent = "Could not update config sync. Check that the computers are linked and online.";
+      } else status.textContent = "Could not update peer. Check the private HTTPS address, certificate and code or login.";
     } finally { busy = false; }
   }
   form.onsubmit = event => {
@@ -312,13 +371,13 @@
     return change(body);
   };
   async function refresh(force = false) {
-    if (busy || !section.open || document.hidden || (!force && list.contains?.(document.activeElement))
+    if (busy || !section.open || document.hidden || (!force && (list.contains?.(document.activeElement) || configArea?.contains?.(document.activeElement)))
         || (!force && Array.from(list.querySelectorAll?.("textarea, input[type=text]") || []).some(t => t.value))) return;
     const current = ++generation;
     try {
       const { V1_ROUTES } = await import("./generated/v1-routes.js");
       const result = await request(V1_ROUTES.getPeers);
-      if (current === generation) render(result.peers, result.t3);
+      if (current === generation) render(result.peers, result.t3, result.config_sync);
     } catch {
       if (current === generation) list.replaceChildren(element("p", "Peer status unavailable.", "lane-sub"));
     }

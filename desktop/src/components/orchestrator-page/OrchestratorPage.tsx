@@ -14,6 +14,7 @@ import {
 import { SideChatsStrip, type SideChatItem } from "./SideChatsStrip";
 import { DelegateActivityRow } from "./DelegateActivityRow";
 import { TailList, useRepin } from "../../chatViewport";
+import { HostBadge } from "../../HostBadge";
 import { ThreadDensityToggle } from "../../ThreadDensityToggle";
 import { resolveThreadDensityPreset, useCustomThreadLayout, useThreadDensity, type CustomThreadLayout, type ThreadDensity } from "../../threadDensity";
 import {
@@ -85,6 +86,8 @@ export interface OrchestratorPageViewProps {
   onJumpToBottom?: () => void;
   onSend?: () => void;
   sideChats?: readonly SideChatItem[];
+  /** The computer that runs the open thread. */
+  hostName?: string | null;
   activeSideChatId?: string | null;
   onSelectSideChat?: (id: string, item: SideChatItem) => void;
   onInspectSubagents?: () => void;
@@ -95,7 +98,7 @@ export interface OrchestratorPageViewProps {
 
 export interface OrchestratorPageProps {
   syncDelegation?: boolean;
-  routeThread?: { id: string; model: string; provider: string };
+  routeThread?: { id: string; model: string; provider: string; host_name?: string };
   state: OrchestratorState;
   entries: readonly StreamEntry[];
   /** Host-injected write path. Absent => fail-closed read-only. */
@@ -165,6 +168,7 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
       <header className="orch-top" style={{ position: "sticky", top: 0 }}>
         <button type="button" className="orch-back" onClick={p.onBack}>← Back</button>
         <strong>Orchestrator</strong>
+        <HostBadge name={p.hostName} className="orch-pill" />
         <span className={`orch-pill orch-${p.state.status}`} role="status">● {formatStatusPill(p.state)}</span>
         {output.toolbar}
         {p.onDensityChange && <ThreadDensityToggle density={density} onChange={p.onDensityChange} customLayout={p.customLayout} className="orch-density-toggle" />}
@@ -468,6 +472,7 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
       onJumpToBottom={jumpToBottom}
       onSend={send}
       sideChats={props.sideChats}
+      hostName={thread?.host_name ?? props.sideChats?.find(chat => chat.id === props.activeSideChatId)?.hostName}
       activeSideChatId={props.activeSideChatId}
       onSelectSideChat={props.onSelectSideChat}
       onInspectSubagents={props.onInspectSubagents}

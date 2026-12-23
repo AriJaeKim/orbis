@@ -20,10 +20,12 @@ use crate::contract::{DashboardSnapshot, ShellError, ShellErrorCode};
 use crate::{is_dir_non_reparse, is_regular_non_reparse, open_no_follow, providers};
 
 pub(crate) mod media;
+mod peer_config;
 pub(crate) mod steer;
 mod thread_summaries;
 #[cfg(test)]
 mod receipt_tests;
+pub use peer_config::{change_peer_config, get_peers};
 pub use thread_summaries::list_thread_summaries;
 
 /// Folder under the skill directory that holds the daemon's private state.
@@ -1602,13 +1604,13 @@ mod tests {
         std::fs::write(skill.join(DAEMON_DIR).join(LOCAL_API_FILE), serde_json::to_vec(&value).unwrap()).unwrap();
     }
 
-    fn api(port: u16) -> LocalApi {
+    pub(super) fn api(port: u16) -> LocalApi {
         validate_local_api(&serde_json::json!({"port": 1, "token": TOKEN, "instance": "i", "http_port": port}))
             .unwrap()
             .unwrap()
     }
 
-    fn http(code: &str, body: &[u8]) -> Vec<u8> {
+    pub(super) fn http(code: &str, body: &[u8]) -> Vec<u8> {
         let mut r = format!(
             "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
@@ -1637,7 +1639,7 @@ mod tests {
     }
 
     /// Serve `n` connections on 127.0.0.1:0; `respond` maps each request head to a reply. Heads are sent back.
-    fn serve(n: usize, respond: fn(&str) -> Vec<u8>) -> (u16, mpsc::Receiver<String>) {
+    pub(super) fn serve(n: usize, respond: fn(&str) -> Vec<u8>) -> (u16, mpsc::Receiver<String>) {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = mpsc::channel();

@@ -99,7 +99,11 @@
       }
       from = next;
       if (stream._fwWindow) stream._fwWindow.anchor = key(msgs[from]);
-      if (!from) bar.remove();
+      if (!from) {
+        bar.remove();
+        // state_classes.js clears this after the click; the height below must already include the bar.
+        stream.querySelector(".fw-thread-older-bar")?.classList.remove("fw-before-window");
+      }
       stream.scrollTop = top + stream.scrollHeight - height;
       root.fwThreadMedia?.remount?.(stream);
     });

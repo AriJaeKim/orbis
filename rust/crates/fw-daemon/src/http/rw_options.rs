@@ -252,6 +252,24 @@ pub(crate) fn save_pacing_patch(
     now_ms: i64,
     registry_provider: Option<&str>,
 ) -> Result<(crate::toggles::ToggleState, Map<String, Value>), Response> {
+    let changed: Vec<String> = patch.provider_pacing.iter().flatten()
+        .filter(|(_, entry)| entry.as_ref().is_none_or(|p| p.mode.is_some()))
+        .map(|(id, _)| id.clone()).collect();
+    save_pacing_modes(dir, registry_provider, |mirror| {
+        store.apply_patch_with_mirror(patch, now_ms, |state| mirror(state, &changed))
+    })
+}
+
+type PacingMirror<'a> =
+    &'a mut dyn FnMut(&crate::toggles::ToggleState, &[String]) -> Result<(), crate::toggles::ToggleError>;
+
+/// `commit` saves the toggles. Just before its atomic write, it calls the mirror with
+/// the new state and the providers whose mode changed.
+pub(crate) fn save_pacing_modes(
+    dir: &std::path::Path,
+    registry_provider: Option<&str>,
+    commit: impl FnOnce(PacingMirror<'_>) -> Result<crate::toggles::ToggleState, crate::toggles::ToggleError>,
+) -> Result<(crate::toggles::ToggleState, Map<String, Value>), Response> {
     let path = dir.join("config.json");
     match crate::storage::regular_exists_no_follow(&path) {
         Ok(true) => {}
@@ -295,12 +313,10 @@ pub(crate) fn save_pacing_patch(
     };
     let mut written = false;
     let mut failed = false;
-    let result = store.apply_patch_with_mirror(patch, now_ms, |state| {
-        for (id, entry) in patch.provider_pacing.iter().flatten() {
-            if entry.as_ref().is_none_or(|p| p.mode.is_some()) {
-                crate::runtime::clear_cloud_aliases(&mut modes, id);
-                modes.remove(id);
-            }
+    let result = commit(&mut |state, changed| {
+        for id in changed {
+            crate::runtime::clear_cloud_aliases(&mut modes, id);
+            modes.remove(id);
         }
         for (id, settings) in &state.provider_pacing {
             if let Some(mode) = &settings.mode {

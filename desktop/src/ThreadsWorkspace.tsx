@@ -5,6 +5,7 @@
 
 import { DelegatePicker, type DelegatePickerProps } from "./DelegatePicker";
 import type { CSSProperties } from "react";
+import { HostBadge } from "./HostBadge";
 import type { ThreadChange } from "./daemonApi";
 import { WindowedList } from "./chatViewport";
 import { ThreadActionScope } from "./ThreadActionScope";
@@ -375,7 +376,7 @@ export function ThreadsWorkspaceDrawer({
               data-delegate-parent-id={selectedThreadId}
               style={{ fontSize: "12px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
             >
-              {`Target: ${selectedThread.title}`}
+              {`Target: ${selectedThread.title} `}<HostBadge name={selectedThread.hostName} />
             </div>
           )}
           <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>

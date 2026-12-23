@@ -220,6 +220,23 @@ test("an early flush cancels the scheduled frame and a failing deferred job does
   assert.deepEqual([ran, errors], [["row", "good"], ["boom"]]);
 });
 
+test("the server's older bar stays hidden until every loaded row is mounted", async t => {
+  const ctx = client(t);
+  vm.runInContext(read("assets/state_classes.js"), ctx);
+  await new Promise(resolve => setTimeout(resolve));
+  render(ctx, messages(0, 60));
+  const older = ctx.document.createElement("div");
+  older.className = "fw-thread-older-bar";
+  ctx.stream.prepend(older);
+  await Promise.resolve();
+  assert.ok(older.classList.contains("fw-before-window"));
+  ctx.stream.querySelector(".fw-chat-window-bar button").click();
+  assert.equal(ctx.stream.querySelector(".fw-chat-window-bar"), null);
+  assert.ok(!older.classList.contains("fw-before-window"), "shown before the scroll position is restored");
+  await Promise.resolve();
+  assert.ok(!older.classList.contains("fw-before-window"));
+});
+
 test("reloading a long Main Console neither saves nor keeps a stale window bar", t => {
   const ctx = client(t);
   ctx.MAIN_CONSOLE_ID = "main";

@@ -624,7 +624,7 @@ function validThread(row: unknown, id: string): row is DaemonThreadRecord {
   if (!isObj(row) || row.id !== id || !Array.isArray(row.messages)
     || !["title", "provider", "model", "created_at", "updated_at"].every(key =>
       typeof row[key] === "string" && row[key].length > 0)
-    || !["role", "effort", "source"].every(key => row[key] === undefined || typeof row[key] === "string")
+    || !["role", "effort", "source", "host_name"].every(key => row[key] === undefined || typeof row[key] === "string")
     || !["pinned", "starred", "archived", "settled"].every(key =>
       row[key] === undefined || typeof row[key] === "boolean")
     || (row.project_id != null && typeof row.project_id !== "string")

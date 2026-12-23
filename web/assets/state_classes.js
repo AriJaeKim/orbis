@@ -79,6 +79,11 @@
       while (next && !(next.classList.contains("app-main") && next.contains(overview))) next = next.nextElementSibling;
       set(header, "fw-ov-active", active && next);
     }
+    for (const older of doc.getElementsByClassName("fw-thread-older-bar")) {
+      let next = older.nextElementSibling;
+      while (next && !next.classList.contains("fw-chat-window-bar")) next = next.nextElementSibling;
+      set(older, "fw-before-window", next);
+    }
     set(toast, "fw-before-pill", pill && !pill.hidden && toast?.nextElementSibling === pill);
   }
 

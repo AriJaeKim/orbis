@@ -277,7 +277,7 @@ pub(super) fn thread_page_from_tail(
     };
     Ok(json!({
         "schema_version": SCHEMA_VERSION,
-        "thread": page.thread,
+        "thread": crate::host_label::here(&page.thread),
         "older_cursor": older_cursor,
         "has_more": page.has_more,
     }))

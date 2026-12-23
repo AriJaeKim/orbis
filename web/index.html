@@ -14929,7 +14929,7 @@ html[data-mode="complex"] #chatContext { display: inline-block; }
 .fw-chat-subagent-detail { margin-bottom: 6px; max-height: 240px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: 12px; color: var(--ink-2); }
 .fw-chat-window-bar, .fw-show-more { display: block; margin: 6px auto; text-align: center; }
 /* The server's older page waits until every already-loaded row is mounted. */
-.fw-thread-older-bar:has(~ .fw-chat-window-bar) { display: none; }
+.fw-thread-older-bar.fw-before-window { display: none; }
 .fw-chat-subagent-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fw-chat-subagent-status {
   flex: none;
@@ -16199,6 +16199,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
       <div><button class="mini-btn is-accent" type="submit">Link computer</button></div>
     </form>
     <p role="status"></p>
+    <div class="stack" data-config-sync></div>
     <div class="stack" data-linked></div>
     <details><summary>Allow incoming read-only work</summary>
       <p>Choose the providers this computer offers. Full Fleet with mesh preference can send portable read-only tasks automatically.</p>
@@ -20703,6 +20704,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
         <button class="orch-back-icon" id="orchBack" type="button" autofocus aria-label="Close Main Chat">→</button>
         <div class="orch-title-stack">
           <h2 id="orchPageTitle">Main Console</h2>
+          <span class="tag" id="orchHost" style="align-self:flex-start" hidden></span>
           <span class="orch-subtitle" id="orchStatus" role="status">Workspace · Local Host</span>
         </div>
       </div>
@@ -21758,6 +21760,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="/assets/pack_provenance.js"></script>
 <script src="/assets/turn_events_panel.js"></script>
 <script src="/assets/context_lifecycle_panel.js"></script>
+<script src="/assets/host_labels.js"></script>
 <script src="/assets/thread_main_model.js"></script>
 <script src="/assets/thread_mailbox_panel.js"></script>
 <script id="fwReviewProcessScript" src="/assets/review_process_ui.js"></script>
@@ -67048,6 +67051,7 @@ function fwRecentWork(host, work) {
   let mainConsoleDefaultApplied = false;
   function setActiveChatThread(tid) {
     activeThreadId = window.__fwActiveChatThreadId = tid;
+    window.fwHost?.header(tid);
     const isMain = tid === MAIN_CONSOLE_ID;
     mainConsoleBtn.classList.toggle("is-active", isMain);
     if (isMain) mainConsoleBtn.setAttribute("aria-current", "page");
@@ -67651,6 +67655,8 @@ function fwRecentWork(host, work) {
       snippet: String(d.summary || d.prompt || d.task || "").slice(0, 120),
       updated_at: d.updated_at || d.finished_at || d.started_at || d.created_at || "",
       _isDelegateEntry: true,
+      host_name: d.host_name,
+      target_node: d.target_node,
       parent_thread_id: d.parent_thread_id,
       _delegateId: delId,
       _delegateThreadId: delTid
@@ -68364,7 +68370,7 @@ function fwRecentWork(host, work) {
     const owner = window.FW_PROJECTS_API?.forThread(id);
     row.className = "fw-chats-thread-item" + (owner ? " fw-project-lead" : "") + (isScheduledThreadRecord(thread) ? " is-scheduled" : "");
     row.innerHTML = '<div class="fw-chats-thread-row1"><span class="tag">T3</span><span class="fw-chats-thread-title">' +
-      (thread.parent_thread_id ? "↳ " : "") + esc(thread.title || thread.id) + '</span></div><div class="fw-chats-thread-snippet">' +
+      (thread.parent_thread_id ? "↳ " : "") + esc(thread.title || thread.id) + '</span>' + (window.fwHost?.html(thread) || "") + '</div><div class="fw-chats-thread-snippet">' +
       esc(thread.preview || "") + '</div><div class="fw-chats-thread-meta">' +
       esc([thread.project, thread.status, thread.model || thread.provider, Number.isInteger(thread.subagents_count) && thread.subagents_count + " agents"].filter(Boolean).join(" / ")) + '</div>';
     if (owner) row.querySelector(".tag").textContent = owner.name + " · Project Orchestrator";
@@ -68397,7 +68403,7 @@ function fwRecentWork(host, work) {
       if (running && recent.length) listEl.querySelector(".live-empty-note")?.remove();
     }
     const versions = recent.map(t => JSON.stringify([t.id, t.parent_thread_id, t.title, t.preview, t.project, t.status,
-      t.model, t.provider, t.subagents_count, t.pinned, t.starred, t.openRun, t.project_id,
+      t.model, t.provider, t.subagents_count, t.pinned, t.starred, t.openRun, t.project_id, window.fwHost?.name(t),
       window.FW_PROJECTS_API?.forThread?.("t3:" + t.id)?.name, isScheduledThreadRecord(t)]));
     if (previous.length === recent.length && versions.every((v, i) => previous[i]._fwVersion === v)) {
       // The click must still open the latest thread metadata.
@@ -68761,7 +68767,8 @@ function fwRecentWork(host, work) {
         + (isMain ? '<span class="tag">Main</span>' : '')
         + (isSubs ? '<span class="tag">Subs</span>' : '')
         + (flags.pinned && !isMain && !isSubs ? '<span class="tag">Pinned</span>' : '')
-        + (flags.starred ? '<span class="tag">Starred</span>' : '');
+        + (flags.starred ? '<span class="tag">Starred</span>' : '')
+        + (window.fwHost?.html(t) || '');
       const led = (isRunningStatus(st) || st === "scheduled") ? "accent" : (isFailedStatus(st) ? "danger" : (st === "paused" ? "warn" : "ok"));
       const src = formatThreadSource(t);
       const snippet = t.snippet || t.preview || "";
@@ -69851,7 +69858,7 @@ function fwRecentWork(host, work) {
       const snip = (Array.isArray(thread.recent_outputs) ? thread.recent_outputs[0]?.text : thread.preview) || thread.status;
       const row = {
         id: thread.id, title: thread.title, model: thread.model, source: "T3",
-        snippet: outputClip(snip), _t3Thread: thread
+        snippet: outputClip(snip), host_name: thread.host_name, _t3Thread: thread
       };
       runningById.set(thread.id, row);
       runningById.set("t3:" + thread.id, row);
@@ -69980,7 +69987,7 @@ function fwRecentWork(host, work) {
     }
     const runMeta = (it) => [it.model, it.source].filter(Boolean).join(" \u00b7 ");
     const sig = JSON.stringify([
-      runningItems.map((it) => [it._t3Thread?.id, it.startedMs, it.id || it.thread_id || "", it.title || "", it.model || "", it.source || "", it.snippet || ""]),
+      runningItems.map((it) => [it._t3Thread?.id, it.startedMs, it.id || it.thread_id || "", it.title || "", it.model || "", it.source || "", it.snippet || "", window.fwHost?.name(it)]),
       orchItems.map((it) => [it.kind, it.id, it.outputId, it.title, it.status, it.meta, it.text, it.ts, it.attachments, it.media]),
       finishedItems.map((it) => [it.threadId, it.title, finMeta(it), it.reply, it.media])
     ]);
@@ -69991,7 +69998,7 @@ function fwRecentWork(host, work) {
     // Only text changed (streaming snippet/output): patch the same nodes so the pulsing dots,
     // rows and focus are never destroyed and recreated while a turn is working.
     const structSig = JSON.stringify([
-      runningItems.map((it) => [it._t3Thread?.id, it.startedMs, it.id || it.thread_id || "", it.title || ""]),
+      runningItems.map((it) => [it._t3Thread?.id, it.startedMs, it.id || it.thread_id || "", it.title || "", window.fwHost?.name(it)]),
       orchItems.map((it) => [it.kind, it.id, it.outputId, it.title, it.status, it.attachments]),
       finishedItems.map((it) => [it.threadId, it.title])
     ]);
@@ -70101,7 +70108,7 @@ function fwRecentWork(host, work) {
         snipSpan.style.cssText = "color:var(--muted,#9aa4b2);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1;";
         snipSpan.className = "orch-feed-run-snip";
         snipSpan.textContent = it.snippet ? ("— " + String(it.snippet)) : "";
-        row.append(dot, titleSpan, metaSpan);
+        row.append(dot, titleSpan, ...[window.fwHost?.node(it)].filter(Boolean), metaSpan);
         if (it.startedMs) appendWorkClock(row, it.startedMs, "");
         row.appendChild(snipSpan);
         row.addEventListener("click", () => {
@@ -71650,6 +71657,8 @@ function fwRecentWork(host, work) {
         const localUnsynced = allThreads.filter(t => t && t.persisted === false && !isMainConsoleThread(t) && !serverIds.has(String(t.thread_id || t.id || "")));
         allThreads = withMainConsole(mergeAdhocThreads(localUnsynced.concat(items), allThreads));
         window.__fwAllThreads = allThreads;
+        window.fwHost?.learn(items);
+        window.fwHost?.header(activeThreadId);
         window.__fwMessageBubblePoll?.(items);
         const current = items.find(t => String(t.thread_id || t.id) === activeThreadId);
         window.chatContext?.refresh(current);
@@ -71855,6 +71864,7 @@ function fwRecentWork(host, work) {
         promptText: String(t.prompt || t.prompt_preview || ""),
         detailText: String(t.reply || t.error || ""),
         updatedAt: adhocIso(t),
+        host: window.fwHost?.html(t),
         canDeleteAdhoc: true
       });
     });
@@ -71884,6 +71894,7 @@ function fwRecentWork(host, work) {
         promptText: String(d.task || d.prompt || ""),
         detailText: String(d.summary || d.output || d.error || ""),
         updatedAt: String(d.updated_at || d.finished_at || d.started_at || d.created_at || ""),
+        host: window.fwHost?.html(d),
         isSubagent: true
       });
     });
@@ -72102,7 +72113,7 @@ function fwRecentWork(host, work) {
     const selectedItem = filtered.length && selectedWorkerKey ? allItems.find(it => it.key === selectedWorkerKey) : null;
     renderWorkerDetailPanel(selectedItem);
     const version = JSON.stringify([activeWorkerFilter, selectedWorkerKey, adhocLoadError,
-      filtered.map(it => [it.key, it.title, it.kind, it.snippet, it.provider, it.model, it.status, classifySubStatus(it).tone])]);
+      filtered.map(it => [it.key, it.title, it.kind, it.snippet, it.provider, it.model, it.status, it.host, classifySubStatus(it).tone])]);
     if (version === workerListVersion && sbWorkersList.firstChild) return;
     workerListVersion = version;
     if (!filtered.length) {
@@ -72123,7 +72134,7 @@ function fwRecentWork(host, work) {
           '<div class="fw-chats-thread-row1">' +
             '<span class="led ' + led + '"></span>' +
             '<span class="fw-chats-thread-title">' + esc(it.title) + '</span>' +
-            '<span class="fw-sb-worker-kind mono">' + esc(it.kind) + '</span>' +
+            '<span class="fw-sb-worker-kind mono">' + esc(it.kind) + '</span>' + (it.host || '') +
           '</div>' +
           (it.snippet ? '<div class="fw-chats-thread-snippet">' + esc(it.snippet) + '</div>' : '') +
           '<div class="fw-chats-thread-meta"><span>' + esc(prov || it.kind) + '</span><span>·</span><span>' + esc(it.status) + '</span></div>' +
