@@ -74,17 +74,18 @@ fn continuation(bytes: &[u8]) -> usize {
 
 /// The end of the brace list at `i`, which the lexer reads as a part of a word. It reads all other
 /// braces that are not in quotes as separators.
-fn braces(text: &str, i: usize, starts_word: bool) -> Option<usize> {
+fn braces(script: &Script, text: &str, i: usize, starts_word: bool) -> Option<usize> {
     let next = text.as_bytes().get(i + 1);
     if text.as_bytes()[i] != b'{' || (starts_word && next.is_none_or(u8::is_ascii_whitespace)) {
         return None;
     }
-    lex_words::brace_word(text, i, false, &mut text.len().pow(2)).ok()?
+    let read = |steps: &mut usize| lex_words::brace_word(text, i, false, steps);
+    script.charged(read).flatten()
 }
 
 /// The offset after the `"..."` at `i` as the lexer reads it. A `"` inside `$(...)` ends it, and
 /// one inside `${...}` does not. The commands inside such a `${...}` are added to the list.
-fn double_quoted(text: &str, i: usize, bodies: &mut Vec<Range<usize>>) -> usize {
+fn double_quoted(script: &Script, text: &str, i: usize, bodies: &mut Vec<Range<usize>>) -> usize {
     let bytes = text.as_bytes();
     let mut at = i + 1;
     while let Some(b) = bytes.get(at) {
@@ -92,8 +93,8 @@ fn double_quoted(text: &str, i: usize, bodies: &mut Vec<Range<usize>>) -> usize 
             (b'"', _) => return at + 1,
             (b'\\', Some(b'"' | b'\\')) | (b'$', Some(b'$')) => 2,
             (b'$', Some(b'{')) => {
-                let param = lex_words::param(text, at + 1, true, false, &mut text.len());
-                match param.ok().flatten() {
+                let read = |steps: &mut usize| lex_words::param(text, at + 1, true, false, steps);
+                match script.charged(read).flatten() {
                     Some(param) if text[at..param.end].contains('"') => {
                         bodies.extend(param.bodies);
                         param.end + 1 - at
@@ -107,9 +108,12 @@ fn double_quoted(text: &str, i: usize, bodies: &mut Vec<Range<usize>>) -> usize 
     text.len()
 }
 
+/// The script that gives the steps, and the commands inside each `${...}` that was read.
+type Bodies<'a> = (&'a Script<'a>, &'a mut Vec<Range<usize>>);
+
 /// The word at `i`, or after the blanks there. With `inline` it ends where the commands of a
 /// substitution start, and the ones inside `${...}` are added to the list.
-fn word(text: &str, mut i: usize, mut inline: Option<&mut Vec<Range<usize>>>) -> Range<usize> {
+fn word(text: &str, mut i: usize, mut inline: Option<Bodies<'_>>) -> Range<usize> {
     let bytes = text.as_bytes();
     while let Some(b) = bytes.get(i) {
         i += match b {
@@ -124,7 +128,7 @@ fn word(text: &str, mut i: usize, mut inline: Option<&mut Vec<Range<usize>>>) ->
     while let Some(b) = bytes.get(i) {
         let next = bytes.get(i + 1);
         let substitution = matches!(b, b'<' | b'>') && next == Some(&b'(');
-        if let Some(bodies) = &mut inline {
+        if let Some((script, bodies)) = &mut inline {
             if b.is_ascii_whitespace() || b";|&()<>`".contains(b) {
                 break;
             }
@@ -133,8 +137,8 @@ fn word(text: &str, mut i: usize, mut inline: Option<&mut Vec<Range<usize>>>) ->
                 continue;
             }
             if *b == b'$' && next == Some(&b'{') {
-                let param = lex_words::param(text, i + 1, false, false, &mut text.len());
-                let Some(param) = param.ok().flatten() else {
+                let read = |steps: &mut usize| lex_words::param(text, i + 1, false, false, steps);
+                let Some(param) = script.charged(read).flatten() else {
                     // A stage can end inside it. The lexer then reads on after the `$`.
                     i += 1;
                     continue;
@@ -142,8 +146,8 @@ fn word(text: &str, mut i: usize, mut inline: Option<&mut Vec<Range<usize>>>) ->
                 bodies.extend(param.bodies);
             }
             i = match b {
-                b'"' => double_quoted(text, i, bodies),
-                b'{' | b'}' => match braces(text, i, i == start) {
+                b'"' => double_quoted(script, text, i, bodies),
+                b'{' | b'}' => match braces(script, text, i, i == start) {
                     Some(end) => end + 1,
                     None => break,
                 },
@@ -299,6 +303,17 @@ impl<'a> Script<'a> {
             *steps = None;
         }
         spent
+    }
+
+    /// What a reader finds that takes its own steps. After one that needs more than are left, no
+    /// other text is read.
+    pub(super) fn charged<T, E>(&self, read: impl FnOnce(&mut usize) -> Result<T, E>) -> Option<T> {
+        let mut steps = self.steps.borrow_mut();
+        let found = steps.as_mut().and_then(|s| read(s.steps()).ok());
+        if found.is_none() {
+            *steps = None;
+        }
+        found
     }
 
     fn with_steps(text: &'a str, steps: Steps) -> Self {
@@ -551,7 +566,11 @@ impl Iterator for Commands<'_> {
                     words.pop_if(descriptor);
                 }
                 self.note(i);
-                let bodies = self.inline.as_mut().map(|inline| &mut inline.bodies);
+                let script = self.script;
+                let bodies = self
+                    .inline
+                    .as_mut()
+                    .map(|inline| (script, &mut inline.bodies));
                 i = word(text, i + operator(text, i).len(), bodies).end;
             } else if (b == b'&' && next == Some(b'>'))
                 || (self.inline.is_some() && matches!(b, b'<' | b'>'))
@@ -559,7 +578,8 @@ impl Iterator for Commands<'_> {
                 i += 1;
             } else if b";|&()\n".contains(&b)
                 || (self.inline.is_some()
-                    && (b == b'`' || (b"{}".contains(&b) && braces(text, i, true).is_none())))
+                    && (b == b'`'
+                        || (b"{}".contains(&b) && braces(self.script, text, i, true).is_none())))
             {
                 let ticks = self.inline.as_ref().and_then(|inline| inline.open.last());
                 let closes = ticks.is_some_and(|(_, tick)| *tick);
@@ -589,7 +609,11 @@ impl Iterator for Commands<'_> {
                 self.at = Some(after).filter(|after| *after < text.len());
                 break separator;
             } else {
-                let bodies = self.inline.as_mut().map(|inline| &mut inline.bodies);
+                let script = self.script;
+                let bodies = self
+                    .inline
+                    .as_mut()
+                    .map(|inline| (script, &mut inline.bodies));
                 let found = word(text, i, bodies);
                 let raw = &text[found.clone()];
                 if !raw.is_empty() {

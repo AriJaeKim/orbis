@@ -422,12 +422,11 @@ pub(super) fn stdin_commands(text: &str, ps: bool, dir: &Dir) -> (Vec<String>, O
             Some(text) => (text.as_ref(), groups::stages(text, ps)),
             None => (&*text, whole),
         };
-        let structured = groups::structured(text, &stages);
         if blanked.is_some() {
-            scan(text, stages);
+            scan(text, stages.clone());
         }
         // The stages do not show a group inside a substitution, or the end of one after a `case`.
-        if let Some(stages) = structured {
+        if let Some(stages) = groups::structured(text, &stages, &script) {
             scan(text, stages);
         }
     }
