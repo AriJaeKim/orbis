@@ -309,8 +309,7 @@ def consumer(name, guard, cli, registry, hook):
         if "mod desktop;" in guards:
             guards += "\n" + hook("guards/desktop")
         switch = fn(guards, "load") or fn(guards, "installed_switch")
-        if "= daemon_dir(cli)?" in switch:
-            switch += " " + fn(guards, "daemon_dir")
+        switch += " " + fn(guards, "daemon_dir") if "= daemon_dir(cli)?" in switch else ""
         if registry:
             path = (has(registry, f'CANONICAL_CONFIG_FILE: &str = "{HOOKS_CONFIG_FILE}"', 'ShimArg::Config => "--config"',
                         "ShimArg::Config => canonical_config_path(skill_dir)", "skill_dir.join(CANONICAL_CONFIG_FILE)",

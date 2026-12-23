@@ -119,6 +119,17 @@ fn release_worktree(worktrees: Option<&Arc<dyn DelegateWorktrees>>, worktree: Op
 }
 
 impl SessionService {
+    pub(crate) fn check_delegate_transport(&self, provider: &str) -> Result<(), ServiceError> {
+        let runner = self.runner.as_ref().ok_or(ServiceError::RunnerUnconfigured)?;
+        if let Ok(cli) = super::super::AgentProvider::parse(provider)
+            && cli != super::super::AgentProvider::Bonsai
+            && !runner.supports_program(cli.as_str())
+        {
+            return Err(ServiceError::Unavailable("delegate_program_disabled"));
+        }
+        Ok(())
+    }
+
     pub(super) fn launch_prepared(&self, prepared: Prepared, now: DateTime<Utc>) -> Result<Launched, ServiceError> {
         let Prepared { runner, created, request, plan, effort, schema, permit, provisioned, refilled } = prepared;
         let sink = self.coordinated_sink();

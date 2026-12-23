@@ -280,17 +280,6 @@ impl SessionService {
         service
     }
 
-    pub(crate) fn check_delegate_transport(&self, provider: &str) -> Result<(), ServiceError> {
-        let runner = self.runner.as_ref().ok_or(ServiceError::RunnerUnconfigured)?;
-        if let Ok(cli) = super::AgentProvider::parse(provider)
-            && cli != super::AgentProvider::Bonsai
-            && !runner.supports_program(cli.as_str())
-        {
-            return Err(ServiceError::Unavailable("delegate_program_disabled"));
-        }
-        Ok(())
-    }
-
     /// Shared wake inbox receiving delegate completions and PR watch transitions.
     pub fn wake_inbox(&self) -> Arc<WakeInbox> {
         Arc::clone(&self.inbox)

@@ -78,8 +78,7 @@ pub(super) fn parse_stream_json_object(
                                 }
                             }
                             "tool_use" => {
-                                let name =
-                                    block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
                                 let event =
                                     format_tool_call_event(name, block.get("input"), elapsed_ms);
                                 out.push(match block.as_object() {
