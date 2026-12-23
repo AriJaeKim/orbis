@@ -31,8 +31,11 @@ pub(super) fn settle(
     ticket: Ticket,
     result: &std::thread::Result<Result<String, String>>,
     mode: ExecutionMode,
+    withheld: bool,
 ) -> std::io::Result<()> {
     match result {
+        // The run stopped before anything was submitted.
+        _ if withheld => ticket.release(),
         Ok(Ok(_)) => ticket.confirm(200),
         Ok(Err(reason))
             if is_deferrable_admission(mode, reason)

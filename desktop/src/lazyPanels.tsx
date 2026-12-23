@@ -21,7 +21,7 @@ export const { Panel: FleetGraphPanel, preload: preloadGraph } = lazyPanel(
   () => import("./FleetGraphPanel").then((module) => ({ default: module.FleetGraphPanel })),
 );
 export const { Panel: ScheduledTasksPanel, preload: preloadSchedules } = lazyPanel(
-  () => import("./components/scheduled-tasks/ScheduledTasksPanel").then((module) => ({ default: module.ScheduledTasksPanel })),
+  () => import("./components/scheduled-tasks/SchedulesView").then((module) => ({ default: module.SchedulesView })),
 );
 export const { Panel: ImprovementLoops, preload: preloadLoops } = lazyPanel(
   () => import("./components/scheduled-tasks/ImprovementLoops").then((module) => ({ default: module.ImprovementLoops })),

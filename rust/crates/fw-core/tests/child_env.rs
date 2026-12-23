@@ -135,7 +135,7 @@ fn production_spawners_use_the_shared_policy() {
         ("fw-core/src/direct_cli_runner.rs", "env_clear"),
         ("fw-daemon/src/custom_scripts.rs", "env_clear"),
         ("fw-daemon/src/golden/linux.rs", "env_clear"),
-        ("fw-daemon/src/hook_timers.rs", "env_clear"),
+        ("fw-daemon/src/hook_timers/bounded_command.rs", "env_clear"),
         ("fw-daemon/src/subprocess_runner.rs", "env_clear"),
         ("fw-daemon/src/workspace_routes.rs", "env_clear"),
         ("fw-daemon/src/worktrees.rs", "env_clear"),

@@ -104,6 +104,7 @@ pub(super) struct ToolOutputBody {
     pub(super) exit_status: Option<i32>,
     pub(super) verdict: Option<String>,
     pub(super) stderr: Option<String>,
+    pub(super) tool_call_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -174,6 +175,9 @@ pub(super) struct CreateDelegateBody {
     pub(super) task_kind: Option<crate::dispatch_eval::TaskKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) text_only: Option<bool>,
+    /// JSON Schema the final reply must match. Checked before placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) output_schema: Option<serde_json::Value>,
     #[serde(
         default,
         alias = "author",

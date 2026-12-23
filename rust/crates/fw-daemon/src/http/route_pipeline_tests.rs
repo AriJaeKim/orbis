@@ -218,3 +218,19 @@ fn route_pipeline_peers_enforce_policy_on_authenticated_source() {
     );
     assert_eq!(send(&raw).status, 403);
 }
+
+fn trigger_next_auto_clear(svc: &SessionService, id: &str) {
+    svc.set_context_policy(crate::context_policy::ContextPolicy {
+        auto_compact_enabled: false,
+        auto_clear_enabled: true,
+        auto_clear_threshold_tokens: Some(5000),
+        ..Default::default()
+    }).unwrap();
+    let handle = svc.thread_store();
+    let store = handle.lock().unwrap();
+    for content in ["prior ".repeat(4200), "Private checkpoint".to_owned()] {
+        store.append_message(id, crate::threads::NewMessage {
+            id: None, role: "assistant".into(), content, partial: false, finish_reason: None,
+        }, at(NOW)).unwrap();
+    }
+}

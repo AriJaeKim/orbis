@@ -121,6 +121,9 @@ fn dispatch_canonical_store(state_dir: &Path, id: &str) -> Option<StoreOutcome> 
         )),
         "project_memory" => Some(crate::project_memory::maintain_store(state_dir)),
         "backlog" => Some(crate::backlog::maintain_store(state_dir)),
+        "provider_outages" => Some(crate::provider_outage::maintain_store(state_dir)),
+        "schedule_state" => Some(crate::schedules::state_db::maintain_store(state_dir)),
+        "delivery_obligations" => Some(crate::delivery_ledger::maintain_store(state_dir)),
         _ => None,
     }
 }
@@ -172,7 +175,8 @@ impl DbMaintenanceTicker {
         }
     }
 
-    pub fn spawn_tick_if_due(&self) -> bool {
+    /// `permit` is held until the started pass ends.
+    pub fn spawn_tick_if_due(&self, permit: impl Send + 'static) -> bool {
         let now = Instant::now();
         {
             let mut due = self.next_due.lock().unwrap_or_else(|e| e.into_inner());
@@ -193,7 +197,7 @@ impl DbMaintenanceTicker {
         let spawned = thread::Builder::new()
             .name("db-maintenance".into())
             .spawn(move || {
-                let _guard = InFlightGuard(flag);
+                let _guard = (InFlightGuard(flag), permit);
                 for report in maintain_canonical_stores(&dir) {
                     if let StoreOutcome::Failed { hint } = report.outcome {
                         eprintln!("db-maintenance [{}]: {hint}", report.id);
@@ -366,14 +370,14 @@ mod tests {
         );
 
         let future = DbMaintenanceTicker::with_interval(dir.clone(), Duration::from_secs(3600));
-        assert!(!future.spawn_tick_if_due());
+        assert!(!future.spawn_tick_if_due(()));
 
         let due = DbMaintenanceTicker::with_interval(dir.clone(), Duration::ZERO);
         due.in_flight.store(true, Ordering::Release);
-        assert!(!due.spawn_tick_if_due(), "must not overlap in-flight pass");
+        assert!(!due.spawn_tick_if_due(()), "must not overlap in-flight pass");
         due.in_flight.store(false, Ordering::Release);
 
-        assert!(due.spawn_tick_if_due());
+        assert!(due.spawn_tick_if_due(()));
         for _ in 0..100 {
             if !due.in_flight.load(Ordering::Acquire) {
                 break;

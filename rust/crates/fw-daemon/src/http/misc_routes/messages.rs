@@ -31,7 +31,7 @@ pub(in crate::http) const MAX_MESSAGE_ACK_BODY_BYTES: usize = 1024;
 const CLAUDE_ML_EXCLUDED_CODE: &str = "claude_ml_context_excluded";
 
 #[derive(Debug, Clone)]
-enum CallerIdentity {
+pub(super) enum CallerIdentity {
     Console { allow_ml: bool },
     Delegate { id: String, allow_ml: bool },
 }
@@ -66,7 +66,7 @@ impl CallerIdentity {
     }
 }
 
-fn derive_caller_identity(
+pub(super) fn derive_caller_identity(
     head: &Head<'_>,
     svc: &SessionService,
     token: Option<&BearerToken>,
@@ -236,13 +236,32 @@ fn map_mailbox_error(err: MailboxError) -> Response {
     match err {
         MailboxError::InvalidInput(code) => error(400, code),
         MailboxError::PayloadTooLarge => error(413, "payload_too_large"),
-        MailboxError::BotLoopBlocked => error(429, "bot_loop_blocked"),
+        MailboxError::BotLoopBlocked => loop_blocked("pair", 0),
+        MailboxError::LoopBlocked { reason, retry_after_ms } => {
+            loop_blocked(reason.as_str(), retry_after_ms)
+        }
         MailboxError::RecipientQueueFull => error(429, "recipient_queue_full"),
         MailboxError::NotFound => error(404, "message_not_found"),
         MailboxError::Forbidden(code) => error(403, code),
         MailboxError::Refused(code) => error(409, code),
         MailboxError::StoreUnavailable => error(503, "mailbox_unavailable"),
     }
+}
+
+/// 429 for each loop check. The reason says which one refused the message.
+fn loop_blocked(reason: &'static str, retry_after_ms: i64) -> Response {
+    let wait_ms = retry_after_ms.max(0).unsigned_abs();
+    let seconds = wait_ms.div_ceil(1000).max(1);
+    let mut response = json_response(
+        429,
+        &json!({
+            "schema_version": SCHEMA_VERSION,
+            "error": {"code": "bot_loop_blocked", "reason": reason, "retry_after_ms": wait_ms},
+            "retry_after_seconds": seconds,
+        }),
+    );
+    response.headers.push(("Retry-After", seconds.to_string()));
+    response
 }
 
 fn ml_refused_response(receipt: MessageEnvelope) -> Response {
@@ -357,6 +376,7 @@ fn handle_send(
 
     let new_msg = NewMessage {
         ml_tainted,
+        operator_originated: prompt_routes::user_input(head, token),
         from,
         to: req.to,
         kind: req.kind,
@@ -367,6 +387,7 @@ fn handle_send(
         reply_to: req.reply_to,
         dedupe_key: req.dedupe_key,
     };
+    let (sender, recipient) = (new_msg.from.clone(), new_msg.to.clone());
     match svc.wake_inbox().send_message(new_msg, now) {
         // A clean retry may resolve to a restricted envelope from an earlier binding.
         Ok(outcome) if ml_isolation && outcome.message.ml_tainted && !caller.allow_ml() => {
@@ -389,6 +410,11 @@ fn handle_send(
                 deduplicated: outcome.deduplicated,
             };
             json_response(status, &json!(body))
+        }
+        Err(MailboxError::BotLoopBlocked) => {
+            let now_ms = now.timestamp_millis();
+            let until = svc.wake_inbox().pair_hold_until(&sender, &recipient, now_ms);
+            loop_blocked("pair", until.unwrap_or(now_ms).saturating_sub(now_ms))
         }
         Err(err) => map_mailbox_error(err),
     }

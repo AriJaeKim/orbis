@@ -4,7 +4,9 @@
 //! MIT. See NOTICE.
 #![forbid(unsafe_code)]
 
+use crate::delivery_ledger;
 use chrono::{DateTime, Utc};
+use fw_contract::delivery::DeliveryHoldReason;
 use fw_core::storage::VerifiedDir;
 use fw_meters::ChildGuard;
 use serde::{Deserialize, Serialize};
@@ -33,7 +35,6 @@ const MAX_SOURCES: usize = 8;
 const MAX_SUBSCRIBERS: usize = 32;
 const BOT_LOOP_WINDOW_SECS: i64 = 120;
 const MAX_BOT_EXCHANGES_IN_WINDOW: usize = 4;
-const AUTH_BILLING_HOLD_COOLDOWN_SECS: u64 = 15 * 60;
 const MILLIS_PER_SEC: i64 = 1000;
 const HTTP_UNAUTHORIZED: u16 = 401;
 const HTTP_PAYMENT_REQUIRED: u16 = 402;
@@ -341,8 +342,6 @@ enum Wake {
 #[serde(rename_all = "snake_case")]
 enum WakeHoldReason {
     BotLoop,
-    Authentication,
-    Billing,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -419,11 +418,13 @@ impl BotLoopGuard {
         }
     }
 
+    pub(crate) fn hold_until(&self, sender: &str, target: &str, now_ms: i64) -> Option<i64> {
+        let pair = self.pairs.get(&Self::pair_key(sender, target))?;
+        pair.hold_until_ms.filter(|&until_ms| now_ms < until_ms)
+    }
+
     pub(crate) fn is_held(&self, sender: &str, target: &str, now_ms: i64) -> bool {
-        self.pairs
-            .get(&Self::pair_key(sender, target))
-            .and_then(|pair| pair.hold_until_ms)
-            .is_some_and(|until_ms| now_ms < until_ms)
+        self.hold_until(sender, target, now_ms).is_some()
     }
 
     pub(crate) fn admit(&mut self, sender: &str, target: &str, now_ms: i64) -> bool {
@@ -499,24 +500,18 @@ pub(crate) enum WakeDeliveryFeedback {
     },
 }
 
-fn auth_billing_failure(status: Option<u16>, code: Option<&str>) -> Option<WakeHoldReason> {
+fn auth_billing_failure(status: Option<u16>, code: Option<&str>) -> Option<DeliveryHoldReason> {
     match (status, code) {
         (Some(HTTP_SERVER_ERROR_START..=HTTP_SERVER_ERROR_END), _) => None,
         (Some(HTTP_PAYMENT_REQUIRED), _)
         | (_, Some("insufficient_quota" | "credit_balance_too_low")) => {
-            Some(WakeHoldReason::Billing)
+            Some(DeliveryHoldReason::Billing)
         }
         (Some(HTTP_UNAUTHORIZED | HTTP_FORBIDDEN), _) | (_, Some("invalid_api_key")) => {
-            Some(WakeHoldReason::Authentication)
+            Some(DeliveryHoldReason::Authentication)
         }
         _ => None,
     }
-}
-
-#[derive(Clone, Copy)]
-struct DeliveryHold {
-    reason: WakeHoldReason,
-    until: Instant,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

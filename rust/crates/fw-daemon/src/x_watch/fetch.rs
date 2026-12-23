@@ -158,7 +158,7 @@ impl CurlFetch {
             IpAddr::V4(v4) => format!("{host}:{port}:{v4}"),
             IpAddr::V6(v6) => format!("{host}:{port}:[{v6}]"),
         };
-        let mut cmd = fw_core::child_env::command("curl", fw_core::child_env::Child::Tool);
+        let mut cmd = fw_core::child_env::command(fw_core::windows_host::curl_program(), fw_core::child_env::Child::Tool);
         cmd.args([
             "-q",
             "--silent",

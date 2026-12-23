@@ -32,6 +32,12 @@ pub struct ScheduleRunRecord {
     pub status: OccurrenceStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Fired by hand, not by the cadence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual: bool,
+    /// Tool calls the run made. Absent means unknown, which is not zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls_attempted: Option<u64>,
 }
 
 /// Terminal result reported for one fired occurrence.

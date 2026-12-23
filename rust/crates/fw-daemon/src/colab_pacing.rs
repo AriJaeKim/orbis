@@ -322,6 +322,14 @@ fn budget_snapshot(paths: &[&Path], period_id: &str, show_undated: bool) -> Cola
     }
 }
 
+/// Whether settled spend plus active reservations reaches [`AT_CAP_PCT`] of the monthly
+/// allowance. An empty allowance is always at cap; invalid inputs count as zero.
+pub(crate) fn monthly_cap_reached(used_cu: f64, committed_cu: f64, banked_cu: f64) -> bool {
+    let known = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let banked = known(banked_cu);
+    banked <= 0.0 || (known(used_cu) + known(committed_cu)) / banked * 100.0 >= AT_CAP_PCT
+}
+
 /// Compute monthly CLB pacing report at `now` for the given spent CUs and config.
 pub fn evaluate_colab_pacing(
     used_cu: f64,
@@ -349,6 +357,9 @@ pub fn evaluate_colab_pacing(
 ///
 /// When `snapshot.coverage_complete` is `false`, the known current-period subtotal is still
 /// reported, while positive/under-pace dispatch recommendations are suppressed.
+///
+/// The monthly cap counts active reservations as well as settled spend. `used_pct` and
+/// `gap_pts` stay settled-only, so a reservation holds dispatch without looking like spend.
 pub fn evaluate_colab_pacing_snapshot(
     snapshot: &ColabBudgetSnapshot,
     config: &ColabPacingConfig,
@@ -397,7 +408,7 @@ pub fn evaluate_colab_pacing_snapshot(
         planning_remaining
     };
 
-    let pace_level = if used_pct >= AT_CAP_PCT || banked <= 0.0 {
+    let pace_level = if monthly_cap_reached(used, committed, banked) {
         ColabPaceLevel::AtCap
     } else if gap_pts <= -3.0 {
         ColabPaceLevel::UnderPace
@@ -424,6 +435,12 @@ pub fn evaluate_colab_pacing_snapshot(
         )
     } else {
         match pace_level {
+            ColabPaceLevel::AtCap if !monthly_cap_reached(used, 0.0, banked) => (
+                false,
+                format!(
+                    "Settled spend plus {committed:.2} CU of active commitments reaches the {AT_CAP_PCT:.0}% monthly cap; hold new Colab dispatch until they settle."
+                ),
+            ),
             ColabPaceLevel::AtCap => (
                 false,
                 "Hold Colab dispatch until next monthly CU reset.".to_owned(),
@@ -761,6 +778,88 @@ mod tests {
         assert!(report.commitment_coverage_complete);
         assert!(0.5 > report.available_headroom_cu.unwrap());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn snapshot_with(used_cu: f64, committed_cu: f64) -> ColabBudgetSnapshot {
+        ColabBudgetSnapshot {
+            period_id: "2026-04".to_owned(),
+            budget_label: BUDGET_LABEL,
+            used_cu,
+            committed_cu,
+            active_runtimes: usize::from(committed_cu > 0.0),
+            sources_included: Vec::new(),
+            sources_missing_or_unreadable: Vec::new(),
+            sources_out_of_period: Vec::new(),
+            coverage_complete: true,
+            commitment_coverage_complete: true,
+            verified_provider_balance_cu: None,
+        }
+    }
+
+    #[test]
+    fn active_commitments_count_toward_monthly_cap() {
+        let cfg = ColabPacingConfig {
+            monthly_banked_cu: 1000.0,
+            per_session_cap_cu: 50.0,
+        };
+        let now = utc("2026-04-29T00:00:00Z");
+        let eval = |used, committed| {
+            evaluate_colab_pacing_snapshot(&snapshot_with(used, committed), &cfg, now)
+        };
+
+        // Settled spend alone is under pace, so only the reservation can hold dispatch.
+        let settled = eval(900.0, 0.0);
+        assert_eq!(settled.pace_level, ColabPaceLevel::UnderPace);
+        assert!(settled.dispatch_recommended);
+
+        let below = eval(900.0, 79.0);
+        assert_eq!(below.pace_level, ColabPaceLevel::UnderPace);
+        assert!(below.dispatch_recommended);
+
+        for committed in [80.0, 90.0] {
+            let held = eval(900.0, committed);
+            assert_eq!(held.pace_level, ColabPaceLevel::AtCap, "{committed}");
+            assert!(!held.dispatch_recommended, "{committed}");
+            assert!(held.available_headroom_cu.unwrap() > 0.0);
+            assert!(held.recommended_action.contains("active commitments"));
+            // Reservations never masquerade as settled spend.
+            assert_eq!(held.used_cu, 900.0);
+            assert_eq!(held.used_pct, 90.0);
+            assert_eq!(held.gap_pts, settled.gap_pts);
+        }
+
+        let spent = eval(980.0, 5.0);
+        assert_eq!(spent.pace_level, ColabPaceLevel::AtCap);
+        assert!(spent.recommended_action.contains("next monthly CU reset"));
+    }
+
+    #[test]
+    fn concurrent_lease_ledgers_sum_toward_monthly_cap() {
+        let dir = std::env::temp_dir().join("fw-colab-concurrent-lease-cap-test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let paths = [dir.join("a.json"), dir.join("b.json")];
+        for path in &paths {
+            fs::write(
+                path,
+                r#"{"period_id":"2026-04","spent":450.0,"active":{"committed_cu":40.0}}"#,
+            )
+            .unwrap();
+        }
+        let cfg = ColabPacingConfig {
+            monthly_banked_cu: 1000.0,
+            per_session_cap_cu: 50.0,
+        };
+        let eval = |refs: &[&Path]| {
+            let snapshot = read_budget_snapshot(refs, "2026-04");
+            evaluate_colab_pacing_snapshot(&snapshot, &cfg, utc("2026-04-29T00:00:00Z"))
+        };
+        assert!(eval(&[paths[0].as_path()]).dispatch_recommended);
+        let both = eval(&[paths[0].as_path(), paths[1].as_path()]);
+        assert_eq!(both.committed_cu, 80.0);
+        assert_eq!(both.pace_level, ColabPaceLevel::AtCap);
+        assert!(!both.dispatch_recommended);
         let _ = fs::remove_dir_all(&dir);
     }
 

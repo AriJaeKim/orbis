@@ -1,5 +1,8 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
+export type DependencyKind = "child_delegate" | "runtime_request" | "pr_watch";
+export type DependencyStatus = "pending" | "delivered" | "consumed" | "cancelled" | "lost";
+export type SettlementState = "settled" | "waiting_for_dependencies" | "waiting_for_input";
 export type ThreadLifecycleCacheImpact = {
   cold_rebuild_tokens: number;
   prefix_bust_tokens: number;
@@ -50,4 +53,47 @@ export type ThreadLifecycleObservation = {
   task_handoff_complete?: boolean;
   task_profile?: string;
   tool_output_bloat_ratio?: number;
+};
+export type TurnDependency = {
+  created_at: string;
+  dep_id: string;
+  dep_kind: DependencyKind;
+  parent_prompt_id: string;
+  parent_thread_id: string;
+  status: DependencyStatus;
+  updated_at: string;
+};
+export type TurnEvent = {
+  created_at: string;
+  kind: TurnEventKind;
+  payload?: TurnEventPayload | null;
+  prompt_id?: string | null;
+  seq: number;
+  thread_id?: string | null;
+};
+export type TurnEventKind = "accepted" | "running" | "completed" | "failed" | "cancelled" | "interrupted" | "continuation_scheduled" | "continuation_halted";
+export type TurnEventPayload = {
+  consecutive_restarts?: number | null;
+  error?: string | null;
+  provider?: string | null;
+  quota_pct?: number | null;
+  reason?: string | null;
+};
+export type TurnEventsResponse = {
+  events: Array<TurnEvent>;
+  has_more: boolean;
+  next_after_seq: number;
+  ok: boolean;
+  schema_version: number;
+};
+export type TurnSettlementResponse = {
+  can_settle: boolean;
+  dependencies: Array<TurnDependency>;
+  ok: boolean;
+  prompt_id?: string | null;
+  schema_version: number;
+  state: SettlementState;
+  thread_id: string;
+  truncated: boolean;
+  waiting_runtime_requests: Array<string>;
 };

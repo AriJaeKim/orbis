@@ -34,6 +34,31 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/webview_quick_wins.js"),
     ),
     (
+        "slash_score.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/slash_score.js"),
+    ),
+    (
+        "command_palette.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/command_palette.js"),
+    ),
+    (
+        "prompt_budget_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/prompt_budget_panel.js"),
+    ),
+    (
+        "automation_blueprints.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/automation_blueprints.js"),
+    ),
+    (
+        "memory_pressure_banner.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/memory_pressure_banner.js"),
+    ),
+    (
         "orch_thinking_pipeline.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/orch_thinking_pipeline.js"),
@@ -229,6 +254,26 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/x_watch_panel.js"),
     ),
     (
+        "restart_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/restart_panel.js"),
+    ),
+    (
+        "gpu_memory.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/gpu_memory.js"),
+    ),
+    (
+        "write_scan_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/write_scan_panel.js"),
+    ),
+    (
+        "pack_provenance.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/pack_provenance.js"),
+    ),
+    (
         "turn_events_panel.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/turn_events_panel.js"),
@@ -279,6 +324,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/schedule-run.js"),
     ),
     (
+        "schedule-state.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/schedule-state.js"),
+    ),
+    (
         "dispatch_preview.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/dispatch_preview.js"),
@@ -307,6 +357,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "styles/thread_media.css",
         WEB_UI_CONTENT_TYPE_CSS,
         include_bytes!("../../../../../../web/assets/styles/thread_media.css"),
+    ),
+    (
+        "delivery_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/delivery_panel.js"),
     ),
     (
         "ops_panels.js",

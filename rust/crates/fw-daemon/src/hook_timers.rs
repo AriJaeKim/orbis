@@ -37,6 +37,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod bounded_command;
+
 /// Collection route path for hook timers.
 pub const HOOK_TIMERS_PATH: &str = "/v1/hook-timers";
 /// Item route prefix for individual hook timers (`/v1/hook-timers/{id}`).
@@ -117,7 +119,6 @@ const HOOK_TIMER_ID_PREFIX: &str = "ht-";
 const HOOK_TIMER_ID_BYTES: usize = 8;
 const HOOK_TIMER_ID_MAX_ATTEMPTS: usize = 16;
 const HOOK_TIMER_RUN_ID_PREFIX: &str = "htr-";
-const HOOK_TIMER_THREAD_NAME: &str = "fw-hook-timers";
 const HOOK_TIMER_POLL_INTERVAL_MS: u64 = 10;
 const HOOK_TIMER_READ_CHUNK_BYTES: usize = 4 * 1024;
 const HOOK_TIMER_LOCK_WAIT: Duration = Duration::from_secs(2);
@@ -427,29 +428,13 @@ mod store;
 mod validation;
 
 pub use executor::{HookTimerExecutor, SubprocessHookTimerExecutor};
-#[cfg(test)]
 use executor::resolve_command_for_exec;
 pub use service::*;
 pub use validation::*;
 
-fn hook_command(resolved: &Path, timer: &HookTimerRecord) -> Command {
-    let mut cmd = Command::new(resolved);
-    cmd.args(&timer.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env_clear();
-    if let Some(ref wd) = timer.working_dir {
-        cmd.current_dir(wd);
-    }
-    let child_env = build_hook_child_env(&timer.env, |key| std::env::var_os(key));
+fn apply_hook_child_env(cmd: &mut Command, custom: &BTreeMap<String, String>) {
+    let child_env = build_hook_child_env(custom, |key| std::env::var_os(key));
     cmd.envs(child_env);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
-    }
-    cmd
 }
 
 fn generate_hook_timer_id(
@@ -629,6 +614,9 @@ impl HookTimerStore {
         }
     }
 }
+
+mod worker;
+pub use worker::HookTimerWorker;
 
 #[cfg(test)]
 mod tests;

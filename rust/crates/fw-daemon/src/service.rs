@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use fw_core::windows_host::system_tool;
 use crate::{
     live_status,
     storage::{
@@ -387,13 +389,8 @@ mod tests {
 }
 
 #[cfg(windows)]
-fn scheduler() -> Command {
-    command(
-        std::path::PathBuf::from(
-            std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
-        )
-        .join("System32/schtasks.exe"),
-    )
+fn scheduler() -> io::Result<Command> {
+    Ok(command(system_tool("schtasks.exe")?))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -411,11 +408,7 @@ pub fn install(dir: &Path, runner: &Path, staging: bool) -> io::Result<()> {
     let id = name(&dir)?;
     #[cfg(windows)]
     {
-        let whoami = std::path::PathBuf::from(
-            std::env::var_os("SystemRoot").ok_or_else(|| invalid("missing SystemRoot"))?,
-        )
-        .join("System32/whoami.exe");
-        let output = command(whoami)
+        let output = command(system_tool("whoami.exe")?)
             .args(["/user", "/fo", "csv", "/nh"])
             .output()?;
         let row = String::from_utf8_lossy(&output.stdout);
@@ -435,7 +428,7 @@ pub fn install(dir: &Path, runner: &Path, staging: bool) -> io::Result<()> {
             .collect();
         let definition = dir.join("task.xml");
         atomic(&definition, &bytes, None)?;
-        checked(scheduler().args(create_task_args(&id, &definition)))?;
+        checked(scheduler()?.args(create_task_args(&id, &definition)))?;
     }
     #[cfg(target_os = "linux")]
     {
@@ -498,8 +491,8 @@ fn launch(
     if !detached && let Some(id) = registration(dir)? {
         #[cfg(windows)]
         {
-            checked(scheduler().args(["/Change", "/TN", &id, "/Enable"]))?;
-            checked(scheduler().args(["/Run", "/TN", &id]))?;
+            checked(scheduler()?.args(["/Change", "/TN", &id, "/Enable"]))?;
+            checked(scheduler()?.args(["/Run", "/TN", &id]))?;
         }
         #[cfg(target_os = "linux")]
         {
@@ -542,6 +535,8 @@ fn launch(
 }
 
 pub mod boot_readiness;
+pub mod relaunch;
+pub mod restart_request;
 
 /// Opt-in, read-only probe of boot/logout survival for the registered unit (Linux only; unknown
 /// elsewhere). `Ok(None)` means no registration. Independent of current runtime health.
@@ -621,7 +616,7 @@ fn start_inner(
 }
 
 /// Marker file `stop` writes into the state directory.
-const STOP_MARKER_FILE: &str = "stopped.json";
+pub(crate) const STOP_MARKER_FILE: &str = "stopped.json";
 
 /// What a foreground `--run` found about the `--stop` marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -678,7 +673,7 @@ pub fn stop(dir: &Path, wait: Duration) -> io::Result<()> {
     #[allow(unused_variables)]
     if let Some(id) = registration(dir)? {
         #[cfg(windows)]
-        checked(scheduler().args(["/Change", "/TN", &id, "/Disable"]))?;
+        checked(scheduler()?.args(["/Change", "/TN", &id, "/Disable"]))?;
         #[cfg(target_os = "macos")]
         launchd::stop(&id)?;
         #[cfg(target_os = "linux")]

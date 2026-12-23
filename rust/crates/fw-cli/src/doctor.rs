@@ -1282,7 +1282,7 @@ pub fn run_doctor(inputs: &DoctorInputs) -> DoctorOutcome {
         "schema_version": DOCTOR_SCHEMA_VERSION,
         "ok": ok,
         "outcome": outcome,
-        "mode": mode_str(t3),
+        "mode": mode_str(t3), "architecture": fw_core::windows_host::architecture(),
         "checked_at": observed_at,
         "summary": summary_of(&checks),
         "capabilities": {
@@ -1533,7 +1533,7 @@ fn soak_percentile_ms(sorted_ms: &[u64], numerator: usize, denominator: usize) -
 
 #[cfg(target_os = "windows")]
 fn read_process_rss_bytes(pid: u32) -> Option<u64> {
-    let output = fw_core::child_env::command("tasklist", fw_core::child_env::Child::Tool)
+    let output = fw_core::child_env::command(fw_core::windows_host::system_tool("tasklist.exe").ok()?, fw_core::child_env::Child::Tool)
         .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
         .output()
         .ok()?;

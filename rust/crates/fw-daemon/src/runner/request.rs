@@ -20,6 +20,9 @@ pub struct StartDelegateRequest {
     pub permission_mode: Option<PermissionMode>,
     #[serde(default)]
     pub parent_permission_ceiling: Option<PermissionMode>,
+    /// JSON Schema the final reply is checked against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
 }
 
 /// Validated `isolation: "worktree"` options for [`super::SessionService::create_delegate_isolated`].

@@ -166,6 +166,10 @@ pub struct ThreadToolResult {
     pub exit_status: Option<i32>,
     pub verdict: Option<String>,
     pub stderr: Option<String>,
+    /// Provider id of the call this result answers. A second result with the same id
+    /// in one turn stays in the transcript but is left out of model history.
+    #[schemars(extend("pattern" = r"^[A-Za-z0-9_.:-]{1,128}$"))]
+    pub tool_call_id: Option<String>,
 }
 
 #[derive(JsonSchema)]

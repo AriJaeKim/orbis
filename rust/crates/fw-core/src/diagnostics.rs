@@ -347,7 +347,7 @@ pub fn export_diagnostics(
         "os": {
             "system": std::env::consts::OS,
             "family": std::env::consts::FAMILY,
-            "machine": std::env::consts::ARCH,
+            "machine": std::env::consts::ARCH, "architecture": crate::windows_host::architecture(),
         },
     });
     let metadata = scrub_json(&metadata, home, &mut 0);

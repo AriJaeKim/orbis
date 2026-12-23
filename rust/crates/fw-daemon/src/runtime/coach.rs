@@ -6,7 +6,10 @@ pub(crate) use process::diagnostic;
 #[cfg(test)]
 pub(crate) mod tests;
 
-use super::config::load_skill_config;
+use super::{
+    admission::{AdmissionGate, WorkKind},
+    config::load_skill_config,
+};
 use crate::storage::{atomic, lock, read, verify_dir_no_reparse};
 use serde_json::{Value, json};
 use std::{
@@ -124,7 +127,7 @@ impl Runner {
         self.stop.load(Ordering::Acquire) || super::shutdown_requested()
     }
 
-    pub(crate) fn spawn(self: &Arc<Self>) -> io::Result<Worker> {
+    pub(crate) fn spawn(self: &Arc<Self>, gate: AdmissionGate) -> io::Result<Worker> {
         let runner = Arc::clone(self);
         let (wake, wait) = mpsc::channel();
         let handle = thread::Builder::new()
@@ -136,6 +139,7 @@ impl Runner {
                     if let Some(cfg) = Config::load(&runner.skill) {
                         interval = cfg.interval;
                         if !crate::estop::active(&runner.dir)
+                            && let Ok(_permit) = gate.try_enter(WorkKind::Coach)
                             && let Err(TickError::Write) = runner.run(&cfg, None)
                         {
                             eprintln!("coach: automatic tick telemetry write failed");

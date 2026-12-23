@@ -80,6 +80,11 @@ SESSION_OR_BEARER = {
     },
     "/v1/backlog/{id}/close": {"post": ("Operator", "CloseBacklogRequest", "BacklogClosed")},
     "/v1/schedules/{id}/run": {"post": ("Operator", "RunScheduleRequest", "ScheduleQueued")},
+    "/v1/schedules/{id}/notepad": {
+        "get": ("Ui", None, "ScheduleNotepadResponse"),
+        "put": ("Ui", "SetScheduleNote", "ScheduleNotepadResponse"),
+        "delete": ("Ui", None, "ScheduleNotepadResponse"),
+    },
 }
 
 
@@ -302,6 +307,7 @@ class ContractTests(unittest.TestCase):
             self.assertNotIn(field, tool["properties"])
         result = self.schemas["ThreadToolResult"]
         self.assertCountEqual(result["required"], ["project_id", "tool"])
+        self.assertIn("tool_call_id", result["properties"])
         self.assertFalse(result["additionalProperties"])
         self.assertEqual(plain["properties"]["response_view"]["enum"], ["full", "receipt"])
         self.assertNotIn("response_view", plain["required"])

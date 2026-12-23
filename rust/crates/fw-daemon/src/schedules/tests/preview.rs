@@ -397,6 +397,9 @@ fn preview_saved_reports_halt_reason_when_cadence_would_pause_the_schedule() {
         version: SCHEDULES_FILE_VERSION,
         orphan_retries: BTreeMap::new(),
         items: vec![ScheduleRecord {
+            monitor: None,
+            retry: None,
+            free_runs: 0,
             read_only: false, target_node: None,
             auto_retire: false,
             stall: None,

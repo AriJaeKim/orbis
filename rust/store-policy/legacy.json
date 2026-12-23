@@ -643,8 +643,7 @@
     "ca6bfd9892f2b1c37d90"
   ],
   "crates/fw-daemon/src/packs.rs": [
-    "c692b2dac35f05897bcc",
-    "65868ba1162be5de875e"
+    "c692b2dac35f05897bcc"
   ],
   "crates/fw-daemon/src/personal_rag.rs": [
     "b23c955b156f52c01c53",

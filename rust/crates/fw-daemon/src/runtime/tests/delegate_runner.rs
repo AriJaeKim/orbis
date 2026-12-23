@@ -14,6 +14,22 @@ fn delegate_runner_builds_with_unlimited_timeout() {
 }
 
 #[test]
+fn prefix_stagger_defaults_off_and_is_bounded() {
+    let parse = |section| DelegateRunnerConfig::from_config(&json!({"delegate_runner": section}));
+    for (section, expected) in [
+        (json!({"enabled": true}), 0),
+        (json!({"enabled": true, "prefix_stagger_ms": null}), 0),
+        (json!({"enabled": true, "prefix_stagger_ms": 30_000}), 30_000),
+    ] {
+        let runner = parse(section).unwrap().build_runner().unwrap().unwrap();
+        assert_eq!(runner.prefix_stagger_ms(), expected);
+    }
+    for bad in [json!(30_001), json!(-1), json!(1.5), json!("5000"), json!(true)] {
+        assert!(parse(json!({"enabled": true, "prefix_stagger_ms": bad})).is_err());
+    }
+}
+
+#[test]
 fn child_checkpoint_threshold_defaults_off_and_follows_hook_or_explicit_setting() {
     for (section, expected) in [
         (json!({"enabled": true}), None),

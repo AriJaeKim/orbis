@@ -4,7 +4,7 @@
 def notes(wiring_status):
     estop_status = wiring_status((
         ("web/index.html", "assets/estop_banner.js"),
-        ("web/index.html", r"const panelRoute = /^\/v1\/(?:capabilities|estop|status)$/"),
+        ("web/index.html", r"const panelRoute = /^\/v1\/(?:capabilities|estop|hooks\/write-scan|status)$/"),
         ("rust/crates/fw-mcp/src/tools/team_gate.rs", "estop_active("),
         ("web/assets/estop_banner.js", "handleSseEvent"),
         ("rust/crates/fw-daemon/src/http/connection.rs", "res.estop_response("),
@@ -51,7 +51,7 @@ def notes(wiring_status):
     peer_status = wiring_status((
         ("web/index.html", "/assets/peer_nodes.js"),
         ("web/assets/peer_failover.js", "await healthy(target)"),
-        ("rust/crates/fw-daemon/src/runtime/daemon_loop.rs", "server.announce_shutdown()"),
+        ("rust/crates/fw-daemon/src/runtime/shutdown.rs", "server.announce_shutdown()"),
         ("rust/crates/fw-daemon/src/runtime/daemon_loop.rs", "b.drain_lease()"),
         ("rust/crates/fw-daemon/src/schedule_output.rs", 'reserve_launch("schedules"'),
         ("rust/crates/fw-daemon/src/backlog/slot_refill_dispatch.rs", 'reserve_launch("backlog"'),

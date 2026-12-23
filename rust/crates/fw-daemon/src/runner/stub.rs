@@ -170,7 +170,8 @@ impl StubAgentRunner {
             };
             (event, entry.sink.clone())
         };
-        sink.emit(event.clone());
+        let reply = event.summary.as_deref().filter(|_| sink.wants_full_reply());
+        sink.emit_with_reply(event.clone(), reply);
         Ok(event)
     }
 }

@@ -64,15 +64,16 @@ impl ScheduleStore {
             .map(|utc_ms| format_preview_occurrence(utc_ms, &TimeZone::UTC))
             .collect::<Result<Vec<_>, _>>()?;
         let (cadence, schedule_label) = normalize_preview_cadence(&record.cadence);
+        let remaining_iterations = record
+            .max_iterations
+            .map(|max| max.saturating_sub(record.counted_runs()));
         Ok(SavedSchedulePreview {
             schedule_id: record.id,
             status: record.status,
             cadence,
             schedule_timezone: SCHEDULE_TIMEZONE_UTC_LABEL.to_owned(),
             schedule_label,
-            remaining_iterations: record
-                .max_iterations
-                .map(|max| max.saturating_sub(record.run_count)),
+            remaining_iterations,
             halt_reason,
             occurrences,
         })
@@ -94,7 +95,7 @@ fn project_saved_fires(
     let Some(mut scheduled_for_ms) = record.next_run_at_ms else {
         return (fires, None);
     };
-    let mut run_count = record.run_count;
+    let mut run_count = record.counted_runs();
     while fires.len() < count {
         run_count = run_count.saturating_add(1);
         if record.max_iterations.is_some_and(|max| run_count >= max) {

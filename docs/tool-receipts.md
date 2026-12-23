@@ -25,6 +25,7 @@ existing project thread. Example body for a thread in project `demo`
   "tool_result": {
     "project_id": "demo",
     "tool": "build",
+    "tool_call_id": "call_42",
     "exit_status": 1,
     "verdict": "failed",
     "stderr": "parser.rs:12"
@@ -37,6 +38,21 @@ thread log. The receipt hashes the stored content. Exit status, verdict and
 stderr are optional. Send stderr separately to keep the whole stream inline.
 Ordinary chat text cannot label itself as output. CLI trace previews are
 separate and are never automatically copied into a transcript.
+
+`tool_call_id` is optional: 1 to 128 letters, digits or `_ . : -`. If a turn
+holds two results with the same ID, the model history keeps the first. Both
+stay in the transcript.
+
+## Tool calls of a CLI turn
+
+When a chat or recorded turn ends, its saved reply or stop note lists the
+tools the CLI called under `metadata.tool_calls`. Each entry has the
+provider's `tool_call_id`, the `tool_name` and a `status` of `ok` or `error`.
+An entry without `status` never got a result, for example because the turn was
+stopped. The turn journal keeps the same list, also when no reply was saved.
+At most the newest 64 calls are kept. Commands, inputs and output are not
+stored. Messages saved by earlier versions have no list. A daemon that stops
+during a turn loses the list for that turn.
 
 ## Scope and lifetime
 
