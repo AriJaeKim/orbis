@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 /// Metadata key listing the tool calls of the turn a reply or note ended.
 pub(crate) const TOOL_CALLS_META_KEY: &str = "tool_calls";
 pub(crate) const MAX_TOOL_CALL_ID_LEN: usize = 128;
-const MAX_TOOL_CALLS: usize = 64;
+pub(crate) const MAX_TOOL_CALLS: usize = 64;
 const MAX_TOOL_CALLS_BYTES: usize = 8 * 1024;
 
 /// One tool call of a turn, together with whether its result arrived.

@@ -2,7 +2,7 @@
 
 use super::super::{
     PROMPT_INTERRUPT, PROMPT_INTERRUPTED, PromptError, PromptExecutionOutput, PromptExecutor,
-    PromptTraceStore, ResolvedPromptRequest, Snapshot, WebHostConfig, durable_turn::Journal,
+    PromptTraceEvent, PromptTraceStore, ResolvedPromptRequest, Snapshot, WebHostConfig, durable_turn::Journal,
     parse_cli_stream_line, respond_api_prompt_with_all_stores,
 };
 use crate::threads::{NewThread, ThreadStore};
@@ -18,7 +18,8 @@ enum End {
     Fail,
 }
 
-/// Emits one finished and one unanswered call, then ends as told.
+/// Emits one finished and one unanswered call, streams a reply long enough to
+/// push both out of the event ring, then ends as told.
 struct Cli(Arc<PromptTraceStore>, End);
 
 impl PromptExecutor for Cli {
@@ -34,6 +35,12 @@ impl PromptExecutor for Cli {
             for event in parse_cli_stream_line(line) {
                 self.0.push_event(PROMPT, event);
             }
+        }
+        for _ in 0..150 {
+            self.0.push_event(
+                PROMPT,
+                PromptTraceEvent::new("delta", "Response", "hi", "running", 0),
+            );
         }
         match self.1 {
             End::Fail => return Err(PromptError::Backend("cli failed".into())),

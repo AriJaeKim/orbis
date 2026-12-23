@@ -6,7 +6,7 @@ use super::prompt_preparation::PromptAugmentation;
 
 #[cfg(test)]
 mod tool_call_tests;
-mod tool_calls;
+pub(super) mod tool_calls;
 
 pub(super) struct PromptExecution {
     pub result: Result<PromptExecutionOutput, PromptError>,

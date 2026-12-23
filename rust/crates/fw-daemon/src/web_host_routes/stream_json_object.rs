@@ -625,8 +625,6 @@ pub(super) fn parse_stream_json_object(
                         return Vec::new();
                     }
                     "tool" | "tool_call" | "tool_use" | "run_command" => {
-                        let call_id = step_obj.get("step_index").and_then(Value::as_u64)
-                            .map(|index| format!("agy-step-{index}"));
                         let tool_info = step_obj.get("tool_info").and_then(Value::as_object);
                         let name = step_obj
                             .get("tool_name")
@@ -645,26 +643,24 @@ pub(super) fn parse_stream_json_object(
                                 step_state.to_ascii_uppercase().as_str(),
                                 "FAILED" | "ERROR"
                             );
-                            let mut event = PromptTraceEvent::new(
+                            return vec![PromptTraceEvent::new(
                                 "tool_result",
                                 if is_err { "Tool error" } else { name },
                                 &agy_tool_result_detail(step_obj, tool_info),
                                 if is_err { "error" } else { "ok" },
                                 elapsed_ms,
                             )
-                            .with_tool(step_obj, Some(name));
-                            event.tool_call_id = call_id;
-                            return vec![event];
+                            .with_agy_tool(step_obj, Some(name))];
                         }
                         let input = tool_info
                             .and_then(|t| t.get("parameters"))
                             .or_else(|| step_obj.get("input"))
                             .or_else(|| step_obj.get("arguments"))
                             .or_else(|| step_obj.get("args"));
-                        let mut event = format_tool_call_event(name, input, elapsed_ms)
-                            .with_tool(step_obj, Some(name));
-                        event.tool_call_id = call_id;
-                        return vec![event];
+                        return vec![
+                            format_tool_call_event(name, input, elapsed_ms)
+                                .with_agy_tool(step_obj, Some(name)),
+                        ];
                     }
                     "tool_result" => {
                         let err_val = step_obj.get("error").filter(|v| !v.is_null());
@@ -689,7 +685,7 @@ pub(super) fn parse_stream_json_object(
                             if is_err { "error" } else { "ok" },
                             elapsed_ms,
                         )
-                        .with_tool(step_obj, name)];
+                        .with_agy_tool(step_obj, name)];
                     }
                     _ => return Vec::new(),
                 }

@@ -34,10 +34,20 @@ impl PromptTraceEvent {
     pub(super) fn with_tool(mut self, source: &Map<String, Value>, name: Option<&str>) -> Self {
         self.tool_call_id = ["tool_call_id", "tool_use_id", "call_id", "id"]
             .iter()
-            .find_map(|key| source.get(*key)?.as_str())
+            .find_map(|key| source.get(*key)?.as_str().filter(|id| !id.is_empty()))
             .map(str::to_owned);
         self.tool_name = name.map(str::to_owned);
         self
+    }
+
+    /// As [`Self::with_tool`]. AGY can omit ids, so its step index stands in for one.
+    pub(super) fn with_agy_tool(self, step: &Map<String, Value>, name: Option<&str>) -> Self {
+        let mut event = self.with_tool(step, name);
+        event.tool_call_id = event.tool_call_id.or_else(|| {
+            let index = step.get("step_index")?.as_u64()?;
+            Some(format!("agy-step-{index}"))
+        });
+        event
     }
 
     pub(super) fn with_execution(mut self, data: Value) -> Self {

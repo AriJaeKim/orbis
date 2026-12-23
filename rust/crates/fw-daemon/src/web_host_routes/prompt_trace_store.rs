@@ -1,6 +1,8 @@
 //! Bounded in-memory prompt trace buffer behind `/v1/prompt/trace`.
 
 use super::*;
+use super::prompt_execution_response::tool_calls;
+use crate::threads::ToolCallRecord;
 
 /// Snapshot of buffered [`PromptTraceEvent`] entries for one `prompt_id`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -22,6 +24,8 @@ pub struct PromptTraceSnapshot {
 pub(super) struct PromptTraceEntry {
     reported_model: bool,
     replay_blocked: bool,
+    // Kept outside `events`, whose ring drops early calls once a reply streams.
+    tool_calls: Vec<ToolCallRecord>,
     execution: Map<String, Value>,
     events: VecDeque<PromptTraceEvent>,
     base_seq: usize,
@@ -89,6 +93,7 @@ impl PromptTraceStore {
         }
         let entry = inner.entries.entry(prompt_id.to_owned()).or_default();
         entry.replay_blocked |= matches!(event.kind.as_str(), "tool_call" | "tool_result");
+        tool_calls::record(&mut entry.tool_calls, &event);
         // Retain only the latest attempt, even if its start leaves the event ring.
         if let Some(Value::Object(fields)) = &event.execution {
             if fields.contains_key("provider") {
@@ -117,6 +122,12 @@ impl PromptTraceStore {
         }
         drop(inner);
         self.changed.notify_all();
+    }
+
+    /// The newest tool calls of a prompt, however many events followed them.
+    pub(super) fn tool_calls(&self, id: &str) -> Vec<ToolCallRecord> {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.entries.get(id).map(|e| e.tool_calls.clone()).unwrap_or_default()
     }
 
     // A tool start can leave the bounded event ring. Missing or evicted
