@@ -5,7 +5,7 @@ Audit of `web/index.html` and `web/assets/` at `0df1527`. Line numbers refer to 
 ## Summary
 
 - An idle tab sends about **215–220 requests a minute**.
-- With 4× CPU throttling, the idle main thread was busy **5.6–6.8 s of every 60 s**, mostly on style recalculation.
+- With 4× CPU throttling, the idle main thread was busy **about 5.6–6.3 s of every 60 s**, mostly on style recalculation.
 - Two causes account for most of it: CSS `:has()` rules that make each small DOM write expensive, and timers that write and fetch every one to four seconds.
 - Under the mobile profile, loading takes about 5 s to `DOMContentLoaded`, with 2.3–2.6 s of total blocking time.
 
@@ -38,7 +38,7 @@ The page also loads these local files:
 
 ## How it was measured
 
-- Headless Chromium 141 (Playwright 1.56.1) on Linux, against a local static server that serves `web/` with gzip and `Connection: close`. `/v1/*` returns `{}`, except `/v1/threads`.
+- Headless Chromium 141 (Playwright 1.56.1) on Linux, against a local static server that serves `web/` with gzip and `Connection: close`. `/v1/*` returns `{}`, and `/v1/threads` returns an empty list.
 - **Desktop:** 1440×900, no throttling. **Mobile:** 390×844 touch viewport, 4× CPU throttling, 80 ms latency, 10 Mbit/s down.
 - Idle figures start 8 s after `load` and cover 60 s (baseline) or 40 s (before/after experiments, two runs each, mobile only).
 - Experiments patched the responses in the mock server. The repository was not modified.
@@ -49,9 +49,7 @@ The page also loads these local files:
 | Profile | DOMContentLoaded | Total blocking time | Longest task | Requests at load | Idle requests / 60 s | Idle main-thread busy / 60 s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Desktop | 1.27 s | 300 ms | 158 ms | 233 | 214 | 1.3 s |
-| Desktop, 1,000 threads | 1.25 s | 293 ms | 145 ms | 230 | 214 | 1.7 s |
 | Mobile | 5.07 s | 2,594 ms | 666 ms | 234 | 221 | 5.6 s |
-| Mobile, 1,000 threads | 4.81 s | 2,328 ms | 554 ms | 232 | 220 | 6.8 s |
 
 About 8,300 DOM elements exist after load, including hidden tabs.
 
@@ -85,7 +83,7 @@ Ranked by measured cost first, then by estimate from reading the code.
 
 - **Where:** `/v1/adhoc` from `web/index.html:72072` (3 s), `:60386-60390` (8 s) and, when enabled, `:81200` (4.5 s); `/v1/ui/theme` from `web/assets/ui_theme_sync.js:280`; `/v1/threads` from `web/index.html:72074`; `/v1/integrations/t3` from `:68381` and `:60386`; `HEAD /` from `:87334`; live data from `:45754-45767`.
 - **Cost (measured, per minute):** status 74, adhoc 27, live 22, theme 20, threads 15, pending secrets 14, delegates 11. Each response closes its connection (`rust/crates/fw-daemon/src/http/protocol.rs:148-165`).
-- **With 1,000 threads:** idle transfer rose from 32 KB to 340 KB a minute, because the list is fetched again in full. The mock sends no `304` for `/v1/*`, so check the real daemon before relying on this figure.
+- **Grows with history (read from code):** the child-summary request has no `limit` (`web/index.html:71399`), unlike the main list request (`:71397`). Its size on a real daemon was not measured.
 
 ### 4. `syncMirrorPills` rewrites text every 3.5 s
 
@@ -141,7 +139,7 @@ Do items 1–4 first. "Measured" means a before/after run above; "estimate" has 
 | [ ] | 3 | `index.html:79754-79785` | Up to 10 writes every 3.5 s | Write only when the value differs, or update from the code that changes the source. | Measured with the timer removed: up to −10–18% idle busy time. Smaller after item 2. |
 | [ ] | 4 | `orch_thinking_pipeline.js:336-359` | Writes on each status read | Compare before assigning `textContent`, `title`, `className`. | Estimate: fewer recalcs; small after items 1–2. |
 | [ ] | 5 | `index.html:72072`, `:60386`, `ui_theme_sync.js:280` | 47 requests/min for adhoc and theme | Share one adhoc reader. Refresh theme on focus or a change event, with a slow fallback poll. | Estimate: about 30 fewer requests/min. |
-| [ ] | 6 | `index.html:72074`, `web_host_routes` | 340 KB/min at 1,000 synthetic threads | Add `ETag` or a changed-since cursor and a page limit to the thread list, after checking what the daemon already does. | Estimate: idle transfer near zero when nothing changes. |
+| [ ] | 6 | `index.html:71399`, `:72074` | Unpaged child summary on each thread poll; size not measured | Measure it against a real daemon with a long history. If large, add a limit, `ETag` or changed-since cursor. | Estimate: transfer stops growing with history. |
 | [ ] | 7 | `web_ui.rs:620-634` | 124 requests per reload | Put a content hash in asset URLs and serve them as immutable. The current rule reads the file name, so a query string is not enough. | Measured: about −0.4 s on mobile reload at 80 ms latency. |
 | [ ] | 8 | `index.html:21696-45800` and other large scripts | 3.0 MB inline JavaScript; 48 blocking scripts | Move inline code to deferred files. Load Orbit, fleet visualizer, tour and settings code when first opened. Check ordering dependencies. | Estimate: the main lever on the 2.3–2.6 s blocking time; amount unknown. |
 | [ ] | 9 | `index.html:474-14966` and 36 other blocks | 943 KB CSS | Measure unused rules with Chrome coverage, delete superseded override layers, and split per tab. Try `content-visibility: auto` on long hidden or off-screen sections. | Estimate: less of the 1.7 s load-time style recalc. |
