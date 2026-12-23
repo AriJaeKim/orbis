@@ -214,11 +214,13 @@ const { fwVisibleInterval, fwStopInterval, fwOnResume } = (() => {
   // Busy: the user touched the page recently, or agent work is in flight.
   function fwBusy() {
     if (Date.now() - lastInputMs < INTERACTION_ACTIVE_MS) return true;
-    const running = row => /^(running|queued|starting|in_progress)$/.test(row?.status || row?.state);
-    return !!(globalThis.__fwOrchIsRunning?.() || globalThis.__fwAllDelegates?.some(running)
-      || globalThis.__fwAllAdhocThreads?.some(running) || globalThis.__fwLiveSnapshot?.active_prompts?.length);
+    const running = row => /^(running|working|active|streaming|queued|starting|pending|in_progress)$/i.test(row?.status || row?.state);
+    const anyRunning = rows => Array.isArray(rows) && rows.some(running);
+    return !!(globalThis.__fwOrchIsRunning?.() || anyRunning(globalThis.__fwAllDelegates)
+      || anyRunning(globalThis.__fwAllAdhocThreads) || globalThis.__fwLiveSnapshot?.active_prompts?.length);
   }
   function noteInput() {
+    if (document.hidden) return;
     const wasIdle = Date.now() - lastInputMs >= INTERACTION_ACTIVE_MS;
     lastInputMs = Date.now();
     if (wasIdle) document.dispatchEvent(new Event("fw-wake"));
@@ -45806,6 +45808,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     fetchLive(false).finally(() => scheduleNextLivePoll());
     fetchLiveTailscaleStatus();
     fetchLiveRegressionSummary();
+    refreshOrchLiveStatus?.();
 
     if (liveTailscaleTimerId) fwStopInterval(liveTailscaleTimerId);
     liveTailscaleTimerId = fwVisibleInterval(() => {
@@ -45827,7 +45830,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     fwVisibleInterval(() => refreshOrchLiveStatus?.(), STATUS_ACTIVE_POLL_MS, STATUS_IDLE_POLL_MS);
     fwOnResume(() => fetchLive(false).finally(scheduleNextLivePoll));
     // A user returning from idle should not wait out the slower idle delay.
-    document.addEventListener("fw-wake", () => fetchLive(false).finally(scheduleNextLivePoll));
+    document.addEventListener("fw-wake", () => {
+      if (!document.hidden) fetchLive(false).finally(scheduleNextLivePoll);
+    });
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) scheduleNextLivePoll();
     });

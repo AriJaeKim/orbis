@@ -37,6 +37,10 @@ test("paced intervals slow down when idle and recover on interaction", t => {
   context.__fwOrchIsRunning = () => true;
   run(5);
   assert.equal(calls, 5, "running work keeps the active cadence");
+  context.__fwOrchIsRunning = () => false;
+  assert.equal(api.fwBusy(), false);
+  context.__fwAllDelegates = [{ state: "working" }];
+  assert.equal(api.fwBusy(), true, "a working delegate counts as busy");
 });
 
 test("the one-second header tick does not request status", () => {
