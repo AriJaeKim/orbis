@@ -414,6 +414,12 @@ has no host registration or invocation evidence.
 
 Use `fleet-watch doctor --json` for configuration diagnostics and `fw-daemon --status --json` for daemon status.
 
+On a headless host, `fw-daemon --doctor` prints a table of daemon memory, Tailscale Serve, providers with a fresh meter reading, the schedule file and the local search index. Add `--json` for the same report as JSON. It changes nothing.
+
+* A reading that could not be taken shows as `unknown`. Idle CPU is always `unknown`, because one sample cannot show that the daemon was idle. The JSON form reports the sample as `sampled_cpu_pct`.
+* The memory target is 15 MB, chosen for smart glasses. A desktop daemon can exceed it and still work normally.
+* The command exits with status 1 when the daemon does not answer or a check fails.
+
 ## Check, update and remove
 
 Use the matching platform release to update the binaries. To stop a running daemon, use `fw-daemon --stop`. To remove a desktop package, use the operating system's package manager or application settings.
