@@ -8,7 +8,7 @@ use crate::skills_validator::MAX_SKILL_FILE_BYTES;
 
 use super::{
     balanced::{Brackets, Lookahead},
-    groups::{opens_group, trim_joined_breaks},
+    groups::{Marks, opens_group, trim_joined_breaks},
     heredoc::scan_here_string_end,
     heredoc_lines::MAX_HEREDOCS,
     joined::Joined,
@@ -230,7 +230,7 @@ pub(super) fn multiline_spans(
     // Just after a parenthesis that closed a subshell.
     let mut after_group = usize::MAX;
     // The ends of `$(a)`, `@(a)` and other words with parentheses.
-    let mut paren_words = Vec::new();
+    let mut marks = Marks::default();
     let mut seg_start = 0usize;
     let mut no_block_comment = false;
     let mut i = 0usize;
@@ -254,6 +254,9 @@ pub(super) fn multiline_spans(
                 i += 1;
             }
             continue;
+        }
+        if matches!(b, b'[' | b']') {
+            marks.word_at(&text, i);
         }
         if b == b'<'
             && !is_escaped(bytes, i)
@@ -321,10 +324,10 @@ pub(super) fn multiline_spans(
                 if text[i..end].contains('\n') {
                     spans.push(span(i..end, false));
                 }
-                if b == b'(' && opens_group(&text[..i], &paren_words, lookahead) {
+                if b == b'(' && opens_group(&text[..i], &marks, lookahead) {
                     after_group = end;
                 } else {
-                    paren_words.push(end);
+                    marks.words.push(end);
                 }
                 i = end;
                 continue;
@@ -408,6 +411,7 @@ pub(super) fn multiline_spans(
         }
         if matches!(b, b';' | b'|' | b'&' | b'\n') {
             seg_start = i + 1;
+            marks.operator(b as char);
         }
         i += 1;
         if b == b')' {

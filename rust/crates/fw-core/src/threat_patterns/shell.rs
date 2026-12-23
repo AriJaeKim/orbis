@@ -7,7 +7,7 @@ use super::{
     braces::Braces,
     budget::check_nesting,
     command::{Lexed, split_at_keywords},
-    groups::{opens_group, trim_joined_breaks},
+    groups::{Marks, opens_group, trim_joined_breaks},
     heredoc::{has_unescaped_at, is_here_string_eol},
     heredoc_lines::{Disputes, HeredocTracker, Reading},
     joined::Joined,
@@ -122,7 +122,7 @@ pub(super) fn lex_words(
     // In a group within a command, as in `[[ (a) ]]`, and the end of the last one.
     let (mut in_group, mut after_group) = (false, usize::MAX);
     // The ends of `$(a)`, `@(a)` and other words with parentheses.
-    let mut paren_words = Vec::new();
+    let mut marks = Marks::default();
     while let Some(c) = chars.next() {
         budget.charge(1)?;
         if lookahead.is_spent() {
@@ -197,7 +197,7 @@ pub(super) fn lex_words(
                 if std::mem::take(&mut in_group) {
                     after_group = end;
                 } else {
-                    paren_words.push(end);
+                    marks.words.push(end);
                 }
             }
             continue;
@@ -452,7 +452,7 @@ pub(super) fn lex_words(
             {
                 sub.open_paren();
                 sub.mark_array(!powershell && word.ends_with('='));
-                in_group = !powershell && opens_group(&text[..at], &paren_words, &lookahead);
+                in_group = !powershell && opens_group(&text[..at], &marks, &lookahead);
                 check_nesting(depth + hashtable_depth + sub.depth())?;
                 started = true;
                 word.push('(');
@@ -618,6 +618,7 @@ pub(super) fn lex_words(
                 }
                 if !powershell && !word_quoted {
                     track_case(&word, &words, &mut case_depth);
+                    marks.word(&word, at);
                 }
                 let finished = (word, word_quoted);
                 push_word(finished, (&mut words, &mut quoted), &mut braces, budget)?;
@@ -655,6 +656,7 @@ pub(super) fn lex_words(
                     _ => {}
                 }
             }
+            marks.operator(c);
             let op = if scan {
                 redirect_op(c, next, after, powershell)
             } else {

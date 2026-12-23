@@ -11,6 +11,7 @@ use std::sync::Mutex;
 mod admission;
 mod provenance;
 mod removals;
+mod scan;
 
 use admission::Waiver;
 use provenance::Source;
@@ -222,7 +223,7 @@ fn registry(
     waivers: bool,
 ) -> Result<Response, Response> {
     let dir = store.ok_or_else(unavailable)?.state_dir();
-    let _guard = LOCK.lock().map_err(|_| unavailable())?;
+    let guard = LOCK.lock().map_err(|_| unavailable())?;
     ensure_dir_no_reparse(dir).map_err(|_| unavailable())?;
     let path = dir.join(FILE);
     let mut saved = load_saved(&path)?;
@@ -297,6 +298,8 @@ fn registry(
         let bytes = serde_json::to_vec(&saved).map_err(|_| unavailable())?;
         atomic(&path, &bytes, None).map_err(|_| unavailable())?;
     }
+    // Scanning the packs for the list may take a while, and it needs no lock.
+    drop(guard);
     let packs = merge_saved(defaults, saved);
     let provenance: serde_json::Map<String, Value> = packs
         .iter()
@@ -379,13 +382,14 @@ fn one_line(s: &str, max_chars: usize) -> String {
 /// Removed packs, pinned packs whose stored content changed and packs that the scan
 /// blocks are left out.
 pub(crate) fn enabled_pack_briefs(dir: &std::path::Path) -> Vec<PackBrief> {
-    let Ok(_guard) = LOCK.lock() else {
+    let Ok(guard) = LOCK.lock() else {
         return vec![];
     };
     let Ok(saved) = load_saved(&dir.join(FILE)) else {
         return vec![];
     };
     let removals = Removals::load(dir);
+    drop(guard);
     merge_saved(starters(), saved)
         .into_iter()
         .filter(|p| p.enabled && provenance::usable(p, &removals))

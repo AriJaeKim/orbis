@@ -2,7 +2,7 @@
 
 use super::bash_escapes::{decode_anywhere, AfterZero};
 use super::bash_quotes::{is_assignment, requote, strip_quotes, Heredocs, Rules};
-use super::redirects::{drop_redirects, HERE_STRING};
+use super::redirects::{drop_redirects, Reading, HERE_STRING};
 use fw_core::threat_patterns::shell_args::{is_posix_shell, is_powershell};
 
 /// How deep commands within a command are read.
@@ -170,6 +170,12 @@ fn names_shell(word: &str) -> bool {
         || matches!(&variable[..end.unwrap_or(variable.len())], "SHELL" | "BASH")
 }
 
+/// Whether `word` is the name of the running shell, as in `$0` and `${0}`.
+pub(super) fn names_self(word: &str) -> bool {
+    let name = word.strip_prefix("${0").or_else(|| word.strip_prefix("$0"));
+    name.is_some_and(|rest| !rest.starts_with(|c: char| c == '_' || c.is_ascii_alphanumeric()))
+}
+
 /// Whether a command with these words may run what it reads from its input, or another text.
 pub(super) fn runs_words<'a>(words: impl IntoIterator<Item = &'a str>) -> bool {
     let mut words = words.into_iter();
@@ -181,7 +187,7 @@ pub(super) fn runs_words<'a>(words: impl IntoIterator<Item = &'a str>) -> bool {
             continue;
         }
         let blank = |c: char| c.is_whitespace() || c == QUOTED || ";|&(){}<>`".contains(c);
-        if (word == "." && starts) || word.split(blank).any(names_shell) {
+        if (word == "." && starts) || names_self(word) || word.split(blank).any(names_shell) {
             return true;
         }
         let keyword = matches!(
@@ -196,10 +202,12 @@ pub(super) fn runs_words<'a>(words: impl IntoIterator<Item = &'a str>) -> bool {
 /// Whether a command in `text` may run what it reads from its input, or another text.
 pub(super) fn runs_text(text: &str) -> bool {
     let (bash, heredocs) = (true, Heredocs::Ignored);
-    let text = drop_redirects(&requote(text, Rules { bash, heredocs }).0);
+    let text = drop_redirects(&requote(text, Rules { bash, heredocs }).0, Reading::Bash);
     // Each quote within quotes is `'"'"'`.
     let (mut plain, mut open) = (String::with_capacity(text.len()), false);
-    for c in text.replace("'\"'\"'", "").chars() {
+    // The brace of `${0}` starts no group.
+    let text = text.replace("'\"'\"'", "").replace("${0", "$0");
+    for c in text.chars() {
         let breaks = c.is_whitespace() || ";|&(){}<>`".contains(c);
         match c {
             '\'' => open = !open,

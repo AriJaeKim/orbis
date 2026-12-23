@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::{borrow::Cow, collections::BTreeSet, fmt, sync::LazyLock};
+use std::{borrow::Cow, collections::BTreeMap, fmt, sync::LazyLock};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -66,6 +66,8 @@ mod tests_r19;
 mod tests_r20;
 #[cfg(test)]
 mod tests_r21;
+#[cfg(test)]
+mod tests_r22;
 #[cfg(test)]
 mod tests_r4;
 #[cfg(test)]
@@ -359,7 +361,12 @@ pub fn hidden_unicode_rule(ch: char) -> Option<ThreatRule> {
 
 struct LineScanner<'a> {
     findings: &'a mut Vec<ThreatFinding>,
-    seen: BTreeSet<&'static str>,
+    /// The lines recorded for each rule.
+    seen: BTreeMap<&'static str, Vec<Option<usize>>>,
+    /// How many lines to record for one rule.
+    lines_per_rule: usize,
+    /// The last line of the command that is checked.
+    last_line: Option<usize>,
     last_access: Option<usize>,
     last_transfer: Option<usize>,
     include_prose_rules: bool,
@@ -370,15 +377,27 @@ struct LineScanner<'a> {
 }
 
 impl LineScanner<'_> {
+    /// Whether to report `line`. The lines of one command count as one match.
+    fn is_new(&mut self, rule: ThreatRule, line: Option<usize>) -> bool {
+        let command = line..=line.max(self.last_line);
+        let lines = self.seen.entry(rule.id).or_default();
+        let new =
+            lines.len() < self.lines_per_rule && !lines.iter().any(|line| command.contains(line));
+        if new {
+            lines.push(line);
+        }
+        new
+    }
+
     fn record(&mut self, rule: ThreatRule, line: Option<usize>, raw: Option<&str>) {
-        if self.seen.insert(rule.id) {
+        if self.is_new(rule, line) {
             let excerpt = raw.and_then(|s| redact_excerpt(s, rule.category));
             self.findings.push(rule.finding(line, excerpt));
         }
     }
 
     fn record_unicode(&mut self, rule: ThreatRule, line: usize, ch: char) {
-        if self.seen.insert(rule.id) {
+        if self.is_new(rule, Some(line)) {
             let excerpt = Some(format!("[hidden-unicode:U+{:04X}]", ch as u32));
             self.findings.push(rule.finding(Some(line), excerpt));
         }
@@ -569,6 +588,7 @@ impl LineScanner<'_> {
         // Multi-line quotes (shell only) and multi-line substitutions / parens /
         // `${...}` / `<#...#>` / here-strings / hashtables stay on one logical command.
         let mut disputed = false;
+        self.last_line = None;
         let lookahead = Lookahead::for_text(text);
         let prose = self.include_prose_rules;
         let spans = multiline_spans(text, prose, brackets, &lookahead, &mut disputed);
@@ -581,6 +601,7 @@ impl LineScanner<'_> {
         let mut joined_prose = Logical::default();
         for (index, raw_line) in text.lines().enumerate() {
             let line = lines.get(index);
+            self.last_line = Some(index + 1);
             logical.begin(index);
             let line_end = raw_line.as_ptr() as usize - text.as_ptr() as usize + raw_line.len();
             while spans.next_if(|span| span.range.end <= line_end).is_some() {}
@@ -665,9 +686,16 @@ impl Logical {
 /// flags), backslash/backtick/pipe line continuations, and multi-line secret transfer
 /// correlation.
 pub fn scan_text_bytes(bytes: &[u8], findings: &mut Vec<ThreatFinding>) {
+    scan_text_lines(bytes, 1, findings);
+}
+
+/// [`scan_text_bytes`] that reports up to `lines_per_rule` lines for each rule.
+pub fn scan_text_lines(bytes: &[u8], lines_per_rule: usize, findings: &mut Vec<ThreatFinding>) {
     let mut scan = LineScanner {
         findings,
-        seen: BTreeSet::new(),
+        seen: BTreeMap::new(),
+        lines_per_rule,
+        last_line: None,
         last_access: None,
         last_transfer: None,
         include_prose_rules: true,
@@ -724,7 +752,9 @@ fn scan_command(command: &str, proxy_set: bool, read_braces: bool) -> Vec<Threat
     let stripped = strip_rgi_subdivision_flags(command);
     let mut scan = LineScanner {
         findings: &mut findings,
-        seen: BTreeSet::new(),
+        seen: BTreeMap::new(),
+        lines_per_rule: 1,
+        last_line: None,
         last_access: None,
         last_transfer: None,
         include_prose_rules: false,
