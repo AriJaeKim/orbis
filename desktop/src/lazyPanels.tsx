@@ -1,4 +1,5 @@
 import { lazy, type ComponentType } from "react";
+import type { View } from "./App";
 
 // Lazy-loaded desktop panels. Kept out of App.tsx so the shell only owns routing, not module wiring.
 export function lazyPanel<T extends ComponentType<any>>(load: () => Promise<{ default: T }>) {
@@ -53,3 +54,20 @@ export const { Panel: SubagentInspectorDrawer, preload: preloadSubagents } = laz
 export const { Panel: PanelWorkbench, preload: preloadWorkbench } = lazyPanel(
   () => import("./panelWorkbench/PanelWorkbench").then((module) => ({ default: module.PanelWorkbench })),
 );
+
+const viewPreloaders: Partial<Record<View, () => void>> = {
+  providers: preloadTimeline,
+  graph: preloadGraph,
+  flowchart: preloadFlowchart,
+  diagnostics: preloadDiagnostics,
+  updates: () => { preloadUpdates(); preloadThemeStudio(); },
+  schedules: () => { preloadSchedules(); preloadLoops(); },
+  panels: preloadWorkbench,
+};
+
+export function preloadView(view: View) {
+  viewPreloaders[view]?.();
+}
+
+/** Every view chunk, fetched once the shell is idle. */
+export const IDLE_PRELOADS: readonly (() => void)[] = Object.values(viewPreloaders);

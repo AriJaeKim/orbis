@@ -16,7 +16,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 66 |
 | Desktop views | 8 |
 | Desktop panels | 33 |
-| Test suites (files) | 485 |
+| Test suites (files) | 487 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -270,10 +270,10 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Suite | Files | Discovery |
 | --- | --- | --- |
 | Python | 76 | `tests/test_*.py` |
-| Web | 143 | `tests/*.test.*` |
+| Web | 144 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
 | Rust integration | 56 | `rust/crates/*/tests/*.rs` |
-| Desktop | 196 | `desktop/src/**/*.test.*` |
+| Desktop | 197 | `desktop/src/**/*.test.*` |
 | Mobile | 5 | `mobile/tests/*.test.*` |
 | Android Java | 7 | `android/*/test/**/*Test.java` |
 | Android JS | 1 | `android/*/test/*.test.js` |
@@ -321,7 +321,7 @@ Panels are components whose names end in `Panel`. Paths are relative to `desktop
 
 | Folder | TSX components |
 | --- | --- |
-| . | `App`, `Banners`, `CollapsibleCard`, `DelegatePicker`, `FleetGraphPanel`, `LicenseDiagnosticsPanel`, `ModeSwitcher`, `NavTabs`, `OnboardingModal`, `ProviderConfigEditor`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RichText`, `SettingsPrimitives`, `ThreadActionScope`, `ThreadDensityToggle`, `ThreadsToggleButton`, `ThreadsWorkspace`, `ThreadsWorkspaceRows`, `UpdatesPanel` |
+| . | `App`, `Banners`, `CollapsibleCard`, `DelegatePicker`, `FleetGraphPanel`, `KeepAlive`, `LicenseDiagnosticsPanel`, `ModeSwitcher`, `NavTabs`, `OnboardingModal`, `ProviderConfigEditor`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RichText`, `SettingsPrimitives`, `ThreadActionScope`, `ThreadDensityToggle`, `ThreadsToggleButton`, `ThreadsWorkspace`, `ThreadsWorkspaceRows`, `UpdatesPanel` |
 | components | `ChatMessageContent`, `CommandPalette`, `CoreGateWaterfall`, `DaemonControls`, `FleetMeshSharingCard`, `MasterDetailPane`, `MemoryPressureBanner`, `RagCorpusStrip`, `ReplyDisclosure`, `StateViews`, `SubagentInspectorDrawer`, `TranscriptImages`, `TufteMicroCharts` |
 | components/add-provider | `AddProviderModal` |
 | components/agent-brain | `AgentBrainPanel` |

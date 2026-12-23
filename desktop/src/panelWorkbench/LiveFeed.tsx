@@ -1,3 +1,4 @@
+import { readView, writeView } from "../viewCache";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 
 /// Loads one daemon feed for a workbench panel and renders the panel with it.
@@ -6,7 +7,7 @@ import { useCallback, useEffect, useState, type ReactNode } from "react";
 /// fail-closed "unavailable" state. A failure is reported with a retry button. Nothing is ever filled in with
 /// sample data.
 
-type FeedState<T> = { kind: "loading" } | { kind: "ready" | "stale"; data: T } | { kind: "error" };
+type FeedState<T> = { kind: "loading" } | { kind: "ready" | "stale" | "cached"; data: T } | { kind: "error" };
 
 export interface LiveFeedProps<T> {
   /// Short name of the daemon source, shown in status text ("RAG index", "Provider sign-in status").
@@ -16,8 +17,13 @@ export interface LiveFeedProps<T> {
   render: (data: T | null) => ReactNode;
 }
 
+function lastReading<T>(load: () => Promise<T>): FeedState<T> {
+  const data = readView<T>(load);
+  return data === null ? { kind: "loading" } : { kind: "cached", data };
+}
+
 export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) {
-  const [state, setState] = useState<FeedState<T>>({ kind: "loading" });
+  const [state, setState] = useState<FeedState<T>>(() => lastReading(load));
   const [attempt, setAttempt] = useState(0);
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
 
@@ -28,13 +34,14 @@ export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) 
     async function refresh() {
       try {
         const data = await load();
+        writeView(load, data);
         if (alive) setState({ kind: "ready", data });
       } catch {
         if (alive) setState((prev) => "data" in prev ? { kind: "stale", data: prev.data } : { kind: "error" });
       }
       if (alive && pollMs) timer = setTimeout(refresh, pollMs);
     }
-    if (!pollMs) setState({ kind: "loading" });
+    if (!pollMs) setState(lastReading(load));
     void refresh();
     return () => { alive = false; clearTimeout(timer); };
   }, [load, attempt, pollMs]);
@@ -42,6 +49,7 @@ export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) 
   return (
     <div className="live-feed" data-testid="live-feed" data-feed-state={state.kind}>
       {state.kind === "loading" && <p className="muted small" role="status">Reading {source} from the daemon…</p>}
+      {state.kind === "cached" && <p className="muted small" role="status">Showing the last reading while {source} refreshes.</p>}
       {state.kind === "stale" && (
         <p className="banner" role="alert">
           {source} is stale. Showing the last successful snapshot. <button type="button" onClick={retry}>Retry</button>

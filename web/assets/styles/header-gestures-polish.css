@@ -120,12 +120,7 @@
   overflow: hidden !important;
   will-change: left, top, width, height, opacity;
   transition:
-    left 380ms cubic-bezier(0.22, 1, 0.36, 1),
-    top 380ms cubic-bezier(0.22, 1, 0.36, 1),
-    width 380ms cubic-bezier(0.22, 1, 0.36, 1),
-    height 380ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-radius 380ms cubic-bezier(0.22, 1, 0.36, 1),
-    box-shadow 380ms ease;
+    border-radius 380ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 #fwNavMorphGhost .fw-ghost-orb-ico {
   position: absolute;
