@@ -29,6 +29,8 @@ MEMORY_TYPES = tuple(path.replace("v1-client", "v1-project-memory") for path in 
 ONBOARDING_TYPES = tuple(path.replace("v1-client", "v1-onboarding") for path in CLIENTS)
 MAILBOX_TYPES = tuple(path.replace("v1-client", "v1-mailbox") for path in CLIENTS)
 APPROVAL_TYPES = tuple(path.replace("v1-client", "v1-approvals") for path in CLIENTS)
+PACING = ("web/assets/generated/pacing-modes.js",
+          *(path.replace("v1-client", "pacing-modes") for path in CLIENTS))
 WEB = "web/assets/generated/v1-routes.js"
 BASELINE = ROOT / "docs/raw_route_literal_baseline.json"
 INITIAL_SHA256 = "6bd13acd7c7e3e5d9254d034298fd7cfabafc27b67dd661665de8156a45cf7b4"
@@ -231,7 +233,7 @@ class GeneratedClients(unittest.TestCase):
             subprocess.run([sys.executable, "-I", "tools/generate_v1_clients.py", "--output-root", tmp],
                            check=True, cwd=ROOT)
             for path in (*CLIENTS, *THREAD_CLIENTS, *CONTRACTS, *WORK_TYPES, *MEMORY_TYPES, *DELEGATION_TYPES,
-                         *ONBOARDING_TYPES, *APPROVAL_TYPES, *MAILBOX_TYPES, *LIFECYCLE_TYPES, WEB):
+                         *ONBOARDING_TYPES, *APPROVAL_TYPES, *MAILBOX_TYPES, *LIFECYCLE_TYPES, *PACING, WEB):
                 with self.subTest(path=path):
                     self.assertEqual((ROOT / path).read_bytes(), (Path(tmp) / path).read_bytes())
 
@@ -500,6 +502,32 @@ class GeneratedClients(unittest.TestCase):
                 dispatched = {key: [verb, bind_ids(route)]
                               for key, (verb, route) in expected_routes().items()}
                 self.assertEqual(result, [["V1_CLIENT", "V1_ROUTES"], dispatched])
+
+    def test_pacing_modes_have_one_source(self):
+        spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
+        schema = spec["components"]["schemas"]["ProviderPacingMode"]
+        wires = [mode["wire"] for mode in schema["x-orbis-modes"]]
+        self.assertEqual(wires, schema["enum"])
+        self.assertIn("never_hold_auto", wires)
+        for path in PACING:
+            body = (ROOT / path).read_text(encoding="utf-8")
+            self.assertEqual(re.findall(r'"?wire"?: "(\w+)"', body), wires, path)
+        literal = re.compile(r"""["'`]never_hold(?:_slow|_auto)?["'`]""")
+        copies = set()
+        for base, suffixes in (("rust/crates", {".rs"}), ("desktop/src", {".ts", ".tsx"}),
+                               ("desktop/src-tauri/src", {".rs"}), ("mobile/src", {".ts", ".tsx"}),
+                               ("web", {".js", ".html"})):
+            for file in (ROOT / base).rglob("*"):
+                path = file.relative_to(ROOT).as_posix()
+                if (file.suffix not in suffixes or "/generated/" in path or "node_modules" in path
+                        or re.search(r"(^|/|_)tests?(/|\.)|\.(test|spec)\.", path)):
+                    continue
+                source = file.read_text(encoding="utf-8", errors="replace")
+                if file.suffix == ".rs":
+                    source = re.split(r"#\[cfg\(test\)\]\s*mod \w+ \{", source, maxsplit=1)[0]
+                if literal.search(source):
+                    copies.add(path)
+        self.assertEqual(copies, {"rust/crates/fw-contract/src/settings.rs"})
 
     def test_raw_literal_inventory(self):
         baseline = json.loads(BASELINE.read_bytes())

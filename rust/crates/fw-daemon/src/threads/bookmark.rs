@@ -8,7 +8,7 @@
 mod mirror;
 mod transaction;
 use mirror::PreparedCustomMirror;
-pub(super) use render::escape_markers;
+pub(crate) use render::escape_markers;
 use transaction::BookmarkTransaction;
 mod render;
 #[cfg(test)]
@@ -155,7 +155,9 @@ pub fn bookmark_restore_state(
 ) -> BookmarkRestoreState {
     let runtime = &profile.runtime;
     let needs_restore = latest.is_some_and(|verified| {
-        runtime.last_restore_sha.as_deref() != Some(verified.bookmark.content_sha256.as_str())
+        verified.bookmark.source != BookmarkSource::AutoCompact
+            && runtime.last_restore_sha.as_deref()
+                != Some(verified.bookmark.content_sha256.as_str())
     });
     BookmarkRestoreState {
         generation: runtime.generation,
@@ -195,6 +197,8 @@ impl ThreadStore {
         runtime.prior_compactions = 0;
         runtime.hysteresis_armed = true;
         runtime.last_compact = None;
+        runtime.last_compact_snapshot = None;
+        runtime.last_compact_snapshot_sha = None;
         runtime.last_bookmark = None;
         runtime.last_bookmark_sha = None;
         runtime.last_bookmark_warning = None;
@@ -273,10 +277,10 @@ impl ThreadStore {
             None => profile.runtime.generation.max(prev_generation),
         };
 
-        let summary = if input.source == BookmarkSource::AutoClear {
-            render::sanitize_summary(&escape_markers(&input.summary))?
-        } else {
-            render::sanitize_summary(&input.summary)?
+        let summary = match input.source {
+            BookmarkSource::AutoClear => render::sanitize_summary(&escape_markers(&input.summary))?,
+            BookmarkSource::AutoCompact => render::sanitize_auto_compact_summary(&input.summary)?,
+            _ => render::sanitize_summary(&input.summary)?,
         };
         let next_step = render::sanitize_next_step(input.next_step.as_deref())?;
         let active_goals = render::sanitize_items(&input.active_goals, "active_goals")?;
@@ -338,6 +342,10 @@ impl ThreadStore {
             markdown_sha256,
         };
         let mut tx = BookmarkTransaction::new(verified, previous.is_some(), warning)?;
+        #[cfg(test)]
+        if self.fail_bookmark_write {
+            return Err(io::Error::other("injected bookmark write failure").into());
+        }
         if let Err(err) = tx.publish(&json_bytes, &mut writer, custom, optional_mirror) {
             tx.rollback()?;
             return Err(err);

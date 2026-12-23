@@ -67,6 +67,7 @@ impl PendingLineage {
             capability_grant: self.capability_grant,
             task_packet: self.task_packet,
             prompt_fingerprint: None,
+            checkpoint: None,
         }
     }
 }

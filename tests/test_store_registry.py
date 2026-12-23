@@ -46,7 +46,11 @@ def stores():
 def owners():
     paths = set()
     for _, _, _, module in stores():
-        base = DAEMON.joinpath(*module.split("::"))
+        # Explicitly crate-qualified owners also cover stores written outside the daemon.
+        if module.startswith("fw_hooks::"):
+            base = (RUST / "crates/fw-hooks/src").joinpath(*module.split("::")[1:])
+        else:
+            base = DAEMON.joinpath(*module.split("::"))
         source = base.with_suffix(".rs")
         if not source.exists():
             source = base / "mod.rs"
@@ -148,6 +152,7 @@ class StoreRegistry(unittest.TestCase):
         for entry in (
             ("execution_unknown", "execution-unknown-*.json", "CanonicalJson", "execution_journal"),
             ("delegates", "sessions/delegates/*", "CanonicalJson", "threads::store"),
+            ("child_checkpoints", "child-checkpoints/*", "CanonicalJson", "runner::service::checkpoint"),
             ("restart_runs", "sessions/restart-runs/*", "CanonicalJson", "threads::store"),
             ("clear_events", "sessions/clear-events/*", "CanonicalJson", "threads::store"),
             ("context_policy", "sessions/context-policy.json", "CanonicalJson", "threads::store"),
@@ -164,6 +169,8 @@ class StoreRegistry(unittest.TestCase):
             ("projects_lock", "projects.json.lock", "LockOrLog", "http::projects"),
             ("project_delete_intent", "projects.json.deleting", "LockOrLog", "http::projects"),
             ("blind_review_receipts", "blind-review-receipts.json", "CanonicalJson", "review_process_routes::receipts"),
+            # The daemon seam does not run hooks with oversized context.
+            ("hook_outputs", "<spill-dir>/<session>/*.txt", "ExternalText", "fw_hooks::output_spill"),
             ("agent_rules", "<fw>/SHARED_AGENT_RULES.md", "ExternalText", "agent_rules"),
             ("agent_rules_lock", "<fw>/agent-rules.lock", "LockOrLog", "agent_rules"),
             ("x_watch_lock", "<fw>/x-watch-config.json.lock", "LockOrLog", "x_watch"),

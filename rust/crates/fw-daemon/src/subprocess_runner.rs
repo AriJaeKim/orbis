@@ -4,14 +4,17 @@
 #![forbid(unsafe_code)]
 
 use crate::runner::{CommandPlan, PermissionMode};
+use fw_meters::{STOP_GRACE_MS, STOP_POLL_MS, SURVIVOR_SETTLE_MS};
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     path::Path,
     process::{Command, Stdio},
     time::Duration,
 };
 
 mod capture;
+pub(crate) use capture::{carry_survivor_note, with_survivor_note};
 mod config;
 mod env;
 pub(crate) use env::resolve_bare_program_in_path;
@@ -38,6 +41,15 @@ pub const PIPE_DRAIN_GRACE_MS: u64 = 250;
 /// can ever hang the single-threaded daemon loop.
 pub const CANCEL_WAIT_DEADLINE_MS: u64 = 2_000;
 
+/// Longest graceful cancel: grace period, settle time, one late poll in each, pipe drain.
+const GRACEFUL_CANCEL_MAX_MS: u64 =
+    STOP_GRACE_MS + SURVIVOR_SETTLE_MS + 2 * STOP_POLL_MS + PIPE_DRAIN_GRACE_MS;
+const _: () = assert!(GRACEFUL_CANCEL_MAX_MS < CANCEL_WAIT_DEADLINE_MS);
+
+/// When [`SubprocessAgentRunner::cancel`] kills the tree itself because the monitor thread
+/// has not taken the child by then.
+const CANCEL_FORCE_AFTER_MS: u64 = STOP_GRACE_MS + PIPE_DRAIN_GRACE_MS;
+
 /// Idle reap timeout in seconds (2 minutes) for resumable provider subprocesses
 /// (`claude`, `codex`, `antigravity`/`agy`) that hold a persisted session ID (`#49083`).
 pub const RESUMABLE_IDLE_REAP_SECS: u64 = 120;
@@ -57,15 +69,31 @@ const READ_CHUNK_BYTES: usize = 8 * 1024;
 const OUTPUT_CHUNK_BYTES: usize = 4 * 1024;
 const OUTPUT_QUEUE_CHUNKS: usize = 128;
 
+fn prepare_delegate_env(
+    plan: &CommandPlan,
+    plan_env: &BTreeMap<String, String>,
+    permission_mode: PermissionMode,
+) -> BTreeMap<OsString, OsString> {
+    let mut plan_env = plan_env.clone();
+    plan_env
+        .entry("FW_PERMISSION_MODE".to_owned())
+        .or_insert_with(|| permission_mode.as_str().to_owned());
+    plan_env
+        .entry(fw_contract::tool_profile::TOOL_PROFILE_ENV.to_owned())
+        .or_insert_with(|| crate::runner::mcp_tool_profile(permission_mode).to_owned());
+    env::build_child_env(plan.provider, &plan_env, |key| std::env::var_os(key))
+}
+
 fn build_std_command(
     resolved_program: &Path,
     shim_script: Option<&Path>,
     plan: &CommandPlan,
-    plan_env: &BTreeMap<String, String>,
-    permission_mode: PermissionMode,
+    extra_leading_args: &[String],
+    child_env: BTreeMap<OsString, OsString>,
 ) -> Command {
     let mut cmd = Command::new(resolved_program);
     cmd.args(shim_script)
+        .args(extra_leading_args)
         .args(&plan.args)
         .stdin(if env::effective_stdin_prompt(plan).is_some() {
             Stdio::piped()
@@ -78,11 +106,6 @@ fn build_std_command(
     if let Some(dir) = &plan.cwd {
         cmd.current_dir(dir);
     }
-    let mut plan_env = plan_env.clone();
-    plan_env
-        .entry("FW_PERMISSION_MODE".to_owned())
-        .or_insert_with(|| permission_mode.as_str().to_owned());
-    let child_env = env::build_child_env(plan.provider, &plan_env, |key| std::env::var_os(key));
     cmd.envs(child_env);
     cmd
 }
@@ -97,11 +120,10 @@ pub use lifecycle::SubprocessAgentRunner;
 pub(crate) use redaction::{redact_stream_line, sanitize_stream_text};
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::capture::*;
     use super::config::*;
     use super::env::*;
-    use super::lifecycle::*;
     use super::redaction::*;
     use super::*;
     use crate::runner::{
@@ -111,7 +133,7 @@ mod tests {
     use crate::threads::{DelegateState, MAX_SUMMARY_BYTES};
     use chrono::Utc;
     use fw_core::direct_cli_runner::CLAUDE_ENABLE_TOOL_SEARCH_ENV;
-    use fw_meters::ChildGuard;
+    use fw_meters::{ChildGuard, Survivors, kill_slot_and_report};
     use std::collections::HashMap;
     use std::ffi::{OsStr, OsString};
     use std::io::{self, Read, Write};
@@ -125,6 +147,8 @@ mod tests {
     mod capacity_and_cleanup;
     #[cfg(test)]
     mod env_and_idle_reap;
+    #[cfg(test)]
+    mod process_teardown;
     #[cfg(test)]
     mod redaction_and_utf8;
     #[cfg(test)]
@@ -146,8 +170,8 @@ mod tests {
         sync::mpsc,
     };
 
-    pub(super) const HELPER_ENV: &str = "FW_TEST_SUBPROC_MODE";
-    pub(super) const GRANDCHILD_READY_ENV: &str = "FW_TEST_GRANDCHILD_READY";
+    pub(crate) const HELPER_ENV: &str = "FW_TEST_SUBPROC_MODE";
+    pub(crate) const GRANDCHILD_READY_ENV: &str = "FW_TEST_GRANDCHILD_READY";
 
     // Intentionally spawns an unwaited grandchild to verify process-tree kill and bounded pipe drain.
     #[allow(clippy::zombie_processes)]
@@ -173,7 +197,7 @@ mod tests {
         let _child = cmd.spawn().expect("spawn grandchild sleeper");
     }
 
-    pub(super) fn wait_for_ready_port(path: &Path, timeout: Duration) -> u16 {
+    pub(crate) fn wait_for_ready_port(path: &Path, timeout: Duration) -> u16 {
         let deadline = Instant::now() + timeout;
         loop {
             if let Ok(raw) = fs::read_to_string(path)
@@ -191,7 +215,7 @@ mod tests {
         }
     }
 
-    pub(super) fn assert_port_closed_promptly(port: u16, timeout: Duration) {
+    pub(crate) fn assert_port_closed_promptly(port: u16, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         let addr = format!("127.0.0.1:{port}");
         loop {
@@ -392,7 +416,7 @@ mod tests {
             .into_owned()
     }
 
-    pub(super) fn helper_plan(mode: &str, prompt: &str) -> CommandPlan {
+    pub(crate) fn helper_plan(mode: &str, prompt: &str) -> CommandPlan {
         let mut env_map = BTreeMap::new();
         env_map.insert(HELPER_ENV.to_owned(), mode.to_owned());
         CommandPlan {

@@ -13,6 +13,15 @@ use crate::tool_exposure::{SearchableTool, ToolExposure, ToolExposureMode, TOOL_
 use crate::tool_profile::ToolProfile;
 use crate::tools::{
     call_tool_with_context, collab_tools, lesson_tools, list_tools_with_context, message_tools,
+    permission_gate, raw_tool_descriptor_with_context,
+};
+#[cfg(test)]
+use crate::tools::{BadArguments, ToolOutput};
+#[cfg(test)]
+type TestToolHandler = fn(&Map<String, Value>) -> Result<ToolOutput, BadArguments>;
+use fw_core::{
+    arg_coercion::coerce_tool_args_map,
+    schema_sanitizer::sanitize_mcp_tool_descriptor,
 };
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
@@ -58,6 +67,8 @@ pub struct ServerConfig {
     pub tool_exposure: bool,
     /// Role scope for the catalog; tools outside it are neither listed nor callable.
     pub tool_profile: ToolProfile,
+    /// Caller's `FW_PERMISSION_MODE`. `None` means no limit was set for this session.
+    pub permission_mode: Option<String>,
 }
 
 impl ServerConfig {
@@ -74,6 +85,7 @@ impl ServerConfig {
             compact: CompactOptions::default(),
             tool_exposure: false,
             tool_profile: ToolProfile::default(),
+            permission_mode: permission_gate::mode_from_env(),
         }
     }
 }
@@ -91,6 +103,8 @@ pub struct McpServer {
     cancelled: VecDeque<CancelledNotice>,
     exposure: ToolExposure,
     list_changed: bool,
+    #[cfg(test)]
+    test_tools: Vec<(Value, TestToolHandler)>,
 }
 
 impl McpServer {
@@ -100,7 +114,14 @@ impl McpServer {
             cancelled: VecDeque::new(),
             exposure: ToolExposure::new(),
             list_changed: false,
+            #[cfg(test)]
+            test_tools: Vec::new(),
         }
+    }
+
+    #[cfg(test)]
+    fn register_test_tool(&mut self, raw_descriptor: Value, handler: TestToolHandler) {
+        self.test_tools.push((raw_descriptor, handler));
     }
 
     pub fn config(&self) -> &ServerConfig {
@@ -120,12 +141,50 @@ impl McpServer {
         text
     }
 
+    /// Whether this session lists the tool: inside the role profile, and not hidden from a
+    /// caller limited to reading.
+    fn exposes(&self, descriptor: &Value) -> bool {
+        self.config.tool_profile.allows(descriptor)
+            && (!permission_gate::read_only_catalog(self.config.permission_mode.as_deref())
+                || permission_gate::open_to_limited_callers(descriptor))
+    }
+
     fn tool_catalog(&self) -> Vec<Value> {
-        self.config.tool_profile.filter(list_tools_with_context(
+        let mut catalog = list_tools_with_context(
             &self.config.skill_dir,
             self.config.collab_file.as_deref(),
             self.config.pinned_agent.as_deref(),
-        ))
+        );
+        catalog.retain(|tool| self.exposes(tool));
+        #[cfg(test)]
+        let catalog = {
+            let mut catalog = catalog;
+            for (raw_desc, _) in &self.test_tools {
+                if self.exposes(raw_desc) {
+                    catalog.push(sanitize_mcp_tool_descriptor(raw_desc));
+                }
+            }
+            catalog
+        };
+        catalog
+    }
+
+    fn raw_tool_descriptor(&self, tool_name: &str) -> Option<Value> {
+        #[cfg(test)]
+        if let Some((raw_desc, _)) = self
+            .test_tools
+            .iter()
+            .find(|(desc, _)| desc["name"] == tool_name)
+        {
+            return self.exposes(raw_desc).then(|| raw_desc.clone());
+        }
+        let descriptor = raw_tool_descriptor_with_context(
+            tool_name,
+            &self.config.skill_dir,
+            self.config.collab_file.as_deref(),
+            self.config.pinned_agent.as_deref(),
+        )?;
+        self.exposes(&descriptor).then_some(descriptor)
     }
 
     fn deferred_tool_page(&self, id: Value, cursor: Option<&Value>) -> Value {
@@ -134,14 +193,14 @@ impl McpServer {
                 self.exposure.is_listed(STDIO_SESSION, name, ToolExposureMode::Deferred)
             })
         }).collect();
-        tools.push(json!({
+        tools.push(sanitize_mcp_tool_descriptor(&json!({
             "name": TOOL_SEARCH,
             "description": "Find additional tools by keyword and add them to this session's tool list.",
             "inputSchema": {
                 "type": "object", "properties": { "query": { "type": "string" } },
                 "required": ["query"], "additionalProperties": false
             }
-        }));
+        })));
         let start = match cursor {
             None => 0,
             Some(cursor) => match cursor.as_str().and_then(|s| s.parse::<usize>().ok()) {
@@ -318,9 +377,10 @@ impl McpServer {
                         ));
                     }
                 };
+                let raw_descriptor = self.raw_tool_descriptor(tool_name);
                 if self.config.tool_profile != ToolProfile::Implementation
                     && !(self.config.tool_exposure && tool_name == TOOL_SEARCH)
-                    && !self.tool_catalog().iter().any(|tool| tool["name"] == tool_name)
+                    && raw_descriptor.is_none()
                 {
                     return Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, "unknown tool"));
                 }
@@ -329,9 +389,25 @@ impl McpServer {
                         return Some(self.search_tools(id_val, &args_map));
                     }
                     if !self.exposure.is_listed(STDIO_SESSION, tool_name, ToolExposureMode::Deferred)
-                        || !self.tool_catalog().iter().any(|tool| tool["name"] == tool_name)
+                        || raw_descriptor.is_none()
                     {
                         return Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, "unknown tool"));
+                    }
+                }
+                if let Some(raw_schema) =
+                    raw_descriptor.as_ref().and_then(|tool| tool.get("inputSchema"))
+                {
+                    args_map = coerce_tool_args_map(raw_schema, &args_map);
+                    // Coercion parses JSON-encoded strings, so escaped NULs only appear now.
+                    if args_map
+                        .iter()
+                        .any(|(key, value)| key.contains('\0') || contains_nul(value))
+                    {
+                        return Some(jsonrpc_error(
+                            id_val,
+                            ERR_INVALID_PARAMS,
+                            "params hold NUL or text that is not valid UTF-8",
+                        ));
                     }
                 }
                 let opts = &self.config.compact;
@@ -340,7 +416,27 @@ impl McpServer {
                 }
                 let compact_call = is_compact_call(tool_name, &args_map);
                 let now = self.now_secs();
-                match call_tool_with_context(
+                #[cfg(test)]
+                let call_outcome = if let Some((_, handler)) = self
+                    .test_tools
+                    .iter()
+                    .find(|(desc, _)| desc["name"] == tool_name)
+                {
+                    handler(&args_map)
+                } else {
+                    call_tool_with_context(
+                        tool_name,
+                        &args_map,
+                        &self.config.skill_dir,
+                        self.config.queue_file.as_deref(),
+                        self.config.collab_file.as_deref(),
+                        self.config.pinned_agent.as_deref(),
+                        now,
+                        self.config.permission_mode.as_deref(),
+                    )
+                };
+                #[cfg(not(test))]
+                let call_outcome = call_tool_with_context(
                     tool_name,
                     &args_map,
                     &self.config.skill_dir,
@@ -348,7 +444,9 @@ impl McpServer {
                     self.config.collab_file.as_deref(),
                     self.config.pinned_agent.as_deref(),
                     now,
-                ) {
+                    self.config.permission_mode.as_deref(),
+                );
+                match call_outcome {
                     Ok(output) => {
                         let mut payload = output.payload;
                         if opts.strip_delivery_receipts {
@@ -660,3 +758,6 @@ pub fn load_sources_config(path: &Path) -> Result<Option<PathBuf>, String> {
     }
     Ok(Some(qpath))
 }
+
+#[cfg(test)]
+mod tests;

@@ -2,6 +2,7 @@ use super::MAX_REQUEST_MESSAGES_BYTES;
 use super::error::NativeHarnessError;
 use super::secrets::SecretValue;
 use super::target::NativeProviderTarget;
+use fw_core::schema_sanitizer::sanitize_openai_tool_schemas;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::fmt;
@@ -209,7 +210,8 @@ pub fn build_chat_completions_payload(
         })?,
     );
     if !request.tools.is_empty() {
-        obj.insert("tools".into(), Value::Array(request.tools.clone()));
+        let sanitized_tools = sanitize_openai_tool_schemas(&request.tools);
+        obj.insert("tools".into(), Value::Array(sanitized_tools));
     }
     if let Some(temperature) = request.temperature {
         let num = serde_json::Number::from_f64(temperature).ok_or_else(|| {

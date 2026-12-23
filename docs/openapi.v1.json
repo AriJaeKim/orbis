@@ -1176,6 +1176,16 @@
             ],
             "default": null
           },
+          "checkpoint": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DelegateCheckpoint"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "delegation_depth": {
             "default": null,
             "format": "uint8",
@@ -1314,6 +1324,66 @@
           "model",
           "state",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "DelegateCheckpoint": {
+        "additionalProperties": false,
+        "description": "Where a delegated run sits in its checkpoint chain. Read-only: the daemon writes it\nwith the run's own record.",
+        "properties": {
+          "checkpoint_sequence": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "checkpoint_tokens": {
+            "description": "Context tokens in use when the latest checkpoint was written.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "continued_from": {
+            "description": "Run whose checkpoint started this one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latest_checkpoint_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "relaunch_count": {
+            "description": "Fresh children started from checkpoints up to and including this run.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "relaunched_as": {
+            "description": "Run started from this one's checkpoint.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "terminal_reason": {
+            "description": "Stable code for why the chain stopped before the task finished.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "relaunch_count"
         ],
         "type": "object"
       },
@@ -1815,7 +1885,7 @@
           "claude": {
             "$ref": "#/components/schemas/EfficiencyClaude",
             "default": {
-              "auto_compact_window": 155000,
+              "auto_compact_window": 175000,
               "enable_tool_search": true,
               "max_mcp_output_tokens": 12000
             }
@@ -1875,7 +1945,7 @@
         "additionalProperties": false,
         "properties": {
           "auto_compact_window": {
-            "default": 155000,
+            "default": 175000,
             "format": "uint32",
             "maximum": 500000,
             "minimum": 50000,
@@ -3923,6 +3993,7 @@
         "type": "object"
       },
       "ProviderPacingMode": {
+        "description": "The one list of pacing modes. Rust, web, desktop and mobile derive theirs from it.",
         "enum": [
           "auto",
           "normal",
@@ -3931,9 +4002,57 @@
           "burn",
           "hold",
           "never_hold",
-          "never_hold_slow"
+          "never_hold_slow",
+          "never_hold_auto"
         ],
-        "type": "string"
+        "type": "string",
+        "x-orbis-modes": [
+          {
+            "hint": "Let the daemon choose the pace.",
+            "label": "Auto",
+            "wire": "auto"
+          },
+          {
+            "hint": "Follow even pace for the week.",
+            "label": "Normal",
+            "wire": "normal"
+          },
+          {
+            "hint": "Spend faster until usage is back on pace.",
+            "label": "Catch-up",
+            "wire": "catch_up"
+          },
+          {
+            "hint": "Reduce spending to conserve quota.",
+            "label": "Slow",
+            "wire": "slow"
+          },
+          {
+            "hint": "Ignore over-pace holds under the hard cap.",
+            "label": "Burn",
+            "wire": "burn"
+          },
+          {
+            "hint": "Hold new work on this provider.",
+            "label": "Hold",
+            "wire": "hold"
+          },
+          {
+            "hint": "Skip pacing delays. Explicit holds and hard limits still apply.",
+            "label": "Never hold",
+            "wire": "never_hold"
+          },
+          {
+            "hint": "Skip pacing delays. Start one worker when the host is idle. Hard limits still apply.",
+            "label": "Never hold (slow)",
+            "wire": "never_hold_slow"
+          },
+          {
+            "hint": "Ignores pacing holds. Runs one worker when the host is idle and over pace, several when under.",
+            "label": "Never hold (auto)",
+            "wire": "never_hold_auto"
+          }
+        ]
       },
       "ProviderPacingRequest": {
         "additionalProperties": false,
@@ -5215,6 +5334,15 @@
       "SlotRefill": {
         "additionalProperties": false,
         "properties": {
+          "burn_min_streams": {
+            "description": "Streams for a burn-mode provider. Omitted when config.json or the default decides.",
+            "format": "uint32",
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -7449,6 +7577,13 @@
               "null"
             ]
           },
+          "permission_ceiling_user_selected": {
+            "description": "False with `supervised`: the starting value, which does not limit background\nCLI runs. False with `read_only`: the saved ceiling is missing or invalid.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "pinned": {
             "type": "boolean"
           },
@@ -8001,6 +8136,13 @@
               "null"
             ]
           },
+          "permission_ceiling_user_selected": {
+            "description": "False with `supervised`: the starting value, which does not limit background\nCLI runs. False with `read_only`: the saved ceiling is missing or invalid.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "pinned": {
             "default": false,
             "type": "boolean"
@@ -8152,6 +8294,18 @@
               "null"
             ]
           },
+          "last_compact_snapshot": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_compact_snapshot_sha": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "last_restore": {
             "type": [
               "string",
@@ -8231,6 +8385,13 @@
           "permission_ceiling": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "permission_ceiling_user_selected": {
+            "description": "False with `supervised`: the starting value, which does not limit background\nCLI runs. False with `read_only`: the saved ceiling is missing or invalid.",
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -9812,9 +9973,58 @@
     },
     "/v1/events/stream": {
       "get": {
+        "description": "Resume after an event ID with Last-Event-ID or since. The header wins. A cursor that cannot be resumed gets stream_reset and resnapshot_required before live events. When the daemon requires a bearer token, each connection also gets an open_requests event, repeated on change, with references to open approvals and secret requests. It has no ID and is never replayed.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Event stream, open until the client or daemon closes it"
+          },
           "2XX": {
             "description": "Successful operation"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unknown or repeated query parameter"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Too many subscribers, or the stream is closed"
           }
         },
         "security": [

@@ -356,6 +356,7 @@ export type ThreadMetadata = {
   id: string;
   model: string;
   permission_ceiling?: string | null;
+  permission_ceiling_user_selected?: boolean | null;
   pinned: boolean;
   provider: string;
   settled: boolean;
@@ -451,6 +452,7 @@ export type ThreadRecord = {
   messages: Array<ThreadMessage>;
   model: string;
   permission_ceiling?: string | null;
+  permission_ceiling_user_selected?: boolean | null;
   pinned?: boolean;
   project_id?: string | null;
   provider: string;
@@ -479,6 +481,8 @@ export type ThreadRuntime = {
   last_clear?: string | null;
   last_clear_blocked_reason?: string | null;
   last_compact?: string | null;
+  last_compact_snapshot?: string | null;
+  last_compact_snapshot_sha?: string | null;
   last_restore?: string | null;
   last_restore_sha?: string | null;
   observed_context_pct?: number | null;

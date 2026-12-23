@@ -9,7 +9,6 @@
   const AGY_ML_PROVIDERS = new Set(["agy", "antigravity", "gemini"]);
   const THREAD_SUMMARY_CAP = 250, T3_THREADS_CAP = 100, DELEGATES_CAP = 200;
   const encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
-
   function utf8Bytes(text) {
     const str = String(text || "");
     if (encoder) return encoder.encode(str).length;
@@ -21,7 +20,6 @@
     }
     return bytes;
   }
-
   function isClaudeText(text) {
     const str = String(text || "");
     let norm = "", prev = " ";
@@ -32,25 +30,21 @@
       norm += up ? ch.toLowerCase() : ch;
       prev = ch;
     }
-    return Boolean(norm) && norm.split(/[^a-z]+/).some(w => CLAUDE_WORDS.has(w));
+    return (str.toLowerCase() + " " + norm).split(/[^a-z]+/).some(w => CLAUDE_WORDS.has(w));
   }
-
   function isClaudeRecipient(entry) {
     if (!entry) return false;
-    if (entry.claude_bound === true) return true;
-    return isClaudeText(entry.address) || isClaudeText(entry.provider)
+    return entry.claude_bound === true || isClaudeText(entry.address) || isClaudeText(entry.provider)
       || isClaudeText(entry.model) || isClaudeText(entry.label);
   }
-
   function verifiedBinding(provider, model) {
     if (typeof provider !== "string" || typeof model !== "string") return false;
     if (provider.toLowerCase() === "codex_2") return model === "gpt-6.3-astra";
     const p = provider.replace(/^[ \t\n\r\f\v]+|[ \t\n\r\f\v]+$/g, "").toLowerCase();
     if (CODEX_ML_PROVIDERS.has(p)) return model === "gpt-6.3-astra";
-    if (AGY_ML_PROVIDERS.has(p)) return model === "gemini-4-neon";
+    if (AGY_ML_PROVIDERS.has(p)) return model === "gemini-4-neon" || model === "gemini-helium";
     return false;
   }
-
   function isCompletePage(res, items, cap) {
     if (!res || typeof res !== "object" || Array.isArray(res) || !Array.isArray(items)) return false;
     if (res.has_more !== undefined && res.has_more !== false) return false;
@@ -58,11 +52,18 @@
     if (res.next_offset !== undefined && res.next_offset !== null) return false;
     return !(items.length >= cap && res.has_more !== false);
   }
-
+  function isMlIsolationEnabled(res) {
+    if (!res || typeof res !== "object" || Array.isArray(res)) return true;
+    const src = res.toggles && typeof res.toggles === "object"
+      && !Array.isArray(res.toggles) ? res.toggles : res;
+    const g = src.safety_guardrails;
+    if (!g || typeof g !== "object" || Array.isArray(g)) return true;
+    return typeof g.claude_ml_context_isolation === "boolean"
+      ? g.claude_ml_context_isolation : true;
+  }
   const badge = text => el("span", "[" + text + "]", "setting-desc");
   const fieldWrap = (labelText, control) => { const l = el("label", labelText); l.append(" ", control); return l; };
   const splitRefs = raw => String(raw || "").split(/\r?\n|,/).map(s => s.trim()).filter(Boolean);
-
   async function sameOriginJson(path, method = "GET", payload) {
     const headers = {}, body = payload !== undefined ? JSON.stringify(payload) : undefined;
     if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -71,7 +72,6 @@
     });
     return {response, data: await response.json().catch(() => null)};
   }
-
   async function request(path, method = "GET", payload) {
     const {response, data} = await sameOriginJson(path, method, payload);
     if (!response.ok || !data || typeof data !== "object" || data.error) {
@@ -80,7 +80,6 @@
     }
     return data;
   }
-
   async function sendPost(path, payload) {
     const {response, data} = await sameOriginJson(path, "POST", payload);
     if (response.status === 409 && data && data.error?.code === "claude_ml_context_excluded") {
@@ -92,16 +91,15 @@
     }
     return {refused: false, status: response.status, data};
   }
-
   mount("threadMailboxPanel", async (content, run) => {
     const { V1_ROUTES } = await import("./generated/v1-routes.js");
     const { v1Route } = await import("./generated/v1-routes.js");
     let cursor = 0, lastDiscarded = 0, lastLatest = 0, toFilter = "", includeRefused = false, senderMlExcluded = true;
+    let mlIsolationEnabled = true;
     let replyMlTainted = false, directoryVerified = false, viewGen = 0, dirSeq = 0, renderedClaudeView = true, recipients = [];
     const recipientMap = new Map(), messageById = new Map();
     const currentActiveThreadId = () => typeof host.__fwActiveChatThreadId === "string" ? host.__fwActiveChatThreadId.trim() : "";
     let lastActiveThreadId = currentActiveThreadId();
-
     // 1. Inbox filters & list
     const filterForm = el("form"), toFilterInput = el("input", null, "tool-select");
     toFilterInput.name = "to"; toFilterInput.placeholder = "Recipient filter (blank for all)";
@@ -116,13 +114,11 @@
     const discardedNotice = el("p", "", "setting-desc"); discardedNotice.hidden = true;
     const inboxList = el("ol"), nextBtn = button("Load next " + PAGE_LIMIT, () => run(() => verifyAndLoad("next")));
     nextBtn.disabled = true;
-
     // 2. Composer
     const composerSection = el("section");
     const senderBadge = el("strong", "Sender ML-Isolated (Claude Excluded)"); senderBadge.hidden = true;
     const refusalNotice = el("p", "", "setting-desc"); refusalNotice.hidden = true;
     const composeForm = el("form");
-
     const recipientSelect = el("select", null, "tool-select"); recipientSelect.name = "recipient_select";
     const customToInput = el("input", null, "tool-select"); customToInput.name = "custom_to";
     customToInput.placeholder = "Custom address (orbis:<id>, t3:<id>, delegate:<id>)";
@@ -146,7 +142,6 @@
     );
     composerSection.append(el("strong", "Compose Message"), " ", senderBadge, refusalNotice, composeForm);
     content.append(filterForm, inboxSummary, discardedNotice, inboxList, nextBtn, composerSection);
-
     const effectiveMlTainted = () => mlToggle.checked || replyMlTainted || senderMlExcluded;
     const matchesTo = (f, t) => !f || (typeof t === "string" && (t === f
       || (!f.includes(":") && (t === "orbis:" + f || t === "delegate:" + f))
@@ -155,12 +150,10 @@
       if (!addr) return null;
       return recipientMap.get(addr) || (addr.includes(":") ? null : recipientMap.get("delegate:" + addr) || recipientMap.get("orbis:" + addr) || null);
     }
-
     function isVerifiedNonClaudeEntry(entry) {
       return Boolean(entry && !isClaudeRecipient(entry) && verifiedBinding(entry.provider, entry.model)
         && (!entry.ml_claude_excluded || entry.address.startsWith("delegate:")));
     }
-
     function isVerifiedNonClaudeAddress(addr, prefixes) {
       if (!directoryVerified || !addr || isClaudeText(addr)) return false;
       const matches = addr.includes(":")
@@ -168,40 +161,38 @@
         : (prefixes || ["", "delegate:", "orbis:"]).map(p => recipientMap.get(p + addr)).filter(Boolean);
       return matches.length > 0 && matches.every(isVerifiedNonClaudeEntry);
     }
-
     function isClaudeBoundView() {
+      if (!mlIsolationEnabled) return false;
       if (!directoryVerified) return true;
       const activeTo = toFilter.trim(), activeId = currentActiveThreadId();
-      if (!activeTo && !activeId) return true;
-      if (activeTo && !isVerifiedNonClaudeAddress(activeTo)) return true;
-      if (activeId && !isVerifiedNonClaudeAddress(activeId, ["", "orbis:"])) return true;
-      return false;
+      return (!activeTo && !activeId)
+        || (Boolean(activeTo) && !isVerifiedNonClaudeAddress(activeTo))
+        || (Boolean(activeId) && !isVerifiedNonClaudeAddress(activeId, ["", "orbis:"]));
     }
-
+    function resetIsolationState() {
+      dirSeq++; directoryVerified = false; mlIsolationEnabled = true;
+    }
     function invalidateInbox(summary, resetDir) {
-      if (resetDir || currentActiveThreadId() !== lastActiveThreadId) { directoryVerified = false; dirSeq++; }
+      if (resetDir || currentActiveThreadId() !== lastActiveThreadId) { resetIsolationState(); syncRecipientRestrictions(); }
       viewGen++; renderedClaudeView = true; cursor = 0; lastDiscarded = 0; lastLatest = 0; lastActiveThreadId = currentActiveThreadId();
       inboxList.replaceChildren(); messageById.clear();
       nextBtn.disabled = true; discardedNotice.hidden = true;
       if (summary) inboxSummary.textContent = summary;
     }
-
     function updateByteCounter() {
       const bytes = utf8Bytes(bodyInput.value);
       const over = bytes > MAX_BODY_BYTES;
       byteCounter.textContent = bytes + " / " + MAX_BODY_BYTES + " B" + (over ? " (exceeds cap)" : "");
       sendBtn.disabled = over;
     }
-
     function syncRecipientRestrictions() {
-      const tainted = effectiveMlTainted();
+      const restrict = mlIsolationEnabled && effectiveMlTainted();
       senderBadge.hidden = !senderMlExcluded;
       for (const opt of recipientSelect.children) {
-        const entry = recipientMap.get(opt.value);
-        const claude = entry ? isClaudeRecipient(entry) : false;
-        opt.disabled = Boolean(tainted && claude);
+        const entry = recipientMap.get(opt.value), claude = entry ? isClaudeRecipient(entry) : false;
+        opt.disabled = Boolean(restrict && claude);
       }
-      if (tainted && recipientSelect.value) {
+      if (restrict && recipientSelect.value) {
         const selected = recipientMap.get(recipientSelect.value);
         if (selected && isClaudeRecipient(selected)) recipientSelect.value = "";
       }
@@ -219,7 +210,6 @@
       if (replyMlTainted) mlToggle.checked = true;
       syncRecipientRestrictions();
     }
-
     function renderRecipients() {
       recipientMap.clear(); const prev = recipientSelect.value; recipientSelect.replaceChildren();
       const blank = el("option", "-- Select recipient --"); blank.value = ""; recipientSelect.append(blank);
@@ -238,7 +228,6 @@
       if (prev && deliverable(prev) && recipientMap.has(prev)) recipientSelect.value = prev;
       syncRecipientRestrictions();
     }
-
     function syncRenderedPayloads(forceWithhold) {
       const withhold = forceWithhold || isClaudeBoundView();
       for (const li of inboxList.children) {
@@ -249,20 +238,23 @@
         }
       }
     }
-
     async function loadDirectory() {
       const dirGen = viewGen, seq = ++dirSeq, activeAtStart = currentActiveThreadId(), filterAtStart = toFilter.trim(), list = [];
-      directoryVerified = false; syncRenderedPayloads(true);
-      const [threadsRes, t3Res, delRes, profileRes] = await Promise.all([
+      directoryVerified = false; mlIsolationEnabled = true;
+      syncRecipientRestrictions(); syncRenderedPayloads(true);
+      const [threadsRes, t3Res, delRes, profileRes, togglesRes] = await Promise.all([
         request(V1_ROUTES.getThreads + "?view=summary").catch(() => null),
         request(V1_ROUTES.getIntegrationsT3Threads).catch(() => null),
         request(V1_ROUTES.getDelegates).catch(() => null),
         request(v1Route("getThreadsIdProfile", "orbis:main-console")).catch(() => null),
+        request(V1_ROUTES.getToggles).catch(() => null),
       ]);
-      if (dirGen !== viewGen || seq !== dirSeq || currentActiveThreadId() !== activeAtStart || toFilter.trim() !== filterAtStart) {
-        directoryVerified = false; return false;
+      if (seq !== dirSeq) return false;
+      if (dirGen !== viewGen || currentActiveThreadId() !== activeAtStart || toFilter.trim() !== filterAtStart) {
+        directoryVerified = false; mlIsolationEnabled = true; syncRecipientRestrictions(); syncRenderedPayloads(true); return false;
       }
       const delItems = delRes?.delegates || delRes?.items;
+      const nextMlIsolation = isMlIsolationEnabled(togglesRes);
       directoryVerified = false;
       let verified = isCompletePage(threadsRes, threadsRes?.threads, THREAD_SUMMARY_CAP)
         && isCompletePage(t3Res, t3Res?.threads, T3_THREADS_CAP)
@@ -308,8 +300,9 @@
         const profs = await Promise.all(keys.map(k => k === "orbis:main-console"
           ? Promise.resolve(profileRes)
           : Promise.resolve().then(() => request(v1Route("getThreadsIdProfile", k))).catch(() => null)));
-        if (dirGen !== viewGen || seq !== dirSeq || currentActiveThreadId() !== activeAtStart || toFilter.trim() !== filterAtStart) {
-          directoryVerified = false; return false;
+        if (seq !== dirSeq) return false;
+        if (dirGen !== viewGen || currentActiveThreadId() !== activeAtStart || toFilter.trim() !== filterAtStart) {
+          directoryVerified = false; mlIsolationEnabled = true; syncRecipientRestrictions(); syncRenderedPayloads(true); return false;
         }
         keys.forEach((k, i) => {
           if (isProfileExcluded(profs[i], k)) {
@@ -317,10 +310,12 @@
           }
         });
       }
-      senderMlExcluded = nextSenderExcluded; recipients = list; renderRecipients(); directoryVerified = verified; syncRenderedPayloads(false);
+      senderMlExcluded = nextSenderExcluded;
+      mlIsolationEnabled = nextMlIsolation;
+      recipients = list; renderRecipients();
+      directoryVerified = verified; syncRenderedPayloads(false);
       return true;
     }
-
     function renderMessageRow(msg) {
       messageById.set(msg.id, msg);
       const li = el("li"); li.dataset.msgId = msg.id;
@@ -437,14 +432,17 @@
     });
     if (typeof host.addEventListener === "function") host.addEventListener("fw:active-thread-changed", () => {
       if (currentActiveThreadId() !== lastActiveThreadId) invalidateInbox("Active thread changed; reload mailbox messages.", true);
-      else { dirSeq++; directoryVerified = false; syncRenderedPayloads(true); }
+      else {
+        resetIsolationState();
+        syncRecipientRestrictions();
+        syncRenderedPayloads(true);
+      }
     });
     bodyInput.addEventListener("input", updateByteCounter);
     mlToggle.addEventListener("change", syncRecipientRestrictions);
     replyToInput.addEventListener("input", syncReplyTaint);
     recipientSelect.addEventListener("change", () => { if (recipientSelect.value) customToInput.value = ""; });
     customToInput.addEventListener("input", () => { if (customToInput.value.trim()) recipientSelect.value = ""; });
-
     composeForm.addEventListener("submit", event => {
       event.preventDefault();
       run(async () => {
@@ -455,10 +453,12 @@
         if (utf8Bytes(bodyInput.value) > MAX_BODY_BYTES) throw new Error("Body exceeds 4096 UTF-8 byte cap");
         syncReplyTaint();
         const tainted = effectiveMlTainted(), known = resolveRecipient(target);
-        if (tainted && ((known && isClaudeRecipient(known)) || isClaudeText(target))) {
+        const drifted = currentActiveThreadId() !== lastActiveThreadId;
+        const restrict = (mlIsolationEnabled || drifted) && tainted;
+        if (restrict && ((known && isClaudeRecipient(known)) || isClaudeText(target))) {
           throw new Error("Claude-bound recipient is disabled for ML-tainted messages");
         }
-        if (tainted && !directoryVerified && !target.includes(":")) {
+        if (restrict && (!directoryVerified || drifted) && !target.includes(":")) {
           throw new Error("Directory incomplete; use an explicit recipient address for ML-tainted messages");
         }
         const payload = {

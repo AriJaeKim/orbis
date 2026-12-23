@@ -8,39 +8,47 @@ pub(super) fn empty_status() -> Value {
         "session_budget_src":null,"reset":null,"reset_src":null,"reading":null,"level":null,"pace_line":null})
 }
 
+/// Read the live `status.json` from `dir` and overlay persisted pacing modes and
+/// pre-reset burn windows. Returns `None` if `status.json` is missing, unreadable,
+/// or not a JSON object.
+pub(crate) fn load_live_status(dir: &Path) -> Option<Value> {
+    let status_path = dir.join("status.json");
+    let raw = std::fs::read_to_string(&status_path).ok()?;
+    let mut status: Value = serde_json::from_str(&raw).ok()?;
+    if !status.is_object() {
+        return None;
+    }
+    // Persisted operator pacing holds are read live on every dispatch so a hold set
+    // after the last status write is still strictly honored.
+    let config = resolve_skill_dir_for_state_dir(dir)
+        .map(|skill| load_skill_config(&skill))
+        .unwrap_or(Value::Null);
+    let toggles = crate::toggles::ToggleStore::new(dir).load();
+    overlay_persisted_pacing_modes(&mut status, &config, toggles.as_ref().ok());
+    match toggles {
+        Ok(toggles) => {
+            crate::dispatch_eval::overlay_pre_reset_burn_windows(&mut status, &toggles)
+        }
+        Err(_) => {
+            if let Some(status) = status.as_object_mut() {
+                status.insert(
+                    "pre_reset_burn_settings_unavailable".into(),
+                    Value::Bool(true),
+                );
+            }
+        }
+    }
+    Some(status)
+}
+
 /// Live `(status, providers)` source for scheduled `"auto"` cloud fallback: the daemon's
 /// own freshly written `status.json` plus the loaded provider registry.
 pub(super) fn schedule_cloud_snapshot(
     dir: &Path,
     providers: Value,
 ) -> Arc<crate::web_host_routes::ScheduleCloudSnapshot> {
-    let status_path = dir.join("status.json");
     let dir = dir.to_path_buf();
-    Arc::new(move || {
-        let raw = std::fs::read_to_string(&status_path).ok()?;
-        let mut status: Value = serde_json::from_str(&raw).ok()?;
-        // Persisted operator pacing holds are read live on every dispatch so a hold set
-        // after the last status write is still strictly honored.
-        let config = resolve_skill_dir_for_state_dir(&dir)
-            .map(|skill| load_skill_config(&skill))
-            .unwrap_or(Value::Null);
-        let toggles = crate::toggles::ToggleStore::new(&dir).load();
-        overlay_persisted_pacing_modes(&mut status, &config, toggles.as_ref().ok());
-        match toggles {
-            Ok(toggles) => {
-                crate::dispatch_eval::overlay_pre_reset_burn_windows(&mut status, &toggles)
-            }
-            Err(_) => {
-                if let Some(status) = status.as_object_mut() {
-                    status.insert(
-                        "pre_reset_burn_settings_unavailable".into(),
-                        Value::Bool(true),
-                    );
-                }
-            }
-        }
-        Some((status, providers.clone()))
-    })
+    Arc::new(move || Some((load_live_status(&dir)?, providers.clone())))
 }
 
 /// Resolve each provider from toggles, then legacy config, then the status snapshot.
@@ -106,14 +114,142 @@ pub(crate) fn clear_cloud_aliases(modes: &mut serde_json::Map<String, Value>, ke
     }
 }
 
-#[test]
-fn pacing_toggle_supersedes_stale_holds() {
-    for mode in ["normal", "never_hold", "never_hold_slow", "hold"] {
-        let mut status = json!({"provider_pacing_modes":{"gemini":"hold","antigravity":"hold"}});
-        let config = json!({"provider_pacing_modes":{"gemini":"hold","codex":"slow"}});
-        let mut state = crate::toggles::ToggleState::default();
-        state.provider_pacing.entry("gemini".into()).or_default().mode = Some(mode.into());
-        overlay_persisted_pacing_modes(&mut status, &config, Some(&state));
-        assert_eq!(status["provider_pacing_modes"], json!({"gemini":mode,"codex":"slow"}));
+/// Evaluate `context_precedence` at daemon startup, emit redacted diagnostics to the daemon log
+/// and stderr when non-`ok`, and attach the structured result to the startup status snapshot.
+pub(crate) fn record_startup_context_precedence(
+    state_dir: &Path,
+    skill_dir: &Path,
+    log_name: &str,
+    status: &mut Value,
+) -> fw_core::context_precedence::ContextPrecedenceReport {
+    let (host_home, explicit_home) = crate::context_policy::resolve_policy_write_host_home();
+    let report = run_startup_context_precedence(
+        state_dir,
+        skill_dir,
+        host_home.as_deref(),
+        explicit_home,
+    );
+    if report.state != fw_core::context_precedence::PrecedenceState::Ok {
+        let line = format!(
+            "fw-daemon: startup context_precedence={} reason={}",
+            report.state.as_str(),
+            report.reason
+        );
+        eprintln!("{line}");
+        if let Ok((mut file, _)) = crate::storage::regular(
+            &state_dir.join(log_name),
+            std::fs::OpenOptions::new().create(true).append(true),
+        ) {
+            use std::io::Write;
+            let _ = writeln!(file, "{} {line}", chrono::Utc::now());
+        }
+    }
+    status["context_precedence"] = report.to_status_json();
+    report
+}
+
+pub(crate) fn run_startup_context_precedence(
+    state_dir: &Path,
+    skill_dir: &Path,
+    host_home: Option<&Path>,
+    explicit_home: bool,
+) -> fw_core::context_precedence::ContextPrecedenceReport {
+    let paths = fw_core::context_precedence::ContextPrecedencePaths::discover(
+        Some(skill_dir),
+        Some(state_dir),
+        host_home,
+        explicit_home,
+    );
+    fw_core::context_precedence::evaluate_from_paths(&paths, chrono::Utc::now())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pacing_toggle_supersedes_stale_holds() {
+        for mode in fw_contract::settings::ProviderPacingMode::ALL.map(|mode| mode.as_str()) {
+            let mut status = json!({"provider_pacing_modes":{"gemini":"hold","antigravity":"hold"}});
+            let config = json!({"provider_pacing_modes":{"gemini":"hold","codex":"slow"}});
+            let mut state = crate::toggles::ToggleState::default();
+            state
+                .provider_pacing
+                .entry("gemini".into())
+                .or_default()
+                .mode = Some(mode.into());
+            overlay_persisted_pacing_modes(&mut status, &config, Some(&state));
+            assert_eq!(
+                status["provider_pacing_modes"],
+                json!({"gemini":mode,"codex":"slow"})
+            );
+        }
+    }
+
+    #[test]
+    fn startup_context_precedence_detects_blocked_and_unknown_configs() {
+        let dir = crate::storage::tests::TempDir::new("startup-ctx-prec");
+        let skill = dir.path();
+        let state = skill.join("daemon");
+        let home = skill.join("home");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(
+            home.join(".claude/workflow.json"),
+            json!({"clear_threshold_tokens": 150_000}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".claude/settings.json"),
+            json!({"env": {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "155000"}}).to_string(),
+        )
+        .unwrap();
+        let report = run_startup_context_precedence(&state, skill, Some(&home), true);
+        assert_eq!(
+            report.state,
+            fw_core::context_precedence::PrecedenceState::Blocked
+        );
+        assert_eq!(report.reason, "clear_compact_headroom_violated");
+    }
+
+    #[test]
+    fn startup_findings_never_outgrow_the_heartbeat() {
+        let dir = crate::storage::tests::TempDir::new("startup-ctx-many");
+        let skill = dir.path();
+        let state = skill.join("daemon");
+        let profiles = state.join("sessions/profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        for i in 0..256 {
+            let overrides = json!({
+                "auto_clear_threshold_pct": 80, "auto_compact_threshold_pct": 70,
+                "auto_clear_threshold_tokens": 150_000, "auto_compact_threshold_tokens": 155_000
+            });
+            let profile = json!({"thread_key": format!("orbis:t{i}"), "overrides": overrides});
+            std::fs::write(profiles.join(format!("orbis-{i}.json")), profile.to_string()).unwrap();
+        }
+        std::fs::write(
+            state.join("sessions/context-policy.json"),
+            json!({"schema_version": 1, "context_policy": {"schema_version": 3}}).to_string(),
+        )
+        .unwrap();
+        let limits: serde_json::Map<String, Value> =
+            (0..1_000).map(|i| (format!("thread-{i}"), json!(170_000))).collect();
+        std::fs::write(
+            skill.join("hooks-config.json"),
+            json!({"modules": {"auto_clear": {
+                "enabled": true, "token_limit": 150_000, "native_compact_limit": 190_000,
+                "thread_token_limits": limits
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let mut status = json!({});
+        let report = record_startup_context_precedence(&state, skill, "test.log", &mut status);
+        assert_eq!(report.findings.len(), 1_000 + 2 * 256);
+        assert!(report.to_json().to_string().len() > 192 * 1024);
+        let saved = &status["context_precedence"];
+        assert_eq!(saved["findings_total"], 1_512);
+        assert_eq!(saved["findings"].as_array().unwrap().len(), 20);
+        assert!(saved.to_string().len() < 16 * 1024);
     }
 }

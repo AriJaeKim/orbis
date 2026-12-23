@@ -7,12 +7,13 @@
 //! so a crash, a restart or a peer-owned child still ends `cancelled`.
 
 use super::{
-    model::{CancelIntent, DelegateRun, DelegateState, MAX_SUMMARY_BYTES, StoreError},
+    model::{CancelIntent, DelegateRun, DelegateState, MAX_SUMMARY_BYTES, StoreError, StoredDelegate},
     store::ThreadStore,
     validation::validate_id,
 };
-use crate::storage::verify_dir_no_reparse;
+use crate::{storage::verify_dir_no_reparse, subprocess_runner::carry_survivor_note};
 use chrono::{DateTime, Utc};
+use fw_contract::work::DelegateCheckpoint;
 use std::{collections::BTreeSet, fs, time::SystemTime};
 
 /// Runs to honor, then the ids of delegate files to read again on the next pass.
@@ -33,21 +34,61 @@ impl ThreadStore {
         }
         let _guard = self.thread_lock()?;
         let path = self.delegate_path(id)?;
-        let mut stored = self.read_delegate_file(id, &path)?;
-        if stored.delegate.state.is_terminal() || stored.cancel_intent.is_some() {
-            return Ok((stored.delegate, stored.cancel_intent));
+        let loaded = self.read_delegate_file(id, &path)?;
+        let pending_handover = self.is_pending_handover(&loaded.delegate)?;
+        if (loaded.delegate.state.is_terminal() && !pending_handover)
+            || loaded.cancel_intent.is_some()
+        {
+            return Ok((loaded.delegate, loaded.cancel_intent));
         }
         let intent = CancelIntent {
             cancel_requested_at: now.to_rfc3339(),
             reason: reason.to_owned(),
         };
-        stored.cancel_intent = Some(intent.clone());
-        self.write_stored(&path, &stored)?;
-        Ok((stored.delegate, Some(intent)))
+        self.write_stored(
+            &path,
+            &StoredDelegate::from_run(&loaded.delegate, loaded.pending_delivery, Some(intent.clone())),
+        )?;
+        Ok((loaded.delegate, Some(intent)))
+    }
+
+    /// A `continued` run whose fresh child does not exist yet. Its task is still under way.
+    pub(crate) fn is_pending_handover(&self, run: &DelegateRun) -> Result<bool, StoreError> {
+        if run.state != DelegateState::Continued {
+            return Ok(false);
+        }
+        let Some(next) = run.checkpoint.as_ref().and_then(|c| c.relaunched_as.as_deref()) else {
+            return Ok(false);
+        };
+        Ok(!crate::storage::regular_exists_no_follow(&self.delegate_path(next)?)?)
     }
 
     pub(crate) fn delegate_cancel_intent(&self, id: &str) -> Result<Option<CancelIntent>, StoreError> {
         Ok(self.read_delegate_file(id, &self.delegate_path(id)?)?.cancel_intent)
+    }
+
+    /// Store how a checkpoint handover moved on, unless a cancel was requested first. The
+    /// request is read under the lock that writes the outcome, so it cannot fall between
+    /// the two: the run then ends `cancelled` with that reason instead of `next`.
+    pub(crate) fn settle_handover(
+        &self,
+        id: &str,
+        next: DelegateState,
+        summary: String,
+        checkpoint: DelegateCheckpoint,
+        now: DateTime<Utc>,
+    ) -> Result<DelegateRun, StoreError> {
+        let _guard = self.thread_lock()?;
+        let Some(intent) = self.delegate_cancel_intent(id)? else {
+            return self.transition_locked(id, next, Some(summary), Some(checkpoint), now);
+        };
+        let summary = carry_survivor_note(&intent.reason, Some(&summary));
+        let checkpoint = DelegateCheckpoint {
+            relaunched_as: None,
+            terminal_reason: None,
+            ..checkpoint
+        };
+        self.transition_locked(id, DelegateState::Cancelled, Some(summary), Some(checkpoint), now)
     }
 
     /// Non-terminal runs with a recorded intent, for the owner's honoring pass.
@@ -84,7 +125,31 @@ impl ThreadStore {
             }
             match self.read_delegate_file(id, &path) {
                 Ok(row) => {
-                    if !row.delegate.state.is_terminal()
+                    let pending_handover = if row.delegate.state == DelegateState::Continued
+                        && let Some(next) = row
+                            .delegate
+                            .checkpoint
+                            .as_ref()
+                            .and_then(|c| c.relaunched_as.as_deref())
+                    {
+                        match self
+                            .delegate_path(next)
+                            .and_then(|p| Ok(!crate::storage::regular_exists_no_follow(&p)?))
+                        {
+                            Ok(missing) => missing,
+                            Err(StoreError::Io(error)) => {
+                                eprintln!(
+                                    "cancel intent scan will retry handover {id}: {error}"
+                                );
+                                unreadable.insert(id.to_owned());
+                                continue;
+                            }
+                            Err(_) => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if (!row.delegate.state.is_terminal() || pending_handover)
                         && let Some(intent) = row.cancel_intent
                     {
                         pending.push((row.delegate, intent));

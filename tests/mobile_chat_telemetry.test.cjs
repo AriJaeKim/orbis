@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
+const { ORBIS_PACING_MODES } = require("./pacing_modes_fixture.cjs");
 const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
 
 function section(start, end) {
@@ -38,7 +39,7 @@ test("quota subtitle uses the displayed meters through a raw background refresh"
 
 test("Qwen4 shows independent host and commit measurements and keeps port in footer", () => {
   // buildLiveProviders also paints the slot-refill status line when the page has one.
-  const ctx = vm.createContext({ state: { providers: [] }, fmtClockShort: () => "", document: { getElementById: () => null } });
+  const ctx = vm.createContext({ window: { ORBIS_PACING_MODES }, state: { providers: [] }, fmtClockShort: () => "", document: { getElementById: () => null } });
   const start = html.indexOf("function buildLiveProviders(");
   const body = html.slice(html.indexOf("    const provs = (data && data.providers)", start), html.indexOf("  function buildLiveInbox(", start));
   vm.runInContext(section("function fmtPctOrUnknown(", "function buildLiveProviders(") + "function cards(data) {" + body, ctx);

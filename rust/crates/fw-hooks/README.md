@@ -10,6 +10,7 @@ Native Rust binary implementing Fleet Watch's Claude Code hook and statusline mo
 - `--module dispatch_gate_hook --skill-dir DIR`
 - `--module auto_refill --skill-dir DIR`
 - `--module rag_inject [--config PATH] [--skill-dir DIR]`
+- `--module handoff_snapshot [--config PATH] [--skill-dir DIR]` ([compaction events](../../../docs/hooks.md#snapshot-around-compaction))
 - `--version`
 
 ## `fw-core` boundary

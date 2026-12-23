@@ -518,3 +518,268 @@ fn ml_isolation_project_auto_and_override_promote_but_headless_pins_fail() {
     assert_eq!(calls.len(), 4);
     assert!(calls.iter().all(|r| r.provider == "codex" && r.model.as_deref() == Some("gpt-6.3-astra")));
 }
+
+#[test]
+fn ml_flagged_thread_allows_gemini_helium_and_honors_disabled_isolation_toggle() {
+    use crate::threads::{NewThread, ThreadKey};
+
+    let root = crate::storage::tests::TempDir::new("helium-toggle-prompt");
+    let store = ThreadStore::open(root.path()).unwrap();
+    for (id, provider, model) in [
+        ("helium-thread", "agy", "gemini-helium"),
+        ("claude-thread", "claude", "claude-opus-5-5"),
+        ("codex-sol-thread", "codex", "gpt-6.2-sol"),
+    ] {
+        store
+            .create_thread(
+                NewThread {
+                    id: Some(id.into()),
+                    title: "Failed link sends".into(),
+                    provider: provider.into(),
+                    model: model.into(),
+                    project_id: None,
+                },
+                fixed_now(),
+            )
+            .unwrap();
+        let key = ThreadKey::parse(id).unwrap();
+        store
+            .patch_thread_profile(
+                &key,
+                serde_json::from_value(json!({"bindings":{"ml_claude_excluded":true}})).unwrap(),
+                fixed_now(),
+            )
+            .unwrap();
+    }
+
+    let toggles = ToggleStore::new(root.path());
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let mut cfg = WebHostConfig::new()
+        .with_prompt_threads(Arc::new(Mutex::new(store)))
+        .with_prompt_executor(exec.clone());
+    cfg.task_routing_toggles = Some(toggles.clone());
+    let snap = Snapshot {
+        status: &json!({}),
+        providers: &json!({
+            "antigravity": {"enabled": true, "models": ["gemini-helium"]},
+            "claude": {"enabled": true, "models": ["claude-opus-5-5"]},
+            "codex": {"enabled": true, "models": ["gpt-6.2-sol"]}
+        }),
+    };
+    let send = |cfg: &WebHostConfig, id: &str, provider: &str, model: &str| {
+        let body = json!({
+            "thread_id": id,
+            "record_in_thread": true,
+            "provider": provider,
+            "model": model,
+            "prompt": "Look into the failed link sends"
+        });
+        let req = http_post("/v1/prompt", &serde_json::to_vec(&body).unwrap(), "");
+        route_with_web_host(&req, &snap, cfg, None, fixed_now())
+    };
+
+    // Default (claude_ml_context_isolation = true): Gemini Helium succeeds even without
+    // interactive_browser; Claude and non-ML Codex are rejected.
+    let ok_helium = send(&cfg, "helium-thread", "agy", "gemini-helium");
+    assert_eq!(ok_helium.status, 200, "{}", parse_json_body(&ok_helium));
+
+    let blocked_claude = send(&cfg, "claude-thread", "claude", "claude-opus-5-5");
+    assert_eq!(blocked_claude.status, 409, "{}", parse_json_body(&blocked_claude));
+    assert_eq!(
+        parse_json_body(&blocked_claude)["error"]["code"],
+        "claude_ml_context_excluded"
+    );
+
+    let blocked_codex = send(&cfg, "codex-sol-thread", "codex", "gpt-6.2-sol");
+    assert_eq!(blocked_codex.status, 409, "{}", parse_json_body(&blocked_codex));
+    assert_eq!(parse_json_body(&blocked_codex)["error"]["code"], "ml_provider_excluded");
+
+    // When safety_guardrails.claude_ml_context_isolation = false, none of them reject.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "safety_guardrails": {"claude_ml_context_isolation": false}
+            }))
+            .unwrap(),
+            1,
+        )
+        .unwrap();
+    for (id, provider, model) in [
+        ("helium-thread", "agy", "gemini-helium"),
+        ("claude-thread", "claude", "claude-opus-5-5"),
+        ("codex-sol-thread", "codex", "gpt-6.2-sol"),
+    ] {
+        let resp = send(&cfg, id, provider, model);
+        assert_eq!(resp.status, 200, "{id}: {}", parse_json_body(&resp));
+    }
+
+    // Re-enabling isolation or corrupting toggles.json must fail closed with 409 on /v1/prompt
+    // while continuing to allow gemini-helium.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({"safety_guardrails": {"claude_ml_context_isolation": true}})).unwrap(),
+            2,
+        )
+        .unwrap();
+    for phase in ["re-enabled", "corrupt"] {
+        if phase == "corrupt" {
+            fs::write(root.path().join(crate::toggles::TOGGLES_FILE_NAME), b"{corrupt").unwrap();
+        }
+        let ok_helium = send(&cfg, "helium-thread", "agy", "gemini-helium");
+        assert_eq!(ok_helium.status, 200, "{phase}: {}", parse_json_body(&ok_helium));
+        let blocked_claude = send(&cfg, "claude-thread", "claude", "claude-opus-5-5");
+        assert_eq!(blocked_claude.status, 409, "{phase}: {}", parse_json_body(&blocked_claude));
+        assert_eq!(parse_json_body(&blocked_claude)["error"]["code"], "claude_ml_context_excluded");
+        let blocked_codex = send(&cfg, "codex-sol-thread", "codex", "gpt-6.2-sol");
+        assert_eq!(blocked_codex.status, 409, "{phase}: {}", parse_json_body(&blocked_codex));
+        assert_eq!(parse_json_body(&blocked_codex)["error"]["code"], "ml_provider_excluded");
+    }
+}
+
+#[test]
+fn ml_isolation_auto_saved_route_task_rule_and_fallback_preserve_gemini_helium() {
+    use crate::threads::NewThread;
+
+    let root = crate::storage::tests::TempDir::new("helium-auto-routes");
+    fs::write(
+        root.path().join("projects.json"),
+        json!([{"id": "agy-proj", "providers": ["agy"]}, {"id": "codex-proj", "providers": ["codex"]}]).to_string(),
+    )
+    .unwrap();
+    let store = ThreadStore::open(root.path()).unwrap();
+    for (id, provider, model, project_id) in [
+        ("saved-helium", "agy", "gemini-helium", Some("agy-proj")),
+        ("saved-sol", "codex", "gpt-6.2-sol", Some("codex-proj")),
+    ] {
+        store
+            .create_thread(
+                NewThread {
+                    id: Some(id.into()), title: id.into(), provider: provider.into(),
+                    model: model.into(), project_id: project_id.map(str::to_owned),
+                },
+                fixed_now(),
+            )
+            .unwrap();
+    }
+
+    let toggles = ToggleStore::new(root.path());
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let mut cfg = WebHostConfig::new()
+        .with_prompt_threads(Arc::new(Mutex::new(store)))
+        .with_prompt_executor(exec.clone());
+    cfg.task_routing_toggles = Some(toggles.clone());
+    let status = quota_status_with_meters(5.0, 5.0, 20.0, 20.0, 40.0, 40.0, json!({}));
+    let providers = json!({
+        "claude": {"enabled": true}, "codex": {"enabled": true},
+        "antigravity": {"enabled": true}, "bonsai": {"enabled": false}
+    });
+    let snap = Snapshot { status: &status, providers: &providers };
+
+    // 1. Auto prompt with explicit model=gemini-helium keeps gemini-helium on ML prompts.
+    let auto_body = json!({"provider": "auto", "model": "gemini-helium", "prompt": "Review Qwen embeddings"});
+    let resp = route_with_web_host(&http_post("/v1/prompt", &serde_json::to_vec(&auto_body).unwrap(), ""), &snap, &cfg, None, fixed_now());
+    assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+    let call = exec.recorded.lock().unwrap().pop().unwrap();
+    assert_eq!((call.provider.as_str(), call.model.as_deref()), ("gemini", Some("gemini-helium")));
+
+    // 2. Saved project-assigned (agy, gemini-helium) route on Auto is preserved on ML prompts.
+    let saved_body = json!({"thread_id": "saved-helium", "record_in_thread": true, "provider": "auto", "prompt": "Review Qwen embeddings"});
+    let resp = route_with_web_host(&http_post("/v1/prompt", &serde_json::to_vec(&saved_body).unwrap(), ""), &snap, &cfg, None, fixed_now());
+    assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+    assert_eq!(exec.recorded.lock().unwrap().pop().unwrap().model.as_deref(), Some("gemini-helium"));
+
+    // 3. Task rule pinned to gemini-helium preserves gemini-helium on ML Auto prompts.
+    let helium_rule: AutoRoutingRule = serde_json::from_value(json!({
+        "id": "ml-helium", "label": "ML Helium", "match_keywords": ["embeddings"],
+        "tier": "light", "model": "gemini-helium", "effort": "low", "enabled": true
+    }))
+    .unwrap();
+    let mut rules = vec![helium_rule.clone()];
+    rules.extend(crate::auto_task_routing::default_rules());
+    toggles.apply_patch(&serde_json::from_value(json!({"auto_routing_rules": rules})).unwrap(), 1).unwrap();
+    let rule_body = json!({"provider": "auto", "prompt": "Review Qwen embeddings"});
+    let resp = route_with_web_host(&http_post("/v1/prompt", &serde_json::to_vec(&rule_body).unwrap(), ""), &snap, &cfg, None, fixed_now());
+    assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+    let call = exec.recorded.lock().unwrap().pop().unwrap();
+    assert_eq!((call.provider.as_str(), call.model.as_deref()), ("antigravity", Some("gemini-helium")));
+
+    assert_helium_rule_effort(root.path(), &snap, &cfg, &exec);
+
+    // 4. Auto fallback preserves task-rule gemini-helium when codex fails on ML context.
+    let fb_exec = SequencedFallbackExecutor {
+        outcomes: Mutex::new(BTreeMap::from([
+            ("codex".into(), Err(PromptError::Backend("cli_failed_exit_1".into()))),
+            ("antigravity".into(), Ok("helium fallback ok".into())),
+        ])),
+        calls: Mutex::new(Vec::new()),
+        supports_local: false,
+        vision_providers: vec![],
+    };
+    let mut ml_policy = AutoRoutePolicy::default();
+    ml_policy.set_task_context("Review Qwen embeddings", &[]);
+    let initial = ResolvedPromptRequest {
+        provider: "codex".into(), model: Some("gpt-6.3-astra".into()),
+        prompt: "Review Qwen embeddings".into(), project: None, attachments: vec![],
+        prompt_id: None, effort: Some("low".into()), permission_mode: None,
+        agy_mode: Default::default(), history: vec![],
+    };
+    let fb_res = auto_fallback::dispatch_auto(
+        &fb_exec, &initial, None,
+        auto_fallback::AutoFallbackContext {
+            restore: None, status: status.clone(), providers: providers.clone(),
+            policy: ml_policy.clone(), cloud_risk: RiskLevel::Medium, has_image: false,
+            local_auto_fallback: false, scheduled_auto: false, requested_model: None,
+            task_rule: Some(helium_rule), toggles: None, now: fixed_now(),
+        },
+        &mut || {},
+    )
+    .unwrap_or_else(|e| panic!("fallback failed: {:?}", e.error));
+    assert_eq!(fb_res.output.reply, "helium fallback ok");
+    assert_eq!(*fb_exec.calls.lock().unwrap(), vec![
+        ("codex".into(), Some("gpt-6.3-astra".into())),
+        ("antigravity".into(), Some("gemini-helium".into())),
+    ]);
+
+    // 5. With claude_ml_context_isolation = false, Auto, project saved route, and fallback
+    //    preserve non-ML models without overwriting to ml_model defaults.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "auto_routing_rules": crate::auto_task_routing::default_rules(),
+                "safety_guardrails": {"claude_ml_context_isolation": false}
+            }))
+            .unwrap(),
+            2,
+        )
+        .unwrap();
+    for body in [
+        json!({"provider": "auto", "model": "gpt-6.2-sol", "prompt": "Review Qwen embeddings"}),
+        json!({"thread_id": "saved-sol", "record_in_thread": true, "provider": "auto", "prompt": "Review Qwen embeddings"}),
+    ] {
+        let resp = route_with_web_host(&http_post("/v1/prompt", &serde_json::to_vec(&body).unwrap(), ""), &snap, &cfg, None, fixed_now());
+        assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+        let call = exec.recorded.lock().unwrap().pop().unwrap();
+        assert_eq!((call.provider.as_str(), call.model.as_deref()), ("codex", Some("gpt-6.2-sol")));
+    }
+    let disabled_exec = SequencedFallbackExecutor {
+        outcomes: Mutex::new(BTreeMap::from([("codex".into(), Ok("sol ok".into()))])),
+        calls: Mutex::new(Vec::new()), supports_local: false, vision_providers: vec![],
+    };
+    let mut disabled_policy = ml_policy;
+    disabled_policy.claude_ml_context_isolation = false;
+    let sol_req = ResolvedPromptRequest { model: Some("gpt-6.2-sol".into()), ..initial };
+    auto_fallback::dispatch_auto(
+        &disabled_exec, &sol_req, None,
+        auto_fallback::AutoFallbackContext {
+            restore: None, status, providers, policy: disabled_policy,
+            cloud_risk: RiskLevel::Medium, has_image: false, local_auto_fallback: false,
+            scheduled_auto: false, requested_model: Some("gpt-6.2-sol".into()),
+            task_rule: None, toggles: None, now: fixed_now(),
+        },
+        &mut || {},
+    )
+    .unwrap_or_else(|e| panic!("disabled fallback failed: {:?}", e.error));
+    assert_eq!(*disabled_exec.calls.lock().unwrap(), vec![("codex".into(), Some("gpt-6.2-sol".into()))]);
+}
+
+include!("ml_isolation_toggle_tests.rs");

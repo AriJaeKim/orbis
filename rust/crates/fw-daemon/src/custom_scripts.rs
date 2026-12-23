@@ -14,14 +14,14 @@ use crate::{
         atomic, ensure_dir_no_reparse, nonce, read, regular_exists_no_follow,
         verify_dir_no_reparse, verify_file_no_reparse, verify_parent_no_reparse,
     },
-    subprocess_runner::sanitize_stream_text,
+    subprocess_runner::{sanitize_stream_text, with_survivor_note},
 };
 use chrono::{DateTime, Utc};
 use fw_core::{
     json::{Limits, parse_strict},
     secrets,
 };
-use fw_meters::ChildGuard;
+use fw_meters::{ChildGuard, Survivors};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -399,6 +399,9 @@ pub struct CustomScriptRunResult {
     pub duration_ms: u64,
     pub started_at_ms: i64,
     pub finished_at_ms: i64,
+    /// What was left of the script's process tree after cleanup.
+    #[serde(default)]
+    pub survivors: Survivors,
 }
 
 /// Errors returned by [`CustomScriptsStore`].
@@ -413,6 +416,10 @@ pub enum CustomScriptsError {
     ConfirmationRequired,
     ConcurrencyLimit,
     ExecutionFailed(String),
+    ExecutionWaitFailed {
+        detail: String,
+        survivors: Survivors,
+    },
     StoreUnavailable(String),
 }
 
@@ -428,6 +435,9 @@ impl fmt::Display for CustomScriptsError {
             Self::ScriptDisabled => f.write_str("script is disabled"),
             Self::ConcurrencyLimit => f.write_str("script concurrency limit reached"),
             Self::ExecutionFailed(msg) => write!(f, "script execution failed: {msg}"),
+            Self::ExecutionWaitFailed { detail, .. } => {
+                write!(f, "script execution failed: {detail}")
+            }
             Self::StoreUnavailable(msg) => write!(f, "script store unavailable: {msg}"),
         }
     }
@@ -447,7 +457,9 @@ impl CustomScriptsError {
             Self::ConfirmationRequired => (403, "script_confirmation_required"),
             Self::ScriptDisabled => (403, "script_disabled"),
             Self::ConcurrencyLimit => (429, "script_concurrency_limit"),
-            Self::ExecutionFailed(_) => (500, "script_execution_failed"),
+            Self::ExecutionFailed(_) | Self::ExecutionWaitFailed { .. } => {
+                (500, "script_execution_failed")
+            }
             Self::StoreUnavailable(_) => (503, "script_store_unavailable"),
         }
     }
@@ -827,27 +839,29 @@ impl CustomScriptsStore {
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         timed_out = true;
-                        child_guard.terminate_tree();
-                        child_guard.kill_and_wait();
                         break;
                     }
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     thread::sleep(poll_interval.min(remaining));
                 }
                 Err(err) => {
-                    child_guard.terminate_tree();
-                    child_guard.kill_and_wait();
-                    return Err(CustomScriptsError::ExecutionFailed(sanitize_stream_text(
-                        &format!("wait failed: {err}"),
-                    )));
+                    let survivors = child_guard.kill_and_report();
+                    if let Some(note) = survivors.note() {
+                        eprintln!("custom script {} cleanup: {note}", record.id);
+                    }
+                    let detail = format!("wait failed: {err}");
+                    return Err(CustomScriptsError::ExecutionWaitFailed {
+                        detail: sanitize_stream_text(&with_survivor_note(&detail, survivors)),
+                        survivors,
+                    });
                 }
             }
         }
 
-        // Ensure any surviving grandchildren are cleaned up after exit.
-        if !timed_out {
-            child_guard.terminate_tree();
-            child_guard.kill_and_wait();
+        // Kill the timed-out script, or any grandchildren left after a normal exit.
+        let survivors = child_guard.kill_and_report();
+        if let Some(note) = survivors.note() {
+            eprintln!("custom script {} cleanup: {note}", record.id);
         }
         drop(child_guard);
 
@@ -904,6 +918,7 @@ impl CustomScriptsStore {
             duration_ms,
             started_at_ms,
             finished_at_ms,
+            survivors,
         })
     }
 
@@ -1497,6 +1512,18 @@ fn resolve_and_validate_working_dir(
 
 fn map_store_err(err: CustomScriptsError) -> Response {
     let (status, code) = err.http_status_and_code();
+    if let CustomScriptsError::ExecutionWaitFailed { survivors, .. } = err
+        && let Some(note) = survivors.note()
+    {
+        return json_response(
+            status,
+            &json!({
+                "schema_version": SCHEMA_VERSION,
+                "error": { "code": code, "message": note },
+                "survivors": survivors,
+            }),
+        );
+    }
     error(status, code)
 }
 
@@ -2024,6 +2051,7 @@ mod tests {
         assert!(slow_res.timed_out);
         assert!(!slow_res.success);
         assert!(slow_res.duration_ms < TEST_MAX_TIMEOUT_ELAPSED_MS);
+        assert_eq!((res.survivors, slow_res.survivors), (Survivors::None, Survivors::None));
 
         // Secret env key/value rejected at registration time.
         let bad_env = store.create(
@@ -2408,5 +2436,42 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn map_store_err_surfaces_wait_failure_survivor_note_without_raw_detail() {
+        let some = map_store_err(CustomScriptsError::ExecutionWaitFailed {
+            detail: "wait failed: os error 5; cleanup: 2 processes still running after kill".into(),
+            survivors: Survivors::Some(2),
+        });
+        assert_eq!(some.status, 500);
+        let body: serde_json::Value = serde_json::from_slice(&some.body).unwrap();
+        assert_eq!(body["error"]["code"], "script_execution_failed");
+        assert_eq!(
+            body["error"]["message"],
+            "2 processes still running after kill"
+        );
+        assert_eq!(body["survivors"], json!({ "status": "some", "count": 2 }));
+        assert!(!String::from_utf8_lossy(&some.body).contains("os error 5"));
+
+        let unknown = map_store_err(CustomScriptsError::ExecutionWaitFailed {
+            detail: "wait failed: io".into(),
+            survivors: Survivors::Unknown,
+        });
+        assert_eq!(unknown.status, 500);
+        let body: serde_json::Value = serde_json::from_slice(&unknown.body).unwrap();
+        assert_eq!(body["error"]["code"], "script_execution_failed");
+        assert_eq!(body["error"]["message"], "process exit could not be verified");
+        assert_eq!(body["survivors"], json!({ "status": "unknown" }));
+
+        let clean = map_store_err(CustomScriptsError::ExecutionWaitFailed {
+            detail: "wait failed: io".into(),
+            survivors: Survivors::None,
+        });
+        assert_eq!(clean.status, 500);
+        let body: serde_json::Value = serde_json::from_slice(&clean.body).unwrap();
+        assert_eq!(body["error"]["code"], "script_execution_failed");
+        assert!(body["error"].get("message").is_none());
+        assert!(body.get("survivors").is_none());
     }
 }

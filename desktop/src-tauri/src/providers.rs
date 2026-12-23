@@ -927,18 +927,7 @@ pub fn parse_strict_config(bytes: &[u8]) -> Result<Value, ShellError> {
 // ---------------------------------------------------------------------------------------------- pacing
 
 /// Pacing modes accepted by the daemon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PacingMode {
-    Auto,
-    Normal,
-    CatchUp,
-    Slow,
-    Burn,
-    Hold,
-    NeverHold,
-    NeverHoldSlow,
-}
+pub use fw_contract::settings::ProviderPacingMode as PacingMode;
 
 /// The mode config.json implies under schema v1: a disabled provider holds, `burn_mode: true` burns, anything else
 /// is normal. Persisted pacing overrides take precedence.
@@ -1386,9 +1375,9 @@ mod tests {
 
     #[test]
     fn pacing_modes_serialize_snake_case() {
-        let modes = [PacingMode::Auto, PacingMode::Normal, PacingMode::CatchUp, PacingMode::Slow, PacingMode::Burn, PacingMode::Hold, PacingMode::NeverHold, PacingMode::NeverHoldSlow];
-        assert_eq!(serde_json::to_value(modes).unwrap(), json!(["auto", "normal", "catch_up", "slow", "burn", "hold", "never_hold", "never_hold_slow"]));
-        assert_eq!(serde_json::from_value::<[PacingMode; 8]>(json!(["auto", "normal", "catch_up", "slow", "burn", "hold", "never_hold", "never_hold_slow"])).unwrap(), modes);
+        let wire = json!(["auto", "normal", "catch_up", "slow", "burn", "hold", "never_hold", "never_hold_slow", "never_hold_auto"]);
+        assert_eq!(serde_json::to_value(PacingMode::ALL).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<[PacingMode; 9]>(wire).unwrap(), PacingMode::ALL);
         assert!(serde_json::from_value::<PacingMode>(json!("turbo")).is_err());
     }
 

@@ -162,6 +162,10 @@ pub struct ThreadRecord {
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_ceiling: Option<String>,
+    /// False with `supervised`: the starting value, which does not limit background
+    /// CLI runs. False with `read_only`: the saved ceiling is missing or invalid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_ceiling_user_selected: Option<bool>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -275,6 +279,10 @@ pub struct ThreadMetadata {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_ceiling: Option<String>,
+    /// False with `supervised`: the starting value, which does not limit background
+    /// CLI runs. False with `read_only`: the saved ceiling is missing or invalid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_ceiling_user_selected: Option<bool>,
     pub id: String,
     pub title: String,
     pub pinned: bool,

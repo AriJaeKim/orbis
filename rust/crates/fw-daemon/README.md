@@ -56,11 +56,17 @@ and POST accept strict JSON and use the existing 256 KiB HTTP body limit.
   `auto_clear_enabled`, `auto_clear_trigger`, and `context_window_k_tokens`
   (8–2000 or `null` for the model limit). The trigger is
   `"after_task_handoff"`, `"at_95_full"`, `{"after_idle_minutes":30}` (positive
-  minutes), or `"manual_only"`. Both automation switches default to off.
+  minutes), or `"manual_only"`. Both automation switches default to on.
   The envelope also supplies editable task `presets`, `min_tokens`, `max_tokens`
   and `max_profiles`. Set `auto_compact_threshold_tokens` and/or
   `auto_clear_threshold_tokens` globally or in `threshold_overrides` selected by
-  model, task and effort. Clear must exceed compact after inheritance. Explicit
+  model, task and effort. Clearing runs first: after inheritance, the clear limit
+  plus 40,000 tokens must not exceed the compact limit, and
+  `auto_clear_threshold_pct` must be below `auto_compact_threshold_pct`. A write
+  that breaks either rule returns 400, as does one whose clear limit, including
+  the per-provider default, leaves less than 40,000 tokens before a provider's
+  own configured compaction limit. Saving the first version 3 policy also
+  upgrades older thread overrides on disk. Explicit
   `auto_select_window: false` pauses overrides without losing them. Omission
   keeps legacy overrides active. True also sizes unpinned windows automatically.
   Threaded `POST /v1/harness/prompt` accepts optional `task`, `effort`,

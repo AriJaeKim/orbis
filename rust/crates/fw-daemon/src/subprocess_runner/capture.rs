@@ -2,12 +2,15 @@ use super::{
     OUTPUT_CHUNK_BYTES, READ_CHUNK_BYTES,
     config::{ActiveRun, RunsState},
     lifecycle::record_and_prune_finished,
-    redaction::{LineSanitizer, sanitize_stream_text, sanitize_stream_text_with_eof},
+    redaction::{
+        LineSanitizer, sanitize_stream_text, sanitize_stream_text_with_eof_and_secrets,
+    },
 };
 use crate::{
     runner::{OutputChunk, OutputStream},
     threads::{DelegateState, MAX_SUMMARY_BYTES},
 };
+use fw_meters::Survivors;
 use std::{
     io::{self, Read},
     process::ExitStatus,
@@ -103,26 +106,49 @@ pub(super) struct StreamBuffer {
     pub(super) bytes: Vec<u8>,
     pub(super) truncated: bool,
     pub(super) eof: bool,
+    aborted: bool,
 }
 
 pub(super) struct StreamCapture {
     pub(super) buf: Mutex<StreamBuffer>,
     pub(super) cvar: Condvar,
+    exact_secrets: Vec<String>,
 }
 
 impl StreamCapture {
+    #[cfg(test)]
     pub(super) fn new() -> Self {
+        Self::with_exact_secrets(Vec::new())
+    }
+
+    pub(super) fn with_exact_secrets(exact_secrets: Vec<String>) -> Self {
         Self {
             buf: Mutex::new(StreamBuffer {
                 bytes: Vec::new(),
                 truncated: false,
                 eof: false,
+                aborted: false,
             }),
             cvar: Condvar::new(),
+            exact_secrets,
         }
     }
 
-    pub(super) fn pump<R: Read>(&self, mut reader: R, max_bytes: usize, mut output: StreamOutput) {
+    pub(super) fn pump<R: Read>(&self, mut reader: R, max_bytes: usize, output: StreamOutput) {
+        struct EofGuard<'a> {
+            capture: &'a StreamCapture,
+            aborted: bool,
+        }
+        impl Drop for EofGuard<'_> {
+            fn drop(&mut self) {
+                self.capture.mark_finished(self.aborted);
+            }
+        }
+        let mut guard = EofGuard {
+            capture: self,
+            aborted: true,
+        };
+        let mut output = output;
         let mut chunk = [0u8; READ_CHUNK_BYTES];
         loop {
             match reader.read(&mut chunk) {
@@ -132,18 +158,22 @@ impl StreamCapture {
                     output.append_log(&log);
                     // A partial line at the raw capture boundary may contain a
                     // credential whose suffix was cut off. Flush only at known EOF.
-                    if !output.truncated && !output.sanitizer.line.is_empty() {
+                    if !output.truncated
+                        && (!output.sanitizer.line.is_empty()
+                            || !output.sanitizer.is_exact_empty())
+                    {
                         let mut tail = String::new();
                         output.sanitizer.finish_pending(&mut tail);
                         output.send(&tail);
                     }
+                    guard.aborted = false;
                     break;
                 }
                 Ok(n) => {
                     let Ok(mut state) = self.buf.lock() else {
                         break;
                     };
-                    let captured = n.min(max_bytes - state.bytes.len());
+                    let captured = n.min(max_bytes.saturating_sub(state.bytes.len()));
                     state.bytes.extend_from_slice(&chunk[..captured]);
                     state.truncated |= captured < n;
                     drop(state);
@@ -154,11 +184,15 @@ impl StreamCapture {
             }
         }
         drop(output);
-        self.mark_eof();
     }
 
     pub(super) fn mark_eof(&self) {
+        self.mark_finished(false);
+    }
+
+    fn mark_finished(&self, aborted: bool) {
         if let Ok(mut state) = self.buf.lock() {
+            state.aborted = aborted;
             state.eof = true;
             self.cvar.notify_all();
         }
@@ -181,11 +215,15 @@ impl StreamCapture {
         }
         let (decoded, mut truncated) =
             decode_bounded_utf8(&state.bytes, max_bytes, state.truncated);
-        // Drop any incomplete trailing line when capture was truncated or the
+        // Drop any incomplete trailing line when capture aborted, was truncated or the
         // drain deadline expired before EOF so a cut-off token prefix is never
         // flushed unredacted.
-        let flush_partial_tail = state.eof && !truncated;
-        let sanitized = sanitize_stream_text_with_eof(&decoded, flush_partial_tail);
+        let flush_partial_tail = state.eof && !state.aborted && !truncated;
+        let sanitized = sanitize_stream_text_with_eof_and_secrets(
+            &decoded,
+            flush_partial_tail,
+            &self.exact_secrets,
+        );
         if sanitized.len() <= max_bytes {
             (sanitized, truncated)
         } else {
@@ -331,6 +369,33 @@ pub(super) fn strip_incomplete_trailing_utf8(bytes: &[u8]) -> &[u8] {
 
 pub(super) fn truncate_summary(text: &str) -> String {
     truncate_utf8_str(text, MAX_SUMMARY_BYTES).to_owned()
+}
+
+/// Separates a summary from the survivor note that follows it.
+const SURVIVOR_NOTE_MARK: &str = "; cleanup: ";
+
+/// Appends a survivor note to `summary`. Unchanged when the tree is confirmed gone.
+pub(crate) fn with_survivor_note(summary: &str, survivors: Survivors) -> String {
+    match survivors.note() {
+        Some(note) => append_note(summary, &note),
+        None => summary.to_owned(),
+    }
+}
+
+/// Moves the survivor note from the runner's own `emitted` summary onto a stored cancel
+/// `reason`, which replaces that summary.
+pub(crate) fn carry_survivor_note(reason: &str, emitted: Option<&str>) -> String {
+    match emitted.and_then(|text| text.rsplit_once(SURVIVOR_NOTE_MARK)) {
+        Some((_, note)) => append_note(reason, note),
+        None => reason.to_owned(),
+    }
+}
+
+/// Shortens `summary`, never the note, to stay within [`MAX_SUMMARY_BYTES`].
+fn append_note(summary: &str, note: &str) -> String {
+    let room = MAX_SUMMARY_BYTES.saturating_sub(SURVIVOR_NOTE_MARK.len() + note.len());
+    let summary = truncate_utf8_str(summary, room);
+    truncate_summary(&format!("{summary}{SURVIVOR_NOTE_MARK}{note}"))
 }
 
 pub(super) fn sanitize_summary_detail(text: &str) -> String {

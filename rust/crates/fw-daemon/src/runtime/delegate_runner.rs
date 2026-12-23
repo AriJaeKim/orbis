@@ -93,6 +93,17 @@ impl DelegateRunnerConfig {
                 })?;
             runner.max_retained_finished_runs = cap;
         }
+        if !section["child_checkpoint_tokens"].is_null() {
+            let tokens = section["child_checkpoint_tokens"]
+                .as_u64()
+                .filter(|&n| n == 0 || fw_core::child_checkpoint::valid_threshold(n))
+                .ok_or_else(|| {
+                    invalid(
+                        "delegate_runner.child_checkpoint_tokens must be 0 (off) or an integer in 10000..=1000000",
+                    )
+                })?;
+            runner.child_checkpoint_tokens = (tokens > 0).then_some(tokens);
+        }
         if !section["allowed_programs"].is_null() {
             let items = section["allowed_programs"].as_array().ok_or_else(|| {
                 invalid("delegate_runner.allowed_programs must be an array of provider names")
@@ -161,8 +172,17 @@ impl DelegateRunnerConfig {
         })
     }
 
+    /// Without `delegate_runner.child_checkpoint_tokens`, checkpoint tracking follows the
+    /// opt-in `child_checkpoint` module in `<dir>/hooks-config.json` at each launch.
+    pub(super) fn follow_hook(mut self, config: &Value, dir: &Path) -> Self {
+        if self.enabled && config[DELEGATE_RUNNER_CONFIG_KEY]["child_checkpoint_tokens"].is_null() {
+            self.runner.child_checkpoint_hooks = Some(dir.to_owned());
+        }
+        self
+    }
+
     /// Load from `<skill_dir>/config.json`. A missing or unreadable file leaves the
-    /// live delegate runner disabled.
+    /// live delegate runner disabled. The hook settings are read from the same directory.
     pub fn load(skill_dir: &Path) -> io::Result<Self> {
         let limits = fw_core::json::Limits::default();
         let parsed = verify_dir_no_reparse(skill_dir)
@@ -170,7 +190,7 @@ impl DelegateRunnerConfig {
             .ok()
             .and_then(|b| fw_core::json::parse_strict(&b, limits).ok());
         match parsed {
-            Some(config) => Self::from_config(&config),
+            Some(config) => Ok(Self::from_config(&config)?.follow_hook(&config, skill_dir)),
             None => Ok(Self::default()),
         }
     }

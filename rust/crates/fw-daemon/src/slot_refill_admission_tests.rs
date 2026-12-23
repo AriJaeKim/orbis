@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 #[test]
 fn never_hold_skips_only_meter_pacing_across_aliases() {
-    for mode in ["never_hold", "never_hold_slow"] {
-        check_meter_bypass(mode);
-    }
+    use fw_contract::settings::ProviderPacingMode;
+    let bypasses = ProviderPacingMode::ALL.iter().filter(|mode| mode.skips_meter_pacing());
+    assert_eq!(bypasses.map(|mode| check_meter_bypass(mode.as_str())).count(), 3);
 }
 
 fn check_meter_bypass(mode: &str) {
@@ -21,6 +21,9 @@ fn check_meter_bypass(mode: &str) {
     paced["meters"]["codex"]["hold"] = json!(true);
     assert_eq!(pacing_gate(&paced, &bypass, "codex"), ProviderGateDecision::Hold);
     assert_eq!(pacing_gate(&json!({}), &bypass, "codex"), ProviderGateDecision::Hold);
+    let mut capped = normal();
+    capped["meters"]["codex"]["weekly"]["pct"] = json!(85.0);
+    assert_eq!(pacing_gate(&capped, &bypass, "codex"), ProviderGateDecision::Hold);
     paced["meters"]["codex"]["hold"] = json!(false);
     paced["provider_pacing_modes"]["codex"] = json!("hold");
     assert_eq!(pacing_gate(&paced, &bypass, "codex"), ProviderGateDecision::Hold);
@@ -149,7 +152,7 @@ fn slot_refill_routes_before_git_and_shares_probe_limit_across_refresh() {
     t.default_schedule_model = Some("unknown-model".into());
     let mut denied = Routes::new(&dir, &t, &status, None);
     let scan = |routes: &mut Routes| {
-        local(&dir, &t, &json!({}), &status, Some(0), Some(40.), None, routes)
+        local(&dir, &t, &json!({}), &status, Some(0), Some(40.), None, None, routes)
             .unwrap()
             .candidates
     };
@@ -167,6 +170,7 @@ fn slot_refill_routes_before_git_and_shares_probe_limit_across_refresh() {
         Some(0),
         Some(40.),
         None,
+        None,
         &mut allowed,
     )
     .unwrap();
@@ -182,6 +186,7 @@ fn slot_refill_routes_before_git_and_shares_probe_limit_across_refresh() {
         &status,
         Some(0),
         Some(40.),
+        None,
         None,
         &mut allowed,
     )
@@ -495,6 +500,7 @@ fn slot_refill_configured_disable_overrides_healthy_meter() {
             json!({"codex":{"enabled":enabled}}),
         );
         runtime.sample_heavy = || Some(0);
+        runtime.sample_cpu = || None;
         super::super::tick(&mut runtime, &normal(), Some(epoch_now()), || Some(0),
             Some(&svc), || Some(40.)).unwrap();
         assert_eq!(runner.recorded_runs().len(), usize::from(enabled));
@@ -548,4 +554,97 @@ fn slot_refill_resumes_after_missing_directories_without_git_probes() {
             assert!(runtime.cursor.is_none());
         }
     }
+}
+
+#[test]
+fn slot_refill_route_and_live_allow_gemini_helium_and_honor_disabled_ml_isolation() {
+    let root = crate::storage::tests::TempDir::new("refill-ml-helium");
+    let dir = root.path().join("daemon");
+    fs::create_dir_all(&dir).unwrap();
+    set(&dir, true);
+    let ts = chrono::Utc::now().to_rfc3339();
+    let status = json!({
+        "provider_pacing_modes": {"claude": "normal", "antigravity": "normal"},
+        "meters": {
+            "claude": {"as_of": ts, "ok": true, "stale": false, "five_hour": {"pct": 5.0}, "seven_day": {"pct": 10.0}},
+            "antigravity": {"as_of": ts, "ok": true, "stale": false, "five_hour": {"pct": 20.0}, "weekly": {"pct": 25.0}}
+        }
+    });
+
+    // 1. slot_refill_route: gemini-helium allowed on ML work when isolated; claude blocked until toggle off.
+    let mut t = ToggleStore::new(&dir).load().unwrap();
+    t.default_schedule_provider = Some("antigravity".into());
+    t.default_schedule_model = Some("gemini-helium".into());
+    let mut routes = Routes::new(&dir, &t, &status, None);
+    let snap = local(&dir, &t, &json!({}), &status, Some(0), Some(40.), None, None, &mut routes).unwrap().snapshot;
+    let selected = routes.select("ml-1", "Tune Qwen RAG embeddings", String::new(), Default::default(), &snap);
+    assert_eq!(selected.as_deref(), Some("antigravity"));
+    assert_eq!(routes.selected.get("ml-1").map(|r| r.model.as_str()), Some("gemini-helium"));
+
+    t.default_schedule_provider = Some("claude".into());
+    t.default_schedule_model = Some("claude-opus-5-5".into());
+    let mut blocked_routes = Routes::new(&dir, &t, &status, None);
+    assert_eq!(
+        blocked_routes.select("ml-2", "Tune Qwen RAG embeddings", String::new(), Default::default(), &snap),
+        None
+    );
+
+    t.safety_guardrails.claude_ml_context_isolation = false;
+    let mut unisolated_routes = Routes::new(&dir, &t, &status, None);
+    let selected = unisolated_routes.select("ml-2", "Tune Qwen RAG embeddings", String::new(), Default::default(), &snap);
+    assert_eq!(selected.as_deref(), Some("claude"));
+    assert_eq!(unisolated_routes.selected.get("ml-2").map(|r| r.model.as_str()), Some("claude-opus-5-5"));
+
+    // 2. slot_refill_live: tick launches gemini-helium when isolated and claude when toggle is off.
+    let mut ledger = crate::backlog::Ledger::open(&dir).unwrap();
+    let wt1 = checkout(&dir, "ml-repo-1");
+    ledger.upsert(&crate::backlog::Entry {
+        repo: "ml-repo-1".into(),
+        title: "Tune Qwen RAG embeddings".into(),
+        worktree: Some(wt1),
+        branch: Some("ml-1".into()),
+        ..Default::default()
+    }).unwrap();
+    let runner = Arc::new(StubAgentRunner::new());
+    let svc = SessionService::new(ThreadStore::open(&dir).unwrap(), runner.clone());
+    let apply = |patch: Value, ts_ms: i64| {
+        ToggleStore::new(&dir)
+            .apply_patch(&serde_json::from_value(patch).unwrap(), ts_ms)
+            .unwrap();
+    };
+    apply(json!({
+        "default_schedule_provider": "antigravity",
+        "default_schedule_model": "gemini-helium",
+        "auto_delegation": {"enabled": true, "mode": "smart"},
+        "safety_guardrails": {"claude_ml_context_isolation": true}
+    }), 500);
+    tick(&dir, &status, Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap();
+    let runs = runner.recorded_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].provider.as_str(), "agy");
+    assert_eq!(runs[0].model, "gemini-helium");
+    runner.finish_success(&runs[0].run_id, "done").unwrap();
+
+    let wt2 = checkout(&dir, "ml-repo-2");
+    ledger.upsert(&crate::backlog::Entry {
+        repo: "ml-repo-2".into(),
+        title: "Tune Qwen RAG embeddings 2".into(),
+        worktree: Some(wt2),
+        branch: Some("ml-2".into()),
+        ..Default::default()
+    }).unwrap();
+    apply(json!({
+        "default_schedule_provider": "claude",
+        "default_schedule_model": "claude-opus-5-5",
+        "safety_guardrails": {"claude_ml_context_isolation": true}
+    }), 501);
+    tick(&dir, &status, Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap();
+    assert_eq!(runner.recorded_runs().len(), 1, "claude must remain blocked while isolated");
+
+    apply(json!({"safety_guardrails": {"claude_ml_context_isolation": false}}), 502);
+    tick(&dir, &status, Some(epoch_now()), || Some(0), Some(&svc), || Some(40.)).unwrap();
+    let runs = runner.recorded_runs();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[1].provider.as_str(), "claude");
+    assert_eq!(runs[1].model, "claude-opus-5-5");
 }

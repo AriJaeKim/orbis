@@ -1,10 +1,10 @@
 """Generate the Orbis feature catalog from public source declarations."""
 from collections import defaultdict
 from pathlib import Path
-import re, sys
+import json, re, sys
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools import catalog_wiring, feature_reality, generate_architecture_map as atlas
+from tools import catalog_notes, catalog_wiring, feature_reality, generate_architecture_map as atlas
 ROOT, OUTPUT = atlas.ROOT, atlas.ROOT / "docs/FEATURE_CATALOG.md"
 DAEMON, DESKTOP = atlas.CRATES / "fw-daemon/src", atlas.ROOT / "desktop/src"
 codes, table = atlas.codes, atlas.table
@@ -96,10 +96,10 @@ def declarations():
     kinds = harness.split("pub enum HarnessKind {", 1)[1].split("}", 1)[0]
     packs = atlas.production(DAEMON / "packs.rs").split("const STARTERS:", 1)[1].split("];", 1)[0]
     pacing = atlas.production(DAEMON / "toggles/providers.rs")
-    choices = re.search(r'fn validate_pacing_mode\b[^\{]*\{\s*matches!\(\s*mode,([^)]*)\)', pacing)[1]
-    modes = re.findall(r'"([a-z_]+)"', choices)
-    desktop = re.search(r'const PACING_MODES: PacingMode\[\] = \[([^\]]+)\]', atlas.read(DESKTOP / "registry.ts"))[1]
-    if set(modes) != set(re.findall(r'"([a-z_]+)"', desktop)):
+    modes = json.loads(atlas.read(ROOT / "docs/openapi.v1.json"))["components"]["schemas"]["ProviderPacingMode"]["enum"]
+    daemon = re.search(r'fn validate_pacing_mode\b[^{]*\{([^}]*)', pacing)[1]
+    desktop = re.search(r'const PACING_MODES: PacingMode\[\] = ([^;]+);', atlas.read(DESKTOP / "registry.ts"))[1]
+    if "ProviderPacingMode" not in daemon or "PACING_MODE_CATALOG" not in desktop:
         raise ValueError("Desktop pacing choices differ from the daemon write route")
     return {
         "Built-in harness adapters": re.findall(r"(?m)^\s*(\w+),", kinds),
@@ -223,23 +223,23 @@ def evidence(settings, tools):
         "High-risk prompts bypass inference. Missing or incompatible models and uncertain predictions "
         "keep the policy category and report `fallback_reason` with null confidence.",
     ])
-    reuse_wiring = (
+    reuse_status = wiring_status((
         ("web/index.html", 'bindDaemonSwitch($("ossReuseCheck"), "oss_reuse_check"'),
         ("rust/crates/fw-daemon/src/toggles/store.rs", "next.oss_reuse_check = enabled"),
         ("rust/crates/fw-daemon/src/http/dispatch_evaluate.rs", "plan.oss_reuse_check = reuse"),
         ("rust/crates/fw-daemon/src/delegate_placement.rs", "crate::oss_reuse::append"),
         ("rust/crates/fw-daemon/src/web_host_routes/prompt_preparation.rs", "crate::oss_reuse::append"),
-    )
-    reuse_status = wiring_status(reuse_wiring)
+    ))
     details[ROUTING].extend([
+        catalog_notes.tool_schema_sanitization(wiring_status),
+        catalog_notes.child_checkpoint_relaunch(wiring_status),
         f"**OSS reuse check** \u00b7 {reuse_status}. Settings > General saves `oss_reuse_check` (default on) "
         "through /v1/toggles. Implementation and fix workers receive a pre-build search directive. "
         "Workers perform the search, locally only in air-gap mode. The daemon does not download code. "
         "Set `oss_reuse_licenses` to a nonempty subset of MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, "
         "ISC and Unlicense. The [attribution helper](../rust/crates/fw-daemon/src/oss_reuse.rs) "
         "returns THANKS.md and NOTICE metadata for exact matches only.",
-        "The [Model Drift panel](../web/assets/model_drift_panel.js) reads health, saves thresholds, "
-        "records observed turns and probes models. Alert acknowledgments last for the browser tab.",
+        "The [Model Drift panel](../web/assets/model_drift_panel.js) reads health, saves thresholds, records observed turns and probes models. Alert acknowledgments last for the browser tab.",
         f"**Always delegate while on** \u00b7 {delegation_status}. Web and Desktop save `auto_delegation.always_delegate` "
         "through /v1/toggles. When enabled, eligible thread prompts launch a worker through the "
         "[delegate admission path](../rust/crates/fw-daemon/src/delegate_placement.rs). Off keeps the turn inline. "
@@ -256,16 +256,19 @@ def evidence(settings, tools):
         "Pro rules can be saved and reloaded, but dispatch ignores those rows.",
         "**Never hold (Live & Wired).** Select Never hold per provider in pacing settings "
         "(`never_hold` via `POST /v1/providers/pacing-mode` or `provider_pacing` in `POST /v1/toggles`). "
-        "Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. "
-        "Both skip meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. "
+        "Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. Never hold (auto) (`never_hold_auto`) "
+        "runs one worker over pace or near a host limit, several during burn or under pace. All skip meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. "
         "Select Auto to return to automatic pacing.",
-        "**Shared skills (Live & Wired).** Fleet > Skills manages sharing via /v1/skills. Claude skips skills with ML markers in any staged file.",
+        "**Shared skills (Live & Wired).** Fleet > Skills manages sharing via /v1/skills. "
+        "When `claude_ml_context_isolation` is enabled, Claude skips skills with ML markers in any staged file.",
         "**Model discovery (Live & Wired).** Web and Desktop use the provider catalog. "
         "Reported capabilities and successful prompt or delegate completions confirm provider-specific models. "
         "Only measured samples contribute to performance profiles. A name alone stays pending. "
         "Lightweight Antigravity tasks use Helium. Explicit Hydrogen and Fable pins remain available.",
         "**Worker routing (Live & Wired).** Workers stop at 85% session or weekly usage. "
-        "Blind reviews require `author_provider` and `reviewer_family`. ML work is restricted to Astra 6.3 and Neon. "
+        "Blind reviews require `author_provider` and `reviewer_family`. "
+        "When `claude_ml_context_isolation` is enabled, routing excludes Claude from ML context. "
+        "Eligible models for ML work include Astra 6.3, Neon and Gemini Helium (`gemini-helium`). "
         "Auto delegates check ranked alternatives before launch. The `routing` receipt records the selected "
         "provider, model, effort, node, mode, reason and failed candidates.",
         "**Auto classification (Live & Wired).** `POST /v1/auto/classify`, "
@@ -350,16 +353,10 @@ def evidence(settings, tools):
             "In **Project Memory**, search, create, edit, pin or delete entries and attach evidence and a commit SHA. "
             "Edits check the last read revision and keep the draft on conflict."
         )
-    if (ROOT / "rust/crates/fw-daemon/src/context_packet.rs").is_file():
-        details[KNOWLEDGE].append(
-            "**Context packets and routine memory (Live & Wired).** Authenticated browser prompts "
-            "can save explicit formatting preferences. Project memory search includes archived task "
-            "preferences. Supplemental limits are 22 KiB for orchestration, 16 KiB for delegates "
-            "and 8 KiB for local text workers. Peer dispatch excludes local grounding."
-        )
+    details[KNOWLEDGE].extend(catalog_notes.knowledge_notes(ROOT, wiring_status))
     gates = sorted(p.stem for p in (ROOT / "tests").glob("test_oss_*.py"))
-    if gates:
-        details[GOVERNANCE].append("OSS and privacy gates · " + codes(gates))
+    if gates: details[GOVERNANCE].append("OSS and privacy gates · " + codes(gates))
+    details[GOVERNANCE].extend(catalog_notes.governance(wiring_status))
     return details
 
 

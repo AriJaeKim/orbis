@@ -149,7 +149,7 @@ fn profile_patch_reconciles_inherited_watermarks() {
         let p = &profile["effective_policy"];
         assert_eq!(p["auto_compact_threshold_pct"], pct);
         assert!(p["compact_rearm_pct"].as_u64().unwrap() < pct);
-        assert!(p["auto_clear_threshold_pct"].as_u64().is_none_or(|n| n > pct));
+        assert!(p["auto_clear_threshold_pct"].as_u64().is_none_or(|n| n < pct));
     }
 }
 
@@ -316,11 +316,20 @@ fn permission_ceiling_patch_roundtrip_validation_and_policy_ceiling() {
     };
     let get_one = req(None, "GET", &format!("/v1/threads/{id}"), "", 200);
     assert_eq!(get_one["thread"]["permission_ceiling"], "supervised");
+    assert_eq!(get_one["thread"]["permission_ceiling_user_selected"], false);
     let listed = req(None, "GET", "/v1/threads", "", 200);
     assert_eq!(
         listed["threads"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap()["permission_ceiling"],
         "supervised"
     );
+    // Both lists carry the flag, so a client can tell the default from a chosen limit.
+    let selected = |view: &str, expected: bool| {
+        let rows = req(None, "GET", &format!("/v1/threads{view}"), "", 200);
+        let row = rows["threads"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap().clone();
+        assert_eq!(row["permission_ceiling_user_selected"], expected, "{view}");
+    };
+    selected("", false);
+    selected("?view=summary", false);
     let summary = req(None, "GET", "/v1/threads?view=summary", "", 200);
     assert_eq!(
         summary["threads"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap()["permission_ceiling"],
@@ -336,9 +345,13 @@ fn permission_ceiling_patch_roundtrip_validation_and_policy_ceiling() {
             200,
         );
         assert_eq!(patched["thread"]["permission_ceiling"], mode);
+        assert_eq!(patched["thread"]["permission_ceiling_user_selected"], true, "{mode}");
+        selected("", true);
+        selected("?view=summary", true);
         assert_eq!(store.permission_ceiling(id).unwrap(), mode);
         let fetched = req(None, "GET", &format!("/v1/threads/{id}"), "", 200);
         assert_eq!(fetched["thread"]["permission_ceiling"], mode);
+        assert_eq!(fetched["thread"]["permission_ceiling_user_selected"], true, "{mode}");
     }
 
     // Invalid ceiling returns 400 invalid_permission_ceiling and leaves persisted state intact.
@@ -429,6 +442,16 @@ fn permission_ceiling_sidecar_fails_closed_and_invalidates_listing_cache() {
         .join("sessions")
         .join("permission-ceilings")
         .join(format!("{id}.json"));
+    let stored = || serde_json::from_slice::<Value>(&std::fs::read(&sidecar).unwrap()).unwrap();
+    // Older daemons reject unknown keys, so the flag is written only when it is needed.
+    assert_eq!(stored(), json!({"schema_version": 1, "permission_ceiling": "supervised"}));
+    store.set_permission_ceiling(id, PermissionMode::Auto).unwrap();
+    assert_eq!(stored(), json!({"schema_version": 1, "permission_ceiling": "auto"}));
+    store.set_permission_ceiling(id, PermissionMode::Supervised).unwrap();
+    assert_eq!(
+        stored(),
+        json!({"schema_version": 1, "permission_ceiling": "supervised", "user_selected": true})
+    );
     let listed_ceiling = || {
         store
             .list_threads()
@@ -438,6 +461,7 @@ fn permission_ceiling_sidecar_fails_closed_and_invalidates_listing_cache() {
             .unwrap()
             .permission_ceiling
             .unwrap()
+            .to_string()
     };
     let summary_ceiling = || {
         store
@@ -448,6 +472,7 @@ fn permission_ceiling_sidecar_fails_closed_and_invalidates_listing_cache() {
             .unwrap()
             .permission_ceiling
             .unwrap()
+            .to_string()
     };
 
     // Warm ListingCache with initial "supervised".
@@ -455,6 +480,10 @@ fn permission_ceiling_sidecar_fails_closed_and_invalidates_listing_cache() {
     assert_eq!(summary_ceiling(), "supervised");
 
     // 1. Corrupt sidecar invalidates ListingCache and fails closed to "read_only".
+    std::fs::write(&sidecar, br#"{"schema_version":1,"permission_ceiling":"full"}"#).unwrap();
+    let invalid = store.get_thread(id).unwrap().permission_ceiling.unwrap();
+    assert_eq!(&*invalid, "read_only");
+    assert!(!invalid.permission_ceiling_user_selected);
     std::fs::write(&sidecar, b"{corrupt").unwrap();
     assert_eq!(listed_ceiling(), "read_only");
     assert_eq!(summary_ceiling(), "read_only");

@@ -5,6 +5,7 @@ import { fromDaemonDelegateRun, fromDaemonThreadSummary } from "./threadsWorkspa
 it.each([
   ["blocked", "failed"],
   ["no_change", "completed"],
+  ["continued", "completed"],
 ] as const)("keeps %s from SSE and projects it as %s in the workspace", (state, runState) => {
   const next = applyDaemonLiveEvent({
     ...INITIAL_DAEMON_WORKSPACE,

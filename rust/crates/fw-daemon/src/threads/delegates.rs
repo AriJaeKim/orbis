@@ -3,8 +3,8 @@
 use fw_contract::delegation_contract::{CapabilityGrant, ExecutionRole, MAX_DELEGATION_DEPTH};
 use super::{
     model::{
-        DelegateLineage, DelegateRun, DelegateState, MAX_DELEGATE_FILE_BYTES, MAX_SUMMARY_BYTES,
-        NewDelegate, STORE_SCHEMA_VERSION, StoreError, StoredDelegate,
+        DelegateLineage, DelegateRun, DelegateState, LoadedDelegate, MAX_DELEGATE_FILE_BYTES,
+        MAX_SUMMARY_BYTES, NewDelegate, STORE_SCHEMA_VERSION, StoreError, StoredDelegate,
     },
     store::ThreadStore,
     validation::{
@@ -68,19 +68,17 @@ impl ThreadStore {
             Err(StoreError::NotFound(_)) => None,
             Err(error) => return Err(error),
         };
-        self.write_stored(&path, &StoredDelegate {
-            pending_delivery,
-            cancel_intent,
-            schema_version: STORE_SCHEMA_VERSION,
-            delegate: delegate.clone(),
-        })
+        self.write_stored(
+            &path,
+            &StoredDelegate::from_run(delegate, pending_delivery, cancel_intent),
+        )
     }
 
     pub(super) fn read_delegate_file(
         &self,
         expected_id: &str,
         path: &Path,
-    ) -> Result<StoredDelegate, StoreError> {
+    ) -> Result<LoadedDelegate, StoreError> {
         let bytes = Self::delegate_bytes(expected_id, path)?;
         Self::parse_delegate(expected_id, &bytes)
     }
@@ -89,7 +87,7 @@ impl ThreadStore {
         read(path, MAX_DELEGATE_FILE_BYTES).map_err(|e| delegate_error(id, e))
     }
 
-    fn parse_delegate(expected_id: &str, bytes: &[u8]) -> Result<StoredDelegate, StoreError> {
+    fn parse_delegate(expected_id: &str, bytes: &[u8]) -> Result<LoadedDelegate, StoreError> {
         let stored: StoredDelegate = parse_strict_record(bytes, MAX_DELEGATE_FILE_BYTES)?;
         if stored.schema_version != STORE_SCHEMA_VERSION {
             return Err(StoreError::Corrupt(format!(
@@ -97,8 +95,9 @@ impl ThreadStore {
                 stored.schema_version
             )));
         }
-        let delegate = &stored.delegate;
-        if stored.pending_delivery && !delegate.state.is_terminal() {
+        let loaded = stored.into_loaded()?;
+        let delegate = &loaded.delegate;
+        if loaded.pending_delivery && !delegate.state.is_terminal() {
             return Err(StoreError::Corrupt(
                 "invalid delegate delivery state".into(),
             ));
@@ -114,14 +113,14 @@ impl ThreadStore {
             validate_timestamp(start)?;
         }
         validate_timestamp(&delegate.updated_at)?;
-        if let Some(intent) = &stored.cancel_intent {
+        if let Some(intent) = &loaded.cancel_intent {
             validate_timestamp(&intent.cancel_requested_at)?;
             if intent.reason.len() > MAX_SUMMARY_BYTES {
                 return Err(StoreError::Corrupt("cancel reason exceeds maximum size".into()));
             }
         }
         super::delegate_lineage::validate_stored(delegate)?;
-        Ok(stored)
+        Ok(loaded)
     }
 
     pub(crate) fn delivery_pending(&self, id: &str) -> Result<bool, StoreError> {
@@ -234,6 +233,7 @@ impl ThreadStore {
             task_packet: None,
             prompt_fingerprint: None,
             result_receipt: None,
+            checkpoint: None,
         };
         if let Some(lineage) = lineage {
             super::delegate_lineage::apply_lineage(&mut record, lineage)?;
@@ -382,7 +382,7 @@ impl ThreadStore {
     fn scan_delegates(
         &self,
         within_budget: impl FnMut() -> bool,
-        mut accept: impl FnMut(StoredDelegate) -> bool,
+        mut accept: impl FnMut(LoadedDelegate) -> bool,
     ) -> Result<bool, StoreError> {
         self.visit_delegate_files(within_budget, |id, path| {
             Ok(accept(self.read_delegate_file(id, path)?))
@@ -426,6 +426,32 @@ impl ThreadStore {
         summary: Option<String>,
         now: DateTime<Utc>,
     ) -> Result<DelegateRun, StoreError> {
+        self.transition_with_checkpoint(id, next, summary, None, now)
+    }
+
+    /// Like [`Self::transition_delegate`], storing the checkpoint state in the same write.
+    /// `None` keeps what the run already has.
+    pub(crate) fn transition_with_checkpoint(
+        &self,
+        id: &str,
+        next: DelegateState,
+        summary: Option<String>,
+        checkpoint: Option<fw_contract::work::DelegateCheckpoint>,
+        now: DateTime<Utc>,
+    ) -> Result<DelegateRun, StoreError> {
+        let _guard = self.thread_lock()?;
+        self.transition_locked(id, next, summary, checkpoint, now)
+    }
+
+    /// [`Self::transition_with_checkpoint`] for a caller that already holds `thread_lock`.
+    pub(super) fn transition_locked(
+        &self,
+        id: &str,
+        next: DelegateState,
+        summary: Option<String>,
+        checkpoint: Option<fw_contract::work::DelegateCheckpoint>,
+        now: DateTime<Utc>,
+    ) -> Result<DelegateRun, StoreError> {
         if let Some(ref s) = summary
             && s.len() > MAX_SUMMARY_BYTES
         {
@@ -433,7 +459,6 @@ impl ThreadStore {
                 "summary exceeds maximum size".into(),
             ));
         }
-        let _guard = self.thread_lock()?;
         let mut run = self.get_delegate(id)?;
         if !run.state.can_transition_to(next) {
             return Err(StoreError::InvalidTransition {
@@ -444,6 +469,11 @@ impl ThreadStore {
         run.state = next;
         if summary.is_some() {
             run.summary = summary;
+        }
+        if checkpoint.is_some() {
+            run.checkpoint = checkpoint;
+            super::delegate_lineage::validate_stored(&run)
+                .map_err(|e| StoreError::InvalidInput(e.to_string()))?;
         }
         run.updated_at = now.to_rfc3339();
         self.write_delegate(&run, next.is_terminal())?;

@@ -178,6 +178,12 @@ pub(super) fn respond_api_prompt_inner<'a>(
     turn.interactive_pin = config.is_some_and(|cfg| cfg.interactive_browser) && !admission.route_overridden
         && recording.is_some() && !is_auto && !turn.account_watch && recovery.is_none()
         && !config.is_some_and(|cfg| cfg.scheduled_turn || cfg.schedule_auto);
+    let ml_isolation = toggle_state
+        .as_ref()
+        .is_none_or(|s| s.safety_guardrails.claude_ml_context_isolation);
+    let ml_isolation_override = config
+        .and_then(|cfg| cfg.task_routing_toggles.as_ref())
+        .map(|_| ml_isolation);
     let select_project_provider = |ids: &[String], requested: Option<&str>, ml: bool,
                                    policy: Option<&AutoRoutePolicy>, task: Option<&TaskRoute>| {
         let target = requested.and_then(|p| crate::threads::project_assignment::canonical(p).ok());
@@ -205,15 +211,27 @@ pub(super) fn respond_api_prompt_inner<'a>(
         if let Some(ids) = assignment {
             context_task.inspect_prompt(&req.prompt);
             let ml = context_task.has_ml_context();
-            req.provider = match select_project_provider(ids, req.provider.as_deref(), ml, None, None) {
+            req.provider = match select_project_provider(
+                ids, req.provider.as_deref(), ml && ml_isolation, None, None,
+            ) {
                 Ok(provider) => {
-                    if ml { req.model = crate::runner::targets::ml_model(&provider).map(str::to_owned); }
+                    if ml
+                        && ml_isolation
+                        && !crate::runner::targets::ml_target(
+                            &provider,
+                            req.model.as_deref().unwrap_or_default(),
+                        )
+                    {
+                        req.model = crate::runner::targets::ml_model(&provider).map(str::to_owned);
+                    }
                     Some(provider)
                 },
                 Err(code) => return error(503, code),
             };
         }
-        return prompt_dispatch::delegate_turn(input, req, &options, &admission, config, services, snap, turn);
+        return prompt_dispatch::delegate_turn(
+            input, req, &options, &admission, ml_isolation_override, config, services, snap, turn,
+        );
     }
 
     let prompt_context::PromptContext {
@@ -259,7 +277,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         && prompt_thread_admission::auto_field(req.provider.as_deref())
         && prompt_thread_admission::auto_field(req.model.as_deref())
     {
-        if policy.task.as_ref().is_some_and(|task| task.excludes_claude_endpoint(provider)) {
+        if policy.excludes_ml_target(provider, Some(model)) {
             return error(409, "claude_ml_context_excluded");
         }
         if !crate::managed::allows(managed.as_ref(), provider) {
@@ -282,7 +300,8 @@ pub(super) fn respond_api_prompt_inner<'a>(
                 Err(code) => return error(503, code),
             };
         }
-        let ml_ok = !policy.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
+        let ml_ok = !policy.claude_ml_context_isolation
+            || !policy.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
             || (interactive_pin && crate::runner::targets::ml_model(provider).is_some())
             || crate::runner::targets::ml_target(provider, model);
         if ml_ok
@@ -307,7 +326,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         context_task.inspect_recorded_prompt(&req.prompt, &history_messages);
         let ml = context_task.has_ml_context();
         let provider = match select_project_provider(
-            ids, req.provider.as_deref(), ml, saved_policy.as_ref(), saved_task,
+            ids, req.provider.as_deref(), ml && ml_isolation, saved_policy.as_ref(), saved_task,
         ) {
             Ok(id) => id,
             Err(code) => return error(503, code),
@@ -321,7 +340,14 @@ pub(super) fn respond_api_prompt_inner<'a>(
             req.model = None;
             req.resolved_model = None;
         }
-        if ml && (is_auto || admission.route_overridden || target.as_ref() != Some(&provider)) {
+        if ml
+            && ml_isolation
+            && (is_auto || admission.route_overridden || target.as_ref() != Some(&provider))
+            && !crate::runner::targets::ml_target(
+                &provider,
+                req.model.as_deref().unwrap_or_default(),
+            )
+        {
             req.model = crate::runner::targets::ml_model(&provider).map(str::to_owned);
         }
         req.provider = Some(provider);
@@ -397,7 +423,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         orchestrator,
     };
     let SelectedProvider {
-        target,
+        mut target,
         requested_model,
         auto_route_policy,
         cloud_risk,
@@ -406,6 +432,9 @@ pub(super) fn respond_api_prompt_inner<'a>(
         Ok(selection) => selection,
         Err(response) => return response,
     };
+    if let Some(held) = recovery {
+        held.restore_permission(&mut target);
+    }
 
     let Some(executor) = executor_opt else {
         return error(503, "prompt_executor_unavailable");
@@ -505,8 +534,8 @@ pub(super) fn respond_api_prompt_inner<'a>(
     let mut deferred = None;
     let user_message = match prompt_recording::record_prompt(
         &admission, thread_id.as_deref(), &raw_prompt, &mut resolved, core,
-        harness.is_some(), cli_arguments, config, now, recovery, turn, explicit.as_mut(),
-        Some(&mut deferred),
+        harness.is_some(), cli_arguments, ml_isolation_override, config, now, recovery, turn,
+        explicit.as_mut(), Some(&mut deferred),
     ) {
         Ok(message) => message,
         Err(response) => return response,

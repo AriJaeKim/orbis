@@ -146,7 +146,7 @@ fn drain_defers_to_queued_and_in_flight_held_recovery_prompts() {
     let drain_ctx = DrainContext {
         web: web
             .clone()
-            .for_schedule()
+            .for_account_watch()
             .with_prompt_threads(svc.thread_store())
             .with_prompt_wake_inbox(svc.wake_inbox()),
         auto_policy: None,

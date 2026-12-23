@@ -283,9 +283,10 @@
               body.confirmed_revision = sc.updated_at_ms;
             }
             const r = await apiJson(fetchFn, "POST", base + "/run", body);
-            const result = r.data?.result;
+            const result = r.data?.result, left = result?.survivors, cnt = Number.isInteger(left?.count) && left.count > 0 ? left.count : null;
+            const cleanup = !result || left?.status === "none" ? "" : left?.status === "some" && cnt !== null ? "; processes still running after kill: " + cnt : "; process exit could not be verified";
             setStatus(sc.id + (r.ok && result?.success ? " ran successfully" : " failed: " +
-              (r.error || (result?.timed_out ? "timed out" : "exit " + (result?.exit_code ?? "unknown")))));
+              (r.error || (result?.timed_out ? "timed out" : "exit " + (result?.exit_code ?? "unknown")))) + cleanup);
           }),
           ], "scripts", "registration " + (sc.name || sc.id), "The script file will remain on disk."),
         ]));

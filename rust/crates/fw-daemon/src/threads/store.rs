@@ -6,8 +6,8 @@ use super::{
         MAIN_CONSOLE_ROLE, MAIN_CONSOLE_THREAD_ID, MAIN_CONSOLE_THREAD_TITLE,
         MAIN_ORCHESTRATOR_PROVIDER, MAX_MESSAGE_CONTENT_BYTES, MAX_THREAD_LOG_BYTES, NewThread,
         PROJECT_FEED_MODEL, PROJECT_FEED_ROLE, SESSIONS_DIR, STORE_SCHEMA_VERSION, StoreError,
-        StoredContextPolicy, StoredPermissionCeiling, THREADS_DIR, ThreadMessage,
-        ThreadPreferences, ThreadRecord, is_main_console_id,
+        StoredContextPolicy, THREADS_DIR, ThreadCeiling, ThreadMessage,
+        ThreadPreferences, ThreadRecord,
     },
     validation::{
         canonical_project_thread_id, generate_id, parse_strict_record, validate_id,
@@ -37,14 +37,11 @@ pub struct ThreadStore {
     pub(super) delegates_dir: PathBuf,
     pub(super) permission_ceilings_dir: PathBuf,
     pub(super) max_thread_log_bytes: u64,
-    #[cfg(test)]
-    pub(super) fail_metadata_write: bool,
-    #[cfg(test)]
-    pub(super) fail_profile_write: bool,
-    #[cfg(test)]
-    pub(crate) fail_preferences_write: bool,
-    #[cfg(test)]
-    pub(crate) fail_ceiling: (bool, bool),
+    #[cfg(test)] pub(super) fail_metadata_write: bool,
+    #[cfg(test)] pub(super) fail_profile_write: bool,
+    #[cfg(test)] pub(crate) fail_bookmark_write: bool,
+    #[cfg(test)] pub(crate) fail_preferences_write: bool,
+    #[cfg(test)] pub(crate) fail_ceiling: (bool, bool),
     pub(super) clear_events_dir: PathBuf,
     /// Legacy location, read only to import files left by older binaries.
     pub(super) restart_runs_dir: PathBuf,
@@ -82,14 +79,11 @@ impl ThreadStore {
             delegates_dir,
             permission_ceilings_dir,
             max_thread_log_bytes: MAX_THREAD_LOG_BYTES,
-            #[cfg(test)]
-            fail_metadata_write: false,
-            #[cfg(test)]
-            fail_profile_write: false,
-            #[cfg(test)]
-            fail_preferences_write: false,
-            #[cfg(test)]
-            fail_ceiling: (false, false),
+            #[cfg(test)] fail_metadata_write: false,
+            #[cfg(test)] fail_profile_write: false,
+            #[cfg(test)] fail_bookmark_write: false,
+            #[cfg(test)] fail_preferences_write: false,
+            #[cfg(test)] fail_ceiling: (false, false),
             clear_events_dir,
             restart_runs_dir: sessions.join("restart-runs"),
             lineage: Default::default(),
@@ -128,7 +122,7 @@ impl ThreadStore {
             clear_events: Vec::new(),
             project_id: None,
             role: Some(MAIN_CONSOLE_ROLE.to_owned()),
-            permission_ceiling: Some(crate::runner::PermissionMode::Supervised.as_str().to_owned()),
+            permission_ceiling: Some(ThreadCeiling::unset()),
             pinned: false,
             settled: false,
             starred: false,
@@ -139,23 +133,19 @@ impl ThreadStore {
         Ok(record)
     }
 
-    /// Reject removal (delete/archive) of the permanent Main Console thread.
-    pub fn ensure_removable(id: &str) -> Result<(), StoreError> {
-        if is_main_console_id(id) {
-            return Err(StoreError::InvalidInput(
-                "the Main Console thread is permanent and cannot be deleted or archived".into(),
-            ));
-        }
-        Ok(())
-    }
-
     const MAX_CONTEXT_POLICY_BYTES: usize = 16_384;
 
     pub fn context_policy(&self) -> Result<ContextPolicy, StoreError> {
+        self.saved_context_policy().map(|(policy, _)| policy)
+    }
+
+    /// The effective global policy, and whether the saved one predates v3 or does not exist.
+    /// Thread overrides saved before v3 are only upgraded while that is the case.
+    pub(super) fn saved_context_policy(&self) -> Result<(ContextPolicy, bool), StoreError> {
         let bytes = match read(&self.context_policy_path, Self::MAX_CONTEXT_POLICY_BYTES) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok(ContextPolicy::default());
+                return Ok((ContextPolicy::default(), true));
             }
             Err(err) if err.kind() == io::ErrorKind::InvalidData => {
                 return Err(StoreError::Corrupt(err.to_string()));
@@ -170,26 +160,43 @@ impl ThreadStore {
                 stored.schema_version
             )));
         }
-        stored
-            .context_policy
+        let legacy = stored.context_policy.is_legacy_schema();
+        let policy = if legacy {
+            let (migrated, _) = stored.context_policy.migrate_legacy();
+            migrated
+        } else {
+            stored.context_policy
+        };
+        policy
             .validate_persisted()
             .map_err(|err| StoreError::Corrupt(err.into()))?;
-        Ok(stored.context_policy)
+        Ok((policy, legacy))
     }
 
     pub fn set_context_policy(&self, policy: ContextPolicy) -> Result<ContextPolicy, StoreError> {
-        policy
-            .validate()
-            .map_err(|err| StoreError::InvalidInput(err.into()))?;
-        let envelope = StoredContextPolicy {
-            schema_version: STORE_SCHEMA_VERSION,
-            context_policy: policy,
-        };
+        let (host_home, explicit_home) = crate::context_policy::resolve_policy_write_host_home();
+        self.set_context_policy_checked(policy, host_home.as_deref(), explicit_home)
+    }
+
+    pub fn set_context_policy_checked(
+        &self,
+        mut policy: ContextPolicy,
+        host_home: Option<&Path>,
+        explicit_home: bool,
+    ) -> Result<ContextPolicy, StoreError> {
+        crate::context_policy::validate_policy_write(&policy, Some(self.state_dir()), host_home, explicit_home, Utc::now())
+            .map_err(StoreError::InvalidInput)?;
+        policy.schema_version = crate::context_policy::POLICY_SCHEMA;
+        let envelope = StoredContextPolicy { schema_version: STORE_SCHEMA_VERSION, context_policy: policy };
         let bytes = serde_json::to_vec(&envelope).map_err(io::Error::other)?;
         if bytes.len() > Self::MAX_CONTEXT_POLICY_BYTES {
-            return Err(StoreError::InvalidInput(
-                "context policy exceeds maximum serialized size".into(),
-            ));
+            return Err(StoreError::InvalidInput("context policy exceeds maximum serialized size".into()));
+        }
+        let _guard = self.thread_lock()?;
+        // From here on, thread overrides are read exactly as saved. Upgrade the old ones first, so
+        // a failure leaves the previous policy in place and the upgrade runs again next time.
+        if self.saved_context_policy().map_or(true, |(_, legacy)| legacy) {
+            self.persist_legacy_override_migrations(&envelope.context_policy)?;
         }
         atomic(&self.context_policy_path, &bytes, None)?;
         Ok(envelope.context_policy)
@@ -259,29 +266,6 @@ impl ThreadStore {
             Some(bytes) => parse_strict_record(bytes, Self::MAX_PREFERENCES_BYTES),
             None => Ok(ThreadPreferences::default()),
         }
-    }
-
-    pub(super) fn write_permission_ceiling_locked(
-        &self,
-        id: &str,
-        mode: crate::runner::PermissionMode,
-    ) -> Result<(), StoreError> {
-        #[cfg(test)]
-        if self.fail_ceiling.0 {
-            return Err(io::Error::other("injected ceiling write failure").into());
-        }
-        let path = self.permission_ceiling_path(id)?;
-        let bytes = serde_json::to_vec(&StoredPermissionCeiling {
-            schema_version: STORE_SCHEMA_VERSION,
-            permission_ceiling: mode.as_str().to_owned(),
-        })
-        .map_err(io::Error::other)?;
-        atomic(&path, &bytes, None)?;
-        Ok(())
-    }
-
-    pub(super) fn write_default_permission_ceiling(&self, id: &str) -> Result<(), StoreError> {
-        self.write_permission_ceiling_locked(id, crate::runner::PermissionMode::Supervised)
     }
 
     pub(super) fn rollback_file_locked(path: &Path, previous: Option<&[u8]>) -> Result<(), StoreError> {
@@ -502,7 +486,7 @@ impl ThreadStore {
             clear_events: Vec::new(),
             project_id: input.project_id,
             role,
-            permission_ceiling: Some(crate::runner::PermissionMode::Supervised.as_str().to_owned()),
+            permission_ceiling: Some(ThreadCeiling::unset()),
             pinned: false,
             settled: false,
             starred: false,
@@ -563,7 +547,7 @@ impl ThreadStore {
             clear_events: Vec::new(),
             project_id: Some(project_id.to_owned()),
             role: Some(PROJECT_FEED_ROLE.to_owned()),
-            permission_ceiling: Some(crate::runner::PermissionMode::Supervised.as_str().to_owned()),
+            permission_ceiling: Some(ThreadCeiling::unset()),
             pinned: false,
             settled: false,
             starred: false,
@@ -657,45 +641,6 @@ impl ThreadStore {
         )
     }
 
-    /// Read the server-owned permission ceiling for an existing parent thread.
-    /// Missing or malformed state is an error so delegation fails closed.
-    pub fn permission_ceiling(&self, id: &str) -> Result<String, StoreError> {
-        self.locked_permission_ceiling(id).map(|(_, mode)| mode)
-    }
-
-    /// Atomically persist the server-owned permission ceiling for an existing thread.
-    pub fn set_permission_ceiling(
-        &self,
-        id: &str,
-        mode: crate::runner::PermissionMode,
-    ) -> Result<(), StoreError> {
-        let path = self.thread_path(id)?;
-        let _guard = self.thread_lock()?;
-        self.load_thread(id, &path)?;
-        self.write_permission_ceiling_locked(id, mode)
-    }
-
-    pub(crate) fn locked_permission_ceiling(&self, id: &str) -> Result<(File, String), StoreError> {
-        let guard = self.thread_lock()?;
-        self.load_thread(id, &self.thread_path(id)?)?;
-        let path = self.permission_ceiling_path(id)?;
-        let bytes = read(&path, 64 * 1024).map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => {
-                StoreError::Corrupt("parent permission ceiling is missing".into())
-            }
-            io::ErrorKind::InvalidData => StoreError::Corrupt(error.to_string()),
-            _ => StoreError::Io(error),
-        })?;
-        let stored: StoredPermissionCeiling = parse_strict_record(&bytes, 64 * 1024)?;
-        if stored.schema_version != STORE_SCHEMA_VERSION {
-            return Err(StoreError::Corrupt(format!(
-                "unsupported permission ceiling schema_version {}",
-                stored.schema_version
-            )));
-        }
-        Ok((guard, stored.permission_ceiling))
-    }
-
     /// Fetch one persisted thread by ID. Fails closed on malformed JSON or unsafe IDs.
     pub fn get_thread(&self, id: &str) -> Result<ThreadRecord, StoreError> {
         let path = self.thread_path(id)?;
@@ -739,10 +684,10 @@ impl ThreadStore {
             if !present && !has_reference {
                 return Err(StoreError::NotFound(format!("thread {id}")));
             }
-            if self.list_delegates()?.iter().any(|run| {
-                run.parent_thread_id == id && !run.state.is_terminal()
-            }) {
-                return Err(StoreError::AlreadyExists("thread has active delegates".into()));
+            for run in self.list_delegates()?.iter().filter(|run| run.parent_thread_id == id) {
+                if !run.state.is_terminal() || self.is_pending_handover(run)? {
+                    return Err(StoreError::AlreadyExists("thread has active delegates".into()));
+                }
             }
             if !present {
                 // Repair only the stale references left by an earlier daemon.

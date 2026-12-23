@@ -1,6 +1,6 @@
 use super::{
     PROJECT_FEED_ROLE, StoreError, ThreadKey, ThreadPatch, ThreadRecord, ThreadStore,
-    project_assignment,
+    is_main_console_id, project_assignment,
     validation::{validate_model, validate_thread_provider_name, validate_title},
 };
 use crate::dispatch_eval::ml_isolation::marker;
@@ -77,9 +77,10 @@ impl ThreadStore {
             })?),
             None => None,
         };
+        use crate::dispatch_eval::ml_isolation::is_claude_identifier;
         let routing = patch.provider.is_some() || patch.model.is_some();
         if routing
-            || (patch.title.is_some() && matches!(thread.provider.as_str(), "claude" | "anthropic"))
+            || (patch.title.is_some() && (is_claude_identifier(&thread.provider) || is_claude_identifier(&thread.model)))
         {
             project_assignment::NativeLeads::default().apply(self, &mut thread)?;
         }
@@ -124,7 +125,8 @@ impl ThreadStore {
             preferences.model = Some(thread.model.clone());
         }
         if (routing || patch.title.is_some())
-            && matches!(thread.provider.as_str(), "claude" | "anthropic")
+            && (is_claude_identifier(&thread.provider) || is_claude_identifier(&thread.model))
+            && crate::toggles::ml_isolation_enabled(self.state_dir())
             && (patch.title.as_deref().is_some_and(marker)
                 || self.has_ml_context(&thread, &path).unwrap_or(true))
         {
@@ -181,7 +183,7 @@ impl ThreadStore {
             if let Err(err) = self.write_permission_ceiling_locked(id, mode) {
                 return Err(rollback(true, err));
             }
-            thread.permission_ceiling = Some(mode.as_str().to_owned());
+            thread.permission_ceiling = Some(super::model::ThreadCeiling::new(mode, true));
         }
         if preferences.archived
             && let Err(err) = crate::project_memory::Store::new(self.state_dir())
@@ -199,8 +201,24 @@ impl ThreadStore {
     }
 }
 
-#[test]
-fn denylist_overrides_registry_membership() {
+impl ThreadStore {
+    /// Reject removal (delete/archive) of the permanent Main Console thread.
+    pub fn ensure_removable(id: &str) -> Result<(), StoreError> {
+        if is_main_console_id(id) {
+            return Err(StoreError::InvalidInput(
+                "the Main Console thread is permanent and cannot be deleted or archived".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denylist_overrides_registry_membership() {
     let dir = crate::storage::tests::TempDir::new("blocked-route");
     let store = ThreadStore::open(dir.path()).unwrap();
     let model = "gpt-6.3-astra";
@@ -222,4 +240,108 @@ fn denylist_overrides_registry_membership() {
             .validate_catalog_model("agy", model, |_| false)
             .is_err()
     );
+}
+
+#[test]
+fn patch_thread_honors_claude_ml_context_isolation_toggle() {
+    use crate::threads::NewThread;
+    use crate::toggles::{TOGGLES_FILE_NAME, ToggleStore};
+
+    let dir = crate::storage::tests::TempDir::new("patch-ml-toggle");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let now = chrono::Utc::now();
+    store
+        .registry
+        .ingest_catalog(
+            [
+                ("claudeAgent", "claude-opus-5-5", Default::default()),
+                ("codex", "gpt-6.3-astra", Default::default()),
+            ],
+            now,
+        )
+        .unwrap();
+    store
+        .create_thread(
+            NewThread {
+                id: Some("ml-thread".into()),
+                title: "Review Qwen embeddings".into(),
+                provider: "codex".into(),
+                model: "gpt-6.3-astra".into(),
+                project_id: None,
+            },
+            now,
+        )
+        .unwrap();
+    store
+        .create_thread(
+            NewThread {
+                id: Some("claude-thread".into()),
+                title: "Plain title".into(),
+                provider: "agy".into(),
+                model: "claude-opus-5-5".into(),
+                project_id: None,
+            },
+            now,
+        )
+        .unwrap();
+
+    let to_claude = || ThreadPatch {
+        provider: Some("claude".into()),
+        model: Some("claude-opus-5-5".into()),
+        ..Default::default()
+    };
+    let ml_title = || ThreadPatch {
+        title: Some("Review Qwen embeddings".into()),
+        ..Default::default()
+    };
+
+    // Default (true): both route switch to Claude and ML title on Claude fail closed.
+    assert!(matches!(
+        store.patch_thread("ml-thread", to_claude()),
+        Err(StoreError::AlreadyExists(ref code)) if code == "claude_ml_context_excluded"
+    ));
+    assert!(matches!(
+        store.patch_thread("claude-thread", ml_title()),
+        Err(StoreError::AlreadyExists(ref code)) if code == "claude_ml_context_excluded"
+    ));
+
+    // Disabled (false): both patches succeed.
+    let toggles = ToggleStore::new(dir.path());
+    toggles
+        .apply_patch(
+            &serde_json::from_value(serde_json::json!({
+                "safety_guardrails": {"claude_ml_context_isolation": false}
+            }))
+            .unwrap(),
+            1,
+        )
+        .unwrap();
+    let switched = store.patch_thread("ml-thread", to_claude()).unwrap();
+    assert_eq!((switched.provider.as_str(), switched.model.as_str()), ("claude", "claude-opus-5-5"));
+    let retitled = store.patch_thread("claude-thread", ml_title()).unwrap();
+    assert_eq!(retitled.title, "Review Qwen embeddings");
+
+    // Re-enabled (true) and corrupt toggles.json fail closed again.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(serde_json::json!({
+                "safety_guardrails": {"claude_ml_context_isolation": true}
+            }))
+            .unwrap(),
+            2,
+        )
+        .unwrap();
+    for phase in ["re-enabled", "corrupt"] {
+        if phase == "corrupt" {
+            std::fs::write(dir.path().join(TOGGLES_FILE_NAME), b"{corrupt").unwrap();
+        }
+            assert!(
+                matches!(
+                    store.patch_thread("claude-thread", ml_title()),
+                    Err(StoreError::AlreadyExists(ref code)) if code == "claude_ml_context_excluded"
+                ),
+                "{phase}"
+            );
+        }
+    }
 }

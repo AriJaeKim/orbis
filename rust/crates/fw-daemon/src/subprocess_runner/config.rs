@@ -4,9 +4,10 @@ use super::{
 };
 use crate::{
     runner::{AgentProvider, CommandPlan},
+    storage::{read, verify_dir_no_reparse},
     threads::DelegateState,
 };
-use fw_meters::ChildGuard;
+use fw_meters::{ChildGuard, Survivors};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
@@ -70,6 +71,13 @@ pub struct SubprocessRunnerConfig {
     /// Also sizes the separate limit on reservations and runs awaiting monitor cleanup,
     /// with a minimum of two and enough room for `max_concurrent_runs`.
     pub max_retained_finished_runs: usize,
+    /// Context tokens at which a delegated child checkpoints and a fresh one takes over.
+    /// `None` leaves the choice to `child_checkpoint_hooks`.
+    pub child_checkpoint_tokens: Option<u64>,
+    /// Directory of the `hooks-config.json` that decides when `child_checkpoint_tokens` is
+    /// `None`. It is read at each launch, so a hook toggle reaches a running daemon.
+    /// `None` disables checkpoint relaunches.
+    pub child_checkpoint_hooks: Option<PathBuf>,
 }
 
 impl Default for SubprocessRunnerConfig {
@@ -85,11 +93,24 @@ impl Default for SubprocessRunnerConfig {
             program_paths: BTreeMap::new(),
             max_concurrent_runs: 8,
             max_retained_finished_runs: MAX_RETAINED_FINISHED_RUNS,
+            child_checkpoint_tokens: None,
+            child_checkpoint_hooks: None,
         }
     }
 }
 
 impl SubprocessRunnerConfig {
+    /// The threshold in the hook settings as they are now. An unreadable file means off,
+    /// as it does for the hook.
+    pub(super) fn hook_checkpoint_tokens(&self) -> Option<u64> {
+        let dir = self.child_checkpoint_hooks.as_deref()?;
+        let limits = fw_core::json::Limits::default();
+        verify_dir_no_reparse(dir).ok()?;
+        let bytes = read(&dir.join("hooks-config.json"), limits.max_bytes).ok()?;
+        let config = fw_core::json::parse_strict(&bytes, limits).ok()?;
+        fw_core::child_checkpoint::hook_threshold(&config)
+    }
+
     pub fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
         self.timeout_ms = timeout_ms;
         self
@@ -155,6 +176,8 @@ pub struct RunOutput {
     pub stderr_truncated: bool,
     pub timed_out: bool,
     pub cancelled: bool,
+    /// What was left of the process tree after cleanup.
+    pub survivors: Survivors,
 }
 
 pub(super) struct ControlState {

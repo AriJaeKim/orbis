@@ -696,28 +696,57 @@ pub fn parse_request(name: &str, args: &Map<String, Value>) -> Result<DelegateRe
     }
 }
 
+fn caller_delegate_blocker(permission_mode: Option<&str>) -> Option<ToolOutput> {
+    super::daemon_client::caller_requires_full_access(
+        permission_mode,
+        "delegate_requires_full_access",
+        "Limited agent sessions cannot spawn delegates via delegate_task because delegates can target threads with higher permissions.",
+    )
+}
+
 /// Handle one `tools/call` for a delegate tool, resolving `daemon_dir` from the environment.
 pub fn handle_call(
     name: &str,
     args: &Map<String, Value>,
     skill_dir: &Path,
 ) -> Result<ToolOutput, BadArguments> {
-    let request = parse_request(name, args)?;
+    let caller_mode = std::env::var(super::daemon_client::PERMISSION_MODE_ENV).ok();
+    handle_call_with_permission(name, args, skill_dir, caller_mode.as_deref())
+}
+
+fn handle_call_with_permission(
+    name: &str,
+    args: &Map<String, Value>,
+    skill_dir: &Path,
+    caller_permission_mode: Option<&str>,
+) -> Result<ToolOutput, BadArguments> {
+    let is_batch = name == DELEGATE_TASK && super::delegate_batch::is_batch(args);
+    let request = if is_batch {
+        super::delegate_batch::validate(args)?;
+        None
+    } else {
+        Some(parse_request(name, args)?)
+    };
     if name == DELEGATE_TASK {
+        if let Some(blocker) = caller_delegate_blocker(caller_permission_mode) {
+            return Ok(blocker);
+        }
         let run_id = std::env::var(super::delegate_lineage::RUN_ID_ENV).ok();
         if let Some(blocker) = super::delegate_lineage::worker_blocker(run_id.as_deref()) {
             return Ok(blocker);
         }
     }
     let dir = resolve_daemon_dir(skill_dir);
-    if name == DELEGATE_TASK && super::delegate_batch::is_batch(args) {
+    if is_batch {
         return super::delegate_batch::handle_call_in(args, &dir);
     }
-    Ok(dispatch(request, &dir))
+    Ok(dispatch(request.expect("non-batch parsed request"), &dir))
 }
 
-/// Handle one `tools/call` for a delegate tool against an explicit `daemon_dir`.
-pub fn handle_call_in(
+/// Test entry against an explicit `daemon_dir`. It skips the permission check, so production
+/// calls must go through [`handle_call_with_permission`].
+#[cfg(test)]
+fn handle_call_in(
     name: &str,
     args: &Map<String, Value>,
     daemon_dir: &Path,
@@ -1542,3 +1571,7 @@ mod tests {
         assert!(!format!("{endpoint:?}").contains(TEST_TOKEN));
     }
 }
+
+#[cfg(test)]
+#[path = "delegate_tools_permission_tests.rs"]
+mod permission_tests;

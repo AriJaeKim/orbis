@@ -59,7 +59,12 @@ function renderRow(list, item, submit, draft) {
   return { row, answer };
 }
 
-function bindInbox(panel, refresh, status, list) {
+const refKey = item => JSON.stringify([item.id, item.revision]);
+
+function bindInbox(panel, refresh, status, list, count) {
+  // Newest references from the event stream, and the ones the last read covered.
+  let latest = null, covered = null;
+  let shown = new Set();
   let busy = false;
   let current = false;
   let answers = new Map();
@@ -68,6 +73,28 @@ function bindInbox(panel, refresh, status, list) {
     refresh.disabled = value;
     for (const button of list.querySelectorAll("button")) button.disabled = value || !current;
     for (const field of list.querySelectorAll("textarea")) field.disabled = value;
+  }
+
+  function showCount(total, truncated) {
+    if (!count) return;
+    count.textContent = total + (truncated ? "+" : "");
+    count.hidden = !total;
+  }
+
+  // Reload the open panel when the stream reports other requests than it shows.
+  // Never take the list away from someone who is typing or about to press a button.
+  function reconcile() {
+    if (busy || !panel.open || !latest || latest === covered) return;
+    const same = current && latest.items.every(entry => shown.has(refKey(entry)))
+      && (latest.truncated
+        ? shown.size > latest.items.length
+          && Boolean(covered?.truncated)
+          && covered.items.length === latest.items.length
+          && covered.items.every((entry, i) => refKey(entry) === refKey(latest.items[i]))
+        : latest.items.length === shown.size);
+    if (same) covered = latest;
+    else if (list.contains(document.activeElement)) status.textContent = "Requests changed. Refresh to view.";
+    else return update();
   }
 
   async function update(item, action, answer) {
@@ -102,6 +129,7 @@ function bindInbox(panel, refresh, status, list) {
           message = "Action unconfirmed. Check the current request before retrying. ";
         }
       }
+      covered = latest;
       const data = await request(V1_ROUTES.getRuntimeRequests);
       const pending = data.requests.filter(entry => entry.state === "waiting_for_input");
       // Keep only the current pending requests' fields. A refresh can reorder or replace them.
@@ -114,6 +142,8 @@ function bindInbox(panel, refresh, status, list) {
       });
       list.replaceChildren(...rows);
       answers = next;
+      shown = new Set(pending.map(refKey));
+      showCount(pending.length, false);
       current = true;
       status.textContent = message + (pending.length ? pending.length + " pending" : "No pending requests.");
     } catch {
@@ -123,14 +153,46 @@ function bindInbox(panel, refresh, status, list) {
     } finally {
       lock(false);
     }
+    return reconcile();
   }
   refresh.addEventListener("click", () => update());
   panel.addEventListener("toggle", () => { if (panel.open) update(); });
   if (panel.open) update();
+  return {
+    // An unreadable inbox says nothing about the requests, so the last list stays.
+    sync(approvals) {
+      if (approvals.status !== "ok") return;
+      latest = approvals;
+      showCount(approvals.items.length, approvals.truncated);
+      return reconcile();
+    }
+  };
+}
+
+// Applies one open_requests event. It carries references only, so each surface
+// reads the details from its own /v1 route.
+function createOpenRequests(inbox, pollSecrets) {
+  let hadSecrets = false;
+  return {
+    apply({ approvals, secrets }) {
+      inbox?.sync(approvals);
+      if (secrets.status !== "ok") return;
+      const open = secrets.items.length > 0;
+      if (open || hadSecrets) pollSecrets({ force: true });
+      hadSecrets = open;
+    }
+  };
 }
 
 const panel = globalThis.document?.getElementById("fwApprovalInbox");
-if (panel) bindInbox(panel, document.getElementById("fwApprovalRefresh"),
-  document.getElementById("fwApprovalStatus"), document.getElementById("fwApprovalRequests"));
-if (typeof module !== "undefined") module.exports = { bindInbox };
+const boundInbox = panel ? bindInbox(panel, document.getElementById("fwApprovalRefresh"),
+  document.getElementById("fwApprovalStatus"), document.getElementById("fwApprovalRequests"),
+  document.getElementById("fwApprovalCount")) : null;
+if (globalThis.document) {
+  globalThis.fwOpenRequests = createOpenRequests(boundInbox,
+    options => globalThis.__fwPollPendingSecrets?.(options));
+  // The stream can deliver its first event before this deferred script runs.
+  if (globalThis.__fwOpenRequestsPayload) globalThis.fwOpenRequests.apply(globalThis.__fwOpenRequestsPayload);
+}
+if (typeof module !== "undefined") module.exports = { bindInbox, createOpenRequests };
 })();

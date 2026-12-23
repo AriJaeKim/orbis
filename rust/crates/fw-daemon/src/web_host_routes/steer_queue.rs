@@ -377,7 +377,8 @@ impl PromptSteerQueue {
         inbox: &WakeInbox,
         prompt: &mut String,
     ) -> (SteerReservation, std::collections::HashSet<u64>) {
-        self.try_apply_to_prompt(thread, inbox, prompt, "", None).unwrap()
+        let (reservation, wakes, _) = self.try_apply_to_prompt(thread, inbox, prompt, "", None, true).unwrap();
+        (reservation, wakes)
     }
 
     /// The active-thread guard serializes turns for the same thread locally.
@@ -388,13 +389,14 @@ impl PromptSteerQueue {
         prompt: &mut String,
         provider: &str,
         model: Option<&str>,
-    ) -> QueueResult<(SteerReservation, std::collections::HashSet<u64>)> {
+        ml_isolation: bool,
+    ) -> QueueResult<(SteerReservation, std::collections::HashSet<u64>, bool)> {
         let reservation = SteerReservation {
             queue: Arc::clone(self),
             target: thread_id.to_owned(),
             items: self.take_pending(thread_id)?,
         };
-        let wakes = inbox.pending_for_target(thread_id, provider, model);
+        let wakes = inbox.pending_for_target(thread_id, provider, model, ml_isolation);
         let requested_at_ms = |timestamp: &str| {
             DateTime::parse_from_rfc3339(timestamp).map_or(0, |time| time.timestamp_millis())
         };
@@ -417,7 +419,7 @@ impl PromptSteerQueue {
             )
             .collect();
         if runs.is_empty() {
-            return Ok((reservation, std::collections::HashSet::new()));
+            return Ok((reservation, std::collections::HashSet::new(), false));
         }
 
         prompt.push_str(if wakes.is_empty() {
@@ -426,6 +428,7 @@ impl PromptSteerQueue {
             "\n\n[Queued thread updates]:\n"
         });
         let mut applied_wakes = std::collections::HashSet::new();
+        let mut applied_account_watch = false;
         for run in queued_runs_in_delivery_order(&runs) {
             if run.lane == Lane::UserFollowUp {
                 let steer = &reservation.items[run.ordinal as usize];
@@ -467,12 +470,16 @@ impl PromptSteerQueue {
                 }
                 prompt.push_str(&wake.kind);
                 prompt.push_str("): ");
+                if wake.kind == crate::wake_inbox::KIND_ACCOUNT_WATCH_ITEM {
+                    applied_account_watch = true;
+                    prompt.push_str(super::batch_wake_notice::ACCOUNT_WATCH_NOTICE_PREFIX);
+                }
                 prompt.push_str(truncate_utf8_bytes(&notice_body, notice_limit));
                 prompt.push('\n');
                 applied_wakes.insert(wake.sequence);
             }
         }
-        Ok((reservation, applied_wakes))
+        Ok((reservation, applied_wakes, applied_account_watch))
     }
 
     /// Merge the oldest steers that fit into `to` in global admission order.

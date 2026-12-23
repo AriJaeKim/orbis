@@ -260,7 +260,7 @@ impl LoopbackServer {
     }
 }
 
-fn delegate_can_fail_over(summary: &str) -> bool {
+pub(crate) fn delegate_can_fail_over(summary: &str) -> bool {
     matches!(summary, "qwen4_unavailable" | "colab_unavailable" | "cli_not_found" | "auth_error" | "authentication")
         || crate::web_host_routes::schedule_can_fail_over(
             &crate::web_host_routes::PromptError::Backend(summary.to_owned()),
@@ -274,7 +274,27 @@ fn scheduled_prompt(run: &DueScheduleRun, prompt: &str) -> String {
 /// The name and prompt repeat on every run of a schedule. The occurrence does not,
 /// so it trails them and consecutive runs share their leading bytes.
 fn scheduled_text(name: &str, occurrence_id: &str, prompt: &str) -> String {
-    format!("[Scheduled: {name}]\n{prompt}\n\n[Scheduled occurrence: {occurrence_id}]")
+    let mut text = scheduled_content(name, prompt);
+    append_occurrence(&mut text, occurrence_id);
+    text
+}
+
+fn scheduled_content(name: &str, prompt: &str) -> String {
+    format!("[Scheduled: {name}]\n{prompt}")
+}
+
+pub(crate) fn append_occurrence(text: &mut String, occurrence_id: &str) {
+    text.push_str(&format!("\n\n[Scheduled occurrence: {occurrence_id}]"));
+}
+
+/// The limit an explicit target thread sets on work that runs outside that thread,
+/// such as a Direct schedule or a queued feature request. No target sets no limit.
+/// A target that cannot be read gives read only.
+pub(crate) fn target_thread_limit(
+    routes: &Routes,
+    target: Option<&str>,
+) -> crate::runner::PermissionMode {
+    crate::web_host_routes::thread_permission_limit(target, routes.get().map(|routes| &routes.web))
 }
 
 impl ScheduleRoutes {
@@ -290,6 +310,26 @@ impl ScheduleRoutes {
             chrono::Utc::now(),
         )
         .map_err(|_| "work_thread_unavailable".to_owned())
+    }
+
+    fn redirected_delegate_read_only(&self, run: &DueScheduleRun, thread: &str) -> bool {
+        let Some(orig) = run
+            .target_thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && *t != thread)
+        else {
+            return false;
+        };
+        let ceiling = self
+            .sessions
+            .thread_store()
+            .lock()
+            .ok()
+            .and_then(|store| store.permission_ceiling(orig).ok())
+            .and_then(|raw| crate::runner::PermissionMode::parse(&raw).ok())
+            .unwrap_or(crate::runner::PermissionMode::ReadOnly);
+        ceiling == crate::runner::PermissionMode::ReadOnly
     }
 
     fn target_thread(&self, run: &DueScheduleRun) -> Result<String, String> {
@@ -342,7 +382,7 @@ impl ScheduleRoutes {
             .map_err(|_| "threads_unavailable")?
             .project_assignment(req.project.as_deref())?
             .unwrap_or_default();
-        req.prompt = scheduled_prompt(run, &req.prompt);
+        req.prompt = scheduled_content(&run.name, &req.prompt);
         match run.execution_mode {
             ExecutionMode::Console => {
                 if let Some(exec) = &self.web.prompt_executor {
@@ -399,6 +439,15 @@ impl ScheduleRoutes {
                     "prompt_id":id,"rag_auto_inject":true,"ad_hoc":false,"effort":req.effort});
                 let mut configured = self.web.clone();
                 configured.schedule_orchestrator = is_orchestrator;
+                configured.schedule_unattended = !run.routing.read_only;
+                configured.schedule_target_limit = run
+                    .target_thread_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(|orig| {
+                        crate::web_host_routes::thread_permission_limit(Some(orig), Some(&self.web))
+                    });
                 let blind_review = run.compute.is_some_and(|c| c.blind_review);
                 let ml_auto_fallback =
                     requested_auto && run.use_schedule_provider && req.provider == "auto" && !computed;
@@ -427,12 +476,18 @@ impl ScheduleRoutes {
                     let provider = run.provider.as_deref()
                         .and_then(crate::schedules::explicit_schedule_provider)
                         .ok_or("schedule_provider_required")?;
+                    let ml_isolation = self
+                        .toggles
+                        .as_ref()
+                        .and_then(|store| store.load().ok())
+                        .is_none_or(|t| t.safety_guardrails.claude_ml_context_isolation);
                     body["provider"] = json!(provider);
                     body["model"] = json!(pinned_console_model(
                         provider,
                         &req.prompt,
                         run.model.as_deref(),
                         req.model.as_deref(),
+                        ml_isolation,
                     ));
                 }
                 let mut response = crate::web_host_routes::respond_api_prompt_with_stores(
@@ -485,6 +540,7 @@ impl ScheduleRoutes {
             }
             ExecutionMode::Delegate => {
                 let exec = attempts.local;
+                let redirected_read_only = self.redirected_delegate_read_only(run, thread);
                 let selected = std::cell::RefCell::new(None);
                 let attempt = |child: &str, provider: &str, model: Option<&str>, effort, exec, providers: &Value| {
                     selected.replace((provider != "auto").then(|| provider.to_owned()));
@@ -496,6 +552,8 @@ impl ScheduleRoutes {
                         body["task_kind"] = json!("research");
                         body["text_only"] = json!(false);
                         body["target_node"] = json!(run.routing.target_node);
+                    } else if redirected_read_only {
+                        body["permission_mode"] = json!("read_only");
                     }
                     self.delegate(
                         child,
@@ -629,10 +687,12 @@ fn pinned_console_model<'a>(
     prompt: &str,
     run_model: Option<&'a str>,
     req_model: Option<&'a str>,
+    ml_isolation: bool,
 ) -> Option<&'a str> {
-    if crate::runner::targets::ml_work(prompt, &[])
+    if ml_isolation
+        && crate::runner::targets::ml_work(prompt, &[])
         && let Some(promoted) = req_model
-        && crate::runner::targets::ml_model(provider) == Some(promoted)
+        && crate::runner::targets::ml_target(provider, promoted)
     {
         return Some(promoted);
     }

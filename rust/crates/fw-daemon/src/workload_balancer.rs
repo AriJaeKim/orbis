@@ -169,6 +169,17 @@ impl BalancePolicy {
     fn weight(&self, id: &str) -> f64 {
         self.node_weights.get(id).copied().unwrap_or(DEFAULT_NODE_WEIGHT)
     }
+
+    pub fn effective_max_heavy_jobs(
+        &self, ram_pct: Option<f64>, cpu_pct: Option<f64>, allow_scale_up: bool, require_known_cpu: bool,
+    ) -> fw_core::resource_scaling::ResourceScalingResult {
+        fw_core::resource_scaling::scale_slots(fw_core::resource_scaling::ResourceScalingInput {
+            base_slots: self.max_heavy_jobs, min_step_down_floor: 1,
+            hard_cap: Some(self.max_heavy_jobs.clamp(fw_core::resource_scaling::MAX_SCALED_HEAVY_JOBS, MAX_HEAVY_JOBS_PER_NODE)),
+            ram_pct, max_ram_pct: self.max_ram_pct, cpu_pct, max_cpu_pct: self.max_cpu_pct,
+            allow_scale_up, require_known_ram: true, require_known_cpu,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -208,28 +219,25 @@ pub fn select_balanced_node(
             candidates_checked: nodes.len(),
         };
     }
-    decision(&ranked_nodes(policy, nodes, requirements), nodes.len())
+    decision(&ranked_nodes(policy, nodes, requirements, true), nodes.len())
 }
 
 fn ranked_nodes<'a>(
     policy: &BalancePolicy, nodes: &'a [NodeCapacitySample], requirements: &[String],
+    allow_scale_up: bool,
 ) -> Vec<(&'a NodeCapacitySample, f64)> {
     let score = |node: &NodeCapacitySample| {
         let (ram, cpu) = (node.ram_pct?, node.cpu_pct?);
-        if !node.reachable
-            || !valid_weight(node.weight)
-            || !valid_pct(ram)
-            || !valid_pct(cpu)
-            || ram >= policy.max_ram_pct
-            || cpu >= policy.max_cpu_pct
-            || node.active_heavy_jobs >= policy.max_heavy_jobs
-            || !requirements
-                .iter()
-                .all(|required| node.capabilities.contains(required))
+        if !node.reachable || !valid_weight(node.weight)
+            || !requirements.iter().all(|req| node.capabilities.contains(req))
         {
             return None;
         }
-        let jobs_pct = PERCENT_SCALE * node.active_heavy_jobs as f64 / policy.max_heavy_jobs as f64;
+        let scaling = policy.effective_max_heavy_jobs(Some(ram), Some(cpu), allow_scale_up, true);
+        if scaling.gated || node.active_heavy_jobs >= scaling.effective_slots {
+            return None;
+        }
+        let jobs_pct = PERCENT_SCALE * node.active_heavy_jobs as f64 / scaling.effective_slots as f64;
         Some(
             (ram + cpu + jobs_pct) / (LOAD_COMPONENTS * node.weight)
                 + policy.anti_pin_spread_penalty * f64::from(node.recent_dispatches),
@@ -395,16 +403,22 @@ impl WorkloadBalancer {
         LiveServices::new().with_fleet_peers(Arc::new(Peers))
     }
 
+    fn allow_scale_up(&self) -> bool {
+        crate::auto_policy::AutoPolicyStore::auto_adjust_capabilities_for_dir(&self.state_dir)
+    }
+
     pub(crate) fn allows_implicit_local(&self, provider: &str, sessions: &SessionService,
         telemetry: Option<&ResourceTelemetry>, admitted_ram_pct: Option<f64>) -> Result<bool, Response> {
         let policy = self.policy().map_err(|_| error(503, "balance_policy_unavailable"))?;
         let local = Capacity::local(&policy, Some(sessions), telemetry);
+        let scaling = policy.effective_max_heavy_jobs(
+            local.ram_pct.or(admitted_ram_pct), local.cpu_pct, self.allow_scale_up(), false,
+        );
         // Transport admission supplies provider support until an allowlist is configured.
         let mut providers = local.capabilities.iter().filter_map(|cap| cap.strip_prefix("provider:")).peekable();
         Ok((providers.peek().is_none() || providers.any(|name| name == provider))
-            && local.active_heavy_jobs.is_some_and(|jobs| jobs < policy.max_heavy_jobs)
-            && local.ram_pct.or(admitted_ram_pct).is_some_and(|ram| valid_pct(ram) && ram < policy.max_ram_pct)
-            && local.cpu_pct.is_none_or(|cpu| valid_pct(cpu) && cpu < policy.max_cpu_pct))
+            && !scaling.gated
+            && local.active_heavy_jobs.is_some_and(|jobs| jobs < scaling.effective_slots))
     }
 
     pub(crate) fn local_capabilities(&self) -> Result<Vec<String>, Response> {
@@ -611,6 +625,7 @@ impl WorkloadBalancer {
         for (_, id) in recent.iter() {
             *counts.entry(id).or_default() += 1;
         }
+        let allow_scale_up = self.allow_scale_up();
         let mut add = |id: &str, reachable: bool, capacity: Option<&Capacity>| {
             let ram_pct = capacity
                 .and_then(|sample| sample.ram_pct)
@@ -624,6 +639,8 @@ impl WorkloadBalancer {
                 .unwrap_or_default();
             let weight = policy.weight(id);
             let recent_dispatches = counts.get(id).copied().unwrap_or_default();
+            let scaling = (ram_pct.is_some() && cpu_pct.is_some())
+                .then(|| policy.effective_max_heavy_jobs(ram_pct, cpu_pct, allow_scale_up, true));
             if let Some(active_heavy_jobs) = active_heavy_jobs {
                 nodes.push(NodeCapacitySample {
                     node_id: id.into(),
@@ -640,6 +657,8 @@ impl WorkloadBalancer {
                 "node_id": id, "reachable": reachable,
                 "load_status": if ram_pct.is_some() && cpu_pct.is_some() && active_heavy_jobs.is_some() { "known" } else { "unknown" },
                 "ram_pct": ram_pct, "cpu_pct": cpu_pct, "active_heavy_jobs": active_heavy_jobs,
+                "effective_max_heavy_jobs": scaling.map(|s| s.effective_slots),
+                "resource_headroom_slots": scaling.map(|s| s.headroom_bonus_slots),
                 "capabilities": capabilities, "weight": weight, "recent_dispatches": recent_dispatches,
                 "credential_env": policy.peers.get(id).map(|peer| crate::tailnet_dispatch::credential_env(id, peer.port)),
             }));
@@ -666,9 +685,14 @@ impl WorkloadBalancer {
             add(&id, reachable, capacity);
         }
         let (mut decision, alternatives) = if scope == PlacementScope::Local {
-            (select_balanced_node(&policy, &nodes, requirements), Vec::new())
+            let local_decision = if allow_scale_up {
+                select_balanced_node(&policy, &nodes, requirements)
+            } else {
+                decision(&ranked_nodes(&policy, &nodes, requirements, false), views.len())
+            };
+            (local_decision, Vec::new())
         } else {
-            let ranked = ranked_nodes(&policy, &nodes, requirements);
+            let ranked = ranked_nodes(&policy, &nodes, requirements, allow_scale_up);
             let decision = decision(&ranked, views.len());
             let alternatives = ranked.into_iter().skip(1)
                 .map(|(node, _)| node.node_id.clone()).collect();
@@ -677,9 +701,14 @@ impl WorkloadBalancer {
         if let BalanceDecision::Saturated { candidates_checked, .. } = &mut decision {
             *candidates_checked = views.len();
         }
+        let local_scaling = local.ram_pct.filter(|p| valid_pct(*p))
+            .zip(local.cpu_pct.filter(|p| valid_pct(*p)))
+            .map(|(r, c)| policy.effective_max_heavy_jobs(Some(r), Some(c), allow_scale_up, true));
         Ok(Placement {
             policy,
             local,
+            effective_max_heavy_jobs: local_scaling.map(|s| s.effective_slots),
+            resource_headroom_slots: local_scaling.map(|s| s.headroom_bonus_slots),
             views,
             decision,
             alternatives,
@@ -694,6 +723,8 @@ pub(crate) struct Placement {
     pub endpoints: BTreeMap<String, PeerEndpoint>,
     policy: BalancePolicy,
     pub(crate) local: Capacity,
+    effective_max_heavy_jobs: Option<usize>,
+    resource_headroom_slots: Option<usize>,
     views: Vec<serde_json::Value>,
 }
 
@@ -740,6 +771,8 @@ pub(crate) fn respond(
             200,
             &json!({
                 "schema_version": SCHEMA_VERSION, "policy": snapshot.policy,
+                "effective_max_heavy_jobs": snapshot.effective_max_heavy_jobs,
+                "resource_headroom_slots": snapshot.resource_headroom_slots,
                 "nodes": snapshot.views, "decision": snapshot.decision,
             }),
         ),

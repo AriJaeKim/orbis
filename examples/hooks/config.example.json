@@ -125,6 +125,10 @@
       "observation_keep_recent": 2,
       "max_context_chars": 10000
     },
+    "child_checkpoint": {
+      "enabled": false,
+      "threshold_tokens": 100000
+    },
     "handoff_snapshot": {
       "enabled": false,
       "handoff_path": "",
@@ -135,7 +139,15 @@
       "workspace_state": true,
       "verification_receipts_dir": "",
       "dispatch_ledger_path": "",
-      "dispatch_ledger_max_items": 8
+      "dispatch_ledger_max_items": 8,
+      "pre_compact": true,
+      "pre_compact_block_once": false,
+      "context_window_tokens": 0,
+      "soft_stop_nudge": false,
+      "nudge_pct": 80,
+      "nudge_cooldown_s": 600,
+      "delta_restore": false,
+      "delta_max_tokens": 2500
     }
   },
   "limits": {

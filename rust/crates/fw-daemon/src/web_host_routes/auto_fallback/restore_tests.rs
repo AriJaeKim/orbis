@@ -20,6 +20,7 @@ fn source(
         ("codex", "gpt-6-luna"),
         ("antigravity", "gemini-4-carbon"),
         ("antigravity", "gemini-4-neon"),
+        ("antigravity", "gemini-helium"),
     ] {
         store
             .registry
@@ -341,7 +342,7 @@ fn history_with_pin(system: &str, pin: String) -> Result<Option<Vec<ChatMessage>
     }
     let req = request();
     crate::harness_api::recorded_history(&store, &store.get_thread("example").unwrap(),
-        &req, &req.prompt, 0, false, false, &mut None, fixed_now())
+        &req, &req.prompt, 0, false, false, None, &mut None, fixed_now())
         .map(|result| result.map(|(messages, _)| messages))
 }
 
@@ -371,7 +372,7 @@ fn initial_restore_checks_small_window_before_receipt() {
     save(&"x".repeat(8192));
     let mut pending = None;
     let err = crate::harness_api::recorded_history(&store, &store.get_thread(&source.id).unwrap(),
-        &req, &req.prompt, 0, false, false, &mut pending, fixed_now()).unwrap_err();
+        &req, &req.prompt, 0, false, false, None, &mut pending, fixed_now()).unwrap_err();
     assert!(String::from_utf8_lossy(&err.body).contains("protected_context_too_large"));
     assert!(pending.is_none());
     let profile = store.thread_profile(&ThreadKey::parse(&source.id).unwrap()).unwrap();
@@ -425,7 +426,7 @@ fn fallback_after_restore<const N: usize>(
         save("earlier progress");
         let history = |pending: &mut Option<_>| {
             crate::harness_api::recorded_history(&store, &store.get_thread(&source.id).unwrap(),
-                &req, &req.prompt, 0, false, false, pending, fixed_now()).unwrap()
+                &req, &req.prompt, 0, false, false, None, pending, fixed_now()).unwrap()
         };
         let mut pending = None;
         history(&mut pending);
@@ -706,4 +707,48 @@ fn cloud_to_auto_requires_verified_checkpoint_only_for_overflowing_candidates() 
             }
         }
     }
+}
+
+#[test]
+fn restore_preserves_gemini_helium_and_honors_disabled_ml_isolation() {
+    let dir = crate::storage::tests::TempDir::new("restore-ml-helium");
+    let (source, save) = source(&dir, 4096);
+    save("review embeddings");
+
+    // 1. With isolation enabled, antigravity/gemini-helium keeps gemini-helium (no rewrite to neon).
+    let mut helium_req = request();
+    helium_req.provider = "antigravity".into();
+    helium_req.model = Some("gemini-helium".into());
+    helium_req.history = vec![ChatMessage::assistant("old ".repeat(8000))];
+    let mut isolated_policy = context(true).policy;
+    source.prepare(&mut helium_req, &mut isolated_policy).unwrap();
+    assert_eq!(helium_req.model.as_deref(), Some("gemini-helium"));
+    assert!(helium_req.history[0].content.contains("review embeddings"));
+
+    // 2. With isolation enabled, loopback fallback rejects ML bookmark (LoopbackHistory::Unavailable).
+    let mut loopback_req = request();
+    loopback_req.provider = "local".into();
+    loopback_req.history = vec![ChatMessage::assistant("old ".repeat(8000))];
+    let mut isolated_loopback = context(true).policy;
+    source.prepare(&mut loopback_req, &mut isolated_loopback).unwrap();
+    assert_eq!(isolated_loopback.loopback_history, crate::auto_router::LoopbackHistory::Unavailable);
+
+    // 3. With claude_ml_context_isolation = false, loopback keeps Verified bookmark and Claude succeeds.
+    let mut unisolated_loopback = context(true).policy;
+    unisolated_loopback.claude_ml_context_isolation = false;
+    source.prepare(&mut loopback_req, &mut unisolated_loopback).unwrap();
+    assert!(matches!(
+        unisolated_loopback.loopback_history,
+        crate::auto_router::LoopbackHistory::Verified(_)
+    ));
+
+    let mut claude_req = request();
+    claude_req.provider = "claude".into();
+    claude_req.model = Some("claude-opus-5-5".into());
+    claude_req.history = vec![ChatMessage::assistant("old ".repeat(8000))];
+    let mut unisolated_claude = context(true).policy;
+    unisolated_claude.claude_ml_context_isolation = false;
+    source.prepare(&mut claude_req, &mut unisolated_claude).unwrap();
+    assert_eq!(claude_req.model.as_deref(), Some("claude-opus-5-5"));
+    assert!(claude_req.history[0].content.contains("review embeddings"));
 }

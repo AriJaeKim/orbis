@@ -105,8 +105,8 @@ pub(crate) struct ThreadMetadata {
     pub title: String,
     pub provider: String,
     pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_ceiling: Option<String>,
+    #[serde(flatten)]
+    pub permission_ceiling: Option<super::model::ThreadCeiling>,
     pub role: Option<String>,
     pub project_id: Option<String>,
     pub created_at: String,

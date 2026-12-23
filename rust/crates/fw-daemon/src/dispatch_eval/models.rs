@@ -102,13 +102,17 @@ pub(super) fn worker_model(
     };
     let model = if ml_isolation {
         let approved = crate::runner::targets::ml_model(provider.as_str())?;
-        if rule
+        if let Some((_, pin)) = rule
             .and_then(|r| r.pinned_model())
-            .is_some_and(|(kind, pin)| kind == provider && pin != approved)
+            .filter(|(kind, _)| *kind == provider)
         {
-            return None;
+            if !crate::runner::targets::ml_target(provider.as_str(), pin) {
+                return None;
+            }
+            pin
+        } else {
+            approved
         }
-        approved
     } else {
         model
     };
@@ -124,5 +128,67 @@ mod tests {
         let req = DispatchEvalRequest::inferred(crate::auto_policy::CATEGORY_RESEARCH_ANALYSIS, &[]);
         let choice = worker_model(ProviderKind::Codex, ModelTier::MidWeight, &req, None, false);
         assert_eq!(choice, Some((ASTRA_MODEL, EffortLevel::Medium)));
+    }
+
+    #[test]
+    fn ml_isolation_allows_gemini_helium_pin_and_keeps_neon_default() {
+        use crate::auto_task_routing::AutoRoutingRule;
+
+        let mut req = DispatchEvalRequest::inferred(crate::auto_policy::CATEGORY_RESEARCH_ANALYSIS, &[]);
+        req.touches_ml = Some(true);
+
+        assert_eq!(
+            worker_model(ProviderKind::Antigravity, ModelTier::Lightweight, &req, None, true),
+            Some(("gemini-4-neon", EffortLevel::Low))
+        );
+
+        let rule = |id: &str, tier: &str, model: &str, effort: &str| -> AutoRoutingRule {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "label": id,
+                "match_keywords": [],
+                "tier": tier,
+                "model": model,
+                "effort": effort,
+                "enabled": true,
+            }))
+            .unwrap()
+        };
+
+        let helium_rule = rule("ml-helium", "light", "gemini-helium", "low");
+        assert_eq!(
+            worker_model(
+                ProviderKind::Antigravity,
+                ModelTier::Lightweight,
+                &req,
+                Some(&helium_rule),
+                true,
+            ),
+            Some(("gemini-helium", EffortLevel::Low))
+        );
+
+        let hydrogen_rule = rule("ml-hydrogen", "light", "gemini-4-hydrogen", "low");
+        assert_eq!(
+            worker_model(
+                ProviderKind::Antigravity,
+                ModelTier::Lightweight,
+                &req,
+                Some(&hydrogen_rule),
+                true,
+            ),
+            None
+        );
+
+        let sol_rule = rule("ml-sol", "complex", "gpt-6.2-sol", "high");
+        assert_eq!(
+            worker_model(
+                ProviderKind::Codex,
+                ModelTier::Flagship,
+                &req,
+                Some(&sol_rule),
+                true,
+            ),
+            None
+        );
     }
 }

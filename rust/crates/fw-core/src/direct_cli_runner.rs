@@ -179,6 +179,10 @@ fn carbon_parts(model: &str) -> (&str, Option<&'static str>) {
     split_effort_suffix(tail.split(':').next().unwrap_or_default())
 }
 
+pub fn is_helium(model: &str) -> bool {
+    carbon_parts(model).0.eq_ignore_ascii_case("gemini-helium")
+}
+
 pub fn is_carbon(model: &str) -> bool {
     carbon_parts(model).0.eq_ignore_ascii_case("gemini-4-carbon")
 }

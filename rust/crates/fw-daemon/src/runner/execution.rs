@@ -16,6 +16,9 @@ pub struct CompletionEvent {
     pub state: DelegateState,
     pub summary: Option<String>,
     pub emitted_at: String,
+    /// Structured process-tree teardown result from a subprocess run, when observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub survivors: Option<fw_meters::Survivors>,
 }
 
 /// Pipe that produced a delegate's output.
@@ -245,6 +248,11 @@ pub trait AgentRunner: Send + Sync {
 
     /// Active execution slots, including reservations. Unknown if the runner cannot measure load.
     fn active_delegate_count(&self) -> Option<usize> {
+        None
+    }
+
+    /// Context tokens at which a child hands over to a fresh one. `None` turns that off.
+    fn child_checkpoint_tokens(&self) -> Option<u64> {
         None
     }
 

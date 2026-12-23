@@ -538,3 +538,67 @@ fn dependency_owed_child_survives_restart_until_recovery_delivers() {
     assert_eq!(state(&journal), SettlementState::WaitingForDependencies);
     drop(svc);
 }
+
+/// Ends `pred` as a checkpoint handover to a running `next`, with its delivery still owed.
+fn hand_over(svc: &crate::runner::SessionService, pred: &str, next: &str) {
+    start_child(svc, next);
+    let view = fw_contract::work::DelegateCheckpoint {
+        relaunched_as: Some(next.into()),
+        ..Default::default()
+    };
+    let store = svc.thread_store();
+    let store = store.lock().unwrap();
+    let state = crate::threads::DelegateState::Continued;
+    let summary = Some("CONTINUE".into());
+    store.transition_with_checkpoint(pred, state, summary, Some(view), Utc::now()).unwrap();
+}
+
+/// The parent consumes `first`, must keep waiting for `second`, then settles.
+fn consume_chain(journal: &Journal, svc: &crate::runner::SessionService) {
+    assert_eq!(journal.consume_children(PARENT, &["d-a".to_owned()]).unwrap(), 1);
+    let settlement = journal.settlement(PARENT, Some(PROMPT), Utc::now()).unwrap();
+    assert_eq!(settlement.state, SettlementState::WaitingForDependencies);
+    assert!(!settlement.can_settle());
+    let state_of_child = crate::threads::DelegateState::Completed;
+    svc.thread_store()
+        .lock()
+        .unwrap()
+        .transition_delegate("d-b", state_of_child, Some("done".into()), Utc::now())
+        .unwrap();
+    svc.recover_completions().unwrap();
+    assert_eq!(status_of(journal, PROMPT, Kind::ChildDelegate, "d-b").as_deref(), Some("delivered"));
+    assert_eq!(journal.consume_children(PARENT, &["d-b".to_owned()]).unwrap(), 1);
+    assert_eq!(state(journal), SettlementState::Settled);
+    svc.recover_completions().unwrap();
+    assert_eq!(state(journal), SettlementState::Settled);
+}
+
+#[test]
+fn dependency_handover_keeps_the_parent_waiting_for_the_successor() {
+    let (root, journal) = journal("dependency-handover");
+    let journal = Arc::new(journal);
+    let (svc, _stub) = delegate_service(&root, Some(&journal));
+    journal.register_dependency(PARENT, PROMPT, Kind::ChildDelegate, "d-a").unwrap();
+    start_child(&svc, "d-a");
+    hand_over(&svc, "d-a", "d-b");
+    svc.recover_completions().unwrap();
+    assert_eq!(status_of(&journal, PROMPT, Kind::ChildDelegate, "d-a").as_deref(), Some("delivered"));
+    assert_eq!(status_of(&journal, PROMPT, Kind::ChildDelegate, "d-b").as_deref(), Some("pending"));
+    consume_chain(&journal, &svc);
+}
+
+#[test]
+fn dependency_handover_survives_a_restart_before_delivery() {
+    let (root, journal) = journal("dependency-handover-restart");
+    let journal = Arc::new(journal);
+    let (svc, stub) = delegate_service(&root, None);
+    journal.register_dependency(PARENT, PROMPT, Kind::ChildDelegate, "d-a").unwrap();
+    start_child(&svc, "d-a");
+    hand_over(&svc, "d-a", "d-b");
+    drop((svc, stub, journal));
+    let journal = Arc::new(Journal::open(&root).unwrap());
+    assert_eq!(status_of(&journal, PROMPT, Kind::ChildDelegate, "d-b"), None);
+    let (svc, _stub) = delegate_service(&root, Some(&journal));
+    assert_eq!(status_of(&journal, PROMPT, Kind::ChildDelegate, "d-a").as_deref(), Some("delivered"));
+    consume_chain(&journal, &svc);
+}

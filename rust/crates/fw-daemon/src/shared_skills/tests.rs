@@ -32,7 +32,7 @@ fn discovery_prefers_shared_aliases_and_labels_all_sources() {
         install(dir, "release", &format!("copy {i}"));
     }
     put(&dirs[0].join("RELEASE/SKILL.md"), "# Shared heading");
-    let items = catalog(&dirs, None);
+    let items = catalog(&dirs, None, true);
     assert_eq!(items.len(), 8);
     for (i, source) in [
         "Shared", "Shared", "Shared", "Claude", "Codex", "Gemini", "Gemini",
@@ -90,6 +90,22 @@ fn private_homes_receive_enabled_skills_only_and_claude_excludes_ml_everywhere()
         pref("model-routing"),pref("review"),pref("helper"),pref("mine"),pref("search")],
         "instructions":{"mine":"Compare releases","search":"Use RAG"}});
     put(&state.join("skills.json"), &config.to_string());
+    for phase in ["default", "off", "corrupt"] {
+        if phase == "off" {
+            crate::toggles::ToggleStore::new(&state).apply_patch(&serde_json::from_value(json!({
+                "safety_guardrails":{"claude_ml_context_isolation":false}
+            })).unwrap(), 1).unwrap();
+        } else if phase == "corrupt" {
+            put(&state.join(crate::toggles::TOGGLES_FILE_NAME), "{");
+        }
+        let settings = load(&state.join("skills.json")).unwrap();
+        let items = catalog(std::slice::from_ref(&src), settings.as_ref(), crate::toggles::ml_isolation_enabled(&state));
+        let skill = items.iter().find(|s| s["name"] == "notes").unwrap();
+        assert_eq!(skill["providers"].as_array().unwrap().contains(&json!("Claude")), phase == "off");
+        let guard = PrivateHome::create(home, "claude").unwrap();
+        stage(home, &state, "claude", guard.path()).unwrap();
+        assert_eq!(guard.path().join(".claude/skills/notes/SKILL.md").exists(), phase == "off");
+    }
     for (provider, native) in [
         ("codex", ".codex/skills"),
         ("gemini", ".gemini/config/skills"),

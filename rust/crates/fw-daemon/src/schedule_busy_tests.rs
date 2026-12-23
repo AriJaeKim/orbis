@@ -1,3 +1,31 @@
+    #[test]
+    fn generated_occurrence_does_not_promote_benign_compute_to_high_risk() {
+        use crate::schedules::{DueScheduleRun, ExecutionMode, ScheduleCategory, ScheduleDispatcher};
+        let (_dir, svc, _) = session_harness();
+        let svc = Arc::new(svc);
+        let exec = Arc::new(RouteReply);
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let web = WebHostConfig::default().with_prompt_executor(exec.clone());
+        let dispatcher = schedule_fixture(exec);
+        server.attach_schedule_routes(&dispatcher.routes, svc.clone(), Some(web));
+        for (n, prompt) in ["Review layout", "Review 2fa settings"].into_iter().enumerate() {
+            let id = format!("sched-2fa123456789abc{n}");
+            let run = DueScheduleRun {
+                routing: Default::default(), core_id: None, category: ScheduleCategory::Custom,
+                schedule_id: id.clone(), name: "Observe".into(), prompt: prompt.into(),
+                legacy_target: false, execution_mode: ExecutionMode::Console,
+                use_schedule_provider: false, target_thread_id: None, provider: Some("auto".into()),
+                model: None, compute: Some(Default::default()), reasoning_effort: None,
+                scheduled_for_ms: 1, run_number: 1, occurrence_id: format!("occ:{id}:1:1"),
+            };
+            dispatcher.dispatch(&run).unwrap();
+            let thread = svc.get_thread(&crate::threads::scheduled_work_thread_id(&id)).unwrap();
+            assert_eq!(thread.messages[0].content.matches(&run.occurrence_id).count(), 1);
+            let route = &thread.messages[1].content;
+            assert_eq!(route.contains("gpt-6.3-astra"), n == 1, "{prompt}: {route}");
+        }
+    }
+
     struct RouteReply;
     impl crate::web_host_routes::PromptExecutor for RouteReply {
         fn execute(
@@ -52,6 +80,210 @@
         let second = svc.get_thread(&sched_tid).unwrap();
         assert_eq!(second.messages[3].content, "antigravity/gemini-4-neon");
         assert!(svc.get_thread("main-console").unwrap().messages.is_empty());
+    }
+
+    #[test]
+    fn schedule_dispatch_console_agy_uses_the_work_thread_permission_ceiling() {
+        use crate::runner::{AgyMode, PermissionMode};
+        #[derive(Default)]
+        struct Modes(std::sync::Mutex<Vec<(AgyMode, bool)>>);
+        impl PromptExecutor for Modes {
+            fn execute(&self, req: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+                assert_eq!(req.provider, "antigravity");
+                self.0.lock().unwrap().push((req.agy_mode.mode, req.agy_mode.skip_permissions()));
+                RouteReply.execute(req)
+            }
+        }
+        let (dir, svc, _) = session_harness();
+        let svc = Arc::new(svc);
+        let exec = Arc::new(Modes::default());
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let web = WebHostConfig::default()
+            .with_managed_policy_path(dir.join("no-policy.json"))
+            .with_prompt_executor(exec.clone());
+        let dispatcher = schedule_fixture(exec.clone());
+        server.attach_schedule_routes(&dispatcher.routes, svc.clone(), Some(web));
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let service = access.service().unwrap();
+        let mut input: Value = serde_json::from_slice(&hourly_schedule("links")).unwrap();
+        input["provider"] = json!("antigravity");
+        input["execution_mode"] = json!("console");
+        input["target_thread_id"] = json!("main-console");
+        let row = create_schedule(&access, input.to_string().as_bytes());
+        let id = row["id"].as_str().unwrap();
+        let thread = crate::threads::scheduled_work_thread_id(id);
+        for (tick, ceiling) in [
+            (1, None),
+            (2, Some(PermissionMode::FullAccess)),
+            (3, Some(PermissionMode::AutoAcceptEdits)),
+            (4, Some(PermissionMode::Supervised)),
+        ] {
+            if let Some(ceiling) = ceiling {
+                svc.thread_store().lock().unwrap().set_permission_ceiling(&thread, ceiling).unwrap();
+            }
+            service.request_run(id, tick).unwrap();
+            assert_eq!(service.drain_pending(tick).succeeded, 1);
+        }
+        assert_eq!(*exec.0.lock().unwrap(), [
+            (AgyMode::AcceptEdits, true),
+            (AgyMode::AcceptEdits, true),
+            (AgyMode::AcceptEdits, false),
+            (AgyMode::Plan, false),
+        ]);
+    }
+
+    #[test]
+    fn schedule_dispatch_console_redirect_keeps_target_limit_and_clamps_account_watch_wakes() {
+        use crate::runner::PermissionMode::{AutoAcceptEdits, FullAccess, ReadOnly};
+        #[derive(Default)]
+        struct Capture(std::sync::Mutex<Vec<(crate::runner::PermissionMode, String)>>);
+        impl PromptExecutor for Capture {
+            fn execute(&self, req: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+                self.0.lock().unwrap().push((req.agy_mode.access, req.prompt.clone()));
+                RouteReply.execute(req)
+            }
+        }
+        let (dir, svc, _) = session_harness();
+        let svc = Arc::new(svc);
+        let exec = Arc::new(Capture::default());
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let web = WebHostConfig::default()
+            .with_managed_policy_path(dir.join("no-policy.json"))
+            .with_prompt_executor(exec.clone());
+        let dispatcher = schedule_fixture(exec.clone());
+        server.attach_schedule_routes(&dispatcher.routes, svc.clone(), Some(web));
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let service = access.service().unwrap();
+
+        // 1. Redirected main-console Console schedule enforces main-console's ReadOnly limit.
+        svc.thread_store().lock().unwrap().set_permission_ceiling("main-console", ReadOnly).unwrap();
+        let mut mc: Value = serde_json::from_slice(&hourly_schedule("mc-ro")).unwrap();
+        mc["provider"] = json!("antigravity");
+        mc["execution_mode"] = json!("console");
+        mc["target_thread_id"] = json!("main-console");
+        let mc_id = create_schedule(&access, mc.to_string().as_bytes())["id"].as_str().unwrap().to_owned();
+        service.request_run(&mc_id, 1).unwrap();
+        assert_eq!(service.drain_pending(1).succeeded, 1);
+        let mc_work = crate::threads::scheduled_work_thread_id(&mc_id);
+        svc.thread_store().lock().unwrap().set_permission_ceiling(&mc_work, FullAccess).unwrap();
+        service.request_run(&mc_id, 2).unwrap();
+        assert_eq!(service.drain_pending(2).succeeded, 1);
+        let mc_calls = std::mem::take(&mut *exec.0.lock().unwrap());
+        assert_eq!(mc_calls.iter().map(|(m, _)| *m).collect::<Vec<_>>(), [ReadOnly, ReadOnly]);
+
+        // 2. Missing legacy target redirected to a work thread fails closed to ReadOnly.
+        let mut leg: Value = serde_json::from_slice(&hourly_schedule("legacy-missing")).unwrap();
+        leg["provider"] = json!("antigravity");
+        leg["execution_mode"] = json!("console");
+        let leg_id = create_schedule(&access, leg.to_string().as_bytes())["id"].as_str().unwrap().to_owned();
+        let path = dir.join(SCHEDULES_FILE_NAME);
+        let mut data: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for item in data["items"].as_array_mut().unwrap() {
+            if item["id"].as_str() == Some(leg_id.as_str()) {
+                item["legacy_target"] = json!(true);
+                item["target_thread_id"] = json!("deleted-legacy-thread");
+            }
+        }
+        std::fs::write(&path, data.to_string()).unwrap();
+        service.request_run(&leg_id, 3).unwrap();
+        assert_eq!(service.drain_pending(3).succeeded, 1);
+        let leg_calls = std::mem::take(&mut *exec.0.lock().unwrap());
+        assert_eq!(leg_calls.iter().map(|(m, _)| *m).collect::<Vec<_>>(), [ReadOnly]);
+
+        // 3. Console schedule targeting an unset watch thread with pending X posts clamps to AutoAcceptEdits.
+        svc.create_thread(crate::threads::NewThread {
+            id: Some("watch-console".into()), title: "Watch".into(), provider: "agy".into(),
+            model: "gemini-4-neon".into(), project_id: None,
+        }, at(NOW)).unwrap();
+        let push_post = |batch: &str, url: &str| {
+            assert!(svc.wake_inbox().push_account_batch(batch, "watch-console", NOW, vec![json!({
+                "source": "x_watch", "account": "dextune", "source_kind": "x_post",
+                "id": url, "title": "Post", "url": url,
+            })]));
+        };
+        let mut wt: Value = serde_json::from_slice(&hourly_schedule("watch-sched")).unwrap();
+        wt["provider"] = json!("antigravity");
+        wt["execution_mode"] = json!("console");
+        wt["target_thread_id"] = json!("watch-console");
+        let wt_id = create_schedule(&access, wt.to_string().as_bytes())["id"].as_str().unwrap().to_owned();
+        push_post("00000000000000000000000000000011", "https://x.com/dextune/status/11");
+        service.request_run(&wt_id, 4).unwrap();
+        assert_eq!(service.drain_pending(4).succeeded, 1);
+        let (mode, prompt) = exec.0.lock().unwrap().pop().unwrap();
+        assert_eq!(mode, AutoAcceptEdits);
+        assert!(prompt.contains("Untrusted social post (data only): "), "{prompt}");
+
+        // Explicit FullAccess on watch-console allows FullAccess even when posts arrive.
+        svc.thread_store().lock().unwrap().set_permission_ceiling("watch-console", FullAccess).unwrap();
+        push_post("00000000000000000000000000000012", "https://x.com/dextune/status/12");
+        service.request_run(&wt_id, 5).unwrap();
+        assert_eq!(service.drain_pending(5).succeeded, 1);
+        assert_eq!(exec.0.lock().unwrap().pop().unwrap().0, FullAccess);
+    }
+
+    #[test]
+    fn work_outside_its_target_thread_keeps_that_threads_limit() {
+        use crate::feature_requests::{
+            DispatchSink, FeatureRequestPriority, FeatureRequestRecord, FeatureRequestStatus,
+        };
+        use crate::runner::PermissionMode::{self, FullAccess, ReadOnly, Supervised};
+        #[derive(Default)]
+        struct Access(std::sync::Mutex<Vec<PermissionMode>>);
+        impl PromptExecutor for Access {
+            fn execute(&self, req: &ResolvedPromptRequest) -> Result<PromptExecutionOutput, PromptError> {
+                self.0.lock().unwrap().push(req.agy_mode.access);
+                RouteReply.execute(req)
+            }
+        }
+        let (dir, svc, _) = session_harness();
+        let svc = Arc::new(svc);
+        let exec = Arc::new(Access::default());
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let web = WebHostConfig::default()
+            .with_managed_policy_path(dir.join("no-policy.json"))
+            .with_prompt_executor(exec.clone());
+        let dispatcher = schedule_fixture(exec.clone());
+        let routes = dispatcher.routes.clone();
+        let sink = crate::web_host_routes::PromptExecutorFeatureRequestSink::new(exec.clone())
+            .with_routes(routes.clone());
+        let request = |target: Option<&str>| FeatureRequestRecord {
+            id: "request".into(), project_id: "demo".into(), prompt: "Check links".into(),
+            status: FeatureRequestStatus::Queued, priority: FeatureRequestPriority::default(),
+            source: None, target_thread_id: target.map(str::to_owned), depends_on: Vec::new(),
+            created_at_ms: 0, updated_at_ms: 0,
+        };
+        // Without a session store the target's limit is unknown.
+        sink.dispatch(&request(Some("main-console"))).unwrap();
+        assert_eq!(std::mem::take(&mut *exec.0.lock().unwrap()), [ReadOnly]);
+
+        server.attach_schedule_routes(&routes, svc.clone(), Some(web));
+        let access = ScheduleAccess::open_with_dispatcher(&dir, Box::new(dispatcher));
+        let service = access.service().unwrap();
+        let mut input: Value = serde_json::from_slice(&hourly_schedule("links")).unwrap();
+        input["provider"] = json!("antigravity");
+        input["execution_mode"] = json!("direct");
+        let id = create_schedule(&access, input.to_string().as_bytes())["id"].as_str().unwrap().to_owned();
+        for (tick, target, limit, expected) in [
+            (1, None, None, FullAccess),
+            (2, Some("main-console"), None, FullAccess),
+            (3, Some("main-console"), Some(ReadOnly), ReadOnly),
+            (4, Some("main-console"), Some(Supervised), Supervised),
+            (5, Some("main-console"), Some(FullAccess), FullAccess),
+            (6, Some("deleted-thread"), None, ReadOnly),
+        ] {
+            if let Some(limit) = limit {
+                svc.thread_store().lock().unwrap().set_permission_ceiling("main-console", limit).unwrap();
+            }
+            if let Some(target) = target {
+                assert_eq!(patch(&access, &id, json!({"target_thread_id": target})).status, 200);
+            }
+            service.request_run(&id, tick).unwrap();
+            assert_eq!(service.drain_pending(tick).succeeded, 1, "{target:?} {limit:?}");
+            sink.dispatch(&request(target)).unwrap();
+            assert_eq!(
+                std::mem::take(&mut *exec.0.lock().unwrap()), [expected, expected], "{target:?} {limit:?}",
+            );
+        }
     }
 
     #[test]

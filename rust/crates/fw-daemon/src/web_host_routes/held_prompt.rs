@@ -1,6 +1,6 @@
 //! Prompts held for usage-limit recovery and their resume path.
 
-use super::*;
+use super::{prompt_provider_selection::PromptTarget, *};
 
 pub(super) const MAX_HELD_PROMPTS: usize = 256;
 
@@ -19,6 +19,9 @@ pub(crate) struct HeldPrompt {
     pub(super) effort: Option<String>,
     pub(super) delegate_mode: Option<&'static str>,
     pub(super) max_agents: Option<String>,
+    /// Permission the interrupted turn ran with. The resumed turn never gets more.
+    pub(super) agy_mode: HeadlessMode,
+    pub(super) permission_mode: Option<ClaudePermissionMode>,
     pub(super) in_flight_gen: Option<u64>,
 }
 
@@ -43,6 +46,18 @@ impl Drop for InFlightHeldGuard<'_> {
 }
 
 impl HeldPrompt {
+    /// Give the resumed turn the interrupted turn's permission. A limit set on the
+    /// thread, by managed policy, or by `FW_CLAUDE_PERMISSION_MODE` since then can only lower it.
+    pub(super) fn restore_permission(&self, target: &mut PromptTarget) {
+        target.agy_mode = self.agy_mode.limit(target.agy_mode.access);
+        target.permission_mode = match (self.permission_mode, target.permission_mode) {
+            (Some(held), Some(current)) => {
+                Some(if held.access() <= current.access() { held } else { current })
+            }
+            (held, current) => held.or(current),
+        };
+    }
+
     pub(super) fn matches_thread(&self, thread: &ThreadRecord) -> bool {
         !thread.archived
             && thread.messages.last().map(|message| &message.id) == self.candidate.latest_run_id.as_ref()
@@ -142,6 +157,8 @@ mod tests {
             effort: None,
             delegate_mode: None,
             max_agents: None,
+            agy_mode: HeadlessMode::resolve(None, false, None),
+            permission_mode: None,
             in_flight_gen: None,
         }
     }
@@ -506,5 +523,78 @@ mod tests {
         retry.resume_with_lock(&snap, &cfg, now, Some(prompt_lock));
         assert_eq!(cfg.held_prompts.as_ref().unwrap().lock().unwrap().len(), MAX_HELD_PROMPTS - 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_permission_takes_stricter_claude_permission_mode() {
+        let now = Utc::now();
+        let thread = ThreadRecord {
+            id: "thr-claude-held".into(),
+            title: "Claude held".into(),
+            provider: "claude".into(),
+            model: "claude-sonnet-5-5".into(),
+            created_at: now.to_rfc3339(),
+            updated_at: now.to_rfc3339(),
+            messages: Vec::new(),
+            clear_events: Vec::new(),
+            project_id: None,
+            role: None,
+            pending_title: false,
+            pinned: false,
+            starred: false,
+            archived: false,
+            settled: false,
+            permission_ceiling: None,
+        };
+        let cases = [
+            // Tightened before resume: current (AcceptEdits) is stricter than held (BypassPermissions).
+            (
+                Some(ClaudePermissionMode::BypassPermissions),
+                Some(ClaudePermissionMode::AcceptEdits),
+                Some(ClaudePermissionMode::AcceptEdits),
+            ),
+            // Loosened before resume: held (Default) stays stricter than current (DontAsk).
+            (
+                Some(ClaudePermissionMode::Default),
+                Some(ClaudePermissionMode::DontAsk),
+                Some(ClaudePermissionMode::Default),
+            ),
+            // Equal modes preserve the mode.
+            (
+                Some(ClaudePermissionMode::AcceptEdits),
+                Some(ClaudePermissionMode::AcceptEdits),
+                Some(ClaudePermissionMode::AcceptEdits),
+            ),
+            // Held clamp persists when current default is unset.
+            (
+                Some(ClaudePermissionMode::AcceptEdits),
+                None,
+                Some(ClaudePermissionMode::AcceptEdits),
+            ),
+            // Newly applied current clamp applies when held had no Claude clamp.
+            (
+                None,
+                Some(ClaudePermissionMode::Default),
+                Some(ClaudePermissionMode::Default),
+            ),
+            // Unset on both sides remains None.
+            (None, None, None),
+        ];
+        for (held_mode, current_mode, expected) in cases {
+            let mut held = make_held(&thread, "msg-1", now.timestamp_millis());
+            held.permission_mode = held_mode;
+            let mut target = PromptTarget {
+                provider: "claude".into(),
+                resolved_model: None,
+                effort: None,
+                permission_mode: current_mode,
+                agy_mode: HeadlessMode::resolve(None, false, None),
+            };
+            held.restore_permission(&mut target);
+            assert_eq!(
+                target.permission_mode, expected,
+                "held={held_mode:?} current={current_mode:?}"
+            );
+        }
     }
 }

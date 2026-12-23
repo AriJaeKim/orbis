@@ -1,5 +1,5 @@
 use super::{
-    CANCEL_WAIT_DEADLINE_MS, POLL_INTERVAL,
+    CANCEL_FORCE_AFTER_MS, CANCEL_WAIT_DEADLINE_MS, POLL_INTERVAL,
     capture::{ExitReason, count_in_flight},
     config::{
         ActiveRun, RunOutput, RunsState, SubprocessRunnerConfig, idle_reap_timeout_secs,
@@ -10,7 +10,7 @@ use crate::{
     runner::{AgentRunner, CancelOutcome, RunnerError},
     threads::DelegateState,
 };
-use fw_meters::ChildGuard;
+use fw_meters::{Survivors, kill_slot_and_report, stop_and_report};
 use std::{
     collections::{HashMap, VecDeque},
     io,
@@ -187,26 +187,39 @@ impl Drop for SubprocessAgentRunner {
                 }
             };
             if should_wait {
-                if let Ok(mut slot) = entry.child.lock()
-                    && let Some(guard) = slot.as_mut()
-                {
-                    guard.terminate_tree();
-                }
                 to_wait.push(entry);
             }
         }
 
-        let deadline = Instant::now() + Duration::from_millis(CANCEL_WAIT_DEADLINE_MS);
+        let started = Instant::now();
+        let force_at = started + Duration::from_millis(CANCEL_FORCE_AFTER_MS);
+        let deadline = started + Duration::from_millis(CANCEL_WAIT_DEADLINE_MS);
         for entry in to_wait {
+            let mut forced = false;
             let Ok(mut ctrl) = entry.control.lock() else {
                 continue;
             };
             while !ctrl.done {
                 let now = Instant::now();
+                if !forced && now >= force_at {
+                    forced = true;
+                    drop(ctrl);
+                    if let Ok(mut slot) = entry.child.lock()
+                        && let Some(guard) = slot.as_mut()
+                    {
+                        guard.terminate_tree();
+                    }
+                    let Ok(guard) = entry.control.lock() else {
+                        break;
+                    };
+                    ctrl = guard;
+                    continue;
+                }
                 if now >= deadline {
                     break;
                 }
-                let remaining = deadline.saturating_duration_since(now);
+                let next_stop = if forced { deadline } else { force_at };
+                let remaining = next_stop.saturating_duration_since(now);
                 match entry.cvar.wait_timeout(ctrl, remaining) {
                     Ok((guard, _)) => ctrl = guard,
                     Err(_) => break,
@@ -222,7 +235,7 @@ pub(super) fn abort_reserved_run(
     seq: u64,
     entry: &Arc<ActiveRun>,
 ) {
-    kill_and_reap(&entry.child);
+    let _ = kill_slot_and_report(&entry.child);
     if let Ok(mut ctrl) = entry.control.lock() {
         // No monitor published a terminal event. A canceller holding this
         // reservation must still be able to persist Cancelled. Otherwise the
@@ -253,7 +266,15 @@ pub(super) fn record_and_prune_finished(
     }
 }
 
-pub(super) fn monitor_child(entry: &ActiveRun, deadline: Option<Instant>) -> ExitReason {
+/// Waits for the child to end and stops its process tree when the run must end early.
+///
+/// A requested cancel gets the graceful stop. Timeouts, idle reaping and wait errors kill
+/// at once. The survivor report is `None` when this function killed nothing, so the caller
+/// still has to clean up the tree.
+pub(super) fn monitor_child(
+    entry: &ActiveRun,
+    deadline: Option<Instant>,
+) -> (ExitReason, Option<Survivors>) {
     loop {
         if entry
             .control
@@ -261,16 +282,16 @@ pub(super) fn monitor_child(entry: &ActiveRun, deadline: Option<Instant>) -> Exi
             .map(|c| c.cancel_requested)
             .unwrap_or(false)
         {
-            kill_and_reap(&entry.child);
-            return ExitReason::Cancelled;
+            return (ExitReason::Cancelled, stop_and_report(&entry.child));
         }
 
         let wait_result = {
             let Ok(mut slot) = entry.child.lock() else {
-                return ExitReason::WaitError(io::Error::other("child lock poisoned"));
+                let err = io::Error::other("child lock poisoned");
+                return (ExitReason::WaitError(err), None);
             };
             let Some(guard) = slot.as_mut() else {
-                return ExitReason::Cancelled;
+                return (ExitReason::Cancelled, None);
             };
             guard.try_wait_exited()
         };
@@ -282,21 +303,19 @@ pub(super) fn monitor_child(entry: &ActiveRun, deadline: Option<Instant>) -> Exi
                 if let Ok(ctrl) = entry.control.lock()
                     && ctrl.cancel_requested
                 {
-                    return ExitReason::Cancelled;
+                    return (ExitReason::Cancelled, None);
                 }
-                return ExitReason::Exited(status);
+                return (ExitReason::Exited(status), None);
             }
             Ok(None) => {}
             Err(err) => {
-                kill_and_reap(&entry.child);
-                return ExitReason::WaitError(err);
+                return (ExitReason::WaitError(err), kill_slot_and_report(&entry.child));
             }
         }
 
         let now = Instant::now();
         if deadline.is_some_and(|d| now >= d) {
-            kill_and_reap(&entry.child);
-            return ExitReason::TimedOut;
+            return (ExitReason::TimedOut, kill_slot_and_report(&entry.child));
         }
         let idle_timeout_secs =
             idle_reap_timeout_secs(entry.provider.as_str(), entry.has_session_id);
@@ -306,8 +325,8 @@ pub(super) fn monitor_child(entry: &ActiveRun, deadline: Option<Instant>) -> Exi
             .map(|last| now.saturating_duration_since(*last))
             .unwrap_or(Duration::ZERO);
         if is_idle_reap_due(entry.provider.as_str(), entry.has_session_id, idle_for) {
-            kill_and_reap(&entry.child);
-            return ExitReason::IdleReaped(idle_timeout_secs);
+            let survivors = kill_slot_and_report(&entry.child);
+            return (ExitReason::IdleReaped(idle_timeout_secs), survivors);
         }
 
         let idle_remaining = Duration::from_secs(idle_timeout_secs).saturating_sub(idle_for);
@@ -321,17 +340,9 @@ pub(super) fn monitor_child(entry: &ActiveRun, deadline: Option<Instant>) -> Exi
         if let Ok(ctrl) = entry.control.lock() {
             if ctrl.cancel_requested {
                 drop(ctrl);
-                kill_and_reap(&entry.child);
-                return ExitReason::Cancelled;
+                return (ExitReason::Cancelled, stop_and_report(&entry.child));
             }
             let _ = entry.cvar.wait_timeout(ctrl, sleep_for);
         }
-    }
-}
-
-pub(super) fn kill_and_reap(child_lock: &Mutex<Option<ChildGuard>>) {
-    let guard = child_lock.lock().ok().and_then(|mut slot| slot.take());
-    if let Some(mut guard) = guard {
-        guard.kill_and_wait();
     }
 }

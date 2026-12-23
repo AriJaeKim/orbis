@@ -500,7 +500,13 @@ impl WorktreeService {
                 .all_delegates(
                     || remaining(Duration::from_secs(1)).is_ok(),
                     |d| {
-                        d.state.is_terminal()
+                        let pending_handover = d.state == crate::threads::DelegateState::Continued
+                            && (store.delivery_pending(&d.id).unwrap_or(true)
+                                || d.checkpoint
+                                    .as_ref()
+                                    .and_then(|c| c.relaunched_as.as_deref())
+                                    .is_some_and(|next| store.get_delegate(next).is_err()));
+                        (d.state.is_terminal() && !pending_handover)
                             || !d
                                 .worktree
                                 .as_deref()

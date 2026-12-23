@@ -5,7 +5,7 @@
 //! written by `fleet-watch hooks install` is always read back by the shim it targets.
 
 use crate::{
-    guards, handoff_snapshot, lesson_prompt_inject, prompt_cache_guard, rag_inject,
+    child_checkpoint, guards, handoff_snapshot, lesson_prompt_inject, prompt_cache_guard, rag_inject,
     surgical_read_guard,
 };
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,7 @@ pub const SESSION_START: &str = "SessionStart";
 pub const USER_PROMPT_SUBMIT: &str = "UserPromptSubmit";
 pub const PRE_TOOL_USE: &str = "PreToolUse";
 pub const POST_TOOL_USE: &str = "PostToolUse";
+pub const PRE_COMPACT: &str = "PreCompact";
 pub const STOP: &str = "Stop";
 /// Antigravity's per-invocation event, dispatched before each model call.
 pub const PRE_INVOCATION: &str = "PreInvocation";
@@ -159,6 +160,7 @@ impl Client {
                 USER_PROMPT_SUBMIT,
                 PRE_TOOL_USE,
                 POST_TOOL_USE,
+                PRE_COMPACT,
                 STOP,
                 STATUS_LINE,
             ],
@@ -167,6 +169,7 @@ impl Client {
                 USER_PROMPT_SUBMIT,
                 PRE_TOOL_USE,
                 POST_TOOL_USE,
+                PRE_COMPACT,
                 STOP,
             ],
             Client::Antigravity => &[
@@ -235,6 +238,9 @@ pub struct HookMode {
     pub events: &'static [&'static str],
     /// Restricts registration to Claude Code (status line).
     pub claude_only: bool,
+    /// Event the mode cannot work without. A client that never sends it cannot host the mode.
+    #[serde(skip)]
+    pub required_event: Option<&'static str>,
     /// Human-readable configuration schema.
     pub config_schema: &'static str,
 }
@@ -257,6 +263,7 @@ const fn guard(name: &'static str, label: &'static str, desc: &'static str) -> H
         shim_arg: ShimArg::Config,
         events: &[PRE_TOOL_USE],
         claude_only: false,
+        required_event: None,
         config_schema: GUARD_SCHEMA,
     }
 }
@@ -277,6 +284,7 @@ const fn independent(
         shim_arg: ShimArg::SkillDir,
         events,
         claude_only: false,
+        required_event: None,
         config_schema: match config {
             ConfigSource::SkillState => SKILL_STATE_SCHEMA,
             _ => OPT_IN_SCHEMA,
@@ -285,7 +293,7 @@ const fn independent(
 }
 
 /// Number of shim modes that `fleet-watch hooks install` can register.
-pub const HOOK_MODE_COUNT: usize = 12;
+pub const HOOK_MODE_COUNT: usize = 13;
 
 /// Every shim mode, guards first (Safety tab order), then independent hooks.
 pub const HOOK_MODES: [HookMode; HOOK_MODE_COUNT] = [
@@ -361,10 +369,21 @@ pub const HOOK_MODES: [HookMode; HOOK_MODE_COUNT] = [
     independent(
         handoff_snapshot::MODULE_NAME,
         "Handoff Snapshot",
-        "Writes a handoff checkpoint at turn end",
+        "Writes a handoff checkpoint at turn end and before compaction",
         ConfigSource::OptIn,
-        &[STOP, USER_PROMPT_SUBMIT],
+        &[STOP, USER_PROMPT_SUBMIT, PRE_COMPACT, POST_TOOL_USE, SESSION_START],
     ),
+    HookMode {
+        // The two earlier events only record the owning session.
+        required_event: Some(POST_TOOL_USE),
+        ..independent(
+            child_checkpoint::MODULE_NAME,
+            "Child Checkpoint",
+            "Hands a delegated child over to a fresh one before its context fills up",
+            ConfigSource::OptIn,
+            &[SESSION_START, USER_PROMPT_SUBMIT, POST_TOOL_USE],
+        )
+    },
 ];
 
 /// Look up a mode by its `--module` name.
@@ -391,7 +410,9 @@ impl HookMode {
     /// Events to register for this client: the mode's events the client dispatches.
     #[must_use]
     pub fn supported_events(&self, client: Client) -> Vec<&'static str> {
-        if self.claude_only && client != Client::Claude {
+        let missing = |event: &str| !client.events().contains(&event);
+        if (self.claude_only && client != Client::Claude) || self.required_event.is_some_and(missing)
+        {
             return Vec::new();
         }
         self.events
@@ -439,7 +460,15 @@ mod tests {
     #[test]
     fn event_sets_match_handlers() {
         let events = |name: &str| find(name).unwrap().events;
-        assert_eq!(events("handoff_snapshot"), [STOP, USER_PROMPT_SUBMIT]);
+        assert_eq!(
+            events("handoff_snapshot"),
+            [STOP, USER_PROMPT_SUBMIT, PRE_COMPACT, POST_TOOL_USE, SESSION_START]
+        );
+        // Antigravity dispatches neither PreCompact nor PostToolUse.
+        assert_eq!(
+            find("handoff_snapshot").unwrap().supported_events(Client::Antigravity),
+            [STOP, USER_PROMPT_SUBMIT, SESSION_START]
+        );
         assert_eq!(
             events("prompt_cache_guard"),
             [PRE_TOOL_USE, USER_PROMPT_SUBMIT]
@@ -457,6 +486,10 @@ mod tests {
                 .supported_events(Client::Antigravity),
             [USER_PROMPT_SUBMIT, SESSION_START]
         );
+        let child = find("child_checkpoint").unwrap();
+        assert_eq!(child.events, [SESSION_START, USER_PROMPT_SUBMIT, POST_TOOL_USE]);
+        assert_eq!(child.supported_clients(), [Client::Claude, Client::Codex]);
+        assert!(child.supported_events(Client::Antigravity).is_empty());
         assert!(Client::Antigravity.events().contains(&PRE_INVOCATION));
         assert!(Client::Antigravity.events().contains(&SESSION_START));
     }

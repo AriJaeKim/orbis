@@ -93,7 +93,13 @@ impl RestoreSource {
                 .touches_ml = Some(true);
         }
         let promote = |policy: &AutoRoutePolicy, model: &mut Option<String>| {
-            if policy.ml_isolation() {
+            if policy.claude_ml_context_isolation
+                && policy.ml_isolation()
+                && !crate::runner::targets::ml_target(
+                    &req.provider,
+                    model.as_deref().unwrap_or_default(),
+                )
+            {
                 let target = crate::runner::targets::ml_model(&req.provider)
                     .ok_or_else(|| PromptError::Unavailable("claude_ml_context_excluded".into()))?;
                 *model = Some(target.to_owned());
@@ -117,7 +123,10 @@ impl RestoreSource {
             // Only an overflowing endpoint needs the bookmark. An ineligible
             // bookmark must not disqualify a larger endpoint that fits as-is.
             verified.as_ref().map(|v| replacement(history, v))
-                .filter(|required| !required.iter().any(ChatMessage::has_ml_context))
+                .filter(|required| {
+                    !policy.claude_ml_context_isolation
+                        || !required.iter().any(ChatMessage::has_ml_context)
+                })
                 .map_or(LoopbackHistory::Unavailable, LoopbackHistory::Verified)
         };
         if matches!(req.provider.as_str(), "auto" | "local" | "colab") {

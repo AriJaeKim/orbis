@@ -184,23 +184,18 @@ fn mixed_pem_cert_begin_and_private_key_end_does_not_latch_private_key_mode() {
 }
 
 #[test]
-fn kill_and_reap_releases_child_mutex_before_waiting_and_cancel_completes_promptly() {
+fn slot_kill_releases_child_mutex_before_waiting_and_cancel_completes_promptly() {
     let plan = helper_plan("hang", "x");
     let resolved = canonicalize_allowed_executable(Path::new(&plan.program)).unwrap();
     let plan_env = normalized_plan_env(&plan.env).unwrap();
-    let mut cmd = build_std_command(
-        &resolved,
-        None,
-        &plan,
-        plan_env.as_ref(),
-        PermissionMode::default(),
-    );
+    let child_env = prepare_delegate_env(&plan, plan_env.as_ref(), PermissionMode::default());
+    let mut cmd = build_std_command(&resolved, None, &plan, &[], child_env);
     let guard = ChildGuard::spawn_in_tree(&mut cmd).unwrap();
     let child_lock = Arc::new(Mutex::new(Some(guard)));
 
-    // Reaping takes the ChildGuard out of the mutex before kill_and_wait, leaving
+    // Reaping takes the ChildGuard out of the mutex before the kill, leaving
     // the slot empty and immediately lockable.
-    kill_and_reap(&child_lock);
+    assert_eq!(kill_slot_and_report(&child_lock), Some(Survivors::None));
     assert!(
         child_lock
             .try_lock()
@@ -286,6 +281,32 @@ fn redacts_cli_secret_flags_with_whitespace_separator() {
 }
 
 #[test]
+fn only_clean_pump_eof_flushes_partial_tail() {
+    struct FailedRead(bool);
+    impl Read for FailedRead {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            assert!(!self.0, "synthetic reader panic");
+            Err(io::Error::other("synthetic read failure"))
+        }
+    }
+
+    let bytes = b"complete\npartial";
+    for panic in [false, true] {
+        let cap = StreamCapture::new();
+        let reader = bytes.as_slice().chain(FailedRead(panic));
+        let result = std::panic::catch_unwind(|| {
+            cap.pump(reader, 1024, streaming_and_lifecycle::test_stream_output());
+        });
+        assert_eq!(result.is_err(), panic);
+        assert!(cap.buf.lock().unwrap().eof);
+        assert_eq!(cap.wait_and_snapshot(Instant::now(), 1024).0, "complete\n");
+    }
+    let cap = StreamCapture::new();
+    cap.pump(bytes.as_slice(), 1024, streaming_and_lifecycle::test_stream_output());
+    assert_eq!(cap.wait_and_snapshot(Instant::now(), 1024).0, "complete\npartial");
+}
+
+#[test]
 fn wait_and_snapshot_drops_partial_tail_when_truncated_or_before_eof() {
     // Case 1: capture truncated mid-line before newline — drop partial tail so cut-off
     // token prefixes are never exposed.
@@ -330,4 +351,111 @@ fn wait_and_snapshot_drops_partial_tail_when_truncated_or_before_eof() {
         complete_cap.wait_and_snapshot(Instant::now() + Duration::from_secs(1), 1024);
     assert!(!truncated);
     assert_eq!(out, "ok line\nfinal partial");
+}
+
+#[test]
+fn line_sanitizer_exact_stream_scrubber_masks_opaque_secret_across_chunks() {
+    // Multi-line opaque secret forces `ExactValueStreamScrubber` to hold a prefix across
+    // distinct `LineSanitizer::finish_line` emissions (real cross-chunk streaming).
+    let multiline_secret = "opaque-line1-prefix\nopaque-line2-secret-9876543210";
+    let mut sanitizer = LineSanitizer::with_exact_secrets(vec![multiline_secret.to_owned()]);
+    let mut out = String::new();
+
+    // Feed line 1 completely (triggers `finish_line` -> `exact.feed("part1 opaque-line1-prefix\n")`).
+    sanitizer.push_bytes(b"part1 opaque-line1-prefix\n", &mut out);
+    assert!(out.is_empty(), "an incomplete field must wait for its whole line");
+    assert!(!out.contains("opaque-line1-prefix"));
+
+    // Feed line 2 in small chunks across byte boundaries.
+    for chunk in b"opaque-line2-secret-9876543210 part2\n".chunks(5) {
+        sanitizer.push_bytes(chunk, &mut out);
+        assert!(!out.contains("opaque-line1-prefix"));
+        assert!(!out.contains("opaque-line2-secret"));
+    }
+    sanitizer.finish_pending(&mut out);
+    assert_eq!(out, "part1 <redacted> part2\n");
+
+    // Partial prefix that does NOT complete into the secret flushes cleanly once disambiguated.
+    let mut s2 = LineSanitizer::with_exact_secrets(vec![multiline_secret.to_owned()]);
+    let mut out2 = String::new();
+    s2.push_bytes(b"hdr opaque-line1-prefix\n", &mut out2);
+    assert!(out2.is_empty());
+    s2.push_bytes(b"ordinary-line\n", &mut out2);
+    s2.finish_pending(&mut out2);
+    assert_eq!(out2, "hdr opaque-line1-prefix\nordinary-line\n");
+}
+
+#[test]
+fn line_sanitizer_masks_registered_crlf_with_either_line_ending() {
+    for newline in ["\r\n", "\n"] {
+        let mut sanitizer =
+            LineSanitizer::with_exact_secrets(vec!["opaque-first\r\nopaque-second".into()]);
+        let mut out = String::new();
+        let input = format!("start opaque-first{newline}opaque-second end{newline}");
+        for byte in input.as_bytes() {
+            sanitizer.push_bytes(std::slice::from_ref(byte), &mut out);
+        }
+        sanitizer.finish_pending(&mut out);
+        assert_eq!(out, "start <redacted> end\n");
+    }
+}
+
+#[test]
+fn log_sanitizer_matches_across_lines_before_field_rewrites() {
+    let mut log = LineSanitizer::with_exact_secrets(vec![
+        "opaque-first\nopaque-second".into(),
+        "token=abc12345;tailsecret999".into(),
+    ]);
+    let mut out = String::new();
+    log.push_log_bytes(b"start opaque-first\n", &mut out);
+    assert!(out.is_empty());
+    log.push_log_bytes(b"opaque-second end\ntoken=abc12345;tailsecret999\n", &mut out);
+    log.finish_pending(&mut out);
+    assert_eq!(out, "start <redacted> end\n<redacted>\n");
+}
+
+#[test]
+fn held_exact_prefix_does_not_split_a_regex_field_at_eof() {
+    let mut log = LineSanitizer::with_exact_secrets(vec!["opaque-first\nopaque-second".into()]);
+    let mut out = String::new();
+    log.push_log_bytes(b"password=opaque-first\n", &mut out);
+    assert!(out.is_empty());
+    log.finish_pending(&mut out);
+    assert!(!out.contains("opaque-first"));
+    assert!(out.contains("<redacted>"));
+}
+
+#[test]
+fn collect_child_secret_values_filters_by_sensitivity_and_min_length() {
+    let mut plan_env = std::collections::BTreeMap::new();
+    plan_env.insert("CUSTOM_API_KEY".to_owned(), "opaque-api-key-12345".to_owned());
+    plan_env.insert("DB_PASSWORD".to_owned(), "hunter2-long-pass".to_owned());
+    plan_env.insert("SHORT_TOKEN".to_owned(), "1234567".to_owned()); // < 8 chars
+    plan_env.insert("RUST_LOG".to_owned(), "debug-very-long-value".to_owned());
+    plan_env.insert("CI".to_owned(), "true-not-a-secret".to_owned());
+
+    let collected = collect_child_secret_values(crate::runner::AgentProvider::Claude, &plan_env);
+    assert!(collected.iter().any(|v| v == "opaque-api-key-12345"));
+    assert!(collected.iter().any(|v| v == "hunter2-long-pass"));
+    assert!(!collected.iter().any(|v| v == "1234567"));
+    assert!(!collected.iter().any(|v| v == "debug-very-long-value"));
+    assert!(!collected.iter().any(|v| v == "true-not-a-secret"));
+}
+
+#[test]
+fn stream_capture_with_exact_secrets_masks_opaque_values_on_snapshot() {
+    let exact = "opaque-child-vault-value-778899";
+    let cap = StreamCapture::with_exact_secrets(vec![exact.to_owned()]);
+    {
+        let mut state = cap.buf.lock().unwrap();
+        state
+            .bytes
+            .extend_from_slice(format!("line1 {exact}\ntrail {exact}").as_bytes());
+        state.truncated = false;
+        state.eof = true;
+    }
+    let (out, truncated) = cap.wait_and_snapshot(Instant::now() + Duration::from_secs(1), 4096);
+    assert!(!truncated);
+    assert!(!out.contains(exact), "StreamCapture leaked exact secret: {out:?}");
+    assert_eq!(out, "line1 <redacted>\ntrail <redacted>");
 }

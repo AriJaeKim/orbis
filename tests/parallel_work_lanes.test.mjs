@@ -136,3 +136,24 @@ test("obsolete no-checkout refill failures never displace active or useful recen
   });
   assert.deepEqual(titles, ["refill-BL-0003", "refill-BL-0004", "manual"]);
 });
+
+test("renders dynamic effective_max_heavy_jobs alongside configured base", async () => {
+  const { ids } = mount(async url => {
+    if (url === "/v1/delegates") return json({ delegates: [] });
+    if (url === "/v1/worktrees") return json({ worktrees: [] });
+    if (url === "/v1/delegation/balance") {
+      return json({
+        policy: { max_ram_pct: 90, max_cpu_pct: 85, max_heavy_jobs: 3 },
+        effective_max_heavy_jobs: 4,
+        resource_headroom_slots: 1,
+        nodes: [{ node_id: "local", reachable: true, effective_max_heavy_jobs: 4 }],
+      });
+    }
+    return { ok: false };
+  });
+  await idle();
+  assert.ok(
+    ids.parallelLanesHeadroom.children.some(c => c.textContent === "Heavy jobs ≤4 (base 3)"),
+    "expected dynamic effective and base heavy jobs tag"
+  );
+});

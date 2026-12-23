@@ -289,6 +289,29 @@ fn delegate_recovery_preserves_intact_orphaned_log_on_both_fresh_and_replay_path
 }
 
 #[test]
+fn delegate_recovery_thread_inherits_the_parent_permission_ceiling() {
+    use crate::runner::PermissionMode::{Auto, ReadOnly, Supervised};
+    let sidecar = |f: &Fixture, id: &str| fs::read(f.store.permission_ceiling_path(id).unwrap()).unwrap();
+    let child = restart_id("delegate_recovery_", CHILD);
+    for limit in [None, Some(ReadOnly), Some(Supervised), Some(Auto)] {
+        let mut f = Fixture::new();
+        if let Some(limit) = limit {
+            f.store.set_permission_ceiling(THREAD, limit).unwrap();
+        }
+        f.delegate(CHILD, Some("synthetic-workspace".into()));
+        f.boot();
+        // The whole record matches, including whether a user chose `supervised`.
+        assert_eq!(sidecar(&f, &child), sidecar(&f, THREAD), "{limit:?}");
+    }
+    // A parent with no readable limit gives read only.
+    let mut f = Fixture::new();
+    f.delegate(CHILD, Some("synthetic-workspace".into()));
+    fs::write(f.store.permission_ceiling_path(THREAD).unwrap(), b"{corrupt").unwrap();
+    f.boot();
+    assert_eq!(f.store.permission_ceiling(&child).unwrap(), "read_only");
+}
+
+#[test]
 fn delegate_envelope_retry_preserves_a_recorded_hold_after_settings_change() {
     let mut f = Fixture::new();
     f.delegate(CHILD, Some("synthetic-workspace".into()));

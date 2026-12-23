@@ -145,6 +145,14 @@ class FeatureCatalogTests(unittest.TestCase):
             self.assertIn("line 1", result.stderr)
             self.assertEqual(path.read_bytes(), modified)
 
+    def test_ml_admission_and_conditional_claude_isolation(self):
+        doc = CATALOG.read_text(encoding="utf-8")
+        enabled = "When `claude_ml_context_isolation` is enabled, "
+        self.assertIn(enabled + "Claude skips skills with ML markers in any staged file.", doc)
+        self.assertIn(enabled + "routing excludes Claude from ML context.", doc)
+        self.assertIn("Eligible models for ML work include Astra 6.3, Neon and Gemini Helium (`gemini-helium`)", doc)
+        self.assertNotIn("ML work is restricted to Astra 6.3 and Neon.", doc)
+
     def test_sections_and_public_content(self):
         doc = CATALOG.read_text(encoding="utf-8")
         for heading, examples in {

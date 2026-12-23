@@ -70,7 +70,7 @@ fn preview_apply_idempotence_and_byte_exact_restore() {
     let c: Value = serde_json::from_str(&claude).unwrap();
     assert_eq!(c["env"]["OTHER"], "PRIVATE");
     assert_eq!(c["extra"], json!([1]));
-    assert_eq!(c["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "155000");
+    assert_eq!(c["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "175000");
     assert_eq!(c["env"]["MAX_MCP_OUTPUT_TOKENS"], "12000");
     let again = call(&home, Apply, request, 200);
     let status = call(&home, Status, Value::Null, 200);

@@ -1,14 +1,24 @@
 //! Deterministic slot refill planning for Fleet Watch dispatchers.
 #![forbid(unsafe_code)]
 
+use crate::resource_scaling::{
+    DEFAULT_MAX_CPU_PCT, MAX_SCALED_HEAVY_JOBS, ResourceScalingInput, ResourceScalingResult,
+    combine_hard_caps, scale_slots, valid_gate_pct,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
 pub const MAX_ENGINE_COUNT: u32 = 100_000;
+/// Streams a burn-mode provider may fill before any headroom bonus.
+pub const DEFAULT_BURN_MODE_FLOOR_STREAMS: usize = 2;
 const REFILL_RAM_PCT: std::ops::RangeInclusive<u8> = 10..=95;
 const DEFAULT_MAX_RAM_PCT: f64 = 90.0;
 const FULL_RAM_PCT: f64 = 100.0;
+
+fn default_true() -> bool {
+    true
+}
 
 /// Shared wire format for the engine toggle store and the standalone hook.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -19,6 +29,9 @@ pub struct SlotRefill {
     pub max_active_streams: Option<NonZeroU32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_ram_pct: Option<u8>,
+    /// Streams for a burn-mode provider. None keeps config.json's `burn_mode_floor` or the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burn_min_streams: Option<NonZeroU32>,
 }
 
 impl Default for SlotRefill {
@@ -28,6 +41,7 @@ impl Default for SlotRefill {
             min_active_streams: NonZeroU32::MIN,
             max_active_streams: None,
             max_ram_pct: None,
+            burn_min_streams: None,
         }
     }
 }
@@ -41,6 +55,10 @@ impl SlotRefill {
             && self
                 .max_ram_pct
                 .is_none_or(|pct| REFILL_RAM_PCT.contains(&pct))
+            && self.burn_min_streams.is_none_or(|burn| {
+                burn.get() <= MAX_ENGINE_COUNT
+                    && self.max_active_streams.is_none_or(|max| burn <= max)
+            })
     }
 
     pub fn apply_to(&self, policy: &mut SlotRefillPolicy) {
@@ -49,6 +67,9 @@ impl SlotRefill {
         policy.max_active_streams = self.max_active_streams.map(|n| n.get() as usize);
         if let Some(pct) = self.max_ram_pct {
             policy.max_ram_pct = pct.into();
+        }
+        if let Some(burn) = self.burn_min_streams {
+            policy.burn_mode_floor = burn.get() as usize;
         }
     }
 }
@@ -64,6 +85,12 @@ pub struct SlotRefillPolicy {
     /// Aggregate ceiling across all pools, including burn-mode starts.
     pub max_active_streams: Option<usize>,
     pub max_ram_pct: f64,
+    /// Optional host CPU ceiling percentage (`(0.0..=100.0]`); defaults to `DEFAULT_MAX_CPU_PCT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cpu_pct: Option<f64>,
+    /// Whether abundant RAM/CPU headroom may scale effective slots above the base target.
+    #[serde(default = "default_true")]
+    pub dynamic_scaling_enabled: bool,
     pub max_heavy_local: usize,
     /// Open PR ceiling for automatic slot refill, populated from `engine_settings.limits.max_open_prs` when finite.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,9 +104,11 @@ impl Default for SlotRefillPolicy {
         Self {
             enabled: false,
             target_slots_per_pool: 1,
-            burn_mode_floor: 1,
+            burn_mode_floor: DEFAULT_BURN_MODE_FLOOR_STREAMS,
             max_active_streams: None,
             max_ram_pct: DEFAULT_MAX_RAM_PCT,
+            max_cpu_pct: None,
+            dynamic_scaling_enabled: true,
             max_heavy_local: 2,
             max_open_prs: None,
             remote_hosts: BTreeMap::new(),
@@ -106,9 +135,15 @@ pub struct SlotSnapshot {
     pub active_slots_per_pool: BTreeMap<String, usize>,
     pub active_slots_per_host: BTreeMap<String, usize>,
     pub current_ram_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_cpu_pct: Option<f64>,
     pub active_heavy_local: usize,
     pub provider_gates: BTreeMap<String, ProviderGateDecision>,
+    /// Providers that get the burn floor. Quota caps do not read this.
     pub burn_mode_providers: BTreeSet<String>,
+    /// Providers limited to one worker, started only while every pool is idle.
+    #[serde(default)]
+    pub serial_providers: BTreeSet<String>,
     pub active_conflict_keys: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_prs_count: Option<u32>,
@@ -148,9 +183,72 @@ pub struct RefillPlan {
 }
 
 impl SlotRefillPolicy {
+    #[must_use]
+    pub fn effective_max_cpu_pct(&self) -> f64 {
+        self.max_cpu_pct.unwrap_or(DEFAULT_MAX_CPU_PCT)
+    }
+
     pub fn allows_ram(&self, current_pct: Option<f64>) -> bool {
         (0.0..=FULL_RAM_PCT).contains(&self.max_ram_pct)
             && current_pct.is_some_and(|pct| (0.0..self.max_ram_pct).contains(&pct))
+    }
+
+    pub fn allows_cpu(&self, current_pct: Option<f64>) -> bool {
+        let max_cpu = self.effective_max_cpu_pct();
+        valid_gate_pct(max_cpu)
+            && current_pct.is_none_or(|pct| (0.0..max_cpu).contains(&pct))
+    }
+
+    /// Compute effective target slots for a pool from live host RAM/CPU headroom.
+    #[must_use]
+    pub fn effective_target_slots(
+        &self,
+        burn_mode: bool,
+        current_ram_pct: Option<f64>,
+        current_cpu_pct: Option<f64>,
+        extra_hard_cap: Option<usize>,
+    ) -> ResourceScalingResult {
+        let base_target = if burn_mode {
+            self.target_slots_per_pool.max(self.burn_mode_floor)
+        } else {
+            self.target_slots_per_pool
+        };
+        scale_slots(ResourceScalingInput {
+            base_slots: base_target,
+            min_step_down_floor: 1,
+            hard_cap: combine_hard_caps(self.max_active_streams, extra_hard_cap),
+            ram_pct: current_ram_pct,
+            max_ram_pct: self.max_ram_pct,
+            cpu_pct: current_cpu_pct,
+            max_cpu_pct: self.effective_max_cpu_pct(),
+            allow_scale_up: self.dynamic_scaling_enabled,
+            require_known_ram: true,
+            require_known_cpu: false,
+        })
+    }
+
+    /// Compute effective local heavy job capacity from live host RAM/CPU headroom.
+    #[must_use]
+    pub fn effective_max_heavy_local(
+        &self,
+        current_ram_pct: Option<f64>,
+        current_cpu_pct: Option<f64>,
+    ) -> ResourceScalingResult {
+        scale_slots(ResourceScalingInput {
+            base_slots: self.max_heavy_local,
+            min_step_down_floor: 1,
+            hard_cap: combine_hard_caps(
+                self.max_active_streams,
+                Some(self.max_heavy_local.max(MAX_SCALED_HEAVY_JOBS)),
+            ),
+            ram_pct: current_ram_pct,
+            max_ram_pct: self.max_ram_pct,
+            cpu_pct: current_cpu_pct,
+            max_cpu_pct: self.effective_max_cpu_pct(),
+            allow_scale_up: self.dynamic_scaling_enabled,
+            require_known_ram: true,
+            require_known_cpu: false,
+        })
     }
 }
 
@@ -167,7 +265,10 @@ pub fn plan_refills(
     candidates: &[RefillCandidate],
 ) -> RefillPlan {
     let mut plan = RefillPlan::default();
-    if !policy.enabled || !policy.allows_ram(snapshot.current_ram_pct) {
+    if !policy.enabled
+        || !policy.allows_ram(snapshot.current_ram_pct)
+        || !policy.allows_cpu(snapshot.current_cpu_pct)
+    {
         return plan;
     }
     if let Some(limit) = policy.max_open_prs
@@ -211,20 +312,34 @@ pub fn plan_refills(
             continue;
         }
 
+        // Planned starts are already in `pools`, so a serial provider also waits for this batch.
+        if snapshot.serial_providers.contains(&candidate.provider)
+            && pools.values().any(|slots| *slots > 0)
+        {
+            continue;
+        }
         let Some(pool_slots) = pools.get_mut(&candidate.required_pool) else {
             continue;
         };
-        let mut target = policy.target_slots_per_pool;
-        if snapshot.burn_mode_providers.contains(&candidate.provider) {
-            target = target.max(policy.burn_mode_floor);
-        }
+        let burn_mode = snapshot.burn_mode_providers.contains(&candidate.provider);
+        let target = policy
+            .effective_target_slots(
+                burn_mode,
+                snapshot.current_ram_pct,
+                snapshot.current_cpu_pct,
+                None,
+            )
+            .effective_slots;
         if *pool_slots >= target {
             continue;
         }
 
+        let effective_heavy_local = policy
+            .effective_max_heavy_local(snapshot.current_ram_pct, snapshot.current_cpu_pct)
+            .effective_slots;
         let placement = if !candidate.is_heavy_local {
             RefillPlacement::Local
-        } else if heavy_local < policy.max_heavy_local {
+        } else if heavy_local < effective_heavy_local {
             heavy_local += 1;
             RefillPlacement::Local
         } else if candidate.remote_eligible {
@@ -258,6 +373,10 @@ pub fn plan_refills(
 }
 
 #[cfg(test)]
+#[path = "slot_refill_burn_tests.rs"]
+mod burn_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -273,9 +392,11 @@ mod tests {
             active_slots_per_pool: BTreeMap::from([("writers".into(), 0), ("reviewers".into(), 0)]),
             active_slots_per_host: BTreeMap::new(),
             current_ram_pct: Some(50.0),
+            current_cpu_pct: None,
             active_heavy_local: 0,
             provider_gates: BTreeMap::from([("codex".into(), ProviderGateDecision::Allow)]),
             burn_mode_providers: BTreeSet::new(),
+            serial_providers: BTreeSet::new(),
             active_conflict_keys: BTreeSet::new(),
             open_prs_count: None,
         }
@@ -577,5 +698,59 @@ mod tests {
                 .is_empty(),
             "expected refill blocked when max_open_prs is set and open_prs_count is unknown"
         );
+    }
+
+    #[test]
+    fn dynamic_resource_scaling_expands_on_headroom_steps_down_and_respects_caps() {
+        let mut policy = SlotRefillPolicy {
+            target_slots_per_pool: 2,
+            max_ram_pct: 90.0,
+            max_cpu_pct: Some(85.0),
+            max_heavy_local: 2,
+            ..policy()
+        };
+        let queue: Vec<_> = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .map(|id| {
+                let mut job = candidate(id, 1);
+                job.is_heavy_local = true;
+                job
+            })
+            .collect();
+
+        // Low load (RAM 55.8%, CPU 25%): scales 2 -> 3 slots and 2 -> 3 heavy local
+        let mut snap = snapshot();
+        snap.current_ram_pct = Some(55.8);
+        snap.current_cpu_pct = Some(25.0);
+        assert_eq!(task_ids(&plan_refills(&policy, &snap, &queue)), ["a", "b", "c"]);
+
+        // Very low load (RAM 40%, CPU 20%): scales 2 -> 4 slots
+        snap.current_ram_pct = Some(40.0);
+        snap.current_cpu_pct = Some(20.0);
+        assert_eq!(task_ids(&plan_refills(&policy, &snap, &queue)), ["a", "b", "c", "d"]);
+
+        // Hard cap clamps dynamic scale-up
+        policy.max_active_streams = Some(3);
+        assert_eq!(task_ids(&plan_refills(&policy, &snap, &queue)), ["a", "b", "c"]);
+        policy.max_active_streams = None;
+
+        // Unknown CPU fails closed (no scale-up above base 2)
+        snap.current_cpu_pct = None;
+        assert_eq!(task_ids(&plan_refills(&policy, &snap, &queue)), ["a", "b"]);
+
+        // High RAM pressure (85% vs 90%) steps down 2 -> 1 even when CPU is low
+        snap.current_ram_pct = Some(85.0);
+        snap.current_cpu_pct = Some(20.0);
+        assert_eq!(task_ids(&plan_refills(&policy, &snap, &queue)), ["a"]);
+
+        // CPU at or above max_cpu_pct blocks all refills
+        snap.current_ram_pct = Some(30.0);
+        snap.current_cpu_pct = Some(85.0);
+        assert!(plan_refills(&policy, &snap, &queue).assignments.is_empty());
+
+        // Disabling dynamic scaling holds at base 2 even at low load
+        policy.dynamic_scaling_enabled = false;
+        snap.current_cpu_pct = Some(20.0);
+        assert_eq!(task_ids(&plan_refills(&policy, &snap, &queue)), ["a", "b"]);
     }
 }

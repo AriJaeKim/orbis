@@ -1,7 +1,7 @@
 use super::super::command::build_command_plan_with_effort;
 use super::super::completion::truncate_at_char_boundary;
 use super::super::{
-    CancelOutcome, CommandPlan, CompletionEvent, CompletionSink, MAX_PROMPT_BYTES, PermissionMode,
+    CommandPlan, CompletionEvent, CompletionSink, MAX_PROMPT_BYTES, PermissionMode,
     ProvisionedWorktree, RunRequest, ServiceError, StartDelegateRequest, WorktreeIsolation,
     validate_delegate_fields,
 };
@@ -19,6 +19,7 @@ use std::path::PathBuf;
 
 type RefillAdmission<'a> = &'a mut dyn FnMut(usize, &crate::toggles::ToggleState) -> Result<(), ServiceError>;
 type PromptApproval<'a> = &'a mut dyn FnMut(&str, &crate::toggles::ToggleState) -> bool;
+type PrePersistCheck<'a> = &'a mut dyn FnMut(&crate::threads::ThreadStore) -> Result<(), ServiceError>;
 
 /// The callbacks run under the creation lock before the write. The flag is set only after the write succeeds.
 type RefillDispatch<'a> = (RefillAdmission<'a>, PromptApproval<'a>, &'a mut bool);
@@ -105,6 +106,7 @@ impl SessionService {
 
     /// Persists the run with its verified lineage in one write, before any
     /// worker starts, so a worker never observes default lineage.
+    #[allow(clippy::too_many_arguments)]
     fn persist_delegate(
         &self,
         mut input: NewDelegate,
@@ -112,6 +114,7 @@ impl SessionService {
         batch: Option<&DelegateBatch>,
         refill_admission: Option<RefillAdmission<'_>>,
         prompt_approval: Option<(&str, PromptApproval<'_>)>,
+        pre_persist: Option<PrePersistCheck<'_>>,
         now: DateTime<Utc>,
     ) -> Result<DelegateRun, ServiceError> {
         let store = self
@@ -123,8 +126,12 @@ impl SessionService {
         }
         // Both local and subprocess delegates pass here. Count Starting as occupied
         // under the same lock as creation, across parents and independent of fan-out.
+        let mut pre_persist = pre_persist;
         let persist = |input| {
             store.create_delegate_checked(input, lineage, now, |provider| {
+                if let Some(check) = pre_persist.as_mut() {
+                    check(&store)?;
+                }
                 let settings = crate::toggles::ToggleStore::new(store.state_dir())
                     .load()
                     .map_err(|_| ServiceError::Unavailable("toggle_store_unavailable"))?;
@@ -234,7 +241,7 @@ impl SessionService {
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let signals = self.loopback_cancels.clone();
         let mut pending = signals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let run = self.persist_delegate(input, lineage, batch.as_ref(), None, None, now)?;
+        let run = self.persist_delegate(input, lineage, batch.as_ref(), None, None, None, now)?;
         pending.insert(run.id.clone(), cancelled.clone());
         drop(pending);
         let sink = self.coordinated_sink();
@@ -247,6 +254,7 @@ impl SessionService {
             state: DelegateState::Failed,
             summary: Some(unavailable.into()),
             emitted_at: now.to_rfc3339(),
+            survivors: None,
         };
         let spawn_failure = event.clone();
         let guard = sink.guard_launch(
@@ -364,6 +372,13 @@ impl SessionService {
         self.start_delegate(input, isolation, effort, batch, None, now)
     }
 
+    pub(crate) fn ml_isolation_enabled(&self) -> bool {
+        self.store
+            .lock()
+            .ok()
+            .is_none_or(|store| crate::toggles::ml_isolation_enabled(store.state_dir()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn start_delegate(
         &self,
@@ -374,18 +389,48 @@ impl SessionService {
         refill: Option<RefillDispatch<'_>>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
-        validate_delegate_fields(&input.provider, &input.model, &input.prompt)?;
+        let ml_isolation = self.ml_isolation_enabled();
+        validate_delegate_fields(
+            &input.provider,
+            &input.model,
+            &input.prompt,
+            ml_isolation,
+        )?;
         self.prepare_delegate_prompt(
             &input.parent_thread_id,
             isolation.as_ref(),
             input.worktree.as_deref(),
             &mut input.prompt,
         )?;
-        self.create_prepared_delegate(input, None, isolation, effort, batch, refill, now)
+        self.create_prepared_delegate(
+            input,
+            None,
+            isolation,
+            effort,
+            batch,
+            refill,
+            Some(ml_isolation),
+            now,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_prepared_delegate(
+        &self,
+        input: StartDelegateRequest,
+        lineage: Option<DelegateLineage>,
+        isolation: Option<WorktreeIsolation>,
+        effort: Option<crate::dispatch_eval::EffortLevel>,
+        batch: Option<DelegateBatch>,
+        refill: Option<RefillDispatch<'_>>,
+        ml_isolation: Option<bool>,
+        now: DateTime<Utc>,
+    ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
+        self.create_prepared_delegate_checked(input, lineage, isolation, effort, batch, refill, None, ml_isolation, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn create_prepared_delegate_checked(
         &self,
         mut input: StartDelegateRequest,
         lineage: Option<DelegateLineage>,
@@ -393,6 +438,8 @@ impl SessionService {
         effort: Option<crate::dispatch_eval::EffortLevel>,
         batch: Option<DelegateBatch>,
         refill: Option<RefillDispatch<'_>>,
+        pre_persist: Option<PrePersistCheck<'_>>,
+        ml_isolation: Option<bool>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
         let Some(runner) = self.runner.as_ref() else {
@@ -402,7 +449,13 @@ impl SessionService {
             validate_id(id)?;
         }
         validate_id(&input.parent_thread_id)?;
-        let provider = validate_delegate_fields(&input.provider, &input.model, &input.prompt)?;
+        let ml_isolation = ml_isolation.unwrap_or_else(|| self.ml_isolation_enabled());
+        let provider = validate_delegate_fields(
+            &input.provider,
+            &input.model,
+            &input.prompt,
+            ml_isolation,
+        )?;
         self.check_delegate_transport(provider.as_str())?;
         if let Some(ref worktree) = input.worktree {
             let trimmed = worktree.trim();
@@ -466,6 +519,7 @@ impl SessionService {
             }
         };
 
+        let refilled = refill.is_some();
         let (admission, approve_prompt, persisted) = match refill {
             Some((a, p, b)) => (Some(a), Some(p), Some(b)),
             None => (None, None, None),
@@ -482,6 +536,7 @@ impl SessionService {
             batch.as_ref(),
             admission,
             approve_prompt.map(|f| (input.prompt.as_str(), f)),
+            pre_persist,
             now,
         );
         let created = match created {
@@ -505,20 +560,21 @@ impl SessionService {
             worktree: created.worktree.as_ref().map(PathBuf::from),
             permission_mode,
         };
-        let plan = match build_command_plan_with_effort(&request, effort) {
+        let mut plan = match build_command_plan_with_effort(&request, effort) {
             Ok(plan) => plan,
             Err(e) => {
                 if let Some(batch) = &batch {
-                    self.inbox.unregister_batch_member(
-                        &created.parent_thread_id,
-                        batch,
-                        &created.id,
-                    );
+                    self.inbox.unregister_batch_member(&created.parent_thread_id, batch, &created.id);
                 }
                 release_provisioned(&provisioned);
+                self.emit_launch_failure(&created, &e.to_string(), now);
                 return Err(ServiceError::InvalidInput(e.to_string()));
             }
         };
+
+        if !refilled {
+            self.track_checkpoints(&request, effort, created.checkpoint.as_ref(), &mut plan);
+        }
 
         let sink = self.coordinated_sink();
         match runner.start_reserved(&request, &plan, sink.clone(), permit) {
@@ -532,158 +588,40 @@ impl SessionService {
                     if current.state == DelegateState::Starting
                         && handle.state != DelegateState::Starting
                     {
-                        store.transition_delegate(
-                            &created.id,
-                            handle.state,
-                            handle.summary.clone(),
-                            now,
-                        )?
+                        store.transition_delegate(&created.id, handle.state, handle.summary.clone(), now)?
                     } else {
                         current
                     }
                 };
                 if final_run.state.is_terminal() {
-                    sink.emit(CompletionEvent {
-                        run_id: final_run.id.clone(),
-                        parent_thread_id: final_run.parent_thread_id.clone(),
-                        provider: final_run.provider.clone(),
-                        model: final_run.model.clone(),
-                        state: final_run.state,
-                        summary: final_run.summary.clone(),
-                        emitted_at: final_run.updated_at.clone(),
-                    });
+                    sink.emit(super::delivery::from_run(&final_run));
                 }
                 Ok((final_run, plan, provisioned))
             }
             Err(err) => {
                 release_provisioned(&provisioned);
-                // Cancellation owns the terminal event even if it raced runner registration.
-                if self.cancellation_pending(&created.id) {
-                    return Err(ServiceError::Runner(err));
-                }
-                let mut msg = err.to_string();
-                let mut end = msg.len().min(MAX_SUMMARY_BYTES);
-                while !msg.is_char_boundary(end) {
-                    end -= 1;
-                }
-                msg.truncate(end);
-                sink.emit(CompletionEvent {
-                    run_id: created.id.clone(),
-                    parent_thread_id: created.parent_thread_id.clone(),
-                    provider: created.provider.clone(),
-                    model: created.model.clone(),
-                    state: DelegateState::Failed,
-                    summary: Some(msg),
-                    emitted_at: now.to_rfc3339(),
-                });
+                self.emit_launch_failure(&created, &err.to_string(), now);
                 Err(ServiceError::Runner(err))
             }
         }
     }
 
-    fn cancellation_pending(&self, id: &str) -> bool {
-        self.cancel_reasons.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(id)
-    }
-
-    /// Cancel an active delegate run, persisting `cancelled` and emitting a parent wakeup
-    /// completion event at most once. Already-cancelled runs return idempotently; completed
-    /// or failed runs return [`ServiceError::Conflict`].
-    pub fn cancel_delegate(
-        &self,
-        id: &str,
-        reason: Option<String>,
-        now: DateTime<Utc>,
-    ) -> Result<DelegateRun, ServiceError> {
-        let current = self.get_delegate(id)?;
-        match current.state {
-            DelegateState::Cancelled => return Ok(current),
-            DelegateState::Completed | DelegateState::Blocked | DelegateState::NoChange | DelegateState::Failed => {
-                return Err(ServiceError::Conflict(format!(
-                    "delegate {id} is already {}",
-                    current.state
-                )));
-            }
-            DelegateState::Starting | DelegateState::Working => {}
+    fn emit_launch_failure(&self, created: &DelegateRun, err: &str, now: DateTime<Utc>) {
+        // Cancellation owns the terminal event even if it raced runner registration.
+        if self.cancellation_pending(&created.id) {
+            return;
         }
-
-        if let Some(ref text) = reason
-            && text.len() > MAX_SUMMARY_BYTES
-        {
-            return Err(ServiceError::InvalidInput(
-                "cancel reason exceeds maximum size".into(),
-            ));
-        }
-
-        let summary = reason
-            .map(|r| r.trim().to_owned())
-            .filter(|r| !r.is_empty())
-            .unwrap_or_else(|| "cancelled".into());
-
-        // Durable before any signal: a crash or a peer-owned child still ends cancelled.
-        let (current, summary) = self.record_cancel_intent(id, &summary, now)?;
-        if current.state == DelegateState::Cancelled {
-            return Ok(current);
-        }
-        if let Ok(mut reasons) = self.cancel_reasons.lock() {
-            reasons.insert(id.to_owned(), summary.clone());
-        }
-
-        // Fence a concurrent launch through terminal persistence when no local
-        // handle exists. A peer holding the lease honors the recorded intent itself.
-        let outcome = if let Some(cancelled) = self.loopback_cancels.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner).remove(id)
-        {
-            cancelled.store(true, std::sync::atomic::Ordering::Release);
-            Ok(CancelOutcome::Cancelled)
-        } else {
-            self.runner.as_ref().map_or(Ok(CancelOutcome::NotFound), |r| r.cancel(id))
-        };
-        let reservation = match outcome {
-            Ok(CancelOutcome::NotFound) => self.reserve_orphan_cancel(id).map(Some),
-            Ok(CancelOutcome::Cancelled | CancelOutcome::AlreadyTerminal(DelegateState::Cancelled)) => Ok(None),
-            Ok(CancelOutcome::AlreadyTerminal(other)) => Err(ServiceError::Conflict(format!(
-                "delegate {id} is already {other}"
-            ))),
-            Err(err) => Err(ServiceError::Runner(err)),
-        };
-        let live = reservation.inspect_err(|_| {
-            if let Ok(mut reasons) = self.cancel_reasons.lock() {
-                reasons.remove(id);
-            }
-        })?;
-        if matches!(live, Some(None)) {
-            // Only the lease owner may signal the child. The intent stays recorded for it.
-            if let Ok(mut reasons) = self.cancel_reasons.lock() {
-                reasons.remove(id);
-            }
-            return self.get_delegate(id);
-        }
-
-        let sink = self.coordinated_sink();
-        sink.emit(CompletionEvent {
-            run_id: current.id.clone(),
-            parent_thread_id: current.parent_thread_id.clone(),
-            provider: current.provider.clone(),
-            model: current.model.clone(),
-            state: DelegateState::Cancelled,
-            summary: Some(summary),
+        let msg = truncate_at_char_boundary(err, MAX_SUMMARY_BYTES).0.to_owned();
+        self.coordinated_sink().emit(CompletionEvent {
+            run_id: created.id.clone(),
+            parent_thread_id: created.parent_thread_id.clone(),
+            provider: created.provider.clone(),
+            model: created.model.clone(),
+            state: DelegateState::Failed,
+            summary: Some(msg),
             emitted_at: now.to_rfc3339(),
+            survivors: None,
         });
-
-        let persisted = self.get_delegate(id)?;
-        if !persisted.state.is_terminal() {
-            return Err(ServiceError::Internal("cancellation persistence failed".into()));
-        }
-        if let Ok(mut reasons) = self.cancel_reasons.lock() {
-            reasons.remove(id);
-        }
-        Ok(persisted)
-    }
-
-    /// `None` means another holder owns the live lease.
-    fn reserve_orphan_cancel(&self, id: &str) -> Result<Option<crate::storage::FileLock>, ServiceError> {
-        let store = self.store.lock().map_err(|_| ServiceError::Internal("store poisoned".into()))?;
-        Ok(crate::storage::lock(&store.delegate_live_path(id)?).map_err(crate::threads::StoreError::Io)?)
     }
 }
 
@@ -743,13 +681,23 @@ impl super::CoordinatedSink {
         // Keep recovery and terminal writes excluded until the OS accepts the spawn.
         let (guard, ceiling) = store.locked_permission_ceiling(parent)?;
         let run = store.get_delegate(id)?;
+        let cancel_reasons = self.cancel_reasons.lock().map_err(|_| ServiceError::Internal("cancel lock poisoned".into()))?;
+        let pred_cancelled = if let Some(pred) = run.checkpoint.as_ref().and_then(|c| c.continued_from.as_deref()) {
+            store.get_delegate(pred)?.state != DelegateState::Continued
+                || cancel_reasons.contains_key(pred)
+                || store.delegate_cancel_intent(pred)?.is_some()
+        } else {
+            false
+        };
         if run.state != DelegateState::Starting || run.parent_thread_id != parent
             || run.provider != provider
-            || self.cancel_reasons.lock().map_err(|_| ServiceError::Internal("cancel lock poisoned".into()))?.contains_key(id)
+            || cancel_reasons.contains_key(id)
             || store.delegate_cancel_intent(id)?.is_some()
+            || pred_cancelled
         {
             return Err(ServiceError::Conflict("delegate no longer launchable".into()));
         }
+        drop(cancel_reasons);
         if authorized_mode(&self.managed_policy_path, parent, Some(mode), Some(provider), ceiling)? != mode {
             return Err(ServiceError::RuntimeModeCeiling);
         }

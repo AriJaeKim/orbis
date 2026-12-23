@@ -114,7 +114,7 @@ mod hook_modes {
     const LEGACY_CONFIG: &str = "hooks.json";
     const DENY_PATTERN: &str = "deploy prod";
     /// Every mode with the events it must register on a host that supports them all.
-    const EXPECTED: [(&str, &[&str]); 12] = [
+    const EXPECTED: [(&str, &[&str]); 13] = [
         ("guard_protected_branches", &["PreToolUse"]),
         ("guard_paths", &["PreToolUse"]),
         ("guard_commands", &["PreToolUse"]),
@@ -129,8 +129,23 @@ mod hook_modes {
         ("auto_refill", &["PreToolUse"]),
         ("rag_inject", &["UserPromptSubmit"]),
         ("lesson_prompt_inject", &["UserPromptSubmit"]),
-        ("handoff_snapshot", &["Stop", "UserPromptSubmit"]),
+        (
+            "handoff_snapshot",
+            &[
+                "Stop",
+                "UserPromptSubmit",
+                "PreCompact",
+                "PostToolUse",
+                "SessionStart",
+            ],
+        ),
+        (
+            "child_checkpoint",
+            &["SessionStart", "UserPromptSubmit", "PostToolUse"],
+        ),
     ];
+    /// This mode cannot work in a client that never sends PostToolUse.
+    const NEEDS_POST_TOOL_USE: &str = "child_checkpoint";
     const CLIENTS: [(&str, &str, &[&str]); 3] = [
         (
             "claude",
@@ -140,6 +155,7 @@ mod hook_modes {
                 "UserPromptSubmit",
                 "PreToolUse",
                 "PostToolUse",
+                "PreCompact",
                 "Stop",
                 "statusLine",
             ],
@@ -152,6 +168,7 @@ mod hook_modes {
                 "UserPromptSubmit",
                 "PreToolUse",
                 "PostToolUse",
+                "PreCompact",
                 "Stop",
             ],
         ),
@@ -253,6 +270,8 @@ mod hook_modes {
                 "tool_name":"Bash","tool_input":tool,"tool_response":{}}),
             "UserPromptSubmit" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
                 "prompt":"summarise the release notes"}),
+            "PreCompact" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
+                "trigger":"auto","custom_instructions":null}),
             "SessionStart" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
                 "source":"startup"}),
             "Stop" => json!({"hook_event_name":event,"session_id":"s","cwd":cwd,
@@ -309,7 +328,12 @@ mod hook_modes {
             write_guard_config(&skill);
             let file = home.join(rel);
             for (module, events) in EXPECTED {
-                let want: Vec<_> = events.iter().filter(|e| host_events.contains(e)).collect();
+                let hosted =
+                    module != NEEDS_POST_TOOL_USE || host_events.contains(&"PostToolUse");
+                let want: Vec<_> = events
+                    .iter()
+                    .filter(|e| hosted && host_events.contains(e))
+                    .collect();
                 let before = fs::read(&file).ok();
                 let preview = install(&home, &skill, client, module, true);
                 if want.is_empty() {

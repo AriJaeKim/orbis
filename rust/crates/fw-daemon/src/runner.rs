@@ -20,6 +20,7 @@ pub use command::{
     AgentProvider, AgyMode, CommandPlan, MAX_AGY_ARGV_PROMPT_BYTES, MAX_PROMPT_BYTES, PermissionMode,
     RunRequest, build_command_plan,
 };
+pub(crate) use command::mcp_tool_profile;
 pub use completion::MAX_WAKE_SUMMARY_BYTES;
 pub(crate) use completion::{completion_message, completion_payload};
 pub use execution::{
@@ -34,6 +35,7 @@ pub use request::{
     validate_isolation,
 };
 pub use service::SessionService;
+pub(crate) use service::{ChildEvent, DeliveryHook};
 pub use stub::{RecordedRun, StubAgentRunner, StubBehavior};
 
 // Keep process environment setup at the path pinned by the file-size policy.

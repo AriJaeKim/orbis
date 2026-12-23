@@ -563,6 +563,31 @@ pub struct PeerReceipt {
     pub duration_ms: Option<u64>,
 }
 
+/// Where a delegated run sits in its checkpoint chain. Read-only: the daemon writes it
+/// with the run's own record.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DelegateCheckpoint {
+    /// Fresh children started from checkpoints up to and including this run.
+    pub relaunch_count: u32,
+    /// Run whose checkpoint started this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continued_from: Option<String>,
+    /// Run started from this one's checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relaunched_as: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_checkpoint_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_sequence: Option<u32>,
+    /// Context tokens in use when the latest checkpoint was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_tokens: Option<u64>,
+    /// Stable code for why the chain stopped before the task finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_reason: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct Delegate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -604,6 +629,8 @@ pub struct Delegate {
     pub task_packet: Option<TaskPacket>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_receipt: Option<ResultReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<DelegateCheckpoint>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

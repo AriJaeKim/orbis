@@ -192,3 +192,54 @@ fn delegate_opt_out_requires_a_valid_history_cursor() {
     let error: Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(error["error"]["code"], "cursor_expired");
 }
+
+#[test]
+fn a_forwarded_cancel_reports_the_intent_recorded_on_the_predecessor() {
+    let root = TempDir::new("delegate-cancel-forwarded");
+    let svc = session(&root);
+    let store = ThreadStore::open(root.path()).unwrap();
+    store
+        .create_delegate(
+            NewDelegate {
+                id: Some("del_pred".into()),
+                parent_thread_id: "thr_parent".into(),
+                provider: "codex".into(),
+                model: "gpt-5".into(),
+                worktree: None,
+            },
+            Utc::now(),
+        )
+        .unwrap();
+    let view = fw_contract::work::DelegateCheckpoint {
+        relaunched_as: Some("del_next".into()),
+        ..Default::default()
+    };
+    let state = crate::threads::DelegateState::Continued;
+    store
+        .transition_with_checkpoint("del_pred", state, None, Some(view), Utc::now())
+        .unwrap();
+    let _handover = crate::storage::lock(&store.delegate_handover_path("del_pred").unwrap())
+        .unwrap()
+        .unwrap();
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+    let token = BearerToken::new(TOKEN).unwrap();
+    let request = format!(
+        "POST /v1/delegates/del_next/cancel HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Authorization: Bearer {TOKEN}\r\nContent-Length: 0\r\n\r\n"
+    );
+    let empty = json!({});
+    let snap = Snapshot {
+        status: &empty,
+        providers: &empty,
+    };
+    let response = body(&route_with_sessions(
+        request.as_bytes(),
+        &snap,
+        Some(&svc),
+        Some(&token),
+        Utc::now(),
+    ));
+    assert_eq!(response["delegate"]["id"], "del_pred");
+    assert!(response["cancel_requested_at"].as_str().is_some_and(|at| !at.is_empty()));
+}

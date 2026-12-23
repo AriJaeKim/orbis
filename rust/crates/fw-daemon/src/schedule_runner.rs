@@ -81,17 +81,17 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
         let compute = run
             .compute
             .filter(|_| requested_auto && !calibration && run.core_id.is_none());
+        let toggle_state = self.toggles.as_ref().and_then(|store| store.load().ok());
         // Calibration and classified auto ticks choose their own model and provider.
         let toggle_defaults =
             if !calibration && compute.is_none() && (requested_auto || explicit_model.is_none()) {
-                self.toggles.as_ref().and_then(|store| store.load().ok())
+                toggle_state.as_ref()
             } else {
                 None
             };
         let provider = explicit_provider
             .or_else(|| {
                 toggle_defaults
-                    .as_ref()
                     .and_then(|t| t.default_schedule_provider.as_deref())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -122,7 +122,6 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
         } else {
             explicit_model.or_else(|| {
                 toggle_defaults
-                    .as_ref()
                     .and_then(|t| t.default_schedule_model.as_deref())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -143,14 +142,26 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             history: Vec::new(),
             prompt_id: Some(crate::execution_journal::schedule_root(&run.occurrence_id)),
             permission_mode: None,
-            agy_mode: Default::default(),
+            // Only Direct runs execute this request's mode. Console runs resolve theirs
+            // from the target thread. The CLI runner applies managed policy at launch.
+            agy_mode: HeadlessMode::resolve(None, calibration || run.routing.read_only, None)
+                .limit(crate::http::schedule_dispatch::target_thread_limit(
+                    &self.routes,
+                    run.target_thread_id.as_deref(),
+                )),
         };
         let is_auto = req.provider == "auto";
         // A schedule pinned to an ML-capable provider (e.g. `codex` or `agy`) without
         // an explicit ML model must promote to that provider's ML model (`gpt-6.3-astra`
-        // / `gemini-4-neon`) rather than failing with `ml_provider_excluded`.
+        // / `gemini-4-neon`) rather than failing with `ml_provider_excluded` when ML
+        // context isolation is enabled.
+        let ml_isolation = toggle_state
+            .as_ref()
+            .is_none_or(|t| t.safety_guardrails.claude_ml_context_isolation);
         if !is_auto
+            && ml_isolation
             && crate::runner::targets::ml_work(&req.prompt, &[])
+            && !req.model.as_deref().is_some_and(crate::dispatch_eval::ml_isolation::is_claude_identifier)
             && let Some(ml_m) = crate::runner::targets::ml_model(&req.provider)
             && !crate::runner::targets::ml_target(
                 &req.provider,
@@ -187,12 +198,11 @@ impl crate::schedules::ScheduleDispatcher for PromptExecutorScheduleDispatcher {
             && (direct || run.use_schedule_provider || run.execution_mode == crate::schedules::ExecutionMode::Delegate);
         if pin {
             let (status, providers) = snapshot.as_ref().ok_or("schedule_snapshot_unavailable")?;
-            let state = self.toggles.as_ref().and_then(|store| store.load().ok());
             let admitted = admission::admit_pin(
                 &Snapshot { status, providers },
                 &req.provider,
                 req.model.as_deref(),
-                &admission::schedule_policy(&req, state.as_ref()),
+                &admission::schedule_policy(&req, toggle_state.as_ref()),
                 run.compute.unwrap_or_default(),
                 is_orchestrator,
                 (self.memory_fn)(),
@@ -406,6 +416,40 @@ mod tests {
     }
 
     #[test]
+    fn schedule_dispatch_direct_gives_every_provider_full_access_except_read_only_and_calibration() {
+        use crate::runner::PermissionMode::{FullAccess, ReadOnly};
+        let exec = Arc::new(QuotaFallbackExecutor {
+            fail_provider: None,
+            recorded: Mutex::new(Vec::new()),
+        });
+        let (status, providers) = test_snapshot();
+        let dispatcher = PromptExecutorScheduleDispatcher::new(exec.clone())
+            .with_schedule_test_memory()
+            .with_now_fn(test_now)
+            .with_cloud_fallback_snapshot(Arc::new(move || Some((status.clone(), providers.clone()))));
+        for provider in ["antigravity", "claude", "codex", "gemini"] {
+            let mut run = test_run(provider, "Summarize today's commits");
+            dispatcher.dispatch(&run).unwrap();
+            run.routing.read_only = true;
+            dispatcher.dispatch(&run).unwrap();
+            run.routing.read_only = false;
+            run.category = crate::schedules::ScheduleCategory::ModelCalibration;
+            // Claude never runs calibration. The others run, then fail to save their
+            // report because this fixture has no store.
+            let (error, expected): (_, &[_]) = if provider == "claude" {
+                ("claude_ml_context_excluded", &[FullAccess, ReadOnly])
+            } else {
+                ("calibration_store_unavailable", &[FullAccess, ReadOnly, ReadOnly])
+            };
+            assert_eq!(dispatcher.dispatch(&run).unwrap_err(), error);
+            let calls = std::mem::take(&mut *exec.recorded.lock().unwrap());
+            assert_eq!(calls[0].provider, provider);
+            let access: Vec<_> = calls.iter().map(|call| call.agy_mode.access).collect();
+            assert_eq!(access, expected, "{provider}");
+        }
+    }
+
+    #[test]
     fn pinned_codex_exhausted_pre_dispatch_falls_back_to_auto() {
         let exec = Arc::new(QuotaFallbackExecutor {
             fail_provider: None,
@@ -518,5 +562,87 @@ mod tests {
             "expected quota refusal, got: {err}"
         );
         assert!(exec.recorded.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pinned_ml_schedule_honors_claude_ml_context_isolation_toggle() {
+        use crate::toggles::{TOGGLES_FILE_NAME, ToggleStore};
+
+        let dir = crate::storage::tests::TempDir::new("sched-ml-toggle");
+        let toggles = ToggleStore::new(dir.path());
+        let exec = Arc::new(QuotaFallbackExecutor {
+            fail_provider: None,
+            recorded: Mutex::new(Vec::new()),
+        });
+        let (status, providers) = test_snapshot();
+        let dispatcher = PromptExecutorScheduleDispatcher::new(exec.clone())
+            .with_toggle_store(toggles.clone())
+            .with_schedule_test_memory()
+            .with_now_fn(test_now)
+            .with_cloud_fallback_snapshot(Arc::new(move || {
+                Some((status.clone(), providers.clone()))
+            }));
+
+        let run_for = |provider: &str, model: &str| {
+            let mut run = test_run(provider, "Tune Qwen RAG embeddings");
+            run.model = Some(model.into());
+            run
+        };
+
+        // Default (claude_ml_context_isolation = true):
+        // - codex/gpt-6.2-sol promotes to gpt-6.3-astra
+        // - agy/gemini-helium preserves gemini-helium
+        // - claude/claude-opus-5-5 is rejected with claude_ml_context_excluded
+        dispatcher.dispatch(&run_for("codex", "gpt-6.2-sol")).unwrap();
+        assert_eq!(
+            exec.recorded.lock().unwrap().pop().unwrap().model.as_deref(),
+            Some("gpt-6.3-astra")
+        );
+        dispatcher.dispatch(&run_for("agy", "gemini-helium")).unwrap();
+        assert_eq!(
+            exec.recorded.lock().unwrap().pop().unwrap().model.as_deref(),
+            Some("gemini-helium")
+        );
+        let err = dispatcher
+            .dispatch(&run_for("claude", "claude-opus-5-5"))
+            .expect_err("claude must be excluded while isolation is enabled");
+        assert!(err.contains("claude_ml_context_excluded"), "got: {err}");
+
+        // Disabled (claude_ml_context_isolation = false):
+        // - codex/gpt-6.2-sol preserves gpt-6.2-sol (no ML promotion)
+        // - claude/claude-opus-5-5 is admitted and preserves claude-opus-5-5
+        toggles
+            .apply_patch(
+                &serde_json::from_value(json!({
+                    "safety_guardrails": {"claude_ml_context_isolation": false}
+                }))
+                .unwrap(),
+                1,
+            )
+            .unwrap();
+        dispatcher.dispatch(&run_for("codex", "gpt-6.2-sol")).unwrap();
+        let codex_call = exec.recorded.lock().unwrap().pop().unwrap();
+        assert_eq!(
+            (codex_call.provider.as_str(), codex_call.model.as_deref()),
+            ("codex", Some("gpt-6.2-sol"))
+        );
+        dispatcher.dispatch(&run_for("claude", "claude-opus-5-5")).unwrap();
+        let claude_call = exec.recorded.lock().unwrap().pop().unwrap();
+        assert_eq!(
+            (claude_call.provider.as_str(), claude_call.model.as_deref()),
+            ("claude", Some("claude-opus-5-5"))
+        );
+
+        // Corrupt toggles.json fails closed (restores promotion and Claude exclusion).
+        std::fs::write(dir.path().join(TOGGLES_FILE_NAME), b"{corrupt").unwrap();
+        dispatcher.dispatch(&run_for("codex", "gpt-6.2-sol")).unwrap();
+        assert_eq!(
+            exec.recorded.lock().unwrap().pop().unwrap().model.as_deref(),
+            Some("gpt-6.3-astra")
+        );
+        let err = dispatcher
+            .dispatch(&run_for("claude", "claude-opus-5-5"))
+            .expect_err("corrupt toggles must fail closed");
+        assert!(err.contains("claude_ml_context_excluded"), "got: {err}");
     }
 }

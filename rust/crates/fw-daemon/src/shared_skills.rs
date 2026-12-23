@@ -246,12 +246,12 @@ fn entries(dirs: &[PathBuf], settings: Option<&Settings>) -> Vec<Entry> {
     result.into_values().collect()
 }
 
-pub(crate) fn catalog(dirs: &[PathBuf], settings: Option<&Settings>) -> Vec<Value> {
+pub(crate) fn catalog(dirs: &[PathBuf], settings: Option<&Settings>, isolate: bool) -> Vec<Value> {
     entries(dirs, settings)
         .into_iter()
         .map(|entry| {
             let providers: &[&str] = match (&entry.data, entry.enabled) {
-                (Some(bundle), true) if bundle.ml => &["Codex", "Gemini"],
+                (Some(bundle), true) if isolate && bundle.ml => &["Codex", "Gemini"],
                 (Some(_), true) => &["Codex", "Gemini", "Claude"],
                 _ => &[],
             };
@@ -276,9 +276,10 @@ pub(crate) fn stage(home: &Path, state: &Path, provider: &str, root: &Path) -> i
     }
     let local = runtime::resolve_skill_dir_for_state_dir(state).unwrap_or_default();
     let dirs = runtime::paths::default_skills_dirs_from_home(Some(home), &local);
+    let isolate = crate::toggles::ml_isolation_enabled(state);
     for entry in entries(&dirs, Some(&settings)) {
         let Some(bundle) = entry.data else { continue };
-        if !entry.enabled || (provider == "claude" && bundle.ml) {
+        if !entry.enabled || (isolate && provider == "claude" && bundle.ml) {
             continue;
         }
         for destination in destinations {

@@ -515,20 +515,42 @@ pub(super) fn has_pem_end_marker(text: &str) -> bool {
     false
 }
 
+// Registered values and emitted lines must reach exact matching in the same form.
+fn clean_stream_text(text: &str) -> String {
+    let mut clean = fw_core::output_compactor::strip_ansi(text);
+    clean.retain(|ch| ch == '\n' || ch == '\t' || !ch.is_control());
+    clean
+}
+
 #[derive(Default)]
 pub(super) struct LineSanitizer {
     pub(super) line: Vec<u8>,
     ansi: AnsiFrame,
     private_key: bool,
     overflow: bool,
+    pending: String,
+    exact: fw_core::redact::ExactValueStreamScrubber,
 }
 
 impl LineSanitizer {
+    pub(super) fn with_exact_secrets(secrets: Vec<String>) -> Self {
+        Self {
+            exact: fw_core::redact::ExactValueStreamScrubber::new(
+                secrets.iter().map(|secret| clean_stream_text(secret)),
+            ),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn is_exact_empty(&self) -> bool {
+        self.exact.is_empty()
+    }
+
     pub(super) fn push_bytes(&mut self, bytes: &[u8], output: &mut String) {
         for &byte in bytes {
             self.line.push(byte);
             if self.ansi.ends_line(byte) {
-                self.finish_line(output);
+                self.finish_line(output, false);
             }
         }
     }
@@ -541,62 +563,121 @@ impl LineSanitizer {
                 self.overflow = true;
             }
             if self.ansi.ends_line(byte) {
-                self.finish_pending(output);
+                self.finish_line(output, true);
             }
         }
     }
 
     pub(super) fn finish_pending(&mut self, output: &mut String) {
-        if self.overflow {
-            self.line.clear();
-            self.overflow = false;
-            // An omitted line could have started a multiline credential.
-            self.private_key = true;
-            output.push_str("<redacted>\n");
-            return;
+        if !self.line.is_empty() || self.overflow {
+            self.finish_line(output, false);
         }
-        if !self.line.is_empty() {
-            self.finish_line(output);
-        }
+        let tail = self.exact.finish();
+        self.redact_lines(&tail, true, output);
     }
 
-    fn finish_line(&mut self, output: &mut String) {
-        let decoded = String::from_utf8_lossy(&self.line);
-        let mut clean = fw_core::output_compactor::strip_ansi(&decoded);
+    fn omit_line(&mut self, output: &mut String) {
         self.line.clear();
-        clean.retain(|ch| ch == '\n' || ch == '\t' || !ch.is_control());
+        self.pending.clear();
+        self.overflow = false;
+        self.exact.discard_pending();
+        // An omitted line could have started a multiline credential.
+        self.private_key = true;
+        output.push_str("<redacted>\n");
+    }
 
-        // PEM bodies occupy separate lines from the marker recognized by redact_string.
-        // Single-line (e.g. JSON-escaped) PEMs include both BEGIN and END on the same line
-        // and must not latch `self.private_key` across subsequent lines.
+    fn finish_line(&mut self, output: &mut String, bounded: bool) {
+        if self.overflow {
+            self.omit_line(output);
+            return;
+        }
+        let decoded = String::from_utf8_lossy(&self.line);
+        let mut clean = clean_stream_text(&decoded);
+        self.line.clear();
+
+        // Detect PEM framing before an exact match could hide a marker.
         if let Some(after_begin) = last_pem_begin_end(&clean) {
             self.private_key = !has_pem_end_marker(&clean[after_begin..]);
-            output.push_str(fw_core::secrets::REDACTED);
-            output.push('\n');
+            clean.clear();
+            clean.push_str(fw_core::secrets::REDACTED);
+            clean.push('\n');
         } else if self.private_key {
             if has_pem_end_marker(&clean) {
                 self.private_key = false;
             }
+            return;
+        }
+        let scrubbed = self.exact.feed(&clean);
+        self.redact_lines(&scrubbed, false, output);
+        if bounded && self.pending.len() > crate::runner::DelegateLogTail::MAX_BYTES {
+            self.omit_line(output);
+        }
+    }
+
+    // Exact matching can hold a newline or release several lines together. Reassemble
+    // whole lines so field and CLI rules never operate on fragments of a credential.
+    fn redact_lines(&mut self, text: &str, eof: bool, output: &mut String) {
+        let prior_len = self.pending.len();
+        self.pending.push_str(text);
+        let end = if eof {
+            self.pending.len()
         } else {
-            let has_newline = clean.ends_with('\n');
-            let body = clean.strip_suffix('\n').unwrap_or(&clean);
+            text.rfind('\n').map_or(0, |at| prior_len + at + 1)
+        };
+        for line in self.pending[..end].split_inclusive('\n') {
+            let body = line.strip_suffix('\n').unwrap_or(line);
             let redacted = redact_stream_line(body);
             output.push_str(&redacted);
-            if has_newline && !redacted.ends_with('\n') {
+            if line.ends_with('\n') && !redacted.ends_with('\n') {
                 output.push('\n');
             }
         }
+        self.pending.drain(..end);
     }
 }
 
-pub(super) fn sanitize_stream_text_with_eof(text: &str, flush_partial_tail: bool) -> String {
-    let mut sanitizer = LineSanitizer::default();
+/// Minimum length of an inherited secret env value registered for exact-value stream scrubbing.
+const MIN_EXACT_ENV_SECRET_LEN: usize = 8;
+
+/// Collect sensitive environment values handed to a delegated child process so exact-value
+/// streaming redaction catches opaque credentials even when split across chunks.
+pub(super) fn collect_child_secret_values(
+    provider: crate::runner::AgentProvider,
+    plan_env: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut secrets = Vec::new();
+    let mut consider = |key: &str, val: String| {
+        if val.len() >= MIN_EXACT_ENV_SECRET_LEN && is_sensitive_upper_env_key(key) {
+            secrets.push(val);
+        }
+    };
+    for &key in super::env::provider_allowed_env_vars(provider) {
+        if let Ok(val) = std::env::var(key) {
+            consider(key, val);
+        }
+    }
+    for (key, val) in plan_env {
+        consider(key, val.clone());
+    }
+    secrets
+}
+
+pub(super) fn sanitize_stream_text_with_eof_and_secrets(
+    text: &str,
+    flush_partial_tail: bool,
+    exact_secrets: &[String],
+) -> String {
+    let mut sanitizer = LineSanitizer::with_exact_secrets(exact_secrets.to_vec());
     let mut out = String::new();
     sanitizer.push_bytes(text.as_bytes(), &mut out);
     if flush_partial_tail {
         sanitizer.finish_pending(&mut out);
     }
     out
+}
+
+pub(super) fn sanitize_stream_text_with_eof(text: &str, flush_partial_tail: bool) -> String {
+    sanitize_stream_text_with_eof_and_secrets(text, flush_partial_tail, &[])
 }
 
 pub(crate) fn sanitize_stream_text(text: &str) -> String {

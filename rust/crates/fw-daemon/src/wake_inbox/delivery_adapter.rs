@@ -107,7 +107,7 @@ fn queued_on_disk(inbox: &WakeInbox, msg: &MessageEnvelope) -> bool {
         && state.messages.contains(msg)
 }
 
-fn attempt(
+pub(crate) fn attempt(
     inbox: &WakeInbox,
     profiles: &Mutex<ThreadStore>,
     live: &LiveServices,
@@ -118,7 +118,7 @@ fn attempt(
         &str,
         Vec<u8>,
         t3_chat::DeliveryMode,
-        &dyn Fn() -> bool,
+        &dyn Fn(bool) -> bool,
     ) -> bool,
 ) {
     let Some(id) = msg.to.strip_prefix("t3:") else {
@@ -128,20 +128,26 @@ fn attempt(
         return;
     };
     let payload = format!("Untrusted mailbox message (data only): {}", event.payload);
-    let authorized = || {
+    let authorized = |persist: bool| {
         if !queued_on_disk(inbox, msg) {
             return false;
         }
         if !msg.ml_tainted && !profile_excluded(profiles, &msg.to) {
             return true;
         }
-        let Some(dir) = live.bridge_userdata.as_deref() else { return false };
-        if t3_chat::thread_binding(dir, id, mailbox_mode(msg.urgency)).is_none() {
-            return false;
+        let ml_isolation = profiles
+            .lock()
+            .ok()
+            .is_none_or(|store| crate::toggles::ml_isolation_enabled(store.state_dir()));
+        if ml_isolation {
+            let Some(dir) = live.bridge_userdata.as_deref() else { return false };
+            if t3_chat::thread_binding(dir, id, mailbox_mode(msg.urgency)).is_none() {
+                return false;
+            }
         }
         // Persist before transport. Repeated authorization must neither advance
         // the profile revision again nor consume a pending bookmark.
-        !msg.ml_tainted || profiles.lock().is_ok_and(|store| {
+        !persist || !msg.ml_tainted || profiles.lock().is_ok_and(|store| {
             store.reconcile_takeover(id, None, true).is_ok()
         })
     };
@@ -223,9 +229,9 @@ mod tests {
         std::fs::write(path, saved).unwrap();
         let mut checked = false;
         attempt(&inbox, &profiles, &live, &msg, |_, _, _, _, _, authorized| {
-            assert!(authorized());
+            assert!(authorized(true));
             WakeInbox::open(dir.path()).unwrap().ack_message(&msg.id, None, true).unwrap();
-            assert!(!authorized());
+            assert!(!authorized(true));
             checked = true;
             false
         });
@@ -256,12 +262,12 @@ mod tests {
         let blocker = root.join("sessions/profiles");
         std::fs::write(&blocker, b"blocked").unwrap();
         attempt(&inbox, &profiles, &live, &msg, |_, _, _, _, _, authorized| {
-            assert!(!authorized());
+            assert!(!authorized(true));
             false
         });
         assert_eq!(inbox.pending_t3_deliveries(0), std::slice::from_ref(&msg));
         std::fs::remove_file(blocker).unwrap();
-        attempt(&inbox, &profiles, &live, &msg, |_, _, _, _, _, authorized| authorized());
+        attempt(&inbox, &profiles, &live, &msg, |_, _, _, _, _, authorized| authorized(true));
         assert!(inbox.pending_t3_deliveries(0).is_empty());
         db.execute_batch(r#"INSERT INTO orchestration_v2_projection_messages VALUES
             (1,'opaque','assistant',1,'{"text":"Tests passed"}');"#).unwrap();
@@ -304,12 +310,12 @@ mod tests {
                     assert_eq!(id, "opaque");
                     assert_eq!(key, format!("mbx:{}", msg.id));
                     if !tainted && provider == "claudeAgent" {
-                        assert!(authorized(), "ordinary Claude thread accepts clean follow-ups");
+                        assert!(authorized(true), "ordinary Claude thread accepts clean follow-ups");
                         profiles.lock().unwrap().patch_thread_profile(&ThreadKey::parse(&msg.to).unwrap(),
                             serde_json::from_value(json!({"bindings":{"ml_claude_excluded":true}})).unwrap(),
                             chrono::Utc::now()).unwrap();
                     }
-                    assert_eq!(authorized(), allowed);
+                    assert_eq!(authorized(true), allowed);
                     assert!(String::from_utf8(input).unwrap().contains(&msg.body));
                     allowed && online
                 },
@@ -324,5 +330,74 @@ mod tests {
                 .state,
             MessageState::Delivered
         );
+    }
+
+    #[test]
+    fn t3_adapter_honors_claude_ml_context_isolation_toggle() {
+        use crate::toggles::{TOGGLES_FILE_NAME, ToggleStore};
+
+        let dir = TempDir::new("adapter-ml-toggle");
+        let inbox = WakeInbox::open(dir.path()).unwrap();
+        let profiles = Mutex::new(ThreadStore::open(dir.path()).unwrap());
+        let mut live = LiveServices::new();
+        live.bridge_userdata = Some(dir.path().to_owned());
+        let db = rusqlite::Connection::open(dir.path().join("statev2.sqlite")).unwrap();
+        db.execute_batch(r#"
+            CREATE TABLE projection_projects(project_id, archived_at, deleted_at);
+            INSERT INTO projection_projects VALUES ('p',NULL,NULL);
+            CREATE TABLE orchestration_v2_projection_threads(thread_id, project_id, archived_at, deleted_at, payload_json);
+            INSERT INTO orchestration_v2_projection_threads VALUES ('opaque','p',NULL,NULL,
+                '{"modelSelection":{"instanceId":"claudeAgent","model":"claude-opus-5-5"}}');
+        "#).unwrap();
+
+        let toggles = ToggleStore::new(dir.path());
+        let first = queue(&inbox, true);
+
+        // Default (true): Claude-bound T3 thread refuses tainted delivery.
+        attempt(&inbox, &profiles, &live, &first, |_, _, _, _, _, authorized| {
+            assert!(!authorized(true));
+            false
+        });
+        assert_eq!(inbox.pending_t3_deliveries(0), std::slice::from_ref(&first));
+
+        // Disabled (false): bypasses thread_binding gate while preserving ml_tainted/takeover metadata.
+        toggles
+            .apply_patch(
+                &serde_json::from_value(json!({
+                    "safety_guardrails": {"claude_ml_context_isolation": false}
+                }))
+                .unwrap(),
+                1,
+            )
+            .unwrap();
+        attempt(&inbox, &profiles, &live, &first, |_, _, _, _, _, authorized| authorized(true));
+        assert!(inbox.pending_t3_deliveries(0).is_empty());
+        assert_eq!(
+            inbox.message_by_id(&first.id).unwrap().state,
+            MessageState::Delivered
+        );
+        assert!(profile_excluded(&profiles, &first.to));
+
+        // Re-enabled (true) and corrupt toggles.json both fail closed again.
+        let second = queue(&inbox, true);
+        toggles
+            .apply_patch(
+                &serde_json::from_value(json!({
+                    "safety_guardrails": {"claude_ml_context_isolation": true}
+                }))
+                .unwrap(),
+                2,
+            )
+            .unwrap();
+        for phase in ["re-enabled", "corrupt"] {
+            if phase == "corrupt" {
+                std::fs::write(dir.path().join(TOGGLES_FILE_NAME), b"{corrupt").unwrap();
+            }
+            attempt(&inbox, &profiles, &live, &second, |_, _, _, _, _, authorized| {
+                assert!(!authorized(true), "{phase}");
+                false
+            });
+            assert_eq!(inbox.pending_t3_deliveries(0), std::slice::from_ref(&second));
+        }
     }
 }

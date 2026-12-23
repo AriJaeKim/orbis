@@ -1,15 +1,16 @@
 use super::{
-    CANCEL_WAIT_DEADLINE_MS, MAX_CAPTURE_BYTES, OUTPUT_QUEUE_CHUNKS, PIPE_DRAIN_GRACE_MS,
-    build_std_command,
+    CANCEL_FORCE_AFTER_MS, CANCEL_WAIT_DEADLINE_MS, MAX_CAPTURE_BYTES, OUTPUT_QUEUE_CHUNKS,
+    PIPE_DRAIN_GRACE_MS, build_std_command, prepare_delegate_env,
     capture::{
         ExitReason, MonitorCompletionGuard, OutputDispatchGuard, ProviderSuccessOutcome,
         StreamCapture, StreamOutput, count_in_flight, extract_provider_success_output,
         format_failure_summary, format_timeout_summary, truncate_summary, truncate_utf8_str,
+        with_survivor_note,
     },
     config::{ActiveRun, ControlState, RunOutput, has_persisted_session_id},
     env::{effective_stdin_prompt, normalized_plan_env, validate_plan_for_spawn},
     lifecycle::{SubprocessAgentRunner, abort_reserved_run, monitor_child},
-    redaction::LineSanitizer,
+    redaction::{LineSanitizer, collect_child_secret_values},
 };
 use crate::{
     runner::{
@@ -19,7 +20,7 @@ use crate::{
     threads::{DelegateState, validate_id},
 };
 use chrono::Utc;
-use fw_meters::ChildGuard;
+use fw_meters::{ChildGuard, kill_slot_and_report};
 use std::{
     io::Write,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -31,6 +32,73 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+struct ExitedContext<'a> {
+    run_id: &'a str,
+    program: &'static str,
+    success: bool,
+    code: Option<i32>,
+    stdout: &'a str,
+    stdout_truncated: bool,
+    stderr: &'a str,
+    survivors: fw_meters::Survivors,
+}
+
+fn resolve_exited_outcome(
+    ctx: ExitedContext<'_>,
+    sink: &dyn CompletionSink,
+) -> (DelegateState, Option<i32>, Option<String>, String) {
+    if ctx.success {
+        match extract_provider_success_output(ctx.program, ctx.stdout, ctx.stdout_truncated) {
+            ProviderSuccessOutcome::Reply {
+                summary,
+                reply_text,
+            } => {
+                let state = if ctx.stdout_truncated {
+                    DelegateState::Completed
+                } else {
+                    sink.successful_state(ctx.program, &reply_text)
+                };
+                (
+                    state,
+                    ctx.code,
+                    Some(with_survivor_note(&summary, ctx.survivors)),
+                    reply_text,
+                )
+            }
+            ProviderSuccessOutcome::Failed(reason) => (
+                DelegateState::Failed,
+                ctx.code,
+                Some(with_survivor_note(&reason, ctx.survivors)),
+                String::new(),
+            ),
+        }
+    } else {
+        let summary = if ctx.run_id.starts_with("sched-") {
+            // Preserve machine-read cli_failed {json} receipts intact; survivors are
+            // recorded on RunOutput.survivors and logged to stderr.
+            // Pass actual stdout so cli_exit_failure refuses replay after output.
+            crate::web_host_routes::cli_exit_failure(
+                ctx.program,
+                ctx.code,
+                ctx.stderr.as_bytes(),
+                ctx.stdout.as_bytes(),
+            )
+            .to_string()
+        } else {
+            with_survivor_note(
+                &format_failure_summary(ctx.code, ctx.stderr, ctx.stdout),
+                ctx.survivors,
+            )
+        };
+        (
+            DelegateState::Failed,
+            ctx.code,
+            Some(summary),
+            String::new(),
+        )
+    }
+}
 
 fn scheduled_reply(run_id: &str, state: DelegateState, stdout: &str) -> Option<String> {
     (run_id.starts_with("sched-") && state.has_reply()).then(|| stdout.to_owned())
@@ -55,6 +123,10 @@ impl AgentRunner for SubprocessAgentRunner {
         self.config.allowed_programs.iter().any(|p| p == program)
             && (program != "agy" || super::env::resolve_program(program, &self.config)
                 .is_ok_and(|(exe, shim)| shim.is_none() && verified_agy(&exe)))
+    }
+
+    fn child_checkpoint_tokens(&self) -> Option<u64> {
+        self.config.child_checkpoint_tokens.or_else(|| self.config.hook_checkpoint_tokens())
     }
 
     fn refill_occupancy(&self, persisted: usize, own_permit: bool) -> Option<usize> {
@@ -215,18 +287,62 @@ impl AgentRunner for SubprocessAgentRunner {
         };
         drop(consumed_release);
 
-        let mut cmd = build_std_command(
-            &resolved_program,
-            shim_script.as_deref(),
-            plan,
-            plan_env.as_ref(),
-            request.permission_mode,
-        );
+        let child_env = prepare_delegate_env(plan, plan_env.as_ref(), request.permission_mode);
         // Never hand subscription state to an alternate allowlisted program.
         let quota = self.config.t3_quota.as_ref().filter(|_| {
             plan.program == request.provider.as_str() && plan.provider == request.provider
         });
-        let private_home = crate::t3_provider::configure_delegate(&mut cmd, plan.provider.as_str(), quota)
+        let auth = crate::t3_provider::resolve_delegate_env(&child_env, plan.provider.as_str(), quota)
+            .map_err(|_| {
+                abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
+                RunnerError::ExecutionFailed("provider home unavailable".into())
+            })?;
+        // Without its own directory the child starts in the daemon's.
+        let effective_cwd = plan.cwd.clone().or_else(|| std::env::current_dir().ok());
+        if effective_cwd.is_none() && request.permission_mode != PermissionMode::FullAccess {
+            abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
+            return Err(RunnerError::ExecutionFailed("mcp_json_config_unreadable".into()));
+        }
+        let extra_leading_args = if plan.provider == crate::runner::AgentProvider::Codex
+            && plan.program == "codex"
+            && auth.is_none()
+        {
+            crate::mcp_manager::codex_fw_mcp_env_var_args_from_env(
+                |key| child_env.get(std::ffi::OsStr::new(key)).cloned(),
+                effective_cwd.as_deref(),
+                request.permission_mode,
+            )
+            .map_err(|code| {
+                abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
+                RunnerError::ExecutionFailed(code.into())
+            })?
+        } else {
+            Vec::new()
+        };
+        // Only the provider CLIs themselves read these configs; any other program is a no-op.
+        crate::mcp_manager::validate_standalone_json_mcp(
+            &plan.program,
+            auth.as_ref(),
+            effective_cwd.as_deref(),
+            |key| child_env.get(std::ffi::OsStr::new(key)).cloned(),
+            request.permission_mode,
+        )
+        .map_err(|code| {
+            abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
+            RunnerError::ExecutionFailed(code.into())
+        })?;
+        let mut cmd = build_std_command(
+            &resolved_program,
+            shim_script.as_deref(),
+            plan,
+            &extra_leading_args,
+            child_env,
+        );
+        let private_home = auth
+            .as_ref()
+            .map(|a| a.configure(&mut cmd))
+            .transpose()
+            .map(Option::flatten)
             .map_err(|_| {
                 abort_reserved_run(&self.runs, &request.run_id, seq, &entry);
                 RunnerError::ExecutionFailed("provider home unavailable".into())
@@ -347,6 +463,7 @@ impl AgentRunner for SubprocessAgentRunner {
             drop(output_rx);
             let _ = drained_tx.send(());
         }
+        let exact_secrets = collect_child_secret_values(plan.provider, plan_env.as_ref());
         let stream_output = |stream| StreamOutput {
             tx: output_tx.clone(),
             run_id: request.run_id.clone(),
@@ -355,12 +472,12 @@ impl AgentRunner for SubprocessAgentRunner {
             remaining: max_capture.min(MAX_CAPTURE_BYTES),
             truncated: false,
             text_remaining: max_capture.min(MAX_CAPTURE_BYTES),
-            sanitizer: LineSanitizer::default(),
-            log_sanitizer: LineSanitizer::default(),
+            sanitizer: LineSanitizer::with_exact_secrets(exact_secrets.clone()),
+            log_sanitizer: LineSanitizer::with_exact_secrets(exact_secrets.clone()),
             entry: Arc::clone(&entry),
         };
 
-        let stdout_capture = Arc::new(StreamCapture::new());
+        let stdout_capture = Arc::new(StreamCapture::with_exact_secrets(exact_secrets.clone()));
         if let Some(pipe) = stdout_pipe {
             let cap = Arc::clone(&stdout_capture);
             let output = stream_output(OutputStream::Stdout);
@@ -380,7 +497,7 @@ impl AgentRunner for SubprocessAgentRunner {
             stdout_capture.mark_eof();
         }
 
-        let stderr_capture = Arc::new(StreamCapture::new());
+        let stderr_capture = Arc::new(StreamCapture::with_exact_secrets(exact_secrets.clone()));
         if let Some(pipe) = stderr_pipe {
             let cap = Arc::clone(&stderr_capture);
             let output = stream_output(OutputStream::Stderr);
@@ -431,7 +548,7 @@ impl AgentRunner for SubprocessAgentRunner {
 
                 let deadline = (timeout_ms > 0)
                     .then(|| Instant::now() + Duration::from_millis(timeout_ms));
-                let reason = monitor_child(&monitor_entry, deadline);
+                let (reason, survivors) = monitor_child(&monitor_entry, deadline);
 
                 let drain_deadline = Instant::now() + Duration::from_millis(PIPE_DRAIN_GRACE_MS);
                 let (stdout, stdout_truncated) =
@@ -439,15 +556,14 @@ impl AgentRunner for SubprocessAgentRunner {
                 let (stderr, stderr_truncated) =
                     stderr_capture.wait_and_snapshot(drain_deadline, max_capture);
 
-                // Drop ChildGuard immediately on completion (releases handle and terminates
-                // any surviving grandchildren in the Windows Job Object / Unix process group).
-                // Drop the mutex guard before dropping ChildGuard (which runs kill_and_wait).
-                let guard = monitor_entry
-                    .child
-                    .lock()
-                    .ok()
-                    .and_then(|mut slot| slot.take());
-                drop(guard);
+                // After a normal exit the guard is still in its slot: kill any grandchildren left
+                // in the Windows Job Object / Unix process group, outside the child lock.
+                let survivors = survivors
+                    .or_else(|| kill_slot_and_report(&monitor_entry.child))
+                    .unwrap_or_default();
+                if let Some(note) = survivors.note() {
+                    eprintln!("delegate {run_id} cleanup: {note}");
+                }
                 drop(monitor_workspace);
 
                 let (state, exit_code, timed_out, cancelled, summary, reply_source) = match reason {
@@ -456,7 +572,7 @@ impl AgentRunner for SubprocessAgentRunner {
                         None,
                         false,
                         true,
-                        Some("cancelled".to_owned()),
+                        Some(with_survivor_note("cancelled", survivors)),
                         String::new(),
                     ),
                     ExitReason::IdleReaped(idle_secs) => (
@@ -464,11 +580,15 @@ impl AgentRunner for SubprocessAgentRunner {
                         None,
                         false,
                         true,
-                        Some(format!("idle reaped after {idle_secs}s")),
+                        Some(with_survivor_note(
+                            &format!("idle reaped after {idle_secs}s"),
+                            survivors,
+                        )),
                         String::new(),
                     ),
                     ExitReason::TimedOut => {
                         let detail = format_timeout_summary(timeout_ms, &stderr);
+                        let detail = with_survivor_note(&detail, survivors);
                         (DelegateState::Failed, None, true, false, Some(detail), String::new())
                     }
                     ExitReason::WaitError(err) => (
@@ -476,48 +596,27 @@ impl AgentRunner for SubprocessAgentRunner {
                         None,
                         false,
                         false,
-                        Some(truncate_summary(&format!("wait failed: {err}"))),
+                        Some(with_survivor_note(
+                            &truncate_summary(&format!("wait failed: {err}")),
+                            survivors,
+                        )),
                         String::new(),
                     ),
                     ExitReason::Exited(status) => {
-                        let code = status.code();
-                        if status.success() {
-                            match extract_provider_success_output(
+                        let (state, code, summary, reply_source) = resolve_exited_outcome(
+                            ExitedContext {
+                                run_id: &run_id,
                                 program,
-                                &stdout,
+                                success: status.success(),
+                                code: status.code(),
+                                stdout: &stdout,
                                 stdout_truncated,
-                            ) {
-                                ProviderSuccessOutcome::Reply {
-                                    summary,
-                                    reply_text,
-                                } => {
-                                    let state = if stdout_truncated {
-                                        DelegateState::Completed
-                                    } else {
-                                        sink.successful_state(program, &reply_text)
-                                    };
-                                    (state, code, false, false, Some(summary), reply_text)
-                                }
-                                ProviderSuccessOutcome::Failed(reason) => (
-                                    DelegateState::Failed,
-                                    code,
-                                    false,
-                                    false,
-                                    Some(reason),
-                                    String::new(),
-                                ),
-                            }
-                        } else {
-                            let summary = if run_id.starts_with("sched-") {
-                                // Pass actual stdout so cli_exit_failure refuses replay after output.
-                                crate::web_host_routes::cli_exit_failure(
-                                    program, code, stderr.as_bytes(), stdout.as_bytes(),
-                                ).to_string()
-                            } else {
-                                format_failure_summary(code, &stderr, &stdout)
-                            };
-                            (DelegateState::Failed, code, false, false, Some(summary), String::new())
-                        }
+                                stderr: &stderr,
+                                survivors,
+                            },
+                            sink.as_ref(),
+                        );
+                        (state, code, false, false, summary, reply_source)
                     }
                 };
 
@@ -534,6 +633,7 @@ impl AgentRunner for SubprocessAgentRunner {
                     stderr_truncated,
                     timed_out,
                     cancelled,
+                    survivors,
                 };
 
                 let event = CompletionEvent {
@@ -544,6 +644,7 @@ impl AgentRunner for SubprocessAgentRunner {
                     state,
                     summary,
                     emitted_at: Utc::now().to_rfc3339(),
+                    survivors: Some(survivors),
                 };
 
                 if let Ok(mut ctrl) = monitor_entry.control.lock() {
@@ -604,17 +705,11 @@ impl AgentRunner for SubprocessAgentRunner {
             return Ok(CancelOutcome::AlreadyTerminal(state));
         }
 
-        // Terminate the entire process tree immediately so child & grandchildren exit promptly;
-        // the monitor thread reaps via wait() and drops ChildGuard.
-        if let Ok(mut slot) = entry.child.lock()
-            && let Some(guard) = slot.as_mut()
-        {
-            guard.terminate_tree();
-        }
-
-        // Wait up to CANCEL_WAIT_DEADLINE_MS until the monitor thread has reaped the child and
-        // emitted the terminal event.
-        let deadline = Instant::now() + Duration::from_millis(CANCEL_WAIT_DEADLINE_MS);
+        // The monitor thread owns the stop: graceful request, grace period, tree kill, survivor
+        // check. Wait up to CANCEL_WAIT_DEADLINE_MS for its terminal event.
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(CANCEL_WAIT_DEADLINE_MS);
+        let mut force_at = Some(started + Duration::from_millis(CANCEL_FORCE_AFTER_MS));
         let mut ctrl = entry
             .control
             .lock()
@@ -624,7 +719,22 @@ impl AgentRunner for SubprocessAgentRunner {
             if now >= deadline {
                 break;
             }
-            let remaining = deadline.saturating_duration_since(now);
+            if force_at.is_some_and(|at| now >= at) {
+                force_at = None;
+                // Never hold the control lock while taking the child lock.
+                drop(ctrl);
+                if let Ok(mut slot) = entry.child.lock()
+                    && let Some(guard) = slot.as_mut()
+                {
+                    guard.terminate_tree();
+                }
+                ctrl = entry
+                    .control
+                    .lock()
+                    .map_err(|_| RunnerError::ExecutionFailed("control lock poisoned".into()))?;
+                continue;
+            }
+            let remaining = force_at.unwrap_or(deadline).saturating_duration_since(now);
             let (guard, _) = entry
                 .cvar
                 .wait_timeout(ctrl, remaining)
@@ -640,27 +750,6 @@ impl AgentRunner for SubprocessAgentRunner {
     }
 }
 
-#[test]
-fn only_scheduled_reports_retain_full_stdout() {
-    use DelegateState::*;
-    let full = "reply".repeat(10_000);
-    for state in [Completed, NoChange, Blocked] {
-        assert_eq!(
-            scheduled_reply("sched-run", state, &full).as_deref(),
-            Some(full.as_str())
-        );
-        assert_eq!(scheduled_reply("del-run", state, &full), None);
-    }
-    for state in [Failed, Cancelled, Starting, Working] {
-        assert_eq!(scheduled_reply("sched-run", state, &full), None);
-    }
-}
-
-#[test]
-fn agy_help_requires_the_complete_mode_vocabulary() {
-    assert!(advertises_agy_modes("  --mode   Set mode (accept-edits, auto, plan)"));
-    for help in ["", "--model plan auto accept-edits", "--mode auto accept-edits",
-        "--mode plan automatic accept-edits", "--mode unsupported\n--other plan auto accept-edits"] {
-        assert!(!advertises_agy_modes(help));
-    }
-}
+#[cfg(test)]
+#[path = "runner_tests.rs"]
+mod tests;

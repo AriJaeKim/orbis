@@ -386,3 +386,105 @@ fn native_retained_pin_uses_registry_with_all_lifecycle_actions_off() {
         assert!(String::from_utf8_lossy(&err.body).contains(code));
     }
 }
+
+#[test]
+fn ml_flagged_thread_allows_gemini_helium_and_respects_isolation_toggle() {
+    use crate::threads::{NewThread, ThreadKey, ThreadStore, bookmark::ThreadBookmarkSaveRequest};
+    use crate::toggles::ToggleStore;
+
+    let dir = crate::storage::tests::TempDir::new("ml-toggle-helium");
+    let store = ThreadStore::open(dir.path()).unwrap();
+    let now = chrono::Utc::now();
+    let thread = store
+        .create_thread(
+            NewThread {
+                id: Some("helium-ml".into()),
+                title: "Link debugging".into(),
+                provider: "agy".into(),
+                model: "gemini-helium".into(),
+                project_id: None,
+            },
+            now,
+        )
+        .unwrap();
+    let key = ThreadKey::parse(&thread.id).unwrap();
+    store
+        .patch_thread_profile(
+            &key,
+            serde_json::from_value(json!({"bindings":{"ml_claude_excluded":true}})).unwrap(),
+            now,
+        )
+        .unwrap();
+    let save: ThreadBookmarkSaveRequest =
+        serde_json::from_value(json!({"summary":"review Qwen embeddings"})).unwrap();
+    store.save_bookmark(&key, save.into(), now).unwrap();
+    let policy = store.context_policy().unwrap();
+
+    let run = |target: &str, model: &str| {
+        let input = PromptBody {
+            target: target.into(),
+            model: model.into(),
+            prompt: "Look into the failed link sends".into(),
+            ..Default::default()
+        };
+        assemble_thread_messages(
+            &thread,
+            None,
+            "Look into the failed link sends".into(),
+            DEFAULT_THREAD_CONTEXT_BYTES,
+            &input,
+            &policy,
+            &store,
+            now,
+        )
+    };
+
+    // Default (toggles.json absent -> claude_ml_context_isolation = true):
+    // Gemini Helium is allowed; Claude and non-ML targets are strictly rejected.
+    assert!(run("agy", "gemini-helium").is_ok());
+    for (target, model) in [
+        ("claude", "claude-opus-5-5"),
+        ("agy", "claude-opus-5-5"),
+        ("bonsai", DEFAULT_BONSAI_MODEL),
+    ] {
+        let err = run(target, model).err().unwrap();
+        assert_eq!(err.status, 409, "{target}/{model}");
+        assert!(String::from_utf8_lossy(&err.body).contains("ml_provider_excluded"));
+    }
+
+    // Disabling safety_guardrails.claude_ml_context_isolation skips ml_provider_excluded.
+    let toggles = ToggleStore::new(dir.path());
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "safety_guardrails": {"claude_ml_context_isolation": false}
+            }))
+            .unwrap(),
+            1,
+        )
+        .unwrap();
+    assert!(run("claude", "claude-opus-5-5").is_ok());
+    assert!(run("bonsai", DEFAULT_BONSAI_MODEL).is_ok());
+    assert!(run("agy", "gemini-helium").is_ok());
+
+    // Re-enabling restores fail-closed Claude rejection while keeping Gemini Helium allowed.
+    toggles
+        .apply_patch(
+            &serde_json::from_value(json!({
+                "safety_guardrails": {"claude_ml_context_isolation": true}
+            }))
+            .unwrap(),
+            2,
+        )
+        .unwrap();
+    let err = run("claude", "claude-opus-5-5").err().unwrap();
+    assert_eq!(err.status, 409);
+    assert!(String::from_utf8_lossy(&err.body).contains("ml_provider_excluded"));
+    assert!(run("agy", "gemini-helium").is_ok());
+
+    // Corrupt toggles.json fails closed.
+    std::fs::write(toggles.path(), "{").unwrap();
+    let err = run("claude", "claude-opus-5-5").err().unwrap();
+    assert_eq!(err.status, 409);
+    assert!(String::from_utf8_lossy(&err.body).contains("ml_provider_excluded"));
+}

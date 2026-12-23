@@ -83,6 +83,62 @@ fn dashboard_engine_apply_round_trips_and_rejects_form_data() {
 }
 
 #[test]
+fn slot_refill_burn_min_streams_http_round_trips_and_validates() {
+    let store = ToggleStore::new(temp_root("dashboard-engine-burn-min"));
+    let (status, providers) = snap_values();
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let send = |body: &Value| {
+        let bytes = body.to_string();
+        let headers = format!("{}Content-Length: {}\r\n", auth_hdr(), bytes.len());
+        route_with_toggles(
+            &req_bytes("POST", "/v1/toggles", &headers, bytes.as_bytes()),
+            &snap,
+            Some(&store),
+            Some(&bearer()),
+            at_now(),
+        )
+    };
+    let engine_with = |max_streams: Value, burn_min: Value| {
+        json!({"engine_settings":{
+            "disk_free_gb":50, "tailscale_enabled":false, "tailscale_hosts":"",
+            "phone_https_bridge":false, "parallel_streams":null,
+            "slot_refill":{
+                "enabled":true,
+                "min_active_streams":1,
+                "max_active_streams":max_streams,
+                "burn_min_streams":burn_min,
+                "max_ram_pct":85
+            },
+            "limits":{"max_concurrent_agents":null,"max_open_prs":null,"max_backlog_items":null}
+        }})
+    };
+
+    // Set burn_min_streams to 3, then explicit 1, then clear to null.
+    for (burn_val, expected) in [
+        (json!(3), std::num::NonZeroU32::new(3)),
+        (json!(1), std::num::NonZeroU32::new(1)),
+        (Value::Null, None),
+    ] {
+        let resp = send(&engine_with(json!(4), burn_val.clone()));
+        assert_eq!(resp.status, 200, "burn_min_streams={burn_val}");
+        let loaded = store.load().unwrap().engine_settings.unwrap().slot_refill;
+        assert_eq!(loaded.burn_min_streams, expected);
+    }
+
+    // Seed burn_min_streams = 3, then reject > max_active_streams and 0 with HTTP 400.
+    assert_eq!(send(&engine_with(json!(4), json!(3))).status, 200);
+    let saved = store.load().unwrap();
+    for bad in [json!(5), json!(0), json!(100_001)] {
+        let resp = send(&engine_with(json!(4), bad.clone()));
+        assert_eq!(resp.status, 400, "burn_min_streams={bad}");
+        assert_eq!(store.load().unwrap(), saved);
+    }
+}
+
+#[test]
 fn future_toggle_fields_are_tolerated_only_on_disk() {
     let mut state = json!(ToggleState::default());
     state["engine_settings"] = json!(super::super::state::EngineSettings::default());

@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 mod cancel_intent;
+mod checkpoint;
 mod dispatch;
 mod delivery;
 mod packet;
@@ -77,12 +78,20 @@ pub(super) struct CoordinatedSink {
     inbox: Arc<WakeInbox>,
     retry: std::sync::Weak<SyncSender<()>>,
     delivered: Option<DeliveryHook>,
+    checkpoints: Arc<checkpoint::Checkpoints>,
 }
 
 /// Called with a delegate run id once its completion is in the parent's wake inbox,
 /// after the inbox lock is released and while the thread store lock is held.
 /// It must not take the thread store lock.
-pub(crate) type DeliveryHook = Arc<dyn Fn(&str) + Send + Sync>;
+pub(crate) type DeliveryHook = Arc<dyn Fn(ChildEvent<'_>) + Send + Sync>;
+
+/// What completion delivery tells the parent's journal about a child run.
+pub(crate) enum ChildEvent<'a> {
+    /// `next` carries on the task of `pred`. Sent before either delivery is recorded.
+    HandedOver { pred: &'a str, next: &'a str },
+    Delivered(&'a str),
+}
 
 impl CompletionSink for CoordinatedSink {
     fn intentional_exits_enabled(&self) -> bool {
@@ -125,7 +134,13 @@ impl CompletionSink for CoordinatedSink {
             && let Ok(reasons) = self.cancel_reasons.lock()
             && let Some(reason) = reasons.get(&event.run_id).cloned()
         {
-            event.summary = Some(reason);
+            event.summary = Some(crate::subprocess_runner::carry_survivor_note(
+                &reason,
+                event.summary.as_deref(),
+            ));
+        }
+        if self.hand_over(&mut event) {
+            return;
         }
         if let Err(e) = self.attempt(event, reply) {
             self.request_retry();
@@ -143,6 +158,13 @@ impl CompletionSink for CoordinatedSink {
             slot.try_send_output(event.clone());
         }
     }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct RelaunchContext {
+    pub(super) providers: serde_json::Value,
+    pub(super) live: Option<crate::live_routes::LiveServices>,
+    pub(super) telemetry: Option<Arc<crate::resource_telemetry::ResourceTelemetry>>,
 }
 
 /// Coordinates the persistent [`ThreadStore`], the active [`AgentRunner`], and
@@ -163,6 +185,8 @@ pub struct SessionService {
     subscribers: Arc<Mutex<Vec<SubscriberSlot>>>,
     cancel_reasons: Arc<Mutex<HashMap<String, String>>>,
     cancel_scan: Mutex<cancel_intent::Scan>,
+    checkpoints: Arc<checkpoint::Checkpoints>,
+    relaunch_context: Mutex<RelaunchContext>,
     inbox: Arc<WakeInbox>,
     delivered: Option<DeliveryHook>,
     retry: delivery::RetryWorker,
@@ -170,6 +194,7 @@ pub struct SessionService {
     pr_watcher: std::sync::OnceLock<Arc<crate::pr_watch::PrWatcher>>,
     pub(crate) pr_watch_config: Option<PathBuf>,
     pub(crate) pr_watch_enabled: std::sync::atomic::AtomicBool,
+    policy_host_home: Option<PathBuf>,
 }
 
 impl SessionService {
@@ -218,6 +243,8 @@ impl SessionService {
             subscribers: Arc::new(Mutex::new(Vec::new())),
             cancel_reasons: Arc::new(Mutex::new(HashMap::new())),
             cancel_scan: Mutex::default(),
+            checkpoints: Arc::default(),
+            relaunch_context: Mutex::default(),
             loopback_cancels: Arc::default(),
             inbox: Arc::new(inbox),
             delivered,
@@ -226,6 +253,7 @@ impl SessionService {
             pr_watcher: Default::default(),
             pr_watch_config: None,
             pr_watch_enabled: Default::default(),
+            policy_host_home: None,
         };
         let sink = service.coordinated_sink();
         service.retry.start(requests, sink);
@@ -356,6 +384,7 @@ impl SessionService {
             inbox: self.inbox.clone(),
             retry: self.retry.sender(),
             delivered: self.delivered.clone(),
+            checkpoints: self.checkpoints.clone(),
         })
     }
 
@@ -512,12 +541,21 @@ impl SessionService {
         Ok(store.context_policy()?)
     }
 
+    pub fn with_policy_host_home(mut self, host_home: PathBuf) -> Self {
+        self.policy_host_home = Some(host_home);
+        self
+    }
+
     pub fn set_context_policy(&self, policy: ContextPolicy) -> Result<ContextPolicy, ServiceError> {
+        let (host_home, explicit_home) = match &self.policy_host_home {
+            Some(home) => (Some(home.clone()), true),
+            None => crate::context_policy::resolve_policy_write_host_home(),
+        };
         let store = self
             .store
             .lock()
             .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
-        Ok(store.set_context_policy(policy)?)
+        Ok(store.set_context_policy_checked(policy, host_home.as_deref(), explicit_home)?)
     }
 
     pub fn clear_with_handoff(
@@ -551,10 +589,23 @@ impl SessionService {
         self.runner.as_ref()?.active_delegate_count()
     }
 
+    pub(crate) fn set_relaunch_context(
+        &self,
+        providers: serde_json::Value,
+        live: Option<crate::live_routes::LiveServices>,
+        telemetry: Option<Arc<crate::resource_telemetry::ResourceTelemetry>>,
+    ) {
+        if let Ok(mut ctx) = self.relaunch_context.lock() {
+            *ctx = RelaunchContext { providers, live, telemetry };
+        }
+    }
+
     pub(crate) fn has_live_or_unknown_delegates(&self) -> bool {
-        self.runner
-            .as_ref()
-            .is_some_and(|r| r.active_delegate_count().is_none_or(|n| n > 0))
+        self.checkpoints.has_active_handover()
+            || self
+                .runner
+                .as_ref()
+                .is_some_and(|r| r.active_delegate_count().is_none_or(|n| n > 0))
     }
 
     pub fn list_delegates(&self, limit: usize) -> Result<Vec<DelegateRun>, ServiceError> {

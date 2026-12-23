@@ -52,12 +52,85 @@ mod schedule_admission_tests {
         dispatcher.dispatch(&run).unwrap();
         let calls = exec.recorded.lock().unwrap();
         assert_eq!(calls.len(), 3);
-        assert_ne!(calls[0].provider, "claude");
-        assert_ne!(calls[1].provider, "claude");
-        for call in calls.iter() {
-            assert!(crate::runner::targets::ml_target(&call.provider, call.model.as_deref().unwrap_or_default()));
+        for call in &calls[..2] {
+            assert_ne!(call.provider, "claude");
+            assert!(crate::runner::targets::ml_target(
+                &call.provider,
+                call.model.as_deref().unwrap_or_default()
+            ));
         }
+        assert_eq!(calls[2].provider, "claude");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ml_isolation_checks_all_schedule_pins() {
+        let dir = crate::storage::tests::TempDir::new("pin-ml");
+        let store = crate::toggles::ToggleStore::new(dir.path());
+        let exec = Arc::new(StubPromptExecutor::new("ok"));
+        let dispatcher = PromptExecutorScheduleDispatcher::new(exec.clone())
+            .with_toggle_store(store.clone()).with_schedule_test_memory()
+            .with_now_fn(fixed_now).with_cloud_fallback_snapshot(cloud_snapshot_for_test());
+        let mut run = schedule_run_for_fallback_test();
+        run.prompt = "Review Qwen embeddings".into();
+        let (status, mut providers) = cloud_snapshot_for_test()().unwrap();
+        providers["antigravity_claude"] = json!({"available":true});
+        for phase in ["default", "enabled", "corrupt", "off"] {
+            if phase == "enabled" {
+                store.apply_patch(&serde_json::from_value(json!({
+                    "safety_guardrails":{"claude_ml_context_isolation":true}
+                })).unwrap(), 0).unwrap();
+            }
+            if phase == "off" {
+                fs::remove_file(dir.path().join(crate::toggles::TOGGLES_FILE_NAME)).unwrap();
+                store.apply_patch(&serde_json::from_value(json!({
+                    "safety_guardrails":{"claude_ml_context_isolation":false}
+                })).unwrap(), 1).unwrap();
+            } else if phase == "corrupt" {
+                fs::write(dir.path().join(crate::toggles::TOGGLES_FILE_NAME), "{").unwrap();
+            }
+            let mut policy = AutoRoutePolicy::default();
+            policy.set_task_context(&run.prompt, &[]);
+            policy.sync_ml_isolation(store.load().ok().as_ref());
+            for (provider, model) in [("agy", "claude-opus-5-5"), ("codex", "ClAuDe-SoNnEt-5-5")] {
+                let mut pinned = run.clone();
+                pinned.execution_mode = ExecutionMode::Direct;
+                pinned.provider = Some(provider.into());
+                pinned.model = Some(model.into());
+                let result = dispatcher.dispatch(&pinned);
+                let mut calls = exec.recorded.lock().unwrap();
+                if phase == "off" {
+                    result.unwrap();
+                    let call = calls.pop().unwrap();
+                    assert_eq!((call.provider.as_str(), call.model.as_deref()), (provider, Some(model)));
+                } else {
+                    assert_eq!(result.unwrap_err(), "claude_ml_context_excluded");
+                }
+                assert!(calls.is_empty());
+            }
+            for name in ["qwen4", "colab", "bonsai"] {
+                run.provider = Some(name.into());
+                let result = dispatcher.dispatch(&run);
+                if phase == "off" {
+                    result.unwrap();
+                } else {
+                    assert_eq!(result.unwrap_err(), "ml_provider_excluded", "{phase} {name}");
+                }
+            }
+            for (name, model) in [("antigravity_claude", "claude-opus-5-5"),
+                ("agy", "claude-opus-5-5"), ("codex", "gpt-6.2-sol")] {
+                let result = schedule_runner::admission::admit_pin(
+                    &Snapshot { status: &status, providers: &providers }, name, Some(model),
+                    &policy, ComputeContext::default(), false, None, fixed_now());
+                if phase == "off" {
+                    result.unwrap();
+                } else {
+                    let code = if name == "codex" { "ml_provider_excluded" } else { "claude_ml_context_excluded" };
+                    assert_eq!(result.unwrap_err(), code, "{phase} {name}");
+                }
+            }
+        }
+        assert_eq!(exec.recorded.lock().unwrap().len(), 3);
     }
 
     #[test]

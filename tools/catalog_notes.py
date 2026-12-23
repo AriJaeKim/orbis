@@ -1,0 +1,254 @@
+"""Feature catalog capability notes backed by live production wiring checks."""
+
+
+def provider_tool_permissions(wiring_status):
+    daemon = "rust/crates/fw-daemon/src/"
+    routes = daemon + "web_host_routes/"
+    status = wiring_status((
+        (daemon + "schedule_runner.rs", "HeadlessMode::resolve(None, calibration || run.routing.read_only"),
+        (daemon + "schedule_runner.rs", "target_thread_limit("),
+        (daemon + "runtime/daemon_loop.rs", ".with_routes("),
+        (daemon + "ad_hoc.rs", "HeadlessMode::resolve("),
+        (daemon + "http/server.rs", ".for_account_watch()"),
+        (routes + "prompt_provider_selection.rs", "headless_permission_limit(id, unset)"),
+        (routes + "cli_command_spec.rs", "push_claude_permission_mode(request, &mut args)"),
+        (routes + "cli_command_spec.rs", "push_codex_permission(request.agy_mode.access, &mut args)"),
+        (routes + "cli_command_spec.rs", "push_gemini_permission(request.agy_mode.access, &mut args)"),
+        (routes + "cli_prompt_runner/live.rs", "codex_app_server_sandbox(request.agy_mode.access)"),
+    ))
+    return (
+        f"**Provider tool permissions** \u00b7 {status}. "
+        "Interactive, ad hoc, scheduled and feature-request prompts start Antigravity, Claude, Codex and Gemini "
+        "CLIs with full access. X watch turns start with auto-accept edits. Managed policy, a chosen thread "
+        "permission, Plan and read-only lower it for every provider. Calibration runs are read-only. See [SETUP](SETUP.md), Provider tool permissions."
+    )
+
+
+def redaction_and_spill(wiring_status):
+    status = wiring_status((
+        ("rust/crates/fw-core/src/redact.rs", "field_dumps::redact_labelled_fields_cow(out)"),
+        ("rust/crates/fw-core/src/redact.rs", "url_filter::redact_tokens_cow(out,"),
+        ("rust/crates/fw-core/src/diagnostics.rs", "message: scrub_diagnostics_text_fail_closed("),
+        ("rust/crates/fw-core/src/feedback_scrub.rs", "scrub_feedback_fail_closed(text, sensitive,"),
+        ("rust/crates/fw-cli/src/diagnostics.rs", "feedback_scrub::scrub_feedback_fail_closed("),
+        ("rust/crates/fw-daemon/src/export_import_routes.rs", "redact::serialize_diagnostics_json_fail_closed("),
+        ("rust/crates/fw-daemon/src/subprocess_runner/runner.rs", "log_sanitizer: LineSanitizer::with_exact_secrets("),
+        ("rust/crates/fw-daemon/src/subprocess_runner/redaction.rs", "self.exact.feed("),
+        ("rust/crates/fw-hooks/src/output_spill.rs", "write_spill_file_exclusive(&dir, &redacted)"),
+        ("rust/crates/fw-hooks/src/usage_hook.rs", "output_spill::spill_if_oversized("),
+        ("rust/crates/fw-hooks/src/rag_inject.rs", "output_spill::spill_hook_envelope_context("),
+        ("rust/crates/fw-hooks/src/lesson_prompt_inject.rs", "output_spill::spill_hook_envelope_context("),
+        ("rust/crates/fw-hooks/src/main.rs", "output_spill::spill_hook_envelope_context("),
+    ))
+    return (
+        f"**Redaction hardening & hook output spill** \u00b7 {status}. "
+        "Diagnostics export and feedback scrubbing fail closed with `[REDACTED_UNAVAILABLE]` on redaction or serialization failure. "
+        "Labelled field dumps (`field password: CONCEALED = ...`, `db field ...`), exact-value streaming secrets on delegated subprocess output, "
+        "and URL `sk-` path slug filtering share [fw-core redact](../rust/crates/fw-core/src/redact.rs). "
+        "Hook `additionalContext` above `hooks.output_spill.max_chars` (default 10,000) is redacted before "
+        "[output_spill](../rust/crates/fw-hooks/src/output_spill.rs) writes it for "
+        "`usage_hook`, `rag_inject`, `lesson_prompt_inject`, and `auto_refill`. "
+        "Spill files use exclusive creation. Unix requests owner-only mode `0600` and `O_NOFOLLOW`. "
+        "Windows uses `FILE_FLAG_OPEN_REPARSE_POINT` for no-follow creation and inherits permissions "
+        "without enforcing an owner-only DACL."
+    )
+
+
+def process_tree_teardown(wiring_status):
+    status = wiring_status((
+        ("rust/crates/fw-meters/src/process/stop.rs", "job.members()?"),
+        ("rust/crates/fw-meters/src/process/stop.rs", "super::group::is_gone(pgid)"),
+        ("rust/crates/fw-daemon/src/subprocess_runner/lifecycle.rs", "stop_and_report("),
+        ("rust/crates/fw-daemon/src/subprocess_runner/lifecycle.rs", "kill_slot_and_report("),
+        ("rust/crates/fw-daemon/src/subprocess_runner/runner.rs", "with_survivor_note("),
+        ("rust/crates/fw-daemon/src/custom_scripts.rs", "child_guard.kill_and_report()"),
+        ("rust/crates/fw-daemon/src/preview_routes.rs", "run_browser_tree(&mut command, SCREENSHOT_TIMEOUT)"),
+        ("web/assets/safety_hooks_panel.js", "result?.survivors"),
+    ))
+    return (
+        f"**Process-tree cleanup** \u00b7 {status}. "
+        "Delegates, custom scripts and preview browsers share [stop.rs](../rust/crates/fw-meters/src/process/stop.rs). "
+        "On Unix, delegate cancel sends SIGTERM to the parent, waits up to 750 ms, then kills the process group. "
+        "Windows has no graceful step and kills the Job Object at once. "
+        "Timeouts, custom scripts and preview capture also kill at once on every platform. "
+        "The kill then waits up to 800 ms and reports what is left. "
+        "A delegate summary or script result names the count, or says the exit could not be verified. "
+        "Preview capture writes the same note to the daemon log. "
+        "On Unix, a process that starts its own session or group is not killed or counted."
+    )
+
+
+def governance(wiring_status):
+    return [
+        provider_tool_permissions(wiring_status),
+        redaction_and_spill(wiring_status),
+        preview_url_policy(wiring_status),
+        process_tree_teardown(wiring_status),
+        handoff_lifecycle(wiring_status),
+    ]
+
+
+def tool_schema_sanitization(wiring_status):
+    status = wiring_status((
+        ("rust/crates/fw-core/src/schema_sanitizer.rs", "pub fn sanitize_parameter_schema("),
+        ("rust/crates/fw-core/src/schema_sanitizer/json_pointer.rs", "pub fn resolve_local_schema_ref("),
+        ("rust/crates/fw-core/src/arg_coercion.rs", "pub fn coerce_tool_args_map("),
+        ("rust/crates/fw-daemon/src/native_harness/payload.rs", "sanitize_openai_tool_schemas(&request.tools)"),
+        ("rust/crates/fw-mcp/src/tools/mod.rs", "sanitize_mcp_tool_descriptors("),
+        ("rust/crates/fw-mcp/src/protocol.rs", "coerce_tool_args_map(raw_schema, &args_map)"),
+    ))
+    return (
+        f"**Tool schema sanitization & argument coercion** \u00b7 {status}. "
+        "Outbound OpenAI tool schemas in "
+        "[native_harness/payload.rs](../rust/crates/fw-daemon/src/native_harness/payload.rs) "
+        "and MCP descriptors in [fw-mcp/src/tools/mod.rs](../rust/crates/fw-mcp/src/tools/mod.rs) run through "
+        "[schema_sanitizer.rs](../rust/crates/fw-core/src/schema_sanitizer.rs) to fill bare object schemas, "
+        "drop `$ref`-adjacent `default` keywords, and deterministically rename property keys to "
+        "`^[a-zA-Z0-9_-]{1,64}$` with reversible unrenaming, rewriting local `#/.../properties/...` `$ref` "
+        "pointers to the new names (outbound schemas keep their `$ref`s). "
+        "Incoming MCP tool calls in [protocol.rs](../rust/crates/fw-mcp/src/protocol.rs) resolve against each "
+        "tool's raw unsanitized schema via [arg_coercion.rs](../rust/crates/fw-core/src/arg_coercion.rs), which "
+        "follows local `#/...` JSON Pointers with cycle, depth and visit limits, restores original keys, coerces "
+        "top-level stringified JSON scalars, and stringified objects and arrays, keeps numbers it cannot hold "
+        "exactly as strings, and rejects NULs revealed by that parsing. Keys declared only under `contains`, `not`, `propertyNames` or `contentSchema` are not "
+        "unrenamed."
+    )
+
+
+def preview_url_policy(wiring_status):
+    status = wiring_status((
+        ("rust/crates/fw-daemon/src/browser_url_policy.rs", "pub fn check_preview_url("),
+        ("rust/crates/fw-daemon/src/preview_routes.rs", "browser_url_policy::check_preview_url(trimmed)"),
+        ("rust/crates/fw-daemon/src/preview_routes.rs", "validate_preview_url(&req.url)"),
+        ("rust/crates/fw-daemon/src/preview_routes.rs", "validate_preview_url(raw_url)"),
+        ("rust/crates/fw-daemon/src/http/interaction_routes.rs", "preview_routes::respond_open("),
+        ("rust/crates/fw-daemon/src/http/connection.rs", "preview_routes::respond_screenshot("),
+    ))
+    return (
+        f"**Preview URL safety** \u00b7 {status}. "
+        "Preview open and screenshot requests check the URL with "
+        "[browser_url_policy.rs](../rust/crates/fw-daemon/src/browser_url_policy.rs) before a browser starts. "
+        "Loopback, LAN, Tailscale and public addresses are allowed. Refusals return HTTP 400 without echoing the URL: "
+        "`preview_url_metadata_blocked` (cloud metadata), `preview_url_link_local_blocked`, "
+        "`preview_url_contains_secret` (userinfo or a key-shaped value) and `invalid_preview_url` "
+        "(malformed, or not `http`/`https`). "
+        "The check does not resolve hostnames or follow redirects, so a page that redirects to a blocked address, "
+        "or a hostname that resolves to one, is not stopped."
+    )
+
+
+def handoff_lifecycle(wiring_status):
+    module = "rust/crates/fw-hooks/src/handoff_snapshot"
+    status = wiring_status((
+        ("rust/crates/fw-hooks/src/main.rs", "handoff_snapshot::run("),
+        ("rust/crates/fw-hooks/src/registry.rs", "&[STOP, USER_PROMPT_SUBMIT, PRE_COMPACT, POST_TOOL_USE, SESSION_START]"),
+        (f"{module}.rs", "lifecycle::dispatch("),
+        (f"{module}/lifecycle.rs", "PRE_COMPACT => compact::evaluate(ctx)"),
+        (f"{module}/lifecycle.rs", "POST_TOOL_USE => nudge::evaluate(ctx)"),
+        (f"{module}/lifecycle.rs", "SESSION_START => delta::evaluate(ctx)"),
+    ))
+    return (
+        f"**Snapshots around compaction** \u00b7 {status}. "
+        "`handoff_snapshot` writes a bounded, SHA-256-checked snapshot on `PreCompact` without a model call. "
+        "Opt-in settings hold one proactive Claude Code compaction per session, ask for a clean finish at 80% of the clear threshold, "
+        "and restore only changed items after compaction (at most 2,500 tokens). "
+        "See [Snapshot around compaction](hooks.md)."
+    )
+
+
+def child_checkpoint_relaunch(wiring_status):
+    daemon = "rust/crates/fw-daemon/src/"
+    status = wiring_status((
+        ("rust/crates/fw-core/src/child_checkpoint.rs",
+         "pub const DEFAULT_CHILD_CHECKPOINT_TOKENS: u64 = 100_000"),
+        ("rust/crates/fw-hooks/src/registry.rs", "child_checkpoint::MODULE_NAME"),
+        ("rust/crates/fw-hooks/src/main.rs", "child_checkpoint::run("),
+        (daemon + "runtime/daemon_loop.rs", "sessions.into_shared()"),
+        (daemon + "runner/service/dispatch.rs", "self.track_checkpoints("),
+        (daemon + "runner/service.rs", "self.hand_over(&mut event)"),
+        (daemon + "runner/service/checkpoint.rs", "ChildCheckpoint::load("),
+        (daemon + "subprocess_runner/runner.rs", "self.config.child_checkpoint_tokens"),
+    ))
+    return (
+        f"**Delegated child checkpoints & relaunch** \u00b7 {status}. "
+        "The opt-in `child_checkpoint` hook writes a redacted checkpoint of at most "
+        "2,500 tokens when a delegated Claude or Codex child reaches 100,000 context "
+        "tokens, and asks it to end with `CONTINUE`. The "
+        "[daemon](../rust/crates/fw-daemon/src/runner/service/checkpoint.rs) verifies "
+        "the checkpoint, ends the run as `continued` and starts a fresh child in the "
+        "same worktree with the original task, at most three times per task. "
+        "The delegates API reports the chain under `checkpoint`. Relaunches need the "
+        "hook installed and `delegate_runner` enabled. Scheduled, refill, peer-owned, "
+        "Antigravity and local model runs are excluded."
+    )
+
+
+def context_precedence(wiring_status):
+    checks = (
+        (
+            "rust/crates/fw-daemon/src/context_policy/policy.rs",
+            "MIN_CLEAR_COMPACT_HEADROOM_TOKENS",
+        ),
+        (
+            "rust/crates/fw-daemon/src/context_policy/migration.rs",
+            "pub fn migrate_legacy_policy(",
+        ),
+        (
+            "rust/crates/fw-daemon/src/context_policy/verifier.rs",
+            "snapshot_failed_backstop_alert",
+        ),
+        (
+            "rust/crates/fw-daemon/src/context_policy/verifier.rs",
+            '"claude-opus-5-6"',
+        ),
+        (
+            "rust/crates/fw-core/src/context_precedence.rs",
+            "pub fn evaluate_from_paths(",
+        ),
+        (
+            "rust/crates/fw-cli/src/doctor_context_precedence.rs",
+            "check_context_precedence(",
+        ),
+        (
+            "rust/crates/fw-daemon/src/runtime/daemon_loop.rs",
+            "record_startup_context_precedence(",
+        ),
+        (
+            "rust/crates/fw-daemon/src/threads/store.rs",
+            "validate_policy_write(",
+        ),
+    )
+    status = wiring_status(checks)
+    return (
+        f"**Context precedence & doctor validation** \u00b7 {status}. "
+        "Orbis enforces clear-before-compact precedence "
+        "(`clear + 40,000 <= compact`) across "
+        "[context_policy](../rust/crates/fw-daemon/src/context_policy/policy.rs) "
+        "(Claude 120K/175K, Codex 100K/160K, Antigravity 150K/190K defaults, "
+        "explicit validation errors without silent clamping, and deterministic "
+        "v1/v2 legacy migration in "
+        "[migration.rs](../rust/crates/fw-daemon/src/context_policy/migration.rs)), "
+        "[verifier.rs](../rust/crates/fw-daemon/src/context_policy/verifier.rs) "
+        "(deferring blocked clears below the compact backstop, requiring "
+        "snapshot + SHA verification at clear and backstop compaction with "
+        "emergency alert fallback, 3600s Claude cache TTL default, and "
+        "`claude-opus-5-6`/`gpt-6.2-sol`/`gpt-6-luna` profiles), and the "
+        "shared [context_precedence](../rust/crates/fw-core/src/context_precedence.rs) "
+        "check wired into `fleet-watch doctor`, daemon startup diagnostics, "
+        "and policy write validation."
+    )
+
+
+def knowledge_notes(root, wiring_status):
+    notes = []
+    if (root / "rust/crates/fw-daemon/src/context_packet.rs").is_file():
+        notes.append(
+            "**Context packets and routine memory (Live & Wired).** "
+            "Authenticated browser prompts can save explicit formatting "
+            "preferences. Project memory search includes archived task "
+            "preferences. Supplemental limits are 22 KiB for orchestration, "
+            "16 KiB for delegates and 8 KiB for local text workers. Peer "
+            "dispatch excludes local grounding."
+        )
+    notes.append(context_precedence(wiring_status))
+    return notes

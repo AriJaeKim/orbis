@@ -45,7 +45,9 @@ fn rejects_saturated_unreachable_incompatible_and_unknown_nodes() {
             ..node("cpu")
         },
         NodeCapacitySample {
-            active_heavy_jobs: policy.max_heavy_jobs,
+            active_heavy_jobs: policy
+                .effective_max_heavy_jobs(Some(20.0), Some(20.0), true, true)
+                .effective_slots,
             ..node("jobs")
         },
         NodeCapacitySample {
@@ -133,4 +135,79 @@ fn policy_patch_preserves_disabled_peer_sharing_on_ram_edit() {
     assert_eq!(persisted.max_ram_pct, 79.0);
     assert_eq!(persisted.local_capabilities, vec!["os:linux"]);
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn dynamic_effective_heavy_jobs_scales_up_steady_steps_down_and_fails_closed() {
+    let policy = BalancePolicy {
+        max_ram_pct: 90.0,
+        max_cpu_pct: 85.0,
+        max_heavy_jobs: 3,
+        ..BalancePolicy::default()
+    };
+
+    // Low load (RAM 55.8%, CPU 25%): scales base 3 -> 4 (+1 headroom bonus)
+    let low = policy.effective_max_heavy_jobs(Some(55.8), Some(25.0), true, true);
+    assert!(!low.gated);
+    assert_eq!(low.effective_slots, 4);
+    assert_eq!(low.headroom_bonus_slots, 1);
+    let scaled_node = NodeCapacitySample {
+        ram_pct: Some(55.8),
+        cpu_pct: Some(25.0),
+        active_heavy_jobs: 3,
+        ..node("scaled")
+    };
+    assert!(matches!(
+        select_balanced_node(&policy, &[scaled_node], &[]),
+        BalanceDecision::Selected { node_id, .. } if node_id == "scaled"
+    ));
+
+    // Mid load (RAM 72%, CPU 68%): steady at configured base 3
+    let steady = policy.effective_max_heavy_jobs(Some(72.0), Some(68.0), true, true);
+    assert_eq!(steady.effective_slots, 3);
+    assert_eq!(steady.headroom_bonus_slots, 0);
+
+    // High load (RAM 86% vs 90%): steps down base 3 -> 1 and rejects at 1 active heavy job
+    let pressured = NodeCapacitySample {
+        ram_pct: Some(86.0),
+        cpu_pct: Some(20.0),
+        active_heavy_jobs: 1,
+        ..node("pressured")
+    };
+    assert_eq!(
+        policy
+            .effective_max_heavy_jobs(Some(86.0), Some(20.0), true, true)
+            .effective_slots,
+        1
+    );
+    assert!(matches!(
+        select_balanced_node(&policy, &[pressured], &[]),
+        BalanceDecision::Saturated { .. }
+    ));
+
+    // Unknown telemetry fails closed (no scale-up when CPU optional; gated when required)
+    let opt_cpu = policy.effective_max_heavy_jobs(Some(20.0), None, true, false);
+    assert!(!opt_cpu.gated);
+    assert_eq!(opt_cpu.effective_slots, 3);
+    assert_eq!(opt_cpu.headroom_bonus_slots, 0);
+    assert!(policy.effective_max_heavy_jobs(Some(20.0), None, true, true).gated);
+    assert!(policy.effective_max_heavy_jobs(None, Some(20.0), true, true).gated);
+
+    // Scale-up stops at 16, and a base above 16 never scales past itself.
+    for (base, expected) in [(12, 16), (16, 16), (20, 20)] {
+        let policy = BalancePolicy { max_heavy_jobs: base, ..policy.clone() };
+        let scaled = policy.effective_max_heavy_jobs(Some(5.0), Some(5.0), true, true);
+        assert_eq!(scaled.effective_slots, expected, "base {base}");
+    }
+
+    // Hard cap MAX_HEAVY_JOBS_PER_NODE is never exceeded
+    let huge = BalancePolicy {
+        max_heavy_jobs: MAX_HEAVY_JOBS_PER_NODE,
+        ..policy
+    };
+    assert_eq!(
+        huge.effective_max_heavy_jobs(Some(10.0), Some(10.0), true, true)
+            .effective_slots,
+        MAX_HEAVY_JOBS_PER_NODE
+    );
 }

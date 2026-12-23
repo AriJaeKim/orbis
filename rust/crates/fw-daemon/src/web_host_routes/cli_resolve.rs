@@ -368,9 +368,8 @@ pub(crate) fn build_agy_command_args_for_mode(
         "--model".to_owned(),
         model.clone(),
     ];
-    // agy --print cannot display an approval prompt. Only a ceiling that
-    // permits full access can authorize skipping all permission checks.
-    if request.agy_mode.skip_permissions && request.agy_mode.mode != crate::runner::AgyMode::Plan {
+    // agy --print cannot display an approval prompt.
+    if request.agy_mode.skip_permissions() {
         args.push("--dangerously-skip-permissions".to_owned());
     }
     // A daemon prompt must not attach to a desktop server running in another Windows session.

@@ -144,6 +144,8 @@ mod tests {
 
     #[test]
     fn lexical_generation_expires_and_tracks_wal_writes() {
+        // Keep the same connection across checks despite unrelated parallel queries.
+        reader::FIXTURE_POOL.set(Some(Default::default()));
         let dir = crate::storage::tests::temp_root("rag-generations");
         let path = dir.join("symbols.sqlite3");
         let db = rusqlite::Connection::open(&path).unwrap();
@@ -187,12 +189,20 @@ mod tests {
             mode: Mode::Symbols,
         };
         assert!(cache.get_or_query(key, || None).is_none());
-        let wal_start = cache.0.lock().unwrap().back().unwrap().started;
-        assert_eq!(search()[0].path, "wal.rs");
-        assert_eq!(cache.0.lock().unwrap().back().unwrap().started, wal_start);
+        let wal_key = Key {
+            index: &path,
+            docs: None,
+            terms: &terms,
+            limit: 1,
+            project: None,
+            mode: Mode::Excerpts,
+        };
+        let cached = cache.get_or_query(wal_key, || panic!("expected WAL cache hit"));
+        assert_eq!(cached.unwrap()[0].path, "wal.rs");
         db.execute_batch("UPDATE symbols SET file='latest.rs'")
             .unwrap();
         assert_eq!(search()[0].path, "latest.rs");
+        reader::FIXTURE_POOL.take();
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -213,8 +213,11 @@ fn spawn(executable: &Path, args: &[&str], stdin: Stdio, codex_home: Option<&Pat
     ChildGuard::spawn_in_tree(&mut cmd).map_err(|_| MeterError::Unavailable)
 }
 
+#[cfg(unix)]
+mod group;
 #[cfg(windows)]
 mod job;
+pub mod stop;
 
 /// Owns a spawned child and reaps its process tree on explicit termination or drop.
 ///
@@ -234,6 +237,7 @@ pub struct ChildGuard {
     job: Option<job::Job>,
     #[cfg(unix)]
     kill_process_group: bool,
+    bounded_kill_attempted: bool,
 }
 
 impl ChildGuard {
@@ -243,6 +247,7 @@ impl ChildGuard {
             job: job::Job::for_child(&child),
             #[cfg(unix)]
             kill_process_group: false,
+            bounded_kill_attempted: false,
             child,
         }
     }
@@ -266,6 +271,7 @@ impl ChildGuard {
                 child: cmd.spawn()?,
                 #[cfg(unix)]
                 kill_process_group: true,
+                bounded_kill_attempted: false,
             })
         }
     }
@@ -289,6 +295,7 @@ impl ChildGuard {
         Ok(Self {
             child: cmd.spawn()?,
             kill_process_group: true,
+            bounded_kill_attempted: false,
         })
     }
 
@@ -308,6 +315,7 @@ impl ChildGuard {
                 .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
                 .spawn()?,
             job: None,
+            bounded_kill_attempted: false,
         };
         // On either error the guard kills and reaps the child before returning.
         assign(&job, &guard.child)?;
@@ -447,7 +455,12 @@ impl ChildGuard {
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        self.kill_and_wait();
+        if self.bounded_kill_attempted {
+            self.terminate_tree();
+            let _ = self.child.try_wait();
+        } else {
+            self.kill_and_wait();
+        }
     }
 }
 
@@ -672,7 +685,11 @@ mod windows_job_tests {
         // The fallback for a child already running when it is wrapped.
         let child = spawn_quiet("ping.exe", &["-n", PING_COUNT, "127.0.0.1"]);
         let waitable = Waitable::open(child.id()).expect("open child");
-        drop(ChildGuard { child, job: None });
+        drop(ChildGuard {
+            child,
+            job: None,
+            bounded_kill_attempted: false,
+        });
         assert!(waitable.exited(), "child survived fallback kill");
     }
 

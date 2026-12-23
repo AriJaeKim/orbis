@@ -700,11 +700,11 @@ fn accepted_message_taint_survives_reload_reply_and_provider_switch() {
     ] {
         assert!(
             inbox
-                .pending_for_target("target", provider, model)
+                .pending_for_target("target", provider, model, true)
                 .is_empty()
         );
     }
-    let allowed = inbox.pending_for_target("target", "agy", Some("gemini-4-neon"));
+    let allowed = inbox.pending_for_target("target", "agy", Some("gemini-4-neon"), true);
     assert_eq!(allowed[0].payload["body"], "private");
     assert_eq!(allowed[0].payload["ml_tainted"], true);
 }

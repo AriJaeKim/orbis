@@ -61,7 +61,6 @@
   const statusFor = on => (on ? STATUS_ACTIVE : STATUS_PAUSED);
   const boolOrNull = v => (typeof v === "boolean" ? v : null); // null = unknown, never false
 
-  // Capabilities: who can change a hook mode and how.
   const CAP_DAEMON_TOGGLE = "daemon_toggle"; // switch writes the daemon guard overlay
   const CAP_SELF_OPT_IN = "self_opt_in";     // module reads its own opt-in settings
   const CAP_CLIENT_INSTALL = "client_install"; // registered in a client hook config by the CLI
@@ -76,7 +75,8 @@
     { key: "guard_commands", label: "Command Guard", event: "PreToolUse", capability: CAP_DAEMON_TOGGLE },
     { key: "prompt_cache_guard", label: "Prompt Cache Guard", event: "PreToolUse", capability: CAP_DAEMON_TOGGLE },
     { key: "surgical_read_guard", label: "Surgical Read Guard", event: "PreToolUse", capability: CAP_DAEMON_TOGGLE },
-    { key: "handoff_snapshot", label: "Handoff Snapshot", event: "Stop", capability: CAP_SELF_OPT_IN },
+    { key: "handoff_snapshot", label: "Handoff Snapshot", event: "Stop, PreCompact, PostToolUse, SessionStart", capability: CAP_SELF_OPT_IN },
+    { key: "child_checkpoint", label: "Child Checkpoint", event: "SessionStart, UserPromptSubmit, PostToolUse", capability: CAP_SELF_OPT_IN },
     { key: "lesson_prompt_inject", label: "Lesson Prompt Inject", event: "UserPromptSubmit", capability: CAP_SELF_OPT_IN },
     { key: "usage_hook", label: "Usage Hook", event: "UserPromptSubmit", capability: CAP_CLIENT_INSTALL },
     { key: "rag_inject", label: "RAG Inject", event: "UserPromptSubmit", capability: CAP_CLIENT_INSTALL },

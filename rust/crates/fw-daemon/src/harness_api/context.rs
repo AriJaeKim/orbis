@@ -19,6 +19,7 @@ pub(super) struct Assembly {
 }
 
 mod policy;
+pub(crate) use policy::resolve_model_policy;
 pub(super) use policy::resolve_policy;
 
 /// Reserve the immutable system prefix before selecting or compacting history.
@@ -226,7 +227,14 @@ fn assemble_for_provider(
         mid_tool_chain,
         store,
         thread,
+        latest.is_some(),
         latest.is_some_and(|m| !m.partial && !m.content.trim().is_empty()),
+        inherited.auto_compact_enabled,
+        &|| {
+            let last = latest.filter(|m| !m.partial && !m.content.trim().is_empty())?;
+            let plan = thread.plan_clear(&last.content, now).ok()?;
+            Some(estimate_text_tokens(&plan.summary))
+        },
     )?;
     // Do not overwrite an unconsumed bookmark with a second clear.
     let action = if restore_sha.is_some() && decision.action == ContextAction::ClearWithHandoff {
@@ -235,7 +243,7 @@ fn assemble_for_provider(
     let lookup = receipts::lookup(
         thread,
         &input.prompt,
-        authorized && effective.auto_compact_enabled && action != ContextAction::ClearWithHandoff,
+        authorized && inherited.auto_compact_enabled && action != ContextAction::ClearWithHandoff,
         now,
     )?;
     if let Some(data) = &lookup {
@@ -250,7 +258,7 @@ fn assemble_for_provider(
             && !decision.rearm
             && !profile.runtime.hysteresis_armed
             && p.handoff_id.as_deref() == thread.clear_events.last().map(|e| e.handoff_message_id.as_str())
-            && effective.auto_compact_enabled
+            && inherited.auto_compact_enabled
     });
     if replay.is_none() {
         eligible.truncate(history_len);
@@ -268,8 +276,8 @@ fn assemble_for_provider(
                 let mut plan = thread
                     .plan_clear(&last.content, now)
                     .map_err(|_| error(409, "handoff_unavailable"))?;
-                if decision.hard > 0
-                    && prefix_tokens + estimate_text_tokens(&plan.summary) >= decision.hard
+                if decision.clear_limit > 0
+                    && prefix_tokens + estimate_text_tokens(&plan.summary) >= decision.clear_limit
                 {
                     return Err(error(409, "restore_too_large"));
                 }
@@ -317,7 +325,7 @@ fn assemble_for_provider(
                 .collect();
             let result = match replay {
                 Some(p) => replay_projection(&turns, p.summarized),
-                None => compact_deterministically(&turns, used, decision.trigger),
+                None => compact_deterministically(&turns, used, decision.compact_trigger),
             };
             eligible.truncate(history_len);
             // Stage one may be sufficient, or the fallback may not fit the budget.
@@ -442,20 +450,58 @@ fn assemble_for_provider(
             .map_err(|code| error(413, code))?;
     }
     messages.push(ChatMessage::user(prompt));
+    let ml_isolation_enabled = input
+        .ml_isolation_override
+        .unwrap_or_else(|| crate::toggles::ml_isolation_enabled(store.state_dir()));
     // Auto is an intermediate placement request. Its worker or inline
     // dispatch enforces the concrete target after selection.
     let deferred_placement = input.recorded_web && (input.target == "auto"
         // An explicit chat pin is rechecked after attaching the frozen context.
-        || (input.interactive_pin && crate::runner::targets::ml_model(&input.target).is_some()));
-    if !deferred_placement && (profile.bindings.ml_claude_excluded == Some(true)
+        || (input.interactive_pin
+            && crate::runner::targets::ml_model(&input.target).is_some()
+            && !crate::dispatch_eval::ml_isolation::is_claude_identifier(&input.model)));
+    if ml_isolation_enabled && !deferred_placement && (profile.bindings.ml_claude_excluded == Some(true)
         // Recorded web prompts inspect the full packet again after late Auto
         // promotion. Native prompts have no later admission step.
         || messages.iter().any(|m| (!input.recorded_web || m.verified_handoff) && m.has_ml_context()))
         && !crate::wake_inbox::mailbox::verified_binding(&input.target, &input.model) {
         return Err(error(409, "ml_provider_excluded"));
     }
-    let projection = (restore_receipt.is_some() || compact.is_some() || (action == ContextAction::None && decision.rearm)).then(|| {
-        Pending::Projection {
+    let compact_snapshot = (compact.is_some() && decision.require_bookmark_verified).then(|| {
+        let input = latest
+            .filter(|m| !m.partial && !m.content.trim().is_empty())
+            .map(|m| {
+                crate::threads::bookmark::BookmarkInput {
+                    source: crate::threads::bookmark::BookmarkSource::AutoCompact,
+                    // Staging escapes, redacts and bounds the text. Cutting it here first could
+                    // split a secret so that redaction no longer recognizes it.
+                    summary: m.content.clone(),
+                    message_id: Some(m.id.clone()),
+                    active_goals: Vec::new(),
+                    pending_tasks: Vec::new(),
+                    open_files: Vec::new(),
+                    key_decisions: Vec::new(),
+                    next_step: None,
+                    generation: None,
+                }
+            });
+        Box::new(crate::threads::profile::CompactSnapshotRequest {
+            require_verified: true,
+            input,
+        })
+    });
+    // Only a compaction that dropped history can have lost an unsaved snapshot.
+    let snapshot_alert = (compact.is_some() && decision.backstop_snapshot_alert).then(|| {
+        eprintln!(
+            "warning: compacting thread {} at backstop without verified snapshot (snapshot_failed_backstop_alert)",
+            thread.id
+        );
+        "snapshot_failed_backstop_alert".to_owned()
+    });
+    let projection = (restore_receipt.is_some()
+        || compact.is_some()
+        || (action == ContextAction::None && decision.rearm))
+        .then(|| Pending::Projection {
             id: thread.id.clone(),
             revision: profile.revision,
             global: Box::new(policy.clone()),
@@ -464,9 +510,10 @@ fn assemble_for_provider(
             restore_receipt,
             defer_restore: false,
             rearm: decision.rearm,
+            snapshot_alert,
+            compact_snapshot,
             at: now,
-        }
-    });
+        });
     Ok(Assembly {
         projection,
         window_tokens: window,

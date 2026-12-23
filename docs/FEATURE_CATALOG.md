@@ -16,7 +16,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 62 |
 | Desktop views | 8 |
 | Desktop panels | 33 |
-| Test suites (files) | 463 |
+| Test suites (files) | 470 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -26,7 +26,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **216 of 222** distinct literals or dynamic prefixes across the full API. **33 of 33** desktop panels have reachable mounts before behavioral overrides. Static checks determine **342** entries. Manifest overrides determine **9** entries.
+Found client requests for **216 of 222** distinct literals or dynamic prefixes across the full API. **33 of 33** desktop panels have reachable mounts before behavioral overrides. Static checks determine **343** entries. Manifest overrides determine **9** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -38,10 +38,10 @@ Found client requests for **216 of 222** distinct literals or dynamic prefixes a
 | Tauri commands | 58 | 0 | 0 | 0 | 58 |
 | Desktop views | 7 | 1 | 0 | 0 | 8 |
 | Desktop panels | 32 | 0 | 1 | 0 | 33 |
-| Hook modes | 12 | 0 | 0 | 0 | 12 |
+| Hook modes | 13 | 0 | 0 | 0 | 13 |
 | Curated loops | 16 | 0 | 0 | 0 | 16 |
 | Mobile shells and screens | 6 | 1 | 0 | 0 | 7 |
-| **Total** | 340 | 3 | 8 | 0 | 351 |
+| **Total** | 341 | 3 | 8 | 0 | 352 |
 
 <details><summary>Per-surface status matrix (API families omit the leading slash)</summary>
 
@@ -60,7 +60,7 @@ Found client requests for **216 of 222** distinct literals or dynamic prefixes a
 | Desktop views | Built / Unwired | `Schedules` |
 | Desktop panels | Live & Wired | `AgentBrainPanel`, `ApprovalInboxPanel`, `ByokByoSubPanel`, `CommercialOpsPanel`, `ConnectorsPanel`, `ContextLifecyclePanel`, `ContextWindowPanel`, `FleetGraphPanel`, `HardwareResourceGatesPanel`, `LicenseDiagnosticsPanel`, `LiveChatComposerPanel`, `OrbitConstellationPanel`, `PreToolSettingsPanel`, `ProRoutingPanel`, `ProSafetyHooksPanel`, `ProjectVisualizerPanel`, `ProviderConnectPanel`, `ProviderPacingAndInstallPanel`, `ProvidersPacingPanel`, `QueueBookmarksPanel`, `RagDirectoryPanel`, `RagVisualizerPanel`, `RefillHookPanel`, `RuleBuilderPanel`, `ScheduledTasksPanel`, `TeamCloudCollaborationPanel`, `ThemeStudioPanel`, `ThreadMailboxPanel`, `TimelinePanel`, `UpdatesPanel`, `VisualizerPanel`, `XrealGlassesHudPanel` |
 | Desktop panels | Partially Wired / Drifted | `ProPowerPanel` |
-| Hook modes | Live & Wired | `auto_refill`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline` |
+| Hook modes | Live & Wired | `auto_refill`, `child_checkpoint`, `dispatch_gate_hook`, `guard_commands`, `guard_paths`, `guard_protected_branches`, `handoff_snapshot`, `lesson_prompt_inject`, `prompt_cache_guard`, `rag_inject`, `surgical_read_guard`, `usage_hook`, `usage_statusline` |
 | Curated loops | Live & Wired | `competitor_parity`, `daemon_meter_health`, `design_cohesiveness_auditor`, `disk_grants_guard`, `dispatch_queue_tick`, `docs_links_hygiene`, `model-capability-calibration`, `morning_review_digest`, `online_research`, `oss_competitor_harvest`, `oss_privacy_security`, `polymath_investigation`, `rag_quality`, `smart_glasses_perf`, `ui_design_guide`, `worktree_cleanup` |
 | Mobile shells and screens | Live & Wired | `ConsoleScreen`, `FleetScreen`, `MonitorScreen`, `SettingsScreen`, `com.fleetwatch.app`, `iOS WebView shell` |
 | Mobile shells and screens | Built / Unwired | `cuw.companion` |
@@ -137,6 +137,10 @@ Source · [auth_store](../rust/crates/fw-daemon/src/auth_store.rs), [tailscale](
 
 **Auto classification** · Live & Wired. `POST /v1/auto/classify` uses local GLiClass when built with `onnx-decision` and started with `FW_DECISION_MODEL_DIR` and `ORT_DYLIB_PATH`. The model directory contains `model.onnx` and `tokenizer.json`. High-risk prompts bypass inference. Missing or incompatible models and uncertain predictions keep the policy category and report `fallback_reason` with null confidence.
 
+**Tool schema sanitization & argument coercion** · Live & Wired. Outbound OpenAI tool schemas in [native_harness/payload.rs](../rust/crates/fw-daemon/src/native_harness/payload.rs) and MCP descriptors in [fw-mcp/src/tools/mod.rs](../rust/crates/fw-mcp/src/tools/mod.rs) run through [schema_sanitizer.rs](../rust/crates/fw-core/src/schema_sanitizer.rs) to fill bare object schemas, drop `$ref`-adjacent `default` keywords, and deterministically rename property keys to `^[a-zA-Z0-9_-]{1,64}$` with reversible unrenaming, rewriting local `#/.../properties/...` `$ref` pointers to the new names (outbound schemas keep their `$ref`s). Incoming MCP tool calls in [protocol.rs](../rust/crates/fw-mcp/src/protocol.rs) resolve against each tool's raw unsanitized schema via [arg_coercion.rs](../rust/crates/fw-core/src/arg_coercion.rs), which follows local `#/...` JSON Pointers with cycle, depth and visit limits, restores original keys, coerces top-level stringified JSON scalars, and stringified objects and arrays, keeps numbers it cannot hold exactly as strings, and rejects NULs revealed by that parsing. Keys declared only under `contains`, `not`, `propertyNames` or `contentSchema` are not unrenamed.
+
+**Delegated child checkpoints & relaunch** · Live & Wired. The opt-in `child_checkpoint` hook writes a redacted checkpoint of at most 2,500 tokens when a delegated Claude or Codex child reaches 100,000 context tokens, and asks it to end with `CONTINUE`. The [daemon](../rust/crates/fw-daemon/src/runner/service/checkpoint.rs) verifies the checkpoint, ends the run as `continued` and starts a fresh child in the same worktree with the original task, at most three times per task. The delegates API reports the chain under `checkpoint`. Relaunches need the hook installed and `delegate_runner` enabled. Scheduled, refill, peer-owned, Antigravity and local model runs are excluded.
+
 **OSS reuse check** · Live & Wired. Settings > General saves `oss_reuse_check` (default on) through /v1/toggles. Implementation and fix workers receive a pre-build search directive. Workers perform the search, locally only in air-gap mode. The daemon does not download code. Set `oss_reuse_licenses` to a nonempty subset of MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC and Unlicense. The [attribution helper](../rust/crates/fw-daemon/src/oss_reuse.rs) returns THANKS.md and NOTICE metadata for exact matches only.
 
 The [Model Drift panel](../web/assets/model_drift_panel.js) reads health, saves thresholds, records observed turns and probes models. Alert acknowledgments last for the browser tab.
@@ -149,13 +153,13 @@ Interactive Codex turns send queued text through `turn/steer`. Only a matching t
 
 Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. Pro rules can be saved and reloaded, but dispatch ignores those rows.
 
-**Never hold (Live & Wired).** Select Never hold per provider in pacing settings (`never_hold` via `POST /v1/providers/pacing-mode` or `provider_pacing` in `POST /v1/toggles`). Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. Both skip meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. Select Auto to return to automatic pacing.
+**Never hold (Live & Wired).** Select Never hold per provider in pacing settings (`never_hold` via `POST /v1/providers/pacing-mode` or `provider_pacing` in `POST /v1/toggles`). Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. Never hold (auto) (`never_hold_auto`) runs one worker over pace or near a host limit, several during burn or under pace. All skip meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. Select Auto to return to automatic pacing.
 
-**Shared skills (Live & Wired).** Fleet > Skills manages sharing via /v1/skills. Claude skips skills with ML markers in any staged file.
+**Shared skills (Live & Wired).** Fleet > Skills manages sharing via /v1/skills. When `claude_ml_context_isolation` is enabled, Claude skips skills with ML markers in any staged file.
 
 **Model discovery (Live & Wired).** Web and Desktop use the provider catalog. Reported capabilities and successful prompt or delegate completions confirm provider-specific models. Only measured samples contribute to performance profiles. A name alone stays pending. Lightweight Antigravity tasks use Helium. Explicit Hydrogen and Fable pins remain available.
 
-**Worker routing (Live & Wired).** Workers stop at 85% session or weekly usage. Blind reviews require `author_provider` and `reviewer_family`. ML work is restricted to Astra 6.3 and Neon. Auto delegates check ranked alternatives before launch. The `routing` receipt records the selected provider, model, effort, node, mode, reason and failed candidates.
+**Worker routing (Live & Wired).** Workers stop at 85% session or weekly usage. Blind reviews require `author_provider` and `reviewer_family`. When `claude_ml_context_isolation` is enabled, routing excludes Claude from ML context. Eligible models for ML work include Astra 6.3, Neon and Gemini Helium (`gemini-helium`). Auto delegates check ranked alternatives before launch. The `routing` receipt records the selected provider, model, effort, node, mode, reason and failed candidates.
 
 **Auto classification (Live & Wired).** `POST /v1/auto/classify`, Auto prompts, dispatch and slot refill share [category selection](../rust/crates/fw-daemon/src/auto_policy/classification.rs). Standard daemon builds include GLiClass. To opt in, set `FW_DECISION_MODEL_DIR` to a trusted absolute local directory containing `model.onnx` and `tokenizer.json` and `ORT_DYLIB_PATH` to the absolute local ONNX Runtime 1.24+ library. Restart after changes. The daemon caches the first load result. High-risk work skips inference. Missing artifacts, uncertain predictions and builds without `onnx-decision` use deterministic rules. Check `backend`, `confidence` and `fallback_reason` in the response. Category suggestions cannot relax confirmation, provider restrictions or Claude ML isolation.
 
@@ -191,7 +195,7 @@ Source · [http/delegate_guards](../rust/crates/fw-daemon/src/http/delegate_guar
 
 **Token Efficiency (Live & Wired).** In Settings under Safety & Hooks, [Token Efficiency](../web/assets/token_efficiency.js) previews and applies editable Claude and Codex limits. Gemini and rtk are inspection only. [fleet-watch token-efficiency](../rust/crates/fw-cli/src/token_efficiency.rs) uses the same daemon routes. Run `apply --dry-run --provider codex` to preview defaults. Rollback requires one provider and restores the entire selected file from `~/.fleet-watch/backups/token-efficiency/`, or undoes creation of an unchanged file. Each restore saves the previous state. Orbis keeps the latest 20 backups per provider and destination. Claude launches default to `MAX_MCP_OUTPUT_TOKENS=12000` unless overridden.
 
-Provider pacing modes accepted by Desktop and the daemon write route · `auto`, `normal`, `catch_up`, `slow`, `burn`, `hold`, `never_hold`, `never_hold_slow`
+Provider pacing modes accepted by Desktop and the daemon write route · `auto`, `normal`, `catch_up`, `slow`, `burn`, `hold`, `never_hold`, `never_hold_slow`, `never_hold_auto`
 
 Source · [http/rw_options](../rust/crates/fw-daemon/src/http/rw_options.rs), [meters](../rust/crates/fw-daemon/src/meters.rs), [token_economics](../rust/crates/fw-daemon/src/token_economics.rs), [balance_input](../rust/crates/fw-daemon/src/balance_input.rs), [colab_pacing](../rust/crates/fw-daemon/src/colab_pacing.rs)
 
@@ -226,6 +230,8 @@ In **Project Memory**, search, create, edit, pin or delete entries and attach ev
 
 **Context packets and routine memory (Live & Wired).** Authenticated browser prompts can save explicit formatting preferences. Project memory search includes archived task preferences. Supplemental limits are 22 KiB for orchestration, 16 KiB for delegates and 8 KiB for local text workers. Peer dispatch excludes local grounding.
 
+**Context precedence & doctor validation** · Live & Wired. Orbis enforces clear-before-compact precedence (`clear + 40,000 <= compact`) across [context_policy](../rust/crates/fw-daemon/src/context_policy/policy.rs) (Claude 120K/175K, Codex 100K/160K, Antigravity 150K/190K defaults, explicit validation errors without silent clamping, and deterministic v1/v2 legacy migration in [migration.rs](../rust/crates/fw-daemon/src/context_policy/migration.rs)), [verifier.rs](../rust/crates/fw-daemon/src/context_policy/verifier.rs) (deferring blocked clears below the compact backstop, requiring snapshot + SHA verification at clear and backstop compaction with emergency alert fallback, 3600s Claude cache TTL default, and `claude-opus-5-6`/`gpt-6.2-sol`/`gpt-6-luna` profiles), and the shared [context_precedence](../rust/crates/fw-core/src/context_precedence.rs) check wired into `fleet-watch doctor`, daemon startup diagnostics, and policy write validation.
+
 ## Governance, Safety & Review
 
 | Capability | API entry points |
@@ -240,14 +246,24 @@ Source · [file_policy](../rust/crates/fw-daemon/src/file_policy.rs), [hook_time
 
 OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 
+**Provider tool permissions** · Live & Wired. Interactive, ad hoc, scheduled and feature-request prompts start Antigravity, Claude, Codex and Gemini CLIs with full access. X watch turns start with auto-accept edits. Managed policy, a chosen thread permission, Plan and read-only lower it for every provider. Calibration runs are read-only. See [SETUP](SETUP.md), Provider tool permissions.
+
+**Redaction hardening & hook output spill** · Live & Wired. Diagnostics export and feedback scrubbing fail closed with `[REDACTED_UNAVAILABLE]` on redaction or serialization failure. Labelled field dumps (`field password: CONCEALED = ...`, `db field ...`), exact-value streaming secrets on delegated subprocess output, and URL `sk-` path slug filtering share [fw-core redact](../rust/crates/fw-core/src/redact.rs). Hook `additionalContext` above `hooks.output_spill.max_chars` (default 10,000) is redacted before [output_spill](../rust/crates/fw-hooks/src/output_spill.rs) writes it for `usage_hook`, `rag_inject`, `lesson_prompt_inject`, and `auto_refill`. Spill files use exclusive creation. Unix requests owner-only mode `0600` and `O_NOFOLLOW`. Windows uses `FILE_FLAG_OPEN_REPARSE_POINT` for no-follow creation and inherits permissions without enforcing an owner-only DACL.
+
+**Preview URL safety** · Live & Wired. Preview open and screenshot requests check the URL with [browser_url_policy.rs](../rust/crates/fw-daemon/src/browser_url_policy.rs) before a browser starts. Loopback, LAN, Tailscale and public addresses are allowed. Refusals return HTTP 400 without echoing the URL: `preview_url_metadata_blocked` (cloud metadata), `preview_url_link_local_blocked`, `preview_url_contains_secret` (userinfo or a key-shaped value) and `invalid_preview_url` (malformed, or not `http`/`https`). The check does not resolve hostnames or follow redirects, so a page that redirects to a blocked address, or a hostname that resolves to one, is not stopped.
+
+**Process-tree cleanup** · Live & Wired. Delegates, custom scripts and preview browsers share [stop.rs](../rust/crates/fw-meters/src/process/stop.rs). On Unix, delegate cancel sends SIGTERM to the parent, waits up to 750 ms, then kills the process group. Windows has no graceful step and kills the Job Object at once. Timeouts, custom scripts and preview capture also kill at once on every platform. The kill then waits up to 800 ms and reports what is left. A delegate summary or script result names the count, or says the exit could not be verified. Preview capture writes the same note to the daemon log. On Unix, a process that starts its own session or group is not killed or counted.
+
+**Snapshots around compaction** · Live & Wired. `handoff_snapshot` writes a bounded, SHA-256-checked snapshot on `PreCompact` without a model call. Opt-in settings hold one proactive Claude Code compaction per session, ask for a clean finish at 80% of the clear threshold, and restore only changed items after compaction (at most 2,500 tokens). See [Snapshot around compaction](hooks.md).
+
 ### Test suites
 
 | Suite | Files | Discovery |
 | --- | --- | --- |
 | Python | 75 | `tests/test_*.py` |
-| Web | 132 | `tests/*.test.*` |
+| Web | 134 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
-| Rust integration | 50 | `rust/crates/*/tests/*.rs` |
+| Rust integration | 55 | `rust/crates/*/tests/*.rs` |
 | Desktop | 192 | `desktop/src/**/*.test.*` |
 | Mobile | 5 | `mobile/tests/*.test.*` |
 | Android Java | 7 | `android/*/test/**/*Test.java` |

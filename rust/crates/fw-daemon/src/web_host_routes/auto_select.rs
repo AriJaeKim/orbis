@@ -270,9 +270,13 @@ pub(crate) fn select_task_route_from_providers(
 }
 
 pub(crate) fn allows_text_delegate(rule: &AutoRoutingRule, policy: &AutoRoutePolicy) -> bool {
-    !policy.ml_isolation() && rule.pinned_provider().is_none()
+    (!policy.claude_ml_context_isolation || !policy.ml_isolation())
+        && rule.pinned_provider().is_none()
         && rule.tier != TaskTier::Complex
-        && policy.task.as_ref().is_some_and(|task| !task.has_ml_context() && task.task_kind != crate::dispatch_eval::TaskKind::BlindReview)
+        && policy.task.as_ref().is_some_and(|task| {
+            (!policy.claude_ml_context_isolation || !task.has_ml_context())
+                && task.task_kind != crate::dispatch_eval::TaskKind::BlindReview
+        })
 }
 
 /// Preview and execution share admission, task data, ordering and explicit pins.

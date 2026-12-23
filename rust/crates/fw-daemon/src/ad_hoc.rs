@@ -187,6 +187,9 @@ pub struct AdHocCreateRequest {
     pub mode: Option<String>,
     #[serde(default)]
     pub device_tier: Option<String>,
+    /// Limit of the thread this run was started from. Callers cannot set it.
+    #[serde(skip)]
+    pub thread_limit: Option<crate::runner::PermissionMode>,
 }
 
 /// Errors produced by [`AdHocStore`].
@@ -271,18 +274,8 @@ fn valid_meta_token(val: &str) -> bool {
 }
 
 fn valid_effort(effort: &str) -> bool {
-    matches!(
-        effort,
-        "auto"
-            | "low"
-            | "medium"
-            | "high"
-            | "xhigh"
-            | "max"
-            | "ultrathink"
-            | "ultra"
-            | "persistent"
-    )
+    matches!(effort, "auto" | "low" | "medium" | "high" | "xhigh"
+        | "max" | "ultrathink" | "ultra" | "persistent")
 }
 
 fn bound_redacted(text: &str, max_chars: usize) -> String {
@@ -784,7 +777,9 @@ impl AdHocStore {
                 &req.touched_paths,
                 now,
             );
-            policy.sync_ml_isolation(toggle_state.as_ref());
+            if config.is_some_and(|cfg| cfg.task_routing_toggles.is_some()) || toggle_state.is_some() {
+                policy.sync_ml_isolation(toggle_state.as_ref());
+            }
             policy.managed = managed.clone();
             apply_pacing_holds_to_policy(
                 &mut policy,
@@ -828,10 +823,11 @@ impl AdHocStore {
         } else {
             (None, None)
         };
-        let effort = configured_route
-            .as_ref()
-            .map(|route| route.effort.as_str().to_owned())
-            .or(effort);
+        let effort = effort.or_else(|| {
+            configured_route
+                .as_ref()
+                .map(|route| route.effort.as_str().to_owned())
+        });
         let (provider, resolved_model) = if is_auto && has_image {
             select_vision_candidate_from_map(
                 snap.status,
@@ -892,6 +888,11 @@ impl AdHocStore {
             )
         };
 
+        if resolved_model.as_deref().is_some_and(fw_core::direct_cli_runner::is_helium)
+            && effort.as_deref().is_some_and(|e| !matches!(e, "low" | "medium" | "high" | "xhigh"))
+        {
+            return Err(AdHocError::InvalidInput("invalid_effort"));
+        }
         if let Some(ref model) = resolved_model
             && is_forbidden_model(model)
         {
@@ -925,8 +926,8 @@ impl AdHocStore {
             let mut explicit = AutoRoutePolicy::default();
             explicit.sync_ml_isolation(toggle_state.as_ref());
             explicit.set_task_context(&prompt, &req.touched_paths);
-            if explicit.excludes_ml_endpoint(&provider) {
-                return Err(AdHocError::ManagedPolicy(409, "claude_ml_context_excluded"));
+            if let Some(code) = explicit.explicit_ml_exclusion(&provider, resolved_model.as_deref()) {
+                return Err(AdHocError::ManagedPolicy(409, code));
             }
             DetachedRoute::Explicit(Box::new(explicit))
         };
@@ -986,9 +987,10 @@ impl AdHocStore {
             history: Vec::new(),
             prompt_id: Some(prompt_id),
             permission_mode: None,
-            agy_mode: crate::web_host_routes::AgyPromptMode::resolve(
-                mode.as_deref(), false, managed.as_ref().and_then(|p| p.limits.max_runtime_mode), false,
-            ),
+            agy_mode: crate::web_host_routes::HeadlessMode::resolve(
+                mode.as_deref(), false, managed.as_ref().and_then(|p| p.limits.max_runtime_mode),
+            )
+            .limit(req.thread_limit.unwrap_or(crate::runner::PermissionMode::FullAccess)),
         };
 
         let store_clone = self.clone();
@@ -1131,8 +1133,8 @@ fn run_detached_worker(
         DetachedRoute::Explicit(mut policy) => {
             // Retrieval and workspace grounding can introduce ML context after admission.
             resolved.inspect_outbound(&mut policy);
-            if policy.excludes_ml_endpoint(&resolved.provider) {
-                return Err(PromptError::Unavailable("claude_ml_context_excluded".into()));
+            if let Some(code) = policy.explicit_ml_exclusion(&resolved.provider, resolved.model.as_deref()) {
+                return Err(PromptError::Unavailable(code.into()));
             }
             executor.execute_with_handoff(resolved, trace_store, None, handoff)
         }
@@ -1506,6 +1508,7 @@ mod tests {
         let rec = store
             .spawn_detached(
                 AdHocCreateRequest {
+                    thread_limit: None,
                     prompt: "summarize release notes".to_owned(),
                     provider: Some("qwen4_local".to_owned()),
                     model: Some("qwen4-local".to_owned()),
@@ -1567,6 +1570,7 @@ mod tests {
         let err = store
             .spawn_detached(
                 AdHocCreateRequest {
+                    thread_limit: None,
                     prompt: "hello".to_owned(),
                     provider: Some("antigravity".to_owned()),
                     model: Some("gemini-4-blocked".to_owned()),
@@ -1591,6 +1595,7 @@ mod tests {
         let rec = store
             .spawn_detached(
                 AdHocCreateRequest {
+                    thread_limit: None,
                     prompt: "background task".to_owned(),
                     provider: Some("qwen4_local".to_owned()),
                     model: None,
@@ -1739,6 +1744,7 @@ mod tests {
         let rec = store
             .spawn_detached(
                 AdHocCreateRequest {
+                    thread_limit: None,
                     prompt: "detached fallback test".into(),
                     provider: Some("auto".into()),
                     model: None,
@@ -1787,6 +1793,7 @@ mod tests {
         let explicit_rec = store
             .spawn_detached(
                 AdHocCreateRequest {
+                    thread_limit: None,
                     prompt: "explicit claude".into(),
                     provider: Some("claude".into()),
                     model: None,

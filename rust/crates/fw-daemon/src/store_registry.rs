@@ -86,6 +86,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("daemon_lock", "daemon.lock", LockOrLog, "runtime::daemon_loop", None),
     store!("daemon_log", "daemon.log", LockOrLog, "runtime::daemon_loop", None),
     store!("delegates", "sessions/delegates/*", CanonicalJson, "threads::store", None),
+    store!("child_checkpoints", "child-checkpoints/*", CanonicalJson, "runner::service::checkpoint", None),
     // Import source only since 0.4.0. Lineage lives in prompt-turns.sqlite3. A file left by an
     // older binary wins over the database row, is imported and then removed.
     store!("restart_runs", "sessions/restart-runs/*", CanonicalJson, "threads::store", None),
@@ -94,7 +95,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("thread_bookmarks", "sessions/bookmarks/*", CanonicalJson, "threads::bookmark", None),
     store!("thread_profiles", "sessions/profiles/*", CanonicalJson, "threads::profile", None),
     store!("threads", "sessions/threads/*", CanonicalJson, "threads::store", None),
-    store!("ceilings", "sessions/permission-ceilings/*", CanonicalJson, "threads::store", None),
+    store!("ceilings", "sessions/permission-ceilings/*", CanonicalJson, "threads::permission_ceiling", None),
     store!("team_collab", "team_collab.json", CanonicalJson, "team_collab", None),
     store!("rag_engine", "rag-engine.json", CanonicalJson, "modular_choices::store", None),
     store!("loops_config", "loops-config.json", CanonicalJson, "modular_choices::store", None),
@@ -106,6 +107,7 @@ pub const STORES: &[StoreSpec] = &[
     store!("x_watch_lock", "<fw>/x-watch-config.json.lock", LockOrLog, "x_watch", None),
     store!("generated_media", "media/*.png", StagedMedia, "storage::local_paths", None),
     store!("backlog_queue", "<fw>/backlog-queue.json", ExternalJson, "backlog::queue", None),
+    store!("hook_outputs", "<spill-dir>/<session>/*.txt", ExternalText, "fw_hooks::output_spill", None),
     store!("hook_config", "<fw>/hooks-config.json", ExternalJson, "web_host_routes::hooks_toggle", None),
     store!("skill_config", "<skill>/config.json", ExternalJson, "web_host_routes::hooks_toggle", None),
     store!("warm_budget", "<fw>/<warm-profile>/budget.json", ExternalJson, "colab_clear_lock", None),

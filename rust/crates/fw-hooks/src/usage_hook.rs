@@ -551,11 +551,20 @@ pub fn run_io_cfg(skill: &Path, stdin: impl Read, mut stdout: impl Write, cfg: &
     // SessionStart also fires after compaction, with the same session id.
     // An anonymous event cannot establish continuity with a previous caller.
     let force_refresh = event == "SessionStart" || sid == "?" || sid.trim().is_empty();
-    let text = inject::cap_utf8(
-        &compute_cfg_refresh(skill, &sid, cfg, force_refresh),
-        cfg.max_bytes,
+    let raw_text = compute_cfg_refresh(skill, &sid, cfg, force_refresh);
+    if !EVENTS_WITH_CONTEXT.contains(&event.as_str()) {
+        return;
+    }
+    let spill_cfg = crate::output_spill::HookSpillConfig::load(Some(skill));
+    let spilled = crate::output_spill::spill_if_oversized(
+        &raw_text,
+        Some(&sid),
+        "usage_hook",
+        &spill_cfg,
+        Some(skill),
     );
-    if !text.is_empty() && EVENTS_WITH_CONTEXT.contains(&event.as_str()) {
+    let text = inject::cap_utf8(&spilled, cfg.max_bytes);
+    if !text.is_empty() {
         let mut inner = Map::new();
         inner.insert("hookEventName".to_owned(), Value::String(event));
         inner.insert("additionalContext".to_owned(), Value::String(text));

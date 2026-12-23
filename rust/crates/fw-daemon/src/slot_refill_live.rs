@@ -1,11 +1,17 @@
 //! Local observations use one shared pool because backlog rows have no provider affinity.
 use super::*;
 use crate::toggles::{ToggleState, ToggleStore};
+use crate::slot_refill_concurrency::{burn_raises_quota_cap, host_constrained, stream_concurrency};
+use fw_core::pacing_concurrency::StreamConcurrency;
 use fw_core::slot_refill::{ProviderGateDecision, SlotRefillPolicy, plan_refills};
 use rusqlite::{Connection, OpenFlags};
 
 #[path = "slot_refill_jobs.rs"]
 mod jobs;
+#[path = "slot_refill_summary.rs"]
+mod cached;
+pub(crate) use cached::summary;
+use cached::allowed_providers;
 
 const MAX_SCAN_ROWS: usize = 256;
 const LOCAL_POOL: &str = "local";
@@ -20,11 +26,12 @@ fn settings(dir: &Path) -> Option<(ToggleState, SlotRefillPolicy, Value)> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
         Err(_) => return None,
     };
-    let policy = effective_policy(&t, &config)?;
+    let policy = effective_policy(dir, &t, &config)?;
     Some((t, policy, config))
 }
 
-fn effective_policy(t: &ToggleState, config: &Value) -> Option<SlotRefillPolicy> {
+/// Scale-up needs both the config flag and the Auto Mode policy to allow it.
+fn effective_policy(dir: &Path, t: &ToggleState, config: &Value) -> Option<SlotRefillPolicy> {
     let mut policy = fw_hooks::auto_refill::policy(config)?;
     if let Some(engine) = &t.engine_settings {
         engine.slot_refill.apply_to(&mut policy);
@@ -32,7 +39,32 @@ fn effective_policy(t: &ToggleState, config: &Value) -> Option<SlotRefillPolicy>
             policy.max_open_prs = Some(policy.max_open_prs.map_or(limit, |max| max.min(limit)));
         }
     }
+    policy.dynamic_scaling_enabled &=
+        crate::auto_policy::AutoPolicyStore::auto_adjust_capabilities_for_dir(dir);
     Some(policy)
+}
+
+/// Resolve the effective `SlotRefillPolicy` for `dir` and `t`, falling back to defaults plus
+/// `t.engine_settings` when `config.json` is absent or unreadable.
+pub(crate) fn effective_policy_for_state(dir: &Path, t: &ToggleState) -> SlotRefillPolicy {
+    dir.parent()
+        .and_then(|root| {
+            verify_dir_no_reparse(root).ok()?;
+            let limits = fw_core::json::Limits::default();
+            let config = match read(&root.join("config.json"), limits.max_bytes) {
+                Ok(bytes) => fw_core::json::parse_strict(&bytes, limits).ok()?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => json!({}),
+                Err(_) => return None,
+            };
+            effective_policy(dir, t, &config)
+        })
+        .unwrap_or_else(|| {
+            let mut policy = SlotRefillPolicy::default();
+            if let Some(engine) = &t.engine_settings {
+                engine.slot_refill.apply_to(&mut policy);
+            }
+            policy
+        })
 }
 
 fn live_open_prs_count(
@@ -182,6 +214,7 @@ fn backlog(
             && active.is_some_and(|n| n >= candidate_capacity(t, policy, &input.snapshot, &provider))
         {
             skipped_for_capacity = true;
+            routes.burn_queued |= input.snapshot.burn_mode_providers.contains(&provider);
             routes.selected.remove(&candidate.task_id);
             continue;
         }
@@ -199,6 +232,7 @@ fn backlog(
             routes.selected.remove(&candidate.task_id);
             continue;
         }
+        routes.burn_queued |= input.snapshot.burn_mode_providers.contains(&provider);
         routes.cursor = None;
         candidate.provider = provider;
         input.candidates.push(candidate);
@@ -286,7 +320,7 @@ fn pacing_gate(status: &Value, modes: &Value, provider: &str) -> ProviderGateDec
     pacing_gate_with_toggles(status, modes, None, provider)
 }
 
-fn pacing_gate_with_toggles(
+pub(crate) fn pacing_gate_with_toggles(
     status: &Value,
     modes: &Value,
     toggles: Option<&ToggleState>,
@@ -318,8 +352,7 @@ fn pacing_gate_with_toggles(
             reserve = reserve.max(pacing.reserve_5h_pct.unwrap_or_default());
         }
     }
-    // Use the same burn authority as the refill snapshot. An alias cannot opt us in.
-    let burn = provider_burn_mode(modes, toggles, provider);
+    let burn = burn_raises_quota_cap(modes, toggles, provider);
     let hard_cap = configured_cap.unwrap_or(DEFAULT_HARD_CAP_PCT).min(if burn {
         100.0
     } else {
@@ -384,6 +417,7 @@ fn local(
     status: &Value,
     active: Option<usize>,
     ram: Option<f64>,
+    cpu: Option<f64>,
     open_prs: Option<u32>,
     routes: &mut Routes,
 ) -> Option<Input> {
@@ -403,23 +437,27 @@ fn local(
             active_slots_per_pool: active.map(|n| (LOCAL_POOL.into(), n)).into_iter().collect(),
             active_slots_per_host: active.map(|n| (LOCAL_POOL.into(), n)).into_iter().collect(),
             current_ram_pct: ram,
+            current_cpu_pct: cpu,
             active_heavy_local: (routes.sample_heavy)()?,
             provider_gates: gates,
-            burn_mode_providers: t
-                .providers
-                .iter()
-                .filter(|(_, v)| v.burn_mode)
-                .map(|(k, _)| k.clone())
-                .collect(),
+            burn_mode_providers: Default::default(),
+            serial_providers: Default::default(),
             active_conflict_keys: Default::default(),
             open_prs_count: open_prs,
         },
         candidates: vec![],
     };
-    for provider in input.snapshot.provider_gates.keys().filter(|p| modes["provider_pacing_modes"][*p] == "burn") {
-        input.snapshot.burn_mode_providers.insert(provider.into());
+    let policy = effective_policy(dir, t, config);
+    let constrained = policy.as_ref().is_some_and(|p| host_constrained(p, ram, cpu));
+    let now = chrono::Utc::now();
+    for provider in input.snapshot.provider_gates.keys().chain(t.providers.keys()) {
+        let group = match stream_concurrency(status, &modes, routes.providers, Some(t), provider, constrained, now) {
+            StreamConcurrency::Parallel => &mut input.snapshot.burn_mode_providers,
+            StreamConcurrency::Serial => &mut input.snapshot.serial_providers,
+            StreamConcurrency::Normal => continue,
+        };
+        group.insert(provider.clone());
     }
-    let policy = effective_policy(t, config);
     backlog(dir, t, policy.as_ref(), automatic_refill(t), active, routes, &mut input)?;
     Some(input)
 }
@@ -428,20 +466,20 @@ fn automatic_refill(t: &ToggleState) -> bool {
     t.engine_settings.as_ref().is_some_and(|e| e.slot_refill.enabled)
 }
 
-fn provider_burn_mode(modes: &Value, toggles: Option<&ToggleState>, provider: &str) -> bool {
-    modes["provider_pacing_modes"][provider] == "burn"
-        || toggles
-            .and_then(|t| t.providers.get(provider))
-            .is_some_and(|p| p.burn_mode)
-}
-
 fn candidate_capacity(
     t: &ToggleState,
     policy: &SlotRefillPolicy,
     snapshot: &SlotSnapshot,
     provider: &str,
 ) -> usize {
-    crate::engine_limits_gate::refill_capacity(t, policy, snapshot.burn_mode_providers.contains(provider))
+    let cap = crate::engine_limits_gate::refill_capacity(
+        t,
+        policy,
+        snapshot.burn_mode_providers.contains(provider),
+        snapshot.current_ram_pct,
+        snapshot.current_cpu_pct,
+    );
+    if snapshot.serial_providers.contains(provider) { cap.min(1) } else { cap }
 }
 
 // Dispatch uses task ID order, while the scan resumes by priority and sequence.
@@ -463,6 +501,10 @@ impl HeldCursor {
 pub(crate) struct SlotRefillRuntime {
     pub failover: Option<std::sync::Arc<crate::workload_balancer::WorkloadBalancer>>,
     sample_heavy: fn() -> Option<usize>,
+    /// Resets the process-wide CPU delta baseline, so `tick` calls it at most once.
+    sample_cpu: fn() -> Option<f64>,
+    /// Background host readings, which can be re-read mid-tick without a reset.
+    pub telemetry: Option<std::sync::Arc<crate::resource_telemetry::ResourceTelemetry>>,
     pub queue: crate::backlog::QueueSync,
     pub worktrees: Option<std::sync::Arc<crate::worktrees::WorktreeService>>,
     pub pr_snapshot: Option<std::sync::Arc<dyn crate::live_routes::PrSnapshotBackend>>,
@@ -476,11 +518,23 @@ impl SlotRefillRuntime {
     #[cfg(test)]
     pub(crate) fn new(store: crate::auto_policy::AutoPolicyStore) -> Self {
         // Cargo and concurrent host builds must not occupy fixture slots.
-        Self { sample_heavy: || Some(0), ..Self::with_providers(store, Value::Null) }
+        Self { sample_heavy: || Some(0), sample_cpu: || None, ..Self::with_providers(store, Value::Null) }
     }
 
     pub(crate) fn with_providers(store: crate::auto_policy::AutoPolicyStore, providers: Value) -> Self {
-        Self { failover: None, sample_heavy: jobs::sample, store, providers, cursor: None, queue: Default::default(), worktrees: None, pr_snapshot: None, repos: Default::default() }
+        Self {
+            failover: None,
+            sample_heavy: jobs::sample,
+            sample_cpu: crate::host::sample_cpu_pct,
+            telemetry: None,
+            store,
+            providers,
+            cursor: None,
+            queue: Default::default(),
+            worktrees: None,
+            pr_snapshot: None,
+            repos: Default::default(),
+        }
     }
 }
 
@@ -507,6 +561,9 @@ pub(crate) fn tick(
         return Ok(Outcome::Cleared);
     };
     let mut ram = sample_ram();
+    let telemetry = runtime.telemetry.clone();
+    let cached_cpu = || telemetry.as_ref().and_then(|t| t.host_load().1);
+    let mut cpu = cached_cpu().or_else(runtime.sample_cpu);
     let active = sample_prompts().and_then(|count| match sessions {
         Some(svc) => count.checked_add(svc.refill_delegate_count(None)?),
         None => Some(count),
@@ -536,7 +593,7 @@ pub(crate) fn tick(
                 return None;
             }
             Some((
-                sanitize(local(dir, &t, &config, status, active, ram, open_prs, &mut routes)?)?,
+                sanitize(local(dir, &t, &config, status, active, ram, cpu, open_prs, &mut routes)?)?,
                 at,
                 "daemon_live",
             ))
@@ -549,11 +606,12 @@ pub(crate) fn tick(
     let counts = &snapshot.active_slots_per_pool;
     let active =
         (!counts.is_empty()).then(|| counts.values().copied().fold(0usize, usize::saturating_add));
-    let target = policy.target_slots_per_pool;
     let assignments = plan_refills(&policy, &snapshot, &candidates).assignments;
 
     let burn_mode = candidates.iter().any(|c| snapshot.burn_mode_providers.contains(&c.provider));
-    let cap = crate::engine_limits_gate::refill_capacity(&t, &policy, automatic && burn_mode);
+    let cap = crate::engine_limits_gate::refill_capacity(
+        &t, &policy, automatic && burn_mode, snapshot.current_ram_pct, snapshot.current_cpu_pct,
+    );
     let planned = active.map(|n| assignments.len().min(cap.saturating_sub(n)));
     let mut current = active;
     let mut launched = 0;
@@ -562,6 +620,7 @@ pub(crate) fn tick(
         (_, _, _, None) => "occupancy_unavailable",
         (_, None, _, _) => "executor_unavailable",
         _ if !policy.allows_ram(ram) => "ram_guard",
+        _ if !policy.allows_cpu(cpu) => "cpu_guard",
         (_, Some(svc), Some(n), Some(planned)) if n < cap && planned > 0 => {
             let mut outcome = "idle";
             if let Ok(mut db) = crate::backlog::Ledger::open(dir) {
@@ -612,20 +671,27 @@ pub(crate) fn tick(
                                     {
                                         return Err("provider_held");
                                     }
-                                    fresh = effective_policy(settings, &config)
-                                        .filter(|p| p.enabled).ok_or("refill_disabled")?;
-                                    let live_burn =
-                                        provider_burn_mode(&modes, Some(settings), &candidate.provider);
+                                    fresh = effective_policy(dir, settings, &config)
+                                        .filter(|p| p.enabled)
+                                        .ok_or("refill_disabled")?;
+                                    let concurrency = stream_concurrency(
+                                        status, &modes, routes.providers, Some(settings), &candidate.provider,
+                                        host_constrained(&fresh, ram, cpu), chrono::Utc::now(),
+                                    );
+                                    let burn = concurrency == StreamConcurrency::Parallel;
                                     let cap = crate::engine_limits_gate::refill_capacity(
-                                        settings, &fresh, live_burn,
+                                        settings, &fresh, burn, ram, cpu,
                                     );
-                                    let slow = crate::web_host_routes::never_hold_slow(
-                                        &modes, Some(settings), &candidate.provider,
-                                    );
+                                    let slow = concurrency == StreamConcurrency::Serial;
                                     (&fresh, if slow { cap.min(1) } else { cap }, slow)
                                 } else {
                                     ram = sample_ram();
-                                    (&policy, candidate_cap, false)
+                                    cpu = cached_cpu().or(cpu);
+                                    let live_cap = crate::engine_limits_gate::refill_capacity(
+                                        &t, &policy, snapshot.burn_mode_providers.contains(&candidate.provider), ram, cpu,
+                                    );
+                                    let slow = snapshot.serial_providers.contains(&candidate.provider);
+                                    (&policy, if slow { live_cap.min(1) } else { live_cap }, slow)
                                 };
                                 current = sample_prompts().and_then(|n| n.checked_add(delegates));
                                 if slow {
@@ -634,7 +700,7 @@ pub(crate) fn tick(
                                         n.checked_add(workers)
                                     });
                                 }
-                                crate::engine_limits_gate::admit_refill(limits, cap, current, ram)
+                                crate::engine_limits_gate::admit_refill(limits, cap, current, ram, cpu)
                             },
                             svc,
                             &candidate.provider,
@@ -644,7 +710,8 @@ pub(crate) fn tick(
                             |prompt, settings| {
                                 approval_held = !routes.admission(settings, prompt).is_some_and(|policy| {
                                     policy.allows_endpoint(&candidate.provider)
-                                        && (!policy.ml_isolation()
+                                        && (!policy.claude_ml_context_isolation
+                                            || !policy.ml_isolation()
                                             || crate::runner::targets::ml_target(&candidate.provider, &route.model))
                                 });
                                 !approval_held
@@ -682,13 +749,17 @@ pub(crate) fn tick(
         }
         _ => "idle",
     };
-    let refresh =
-        automatic && (launched > 0 || current != active || ram != snapshot.current_ram_pct);
+    let refresh = automatic
+        && (launched > 0
+            || current != active
+            || ram != snapshot.current_ram_pct
+            || cpu != snapshot.current_cpu_pct);
     let active = current;
     // Re-read the queue after claims so the hook sees the new occupancy and
     // conflict keys, and only work that is still queued.
     let (snapshot, candidates) = if refresh {
-        let Some(updated) = local(dir, &t, &config, status, active, ram, open_prs, &mut routes).and_then(sanitize) else {
+        routes.burn_queued = false;
+        let Some(updated) = local(dir, &t, &config, status, active, ram, cpu, open_prs, &mut routes).and_then(sanitize) else {
             clear(dir)?;
             return Ok(Outcome::Cleared);
         };
@@ -696,44 +767,27 @@ pub(crate) fn tick(
     } else {
         (snapshot, candidates)
     };
-    let summary = json!({"dispatch_status":dispatch_status,"launched":launched,"enabled":true,"min_active_streams":target,"active_slots":active,
-        "max_active_streams":policy.max_active_streams,"max_ram_pct":policy.max_ram_pct,
-        "open_slots":active.map(|n|cap.saturating_sub(n)),"planned_refills":active.and(planned),"source":source});
+    let burn_active = automatic
+        && (routes.burn_queued || candidates.iter().any(|c| snapshot.burn_mode_providers.contains(&c.provider)));
+    let final_scaling = crate::engine_limits_gate::refill_capacity_details(
+        &t, &policy, burn_active, snapshot.current_ram_pct, snapshot.current_cpu_pct,
+    );
+    let final_cap = final_scaling.effective_slots;
+    let effective_slots = snapshot.current_ram_pct.map(|_| final_cap);
+    let headroom_slots = snapshot.current_ram_pct.map(|_| final_scaling.headroom_bonus_slots);
+    let mut summary = json!({"dispatch_status":dispatch_status,"launched":launched,"enabled":true,
+        "effective_slots":effective_slots,"effective_target_slots":effective_slots,"resource_headroom_slots":headroom_slots,
+        "active_slots":active,"ram_pct":snapshot.current_ram_pct,"cpu_pct":snapshot.current_cpu_pct,
+        "open_slots":active.map(|n|final_cap.saturating_sub(n)),"planned_refills":active.and(planned),"source":source});
+    summary["burn_active"] = json!(burn_active);
+    summary["parallel_providers"] = json!(allowed_providers(&snapshot, &snapshot.burn_mode_providers));
+    summary["serial_providers"] = json!(allowed_providers(&snapshot, &snapshot.serial_providers));
+    for (key, value) in cached::capacity_settings(&t, &policy) {
+        summary[key] = value;
+    }
     let doc = json!({"observed_at":at.floor() as u64,"snapshot":snapshot,"candidates":candidates,"summary":summary});
     atomic(&dir.join(OUTPUT_FILE), &serde_json::to_vec(&doc)?, None)?;
     Ok(Outcome::Published)
-}
-
-pub(crate) fn summary(dir: &Path) -> Value {
-    let Some((_, policy, _)) = settings(dir) else {
-        return json!({"enabled":null,"source":"config_error","dispatch_status":"config_error",
-            "min_active_streams":null,"max_active_streams":null,"max_ram_pct":null,
-            "active_slots":null,"open_slots":null,"planned_refills":null,"launched":null});
-    };
-    let target = policy.target_slots_per_pool;
-    if policy.enabled
-        && let Ok(bytes) = read(&dir.join(OUTPUT_FILE), MAX_INPUT_BYTES * 2)
-        && let Ok(doc) = serde_json::from_slice::<Value>(&bytes)
-        && let Some(at) = doc["observed_at"].as_f64()
-        && (0.0..=MAX_INPUT_AGE_S).contains(&(epoch_now() - at))
-        && doc["summary"]["min_active_streams"] == target
-        && doc["summary"]["max_active_streams"] == json!(policy.max_active_streams)
-        && doc["summary"]["max_ram_pct"].as_f64() == Some(policy.max_ram_pct)
-    {
-        let s = &doc["summary"];
-        return json!({
-            "enabled": true, "min_active_streams": target,
-            "max_active_streams": policy.max_active_streams, "max_ram_pct": policy.max_ram_pct,
-            "dispatch_status":s["dispatch_status"],"launched":s["launched"].as_u64(),
-            "active_slots": s["active_slots"].as_u64(),
-            "open_slots": s["open_slots"].as_u64(),
-            "planned_refills": s["planned_refills"].as_u64(),
-            "source": if s["source"] == "external_input" {"external_input"} else {"daemon_live"}
-        });
-    }
-    json!({"enabled":policy.enabled,"min_active_streams":target,"active_slots":null,"open_slots":null,
-        "max_active_streams":policy.max_active_streams,"max_ram_pct":policy.max_ram_pct,
-        "planned_refills":null,"source":if policy.enabled {"daemon_live"}else{"disabled"}})
 }
 
 #[cfg(test)]

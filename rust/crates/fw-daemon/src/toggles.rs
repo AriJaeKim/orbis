@@ -54,6 +54,16 @@ pub use state::{
 };
 pub use store::{ToggleError, ToggleStore};
 
+/// Fail-closed check of `safety_guardrails.claude_ml_context_isolation`.
+/// Returns `false` only when `toggles.json` loads cleanly and explicitly disables the guard.
+#[must_use]
+pub(crate) fn ml_isolation_enabled(state_dir: &Path) -> bool {
+    ToggleStore::new(state_dir)
+        .load()
+        .ok()
+        .is_none_or(|state| state.safety_guardrails.claude_ml_context_isolation)
+}
+
 /// Route path for reading and updating live daemon/provider toggles.
 pub const TOGGLES_PATH: &str = "/v1/toggles";
 /// Current persisted and response schema version for `/v1/toggles`.

@@ -175,27 +175,27 @@ impl VerifiedDir {
             _ancestors: ancestors,
         })
     }
-    fn open(&self, name: &str, mode: Mode) -> io::Result<File> {
+    fn open_file(&self, name: &str, mode: Mode) -> io::Result<File> {
         component(name)?;
         let file = platform::open(&self.handle, name, mode)?;
         platform::id(&file, false)?;
         Ok(file)
     }
     fn leaf(&self, name: &str) -> io::Result<Option<File>> {
-        match self.open(name, Mode::Probe) {
+        match self.open_file(name, Mode::Probe) {
             Ok(f) => Ok(Some(f)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
     fn verify(&self, name: &str, file: &File) -> io::Result<()> {
-        if platform::id(&self.open(name, Mode::Probe)?, false)? != platform::id(file, false)? {
+        if platform::id(&self.open_file(name, Mode::Probe)?, false)? != platform::id(file, false)? {
             return Err(unsafe_path());
         }
         Ok(())
     }
     pub fn bounded_read(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
-        let file = self.open(name, Mode::Read)?;
+        let file = self.open_file(name, Mode::Read)?;
         let before = file.metadata()?;
         if before.len() > limit as u64 {
             return Err(io::Error::new(
@@ -227,10 +227,36 @@ impl VerifiedDir {
         }
         Ok(data)
     }
+    /// Read a file another process may still be publishing with [`Self::create_exclusive`].
+    /// An empty, changing or still exclusively held file is read again for about a second.
+    pub(crate) fn published_read(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
+        let mut attempts = 100_u32;
+        loop {
+            attempts -= 1;
+            match self.bounded_read(name, limit) {
+                Ok(data) if !data.is_empty() || attempts == 0 => return Ok(data),
+                Ok(_) => {}
+                Err(e)
+                    if attempts > 0
+                        && (e.kind() == io::ErrorKind::Interrupted || sharing(&e)) => {}
+                Err(e) => return Err(e),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    /// Read at most the first `limit` bytes of a verified regular file. The file may
+    /// still be growing: appended bytes do not change its head.
+    pub fn bounded_head(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        self.open_file(name, Mode::Read)?
+            .take(limit as u64)
+            .read_to_end(&mut data)?;
+        Ok(data)
+    }
     /// Read at most the last `limit` bytes of a verified regular file.
     /// Returns the tail bytes and the file length observed before the read.
     pub fn bounded_tail(&self, name: &str, limit: usize) -> io::Result<(Vec<u8>, u64)> {
-        let mut file = self.open(name, Mode::Read)?;
+        let mut file = self.open_file(name, Mode::Read)?;
         let before = file.metadata()?;
         let start = before.len().saturating_sub(limit as u64);
         file.seek(SeekFrom::Start(start))?;
@@ -254,6 +280,19 @@ impl VerifiedDir {
         self.atomic_replace_checked(name, data, || Ok(()))
     }
 
+    /// Create `name` exclusively with `data`. Returns `Ok(true)` if created, `Ok(false)`
+    /// if a file already exists at `name`. Never follows links or overwrites an existing file.
+    pub fn create_exclusive(&self, name: &str, data: &[u8]) -> io::Result<bool> {
+        let mut file = match self.open_file(name, Mode::Stage) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(true)
+    }
+
     /// Recheck the caller's precondition after syncing and before each rename.
     /// The caller must serialize writers through the entire operation.
     pub(crate) fn atomic_replace_checked<E: From<io::Error>>(
@@ -264,7 +303,7 @@ impl VerifiedDir {
     ) -> Result<(), E> {
         self.leaf(name)?;
         let stage = format!(".{name}.{}.tmp", unique_token()?);
-        let mut file = self.open(&stage, Mode::Stage)?;
+        let mut file = self.open_file(&stage, Mode::Stage)?;
         let result = (|| {
             file.write_all(data)?;
             file.sync_all()?;
@@ -303,7 +342,7 @@ impl VerifiedDir {
             return Err(unsafe_path());
         }
         for rotated in [false, true] {
-            let mut file = self.open(name, Mode::Append)?;
+            let mut file = self.open_file(name, Mode::Append)?;
             if rotated || file.metadata()?.len() <= limit {
                 self.verify(name, &file)?;
                 return file.write_all(data);
@@ -311,7 +350,7 @@ impl VerifiedDir {
             let prior = platform::id(&file, false)?;
             // Windows append handles deny delete sharing. Recheck identity after reopening.
             drop(file);
-            let current = self.open(name, Mode::Rotate)?;
+            let current = self.open_file(name, Mode::Rotate)?;
             if prior != platform::id(&current, false)? {
                 return Err(unsafe_path());
             }

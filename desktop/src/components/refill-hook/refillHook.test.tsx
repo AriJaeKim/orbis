@@ -92,6 +92,13 @@ describe("defaults and slot_refill wire mapping", () => {
       maxActiveStreams: null,
       ramCeilingPct: 90,
     });
+    expect(toSlotRefillConfig(cfg, { burn_min_streams: 1 })).toEqual({
+      enabled: true,
+      min_active_streams: 8,
+      max_active_streams: 24,
+      max_ram_pct: 85,
+      burn_min_streams: 1,
+    });
   });
 });
 

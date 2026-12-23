@@ -77,6 +77,7 @@ mod tests {
             state: DelegateState::Completed,
             summary: Some("private output".into()),
             emitted_at: "2026-12-18T00:00:00Z".into(),
+            survivors: None,
         });
         assert_eq!(bus.replay_len(), 2);
         assert_eq!(

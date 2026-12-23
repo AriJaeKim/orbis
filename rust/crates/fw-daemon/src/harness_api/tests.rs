@@ -1,6 +1,7 @@
 //! End-to-end tests for `POST /v1/harness/prompt`: a mock OpenAI-compatible loopback
 //! server behind the real [`LoopbackServer`], [`LoopbackHttpTransport`] and [`EventBus`].
 use super::*;
+mod context_policy_lifecycle;
 mod receipts;
 use crate::{
     http::{BearerToken, LoopbackServer, Snapshot},

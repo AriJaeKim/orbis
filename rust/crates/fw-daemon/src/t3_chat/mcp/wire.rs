@@ -1,6 +1,6 @@
 //! A short-lived, loopback-only MCP exchange. Never follow redirects, retry, or
 //! expose upstream bodies to the web client. Reuse the native HTTP framing caps.
-use super::{PROTOCOL, SecretValue, Value};
+use super::{Failure, PROTOCOL, SecretValue, Value};
 use crate::native_harness::exchange_loopback_http;
 use fw_core::json::{Limits, parse_strict};
 use std::{
@@ -28,10 +28,16 @@ impl<'a> Transport<'a> {
         }
     }
 
-    pub(super) fn post(&mut self, body: Value, deadline: Instant) -> Option<Value> {
-        let id = body.get("id").map(Value::as_u64).unwrap_or(Some(0))?;
-        let data = serde_json::to_vec(&body).ok()?;
-        let (status, headers, bytes) = self.request("POST", &data, deadline)?;
+    pub(super) fn post(
+        &mut self, body: Value, deadline: Instant, recheck: Option<&dyn Fn(bool) -> bool>,
+    ) -> Result<Value, Failure> {
+        let id = body.get("id").map(Value::as_u64).unwrap_or(Some(0)).ok_or(Failure::Unavailable)?;
+        let data = serde_json::to_vec(&body).map_err(|_| Failure::Unavailable)?;
+        let (status, headers, bytes) = self.request("POST", &data, deadline, recheck)?;
+        self.decode(id, status, headers, &bytes).ok_or(Failure::Unconfirmed)
+    }
+
+    fn decode(&mut self, id: u64, status: u16, headers: Headers, bytes: &[u8]) -> Option<Value> {
         if !(200..300).contains(&status) {
             return None;
         }
@@ -47,9 +53,9 @@ impl<'a> Transport<'a> {
         }
         let mime = headers.mime?;
         if mime.eq_ignore_ascii_case("application/json") {
-            result(parse(&bytes)?, id)
+            result(parse(bytes)?, id)
         } else if mime.eq_ignore_ascii_case("text/event-stream") {
-            events(&bytes, id)
+            events(bytes, id)
         } else {
             None
         }
@@ -57,7 +63,7 @@ impl<'a> Transport<'a> {
 
     pub(super) fn close(&mut self, deadline: Instant) {
         if self.session.is_some() {
-            let _ = self.request("DELETE", &[], deadline);
+            let _ = self.request("DELETE", &[], deadline, None);
             self.session = None;
         }
     }
@@ -67,9 +73,21 @@ impl<'a> Transport<'a> {
         method: &str,
         data: &[u8],
         deadline: Instant,
-    ) -> Option<(u16, Headers, Vec<u8>)> {
-        let timeout = deadline.checked_duration_since(Instant::now())?;
-        let mut stream = TcpStream::connect_timeout(&self.addr, timeout).ok()?;
+        recheck: Option<&dyn Fn(bool) -> bool>,
+    ) -> Result<(u16, Headers, Vec<u8>), Failure> {
+        let timeout = deadline.checked_duration_since(Instant::now()).ok_or(Failure::Unavailable)?;
+        let stream = TcpStream::connect_timeout(&self.addr, timeout).map_err(|_| Failure::Unavailable)?;
+        self.exchange(stream, method, data, deadline, recheck)
+    }
+
+    fn exchange(
+        &self,
+        mut stream: TcpStream,
+        method: &str,
+        data: &[u8],
+        deadline: Instant,
+        recheck: Option<&dyn Fn(bool) -> bool>,
+    ) -> Result<(u16, Headers, Vec<u8>), Failure> {
         let mut request = format!(
             "{method} /mcp HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\
             Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n\
@@ -88,12 +106,19 @@ impl<'a> Transport<'a> {
         request.extend_from_slice(b"\r\n");
         request.extend_from_slice(data);
         let mut headers = None;
+        if Instant::now() >= deadline {
+            return Err(Failure::Unavailable);
+        }
+        if recheck.is_some_and(|check| !check(true)) {
+            return Err(Failure::NotSendable);
+        }
+        // A write or receipt failure from here can mean the tool already ran.
         let response =
             exchange_loopback_http(&mut stream, &request, RESPONSE_BYTES, deadline, |block| {
                 headers = Headers::read(block)
             })
-            .ok()?;
-        Some((response.status, headers?, response.body))
+            .map_err(|_| Failure::Unconfirmed)?;
+        Ok((response.status, headers.ok_or(Failure::Unconfirmed)?, response.body))
     }
 }
 
@@ -207,6 +232,23 @@ mod tests {
         ] {
             assert!(events(s.as_bytes(), 2).is_none());
         }
+    }
+
+    #[test]
+    fn expired_connected_request_never_commits_or_writes() {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = SecretValue::new("fixture-only").unwrap();
+        let transport = Transport::new(addr.port(), &token);
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut peer = listener.accept().unwrap().0;
+        let result = transport.exchange(stream, "POST", b"tools/call", Instant::now(), Some(&|persist| {
+            assert!(!persist, "expired send attempted to persist exclusion");
+            true
+        }));
+        assert!(matches!(result, Err(Failure::Unavailable)));
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     }
 
     #[test]

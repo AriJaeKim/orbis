@@ -1159,7 +1159,15 @@ pub fn evaluate_event(event: &Value, cfg: &LessonInjectConfig) -> Option<Value> 
     if block.is_empty() {
         return None;
     }
-    Some(build_hook_envelope(block))
+    let mut envelope = build_hook_envelope(block);
+    let session_id = obj.get("session_id").and_then(Value::as_str);
+    crate::output_spill::spill_hook_envelope_context(
+        &mut envelope,
+        session_id,
+        MODULE_NAME,
+        cfg.skill_dir.as_deref(),
+    );
+    Some(envelope)
 }
 
 /// Testable I/O entry point: reads hook event JSON from `stdin` and writes compact JSON to

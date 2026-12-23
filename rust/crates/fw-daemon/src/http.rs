@@ -330,7 +330,7 @@ enum DelegatePlacement {
 include!("delegate_placement.rs");
 mod peer_dispatch;
 mod portable;
-mod delegate_guards;
+pub(crate) mod delegate_guards;
 mod delegate_lineage;
 
 /// Listener bound to IPv4 loopback. There is no way to choose another address.
@@ -373,6 +373,8 @@ pub struct LoopbackServer {
     repo_updater: Option<Arc<RepoUpdater>>,
     dispatch_ledger: Option<DispatchLedgerStore>,
     secrets_prompt: Arc<SecretPromptStore>,
+    /// Built on the first event stream, after every builder method has run.
+    open_requests: std::sync::OnceLock<Arc<crate::sse::OpenRequestHub>>,
     preview_sessions: PreviewSessionStore,
     shutdown: Arc<AtomicBool>,
     #[cfg(test)]
@@ -2464,6 +2466,7 @@ mod tests {
 
     include!("http/retrieval_tests.rs");
     include!("http/panel_tests.rs");
+    include!("http/preview_url_policy_tests.rs");
     include!("http/desktop_settings_tests.rs");
 
     #[test]
@@ -2625,7 +2628,7 @@ mod tests {
         );
 
         let mut policy = json!({
-            "schema_version": 2, "auto_bookmark_enabled": true, "auto_restore_enabled": true,
+            "schema_version": 3, "auto_bookmark_enabled": true, "auto_restore_enabled": true,
             "auto_compact_enabled": true,
             "auto_compact_threshold_pct": 92,
             "auto_clear_enabled": true,
@@ -2697,23 +2700,23 @@ mod tests {
         };
 
         let valid = json!({
-            "schema_version": 2, "auto_bookmark_enabled": true, "auto_restore_enabled": true,
+            "schema_version": 3, "auto_bookmark_enabled": true, "auto_restore_enabled": true,
             "auto_compact_enabled": true,
-            "auto_compact_threshold_pct": 80,
+            "auto_compact_threshold_pct": 85,
             "auto_clear_enabled": true,
             "auto_clear_trigger": "manual_only",
             "context_window_k_tokens": null,
-            "auto_compact_threshold_tokens": 80000,
-            "auto_clear_threshold_tokens": 120000,
-            "auto_clear_threshold_pct": 92,
+            "auto_compact_threshold_tokens": 160000,
+            "auto_clear_threshold_tokens": 100000,
+            "auto_clear_threshold_pct": 60,
             "auto_select_window": true,
             "threshold_overrides": [
                 {
-                    "model": "claude-opus-4-6",
+                    "model": "claude-opus-5-6",
                     "task": "deep_research",
                     "effort": "high",
-                    "auto_compact_threshold_tokens": 120000,
-                    "auto_clear_threshold_tokens": 170000
+                    "auto_compact_threshold_tokens": 175000,
+                    "auto_clear_threshold_tokens": 120000
                 }
             ]
         });
@@ -2723,11 +2726,11 @@ mod tests {
 
         // Fail-closed 400 when Auto-Clear <= Auto-Compact (global or per-override).
         let mut inverted_global = valid.clone();
-        inverted_global["auto_clear_threshold_tokens"] = json!(80000);
+        inverted_global["auto_clear_threshold_tokens"] = json!(150000);
         assert_eq!(send_session(Some(&svc), &put(&inverted_global)).status, 400);
 
         let mut inverted_override = valid.clone();
-        inverted_override["threshold_overrides"][0]["auto_clear_threshold_tokens"] = json!(100000);
+        inverted_override["threshold_overrides"][0]["auto_clear_threshold_tokens"] = json!(155000);
         assert_eq!(
             send_session(Some(&svc), &put(&inverted_override)).status,
             400
@@ -2735,8 +2738,8 @@ mod tests {
 
         let mut empty_selector = valid.clone();
         empty_selector["threshold_overrides"] = json!([{
-            "auto_compact_threshold_tokens": 60000,
-            "auto_clear_threshold_tokens": 90000
+            "auto_compact_threshold_tokens": 160000,
+            "auto_clear_threshold_tokens": 100000
         }]);
         assert_eq!(send_session(Some(&svc), &put(&empty_selector)).status, 400);
 
@@ -6562,7 +6565,8 @@ mod tests {
             assert_eq!(saved["provider_pacing_modes"]["gemini"], expected);
             assert_eq!(ToggleStore::new(&daemon).load().unwrap().provider_pacing["gemini"].mode.as_deref(), Some(expected));
         }
-        for mode in ["auto", "catch_up", "slow", "burn", "hold", "never_hold", "never_hold_slow", "normal"] {
+        let modes = fw_contract::settings::ProviderPacingMode::ALL.map(|mode| mode.as_str());
+        for mode in modes.into_iter().filter(|mode| *mode != "normal").chain(["normal"]) {
             if mode == "normal" {
                 let payload = r#"{"provider_pacing":{"anthropic":{"mode":"never_hold","max_streams":1},"claude":{"mode":"never_hold_slow"}}}"#;
                 let req = format!("POST /v1/toggles HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer 0123456789abcdef0123456789abcdef\r\nContent-Length: {}\r\n\r\n{payload}", payload.len());

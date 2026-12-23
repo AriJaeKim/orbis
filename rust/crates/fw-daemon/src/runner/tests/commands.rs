@@ -22,8 +22,8 @@ fn command_plan_builder_covers_supported_providers_explicitly() {
             "gpt-5.3-codex",
             "codex",
             vec![
-                "--ask-for-approval",
-                "never",
+                "-c",
+                "approval_policy=\"never\"",
                 "exec",
                 "--json",
                 "--model",
@@ -275,8 +275,8 @@ fn command_plan_maps_verified_provider_modes_and_rejects_unverified_clis() {
         req.permission_mode = mode;
         let plan = build_command_plan(&req).unwrap();
         let mut expected = Vec::new();
-        if let Some((approval, _)) = policy {
-            expected.extend(["--ask-for-approval", approval]);
+        if policy.is_some() {
+            expected.extend(["-c", "approval_policy=\"never\""]);
         }
         expected.extend(["exec", "--json", "--model", "gpt-5.3-codex"]);
         if let Some((_, sandbox)) = policy {
@@ -460,7 +460,7 @@ fn start_delegate_request_json_is_backward_compatible_and_permission_mode_serde_
 fn oversized_gemini_delegate_keeps_the_entire_worker_contract_on_stdin() {
     let mut req = sample_request(AgentProvider::Agy, "gemini-4-neon");
     req.prompt = "x".repeat(MAX_AGY_ARGV_PROMPT_BYTES + 1);
-    validate_delegate_fields("agy", &req.model, &req.prompt).unwrap();
+    validate_delegate_fields("agy", &req.model, &req.prompt, true).unwrap();
     let plan = build_command_plan(&req).unwrap();
     assert_eq!(plan.args.last().unwrap(), "--print");
     let prompt = plan.stdin_prompt.unwrap();

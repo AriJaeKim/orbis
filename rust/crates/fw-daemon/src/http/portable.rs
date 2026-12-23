@@ -105,6 +105,7 @@ fn wait_for_result(
                 state,
                 summary: row["summary"].as_str().map(str::to_owned),
                 emitted_at: Utc::now().to_rfc3339(),
+                survivors: None,
             });
         }
         if Instant::now() >= end {

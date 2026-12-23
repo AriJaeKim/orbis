@@ -7,6 +7,8 @@ mod child_links;
 use child_links::{ThreadEntry, ThreadPage, child_links};
 
 #[cfg(test)]
+mod context_policy_tests;
+#[cfg(test)]
 mod delegate_tests;
 
 mod thread_summary;
@@ -339,7 +341,11 @@ pub(super) fn respond_session(
                                 "title": thread.title,
                                 "provider": thread.provider,
                                 "model": thread.model,
-                                "permission_ceiling": thread.permission_ceiling,
+                                "permission_ceiling": thread.permission_ceiling.as_deref(),
+                                "permission_ceiling_user_selected": thread
+                                    .permission_ceiling
+                                    .as_ref()
+                                    .map(|ceiling| ceiling.permission_ceiling_user_selected),
                                 "pinned": thread.pinned,
                                 "settled": thread.settled,
                                 "starred": thread.starred,
@@ -527,7 +533,7 @@ pub(super) fn respond_session(
                 Ok(delegate) => {
                     let mut body = json!({"schema_version": SCHEMA_VERSION, "delegate": delegate});
                     // Present while a lease owner has yet to honor the recorded request.
-                    if let Some(intent) = svc.delegate_cancel_intent(id) {
+                    if let Some(intent) = svc.delegate_cancel_intent(&delegate.id) {
                         body["cancel_requested_at"] = json!(intent.cancel_requested_at);
                     }
                     json_response(200, &sanitize(&body))

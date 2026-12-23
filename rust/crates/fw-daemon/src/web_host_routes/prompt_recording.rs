@@ -20,6 +20,7 @@ pub(super) fn record_prompt<'a>(
     mut core: crate::frozen_context::Core,
     has_harness: bool,
     cli_arguments: bool,
+    ml_isolation: Option<bool>,
     config: Option<&'a WebHostConfig>,
     now: DateTime<Utc>,
     recovery: Option<&HeldPrompt>,
@@ -116,6 +117,7 @@ pub(super) fn record_prompt<'a>(
                         frozen_bytes,
                         hinted,
                         turn.interactive_pin && single_target,
+                        ml_isolation,
                         &mut pending,
                         now,
                     ) {

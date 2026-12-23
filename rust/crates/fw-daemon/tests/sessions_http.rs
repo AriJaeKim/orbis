@@ -398,7 +398,7 @@ fn loopback_http_threads_and_delegates_persist_across_daemon_restart() {
     assert!(d2_after["delegate"]["restart_continuation"].is_null());
 
     let policy = json!({
-        "schema_version": 2, "auto_bookmark_enabled": true, "auto_restore_enabled": true,
+        "schema_version": 3, "auto_bookmark_enabled": true, "auto_restore_enabled": true,
         "auto_compact_enabled": true,
         "auto_compact_threshold_pct": 90,
         "auto_clear_enabled": true,

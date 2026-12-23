@@ -122,6 +122,7 @@ struct Request {
     method: &'static str,
     route: String,
     body: String,
+    mutating: bool,
 }
 
 fn validate_targets(targets: &[String]) -> Result<(), BadArguments> {
@@ -161,11 +162,11 @@ fn target_filter(route: &mut String, targets: Option<Vec<String>>) -> Result<(),
 fn request(args: &Map<String, Value>) -> Result<Request, BadArguments> {
     let action: Action = serde_json::from_value(Value::Object(args.clone()))
         .map_err(|_| BadArguments("invalid MCP server update arguments".into()))?;
-    let (method, route, body) = match action {
+    let (method, route, body, mutating) = match action {
         Action::List { targets } => {
             let mut route = "/v1/mcp".to_owned();
             target_filter(&mut route, targets)?;
-            ("GET", route, String::new())
+            ("GET", route, String::new(), false)
         }
         Action::Upsert {
             name,
@@ -209,7 +210,7 @@ fn request(args: &Map<String, Value>) -> Result<Request, BadArguments> {
             if body.len() > MAX_BODY_BYTES {
                 return Err(BadArguments("MCP server update is too large".into()));
             }
-            ("POST", "/v1/mcp/servers".to_owned(), body)
+            ("POST", "/v1/mcp/servers".to_owned(), body, true)
         }
         Action::Toggle {
             name,
@@ -227,27 +228,51 @@ fn request(args: &Map<String, Value>) -> Result<Request, BadArguments> {
                 "PATCH",
                 format!("/v1/mcp/servers/{name}"),
                 Value::Object(payload).to_string(),
+                true,
             )
         }
         Action::Remove { name, targets } => {
             validate_name(&name)?;
             let mut route = format!("/v1/mcp/servers/{name}");
             target_filter(&mut route, targets)?;
-            ("DELETE", route, String::new())
+            ("DELETE", route, String::new(), true)
         }
     };
     Ok(Request {
         method,
         route,
         body,
+        mutating,
     })
+}
+
+fn caller_mcp_manager_blocker(permission_mode: Option<&str>) -> Option<ToolOutput> {
+    super::daemon_client::caller_requires_full_access(
+        permission_mode,
+        "mcp_manager_requires_full_access",
+        "Limited agent sessions cannot mutate CLI MCP registrations via mcp_server_update.",
+    )
 }
 
 pub fn handle_call(
     skill_dir: &Path,
     args: &Map<String, Value>,
 ) -> Result<ToolOutput, BadArguments> {
+    let caller_mode = std::env::var(super::daemon_client::PERMISSION_MODE_ENV).ok();
+    handle_call_with_permission(skill_dir, args, caller_mode.as_deref())
+}
+
+fn handle_call_with_permission(
+    skill_dir: &Path,
+    args: &Map<String, Value>,
+    caller_permission_mode: Option<&str>,
+) -> Result<ToolOutput, BadArguments> {
     let request = request(args)?;
+    if request.mutating {
+        if let Some(blocker) = caller_mcp_manager_blocker(caller_permission_mode) {
+            return Ok(blocker);
+        }
+    }
     let result = load_local_api(skill_dir).and_then(|endpoint| {
         loopback_request(
             &endpoint,
@@ -420,5 +445,47 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
         assert!(!output.is_error);
         assert_eq!(output.payload, receipt);
+    }
+
+    #[test]
+    fn mutating_actions_refuse_limited_caller_permission_modes_while_list_stays_open() {
+        let mutating = [
+            json!({"action": "upsert", "name": "fw", "command": "fw-mcp", "targets": ["codex"]}),
+            json!({"action": "toggle", "name": "fw", "enabled": false, "targets": ["codex"]}),
+            json!({"action": "remove", "name": "fw", "targets": ["codex"]}),
+        ];
+        let list = json!({"action": "list", "targets": ["codex"]});
+        let missing = Path::new("unused-nonexistent-skill-dir");
+
+        for mode in ["read_only", "supervised", "auto_accept_edits", "auto", "unknown"] {
+            for args in &mutating {
+                let out = handle_call_with_permission(missing, args.as_object().unwrap(), Some(mode))
+                    .expect("limited caller returns structured blocker");
+                assert!(out.is_error, "{args} {mode}");
+                assert_eq!(out.payload["ok"], false, "{args} {mode}");
+                assert_eq!(
+                    out.payload["reason"], "mcp_manager_requires_full_access",
+                    "{args} {mode}"
+                );
+                assert_eq!(out.payload["caller_permission_mode"], mode, "{args} {mode}");
+            }
+            let list_out =
+                handle_call_with_permission(missing, list.as_object().unwrap(), Some(mode))
+                    .expect("list stays open under limited mode");
+            assert_ne!(
+                list_out.payload["reason"], "mcp_manager_requires_full_access",
+                "list {mode}"
+            );
+        }
+
+        for allowed in [None, Some(""), Some("full_access"), Some(" FULL_ACCESS ")] {
+            assert!(caller_mcp_manager_blocker(allowed).is_none(), "{allowed:?}");
+            let out = handle_call_with_permission(missing, mutating[0].as_object().unwrap(), allowed)
+                .expect("allowed caller reaches daemon lookup");
+            assert_ne!(
+                out.payload["reason"], "mcp_manager_requires_full_access",
+                "upsert {allowed:?}"
+            );
+        }
     }
 }

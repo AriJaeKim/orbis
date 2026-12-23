@@ -16,7 +16,8 @@ the command. Use `--host-home DIR` for a disposable absolute home and
 | --- | --- |
 | UserPromptSubmit | usage_hook, lesson_prompt_inject, rag_inject |
 | PreToolUse | auto_refill, dispatch_gate_hook, guard_commands, guard_paths, guard_protected_branches, prompt_cache_guard, surgical_read_guard |
-| Stop | handoff_snapshot |
+| SessionStart, UserPromptSubmit, PostToolUse | child_checkpoint |
+| Stop, PreCompact, PostToolUse, SessionStart | handoff_snapshot |
 | Claude statusLine | usage_statusline |
 
 The five guards use `hooks.json` in the skill directory. Configure their

@@ -1,4 +1,5 @@
 use super::*;
+use fw_contract::settings::ProviderPacingMode;
 
 #[test]
 fn pre_reset_burn_window_persists_per_provider_and_rejects_invalid_patches() {
@@ -298,6 +299,128 @@ fn toggle_patch_distinguishes_missing_and_explicitly_cleared_cap() {
     assert_eq!(json!(patch), json!({"burn_mode": false, "daily_cu_cap": null}));
 }
 
+/// Applies each patch to one store and returns the saved state.
+fn applier(name: &str) -> (std::path::PathBuf, impl Fn(serde_json::Value) -> ToggleState) {
+    let dir = crate::storage::tests::temp_root(name);
+    let store = ToggleStore::new(&dir);
+    (dir, move |value: serde_json::Value| {
+        let patch = parse_toggle_patch(value.to_string().as_bytes()).unwrap();
+        store.apply_patch(&patch, 1).unwrap();
+        store.load().unwrap()
+    })
+}
+
+fn saved_mode<'a>(state: &'a ToggleState, provider: &str) -> Option<&'a str> {
+    state.provider_pacing.get(provider)?.mode.as_deref()
+}
+
+#[test]
+fn every_canonical_pacing_mode_saves_and_reloads() {
+    let (_, apply) = applier("pacing-all-modes");
+    for mode in ProviderPacingMode::ALL.map(|mode| mode.as_str()) {
+        let state = apply(json!({"provider_pacing":{"codex":{"mode":mode}}}));
+        assert_eq!(saved_mode(&state, "codex"), Some(mode));
+    }
+    for bad in ["Never_Hold_Auto", " burn", "never-hold", ""] {
+        let patch = json!({"provider_pacing":{"codex":{"mode":bad}}}).to_string();
+        assert!(parse_toggle_patch(patch.as_bytes()).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn alias_mode_write_replaces_sibling_modes_except_hold() {
+    for (key, sibling) in [
+        ("claude", "anthropic"), ("openai", "codex"), ("gemini", "antigravity"),
+        ("antigravity", "agy"), ("agy", "gemini"),
+    ] {
+        let (_, apply) = applier("pacing-alias-write");
+        for (saved, expected) in [
+            ("slow", "never_hold_auto"), ("burn", "never_hold_auto"),
+            ("never_hold", "never_hold_auto"), ("hold", "hold"),
+        ] {
+            apply(json!({"provider_pacing":{sibling:{"mode":saved}}}));
+            let state = apply(json!({"provider_pacing":{key:{"mode":"never_hold_auto"}}}));
+            assert_eq!(saved_mode(&state, sibling), Some(expected), "{key} over {sibling}={saved}");
+            assert_eq!(saved_mode(&state, key), Some("never_hold_auto"));
+            assert_eq!(crate::web_host_routes::never_hold(&json!({}), Some(&state), key), saved != "hold");
+        }
+        // Naming both in one request sets both.
+        let state = apply(json!({"provider_pacing":{key:{"mode":"burn"},sibling:{"mode":"slow"}}}));
+        assert_eq!((saved_mode(&state, key), saved_mode(&state, sibling)), (Some("burn"), Some("slow")));
+        // Clearing one alias keeps a sibling mode that is not a bypass.
+        let state = apply(json!({"provider_pacing":{key:null}}));
+        assert_eq!(saved_mode(&state, sibling), Some("slow"));
+    }
+}
+
+#[test]
+fn group_write_keeps_a_member_that_does_not_answer_to_the_group() {
+    let (_, apply) = applier("pacing-local-group");
+    for mode in ["slow", "never_hold", "never_hold_slow", "never_hold_auto"] {
+        apply(json!({"provider_pacing":{"bonsai":{"mode":mode}}}));
+        for local_patch in [
+            json!({"mode":"burn"}), json!({"mode":"normal"}),
+            json!({"mode":"hold"}), json!({"mode":null}), json!(null),
+        ] {
+            let state = apply(json!({"provider_pacing":{"local":local_patch}}));
+            assert_eq!(saved_mode(&state, "bonsai"), Some(mode), "bonsai={mode}, local={local_patch}");
+        }
+    }
+}
+
+#[test]
+fn hold_and_burn_do_not_copy_onto_sibling_aliases_and_release_cleanly() {
+    for (key, sibling) in [("claude", "anthropic"), ("codex", "openai"), ("gemini", "antigravity")] {
+        let (_, apply) = applier("pacing-hold-burn-alias");
+        // Hold on one alias holds the provider without copying hold onto the sibling,
+        // so releasing that alias releases the provider cleanly.
+        apply(json!({"provider_pacing":{sibling:{"mode":"normal"}}}));
+        let held = apply(json!({"provider_pacing":{key:{"mode":"hold"}}}));
+        assert_eq!(saved_mode(&held, key), Some("hold"));
+        assert_eq!(saved_mode(&held, sibling), Some("normal"));
+        let mut modes = json!({});
+        crate::runtime::overlay_persisted_pacing_modes(&mut modes, &Value::Null, Some(&held));
+        assert!(crate::web_host_routes::held_with_modes(&json!({}), &Value::Null, Some(&held), key, &modes));
+        assert!(crate::web_host_routes::held_with_modes(&json!({}), &Value::Null, Some(&held), sibling, &modes));
+
+        let released = apply(json!({"provider_pacing":{key:{"mode":"normal"}}}));
+        assert_eq!((saved_mode(&released, key), saved_mode(&released, sibling)), (Some("normal"), Some("normal")));
+        let mut modes = json!({});
+        crate::runtime::overlay_persisted_pacing_modes(&mut modes, &Value::Null, Some(&released));
+        assert!(!crate::web_host_routes::held_with_modes(&json!({}), &Value::Null, Some(&released), key, &modes));
+        assert!(!crate::web_host_routes::held_with_modes(&json!({}), &Value::Null, Some(&released), sibling, &modes));
+
+        // Burn clears non-hold siblings instead of copying burn, and clearing burn leaves no stale burn.
+        apply(json!({"provider_pacing":{sibling:{"mode":"slow"}}}));
+        let burned = apply(json!({"provider_pacing":{key:{"mode":"burn"}}}));
+        assert_eq!(saved_mode(&burned, key), Some("burn"));
+        assert_eq!(saved_mode(&burned, sibling), None);
+        for clear in [json!({"mode":null}), json!(null)] {
+            apply(json!({"provider_pacing":{sibling:{"mode":"burn"}}}));
+            let cleared = apply(json!({"provider_pacing":{key:clear}}));
+            assert_eq!(saved_mode(&cleared, key), None);
+            assert_eq!(saved_mode(&cleared, sibling), None, "{key} clear={clear}");
+        }
+    }
+}
+
+/// What an older binary sees when it meets a newer mode: the whole store is unavailable until
+/// the newer binary saves a mode both know. Rollback notes depend on this.
+#[test]
+fn older_mode_set_rejects_store_until_mode_is_reset() {
+    let (dir, apply) = applier("pacing-rollback");
+    apply(json!({"provider_pacing":{"codex":{"mode":"never_hold_auto"}}}));
+    let path = dir.join("toggles.json");
+    let newer = fs::read_to_string(&path).unwrap();
+    assert!(newer.contains("never_hold_auto"));
+    fs::write(&path, newer.replace("never_hold_auto", "never_hold_later")).unwrap();
+    assert_eq!(ToggleStore::new(&dir).load().unwrap_err(), ToggleError::StoreUnavailable);
+    fs::write(&path, newer).unwrap();
+    let state = apply(json!({"provider_pacing":{"codex":{"mode":"never_hold_slow"}}}));
+    assert_eq!(saved_mode(&state, "codex"), Some("never_hold_slow"));
+    assert!(!fs::read_to_string(&path).unwrap().contains("never_hold_auto"));
+}
+
 #[test]
 fn provider_holds_clear_sibling_bypasses_and_override_snapshot() {
     let dir = crate::storage::tests::temp_root("pacing-alias-clear");
@@ -316,4 +439,219 @@ fn provider_holds_clear_sibling_bypasses_and_override_snapshot() {
     let status = json!({"provider_pacing_modes":{"openai":"never_hold"}});
     assert!(crate::web_host_routes::never_hold(&status, None, "openai"));
     assert!(!crate::web_host_routes::never_hold(&status, Some(&state), "openai"));
+}
+
+#[test]
+fn overview_burn_then_pacing_mode_switch_clears_burn_mode_and_restores_limits() {
+    use crate::slot_refill_concurrency::{
+        burn_raises_quota_cap, burn_requests_parallel, stream_concurrency,
+    };
+    use crate::slot_refill_publisher::live::pacing_gate_with_toggles;
+    use fw_core::pacing_concurrency::StreamConcurrency;
+    use fw_core::slot_refill::ProviderGateDecision;
+
+    let root = temp_root("pacing-overview-burn-clear");
+    let daemon = root.join("daemon");
+    let skill = root.join("skill");
+    fs::create_dir_all(&daemon).unwrap();
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(
+        skill.join("config.json"),
+        json!({
+            "providers": {
+                "anthropic": {"auth_mode": "subscription", "protocol": "anthropic"}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (st, pr) = snap_values();
+    let snap = Snapshot {
+        status: &st,
+        providers: &pr,
+    };
+    let server = LoopbackServer::bind(0, Some(bearer()))
+        .unwrap()
+        .with_rw_options(daemon.clone(), skill.clone());
+
+    let post = |path: &str, payload: &Value| {
+        let bytes = payload.to_string();
+        let headers = format!("{}Content-Length: {}\r\n", auth_hdr(), bytes.len());
+        let request = req_bytes("POST", path, &headers, bytes.as_bytes());
+        let addr = server.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream.write_all(&request).unwrap();
+            let mut out = Vec::new();
+            stream.read_to_end(&mut out).unwrap();
+            out
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !client.is_finished() && Instant::now() < deadline {
+            server.serve_one(&snap).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let raw = String::from_utf8(client.join().unwrap()).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200"), "{path} -> {raw}");
+    };
+
+    let now = Utc::now();
+    let over_pace_status = |five_h_pct: f64| {
+        json!({
+            "meters": {
+                "claude": {
+                    "as_of": now.to_rfc3339(),
+                    "ok": true,
+                    "stale": false,
+                    "five_hour": {
+                        "pct": five_h_pct,
+                        "window_min": 300,
+                        "resets_at": (now + chrono::Duration::minutes(240)).to_rfc3339()
+                    },
+                    "seven_day": {
+                        "pct": 70.0,
+                        "window_min": 10_080,
+                        "resets_at": (now + chrono::Duration::days(6)).to_rfc3339()
+                    }
+                }
+            }
+        })
+    };
+    let load_effective = || {
+        let toggles = ToggleStore::new(&daemon).load().unwrap();
+        let config: Value =
+            serde_json::from_slice(&fs::read(skill.join("config.json")).unwrap()).unwrap();
+        let mut modes = json!({});
+        crate::runtime::overlay_persisted_pacing_modes(&mut modes, &config, Some(&toggles));
+        (toggles, modes)
+    };
+
+    // 1. Overview turns on Burn for claude (sets provider_pacing + legacy burn_mode alias)
+    //    with a 99% hard_cap_pct so Burn raises the effective cap above 85%.
+    post(
+        "/v1/toggles",
+        &json!({
+            "provider_pacing": {"claude": {"mode": "burn", "hard_cap_pct": 99}},
+            "burn_mode": {"anthropic": true}
+        }),
+    );
+    let (toggles, modes) = load_effective();
+    assert!(toggles.providers["claude"].burn_mode);
+    assert!(burn_raises_quota_cap(&modes, Some(&toggles), "claude"));
+    assert_eq!(
+        pacing_gate_with_toggles(&over_pace_status(85.0), &modes, Some(&toggles), "claude"),
+        ProviderGateDecision::Allow
+    );
+    assert_eq!(
+        stream_concurrency(
+            &over_pace_status(30.0),
+            &modes,
+            &Value::Null,
+            Some(&toggles),
+            "claude",
+            false,
+            now
+        ),
+        StreamConcurrency::Parallel
+    );
+
+    // 2. Switch to never_hold_auto via /v1/providers/pacing-mode: burn_mode clears,
+    //    85% cap is restored, and over-pace runs Serial.
+    post(
+        "/v1/providers/pacing-mode",
+        &json!({"provider_id": "anthropic", "mode": "never_hold_auto"}),
+    );
+    let (toggles, modes) = load_effective();
+    assert!(!toggles.providers["claude"].burn_mode);
+    assert!(!burn_raises_quota_cap(&modes, Some(&toggles), "claude"));
+    assert!(!burn_requests_parallel(&modes, Some(&toggles), "claude"));
+    assert_eq!(
+        pacing_gate_with_toggles(&over_pace_status(84.0), &modes, Some(&toggles), "claude"),
+        ProviderGateDecision::Allow
+    );
+    assert_eq!(
+        pacing_gate_with_toggles(&over_pace_status(85.0), &modes, Some(&toggles), "claude"),
+        ProviderGateDecision::Hold
+    );
+    assert_eq!(
+        stream_concurrency(
+            &over_pace_status(30.0),
+            &modes,
+            &Value::Null,
+            Some(&toggles),
+            "claude",
+            false,
+            now
+        ),
+        StreamConcurrency::Serial
+    );
+
+    // 3. Re-enable Overview burn, then switch to normal via /v1/providers/pacing-mode:
+    //    burn_mode clears and 85% cap + Normal concurrency are restored.
+    post(
+        "/v1/toggles",
+        &json!({
+            "provider_pacing": {"claude": {"mode": "burn"}},
+            "burn_mode": {"anthropic": true}
+        }),
+    );
+    assert!(ToggleStore::new(&daemon).load().unwrap().providers["claude"].burn_mode);
+    post(
+        "/v1/providers/pacing-mode",
+        &json!({"provider_id": "anthropic", "mode": "normal"}),
+    );
+    let (toggles, modes) = load_effective();
+    assert!(!toggles.providers["claude"].burn_mode);
+    assert!(!burn_raises_quota_cap(&modes, Some(&toggles), "claude"));
+    assert!(!burn_requests_parallel(&modes, Some(&toggles), "claude"));
+    assert_eq!(
+        pacing_gate_with_toggles(&over_pace_status(85.0), &modes, Some(&toggles), "claude"),
+        ProviderGateDecision::Hold
+    );
+    assert_eq!(
+        stream_concurrency(
+            &over_pace_status(30.0),
+            &modes,
+            &Value::Null,
+            Some(&toggles),
+            "claude",
+            false,
+            now
+        ),
+        StreamConcurrency::Normal
+    );
+
+    // 4. Respects same_provider (local never clears bonsai) and explicit burn_mode=true in same patch.
+    post(
+        "/v1/toggles",
+        &json!({"providers": {"bonsai": {"burn_mode": true}, "qwen4": {"burn_mode": true}}}),
+    );
+    post(
+        "/v1/toggles",
+        &json!({"provider_pacing": {"local": {"mode": "normal"}}}),
+    );
+    let after_local = ToggleStore::new(&daemon).load().unwrap();
+    assert!(after_local.providers["bonsai"].burn_mode);
+    assert!(!after_local.providers["qwen4"].burn_mode);
+
+    post(
+        "/v1/toggles",
+        &json!({
+            "provider_pacing": {"claude": {"mode": "normal"}},
+            "providers": {"claude": {"burn_mode": true}}
+        }),
+    );
+    assert!(ToggleStore::new(&daemon).load().unwrap().providers["claude"].burn_mode);
+
+    post(
+        "/v1/toggles",
+        &json!({"provider_pacing": {"claude": {"mode": null}}}),
+    );
+    assert!(!ToggleStore::new(&daemon).load().unwrap().providers["claude"].burn_mode);
+
+    let _ = fs::remove_dir_all(root);
 }

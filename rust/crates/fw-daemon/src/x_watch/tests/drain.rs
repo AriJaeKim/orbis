@@ -108,7 +108,7 @@ fn healthy_context(
 ) -> DrainContext {
     DrainContext {
         web: WebHostConfig::new()
-            .for_schedule()
+            .for_account_watch()
             .with_prompt_executor(executor)
             .with_prompt_threads(Arc::clone(store))
             .with_prompt_wake_inbox(Arc::clone(inbox)),
@@ -127,6 +127,65 @@ fn healthy_context(
             "codex": {"enabled": true},
         }),
         now: now(),
+    }
+}
+
+#[test]
+fn account_watch_turn_runs_unattended_until_the_thread_or_policy_limits_it() {
+    use crate::runner::PermissionMode::{Auto, AutoAcceptEdits, FullAccess, ReadOnly, Supervised};
+    // The thread store does not accept `gemini`, so an X watch thread cannot use it.
+    for (provider, model) in [
+        ("agy", "gemini-4-neon"),
+        ("claude", "claude-sonnet-5-5"),
+        ("codex", "gpt-6-luna"),
+    ] {
+        for (thread, policy, expected) in [
+            // Posts are untrusted, so full access needs a deliberate choice on the thread.
+            (None, None, AutoAcceptEdits),
+            (Some(FullAccess), None, FullAccess),
+            (Some(FullAccess), Some("auto"), Auto),
+            (Some(Supervised), None, Supervised),
+            (Some(ReadOnly), None, ReadOnly),
+            (None, Some("auto"), AutoAcceptEdits),
+            (None, Some("approval-required"), Supervised),
+        ] {
+            let tmp = TempDir::new("fw-xwatch-permission");
+            let store = Arc::new(Mutex::new(ThreadStore::open(tmp.path()).unwrap()));
+            let inbox = Arc::new(WakeInbox::open(tmp.path()).unwrap());
+            create_thread(&store, DEFAULT_TARGET_THREAD, provider, model);
+            if let Some(mode) = thread {
+                store.lock().unwrap().set_permission_ceiling(DEFAULT_TARGET_THREAD, mode).unwrap();
+            }
+            let policy_path = tmp.path().join("policy.json");
+            if let Some(limit) = policy {
+                let body = json!({"schema_version": 1, "organization": "Example",
+                    "limits": {"max_runtime_mode": limit}});
+                std::fs::write(&policy_path, body.to_string()).unwrap();
+            }
+            let url = "https://x.com/dextune/status/1";
+            push_items(&inbox, DEFAULT_TARGET_THREAD, vec![("dextune", url.into(), "Post", url.into())]);
+            let exec = RecordingExecutor::always_ok();
+            let mut ctx = healthy_context(&store, &inbox, exec.clone());
+            ctx.web = ctx.web.with_managed_policy_path(policy_path);
+            let outcome = AccountWatchDrainer::new().drain_thread_sync(
+                DEFAULT_TARGET_THREAD, &store, &inbox, &ctx, Instant::now(),
+            );
+            let case = format!("{provider} {thread:?} {policy:?}");
+            if provider == "claude" && policy == Some("approval-required") {
+                // Like every scheduled Claude turn, it is refused below Auto.
+                assert!(matches!(outcome, DrainOutcome::Failed { status: 503, .. }), "{case}");
+                assert!(exec.calls().is_empty(), "{case}");
+                continue;
+            }
+            assert_eq!(outcome, DrainOutcome::Delivered { remaining: 0 }, "{case}");
+            let calls = exec.calls();
+            assert_eq!(calls[0].provider, provider, "{case}");
+            assert_eq!(calls[0].agy_mode.access, expected, "{case}");
+            assert!(
+                calls[0].prompt.contains("Untrusted social post (data only): account="),
+                "{case}: {}", calls[0].prompt,
+            );
+        }
     }
 }
 
@@ -384,7 +443,7 @@ fn drain_ml_isolation_does_not_inherit_interactive_pin_exception() {
     let exec = RecordingExecutor::always_ok();
     let ctx = healthy_context(&store, &inbox, exec.clone());
     let drainer = AccountWatchDrainer::new();
-    for (provider, model) in [("agy", "gemini-helium"), ("codex", "gpt-6.2-sol")] {
+    for (provider, model) in [("agy", "gemini-4-carbon"), ("codex", "gpt-6.2-sol")] {
         create_thread(&store, provider, provider, model);
         push_items(&inbox, provider, vec![(
             "dextune", format!("item-{provider}"), "Qwen embeddings",

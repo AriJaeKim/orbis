@@ -306,6 +306,7 @@ fn compact_settled_delegate_preview_preserves_failed_diagnostics_and_compacts_se
         task_packet: None,
         prompt_fingerprint: None,
         result_receipt: None,
+        checkpoint: None,
     };
 
     // 1. Completed delegate with long ASCII summary is compacted to <= SETTLED_PREVIEW_MAX_CHARS.
@@ -373,4 +374,248 @@ fn compact_settled_delegate_preview_preserves_failed_diagnostics_and_compacts_se
             active
         );
     }
+}
+
+#[test]
+fn checkpointed_and_continued_delegates_deserialize_on_base_bb4a0497_rollback() {
+    use fw_contract::delegation_contract::{
+        CapabilityGrant, ExecutionRole, MAX_DELEGATION_DEPTH, ResultReceipt, TaskPacket,
+    };
+    use fw_contract::work::DelegateCheckpoint;
+
+    /// Frozen copy of base `bb4a0497`'s `DelegateState` (7 variants, no `Continued`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum BaseBb4a0497DelegateState {
+        Starting,
+        Working,
+        Completed,
+        Blocked,
+        NoChange,
+        Failed,
+        Cancelled,
+    }
+
+    const fn legacy_depth() -> u8 {
+        MAX_DELEGATION_DEPTH
+    }
+
+    /// Frozen copy of base `bb4a0497`'s `#[serde(deny_unknown_fields)]` `DelegateRun`
+    /// (no `checkpoint` field).
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct BaseBb4a0497DelegateRun {
+        id: String,
+        parent_thread_id: String,
+        provider: String,
+        model: String,
+        #[serde(default)]
+        worktree: Option<String>,
+        state: BaseBb4a0497DelegateState,
+        #[serde(default)]
+        summary: Option<String>,
+        #[serde(default)]
+        started_at: Option<String>,
+        updated_at: String,
+        #[serde(default)]
+        restart_continuation: Option<crate::restart_continuation::ContinuationPlan>,
+        #[serde(default)]
+        execution_role: ExecutionRole,
+        #[serde(default)]
+        seat_id: Option<String>,
+        #[serde(default)]
+        root_task_id: Option<String>,
+        #[serde(default)]
+        parent_run_id: Option<String>,
+        #[serde(default = "legacy_depth")]
+        delegation_depth: u8,
+        #[serde(default)]
+        capability_grant: CapabilityGrant,
+        #[serde(default)]
+        task_packet: Option<TaskPacket>,
+        #[serde(default)]
+        result_receipt: Option<ResultReceipt>,
+        #[serde(default)]
+        prompt_fingerprint: Option<String>,
+    }
+
+    /// Frozen copy of base `bb4a0497`'s `StoredDelegate` envelope.
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)]
+    struct BaseBb4a0497StoredDelegate {
+        #[serde(default)]
+        pending_delivery: bool,
+        #[serde(default)]
+        cancel_intent: Option<CancelIntent>,
+        schema_version: u8,
+        delegate: BaseBb4a0497DelegateRun,
+    }
+
+    let root = temp_root("fw-delegates-rollback-compat");
+    let store = ThreadStore::open(&root).unwrap();
+    let t1 = fixed_time("2026-12-06T10:00:00Z");
+    let t2 = fixed_time("2026-12-06T10:01:00Z");
+    store
+        .create_thread(
+            NewThread {
+                id: Some("parent-rb".into()),
+                title: "Parent".into(),
+                provider: "codex".into(),
+                model: "gpt-5.3-codex".into(),
+                project_id: None,
+            },
+            t1,
+        )
+        .unwrap();
+
+    // 1. Predecessor transitions to Continued with a populated checkpoint.
+    store
+        .create_delegate(
+            NewDelegate {
+                id: Some("del-first".into()),
+                parent_thread_id: "parent-rb".into(),
+                provider: "codex".into(),
+                model: "gpt-5.3-codex".into(),
+                worktree: Some("C:/wt/rb".into()),
+            },
+            t1,
+        )
+        .unwrap();
+    let view = DelegateCheckpoint {
+        relaunch_count: 0,
+        continued_from: None,
+        relaunched_as: Some("del-second".into()),
+        latest_checkpoint_path: Some("C:/state/child-checkpoints/del-first.json".into()),
+        checkpoint_sequence: Some(1),
+        checkpoint_tokens: Some(102_000),
+        terminal_reason: None,
+    };
+    let continued = store
+        .transition_with_checkpoint(
+            "del-first",
+            DelegateState::Continued,
+            Some("CONTINUE: handed over".into()),
+            Some(view.clone()),
+            t2,
+        )
+        .unwrap();
+    assert_eq!(continued.state, DelegateState::Continued);
+    assert_eq!(continued.checkpoint.as_ref(), Some(&view));
+
+    // 2. Successor created with checkpoint lineage.
+    let next_view = DelegateCheckpoint {
+        relaunch_count: 1,
+        continued_from: Some("del-first".into()),
+        relaunched_as: None,
+        latest_checkpoint_path: view.latest_checkpoint_path.clone(),
+        checkpoint_sequence: Some(1),
+        checkpoint_tokens: Some(102_000),
+        terminal_reason: None,
+    };
+    let lineage = DelegateLineage {
+        prompt_fingerprint: None,
+        seat_id: None,
+        root_task_id: Some("del-first".into()),
+        parent_run_id: None,
+        delegation_depth: MAX_DELEGATION_DEPTH,
+        capability_grant: CapabilityGrant::WORKER_DEFAULT,
+        task_packet: None,
+        checkpoint: Some(next_view.clone()),
+    };
+    let second = store
+        .create_delegate_with_lineage(
+            NewDelegate {
+                id: Some("del-second".into()),
+                parent_thread_id: "parent-rb".into(),
+                provider: "codex".into(),
+                model: "gpt-5.3-codex".into(),
+                worktree: Some("C:/wt/rb".into()),
+            },
+            Some(lineage),
+            t2,
+        )
+        .unwrap();
+    assert_eq!(second.checkpoint.as_ref(), Some(&next_view));
+
+    // Saved bytes for BOTH runs parse cleanly with frozen base bb4a0497 types.
+    let first_bytes = fs::read(root.join("sessions/delegates/del-first.json")).unwrap();
+    let legacy_first: BaseBb4a0497StoredDelegate = serde_json::from_slice(&first_bytes).unwrap();
+    assert_eq!(legacy_first.delegate.id, "del-first");
+    assert_eq!(legacy_first.delegate.state, BaseBb4a0497DelegateState::Blocked);
+
+    let second_bytes = fs::read(root.join("sessions/delegates/del-second.json")).unwrap();
+    let legacy_second: BaseBb4a0497StoredDelegate = serde_json::from_slice(&second_bytes).unwrap();
+    assert_eq!(legacy_second.delegate.id, "del-second");
+    assert_eq!(legacy_second.delegate.state, BaseBb4a0497DelegateState::Starting);
+
+    // Current binary projects Continued and checkpoint back cleanly.
+    let reopened = ThreadStore::open(&root).unwrap();
+    let loaded_first = reopened.get_delegate("del-first").unwrap();
+    assert_eq!(loaded_first.state, DelegateState::Continued);
+    assert_eq!(loaded_first.checkpoint.as_ref(), Some(&view));
+    let loaded_second = reopened.get_delegate("del-second").unwrap();
+    assert_eq!(loaded_second.state, DelegateState::Starting);
+    assert_eq!(loaded_second.checkpoint.as_ref(), Some(&next_view));
+
+    // Mismatched continued envelope + non-blocked on-disk state fails closed.
+    let mut bad: serde_json::Value = serde_json::from_slice(&first_bytes).unwrap();
+    bad["delegate"]["state"] = serde_json::json!("completed");
+    fs::write(
+        root.join("sessions/delegates/del-first.json"),
+        serde_json::to_vec(&bad).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        reopened.get_delegate("del-first"),
+        Err(StoreError::Corrupt(_))
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_pending_handover_keeps_the_parent_thread() {
+    let root = temp_root("fw-delegates-pending-handover");
+    let store = ThreadStore::open(&root).unwrap();
+    let now = fixed_time("2026-12-06T10:00:00Z");
+    let parent = store
+        .create_thread(
+            NewThread {
+                id: Some("parent-1".into()),
+                title: "Parent".into(),
+                provider: "claude".into(),
+                model: "claude-opus-4-6".into(),
+                project_id: None,
+            },
+            now,
+        )
+        .unwrap();
+    store
+        .create_delegate(
+            NewDelegate {
+                id: Some("del-1".into()),
+                parent_thread_id: parent.id.clone(),
+                provider: "codex".into(),
+                model: "gpt-5.3-codex".into(),
+                worktree: None,
+            },
+            now,
+        )
+        .unwrap();
+    let view = fw_contract::work::DelegateCheckpoint {
+        relaunched_as: Some("del-2".into()),
+        ..Default::default()
+    };
+    store
+        .transition_with_checkpoint("del-1", DelegateState::Continued, None, Some(view), now)
+        .unwrap();
+
+    assert!(matches!(
+        store.delete_with_unlink("parent-1", false, || Ok(())),
+        Err(StoreError::AlreadyExists(msg)) if msg == "thread has active delegates"
+    ));
+    let thread = store.get_thread("parent-1").unwrap();
+    let profile = store.thread_profile(&ThreadKey::parse("parent-1").unwrap()).unwrap();
+    assert!(store.clear_blockers(&thread, &profile).1);
 }

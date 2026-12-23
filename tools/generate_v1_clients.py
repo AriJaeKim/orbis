@@ -95,7 +95,7 @@ HOOK_DOCTOR_TYPES = {
 
 DELEGATION_TYPES = {
     "AuthorProvider", "DispatchTaskKind", "RiskLevel", "ScopeSize",
-    "CapabilityGrant", "CheckStatus", "Delegate", "DelegateRequest", "DelegateResponse", "DelegateRouting",
+    "CapabilityGrant", "CheckStatus", "Delegate", "DelegateCheckpoint", "DelegateRequest", "DelegateResponse", "DelegateRouting",
     "DelegatesResponse", "ExecutionRole", "PeerReceipt", "PermissionMode", "ReceiptCheck", "ReceiptStatus",
     "ResultReceipt", "TaskBudget", "TaskConstraints", "TaskIsolation", "TaskKind", "TaskPacket",
     "TaskScope",
@@ -244,6 +244,21 @@ def route_helpers(typescript):
 """
 
 
+def pacing_modes(spec):
+    """Pacing modes as a classic web script and a TypeScript module."""
+    schema = spec["components"]["schemas"]["ProviderPacingMode"]
+    modes = schema["x-orbis-modes"]
+    if [mode["wire"] for mode in modes] != schema["enum"]:
+        raise ValueError("x-orbis-modes does not match the ProviderPacingMode enum")
+    rows = "".join(f"  {json.dumps(mode, ensure_ascii=False)},\n" for mode in modes)
+    web = f"{HEADER}window.ORBIS_PACING_MODES = Object.freeze([\n{rows}].map(Object.freeze));\n"
+    typescript = (
+        f"{HEADER}export const PACING_MODE_CATALOG = [\n{rows}] as const;\n\n"
+        'export type PacingMode = (typeof PACING_MODE_CATALOG)[number]["wire"];\n'
+    )
+    return web, typescript
+
+
 def generate(root):
     spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
     routes = operations(spec)
@@ -375,7 +390,11 @@ export function onboardingClient(V1_ROUTES: typeof import("./v1-client").V1_ROUT
     onboarding += "  };\n}\n"
     threads += "  };\n}\n"
     client += "});\n"
+    pacing_web, pacing_ts = pacing_modes(spec)
     for target, content in (
+        ("web/assets/generated/pacing-modes.js", pacing_web),
+        ("desktop/src/generated/pacing-modes.ts", pacing_ts),
+        ("mobile/src/generated/pacing-modes.ts", pacing_ts),
         ("desktop/src/generated/v1-mailbox.ts", mailbox),
         ("mobile/src/generated/v1-mailbox.ts", mailbox),
         ("desktop/src/generated/v1-threads.ts", threads),

@@ -2,19 +2,22 @@
 //!
 //! A profile narrows the tool catalog one fw-mcp process lists and accepts. `implementation`
 //! is the full catalog. `research` and `review` keep only tools whose descriptor declares
-//! `annotations.readOnlyHint == true`, minus the device, preview and HTML render families.
+//! `annotations.readOnlyHint == true` (plus `message_ack`, which completes `message_poll`),
+//! minus the device, preview and HTML render families.
 //! `review` also keeps the read-only pull-request tools; `research` drops every
 //! pull-request tool. A descriptor without the annotation counts as not read-only.
 //!
-//! The profile comes from `--tool-profile <name>` or, without the flag, from
-//! [`TOOL_PROFILE_ENV`]. The daemon runner sets that variable for delegated workers.
+//! The profile is the stricter of `--tool-profile <name>` and [`TOOL_PROFILE_ENV`]. The
+//! daemon runner sets that variable for the CLIs it starts, so a flag saved in a client's
+//! MCP config can narrow the catalog but never widen it. A read-only, supervised or
+//! unrecognized `FW_PERMISSION_MODE` always means `research`.
 #![forbid(unsafe_code)]
 
-use crate::tools::pr_tools;
+use crate::tools::{permission_gate, pr_tools};
 use fw_contract::tool_profile as names;
 use serde_json::Value;
 
-/// Env var naming the profile. The flag wins over it.
+/// Env var naming the profile. The stricter of this and the flag applies.
 pub const TOOL_PROFILE_ENV: &str = names::TOOL_PROFILE_ENV;
 
 /// Tool-name prefixes no lean profile exposes, read-only or not.
@@ -73,6 +76,35 @@ impl ToolProfile {
         }
     }
 
+    fn strictness(self) -> u8 {
+        match self {
+            Self::Implementation => 0,
+            Self::Review => 1,
+            Self::Research => 2,
+        }
+    }
+
+    /// The profile a server must use: the stricter of the `--tool-profile` flag and the
+    /// [`TOOL_PROFILE_ENV`] value, narrowed to `research` when the caller's permission mode
+    /// allows only reading. Also returns the warning for an unrecognized env value.
+    pub fn resolve(
+        flag: Option<Self>,
+        env_profile: Option<&str>,
+        permission_mode: Option<&str>,
+    ) -> (Self, Option<String>) {
+        let (from_env, warning) = Self::from_env_value(env_profile);
+        let limit = if permission_gate::read_only_catalog(permission_mode) {
+            Self::Research
+        } else {
+            Self::Implementation
+        };
+        let profile = [flag.unwrap_or_default(), from_env, limit]
+            .into_iter()
+            .max_by_key(|profile| profile.strictness())
+            .unwrap_or(Self::Research);
+        (profile, warning)
+    }
+
     /// Whether this profile lists and accepts the tool with this descriptor.
     pub fn allows(self, descriptor: &Value) -> bool {
         if self == Self::Implementation {
@@ -81,7 +113,7 @@ impl ToolProfile {
         let Some(name) = descriptor["name"].as_str() else {
             return false;
         };
-        if descriptor["annotations"]["readOnlyHint"] != Value::Bool(true)
+        if !permission_gate::open_to_limited_callers(descriptor)
             || LEAN_EXCLUDED_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
         {
             return false;
@@ -90,7 +122,8 @@ impl ToolProfile {
     }
 
     /// The catalog this profile exposes, in catalog order.
-    pub fn filter(self, catalog: Vec<Value>) -> Vec<Value> {
+    #[cfg(test)]
+    fn filter(self, catalog: Vec<Value>) -> Vec<Value> {
         catalog.into_iter().filter(|tool| self.allows(tool)).collect()
     }
 }
@@ -122,16 +155,20 @@ mod tests {
             tool("device_list", read_only_annotations()),
             tool("preview_status", read_only_annotations()),
             tool("html_preview", read_only_annotations()),
+            tool("message_ack", append_only_annotations()),
             tool(pr_tools::PR_LIST, read_only_annotations()),
             tool(pr_tools::CI_RERUN, append_only_annotations()),
             json!({"name": "unannotated"}),
             json!({"annotations": read_only_annotations()}),
         ];
         assert_eq!(ToolProfile::Implementation.filter(catalog.clone()), catalog);
-        assert_eq!(names(ToolProfile::Research, &catalog), ["usage_status", "task_status"]);
+        assert_eq!(
+            names(ToolProfile::Research, &catalog),
+            ["usage_status", "task_status", "message_ack"]
+        );
         assert_eq!(
             names(ToolProfile::Review, &catalog),
-            ["usage_status", "task_status", pr_tools::PR_LIST]
+            ["usage_status", "task_status", "message_ack", pr_tools::PR_LIST]
         );
     }
 
@@ -206,5 +243,36 @@ mod tests {
         let (profile, warning) = ToolProfile::from_env_value(Some("reveiw"));
         assert_eq!(profile, ToolProfile::Research);
         assert!(warning.unwrap().contains(TOOL_PROFILE_ENV));
+    }
+
+    #[test]
+    fn a_flag_narrows_but_never_widens_the_injected_limits() {
+        use ToolProfile::{Implementation, Research, Review};
+        let profile = |flag, env, mode| ToolProfile::resolve(flag, env, mode).0;
+
+        // A saved `--tool-profile implementation` cannot undo either injected limit.
+        for flag in [None, Some(Implementation), Some(Review), Some(Research)] {
+            assert_eq!(profile(flag, Some("research"), None), Research, "{flag:?}");
+            for mode in ["read_only", "supervised", " Supervised ", "unknown", "", "  "] {
+                assert_eq!(profile(flag, None, Some(mode)), Research, "{flag:?} {mode:?}");
+                assert_eq!(
+                    profile(flag, Some("implementation"), Some(mode)),
+                    Research,
+                    "{flag:?} {mode:?}"
+                );
+            }
+        }
+        assert_eq!(profile(Some(Implementation), Some("review"), None), Review);
+        assert_eq!(profile(Some(Research), Some("review"), None), Research);
+
+        // The flag still narrows, and the other modes leave the profile alone.
+        for mode in [None, Some("auto_accept_edits"), Some("auto"), Some("full_access")] {
+            assert_eq!(profile(None, None, mode), Implementation, "{mode:?}");
+            assert_eq!(profile(Some(Review), Some("implementation"), mode), Review, "{mode:?}");
+            assert_eq!(profile(Some(Research), None, mode), Research, "{mode:?}");
+        }
+        let (typo, warning) = ToolProfile::resolve(Some(Implementation), Some("reveiw"), None);
+        assert_eq!(typo, Research);
+        assert!(warning.is_some());
     }
 }

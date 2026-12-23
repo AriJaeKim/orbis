@@ -150,22 +150,6 @@
     "97ef209cf070b40b6fd3",
     "40cdf9ee719b42d2f005"
   ],
-  "crates/fw-core/src/storage/locks.rs": [
-    "ed1ca7f41273e25e619b",
-    "83d2bd6ab123fda1c5a3",
-    "8dd7ad702d3eef549e4f",
-    "285454db3362ece011ac",
-    "f2248751b8f7f7a60368"
-  ],
-  "crates/fw-core/src/storage/mod.rs": [
-    "7b6c7260d670e4cf923e",
-    "b1b869bb84b3fac6efa9",
-    "51427db5b9041a5a8b74",
-    "bd192645758c659c8c8c",
-    "9a1b50a919b63ecb29f7",
-    "2145a8417ee64d98f339",
-    "df774865986c60faa302"
-  ],
   "crates/fw-core/src/storage/unix.rs": [
     "098984429b21fb3498cb"
   ],
@@ -1108,10 +1092,7 @@
     "7566540b54c7d542f105"
   ],
   "crates/fw-daemon/src/t3_chat.rs": [
-    "25f20af27022dd63d013",
-    "70371b24bc1a2f0ba831",
-    "19e81d01d3cbb0e859dd",
-    "a3b880e6165ee5a74c67"
+    "25f20af27022dd63d013"
   ],
   "crates/fw-daemon/src/t3_chat/http_tests.rs": [
     "21d6cc1e5425c32c5140"
@@ -1368,8 +1349,6 @@
     "b7f37e48eaf2e3c8908b",
     "49e2984e1071dd67e780",
     "abb7c627ac49d7326b3b",
-    "ccd7d5a1add1181b172d",
-    "ccd7d5a1add1181b172d",
     "7fb0457e52546e8939f2",
     "d4f995358bc4fc87c477",
     "689ef6159784e3fdcfeb",

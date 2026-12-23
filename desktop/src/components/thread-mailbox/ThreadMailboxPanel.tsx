@@ -132,6 +132,7 @@ export function ThreadMailboxPanel({
         refsText={state.refsText}
         mlToggle={state.mlToggle}
         effectiveMlTainted={state.effectiveMlTainted}
+        mlIsolationEnabled={state.mlIsolationEnabled}
         busy={state.busy}
         onRecipientSelectChange={state.onRecipientSelectChange}
         onCustomToChange={state.onCustomToChange}

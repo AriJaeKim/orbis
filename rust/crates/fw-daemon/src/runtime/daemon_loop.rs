@@ -3,6 +3,7 @@ use super::{
     paths::{default_runtime_fw_dir, default_skills_dirs, detect_local_rag_index},
     phone_pwa::PhonePwaWorker,
     resolve_skill_dir_for_state_dir,
+    signals::stop_check_due,
     status::{empty_status, schedule_cloud_snapshot},
 };
 use crate::{
@@ -123,6 +124,7 @@ where
         let _ = writeln!(file, "{} started pid={}", Utc::now(), std::process::id());
     }
     let skill_dir = resolve_skill_dir_for_state_dir(dir).unwrap_or_else(|| PathBuf::from("."));
+    let startup_skill_dir = skill_dir.clone();
     let fw_dir = default_runtime_fw_dir().unwrap_or_else(|| skill_dir.clone());
     let mut mailbox_live = None;
     // Built before `fw_dir` moves into the RAG indexer; it spawns nothing until ticked.
@@ -219,7 +221,10 @@ where
             Arc::new(FeatureRequestDispatcher::new(
                 Arc::clone(store),
                 Some(ToggleStore::new(dir)),
-                Arc::new(PromptExecutorFeatureRequestSink::new(Arc::clone(executor))),
+                Arc::new(
+                    PromptExecutorFeatureRequestSink::new(Arc::clone(executor))
+                        .with_routes(schedule_routes.clone()),
+                ),
             ))
         })
     });
@@ -415,6 +420,7 @@ where
     }
     refill.queue.root = Some(fw_dir.clone());
     refill.pr_snapshot = Some(pr_snapshot);
+    refill.telemetry = http.as_ref().and_then(|server| server.resource_telemetry());
     let mut phone_pwa_worker = phone_pwa.map(PhonePwaWorker::spawn).transpose()?;
     let mut hook_timer_worker = hook_timer_access
         .service()
@@ -520,7 +526,9 @@ where
                 }
             }
         }
-        let sessions = Arc::new(sessions);
+        let sessions = sessions.into_shared();
+        let telemetry = refill.telemetry.clone();
+        sessions.set_relaunch_context(options.providers.clone(), mailbox_live.clone(), telemetry);
         crate::wake_inbox::delivery_adapter::dispatch(&sessions, mailbox_live.as_ref());
         if let Some(service) = &worktrees {
             if !options.shared_state {
@@ -560,6 +568,7 @@ where
     // HTTP serves this snapshot before the first poll. The runtime environment
     // is already known, even though the cached readings have no fresh evidence.
     status["environment"] = json!(options.environment.as_str());
+    let startup_prec = super::status::record_startup_context_precedence(dir, &startup_skill_dir, log, &mut status).to_status_json();
     if let Some(server) = &mut http {
         let workers = crate::runtime_capabilities::RuntimeWiring {
             runner_attached: has_runner,
@@ -653,6 +662,7 @@ where
             status["interval_s"] = json!(interval.as_secs_f64());
             status["updated_at"] = json!(Utc::now().to_rfc3339());
             status["environment"] = json!(options.environment.as_str());
+            status["context_precedence"] = startup_prec.clone();
             let bytes = serde_json::to_vec(&status)?;
             if bytes.len() > 192 * 1024 {
                 return Err(invalid("oversized heartbeat"));
@@ -776,20 +786,4 @@ where
         let _ = done.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     }
     Ok(RunOutcome::Finished)
-}
-
-fn stop_check_due(deadline: &mut Instant, now: Instant) -> bool {
-    if now < *deadline {
-        return false;
-    }
-    *deadline = now + Duration::from_millis(250);
-    true
-}
-
-#[test]
-fn stop_checks_are_throttled_independently_of_api_ticks() {
-    let start = Instant::now();
-    let mut deadline = start;
-    let ticks = (0..50).map(|i| start + Duration::from_millis(i * 20));
-    assert_eq!(ticks.filter(|&at| stop_check_due(&mut deadline, at)).count(), 4);
 }

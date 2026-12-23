@@ -55,7 +55,10 @@ async function editor(respond) {
     permSelect.value = mode;
     return permSelect.change();
   }
-  return { pick, pickPerm, select, permSelect, status, window, requests, targets, thread, field };
+  function permLabel() {
+    return permSelect.options.find(o => o.value === permSelect.value && !o.hidden).text;
+  }
+  return { pick, pickPerm, permLabel, select, permSelect, status, window, requests, targets, thread, field };
 }
 
 test("native header saves a catalog pair and updates the composer and cached thread", async () => {
@@ -63,7 +66,9 @@ test("native header saves a catalog pair and updates the composer and cached thr
   assert.equal(ui.field.hidden, false);
   assert.match(ui.select["aria-label"], /Main model/);
   assert.match(ui.permSelect["aria-label"], /Permission ceiling/);
-  assert.equal(ui.permSelect.value, "supervised");
+  assert.match(ui.permSelect.title, /delegates stay supervised/i);
+  assert.match(ui.permSelect.title, /X watch posts.*auto-accept edits/i);
+  assert.equal(ui.permLabel(), "Permission: Full Access (default)");
   await ui.pick("gpt-6.3-astra");
   assert.deepEqual(ui.requests, [["/v1/threads/links", "PATCH", { provider: "codex", model: "gpt-6.3-astra" }]]);
   assert.deepEqual(ui.targets[0].slice(0, 2), ["Codex", "gpt-6.3-astra"]);
@@ -87,6 +92,44 @@ test("permission selector saves ceiling and handles policy rejection", async () 
   await ui.pickPerm("auto");
   assert.match(ui.status.textContent, /runtime_mode_ceiling_exceeded/);
   assert.equal(ui.permSelect.value, "full_access");
+});
+
+test("permission selector tells the default from a chosen Supervised limit", async () => {
+  const ui = await editor(pair => Promise.resolve({ ok: true, json: async () => ({
+    thread: { id: "links", provider: "agy", model: "gemini-helium", permission_ceiling_user_selected: true, ...pair },
+  }) }));
+  assert.equal(ui.permLabel(), "Permission: Full Access (default)");
+  const [state, ...choices] = ui.permSelect.options;
+  assert.equal(state.disabled, true);
+  assert.deepEqual(choices.map(o => o.value),
+    ["read_only", "supervised", "auto_accept_edits", "auto", "full_access"]);
+  await ui.pickPerm("");
+  assert.equal(ui.requests.length, 0);
+
+  // One selection applies Supervised.
+  await ui.pickPerm("supervised");
+  assert.deepEqual(ui.requests, [["/v1/threads/links", "PATCH", { permission_ceiling: "supervised" }]]);
+  assert.equal(ui.permLabel(), "Permission: Supervised");
+  assert.equal(state.hidden, true);
+  assert.equal(ui.thread.permission_ceiling_user_selected, true);
+  ui.window.fwThreadMainModel.show({ ...ui.thread });
+  assert.equal(ui.permLabel(), "Permission: Supervised");
+});
+
+test("permission selector does not show an invalid saved value as Supervised", async () => {
+  const ui = await editor();
+  for (const [permission_ceiling, permission_ceiling_user_selected, label] of [
+    ["read_only", true, "Read only"],
+    ["read_only", false, "Read only (saved value missing or invalid)"],
+    ["full", false, "Unrecognized: full (runs Read only)"],
+    [undefined, undefined, "Not reported"],
+    ["supervised", false, "Full Access (default)"],
+    ["supervised", true, "Supervised"],
+    ["full_access", true, "Full access"],
+  ]) {
+    ui.window.fwThreadMainModel.show({ ...ui.thread, permission_ceiling, permission_ceiling_user_selected });
+    assert.equal(ui.permLabel(), "Permission: " + label);
+  }
 });
 
 test("ML conflict leaves the original model selected and T3 cannot patch", async () => {
@@ -342,7 +385,7 @@ test("concurrent PATCHes retain permission error when model PATCH succeeds after
   pending.perm();
   await permSave;
   assert.equal(ui.permSelect.disabled, false);
-  assert.equal(ui.permSelect.value, "supervised");
+  assert.equal(ui.permLabel(), "Permission: Full Access (default)");
   assert.equal(ui.select.disabled, true);
   assert.match(ui.status.textContent, /Saving\.\.\./);
   assert.match(ui.status.textContent, /runtime_mode_ceiling_exceeded/);

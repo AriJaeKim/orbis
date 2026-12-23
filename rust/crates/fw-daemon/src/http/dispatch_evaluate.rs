@@ -212,7 +212,7 @@ pub(super) fn respond_dispatch_evaluate(
     }
     let reserve = |provider: &str| {
         let svc = sessions.ok_or_else(|| error(503, "sessions_unavailable"))?;
-        delegate_guards::reserve(toggles, svc, live, snap.status, provider, false, now)
+        delegate_guards::reserve(toggles, svc, live, telemetry, snap.status, provider, false, now)
     };
     let evaluate = |input: Evaluation| -> Result<DispatchPlan, Response> {
         let mut task = input.task;
@@ -454,6 +454,6 @@ fn dispatch_evaluate_http_enforces_stall_limit_and_ml_isolation() {
             now.timestamp_millis(),
         )
         .unwrap();
-    // The optional Claude guard cannot disable the worker model allowlist.
-    assert_eq!(evaluate(r#""touches_ml":true"#), "tier_mismatch");
+    // Disabling safety_guardrails.claude_ml_context_isolation restores Claude eligibility.
+    assert_eq!(evaluate(r#""touches_ml":true"#), "eligible");
 }

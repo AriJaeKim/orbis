@@ -10,7 +10,7 @@
     ["auto_compact_threshold_pct", "Auto-compact threshold (%)", 50, 95],
     ["auto_compact_threshold_tokens", "Auto-compact threshold (tokens)", 4000, 2000000],
     ["compact_rearm_pct", "Compact rearm hysteresis (%)", 30, 94],
-    ["auto_clear_threshold_pct", "Auto-clear threshold (%)", 55, 99],
+    ["auto_clear_threshold_pct", "Auto-clear threshold (%)", 25, 94],
     ["auto_clear_threshold_tokens", "Auto-clear threshold (tokens)", 4000, 2000000],
   ];
   const CLEAR_TRIGGERS = [

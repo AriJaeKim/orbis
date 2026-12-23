@@ -25,6 +25,7 @@ export interface MailboxComposerSectionProps {
   refsText: string;
   mlToggle: boolean;
   effectiveMlTainted: boolean;
+  mlIsolationEnabled?: boolean;
   busy: boolean;
   onRecipientSelectChange: (value: string) => void;
   onCustomToChange: (value: string) => void;
@@ -42,7 +43,7 @@ export function MailboxComposerSection(props: MailboxComposerSectionProps) {
   const {
     senderMlExcluded, refusalNotice, deliverableRecipients,
     recipientSelect, customTo, kind, urgency, subject, body,
-    bodyBytes, bodyOverCap, replyTo, refsText, mlToggle, effectiveMlTainted, busy,
+    bodyBytes, bodyOverCap, replyTo, refsText, mlToggle, effectiveMlTainted, mlIsolationEnabled = true, busy,
     onRecipientSelectChange, onCustomToChange, onKindChange, onUrgencyChange,
     onSubjectChange, onBodyChange, onReplyToChange, onRefsTextChange,
     onMlToggleChange, onSubmit,
@@ -81,7 +82,7 @@ export function MailboxComposerSection(props: MailboxComposerSectionProps) {
                     key={entry.address}
                     value={entry.address}
                     data-claude-bound={claude ? "true" : "false"}
-                    disabled={effectiveMlTainted && claude}
+                    disabled={mlIsolationEnabled && effectiveMlTainted && claude}
                   >
                     {entry.label}{claude ? " [Claude-bound]" : ""}
                   </option>
