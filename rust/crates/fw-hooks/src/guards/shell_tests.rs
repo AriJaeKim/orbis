@@ -38,6 +38,8 @@ mod r18;
 mod r19;
 #[path = "shell_r20_tests.rs"]
 mod r20;
+#[path = "shell_r21_tests.rs"]
+mod r21;
 
 fn decision(tool: &str, cmd: &str) -> Value {
     let cfg = config(&json!({"enabled":true,"modules":{"guard_commands":{

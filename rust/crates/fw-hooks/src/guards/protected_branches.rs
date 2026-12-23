@@ -2,7 +2,7 @@
 use super::{
     bash_quotes::{is_assignment, requote, Heredocs, Rules},
     envelope,
-    git_names::{forms, is_git, mentions_git, runs_text, ESCAPES, MAX_DEPTH},
+    git_names::{forms, is_git, mentions_git, runs_words, ESCAPES, MAX_DEPTH},
     redirects::{drop_redirects, take_here_strings},
     Checked,
     Failure::Invalid,
@@ -267,13 +267,21 @@ impl Guard<'_> {
         if depth > MAX_DEPTH {
             return Err(Invalid);
         }
-        for mut words in super::shell::split(&drop_redirects(text))? {
-            let inputs = take_here_strings(&mut words);
-            if !inputs.is_empty() && runs_text(&words.join(" ")) {
-                for input in &inputs {
-                    if let Some(rule) = self.inspect(input, depth + 1)? {
-                        return Ok(Some(rule));
-                    }
+        let commands = super::shell::split(&drop_redirects(text))?;
+        let commands: Vec<_> = commands
+            .into_iter()
+            .map(|mut words| (take_here_strings(&mut words), words))
+            .collect();
+        // The shell may be in a group before the `<<<`, in a function or in a pipe.
+        let runs = |words: &Vec<String>| runs_words(words.iter().map(String::as_str));
+        let shell = commands.iter().any(|(inputs, _)| !inputs.is_empty())
+            && commands.iter().any(|(_, words)| runs(words));
+        for (inputs, words) in &commands {
+            for input in inputs.iter().filter(|_| shell) {
+                match self.inspect(input, depth + 1) {
+                    Ok(None) => {}
+                    Err(_) if !runs(words) && !mentions_git(input) => {}
+                    found => return found,
                 }
             }
             let mut args = words.as_slice();
@@ -313,10 +321,10 @@ impl Guard<'_> {
                         }
                     }
                     _ if is_assignment(program) => continue,
+                    // The texts of `<<<` for this group are read above.
+                    "fi" | "done" | "esac" if shell && args.is_empty() => {}
                     "echo" | "printf" | "grep" | "rg" | "cat" => {}
-                    _ if args.iter().chain(&inputs).any(|a| mentions_git(a)) => {
-                        return Err(Invalid)
-                    }
+                    _ if args.iter().chain(inputs).any(|a| mentions_git(a)) => return Err(Invalid),
                     _ => {}
                 }
                 args = &[];

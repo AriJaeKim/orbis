@@ -107,7 +107,7 @@ impl Frame<'_> {
     }
 }
 
-fn is_name(word: &str) -> bool {
+pub(super) fn is_name(word: &str) -> bool {
     !word.starts_with(|c: char| c.is_ascii_digit())
         && !word.is_empty()
         && word.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric())
@@ -600,6 +600,15 @@ impl<'a> Reader<'a> {
             }
             // `[[ a =~ b|(c) ]]` has one pattern.
             '|' if test && !rest.starts_with('|') && !text[..from].ends_with('|') => {}
+            // In `>|`, `>&` and `&>` it belongs to a redirect.
+            '|' | '&'
+                if (self.top().target
+                    && self.top().start
+                    && text[..from].ends_with(['<', '>']))
+                    || (bash && !test && c == '&' && rest.starts_with('>')) =>
+            {
+                self.end_word(from);
+            }
             ' ' | '\t' | '\n' | ';' | '|' | '&' => {
                 self.end_word(from);
                 let top = self.top();

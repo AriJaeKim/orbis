@@ -121,6 +121,8 @@ pub(super) fn lex_words(
     let mut subscript_end = 0usize;
     // In a group within a command, as in `[[ (a) ]]`, and the end of the last one.
     let (mut in_group, mut after_group) = (false, usize::MAX);
+    // The ends of `$(a)`, `@(a)` and other words with parentheses.
+    let mut paren_words = Vec::new();
     while let Some(c) = chars.next() {
         budget.charge(1)?;
         if lookahead.is_spent() {
@@ -191,9 +193,12 @@ pub(super) fn lex_words(
                 review.get_or_insert(LexIssue::Syntax);
             }
             check_nesting(depth + hashtable_depth + sub.depth())?;
-            if in_group && !sub.is_active() {
-                in_group = false;
-                after_group = end;
+            if !sub.is_active() {
+                if std::mem::take(&mut in_group) {
+                    after_group = end;
+                } else {
+                    paren_words.push(end);
+                }
             }
             continue;
         }
@@ -447,7 +452,7 @@ pub(super) fn lex_words(
             {
                 sub.open_paren();
                 sub.mark_array(!powershell && word.ends_with('='));
-                in_group = !powershell && opens_group(&text[..at]);
+                in_group = !powershell && opens_group(&text[..at], &paren_words, &lookahead);
                 check_nesting(depth + hashtable_depth + sub.depth())?;
                 started = true;
                 word.push('(');

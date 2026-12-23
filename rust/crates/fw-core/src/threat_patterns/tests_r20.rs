@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
+    balanced::Lookahead,
     groups::opens_group,
     tests_r11::{CONFIG, READ, TRANSFER, clean, finds, finds_text},
     *,
@@ -76,7 +77,7 @@ fn r20_groups() {
         "[[ ! !",
         "[[ a && !",
         "if [[ a ]] then !",
-        " b ]] then !",
+        "if [[ a && b ]] then !",
         "if (a) then !",
         "if a; then b; fi then !",
         "for x do !",
@@ -89,7 +90,10 @@ fn r20_groups() {
         "a||",
         "f()",
     ] {
-        assert!(opens_group(before), "{before:?}");
+        assert!(
+            opens_group(before, &[], &Lookahead::default()),
+            "{before:?}"
+        );
     }
     for before in [
         "a!",
@@ -110,8 +114,12 @@ fn r20_groups() {
         "echo @(a|",
         "a=",
         "a\\;",
+        " b ]] then !",
     ] {
-        assert!(!opens_group(before), "{before:?}");
+        assert!(
+            !opens_group(before, &[], &Lookahead::default()),
+            "{before:?}"
+        );
     }
 }
 

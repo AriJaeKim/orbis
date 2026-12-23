@@ -2,7 +2,7 @@
 
 use super::bash_escapes::ansi_end;
 use super::bash_quotes::{strip_quotes, Heredocs};
-use super::git_names::{names_git, runs_text};
+use super::git_names::{joins_git, runs_text};
 
 pub(super) struct Heredoc {
     pub tabs: bool,
@@ -90,7 +90,7 @@ impl Bodies {
     /// stand before or after them, as in `{ cat <<E ... } | bash`.
     pub(super) fn may_run_git(&self, text: &str) -> bool {
         let mut unread = self.unread.iter();
-        if !unread.any(|body| names_git(&text[body.clone()])) {
+        if !unread.any(|body| joins_git(&text[body.clone()])) {
             return false;
         }
         let (mut outer, mut at) = (String::new(), 0);

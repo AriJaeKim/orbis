@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
+    balanced::Lookahead,
     groups::opens_group,
     tests_r11::{CONFIG, READ, TRANSFER, clean, finds, finds_text},
     *,
@@ -39,10 +40,16 @@ fn r19_comments_after_negated_groups_and_arrays() {
 #[test]
 fn r19_negated_groups() {
     for before in ["time !", "time -p !", "time -- !", "time -p  -- !", "{ !"] {
-        assert!(opens_group(before), "{before:?}");
+        assert!(
+            opens_group(before, &[], &Lookahead::default()),
+            "{before:?}"
+        );
     }
     for before in ["ls -p !", "ls !", "[[ a == !", "a{b !"] {
-        assert!(!opens_group(before), "{before:?}");
+        assert!(
+            !opens_group(before, &[], &Lookahead::default()),
+            "{before:?}"
+        );
     }
 }
 
