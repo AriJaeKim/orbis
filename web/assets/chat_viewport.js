@@ -129,8 +129,14 @@
 
   // One DOM commit per frame: the latest job per key wins. Hidden pages get no frames.
   const jobs = new Map();
-  let queued = false;
+  let queued = false, handle = null;
   function flush() {
+    // An early flush must cancel the scheduled one, or it would commit the next batch mid-frame.
+    if (handle !== null) {
+      if (root.requestAnimationFrame) root.cancelAnimationFrame?.(handle);
+      else root.clearTimeout(handle);
+    }
+    handle = null;
     queued = false;
     const run = [...jobs.values()];
     jobs.clear();
@@ -142,8 +148,7 @@
     jobs.set(id, job);
     if (queued) return;
     queued = true;
-    if (root.requestAnimationFrame) root.requestAnimationFrame(flush);
-    else root.setTimeout(flush, 16);
+    handle = root.requestAnimationFrame ? root.requestAnimationFrame(flush) : root.setTimeout(flush, 16);
   }
 
   // Background refreshes of a hidden page or panel are kept as one dirty job until it shows.
@@ -165,7 +170,7 @@
     for (const [id, [el, job]] of [...dirty]) {
       if (!visible(el)) continue;
       dirty.delete(id);
-      job();
+      try { job(); } catch (error) { console.error(error); }
     }
   }
   root.document?.addEventListener("visibilitychange", wake);

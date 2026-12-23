@@ -496,8 +496,10 @@ export function App(
   }, [runCycle]);
   const connStatus = conn === null ? null : connectionStatus(conn, now, connection.current.config);
   useEffect(() => {
-    const id = window.setInterval(() => { if (document.visibilityState !== "hidden") setNow(Date.now()); }, TICK_MS);
-    return () => window.clearInterval(id);
+    const tick = () => { if (document.visibilityState !== "hidden") setNow(Date.now()); };
+    const id = window.setInterval(tick, TICK_MS);
+    document.addEventListener("visibilitychange", tick);
+    return () => { window.clearInterval(id); document.removeEventListener("visibilitychange", tick); };
   }, []);
   useEffect(() => { // Re-read the daemon-fed release panels on every tick; the commands are Tauri-only.
     if (!isLiveTauri()) return undefined;
@@ -1270,22 +1272,23 @@ export function App(
                     onInspectSubagents={() => setSubagentsOpen(true)}
                     experienceMode={mode}
                   />
+                  {/* Inside the boundary: a page requested before the lazy list mounts would land above its window. */}
+                  {selectedThreadId && threadPageById[selectedThreadId]?.gapCursor && (
+                    <button type="button" onClick={() => void handleLoadOlderMessages(true)} disabled={!live || threadPageById[selectedThreadId].loading}>
+                      Load missing messages
+                    </button>
+                  )}
+                  {selectedThreadId && threadPageById[selectedThreadId]?.hasMore && (
+                    <button type="button" onClick={() => void handleLoadOlderMessages()} disabled={!live || threadPageById[selectedThreadId]?.loading}>
+                      {threadPageById[selectedThreadId]?.loading ? "Loading older messages…" : "Load older messages"}
+                    </button>
+                  )}
+                  {selectedThreadId && threadPageById[selectedThreadId]?.refreshNeeded && (
+                    <button type="button" onClick={() => void handleRefreshThreadHistory()} disabled={!live || threadPageById[selectedThreadId]?.loading}>
+                      {threadPageById[selectedThreadId]?.loading ? "Refreshing thread history…" : "Refresh thread history"}
+                    </button>
+                  )}
                 </Suspense></SkipWhileHidden>
-                {selectedThreadId && threadPageById[selectedThreadId]?.gapCursor && (
-                  <button type="button" onClick={() => void handleLoadOlderMessages(true)} disabled={!live || threadPageById[selectedThreadId].loading}>
-                    Load missing messages
-                  </button>
-                )}
-                {selectedThreadId && threadPageById[selectedThreadId]?.hasMore && (
-                  <button type="button" onClick={() => void handleLoadOlderMessages()} disabled={!live || threadPageById[selectedThreadId]?.loading}>
-                    {threadPageById[selectedThreadId]?.loading ? "Loading older messages…" : "Load older messages"}
-                  </button>
-                )}
-                {selectedThreadId && threadPageById[selectedThreadId]?.refreshNeeded && (
-                  <button type="button" onClick={() => void handleRefreshThreadHistory()} disabled={!live || threadPageById[selectedThreadId]?.loading}>
-                    {threadPageById[selectedThreadId]?.loading ? "Refreshing thread history…" : "Refresh thread history"}
-                  </button>
-                )}
               </div>
             </div>
           </div>

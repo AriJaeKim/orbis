@@ -97,6 +97,39 @@ describe("bounded tail", () => {
     expect(rows()[0]).toBe("old0");
   });
 
+  it("keeps scroll position and the revealed rows when the host prepends a page", () => {
+    render(<Feed scope="a" items={many(20)} />);
+    scrollTo(40);
+    scrollTo(300);
+    const before = feed().scrollTop;
+    render(<Feed scope="a" items={[...many(28, "old"), ...many(20)]} />);
+    expect(rows()[0]).toBe("old0");
+    expect(rows()).toHaveLength(48);
+    expect(feed().scrollTop).toBeGreaterThan(before);
+    scrollTo(feed().scrollHeight);
+    expect(rows()[0]).toBe("old0");
+  });
+
+  it("reveals a whole prepended page that is larger than one window step", () => {
+    render(<Feed scope="a" items={many(50)} />);
+    render(<Feed scope="a" items={[...many(60, "old"), ...many(50)]} />);
+    expect(rows()[0]).toBe("old10");
+    expect(rows()).toHaveLength(100);
+    render(<Feed scope="a" items={[...many(50, "older"), ...many(60, "old"), ...many(50)]} />);
+    expect(rows()[0]).toBe("older10");
+  });
+
+  it("keeps a selected row with a colon or equals id mounted", () => {
+    const ids = many(50, "t3:thread=");
+    render(
+      <WindowedList step={30} keep={new Set([ids[45]])}>
+        {ids.map((id) => <li key={id} data-row="">{id}</li>)}
+      </WindowedList>,
+    );
+    expect(host.querySelectorAll("[data-row]")).toHaveLength(31);
+    expect(host.textContent).toContain(ids[45]);
+  });
+
   it("windows long sidebars and keeps the selected row mounted", () => {
     render(
       <WindowedList step={30} keep={new Set(["t70"])}>

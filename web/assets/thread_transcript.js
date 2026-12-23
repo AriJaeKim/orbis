@@ -270,7 +270,7 @@
   function subagentCard(agent, status, tone, open, active = false, now = Date.now()) {
     const card = document.createElement("div");
     card.className = "fw-chat-subagent-card";
-    const id = String(agent.id ?? agent.subagent_id ?? "");
+    const id = String(agent.id ?? agent.subagent_id ?? agent.run_id ?? agent.child_thread_id ?? "");
     card.dataset.subagentId = id;
     const head = document.createElement("button");
     head.type = "button";

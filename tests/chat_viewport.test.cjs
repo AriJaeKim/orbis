@@ -200,3 +200,22 @@ test("the page loads the viewport module before the transcript and serves it", (
     "../rust/crates/fw-daemon/src/web_host_routes/web_ui/embedded_assets.rs"), "utf8");
   assert.match(assets, /"chat_viewport\.js"/);
 });
+
+test("an early flush cancels the scheduled frame and a failing deferred job does not block the rest", t => {
+  const ctx = client(t);
+  const cancelled = [], errors = [], ran = [];
+  ctx.cancelAnimationFrame = handle => cancelled.push(handle);
+  ctx.console.error = error => errors.push(error.message);
+  ctx.fwChatViewport.frame("row", () => ran.push("row"));
+  ctx.fwChatViewport.flush();
+  ctx.fwChatViewport.flush();
+  assert.deepEqual([ran, cancelled], [["row"], [1]]);
+
+  let state = "hidden";
+  Object.defineProperty(ctx.document, "visibilityState", { get: () => state, configurable: true });
+  ctx.fwChatViewport.defer(null, "bad", () => { throw new Error("boom"); });
+  ctx.fwChatViewport.defer(null, "good", () => ran.push("good"));
+  state = "visible";
+  ctx.document.dispatchEvent(new ctx.Event("visibilitychange"));
+  assert.deepEqual([ran, errors], [["row", "good"], ["boom"]]);
+});

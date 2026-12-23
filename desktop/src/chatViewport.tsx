@@ -70,6 +70,7 @@ export function TailList<T>({
   const heightBefore = useRef<number | null>(null);
   const last = useRef<{ scope: string; first: string; start: number } | null>(null);
   const first = items.length ? identity(items[0]) : "";
+  const wasNearBottom = useRef(true);
 
   const anchorAt = (index: number) => setPin({ scope, anchor: items[index] ? identity(items[index]) : null });
 
@@ -79,14 +80,19 @@ export function TailList<T>({
     heightBefore.current = null;
   }, [start]);
 
-  // A history page prepended by the host must show up, not land above the window.
+  // A history page prepended by the host must show up, not land above the window:
+  // reveal at least the prepended span and keep the reader's rows where they were.
   useDomLayoutEffect(() => {
     const prior = last.current;
     const shifted = prior && prior.scope === scope && prior.first && prior.first !== first
       ? items.findIndex((item) => identity(item) === prior.first) : -1;
-    if (prior && shifted > 0) anchorAt(Math.max(0, prior.start + shifted - PAGE_SIZE));
+    if (prior && shifted > 0) {
+      const target = Math.min(start, Math.max(0, prior.start + shifted - Math.max(PAGE_SIZE, shifted)));
+      if (target < start) heightBefore.current = own.current?.scrollHeight ?? null;
+      anchorAt(target);
+    }
     last.current = { scope, first, start };
-  }, [scope, first, items.length]);
+  }, [scope, first, items.length, start]);
 
   const setRef = (el: HTMLElement | null) => {
     own.current = el;
@@ -107,9 +113,12 @@ export function TailList<T>({
       onScroll={(event) => {
         const el = event.currentTarget;
         // Freeze the window while the reader is scrolled up so arriving items do not shift it.
-        if (el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_BOTTOM_PX) {
-          if (anchor !== null) setPin({ scope, anchor: null });
-        } else if (anchor === null) anchorAt(start);
+        // Only a return to the bottom releases it: scroll events while already there
+        // (layout, a prepend adjustment) must not hide rows the host just revealed.
+        const near = el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_BOTTOM_PX;
+        if (!near && anchor === null) anchorAt(start);
+        else if (near && !wasNearBottom.current && anchor !== null) setPin({ scope, anchor: null });
+        wasNearBottom.current = near;
         onScroll?.(event);
       }}
     >
@@ -134,11 +143,16 @@ export function WindowedList({ children, step = TAIL_SIZE, keep, ...rest }: Wind
   return <PagedList {...rest} step={step} keep={keep}>{children}</PagedList>;
 }
 
+/** Undoes `Children.toArray` key encoding: a ".$" prefix, "=" as "=0" and ":" as "=2". */
+function rawKey(key: unknown) {
+  return String(key).replace(/^\.\$/, "").replace(/=([02])/g, (_, code) => (code === "2" ? ":" : "="));
+}
+
 function PagedList({ children, step = TAIL_SIZE, keep, ...rest }: WindowedListProps) {
   const [limit, setLimit] = useState(step);
   const rows = Children.toArray(children);
   const shown = rows.filter((row, index) =>
-    index < limit || (isValidElement(row) && keep?.has(String(row.key).replace(/^\.\$/, ""))));
+    index < limit || (isValidElement(row) && keep?.has(rawKey(row.key))));
   const hidden = rows.length - shown.length;
   return (
     <ul {...rest}>

@@ -117,6 +117,10 @@ export interface OrchestratorPageProps {
   experienceMode?: UiComplexityMode;
 }
 
+/** Stable across live updates: a delegate's `seq` moves whenever messages are appended or prepended. */
+const entryKey = (e: StreamEntry) => e.replyId ??
+  (e.kind === "delegate" && e.agent ? `delegate:${e.agent}` : `${e.kind}|${e.createdAt ?? e.seq}`);
+
 const StreamRow = memo(function StreamRow({ entry: e, density, ...disclosure }: { entry: StreamEntry; density?: ThreadDensity } & ReplyToggle) {
   if (e.kind === "delegate") return <DelegateActivityRow entry={e} />;
   const isPartial = e.kind === "orchestrator" && Boolean(e.partial);
@@ -193,8 +197,8 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
         </div>
       )}
       <TailList as="ol" className="orch-stream" aria-live="polite" aria-label="Orchestrator events" listRef={p.streamRef} onScroll={p.onStreamScroll}
-        items={entries} scope={p.activeSideChatId ?? thread} identity={e => e.replyId ?? `${e.kind}|${e.agent ?? ""}|${e.createdAt ?? e.seq}`}
-        renderItem={e => <StreamRow key={e.replyId ?? e.seq} entry={e} density={preset} {...output.props(replyKey(e))} />} />
+        items={entries} scope={p.activeSideChatId ?? thread} identity={entryKey}
+        renderItem={e => <StreamRow key={entryKey(e)} entry={e} density={preset} {...output.props(replyKey(e))} />} />
       {p.error && (
         <div className="orch-error" role="alert">
           {p.error}

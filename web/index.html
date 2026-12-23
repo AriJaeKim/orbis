@@ -35418,10 +35418,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
         if (kind === "done") {
           // The SSE close marker is transport metadata, not another execution step.
-          if (!detail && (raw.done === true || traceEvents.some(e => e.kind === "done"))) return;
+          if (!detail && (raw.done === true || traceEvents.some(e => e.kind === "done"))) {
+            window.fwChatViewport?.flush();
+            return;
+          }
           // Compare before removing response text already shown in a delta.
           const key = JSON.stringify([status, title, detail]);
-          if (completionKeys.has(key)) return;
+          if (completionKeys.has(key)) {
+            window.fwChatViewport?.flush();
+            return;
+          }
           completionKeys.add(key);
           const responses = traceEvents.filter(e => e.kind === "delta" && e.title === "Response").map(e => e.detail);
           if (responses.at(-1) === detail || responses.join("") === detail || responses.join("\n") === detail) detail = "";
@@ -35799,6 +35805,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
               }
             });
             if (ev.type === "done" || payload.done === true) {
+              window.fwChatViewport?.flush();
               traceDone = true;
               try { es.close(); } catch (_) {}
               if (turn.traceSource === es) turn.traceSource = null;

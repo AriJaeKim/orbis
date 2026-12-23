@@ -459,3 +459,11 @@ test("timestamped pages reuse one local clock and untouched polls create none", 
   assert.equal(count, 2);
   assert.equal(ctx.stream.children[1].querySelector(".fw-md-ts").textContent, label(rows[1].created_at));
 });
+
+test("subagent pills take their identity from any T3 id field", t => {
+  const T = client(t).fwThreadTranscript;
+  for (const field of ["id", "subagent_id", "run_id", "child_thread_id"]) {
+    const card = T.subagentCard({ [field]: "t3:" + field }, "Running", "accent", () => {});
+    assert.equal(card.dataset.subagentId, "t3:" + field);
+  }
+});
