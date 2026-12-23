@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    command_context, fetch_exec, git_branches, git_commands, listings, parallel, redirects, shell,
+    command_context, fetch_exec, git_branches, git_commands, parallel, redirects, shell, variables,
     windows_hardline::normalize_exe, wrappers,
 };
 use std::collections::HashSet;
@@ -205,12 +205,14 @@ impl Given {
 
     /// Record the variables that a command of a script fills with the files.
     fn learn(&mut self, command: &[String]) {
-        let words = redirects::plain(command);
+        let mut words = redirects::plain(command);
         // `for f do g=$f` fills the variable before the assignment.
-        if let Some((name, values)) = listings::loop_values(words) {
-            if values.is_none_or(|values| values.iter().any(|value| self.stands(value))) {
-                self.names.insert(name.to_owned());
+        while let Some(header) = variables::loop_header(words) {
+            let mut values = header.values.into_iter().flatten();
+            if header.values.is_none() || values.any(|value| self.stands(value)) {
+                self.names.insert(header.name.to_owned());
             }
+            words = header.rest;
         }
         for word in words {
             let Some((name, value)) = word.split_once('=') else {
@@ -222,7 +224,7 @@ impl Given {
         }
         if let Some((program, args)) = wrappers::peel_wrappers(words) {
             self.names
-                .extend(listings::read_names(&normalize_exe(program), args));
+                .extend(variables::read_names(&normalize_exe(program), args));
         }
     }
 }
@@ -267,10 +269,46 @@ fn overwrites(exe: &str, args: &[String], given: &Given) -> bool {
     }
 }
 
+/// Whether the next word is the value of a long option, which can be abbreviated. `flags` are
+/// options without a value that can have the same start.
+fn takes_next(arg: &str, values: &[&str], flags: &[&str]) -> bool {
+    let named = |names: &[&str]| names.iter().any(|name| name.starts_with(arg));
+    arg.len() > 2 && arg.starts_with("--") && named(values) && !named(flags)
+}
+
 /// The input and the output of `uniq`.
 fn uniq_operands(args: &[String]) -> Vec<&str> {
-    listings::parse(args, "fsw", &["skip-fields", "skip-chars", "check-chars"]).1
+    let long = ["--skip-fields", "--skip-chars", "--check-chars"];
+    let mut operands = Vec::new();
+    let mut it = args.iter().map(String::as_str);
+    while let Some(arg) = it.next() {
+        if arg == "--" {
+            operands.extend(it);
+            break;
+        }
+        let short = command_context::short_value(arg, "fsw");
+        if matches!(short, Some((_, ""))) || takes_next(arg, &long, &["--count"]) {
+            it.next();
+        } else if arg == "-" || !arg.starts_with('-') {
+            operands.push(arg);
+        }
+    }
+    operands
 }
+
+/// The long options of `sort` that take a value, except the one for the output.
+const SORT_VALUES: &[&str] = &[
+    "--temporary-directory",
+    "--compress-program",
+    "--field-separator",
+    "--key",
+    "--buffer-size",
+    "--batch-size",
+    "--parallel",
+    "--random-source",
+    "--files0-from",
+    "--sort",
+];
 
 /// The file that `sort` or `uniq` writes to. It is empty when the option of `sort` has no value yet.
 pub(super) fn output_file<'a>(exe: &str, args: &'a [String]) -> Option<&'a str> {
@@ -289,7 +327,12 @@ pub(super) fn output_file<'a>(exe: &str, args: &'a [String]) -> Option<&'a str> 
             None if git_branches::is_long(arg, "--output", 3) => {
                 arg.split_once('=').map_or("", |(_, value)| value)
             }
-            _ => continue,
+            _ => {
+                if takes_next(arg, SORT_VALUES, &["--check", "--random-sort", "--stable"]) {
+                    it.next();
+                }
+                continue;
+            }
         };
         let mut next = || it.next().map_or("", String::as_str);
         // The last one counts for the `sort` of BSD.

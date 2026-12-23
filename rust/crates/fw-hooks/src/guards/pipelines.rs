@@ -7,10 +7,12 @@ use super::{
     command_policy::process_name,
     directories::{Dir, Tracker},
     fetch_exec, file_removal, hardline,
-    listings::{self, Listing, Variables},
+    inputs::{self, Inputs, Reader},
+    listings::{self, Listing},
     printf, ps_text,
     redirects::{self, plain},
     shell::{self, Finding},
+    variables::Variables,
     windows_hardline::{self as win, normalize_exe},
 };
 use regex::Regex;
@@ -420,28 +422,31 @@ pub(super) fn stdin_commands(text: &str, ps: bool, dir: &Dir) -> (Vec<String>, O
     (out, finding)
 }
 
-/// The files that a compound command reads on standard input and on the other descriptors, for the
-/// redirections in `args`. `piped` are the files on the pipe into it.
-fn group_inputs(
-    args: &[String],
-    stage: &str,
-    ps: bool,
-    dir: Option<&str>,
-    piped: Option<Listing>,
-) -> [Option<Listing>; 2] {
-    let substituted = args.iter().any(|arg| arg.ends_with(redirects::PROCESS));
-    let replaces = redirects::replaces_stdin(args);
-    if !substituted && !replaces {
-        return [piped, None];
+/// Where the command of a stage starts that runs `program`, and where that word ends. The text
+/// before `from` was read.
+fn command_start(stage: &str, from: usize, program: &str) -> (usize, usize) {
+    let is_word = |c: char| c.is_alphanumeric() || "_-./$".contains(c);
+    let found = stage[from..].match_indices(program).find(|(at, _)| {
+        let (before, after) = (&stage[..from + at], &stage[from + at + program.len()..]);
+        !before.ends_with(is_word) && !after.starts_with(is_word)
+    });
+    let Some((at, _)) = found else {
+        return (from, from);
+    };
+    let end = from + at + program.len();
+    // Redirections can come before the program.
+    if stage[from..from + at].contains([';', '|', '&', '\n', '(', ')']) {
+        (from + at, end)
+    } else {
+        (from, end)
     }
-    let listed = Listing::substituted(stage, ps, dir);
-    let input = if replaces { Some(listed) } else { piped };
-    [input, substituted.then_some(listed)]
 }
 
 fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) -> Option<Finding> {
     let mut review = None;
-    if !["|", "<(", "<<<"].iter().any(|mark| text.contains(mark)) {
+    let has = |marks: &[&str]| marks.iter().any(|mark| text.contains(mark));
+    // `read` also takes the lines of a here-document.
+    if !has(&["|", "<(", "<<<"]) && !(has(&["<<"]) && has(&["read", "mapfile"])) {
         return None;
     }
     let mut ran = false;
@@ -463,6 +468,13 @@ fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) ->
         group.piped
     };
     let mut variables = Variables::default();
+    let redirected = |variables: &Variables, dir: Option<&str>, stage: &str, at: usize| -> Inputs {
+        let none = inputs::shared();
+        match inputs::offset(text, stage) {
+            Some(start) => Reader { variables, dir }.redirected(text, start + at, none),
+            None => none,
+        }
+    };
     let mut dirs = Tracker::new(dir.clone());
     let whatif_real = super::whatif::whatif_preview_is_real(text, ps);
     // Open parentheses since a shell took `<(...)` as its script.
@@ -500,15 +512,8 @@ fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) ->
             let input = close(&mut groups, &mut objects);
             // The redirections of the group follow it.
             let after = stages.peek().copied().unwrap_or("");
-            let words = shell::split_lenient(after, ps).unwrap_or_default();
-            let words = words.into_iter().next().unwrap_or_default();
-            let own = if plain(&words).is_empty() {
-                &words[..]
-            } else {
-                &[]
-            };
-            let inputs = group_inputs(own, after, ps, dirs.dir(), input);
-            if let Some(finding) = variables.close(inputs, groups.len()) {
+            let own = redirected(&variables, dirs.dir(), after, 0);
+            if let Some(finding) = variables.close(&own, input, groups.len()) {
                 return Some(finding);
             }
             data = close_group(&mut frames, data);
@@ -531,6 +536,8 @@ fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) ->
         let Ok(commands) = shell::split_lenient(stage, ps) else {
             continue;
         };
+        // Where the text of the next command starts.
+        let mut at = 0;
         // The variable of an array whose values are the next command.
         let mut array = None::<(String, bool)>;
         for raw_words in commands {
@@ -568,27 +575,28 @@ fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) ->
                 variables.copy(&name, plain(&words), dirs.dir(), adds);
             }
             array = variables.follow(&words, dirs.dir());
+            if matches!(super::wrappers::after_keywords(plain(&words)), [exec] if exec == "exec") {
+                let (start, end) = command_start(stage, at, "exec");
+                at = end;
+                let own = redirected(&variables, dirs.dir(), stage, start);
+                variables.redirect_shell(&own, groups.len());
+            }
             let Some((p, args)) = super::wrappers::peel_wrappers(&words) else {
                 continue;
             };
             let exe = normalize_exe(p);
             let ends = matches!(p, "fi" | "done" | "esac");
             let reads = matches!(exe.as_str(), "read" | "mapfile" | "readarray");
-            let mut input = objects.listed;
-            // `mapfile -u 3 files 3< <(...)` reads the files, too, but `read file 3< <(...)` does not.
-            let substituted = args.iter().any(|arg| arg.ends_with(redirects::PROCESS));
-            let replaces = redirects::replaces_stdin(args);
-            let other = reads && listings::reads_other(&exe, args);
-            if reads && (replaces || (substituted && other)) {
-                input = Listing::substituted(stage, ps, dirs.dir());
-            }
-            // `read x < file` in a loop does not read the input of the loop, but `read x <<< "$f"`
-            // can repeat it.
-            let own_input = replaces && !other && !stage.contains('$');
+            let own = if ends || reads {
+                let (start, end) = command_start(stage, at, p);
+                at = end;
+                redirected(&variables, dirs.dir(), stage, start)
+            } else {
+                inputs::shared()
+            };
             // The end of a compound command passes on what its commands wrote.
             if ends {
-                let inputs = group_inputs(args, stage, ps, dirs.dir(), input_of_closed);
-                if let Some(finding) = variables.close(inputs, groups.len()) {
+                if let Some(finding) = variables.close(&own, input_of_closed, groups.len()) {
                     return Some(finding);
                 }
                 objects.opaque |= data.is_none();
@@ -623,6 +631,7 @@ fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) ->
                     data = None;
                 }
             }
+            let mut input = objects.listed;
             // `xargs` turns piped literal input into command arguments or shell code.
             let xargs = words.iter().position(|w| normalize_exe(w) == "xargs");
             if let Some(text) = data.as_ref().filter(|_| xargs.is_some() || reads) {
@@ -640,8 +649,7 @@ fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) ->
                 }
             }
             if reads {
-                let depth = if own_input { 0 } else { groups.len() };
-                variables.read(&exe, args, input, depth);
+                variables.read(&exe, args, &own, input, groups.len());
             } else if let Some(finding) = variables.removed(&words, dirs.dir()) {
                 return Some(finding);
             }
