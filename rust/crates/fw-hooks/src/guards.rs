@@ -67,6 +67,8 @@ mod command_regressions_r24;
 #[cfg(test)]
 mod command_regressions_r25;
 #[cfg(test)]
+mod command_regressions_r26;
+#[cfg(test)]
 mod command_regressions_r3;
 #[cfg(test)]
 mod command_regressions_r4;

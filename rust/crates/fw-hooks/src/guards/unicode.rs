@@ -176,16 +176,35 @@ fn is_dropped(ch: char) -> bool {
         )
 }
 
-/// The text with every fullwidth or invisible character replaced by one that no shell or rule gives
-/// a meaning, if it has any. Folding or dropping them can turn plain text such as `；` into syntax
-/// that hides a command.
-pub(super) fn without_folding(text: &str, ps: bool) -> Option<String> {
-    let folded = |ch: char| {
-        // PowerShell reads an ideographic space as a space.
-        matches!(ch, '\u{ff01}'..='\u{ff5e}') || (ch == '\u{3000}' && !ps) || is_dropped(ch)
-    };
-    text.contains(folded)
-        .then(|| text.replace(folded, "\u{fffd}"))
+/// The text with every character that the shell reads as plain text, but a rule may fold, drop, or
+/// take for a blank or a line break, replaced by one without a meaning. `None` if it has none.
+/// Such a character can turn plain text such as `；` or the `#` after it into syntax that hides a
+/// command.
+pub(super) fn as_plain(text: &str, ps: bool) -> Option<String> {
+    let mut found = false;
+    let mut chars = text.chars().peekable();
+    let mut out = String::with_capacity(text.len());
+    while let Some(ch) = chars.next() {
+        let plain = matches!(ch, '\u{ff01}'..='\u{ff5e}')
+            || is_dropped(ch)
+            // Only these are blanks in Bash. PowerShell reads all of them as a blank or a break.
+            || (!ps
+                && match ch {
+                    ' ' | '\t' | '\n' => false,
+                    '\r' => chars.peek() != Some(&'\n'),
+                    '\x1b' => true,
+                    _ => ch.is_whitespace(),
+                });
+        found |= plain;
+        out.push(if plain { '\u{fffd}' } else { ch });
+    }
+    found.then_some(out)
+}
+
+/// The plain reading of a nested Bash command, which quotes may have held as an escape. The caller
+/// gives the outer command in both readings.
+pub(super) fn decoded_plain(text: &str, depth: usize, ps: bool) -> Option<String> {
+    (depth > 0 && !ps).then(|| as_plain(text, false)).flatten()
 }
 
 /// Strip well-formed ANSI CSI/OSC escape sequences, invisible/bidi/tag/variation-selector code

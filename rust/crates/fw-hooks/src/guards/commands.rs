@@ -1,7 +1,7 @@
 //! Command text rules are bounded and never start a shell.
 #![forbid(unsafe_code)]
 use super::{
-    ask, deobfuscate, envelope, guarded, Checked, Config,
+    ask, deobfuscate, envelope, guarded, unicode, Checked, Config,
     Failure::{Invalid, ParserBudgetExceeded},
     ALLOW, COMMANDS, PREVIEW_POWERSHELL_TOOL,
 };
@@ -183,11 +183,15 @@ pub(super) fn evaluate(
     if let Some(reason @ super::shell::Finding::SelfRepo) = finding {
         return Ok(reason.response());
     }
+    // Only a comment or a heredoc can hide text from the rules below.
+    let plain = (!powershell && (cmd.contains('#') || cmd.contains("<<")))
+        .then(|| unicode::as_plain(cmd, false))
+        .flatten();
     // Bound both normalization and Coach parsing after lexer exhaustion.
-    let inputs = if finding == Some(super::shell::Finding::ParserBudgetExceeded) {
+    let inputs: Vec<&str> = if finding == Some(super::shell::Finding::ParserBudgetExceeded) {
         windows(cmd).into_iter().map(|(text, _)| text).collect()
     } else {
-        vec![cmd]
+        std::iter::once(cmd).chain(plain.as_deref()).collect()
     };
     let malformed = inputs.iter().any(|s| s.contains('\0'));
     let variants: Vec<_> = inputs
@@ -196,18 +200,15 @@ pub(super) fn evaluate(
         .flat_map(|s| [s.replace('\0', ""), s.replace('\0', " ")])
         .collect();
     let mut deobf_budget_exceeded = false;
-    let deobf_variants = if finding == Some(super::shell::Finding::ParserBudgetExceeded) {
-        Vec::new()
-    } else {
-        match deobfuscate::deobfuscated_variants(cmd, powershell) {
-            Ok(v) => v,
-            Err(ParserBudgetExceeded) => {
-                deobf_budget_exceeded = true;
-                Vec::new()
+    let mut deobf_variants = Vec::new();
+    if finding != Some(super::shell::Finding::ParserBudgetExceeded) {
+        for text in std::iter::once(cmd).chain(plain.as_deref()) {
+            match deobfuscate::deobfuscated_variants(text, powershell) {
+                Ok(found) => deobf_variants.extend(found),
+                Err(failure) => deobf_budget_exceeded |= matches!(failure, ParserBudgetExceeded),
             }
-            Err(_) => Vec::new(),
         }
-    };
+    }
     let texts = inputs
         .iter()
         .copied()
