@@ -6,6 +6,8 @@ use fw_core::managed_policy::ManagedPolicy;
 
 pub(super) struct Dispatch<'a> {
     pub recording: bool,
+    /// The user's message as later history will show it.
+    pub recorded_prompt: &'a str,
     pub touched_paths: &'a [String],
     pub explicit: Option<AutoRoutePolicy>,
     pub executor: &'a dyn PromptExecutor,
@@ -227,7 +229,7 @@ fn read_only_console<'a>(
         return Err(denied());
     }
     let outcome = dispatch(Dispatch {
-        recording: false, touched_paths: &touched_paths, explicit: None, executor, snap, managed: managed.as_ref(),
+        recording: false, recorded_prompt: &context.raw_prompt, touched_paths: &touched_paths, explicit: None, executor, snap, managed: managed.as_ref(),
         assignment: None, toggle_state: state.cloned(), toggle_unavailable: false,
         orchestrator: false, has_image: false, local_auto_fallback: true,
         requested_model: selection.requested_model, cloud_risk: selection.cloud_risk,
@@ -409,7 +411,7 @@ pub(super) fn dispatch(
 ) -> Result<Outcome, Response> {
     let PromptServices { config, now, .. } = services;
     let Dispatch {
-        recording, touched_paths,
+        recording, recorded_prompt, touched_paths,
         explicit,
         executor,
         snap,
@@ -459,6 +461,7 @@ pub(super) fn dispatch(
         config.filter(|cfg| !cfg.scheduled_turn),
         turn.active.as_ref().map(|active| active.id.clone()),
         prompt_id.clone(),
+        recorded_prompt,
     );
     let restore = turn.active.as_ref().filter(|_| recording).and_then(|active| Some(auto_fallback::RestoreSource {
         store: config?.prompt_threads.clone()?,

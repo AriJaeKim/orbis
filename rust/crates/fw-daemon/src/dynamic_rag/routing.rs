@@ -586,6 +586,17 @@ fn should_skip_for_inline_file(prompt_lower: &str) -> bool {
     word_count <= INLINE_CONTEXT_SKIP_MAX_WORDS
 }
 
+/// True when `text` names code, documents, earlier threads or this workspace.
+pub(crate) fn has_workspace_cue(text: &str) -> bool {
+    const WORKSPACE: &[&str] = &[
+        "orbis", "fleet watch", "fleet-watch", "repo", "repository", "project", "our", "we", "my",
+    ];
+    let lower = text.to_ascii_lowercase();
+    [WORKSPACE, CODE_KEYWORDS, DOC_THREAD_KEYWORDS, CROSS_REPO_SEARCH_CUES, RECALL_SEARCH_CUES]
+        .iter().any(|cues| contains_any_phrase(&lower, cues))
+        || has_domain_identifier_cue(text)
+}
+
 fn has_domain_identifier_cue(text: &str) -> bool {
     text.contains('_')
         || text.contains('/')

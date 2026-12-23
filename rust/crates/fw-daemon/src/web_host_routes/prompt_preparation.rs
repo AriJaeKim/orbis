@@ -164,7 +164,12 @@ pub(super) fn prepare_prompt(
         project: resolved_project.as_deref(),
         mode: req.mode.as_deref(),
         device_tier_override,
-        rag_auto_inject_override: req.rag_auto_inject,
+        rag_auto_inject_override: req.rag_auto_inject.or_else(|| {
+            prompt_fast_path::skips_auto_rag(
+                raw_prompt, thread_id, resolved_project.as_deref(), &req.touched_paths,
+                config.is_some_and(|cfg| cfg.scheduled_turn),
+            ).then_some(false)
+        }),
         has_inline_file_context,
     };
     let rag_stage = config

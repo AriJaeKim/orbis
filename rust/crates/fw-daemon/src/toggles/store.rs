@@ -171,6 +171,9 @@ impl ToggleStore {
         if let Some(v) = patch.token_cache_economics_enabled {
             next.token_cache_economics_enabled = v;
         }
+        if let Some(v) = patch.agy_warm_sessions_enabled {
+            next.agy_warm_sessions_enabled = v;
+        }
         if let Some(v) = patch.gate_queue_enabled {
             next.gate_queue_enabled = v;
         }

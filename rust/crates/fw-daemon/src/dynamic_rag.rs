@@ -39,6 +39,7 @@ pub use retrieval::{
     CompactQuery, RagHitItem, RagRetrievalOutcome, RagRetriever, RagStageTimings,
     RagVectorProvider, VectorFallbackReason, VectorMode, VectorSearch,
 };
+pub(crate) use routing::has_workspace_cue;
 pub use routing::{DynamicRagRouter, RagRouteDecision, RagRouteInput};
 pub use stage::{DynamicRagStage, RagStageResult, RagStageStatus, RagTraceRecord};
 pub use store::RagPolicyStore;

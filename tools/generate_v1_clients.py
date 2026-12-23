@@ -195,7 +195,7 @@ def contract_types(spec, routes):
     for module, names in sorted(exports.items()):
         for keyword, listed in (("import", [n for n in names if n in used]), ("export", names)):
             if listed:
-                members = textwrap.fill(", ".join(listed), width=88, initial_indent="  ",
+                members = textwrap.fill(", ".join(listed), width=100, initial_indent="  ",
                                         subsequent_indent="  ", break_long_words=False)
                 declarations.append(f'{keyword} type {{\n{members}\n}} from "./{module}";\n')
     output = HEADER + "".join(declarations) + output

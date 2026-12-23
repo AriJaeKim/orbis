@@ -14,7 +14,7 @@ use crate::{
     runner::SessionService, schedules::SchedulerWorker,
     service::{STOP_MARKER_FILE, relaunch},
     storage::regular_exists_no_follow,
-    web_host_routes::durable_turn::Journal,
+    web_host_routes::{AgySessions, durable_turn::Journal},
 };
 use std::{
     path::Path,
@@ -47,6 +47,7 @@ pub(super) struct Workers {
     pub(super) hook_timers: Option<HookTimerWorker>,
     pub(super) scheduler: Option<SchedulerWorker>,
     pub(super) phone_pwa: Option<PhonePwaWorker>,
+    pub(super) agy_sessions: AgySessions,
 }
 
 impl Workers {
@@ -76,6 +77,7 @@ impl Workers {
         if let Some(mut worker) = self.phone_pwa {
             worker.shutdown();
         }
+        self.agy_sessions.shutdown();
     }
 }
 

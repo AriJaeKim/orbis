@@ -459,6 +459,20 @@ pub(crate) fn notify(bus: &crate::sse::EventBus, active: bool) {
     let mut last = bus.last_estop.lock().unwrap_or_else(|err| err.into_inner());
     *last = active;
     publish_marker(bus, active);
+    if active {
+        run_stop_action(bus);
+    }
+}
+
+/// Run `action` every time this process sees an active ESTOP. It must not block.
+pub(crate) fn on_active(bus: &crate::sse::EventBus, action: impl Fn() + Send + Sync + 'static) {
+    let _ = bus.on_estop.set(Box::new(action));
+}
+
+fn run_stop_action(bus: &crate::sse::EventBus) {
+    if let Some(action) = bus.on_estop.get() {
+        action();
+    }
 }
 
 /// A marker forces a fresh status read without exposing the operator's reason.
@@ -480,6 +494,9 @@ fn observe(dir: &Path, bus: &crate::sse::EventBus, last: &mut bool) -> bool {
     if *last != current {
         *last = current;
         publish_marker(bus, current);
+    }
+    if current {
+        run_stop_action(bus);
     }
     current
 }

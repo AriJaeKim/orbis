@@ -6,6 +6,8 @@ const MAX_DEPTH: usize = 4;
 pub(in crate::web_host_routes) struct Outputs {
     codex: Option<PathBuf>,
     private: Vec<PathBuf>,
+    /// Files an earlier turn of the same process left behind.
+    existing: Vec<PathBuf>,
 }
 
 impl Outputs {
@@ -24,7 +26,22 @@ impl Outputs {
             ("codex", Some(root)) => vec![root.join("generated_images")],
             _ => Vec::new(),
         };
-        Self { codex, private }
+        Self { codex, private, existing: Vec::new() }
+    }
+
+    /// Import only files created after this call.
+    pub(in crate::web_host_routes) fn ignoring_existing(mut self) -> Self {
+        self.existing = self.discover().into_iter().map(|(path, _)| path).collect();
+        self
+    }
+
+    fn discover(&self) -> Vec<(PathBuf, &Path)> {
+        let mut found = Vec::new();
+        for base in &self.private {
+            let mut budget = MAX_ENTRIES;
+            scan(base, base, MAX_DEPTH, &mut budget, &mut found);
+        }
+        found
     }
 
     pub(in crate::web_host_routes) fn merge(
@@ -34,11 +51,8 @@ impl Outputs {
         state: Option<&Path>,
     ) -> Result<String, PromptError> {
         let Some(state) = state else { return reply };
-        let mut discovered = Vec::new();
-        for base in &self.private {
-            let mut budget = MAX_ENTRIES;
-            scan(base, base, MAX_DEPTH, &mut budget, &mut discovered);
-        }
+        let mut discovered = self.discover();
+        discovered.retain(|(path, _)| !self.existing.contains(path));
         let events = self.codex.iter().flat_map(|base| {
             images
                 .iter()
