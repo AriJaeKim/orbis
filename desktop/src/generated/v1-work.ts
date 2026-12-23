@@ -35,12 +35,15 @@ export type BacklogCounts = {
 };
 export type BacklogEntry = {
   branch?: string | null;
+  file_scope?: Array<string>;
   head_sha?: string | null;
   notes?: string | null;
   owner?: string | null;
+  parent_id?: string | null;
   pr_number?: number | null;
   priority?: string | null;
   repo: string;
+  slice_id?: string | null;
   source?: string | null;
   status?: string | null;
   title: string;
@@ -48,14 +51,21 @@ export type BacklogEntry = {
 };
 export type BacklogItem = {
   branch?: string | null;
+  claim_expires_at?: string | null;
+  claim_owner_host?: string | null;
+  claim_pr_url?: string | null;
+  claim_worker_id?: string | null;
   created_at: string;
+  file_scope?: Array<string>;
   head_sha?: string | null;
   id: string;
   notes?: string | null;
   owner?: string | null;
+  parent_id?: string | null;
   pr_number?: number | null;
   priority?: string | null;
   repo: string;
+  slice_id?: string | null;
   source?: string | null;
   status?: string | null;
   terminal_receipt_json?: unknown;
@@ -220,7 +230,7 @@ export type RagEngineUpdated = {
   schema_version: number;
   updated_at_ms: number;
 };
-export type ReceiptKind = "merged_pr" | "already_merged_history" | "dropped_by_owner" | "superseded_by";
+export type ReceiptKind = "merged_pr" | "already_merged_history" | "dropped_by_owner" | "superseded_by" | "completed_by_claim";
 export type TerminalReceipt = {
   at: string;
   kind: ReceiptKind;

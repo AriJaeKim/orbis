@@ -291,6 +291,22 @@ pub(crate) fn request(
     body: &str,
     timeout: Duration,
 ) -> Result<Value, Failure> {
+    match exchange(port, token, method, route, body, timeout, false)?.1 {
+        value if value["schema_version"].as_u64() == Some(1) => Ok(value),
+        _ => Err(Failure::Response),
+    }
+}
+
+/// `keep_refusals` also returns the JSON body of an error status. Without it, that body is never read.
+pub(crate) fn exchange(
+    port: u16,
+    token: &str,
+    method: &str,
+    route: &str,
+    body: &str,
+    timeout: Duration,
+    keep_refusals: bool,
+) -> Result<(u16, Value), Failure> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
         .map_err(|_| Failure::Unreachable)?;
@@ -311,10 +327,14 @@ pub(crate) fn request(
         .write_all(b"\r\n")
         .and_then(|()| stream.write_all(body.as_bytes()))
         .map_err(|_| Failure::Transport)?;
-    read_response(&mut stream, Instant::now() + timeout)
+    read_response(&mut stream, Instant::now() + timeout, keep_refusals)
 }
 
-fn read_response(stream: &mut TcpStream, deadline: Instant) -> Result<Value, Failure> {
+fn read_response(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    keep_refusals: bool,
+) -> Result<(u16, Value), Failure> {
     let mut received = Vec::new();
     let header_end = loop {
         if let Some(start) = received.windows(4).position(|part| part == b"\r\n\r\n") {
@@ -340,8 +360,9 @@ fn read_response(stream: &mut TcpStream, deadline: Instant) -> Result<Value, Fai
         .and_then(|code| code.parse::<u16>().ok())
         .filter(|&code| (100..=599).contains(&code))
         .ok_or(Failure::Response)?;
-    // Never read, relay, or follow error bodies or Location headers.
-    if !(200..300).contains(&status) {
+    // Never follow Location headers.
+    let refusal = keep_refusals && (400..600).contains(&status);
+    if !(200..300).contains(&status) && !refusal {
         return Err(Failure::Http(status));
     }
     let mut length = None;
@@ -374,10 +395,7 @@ fn read_response(stream: &mut TcpStream, deadline: Instant) -> Result<Value, Fai
     }
     let value =
         json_strict::parse_strict(&received[header_end..end]).map_err(|_| Failure::Response)?;
-    if value["schema_version"].as_u64() != Some(1) {
-        return Err(Failure::Response);
-    }
-    Ok(value)
+    Ok((status, value))
 }
 
 fn read_more(

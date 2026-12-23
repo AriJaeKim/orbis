@@ -246,6 +246,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         "/v1/backlog/status-summary" => Some(Resource::BacklogSummary),
         _ if path.strip_prefix("/v1/backlog/").and_then(|s| s.strip_suffix("/close"))
             .is_some_and(|id| !id.is_empty() && !id.contains('/')) => Some(Resource::BacklogClose),
+        _ if crate::backlog::is_lease_path(path) => Some(Resource::BacklogLease),
         _ => {
             if let Some(name) = path.strip_prefix(crate::mcp_manager::SERVER_PREFIX) {
                 return Some(Resource::McpServer(name));

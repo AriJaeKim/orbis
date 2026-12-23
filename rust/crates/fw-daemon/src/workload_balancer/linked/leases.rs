@@ -25,6 +25,32 @@ impl WorkloadBalancer {
         );
     }
 
+    pub(crate) fn state_dir(&self) -> &std::path::Path {
+        &self.state_dir
+    }
+
+    /// Whether this computer has linked peers. `None` when the links cannot be read.
+    pub(crate) fn has_stored_links(state_dir: &std::path::Path) -> Option<bool> {
+        super::persistence::load(state_dir).ok().map(|links| !links.is_empty())
+    }
+
+    /// Main can be on the tailnet or on the local network, like any other linked peer.
+    pub(crate) fn backlog_main_link(&self, main: &str) -> Option<PeerEndpoint> {
+        self.cache().links.get(main).filter(|e| e.session.is_some()).cloned()
+    }
+
+    /// `None` when no answer arrived. The peer may still have applied the request.
+    pub(crate) fn ask_backlog_main(&self, main: &str, body: &serde_json::Value) -> Option<(u16, Vec<u8>)> {
+        let endpoint = self.backlog_main_link(main)?;
+        crate::tailnet_dispatch::request(
+            &crate::toggles::ToggleStore::new(&self.state_dir),
+            &endpoint,
+            "/v1/peers?scope=backlog_claim",
+            Some(body),
+            || Some(()),
+        )
+    }
+
     pub(crate) fn lease_links(&self) -> Option<BTreeMap<String, PeerEndpoint>> {
         let cache = self.cache();
         if cache.links_unavailable {

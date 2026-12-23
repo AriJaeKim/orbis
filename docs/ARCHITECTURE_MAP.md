@@ -36,12 +36,12 @@ Line counts include inline tests.
 
 | Crate | Targets | Module files | Entry points and largest sources (lines) |
 | --- | --- | --- | --- |
-| fw-cli | `lib fw_cli`, `bin fleet-watch` | 25 | `lib.rs (1143)`, `main.rs (15)`, `doctor.rs (2061)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
-| fw-contract | `lib fw_contract` | 23 | `lib.rs (345)`, `thread_api.rs (691)`, `work.rs (686)`, `delegation_contract.rs (545)` |
+| fw-cli | `lib fw_cli`, `bin fleet-watch` | 26 | `lib.rs (1146)`, `main.rs (15)`, `doctor.rs (2061)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
+| fw-contract | `lib fw_contract` | 24 | `lib.rs (352)`, `work.rs (705)`, `thread_api.rs (691)`, `delegation_contract.rs (545)` |
 | fw-core | `lib fw_core` | 110 | `lib.rs (74)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (2133)` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1026 | `lib.rs (184)`, `main.rs (534)`, `web_host_routes.rs (10429)`, `http.rs (9988)`, `rag_sqlite.rs (2932)` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1032 | `lib.rs (184)`, `main.rs (534)`, `web_host_routes.rs (10429)`, `http.rs (9988)`, `rag_sqlite.rs (2932)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 42 | `lib.rs (32)`, `main.rs (135)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2155)`, `core_compat/storage.rs (1599)` |
-| fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 67 | `lib.rs (47)`, `main.rs (297)`, `tools/team_gate.rs (1807)`, `tools/delegate_tools.rs (1578)`, `tools/usage_history.rs (1434)` |
+| fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 68 | `lib.rs (47)`, `main.rs (297)`, `tools/team_gate.rs (1807)`, `tools/delegate_tools.rs (1578)`, `tools/usage_history.rs (1434)` |
 | fw-meters | `lib fw_meters` | 23 | `lib.rs (41)`, `process.rs (841)`, `ledger.rs (767)`, `meter.rs (647)` |
 
 ## Daemon HTTP API Surface
@@ -57,7 +57,7 @@ Check each handler for access rules and accepted parameter values.
 `GET /v1/events/stream` uses server-sent events (SSE). WebSocket references in the web host
 concern upstream connections.
 
-**68 API families / 277 paths / 362 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
+**68 API families / 283 paths / 368 operations**. Each operation pairs a method with a path template. HEAD is excluded. Single-segment paths share the namespace's root family.
 
 | Family | Path | Methods |
 | --- | --- | --- |
@@ -123,8 +123,14 @@ concern upstream connections.
 | /v1/auto | `/v1/auto/classify` | POST |
 | /v1/auto | `/v1/auto/policy` | GET, PUT |
 | /v1/backlog | `/v1/backlog/bookmarks` | GET, PUT |
+| /v1/backlog | `/v1/backlog/claim-next` | POST |
+| /v1/backlog | `/v1/backlog/split-slice` | POST |
 | /v1/backlog | `/v1/backlog/status-summary` | GET |
+| /v1/backlog | `/v1/backlog/{id}/claim` | POST |
 | /v1/backlog | `/v1/backlog/{id}/close` | POST |
+| /v1/backlog | `/v1/backlog/{id}/complete` | POST |
+| /v1/backlog | `/v1/backlog/{id}/heartbeat` | POST |
+| /v1/backlog | `/v1/backlog/{id}/release` | POST |
 | /v1/coach | `/v1/coach/lessons` | GET |
 | /v1/coach | `/v1/coach/lessons/propose` | POST |
 | /v1/coach | `/v1/coach/lessons/verify` | POST |
@@ -358,12 +364,13 @@ clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use 
 
 | Binary | Under rust/crates | Commands or options |
 | --- | --- | --- |
-| fleet-watch | fw-cli/src/main.rs → lib.rs | `version`, `status`, `pace`, `watch`, `providers`, `license`, `update`, `diagnostics`, `auth`, `demo`, `doctor`, `token-efficiency`, `hooks`, `harness`, `ops`, `compact-output` |
+| fleet-watch | fw-cli/src/main.rs → lib.rs | `version`, `status`, `pace`, `watch`, `providers`, `license`, `update`, `diagnostics`, `auth`, `demo`, `doctor`, `token-efficiency`, `hooks`, `harness`, `ops`, `backlog`, `compact-output` |
 | fw-daemon | fw-daemon/src/main.rs | `--apply-update`, `--background-run`, `--bundle`, `--config`, `--deadline-s`, `--demo`, `--doctor`, `--install-dir`, `--install-service`, `--json`, `--no-task`, `--port`, `--recover-update`, `--relaunch-after`, `--reset-update-rollbacks`, `--restart-when-idle`, `--run`, `--shared-state`, `--skill-dir`, `--staging`, `--start`, `--state-dir`, `--status`, `--stop`, `--version`, `--web`, `--web-index` |
 | fw-mcp | fw-mcp/src/main.rs | `--agent`, `--collab-file`, `--compact-default`, `--defer-tools`, `--help`, `--keep-delivery-receipts`, `--keep-empty-metadata`, `--max-line-bytes`, `--max-output-bytes`, `--max-tool-text-bytes`, `--omit-empty-metadata`, `--queue-file`, `--server-name`, `--skill-dir`, `--sources-config`, `--tool-profile`, `--version` |
 
 | Module under fw-mcp/src/tools | Tools (some configuration-dependent) |
 | --- | --- |
+| backlog_tools.rs | `backlog_claim`, `backlog_claim_next`, `backlog_complete`, `backlog_heartbeat`, `backlog_release` |
 | collab_tools.rs | `collab_fetch`, `collab_headers`, `collab_post`, `collab_read`, `collab_status`, `roster_status` |
 | delegate_tools.rs | `delegate_task`, `project_rules`, `task_cancel`, `task_list`, `task_status` |
 | device_tools.rs | `device_action`, `device_list`, `device_screenshot` |
@@ -646,7 +653,7 @@ Native prompts and recorded web prompts both use `assemble_thread_messages`.
 | Web | 153 files matching `tests/*.test.*` |
 | Android web settings | `tests/fw_android/phone_settings.test.js` is counted separately from Web. |
 | Live daemon E2E | `tests/test_live_daemon_regression.py` starts a built `fw-daemon` on a loopback port with a temporary state directory and checks the HTTP and dashboard contract |
-| Desktop | 205 files matching `desktop/src/**/*.test.*` |
+| Desktop | 206 files matching `desktop/src/**/*.test.*` |
 | OSS metadata and privacy | 2 files matching `tests/test_oss_*.py` |
 | CORE | `python -I -B -X utf8 tools/verify.py --suite core` on the proposed commit |
 

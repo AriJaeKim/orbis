@@ -2,6 +2,7 @@
 //! Core operations of the authenticated daemon API. Audience describes the
 //! intended consumer, not an access control decision.
 
+pub mod backlog_claims;
 pub mod delegation_contract;
 pub mod delivery;
 pub mod dispatch;
@@ -294,6 +295,12 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("PATCH", "/v1/threads/{id}", Ui, "Update thread metadata", true),
     route("DELETE", "/v1/threads/{id}", Ui, "Delete a thread", true),
     route("POST", "/v1/backlog/{id}/close", Operator, "Close a backlog item with a terminal receipt", true),
+    route("POST", "/v1/backlog/split-slice", Operator, "Split a slice into child tasks", true),
+    route("POST", "/v1/backlog/claim-next", Operator, "Lease the next open backlog task", true),
+    route("POST", "/v1/backlog/{id}/claim", Operator, "Lease a backlog task for one worker", true),
+    route("POST", "/v1/backlog/{id}/heartbeat", Operator, "Extend a backlog task lease", true),
+    route("POST", "/v1/backlog/{id}/release", Operator, "Release a backlog task lease", true),
+    route("POST", "/v1/backlog/{id}/complete", Operator, "Complete a leased backlog task", true),
     route("POST", "/v1/schedules/{id}/run", Operator, "Queue a manual schedule run", true),
     route("GET", schedule_state::NOTEPAD, Ui, "Read the notes a schedule keeps between runs", true),
     route("PUT", schedule_state::NOTEPAD, Ui, "Insert or replace one schedule note", true),

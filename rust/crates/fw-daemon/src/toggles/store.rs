@@ -191,24 +191,7 @@ impl ToggleStore {
                 next.fleet_sharing.local_llms = v;
                 next.share_tailscale_local_llms = v;
             }
-            if let Some(v) = fs_patch.rag {
-                next.fleet_sharing.rag = v;
-            }
-            if let Some(ids) = &fs_patch.shared_project_ids {
-                next.fleet_sharing.shared_project_ids.clone_from(ids);
-            }
-            if let Some(v) = fs_patch.skills {
-                next.fleet_sharing.skills = v;
-            }
-            if let Some(v) = fs_patch.services {
-                next.fleet_sharing.services = v;
-            }
-            if let Some(v) = fs_patch.schedules {
-                next.fleet_sharing.schedules = v;
-            }
-            if let Some(v) = fs_patch.updates {
-                next.fleet_sharing.updates = v;
-            }
+            next.fleet_sharing.merge_fields(fs_patch);
             if let Some(ref peers_patch) = fs_patch.peers {
                 for (key, maybe_peer_patch) in peers_patch {
                     match maybe_peer_patch {

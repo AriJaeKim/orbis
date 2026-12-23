@@ -31,10 +31,12 @@ type Method = "GET" | "POST" | "PUT" | "PATCH";
 
 /// Replies from these routes do not stamp `schema_version`.
 const UNSTAMPED = new Set<string>([V1_ROUTES.getRagContents, V1_ROUTES.getBacklog]);
+const stamped = (route: string) =>
+  !UNSTAMPED.has(route) && !(route.startsWith(`${V1_ROUTES.getBacklog}/`) && route.endsWith("/release"));
 
 export async function apiJson(method: Method, route: string, body?: Json): Promise<Json> {
   if (shouldUseBrowserDaemonTransport(isLiveTauri())) {
-    return browserDaemonFetchJson({ method, path: route, body, requireSchemaVersion: !UNSTAMPED.has(route) });
+    return browserDaemonFetchJson({ method, path: route, body, requireSchemaVersion: stamped(route) });
   }
   return invoke<Json>("daemon_panel_request", { request: body === undefined ? { method, route } : { method, route, body } });
 }

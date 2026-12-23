@@ -93,4 +93,31 @@ fn backlog_http_lifecycle() {
         history["items"][0]["terminal_receipt_json"]["reference"],
         "org/fw#14"
     );
+
+    let claim = "/v1/backlog/BL-0003/claim";
+    let lease = |r: &Response| body(r)["lease_id"].clone();
+    assert_eq!(call("POST", base, r#"{"repo":"org/fw","title":"leased","file_scope":["src"]}"#).status, 200);
+    assert_eq!(call("GET", claim, "").status, 405);
+    assert_eq!(call("POST", claim, r#"{"worker_id":"w","typo":1}"#).status, 400);
+    let won = call("POST", claim, r#"{"host_id":"pc-a","worker_id":"w"}"#);
+    assert_eq!(won.status, 200);
+    let lost = call("POST", claim, r#"{"host_id":"pc-b","worker_id":"w"}"#);
+    assert_eq!((lost.status, body(&lost)["claimed_by_host"].clone()), (409, json!("pc-a")));
+    let listed = call("GET", "/v1/backlog?status=in_progress", "");
+    let items = body(&listed)["items"].as_array().unwrap().clone();
+    let leased = items.iter().find(|item| item["id"] == "BL-0003").unwrap();
+    assert_eq!(leased["claim_owner_host"], "pc-a");
+    assert!(!String::from_utf8(listed.body).unwrap().contains(lease(&won).as_str().unwrap()));
+    // The queue controls cannot take a leased task from its holder.
+    assert_eq!(call("POST", base, r#"{"id":"BL-0003","action":"approve"}"#).status, 409);
+    assert_eq!(call("POST", "/v1/backlog/BL-0003/heartbeat", &json!({"lease_id": lease(&won)}).to_string()).status, 200);
+    assert_eq!(call("POST", "/v1/backlog/BL-0003/release", r#"{"force":true}"#).status, 200);
+    let next = call("POST", "/v1/backlog/claim-next", r#"{"host_id":"pc-b","worker_id":"w","project_id":"org/fw"}"#);
+    assert_eq!(body(&next)["item"]["id"], "BL-0003");
+    let split = r#"{"project_id":"org/fw","slice_id":"s","children":[{"title":"part","file_scope":["docs"]}]}"#;
+    assert_eq!(body(&call("POST", "/v1/backlog/split-slice", split))["items"][0]["slice_id"], "s");
+    let complete = json!({"lease_id": lease(&next), "pr_url": "https://example.com/pull/1"}).to_string();
+    assert_eq!(body(&call("POST", "/v1/backlog/BL-0003/complete", &complete))["item"]["status"], "done");
+    let claim_kind = r#"{"status":"done","receipt":{"kind":"completed_by_claim","at":"2026-12-01T00:00:00Z","reference":"x","note":"y"}}"#;
+    assert_eq!(call("POST", "/v1/backlog/BL-0004/close", claim_kind).status, 400);
 }

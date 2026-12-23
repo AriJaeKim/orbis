@@ -55,6 +55,9 @@ impl PeerSharingOverrides {
     }
 }
 
+/// `backlog_main` value of the computer that owns the shared backlog.
+pub const LOCAL_MAIN: &str = "local";
+
 /// Global and per-machine Tailscale fleet sharing matrix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,6 +79,9 @@ pub struct FleetSharingConfig {
     pub updates: bool,
     #[serde(default)]
     pub peers: BTreeMap<String, PeerSharingOverrides>,
+    /// The one computer that grants backlog leases: `local`, or the name of a linked peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backlog_main: Option<String>,
 }
 
 impl Default for FleetSharingConfig {
@@ -89,11 +95,31 @@ impl Default for FleetSharingConfig {
             schedules: true,
             updates: true,
             peers: BTreeMap::new(),
+            backlog_main: None,
         }
     }
 }
 
 impl FleetSharingConfig {
+    /// Merge the plain fields. The store merges `local_llms` and `peers`, which touch other settings.
+    pub(super) fn merge_fields(&mut self, patch: &FleetSharingPatch) {
+        for (field, value) in [
+            (&mut self.rag, patch.rag),
+            (&mut self.skills, patch.skills),
+            (&mut self.services, patch.services),
+            (&mut self.schedules, patch.schedules),
+            (&mut self.updates, patch.updates),
+        ] {
+            *field = value.unwrap_or(*field);
+        }
+        if let Some(ids) = &patch.shared_project_ids {
+            self.shared_project_ids.clone_from(ids);
+        }
+        if let Some(main) = &patch.backlog_main {
+            self.backlog_main = main.as_deref().map(str::to_ascii_lowercase);
+        }
+    }
+
     /// A missing file uses the store's defaults. An absent or failed store never grants sharing.
     pub(crate) fn from_store(store: Option<&ToggleStore>) -> Self {
         store
@@ -108,6 +134,7 @@ impl FleetSharingConfig {
                 schedules: false,
                 updates: false,
                 peers: Default::default(),
+                backlog_main: None,
             })
     }
 
@@ -131,6 +158,11 @@ impl FleetSharingConfig {
             })
         {
             return Err(ToggleError::InvalidInput("invalid_shared_projects"));
+        }
+        if self.backlog_main.as_deref().is_some_and(|name| {
+            name != LOCAL_MAIN && !crate::workload_balancer::linked::valid_host(name)
+        }) {
+            return Err(ToggleError::InvalidInput("invalid_backlog_main"));
         }
         if self.peers.len() > MAX_FLEET_SHARING_PEERS {
             return Err(ToggleError::InvalidInput("too_many_peers"));
@@ -228,6 +260,9 @@ pub struct FleetSharingPatch {
     pub updates: Option<bool>,
     #[serde(default)]
     pub peers: Option<BTreeMap<String, Option<PeerSharingOverridesPatch>>>,
+    /// `null` clears the setting.
+    #[serde(default, deserialize_with = "deserialize_double_option", skip_serializing_if = "Option::is_none")]
+    pub backlog_main: Option<Option<String>>,
 }
 
 impl FleetSharingPatch {

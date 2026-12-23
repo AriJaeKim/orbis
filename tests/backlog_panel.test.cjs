@@ -104,3 +104,33 @@ test("backlog status summary reports a clean ledger and rejects unrecognised bod
   await panel.nodes().find(n => n.textContent === "Refresh").onclick();
   assert.equal(summary.textContent, "Status summary unavailable. Summary format not recognised.");
 });
+
+test("a leased task names its holder and is released only after a confirmation", async () => {
+  let panel;
+  const posts = [];
+  const host = "<img src=x onerror=alert(1)>";
+  const free = {id: "BL-0002", title: "free", repo: "app", priority: "P2", status: "todo", claim_owner_host: null};
+  const held = {...free, id: "BL-0001", status: "in_progress", claim_owner_host: host, claim_worker_id: "w1",
+    claim_expires_at: new Date(Date.now() + 65.5 * 60000).toISOString()};
+  const items = [held, free, {...held, id: "BL-0003", claim_worker_id: null, claim_expires_at: null}];
+  const document = {
+    getElementById: id => id === "backlogPanel" && {before: node => { panel = node; }},
+    createElement: tag => new Element(tag)
+  };
+  const fetch = async (url, opts) => {
+    if (opts.method === "POST") posts.push([url, JSON.parse(opts.body)]);
+    return {ok: true, status: 200, json: async () => ({items, counts: {total: 3}}), text: async () => SUMMARY};
+  };
+  run({document, fetch, URLSearchParams});
+  await settle();
+  const texts = () => panel.nodes().map(n => n.textContent);
+  assert.ok(texts().includes("Claimed by " + host + " (w1) · 1 h 5 min left"));
+  assert.ok(texts().includes("Claimed by " + host));
+  assert.equal(texts().filter(text => text === "Force Release").length, 2, "an unclaimed task has no release button");
+  const release = panel.nodes().find(n => n.textContent === "Force Release");
+  await release.onclick();
+  assert.deepEqual(posts, []);
+  assert.equal(release.textContent, "Confirm Force Release");
+  await release.onclick();
+  assert.deepEqual(posts, [["/v1/backlog/BL-0001/release", {force: true}]]);
+});

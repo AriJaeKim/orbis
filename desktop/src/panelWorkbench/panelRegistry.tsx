@@ -6,6 +6,7 @@ import { WorkbenchChatContext } from "../components/live-chat/WorkbenchChatConte
 import { lazyPanel } from "../lazyPanels";
 import { LiveFeed } from "./LiveFeed";
 import { SafetyGuardrailsCard } from "../components/safety-guardrails/SafetyGuardrailsCard";
+import { forceReleaseBacklog } from "./backlogRelease";
 import {
   cancelRuntimeRequest, decideApproval, inviteTeammate, loadApprovals, loadHud, loadQueue, loadRagSnapshot, loadTeam, reconcileApproval,
   saveBookmarks, updateRole,
@@ -342,10 +343,11 @@ export const WORKBENCH_PANELS: readonly WorkbenchPanelDef[] = [
     () => import("../QueueBookmarksPanel")
       .then(({ QueueBookmarksPanel }) => ({
         default: () => <LiveFeed source="Work queue and bookmarks" load={loadQueue}
-          render={feed => feed === null
+          render={(feed, reload) => feed === null
             ? <p className="muted" role="status" data-testid="queue-feed-unavailable">Work queue or bookmarks unavailable.</p>
             : <BookmarkEditor feed={feed}>{bookmarks =>
-              <QueueBookmarksPanel queueItems={feed.items} bookmarks={bookmarks} />}</BookmarkEditor>} />,
+              <QueueBookmarksPanel queueItems={feed.items} bookmarks={bookmarks}
+                onForceRelease={id => forceReleaseBacklog(id).then(reload)} />}</BookmarkEditor>} />,
       }))),
   def("connectors", "Connectors", "agents", "Outbound connector configuration with secret-free apply.",
     () => import("../components/connectors/ConnectorsPanel")

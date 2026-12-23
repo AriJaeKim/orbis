@@ -1,0 +1,372 @@
+use super::*;
+use crate::storage::tests::TempDir;
+use chrono::Duration;
+use std::sync::{Arc, Barrier};
+
+fn at(seconds: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(1_700_000_000 + seconds, 0).unwrap()
+}
+fn add(db: &mut Ledger, repo: &str, title: &str, slice: Option<&str>, scope: &[&str]) -> String {
+    db.upsert(&Entry {
+        repo: repo.into(),
+        title: title.into(),
+        slice_id: slice.map(Into::into),
+        file_scope: scope.iter().map(|s| (*s).into()).collect(),
+        ..Default::default()
+    })
+    .unwrap()
+}
+fn run(db: &mut Ledger, op: Op, id: Option<&str>, request: Value, seconds: i64) -> Reply {
+    execute(db, op, id, request, Caller::Local, &|| at(seconds)).unwrap()
+}
+fn by(host: &str) -> Value {
+    json!({"host_id": host, "worker_id": format!("{host}-worker"), "lease_ttl_s": 60})
+}
+fn status(db: &Ledger, id: &str) -> (String, Option<String>) {
+    db.0.query_row("SELECT status,claim_owner_host FROM backlog_items WHERE id=?", [id], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })
+    .unwrap()
+}
+fn kinds(db: &Ledger, id: &str) -> Vec<String> {
+    let mut stmt = db.0.prepare("SELECT event_kind FROM backlog_events WHERE item_id=? ORDER BY event_id").unwrap();
+    stmt.query_map([id], |r| r.get(0)).unwrap().map(|kind| kind.unwrap()).collect()
+}
+
+/// Every contender has its own connection, as separate processes would.
+fn race(dir: &TempDir, contenders: usize, op: Op, id: Option<&str>, extra: Value) -> Vec<Reply> {
+    let gate = Arc::new(Barrier::new(contenders));
+    let threads: Vec<_> = (0..contenders)
+        .map(|n| {
+            let (gate, mut db) = (gate.clone(), Ledger::open(dir.path()).unwrap());
+            let id = id.map(str::to_owned);
+            let mut request = by(&format!("pc-{n}"));
+            request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            std::thread::spawn(move || {
+                gate.wait();
+                execute(&mut db, op, id.as_deref(), request, Caller::Local, &Utc::now).unwrap()
+            })
+        })
+        .collect();
+    threads.into_iter().map(|t| t.join().unwrap()).collect()
+}
+fn assert_one_winner(replies: &[Reply]) {
+    let (won, lost): (Vec<_>, Vec<_>) = replies.iter().partition(|(status, _)| *status == 200);
+    assert_eq!(won.len(), 1, "{replies:?}");
+    for (status, body) in lost {
+        assert_eq!(*status, 409);
+        assert_eq!(body["error"], "already_claimed");
+        for field in ["claimed_by_host", "worker_id", "expires_at"] {
+            assert_eq!(body[field], won[0].1[field], "{field}");
+        }
+        assert!(body.get("lease_id").is_none());
+    }
+}
+
+#[test]
+fn racing_hosts_get_exactly_one_lease_for_a_task() {
+    for round in 0..5 {
+        let dir = TempDir::new(&format!("claim-race-{round}"));
+        let id = add(&mut Ledger::open(dir.path()).unwrap(), "fw", "task", None, &[]);
+        assert_one_winner(&race(&dir, 8, Op::Claim, Some(&id), json!({})));
+        assert_eq!(kinds(&Ledger::open(dir.path()).unwrap(), &id), ["upsert", "lease_claimed"]);
+    }
+}
+
+#[test]
+fn racing_hosts_get_exactly_one_lease_for_the_last_task_of_a_slice() {
+    let dir = TempDir::new("claim-next-race");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    let id = add(&mut db, "fw", "task", Some("s1"), &[]);
+    let other = add(&mut db, "fw", "other slice", Some("s2"), &[]);
+    let replies = race(&dir, 8, Op::ClaimNext, None, json!({"slice_id": "s1"}));
+    assert_one_winner(&replies);
+    assert_eq!(status(&db, &id).0, "in_progress");
+    assert_eq!(status(&db, &other).0, "todo");
+}
+
+#[test]
+fn racing_claim_next_never_hands_out_one_task_twice() {
+    let dir = TempDir::new("claim-next-many");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    for n in 0..4 {
+        add(&mut db, "fw", &format!("task {n}"), Some("s"), &[&format!("src/{n}.rs")]);
+    }
+    let replies = race(&dir, 8, Op::ClaimNext, None, json!({"project_id": "fw", "slice_id": "s"}));
+    let mut won: Vec<_> = replies.iter().filter(|r| r.0 == 200).map(|r| r.1["item"]["id"].as_str().unwrap()).collect();
+    won.sort_unstable();
+    assert_eq!(won, ["BL-0001", "BL-0002", "BL-0003", "BL-0004"]);
+    assert!(replies.iter().filter(|r| r.0 != 200).all(|r| r.0 == 409 && r.1["error"] == "already_claimed"));
+}
+
+#[test]
+fn an_expired_lease_is_taken_over_and_its_old_holder_is_refused() {
+    let dir = TempDir::new("claim-expiry");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    let id = add(&mut db, "fw", "task", None, &[]);
+    let first = run(&mut db, Op::Claim, Some(&id), by("pc-a"), 0);
+    assert_eq!(first.0, 200);
+    assert_eq!(first.1["item"]["status"], "in_progress");
+    assert_eq!(first.1["item"]["claim_owner_host"], "pc-a");
+    assert!(first.1["item"].get("claim_lease_id").is_none());
+    let old = json!({"lease_id": first.1["lease_id"]});
+
+    let early = run(&mut db, Op::Claim, Some(&id), by("pc-b"), 59);
+    assert_eq!((early.0, &early.1["claimed_by_host"]), (409, &json!("pc-a")));
+    let second = run(&mut db, Op::Claim, Some(&id), by("pc-b"), 60);
+    assert_eq!((second.0, &second.1["claimed_by_host"]), (200, &json!("pc-b")));
+    assert_ne!(second.1["lease_id"], first.1["lease_id"]);
+
+    for op in [Op::Heartbeat, Op::Release, Op::Complete] {
+        let reply = run(&mut db, op, Some(&id), old.clone(), 61);
+        assert_eq!((reply.0, &reply.1["error"]), (409, &json!("lease_mismatch")), "{op:?}");
+    }
+    assert_eq!(status(&db, &id), ("in_progress".into(), Some("pc-b".into())));
+    assert_eq!(kinds(&db, &id), ["upsert", "lease_claimed", "lease_expired", "lease_claimed"]);
+}
+
+#[test]
+fn a_heartbeat_renews_a_live_lease_only() {
+    let dir = TempDir::new("claim-heartbeat");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    let id = add(&mut db, "fw", "task", None, &[]);
+    let lease = run(&mut db, Op::Claim, Some(&id), by("pc-a"), 0).1["lease_id"].clone();
+    let beat = |ttl: i64| json!({"lease_id": lease, "extend_ttl_s": ttl});
+    let renewed = run(&mut db, Op::Heartbeat, Some(&id), beat(100), 50);
+    assert_eq!(renewed, (200, json!({"ok": true, "id": id, "expires_at": at(150).to_rfc3339()})));
+    // A shorter renewal does not shorten the lease.
+    assert_eq!(run(&mut db, Op::Heartbeat, Some(&id), beat(30), 51).1["expires_at"], json!(at(150).to_rfc3339()));
+    assert_eq!(run(&mut db, Op::Claim, Some(&id), by("pc-b"), 149).0, 409);
+    let wrong = run(&mut db, Op::Heartbeat, Some(&id), json!({"lease_id": "x"}), 149);
+    assert_eq!((wrong.0, &wrong.1["error"]), (409, &json!("lease_mismatch")));
+    let late = run(&mut db, Op::Heartbeat, Some(&id), beat(100), 150);
+    assert_eq!((late.0, &late.1["error"]), (409, &json!("lease_expired")));
+    assert_eq!(status(&db, &id), ("todo".into(), None));
+}
+
+#[test]
+fn release_needs_the_lease_or_force() {
+    let dir = TempDir::new("claim-release");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    let id = add(&mut db, "fw", "task", None, &[]);
+    let lease = run(&mut db, Op::Claim, Some(&id), by("pc-a"), 0).1["lease_id"].clone();
+    assert_eq!(execute(&mut db, Op::Release, Some(&id), json!({}), Caller::Local, &|| at(1)), Err(Error::Invalid));
+    assert_eq!(run(&mut db, Op::Release, Some(&id), json!({"lease_id": "x"}), 1).0, 409);
+    assert_eq!(run(&mut db, Op::Release, Some(&id), json!({"lease_id": lease}), 1).1["item"]["status"], "todo");
+    let idle = run(&mut db, Op::Release, Some(&id), json!({"force": true}), 1);
+    assert_eq!((idle.0, &idle.1["error"]), (409, &json!("not_claimed")));
+
+    let lease = run(&mut db, Op::Claim, Some(&id), by("pc-a"), 2).1["lease_id"].clone();
+    let forced = run(&mut db, Op::Release, Some(&id), json!({"force": true}), 3);
+    assert_eq!(forced.0, 200);
+    assert_eq!(forced.1["item"]["status"], "todo");
+    assert!(forced.1["item"]["claim_owner_host"].is_null());
+    assert_eq!(run(&mut db, Op::Heartbeat, Some(&id), json!({"lease_id": lease}), 4).0, 409);
+    assert_eq!(run(&mut db, Op::Claim, Some(&id), by("pc-b"), 4).0, 200);
+    assert_eq!(kinds(&db, &id)[2..5], ["lease_released", "lease_claimed", "lease_force_released"]);
+}
+
+#[test]
+fn only_the_live_lease_completes_a_task() {
+    let dir = TempDir::new("claim-complete");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    let id = add(&mut db, "fw", "task", None, &[]);
+    let lease = run(&mut db, Op::Claim, Some(&id), by("pc-a"), 0).1["lease_id"].clone();
+    let done = |lease: &Value| json!({"lease_id": lease, "pr_url": "https://example.com/pull/1", "head_sha": "abcdef1"});
+    for bad in [json!({"pr_url": "http://example.com"}), json!({"pr_url": "https://"}), json!({"head_sha": "main"})] {
+        let mut request = done(&lease);
+        request.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert_eq!(execute(&mut db, Op::Complete, Some(&id), request, Caller::Local, &|| at(1)), Err(Error::Invalid));
+    }
+    assert_eq!(run(&mut db, Op::Complete, Some(&id), done(&json!("x")), 1).0, 409);
+    let reply = run(&mut db, Op::Complete, Some(&id), done(&lease), 1);
+    assert_eq!(reply.0, 200);
+    let item = &reply.1["item"];
+    assert_eq!(item["status"], "done");
+    assert_eq!(item["claim_pr_url"], "https://example.com/pull/1");
+    assert_eq!(item["head_sha"], "abcdef1");
+    assert_eq!(item["terminal_receipt_json"]["kind"], "completed_by_claim");
+    let again = run(&mut db, Op::Complete, Some(&id), done(&lease), 2);
+    assert_eq!((again.0, &again.1["error"]), (409, &json!("already_terminal")));
+    assert_eq!(run(&mut db, Op::Claim, Some(&id), by("pc-b"), 100).0, 409);
+    assert_eq!(status(&db, &id).0, "done");
+}
+
+#[test]
+fn overlapping_file_scopes_are_not_leased_together() {
+    let dir = TempDir::new("claim-scope");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    let whole = add(&mut db, "fw", "directory", None, &["src"]);
+    let inner = add(&mut db, "fw", "file", None, &["src/a.rs"]);
+    let docs = add(&mut db, "fw", "docs", None, &["docs"]);
+    let elsewhere = add(&mut db, "other", "same path, other repository", None, &["src/a.rs"]);
+    assert_eq!(run(&mut db, Op::Claim, Some(&whole), by("pc-a"), 0).0, 200);
+    let refused = run(&mut db, Op::Claim, Some(&inner), by("pc-b"), 0);
+    assert_eq!((refused.0, &refused.1["error"], &refused.1["id"]), (409, &json!("file_scope_conflict"), &json!(whole)));
+    assert!(refill_conflict(&db.0.unchecked_transaction().unwrap(), &inner, at(0)).unwrap());
+    assert!(!refill_conflict(&db.0.unchecked_transaction().unwrap(), &docs, at(0)).unwrap());
+    let next = |db: &mut Ledger| run(db, Op::ClaimNext, None, by("pc-b"), 0);
+    assert_eq!(next(&mut db).1["item"]["id"], json!(docs));
+    assert_eq!(next(&mut db).1["item"]["id"], json!(elsewhere));
+    assert_eq!(next(&mut db).0, 409);
+    assert_eq!(status(&db, &inner).0, "todo");
+    assert_eq!(run(&mut db, Op::Claim, Some(&inner), by("pc-b"), 60).0, 200);
+}
+
+#[test]
+fn a_split_parent_waits_for_its_children() {
+    let dir = TempDir::new("claim-split");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    let parent = add(&mut db, "fw", "slice", None, &[]);
+    let request = json!({"parent_id": parent, "children": [
+        {"title": "one", "file_scope": ["src\\a.rs"]}, {"title": "two", "priority": "P0"}]});
+    let reply = run(&mut db, Op::SplitSlice, None, request.clone(), 0);
+    assert_eq!((reply.0, &reply.1["slice_id"]), (200, &json!(parent)));
+    assert_eq!(reply.1["items"][0]["file_scope"], json!(["src/a.rs"]));
+    assert_eq!(reply.1["items"][1]["parent_id"], json!(parent));
+    assert_eq!(run(&mut db, Op::Claim, Some(&parent), by("pc-a"), 0).1["error"], "not_claimable");
+    for title in ["two", "one"] {
+        let won = run(&mut db, Op::ClaimNext, None, by("pc-a"), 0);
+        assert_eq!(won.1["item"]["title"], title);
+        let id = won.1["item"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(run(&mut db, Op::Complete, Some(&id), json!({"lease_id": won.1["lease_id"]}), 1).0, 200);
+    }
+    assert_eq!(run(&mut db, Op::ClaimNext, None, by("pc-a"), 1).1["item"]["id"], json!(parent));
+    assert_eq!(run(&mut db, Op::SplitSlice, None, request, 2).1["error"], "already_claimed");
+
+    let bare = json!({"project_id": "fw", "slice_id": "s", "children": [{"title": "three"}]});
+    assert_eq!(run(&mut db, Op::SplitSlice, None, bare, 2).1["items"][0]["slice_id"], "s");
+    // A bad child creates nothing.
+    let before: i64 = db.0.query_row("SELECT count(*) FROM backlog_items", [], |r| r.get(0)).unwrap();
+    for bad in [
+        json!({"project_id": "fw", "slice_id": "s", "children": []}),
+        json!({"project_id": "fw", "children": [{"title": "x"}]}),
+        json!({"project_id": "fw", "slice_id": "s", "children": [{"title": "x"}, {"title": "y", "file_scope": ["../z"]}]}),
+    ] {
+        assert_eq!(execute(&mut db, Op::SplitSlice, None, bad, Caller::Local, &|| at(2)), Err(Error::Invalid));
+    }
+    assert_eq!(db.0.query_row("SELECT count(*) FROM backlog_items", [], |r| r.get::<_, i64>(0)).unwrap(), before);
+}
+
+#[test]
+fn claim_next_names_the_overlap_and_not_an_unrelated_lease() {
+    let dir = TempDir::new("claim-next-overlap");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    // Without a scope, and with the lease that ends first.
+    let unrelated = add(&mut db, "fw", "unrelated", Some("s"), &[]);
+    let holder = add(&mut db, "fw", "holder", Some("s"), &["src"]);
+    let blocked = add(&mut db, "fw", "blocked", Some("s"), &["src/a.rs"]);
+    assert_eq!(run(&mut db, Op::Claim, Some(&unrelated), by("pc-a"), 0).0, 200);
+    assert_eq!(run(&mut db, Op::Claim, Some(&holder), by("pc-b"), 1).0, 200);
+    for slice in [json!("s"), Value::Null] {
+        let mut request = by("pc-c");
+        request["slice_id"] = slice;
+        let reply = run(&mut db, Op::ClaimNext, None, request, 2);
+        assert_eq!((reply.0, &reply.1["error"]), (409, &json!("file_scope_conflict")));
+        assert_eq!((&reply.1["id"], &reply.1["claimed_by_host"]), (&json!(holder), &json!("pc-b")));
+    }
+    assert_eq!(status(&db, &blocked).0, "todo");
+}
+
+#[test]
+fn a_repeated_split_adds_nothing_and_a_child_cannot_be_split() {
+    let dir = TempDir::new("claim-resplit");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    let parent = add(&mut db, "fw", "slice", None, &[]);
+    let split = |id: &str, count: usize| {
+        let children: Vec<_> = (0..count).map(|n| json!({"title": format!("part {n}")})).collect();
+        json!({"parent_id": id, "children": children})
+    };
+    let count = |db: &Ledger| db.0.query_row("SELECT count(*) FROM backlog_items", [], |r| r.get::<_, i64>(0)).unwrap();
+    let first = run(&mut db, Op::SplitSlice, None, split(&parent, 2), 0);
+    assert_eq!(first.0, 200);
+    let retry = run(&mut db, Op::SplitSlice, None, split(&parent, 2), 1);
+    assert_eq!((retry.0, &retry.1["error"], &retry.1["id"]), (409, &json!("already_split"), &json!(parent)));
+    let child = first.1["items"][0]["id"].as_str().unwrap();
+    let nested = run(&mut db, Op::SplitSlice, None, split(child, 1), 1);
+    assert_eq!((nested.0, &nested.1["error"]), (409, &json!("split_too_deep")));
+    assert_eq!(count(&db), 3);
+
+    let finish = |db: &mut Ledger| {
+        let won = run(db, Op::ClaimNext, None, by("pc-a"), 2);
+        let id = won.1["item"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(run(db, Op::Complete, Some(&id), json!({"lease_id": won.1["lease_id"]}), 2).0, 200);
+    };
+    finish(&mut db);
+    assert_eq!(run(&mut db, Op::SplitSlice, None, split(&parent, 1), 3).1["error"], "already_split");
+    finish(&mut db);
+    // Finished children still count towards the limit.
+    let over = run(&mut db, Op::SplitSlice, None, split(&parent, MAX_CHILDREN - 1), 3);
+    assert_eq!((over.0, &over.1["error"]), (409, &json!("too_many_children")));
+    assert_eq!(count(&db), 3);
+    assert_eq!(run(&mut db, Op::SplitSlice, None, split(&parent, MAX_CHILDREN - 2), 3).0, 200);
+}
+
+#[test]
+fn a_peer_acts_only_as_itself_and_only_on_shared_repositories() {
+    let dir = TempDir::new("claim-peer");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    let private = add(&mut db, "private", "hidden", None, &[]);
+    let shared = add(&mut db, "fw", "visible", None, &[]);
+    let repos = ["fw".to_owned()];
+    let mut ask = |host: &str, op, id: Option<&str>, request| {
+        execute(&mut db, op, id, request, Caller::Peer { host, repos: &repos }, &|| at(0))
+    };
+    assert_eq!(ask("pc-b", Op::Claim, Some(&private), by("pc-b")), Err(Error::Missing));
+    let won = ask("pc-b", Op::ClaimNext, None, by("someone-else")).unwrap();
+    assert_eq!((&won.1["item"]["id"], &won.1["claimed_by_host"]), (&json!(shared), &json!("pc-b")));
+    let lease = json!({"lease_id": won.1["lease_id"]});
+    for op in [Op::Heartbeat, Op::Release, Op::Complete] {
+        assert_eq!(ask("pc-c", op, Some(&shared), lease.clone()).unwrap().1["error"], "lease_mismatch");
+    }
+    assert_eq!(ask("pc-b", Op::Release, Some(&shared), json!({"force": true})), Err(Error::Invalid));
+    assert_eq!(ask("pc-c", Op::ClaimNext, None, by("pc-c")).unwrap().1["error"], "already_claimed");
+    assert_eq!(ask("pc-b", Op::Heartbeat, Some(&shared), lease).unwrap().0, 200);
+    let split = json!({"project_id": "private", "slice_id": "s", "children": [{"title": "x"}]});
+    assert_eq!(ask("pc-b", Op::SplitSlice, None, split), Err(Error::Missing));
+}
+
+#[test]
+fn requests_are_validated_and_default_to_this_computer() {
+    let dir = TempDir::new("claim-validate");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    let id = add(&mut db, "fw", "task", None, &[]);
+    for bad in [
+        json!({"host_id": "pc"}),
+        json!({"host_id": "pc", "worker_id": " "}),
+        json!({"host_id": "a\nb", "worker_id": "w"}),
+        json!({"host_id": "pc", "worker_id": "w", "lease_ttl_s": 29}),
+        json!({"host_id": "pc", "worker_id": "w", "lease_ttl_s": 86401}),
+        json!({"host_id": "pc", "worker_id": "w", "extra": 1}),
+    ] {
+        assert_eq!(execute(&mut db, Op::Claim, Some(&id), bad, Caller::Local, &|| at(0)), Err(Error::Invalid));
+    }
+    assert_eq!(status(&db, &id).0, "todo");
+    let missing = execute(&mut db, Op::Claim, Some("BL-9999"), by("pc"), Caller::Local, &|| at(0));
+    assert_eq!(missing, Err(Error::Missing));
+    let won = run(&mut db, Op::Claim, Some(&id), json!({"worker_id": "w"}), 0);
+    assert_eq!(won.1["claimed_by_host"].as_str(), sysinfo::System::host_name().as_deref());
+    assert_eq!(won.1["expires_at"], json!((at(0) + Duration::seconds(DEFAULT_LEASE_TTL_S)).to_rfc3339()));
+    assert_eq!(run(&mut db, Op::ClaimNext, None, json!({"worker_id": "w", "slice_id": "none"}), 0), (404, json!({"error": "no_open_task"})));
+}
+
+#[test]
+fn a_leased_task_is_visible_without_its_secret_and_closes_cleanly() {
+    let dir = TempDir::new("claim-visible");
+    let mut db = Ledger::open(dir.path()).unwrap();
+    let id = add(&mut db, "fw", "task", None, &[]);
+    let lease = run(&mut db, Op::Claim, Some(&id), by("pc-a"), 0).1["lease_id"].as_str().unwrap().to_owned();
+    let item = serde_json::to_string(&snapshot::item(&db.0, &id).unwrap()).unwrap();
+    assert!(item.contains("pc-a") && !item.contains(&lease), "{item}");
+    let mut stmt = db.0.prepare("SELECT detail_json FROM backlog_events").unwrap();
+    for row in stmt.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+        assert!(!row.unwrap().contains(&lease));
+    }
+    drop(stmt);
+    db.close(&id, Close {
+        status: "done".into(),
+        receipt: TerminalReceipt { kind: "merged_pr".into(), reference: "fw#1".into(), at: at(1), note: "merged".into() },
+    })
+    .unwrap();
+    assert_eq!(status(&db, &id), ("done".into(), None));
+}

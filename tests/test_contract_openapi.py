@@ -59,6 +59,12 @@ THREAD_READ = {
     T3 + "/outputs": {"get": ("Ui", None, "T3OutputsResponse")},
 }
 SESSION_OR_BEARER = {
+    "/v1/backlog/split-slice": {"post": ("Operator", "SplitSliceRequest", "SplitSliceResponse")},
+    "/v1/backlog/claim-next": {"post": ("Operator", "ClaimNextBacklogRequest", "BacklogLeaseResponse")},
+    "/v1/backlog/{id}/claim": {"post": ("Operator", "ClaimBacklogRequest", "BacklogLeaseResponse")},
+    "/v1/backlog/{id}/heartbeat": {"post": ("Operator", "HeartbeatBacklogRequest", "BacklogHeartbeatResponse")},
+    "/v1/backlog/{id}/release": {"post": ("Operator", "ReleaseBacklogRequest", "BacklogLeaseEnded")},
+    "/v1/backlog/{id}/complete": {"post": ("Operator", "CompleteBacklogRequest", "BacklogLeaseEnded")},
     "/v1/threads/{id}/profile": {
         "get": ("Ui", None, "ThreadProfileResponse"),
         "patch": ("Ui", "ThreadProfilePatch", "ThreadProfileResponse"),
