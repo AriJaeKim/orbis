@@ -248,6 +248,7 @@
     main_refused: "Main refused this computer. Link it again on both computers.",
     main_not_ready: "Choose Main on that computer too.",
     main_offline: "Main is offline and no verified backup is available.",
+    main_not_verified: "Main is offline. This computer must sync with Main once before it can use Backup.",
     main_and_backup_offline: "Main and Backup are offline. This computer keeps its last verified settings.",
     another_main: "Another computer is also set as Main. Keep only one."
   };

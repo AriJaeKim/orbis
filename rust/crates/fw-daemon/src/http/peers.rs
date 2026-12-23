@@ -125,6 +125,7 @@ enum Change {
 }
 
 pub(super) fn change(body: &[u8], b: &WorkloadBalancer) -> Result<Response, Response> {
+    let mut role_error = None;
     let revoked = match parse_json_body_with_limit(body, 8192)? {
         Change::YieldLease => {
             let notified = b.yield_lease().ok_or_else(|| error(409, "lease_fenced"))?;
@@ -149,9 +150,10 @@ pub(super) fn change(body: &[u8], b: &WorkloadBalancer) -> Result<Response, Resp
             None
         }
         Change::Unlink { node_id } => {
-            let revoked = b.unlink(&node_id)?;
-            b.forget_sync_peer(&node_id).map_err(|code| error(503, code))?;
-            Some(revoked)
+            // Clear the role first. A damaged role file must not stop the owner from
+            // revoking access, so that failure is reported with the result.
+            role_error = b.forget_sync_peer(&node_id).err();
+            Some(b.unlink(&node_id)?)
         }
         Change::SetRole { node_id, role } => {
             b.set_sync_role(node_id.as_deref(), role).map_err(sync_error)?;
@@ -163,7 +165,11 @@ pub(super) fn change(body: &[u8], b: &WorkloadBalancer) -> Result<Response, Resp
         }
     };
     let mut peers = b.views();
-    let config_sync = b.config_sync_view(&mut peers);
+    let mut config_sync = b.config_sync_view(&mut peers);
+    if let Some(code) = role_error {
+        config_sync["status"] = json!("stale");
+        config_sync["error"] = json!(code);
+    }
     Ok(json_response(
         200,
         &json!({"schema_version":SCHEMA_VERSION,"peers":peers,"config_sync":config_sync,"revoked":revoked}),

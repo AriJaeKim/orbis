@@ -21,19 +21,6 @@ fn local_only(rule: &AutoRoutingRule) -> bool {
     rule.is_pro() && !shareable(&json!(rule))
 }
 
-fn known_keys(wire: &serde_json::Value, typed: &serde_json::Value) -> bool {
-    use serde_json::Value::{Array, Object};
-    match (wire, typed) {
-        (Object(wire), Object(typed)) => wire
-            .iter()
-            .all(|(key, item)| typed.get(key).map_or(item.is_null(), |t| known_keys(item, t))),
-        (Array(wire), Array(typed)) => {
-            wire.len() == typed.len() && wire.iter().zip(typed).all(|(w, t)| known_keys(w, t))
-        }
-        _ => true,
-    }
-}
-
 impl SyncableConfigSnapshot {
     pub(crate) fn project(state: &ToggleState) -> Self {
         Self {
@@ -55,10 +42,11 @@ impl SyncableConfigSnapshot {
         }
     }
 
-    /// Decode a received configuration, refusing any key this version doesn't know.
+    /// Decode a received configuration. It must match what this version would send, so an
+    /// unknown key is refused even when null, and a missing field never becomes a default.
     pub(crate) fn decode(wire: &serde_json::Value) -> Option<Self> {
         let config: Self = serde_json::from_value(wire.clone()).ok()?;
-        known_keys(wire, &json!(config)).then_some(config)
+        (json!(config) == *wire).then_some(config)
     }
 
     fn apply(&self, state: &mut ToggleState) {
@@ -115,47 +103,60 @@ impl ToggleStore {
         snapshot: &SyncableConfigSnapshot,
         now_ms: i64,
     ) -> Result<(), &'static str> {
-        let code = |err: ToggleError| match err {
+        let code = |err: &ToggleError| match err {
             ToggleError::StoreUnavailable => "store_unavailable",
             ToggleError::ManagedSettingLocked => "managed_setting_locked",
             ToggleError::TooManyProviders => "too_many_providers",
             ToggleError::InvalidInput(code) => code,
         };
-        let before = self.load().map_err(code)?;
+        let before = self.load().map_err(|err| code(&err))?;
         let mut after = before.clone();
         snapshot.apply(&mut after);
         if after == before {
             return Ok(());
         }
-        let changed = snapshot.changed_modes(&before);
         let config_dir = crate::runtime::resolve_skill_dir_for_state_dir(&self.state_dir)
             .filter(|dir| regular_exists_no_follow(&dir.join("config.json")).unwrap_or(true));
-        match config_dir.filter(|_| !changed.is_empty()) {
-            Some(dir) => crate::http::save_pacing_modes(&dir, &changed, None, |mirror| {
-                self.commit_synced(snapshot, now_ms, mirror)
-            })
-            .map(drop)
-            .map_err(|_| "pacing_config_unavailable"),
-            None => self
-                .commit_synced(snapshot, now_ms, |_| Ok(()))
+        let Some(dir) = config_dir else {
+            return self
+                .commit_synced(snapshot, now_ms, |_, _| Ok(()))
                 .map(drop)
-                .map_err(code),
-        }
+                .map_err(|err| code(&err));
+        };
+        let mut failure = "pacing_config_unavailable";
+        crate::http::save_pacing_modes(&dir, None, |mirror| {
+            let mut mirrored = true;
+            self.commit_synced(snapshot, now_ms, |state, changed| {
+                if changed.is_empty() {
+                    return Ok(());
+                }
+                mirror(state, changed).inspect_err(|_| mirrored = false)
+            })
+            .inspect_err(|err| {
+                if mirrored {
+                    failure = code(err);
+                }
+            })
+        })
+        .map(drop)
+        .map_err(|_| failure)
     }
 
+    /// The mirror receives the modes that differ from the state read under the lock.
     fn commit_synced(
         &self,
         snapshot: &SyncableConfigSnapshot,
         now_ms: i64,
-        mirror: impl FnOnce(&ToggleState) -> Result<(), ToggleError>,
+        mirror: impl FnOnce(&ToggleState, &[String]) -> Result<(), ToggleError>,
     ) -> Result<ToggleState, ToggleError> {
         let _guard = WRITE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let policy = self.policy()?;
         let mut next = self.load_with_policy(policy.as_ref())?;
+        let changed = snapshot.changed_modes(&next);
         snapshot.apply(&mut next);
-        self.commit(next, policy.as_ref(), now_ms, mirror)
+        self.commit(next, policy.as_ref(), now_ms, |state| mirror(state, &changed))
     }
 }
 
@@ -213,10 +214,72 @@ mod tests {
 
         assert!(SyncableConfigSnapshot::decode(&wire).is_some());
         for section in ["", "/safety_guardrails", "/slot_refill", "/auto_routing_rules/0"] {
-            let mut extra = wire.clone();
-            extra.pointer_mut(section).unwrap()["unlisted"] = json!("x");
-            assert!(SyncableConfigSnapshot::decode(&extra).is_none(), "{section}");
+            for value in [json!("x"), Value::Null] {
+                let mut extra = wire.clone();
+                extra.pointer_mut(section).unwrap()["unlisted"] = value;
+                assert!(SyncableConfigSnapshot::decode(&extra).is_none(), "{section}");
+            }
         }
+    }
+
+    #[test]
+    fn config_sync_snapshot_refuses_missing_fields() {
+        let main = store(json!({"provider_pacing": {"codex":{"mode":"hold"}}}));
+        let wire = json!(SyncableConfigSnapshot::project(&main.load().unwrap()));
+        assert!(wire.get("slot_refill").is_none());
+        assert!(SyncableConfigSnapshot::decode(&wire).is_some(), "slot refill is optional");
+        for section in ["", "/safety_guardrails", "/provider_pacing/codex", "/auto_routing_rules/0"] {
+            let keys: Vec<_> =
+                wire.pointer(section).unwrap().as_object().unwrap().keys().cloned().collect();
+            assert!(!keys.is_empty());
+            for key in keys {
+                // Without a mode, this is a complete entry that sets no mode.
+                if key == "mode" {
+                    continue;
+                }
+                let mut missing = wire.clone();
+                missing.pointer_mut(section).unwrap().as_object_mut().unwrap().remove(&key);
+                assert!(SyncableConfigSnapshot::decode(&missing).is_none(), "{section}/{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn config_sync_apply_reports_the_real_error_and_current_modes() {
+        let peer = store(json!({}));
+        let config = peer.state_dir().parent().unwrap().join("config.json");
+        std::fs::write(&config, r#"{"provider_pacing_modes":{"claude":"hold"}}"#).unwrap();
+        let saved = std::fs::read(&config).unwrap();
+        let before = peer.load().unwrap();
+        let mut snapshot = SyncableConfigSnapshot::project(&before);
+        let entry = |mode: &str| serde_json::from_value(json!({"mode": mode})).unwrap();
+        snapshot.provider_pacing.insert("codex".into(), entry("bogus"));
+        let expected = match snapshot.provider_pacing["codex"].validate() {
+            Err(ToggleError::InvalidInput(code)) => code,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(peer.apply_synced(&snapshot, 2), Err(expected));
+        assert_eq!(std::fs::read(&config).unwrap(), saved);
+        assert_eq!(peer.load().unwrap(), before);
+
+        // A mode saved after the caller's first read is still seen as changed.
+        snapshot.provider_pacing.insert("codex".into(), entry("hold"));
+        peer.apply_patch(
+            &serde_json::from_value(json!({"provider_pacing":{"claude":{"mode":"hold"}}})).unwrap(),
+            2,
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+        peer.commit_synced(&snapshot, 3, |_, changed| {
+            seen = changed.to_vec();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, ["claude", "codex"]);
+
+        std::fs::write(&config, "{damaged").unwrap();
+        snapshot.provider_pacing.remove("codex");
+        assert_eq!(peer.apply_synced(&snapshot, 4), Err("pacing_config_unavailable"));
     }
 
     #[test]

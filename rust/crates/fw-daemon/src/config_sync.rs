@@ -3,10 +3,14 @@
 //! Each computer chooses which linked peer it trusts as Main and Backup. A role
 //! announced by a peer is displayed but never grants it authority here. Only Main
 //! creates revisions, so a backup can serve its verified copy without diverging.
+//!
+//! A snapshot hash is not a signature. Main therefore never applies a peer's copy,
+//! and a worker accepts a relayed copy only from the Main it has already synced with.
 #![forbid(unsafe_code)]
 
 use crate::{
     storage,
+    tailnet_dispatch::Failure,
     toggles::{SyncableConfigSnapshot, ToggleStore},
     workload_balancer::{PeerEndpoint, WorkloadBalancer},
 };
@@ -302,12 +306,12 @@ impl ConfigSync {
         }
         // An explicit refusal or invalid reply isn't offline, so it never starts fallback.
         match crate::tailnet_dispatch::config_sync(&self.toggles(), peer, payload) {
-            None => Reply::Unreachable,
-            Some((200, bytes)) => serde_json::from_slice::<Wire>(&bytes)
+            Err(Failure::Unreachable) => Reply::Unreachable,
+            Err(Failure::Refused) => Reply::Refused,
+            Ok(bytes) => serde_json::from_slice::<Wire>(&bytes)
                 .ok()
                 .filter(|wire| wire.schema_version == SCHEMA_VERSION)
                 .map_or(Reply::Refused, |wire| Reply::Ready(Box::new(wire))),
-            Some(_) => Reply::Refused,
         }
     }
 
@@ -317,7 +321,8 @@ impl ConfigSync {
             .insert(name.into(), Seen { role, status });
     }
 
-    /// Main: read every peer, settle revisions, then update peers that differ.
+    /// Main: read every peer, move above their revisions, then update peers that differ.
+    /// Main's own settings always win. One bad peer never blocks the others.
     fn lead(&self, links: &BTreeMap<String, PeerEndpoint>) -> Result<(), Code> {
         let mut state = self.publish(None)?.ok_or(UNAVAILABLE)?;
         let mut ready = Vec::new();
@@ -337,30 +342,25 @@ impl ConfigSync {
             // Two Mains must not outbid each other. Peers keep the one they chose.
             return Err("another_main");
         }
-        for (name, _, wire) in &ready {
-            let Some(theirs) = wire.snapshot.as_ref().filter(|s| s.verify().is_ok()) else {
-                continue;
-            };
+        let mut healthy = Vec::new();
+        for (name, peer, wire) in ready {
             let ours = state.snapshot.as_ref().ok_or(UNAVAILABLE)?;
-            let (revision, theirs_revision) = (ours.config_revision, theirs.config_revision);
-            if theirs_revision < revision || theirs == ours {
-                continue;
+            let theirs = wire.snapshot.as_ref().filter(|s| s.verify().is_ok());
+            if let Some(theirs) = theirs
+                && theirs.config_revision >= ours.config_revision
+                && theirs != ours
+            {
+                let revision = theirs.config_revision;
+                if revision >= MAX_REVISION || revision - ours.config_revision > MAX_REVISION_JUMP {
+                    self.see(name, Some(wire.role), "refused");
+                    continue;
+                }
+                state = self.publish(Some(revision))?.ok_or(UNAVAILABLE)?;
             }
-            let recovered = theirs_revision > revision
-                && theirs.source_node_id == state.node_id
-                && state.peers.get(*name) == Some(&PeerRole::Backup);
-            state = if recovered {
-                // This computer lost its own later revision. The backup still has it.
-                self.accept(theirs.clone(), |s| s.role == PeerRole::Main)?
-            } else if theirs_revision - revision <= MAX_REVISION_JUMP {
-                self.publish(Some(theirs_revision))?
-            } else {
-                return Err("config_revision_conflict");
-            }
-            .ok_or(UNAVAILABLE)?;
+            healthy.push((name, peer, wire));
         }
         let ours = state.snapshot.as_ref().ok_or(UNAVAILABLE)?;
-        for (name, peer, wire) in ready {
+        for (name, peer, wire) in healthy {
             let current = wire.snapshot.as_ref() == Some(ours);
             let reply = (!current).then(|| self.send(peer, Some(ours)));
             let status = match reply {
@@ -412,6 +412,8 @@ impl ConfigSync {
             return state.snapshot.is_some().then_some(true).ok_or("main_offline");
         }
         let backup = state.peer_with(PeerRole::Backup).ok_or("main_offline")?;
+        // `assign` clears the copy when Main changes, so this one identifies the current Main.
+        let known = state.snapshot.as_ref().ok_or("main_not_verified")?;
         let endpoint = links.get(backup).ok_or("backup_not_linked")?;
         let wire = match self.send(endpoint, None) {
             Reply::Unreachable => {
@@ -429,16 +431,18 @@ impl ConfigSync {
             .snapshot
             .filter(|_| wire.role == PeerRole::Backup && wire.authority_source.is_some())
             .ok_or("backup_not_ready")?;
-        // The backup may only relay the Main this computer already follows.
-        if state
-            .snapshot
-            .as_ref()
-            .is_some_and(|s| s.source_node_id != next.source_node_id)
-        {
+        // The backup may only relay the Main this computer has already synced with.
+        if known.source_node_id != next.source_node_id {
             return Err("snapshot_not_from_main");
         }
+        // Main could not move above a larger jump when it returns.
+        if next.config_revision.saturating_sub(known.config_revision) > MAX_REVISION_JUMP {
+            return Err("config_revision_conflict");
+        }
         self.accept(next, |s| {
-            s.peer_with(PeerRole::Main) == Some(main) && s.peer_with(PeerRole::Backup) == Some(backup)
+            s.peer_with(PeerRole::Main) == Some(main)
+                && s.peer_with(PeerRole::Backup) == Some(backup)
+                && s.snapshot.as_ref().is_some_and(|s| s.source_node_id == known.source_node_id)
         })?;
         self.see(backup, Some(PeerRole::Backup), "in_sync");
         Ok(true)

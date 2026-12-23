@@ -168,6 +168,7 @@ fn config_sync_followers_pull_from_main_and_drop_local_edits() {
 #[test]
 fn config_sync_backup_is_the_fallback_while_main_is_offline() {
     let c = Cluster::new();
+    c[WORKER].sync_config();
     set_model(&c[MAIN], "org-model");
     c[BACKUP].sync_config();
     let mirrored = snapshot(&c[BACKUP]);
@@ -259,7 +260,7 @@ fn config_sync_rejects_stale_tampered_and_private_snapshots_without_changes() {
     assert_eq!(send(conflict), Err("config_revision_conflict"));
     let unknown = reseal(&|c| c["unlisted"] = json!(1), next).unwrap();
     assert_eq!(send(unknown), Err("unsupported_config_field"));
-    let private = reseal(&|c| c["pace_models"]["C:/Users/x"] = json!(true), next);
+    let private = reseal(&|c| c["pace_models"]["C:/Users/example"] = json!(true), next);
     assert_eq!(private.unwrap_err().code(), "snapshot_contains_private_data");
 
     let newer = reseal(&|_| {}, next).unwrap();
@@ -273,7 +274,60 @@ fn config_sync_rejects_stale_tampered_and_private_snapshots_without_changes() {
 }
 
 #[test]
-fn config_sync_restored_main_recovers_its_later_revision_from_backup() {
+fn config_sync_worker_needs_main_once_before_it_trusts_backup() {
+    let c = Cluster::new();
+    c[BACKUP].sync_config();
+    let before = c[WORKER].config_sync.toggles().load().unwrap();
+    c.online(&[BACKUP, WORKER]);
+    c[WORKER].sync_config();
+    assert_eq!(status(&c[WORKER])["error"], "main_not_verified");
+    assert_eq!(status(&c[WORKER])["fallback_active"], false);
+    assert_eq!(c[WORKER].config_sync.toggles().load().unwrap(), before);
+
+    c.online(&[MAIN, BACKUP, WORKER]);
+    c[WORKER].sync_config();
+    c.online(&[BACKUP, WORKER]);
+    c[WORKER].sync_config();
+    assert_eq!(status(&c[WORKER])["status"], "fallback_active");
+
+    // The backup cannot relay another source or an unreachable revision.
+    let ours = snapshot(&c[WORKER]);
+    let other = "b2".repeat(16);
+    let far = ours.config_revision + MAX_REVISION_JUMP + 1;
+    for (source, revision, code) in [
+        (&other, ours.config_revision + 1, "snapshot_not_from_main"),
+        (&ours.source_node_id, far, "config_revision_conflict"),
+    ] {
+        let forged = Snapshot::seal(ours.config.clone(), revision, 1, source).unwrap();
+        rewrite(&c[BACKUP], |state| state.snapshot = Some(forged));
+        c[WORKER].sync_config();
+        assert_eq!(status(&c[WORKER])["error"], code);
+        assert_eq!(snapshot(&c[WORKER]), ours);
+    }
+}
+
+#[test]
+fn config_sync_one_bad_peer_does_not_block_the_others() {
+    let c = Cluster::new();
+    c[MAIN].sync_config();
+    let ours = snapshot(&c[MAIN]);
+    for revision in [ours.config_revision + MAX_REVISION_JUMP + 1, MAX_REVISION] {
+        let far = Snapshot::seal(ours.config.clone(), revision, 1, &ours.source_node_id).unwrap();
+        rewrite(&c[BACKUP], |state| state.snapshot = Some(far));
+        let model = format!("org-{revision}");
+        set_model(&c[MAIN], &model);
+        c[MAIN].sync_config();
+        assert!(has_model(&c[WORKER], &model));
+        assert!(!has_model(&c[BACKUP], &model));
+        let mut peers = c[MAIN].views();
+        assert_eq!(c[MAIN].config_sync_view(&mut peers)["error"], Value::Null);
+        let seen = |name| peers.iter().find(|p| p["node_id"] == name).unwrap()["sync_status"].clone();
+        assert_eq!((seen(BACKUP), seen(WORKER)), (json!("refused"), json!("in_sync")));
+    }
+}
+
+#[test]
+fn config_sync_main_never_applies_a_copy_from_backup() {
     let c = Cluster::new();
     let first = c[MAIN].config_sync.read().unwrap().unwrap();
     for model in ["org-two", "org-three"] {
@@ -286,8 +340,24 @@ fn config_sync_restored_main_recovers_its_later_revision_from_backup() {
     std::fs::remove_file(c[MAIN].config_sync.toggles().path()).unwrap();
     rewrite(&c[MAIN], |state| *state = first);
     c[MAIN].sync_config();
-    assert_eq!(snapshot(&c[MAIN]), latest);
-    assert!(has_model(&c[MAIN], "org-three"));
+    // Main keeps its restored settings and moves above the revision its peers hold.
+    let restored = snapshot(&c[MAIN]);
+    assert_eq!(restored.config_revision, latest.config_revision + 1);
+    assert!(!has_model(&c[MAIN], "org-three"));
+
+    // A copy that names Main as its source is still not proof that Main made it.
+    let mut config = restored.config.clone();
+    config["pace_models"]["org-forged"] = json!(true);
+    let next = restored.config_revision + 1;
+    let forged = Snapshot::seal(config, next, 1, &restored.source_node_id).unwrap();
+    rewrite(&c[BACKUP], |state| state.snapshot = Some(forged));
+    c[MAIN].sync_config();
+    assert!(!has_model(&c[MAIN], "org-forged"));
+    assert_eq!(snapshot(&c[MAIN]).config, restored.config);
+    for name in [BACKUP, WORKER] {
+        assert_eq!(snapshot(&c[name]), snapshot(&c[MAIN]));
+        assert!(!has_model(&c[name], "org-three"));
+    }
 }
 
 #[test]

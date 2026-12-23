@@ -4,11 +4,16 @@
 //! copied or restored state directory cannot claim to run on its old computer.
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::sync::OnceLock;
+use std::{net::IpAddr, sync::OnceLock};
 
 /// The first DNS label. A Tailscale peer name such as `desk.example.ts.net` reads as `desk`.
+/// An IP address has no labels and is kept whole.
 pub(crate) fn short(name: &str) -> Option<&str> {
-    let label = name.trim().split('.').next()?;
+    let name = name.trim();
+    if name.parse::<IpAddr>().is_ok() {
+        return Some(name);
+    }
+    let label = name.split('.').next()?;
     (!label.is_empty() && label.len() <= 63 && !label.chars().any(char::is_control)).then_some(label)
 }
 
@@ -58,6 +63,9 @@ mod tests {
     fn labels_use_the_first_dns_label() {
         assert_eq!(short("desk.example.ts.net"), Some("desk"));
         assert_eq!(short(" DESK-1 "), Some("DESK-1"));
+        for ip in ["192.0.2.10", "2001:db8::1", "::ffff:192.0.2.10"] {
+            assert_eq!(short(&format!(" {ip} ")), Some(ip));
+        }
         for bad in ["", "  ", ".example", "a\nb"] {
             assert_eq!(short(bad), None, "{bad:?}");
         }

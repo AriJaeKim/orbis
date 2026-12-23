@@ -59,3 +59,20 @@
         let (status, view) = send(&post("/v1/peers", &owner, br#"{"action":"sync_config"}"#));
         assert_eq!((status, &view["config_sync"]["error"]), (200, &json!("main_offline")), "{view}");
     }
+
+    /// A damaged role file must not stop the owner from revoking a linked peer.
+    #[test]
+    fn peer_unlink_succeeds_and_reports_a_damaged_config_sync_store() {
+        let (root, _, _) = session_harness();
+        let b = crate::workload_balancer::WorkloadBalancer::new(root.clone());
+        b.simulated_refused_link();
+        b.set_sync_role(Some("linked.example.org"), fw_core::config_sync::PeerRole::Main).unwrap();
+        std::fs::write(root.join("config-sync.json"), b"{damaged").unwrap();
+        let body = br#"{"action":"unlink","node_id":"linked.example.org"}"#;
+        let reply = super::peers::change(body, &b).unwrap();
+        let view: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!((reply.status, &view["peers"]), (200, &json!([])), "{view}");
+        let sync = &view["config_sync"];
+        assert_eq!((&sync["status"], &sync["error"]), (&json!("stale"), &json!("config_sync_store_unavailable")));
+        assert_eq!(super::peers::change(body, &b).err().unwrap().status, 404);
+    }

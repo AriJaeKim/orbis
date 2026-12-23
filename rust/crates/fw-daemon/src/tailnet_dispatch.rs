@@ -20,6 +20,27 @@ const HTTPS_OK: u16 = 200;
 const HTTPS_CREATED: u16 = 201;
 const CREDENTIAL_ENV_PREFIX: &str = "FW_DELEGATION_PEER_TOKEN_";
 const MAX_PEER_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_HEAD: usize = 16 * 1024;
+
+/// Why a peer gave no usable reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// No connection, no answer in time, or a gateway without a running daemon.
+    Unreachable,
+    /// The peer declined or its reply is invalid. A local fault counts as this too.
+    Refused,
+}
+
+impl From<std::io::Error> for Failure {
+    /// Rustls reports a bad certificate or protocol violation as invalid data.
+    fn from(error: std::io::Error) -> Self {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            Self::Refused
+        } else {
+            Self::Unreachable
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -202,17 +223,28 @@ pub(crate) fn request<T: serde::Serialize>(
     payload: Option<&T>,
     before_send: impl FnOnce() -> Option<()>,
 ) -> Option<(u16, Vec<u8>)> {
+    try_request(store, endpoint, path, payload, before_send).ok()
+}
+
+fn try_request<T: serde::Serialize>(
+    store: &crate::toggles::ToggleStore,
+    endpoint: &PeerEndpoint,
+    path: &str,
+    payload: Option<&T>,
+    before_send: impl FnOnce() -> Option<()>,
+) -> Result<(u16, Vec<u8>), Failure> {
     if let Some(token) = &endpoint.session {
         if path != "/v1/auth/logout" && !crate::toggles::FleetSharingConfig::from_store(Some(store))
             .effective(&[&endpoint.name], crate::toggles::FleetCapability::Services) {
-            return Some((403, Vec::new()));
+            return Ok((403, Vec::new()));
         }
         let path = if path == "/v1/delegates" { "/v1/peers?scope=delegate" } else { path };
         return exchange(store, endpoint, path, payload, before_send, Some(("Peer", token)));
     }
-    let token = BearerToken::new(
-        &std::env::var(credential_env(&endpoint.name, endpoint.config.port)).ok()?,
-    ).ok()?;
+    let token = std::env::var(credential_env(&endpoint.name, endpoint.config.port))
+        .ok()
+        .and_then(|token| BearerToken::new(&token).ok())
+        .ok_or(Failure::Refused)?;
     exchange(store, endpoint, path, payload, before_send, Some(("Bearer", &token)))
 }
 
@@ -221,7 +253,7 @@ pub(crate) fn login(
 ) -> Result<BearerToken, Response> {
     let unavailable = || crate::http::error(502, "peer_login_unavailable");
     let (status, body) = exchange(store, endpoint, "/v1/auth/login", Some(payload), || Some(()), None)
-        .ok_or_else(unavailable)?;
+        .map_err(|_| unavailable())?;
     match status {
         200 => {
             let value: Value = serde_json::from_slice(&body).map_err(|_| unavailable())?;
@@ -260,29 +292,46 @@ pub(crate) fn lease(
     request(store, endpoint, &format!("/v1/peers?scope={scope}"), payload, || Some(()))
 }
 
-/// `None` means unreachable. A refusal returns its HTTP status.
+/// The body of a successful reply. Only [`Failure::Unreachable`] may start a fallback.
 pub(crate) fn config_sync(
     store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, payload: Option<&crate::config_sync::Snapshot>,
-) -> Option<(u16, Vec<u8>)> {
-    if endpoint.session.is_none() { return Some((401, Vec::new())); }
+) -> Result<Vec<u8>, Failure> {
+    if endpoint.session.is_none() { return Err(Failure::Refused); }
     let sharing = crate::toggles::FleetSharingConfig::from_store(Some(store));
     if !sharing.effective(&[&endpoint.name, &endpoint.ip], crate::toggles::FleetCapability::Services) {
-        return Some((403, Vec::new()));
+        return Err(Failure::Refused);
     }
-    request(store, endpoint, "/v1/peers?scope=config_sync", payload, || Some(()))
+    let (status, body) =
+        try_request(store, endpoint, "/v1/peers?scope=config_sync", payload, || Some(()))?;
+    config_sync_reply(status, body)
+}
+
+/// Tailscale Serve answers 502 or 504 when the daemon behind it is stopped. A running
+/// daemon always sends an error code with those statuses.
+fn config_sync_reply(status: u16, body: Vec<u8>) -> Result<Vec<u8>, Failure> {
+    let from_daemon = || {
+        serde_json::from_slice::<Value>(&body)
+            .is_ok_and(|v| v["schema_version"].is_u64() && v["error"]["code"].is_string())
+    };
+    match status {
+        HTTPS_OK => Ok(body),
+        502 | 504 if !from_daemon() => Err(Failure::Unreachable),
+        _ => Err(Failure::Refused),
+    }
 }
 
 fn exchange<T: serde::Serialize>(
     store: &crate::toggles::ToggleStore, endpoint: &PeerEndpoint, path: &str, payload: Option<&T>,
     before_send: impl FnOnce() -> Option<()>, authorization: Option<(&str, &BearerToken)>,
-) -> Option<(u16, Vec<u8>)> {
-    let mode = store.load().ok()?.pq_tls;
+) -> Result<(u16, Vec<u8>), Failure> {
+    let mode = store.load().map_err(|_| Failure::Refused)?.pq_tls;
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = mode.client(roots).ok()?;
-    let name = rustls::pki_types::ServerName::try_from(endpoint.name.clone()).ok()?;
-    let conn = rustls::ClientConnection::new(config.into(), name).ok()?;
+    let config = mode.client(roots).map_err(|_| Failure::Refused)?;
+    let name = rustls::pki_types::ServerName::try_from(endpoint.name.clone())
+        .map_err(|_| Failure::Refused)?;
+    let conn = rustls::ClientConnection::new(config.into(), name).map_err(|_| Failure::Refused)?;
     let port = endpoint.config.port;
-    let addr = SocketAddr::new(endpoint.ip.parse().ok()?, port);
+    let addr = SocketAddr::new(endpoint.ip.parse().map_err(|_| Failure::Refused)?, port);
     let timeout = Duration::from_secs(if path.ends_with("scope=lease_handoff") || path.ends_with("scope=lease") {
         1
     } else if payload.is_some() {
@@ -291,12 +340,12 @@ fn exchange<T: serde::Serialize>(
         PEER_PROBE_TIMEOUT_SECS
     });
     let until = Instant::now() + timeout;
-    let socket = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let socket = TcpStream::connect_timeout(&addr, timeout)?;
     let mut stream = rustls::StreamOwned::new(conn, Deadline { socket, until });
     // HTTP/1.0 requests a close-delimited or fixed-length reply without chunking.
     // No redirects, proxy lookup, DNS re-resolution or retry of a dispatch.
     let (method, body) = match payload {
-        Some(value) => ("POST", serde_json::to_vec(value).ok()?),
+        Some(value) => ("POST", serde_json::to_vec(value).map_err(|_| Failure::Refused)?),
         None => ("GET", Vec::new()),
     };
     let mut request = format!(
@@ -315,12 +364,12 @@ fn exchange<T: serde::Serialize>(
     request.push_str("\r\n");
     // Finish TLS before binding a claim. No application data has been submitted yet.
     while stream.conn.is_handshaking() {
-        stream.conn.complete_io(&mut stream.sock).ok()?;
+        stream.conn.complete_io(&mut stream.sock)?;
     }
-    before_send()?;
-    stream.write_all(request.as_bytes()).ok()?;
-    stream.write_all(&body).ok()?;
-    stream.flush().ok()?;
+    before_send().ok_or(Failure::Refused)?;
+    stream.write_all(request.as_bytes())?;
+    stream.write_all(&body)?;
+    stream.flush()?;
     read_response(stream)
 }
 
@@ -346,16 +395,21 @@ impl Write for Deadline {
     }
 }
 
-fn read_response(stream: impl Read) -> Option<(u16, Vec<u8>)> {
-    const MAX_HEAD: usize = 16 * 1024;
+fn read_response(stream: impl Read) -> Result<(u16, Vec<u8>), Failure> {
     let mut bytes = Vec::new();
     stream
         .take((MAX_HEAD + MAX_PEER_RESPONSE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .ok()?;
+        .read_to_end(&mut bytes)?;
+    if bytes.is_empty() {
+        return Err(Failure::Unreachable);
+    }
+    parse_response(&bytes).ok_or(Failure::Refused)
+}
+
+fn parse_response(bytes: &[u8]) -> Option<(u16, Vec<u8>)> {
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut res = httparse::Response::new(&mut headers);
-    let httparse::Status::Complete(offset) = res.parse(&bytes).ok()? else {
+    let httparse::Status::Complete(offset) = res.parse(bytes).ok()? else {
         return None;
     };
     let body = &bytes[offset..];
@@ -419,20 +473,51 @@ mod tests {
         let read = |bytes: &[u8]| read_response(bytes);
         assert_eq!(
             read(b"HTTP/1.0 201 Created\r\nContent-Length: 2\r\n\r\n{}"),
-            Some((201, b"{}".to_vec()))
+            Ok((201, b"{}".to_vec()))
         );
-        assert!(read(b"HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\n{}").is_none());
-        assert!(read(b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{}").is_none());
-        assert!(
-            read(
-                &[
-                    b"HTTP/1.0 200 OK\r\n\r\n".as_slice(),
-                    &vec![0; MAX_PEER_RESPONSE_BYTES + 1]
-                ]
-                .concat()
-            )
-            .is_none()
-        );
+        let oversized = [
+            b"HTTP/1.0 200 OK\r\n\r\n".as_slice(),
+            &vec![0; MAX_PEER_RESPONSE_BYTES + 1],
+        ]
+        .concat();
+        for invalid in [
+            b"HTTP/1.0 200 OK\r\nContent-Length: 4\r\n\r\n{}".as_slice(),
+            b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{}",
+            b"HTTP/1.0 200",
+            b"not http\r\n\r\n",
+            &oversized,
+        ] {
+            assert_eq!(read(invalid), Err(Failure::Refused));
+        }
+    }
+
+    #[test]
+    fn only_a_missing_peer_counts_as_unreachable() {
+        use std::io::{Error, ErrorKind};
+        struct Broken(ErrorKind);
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+        for kind in [ErrorKind::TimedOut, ErrorKind::WouldBlock, ErrorKind::ConnectionReset] {
+            assert_eq!(read_response(Broken(kind)), Err(Failure::Unreachable));
+        }
+        assert_eq!(read_response(b"".as_slice()), Err(Failure::Unreachable));
+        assert_eq!(Failure::from(Error::from(ErrorKind::InvalidData)), Failure::Refused);
+        assert_eq!(Failure::from(Error::from(ErrorKind::ConnectionRefused)), Failure::Unreachable);
+
+        let own = crate::http::error(502, "upstream_failed").body;
+        for status in [502, 504] {
+            for gateway in [&b""[..], b"Bad Gateway", b"{}", br#"{"error":"bad gateway"}"#] {
+                assert_eq!(config_sync_reply(status, gateway.to_vec()), Err(Failure::Unreachable));
+            }
+            assert_eq!(config_sync_reply(status, own.clone()), Err(Failure::Refused));
+        }
+        for status in [301, 401, 403, 404, 409, 500, 503] {
+            assert_eq!(config_sync_reply(status, Vec::new()), Err(Failure::Refused));
+        }
+        assert_eq!(config_sync_reply(200, b"{}".to_vec()), Ok(b"{}".to_vec()));
     }
 
     #[test]
