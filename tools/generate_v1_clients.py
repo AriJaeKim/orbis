@@ -95,6 +95,12 @@ HOOK_DOCTOR_TYPES = {
 }
 
 
+POOL_TYPES = {
+    "ElasticPoolsReason", "HostGuard", "HostPlacement", "PoolHost", "ProjectPool", "ProjectPoolReason",
+    "ProjectPoolStatus", "ProjectPoolsResponse",
+}
+
+
 DELEGATION_TYPES = {
     "AuthorProvider", "DispatchTaskKind", "RiskLevel", "ScopeSize",
     "CapabilityGrant", "CheckStatus", "Delegate", "DelegateCheckpoint", "DelegateRequest", "DelegateResponse", "DelegateRouting",
@@ -132,6 +138,9 @@ def contract_types(spec, routes):
         }:
             onboarding += definition
             module = "v1-onboarding"
+        elif name in POOL_TYPES:
+            pools += definition
+            module = "v1-pools"
         elif name in DELEGATION_TYPES:
             delegation += definition
             module = "v1-delegation"
@@ -467,6 +476,8 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
         ("mobile/src/generated/v1-work.ts", work),
         ("desktop/src/generated/v1-delegation.ts", delegation),
         ("mobile/src/generated/v1-delegation.ts", delegation),
+        ("desktop/src/generated/v1-pools.ts", pools),
+        ("mobile/src/generated/v1-pools.ts", pools),
         ("desktop/src/generated/v1-project-memory.ts", memory),
         ("mobile/src/generated/v1-project-memory.ts", memory),
         ("desktop/src/generated/v1-contract.ts", payloads),

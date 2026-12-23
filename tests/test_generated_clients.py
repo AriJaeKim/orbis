@@ -24,6 +24,7 @@ THREAD_CLIENTS = tuple(path.replace("v1-client", "v1-threads") for path in CLIEN
 CONTRACTS = tuple(path.replace("v1-client", "v1-contract") for path in CLIENTS)
 DELEGATION_TYPES = tuple(path.replace("v1-client", "v1-delegation") for path in CLIENTS)
 LIFECYCLE_TYPES = tuple(path.replace("v1-client", "v1-lifecycle") for path in CLIENTS)
+POOL_TYPES = tuple(path.replace("v1-client", "v1-pools") for path in CLIENTS)
 WORK_TYPES = tuple(path.replace("v1-client", "v1-work") for path in CLIENTS)
 MEMORY_TYPES = tuple(path.replace("v1-client", "v1-project-memory") for path in CLIENTS)
 ONBOARDING_TYPES = tuple(path.replace("v1-client", "v1-onboarding") for path in CLIENTS)

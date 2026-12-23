@@ -81,6 +81,14 @@ export type {
   RepairChange, RepairError, RepairReport, Scope, SessionResponse, Unrepairable
 };
 import type {
+  ElasticPoolsReason, HostGuard, HostPlacement, PoolHost, ProjectPool,
+  ProjectPoolReason, ProjectPoolStatus, ProjectPoolsResponse
+} from "./v1-pools";
+export type {
+  ElasticPoolsReason, HostGuard, HostPlacement, PoolHost, ProjectPool,
+  ProjectPoolReason, ProjectPoolStatus, ProjectPoolsResponse
+};
+import type {
   CreateProjectMemory, PatchProjectMemory, ProjectMemory, ProjectMemoryDeleted,
   ProjectMemoryList, ProjectMemoryResponse
 } from "./v1-project-memory";
@@ -151,7 +159,6 @@ export type CustomCorePatch = {
   endpoint?: string;
   mode: CoreMode;
 };
-export type ElasticPoolsReason = "ok" | "ram_gated" | "ram_unknown" | "cpu_gated" | "provider_held" | "global_limit";
 export type EngineLimits = {
   max_backlog_items?: number | null;
   max_concurrent_agents?: number | null;
@@ -197,15 +204,6 @@ export type HealthResponse = {
   schema_version: number;
   service: string;
   version: string;
-};
-export type HostGuard = {
-  host: string;
-  max_cpu_pct?: number | null;
-  max_ram_pct?: number | null;
-};
-export type HostPlacement = {
-  host_id: string;
-  workers: number;
 };
 export type LoopCatalogResponse = {
   calibration: unknown;
@@ -273,75 +271,6 @@ export type LoopResponse = {
   scheduler: Scheduler;
   schema_version: number;
   updated_at_ms: number;
-};
-export type PoolHost = {
-  active_jobs?: number | null;
-  available_slots: number;
-  blocked_by?: string | null;
-  cpu_gated: boolean;
-  cpu_pct?: number | null;
-  host_id: string;
-  label: string;
-  max_cpu_pct: number;
-  max_jobs?: number | null;
-  max_ram_pct: number;
-  online: boolean;
-  ram_gated: boolean;
-  ram_pct?: number | null;
-};
-export type ProjectPool = {
-  enabled?: boolean;
-  label?: string;
-  max_workers?: number | null;
-  min_workers?: number;
-  preferred_hosts?: Array<string>;
-  priority_weight?: number;
-  project_id: string;
-  stretch_enabled?: boolean;
-};
-export type ProjectPoolReason =
-  | "disabled"
-  | "no_demand"
-  | "demand_met"
-  | "at_max_workers"
-  | "stretch_disabled"
-  | "global_limit"
-  | "draining"
-  | "ram_gated"
-  | "cpu_gated"
-  | "provider_held"
-  | "no_eligible_host"
-  | "no_launchable_work";
-export type ProjectPoolStatus = {
-  active_workers: number;
-  allocated_budget: number;
-  configured: boolean;
-  new_starts: number;
-  placements: Array<HostPlacement>;
-  queued_demand: number;
-  reason: ProjectPoolReason;
-  runs_locally: boolean;
-  settings: ProjectPool;
-  stretched_slots: number;
-  unplaced_slots: number;
-};
-export type ProjectPoolsResponse = {
-  active_workers: number;
-  cpu_gated: boolean;
-  cpu_pct?: number | null;
-  global_available_slots: number;
-  hosts: Array<PoolHost>;
-  max_active_streams: number;
-  max_cpu_pct: number;
-  max_ram_pct: number;
-  pools_configured: boolean;
-  projects: Array<ProjectPoolStatus>;
-  ram_gated: boolean;
-  ram_pct?: number | null;
-  reason: ElasticPoolsReason;
-  refill_enabled: boolean;
-  schema_version: number;
-  unattributed_workers: number;
 };
 export type ReadyResponse = {
   max_snapshot_age_s: number;
