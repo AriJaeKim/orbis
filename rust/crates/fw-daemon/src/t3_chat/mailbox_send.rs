@@ -86,7 +86,8 @@ fn read_target(db: &rusqlite::Connection, id: &str) -> rusqlite::Result<TargetSt
     })
 }
 
-/// Provider the thread is set to use, for matching provider-wide holds.
+/// Provider the thread is set to use, for matching provider-wide holds. An
+/// instance ID can be any name the user chose, so it is the last resort.
 pub(crate) fn thread_provider(dir: &Path, id: &str) -> Option<String> {
     let raw: String = open(dir)
         .ok()?
@@ -99,12 +100,12 @@ pub(crate) fn thread_provider(dir: &Path, id: &str) -> Option<String> {
     let payload: Value = serde_json::from_str(&raw).ok()?;
     let selection = &payload["modelSelection"];
     [
-        &selection["instanceId"],
         &selection["provider"],
         &selection["driverKind"],
-        &payload["providerInstanceId"],
+        &selection["instanceId"],
         &payload["provider"],
         &payload["driverKind"],
+        &payload["providerInstanceId"],
     ]
     .into_iter()
     .find_map(Value::as_str)
@@ -237,5 +238,30 @@ mod tests {
             assert_eq!(read_target(&db, id).unwrap(), expected, "{id}");
         }
         assert_eq!(target_state(Path::new("no-such-folder"), "live"), TargetState::Unknown);
+    }
+
+    #[test]
+    fn a_custom_instance_name_does_not_hide_the_provider() {
+        let dir = crate::storage::tests::TempDir::new("thread-provider");
+        let db = rusqlite::Connection::open(dir.path().join("statev2.sqlite")).unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE orchestration_v2_projection_threads(thread_id, payload_json);
+             INSERT INTO orchestration_v2_projection_threads VALUES
+                ('provider','{"modelSelection":{"instanceId":"work","provider":"claudeAgent"}}'),
+                ('driver','{"modelSelection":{"instanceId":"work","driverKind":"codex"}}'),
+                ('instance','{"modelSelection":{"instanceId":"claudeAgent"}}'),
+                ('payload','{"providerInstanceId":"work","driverKind":"openai"}'),
+                ('none','{}');"#,
+        )
+        .unwrap();
+        for (id, expected) in [
+            ("provider", Some("claude")),
+            ("driver", Some("codex")),
+            ("instance", Some("claude")),
+            ("payload", Some("codex")),
+            ("none", None),
+        ] {
+            assert_eq!(thread_provider(dir.path(), id).as_deref(), expected, "{id}");
+        }
     }
 }

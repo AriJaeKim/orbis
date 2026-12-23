@@ -19,7 +19,8 @@ pub(crate) fn provider_name(raw: &str) -> String {
 }
 
 impl Ledger {
-    /// Start a hold. A repeated report never extends one that is still active.
+    /// Start a hold. A repeated report never extends one that is still active. A
+    /// hold that starts in the future was saved before the clock moved back.
     pub(crate) fn hold(
         &self,
         target: &str,
@@ -32,7 +33,8 @@ impl Ledger {
             "INSERT INTO delivery_holds(target, provider, reason, started_ms, until_ms)
              VALUES(?1,?2,?3,?4,?5) ON CONFLICT(target, provider) DO UPDATE
              SET reason=excluded.reason, started_ms=excluded.started_ms, until_ms=excluded.until_ms
-             WHERE delivery_holds.until_ms <= excluded.started_ms",
+             WHERE delivery_holds.until_ms <= excluded.started_ms
+                OR delivery_holds.started_ms > excluded.started_ms",
             params![target, provider, reason.as_str(), now_ms, now_ms.saturating_add(duration_ms)],
         )?;
         Ok(())
@@ -65,7 +67,7 @@ impl Ledger {
         self.db
             .prepare(
                 "SELECT target, provider, reason, until_ms FROM delivery_holds
-                 WHERE until_ms > ?1 ORDER BY target, provider",
+                 WHERE until_ms > ?1 AND started_ms <= ?1 ORDER BY target, provider",
             )?
             .query_map([now_ms], |row| {
                 let reason: String = row.get(2)?;
@@ -80,6 +82,14 @@ impl Ledger {
             .collect()
     }
 
+    fn hold_saved(&self, target: &str, provider: &str) -> rusqlite::Result<bool> {
+        self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM delivery_holds WHERE target=?1 AND provider=?2)",
+            params![target, provider],
+            |row| row.get(0),
+        )
+    }
+
     /// Latest end among the holds that apply. An unknown provider matches only
     /// holds placed on this exact target.
     pub(crate) fn held_until(
@@ -89,7 +99,7 @@ impl Ledger {
         now_ms: i64,
     ) -> rusqlite::Result<Option<i64>> {
         self.db.query_row(
-            "SELECT max(until_ms) FROM delivery_holds WHERE until_ms > ?3 AND (
+            "SELECT max(until_ms) FROM delivery_holds WHERE until_ms > ?3 AND started_ms <= ?3 AND (
                 (target=?1 AND (?2 IS NULL OR provider=?2)) OR (target='*' AND provider=?2))",
             params![target, provider, now_ms],
             |row| row.get(0),
@@ -165,8 +175,8 @@ pub(crate) fn report(
         return ledger.hold(target, &provider, reason, duration, now_ms);
     }
     // Most successful runs have nothing to clear. Skip the write lock.
-    if active_holds(dir, now_ms)?.iter().any(|h| h.target == target && h.provider == provider)
-        && let Some(mut ledger) = Ledger::open_existing(dir)?
+    if let Some(mut ledger) = Ledger::open_existing(dir)?
+        && ledger.hold_saved(target, &provider)?
     {
         ledger.clear_hold(target, &provider, now_ms)?;
     }

@@ -1053,7 +1053,7 @@ impl WakeRouter {
             let scoped = holds.into_iter().filter_map(|hold| {
                 let provider = self.config.subscribers.get(&hold.target)?.provider.as_deref()?;
                 (delivery_ledger::provider_name(provider) == hold.provider)
-                    .then_some((hold.target, (provider, hold.reason, hold.until_ms - now_ms)))
+                    .then_some((hold.target, (provider, hold.reason, hold.until_ms.saturating_sub(now_ms))))
             });
             scoped.collect::<BTreeMap<_, _>>()
         });

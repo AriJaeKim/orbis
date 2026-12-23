@@ -371,6 +371,7 @@ fn handle_send(
 
     let new_msg = NewMessage {
         ml_tainted,
+        operator_originated: prompt_routes::user_input(head, token),
         from,
         to: req.to,
         kind: req.kind,

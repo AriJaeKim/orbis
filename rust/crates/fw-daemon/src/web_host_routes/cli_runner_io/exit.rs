@@ -334,7 +334,16 @@ const BILLING_MARKERS: &[&str] =
     &["credit balance is too low", "insufficient_quota", "402 payment required"];
 
 /// Whether a failed run shows that the signed-in account itself was refused.
-fn account_failure(stderr: &[u8], error: &PromptError) -> Option<DeliveryHoldReason> {
+fn account_failure(
+    stderr: &[u8],
+    stdout: &[u8],
+    error: &PromptError,
+) -> Option<DeliveryHoldReason> {
+    let PromptError::Backend(summary) = error else { return None };
+    let exit = CliExit::parse(summary)?;
+    if matches!(exit.failure_category.as_str(), AMBIGUOUS_OUTPUT | "timeout" | "quota_exhausted") {
+        return None;
+    }
     let lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
     // A server error says nothing about the account, whatever else was printed.
     let server_error = lower
@@ -343,13 +352,12 @@ fn account_failure(stderr: &[u8], error: &PromptError) -> Option<DeliveryHoldRea
     if server_error {
         return None;
     }
-    if BILLING_MARKERS.iter().any(|marker| lower.contains(marker)) {
+    // A run that already produced output was not refused at the start.
+    if stdout.trim_ascii().is_empty() && BILLING_MARKERS.iter().any(|m| lower.contains(m)) {
         return Some(DeliveryHoldReason::Billing);
     }
-    let PromptError::Backend(summary) = error else { return None };
-    CliExit::parse(summary)
-        .filter(|exit| matches!(exit.failure_category.as_str(), "authentication" | "auth_error"))
-        .map(|_| DeliveryHoldReason::Authentication)
+    matches!(exit.failure_category.as_str(), "authentication" | "auth_error")
+        .then_some(DeliveryHoldReason::Authentication)
 }
 
 /// Tell mailbox delivery that this machine's account for `program` was refused,
@@ -359,11 +367,11 @@ pub(in crate::web_host_routes) fn report_account(
     dir: Option<&Path>,
     program: &str,
     api_key: bool,
-    stderr: &[u8],
+    (stderr, stdout): (&[u8], &[u8]),
     error: Option<&PromptError>,
 ) {
     let Some(dir) = dir.filter(|_| !api_key) else { return };
-    let failure = error.and_then(|error| account_failure(stderr, error));
+    let failure = error.and_then(|error| account_failure(stderr, stdout, error));
     if error.is_some() && failure.is_none() {
         return;
     }
@@ -382,10 +390,14 @@ mod tests {
     #[test]
     fn only_account_refusals_hold_mailbox_delivery() {
         let dir = crate::storage::tests::TempDir::new("account-hold");
+        let holds = || {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            delivery_ledger::active_holds(dir.path(), now_ms).unwrap()
+        };
         let run = |api_key, stderr: &[u8], stdout: &[u8]| {
             let error = cli_exit_failure("claude", Some(1), stderr, stdout);
-            report_account(Some(dir.path()), "claude", api_key, stderr, Some(&error));
-            delivery_ledger::active_holds(dir.path(), 0).unwrap()
+            report_account(Some(dir.path()), "claude", api_key, (stderr, stdout), Some(&error));
+            holds()
         };
         for stderr in [
             &b"503 service unavailable: authentication failed"[..],
@@ -399,16 +411,21 @@ mod tests {
         assert!(run(true, b"not logged in", b"").is_empty());
         assert!(!dir.path().join(delivery_ledger::DATABASE).exists());
 
-        let holds = run(false, b"not logged in", b"");
-        assert_eq!(holds.len(), 1);
-        assert_eq!((holds[0].target.as_str(), holds[0].provider.as_str()), ("*", "claude"));
-        assert_eq!(holds[0].reason, DeliveryHoldReason::Authentication);
-        report_account(Some(dir.path()), "codex", false, &[], None);
-        assert_eq!(delivery_ledger::active_holds(dir.path(), 0).unwrap().len(), 1);
-        report_account(Some(dir.path()), "claude", false, &[], None);
-        assert!(delivery_ledger::active_holds(dir.path(), 0).unwrap().is_empty());
-        let holds = run(false, b"your credit balance is too low", b"");
-        assert_eq!(holds[0].reason, DeliveryHoldReason::Billing);
+        let held = run(false, b"not logged in", b"");
+        assert_eq!(held.len(), 1);
+        assert_eq!((held[0].target.as_str(), held[0].provider.as_str()), ("*", "claude"));
+        assert_eq!(held[0].reason, DeliveryHoldReason::Authentication);
+        report_account(Some(dir.path()), "codex", false, (&[], &[]), None);
+        assert_eq!(holds().len(), 1);
+        report_account(Some(dir.path()), "claude", false, (&[], &[]), None);
+        assert!(holds().is_empty());
+        let billing = b"your credit balance is too low";
+        assert!(run(false, billing, b"partial reply").is_empty());
+        // The same words next to a usage limit or a timeout stop on their own.
+        assert!(run(false, b"insufficient_quota: usage limit reached", b"").is_empty());
+        assert!(run(false, b"402 payment required: request timed out", b"").is_empty());
+        let held = run(false, billing, b"\n");
+        assert_eq!(held[0].reason, DeliveryHoldReason::Billing);
     }
     use crate::web_host_routes::prompt_backend_error_response;
     use serde_json::{Value, json};

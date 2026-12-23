@@ -6,8 +6,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-/// The operator's own messages start a fresh chain and may repeat.
-const OPERATOR: &str = "orbis:main-console";
 const MAX_CHAINS: usize = super::mailbox::MAX_MAILBOX_MESSAGES;
 const MAX_REPEATS: usize = 256;
 /// 128 bits identify a payload. Nothing here needs to resist a chosen collision.
@@ -55,8 +53,9 @@ fn window_ms(seconds: u32) -> i64 {
     i64::from(seconds) * 1000
 }
 
+/// An entry from the future means the clock moved back. It no longer counts.
 fn active(at_ms: i64, window: i64, now_ms: i64) -> bool {
-    at_ms > now_ms.saturating_sub(window)
+    at_ms <= now_ms && at_ms > now_ms.saturating_sub(window)
 }
 
 /// Same sender, recipient and content. Whitespace differences do not count.
@@ -82,7 +81,8 @@ impl ChainGuard {
         now_ms: i64,
     ) -> Result<Admitted, (LoopReason, i64)> {
         let fresh = Chain { started_ms: now_ms, hops: 0 };
-        if msg.from == OPERATOR {
+        // The operator's own messages start a fresh chain and may repeat.
+        if msg.operator_originated {
             return Ok(Admitted { chain: fresh, payload: None });
         }
         let window = window_ms(settings.chain_window_s);
@@ -97,7 +97,8 @@ impl ChainGuard {
         });
         if chain.hops > settings.max_chain_hops {
             let ends_ms = chain.started_ms.saturating_add(window);
-            return Err((LoopReason::Chain, ends_ms.saturating_sub(now_ms)));
+            let wait = ends_ms.saturating_sub(now_ms).clamp(0, window);
+            return Err((LoopReason::Chain, wait));
         }
         let payload = payload_key(msg, from, to);
         let window = window_ms(settings.repeat_window_s);
@@ -110,7 +111,7 @@ impl ChainGuard {
         if recent.len() >= limit {
             // Another copy fits once only `limit - 1` remain inside the window.
             let frees = recent.get(recent.len() - limit).copied().unwrap_or(now_ms);
-            let wait = frees.saturating_add(window).saturating_sub(now_ms);
+            let wait = frees.saturating_add(window).saturating_sub(now_ms).clamp(0, window);
             return Err((LoopReason::Duplicate, wait));
         }
         Ok(Admitted { chain, payload })

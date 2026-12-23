@@ -23,22 +23,42 @@ impl From<rusqlite::Error> for ActionError {
 }
 
 impl Ledger {
-    /// Start a new generation for a stopped delivery. The caller has checked that
-    /// the message is still queued.
+    /// The row to replay, if its state and the caller's consent allow that.
+    pub(crate) fn replayable(
+        &self,
+        id: &str,
+        accept_possible_duplicate: bool,
+    ) -> Result<DeliveryRecord, ActionError> {
+        let row = self.latest(id)?;
+        match row.state {
+            DeliveryState::DeadLetter => Ok(row),
+            DeliveryState::Unconfirmed if accept_possible_duplicate => Ok(row),
+            DeliveryState::Unconfirmed => Err(ActionError::DuplicateRisk),
+            _ => Err(ActionError::InvalidState),
+        }
+    }
+
+    /// The row to discard, if its state allows that.
+    pub(crate) fn discardable(&self, id: &str) -> Result<DeliveryRecord, ActionError> {
+        use DeliveryState::{DeadLetter, Pending, RetryWait, Unconfirmed};
+        let row = self.latest(id)?;
+        if matches!(row.state, Pending | RetryWait | Unconfirmed | DeadLetter) {
+            Ok(row)
+        } else {
+            Err(ActionError::InvalidState)
+        }
+    }
+
+    /// Start a new generation for a stopped delivery. The caller has marked the
+    /// message, which is still queued, as stopped.
     pub(crate) fn replay(
         &mut self,
         id: &str,
         accept_possible_duplicate: bool,
         now_ms: i64,
     ) -> Result<DeliveryRecord, ActionError> {
-        let row = self.latest(id)?;
+        let row = self.replayable(id, accept_possible_duplicate)?;
         let unconfirmed = row.state == DeliveryState::Unconfirmed;
-        if !unconfirmed && row.state != DeliveryState::DeadLetter {
-            return Err(ActionError::InvalidState);
-        }
-        if unconfirmed && !accept_possible_duplicate {
-            return Err(ActionError::DuplicateRisk);
-        }
         let generation = row.generation.checked_add(1).ok_or(ActionError::InvalidState)?;
         let next = obligation_id(&row.message_id, &row.target, generation);
         let tx = self.write()?;
@@ -71,7 +91,7 @@ impl Ledger {
 
     /// Stop trying. An attempt in progress must finish first.
     pub(crate) fn discard(&self, id: &str, now_ms: i64) -> Result<DeliveryRecord, ActionError> {
-        self.latest(id)?;
+        self.discardable(id)?;
         let changed = self.db.execute(
             "UPDATE delivery_obligations SET state='cancelled', last_code=?2, next_attempt_ms=NULL,
                 updated_ms=?3, settled_ms=?3 WHERE obligation_id=?1

@@ -13,8 +13,6 @@ const BATCH: usize = 8;
 const MIN_WAIT_MS: i64 = 1_000;
 const MAX_WAIT_MS: i64 = 30_000;
 const DEAD_TARGET_WAIT_MS: i64 = 60_000;
-/// Messages from the operator are sent even while a provider hold is active.
-const OPERATOR: &str = "orbis:main-console";
 
 pub(super) struct Context<'a> {
     pub inbox: &'a WakeInbox,
@@ -39,6 +37,14 @@ pub(super) struct Worker {
     /// Queued messages the ledger stopped or moved to a new request key. The
     /// fallback must not send these under their original key.
     settled: HashSet<String>,
+}
+
+/// Save the stop with the message, where the fallback finds it after a restart.
+/// The next pass tries again if this fails.
+fn mark_stopped(inbox: &WakeInbox, id: &str) {
+    if let Err(err) = inbox.mark_delivery_stopped(id) {
+        eprintln!("warning: stopped delivery could not be saved with its message: {err}");
+    }
 }
 
 impl Worker {
@@ -109,7 +115,8 @@ impl Worker {
         let mut sent = 0;
         for msg in &queued {
             if sent == BATCH {
-                break;
+                // The rest of the queue has not been checked yet.
+                return Ok(Some(clock()));
             }
             if self.step(ctx, &mut ledger, &me, userdata, msg, clock, send)? {
                 self.after = msg.seq;
@@ -141,6 +148,15 @@ impl Worker {
         if record.generation > 0 || !(waiting || record.state == DeliveryState::Attempting) {
             self.settled.insert(msg.id.clone());
         }
+        let stopped = |state| {
+            matches!(
+                state,
+                DeliveryState::DeadLetter | DeliveryState::Unconfirmed | DeliveryState::Cancelled
+            )
+        };
+        if stopped(record.state) && !msg.delivery_stopped {
+            mark_stopped(ctx.inbox, &msg.id);
+        }
         if record.state == DeliveryState::Delivered {
             // The process stopped between recording the delivery and the mailbox.
             let _ = ctx.inbox.mark_delivered(&msg.id);
@@ -149,7 +165,8 @@ impl Worker {
         if !waiting || record.next_attempt_ms.is_none_or(|due| due > now) {
             return Ok(false);
         }
-        if msg.from != OPERATOR {
+        // Messages the operator sent go out even while a provider hold is active.
+        if !msg.operator_originated {
             let provider = t3_chat::thread_provider(userdata, thread);
             if let Some(until) = ledger.held_until(&msg.to, provider.as_deref(), now)? {
                 ledger.defer(&record.id, DeliveryCode::AuthHold, until, now)?;
@@ -188,7 +205,10 @@ impl Worker {
         )
         // The message left the queue during the pass. The next one closes the row.
         .unwrap_or(SendOutcome::NotAuthorized);
-        ledger.settle(&row, me, outcome, clock())?;
+        if ledger.settle(&row, me, outcome, clock())?.is_some_and(stopped) {
+            self.settled.insert(msg.id.clone());
+            mark_stopped(ctx.inbox, &msg.id);
+        }
         match outcome {
             SendOutcome::Delivered { .. } => {
                 let _ = ctx.inbox.mark_delivered(&msg.id);

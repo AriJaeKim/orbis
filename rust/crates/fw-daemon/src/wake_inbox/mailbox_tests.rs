@@ -16,6 +16,7 @@ fn sample_msg(from: &str, to: &str, kind: MessageKind, body: &str) -> NewMessage
         refs: vec!["pr:567".to_owned()],
         reply_to: None,
         ml_tainted: false,
+        operator_originated: false,
         dedupe_key: None,
     }
 }

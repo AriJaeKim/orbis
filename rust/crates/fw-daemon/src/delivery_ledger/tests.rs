@@ -37,11 +37,49 @@ fn schema_is_strict_and_a_newer_layout_is_refused() {
         .unwrap();
     assert_eq!(loose, 0);
     ledger.db.pragma_update(None, "user_version", schema::USER_VERSION + 1).unwrap();
+    let journal = |db: &Connection, sql: &str| -> String { db.query_row(sql, [], |row| row.get(0)).unwrap() };
+    assert_eq!(journal(&ledger.db, "PRAGMA journal_mode=DELETE"), "delete");
     drop(ledger);
     assert!(Ledger::open(dir.path()).is_err());
     let db = Connection::open(dir.path().join(DATABASE)).unwrap();
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
     assert_eq!(version, schema::USER_VERSION + 1);
+    assert_eq!(journal(&db, "PRAGMA journal_mode"), "delete", "a newer file is left as it was");
+}
+
+#[test]
+fn a_redirected_folder_is_refused() {
+    let redirect = crate::storage::tests::RedirectFixture::new("ledger-redirect");
+    drop(Ledger::open(&redirect.target).unwrap());
+    assert!(schema::exists(&redirect.target).unwrap());
+    assert!(schema::exists(&redirect.link).is_err());
+    assert!(Ledger::open_existing(&redirect.link).is_err());
+}
+
+#[test]
+fn a_clock_set_back_leaves_no_hold_or_wait_stuck() {
+    let dir = TempDir::new("ledger-clock");
+    let auth = Some(DeliveryHoldReason::Authentication);
+    let ledger = Ledger::open(dir.path()).unwrap();
+    let back = NOW - 86_400_000;
+    let row = ledger.ensure("m1", TARGET, back, NOW).unwrap().record;
+    report(dir.path(), ANY_TARGET, "claude", auth, NOW).unwrap();
+    ledger.defer(&row.id, DeliveryCode::AuthHold, NOW + 900_000, NOW).unwrap();
+
+    assert_eq!(ledger.held_until(TARGET, Some("claude"), back).unwrap(), None);
+    assert!(active_holds(dir.path(), back).unwrap().is_empty());
+    assert_eq!(ledger.expire(back).unwrap(), 0);
+    assert_eq!(ledger.next_due_ms().unwrap(), Some(back));
+
+    // A new report starts over from the current time, and a success clears it.
+    report(dir.path(), ANY_TARGET, "claude", auth, back).unwrap();
+    assert_eq!(ledger.held_until(TARGET, Some("claude"), back).unwrap(), Some(back + 900_000));
+    report(dir.path(), ANY_TARGET, "codex", auth, NOW).unwrap();
+    report(dir.path(), ANY_TARGET, "codex", None, back).unwrap();
+    assert_eq!(ledger.held_until(TARGET, Some("codex"), NOW).unwrap(), None);
+    ledger.defer(&row.id, DeliveryCode::AuthHold, back + 900_000, back).unwrap();
+    ledger.expire(back).unwrap();
+    assert_eq!(ledger.next_due_ms().unwrap(), Some(back + 900_000), "a real wait is kept");
 }
 
 #[test]
@@ -234,4 +272,39 @@ fn pruning_keeps_open_rows_and_bounds_settled_ones() {
     schema::prune(&ledger.db, later).unwrap();
     let counts = ledger.counts().unwrap();
     assert_eq!((counts.pending, counts.delivered), (Some(1), Some(0)));
+}
+
+#[test]
+fn the_row_cap_never_revives_a_stopped_message() {
+    let dir = TempDir::new("ledger-cap");
+    let ledger = Ledger::open(dir.path()).unwrap();
+    let me = Owner::new().unwrap();
+    for id in ["dead", "discarded"] {
+        let row = ledger.ensure(id, TARGET, NOW, NOW).unwrap();
+        if id == "dead" {
+            assert!(ledger.claim(&row.record.id, &me, NOW).unwrap());
+            ledger.settle(&row, &me, SendOutcome::Conflict, NOW).unwrap();
+        } else {
+            ledger.discard(&row.record.id, NOW).unwrap();
+        }
+    }
+    ledger
+        .db
+        .execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < ?1)
+             INSERT INTO delivery_obligations(obligation_id, transport, message_id, target,
+                generation, state, created_ms, updated_ms, settled_ms)
+             SELECT 'o'||i, 't3', 's'||i, 't3:one', 0, 'delivered', ?2, ?2, ?2+i FROM n",
+            params![MAX_SETTLED_ROWS, NOW],
+        )
+        .unwrap();
+    let state = |id, now| ledger.ensure(id, TARGET, NOW, now).unwrap().record;
+    let young = NOW + OBLIGATION_MAX_AGE_MS - 1;
+    assert_eq!(schema::prune(&ledger.db, young).unwrap(), 0);
+    assert_eq!(state("dead", young).last_code, Some(DeliveryCode::RequestConflict));
+    assert_eq!(state("discarded", young).state, DeliveryState::Cancelled);
+    // Past that age `ensure` refuses the message without its old row.
+    assert_eq!(schema::prune(&ledger.db, young + 1).unwrap(), 2);
+    assert_eq!(state("dead", young + 1).last_code, Some(DeliveryCode::Expired));
+    assert_eq!(state("discarded", young + 1).state, DeliveryState::DeadLetter);
 }

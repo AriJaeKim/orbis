@@ -51,6 +51,8 @@ pub(super) struct SavedMailbox {
 #[derive(Debug, Clone)]
 pub struct NewMessage {
     pub ml_tainted: bool,
+    /// Verified at the HTTP boundary. The sender address alone proves nothing.
+    pub operator_originated: bool,
     pub from: String,
     pub to: String,
     pub kind: MessageKind,
@@ -414,11 +416,12 @@ impl WakeInbox {
         Ok(result)
     }
 
+    /// Next queued T3 messages whose original request may still be sent.
     pub(crate) fn pending_t3_deliveries(&self, after: u64) -> Vec<MessageEnvelope> {
         const BATCH: usize = 8;
         let state = self.ready_state();
         let pending = state.messages.iter().filter(|m| {
-            m.state == MessageState::Queued && m.to.starts_with("t3:")
+            m.state == MessageState::Queued && m.to.starts_with("t3:") && !m.delivery_stopped
         });
         pending.clone().filter(|m| m.seq > after)
             .chain(pending.filter(|m| m.seq <= after)).take(BATCH).cloned().collect()
@@ -444,6 +447,19 @@ impl WakeInbox {
                 msg.state = MessageState::Delivered;
             }
         })
+    }
+
+    /// Save that the original request must not be sent again, so that a restart
+    /// without a readable ledger cannot revive it. False when no longer queued.
+    pub(crate) fn mark_delivery_stopped(&self, id: &str) -> std::io::Result<bool> {
+        self.admit_mailbox(|state| {
+            if state.mailbox_unavailable {
+                return Err(std::io::Error::other("mailbox unavailable"));
+            }
+            let queued = |m: &&mut MessageEnvelope| m.id == id && m.state == MessageState::Queued;
+            let found = state.messages.iter_mut().find(queued);
+            Ok(found.map(|msg| msg.delivery_stopped = true).is_some())
+        })?
     }
 
     /// Admit a canonical message envelope into the mailbox store.
@@ -505,6 +521,8 @@ impl WakeInbox {
                 reply_to: msg.reply_to,
                 dedupe_key: msg.dedupe_key,
                 ml_tainted: msg.ml_tainted,
+                operator_originated: msg.operator_originated,
+                delivery_stopped: false,
                 state: MessageState::Queued,
                 refusal_reason: None,
             };
@@ -564,6 +582,8 @@ impl WakeInbox {
                 reply_to: None,
                 dedupe_key: None,
                 ml_tainted: reason == "claude_ml_context_excluded",
+                operator_originated: false,
+                delivery_stopped: false,
                 state: MessageState::Refused,
                 refusal_reason: Some(reason.to_owned()),
             };

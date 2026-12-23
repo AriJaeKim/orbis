@@ -173,6 +173,7 @@ mod tests {
                         subject: "update".into(),
                         body: "ready".into(),
                         ml_tainted: false,
+                        operator_originated: false,
                         refs: vec![],
                         dedupe_key: None,
                         reply_to: None,

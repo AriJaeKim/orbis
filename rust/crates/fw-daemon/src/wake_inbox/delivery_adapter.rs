@@ -229,6 +229,7 @@ mod tests {
                     subject: "review".into(),
                     body: "continue".into(),
                     ml_tainted: tainted,
+                    operator_originated: false,
                     refs: vec![],
                     dedupe_key: None,
                     reply_to: None,

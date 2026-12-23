@@ -36,7 +36,7 @@
     duplicate_risk: "This message may already have arrived.",
     invalid_delivery_state: "This delivery changed. Refresh and try again.",
     delivery_superseded: "A newer attempt already exists.",
-    message_unavailable: "The message was already read or removed.",
+    message_gone: "The message was already read or removed.",
     delivery_not_found: "This delivery no longer exists.",
     delivery_ledger_unavailable: "The delivery ledger cannot be read.",
     invalid_loop_guard: "A limit is outside its allowed range.",

@@ -164,6 +164,12 @@ impl Ledger {
     /// Stop waiting rows past the age limit. One that might have been sent stays
     /// open for the operator instead of being reported as undelivered.
     pub(crate) fn expire(&self, now_ms: i64) -> rusqlite::Result<usize> {
+        // No wait is this long. The clock moved back since the row was saved.
+        self.db.execute(
+            "UPDATE delivery_obligations SET next_attempt_ms=?1, updated_ms=?1
+             WHERE state IN ('pending','retry_wait') AND next_attempt_ms > ?2",
+            params![now_ms, now_ms.saturating_add(RETRY_AFTER_MAX_MS)],
+        )?;
         self.db.execute(
             "UPDATE delivery_obligations SET
                 state=CASE probe WHEN 1 THEN 'unconfirmed' ELSE 'dead_letter' END,

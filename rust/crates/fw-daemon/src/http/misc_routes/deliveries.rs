@@ -175,23 +175,31 @@ fn existing(dir: &Path) -> Result<Ledger, ActionError> {
     Ledger::open_existing(dir)?.ok_or(ActionError::NotFound)
 }
 
+/// Save on the queued message that its original request is over. This comes before
+/// the ledger change, so a restart without a readable ledger cannot send it again.
+fn mark_stopped(svc: &SessionService, message_id: &str) -> Result<bool, Response> {
+    svc.wake_inbox()
+        .mark_delivery_stopped(message_id)
+        .map_err(|_| error(503, "mailbox_unavailable"))
+}
+
 fn replay(
     dir: &Path,
     id: &str,
     head: &Head<'_>,
     svc: &SessionService,
+    operator: bool,
     now_ms: i64,
 ) -> Result<Response, Response> {
     let request: DeliveryReplayRequest = body(head)?;
+    // A local bearer token does not show that a person accepted the risk.
+    if request.accept_possible_duplicate && !operator {
+        return Err(error(403, "operator_required"));
+    }
     let mut ledger = existing(dir).map_err(action_error)?;
-    let row = ledger
-        .get(id)
-        .map_err(|_| error(503, LEDGER_UNAVAILABLE))?
-        .ok_or_else(|| error(404, "delivery_not_found"))?;
-    let queued =
-        svc.wake_inbox().queued_t3_messages().ok_or_else(|| error(503, "mailbox_unavailable"))?;
-    if !queued.iter().any(|msg| msg.id == row.message_id) {
-        return Err(error(409, "message_unavailable"));
+    let row = ledger.replayable(id, request.accept_possible_duplicate).map_err(action_error)?;
+    if !mark_stopped(svc, &row.message_id)? {
+        return Err(error(409, "message_gone"));
     }
     let delivery =
         ledger.replay(id, request.accept_possible_duplicate, now_ms).map_err(action_error)?;
@@ -199,10 +207,19 @@ fn replay(
     Ok(json_response(200, &json!(body)))
 }
 
-fn discard(dir: &Path, id: &str, head: &Head<'_>, now_ms: i64) -> Result<Response, Response> {
+fn discard(
+    dir: &Path,
+    id: &str,
+    head: &Head<'_>,
+    svc: &SessionService,
+    now_ms: i64,
+) -> Result<Response, Response> {
     body::<DeliveryDiscardRequest>(head)?;
-    let delivery =
-        existing(dir).and_then(|ledger| ledger.discard(id, now_ms)).map_err(action_error)?;
+    let ledger = existing(dir).map_err(action_error)?;
+    let row = ledger.discardable(id).map_err(action_error)?;
+    // A message that already left the queue needs no mark.
+    mark_stopped(svc, &row.message_id)?;
+    let delivery = ledger.discard(id, now_ms).map_err(action_error)?;
     let body = DeliveryActionResponse { schema_version: SCHEMA_VERSION.into(), delivery };
     Ok(json_response(200, &json!(body)))
 }
@@ -290,8 +307,11 @@ pub(in crate::http) fn respond_deliveries(
     let now_ms = now.timestamp_millis();
     let result = match route {
         DeliveryRoute::List => list(&dir, head.query),
-        DeliveryRoute::Replay(id) => replay(&dir, id, head, svc, now_ms),
-        DeliveryRoute::Discard(id) => discard(&dir, id, head, now_ms),
+        DeliveryRoute::Replay(id) => {
+            let operator = prompt_routes::user_input(head, token);
+            replay(&dir, id, head, svc, operator, now_ms)
+        }
+        DeliveryRoute::Discard(id) => discard(&dir, id, head, svc, now_ms),
         DeliveryRoute::DeadTargets => Ok(dead_targets(&dir)),
         DeliveryRoute::DeadTargetsClear => clear_dead_targets(&dir, head, now_ms),
         DeliveryRoute::LoopGuard if head.method == "PUT" => save_loop_guard(&dir, head, now_ms),

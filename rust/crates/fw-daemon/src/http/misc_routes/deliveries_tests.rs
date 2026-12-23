@@ -79,15 +79,28 @@ fn replay_and_discard_follow_the_delivery_state() {
     assert_eq!((status, &body["error"]["code"]), (409, &json!("duplicate_risk")));
     let accept = r#"{"accept_possible_duplicate":true}"#;
     let (status, body) = call(&svc, "POST", &replay, accept);
+    assert_eq!((status, &body["error"]["code"]), (403, &json!("operator_required")));
+    let marked = |id: &str| {
+        let row = Ledger::open(dir.path()).unwrap().get(id).unwrap().unwrap();
+        svc.wake_inbox().message_by_id(&row.message_id).unwrap().delivery_stopped
+    };
+    assert!(!marked(&id), "a refused request changes nothing");
+    let console = |target: &str, body: &str| {
+        let response = console_http(&svc, "POST", target, body, Utc::now());
+        (response.status, serde_json::from_slice::<Value>(&response.body).unwrap())
+    };
+    let (status, body) = console(&replay, accept);
     assert_eq!((status, &body["delivery"]["generation"]), (200, &json!(1)));
     assert_eq!(body["delivery"]["possible_duplicate"], true);
-    let (status, body) = call(&svc, "POST", &replay, accept);
+    assert!(marked(&id));
+    let (status, body) = console(&replay, accept);
     assert_eq!((status, &body["error"]["code"]), (409, &json!("delivery_superseded")));
 
     let id = stopped(&svc, &dir, "refused", SendOutcome::Conflict);
     let discard = format!("/v1/messages/deliveries/{id}/discard");
     let (status, body) = call(&svc, "POST", &discard, "");
     assert_eq!((status, &body["delivery"]["state"]), (200, &json!("cancelled")));
+    assert!(marked(&id));
     assert_eq!(call(&svc, "POST", &discard, "").0, 409);
 
     // The recipient already read this one, so there is nothing left to send.
@@ -96,7 +109,7 @@ fn replay_and_discard_follow_the_delivery_state() {
     assert_eq!(row.state, DeliveryState::DeadLetter);
     svc.wake_inbox().ack_message(&row.message_id, None, true).unwrap();
     let (status, body) = call(&svc, "POST", &format!("/v1/messages/deliveries/{id}/replay"), "{}");
-    assert_eq!((status, &body["error"]["code"]), (409, &json!("message_unavailable")));
+    assert_eq!((status, &body["error"]["code"]), (409, &json!("message_gone")));
 
     let missing = format!("/v1/messages/deliveries/{}/replay", "0".repeat(64));
     assert_eq!(call(&svc, "POST", &missing, "{}").0, 404);
@@ -148,6 +161,29 @@ fn only_the_operator_may_use_delivery_routes() {
     }
     let denied = call(&svc, "DELETE", "/v1/messages/loop-guard", "");
     assert_eq!(denied.0, 405);
+}
+
+#[test]
+fn only_a_signed_in_browser_bypasses_the_loop_guard() {
+    let dir = TempDir::new("fw-deliveries-origin");
+    let svc = service(&dir);
+    let request = json!({"to":"t3:one","kind":"note","subject":"s","body":"same"}).to_string();
+    let send = || call(&svc, "POST", "/v1/messages", &request);
+    for _ in 0..2 {
+        let (status, body) = send();
+        assert_eq!((status, &body["message"]["from"]), (201, &json!("orbis:main-console")));
+        assert!(body["message"].get("operator_originated").is_none());
+    }
+    let (status, body) = send();
+    assert_eq!((status, &body["error"]["reason"]), (429, &json!("duplicate")));
+    for _ in 0..3 {
+        let sent = console_http(&svc, "POST", "/v1/messages", &request, Utc::now());
+        let body: Value = serde_json::from_slice(&sent.body).unwrap();
+        assert_eq!((sent.status, &body["message"]["operator_originated"]), (201, &json!(true)));
+    }
+    let mut claimed: Value = serde_json::from_str(&request).unwrap();
+    claimed["operator_originated"] = json!(true);
+    assert_eq!(call(&svc, "POST", "/v1/messages", &claimed.to_string()).0, 400);
 }
 
 #[test]

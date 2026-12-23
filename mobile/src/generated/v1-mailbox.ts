@@ -108,10 +108,12 @@ export type LoopGuardSettings = {
 export type MessageEnvelope = {
   body: string;
   dedupe_key?: string | null;
+  delivery_stopped?: boolean;
   from: string;
   id: string;
   kind: MessageKind;
   ml_tainted?: boolean;
+  operator_originated?: boolean;
   refs?: Array<string>;
   refusal_reason?: string | null;
   reply_to?: string | null;

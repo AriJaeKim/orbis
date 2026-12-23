@@ -49,6 +49,10 @@ impl Fixture {
     }
 
     fn queue(&self, from: &str, body: &str) -> MessageEnvelope {
+        self.queue_as(from, body, false)
+    }
+
+    fn queue_as(&self, from: &str, body: &str, operator_originated: bool) -> MessageEnvelope {
         let message = NewMessage {
             from: from.into(),
             to: "t3:one".into(),
@@ -57,6 +61,7 @@ impl Fixture {
             subject: "status".into(),
             body: body.into(),
             ml_tainted: false,
+            operator_originated,
             refs: vec![],
             dedupe_key: None,
             reply_to: None,
@@ -77,6 +82,12 @@ impl Fixture {
             outcome
         });
         sent
+    }
+
+    /// Make the ledger look like one written by a newer release.
+    fn break_ledger(&self) {
+        let db = rusqlite::Connection::open(self.dir.path().join(DATABASE)).unwrap();
+        db.pragma_update(None, "user_version", 99).unwrap();
     }
 
     fn row(&self) -> DeliveryRecord {
@@ -157,12 +168,16 @@ fn a_provider_hold_pauses_automated_messages_only() {
     let row = fx.row();
     assert_eq!((row.state, row.attempts), (DeliveryState::Pending, 0));
     assert_eq!(row.last_code, Some(DeliveryCode::AuthHold));
-    let operator = fx.queue(OPERATOR, "from the operator");
+    // Every local caller without a run ID gets this address, so it proves nothing.
+    let console = "orbis:main-console";
+    let unverified = fx.queue(console, "from a local token");
+    let operator = fx.queue_as(console, "from the operator", true);
     assert_eq!(fx.pass(1, SENT).len(), 1);
     assert_eq!(fx.state(&operator), MessageState::Delivered);
     assert_eq!(fx.state(&held), MessageState::Queued);
+    assert_eq!(fx.state(&unverified), MessageState::Queued);
     delivery_ledger::report(fx.dir.path(), ANY_TARGET, "claude", None, fx.now.get()).unwrap();
-    assert_eq!(fx.pass(1, SENT).len(), 1);
+    assert_eq!(fx.pass(1, SENT).len(), 2);
     assert_eq!(fx.state(&held), MessageState::Delivered);
 }
 
@@ -190,15 +205,57 @@ fn an_unreadable_ledger_falls_back_without_reviving_stopped_messages() {
     assert_eq!(fx.pass(0, SendOutcome::Conflict).len(), 1);
     assert_eq!(fx.row().state, DeliveryState::DeadLetter);
     assert!(fx.pass(1, SENT).is_empty());
-    let db = rusqlite::Connection::open(fx.dir.path().join(DATABASE)).unwrap();
-    db.pragma_update(None, "user_version", 99).unwrap();
-    drop(db);
+    fx.break_ledger();
     let fresh = fx.queue("orbis:a", "fresh");
     let sent = fx.pass(1, SENT);
     assert_eq!(sent.len(), 1);
     assert_eq!((sent[0].0.as_str(), sent[0].1), (format!("mbx:{}", fresh.id).as_str(), false));
     assert_eq!(fx.state(&fresh), MessageState::Delivered);
     assert_eq!(fx.state(&stopped), MessageState::Queued);
+}
+
+#[test]
+fn a_restart_without_a_ledger_does_not_revive_stopped_messages() {
+    let mut fx = Fixture::new("pass-restart");
+    let refused = fx.queue("orbis:a", "refused");
+    assert_eq!(fx.pass(0, SendOutcome::Conflict).len(), 1);
+    let ambiguous = fx.queue("orbis:b", "ambiguous");
+    assert_eq!(fx.pass(1, SendOutcome::Unconfirmed).len(), 1);
+    let mut ledger = Ledger::open(fx.dir.path()).unwrap();
+    let row = ledger.list(None, None, None, 1).unwrap().0.remove(0);
+    ledger.replay(&row.id, true, fx.now.get()).unwrap();
+    drop(ledger);
+    fx.break_ledger();
+    // A restart: the worker forgets everything and the mailbox is read from disk.
+    fx.worker = Worker::default();
+    fx.inbox = WakeInbox::open(fx.dir.path()).unwrap();
+    let fresh = fx.queue("orbis:c", "fresh");
+    let keys: Vec<_> = fx.pass(1, SENT).into_iter().map(|sent| sent.0).collect();
+    assert_eq!(keys, [format!("mbx:{}", fresh.id)]);
+    for msg in [refused, ambiguous] {
+        assert_eq!(fx.state(&msg), MessageState::Queued);
+        assert!(fx.inbox.message_by_id(&msg.id).unwrap().delivery_stopped);
+    }
+}
+
+#[test]
+fn a_full_batch_is_followed_by_another_pass_at_once() {
+    let mut fx = Fixture::new("pass-batch");
+    for index in 0..=BATCH {
+        fx.queue(&format!("orbis:s{index}"), &format!("body {index}"));
+    }
+    let now = fx.now.get();
+    let run = |fx: &mut Fixture| {
+        let ctx = Context { inbox: &fx.inbox, profiles: &fx.profiles, live: &fx.live };
+        let mut sent = 0;
+        let wait = fx.worker.run_with(&ctx, &|| now, &mut |_, _, _, _, _, _| {
+            sent += 1;
+            SENT
+        });
+        (sent, wait)
+    };
+    assert_eq!(run(&mut fx), (BATCH, Duration::from_millis(1_000)));
+    assert_eq!(run(&mut fx), (1, Duration::from_millis(30_000)));
 }
 
 #[test]

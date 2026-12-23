@@ -3232,6 +3232,10 @@
               "null"
             ]
           },
+          "delivery_stopped": {
+            "description": "Automatic delivery stopped, or an operator replayed or discarded it. The\noriginal request must not be sent again.",
+            "type": "boolean"
+          },
           "from": {
             "type": "string"
           },
@@ -3244,6 +3248,10 @@
           "ml_tainted": {
             "default": true,
             "description": "Effective ML context, including inherited reply and sender signals.",
+            "type": "boolean"
+          },
+          "operator_originated": {
+            "description": "Sent from a signed-in browser session. A local bearer token never sets this.",
             "type": "boolean"
           },
           "refs": {

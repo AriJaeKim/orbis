@@ -618,7 +618,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 (!status.is_some_and(|s| s.success()))
                     .then(|| cli_exit_failure(program, code, &err_bytes, &out_bytes))
             }) {
-                cli_runner_io::report_account(self.media_state.as_deref(), program, api_key.is_some(), &err_bytes, Some(&error));
+                cli_runner_io::report_account(self.media_state.as_deref(), program, api_key.is_some(), (&err_bytes, &out_bytes), Some(&error));
                 push_trace(PromptTraceEvent::new(
                     "error",
                     "CLI failed",
@@ -655,7 +655,6 @@ impl CliPromptRunner for StdCliPromptRunner {
                 return Err(PromptError::Backend("cli_output_too_large".into()));
             }
 
-            cli_runner_io::report_account(self.media_state.as_deref(), program, api_key.is_some(), &[], None);
             Ok((out_bytes, images))
         })()?;
 
@@ -698,7 +697,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             };
             outputs.merge(parsed, &images, self.media_state.as_deref())?
         };
-        let reply = match api_key {
+        let reply = match &api_key {
             Some(key) => reply.replace(key.expose(), secrets::REDACTED),
             None => reply,
         };
@@ -722,6 +721,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             ).with_execution(api_usage));
         }
 
+        cli_runner_io::report_account(self.media_state.as_deref(), program, api_key.is_some(), (&[], &[]), None);
         Ok(PromptExecutionOutput {
             reply,
             provider: request.provider.clone(),

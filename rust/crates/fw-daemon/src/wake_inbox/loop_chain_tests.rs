@@ -5,6 +5,8 @@ use crate::{
 };
 
 const NOW: i64 = 1_800_000_000_000;
+/// Address given to every local caller without a run ID.
+const CONSOLE: &str = "orbis:main-console";
 
 fn message(from: &str, body: &str, reply_to: Option<&str>) -> NewMessage {
     NewMessage {
@@ -17,6 +19,7 @@ fn message(from: &str, body: &str, reply_to: Option<&str>) -> NewMessage {
         refs: vec![],
         reply_to: reply_to.map(Into::into),
         ml_tainted: false,
+        operator_originated: false,
         dedupe_key: None,
     }
 }
@@ -50,7 +53,10 @@ fn a_reply_chain_stops_at_its_limit_until_the_window_ends() {
     assert_eq!(refused, Err((LoopReason::Chain, 500_000)));
     assert_eq!(guard, before, "a refused message leaves no trace");
     // The operator starts a fresh chain, and so does a message that is not a reply.
-    let operator = message(OPERATOR, "continue", Some("m3"));
+    let mut operator = message(CONSOLE, "continue", Some("m3"));
+    let refused = send(&mut guard, "m5", &operator, &settings, NOW + 5);
+    assert_eq!(refused, Err((LoopReason::Chain, 599_995)), "the address alone proves nothing");
+    operator.operator_originated = true;
     send(&mut guard, "m5", &operator, &settings, NOW + 5).unwrap();
     send(&mut guard, "m6", &message("delegate:4", "new", None), &settings, NOW + 5).unwrap();
     send(&mut guard, "m4", &next, &settings, NOW + 600_000).unwrap();
@@ -70,10 +76,37 @@ fn identical_payloads_are_limited_inside_the_window() {
     other.refs = vec!["pr:1".into()];
     send(&mut guard, "m4", &other, &settings, NOW + 2_000).unwrap();
     send(&mut guard, "m5", &message("delegate:c", "same text", None), &settings, NOW + 2_000).unwrap();
+    let mut console = message(CONSOLE, "again", None);
+    console.operator_originated = true;
     for id in ["o1", "o2", "o3"] {
-        send(&mut guard, id, &message(OPERATOR, "again", None), &settings, NOW).unwrap();
+        send(&mut guard, id, &console, &settings, NOW + 2_000).unwrap();
     }
+    console.operator_originated = false;
+    for id in ["b1", "b2"] {
+        send(&mut guard, id, &console, &settings, NOW + 2_000).unwrap();
+    }
+    let refused = send(&mut guard, "b3", &console, &settings, NOW + 2_000);
+    assert_eq!(refused, Err((LoopReason::Duplicate, 300_000)), "the address alone proves nothing");
     send(&mut guard, "m3", &msg, &settings, NOW + 300_000).unwrap();
+}
+
+#[test]
+fn a_clock_set_back_does_not_keep_the_guard_closed() {
+    let settings = LoopGuardSettings { max_chain_hops: 0, ..Default::default() };
+    let mut guard = ChainGuard::default();
+    let msg = message("delegate:a", "same", None);
+    let reply = message("delegate:b", "reply", Some("m1"));
+    send(&mut guard, "m1", &msg, &settings, NOW).unwrap();
+    send(&mut guard, "m2", &msg, &settings, NOW).unwrap();
+    assert!(send(&mut guard, "m3", &msg, &settings, NOW).is_err());
+    assert!(send(&mut guard, "r1", &reply, &settings, NOW).is_err());
+    let back = NOW - 86_400_000;
+    send(&mut guard, "r1", &reply, &settings, back).unwrap();
+    send(&mut guard, "m3", &msg, &settings, back).unwrap();
+    send(&mut guard, "m4", &msg, &settings, back + 1).unwrap();
+    let refused = send(&mut guard, "m5", &msg, &settings, back + 1);
+    assert_eq!(refused, Err((LoopReason::Duplicate, 299_999)));
+    assert!(!guard.chains.contains_key("m1"), "entries from the future are dropped");
 }
 
 #[test]

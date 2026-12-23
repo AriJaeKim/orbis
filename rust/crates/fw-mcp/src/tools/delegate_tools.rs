@@ -247,6 +247,7 @@ enum CallError {
     Unreachable,
     Timeout,
     InvalidResponse,
+    InvalidRunId,
 }
 
 impl CallError {
@@ -255,6 +256,7 @@ impl CallError {
             Self::Unreachable => "daemon_unreachable",
             Self::Timeout => "daemon_timeout",
             Self::InvalidResponse => "invalid_daemon_response",
+            Self::InvalidRunId => "invalid_fw_run_id",
         }
     }
 }
@@ -929,16 +931,14 @@ fn loopback_request(
     let connect_budget = remaining.min(Duration::from_millis(CONNECT_TIMEOUT_MS));
     let mut stream = TcpStream::connect_timeout(&endpoint.addr, connect_budget)
         .map_err(|_| CallError::Unreachable)?;
-    let write_budget = deadline.saturating_duration_since(Instant::now());
-    if write_budget.is_zero() {
-        return Err(CallError::Timeout);
-    }
+    // A zero timeout is an error, so a spent budget ends here too.
     stream
-        .set_write_timeout(Some(write_budget))
+        .set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))
         .map_err(|_| CallError::Timeout)?;
-
+    let run_id = std::env::var_os(super::delegate_lineage::RUN_ID_ENV);
+    let run_id = super::delegate_lineage::run_id_header(run_id.as_deref()).ok_or(CallError::InvalidRunId)?;
     let mut request = format!(
-        "{method} {route} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n",
+        "{method} {route} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n{run_id}Accept: application/json\r\nConnection: close\r\n",
         endpoint.addr, endpoint.token
     );
     if !body.is_empty() {
