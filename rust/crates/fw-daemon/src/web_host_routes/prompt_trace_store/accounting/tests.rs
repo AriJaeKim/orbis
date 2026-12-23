@@ -48,12 +48,26 @@ impl PromptExecutor for Scripted {
 }
 
 fn setup(label: &str, turns: Vec<(Value, bool)>) -> WebHostConfig {
-    setup_on(label, turns, "claude", MODEL)
+    setup_on(label, turns, "claude", MODEL, None)
 }
 
 /// The saved provider and model route every turn sent to the thread.
-fn setup_on(label: &str, turns: Vec<(Value, bool)>, provider: &str, model: &str) -> WebHostConfig {
+/// A `project` adds rules, which become the frozen core.
+fn setup_on(
+    label: &str,
+    turns: Vec<(Value, bool)>,
+    provider: &str,
+    model: &str,
+    project: Option<&str>,
+) -> WebHostConfig {
     let root = crate::storage::tests::temp_root(&format!("fw-prompt-accounting-{label}"));
+    if let Some(id) = project {
+        let row = json!({
+            "id": id, "name": "Demo", "providers": ["claude", "codex", "bonsai"],
+            "rules": [{"enabled": true, "text": "Keep scope"}],
+        });
+        std::fs::write(root.join("projects.json"), json!([row]).to_string()).unwrap();
+    }
     let store = ThreadStore::open(&root).unwrap();
     store
         .create_thread(
@@ -62,12 +76,15 @@ fn setup_on(label: &str, turns: Vec<(Value, bool)>, provider: &str, model: &str)
                 title: "hello".into(),
                 provider: provider.into(),
                 model: model.into(),
-                project_id: None,
+                project_id: project.map(Into::into),
             },
             Utc::now(),
         )
         .unwrap();
-    let config = WebHostConfig::new().with_prompt_threads(Arc::new(Mutex::new(store)));
+    let mut config = WebHostConfig::new().with_prompt_threads(Arc::new(Mutex::new(store)));
+    config.frozen_context = project.map(|_| {
+        crate::frozen_context::Store::new(crate::project_rules::Source(root, Default::default()))
+    });
     let trace = Arc::clone(&config.prompt_trace_store);
     config.with_prompt_executor(Arc::new(Scripted {
         trace,
@@ -609,17 +626,62 @@ fn prompt_trace_routes_by_the_model_the_cli_reports() {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Route {
+    Direct,
+    Classified,
+    ScheduledAuto,
+    Endpoint,
+    PinnedFallback,
+}
+
+/// Sends one question after an earlier reply. `frozen` puts the thread in a
+/// project whose rules become the frozen core at `history[0]`.
+fn send_on_route(route: Route, pinned: bool, frozen: bool) -> (WebHostConfig, Value) {
+    use crate::http::schedule_dispatch::{ComputeAttempts, ScheduledConsole};
+    let saved = match route {
+        Route::Endpoint => ("bonsai", "auto"),
+        _ => ("claude", MODEL),
+    };
+    let project = frozen.then_some("demo");
+    let mut config = setup_on("route", vec![], saved.0, saved.1, project)
+        .with_prompt_executor(Routed::new(false));
+    append(
+        &config,
+        "earlier reply",
+        pinned.then(|| json!({"pinned": true})),
+    );
+    let (mut provider, mut model) = ("codex", Some("gpt-6.3-astra"));
+    match route {
+        Route::Direct => {}
+        Route::Classified => {
+            config = config.for_schedule();
+            config.scheduled_compute = Some(Arc::new(ScheduledConsole {
+                project: project.map(Into::into),
+                prompt: "question".into(),
+                attempts: ComputeAttempts {
+                    local: None,
+                    alternatives: vec![],
+                },
+            }));
+        }
+        Route::ScheduledAuto => {
+            config = config.for_schedule();
+            config.schedule_auto = true;
+        }
+        Route::Endpoint => (provider, model) = ("bonsai", None),
+        Route::PinnedFallback => {
+            config = config.for_schedule();
+            config.schedule_pinned_quota_fallback = true;
+            (provider, model) = ("agy", Some("gemini-4-neon"));
+        }
+    }
+    let result = send_to(&config, "question", "p1", provider, model);
+    (config, result)
+}
+
 #[test]
 fn prompt_trace_skips_routes_that_can_rewrite_a_private_copy() {
-    use crate::http::schedule_dispatch::{ComputeAttempts, ScheduledConsole};
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    enum Route {
-        Direct,
-        Classified,
-        ScheduledAuto,
-        Endpoint,
-        PinnedFallback,
-    }
     for (route, pinned, tracked) in [
         (Route::Direct, false, true),
         (Route::Direct, true, true),
@@ -632,47 +694,29 @@ fn prompt_trace_skips_routes_that_can_rewrite_a_private_copy() {
         (Route::PinnedFallback, false, false),
         (Route::PinnedFallback, true, false),
     ] {
-        let saved = match route {
-            Route::Endpoint => ("bonsai", "auto"),
-            _ => ("claude", MODEL),
-        };
-        let mut config =
-            setup_on("route", vec![], saved.0, saved.1).with_prompt_executor(Routed::new(false));
-        append(
-            &config,
-            "earlier reply",
-            pinned.then(|| json!({"pinned": true})),
-        );
-        let (mut provider, mut model) = ("codex", Some("gpt-6.3-astra"));
-        match route {
-            Route::Direct => {}
-            Route::Classified => {
-                config = config.for_schedule();
-                config.scheduled_compute = Some(Arc::new(ScheduledConsole {
-                    project: None,
-                    prompt: "question".into(),
-                    attempts: ComputeAttempts {
-                        local: None,
-                        alternatives: vec![],
-                    },
-                }));
-            }
-            Route::ScheduledAuto => {
-                config = config.for_schedule();
-                config.schedule_auto = true;
-            }
-            Route::Endpoint => (provider, model) = ("bonsai", None),
-            Route::PinnedFallback => {
-                config = config.for_schedule();
-                config.schedule_pinned_quota_fallback = true;
-                (provider, model) = ("agy", Some("gemini-4-neon"));
-            }
-        }
-        let result = send_to(&config, "question", "p1", provider, model);
+        let (_, result) = send_on_route(route, pinned, false);
         assert_eq!(
             result.get("cache_divergence").is_some(),
             tracked,
             "{route:?} pinned={pinned}: {result}"
         );
+    }
+}
+
+#[test]
+fn prompt_trace_skips_restorable_routes_when_only_the_frozen_core_is_protected() {
+    let (_, direct) = send_on_route(Route::Direct, false, true);
+    // An unchanged explicit target counts the core, the reply and the question.
+    assert_eq!(direct["cache_divergence"]["total_pieces"], 3, "{direct}");
+
+    for route in [Route::Classified, Route::ScheduledAuto, Route::Endpoint] {
+        let (config, result) = send_on_route(route, false, true);
+        assert!(
+            result.get("cache_divergence").is_none(),
+            "{route:?}: {result}"
+        );
+        assert!(result.get("usage_anchor").is_none(), "{route:?}: {result}");
+        let inner = config.prompt_trace_store.inner.lock().unwrap();
+        assert!(inner.baselines.is_empty(), "{route:?}");
     }
 }

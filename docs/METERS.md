@@ -662,9 +662,9 @@ the CLI's text can change from its first byte even where
 
 Both objects are omitted when they would not describe what was sent. This
 covers turns handed to a worker, retries and fallbacks to another provider,
-prompts with attachments, and turns where a restore could rewrite pinned
-history. A worker turn leaves the thread's previous comparison point in place.
-The other cases clear it.
+prompts with attachments, and turns where a restore could rewrite protected
+history (pinned messages, handoffs or frozen context). A worker turn leaves the
+thread's previous comparison point in place. The other cases clear it.
 
 `usage_anchor` compares the token estimate with the provider's prompt count.
 `estimate_basis` says how the estimate was made. `local` counts bytes only.

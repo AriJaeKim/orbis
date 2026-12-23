@@ -471,8 +471,8 @@ pub(super) fn dispatch(
     // Socket writes and CLI startup signal dispatch, but can still be refused.
     // Restoring for a concrete target can trim or replace history in a private copy,
     // but leaves history without protected messages alone on the first attempt.
-    let mut restores = restore.is_some()
-        && crate::frozen_context::split_cli(&resolved.history).1.iter().any(ChatMessage::protected);
+    // The frozen core is protected too, as in `RestoreSource::prepare_candidate`.
+    let mut restores = restore.is_some() && resolved.history.iter().any(ChatMessage::protected);
     let task_routed = auto_route_policy.or(inherited.as_ref()).is_some_and(|p| p.task_routing_applied);
     let mut fell_back = false;
     let pinned_fallback = config.is_some_and(|cfg| cfg.schedule_pinned_quota_fallback);
