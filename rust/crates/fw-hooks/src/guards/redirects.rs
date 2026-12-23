@@ -1,7 +1,9 @@
 //! Leaves redirects out of a command, as a shell does before it runs the command.
 
 use super::bash_escapes::unescape;
-use super::bash_quotes::{is_assignment, is_name};
+use super::bash_quotes::{
+    descriptor_name, first_expansion, is_assignment, is_name, requote, Heredocs, Rules,
+};
 use super::git_names::MAX_DEPTH;
 
 /// Two of these may overlap, so the longer one comes first.
@@ -41,15 +43,43 @@ fn unescaped(text: &str, end: char) -> Option<usize> {
     })
 }
 
-/// `2` or `{name}`, which a redirect takes as its descriptor.
-fn is_descriptor(word: &str) -> bool {
-    let word = word.replace('\'', "");
-    let name = word.strip_prefix('{').and_then(|w| w.strip_suffix('}'));
-    let part = name.unwrap_or(&word);
-    !part.is_empty()
-        && part.bytes().all(|c| {
-            c.is_ascii_digit() || (name.is_some() && (c == b'_' || c.is_ascii_alphabetic()))
-        })
+/// How to read a text.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Reading {
+    /// As Bash does, once `requote` wrote it.
+    Bash,
+    /// As Dash does, once `requote` wrote it.
+    Dash,
+    /// As it was typed. PowerShell nests its quotes in other ways.
+    Typed,
+}
+
+impl Reading {
+    /// The first reading that does the same as this one for `text`.
+    pub(super) fn simplest(self, text: &str) -> Self {
+        let digits = |pair: &[u8]| pair.iter().all(u8::is_ascii_digit);
+        if !text.contains(['<', '>']) {
+            Self::Bash
+        } else if self == Self::Typed && (text.contains("$(") || text.contains('`')) {
+            self
+        } else if self != Self::Bash
+            && (text.contains(['[', '{']) || text.as_bytes().windows(2).any(digits))
+        {
+            Self::Dash
+        } else {
+            Self::Bash
+        }
+    }
+
+    /// Whether a redirect takes `word` as its descriptor, as in `2>a` and `{name}>a`. A
+    /// word with quotes is an argument.
+    fn takes_descriptor(self, word: &str) -> bool {
+        let digits = !word.is_empty() && word.bytes().all(|c| c.is_ascii_digit());
+        if self != Self::Bash {
+            return digits && word.len() == 1;
+        }
+        descriptor_name(word) == Some(word.len()) || (digits && word.parse::<i32>().is_ok())
+    }
 }
 
 /// Something open in a command, and where the reader was when it began.
@@ -71,6 +101,8 @@ struct Level {
 struct Target {
     /// Its text without quotes and without the commands that were read.
     text: String,
+    /// Where the last `'...'` in it ended.
+    quoted: usize,
     /// The open `${`.
     braces: usize,
 }
@@ -260,6 +292,7 @@ struct Reader<'a> {
     at: usize,
     frames: Vec<Frame>,
     depth: usize,
+    reading: Reading,
     /// Whether the text follows a `$(`, so that a `)` ends it.
     inner: bool,
     /// Whether `a[...]` and `${...}` may hold blanks.
@@ -267,7 +300,7 @@ struct Reader<'a> {
 }
 
 /// Reads `text`, and returns it without redirects and the bytes that were read.
-fn read(text: &str, inner: bool, depth: usize) -> (String, usize) {
+fn read(text: &str, inner: bool, depth: usize, reading: Reading) -> (String, usize) {
     if depth > MAX_DEPTH {
         return (text.to_owned(), text.len());
     }
@@ -277,6 +310,7 @@ fn read(text: &str, inner: bool, depth: usize) -> (String, usize) {
             at: 0,
             frames: vec![Frame::new(false)],
             depth,
+            reading,
             inner,
             brackets,
         };
@@ -286,12 +320,12 @@ fn read(text: &str, inner: bool, depth: usize) -> (String, usize) {
     [true, false].into_iter().find_map(read).unwrap_or_default()
 }
 
-/// The commands between the backticks at the start of `text`, and the bytes they take.
-fn backticks(text: &str, depth: usize) -> (String, usize) {
+/// The text between the backticks at the start of `text` without the backslashes before
+/// `escapes`, and the bytes it takes.
+fn backticks(text: &str, escapes: &[char]) -> (String, usize) {
     let body = &text[1..];
     let end = unescaped(body, '`').unwrap_or(body.len());
-    let commands = unescape(&body[..end], &['`', '\\', '$']);
-    (read(&commands, false, depth).0, text.len().min(end + 2))
+    (unescape(&body[..end], escapes), text.len().min(end + 2))
 }
 
 impl Reader<'_> {
@@ -353,28 +387,47 @@ impl Reader<'_> {
         let Some(name) = self.top().target.take() else {
             return;
         };
-        let (mut rest, depth) = (name.text.as_str(), self.depth + 1);
+        self.quoted_commands(&name.text);
+        let top = self.top();
+        top.word = top.out.len();
+    }
+
+    /// Adds the commands in `text`, which stood in quotes.
+    fn quoted_commands(&mut self, text: &str) {
+        let (mut rest, depth, reading) = (text, self.depth + 1, self.reading);
+        let (bash, heredocs) = (reading == Reading::Bash, Heredocs::Commands);
+        let rules = Rules { bash, heredocs };
+        let mut steps = text.len().saturating_mul(16);
         while let Some(at) = rest.find(['$', '`']) {
             rest = &rest[at..];
             let (commands, len) = if rest.starts_with('`') {
-                backticks(rest, depth)
-            } else if let Some(inner) = rest.strip_prefix("$(") {
-                let (commands, len) = read(inner, true, depth);
-                (commands, len + 2)
-            } else {
+                // In `"..."` a shell drops the backslash of `\"`, too.
+                let (commands, len) = backticks(rest, &['`', '\\', '$', '"']);
+                if reading == Reading::Typed {
+                    (commands, len)
+                } else {
+                    (requote(&commands, rules).0, len)
+                }
+            } else if !rest.starts_with("$(") {
                 (String::new(), 1)
+            } else if reading == Reading::Typed {
+                let (commands, len) = read(&rest[2..], true, depth, reading);
+                self.add(commands, false);
+                (String::new(), len + 2)
+            } else {
+                // It has quotes of its own, as in `"$(a "b")"`.
+                first_expansion(rest, rules, &mut steps)
             };
-            self.add(commands, false);
+            self.add(read(&commands, false, depth, reading).0, false);
             rest = &rest[len..];
         }
-        let top = self.top();
-        top.word = top.out.len();
     }
 
     /// Reads `c` in the name of a file. Returns false if it is not part of one.
     fn name(&mut self, c: char) -> bool {
         let rest = &self.text[self.at..];
-        let (depth, brackets) = (self.depth + 1, self.brackets);
+        let (at, brackets) = (self.at, self.brackets);
+        let (depth, reading) = (self.depth + 1, self.reading);
         let Some(name) = &mut self.top().target else {
             return false;
         };
@@ -392,13 +445,23 @@ impl Reader<'_> {
             ('}', _) if name.braces > 0 => name.braces -= 1,
             ('`', _) => {
                 let commands;
-                (commands, len) = backticks(rest, depth);
-                self.add(commands, false);
+                (commands, len) = backticks(rest, &['`', '\\', '$']);
+                self.add(read(&commands, false, depth, reading).0, false);
             }
             ('\'' | '"', _) => {
                 len = unit(rest);
                 let text = &rest[1..len];
-                name.text.push_str(text.strip_suffix(c).unwrap_or(text));
+                let text = text.strip_suffix(c).unwrap_or(text);
+                // An expansion starts or ends here, as in `'a''$(b)'`.
+                let before =
+                    (c == '\'' && name.quoted == at).then(|| std::mem::take(&mut name.text));
+                name.text.push_str(text);
+                if c == '\'' {
+                    name.quoted = at + len;
+                }
+                if let Some(before) = before {
+                    self.quoted_commands(&before);
+                }
             }
             ('\\', _) => {
                 len = unit(rest);
@@ -417,7 +480,7 @@ impl Reader<'_> {
     /// Reads `c` in a command. Returns whether the text ends there.
     fn step(&mut self, c: char) -> bool {
         let rest = &self.text[self.at..];
-        let brackets = self.brackets;
+        let brackets = self.brackets && self.reading == Reading::Bash;
         let nested = self.frames.len() > 1;
         let inner = self.inner || nested;
         let top = self.top();
@@ -484,9 +547,9 @@ impl Reader<'_> {
 
     fn redirect(&mut self, operator: &str) {
         self.at += operator.len();
-        let text = self.text;
+        let (text, reading) = (self.text, self.reading);
         let top = self.top();
-        if !operator.starts_with('&') && is_descriptor(&top.out[top.word..]) {
+        if !operator.starts_with('&') && reading.takes_descriptor(&top.out[top.word..]) {
             top.out.truncate(top.word);
         }
         top.end_word();
@@ -511,12 +574,12 @@ impl Reader<'_> {
 /// Writes `text` without redirects such as `2>&1` and `>file`. The text of `<<<` stays,
 /// since a shell may run it. Commands in the name of a file stand before the command with
 /// the redirect.
-pub(super) fn drop_redirects(text: &str) -> String {
+pub(super) fn drop_redirects(text: &str, reading: Reading) -> String {
     let text = text.replace(HERE_STRING, "\u{fffd}");
     if !text.contains(['<', '>']) {
         return text;
     }
-    read(&text, false, 0).0
+    read(&text, false, 0, reading).0
 }
 
 /// Takes the texts of `<<<` out of `words`.

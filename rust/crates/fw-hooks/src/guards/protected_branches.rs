@@ -2,8 +2,8 @@
 use super::{
     bash_quotes::{is_assignment, requote, Heredocs, Rules},
     envelope,
-    git_names::{forms, is_git, mentions_git, runs_words, ESCAPES, MAX_DEPTH},
-    redirects::{drop_redirects, take_here_strings},
+    git_names::{forms, is_git, mentions_git, names_self, runs_words, ESCAPES, MAX_DEPTH},
+    redirects::{drop_redirects, take_here_strings, Reading},
     Checked,
     Failure::Invalid,
     ALLOW, BRANCHES,
@@ -203,13 +203,14 @@ impl Guard<'_> {
     /// Bash and PowerShell read quotes, backslashes and `$'main'` in different ways, so
     /// each reading is checked.
     fn inspect(&mut self, text: &str, depth: usize) -> Checked<Option<&'static str>> {
-        let mut readings: Vec<(String, Trust)> = Vec::new();
-        let mut add = |reading: String, trust: Trust| match readings
-            .iter_mut()
-            .find(|(other, _)| *other == reading)
-        {
-            Some((_, most)) => *most = trust.max(*most),
-            None => readings.push((reading, trust)),
+        let mut readings: Vec<(String, Reading, Trust)> = Vec::new();
+        let mut add = |text: String, reading: Reading, trust: Trust| {
+            let reading = reading.simplest(&text);
+            let mut known = readings.iter_mut();
+            match known.find(|(other, how, _)| *other == text && *how == reading) {
+                Some((.., most)) => *most = trust.max(*most),
+                None => readings.push((text, reading, trust)),
+            }
         };
         for form in forms(text) {
             for heredocs in [Heredocs::Text, Heredocs::Commands, Heredocs::Ignored] {
@@ -221,30 +222,37 @@ impl Guard<'_> {
                     (_, _, true) => Trust::Certain,
                     (_, true, false) => Trust::Unsure,
                 };
-                add(reading, trust);
+                add(reading, Reading::Bash, trust);
             }
             let (bash, heredocs) = (false, Heredocs::Text);
             let (reading, sure) = requote(&form.text, Rules { bash, heredocs });
             // Dash is not the usual shell, so what it cannot read is no failure.
             if sure {
-                add(reading, Trust::Guess);
+                add(reading, Reading::Dash, Trust::Guess);
             }
             let trust = if form.changed {
                 Trust::Guess
             } else {
                 Trust::Certain
             };
-            add(form.text, trust);
+            // Only Bash has `a[1<2]=b`, so there the other shells may fail to read the text.
+            let assigns = ["]=", "]+="].iter().any(|end| form.text.contains(end));
+            if assigns && form.text.contains(['<', '>']) {
+                add(form.text.clone(), Reading::Bash, trust);
+                add(form.text, Reading::Typed, Trust::Guess);
+            } else {
+                add(form.text, Reading::Typed, trust);
+            }
         }
         let start = self.current.clone();
         let (mut found, mut current) = (Ok(None), None);
-        for (reading, trust) in readings {
+        for (text, reading, trust) in readings {
             self.readings += 1;
             if self.readings > MAX_READINGS {
                 return Err(Invalid);
             }
             self.current.clone_from(&start);
-            match self.inspect_reading(&reading, depth) {
+            match self.inspect_reading(&text, reading, depth) {
                 Ok(None) if trust == Trust::Unsure => found = Err(Invalid),
                 // A later commit counts if any reading is on a protected branch.
                 Ok(None)
@@ -263,19 +271,31 @@ impl Guard<'_> {
         found
     }
 
-    fn inspect_reading(&mut self, text: &str, depth: usize) -> Checked<Option<&'static str>> {
+    fn inspect_reading(
+        &mut self,
+        text: &str,
+        reading: Reading,
+        depth: usize,
+    ) -> Checked<Option<&'static str>> {
         if depth > MAX_DEPTH {
             return Err(Invalid);
         }
-        let commands = super::shell::split(&drop_redirects(text))?;
+        let commands = super::shell::split(&drop_redirects(text, reading))?;
         let commands: Vec<_> = commands
             .into_iter()
             .map(|mut words| (take_here_strings(&mut words), words))
             .collect();
         // The shell may be in a group before the `<<<`, in a function or in a pipe.
         let runs = |words: &Vec<String>| runs_words(words.iter().map(String::as_str));
+        // The splitter ends a command at the brace of `${0}`.
+        let runs_self = commands.windows(2).any(|pair| {
+            let (before, after) = (pair[0].1.last(), pair[1].1.first());
+            before.is_some_and(|word| word.ends_with('$'))
+                && after.is_some_and(|word| names_self(&format!("${word}")))
+        });
         let shell = commands.iter().any(|(inputs, _)| !inputs.is_empty())
-            && commands.iter().any(|(_, words)| runs(words));
+            && (runs_self || commands.iter().any(|(_, words)| runs(words)));
+        let all_inputs = || commands.iter().flat_map(|(inputs, _)| inputs);
         for (inputs, words) in &commands {
             for input in inputs.iter().filter(|_| shell) {
                 match self.inspect(input, depth + 1) {
@@ -285,6 +305,7 @@ impl Guard<'_> {
                 }
             }
             let mut args = words.as_slice();
+            let mut takes_input = false;
             while let Some((program, tail)) = args.split_first() {
                 args = tail;
                 let name = program
@@ -308,6 +329,7 @@ impl Guard<'_> {
                     }
                     "sudo" | "doas" | "env" | "nice" | "ionice" | "timeout" | "wsl" | "xargs"
                     | "command" | "builtin" | "exec" | "nohup" | "setsid" | "stdbuf" | "coproc" => {
+                        takes_input |= exe == "xargs";
                         args = wrapper_args(exe, args)?;
                         continue;
                     }
@@ -328,6 +350,15 @@ impl Guard<'_> {
                     _ => {}
                 }
                 args = &[];
+                takes_input = false;
+            }
+            let mut with_input = Vec::new();
+            if takes_input && all_inputs().next().is_some() {
+                // `xargs` adds the words of a `<<<` to the command.
+                let plain = |word: &str| word.replace(['\'', '"', '\\'], "");
+                with_input.extend_from_slice(args);
+                with_input.extend(all_inputs().flat_map(|text| text.split_whitespace().map(plain)));
+                args = &with_input;
             }
             if args.is_empty() {
                 continue;

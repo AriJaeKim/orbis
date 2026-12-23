@@ -3,11 +3,71 @@
 
 use super::balanced::Lookahead;
 
+/// What a reader found in the text before a parenthesis.
+#[derive(Default)]
+pub(super) struct Marks {
+    /// The ends of `a=(b)`, `@(b)` and `$(b)`, in order. No command ends there.
+    pub words: Vec<usize>,
+    /// The start and the end of each `[[ a ]]`, in order.
+    tests: Vec<(usize, usize)>,
+    /// Where a `[[` without its `]]` starts.
+    open: Option<usize>,
+    /// Whether another command may have started since then.
+    divided: bool,
+}
+
+impl Marks {
+    /// A word without quotes ends at `end`.
+    pub fn word(&mut self, word: &str, end: usize) {
+        if word == "[[" && (self.open.is_none() || self.divided) {
+            (self.open, self.divided) = (end.checked_sub(2), false);
+        } else if word == "]]"
+            && let Some(start) = self.open.take()
+        {
+            self.tests.push((start, end));
+        }
+    }
+
+    /// Reads the word at `at`, if it is a `[[` or a `]]`.
+    pub fn word_at(&mut self, text: &str, at: usize) {
+        let ends = |c: char| c.is_ascii_whitespace() || ";|&()".contains(c);
+        let word = text.get(at..at + 2).unwrap_or_default();
+        let before = &text[..at];
+        let starts = before.is_empty() || (before.ends_with(ends) && !is_escaped(before));
+        if matches!(word, "[[" | "]]") && starts {
+            let after = &text[at + 2..];
+            if after.is_empty() || after.starts_with(ends) {
+                self.word(word, at + 2);
+            }
+        }
+    }
+
+    /// Reads a `c` that is no part of a word. A test may hold any of these but a `;`.
+    pub fn operator(&mut self, c: char) {
+        if c == ';' {
+            self.open = None;
+        }
+        self.divided |= matches!(c, '\n' | '|' | '&');
+    }
+
+    /// Where the test that ends at `end` starts.
+    fn test_start(&self, end: usize) -> Option<usize> {
+        let at = self.tests.binary_search_by_key(&end, |&(_, end)| end);
+        at.ok().map(|at| self.tests[at].0)
+    }
+}
+
+/// Whether a backslash stands before the last character of `text`.
+fn is_escaped(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next_back().is_some() && ends_with_escape(chars.as_str())
+}
+
 /// The `(` after `before` opens a group, so a `#` right after its `)` starts a comment.
-/// A word goes on after `a=(b)`, `@(b)` and the pattern in `=~ (b)`. `words` holds, in
-/// order, the ends of such words and of `$(b)`. No command ends there.
-pub(super) fn opens_group(before: &str, words: &[usize], lookahead: &Lookahead) -> bool {
-    let ends_command = |text: &str| ends_command(text) && words.binary_search(&text.len()).is_err();
+/// A word goes on after `a=(b)`, `@(b)` and the pattern in `=~ (b)`.
+pub(super) fn opens_group(before: &str, marks: &Marks, lookahead: &Lookahead) -> bool {
+    let ends_command =
+        |text: &str| ends_command(text) && marks.words.binary_search(&text.len()).is_err();
     let before = trim_joined_breaks(before);
     let (start, negated) = match before.strip_suffix('!') {
         Some(start) => (start, true),
@@ -19,7 +79,7 @@ pub(super) fn opens_group(before: &str, words: &[usize], lookahead: &Lookahead) 
         return false;
     }
     if negated {
-        return may_negate(left, ends_command, lookahead);
+        return may_negate(left, ends_command, marks, lookahead);
     }
     if adjacent && left.ends_with(['|', ')']) && !left.ends_with("||") {
         // The patterns in `=~ a|(b)`, `=~ (a)(b)` and `@(a|(b))` go on.
@@ -33,7 +93,12 @@ pub(super) fn opens_group(before: &str, words: &[usize], lookahead: &Lookahead) 
 
 /// Whether a `!` after `left` negates a command or a test. In `ls !(a)` and
 /// `[[ b == !(a)` it starts a pattern.
-fn may_negate(mut left: &str, ends_command: impl Fn(&str) -> bool, lookahead: &Lookahead) -> bool {
+fn may_negate(
+    mut left: &str,
+    ends_command: impl Fn(&str) -> bool,
+    marks: &Marks,
+    lookahead: &Lookahead,
+) -> bool {
     // The word after `left`, if a keyword may follow it or it is an option of `time`.
     let mut next = "";
     loop {
@@ -50,12 +115,11 @@ fn may_negate(mut left: &str, ends_command: impl Fn(&str) -> bool, lookahead: &L
             "if" | "elif" | "while" | "until" | "then" | "else" | "do" | "!" | "{" | "}" | "[["
             | "fi" | "done" | "esac" | "coproc" => {}
             "]]" if next == "then" || next == "do" => {
-                let start = rest.rfind("[[");
-                lookahead.charge((rest.len() - start.unwrap_or(0)) / 64);
-                let Some(at) = start else {
+                let Some(start) = marks.test_start(left.len()) else {
                     return false;
                 };
-                rest = &rest[..at];
+                lookahead.charge((left.len() - start) / 64);
+                rest = &left[..start];
             }
             // Bash 5.3 runs commands in `${ ...; }`.
             _ if word.ends_with("${") => return true,

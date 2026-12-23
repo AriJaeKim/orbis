@@ -4,7 +4,7 @@
 
 use super::{
     balanced::Lookahead,
-    groups::opens_group,
+    groups::{Marks, opens_group},
     tests_r11::{CONFIG, READ, TRANSFER, clean, finds, finds_text},
     *,
 };
@@ -41,13 +41,13 @@ fn r19_comments_after_negated_groups_and_arrays() {
 fn r19_negated_groups() {
     for before in ["time !", "time -p !", "time -- !", "time -p  -- !", "{ !"] {
         assert!(
-            opens_group(before, &[], &Lookahead::default()),
+            opens_group(before, &Marks::default(), &Lookahead::default()),
             "{before:?}"
         );
     }
     for before in ["ls -p !", "ls !", "[[ a == !", "a{b !"] {
         assert!(
-            !opens_group(before, &[], &Lookahead::default()),
+            !opens_group(before, &Marks::default(), &Lookahead::default()),
             "{before:?}"
         );
     }

@@ -4,7 +4,7 @@
 
 use super::{
     balanced::Lookahead,
-    groups::opens_group,
+    groups::{Marks, opens_group},
     tests_r11::{CONFIG, READ, TRANSFER, clean, finds, finds_text},
     *,
 };
@@ -61,6 +61,12 @@ fn r21_comments_after_groups() {
     ]);
 }
 
+fn marks(words: &[usize]) -> Marks {
+    let mut marks = Marks::default();
+    marks.words.extend(words);
+    marks
+}
+
 #[test]
 fn r21_groups() {
     let (group, word) = ("a; (b)", "echo $(b)");
@@ -68,27 +74,27 @@ fn r21_groups() {
     for end in ["", " ", "\\\n"] {
         for not in ["", "!"] {
             let before = format!("{group}{end}{not}");
-            assert!(opens_group(&before, &[2], &lookahead), "{before:?}");
+            assert!(opens_group(&before, &marks(&[2]), &lookahead), "{before:?}");
         }
         let before = format!("{word}{end}!");
         assert!(
-            !opens_group(&before, &[word.len()], &lookahead),
+            !opens_group(&before, &marks(&[word.len()]), &lookahead),
             "{before:?}"
         );
         // The word may stand further to the left, too.
         let before = format!("{word}; a{end}!");
         assert!(
-            !opens_group(&before, &[word.len()], &lookahead),
+            !opens_group(&before, &marks(&[word.len()]), &lookahead),
             "{before:?}"
         );
         let before = format!("{word};{end}!");
         assert!(
-            opens_group(&before, &[word.len()], &lookahead),
+            opens_group(&before, &marks(&[word.len()]), &lookahead),
             "{before:?}"
         );
     }
-    assert!(!opens_group("]] then !", &[], &lookahead));
-    assert!(!opens_group("echo ]] do !", &[], &lookahead));
+    assert!(!opens_group("]] then !", &marks(&[]), &lookahead));
+    assert!(!opens_group("echo ]] do !", &marks(&[]), &lookahead));
 }
 
 #[test]

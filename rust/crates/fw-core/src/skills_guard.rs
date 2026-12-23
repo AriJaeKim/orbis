@@ -150,11 +150,15 @@ fn scan_decoded_frontmatter(bytes: &[u8], findings: &mut Vec<SkillGuardFinding>)
 }
 
 fn scan_file(bytes: &[u8], findings: &mut Vec<SkillGuardFinding>) {
+    scan_file_lines(bytes, 1, findings);
+}
+
+fn scan_file_lines(bytes: &[u8], per_rule: usize, findings: &mut Vec<SkillGuardFinding>) {
     if bytes.len() > MAX_SCAN_BYTES {
         findings.push(rules::FILE_BYTES.finding(None, None));
         return;
     }
-    threat_patterns::scan_text_bytes(bytes, findings);
+    threat_patterns::scan_text_lines(bytes, per_rule, findings);
     scan_decoded_frontmatter(bytes, findings);
 }
 
@@ -169,6 +173,14 @@ pub fn scan_skill(bytes: &[u8], tier: SkillTrustTier) -> SkillGuardReport {
         String::new()
     };
     SkillGuardReport::new(findings, tier, digest, 1)
+}
+
+/// The findings of [`scan_skill`], with up to `per_rule` matching lines for each rule. A
+/// match over several lines is reported once, at the first line that matches.
+pub fn scan_skill_lines(bytes: &[u8], per_rule: usize) -> Vec<SkillGuardFinding> {
+    let mut findings = Vec::new();
+    scan_file_lines(bytes, per_rule, &mut findings);
+    findings
 }
 
 /// Screen an in-memory skill bundle (`(relative_posix_path, bytes)`) so callers
@@ -312,16 +324,7 @@ pub fn is_skill_bundle_file(relative: &str) -> bool {
         .is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "md" | "txt"
-                    | "py"
-                    | "sh"
-                    | "ps1"
-                    | "js"
-                    | "mjs"
-                    | "ts"
-                    | "css"
-                    | "html"
-                    | "csv"
+                "md" | "txt" | "py" | "sh" | "ps1" | "js" | "mjs" | "ts" | "css" | "html" | "csv"
             )
         })
 }

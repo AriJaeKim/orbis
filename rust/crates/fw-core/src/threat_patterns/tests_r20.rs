@@ -3,7 +3,7 @@
 
 use super::{
     balanced::Lookahead,
-    groups::opens_group,
+    groups::{Marks, opens_group},
     tests_r11::{CONFIG, READ, TRANSFER, clean, finds, finds_text},
     *,
 };
@@ -59,6 +59,18 @@ fn r20_patterns_after_words_that_look_like_keywords() {
     ]);
 }
 
+/// The tests in `text`.
+fn marks(text: &str) -> Marks {
+    let mut marks = Marks::default();
+    for (at, c) in text.char_indices() {
+        marks.word_at(text, at);
+        if matches!(c, ';' | '|' | '&' | '\n') {
+            marks.operator(c);
+        }
+    }
+    marks
+}
+
 #[test]
 fn r20_groups() {
     for before in [
@@ -91,7 +103,7 @@ fn r20_groups() {
         "f()",
     ] {
         assert!(
-            opens_group(before, &[], &Lookahead::default()),
+            opens_group(before, &marks(before), &Lookahead::default()),
             "{before:?}"
         );
     }
@@ -117,7 +129,7 @@ fn r20_groups() {
         " b ]] then !",
     ] {
         assert!(
-            !opens_group(before, &[], &Lookahead::default()),
+            !opens_group(before, &marks(before), &Lookahead::default()),
             "{before:?}"
         );
     }

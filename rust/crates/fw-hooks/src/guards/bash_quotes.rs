@@ -4,6 +4,11 @@ use super::bash_escapes::{ansi_end, ansi_escape, unescape};
 use super::git_names::runs_text;
 use super::heredocs::{heredoc, Bodies, Heredoc};
 
+mod names;
+mod written;
+pub(super) use names::{descriptor_name, is_assignment, is_name};
+pub(super) use written::{first_expansion, requote, strip_quotes};
+
 /// How many texts within a text, such as the lines of a heredoc, are read on their own.
 const NESTING: usize = 8;
 
@@ -15,6 +20,8 @@ enum Piece {
     Quoted(char),
     /// Quotes without anything in them.
     Empty,
+    /// The start or the end of an expansion within `"..."`.
+    Break,
 }
 
 /// What the lines of a heredoc are.
@@ -103,24 +110,9 @@ impl Frame<'_> {
         if matches!(self.kind, Kind::Array) {
             return self.start;
         }
-        !self.start && self.assign && !self.test && is_name(&text[self.word..at])
+        let assign = self.assign && !self.test && !self.target;
+        !self.start && assign && is_name(&text[self.word..at])
     }
-}
-
-pub(super) fn is_name(word: &str) -> bool {
-    !word.starts_with(|c: char| c.is_ascii_digit())
-        && !word.is_empty()
-        && word.bytes().all(|c| c == b'_' || c.is_ascii_alphanumeric())
-}
-
-/// Whether `word` is one like `a=b`, `a+=b` or `a[1]=b`.
-pub(super) fn is_assignment(word: &str) -> bool {
-    let end = word.find(['=', '+', '[']).unwrap_or(word.len());
-    let rest = &word[end..];
-    is_name(&word[..end])
-        && (rest.starts_with('=')
-            || rest.starts_with("+=")
-            || (rest.starts_with('[') && (rest.contains("]=") || rest.contains("]+="))))
 }
 
 fn ends_word(rest: &str) -> bool {
@@ -143,6 +135,10 @@ struct Reader<'a> {
     sure: bool,
     steps: usize,
     nesting: usize,
+    /// Whether the text is one of `...`.
+    in_backticks: bool,
+    /// Whether to read only the expansion at the start of the text.
+    one: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -159,6 +155,8 @@ impl<'a> Reader<'a> {
             sure: true,
             steps,
             nesting,
+            in_backticks: false,
+            one: false,
         };
         reader.push_frame(Kind::Text, 0);
         reader
@@ -183,6 +181,13 @@ impl<'a> Reader<'a> {
                 Piece::Plain(c)
             });
         }
+    }
+
+    /// Writes an expansion within `"..."` as it stands.
+    fn put_raw(&mut self, text: &str) {
+        self.put(Piece::Break);
+        self.put_text(text, |_| true);
+        self.put(Piece::Break);
     }
 
     /// Opens a frame for the text that starts at `from`.
@@ -215,7 +220,7 @@ impl<'a> Reader<'a> {
         };
         if let Some((_, from)) = self.raw.filter(|&(at, _)| at + 1 == self.frames.len()) {
             self.raw = None;
-            self.put_text(&self.text[from..self.at], |_| true);
+            self.put_raw(&self.text[from..self.at]);
         }
         let group = match frame.kind {
             Kind::Group => true,
@@ -289,11 +294,12 @@ impl<'a> Reader<'a> {
     }
 
     /// Reads another text on its own. Returns nothing if it has no certain reading.
-    fn nested(&mut self, text: &str) -> Option<Vec<Piece>> {
+    fn nested(&mut self, text: &str, in_backticks: bool) -> Option<Vec<Piece>> {
         if self.nesting == 0 {
             return None;
         }
         let mut reader = Reader::new(text, self.rules, self.steps, self.nesting - 1);
+        reader.in_backticks = in_backticks;
         reader.run();
         self.steps = reader.steps;
         reader.sure.then_some(reader.out)
@@ -318,6 +324,9 @@ impl<'a> Reader<'a> {
 
     fn scan(&mut self) {
         while let Some(c) = self.text[self.at..].chars().next() {
+            if self.one && self.at > 0 && self.frames.len() == 1 {
+                break;
+            }
             let Some(steps) = self.steps.checked_sub(1) else {
                 self.put_text(&self.text[self.at..], |_| false);
                 self.sure = false;
@@ -368,7 +377,7 @@ impl<'a> Reader<'a> {
             }
         }
         if let Some((_, from)) = self.raw.take() {
-            self.put_text(&self.text[from..], |_| true);
+            self.put_raw(&self.text[from..]);
             self.unclosed('"');
         } else if matches!(self.top().kind, Kind::Double) {
             self.unclosed('"');
@@ -556,18 +565,24 @@ impl<'a> Reader<'a> {
         };
         self.at += end + 1;
         if double {
-            self.put_text(&self.text[from..self.at], |_| true);
+            self.put_raw(&self.text[from..self.at]);
         } else if self.raw.is_none() {
             let body = unescape(&rest[..end], &['`', '\\', '$']);
-            self.put(Piece::Plain('`'));
-            if let Some(pieces) = self.nested(&body) {
+            // Backticks cannot stand in others without an escape.
+            let (open, end) = if self.in_backticks {
+                ("$(", ")")
+            } else {
+                ("`", "`")
+            };
+            self.put_text(open, |_| false);
+            if let Some(pieces) = self.nested(&body, true) {
                 self.out.extend(pieces);
             } else {
                 // Bash goes on after a mistake in here.
                 self.sure = false;
                 self.put_text(&body, |_| true);
             }
-            self.put(Piece::Plain('`'));
+            self.put_text(end, |_| false);
         }
     }
 
@@ -576,6 +591,11 @@ impl<'a> Reader<'a> {
         let (text, bash, raw) = (self.text, self.rules.bash, self.raw.is_some());
         let rest = &text[self.at..];
         let test = self.top().test;
+        let named = |len: &usize| text[from + len..].starts_with(['<', '>']);
+        let descriptor = match descriptor_name(&text[from..]).filter(named) {
+            Some(len) if bash && !test && self.top().start => len,
+            _ => 0,
+        };
         match c {
             // Quotes in a comment mean nothing.
             '#' if self.top().start => {
@@ -583,6 +603,11 @@ impl<'a> Reader<'a> {
                 return;
             }
             '#' => return self.put(Piece::Quoted(c)),
+            '{' if descriptor > 0 => {
+                self.begin_word(from);
+                self.at = from + descriptor;
+                return self.put_text(&text[from..self.at], |_| false);
+            }
             // A brace within a word starts or ends no group.
             '{' | '}' if !self.top().start || !ends_word(rest) => {
                 self.begin_word(from);
@@ -736,9 +761,9 @@ impl<'a> Reader<'a> {
             let mut pieces = None;
             if self.raw.is_none() && self.rules.heredocs == Heredocs::Commands {
                 pieces = if heredoc.literal {
-                    self.nested(body)
+                    self.nested(body, false)
                 } else {
-                    self.nested(&unescape(body, &['`', '\\', '$', '\n']))
+                    self.nested(&unescape(body, &['`', '\\', '$', '\n']), false)
                 };
                 self.sure &= pieces.is_some() || !shell;
                 self.bodies.push(start..end, pieces.is_some());
@@ -752,49 +777,4 @@ impl<'a> Reader<'a> {
         }
         self.top().line = self.at;
     }
-}
-
-fn read(text: &str, rules: Rules) -> Reader<'_> {
-    // `((` may be read twice, and more often if it is nested.
-    let steps = text.len().saturating_mul(16);
-    let mut reader = Reader::new(text, rules, steps, NESTING);
-    reader.run();
-    reader
-}
-
-/// Writes `text` with single quotes only, as in `'main'` for `$'m\x61in'` and `ma'i'n`
-/// for `ma\in`, and without comments. A quote that nothing ends stays open. Also returns
-/// whether this reading is certain.
-pub(super) fn requote(text: &str, rules: Rules) -> (String, bool) {
-    let reader = read(text, rules);
-    let mut out = String::with_capacity(text.len());
-    let mut open = false;
-    for piece in reader.out {
-        let quoted = !matches!(piece, Piece::Plain(_));
-        if quoted != open {
-            out.push('\'');
-            open = quoted;
-        }
-        match piece {
-            Piece::Quoted('\'') => out.push_str("'\"'\"'"),
-            Piece::Plain(c) | Piece::Quoted(c) => out.push(c),
-            Piece::Empty => {}
-        }
-    }
-    if open {
-        out.push('\'');
-    }
-    (out, reader.sure)
-}
-
-/// Writes `text` without quotes and escapes.
-pub(super) fn strip_quotes(text: &str, heredocs: Heredocs) -> String {
-    let bash = true;
-    let pieces = read(text, Rules { bash, heredocs }).out.into_iter();
-    pieces
-        .filter_map(|piece| match piece {
-            Piece::Plain(c) | Piece::Quoted(c) => Some(c),
-            Piece::Empty => None,
-        })
-        .collect()
 }
