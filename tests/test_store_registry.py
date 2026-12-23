@@ -36,7 +36,7 @@ RAW = re.compile(
     r"|Connection\s*::\s*open(?:_with_flags)?|OpenOptions\s*::\s*open"
     r"|(?<=\.)open(?=\s*\()|(?<!fn )(?:storage\s*::\s*)?atomic(?=\s*\())\b"
 )
-SPEC = re.compile(r'^\s*store!\("([^"]+)", "([^"]+)", (\w+), "([^"]+)", None\),$', re.M)
+SPEC = re.compile(r'^\s*store!\("([^"]+)", "([^"]+)",\s+(\w+), "([^"]+)", None\),$', re.M)
 
 
 def stores():
@@ -186,6 +186,11 @@ class StoreRegistry(unittest.TestCase):
             # Created on the first schedule note or dispatched monitor change only.
             ("schedule_state", "schedule-state.sqlite3",
              "CanonicalSqlite", "schedules::state_db"),
+            # Written on the first custom schedule blueprint only.
+            ("schedule_blueprints", "schedule-blueprints.json",
+             "CanonicalJson", "schedules::blueprints"),
+            ("schedule_blueprints_lock", "schedule-blueprints.lock",
+             "LockOrLog", "schedules::blueprints"),
             # Written on the first remembered browser approval only.
             ("pairing", "pairing.json", "CanonicalJson", "pairing"),
             ("pairing_lock", "pairing.json.lock", "LockOrLog", "pairing"),
