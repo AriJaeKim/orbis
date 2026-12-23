@@ -175,10 +175,11 @@ fn changes_shell(plain: &[String], all: &[String]) -> bool {
         if first == "coproc" || (first == "exec" && rest.is_empty() && all.len() > plain.len()) {
             return true;
         }
-        if !wrappers::is_shell_keyword(first) && !wrappers::is_env_assignment(first) {
-            break;
-        }
-        words = rest;
+        words = match wrappers::keywords(words) {
+            0 if wrappers::is_env_assignment(first) => rest,
+            0 => break,
+            count => &words[count..],
+        };
     }
     let Some((program, _)) = wrappers::peel_wrappers(plain) else {
         return false;

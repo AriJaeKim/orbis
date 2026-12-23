@@ -204,6 +204,10 @@ fn git_removes_grants(git: &git_commands::Invocation, local: Option<&str>) -> bo
     let mut paths = Vec::new();
     let mut it = git.rest.iter();
     while let Some(arg) = it.next() {
+        if cleans && arg == "--" {
+            paths.extend(it.cloned());
+            break;
+        }
         if cleans && git_commands::takes_exclusion(arg) {
             it.next();
         } else if !cleans || !arg.starts_with('-') {

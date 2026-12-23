@@ -148,6 +148,12 @@ pub(super) fn is_stdin_path(path: &str) -> bool {
     matches!(path, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
 }
 
+/// Whether standard input is a copy of another descriptor, as in `<&3`.
+pub(super) fn copies_other<S: AsRef<str>>(words: &[S]) -> bool {
+    let is_other = |target: &str| target.bytes().any(|b| matches!(b, b'1'..=b'9'));
+    all(words).any(|(fd, kind, to)| on_stdin(fd) && kind == Redirect::Duplicate && is_other(to))
+}
+
 /// Whether a redirection takes standard input away from a pipe.
 pub(super) fn replaces_stdin<S: AsRef<str>>(words: &[S]) -> bool {
     words.iter().enumerate().any(|(i, word)| {

@@ -55,7 +55,6 @@ fn editors_read_their_options_in_their_own_case() {
             "sed -e 's/a/b/' -i .collab/ref/grants.md",
             "perl -0xFFpi -e 's/a/b/' .collab/ref/grants.md",
             "perl -0777pi -e 's/a/b/' .collab/ref/grants.md",
-            "perl -CSDi -pe 's/a/b/' .collab/ref/grants.md",
             "perl -CSD -pi -e 's/a/b/' .collab/ref/grants.md",
             "perl -I lib -pi -e 's/a/b/' .collab/ref/grants.md",
             "ruby -I lib -pi -e '$_.upcase!' .collab/ref/grants.md",
@@ -90,6 +89,7 @@ fn editors_read_their_options_in_their_own_case() {
         ASKS,
         &[
             "perl -Ilib -c .collab/ref/grants.md",
+            "perl -CSDi -pe 's/a/b/' .collab/ref/grants.md",
             "perl -Ilib -ne 'print if /i/' .collab/ref/grants.md",
             "perl -F: -ane 'print $F[0]' .collab/ref/grants.md",
             "perl -Fi -ane 'print $F[0]' .collab/ref/grants.md",

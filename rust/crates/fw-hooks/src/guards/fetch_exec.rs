@@ -322,22 +322,27 @@ pub(super) fn executes_stdin(exe: &str, args: &[String], depth: usize) -> bool {
 }
 
 /// Whether every word is a keyword or a `time` option that a command group can follow.
-fn precedes_group(prefix: &str) -> bool {
-    let mut after_time = false;
-    prefix.split_whitespace().all(|word| {
-        let timed = std::mem::replace(&mut after_time, word == "time");
-        after_time |= timed && word == "-p";
-        super::wrappers::is_shell_keyword(word)
-            || word == "time"
-            || (timed && matches!(word, "-p" | "--"))
-    })
+pub(super) fn precedes_group(prefix: &str) -> bool {
+    let words: Vec<&str> = prefix.split_whitespace().collect();
+    let (mut at, mut after_time) = (0, false);
+    while let Some(word) = words.get(at) {
+        let timed = std::mem::replace(&mut after_time, *word == "time");
+        after_time |= timed && *word == "-p";
+        at += match super::wrappers::keywords(&words[at..]) {
+            0 if *word == "time" || (timed && matches!(*word, "-p" | "--")) => 1,
+            0 => return false,
+            count => count,
+        };
+    }
+    true
 }
 
 /// Count the compound commands closed and opened by the leading keywords of a command.
 pub(super) fn compound_edges(words: &[String]) -> (usize, usize) {
     let (mut closed, mut opened) = (0, 0);
-    let mut after_time = false;
-    for word in words {
+    let (mut at, mut after_time) = (0, false);
+    while let Some(word) = words.get(at) {
+        at += 1;
         // `time -p` and `time --` still time the compound command that follows.
         if after_time && matches!(word.as_str(), "-p" | "--") {
             continue;
@@ -348,7 +353,11 @@ pub(super) fn compound_edges(words: &[String]) -> (usize, usize) {
             "if" | "while" | "until" => opened += 1,
             "for" | "select" | "case" => {
                 opened += 1;
-                break;
+                // The command can follow in `for name do`.
+                match super::wrappers::keywords(&words[at - 1..]) {
+                    0 => break,
+                    count => at += count - 1,
+                }
             }
             "fi" | "done" | "esac" => closed += 1,
             _ => break,
