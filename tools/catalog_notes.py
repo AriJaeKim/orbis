@@ -321,3 +321,26 @@ def restart_when_idle(wiring_status):
         "restarts. At the deadline (120 seconds by default) it accepts work again unless the request chose to restart. "
         "`GET /v1/updater/status` reports what is still running and the result of the last restart."
     )
+
+
+T3_DELIVERY_AND_RESTORE = (
+    "**T3 delivery and mailbox** — Live & Wired. The bridge reads SQLite projections in "
+    "read-only mode. Auto and Queue can use the installed T3 CLI after an explicit MCP "
+    "runtime refusal. Steer keeps its runtime restriction. Restricted transfers return "
+    "HTTP 403. Check T3 runtime permissions before retrying the same takeover. An "
+    "uncertain send stays in the delivery journal. POST /v1/messages queues T3 delivery "
+    "independently of admission. The daemon sends queued envelopes in batches of eight, "
+    "rechecks restricted recipients and records each delivery in "
+    "`delivery-obligations.sqlite3`. A failed send is tried up to six times. An "
+    "uncertain send is repeated only by the operator. Urgent messages notify verified "
+    "native threads and delegates without copying the body into a wake.",
+    "**Bookmark restore** — Live & Wired. With automatic restore enabled, the next "
+    "recorded prompt uses the verified bookmark once and saves its digest with the user "
+    "turn. An existing clear snapshot can supply the same summary. Auto routing can "
+    "replace older conversation with a verified summary. It preserves system "
+    "instructions, pinned turns and handoffs, and stops if required context exceeds the "
+    "model or CLI budget. T3 checkpoints carry up to 4 KiB of portable summary with the "
+    "full bookmark digest and generation. After launch, the receiving node retries "
+    "pending profile writes on reopen and during recovery without relaunching. The "
+    "profile retains inherited ML restrictions even without a bookmark.",
+)

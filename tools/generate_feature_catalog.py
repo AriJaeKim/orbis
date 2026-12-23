@@ -256,7 +256,7 @@ def evidence(settings, tools):
         "`fw_core::routing_receipt::prepare_eligible_menu`. "
         "`revalidate_and_decide` handles provider selections, which GLiClass "
         "never makes.",
-        *catalog_wiring.T3_DELIVERY_AND_RESTORE,
+        *catalog_notes.T3_DELIVERY_AND_RESTORE,
         "Native chat polls send the active thread ETag and skip transcript parsing and rendering on HTTP 304. "
         "The web client displays the last transcript for up to 16 recently viewed T3 threads "
         "while refreshing from the daemon. This cache lives only in page memory.",
