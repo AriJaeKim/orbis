@@ -12,6 +12,7 @@ mod config;
 mod cron;
 mod dispatch;
 mod execution;
+mod incidents;
 pub(crate) mod monitor;
 mod notepad;
 mod occurrence;

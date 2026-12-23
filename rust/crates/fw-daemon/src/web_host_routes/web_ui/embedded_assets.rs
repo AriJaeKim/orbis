@@ -59,6 +59,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/automation_blueprints.js"),
     ),
     (
+        "schedule_incidents.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/schedule_incidents.js"),
+    ),
+    (
         "memory_pressure_banner.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/memory_pressure_banner.js"),

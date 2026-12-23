@@ -1,4 +1,4 @@
-//! `schedule-state.sqlite3`: per-schedule notepad rows and monitor baselines.
+//! `schedule-state.sqlite3`: per-schedule notepad rows, monitor baselines and incidents.
 //!
 //! `schedules.json` stays the authority for which schedules exist. Notepad
 //! writes and cascade deletes run under its writer lock, so no row can appear
@@ -30,7 +30,15 @@ CREATE TABLE IF NOT EXISTS schedule_monitor_state (
 ) STRICT;
 PRAGMA user_version = 1;
 ";
-const JOB_TABLES: [&str; 2] = ["schedule_notepad", "schedule_monitor_state"];
+
+/// Tables whose rows go away with their schedule.
+fn job_tables(conn: &Connection) -> rusqlite::Result<Vec<&'static str>> {
+    let mut tables = vec!["schedule_notepad", "schedule_monitor_state"];
+    if incidents::table_exists(conn)? {
+        tables.push(incidents::TABLE);
+    }
+    Ok(tables)
+}
 
 /// Connection of a store that has no file. Unused by file-backed stores.
 #[derive(Debug, Default)]
@@ -218,12 +226,13 @@ impl ScheduleStore {
             .iter()
             .filter_map(|(id, old)| new.get(id).filter(|new| new.monitor != old.monitor))
             .collect();
+        let changes = incidents::changes(old, new);
         if removed.is_empty() && reset.is_empty() {
-            return persist();
+            return self.persist_with_incidents(&changes, persist);
         }
         let mut persist = Some(persist);
         let cascaded = self.transact(Access::Edit, |conn| {
-            for table in JOB_TABLES {
+            for table in job_tables(conn)? {
                 let mut delete = conn.prepare(&format!("DELETE FROM {table} WHERE job_id = ?1"))?;
                 for id in &removed {
                     delete.execute([id.as_str()])?;
@@ -245,6 +254,41 @@ impl ScheduleStore {
             Err(err) => return Err(err.into()),
         }
         // Still there when no database was changed.
+        persist.take().map_or(Ok(()), |persist| persist())?;
+        self.persist_with_incidents(&changes, || Ok(()))
+    }
+
+    /// Record the incidents `changes` open or resolve, together with `persist`.
+    ///
+    /// Losing a run's outcome is worse than losing an incident, so a database that
+    /// cannot take the rows is a warning and `persist` runs without it.
+    fn persist_with_incidents(
+        &self,
+        changes: &[incidents::Change],
+        persist: impl FnOnce() -> Result<(), ScheduleError>,
+    ) -> Result<(), ScheduleError> {
+        if changes.is_empty() {
+            return persist();
+        }
+        let create = changes.iter().any(incidents::Change::opens);
+        let mut persist = Some(persist);
+        let mut persisted = false;
+        let recorded = self.transact(if create { Access::Create } else { Access::Edit }, |conn| {
+            incidents::apply(conn, changes)?;
+            if let Some(persist) = persist.take() {
+                persist()?;
+            }
+            persisted = true;
+            Ok(())
+        });
+        match recorded {
+            Err(err) if persisted || persist.is_some() => {
+                let err = ScheduleError::from(err);
+                eprintln!("warning: schedule incidents were not recorded: {err}");
+            }
+            Err(err) => return Err(err.into()),
+            Ok(_) => {}
+        }
         persist.take().map_or(Ok(()), |persist| persist())
     }
 
@@ -266,7 +310,7 @@ impl ScheduleStore {
                 return Ok((false, ()));
             }
             self.with_state_db(Access::Edit, |conn| {
-                for table in JOB_TABLES {
+                for table in sql(job_tables(conn))? {
                     let mut select =
                         sql(conn.prepare(&format!("SELECT DISTINCT job_id FROM {table}")))?;
                     let ids: Vec<String> = sql(select

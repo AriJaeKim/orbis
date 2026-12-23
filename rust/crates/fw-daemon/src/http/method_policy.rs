@@ -208,6 +208,8 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::ScheduleRun(_) | Resource::ScheduleBlueprintInstantiate(_) => method == "POST",
         Resource::ScheduleBlueprint(_) => matches!(method, "PUT" | "DELETE"),
         Resource::ScheduleNotepad(_) => matches!(method, "GET" | "HEAD" | "PUT" | "DELETE"),
+        Resource::ScheduleIncidents => matches!(method, "GET" | "HEAD"),
+        Resource::ScheduleIncident(_) => method == "PATCH",
         Resource::Desktop(route) => route.methods().split(", ").any(|m| m == method),
         Resource::HookTimers | Resource::HooksCustom => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::HooksWriteScan => matches!(method, "GET" | "HEAD" | "PUT"),
