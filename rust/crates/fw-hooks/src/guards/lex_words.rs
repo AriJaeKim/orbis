@@ -18,6 +18,13 @@ fn char_len(text: &str, at: usize) -> usize {
     text[at..].chars().next().map_or(1, char::len_utf8)
 }
 
+/// Take some steps. When there are not enough, none are left.
+fn spend(steps: &mut usize, count: usize) -> Result<(), Failure> {
+    let left = steps.checked_sub(count);
+    *steps = left.unwrap_or(0);
+    left.map(|_| ()).ok_or(Failure::ParserBudgetExceeded)
+}
+
 /// Read the `${...}` whose `{` is at `open`. Spaces, quotes, `#`, and nested expansions are
 /// part of it. `quoted` means that it sits inside double quotes. Returns `None` when it is
 /// not closed. Every byte read costs one step.
@@ -65,6 +72,8 @@ pub(super) fn param(
             }
             (b'$', Some(b'{')) => {
                 if frames.len() >= NESTING {
+                    // The steps that are left tell this apart from a text that is too long.
+                    spend(steps, i - open)?;
                     return Err(Failure::ParserBudgetExceeded);
                 }
                 frames.push(false);
@@ -97,9 +106,7 @@ pub(super) fn param(
             _ => i += 1,
         }
     }
-    *steps = steps
-        .checked_sub(i.min(bytes.len()) - open)
-        .ok_or(Failure::ParserBudgetExceeded)?;
+    spend(steps, i.min(bytes.len()) - open)?;
     Ok(end.map(|end| Param { end, bodies }))
 }
 

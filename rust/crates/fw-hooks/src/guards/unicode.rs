@@ -207,6 +207,12 @@ pub(super) fn strip_ansi_invisible_and_fold(input: &str) -> String {
             // The shell does not read these two as the process ID.
             out.insert(out.len() - 1, '\\');
         }
+        if (ch == '\u{ff5b}' || (ch == '{' && changed == Some(out.len())))
+            && ends_in_plain_dollar(&out)
+        {
+            // The shell does not read these two as the start of an expansion.
+            out.insert(out.len() - 1, '\\');
+        }
         // Fold fullwidth ASCII (U+FF01..=U+FF5E) and ideographic space (U+3000).
         if ('\u{ff01}'..='\u{ff5e}').contains(&ch) {
             let folded = char::from_u32(u32::from(ch) - 0xfee0).unwrap_or(ch);

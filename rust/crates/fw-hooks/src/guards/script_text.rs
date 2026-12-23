@@ -6,7 +6,12 @@ use super::{
     ansi_c, deobfuscate::ScanBudget, fetch_subst, heredoc, lex_words, redirects,
     subst_state::SubstParenState,
 };
-use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    ops::Range,
+    rc::Rc,
+};
 
 const OPERATORS: [&str; 10] = ["<<<", "<<-", "<<", "<&", "<>", "<", ">>", ">|", ">&", ">"];
 /// Expansions inside others whose commands are read.
@@ -80,7 +85,7 @@ fn braces(script: &Script, text: &str, i: usize, starts_word: bool) -> Option<us
         return None;
     }
     let read = |steps: &mut usize| lex_words::brace_word(text, i, false, steps);
-    script.charged(read).flatten()
+    script.steps.charged(read).flatten()
 }
 
 /// The offset after the `"..."` at `i` as the lexer reads it. A `"` inside `$(...)` ends it, and
@@ -91,10 +96,10 @@ fn double_quoted(script: &Script, text: &str, i: usize, bodies: &mut Vec<Range<u
     while let Some(b) = bytes.get(at) {
         at += match (b, bytes.get(at + 1)) {
             (b'"', _) => return at + 1,
-            (b'\\', Some(b'"' | b'\\')) | (b'$', Some(b'$')) => 2,
+            (b'\\', Some(b'"' | b'\\' | b'$' | b'`')) | (b'$', Some(b'$')) => 2,
             (b'$', Some(b'{')) => {
                 let read = |steps: &mut usize| lex_words::param(text, at + 1, true, false, steps);
-                match script.charged(read).flatten() {
+                match script.steps.charged(read).flatten() {
                     Some(param) if text[at..param.end].contains('"') => {
                         bodies.extend(param.bodies);
                         param.end + 1 - at
@@ -138,7 +143,7 @@ fn word(text: &str, mut i: usize, mut inline: Option<Bodies<'_>>) -> Range<usize
             }
             if *b == b'$' && next == Some(&b'{') {
                 let read = |steps: &mut usize| lex_words::param(text, i + 1, false, false, steps);
-                let Some(param) = script.charged(read).flatten() else {
+                let Some(param) = script.steps.charged(read).flatten() else {
                     // A stage can end inside it. The lexer then reads on after the `$`.
                     i += 1;
                     continue;
@@ -191,9 +196,61 @@ fn operator(text: &str, i: usize) -> &'static str {
     operator.unwrap_or(">")
 }
 
-/// The steps that are left to look for the ends of here-documents, or `None` after a search that
-/// needed more.
-type Steps = Rc<RefCell<Option<ScanBudget>>>;
+/// The steps that are left to read a text more than once.
+pub(super) struct Steps {
+    /// `None` after a reader that needed more than were left.
+    left: RefCell<Option<ScanBudget>>,
+    /// Whether a part was not read because it nests too deep. The other parts are still read.
+    nested: Cell<bool>,
+}
+
+impl Default for Steps {
+    fn default() -> Self {
+        Self {
+            left: RefCell::new(Some(ScanBudget::default())),
+            nested: Cell::new(false),
+        }
+    }
+}
+
+impl Steps {
+    /// Whether no other text is read, because one needed more steps than were left.
+    pub(super) fn exhausted(&self) -> bool {
+        self.left.borrow().is_none()
+    }
+
+    /// Whether a part of the text was not read.
+    pub(super) fn incomplete(&self) -> bool {
+        self.exhausted() || self.nested.get()
+    }
+
+    /// Take the steps to read a text of this length. After a text that needs more than are left, no
+    /// other one is read.
+    pub(super) fn spend(&self, length: usize) -> bool {
+        let mut left = self.left.borrow_mut();
+        let spent = left.as_mut().is_some_and(|s| s.spend(length).is_ok());
+        if !spent {
+            *left = None;
+        }
+        spent
+    }
+
+    /// What a reader finds that takes its own steps. One that fails with steps left stopped at a
+    /// text that nests too deep, and one that needs more than are left leaves none.
+    pub(super) fn charged<T, E>(&self, read: impl FnOnce(&mut usize) -> Result<T, E>) -> Option<T> {
+        let mut left = self.left.borrow_mut();
+        let budget = left.as_mut()?;
+        let found = read(budget.steps()).ok();
+        if found.is_none() {
+            if *budget.steps() == 0 {
+                *left = None;
+            } else {
+                self.nested.set(true);
+            }
+        }
+        found
+    }
+}
 
 /// The lines that a `<<` gives.
 pub(super) struct Document {
@@ -223,7 +280,7 @@ impl Document {
             // The shell reads the end of a Windows line as a part of the word.
             delimiter.push('\r');
         }
-        let mut steps = steps.borrow_mut();
+        let mut steps = steps.left.borrow_mut();
         let end = steps.as_mut().map(|steps| {
             heredoc::find_heredoc_close(
                 text,
@@ -276,12 +333,12 @@ pub(super) struct Command {
 pub(super) struct Script<'a> {
     pub text: &'a str,
     documents: Vec<Document>,
-    steps: Steps,
+    steps: Rc<Steps>,
 }
 
 impl<'a> Script<'a> {
     pub(super) fn new(text: &'a str) -> Self {
-        Self::with_steps(text, Rc::new(RefCell::new(Some(ScanBudget::default()))))
+        Self::with_steps(text, Rc::default())
     }
 
     /// A text inside this one. Both share the steps that are left.
@@ -289,34 +346,12 @@ impl<'a> Script<'a> {
         Script::with_steps(text, Rc::clone(&self.steps))
     }
 
-    /// Whether the end of a here-document was not found because the search took too long.
-    pub(super) fn exhausted(&self) -> bool {
-        self.steps.borrow().is_none()
+    /// The steps that all readers of this script share.
+    pub(super) fn steps(&self) -> &Steps {
+        &self.steps
     }
 
-    /// Take the steps to read a text of this length. After a text that needs more than are left, no
-    /// other one is read.
-    pub(super) fn spend(&self, length: usize) -> bool {
-        let mut steps = self.steps.borrow_mut();
-        let spent = steps.as_mut().is_some_and(|s| s.spend(length).is_ok());
-        if !spent {
-            *steps = None;
-        }
-        spent
-    }
-
-    /// What a reader finds that takes its own steps. After one that needs more than are left, no
-    /// other text is read.
-    pub(super) fn charged<T, E>(&self, read: impl FnOnce(&mut usize) -> Result<T, E>) -> Option<T> {
-        let mut steps = self.steps.borrow_mut();
-        let found = steps.as_mut().and_then(|s| read(s.steps()).ok());
-        if found.is_none() {
-            *steps = None;
-        }
-        found
-    }
-
-    fn with_steps(text: &'a str, steps: Steps) -> Self {
+    fn with_steps(text: &'a str, steps: Rc<Steps>) -> Self {
         let mut documents = Vec::new();
         let bytes = text.as_bytes();
         // The operators of this line.

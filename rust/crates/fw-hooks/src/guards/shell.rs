@@ -176,7 +176,10 @@ fn lex(
         }
         if c == '\\' && !powershell && quote != Some('\'') {
             if quote == Some('"') {
-                if matches!(next, Some('"' | '\\')) {
+                if matches!(next, Some('"' | '\\' | '$' | '\x60')) {
+                    if scan && next == Some('\x60') {
+                        *review = Some(Finding::Windows);
+                    }
                     started = true;
                     escaped = true;
                     continue;

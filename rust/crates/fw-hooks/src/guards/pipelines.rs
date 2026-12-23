@@ -409,10 +409,12 @@ pub(super) fn stdin_commands(text: &str, ps: bool, dir: &Dir) -> (Vec<String>, O
     let script = Script::new(&text);
     let whole = groups::stages(&text, ps);
     let mut finding = scan_pipelines(&text, whole.clone(), &script, ps, dir, &mut bodies);
-    let mut scan = |text: &str, stages: Vec<&str>| {
+    let mut incomplete = false;
+    let mut scan = |text: &str, stages: Vec<&str>, script: &Script| {
         if !finding.is_some_and(Finding::is_deny) {
-            let found = scan_pipelines(text, stages, &script, ps, dir, &mut Vec::new());
+            let found = scan_pipelines(text, stages, script, ps, dir, &mut Vec::new());
             finding = found.filter(|f| f.is_deny()).or(finding);
+            incomplete |= script.steps().incomplete();
         }
     };
     if !ps {
@@ -423,32 +425,30 @@ pub(super) fn stdin_commands(text: &str, ps: bool, dir: &Dir) -> (Vec<String>, O
             None => (&*text, whole),
         };
         if blanked.is_some() {
-            scan(text, stages.clone());
+            scan(text, stages.clone(), &script);
         }
         // The stages do not show a group inside a substitution, or the end of one after a `case`.
-        if let Some(stages) = groups::structured(text, &stages, &script) {
-            scan(text, stages);
+        let (stages, skipped) = groups::structured(text, &stages);
+        if let Some(stages) = stages {
+            // The scans before can have used all steps of the script.
+            scan(text, stages, &Script::new(script.text));
         }
+        incomplete |= skipped;
     }
     if !finding.is_some_and(Finding::is_deny) && (ps || text.contains(['`', '^'])) {
         let win = command_context::windows_variant(&text);
         if win != text {
-            let nested = script.nested(&win);
-            let win_finding = scan_pipelines(
-                &win,
-                groups::stages(&win, true),
-                &nested,
-                true,
-                dir,
-                &mut bodies,
-            );
+            let script = Script::new(&win);
+            let stages = groups::stages(&win, true);
+            let win_finding = scan_pipelines(&win, stages, &script, true, dir, &mut bodies);
+            incomplete |= script.steps().incomplete();
             if win_finding.is_some_and(Finding::is_deny) {
                 finding = win_finding;
             }
             finding = finding.or(win_finding);
         }
     }
-    if script.exhausted() {
+    if incomplete || script.steps().incomplete() {
         finding.get_or_insert(Finding::ParserBudgetExceeded);
     }
     let mut out: Vec<String> = Vec::with_capacity(bodies.len());

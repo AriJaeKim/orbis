@@ -260,7 +260,7 @@ impl<'a> Reader<'a> {
     ) -> Inputs {
         let mut found = Inputs::default();
         for start in places.next(words, runs) {
-            if self.script.exhausted() {
+            if self.script.steps().exhausted() {
                 break;
             }
             let own = self.redirected(*start, shared());
@@ -275,7 +275,7 @@ impl<'a> Reader<'a> {
         let text = self.script.text;
         let bytes = text.as_bytes();
         let mut i = start;
-        while let Some(&b) = bytes.get(i).filter(|_| !self.script.exhausted()) {
+        while let Some(&b) = bytes.get(i).filter(|_| !self.script.steps().exhausted()) {
             let next = bytes.get(i + 1);
             match b {
                 b'&' if next == Some(&b'>') => i += 1,
@@ -342,7 +342,9 @@ impl<'a> Reader<'a> {
     /// What the lines of a here-document give. Quotes and `#` have no meaning there.
     fn document(self, document: &Document, inputs: &Inputs, depth: usize) -> Input {
         let text = &self.script.text[document.body.clone()];
-        if self.script.exhausted() || (document.quoted && !self.script.spend(text.len())) {
+        if self.script.steps().exhausted()
+            || (document.quoted && !self.script.steps().spend(text.len()))
+        {
             return Input::default();
         }
         if document.quoted {
@@ -362,7 +364,7 @@ impl<'a> Reader<'a> {
         inputs: &Inputs,
         depth: usize,
     ) -> Input {
-        if !self.script.spend(text.len()) {
+        if !self.script.steps().spend(text.len()) {
             return Input::default();
         }
         let mut found = self.variables.named(text, self.dir);
@@ -378,7 +380,7 @@ impl<'a> Reader<'a> {
 
     /// What the commands of a substitution write.
     fn output(self, body: &str, inputs: &Inputs, depth: usize) -> Input {
-        if !self.script.spend(body.len()) {
+        if !self.script.steps().spend(body.len()) {
             return Input::default();
         }
         let mut found = self.variables.named(body, self.dir);
