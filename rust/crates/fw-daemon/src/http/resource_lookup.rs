@@ -129,6 +129,7 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
         crate::export_import_routes::IMPORT_SERVICE_PATH => Some(Resource::ImportService),
         crate::export_import_routes::DIAGNOSTICS_EXPORT_PATH => Some(Resource::DiagnosticsExport),
         "/v1/capabilities" => Some(Resource::Capabilities),
+        "/v1/estop" => Some(Resource::Estop),
         "/v1/health" => Some(Resource::Health),
         "/v1/cutover/readiness" => Some(Resource::CutoverReadiness),
         "/v1/cutover/safe-console-check" => Some(Resource::SafeConsoleCheck),

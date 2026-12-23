@@ -411,6 +411,9 @@ impl ScheduleService {
     }
 
     pub(super) fn check_lease(&self) -> Result<(), &'static str> {
+        if self.estopped() {
+            return Err(crate::estop::BLOCKED);
+        }
         if self.failover.get().is_some_and(|b| !b.can_dispatch()) {
             return Err("lease_fenced");
         }
@@ -773,6 +776,9 @@ impl ScheduleService {
         }
         self.flush_pending_commits(&mut report);
         self.reconcile_pending(now_ms, &mut report);
+        if self.estopped() {
+            return report;
+        }
         let windows = OnceCell::new();
         let ram = OnceCell::new();
         let runs = self.take_queued(

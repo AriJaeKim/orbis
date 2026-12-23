@@ -1,0 +1,495 @@
+/* Global ESTOP operator banner, controls, and fail-closed SSE status refresh.
+ * Uses generated V1_ROUTES exclusively and renders all untrusted strings via DOM text. */
+(function (root) {
+  "use strict";
+
+  const BANNER_ID = "fwEstopAlertBanner";
+  const PANEL_ID = "fwEstopControlPanel";
+  const MAX_REASON_CHARS = 240;
+
+  function cleanText(value) {
+    if (typeof value !== "string") return null;
+    const cleaned = value.replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, "").trim();
+    return cleaned ? cleaned.slice(0, MAX_REASON_CHARS) : null;
+  }
+
+  function errorLabel(data, status) {
+    if (data && typeof data === "object") {
+      if (typeof data.error === "string") return data.error;
+      if (data.error && typeof data.error === "object") {
+        const parts = [data.error.code, data.error.message].filter(Boolean);
+        if (parts.length) return parts.join(": ");
+      }
+    }
+    return status ? "HTTP " + status : "network_error";
+  }
+
+  async function requestJson(fetchFn, method, url, body, extra) {
+    const options = { method, credentials: "same-origin", redirect: "error", cache: "no-store", ...extra };
+    if (body !== undefined) {
+      options.headers = { "Content-Type": "application/json" };
+      options.body = JSON.stringify(body);
+    }
+    let response;
+    try {
+      response = await fetchFn(url, options);
+    } catch (err) {
+      return { ok: false, status: 0, data: null, error: (err && err.message) || "network_error" };
+    }
+    let data = null;
+    try { data = await response.json(); } catch (_) { data = null; }
+    if (!response.ok || !data || typeof data !== "object") {
+      return { ok: false, status: response.status, data, error: errorLabel(data, response.status) };
+    }
+    return { ok: true, status: response.status, data, error: null };
+  }
+
+  function createController(options) {
+    const cfg = options || {};
+    const routes = cfg.routes || {};
+    const fetchFn = cfg.fetch || (typeof root.fwPrivateFetch === "function"
+      ? root.fwPrivateFetch.bind(root)
+      : (typeof root.fetch === "function" ? root.fetch.bind(root) : null));
+    const listeners = new Set();
+    if (typeof cfg.onUpdate === "function") listeners.add(cfg.onUpdate);
+
+    const state = {
+      active: null,
+      corrupt: false,
+      reason: null,
+      activated_at: null,
+      activated_by: null,
+      scope: "global",
+      unconfirmed: false,
+      canControl: null,
+      busy: false,
+      stale: false,
+      error: null,
+    };
+
+    let inFlight = null;
+    let refetchQueued = false;
+    // Monotonic sequence incremented on every SSE ESTOP transition or operator
+    // mutation so an older in-flight GET can never overwrite newer state.
+    let stateSeq = 0;
+    // A rejected mutation stays visible across its own reconciliation GET.
+    let mutationError = null;
+
+    const snapshot = () => Object.assign({}, state);
+    const emit = () => {
+      const snap = snapshot();
+      for (const fn of listeners) {
+        try { fn(snap); } catch (_) {}
+      }
+    };
+
+    function applyEstopStatus(data, confirmed) {
+      state.active = data.active === true;
+      state.corrupt = data.corrupt === true;
+      state.reason = cleanText(data.reason);
+      state.activated_at = typeof data.activated_at === "string" ? data.activated_at : null;
+      state.activated_by = cleanText(data.activated_by);
+      state.scope = typeof data.scope === "string" ? data.scope : "global";
+      state.stale = false;
+      state.error = mutationError;
+      if (confirmed) state.unconfirmed = false;
+    }
+
+    async function fetchOnce() {
+      const reqSeq = stateSeq;
+      if (!fetchFn || !routes.getStatus) {
+        state.stale = true;
+        state.error = mutationError || "routes_unavailable";
+        emit();
+        return snapshot();
+      }
+      let unauthorized = false;
+      if (routes.getEstop) {
+        const res = await requestJson(fetchFn, "GET", routes.getEstop);
+        if (reqSeq !== stateSeq) {
+          // A newer SSE event or operator mutation arrived while this GET was in flight.
+          return snapshot();
+        }
+        if (res.ok && typeof res.data.active === "boolean") {
+          state.canControl = true;
+          applyEstopStatus(res.data, !refetchQueued);
+          emit();
+          return snapshot();
+        }
+        if (res.status === 401 || res.status === 403) {
+          unauthorized = true;
+        } else {
+          // Fail closed: keep pause indicator visible if active or unconfirmed.
+          state.stale = true;
+          state.error = mutationError || res.error;
+          emit();
+          return snapshot();
+        }
+      }
+      // A rejected bearer must not shadow a valid session cookie.
+      const statusRes = await requestJson(fetchFn, "GET", routes.getStatus, undefined, { omitBearer: unauthorized });
+      if (reqSeq !== stateSeq) {
+        return snapshot();
+      }
+      if (unauthorized || !routes.getEstop) {
+        state.canControl = false;
+        state.reason = state.activated_at = state.activated_by = null;
+      }
+      if (statusRes.ok && typeof statusRes.data?.estop?.active === "boolean") {
+        state.active = statusRes.data.estop.active;
+        state.corrupt = false;
+        if (!state.active) {
+          state.reason = null;
+          state.activated_at = null;
+          state.activated_by = null;
+        }
+        state.stale = false;
+        state.error = mutationError;
+        if (!refetchQueued) state.unconfirmed = false;
+        emit();
+        return snapshot();
+      }
+      state.stale = true;
+      state.error = mutationError || statusRes.error || "invalid_status_response";
+      emit();
+      return snapshot();
+    }
+
+    function refresh(opts) {
+      if (!opts?.preserveError) mutationError = null;
+      if (inFlight) {
+        refetchQueued = true;
+        return inFlight;
+      }
+      inFlight = (async () => {
+        try {
+          do {
+            refetchQueued = false;
+            await fetchOnce();
+          } while (refetchQueued);
+        } finally {
+          inFlight = null;
+        }
+        return snapshot();
+      })();
+      return inFlight;
+    }
+
+    function handleSseEvent(payload) {
+      const snap = payload && typeof payload === "object" ? payload.snapshot : null;
+      if (!snap || typeof snap !== "object") return false;
+      const isMarker = snap.reason === "estop_changed";
+      const hasFlag = typeof snap.estop?.active === "boolean";
+      if (!isMarker && !hasFlag) return false;
+      if (!isMarker && hasFlag && snap.estop.active && state.active === true
+          && !state.unconfirmed && !state.stale) return false;
+
+      if (hasFlag && snap.estop.active === true) {
+        // Engage fail-closed immediately, invalidating any earlier in-flight GET.
+        stateSeq += 1;
+        state.active = true;
+        state.unconfirmed = true;
+        emit();
+        void refresh({ preserveError: true });
+        return true;
+      }
+      if (isMarker || state.active === true || state.unconfirmed || state.active === null) {
+        // Never release a pause from an unconfirmed SSE marker alone.
+        stateSeq += 1;
+        if (state.active === true || isMarker) {
+          state.unconfirmed = true;
+          emit();
+        }
+        void refresh({ preserveError: true });
+        return true;
+      }
+      return false;
+    }
+
+    function handleHeartbeat() {
+      if (state.unconfirmed && !inFlight) {
+        void refresh({ preserveError: true });
+        return true;
+      }
+      return false;
+    }
+
+    async function mutate(method, url, body) {
+      if (!fetchFn || !url || state.busy) return snapshot();
+      const opSeq = ++stateSeq;
+      state.busy = true;
+      state.error = mutationError = null;
+      emit();
+      let needRefresh = false;
+      try {
+        const res = await requestJson(fetchFn, method, url, body);
+        if (res.ok && typeof res.data.active === "boolean") {
+          state.canControl = true;
+          if (stateSeq === opSeq) {
+            stateSeq += 1;
+            applyEstopStatus(res.data, true);
+          }
+          else needRefresh = true;
+        } else {
+          needRefresh = true;
+          // A GET issued before this failure settled describes pre-mutation state.
+          stateSeq += 1;
+          if (res.status === 401 || res.status === 403) state.canControl = false;
+          state.error = mutationError = res.error;
+        }
+      } finally {
+        state.busy = false;
+        emit();
+        if (needRefresh) void refresh({ preserveError: true });
+      }
+      return snapshot();
+    }
+
+    function engage(reason) {
+      const cleaned = cleanText(reason);
+      return mutate("POST", routes.postEstop, cleaned ? { reason: cleaned } : {});
+    }
+
+    function clear() {
+      return mutate("DELETE", routes.deleteEstop);
+    }
+
+    return {
+      refresh,
+      handleSseEvent,
+      handleHeartbeat,
+      engage,
+      clear,
+      getState: snapshot,
+      subscribe(fn) {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+    };
+  }
+
+  function makeEl(doc) {
+    return function el(tag, props, children) {
+      const node = doc.createElement(tag);
+      if (props) {
+        for (const [k, v] of Object.entries(props)) {
+          if (k === "style" && typeof v === "string") {
+            if (node.style && typeof node.style === "object") node.style.cssText = v;
+            else node.setAttribute?.("style", v);
+          } else if (v !== undefined) {
+            node[k] = v;
+          }
+        }
+      }
+      if (children) {
+        for (const child of children) {
+          if (child !== null && child !== undefined) node.append(child);
+        }
+      }
+      return node;
+    };
+  }
+
+  function mount(options) {
+    const cfg = options || {};
+    const doc = cfg.document || (typeof document !== "undefined" ? document : null);
+    if (!doc) return null;
+    const el = makeEl(doc);
+    const confirmFn = cfg.confirm || (msg => (typeof root.confirm === "function" ? root.confirm(msg) : true));
+    const ctrl = cfg.controller || createController(cfg);
+
+    const oldBanner = doc.getElementById ? doc.getElementById(BANNER_ID) : null;
+    if (oldBanner && oldBanner.remove) oldBanner.remove();
+    const oldPanel = doc.getElementById ? doc.getElementById(PANEL_ID) : null;
+    if (oldPanel && oldPanel.remove) oldPanel.remove();
+
+    const bannerText = el("span", { id: "fwEstopBannerText", textContent: "" });
+    const bannerResumeBtn = el("button", {
+      type: "button",
+      id: "fwEstopBannerResumeBtn",
+      className: "mini-btn",
+      textContent: "Resume work",
+      style: "min-height:42px;padding:0 14px;",
+    });
+    const banner = el("div", {
+      id: BANNER_ID,
+      className: "fw-estop-banner",
+      hidden: true,
+      style: "display:none;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px;" +
+        "background:var(--danger-bg, #7f1d1d);color:var(--danger-fg, #fef2f2);" +
+        "border-bottom:1px solid var(--danger-border, #ef4444);font-weight:600;",
+    }, [bannerText, bannerResumeBtn]);
+    banner.setAttribute("role", "alert");
+    banner.setAttribute("aria-live", "assertive");
+
+    const statusTag = el("span", { id: "fwEstopStatusTag", className: "tag mono", textContent: "Checking…" });
+    const detailEl = el("div", { id: "fwEstopDetail", className: "setting-desc", textContent: "Loading Global ESTOP status…" });
+    detailEl.setAttribute("role", "status");
+    const reasonInput = el("input", {
+      type: "text",
+      id: "fwEstopReasonInput",
+      className: "settings-input",
+      placeholder: "Optional pause reason (e.g. maintenance)",
+      maxLength: MAX_REASON_CHARS,
+      style: "min-height:42px;flex:1;min-width:180px;",
+    });
+    const engageBtn = el("button", {
+      type: "button",
+      id: "fwEstopEngageBtn",
+      className: "mini-btn sh-danger",
+      textContent: "Engage ESTOP",
+      style: "min-height:42px;padding:0 14px;",
+    });
+    const resumeBtn = el("button", {
+      type: "button",
+      id: "fwEstopResumeBtn",
+      className: "mini-btn is-accent",
+      textContent: "Resume work",
+      style: "min-height:42px;padding:0 14px;",
+    });
+    const refreshBtn = el("button", {
+      type: "button",
+      id: "fwEstopRefreshBtn",
+      className: "mini-btn",
+      textContent: "Refresh",
+      style: "min-height:42px;padding:0 12px;",
+    });
+
+    const panel = el("section", {
+      id: PANEL_ID,
+      className: "card",
+      style: "margin-bottom:12px;padding:12px;",
+    }, [
+      el("div", { style: "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;" }, [
+        el("strong", { textContent: "Global Emergency Stop (ESTOP)" }),
+        statusTag,
+      ]),
+      detailEl,
+      el("div", { style: "display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;" }, [
+        reasonInput,
+        engageBtn,
+        resumeBtn,
+        refreshBtn,
+      ]),
+    ]);
+
+    function render(s) {
+      const isPaused = s.active === true;
+      banner.hidden = !isPaused;
+      banner.style.display = isPaused ? "flex" : "none";
+      if (isPaused) {
+        const parts = [s.corrupt
+          ? "Global ESTOP active (sentinel corrupt or unreadable — fail-closed)."
+          : "Global ESTOP active — new daemon work is paused."];
+        if (s.reason && !s.corrupt) parts.push("Reason: " + s.reason);
+        if (s.unconfirmed) parts.push("(Confirming status…)");
+        bannerText.textContent = parts.join(" ");
+      } else {
+        bannerText.textContent = "";
+      }
+      bannerResumeBtn.hidden = !isPaused || s.canControl === false;
+      bannerResumeBtn.disabled = s.busy || s.canControl === false;
+
+      if (s.active === true) {
+        statusTag.textContent = s.corrupt ? "Active (Corrupt)" : (s.unconfirmed ? "Active (Confirming…)" : "Active");
+      } else if (s.active === false) {
+        statusTag.textContent = s.stale ? "Inactive (Stale)" : "Inactive";
+      } else {
+        statusTag.textContent = "Unavailable (?)";
+      }
+
+      if (s.error) {
+        detailEl.textContent = "ESTOP status error: " + s.error;
+      } else if (s.active === true) {
+        const meta = [];
+        if (s.reason) meta.push("Reason: " + s.reason);
+        if (s.activated_by) meta.push("By: " + s.activated_by);
+        if (s.activated_at) meta.push("Since: " + s.activated_at);
+        if (s.canControl === false) meta.push("Local API bearer required to resume.");
+        detailEl.textContent = meta.length ? meta.join(" · ") : "New daemon work is paused.";
+      } else if (s.active === false) {
+        detailEl.textContent = s.canControl === false
+          ? "Admission open. Local API bearer required to toggle ESTOP."
+          : "Admission open. Engage ESTOP to pause new daemon work without stopping active runs.";
+      } else {
+        detailEl.textContent = "ESTOP status unavailable.";
+      }
+
+      const controlsLocked = s.busy || s.canControl === false;
+      engageBtn.disabled = controlsLocked;
+      resumeBtn.disabled = controlsLocked || s.active === false;
+      reasonInput.disabled = controlsLocked;
+      refreshBtn.disabled = s.busy;
+    }
+
+    const doEngage = async () => {
+      if (!(await confirmFn("Engage Global ESTOP? New daemon work will pause until resumed."))) return;
+      await ctrl.engage(reasonInput.value);
+    };
+    const doClear = async () => {
+      if (!(await confirmFn("Resume daemon work and clear Global ESTOP?"))) return;
+      await ctrl.clear();
+    };
+    engageBtn.addEventListener("click", () => { void doEngage(); });
+    resumeBtn.addEventListener("click", () => { void doClear(); });
+    bannerResumeBtn.addEventListener("click", () => { void doClear(); });
+    refreshBtn.addEventListener("click", () => { void ctrl.refresh(); });
+
+    const bannerHost = cfg.bannerHost || doc.body;
+    if (bannerHost && bannerHost.prepend) bannerHost.prepend(banner);
+    else if (bannerHost && bannerHost.append) bannerHost.append(banner);
+
+    const panelHost = cfg.container
+      || (doc.getElementById && (doc.getElementById("fleetSafetyProSection") || doc.getElementById("fleet-safety")))
+      || doc.body;
+    if (panelHost && panelHost.prepend) panelHost.prepend(panel);
+    else if (panelHost && panelHost.append) panelHost.append(panel);
+
+    ctrl.subscribe(render);
+    render(ctrl.getState());
+    if (cfg.autoRefresh !== false) void ctrl.refresh();
+    return { controller: ctrl, banner, panel, render };
+  }
+
+  const api = {
+    BANNER_ID,
+    PANEL_ID,
+    createController,
+    mount,
+    activeController: null,
+    handleSseEvent(payload) {
+      return api.activeController ? api.activeController.handleSseEvent(payload) : false;
+    },
+    handleHeartbeat() {
+      return api.activeController ? api.activeController.handleHeartbeat() : false;
+    },
+    refresh(opts) {
+      return api.activeController ? api.activeController.refresh(opts) : Promise.resolve(null);
+    },
+  };
+  root.fwEstopBanner = api;
+
+  async function autoInit() {
+    if (root.FW_DEMO || typeof document === "undefined" || typeof fetch !== "function") return;
+    try {
+      const { V1_ROUTES } = await import("./generated/v1-routes.js");
+      const mounted = mount({ routes: V1_ROUTES });
+      if (mounted) {
+        api.activeController = mounted.controller;
+        if (root.__fwLastEstopEvent) {
+          const pending = root.__fwLastEstopEvent;
+          root.__fwLastEstopEvent = null;
+          mounted.controller.handleSseEvent(pending);
+        }
+      }
+    } catch (_) {}
+  }
+
+  if (typeof document !== "undefined" && !root.__fwEstopNoAutoInit) {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", () => { void autoInit(); }, { once: true });
+    } else {
+      void autoInit();
+    }
+  }
+})(globalThis);

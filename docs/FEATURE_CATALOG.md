@@ -8,15 +8,15 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | --- | --- |
 | Workspace crates | 7 |
 | API route families | 66 |
-| API paths | 255 |
-| API operations (excluding HEAD) | 331 |
+| API paths | 256 |
+| API operations (excluding HEAD) | 334 |
 | MCP tools | 68 |
 | CLI commands | 16 |
 | Web tabs | 5 |
 | Settings groups | 62 |
 | Desktop views | 8 |
 | Desktop panels | 33 |
-| Test suites (files) | 470 |
+| Test suites (files) | 472 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -26,7 +26,7 @@ Route families follow the architecture map. Each namespace groups single-segment
 
 These counts describe source wiring. Deployment and runtime behavior require separate checks. Each surface counts once per inventory. Tauri commands need registration and a reachable literal call (including known bridges). Caller-only names indicate drift. API families need dispatch and a client request for each client-facing literal or prefix. A prefix match does not establish use of each action or HTTP method. Mixed coverage is partial. A settings group needs a bound control, which can act locally. Dynamic calls can be missed. Hook modes need shim dispatch, compatible CLI events, matching config consumption, an authenticated handler, a mounted editor and custom creation. Curated loops need a resolved Rust prompt, persisted opt-in, authenticated editing and custom creation, and a scheduler that collects due work and executes prompts. Record-only dispatch cannot qualify. Legacy includes duplicate controls and aliases that may still serve callers.
 
-Found client requests for **216 of 222** distinct literals or dynamic prefixes across the full API. **33 of 33** desktop panels have reachable mounts before behavioral overrides. Static checks determine **343** entries. Manifest overrides determine **9** entries.
+Found client requests for **216 of 223** distinct literals or dynamic prefixes across the full API. **33 of 33** desktop panels have reachable mounts before behavioral overrides. Static checks determine **343** entries. Manifest overrides determine **9** entries.
 
 | Surface | Live & Wired | Built / Unwired | Partially Wired / Drifted | Dead / Legacy | Total |
 | --- | --- | --- | --- | --- | --- |
@@ -123,6 +123,7 @@ Source · [auth_store](../rust/crates/fw-daemon/src/auth_store.rs), [tailscale](
 | Custom harnesses | `/v1/harness/prompt`, `/v1/harnesses` |
 | Dispatch evaluation & ledger | `/v1/dispatch/evaluate`, `/v1/dispatch/ledger`, `/v1/dispatch/t3` |
 | Experiments | `/v1/experiments`, `/v1/experiments/settings`, `/v1/experiments/{id}`, `/v1/experiments/{id}/record-epoch` |
+| Global emergency stop | `/v1/estop` |
 | MCP servers | `/v1/mcp`, `/v1/mcp/servers`, `/v1/mcp/servers/{id}` |
 | Model drift | `/v1/models/drift`, `/v1/models/drift/config`, `/v1/models/drift/outcome` |
 | Multi-provider adapters & models | `/v1/local-llm/config`, `/v1/local-llm/start`, `/v1/local-llm/status`, `/v1/local-llm/stop`, `/v1/models`, `/v1/models/catalog`, `/v1/models/probe`, `/v1/models/refresh`, `/v1/models/registry`, `/v1/models/registry/probe`, `/v1/models/registry/{id}`, `/v1/providers`, `/v1/providers/auth`, `/v1/providers/capabilities`, `/v1/providers/codex-api`, `/v1/providers/custom`, `/v1/providers/custom/{id}`, `/v1/providers/eval`, `/v1/providers/ingest`, `/v1/providers/outcome`, `/v1/providers/script`, `/v1/providers/test` |
@@ -132,6 +133,8 @@ Source · [auth_store](../rust/crates/fw-daemon/src/auth_store.rs), [tailscale](
 | T3 SQLite reads & CLI delivery | `/v1/integrations/t3`, `/v1/integrations/t3/attachments/{id}`, `/v1/integrations/t3/outputs`, `/v1/integrations/t3/quota-source`, `/v1/integrations/t3/threads`, `/v1/integrations/t3/threads/{id}`, `/v1/integrations/t3/threads/{id}/messages/{message_id}`, `/v1/integrations/t3/threads/{id}/send` |
 | Threads & output | `/v1/thread-output`, `/v1/threads`, `/v1/threads/import-handoff`, `/v1/threads/{id}`, `/v1/threads/{id}/archive`, `/v1/threads/{id}/bookmark`, `/v1/threads/{id}/clear`, `/v1/threads/{id}/handoff`, `/v1/threads/{id}/health`, `/v1/threads/{id}/interrupt`, `/v1/threads/{id}/lifecycle/evaluate`, `/v1/threads/{id}/messages`, `/v1/threads/{id}/profile`, `/v1/threads/{id}/restore`, `/v1/threads/{id}/tail` |
 | Wake delivery | `/v1/wake/delivery`, `/v1/wake/inbox`, `/v1/wake/poll`, `/v1/wake/status` |
+
+**Global emergency stop** · Live & Wired. Use the local API bearer to POST an optional JSON `reason` to the ESTOP endpoint. GET reports the pause and DELETE resumes admission. The daemon checks `<state_dir>/ESTOP` before scheduled runs, prompts, dispatch, peer work, delegates, wake polls, verification, CI reruns, provider tests and scripts, local model starts, Colab starts and Coach ticks. The pause also blocks live Clarify prompts, device actions, device and preview screenshots, RAG syncs and rebuilds, provider ingestion and evaluation, and refill advice. MCP `team_gate` holds dispatch while paused. Feature requests, account-watch prompts and mailbox deliveries stay queued. T3 handoff resumes pause. API changes notify SSE subscribers to refresh status. Shared daemons check for changes on each stop check. Due hook timers wait for resume. API pauses also set a sibling marker, `.<state_dir_name>.estop-latch`, so replacing the directory and restarting cannot resume work. Use DELETE to clear both files. A missing state directory or unreadable state keeps admission paused. Running work, delivery feedback and status reads continue.
 
 **Peer computers** · Live & Wired. Open Parallel Work Lanes, then Peer computers. Choose providers and generate a single-use code under Settings > Peer Nodes. Enter the private HTTPS address and code or Orbis login on the sender or use environment_link with a code. Link in both directions for reciprocal work. Encrypted links survive restarts. Auto placement can retry confirmed pre-launch failures. Read-only prompts and delegate schedules support auto placement. GET /v1/peers reports capacity and worker metadata. POST /v1/delegates with target_node set to auto and permission_mode set to read_only can place portable tasks from project-free threads. Full Fleet with mesh preference also supports implicit auto placement. Reciprocal per-peer Schedules opt-in enables fenced schedule and backlog takeover after drain or lease expiry. Choose shared projects on the receiver. Send read-only tasks or view results on its peer card. Mirror a T3 thread to one standby. Cancel before stopping. After release, resume manually or opt in to auto-resume. Forget finished checkpoints or let them expire after 30 days. On disconnect, web and Android try saved peers. Use the banner to switch back. See [peer setup](PEER_NODES.md).
 
@@ -261,9 +264,9 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Suite | Files | Discovery |
 | --- | --- | --- |
 | Python | 75 | `tests/test_*.py` |
-| Web | 134 | `tests/*.test.*` |
+| Web | 135 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
-| Rust integration | 55 | `rust/crates/*/tests/*.rs` |
+| Rust integration | 56 | `rust/crates/*/tests/*.rs` |
 | Desktop | 192 | `desktop/src/**/*.test.*` |
 | Mobile | 5 | `mobile/tests/*.test.*` |
 | Android Java | 7 | `android/*/test/**/*Test.java` |

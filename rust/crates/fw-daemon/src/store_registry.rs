@@ -39,6 +39,12 @@ macro_rules! store {
 // Also consumed by tests/test_store_registry.py against the daemon seam inventory.
 #[rustfmt::skip]
 pub const STORES: &[StoreSpec] = &[
+    store!("estop", "ESTOP", CanonicalJson, "estop", None),
+    store!("estop_audit", "estop-audit.jsonl", LockOrLog, "estop", None),
+    // Siblings of the state directory, so replacing it cannot drop the pause.
+    store!("estop_latch", "<parent>/.<state_dir>.estop-latch", CanonicalJson, "estop", None),
+    store!("estop_gen", "<parent>/.<state_dir>.estop-gen", CanonicalJson, "estop", None),
+    store!("estop_lock", "<parent>/.<state_dir>.estop-lock", LockOrLog, "estop", None),
     // Acquire the init lock before BEGIN IMMEDIATE. Never wait for a
     // sidecar while holding a SQLite write transaction.
     store!("prompt_turns_lock", "prompt-turns.lock", LockOrLog, "web_host_routes::durable_turn", None),

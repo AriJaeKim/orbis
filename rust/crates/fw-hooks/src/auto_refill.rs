@@ -154,6 +154,10 @@ fn advisory_at(skill_dir: &Path, now: u64) -> Option<Value> {
     policy.dynamic_scaling_enabled &= observation.summary["dynamic_scaling_enabled"] == true
         && read_json(skill_dir, &auto_policy_path, None)
             .is_some_and(|auto| auto["auto_adjust_capabilities"] == true);
+    // A cached observation can predate a pause. Verify <skill>/daemon and never follow redirects.
+    if crate::dispatch_gate_hook::estop_active(skill_dir) {
+        return None;
+    }
     render(&policy, observation)
 }
 
@@ -555,6 +559,20 @@ mod tests {
             .unwrap()
             .contains("build-42 → writers (local)"));
 
+        // A pause takes effect without waiting for the next publication.
+        let sentinel = daemon.join("ESTOP");
+        std::fs::write(&sentinel, []).unwrap();
+        assert!(advisory_at(&base, now).is_none());
+        std::fs::remove_file(&sentinel).unwrap();
+        assert!(advisory_at(&base, now).is_some());
+        std::fs::create_dir(&sentinel).unwrap();
+        assert!(advisory_at(&base, now).is_none());
+        std::fs::remove_dir(&sentinel).unwrap();
+        let latch = fw_core::storage::estop_latch_path(&daemon).unwrap();
+        std::fs::write(&latch, []).unwrap();
+        assert!(advisory_at(&base, now).is_none());
+        std::fs::remove_file(latch).unwrap();
+
         // Rewriting the same sample later does not extend its observed_at lifetime past 60s.
         std::fs::write(&state_path, make_doc(Some(json!(sample_ts))).to_string()).unwrap();
         assert!(advisory_at(&base, sample_ts + MAX_AGE_SECS + 1).is_none());
@@ -572,6 +590,33 @@ mod tests {
             std::fs::write(&state_path, make_doc(Some(json!(future))).to_string()).unwrap();
             assert!(advisory_at(&base, now).is_none());
         }
+
+        // Redirected <skill>/daemon symlink/junction fails closed even with a fresh sample.
+        let decoy = base.join("decoy-daemon");
+        std::fs::create_dir_all(&decoy).unwrap();
+        std::fs::write(decoy.join(STATE_FILE), make_doc(Some(json!(sample_ts))).to_string()).unwrap();
+        std::fs::remove_dir_all(&daemon).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&decoy, &daemon).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let status = std::process::Command::new("cmd")
+                .creation_flags(0x08000000)
+                .args(["/C", "mklink", "/J"])
+                .arg(&daemon)
+                .arg(&decoy)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        assert!(advisory_at(&base, now).is_none(), "redirected daemon dir must suppress advice");
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&daemon);
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&daemon);
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -59,6 +59,8 @@ stop order with a survivor check
 accounting (agent/usage_anchor.py) from Hermes Agent
 under the MIT License below. The upstream LICENSE credits
 Copyright (c) 2025 Nous Research.
+The ESTOP sentinel adapts agent/estop.py from NousResearch/hermes-agent,
+which credits gastownhall/gastown (estop.go, MIT).
 Its PTY query responder (terminal_backends/pty_query_responder.py) inspired
 Orbis's clean-room implementation.
 Upstream credentials, the Google Cloud OAuth Client ID, Nous Portal

@@ -93,6 +93,9 @@ impl Ledger {
         failover: Option<&crate::workload_balancer::WorkloadBalancer>,
         approve_prompt: impl FnMut(&str, &crate::toggles::ToggleState) -> bool,
     ) -> Result<&'static str> {
+        if svc.check_estop().is_err() {
+            return Ok(crate::estop::BLOCKED);
+        }
         if let Some(b) = failover && let Err(reason) = b.check_refill(id) {
             return Ok(reason);
         }

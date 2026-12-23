@@ -405,7 +405,9 @@ fn http_routes_enforce_methods_auth_and_body_limits() {
         bad_body.len(),
         std::str::from_utf8(bad_body).unwrap()
     );
-    let bad_resp = route_with_auth(bad_req.as_bytes(), &snap, None);
+    let dir = crate::storage::tests::TempDir::new("model-refresh");
+    let store = crate::toggles::ToggleStore::new(dir.path());
+    let bad_resp = crate::http::route_with_toggles(bad_req.as_bytes(), &snap, Some(&store), None, Utc::now());
     assert_eq!(bad_resp.status, 400);
 
     // HEAD /v1/models/catalog succeeds with empty body

@@ -445,10 +445,20 @@ fn pure_router_serves_harness_inline() {
     };
     let token = BearerToken::new(TOKEN).unwrap();
     let raw = request(&prompt_body("bonsai"), Some(TOKEN));
+    let blocked = post_with_sessions(&service, None, &prompt_body("bonsai"));
+    assert_eq!(blocked.status, 503);
+    let body: serde_json::Value = serde_json::from_slice(&blocked.body).unwrap();
+    assert_eq!(body["error"]["code"], "estop_unavailable");
+    assert!(upstream.requests.lock().unwrap().is_empty());
+
+    let dir = crate::storage::tests::TempDir::new("harness-inline");
+    let sessions = crate::runner::SessionService::without_runner(
+        crate::threads::ThreadStore::open(dir.path()).unwrap(),
+    );
     let response = crate::http::route_with_harness(
         &raw,
         &snap,
-        None,
+        Some(&sessions),
         Some(&service),
         Some(&token),
         chrono::Utc::now(),

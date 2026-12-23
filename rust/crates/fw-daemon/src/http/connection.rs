@@ -269,6 +269,15 @@ impl LoopbackServer {
         {
             head.tls_group = stream.group;
             head.secure_cookie |= secure;
+            let estop_store = self.estop_store(sessions);
+            if let Some(mut response) = res.estop_response(&head, estop_store, Some(&self.events), Utc::now()) {
+                encode_api_json(&head, &mut response);
+                if is_head {
+                    response.body.clear();
+                }
+                write_response(&mut stream, response);
+                return;
+            }
             if let Some(action) = res.local_llm_action() {
                 let unavailable = |code| {
                     let mut response = error(503, code);
@@ -719,6 +728,7 @@ impl LoopbackServer {
                     .flatten();
                 respond_preflighted(
                     res,
+                    estop_store,
                     &head,
                     self.rw_options.as_ref(),
                     snap,

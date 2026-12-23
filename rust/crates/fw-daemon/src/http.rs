@@ -6094,7 +6094,9 @@ mod tests {
 
     #[test]
     fn dispatch_evaluate_loopback_enforces_auth_method_and_16k_limit_before_reading_body() {
-        let server = LoopbackServer::bind(0, Some(bearer())).unwrap();
+        let dir = crate::storage::tests::TempDir::new("dispatch-evaluate");
+        let server = LoopbackServer::bind(0, Some(bearer())).unwrap()
+            .with_toggle_store(ToggleStore::new(dir.path()));
         let addr = server.local_addr().unwrap();
         let st = dispatch_status(20.0, 30.0, 40.0);
         let prov = json!({});
@@ -7537,6 +7539,7 @@ mod tests {
         now: &str,
     ) -> Response {
         let (s, p) = (status(), providers());
+        let dir = crate::storage::tests::TempDir::new("schedule-http");
         route_full(
             raw,
             &Snapshot {
@@ -7545,6 +7548,7 @@ mod tests {
             },
             RouteServices {
                 schedules: access,
+                toggles: Some(&ToggleStore::new(dir.path())),
                 ..RouteServices::default()
             },
             token,
@@ -8754,6 +8758,7 @@ mod tests {
         let server = LoopbackServer::bind(0, Some(bearer()))
             .unwrap()
             .with_schedules(access.clone())
+            .with_toggle_store(ToggleStore::new(&dir))
             .with_web_ui_index_path(index_path);
 
         let (st, created) = schedule_socket_exchange(
@@ -8826,6 +8831,7 @@ mod tests {
         let server = LoopbackServer::bind(0, Some(bearer()))
             .unwrap()
             .with_schedules(access)
+            .with_toggle_store(ToggleStore::new(&dir))
             .with_design_docs(design_docs)
             .with_feature_requests(feature_requests)
             .with_web_ui_index_path(index_path);
@@ -9264,8 +9270,9 @@ mod tests {
             raw
         };
 
+        let dir = crate::storage::tests::TempDir::new("hook-http");
         let service = Arc::new(HookTimerService::new(
-            HookTimerStore::in_memory(),
+            HookTimerStore::open(dir.path().join(crate::hook_timers::HOOK_TIMERS_FILE_NAME)).unwrap(),
             Box::new(FailingSecretExecutor),
         ));
         let access = HookTimerAccess::Ready(Arc::clone(&service));
@@ -9302,7 +9309,7 @@ mod tests {
             now,
         );
         assert_eq!(disabled_run.status, 503);
-        assert_eq!(body(&disabled_run)["error"]["code"], "hook_timers_disabled");
+        assert_eq!(body(&disabled_run)["error"]["code"], "estop_unavailable");
 
         // StoreUnavailable returns 503.
         let unavail = route_with_hook_timers(
@@ -9642,7 +9649,10 @@ mod tests {
             &hdr,
             &json!({"action": "shell_exec", "text": "rm -rf /"}),
         );
-        let bad_action_resp = route_with_auth(&bad_action, &snap, Some(&tok));
+        let state = crate::storage::tests::TempDir::new("device-action");
+        let bad_action_resp = route_with_toggles(
+            &bad_action, &snap, Some(&ToggleStore::new(state.path())), Some(&tok), now,
+        );
         assert_eq!(bad_action_resp.status, 400);
     }
 

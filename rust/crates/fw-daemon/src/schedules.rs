@@ -163,5 +163,5 @@ pub(crate) const STALE_TELEMETRY: &str = "stale_telemetry";
 pub(super) const STALE_TELEMETRY_RETRY_DELAY_MS: i64 = 15_000;
 
 pub(super) fn is_deferrable_admission(mode: ExecutionMode, reason: &str) -> bool {
-    reason == STALE_TELEMETRY || (mode == ExecutionMode::Console && reason == CONSOLE_BUSY)
+    matches!(reason, STALE_TELEMETRY | crate::estop::BLOCKED) || (mode == ExecutionMode::Console && reason == CONSOLE_BUSY)
 }

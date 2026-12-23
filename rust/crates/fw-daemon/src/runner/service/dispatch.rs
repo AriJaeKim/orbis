@@ -166,6 +166,13 @@ impl SessionService {
             })
     }
 
+    pub(crate) fn check_estop(&self) -> Result<(), ServiceError> {
+        if crate::estop::active(self.read_store()?.state_dir()) {
+            return Err(ServiceError::Unavailable(crate::estop::BLOCKED));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_loopback_delegate(
         &self,
@@ -179,6 +186,7 @@ impl SessionService {
         now: DateTime<Utc>,
     ) -> Result<DelegateRun, ServiceError> {
         use crate::web_host_routes::{PromptError, ResolvedPromptRequest, is_forbidden_model};
+        self.check_estop()?;
         let unavailable = match input.provider.as_str() {
             "qwen4" => "qwen4_unavailable",
             "colab" => "colab_unavailable",
@@ -442,6 +450,7 @@ impl SessionService {
         ml_isolation: Option<bool>,
         now: DateTime<Utc>,
     ) -> Result<(DelegateRun, CommandPlan, Option<ProvisionedWorktree>), ServiceError> {
+        self.check_estop()?;
         let Some(runner) = self.runner.as_ref() else {
             return Err(ServiceError::RunnerUnconfigured);
         };
@@ -678,6 +687,9 @@ impl super::CoordinatedSink {
         &self, id: &str, parent: &str, provider: &str, mode: PermissionMode,
     ) -> Result<crate::runner::LaunchGuard, ServiceError> {
         let store = self.store.lock().map_err(|_| ServiceError::Internal("store poisoned".into()))?;
+        if crate::estop::active(store.state_dir()) {
+            return Err(ServiceError::Unavailable(crate::estop::BLOCKED));
+        }
         // Keep recovery and terminal writes excluded until the OS accepts the spawn.
         let (guard, ceiling) = store.locked_permission_ceiling(parent)?;
         let run = store.get_delegate(id)?;

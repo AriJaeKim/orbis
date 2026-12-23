@@ -27,6 +27,14 @@ pub struct StatusResponse {
     pub schema_version: u8,
     pub environment: String,
     pub status: Option<StatusSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estop: Option<EstopSummary>,
+}
+
+/// Status intentionally omits the operator metadata returned by /v1/estop.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct EstopSummary {
+    pub active: bool,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -285,4 +293,24 @@ pub struct ErrorEnvelope {
     pub error: ErrorDetail,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_seconds: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn status_round_trips_optional_estop_summary() {
+        let mut body = json!({"schema_version": 1, "environment": "dev", "status": null});
+        for active in [None, Some(true), Some(false)] {
+            if let Some(active) = active {
+                body["estop"] = json!({"active": active});
+            }
+            let status: StatusResponse = serde_json::from_value(body.clone()).unwrap();
+            assert_eq!(serde_json::to_value(status).unwrap(), body);
+        }
+        body["estop"] = json!({"active": "false"});
+        assert!(serde_json::from_value::<StatusResponse>(body).is_err());
+    }
 }

@@ -2,7 +2,7 @@ use super::*;
 use crate::http::SCHEMA_VERSION;
 
 #[test]
-fn mock_transport_capability_and_speed_ingestion() {
+fn mock_transport_capability_and_speed_ingestion_respects_estop() {
     let dir = temp_root("fw-provider-ingest-mock");
     let store = CustomProviderStore::new(&dir);
     let secret_val = concat!("sk-or-v1-", "testmockkey", "1234567890abcdef");
@@ -118,7 +118,7 @@ fn mock_transport_capability_and_speed_ingestion() {
         "run_speed_probe": true
     }))
     .unwrap();
-    let resp = route_with_custom_providers(
+    let ingest = || route_with_custom_providers(
         &http_req(
             "POST",
             PROVIDER_INGEST_PATH,
@@ -132,6 +132,19 @@ fn mock_transport_capability_and_speed_ingestion() {
         Some(&tok),
         fixed_now(),
     );
+    crate::estop::engage(&dir, None, fixed_now()).unwrap();
+    let direct = ingest_provider_models(
+        &store, serde_json::from_slice(&ingest_body).unwrap(), transport.as_ref(),
+        secrets.as_ref(), fixed_now(),
+    );
+    assert!(matches!(direct, Err(ProviderIngestError::EstopActive)));
+    let blocked = ingest();
+    assert_eq!(blocked.status, 503);
+    let body: Value = serde_json::from_slice(&blocked.body).unwrap();
+    assert_eq!(body["error"]["code"], crate::estop::BLOCKED);
+    assert!(mock.recorded_calls().is_empty());
+    crate::estop::clear(&dir).unwrap();
+    let resp = ingest();
     assert_eq!(resp.status, 200);
     let report: Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(report["schema_version"], SCHEMA_VERSION);

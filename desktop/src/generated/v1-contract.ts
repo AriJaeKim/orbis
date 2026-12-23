@@ -160,6 +160,20 @@ export type ErrorEnvelope = {
   retry_after_seconds?: number | null;
   schema_version: number;
 };
+export type EstopRequest = {
+  reason?: string | null;
+};
+export type EstopStatus = {
+  activated_at?: string | null;
+  activated_by?: string | null;
+  active: boolean;
+  corrupt: boolean;
+  reason?: string | null;
+  scope: string;
+};
+export type EstopSummary = {
+  active: boolean;
+};
 export type ExperienceLevel = "default" | "vibe" | "engineer" | "complex";
 export type HealthResponse = {
   environment: string;
@@ -258,6 +272,7 @@ export type SlotRefill = {
 };
 export type StatusResponse = {
   environment: string;
+  estop?: EstopSummary | null;
   schema_version: number;
   status?: StatusSnapshot | null;
 };
@@ -336,6 +351,7 @@ export type V1Requests = {
   postBacklog: BacklogRequest;
   postBacklogIdClose: CloseBacklogRequest;
   postDelegates: DelegateRequest;
+  postEstop: EstopRequest;
   postHooksRepair: HookRepairRequest;
   postIntegrationsT3Threads: T3CreateRequest;
   postIntegrationsT3ThreadsIdSend: T3SendRequest;
@@ -383,6 +399,9 @@ export type V1Responses = {
   getDelegates: DelegatesResponse;
   postDelegates: DelegateResponse;
   getDoctor: DoctorResponse;
+  deleteEstop: EstopStatus;
+  getEstop: EstopStatus;
+  postEstop: EstopStatus;
   getHealth: HealthResponse;
   getHooksHealth: HealthReport;
   postHooksRepair: RepairReport;

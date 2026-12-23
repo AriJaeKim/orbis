@@ -28,6 +28,7 @@ fn parse_safe_json_body<T: for<'de> Deserialize<'de>>(
 
 fn map_provider_error(err: ProviderIngestError) -> Response {
     match err {
+        ProviderIngestError::EstopActive => error(503, crate::estop::BLOCKED),
         ProviderIngestError::StoreUnavailable => error(503, "custom_providers_unavailable"),
         ProviderIngestError::InvalidInput(code) => error(400, code),
         ProviderIngestError::NotFound => error(404, "not_found"),

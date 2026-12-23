@@ -52,6 +52,28 @@ fn queued(dir: &Path) -> (crate::backlog::Ledger, Connection, String, String) {
 }
 
 #[test]
+fn slot_refill_estop_suppresses_advisory_until_clear() {
+    let root = crate::storage::tests::TempDir::new("refill-estop");
+    let dir = root.path().join("daemon");
+    let _queue = queued(&dir);
+    set(&dir, true);
+    let publish = || {
+        let outcome = tick(&dir, &normal(), Some(epoch_now()), || Some(1), None, || Some(40.)).unwrap();
+        assert_eq!(outcome, Outcome::Published);
+        fw_hooks::auto_refill::advisory(root.path())
+    };
+    assert!(publish().is_some());
+    crate::estop::engage(&dir, None, chrono::Utc::now()).unwrap();
+    assert!(publish().is_none());
+    let file: Value = serde_json::from_slice(&std::fs::read(dir.join(OUTPUT_FILE)).unwrap()).unwrap();
+    assert_eq!(file["candidates"], json!([]));
+    assert_eq!(file["summary"]["dispatch_status"], "estop_active");
+    assert_eq!(file["summary"]["planned_refills"], 0);
+    crate::estop::clear(&dir).unwrap();
+    assert!(publish().is_some());
+}
+
+#[test]
 fn slot_refill_counts_other_permits_acquired_after_claim() {
     let root = crate::storage::tests::TempDir::new("refill-permits");
     let dir = root.path().join("daemon");

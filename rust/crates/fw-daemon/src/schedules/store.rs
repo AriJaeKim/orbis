@@ -71,6 +71,15 @@ pub struct ScheduleStore {
 }
 
 impl ScheduleStore {
+    pub(crate) fn state_dir(&self) -> Option<&Path> {
+        let parent = self.path.as_deref()?.parent().unwrap_or(Path::new("."));
+        Some(if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        })
+    }
+
     pub fn in_memory() -> Self {
         Self {
             path: None,
@@ -334,9 +343,7 @@ impl ScheduleStore {
             return self.create_reserved(body.schedule, now_ms, None, body.auto_retire);
         };
         let dir = self
-            .path
-            .as_deref()
-            .and_then(Path::parent)
+            .state_dir()
             .ok_or_else(|| ScheduleError::Io("durable schedule store required".into()))?;
         // Serialize keyed creates through publication, so simultaneous retries
         // see the committed record, never a transient missing schedule.

@@ -78,6 +78,9 @@ where
     }
     crate::auth_store::repair_acl_if_present(dir);
     ensure_dir_no_reparse(dir)?;
+    // Pin a manually paused directory before startup writers can replace it,
+    // including when HTTP (and therefore SSE polling) is disabled.
+    let _ = crate::estop::active(dir);
     let stopped = dir.join("stopped.json");
     if regular_exists_no_follow(&stopped)? {
         return Ok(RunOutcome::Finished);
@@ -622,8 +625,11 @@ where
     let mut status_observed_at = None;
     let mut stop_check = Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        if stop_check_due(&mut stop_check, Instant::now()) && regular_exists_no_follow(&stopped)? {
-            break;
+        if stop_check_due(&mut stop_check, Instant::now()) {
+            if regular_exists_no_follow(&stopped)? { break; }
+            if let Some(server) = &http {
+                crate::estop::poll(dir, server.event_bus());
+            }
         }
         if !options.shared_state && Instant::now() >= next_lease_poll {
             if let Some(b) = &failover { b.poll_lease(); }
@@ -683,12 +689,7 @@ where
                 dispatch.publish(&status);
             }
             if let Some(server) = &http {
-                server
-                    .event_bus()
-                    .publish(crate::sse::LiveEvent::LocalReadingUpdated {
-                        snapshot: status.clone(),
-                        updated_at: status["updated_at"].as_str().map(str::to_owned),
-                    });
+                crate::estop::publish_reading(dir, server.event_bus(), status.clone());
                 if !options.shared_state
                     && options.usage_limit_recovery
                     && let Some(sessions) = &sessions

@@ -127,6 +127,11 @@ pub struct ClarifyRequest {
 
 /// Optional backend hook allowing live model execution in tests or daemon wiring.
 pub trait ClarifyBackend: Send + Sync {
+    /// Standalone live backends need a daemon state directory for ESTOP admission.
+    fn state_dir(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     /// Execute a Clarify meta-prompt and return `(reply_text, provider_used, model_used)`.
     fn run_clarify(
         &self,
@@ -371,12 +376,17 @@ mod tests {
     use std::sync::Arc;
 
     struct StubBackend {
+        dir: Option<std::path::PathBuf>,
         reply: String,
         provider: String,
         model: String,
     }
 
     impl ClarifyBackend for StubBackend {
+        fn state_dir(&self) -> Option<&std::path::Path> {
+            self.dir.as_deref()
+        }
+
         fn run_clarify(
             &self,
             _req: &ClarifyRequest,
@@ -521,7 +531,9 @@ mod tests {
             providers: &empty,
         };
         let token = BearerToken::new("clarify-secret-token-1234567890abcdef").unwrap();
+        let state = crate::storage::tests::TempDir::new("clarify-estop");
         let backend: Arc<dyn ClarifyBackend> = Arc::new(StubBackend {
+            dir: Some(state.path().to_owned()),
             reply: "1. Which endpoint should reject sk-ant-secretvalue1234567890 tokens?\n\
                     2) Should mobile Safari and Android WebView share the same picker?\n\
                     - What regression tests must pass before merge?\n\
@@ -539,8 +551,28 @@ mod tests {
         })
         .to_string();
 
+        let request = post_req(CLARIFY_PATH, Some("clarify-secret-token-1234567890abcdef"), &body);
+        let unconfigured: Arc<dyn ClarifyBackend> = Arc::new(StubBackend {
+            dir: None,
+            reply: String::new(),
+            provider: String::new(),
+            model: String::new(),
+        });
+        let unavailable = route_with_clarify_backend(
+            &request, &snap, Some(&unconfigured), Some(&token), Utc::now(),
+        );
+        assert_eq!(unavailable.status, 503);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&unavailable.body).unwrap()["error"]["code"],
+            "estop_unavailable",
+        );
+        crate::estop::engage(state.path(), None, Utc::now()).unwrap();
+        let paused = route_with_clarify_backend(&request, &snap, Some(&backend), Some(&token), Utc::now());
+        assert_eq!(paused.status, 503);
+        assert_eq!(serde_json::from_slice::<Value>(&paused.body).unwrap()["error"]["code"], crate::estop::BLOCKED);
+        crate::estop::clear(state.path()).unwrap();
         let resp = route_with_clarify_backend(
-            &post_req(CLARIFY_PATH, Some("clarify-secret-token-1234567890abcdef"), &body),
+            &request,
             &snap,
             Some(&backend),
             Some(&token),

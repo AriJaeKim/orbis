@@ -95,6 +95,9 @@ const fn route(
 /// Canonical static paths only. Legacy web aliases and implicit HEAD are omitted.
 #[rustfmt::skip]
 pub const CANONICAL_V1_ROUTES: &[Route] = &[
+    route("GET", "/v1/estop", Operator, "Read the global emergency stop", true),
+    route("POST", "/v1/estop", Operator, "Pause new work without interrupting existing runs", true),
+    route("DELETE", "/v1/estop", Operator, "Resume admission of new work", true),
     route("GET", "/v1/health", Operator, "Check daemon liveness, version and environment", false),
     route("GET", "/v1/ready", Operator, "Check snapshot readiness", true),
     route("GET", "/v1/status", Ui, "Read daemon status", true),

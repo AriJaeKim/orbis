@@ -195,6 +195,11 @@ fn off_hint(skill: &Path) -> String {
     }
 }
 
+fn estop_deny(skill: &Path, settings: &GateSettings, tool: &str) -> Value {
+    log(skill, settings, &format!("deny {tool} (estop_active)"));
+    deny("Dispatch gate: global ESTOP active. Clear ESTOP before dispatching new work.")
+}
+
 fn unreadable_deny(skill: &Path, settings: &GateSettings, tool: &str) -> Value {
     log(skill, settings, &format!("deny {tool} ({UNREADABLE})"));
     let cfg_path = abspath(skill).join(CONFIG_FILE);
@@ -253,6 +258,22 @@ fn load_config(skill: &Path) -> (Map<String, Value>, Vec<String>) {
     (Map::new(), vec![format!("{UNREADABLE}:{}", state.as_str())])
 }
 
+pub(crate) fn estop_active(skill: &Path) -> bool {
+    let root = match resolve_path(skill) {
+        Ok(root) => root,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // Only treat as inactive when the skill directory itself is genuinely absent
+            // (not a dangling symlink or unreadable ancestor).
+            return !matches!(
+                fs::symlink_metadata(skill),
+                Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound
+            );
+        }
+        Err(_) => return true,
+    };
+    fw_core::storage::estop_active(&root, DAEMON_DIR)
+}
+
 /// Evaluate one PreToolUse event and return `Some(deny_envelope)` or `None` (allow).
 pub fn decide(
     event: &Value,
@@ -281,6 +302,9 @@ pub fn decide(
         .any(|e| e.starts_with(UNREADABLE));
     if any_unreadable {
         return Some(unreadable_deny(skill, &s, tool));
+    }
+    if estop_active(skill) {
+        return Some(estop_deny(skill, &s, tool));
     }
     if !s.enforce || !s.enabled {
         return None;
@@ -357,6 +381,9 @@ fn unverifiable_input(skill: &Path, what: &str, reason: &str) -> Option<Value> {
         .any(|e| e.starts_with(UNREADABLE))
     {
         return Some(unreadable_deny(skill, &s, what));
+    }
+    if estop_active(skill) {
+        return Some(estop_deny(skill, &s, what));
     }
     if !s.enforce || !s.enabled {
         return None;
@@ -502,5 +529,141 @@ mod tests {
                 "resolve={resolve_kind:?} cfg={cfg_kind:?}"
             );
         }
+    }
+
+    fn check_unverifiable(dir: &Path, paused: bool) {
+        let deep = format!("{}0{}", "[".repeat(130), "]".repeat(130));
+        for (raw, limit) in [
+            (r#"{"task":"oversized"}"#, 8),
+            (deep.as_str(), 1024),
+            (r#"{"a":1,"a":2}"#, 1024),
+            (r#"{"a":"\ud800"}"#, 1024),
+        ] {
+            let result = event_decision_with_limit(raw.as_bytes(), dir, limit, None, Some(&[]));
+            if paused {
+                let denial = result.unwrap();
+                let output = &denial["hookSpecificOutput"];
+                assert_eq!(output["permissionDecision"], "deny");
+                assert!(output["permissionDecisionReason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("global ESTOP active"));
+            } else {
+                assert_eq!(result, None);
+            }
+        }
+    }
+
+    #[test]
+    fn estop_overrides_disabled_and_advisory_dispatch_gate() {
+        let dir = std::env::temp_dir().join(format!("fw-estop-advisory-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("daemon")).unwrap();
+        let event = serde_json::json!({
+            "tool_name": "mcp__t3-code__delegate_task",
+            "tool_input": {"target": {"providerInstanceId": "codex"}, "task": "go"}
+        });
+        let check = || decide(&event, &dir, Some(1_700_000_000.0), Some(&[]));
+        for enabled in [false, true] {
+            let config = serde_json::json!({"dispatch_gate":{"enabled":enabled,"enforce":false}});
+            std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+            assert_eq!(check(), None);
+            for marker in ["daemon/ESTOP", ".daemon.estop-latch"] {
+                let path = dir.join(marker);
+                std::fs::write(&path, b"Orbis ESTOP\n").unwrap();
+                let denial = check().unwrap();
+                let output = &denial["hookSpecificOutput"];
+                assert_eq!(output["permissionDecision"], "deny");
+                assert!(output["permissionDecisionReason"].as_str().unwrap().contains("global ESTOP active"));
+                check_unverifiable(&dir, true);
+                std::fs::remove_file(path).unwrap();
+                check_unverifiable(&dir, false);
+                assert_eq!(check(), None);
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn estop_sentinel_and_latch_deny_dispatch_gate_when_enforced() {
+        let dir = std::env::temp_dir().join(format!(
+            "fw-dispatch-gate-estop-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = dir.join("daemon");
+        std::fs::create_dir_all(&daemon).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"team_gate":{"enabled":true,"enforce":true,"pools":{"claude":{"providers":["claude"]}}}}"#,
+        )
+        .unwrap();
+        let event = serde_json::json!({
+            "tool_name": "mcp__t3-code__delegate_task",
+            "tool_input": {"target": {"providerInstanceId": "claude", "model": "claude-opus-5-6"}, "task": "go"}
+        });
+        assert!(!estop_active(&dir));
+
+        std::fs::write(daemon.join("ESTOP"), b"{}").unwrap();
+        let denied = decide(&event, &dir, Some(1_700_000_000.0), Some(&[])).unwrap();
+        let reason = denied["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap();
+        assert!(reason.contains("global ESTOP active"), "{denied}");
+
+        std::fs::remove_file(daemon.join("ESTOP")).unwrap();
+        let latch = fw_core::storage::estop_latch_path(&daemon).unwrap();
+        std::fs::write(&latch, b"Orbis ESTOP\n").unwrap();
+        let denied_latch = decide(&event, &dir, Some(1_700_000_000.0), Some(&[])).unwrap();
+        assert!(
+            denied_latch["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap()
+                .contains("global ESTOP active")
+        );
+
+        std::fs::remove_file(&latch).unwrap();
+        assert!(!estop_active(&dir));
+
+        // Replacing <skill>/daemon with a symlink/junction pointing to an empty
+        // directory must fail closed.
+        let decoy = dir.join("decoy-empty");
+        std::fs::create_dir_all(&decoy).unwrap();
+        std::fs::remove_dir_all(&daemon).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&decoy, &daemon).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let status = std::process::Command::new("cmd")
+                .creation_flags(0x08000000)
+                .args(["/C", "mklink", "/J"])
+                .arg(&daemon)
+                .arg(&decoy)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        assert!(estop_active(&dir), "redirected <skill>/daemon must fail closed");
+        let denied_link = decide(&event, &dir, Some(1_700_000_000.0), Some(&[])).unwrap();
+        assert!(
+            denied_link["hookSpecificOutput"]["permissionDecisionReason"]
+                .as_str()
+                .unwrap()
+                .contains("global ESTOP active")
+        );
+        for enabled in [false, true] {
+            let config = serde_json::json!({"dispatch_gate":{"enabled":enabled,"enforce":false}});
+            std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+            check_unverifiable(&dir, true);
+        }
+        #[cfg(windows)]
+        std::fs::remove_dir(&daemon).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_file(&daemon).unwrap();
+        check_unverifiable(&dir, false);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

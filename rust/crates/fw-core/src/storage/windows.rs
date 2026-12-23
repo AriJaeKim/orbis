@@ -58,6 +58,7 @@ pub(super) fn open(parent: &File, leaf: &str, mode: Mode) -> io::Result<File> {
     };
     let (access, share, disp) = match mode {
         Mode::Directory => (FILE_TRAVERSE, RW, nt::FILE_OPEN),
+        Mode::DirPin => (FILE_READ_ATTRIBUTES, RW | FILE_SHARE_DELETE, nt::FILE_OPEN),
         Mode::Probe => (0, RW | FILE_SHARE_DELETE, nt::FILE_OPEN),
         Mode::Read => (FILE_READ_DATA, RW | FILE_SHARE_DELETE, nt::FILE_OPEN),
         Mode::Rotate => (DELETE, RW, nt::FILE_OPEN),
@@ -71,7 +72,7 @@ pub(super) fn open(parent: &File, leaf: &str, mode: Mode) -> io::Result<File> {
     let mut ios = IO_STATUS_BLOCK::default();
     let options = nt::FILE_SYNCHRONOUS_IO_NONALERT
         | nt::FILE_OPEN_REPARSE_POINT
-        | if mode == Mode::Directory {
+        | if matches!(mode, Mode::Directory | Mode::DirPin) {
             nt::FILE_DIRECTORY_FILE
         } else {
             nt::FILE_NON_DIRECTORY_FILE

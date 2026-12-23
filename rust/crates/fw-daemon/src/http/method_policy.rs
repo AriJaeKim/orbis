@@ -193,6 +193,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::ProjectDesignDoc(_) => matches!(method, "GET" | "HEAD" | "PUT" | "POST"),
         Resource::MemoryFiles => matches!(method, "GET" | "HEAD"),
         Resource::MemoryFile(_) => matches!(method, "GET" | "HEAD" | "PUT"),
+        Resource::Estop => matches!(method, "GET" | "HEAD" | "POST" | "DELETE"),
         Resource::WakeStatus => matches!(method, "GET" | "HEAD"),
         Resource::WakePoll | Resource::WakeDelivery => method == "POST",
         Resource::T3Read(_) => matches!(method, "GET" | "HEAD"),

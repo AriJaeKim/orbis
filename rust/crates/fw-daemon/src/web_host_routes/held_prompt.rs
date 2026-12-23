@@ -73,6 +73,13 @@ impl HeldPrompt {
         now: DateTime<Utc>,
         prompt_lock: Option<crate::storage::FileLock>,
     ) {
+        // ESTOP can engage after the tick reserves a prompt but before this worker runs.
+        if config.prompt_threads.as_ref().is_some_and(|threads| {
+            threads.lock().map_or(true, |store| crate::estop::active(store.state_dir()))
+        }) {
+            config.restore_held_prompt(self);
+            return;
+        }
         let mut in_flight = InFlightHeldGuard {
             config,
             id: self.candidate.id.clone(),
@@ -164,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn take_due_prompt_transfers_prompt_lock_and_409_requeues_held_prompt() {
+    fn estop_and_409_preserve_held_prompt_until_locked_resume() {
         let dir = crate::storage::tests::temp_root("fw-held-prompt-lock");
         let now = Utc::now();
         let reset_ms = now.timestamp_millis() - 1_000;
@@ -214,6 +221,23 @@ mod tests {
             status: &status,
             providers: &providers,
         };
+
+        let sessions = crate::runner::SessionService::without_runner(ThreadStore::open(&dir).unwrap());
+        let server = crate::http::LoopbackServer::bind(0, None).unwrap().with_web_host(cfg.clone());
+        crate::estop::engage(&dir, None, now).unwrap();
+        server.tick_usage_limit_recovery(&snap, &sessions, now);
+        let queued = || cfg.held_prompts.as_ref().unwrap().lock().unwrap()[&thread.id].in_flight_gen.is_none();
+        assert!(queued());
+        assert_eq!(sessions.get_thread(&thread.id).unwrap().messages.len(), 1);
+        crate::estop::clear(&dir).unwrap();
+
+        // Also cover ESTOP engaging between reservation and execution.
+        let (reserved, lock) = cfg.take_due_prompt(&prod_store, &status, now).unwrap();
+        crate::estop::engage(&dir, None, now).unwrap();
+        reserved.resume_with_lock(&snap, &cfg, now, Some(lock));
+        assert!(queued());
+        assert_eq!(sessions.get_thread(&thread.id).unwrap().messages.len(), 1);
+        crate::estop::clear(&dir).unwrap();
 
         // 1. If a peer DEV daemon holds the prompt lock, `take_due_prompt` skips it
         //    and leaves it queued; direct `resume_with_lock(..., None)` getting 409

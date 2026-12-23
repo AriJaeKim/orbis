@@ -316,6 +316,11 @@ fn handle_send(
     let from = caller.canonical();
     req.to = canonical_recipient(svc, req.to);
     let ml_isolation = effective_ml_isolation(svc, web);
+    if (req.to.starts_with("t3:") || req.urgency == crate::wake_inbox::MessageUrgency::Urgent)
+        && svc.check_estop().is_err()
+    {
+        return error(503, crate::estop::BLOCKED);
+    }
     let ml_tainted = is_ml_tainted(svc, &caller, &req);
     if ml_isolation && ml_tainted && !caller.allow_ml() {
         return error(403, "send_forbidden");
