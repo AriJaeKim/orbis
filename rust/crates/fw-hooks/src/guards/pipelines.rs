@@ -507,14 +507,16 @@ fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) ->
             let ends = matches!(p, "fi" | "done" | "esac");
             let reads = matches!(exe.as_str(), "read" | "mapfile" | "readarray");
             let mut input = objects.listed;
-            // `done 3< <(...)` gives the files to `read -u 3`.
+            // `done 3< <(...)` and `mapfile -u 3 files 3< <(...)` read the files, too.
             let substituted = args.iter().any(|arg| arg.ends_with(redirects::PROCESS));
-            if (ends && substituted) || ((ends || reads) && redirects::replaces_stdin(args)) {
+            let replaces = substituted || redirects::replaces_stdin(args);
+            if (ends || reads) && replaces {
                 input = Listing::substituted(stage, ps, dirs.dir());
             }
             // The end of a compound command passes on what its commands wrote.
             if ends {
-                if let Some(finding) = variables.close(input, groups.len(), dirs.dir()) {
+                let input = (p == "done" || replaces || !input.is_empty()).then_some(input);
+                if let Some(finding) = variables.close(input, groups.len()) {
                     return Some(finding);
                 }
                 objects.opaque |= data.is_none();
@@ -567,7 +569,7 @@ fn scan_pipelines(text: &str, ps: bool, dir: &Dir, bodies: &mut Vec<Rc<str>>) ->
             }
             if reads {
                 variables.read(&exe, plain(args), input, groups.len());
-            } else if let Some(finding) = variables.removed(&words, groups.len(), dirs.dir()) {
+            } else if let Some(finding) = variables.removed(&words, dirs.dir()) {
                 return Some(finding);
             }
             if let Some(at) = xargs {

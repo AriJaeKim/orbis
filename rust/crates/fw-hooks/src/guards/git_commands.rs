@@ -26,21 +26,37 @@ impl Invocation<'_> {
 
     /// Whether the command removes or moves files of the working tree.
     pub(super) fn removes(&self) -> bool {
-        let options = || self.rest.iter().take_while(|arg| *arg != "--");
-        // `git clean -e` takes a pattern.
-        let previews = |arg: &String| {
-            arg == "--dry-run"
-                || arg.strip_prefix('-').is_some_and(|flags| {
-                    !flags.starts_with('-') && flags.split('e').next().unwrap_or("").contains('n')
-                })
-        };
-        let changes = match self.verb.to_ascii_lowercase().as_str() {
-            "rm" => !options().any(|arg| arg == "--cached"),
-            "mv" | "clean" => true,
-            _ => false,
-        };
-        changes && !options().any(previews)
+        let verb = self.verb.to_ascii_lowercase();
+        if !matches!(verb.as_str(), "rm" | "mv" | "clean") {
+            return false;
+        }
+        // The last one of an option and its opposite counts.
+        let (mut previews, mut cached) = (false, false);
+        let mut it = self.rest.iter().take_while(|arg| *arg != "--");
+        while let Some(arg) = it.next() {
+            if is_long(arg, "--no-dry-run", 6) {
+                previews = false;
+            } else if is_long(arg, "--dry-run", 3) {
+                previews = true;
+            } else if is_long(arg, "--no-cached", 6) {
+                cached = false;
+            } else if is_long(arg, "--cached", 3) {
+                cached = true;
+            } else if let Some(flags) = arg.strip_prefix('-').filter(|f| !f.starts_with('-')) {
+                previews |= flags.split('e').next().unwrap_or("").contains('n');
+            }
+            if verb == "clean" && takes_exclusion(arg) {
+                it.next();
+            }
+        }
+        !(previews || (verb == "rm" && cached))
     }
+}
+
+/// Whether the next word is the pattern of an option of `git clean` that names what it keeps.
+pub(super) fn takes_exclusion(arg: &str) -> bool {
+    (is_long(arg, "--exclude", 3) && !arg.contains('='))
+        || matches!(short_value(arg, "e"), Some((_, "")))
 }
 
 /// Read the options before the verb of `git`. `exe` can also be a dashed name such as `git-rm`.

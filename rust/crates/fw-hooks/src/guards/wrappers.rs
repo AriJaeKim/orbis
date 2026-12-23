@@ -19,6 +19,17 @@ pub(super) fn is_shell_keyword(word: &str) -> bool {
     )
 }
 
+/// The number of words of a command before the program that it runs: a keyword, or `for name do`,
+/// which loops over the arguments of the script.
+pub(super) fn keywords(words: &[String]) -> usize {
+    let is = |at: usize, names: &[&str]| words.get(at).is_some_and(|w| names.contains(&w.as_str()));
+    if is(0, &["for", "select"]) && is(2, &["do"]) {
+        3
+    } else {
+        usize::from(words.first().is_some_and(|word| is_shell_keyword(word)))
+    }
+}
+
 pub(super) fn is_env_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(k, _)| {
         let k = k.trim_end_matches('+').split('[').next().unwrap_or("");
@@ -43,9 +54,9 @@ pub(super) fn peel_wrappers(mut parts: &[String]) -> Option<(&str, &[String])> {
             parts = rest;
             continue;
         }
-        // `for name do command` loops over the arguments of the script.
-        if program == "for" && rest.get(1).is_some_and(|word| word == "do") {
-            parts = &rest[2..];
+        let before = keywords(parts);
+        if before > 0 {
+            parts = &parts[before..];
             continue;
         }
         let exe = windows_hardline::normalize_exe(program);

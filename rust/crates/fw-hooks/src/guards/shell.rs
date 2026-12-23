@@ -597,10 +597,9 @@ pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option
                 let args = &lower_words[offset + 1..end];
                 let all_args = &lower_words[offset + 1..];
                 let raw_args = &raw_words[offset + 1..];
-                if super::wrappers::is_shell_keyword(program)
-                    || (program.contains('=') && !program.starts_with('-'))
-                {
-                    offset += 1;
+                let before = super::wrappers::keywords(&lower_words[offset..end]);
+                if before > 0 || (program.contains('=') && !program.starts_with('-')) {
+                    offset += before.max(1);
                     continue;
                 }
                 let base = program.rsplit(['/', '\\']).next().unwrap_or("");

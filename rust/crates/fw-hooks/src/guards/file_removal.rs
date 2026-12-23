@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    command_context, fetch_exec, git_commands, listings, parallel, redirects, shell,
+    command_context, fetch_exec, git_branches, git_commands, listings, parallel, redirects, shell,
     windows_hardline::normalize_exe, wrappers,
 };
 use std::collections::HashSet;
@@ -145,7 +145,12 @@ impl Given {
 
     /// Whether a word is exactly one of the files, and no name made from it such as `$1.bak`.
     fn stands(&self, word: &str) -> bool {
-        let word = word.strip_prefix("./").unwrap_or(word);
+        // The names are relative to the current directory.
+        let here = ["./", "$PWD/", "${PWD}/", "$(pwd)/", "`pwd`/"];
+        let mut word = word;
+        while let Some(rest) = here.iter().find_map(|here| word.strip_prefix(here)) {
+            word = rest;
+        }
         if matches!(word, "{}" | "%1") {
             return true;
         }
@@ -245,27 +250,69 @@ fn overwrites(exe: &str, args: &[String], given: &Given) -> bool {
             // The names that `xargs` adds come last, where the target is.
             !args.iter().any(into) && copies_over && last.is_none_or(|word| given.stands(word))
         }
-        _ => edits_in_place(exe, args),
+        _ => {
+            output_file(exe, args).is_some_and(|path| path.is_empty() || given.stands(path))
+                || edits_in_place(exe, args)
+        }
     }
 }
 
-/// Whether options make an editor or an interpreter write to the files that it reads. Arguments
-/// can be lowercase.
+/// The file that `sort` or `uniq` writes to. It is empty when the option of `sort` has no value yet.
+pub(super) fn output_file<'a>(exe: &str, args: &'a [String]) -> Option<&'a str> {
+    if exe == "uniq" {
+        let long = ["skip-fields", "skip-chars", "check-chars"];
+        return listings::parse(args, "fsw", &long).1.get(1).copied();
+    }
+    let mut it = args.iter().take_while(|arg| *arg != "--");
+    while let Some(arg) = it.next().filter(|_| exe == "sort") {
+        let attached = match command_context::short_value(arg, "ktSTo") {
+            Some(('o', attached)) => attached,
+            Some((_, "")) => {
+                it.next();
+                continue;
+            }
+            None if git_branches::is_long(arg, "--output", 3) => {
+                arg.split_once('=').map_or("", |(_, value)| value)
+            }
+            _ => continue,
+        };
+        let next = || it.next().map_or("", String::as_str);
+        return Some(
+            Some(attached)
+                .filter(|a| !a.is_empty())
+                .unwrap_or_else(next),
+        );
+    }
+    None
+}
+
+/// Whether options make `awk` load its extension that writes to the files that it reads.
+fn loads_inplace(args: &[String]) -> bool {
+    let loads = |arg: &str| {
+        let long = arg.split('=').next().unwrap_or("");
+        let named = |name: &str| long.len() > 3 && name.starts_with(long);
+        // The options before `i`, `f`, and `W` in a cluster take no value.
+        let short = command_context::short_value(arg, "ifWFveEdDLlop");
+        arg.contains("@include")
+            || (long.len() > 2 && "--include".starts_with(long))
+            || named("--file")
+            || short.is_some_and(|(option, _)| "ifW".contains(option))
+    };
+    args.iter().enumerate().any(|(at, arg)| {
+        let before = at.checked_sub(1).map(|at| args[at].as_str());
+        arg.contains("inplace")
+            && (loads(arg) || before.is_some_and(|b| b.starts_with('-') && loads(b)))
+    })
+}
+
+/// Whether options make an editor or an interpreter write to the files that it reads.
 pub(super) fn edits_in_place(exe: &str, args: &[String]) -> bool {
     // The options that take no value, and those whose value can be the next word.
     let (flags, values) = match exe {
-        "sed" => ("nErsuz", ""),
-        "perl" => ("01234567lnpaswWtTuUcXSfgdh", "eEI"),
-        "ruby" => ("01234567lnpaswWvScyhU", "eErIC"),
-        "awk" | "gawk" => {
-            let includes = |arg: &String| {
-                arg == "--include" || arg.starts_with("--include=") || arg.starts_with("-i")
-            };
-            return args.iter().enumerate().any(|(at, arg)| {
-                let value = args.get(at + 1).filter(|_| !arg.contains("inplace"));
-                includes(arg) && value.unwrap_or(arg).contains("inplace")
-            });
-        }
+        "sed" => ("nErsuzbal", "ef"),
+        "perl" => ("01234567lnpaswWtTuUcCXSfgd", "eEI"),
+        "ruby" => ("01234567lnpaswWvScyhUd", "eErIC"),
+        "awk" | "gawk" => return loads_inplace(args),
         _ => return false,
     };
     let mut it = args.iter().take_while(|arg| *arg != "--");
@@ -276,18 +323,26 @@ pub(super) fn edits_in_place(exe: &str, args: &[String]) -> bool {
         {
             return true;
         }
-        let Some(cluster) = arg.strip_prefix('-').filter(|text| !text.is_empty()) else {
+        let Some(mut rest) = arg.strip_prefix('-').filter(|text| !text.is_empty()) else {
             // GNU `sed` takes options after its operands.
             if exe == "sed" {
                 continue;
             }
             return false;
         };
-        let rest = cluster.trim_start_matches(|c| flags.contains(c));
-        // `sed -I` is the option of BSD, and `-ei` can be a lowercase `-Ei`.
-        let sed =
-            exe == "sed" && (rest.starts_with('I') || rest == "ei" || rest.starts_with("ei."));
-        if rest.starts_with('i') || sed {
+        while let Some(flag) = rest.chars().next().filter(|c| flags.contains(*c)) {
+            rest = &rest[1..];
+            // `-0xFF` has a hexadecimal number, and `-CSD` has letters of its own.
+            rest = match flag {
+                '0' if exe == "perl" && rest.starts_with(['x', 'X']) => {
+                    rest[1..].trim_start_matches(|c: char| c.is_ascii_hexdigit())
+                }
+                'C' => rest.trim_start_matches(|c: char| "0123456789IOESDALoa".contains(c)),
+                _ => rest,
+            };
+        }
+        // `sed -I` is the option of BSD.
+        if rest.starts_with('i') || (exe == "sed" && rest.starts_with('I')) {
             return true;
         }
         if rest.len() == 1 && values.contains(rest) {

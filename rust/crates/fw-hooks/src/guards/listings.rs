@@ -81,7 +81,7 @@ pub(super) fn selects_names(expression: &[String], whole: bool) -> bool {
 
 /// The options of a command, each with its value or `""`, and its operands. `short` and `long`
 /// name the options that take a value.
-fn parse<'a>(
+pub(super) fn parse<'a>(
     args: &'a [String],
     short: &str,
     long: &[&str],
@@ -172,6 +172,20 @@ const GREP_VALUES: &[&str] = &[
     "label",
 ];
 
+const LS_VALUES: &[&str] = &[
+    "ignore",
+    "hide",
+    "width",
+    "tabsize",
+    "block-size",
+    "format",
+    "indicator-style",
+    "quoting-style",
+    "sort",
+    "time",
+    "time-style",
+];
+
 const FD_VALUES: &[&str] = &[
     "exclude",
     "extension",
@@ -209,7 +223,7 @@ pub(super) struct Listing {
 }
 
 impl Listing {
-    fn is_empty(self) -> bool {
+    pub(super) fn is_empty(self) -> bool {
         !self.grants && !self.root
     }
 
@@ -285,7 +299,21 @@ impl Listing {
                 ..paths(win::ps_target_operands(args), dir)
             },
             "ls" | "dir" => {
-                let (_, operands) = parse(args, "I", &["ignore", "hide"]);
+                // The width in `ls -w 80` is no path. `ls -T` takes no value on macOS.
+                let is_width = |at: usize| {
+                    args[at].parse::<u32>().is_ok()
+                        && at.checked_sub(1).is_some_and(|before| {
+                            let option = args[before].as_str();
+                            option.starts_with('-')
+                                && !option.starts_with("--")
+                                && option.ends_with(['w', 'T'])
+                        })
+                };
+                let args: Vec<String> = (0..args.len())
+                    .filter(|at| !is_width(*at))
+                    .map(|at| args[at].clone())
+                    .collect();
+                let (_, operands) = parse(&args, "I", LS_VALUES);
                 // `~/*.log` are some files of a home folder.
                 let some = |path: &&str| {
                     let path = directories::resolve(dir, path);
@@ -422,43 +450,73 @@ pub(super) fn loop_values(words: &[String]) -> Option<(&str, Option<&[String]>)>
     Some((words.get(1)?, values))
 }
 
+/// Whether an absolute folder is a protected root, or the current directory or one around it.
+fn holds(folder: &str, dir: Option<&str>) -> bool {
+    let path = |path: &str| {
+        let path = directories::normalize(path).to_ascii_lowercase();
+        format!("{}/", path.trim_end_matches('/'))
+    };
+    (folder.starts_with('/') || folder.contains(':'))
+        && (protected_path(folder) || dir.is_none_or(|dir| path(dir).starts_with(&path(folder))))
+}
+
 /// The variables that a word has the values of, in a place where they can name a listed file.
 /// `build/$name` names a file of another folder.
 fn expansions<'a>(word: &'a str, dir: Option<&'a str>) -> impl Iterator<Item = &'a str> {
+    // The start of the path around the variable, and the end of the text that was read for it.
+    let (mut start, mut read) = (0, 0);
     word.match_indices('$').filter_map(move |(at, _)| {
+        let ends = |c: char| c.is_whitespace() || "'\"=".contains(c);
+        if let Some((last, end)) = word[read..at].rmatch_indices(ends).next() {
+            start = read + last + end.len();
+        }
+        read = at;
         let named = word[at + 1..].trim_start_matches('{');
         let end = named.find(|c: char| !(c.is_alphanumeric() || c == '_'));
         let name = &named[..end.unwrap_or(named.len())];
-        let before = word[..at]
-            .rsplit(|c: char| c.is_whitespace() || "'\"=".contains(c))
-            .next()
-            .unwrap_or("");
-        let folder = before.rsplit_once('/').map_or("", |(folder, _)| folder);
-        let elsewhere = folder.starts_with(|c: char| c.is_alphanumeric())
+        let folder = word[start..at].rsplit_once('/').map_or("", |(f, _)| f);
+        let elsewhere = folder.starts_with(|c: char| c.is_alphanumeric() || c == '/')
             && !folder.contains(['$', '`'])
             && !folder.contains("..")
+            && !holds(folder, dir)
             && !reaches(folder, dir);
         (!name.is_empty() && !elsewhere).then_some(name)
     })
+}
+
+/// The bits of the compound commands inside `depth` others. The last bit is for all deeper ones.
+fn inside(depth: usize) -> u64 {
+    u32::try_from(depth + 1).map_or(0, |bits| u64::MAX.checked_shl(bits).unwrap_or(0))
 }
 
 /// Shell variables that hold the names of listed files.
 #[derive(Default)]
 pub(super) struct Variables {
     known: HashMap<String, Listing>,
-    /// Variables that a loop reads before the files are known, as in `done < <(find .collab)`,
-    /// each with the number of compound commands that are open there.
-    waiting: HashMap<String, usize>,
-    /// The commands that can remove files through them, with the same number.
-    commands: Vec<(usize, Vec<String>)>,
+    /// Variables with values that a loop reads before the files are known, as in
+    /// `done < <(find .collab)`. The bits stand for the numbers of compound commands that are open
+    /// where the values are read.
+    waiting: HashMap<String, u64>,
+    /// The commands that can remove files through them, with the variables that each one uses.
+    commands: Vec<(Vec<String>, HashMap<String, u64>)>,
 }
 
 impl Variables {
-    fn set(&mut self, name: &str, listed: Listing) {
+    /// Give a variable new values. `adds` tells whether it keeps the earlier ones.
+    fn set(&mut self, name: &str, mut listed: Listing, mut waits: u64, adds: bool) {
+        if adds {
+            listed.add(self.known.get(name).copied().unwrap_or_default());
+            waits |= self.waiting.get(name).copied().unwrap_or(0);
+        }
         if listed.is_empty() {
             self.known.remove(name);
         } else {
             self.known.insert(name.to_owned(), listed);
+        }
+        if waits == 0 {
+            self.waiting.remove(name);
+        } else {
+            self.waiting.insert(name.to_owned(), waits);
         }
     }
 
@@ -476,93 +534,115 @@ impl Variables {
         (listed, names)
     }
 
+    /// The variables in words that wait for their files.
+    fn waits(&self, words: &[String], dir: Option<&str>) -> HashMap<String, u64> {
+        if self.waiting.is_empty() {
+            return HashMap::new();
+        }
+        let used = words.iter().flat_map(|word| expansions(word, dir));
+        used.filter_map(|name| Some((name.to_owned(), *self.waiting.get(name)?)))
+            .collect()
+    }
+
     /// Record the variables that `read` fills from its input. `depth` is the number of open
     /// compound commands.
     pub(super) fn read(&mut self, exe: &str, args: &[String], listed: Listing, depth: usize) {
+        let waits = if listed.is_empty() && depth > 0 {
+            1 << depth.min(63)
+        } else {
+            0
+        };
         for name in read_names(exe, args) {
-            self.set(&name, listed);
-            if listed.is_empty() && depth > 0 {
-                self.waiting.insert(name, depth);
-            }
+            self.set(&name, listed, waits, false);
         }
     }
 
     /// Follow a value into another variable, as in `for x in $files` and `x=$file`.
     pub(super) fn follow(&mut self, words: &[String], dir: Option<&str>) {
-        if self.known.is_empty() {
+        if self.known.is_empty() && self.waiting.is_empty() {
             return;
         }
+        let copy = |variables: &mut Self, name: &str, values: &[String], adds: bool| {
+            let listed = variables.used(values, dir).0;
+            let waits = variables.waits(values, dir).values().fold(0, |a, b| a | b);
+            variables.set(name, listed, waits, adds);
+        };
         if let Some((name, values)) = loop_values(words) {
-            self.set(name, self.used(values.unwrap_or(&[]), dir).0);
+            copy(self, name, values.unwrap_or(&[]), false);
             return;
         }
+        let mut declares = false;
         for word in words {
             if wrappers::is_env_assignment(word) {
-                let listed = self.used(std::slice::from_ref(word), dir).0;
-                self.set(word.split(['=', '+', '[']).next().unwrap_or(""), listed);
-            } else if !wrappers::is_shell_keyword(word) {
+                let name = word.split(['=', '+', '[']).next().unwrap_or("");
+                // `x+=` and `x[1]=` keep the other values.
+                let adds = !word[name.len()..].starts_with('=');
+                copy(self, name, std::slice::from_ref(word), adds);
+            } else if DECLARES.contains(&word.as_str()) {
+                declares = true;
+            } else if !declares && !wrappers::is_shell_keyword(word) {
                 break;
             }
         }
     }
 
     /// The finding for a command that removes files through a variable.
-    pub(super) fn removed(
-        &mut self,
-        words: &[String],
-        depth: usize,
-        dir: Option<&str>,
-    ) -> Option<Finding> {
-        if !self.waiting.is_empty() {
-            let used = words.iter().flat_map(|word| expansions(word, dir));
-            let names = used.filter(|name| self.waiting.contains_key(*name));
-            let names: HashSet<String> = names.map(str::to_owned).collect();
-            if !names.is_empty() && file_removal::removes_files(words, &Given::grants(names)) {
-                self.commands.push((depth, words.to_vec()));
-            }
+    pub(super) fn removed(&mut self, words: &[String], dir: Option<&str>) -> Option<Finding> {
+        let waits = self.waits(words, dir);
+        let names = || waits.keys().cloned().collect();
+        if !waits.is_empty() && file_removal::removes_files(words, &Given::grants(names())) {
+            self.commands.push((words.to_vec(), waits));
         }
-        self.finding(words, dir)
-    }
-
-    fn finding(&self, words: &[String], dir: Option<&str>) -> Option<Finding> {
         let (listed, names) = self.used(words, dir);
         (!names.is_empty() && file_removal::removes_files(words, &listed.given(names)))
             .then(|| listed.removed(words))
             .flatten()
     }
 
-    /// Give the files to the loops that closed, when `depth` compound commands are still open.
-    pub(super) fn close(
-        &mut self,
-        listed: Listing,
-        depth: usize,
-        dir: Option<&str>,
-    ) -> Option<Finding> {
-        if self.waiting.is_empty() {
-            return None;
-        }
-        let closed = self.waiting.extract_if(|_, at| *at > depth);
-        let closed: Vec<String> = closed.map(|(name, _)| name).collect();
-        if !listed.is_empty() {
-            for name in closed {
-                self.set(&name, listed);
+    /// Give the files to the compound commands that closed, when `depth` others are still open.
+    /// Without `listed`, the ones around them can still give files to them.
+    pub(super) fn close(&mut self, listed: Option<Listing>, depth: usize) -> Option<Finding> {
+        let closed = inside(depth);
+        let around = if listed.is_none() && depth > 0 {
+            1 << depth.min(63)
+        } else {
+            0
+        };
+        let listed = listed.unwrap_or_default();
+        let known = &mut self.known;
+        self.waiting.retain(|name, waits| {
+            if *waits & closed != 0 {
+                *waits = (*waits & !closed) | around;
+                if !listed.is_empty() {
+                    known.entry(name.clone()).or_default().add(listed);
+                }
             }
-            let mut commands = self.commands.iter().filter(|(at, _)| *at > depth);
-            let finding = commands.find_map(|(_, words)| self.finding(words, dir));
-            if finding.is_some() {
-                return finding;
+            *waits != 0
+        });
+        let mut finding = None;
+        self.commands.retain_mut(|(words, waits)| {
+            let mut names = HashSet::new();
+            waits.retain(|name, waits| {
+                if *waits & closed != 0 {
+                    *waits = (*waits & !closed) | around;
+                    names.insert(name.clone());
+                }
+                *waits != 0
+            });
+            if finding.is_none()
+                && !(names.is_empty() || listed.is_empty())
+                && file_removal::removes_files(words, &listed.given(names))
+            {
+                finding = listed.removed(words);
             }
-        }
-        // `done` can still give files to the commands of an `if` that closed inside its loop.
-        if self.waiting.is_empty() {
-            self.commands.clear();
-        }
-        for (at, _) in &mut self.commands {
-            *at = depth.min(*at);
-        }
-        None
+            !waits.is_empty()
+        });
+        finding
     }
 }
+
+/// Commands that assign values to variables.
+const DECLARES: &[&str] = &["local", "declare", "typeset", "export", "readonly"];
 
 /// Whether a PowerShell command changes the files that it gets as objects from a pipe.
 pub(super) fn changes_objects(exe: &str, words: &[String]) -> bool {
@@ -581,7 +661,7 @@ pub(super) fn changes_objects(exe: &str, words: &[String]) -> bool {
     let writes = matches!(exe, "set-content" | "sc" | "add-content" | "ac");
     if !writes && !matches!(exe, "out-file" | "tee-object" | "tee") {
         return matches!(exe, "copy-item" | "cpi" | "cp" | "copy")
-            && args.last().is_some_and(|word| object(word));
+            && self_repo::ps_transfer(exe, args).1.is_some_and(object);
     }
     // The path is the first operand, or the value of a parameter.
     let mut path = None;
@@ -595,23 +675,14 @@ pub(super) fn changes_objects(exe: &str, words: &[String]) -> bool {
             Some((key, value)) => (key.to_ascii_lowercase(), Some(value)),
             None => (option.to_ascii_lowercase(), None),
         };
-        let values = [
-            "value",
-            "encoding",
-            "filter",
-            "include",
-            "exclude",
-            "credential",
-            "stream",
-            "width",
-            "inputobject",
-            "variable",
-        ];
+        let values = ["value", "encoding", "width", "inputobject", "variable"];
         if win::is_ps_path_param(&key) {
             return value.or_else(|| it.next()).is_some_and(object);
         }
-        if value.is_none() && key.len() > 1 && values.iter().any(|name| name.starts_with(&key)) {
-            it.next();
+        let takes = key.len() > 1 && values.iter().any(|name| name.starts_with(&key));
+        if value.is_none() && (takes || win::is_ps_non_path_value_flag(arg)) {
+            // An array value goes on after each closing comma.
+            while it.next().is_some_and(|value| value.ends_with(',')) {}
         }
     }
     // Objects of `Get-ChildItem` give their paths to `Set-Content`, but not to `Out-File`.
