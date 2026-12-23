@@ -83,32 +83,50 @@ const RISKY: char = '\u{1}';
 
 /// Replace each command substitution with `$`, marking those whose text names a protected
 /// path. `rm -rf "$(mktemp -d)"` is reviewed, while `rm -rf $(echo /)` is destructive.
-fn collapse_substitutions(text: &str, ps: bool) -> String {
+/// Returns the text after each pass, because a `$(` that is only printed can pair with a later `)`.
+/// The same goes for a backtick, so text with one is also read without pairing them.
+fn collapse_substitutions(text: &str, ps: bool) -> Vec<String> {
+    static ESCAPED: OnceLock<Regex> = OnceLock::new();
     static PARENS: OnceLock<Regex> = OnceLock::new();
     static ALL: OnceLock<Regex> = OnceLock::new();
-    let re = if ps {
-        PARENS.get_or_init(|| Regex::new(r"\$\(([^()]*)\)").unwrap())
-    } else {
-        ALL.get_or_init(|| Regex::new(r"\$\(([^()`]*)\)|`([^`]*)`").unwrap())
-    };
-    let mut current = text.to_owned();
-    // Innermost first. The caller has already bounded substitution depth.
-    for _ in 0..=deobfuscate::MAX_SUBSTITUTION_DEPTH {
-        let next = re.replace_all(&current, |cap: &regex::Captures<'_>| {
-            let body = cap.get(1).or_else(|| cap.get(2)).map_or("", |m| m.as_str());
-            if names_protected_path(body) {
-                format!("${RISKY}")
-            } else {
-                "$".to_owned()
-            }
+    let parens = PARENS.get_or_init(|| Regex::new(r"\$\(([^()]*)\)").unwrap());
+    let all = ALL.get_or_init(|| Regex::new(r"\$\(([^()`]*)\)|`([^`]*)`").unwrap());
+    let mut plain = text.to_owned();
+    if !ps {
+        // An escaped opener starts nothing. Keep it out of the passes.
+        let escaped = ESCAPED.get_or_init(|| Regex::new(r"\\(?:\$\(|[\s\S])").unwrap());
+        let opened = escaped.replace_all(text, |cap: &regex::Captures<'_>| match &cap[0] {
+            r"\$(" => "\\$\u{2}".to_owned(),
+            r"\`" => "\\\u{3}".to_owned(),
+            pair => pair.to_owned(),
         });
-        if next == current {
-            break;
-        }
-        current = next.into_owned();
+        plain = opened.into_owned();
     }
-    // Anything left could not be resolved.
-    current.replace("$(", &format!("${RISKY}("))
+    let backticks = !ps && plain.contains('`');
+    let restore = |text: &str| text.replace('\u{2}', "(").replace('\u{3}', "`");
+    let mut passes = Vec::new();
+    for re in backticks.then_some(all).into_iter().chain([parens]) {
+        let mut current = plain.clone();
+        // Innermost first. The caller has already bounded substitution depth.
+        for _ in 0..=deobfuscate::MAX_SUBSTITUTION_DEPTH {
+            let next = re.replace_all(&current, |cap: &regex::Captures<'_>| {
+                let body = cap.get(1).or_else(|| cap.get(2)).map_or("", |m| m.as_str());
+                if names_protected_path(body) {
+                    format!("${RISKY}")
+                } else {
+                    "$".to_owned()
+                }
+            });
+            if next == current {
+                break;
+            }
+            current = next.into_owned();
+            passes.push(restore(&current));
+        }
+        // Anything left could not be resolved.
+        passes.push(restore(&current.replace("$(", &format!("${RISKY}("))));
+    }
+    passes
 }
 
 fn names_protected_path(body: &str) -> bool {
@@ -383,9 +401,7 @@ pub(super) fn inspect_hardline(
         }
         let expanded = ansi_c::expand_ansi_c_quotes(&heredoc_masked, &mut budget)?;
         let newline_masked = deobfuscate::mask_quoted_newlines(&expanded, &mut budget)?;
-        let normalized = deobfuscate::normalize_for_detection(&newline_masked, is_ps, &mut budget)?;
-        let unquoted = deobfuscate::unquote_simple_words(&normalized, is_ps, &mut budget)?;
-        let mut substitutions = Vec::new();
+        let readings = ansi_c::readings(&newline_masked, is_ps, &mut budget)?;
         let original = deobfuscate::mask_quoted_prose(&expanded, &mut budget, &mut Vec::new())?;
         if positionless_hardline_re().is_match(&original) || context::fork_loop(&original) {
             return Ok(Some(HardlineKind::Destructive));
@@ -393,41 +409,9 @@ pub(super) fn inspect_hardline(
         if fetch_exec::detect_fetch_exec(&original)
             || fetch_exec::has_fetch_chain(&expanded)
             || fetch_subst::runs_fetched_substitution(&expanded)?
-            || fetch_subst::runs_fetched_substitution(&unquoted)?
         {
             return Ok(Some(HardlineKind::FetchExec));
         }
-        let fetch_surface =
-            deobfuscate::mask_quoted_prose(&unquoted, &mut budget, &mut substitutions)?;
-        for range in substitutions {
-            queue.push((
-                unquoted[range].to_owned(),
-                depth + 1,
-                is_ps,
-                false,
-                dir.clone(),
-            ));
-        }
-        // Keep prose masked globally. Only actual command-position carriers
-        // below can reintroduce their arguments as executable text.
-        if positionless_hardline_re().is_match(&fetch_surface) {
-            return Ok(Some(HardlineKind::Destructive));
-        }
-        if fetch_exec::detect_fetch_exec(&fetch_surface) {
-            return Ok(Some(HardlineKind::FetchExec));
-        }
-
-        let mut seen_variants = Vec::new();
-        // Inspect the outer invocation as well as each command substitution.
-        for text in [&expanded, &normalized, &unquoted] {
-            if text.contains("$(") || (!is_ps && text.contains('`')) {
-                let collapsed = collapse_substitutions(text, is_ps);
-                if !seen_variants.contains(&collapsed) {
-                    seen_variants.push(collapsed);
-                }
-            }
-        }
-        let mut payloads = std::collections::HashSet::new();
         let windows = context::windows_variant(&expanded);
         let windows = windows
             .replace("$env:ComSpec", "cmd")
@@ -437,12 +421,55 @@ pub(super) fn inspect_hardline(
             .get_or_init(|| Regex::new(r"(?i)\b(rd|rmdir|del|erase)/([sqf])\b").unwrap())
             .replace_all(&windows, "$1 /$2")
             .into_owned();
-        if windows != unquoted
-            && fetch_exec::detect_fetch_exec(&fetch_surface.replace(['`', '^'], ""))
-        {
-            return Ok(Some(HardlineKind::FetchExec));
+        for (_, unquoted) in &readings {
+            if fetch_subst::runs_fetched_substitution(unquoted)? {
+                return Ok(Some(HardlineKind::FetchExec));
+            }
+            let mut substitutions = Vec::new();
+            let fetch_surface =
+                deobfuscate::mask_quoted_prose(unquoted, &mut budget, &mut substitutions)?;
+            for range in substitutions {
+                queue.push((
+                    unquoted[range].to_owned(),
+                    depth + 1,
+                    is_ps,
+                    false,
+                    dir.clone(),
+                ));
+            }
+            // Keep prose masked globally. Only actual command-position carriers
+            // below can reintroduce their arguments as executable text.
+            if positionless_hardline_re().is_match(&fetch_surface) {
+                return Ok(Some(HardlineKind::Destructive));
+            }
+            if fetch_exec::detect_fetch_exec(&fetch_surface)
+                || (windows != *unquoted
+                    && fetch_exec::detect_fetch_exec(&fetch_surface.replace(['`', '^'], "")))
+            {
+                return Ok(Some(HardlineKind::FetchExec));
+            }
         }
-        for variant in [expanded, unquoted, normalized, newline_masked, windows] {
+
+        let mut seen_variants = Vec::new();
+        // Inspect the outer invocation as well as each command substitution.
+        let rewritten = readings
+            .iter()
+            .flat_map(|(normalized, unquoted)| [normalized, unquoted]);
+        for text in std::iter::once(&expanded).chain(rewritten) {
+            if text.contains("$(") || (!is_ps && text.contains('`')) {
+                for collapsed in collapse_substitutions(text, is_ps) {
+                    if !seen_variants.contains(&collapsed) {
+                        seen_variants.push(collapsed);
+                    }
+                }
+            }
+        }
+        let mut payloads = std::collections::HashSet::new();
+        let rewritten = readings
+            .into_iter()
+            .flat_map(|(normalized, unquoted)| [unquoted, normalized]);
+        let variants = std::iter::once(expanded).chain(rewritten);
+        for variant in variants.chain([newline_masked, windows]) {
             if !seen_variants.contains(&variant) {
                 seen_variants.push(variant);
             }

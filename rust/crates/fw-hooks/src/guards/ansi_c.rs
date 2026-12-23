@@ -5,7 +5,7 @@
 //! `approval/detection/ansi_c.py`.
 #![forbid(unsafe_code)]
 
-use super::deobfuscate::{ScanBudget, MAX_SUBSTITUTION_DEPTH};
+use super::deobfuscate::{self, ScanBudget, MAX_SUBSTITUTION_DEPTH};
 use super::subst_state::{QuoteCtx, SubstParenState};
 use super::{heredoc, Failure};
 
@@ -203,7 +203,7 @@ pub(super) fn skip_dollar(text: &str, i: usize, quoted: bool) -> Option<usize> {
 
 /// Writes the `$` signs of a text from which quotes and escapes are taken out. Only the ones that
 /// the shell reads as the process ID may stand next to each other there, and only one that starts
-/// an expansion may stand before a `{`.
+/// an expansion may stand before a `{` or a `(`.
 #[derive(Default)]
 pub(super) struct Dollars {
     /// The length of the output after a `$` that is not a part of `$$`.
@@ -225,12 +225,49 @@ impl Dollars {
         if ch == '$' && !ps {
             self.push(out, "$");
         } else {
-            if ch == '{' && !ps && self.single == Some(out.len()) {
+            if matches!(ch, '{' | '(') && !ps && self.single == Some(out.len()) {
                 out.insert(out.len() - 1, '\\');
             }
             out.push(ch);
         }
     }
+}
+
+/// The text with every `\$(` and `` \` `` read as the start of a substitution, if it has one.
+pub(super) fn open_escaped(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        if !rest.starts_with("$(") && !rest.starts_with('`') {
+            out.push('\\');
+        }
+        // The next character is escaped, so a backslash there escapes nothing.
+        let len = rest.chars().next().map_or(0, char::len_utf8);
+        out.push_str(&rest[..len]);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    (out.len() < text.len()).then_some(out)
+}
+
+/// The normalized text and its unquoted form. A second pair opens what the text only prints, because
+/// an outer backtick substitution or a second shell can run it.
+pub(super) fn readings(
+    text: &str,
+    ps: bool,
+    budget: &mut ScanBudget,
+) -> Result<Vec<(String, String)>, Failure> {
+    let normalized = deobfuscate::normalize_for_detection(text, ps, budget)?;
+    let opened = (!ps).then(|| open_escaped(&normalized)).flatten();
+    std::iter::once(normalized)
+        .chain(opened)
+        .map(|text| {
+            let unquoted = deobfuscate::unquote_simple_words(&text, ps, budget)?;
+            Ok((text, unquoted))
+        })
+        .collect()
 }
 
 /// Rewrite shell-recognized ANSI-C `$'...'` spans into plain single-quoted decoded literals
