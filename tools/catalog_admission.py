@@ -4,7 +4,7 @@
 def notes(wiring_status):
     estop_status = wiring_status((
         ("web/index.html", "assets/estop_banner.js"),
-        ("web/index.html", r"const panelRoute = /^\/v1\/(?:capabilities|estop|status)$/"),
+        ("web/index.html", r"const panelRoute = /^\/v1\/(?:capabilities|estop|hooks\/write-scan|status)$/"),
         ("rust/crates/fw-mcp/src/tools/team_gate.rs", "estop_active("),
         ("web/assets/estop_banner.js", "handleSseEvent"),
         ("rust/crates/fw-daemon/src/http/connection.rs", "res.estop_response("),
