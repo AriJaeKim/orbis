@@ -435,7 +435,9 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
         elif (path.startswith(("/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/", "/v1/updater/"))
                 or path in {"/v1/doctor", "/v1/estop"}):
             onboarding += "".join("  " + line for line in method.splitlines(keepends=True))
-        elif path.startswith(("/v1/backlog", "/v1/cores", "/v1/custom-scripts", "/v1/projects", "/v1/prompt")):
+        # The caller scan reads only v1-client.ts, so keep methods that desktop views call there.
+        elif path.startswith(("/v1/agent-rules", "/v1/cores", "/v1/custom-scripts", "/v1/feature-requests",
+                              "/v1/memory-files", "/v1/projects", "/v1/prompt", "/v1/skills")):
             authoring += "".join("  " + line for line in method.splitlines(keepends=True))
         else:
             client += method

@@ -245,10 +245,6 @@ export const V1_CLIENT = Object.freeze({
   ...onboardingClient(V1_ROUTES),
   ...scheduleClient(V1_ROUTES, bind, withQuery),
   ...authoringClient(V1_ROUTES, bind),
-  async getAgentRules<T>(request: Request<"GET", typeof V1_ROUTES.getAgentRules, T>) {
-    return request("GET", V1_ROUTES.getAgentRules); },
-  async putAgentRules<T>(request: Request<"PUT", typeof V1_ROUTES.putAgentRules, T>) {
-    return request("PUT", V1_ROUTES.putAgentRules); },
   async getApprovals<T>(request: Request<"GET", typeof V1_ROUTES.getApprovals, T>) {
     return request("GET", V1_ROUTES.getApprovals); },
   async postApprovalsIdDecide<T>(request: Request<"POST", string, T>, id: string) {
@@ -263,6 +259,18 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postAuthLogout); },
   async getAuthStatus<T>(request: Request<"GET", typeof V1_ROUTES.getAuthStatus, T>) {
     return request("GET", V1_ROUTES.getAuthStatus); },
+  async getBacklog<T>(request: Request<"GET", typeof V1_ROUTES.getBacklog, T>) {
+    return request("GET", V1_ROUTES.getBacklog); },
+  async postBacklog<T>(request: Request<"POST", typeof V1_ROUTES.postBacklog, T>) {
+    return request("POST", V1_ROUTES.postBacklog); },
+  async getBacklogBookmarks<T>(request: Request<"GET", typeof V1_ROUTES.getBacklogBookmarks, T>) {
+    return request("GET", V1_ROUTES.getBacklogBookmarks); },
+  async putBacklogBookmarks<T>(request: Request<"PUT", typeof V1_ROUTES.putBacklogBookmarks, T>) {
+    return request("PUT", V1_ROUTES.putBacklogBookmarks); },
+  async getBacklogStatusSummary<T>(request: Request<"GET", typeof V1_ROUTES.getBacklogStatusSummary, T>) {
+    return request("GET", V1_ROUTES.getBacklogStatusSummary); },
+  async postBacklogIdClose<T>(request: Request<"POST", string, T>, id: string) {
+    return request("POST", bind(V1_ROUTES.postBacklogIdClose, id)); },
   async getCapabilities<T>(request: Request<"GET", typeof V1_ROUTES.getCapabilities, T>) {
     return request("GET", V1_ROUTES.getCapabilities); },
   async postClarify<T>(request: Request<"POST", typeof V1_ROUTES.postClarify, T>) {
@@ -297,10 +305,6 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postDispatchT3); },
   async getEventsStream<T>(request: Request<"GET", typeof V1_ROUTES.getEventsStream, T>) {
     return request("GET", V1_ROUTES.getEventsStream); },
-  async getFeatureRequests<T>(request: Request<"GET", typeof V1_ROUTES.getFeatureRequests, T>) {
-    return request("GET", V1_ROUTES.getFeatureRequests); },
-  async postFeatureRequests<T>(request: Request<"POST", typeof V1_ROUTES.postFeatureRequests, T>) {
-    return request("POST", V1_ROUTES.postFeatureRequests); },
   async getFilePolicy<T>(request: Request<"GET", typeof V1_ROUTES.getFilePolicy, T>) {
     return request("GET", V1_ROUTES.getFilePolicy); },
   async postFilePolicy<T>(request: Request<"POST", typeof V1_ROUTES.postFilePolicy, T>) {
@@ -353,8 +357,6 @@ export const V1_CLIENT = Object.freeze({
     return request("DELETE", bind(V1_ROUTES.deleteMcpServersId, id)); },
   async patchMcpServersId<T>(request: Request<"PATCH", string, T>, id: string) {
     return request("PATCH", bind(V1_ROUTES.patchMcpServersId, id)); },
-  async getMemoryFiles<T>(request: Request<"GET", typeof V1_ROUTES.getMemoryFiles, T>) {
-    return request("GET", V1_ROUTES.getMemoryFiles); },
   async getModelsCatalog<T>(request: Request<"GET", typeof V1_ROUTES.getModelsCatalog, T>) {
     return request("GET", V1_ROUTES.getModelsCatalog); },
   async getModelsDrift<T>(request: Request<"GET", typeof V1_ROUTES.getModelsDrift, T>) {
@@ -445,10 +447,6 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", bind(V1_ROUTES.postSecretsIdCancel, id)); },
   async postSecretsIdSubmit<T>(request: Request<"POST", string, T>, id: string) {
     return request("POST", bind(V1_ROUTES.postSecretsIdSubmit, id)); },
-  async getSkills<T>(request: Request<"GET", typeof V1_ROUTES.getSkills, T>) {
-    return request("GET", V1_ROUTES.getSkills); },
-  async putSkills<T>(request: Request<"PUT", typeof V1_ROUTES.putSkills, T>) {
-    return request("PUT", V1_ROUTES.putSkills); },
   async getStandaloneCutover<T>(request: Request<"GET", typeof V1_ROUTES.getStandaloneCutover, T>) {
     return request("GET", V1_ROUTES.getStandaloneCutover); },
   async getStatus<T>(request: Request<"GET", typeof V1_ROUTES.getStatus, T>) {

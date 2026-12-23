@@ -4,18 +4,10 @@ type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
   bind: (path: string, id: string, project?: boolean) => string) {
   return {
-    async getBacklog<T>(request: Request<"GET", typeof V1_ROUTES.getBacklog, T>) {
-      return request("GET", V1_ROUTES.getBacklog); },
-    async postBacklog<T>(request: Request<"POST", typeof V1_ROUTES.postBacklog, T>) {
-      return request("POST", V1_ROUTES.postBacklog); },
-    async getBacklogBookmarks<T>(request: Request<"GET", typeof V1_ROUTES.getBacklogBookmarks, T>) {
-      return request("GET", V1_ROUTES.getBacklogBookmarks); },
-    async putBacklogBookmarks<T>(request: Request<"PUT", typeof V1_ROUTES.putBacklogBookmarks, T>) {
-      return request("PUT", V1_ROUTES.putBacklogBookmarks); },
-    async getBacklogStatusSummary<T>(request: Request<"GET", typeof V1_ROUTES.getBacklogStatusSummary, T>) {
-      return request("GET", V1_ROUTES.getBacklogStatusSummary); },
-    async postBacklogIdClose<T>(request: Request<"POST", string, T>, id: string) {
-      return request("POST", bind(V1_ROUTES.postBacklogIdClose, id)); },
+    async getAgentRules<T>(request: Request<"GET", typeof V1_ROUTES.getAgentRules, T>) {
+      return request("GET", V1_ROUTES.getAgentRules); },
+    async putAgentRules<T>(request: Request<"PUT", typeof V1_ROUTES.putAgentRules, T>) {
+      return request("PUT", V1_ROUTES.putAgentRules); },
     async getCores<T>(request: Request<"GET", typeof V1_ROUTES.getCores, T>) {
       return request("GET", V1_ROUTES.getCores); },
     async postCores<T>(request: Request<"POST", typeof V1_ROUTES.postCores, T>) {
@@ -36,6 +28,12 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
       return request("POST", V1_ROUTES.postCustomScripts); },
     async getCustomScriptsConfig<T>(request: Request<"GET", typeof V1_ROUTES.getCustomScriptsConfig, T>) {
       return request("GET", V1_ROUTES.getCustomScriptsConfig); },
+    async getFeatureRequests<T>(request: Request<"GET", typeof V1_ROUTES.getFeatureRequests, T>) {
+      return request("GET", V1_ROUTES.getFeatureRequests); },
+    async postFeatureRequests<T>(request: Request<"POST", typeof V1_ROUTES.postFeatureRequests, T>) {
+      return request("POST", V1_ROUTES.postFeatureRequests); },
+    async getMemoryFiles<T>(request: Request<"GET", typeof V1_ROUTES.getMemoryFiles, T>) {
+      return request("GET", V1_ROUTES.getMemoryFiles); },
     async getProjects<T>(request: Request<"GET", typeof V1_ROUTES.getProjects, T>) {
       return request("GET", V1_ROUTES.getProjects); },
     async getProjectsProjectIdMemory<T>(request: Request<"GET", string, T>, projectId: string) {
@@ -58,5 +56,9 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
       return request("POST", V1_ROUTES.postPromptSteer); },
     async getPromptTrace<T>(request: Request<"GET", typeof V1_ROUTES.getPromptTrace, T>) {
       return request("GET", V1_ROUTES.getPromptTrace); },
+    async getSkills<T>(request: Request<"GET", typeof V1_ROUTES.getSkills, T>) {
+      return request("GET", V1_ROUTES.getSkills); },
+    async putSkills<T>(request: Request<"PUT", typeof V1_ROUTES.putSkills, T>) {
+      return request("PUT", V1_ROUTES.putSkills); },
   };
 }
