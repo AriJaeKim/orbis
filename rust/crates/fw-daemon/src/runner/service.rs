@@ -628,20 +628,6 @@ impl SessionService {
         }
         runs
     }
-
-    pub fn list_delegates_for_parent(
-        &self,
-        parent_thread_id: &str,
-        limit: usize,
-    ) -> Result<Vec<DelegateRun>, ServiceError> {
-        let mut runs = self
-            .read_store()?
-            .latest_delegates_for_parent(parent_thread_id, limit)?;
-        for run in &mut runs {
-            run.summary = run.summary.as_deref().map(crate::harness_api::redact_text);
-        }
-        Ok(runs)
-    }
 }
 
 /// Redact credentials in a new thread's title, the same way message bodies

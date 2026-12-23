@@ -125,6 +125,8 @@ export interface DaemonDelegateRun {
   worktree?: string | null;
   state: DelegateState;
   summary?: string | null;
+  /** Set on list rows whose summary was shortened. The detail read has all of it. */
+  summary_truncated?: boolean;
   updated_at: string;
 }
 

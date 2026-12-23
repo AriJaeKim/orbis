@@ -611,7 +611,15 @@ pub struct Delegate {
     pub state: String,
     pub updated_at: String,
     pub worktree: Option<String>,
+    /// List rows only: the start of the task objective.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
     pub summary: Option<String>,
+    /// List rows only: `summary` is a preview. The whole text is on `/v1/delegates/{id}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_truncated: Option<bool>,
     pub restart_continuation: Option<Value>,
     #[serde(default)]
     pub execution_role: ExecutionRole,
@@ -637,6 +645,13 @@ pub struct Delegate {
 pub struct DelegatesResponse {
     pub schema_version: u8,
     pub delegates: Vec<Delegate>,
+    /// Paging fields are absent with `view=full`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

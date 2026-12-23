@@ -139,6 +139,10 @@ export type T3ThreadResponse = {
   subagents: Array<T3Subagent>;
   subagents_total: number;
   subagents_truncated: boolean;
+  subthread_running?: number | null;
+  subthread_total?: number | null;
+  subthreads_has_more?: boolean | null;
+  subthreads_next_cursor?: string | null;
   traces: Array<T3Trace>;
 };
 export type T3ThreadSummary = {
@@ -295,6 +299,7 @@ export type ThreadListResponse = {
   next_cursor: string | null;
   schema_version: number;
   threads: Array<ThreadSummary | ThreadListChild>;
+  total: number;
 };
 export type ThreadOutputMessage = {
   content: string;
@@ -325,6 +330,8 @@ export type ThreadSummary = {
   role: string | null;
   settled: boolean;
   starred: boolean;
+  subthread_running?: number | null;
+  subthread_total?: number | null;
   title: string;
   updated_at: string;
 };
@@ -382,10 +389,19 @@ export type TurnSettlementResponse = {
 export type V1Queries = {
   getIntegrationsT3Outputs: { limit?: number; cursor?: string; };
   getIntegrationsT3Threads: { offset?: number; };
-  getIntegrationsT3ThreadsId: { limit?: number; max_chars?: number; max_bytes?: number; before_id?: string; before_seq?: number; before_trace_id?: string; };
+  getIntegrationsT3ThreadsId: {
+    limit?: number;
+    max_chars?: number;
+    max_bytes?: number;
+    before_id?: string;
+    before_seq?: number;
+    before_trace_id?: string;
+    subthreads_limit?: number;
+    subthreads_cursor?: string;
+  };
   getMessages: { to?: string; since?: number; limit?: number; include_refused?: boolean; };
   getThreads: { view?: "full" | "summary"; include_children?: "1"; project?: string; archived?: boolean; limit?: number; cursor?: string; };
-  getThreadsId: { max_bytes?: number; cursor?: string; full?: 1; preview?: 1; include_delegates?: 0; };
+  getThreadsId: { max_bytes?: number; cursor?: string; full?: 1; preview?: 1; include_delegates?: 0; subthreads_limit?: number; subthreads_cursor?: string; };
 };
 
 function withQuery(path: string, query?: Record<string, string | number | boolean | undefined>) {

@@ -270,7 +270,11 @@ export function hydrateDaemonDelegatesSnapshot(
     if (liveSeq > snapshotStartSeq && nextDelegates[d.id]) {
       continue;
     }
-    nextDelegates[d.id] = withObservedDelegateStart(d, nextDelegates[d.id]);
+    const previous = nextDelegates[d.id];
+    // Keep a full summary already read for this same revision of the run.
+    const kept = d.summary_truncated && previous && !previous.summary_truncated && previous.updated_at === d.updated_at
+      ? { ...d, summary: previous.summary, summary_truncated: false } : d;
+    nextDelegates[d.id] = withObservedDelegateStart(kept, previous);
   }
   return {
     ...state,

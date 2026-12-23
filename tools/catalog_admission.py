@@ -73,7 +73,7 @@ def notes(wiring_status):
         ("rust/crates/fw-mcp/src/tools/mod.rs", "environment_link::handle_call("),
         ("rust/crates/fw-daemon/src/http/preflighted_dispatch.rs", "peers::respond("),
         ("rust/crates/fw-daemon/src/delegate_placement.rs", "filtered_snapshot("),
-        ("rust/crates/fw-daemon/src/http/session_routes.rs", "extend_delegates("),
+        ("rust/crates/fw-daemon/src/http/session_routes/delegate_pages.rs", "extend_delegates("),
     ))
     yield (
         f"**Peer computers** \u00b7 {peer_status}. Open Parallel Work Lanes, then Peer computers. "

@@ -2,6 +2,11 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
+## [Unreleased]
+
+- **Faster thread and delegate lists:** `GET /v1/threads` and `GET /v1/delegates` now return slim, paged rows from a cached index and no longer read every message log or delegate file. Thread rows leave out messages. Delegate rows leave out task packets, receipts and logs, and shorten the summary. Read `/v1/threads/{id}` or `/v1/delegates/{id}` for the rest, or pass `view=full`.
+- **Subthreads are paged:** Thread lists and thread details return exact subthread totals, the running subthreads and the 20 newest others. Read older ones with `subthreads_limit` and `subthreads_cursor`, or with "Load older subthreads" on the web.
+
 ## [0.5.1] - 2026-12-22
 
 - **Background permissions now default to full access:** Scheduled, direct, ad hoc and interactive runs start Antigravity, Claude, Codex and Gemini CLIs with full access unless a managed limit, a permission you chose for the thread, Plan, read-only or calibration lowers it. X watch turns start with auto-accept edits. Scheduled Antigravity runs no longer stall on unanswerable tool prompts. `supervised` saved before 0.5.1 no longer limits these runs, even if you chose it. Select Supervised again on each thread you want limited.

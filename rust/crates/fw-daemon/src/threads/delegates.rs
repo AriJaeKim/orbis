@@ -83,11 +83,11 @@ impl ThreadStore {
         Self::parse_delegate(expected_id, &bytes)
     }
 
-    fn delegate_bytes(id: &str, path: &Path) -> Result<Vec<u8>, StoreError> {
+    pub(super) fn delegate_bytes(id: &str, path: &Path) -> Result<Vec<u8>, StoreError> {
         read(path, MAX_DELEGATE_FILE_BYTES).map_err(|e| delegate_error(id, e))
     }
 
-    fn parse_delegate(expected_id: &str, bytes: &[u8]) -> Result<LoadedDelegate, StoreError> {
+    pub(super) fn parse_delegate(expected_id: &str, bytes: &[u8]) -> Result<LoadedDelegate, StoreError> {
         let stored: StoredDelegate = parse_strict_record(bytes, MAX_DELEGATE_FILE_BYTES)?;
         if stored.schema_version != STORE_SCHEMA_VERSION {
             return Err(StoreError::Corrupt(format!(
@@ -328,30 +328,6 @@ impl ThreadStore {
             )));
         }
         Ok(())
-    }
-
-    pub(crate) fn latest_delegates_for_parent(
-        &self,
-        parent_thread_id: &str,
-        limit: usize,
-    ) -> Result<Vec<DelegateRun>, StoreError> {
-        let mut runs = std::collections::BTreeMap::new();
-        self.all_delegates(
-            || true,
-            |run| {
-                if run.parent_thread_id == parent_thread_id {
-                    runs.insert(
-                        (std::cmp::Reverse(run.updated_at.clone()), run.id.clone()),
-                        run,
-                    );
-                    if runs.len() > limit {
-                        runs.pop_last();
-                    }
-                }
-                true
-            },
-        )?;
-        Ok(runs.into_values().collect())
     }
 
     /// Stream records without sorting. An incomplete scan never authorizes cleanup.

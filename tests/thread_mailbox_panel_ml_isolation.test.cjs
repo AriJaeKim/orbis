@@ -19,7 +19,7 @@ test("honors claude_ml_context_isolation toggle from /v1/toggles and fails close
       ]};
     }
     if (path === "/v1/integrations/t3/threads") return {threads: [], next_offset: null};
-    if (path === "/v1/delegates") return {delegates: [{id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"}]};
+    if (path === "/v1/delegates?limit=200") return {delegates: [{id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"}]};
     if (path.endsWith("/profile")) return profRes(path);
     if (path.startsWith("/v1/messages?")) return mlMsgPage("m-tog", "orbis:opus-review", "Toggle ML Secret");
     if (path === "/v1/messages" && method === "POST") {
@@ -88,7 +88,7 @@ test("in-place fw:active-thread-changed restores fail-closed mlIsolationEnabled 
       ]};
     }
     if (path === "/v1/integrations/t3/threads") return {threads: [], next_offset: null};
-    if (path === "/v1/delegates") return {delegates: [{id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"}]};
+    if (path === "/v1/delegates?limit=200") return {delegates: [{id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"}]};
     if (path.endsWith("/profile")) return profRes(path);
     if (path.startsWith("/v1/messages?")) return mlMsgPage("m-inplace", "orbis:opus-review", "In-place ML Secret");
     if (path === "/v1/messages" && method === "POST") {
@@ -141,7 +141,7 @@ test("switching to a different active thread ID restores fail-closed recipient r
       ]};
     }
     if (path === "/v1/integrations/t3/threads") return {threads: [], next_offset: null};
-    if (path === "/v1/delegates") return {delegates: [{id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"}]};
+    if (path === "/v1/delegates?limit=200") return {delegates: [{id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"}]};
     if (path.endsWith("/profile")) return profRes(path);
     if (path.startsWith("/v1/messages?")) return mlMsgPage("m-switch", "orbis:codex-main", "Switch ML Secret");
     if (path === "/v1/messages" && method === "POST") {
@@ -209,7 +209,7 @@ test("loadDirectory reset and stale-return paths restore recipient restrictions 
       ]};
     }
     if (path === "/v1/integrations/t3/threads") return {threads: [], next_offset: null};
-    if (path === "/v1/delegates") return {delegates: [{id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"}]};
+    if (path === "/v1/delegates?limit=200") return {delegates: [{id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"}]};
     if (path.endsWith("/profile")) {
       const res = profRes(path);
       if (deferProfileFetch && path.includes("opus-review")) {
@@ -278,7 +278,7 @@ test("reversed-order loadDirectory completions never let an older call clobber n
       ]};
     }
     if (path === "/v1/integrations/t3/threads") return {threads: [], next_offset: null};
-    if (path === "/v1/delegates") return {delegates: [{id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"}]};
+    if (path === "/v1/delegates?limit=200") return {delegates: [{id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"}]};
     if (path.endsWith("/profile")) {
       if (deferProfile && path.includes("opus-review")) {
         deferProfile = false;

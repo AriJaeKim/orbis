@@ -30,8 +30,8 @@ const SUMMARY_CURSOR_LEN: usize = SUMMARY_OFFSET_LEN + 64;
 pub(super) fn tool(name: &str) -> Value {
     match name {
         "thread_list" => descriptor(name, concat!(
-            "List full local threads by default. Use view=summary for metadata and ",
-            "include_children=true for child links. Pass next_cursor as cursor with the same view, filters and limit."
+            "List local threads. Rows hold metadata and subthread counts. Read messages with ",
+            "thread_read. Use view=summary with include_children=true for child links. Pass next_cursor as cursor with the same view, filters and limit."
         ),
             json!({"project":string(64),"limit":integer(1,1000),"archived":boolean(),
                 "view":{"type":"string","enum":["full","summary"]},"include_children":boolean(),

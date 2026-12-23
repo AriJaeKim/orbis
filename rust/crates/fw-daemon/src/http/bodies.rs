@@ -351,36 +351,6 @@ pub(super) fn query_byte_options(
     Ok((cap, cursor))
 }
 
-pub(super) const DEFAULT_DELEGATES_LIMIT: usize = 200;
-pub(super) const MAX_DELEGATES_LIMIT: usize = 500;
-
-pub(super) fn delegate_list_limit(query: Option<&str>) -> Result<usize, &'static str> {
-    let query = query.unwrap_or_default();
-    if query.is_empty() {
-        return Ok(DEFAULT_DELEGATES_LIMIT);
-    }
-    let mut limit = None;
-    for pair in query.split('&') {
-        let Some((name, value)) = pair.split_once('=') else {
-            return Err("invalid_query");
-        };
-        if name != "limit" {
-            return Err("unknown_query_parameter");
-        }
-        let parsed = value
-            .parse::<usize>()
-            .ok()
-            .filter(|&v| {
-                v > 0 && v <= MAX_DELEGATES_LIMIT && value.bytes().all(|b| b.is_ascii_digit())
-            })
-            .ok_or("invalid_limit")?;
-        if limit.replace(parsed).is_some() {
-            return Err("duplicate_query_parameter");
-        }
-    }
-    Ok(limit.unwrap_or(DEFAULT_DELEGATES_LIMIT))
-}
-
 pub(super) fn worktree_remove_force(query: Option<&str>) -> Result<bool, &'static str> {
     let query = query.unwrap_or_default();
     if query.is_empty() {

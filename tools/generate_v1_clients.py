@@ -193,9 +193,13 @@ def query_types(spec, routes):
             continue
         fields = [p for p in spec["paths"][path]["get"].get("parameters", []) if p["in"] == "query"]
         if fields:
-            result[name] = "{ " + " ".join(
+            parts = [
                 f'{p["name"]}{"" if p["required"] else "?"}: {ts_type(p["schema"])};' for p in fields
-            ) + " }"
+            ]
+            value = "{ " + " ".join(parts) + " }"
+            if len(name) + len(value) > 180:  # the file-size gate caps line length
+                value = "{\n" + "".join(f"    {part}\n" for part in parts) + "  }"
+            result[name] = value
     return result
 
 

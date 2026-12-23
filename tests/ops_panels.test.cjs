@@ -174,7 +174,7 @@ test("renders live telemetry, wake, prs, delegates, experiments, reviews, and di
         { harness: { id: "old", name: "Old", enabled: false }, installed: false }
       ] } };
     }
-    if (url === "/v1/delegates") {
+    if (url === "/v1/delegates?limit=200") {
       return { status: 200, body: { delegates: [{ id: "del_1", provider: "codex", state: "running" }] } };
     }
     if (url === "/v1/delegates/del_1") {
@@ -286,7 +286,7 @@ test("renders live telemetry, wake, prs, delegates, experiments, reviews, and di
 
 test("blocked and no_change delegates are terminal and cannot be cancelled", async () => {
   const delegates = ["blocked", "no_change"].map(state => ({ id: state, provider: "codex", state }));
-  const { monitor, api } = mountPanels(url => url === "/v1/delegates"
+  const { monitor, api } = mountPanels(url => url === "/v1/delegates?limit=200"
     ? { status: 200, body: { delegates } }
     : { status: 404, body: {} });
   await api.refreshAll();
@@ -306,7 +306,7 @@ test("error and unavailable states never render unknown as 0", async () => {
     if (url === "/v1/wake/status" || url === "/v1/wake/inbox") {
       return { status: 401, body: { error: { code: "unauthorized" } } };
     }
-    if (url === "/v1/delegates") {
+    if (url === "/v1/delegates?limit=200") {
       return { status: 503, body: { error: { code: "session_service_unavailable" } } };
     }
     if (url === "/v1/experiments") {
@@ -362,12 +362,12 @@ test("availability: setup hints for off/unconfigured services, retry, and last-k
     if (mode === "empty") return { status: 200, body: { watches: [], delegates: [], harnesses: [] } };
     if (mode === "off") {
       if (url === "/v1/prs") return fail("pr_watch_unavailable");
-      if (url === "/v1/delegates") return fail("sessions_unavailable");
+      if (url === "/v1/delegates?limit=200") return fail("sessions_unavailable");
       if (url === "/v1/harnesses") return fail("harness_store_unavailable");
     }
     if (mode === "down") return { status: 502, body: { error: { code: "bad_gateway" } } };
     if (url === "/v1/prs") return { status: 200, body: { watches: [{ id: "pr_1", repository: "org/app", number: 5 }] } };
-    if (url === "/v1/delegates") return { status: 200, body: { delegates: [{ id: "del_9", provider: "claude", state: "running" }] } };
+    if (url === "/v1/delegates?limit=200") return { status: 200, body: { delegates: [{ id: "del_9", provider: "claude", state: "running" }] } };
     if (url === "/v1/harnesses") return { status: 200, body: { harnesses: [{ harness: { id: "h1", name: "H", enabled: true } }] } };
     return { status: 404, body: { error: { code: "not_found" } } };
   });

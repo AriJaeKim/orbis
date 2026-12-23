@@ -442,7 +442,7 @@ test("matches daemon canonical_recipient and address_matches parity for bare del
       };
     }
     if (path === "/v1/integrations/t3/threads") return {threads: []};
-    if (path === "/v1/delegates") {
+    if (path === "/v1/delegates?limit=200") {
       return {
         delegates: [
           {id: "del-1", provider: "anthropic", model: "claude-sonnet-5-5"},
@@ -552,7 +552,7 @@ test("enforces exact daemon verified_binding allowlist (rejects missing model, u
         next_offset: null,
       };
     }
-    if (path === "/v1/delegates") return {delegates: []};
+    if (path === "/v1/delegates?limit=200") return {delegates: []};
     if (path.endsWith("/profile")) return profRes(path);
     if (path.startsWith("/v1/messages?")) {
       const to = new URLSearchParams(path.split("?")[1]).get("to") || "orbis:codex-astra";
@@ -606,7 +606,7 @@ test("fails closed when any directory source is paginated or truncated (has_more
     const panel = await openMailbox((path, method) => {
       if (path.startsWith("/v1/threads?view=summary")) return tc.threads;
       if (path === "/v1/integrations/t3/threads") return tc.t3;
-      if (path === "/v1/delegates") return tc.delegates;
+      if (path === "/v1/delegates?limit=200") return tc.delegates;
       if (path.endsWith("/profile")) return profRes(path);
       if (path.startsWith("/v1/messages?")) return mlMsgPage("msg-ml-page", "delegate:worker-1", "Hidden weights");
       throw new Error("Unexpected: " + method + " " + path);

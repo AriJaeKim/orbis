@@ -15,6 +15,7 @@ mod cancel_intent;
 mod clear;
 mod continuation_gate;
 mod dedup;
+mod delegate_index;
 mod delegate_lineage;
 mod delegates;
 pub(crate) mod project_assignment;
@@ -45,6 +46,7 @@ pub use dedup::{
 };
 pub(crate) use auto_clear::PendingClear;
 pub(crate) use handoff::redact_portable;
+pub(crate) use delegate_index::{DelegateIndex, DelegateKey};
 pub(crate) use model::CancelIntent;
 pub(crate) use listing::ThreadMetadata;
 pub use model::{

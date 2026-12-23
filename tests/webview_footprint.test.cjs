@@ -245,7 +245,7 @@ test("older lane responses cannot replace a newer completion or render after hid
     IntersectionObserver: class { constructor(fn) { visible = v => fn([{ isIntersecting: v }]); } observe() {} },
     fwVisibleInterval: fn => fn, fwStopInterval() {},
     fetch(url) {
-      if (url !== "/v1/delegates") return { ok: true, json: () => ({}) };
+      if (url !== "/v1/delegates?limit=200") return { ok: true, json: () => ({}) };
       return new Promise(resolve => pending.push(state =>
         resolve({ ok: true, json: () => ({ delegates: [{ id: "test", state }] }) })));
     }

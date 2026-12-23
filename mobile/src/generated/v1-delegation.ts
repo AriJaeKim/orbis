@@ -28,10 +28,13 @@ export type Delegate = {
   result_receipt?: ResultReceipt | null;
   root_task_id?: string | null;
   seat_id?: string | null;
+  started_at?: string | null;
   state: string;
   summary?: string | null;
+  summary_truncated?: boolean | null;
   target_node?: string | null;
   task_packet?: TaskPacket | null;
+  title?: string | null;
   transcript?: string | null;
   truncated?: boolean | null;
   updated_at: string;
@@ -99,7 +102,10 @@ export type DelegateRouting = {
 };
 export type DelegatesResponse = {
   delegates: Array<Delegate>;
+  has_more?: boolean | null;
+  next_cursor?: string | null;
   schema_version: number;
+  total?: number | null;
 };
 export type DispatchTaskKind = "review" | "blind_review" | "implementation" | "fix" | "mechanical" | "research" | "verification";
 export type ExecutionRole = "orchestrator" | "worker";

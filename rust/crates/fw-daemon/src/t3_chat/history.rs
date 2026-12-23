@@ -13,7 +13,6 @@ pub(crate) const MESSAGE_CHARS: usize = 32 * 1024;
 const DEFAULT_HISTORY_BYTES: usize = 256 * 1024;
 // Completed children stay listed for the Subthreads tray. The cap keeps one parent's list
 // bounded (about 100 x 0.5 KiB); `subagents_total` reports how many exist past it.
-const SUBAGENT_ROWS: usize = 100;
 const SUBAGENT_FIELD_CHARS: i64 = 64;
 const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_HISTORY_ID_BYTES: usize = 1024;
@@ -141,6 +140,7 @@ pub(super) struct Page {
     before_id: Option<String>,
     before_seq: Option<i64>,
     before_trace_id: Option<String>,
+    subthreads: subthreads::Query,
 }
 
 pub(super) enum Request {
@@ -265,6 +265,8 @@ impl Page {
                 {
                     page.before_trace_id = Some(value);
                 }
+                "subthreads_limit" if !outputs => page.subthreads.set_limit(&value)?,
+                "subthreads_cursor" if !outputs => page.subthreads.set_cursor(&value)?,
                 _ => return Err("invalid_query"),
             }
         }
@@ -523,6 +525,8 @@ pub(super) fn outputs(
 
 #[path = "saved_history.rs"]
 mod saved;
+#[path = "subthreads.rs"]
+mod subthreads;
 pub(crate) use saved::{
     RecentPage, check_saved_prefix, saved_detail, saved_response, saved_tail_matches,
 };
@@ -594,36 +598,6 @@ fn detail_metadata(db: &Connection, id: &str, page: &Page) -> rusqlite::Result<V
          FROM orchestration_v2_projection_threads WHERE thread_id=?1",
         [id], |row| row.get(0),
     ).optional()?.flatten();
-    let mut agents = rows(
-        db,
-        "SELECT json_object('id',subagent_id,'title',substr(json_extract(payload_json,'$.title'),1,?3),\
-         'status',status,'child_thread_id',child_thread_id,\
-         'model',substr(json_extract(payload_json,'$.model'),1,?4),\
-         'started_at',substr(json_extract(payload_json,'$.startedAt'),1,?4),\
-         'updated_at',updated_at,'completed_at',completed_at) \
-         FROM orchestration_v2_projection_subagents \
-         WHERE thread_id=?1 ORDER BY completed_at IS NULL DESC,updated_at DESC LIMIT ?2",
-        params![
-            id,
-            SUBAGENT_ROWS as i64,
-            MAX_TITLE_CHARS + REDACTION_LOOKAHEAD,
-            SUBAGENT_FIELD_CHARS
-        ],
-    )?;
-    for agent in &mut agents {
-        redact_field(&mut agent["title"], MAX_TITLE_CHARS);
-    }
-    // Count only when the page is full: a short page is already the whole list.
-    let subagents_total: i64 = if agents.len() < SUBAGENT_ROWS {
-        agents.len() as i64
-    } else {
-        db.query_row(
-            "SELECT count(*) FROM orchestration_v2_projection_subagents WHERE thread_id=?1",
-            [id],
-            |r| r.get(0),
-        )?
-    };
-    let subagents_truncated = subagents_total > agents.len() as i64;
     let limit = page.limit.unwrap_or(DEFAULT_TRACE_ROWS);
     let mut traces = if (page.before_seq.is_some() || page.before_id.is_none())
         && db.table_exists(None, "orchestration_v2_projection_turn_items")?
@@ -635,12 +609,12 @@ fn detail_metadata(db: &Connection, id: &str, page: &Page) -> rusqlite::Result<V
     let more = traces.len() > limit;
     traces.truncate(limit);
     traces.reverse();
-    Ok(
-        json!({"source":"t3","id":id,"parent_thread_id":parent.filter(|p| valid(p)),"messages":[],"subagents":agents,
-        "subagents_total":subagents_total,"subagents_truncated":subagents_truncated,"traces":traces,
+    let mut data = json!({"source":"t3","id":id,"parent_thread_id":parent.filter(|p| valid(p)),
+        "messages":[],"traces":traces,
         "next_before_id":null,"next_before_seq":more.then(||&traces[0]["seq"]),
-        "next_before_trace_id":more.then(||&traces[0]["id"])}),
-    )
+        "next_before_trace_id":more.then(||&traces[0]["id"])});
+    subthreads::attach(db, id, &page.subthreads, &mut data)?;
+    Ok(data)
 }
 
 #[cfg(test)]
