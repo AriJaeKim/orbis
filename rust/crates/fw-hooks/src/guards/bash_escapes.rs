@@ -83,6 +83,19 @@ pub(super) fn unescape(text: &str, escapes: &[char]) -> String {
     out
 }
 
+/// Drops the backslash of each `\"`, as a shell does between backticks within `"..."`.
+pub(super) fn unescape_quotes(text: &str) -> String {
+    let (mut out, mut escaped) = (String::with_capacity(text.len()), false);
+    for c in text.chars() {
+        if escaped && c == '"' {
+            out.pop();
+        }
+        out.push(c);
+        escaped = c == '\\' && !escaped;
+    }
+    out
+}
+
 /// What becomes of the text after a zero byte. Bash drops it up to the closing quote,
 /// which is hard to find in a nested command.
 #[derive(Clone, Copy, PartialEq)]

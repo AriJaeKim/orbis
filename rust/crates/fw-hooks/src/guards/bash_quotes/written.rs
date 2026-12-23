@@ -43,13 +43,34 @@ pub(in crate::guards) fn requote(text: &str, rules: Rules) -> (String, bool) {
     (write(reader.out), reader.sure)
 }
 
-/// Like `requote`, but only for the `$(...)` at the start of `text`. Returns the bytes it
-/// takes, too. `steps` limits the work for all the expansions of one text.
+/// The expansions within `"..."` as they stand.
+fn quoted_expansions(pieces: &[Piece]) -> Vec<String> {
+    let parts = pieces.split(|piece| matches!(piece, Piece::Break));
+    // One break stands before each of them, and one after it.
+    let expansions = parts.skip(1).step_by(2);
+    let text = |piece: &Piece| match piece {
+        Piece::Plain(c) | Piece::Quoted(c) => Some(*c),
+        Piece::Empty | Piece::Break => None,
+    };
+    expansions
+        .map(|part| part.iter().filter_map(text).collect())
+        .collect()
+}
+
+/// Like `requote`, but returns the expansions within `"..."`, too.
+pub(in crate::guards) fn requote_all(text: &str, rules: Rules) -> (String, Vec<String>) {
+    let pieces = read(text, rules).out;
+    let expansions = quoted_expansions(&pieces);
+    (write(pieces), expansions)
+}
+
+/// Like `requote_all`, but only for the `$(...)` at the start of `text`. Returns the bytes
+/// it takes, too. `steps` limits the work for all the expansions of one text.
 pub(in crate::guards) fn first_expansion(
     text: &str,
     rules: Rules,
     steps: &mut usize,
-) -> (String, usize) {
+) -> (String, Vec<String>, usize) {
     let mut reader = Reader::new(text, rules, *steps, NESTING);
     reader.one = true;
     reader.read();
@@ -59,7 +80,8 @@ pub(in crate::guards) fn first_expansion(
     } else {
         reader.at
     };
-    (write(reader.out), len)
+    let expansions = quoted_expansions(&reader.out);
+    (write(reader.out), expansions, len)
 }
 
 /// Writes `text` without quotes and escapes.

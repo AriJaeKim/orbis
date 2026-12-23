@@ -64,7 +64,7 @@ fn marks(text: &str) -> Marks {
     let mut marks = Marks::default();
     for (at, c) in text.char_indices() {
         marks.word_at(text, at);
-        if matches!(c, ';' | '|' | '&' | '\n') {
+        if matches!(c, ';' | '|' | '&' | '\n' | '(' | ')') {
             marks.operator(c);
         }
     }
