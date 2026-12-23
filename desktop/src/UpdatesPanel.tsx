@@ -1,3 +1,4 @@
+import { useOnReshow } from "./KeepAlive";
 import { useCallback, useEffect, useState } from "react";
 import { isLiveTauri } from "./api";
 import { ErrorBanner, OfflineBanner } from "./Banners";
@@ -88,6 +89,7 @@ function AutoUpdater() {
   }, []);
 
   useEffect(() => { void request(); }, [request]);
+  useOnReshow(() => { if (!busy) void request(); });
 
   return (
     <article className="card">
@@ -223,6 +225,7 @@ export function UpdatesPanel({ embedded = false }: { embedded?: boolean } = {}) 
   const [airgap, setAirgap] = useState(DEFAULT_AIRGAP);
   const [checking, setChecking] = useState(false);
   const [result, setResult] = useState<CheckState | null>(null);
+  useOnReshow(() => { void loadUpdateStatus(null, !isLiveTauri()).then(setStatus); });
 
   useEffect(() => {
     let live = true;

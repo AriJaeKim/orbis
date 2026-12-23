@@ -288,7 +288,7 @@
   height: 100%;
   border-radius: 4px;
   background: linear-gradient(90deg, var(--fw-tl-accent) 0%, var(--fw-tl-ok) 100%);
-  transition: width 240ms ease;
+  transition: none;
 }
 
 .maxu-fill.is-baseline {

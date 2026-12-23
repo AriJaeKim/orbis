@@ -65,7 +65,7 @@ html body #settingsSheet.is-full-page .sheet-body {
 
 /* 2. Collapsible Settings Sections with 26px Circular Chevron Pill */
 #settingsSheetBody .setting-group {
-  transition: gap 180ms ease;
+  transition: none;
 }
 #settingsSheetBody .setting-group.is-collapsed {
   gap: 0 !important;
@@ -133,7 +133,7 @@ html body #settingsSheetBody .fw-sg-chevron-btn[aria-expanded="false"] svg {
   display: grid;
   grid-template-rows: 1fr;
   opacity: 1;
-  transition: grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
+  transition: opacity 180ms ease;
 }
 #settingsSheetBody .setting-group.is-collapsed > .fw-sg-body {
   grid-template-rows: 0fr;

@@ -5,6 +5,7 @@ import { App } from "./App";
 import { installChunkLoadRecovery } from "./chunkLoadRecovery";
 import { MemoryPressureBanner } from "./components/MemoryPressureBanner";
 import "./styles.css";
+import "./styles/perf.css";
 
 installChunkLoadRecovery();
 

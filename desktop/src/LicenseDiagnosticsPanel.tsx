@@ -1,6 +1,7 @@
 // "Diagnostics & License": offline license status and activation, and the redacted diagnostics export.
 // The container owns state and IPC; LicenseDiagnosticsView is a pure render of that state (unit-tested directly).
 
+import { useOnReshow } from "./KeepAlive";
 import { useCallback, useEffect, useState } from "react";
 import { isLiveTauri } from "./api";
 import { applyLoadResult, type LoadState } from "./App";
@@ -74,6 +75,7 @@ export function LicenseDiagnosticsPanel({ embedded = false }: { embedded?: boole
   }, []);
 
   useEffect(() => { void refresh(); }, [refresh]);
+  useOnReshow(() => { void refresh(); });
 
   const runToken = async (mode: "verify" | "activate") => {
     const token = state.token.trim();

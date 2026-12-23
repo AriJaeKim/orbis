@@ -1,3 +1,4 @@
+import { useOnReshow } from "../../KeepAlive";
 import { useCallback, useEffect, useState } from "react";
 import { isBrowserDaemonActive } from "../../browserDaemonTransport";
 import { CollapsibleCard } from "../../CollapsibleCard";
@@ -75,6 +76,7 @@ export function ColabControlsCard({
     if (typeof fetch !== "function" && !fetchImpl) return;
     void refresh();
   }, [fetchImpl, initialStatus, refresh]);
+  useOnReshow(() => { if (!initialStatus && (fetchImpl || isBrowserDaemonActive())) void refresh(); });
 
   const handleStart = useCallback(async () => {
     setBusy("start");
