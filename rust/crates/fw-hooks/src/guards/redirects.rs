@@ -2,8 +2,7 @@
 
 use super::bash_escapes::unescape;
 use super::bash_quotes::{
-    descriptor_name, first_expansion, is_assignment, is_name, requote_all, strip_quotes, Heredocs,
-    Rules,
+    first_expansion, is_assignment, is_name, requote, requote_all, strip_quotes, Heredocs, Rules,
 };
 use super::git_names::MAX_DEPTH;
 
@@ -84,7 +83,8 @@ impl Reading {
         if self != Self::Bash {
             return digits && word.len() == 1;
         }
-        let named = !word.is_empty() && descriptor_name(word).0 == word.len();
+        // `requote` writes them so, and no other word starts with a plain `{`.
+        let named = word == "{_}" || (word.starts_with("{_['") && word.ends_with("']}"));
         named || (digits && word.parse::<i32>().is_ok())
     }
 }
@@ -564,14 +564,25 @@ impl Reader<'_> {
         false
     }
 
+    /// Adds the commands in the subscript of a descriptor such as `_['...']`. They run before
+    /// the command with the redirect, like the ones in the name of its file.
+    fn subscript(&mut self, word: &str) {
+        let (bash, heredocs) = (true, Heredocs::Commands);
+        let word = strip_quotes(word, Heredocs::Text);
+        let (word, _) = requote(&word, Rules { bash, heredocs });
+        let text = format!(">{word}");
+        self.add(read(&text, false, self.depth + 1, self.reading).0, false);
+    }
+
     fn redirect(&mut self, operator: &str) {
         self.at += operator.len();
         let (text, reading) = (self.text, self.reading);
         let top = self.top();
         if !operator.starts_with('&') && reading.takes_descriptor(&top.out[top.word..]) {
             let word = top.out.split_off(top.word);
-            // The commands in its subscript run before the one with the redirect.
-            self.quoted_commands(&strip_quotes(&word, Heredocs::Text));
+            if word.starts_with("{_[") {
+                self.subscript(&word[1..word.len() - 1]);
+            }
         }
         let top = self.top();
         top.end_word();
