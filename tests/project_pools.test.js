@@ -35,6 +35,7 @@ async function mount(state = {engine_settings: engine()}) {
     ]
   };
   const context = {
+    TextEncoder,
     document: {getElementById: (id) => id === "settingsPageEngine" ? page : null, createElement: (tag) => new Node(tag)},
     window: {clearTimeout() {}, setTimeout(fn) { this.tick = fn; }},
     fetch: async (url, options) => {
@@ -139,4 +140,21 @@ test("cleans repository names and rejects long ones", async () => {
   await ui.click("Save pools");
   assert.deepEqual(ui.patches[0].engine_settings.slot_refill.project_pools.map((p) => p.project_id),
     ["orbis", "owner/repo", "a".repeat(128)]);
+});
+
+test("rejects long saved names and labels over 128 bytes", async () => {
+  const state = engine();
+  state.slot_refill.project_pools.push({project_id: "a".repeat(129), label: "Long"});
+  const ui = await mount({engine_settings: state});
+  await ui.click("Save pools");
+  assert.match(ui.status(), /Shorten the repository name to 128 characters/);
+  ui.click("Remove " + "a".repeat(129));
+  const label = ui.inputs("Label")[0];
+  label.value = "é".repeat(65);
+  await ui.click("Save pools");
+  assert.match(ui.status(), /orbis: Shorten the label to 128 bytes/);
+  assert.equal(ui.patches.length, 0);
+  label.value = "é".repeat(64);
+  await ui.click("Save pools");
+  assert.equal(ui.patches[0].engine_settings.slot_refill.project_pools[0].label, "é".repeat(64));
 });

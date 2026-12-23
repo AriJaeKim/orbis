@@ -238,7 +238,7 @@ class GeneratedClients(unittest.TestCase):
                            check=True, cwd=ROOT)
             for path in (*CLIENTS, *THREAD_CLIENTS, *CONTRACTS, *WORK_TYPES, *MEMORY_TYPES, *DELEGATION_TYPES,
                          *ONBOARDING_TYPES, *APPROVAL_TYPES, *MAILBOX_TYPES, *AUTHORING_CLIENTS, *LIFECYCLE_TYPES,
-                         *SCHEDULE_TYPES, *PACING, WEB):
+                         *SCHEDULE_TYPES, *POOL_TYPES, *PACING, WEB):
                 with self.subTest(path=path):
                     self.assertEqual((ROOT / path).read_bytes(), (Path(tmp) / path).read_bytes())
 

@@ -471,7 +471,8 @@ pub fn allocate_elastic_budgets(input: &ElasticInput<'_>) -> ElasticBudgets {
         .zip(placements)
         .map(|(mut e, placements)| {
             let placed: usize = placements.iter().map(|p| p.workers).sum();
-            let mut unplaced = e.starts - placed;
+            let short = e.starts - placed;
+            let mut unplaced = short;
             if !e.local || e.remote {
                 // Without a host there is nowhere to start, so there is no budget either.
                 e.starts = placed;
@@ -494,12 +495,15 @@ pub fn allocate_elastic_budgets(input: &ElasticInput<'_>) -> ElasticBudgets {
                 PoolReason::ProviderHeld
             } else if !e.local {
                 PoolReason::NoEligibleHost
+            } else if !e.pool.stretch_enabled && e.target >= e.floor {
+                PoolReason::StretchDisabled
+            } else if e.remote && e.starts == 0 {
+                // Another host has room, so this computer's gate is not what holds the project.
+                if short > 0 { PoolReason::NoEligibleHost } else { PoolReason::GlobalLimit }
             } else if !ram_open {
                 PoolReason::RamGated
             } else if input.cpu_gated {
                 PoolReason::CpuGated
-            } else if !e.pool.stretch_enabled && e.target >= e.floor {
-                PoolReason::StretchDisabled
             } else {
                 PoolReason::GlobalLimit
             };

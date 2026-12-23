@@ -89,6 +89,9 @@ export function fromDraft(draft: PoolsDraft): PoolSettings {
     if (!id || ids.has(id)) throw new Error(id ? `${id} is listed twice.` : "Enter a repository name.");
     ids.add(id);
     if (id.length > MAX_ID) throw new Error(`Shorten the repository name to ${MAX_ID} characters: ${id}`);
+    const label = pool.label.trim();
+    // The daemon counts UTF-8 bytes in a label.
+    if (new TextEncoder().encode(label).length > MAX_ID) throw new Error(`${id}: shorten the label to ${MAX_ID} bytes.`);
     const min = whole(pool.min, 0, MAX_WORKERS, `${id}: minimum workers`);
     const max = optional(pool.max, 1, MAX_WORKERS, `${id}: maximum workers`);
     if (max !== null && max < min) throw new Error(`${id}: maximum workers must be at least the minimum.`);
@@ -96,7 +99,7 @@ export function fromDraft(draft: PoolsDraft): PoolSettings {
     const bad = hosts.find((host) => !HOST.test(host));
     if (bad) throw new Error(`${id}: ${bad} is not a computer name.`);
     return {
-      project_id: id, label: pool.label.trim(), enabled: pool.enabled, min_workers: min, max_workers: max,
+      project_id: id, label, enabled: pool.enabled, min_workers: min, max_workers: max,
       priority_weight: whole(pool.weight, 1, MAX_WEIGHT, `${id}: priority`),
       stretch_enabled: pool.stretch, preferred_hosts: hosts,
     };

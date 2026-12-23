@@ -121,7 +121,7 @@ def contract_types(spec, routes):
     threads = HEADER + 'import type { ThreadMessage, ThreadRecord } from "./v1-work";\n'
     mailbox = HEADER + 'import type { ErrorDetail } from "./v1-contract";\n'
     schedules = HEADER + 'import type { V1Queries } from "./v1-threads";\nimport type { ActionsMode } from "./v1-work";\n'
-    memory = delegation = onboarding = approvals = lifecycle = HEADER
+    memory = delegation = onboarding = approvals = lifecycle = pools = HEADER
     for name, schema in sorted(spec["components"]["schemas"].items()):
         definition = f"export type {name} = {ts_type(schema)};\n"
         if "enum" in schema and len(definition) > MAX_ENUM_LINE:
@@ -198,7 +198,7 @@ def contract_types(spec, routes):
         output += f"\nexport type {name} = {{\n"
         output += "".join(f"  {op}: {value};\n" for op, value in table.items())
         output += "};\n"
-    return output, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle, schedules
+    return output, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle, schedules, pools
 
 
 QUERY_PATHS = {
@@ -290,7 +290,7 @@ def generate(root):
     spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
     routes = operations(spec)
     (payloads, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle,
-     schedules) = contract_types(spec, routes)
+     schedules, pools) = contract_types(spec, routes)
     queries = query_types(spec, routes)
     entries = "".join(f'  {name}: "{path}",\n' for name, (_, path) in routes.items())
     shared = HEADER + "export const V1_ROUTES = Object.freeze({\n" + entries

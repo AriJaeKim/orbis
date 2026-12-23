@@ -1,6 +1,11 @@
 use super::*;
 
-const REFILL_RAM: &str = "toggles.engine_settings.slot_refill.max_ram_pct";
+/// Policy keys that can lock the refill RAM limit, and where each value holds it.
+const REFILL_RAM: [(&str, &str); 3] = [
+    ("toggles.engine_settings.slot_refill.max_ram_pct", ""),
+    ("toggles.engine_settings.slot_refill", "/max_ram_pct"),
+    ("toggles.engine_settings", "/slot_refill/max_ram_pct"),
+];
 const HOST_GUARDS: &str = "/engine_settings/slot_refill/host_guards";
 
 /// Lower host guards to a managed RAM limit, so a guard cannot raise it.
@@ -36,11 +41,13 @@ pub(super) fn managed_settings(
     };
     let mut value = serde_json::to_value(state).map_err(|_| ToggleError::StoreUnavailable)?;
     let mut sharing_lock = None;
-    let ram_ceiling = policy
-        .settings
-        .get(REFILL_RAM)
-        .filter(|setting| setting.locked)
-        .and_then(|setting| setting.value.as_u64());
+    let ram_ceiling = REFILL_RAM
+        .iter()
+        .filter_map(|(key, at)| {
+            let setting = policy.settings.get(*key).filter(|setting| setting.locked)?;
+            setting.value.pointer(at)?.as_u64()
+        })
+        .min();
     for (key, setting) in &policy.settings {
         let Some(path) = key.strip_prefix("toggles.") else {
             continue;
@@ -184,7 +191,7 @@ mod tests {
         let guards = json!([{"host":"local","max_ram_pct":90}, {"host":"tower","max_ram_pct":60},
             {"host":"*","max_cpu_pct":95,"max_ram_pct":95}]);
 
-        let user = store("managed-ram-guards", json!({(REFILL_RAM):lock}));
+        let user = store("managed-ram-guards", json!({(REFILL_RAM[0].0):lock}));
         apply(&user, engine(guards.clone())).unwrap();
         assert_eq!(ram_limits(&user), [Some(70), Some(60), Some(70)]);
         apply(&user, json!({"auto_clear":true})).unwrap();
@@ -192,7 +199,7 @@ mod tests {
 
         // Managed guards obey the managed RAM limit, and other settings stay writable.
         let managed = store("managed-ram-and-guards", json!({
-            (REFILL_RAM):lock, "toggles.engine_settings.slot_refill.host_guards":{"locked":true, "value":guards}}));
+            (REFILL_RAM[0].0):lock, "toggles.engine_settings.slot_refill.host_guards":{"locked":true, "value":guards}}));
         assert_eq!(ram_limits(&managed), [Some(70), Some(60), Some(70)]);
         apply(&managed, json!({"auto_clear":true})).unwrap();
         assert_eq!(apply(&managed, engine(json!([]))), Err(ToggleError::ManagedSettingLocked));
@@ -206,8 +213,18 @@ mod tests {
         edit["engine_settings"]["slot_refill"]["project_pools"] = json!([]);
         assert_eq!(apply(&pools, edit), Err(ToggleError::ManagedSettingLocked));
 
+        // A locked parent object limits managed guards the same way.
+        let engine_value = engine(guards.clone())["engine_settings"].clone();
+        for (name, key, value) in [
+            ("managed-ram-refill", REFILL_RAM[1].0, engine_value["slot_refill"].clone()),
+            ("managed-ram-engine", REFILL_RAM[2].0, engine_value),
+        ] {
+            let parent = store(name, json!({(key):{"locked":true, "value":value}}));
+            assert_eq!(ram_limits(&parent), [Some(70), Some(60), Some(70)], "{key}");
+        }
+
         // A default is not a lock.
-        let open = store("managed-ram-default", json!({(REFILL_RAM):{"locked":false, "value":70}}));
+        let open = store("managed-ram-default", json!({(REFILL_RAM[0].0):{"locked":false, "value":70}}));
         apply(&open, engine(guards)).unwrap();
         assert_eq!(ram_limits(&open), [Some(90), Some(60), Some(95)]);
     }

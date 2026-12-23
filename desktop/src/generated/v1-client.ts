@@ -448,6 +448,8 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", bind(V1_ROUTES.postSecretsIdCancel, id)); },
   async postSecretsIdSubmit<T>(request: Request<"POST", string, T>, id: string) {
     return request("POST", bind(V1_ROUTES.postSecretsIdSubmit, id)); },
+  async getSlotRefillPools<T>(request: Request<"GET", typeof V1_ROUTES.getSlotRefillPools, T>) {
+    return request("GET", V1_ROUTES.getSlotRefillPools); },
   async getStandaloneCutover<T>(request: Request<"GET", typeof V1_ROUTES.getStandaloneCutover, T>) {
     return request("GET", V1_ROUTES.getStandaloneCutover); },
   async getStatus<T>(request: Request<"GET", typeof V1_ROUTES.getStatus, T>) {

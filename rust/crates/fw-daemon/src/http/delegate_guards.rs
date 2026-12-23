@@ -38,6 +38,8 @@ pub(crate) enum LaunchGateDenial {
     EngineSettingsUnavailable,
     ProviderPacingDenied,
     HardCap,
+    /// This computer is at its saved CPU or RAM guard.
+    HostGuard(&'static str),
 }
 
 impl LaunchGateDenial {
@@ -48,6 +50,7 @@ impl LaunchGateDenial {
             Self::EngineSettingsUnavailable => error(503, "engine_settings_unavailable"),
             Self::ProviderPacingDenied => error(503, "provider_pacing_denied"),
             Self::HardCap => error(503, "hard_cap"),
+            Self::HostGuard(reason) => error(503, reason),
         }
     }
 }
@@ -64,13 +67,15 @@ pub(super) fn reserve(
     read_only: bool,
     now: DateTime<Utc>,
 ) -> Result<Option<std::sync::MutexGuard<'static, ()>>, Response> {
-    reserve_checked(store, svc, live, telemetry, status, provider, read_only, now)
+    // Dispatch evaluation applies the host guard itself, because it may choose a peer.
+    reserve_checked(store, svc, live, telemetry, status, provider, read_only, false, now)
         .map_err(LaunchGateDenial::into_response)
 }
 
 /// Shared delegate launch admission gate (provider pacing holds/slow, engine concurrency
-/// and open-PR limits, and the 85% worker hard cap). Used by both HTTP placement and
-/// checkpoint relaunch.
+/// and open-PR limits, host guards, and the 85% worker hard cap). Used by both HTTP
+/// placement and checkpoint relaunch. Set `local` when the worker must start on this
+/// computer. Otherwise the balancer applies each host's guard.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn admit_delegate_launch(
     store: Option<&crate::toggles::ToggleStore>,
@@ -82,9 +87,10 @@ pub(crate) fn admit_delegate_launch(
     provider: &str,
     runner_provider: &str,
     read_only: bool,
+    local: bool,
     now: DateTime<Utc>,
 ) -> Result<Option<std::sync::MutexGuard<'static, ()>>, LaunchGateDenial> {
-    let guard = reserve_checked(store, svc, live, telemetry, status, provider, read_only, now)?;
+    let guard = reserve_checked(store, svc, live, telemetry, status, provider, read_only, local, now)?;
     if crate::dispatch_eval::worker_capped(status, providers, runner_provider, now) {
         return Err(LaunchGateDenial::HardCap);
     }
@@ -131,6 +137,7 @@ fn reserve_checked(
     status: &serde_json::Value,
     provider: &str,
     read_only: bool,
+    local: bool,
     now: DateTime<Utc>,
 ) -> Result<Option<std::sync::MutexGuard<'static, ()>>, LaunchGateDenial> {
     use crate::engine_limits_gate::{Denial, admit_agent};
@@ -140,6 +147,9 @@ fn reserve_checked(
     let mut state = store
         .load()
         .map_err(|_| LaunchGateDenial::EngineSettingsUnavailable)?;
+    if local && let Some(reason) = host_guard(&state, live, telemetry) {
+        return Err(LaunchGateDenial::HostGuard(reason));
+    }
     let mut modes = serde_json::json!({"provider_pacing_modes":status["provider_pacing_modes"]});
     crate::runtime::overlay_persisted_pacing_modes(
         &mut modes,

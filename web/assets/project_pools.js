@@ -91,6 +91,8 @@
     .replace(/\/+/g, "/").replace(/^\/+|\/+$/g, "");
   const MAX_ID = 128;
   const longId = (id) => id.length > MAX_ID && "Shorten the repository name to " + MAX_ID + " characters.";
+  // The daemon counts UTF-8 bytes in a label.
+  const longLabel = (label) => new TextEncoder().encode(label).length > MAX_ID && "Shorten the label to " + MAX_ID + " bytes.";
   const percent = (value) => value == null ? "unknown" : Math.round(value * 10) / 10 + "%";
 
   async function request(name, body) {
@@ -206,6 +208,9 @@
   }
   function collect() {
     const project_pools = pools.map((pool) => {
+      const label = pool.label.input.value.trim();
+      const long = longId(pool.id) || longLabel(label);
+      if (long) throw new Error(pool.id + ": " + long);
       const min_workers = whole(pool.min.input, 0, 100000, pool.id + ": minimum workers");
       const max_workers = whole(pool.max.input, 1, 100000, pool.id + ": maximum workers", true);
       if (max_workers !== null && max_workers < min_workers) throw new Error(pool.id + ": maximum workers must be at least the minimum.");
@@ -213,7 +218,7 @@
       const bad = preferred_hosts.find((host) => !HOST.test(host));
       if (bad) throw new Error(pool.id + ": " + bad + " is not a computer name.");
       return {
-        project_id: pool.id, label: pool.label.input.value.trim(), enabled: pool.enabled.input.checked, min_workers, max_workers,
+        project_id: pool.id, label, enabled: pool.enabled.input.checked, min_workers, max_workers,
         priority_weight: whole(pool.weight.input, 1, 10000, pool.id + ": priority"),
         stretch_enabled: pool.stretch.input.checked, preferred_hosts
       };

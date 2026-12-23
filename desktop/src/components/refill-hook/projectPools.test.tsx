@@ -37,6 +37,8 @@ describe("project pool drafts", () => {
     expect(pools({ weight: "0" })).toThrow("from 1 to 10000");
     expect(pools({ projectId: "a".repeat(129) })).toThrow("Shorten the repository name to 128");
     expect(pools({ projectId: "a".repeat(128) })).not.toThrow();
+    expect(pools({ label: "é".repeat(65) })).toThrow("shorten the label to 128 bytes");
+    expect(pools({ label: "é".repeat(64) })).not.toThrow();
     expect(pools({ hosts: "tower, bad name" })).toThrow("bad name is not a computer name");
     const guards = (...list: ReturnType<typeof newGuard>[]) => () => fromDraft({ pools: [], guards: list });
     expect(guards(newGuard("tower"))).toThrow("set a CPU or RAM limit");

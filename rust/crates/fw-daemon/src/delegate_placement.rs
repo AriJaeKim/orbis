@@ -538,7 +538,8 @@ fn place_admitted_delegate(
     let runner_provider = peers::provider_key(&provider);
     let _reservation = delegate_guards::admit_delegate_launch(
         toggles, svc, live, balance.telemetry, snap.status, snap.providers, &provider,
-        runner_provider, mode == PermissionMode::ReadOnly, now,
+        runner_provider, mode == PermissionMode::ReadOnly,
+        input.target_node.is_none() || balance.balancer.is_none(), now,
     ).map_err(delegate_guards::LaunchGateDenial::into_response)?;
     let automatic = input.provider == "auto" || balance.inherited_auto;
     let mut receipt = fw_contract::work::DelegateRouting {

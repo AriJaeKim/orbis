@@ -322,3 +322,37 @@ fn elastic_closed_local_gate_shares_remote_slots_by_weight() {
     let gated = ElasticInput { cpu_gated: true, hosts: &hosts, ..input(&pools, &work, 8) };
     assert_eq!(budgets(&allocate_elastic_budgets(&gated)), [("flexible", 3, 3), ("remote", 1, 1)]);
 }
+
+#[test]
+fn elastic_closed_local_gate_keeps_project_limits_for_other_hosts() {
+    let pools = [
+        ProjectPool { min_workers: 1, stretch_enabled: false, ..pool("fixed") },
+        ProjectPool { priority_weight: 10_000, ..pool("high") },
+        ProjectPool { priority_weight: 1, ..pool("low") },
+    ];
+    let work = loads(&[("fixed", 1, 9), ("high", 0, 9), ("low", 0, 9)]);
+    let tower = [host("tower", 30.0, 0, 1)];
+    let base = ElasticInput { hosts: &tower, ..input(&pools, &work, 8) };
+    for gated in [
+        ElasticInput { cpu_gated: true, ..base },
+        ElasticInput { ram_pct: Some(MAX_RAM), ..base },
+        ElasticInput { ram_pct: None, ..base },
+    ] {
+        let plan = allocate_elastic_budgets(&gated);
+        assert_eq!(budgets(&plan), [("fixed", 1, 0), ("high", 1, 1), ("low", 0, 0)]);
+        assert_eq!(plan.project("fixed").unwrap().reason, PoolReason::StretchDisabled);
+        assert_eq!(plan.project("low").unwrap().reason, PoolReason::GlobalLimit);
+    }
+    // A project below its minimum is still held by this computer when no other host is open.
+    let below = [ProjectPool { min_workers: 2, stretch_enabled: false, ..pool("fixed") }];
+    let alone = ElasticInput { cpu_gated: true, ..input(&below, &work, 8) };
+    assert_eq!(allocate_elastic_budgets(&alone).project("fixed").unwrap().reason, PoolReason::CpuGated);
+
+    // Both projects accept only one computer, and it has one slot.
+    let tied = ["a", "b"].map(|id| ProjectPool { preferred_hosts: vec!["tower".into(), LOCAL_HOST.into()], ..pool(id) });
+    let work = loads(&[("a", 0, 1), ("b", 0, 1)]);
+    let hosts = [host("tower", 30.0, 0, 1), host("laptop", 30.0, 0, 1)];
+    let plan = allocate_elastic_budgets(&ElasticInput { cpu_gated: true, hosts: &hosts, ..input(&tied, &work, 8) });
+    assert_eq!(budgets(&plan), [("a", 1, 1), ("b", 0, 0)]);
+    assert_eq!(plan.project("b").unwrap().reason, PoolReason::NoEligibleHost);
+}

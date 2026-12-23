@@ -409,3 +409,26 @@ fn project_pool_closed_local_gate_plans_work_on_an_open_peer() {
     f.tick(90.0);
     assert_eq!(f.started(), 0);
 }
+
+#[test]
+fn project_pool_dispatch_check_keeps_limits_when_only_a_peer_is_open() {
+    let mut f = Fixture::new(4, json!([{"project_id":"fixed","stretch_enabled":false}]));
+    f.queue("fixed", 1);
+    f.queue("open", 1);
+    let balancer = WorkloadBalancer::new(f.dir.clone());
+    balancer.simulated_link();
+    let toggles = ToggleStore::new(&f.dir);
+    let telemetry = ResourceTelemetry::with_host_sample_for_test(90.0, 20.0);
+    let check = |f: &Fixture, project: &str| {
+        let budget = f.services(&toggles, Some(&balancer), Some(&telemetry)).check_dispatch(&f.snap(), project).unwrap();
+        (budget.hold, budget.budget.unwrap().reason)
+    };
+    assert_eq!(check(&f, "fixed"), (Some("project_budget"), PoolReason::StretchDisabled));
+    assert_eq!(check(&f, "open").0, None);
+    // A project with nearly all the weight takes the peer's slots.
+    save(&f.dir, 4, json!([{"project_id":"heavy","priority_weight":10000}, {"project_id":"open","priority_weight":1}]));
+    f.queue("heavy", 9);
+    assert_eq!(check(&f, "open"), (Some("project_budget"), PoolReason::GlobalLimit));
+    f.tick(90.0);
+    assert_eq!(f.started(), 0);
+}

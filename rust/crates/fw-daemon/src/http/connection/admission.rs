@@ -104,7 +104,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::SecretsConsume(_) | Resource::Devices
         | Resource::PreviewStatus | Resource::PreviewHtmlValidate
         | Resource::ThreadTail(_) | Resource::WakeInbox | Resource::Messages | Resource::MessageAck(_)
-        | Resource::Deliveries(_)
+        | Resource::Deliveries(_) | Resource::SlotRefillPools
         | Resource::PrWatches | Resource::PrWatchSettings | Resource::PrWatchCreate | Resource::PrUnwatch(_)
         | Resource::PrLinkCreate | Resource::PrUnlink(_) | Resource::PrCiLogs(_)
             => WorkKind::Callback,

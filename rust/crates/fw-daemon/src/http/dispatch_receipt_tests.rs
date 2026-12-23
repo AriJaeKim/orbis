@@ -607,3 +607,19 @@ fn dispatch_evaluate_host_guard_fails_over_to_an_open_peer() {
     let edit = json!({"prompt":"Adjust the palette","task_kind":"implementation","risk_level":"medium"});
     assert_eq!(run(json!([cpu]), 20., Some(75.), edit)["reason"], "cpu_guard");
 }
+
+#[test]
+fn delegate_placement_without_a_target_obeys_host_guards() {
+    let task = json!({"provider":"codex","model":"gpt-5.3-codex","parent_thread_id":"main-console",
+        "prompt":"Review the palette","permission_mode":"read_only"});
+    for (guards, ram, cpu, hold) in guard_cases() {
+        for link in [false, true] {
+            let reply = guarded_dispatch("/v1/delegates", guards.clone(), ram, cpu, link, task.clone());
+            let case = format!("{guards} ram={ram} cpu={cpu:?} link={link}: {reply}");
+            match hold {
+                Some(reason) => assert_eq!(reply["error"]["code"], reason, "{case}"),
+                None => assert_eq!(reply["routing"]["target_node"], "local", "{case}"),
+            }
+        }
+    }
+}
