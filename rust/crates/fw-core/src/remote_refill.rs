@@ -17,9 +17,12 @@ pub struct HostCapacity {
     pub ram_limit_pct: f64,
     #[serde(default)]
     pub cpu_used_pct: Option<f64>,
-    /// None skips the CPU check. With a limit, unknown CPU blocks the host.
+    /// None skips the CPU check.
     #[serde(default)]
     pub cpu_limit_pct: Option<f64>,
+    /// With a limit, whether an unknown CPU reading blocks the host.
+    #[serde(default = "default_require_known_cpu")]
+    pub require_known_cpu: bool,
     /// Total physical RAM in the same units as work estimates.
     pub total_ram_mb: Option<u64>,
     pub active_jobs: Option<usize>,
@@ -32,6 +35,10 @@ pub struct HostCapacity {
 
 fn default_ram_limit_pct() -> f64 {
     DEFAULT_RAM_LIMIT_PCT
+}
+
+fn default_require_known_cpu() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,11 +118,14 @@ pub struct RefillPlan {
 }
 
 impl HostCapacity {
-    /// Whether the CPU limit stops new work. An unknown reading does.
+    /// Whether the CPU limit stops new work. An unknown reading does
+    /// when `require_known_cpu` is set.
     pub fn cpu_gated(&self) -> bool {
         self.cpu_limit_pct.is_some_and(|limit| {
             !(0.0..=100.0).contains(&limit)
-                || !self.cpu_used_pct.is_some_and(|used| (0.0..limit).contains(&used))
+                || self
+                    .cpu_used_pct
+                    .map_or(self.require_known_cpu, |used| !(0.0..limit).contains(&used))
         })
     }
 
@@ -274,6 +284,7 @@ mod tests {
             ram_limit_pct: DEFAULT_RAM_LIMIT_PCT,
             cpu_used_pct: None,
             cpu_limit_pct: None,
+            require_known_cpu: true,
             total_ram_mb: Some(10_000),
             active_jobs: Some(0),
             max_heavy_jobs: Some(2),
@@ -281,6 +292,21 @@ mod tests {
             supports_rust: true,
             supports_desktop: true,
             supports_python: true,
+        }
+    }
+
+    #[test]
+    fn unknown_cpu_blocks_a_host_only_when_required() {
+        let at = |cpu_used_pct, require_known_cpu| HostCapacity {
+            cpu_used_pct,
+            cpu_limit_pct: Some(85.0),
+            require_known_cpu,
+            ..host(LOCAL, 10.0)
+        };
+        assert_eq!(at(None, true).headroom().blocked_by, Some(HostRejection::UnknownCpu));
+        assert_eq!(at(None, false).headroom().blocked_by, None);
+        for bad in [85.0, f64::NAN] {
+            assert_eq!(at(Some(bad), false).headroom().blocked_by, Some(HostRejection::CpuLimit));
         }
     }
 

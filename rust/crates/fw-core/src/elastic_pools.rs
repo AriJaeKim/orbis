@@ -267,6 +267,10 @@ struct Entry<'a> {
     cap: usize,
     target: usize,
     starts: usize,
+    /// Part of `target` for workers this computer already runs.
+    kept: usize,
+    /// Local starts are held, but another allowed host has room.
+    remote: bool,
 }
 
 /// Reserve floors, then share the rest of `slots` by weight.
@@ -342,14 +346,16 @@ fn place(pool: &ProjectPool, count: usize, hosts: &mut [HostSlots<'_>]) -> Vec<H
 ///
 /// Projects that may run on this computer share its ceiling and its RAM, CPU and
 /// provider gates. Projects restricted to other hosts never take a local slot;
-/// their budget follows the free slots of those hosts.
+/// their budget follows the free slots of those hosts. While the RAM or CPU gate is
+/// closed, projects that may also run elsewhere share those remote slots.
 pub fn allocate_elastic_budgets(input: &ElasticInput<'_>) -> ElasticBudgets {
     let ram_known = input.ram_pct.is_some_and(|pct| (0.0..=100.0).contains(&pct));
     let ram_open = (0.0..=100.0).contains(&input.max_ram_pct)
         && input
             .ram_pct
             .is_some_and(|pct| (0.0..input.max_ram_pct).contains(&pct));
-    let held = !ram_open || input.cpu_gated || input.provider_headroom == 0;
+    let gated = !ram_open || input.cpu_gated;
+    let held = gated || input.provider_headroom == 0;
 
     let local = input.hosts.iter().find(|h| h.host_id == LOCAL_HOST);
     let local_names = [LOCAL_HOST, local.map_or(LOCAL_HOST, |h| h.label.as_str())];
@@ -381,6 +387,8 @@ pub fn allocate_elastic_budgets(input: &ElasticInput<'_>) -> ElasticBudgets {
                     cap,
                     target: 0,
                     starts: 0,
+                    kept: 0,
+                    remote: false,
                     pool,
                 }
             });
@@ -420,6 +428,9 @@ pub fn allocate_elastic_budgets(input: &ElasticInput<'_>) -> ElasticBudgets {
             })
         })
         .collect();
+    if gated {
+        hosts.retain(|h| h.host.host_id != LOCAL_HOST);
+    }
     let remote_free = if input.provider_headroom == 0 {
         0
     } else {
@@ -430,7 +441,18 @@ pub fn allocate_elastic_budgets(input: &ElasticInput<'_>) -> ElasticBudgets {
             .fold(0, usize::saturating_add)
             .min(input.provider_headroom)
     };
-    let mut away: Vec<_> = entries.iter_mut().filter(|e| !e.local && e.pool.enabled).collect();
+    for entry in entries.iter_mut().filter(|e| e.local && e.pool.enabled) {
+        entry.remote = gated
+            && remote_free > 0
+            && hosts.iter().any(|h| {
+                h.host.host_id != LOCAL_HOST
+                    && h.left > 0
+                    && entry.pool.allows_host(&[&h.host.host_id, &h.host.label])
+            });
+        entry.kept = entry.target;
+    }
+    let mut away: Vec<_> =
+        entries.iter_mut().filter(|e| e.pool.enabled && (!e.local || e.remote)).collect();
     let away_active = away.iter().map(|e| e.load.active).fold(0, usize::saturating_add);
     set_targets(&mut away, remote_free.saturating_add(away_active));
     set_starts(&mut away, remote_free);
@@ -450,10 +472,10 @@ pub fn allocate_elastic_budgets(input: &ElasticInput<'_>) -> ElasticBudgets {
         .map(|(mut e, placements)| {
             let placed: usize = placements.iter().map(|p| p.workers).sum();
             let mut unplaced = e.starts - placed;
-            if !e.local {
+            if !e.local || e.remote {
                 // Without a host there is nowhere to start, so there is no budget either.
                 e.starts = placed;
-                e.target = e.target.min(e.load.active.saturating_add(placed));
+                e.target = e.target.min(e.load.active.saturating_add(placed)).max(e.kept);
                 unplaced = 0;
             } else {
                 reserved += e.starts;

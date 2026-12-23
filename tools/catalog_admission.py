@@ -91,7 +91,7 @@ def notes(wiring_status):
     pool_status = wiring_status((
         ("web/index.html", "/assets/project_pools.js"),
         ("web/assets/project_pools.js", 'request("getSlotRefillPools")'),
-        ("desktop/src/panelWorkbench/panelFeeds.ts", "V1_CLIENT.getSlotRefillPools("),
+        ("desktop/src/panelWorkbench/poolFeeds.ts", "V1_CLIENT.getSlotRefillPools("),
         ("rust/crates/fw-daemon/src/slot_refill_pools.rs", "allocate_elastic_budgets("),
         ("rust/crates/fw-daemon/src/slot_refill_live.rs", 'Err("project_budget")'),
         ("rust/crates/fw-daemon/src/http/dispatch_evaluate.rs", "plan.project_budget"),

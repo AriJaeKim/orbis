@@ -173,6 +173,7 @@ impl Live<'_> {
             ram_limit_pct: self.policy.max_ram_pct,
             cpu_used_pct: self.cpu,
             cpu_limit_pct: Some(self.policy.effective_max_cpu_pct()),
+            require_known_cpu: self.policy.require_known_cpu,
             active_jobs: Some(self.active),
             max_heavy_jobs: Some(self.max_active()),
             total_ram_mb: None,
@@ -302,6 +303,7 @@ impl Services<'_> {
                     ram_limit_pct: max_ram,
                     cpu_used_pct: view["cpu_pct"].as_f64(),
                     cpu_limit_pct: Some(max_cpu),
+                    require_known_cpu: true,
                     active_jobs: count(&view["active_heavy_jobs"]),
                     max_heavy_jobs: count(&view["effective_max_heavy_jobs"]),
                     ..here.clone()
@@ -311,6 +313,11 @@ impl Services<'_> {
                     host.label.clone_from(&here.label);
                     host.ram_limit_pct = max_ram.min(here.ram_limit_pct);
                     host.cpu_limit_pct = here.cpu_limit_pct.map(|limit| max_cpu.min(limit));
+                    host.require_known_cpu = here.require_known_cpu;
+                    // The balancer reports no job limit without a CPU reading. Refill still has one.
+                    if host.cpu_used_pct.is_none() && !host.require_known_cpu {
+                        host.max_heavy_jobs = here.max_heavy_jobs;
+                    }
                 }
                 Some(host)
             })

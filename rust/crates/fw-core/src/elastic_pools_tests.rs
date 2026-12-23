@@ -20,6 +20,7 @@ fn host(id: &str, ram: f64, active: usize, max: usize) -> HostCapacity {
         ram_limit_pct: MAX_RAM,
         cpu_used_pct: Some(20.0),
         cpu_limit_pct: Some(85.0),
+        require_known_cpu: true,
         total_ram_mb: None,
         active_jobs: Some(active),
         max_heavy_jobs: Some(max),
@@ -270,4 +271,54 @@ fn elastic_peer_cpu_guards_stop_placement_at_90_and_95_percent() {
     assert_eq!(place(92.0, 92.0).1, [("laptop".to_owned(), 2)]);
     assert_eq!(place(89.9, 95.0).1, [("tower".to_owned(), 2)]);
     assert_eq!(place(90.0, 95.0), (0, vec![], PoolReason::NoEligibleHost));
+}
+
+#[test]
+fn elastic_closed_local_gate_sends_flexible_projects_to_other_hosts() {
+    let pools = [
+        ProjectPool { max_workers: Some(3), ..pool("flexible") },
+        ProjectPool { preferred_hosts: vec![LOCAL_HOST.into()], ..pool("here-only") },
+    ];
+    let work = loads(&[("flexible", 1, 9), ("here-only", 1, 9)]);
+    let peer = "desktop-1.example.ts.net";
+    let hosts = [host(LOCAL_HOST, 50.0, 2, 8), host(peer, 30.0, 0, 4)];
+    let base = ElasticInput { hosts: &hosts, ..input(&pools, &work, 8) };
+    for (gated, reason) in [
+        (ElasticInput { cpu_gated: true, ..base }, PoolReason::CpuGated),
+        (ElasticInput { ram_pct: Some(MAX_RAM), ..base }, PoolReason::RamGated),
+        (ElasticInput { ram_pct: None, ..base }, PoolReason::RamGated),
+    ] {
+        let plan = allocate_elastic_budgets(&gated);
+        assert_eq!(plan.global_available_slots, 0);
+        // The local host entry still looks open, but it takes nothing.
+        assert_eq!(budgets(&plan), [("flexible", 3, 2), ("here-only", 1, 0)]);
+        let flexible = plan.project("flexible").unwrap();
+        assert!(flexible.runs_locally);
+        assert_eq!(flexible.placements, [HostWorkers { host_id: peer.into(), workers: 2 }]);
+        assert_eq!((flexible.unplaced_slots, flexible.reason), (0, PoolReason::AtMaxWorkers));
+        let here = plan.project("here-only").unwrap();
+        assert!(here.placements.is_empty());
+        assert_eq!(here.reason, reason);
+        // Provider quota still limits remote starts.
+        let one = allocate_elastic_budgets(&ElasticInput { provider_headroom: 1, ..gated });
+        assert_eq!(budgets(&one), [("flexible", 2, 1), ("here-only", 1, 0)]);
+        let none = allocate_elastic_budgets(&ElasticInput { provider_headroom: 0, ..gated });
+        assert_eq!(budgets(&none), [("flexible", 1, 0), ("here-only", 1, 0)]);
+        // Without a peer, nothing starts.
+        let alone = allocate_elastic_budgets(&ElasticInput { hosts: &hosts[..1], ..gated });
+        assert_eq!(budgets(&alone), [("flexible", 1, 0), ("here-only", 1, 0)]);
+        assert_eq!(alone.project("flexible").unwrap().reason, reason);
+    }
+}
+
+#[test]
+fn elastic_closed_local_gate_shares_remote_slots_by_weight() {
+    let pools = [
+        ProjectPool { priority_weight: 300, ..pool("flexible") },
+        ProjectPool { preferred_hosts: vec!["tower".into()], ..pool("remote") },
+    ];
+    let work = loads(&[("flexible", 0, 9), ("remote", 0, 9)]);
+    let hosts = [host("tower", 30.0, 0, 4)];
+    let gated = ElasticInput { cpu_gated: true, hosts: &hosts, ..input(&pools, &work, 8) };
+    assert_eq!(budgets(&allocate_elastic_budgets(&gated)), [("flexible", 3, 3), ("remote", 1, 1)]);
 }

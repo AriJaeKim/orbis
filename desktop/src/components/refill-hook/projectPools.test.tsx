@@ -26,6 +26,8 @@ describe("project pool drafts", () => {
     expect(toDraft(saved).pools[0].max).toBe("");
     expect(fromDraft(toDraft(saved))).toEqual(saved);
     expect(projectSlug(" PMH Sidekick ")).toBe("pmh-sidekick");
+    expect(projectSlug("/Owner//Repo/")).toBe("owner/repo");
+    expect(projectSlug("//")).toBe("");
   });
 
   it("rejects values the daemon would refuse", () => {
@@ -33,6 +35,8 @@ describe("project pool drafts", () => {
     const pools = (change: object) => () => fromDraft({ pools: [{ ...base, ...change }], guards: [] });
     expect(pools({ min: "5", max: "4" })).toThrow("at least the minimum");
     expect(pools({ weight: "0" })).toThrow("from 1 to 10000");
+    expect(pools({ projectId: "a".repeat(129) })).toThrow("Shorten the repository name to 128");
+    expect(pools({ projectId: "a".repeat(128) })).not.toThrow();
     expect(pools({ hosts: "tower, bad name" })).toThrow("bad name is not a computer name");
     const guards = (...list: ReturnType<typeof newGuard>[]) => () => fromDraft({ pools: [], guards: list });
     expect(guards(newGuard("tower"))).toThrow("set a CPU or RAM limit");

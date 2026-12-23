@@ -358,3 +358,54 @@ fn project_pool_status_reports_cpu_gates_for_each_host() {
         assert_eq!(project(&gated, "orbis").new_starts, 0);
     }
 }
+
+#[test]
+fn project_pool_status_agrees_when_cpu_is_unknown() {
+    let f = Fixture::new(4, json!([{"project_id":"orbis"}]));
+    f.queue("orbis", 2);
+    let balancer = WorkloadBalancer::new(f.dir.clone());
+    let see = |balancer: Option<&WorkloadBalancer>, guards: Value| {
+        save_with(&f.dir, 4, json!([{"project_id":"orbis"}]), guards);
+        let toggles = ToggleStore::new(&f.dir);
+        let telemetry = ResourceTelemetry::with_host_sample_for_test(40.0, None::<f64>);
+        let response = respond(None, &f.snap(), &f.services(&toggles, balancer, Some(&telemetry)));
+        serde_json::from_slice::<ProjectPoolsResponse>(&response.body).unwrap()
+    };
+    for balancer in [None, Some(&balancer)] {
+        // Without a CPU guard the refill does not need a CPU reading.
+        let open = see(balancer, json!([]));
+        assert_eq!((open.cpu_pct, open.cpu_gated, open.hosts[0].cpu_gated), (None, false, false));
+        assert!(open.hosts[0].available_slots > 0);
+        let orbis = project(&open, "orbis");
+        assert_eq!((orbis.new_starts, orbis.placements[0].host_id.as_str()), (2, "local"));
+
+        let held = see(balancer, json!([{"host":"local","max_cpu_pct":90}]));
+        assert_eq!((held.cpu_gated, held.hosts[0].cpu_gated), (true, true));
+        assert_eq!((held.hosts[0].available_slots, project(&held, "orbis").new_starts), (0, 0));
+    }
+}
+
+#[test]
+fn project_pool_closed_local_gate_plans_work_on_an_open_peer() {
+    let mut f = Fixture::new(4, json!([{"project_id":"orbis"}, {"project_id":"pinned","preferred_hosts":["local"]}]));
+    f.queue("orbis", 1);
+    f.queue("pinned", 1);
+    let balancer = WorkloadBalancer::new(f.dir.clone());
+    balancer.simulated_link();
+    let toggles = ToggleStore::new(&f.dir);
+    for (ram, cpu, guards) in [
+        (40.0, 95.0, json!([{"host":"local","max_cpu_pct":90}])),
+        (90.0, 20.0, json!([])),
+    ] {
+        save_with(&f.dir, 4, json!([{"project_id":"orbis"}, {"project_id":"pinned","preferred_hosts":["local"]}]), guards);
+        let telemetry = ResourceTelemetry::with_host_sample_for_test(ram, cpu);
+        let response = respond(None, &f.snap(), &f.services(&toggles, Some(&balancer), Some(&telemetry)));
+        let seen: ProjectPoolsResponse = serde_json::from_slice(&response.body).unwrap();
+        let places = |id| project(&seen, id).placements.iter().map(|p| (p.host_id.clone(), p.workers)).collect::<Vec<_>>();
+        assert_eq!(places("orbis"), [(PEER.to_owned(), 1)], "{seen:?}");
+        assert!(places("pinned").is_empty());
+    }
+    // The refill loop starts work only here, so it starts nothing.
+    f.tick(90.0);
+    assert_eq!(f.started(), 0);
+}

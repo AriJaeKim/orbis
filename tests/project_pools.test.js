@@ -127,3 +127,16 @@ test("keeps refill on when no engine settings are saved", async () => {
   await ui.click("Save pools");
   assert.equal(ui.patches[0].engine_settings.slot_refill.enabled, true);
 });
+
+test("cleans repository names and rejects long ones", async () => {
+  const ui = await mount();
+  const add = (name) => { ui.inputs("Repository name")[0].value = name; ui.click("Add project"); };
+  add("/Owner//Repo/");
+  add("//");
+  add("a".repeat(129));
+  assert.match(ui.status(), /Shorten the repository name to 128 characters/);
+  add("a".repeat(128));
+  await ui.click("Save pools");
+  assert.deepEqual(ui.patches[0].engine_settings.slot_refill.project_pools.map((p) => p.project_id),
+    ["orbis", "owner/repo", "a".repeat(128)]);
+});

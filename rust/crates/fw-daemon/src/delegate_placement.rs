@@ -339,7 +339,8 @@ fn place_admitted_delegate(
         route_policy.managed = fw_core::managed_policy::read_system_managed_policy()
             .map_err(|_| error(503, crate::managed::UNAVAILABLE))?;
         let (services, ram) = delegate_guards::admit_placement(&admitted, &classification, svc, live, now,
-            mode == PermissionMode::ReadOnly, balance.portable.is_some())?;
+            mode == PermissionMode::ReadOnly,
+            mode == PermissionMode::ReadOnly && balance.portable.is_some())?;
         peers_only = balance.portable.is_some() && ram >= admitted.resource_guards.max_ram_pct;
         link_policy = Some((admitted, classification.suggested_category));
         guarded = services;

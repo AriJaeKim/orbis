@@ -494,3 +494,116 @@ fn session_routes_redact_delegate_cancel_and_get() {
         assert!(!body(&response).to_string().contains("fixture"));
     }
 }
+
+/// Evaluate or prepare one read-only task on a computer with these guards and this load.
+fn guarded_dispatch(path: &str, guards: Value, ram: f64, cpu: Option<f64>, link: bool, task: Value) -> Value {
+    let (dir, svc, _) = session_harness();
+    let toggles = ToggleStore::new(&dir);
+    let patch = serde_json::from_value(json!({"engine_settings":{
+        "disk_free_gb":50,"tailscale_enabled":false,"tailscale_hosts":"","phone_https_bridge":false,
+        "parallel_streams":null,"limits":{},
+        "slot_refill":{"enabled":false,"min_active_streams":1,"host_guards":guards}
+    }})).unwrap();
+    toggles.apply_patch(&patch, at(NOW).timestamp_millis()).unwrap();
+    let policy = AutoPolicyStore::new(&dir);
+    let mut fleet = crate::auto_policy::AutoPolicy {
+        auto_delegate_mode: crate::auto_policy::AutoDelegateMode::FullFleet,
+        ..Default::default()
+    };
+    fleet.peer_roles.insert("linked.example.org".into(), crate::auto_policy::PeerRole::FullWorker);
+    std::fs::write(policy.policy_path(), serde_json::to_vec(&fleet).unwrap()).unwrap();
+    let balancer = crate::workload_balancer::WorkloadBalancer::new(dir.clone());
+    if link {
+        balancer.simulated_link();
+    }
+    let telemetry = crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(ram, cpu);
+    body(&route_full(
+        &post(path, &auth(&format!("Bearer {TOKEN}")), task.to_string().as_bytes()),
+        &Snapshot { status: &dispatch_status(50., 10., 70.), providers: &json!({}) },
+        RouteServices {
+            sessions: Some(&svc),
+            auto_policy: Some(&policy),
+            toggles: Some(&toggles),
+            live_services: Some(&delegate_guards::sample(Some(ram), Some(200.), Some(0))),
+            resource_telemetry: Some(&telemetry),
+            workload_balancer: Some(&balancer),
+            ..Default::default()
+        },
+        Some(&bearer()),
+        &T3QuotaConfig::default(),
+        at(NOW),
+    ))
+}
+
+fn read_only_task() -> Value {
+    json!({"prompt":"Review the palette","task_kind":"review","risk_level":"medium"})
+}
+
+/// Guards, RAM, CPU and the hold each load must cause.
+fn guard_cases() -> Vec<(Value, f64, Option<f64>, Option<&'static str>)> {
+    let cpu = json!([{"host":"local","max_cpu_pct":70}]);
+    let ram = json!([{"host":"local","max_ram_pct":50}]);
+    vec![
+        (cpu.clone(), 20., Some(69.9), None),
+        (cpu.clone(), 20., Some(70.), Some("cpu_guard")),
+        (cpu.clone(), 20., Some(75.), Some("cpu_guard")),
+        (cpu, 20., None, Some("cpu_guard")),
+        (ram.clone(), 49.9, Some(20.), None),
+        (ram.clone(), 50., Some(20.), Some("ram_guard")),
+        // A RAM guard does not need a CPU reading.
+        (ram, 49.9, None, None),
+        (json!([{"host":"other.example","max_cpu_pct":10}]), 20., Some(75.), None),
+    ]
+}
+
+#[test]
+fn dispatch_evaluate_host_guard_holds_local_work() {
+    for (guards, ram, cpu, hold) in guard_cases() {
+        let plan = guarded_dispatch("/v1/dispatch/evaluate", guards.clone(), ram, cpu, false, read_only_task());
+        let case = format!("{guards} ram={ram} cpu={cpu:?}: {plan}");
+        match hold {
+            Some(reason) => assert_eq!((&plan["action"], &plan["reason"]), (&json!("hold"), &json!(reason)), "{case}"),
+            None => assert_eq!(plan["action"], "delegate", "{case}"),
+        }
+    }
+}
+
+#[test]
+fn dispatch_t3_host_guard_holds_local_work() {
+    for (guards, ram, cpu, hold) in guard_cases() {
+        let request = json!({"operation":"prepare","client_request_id":"guarded","can_isolate":true,
+            "evaluation":read_only_task()});
+        // T3 starts the worker on this computer, so an open peer does not lift the hold.
+        let reply = guarded_dispatch("/v1/dispatch/t3", guards.clone(), ram, cpu, true, request);
+        let case = format!("{guards} ram={ram} cpu={cpu:?}: {reply}");
+        assert_eq!(reply["launch"], hold.is_none(), "{case}");
+        if let Some(reason) = hold {
+            assert_eq!(reply["plan"]["reason"], reason, "{case}");
+        }
+    }
+}
+
+#[test]
+fn dispatch_evaluate_host_guard_fails_over_to_an_open_peer() {
+    let run = |guards: Value, ram, cpu, task| {
+        guarded_dispatch("/v1/dispatch/evaluate", guards, ram, cpu, true, task)
+    };
+    let cpu = json!({"host":"local","max_cpu_pct":70});
+    for (guards, ram, load) in [
+        (json!([cpu]), 20., Some(75.)),
+        (json!([cpu]), 20., None),
+        // This RAM is also over the shared placement limit, which must not stop the peer.
+        (json!([{"host":"local","max_ram_pct":50}]), 97., Some(20.)),
+    ] {
+        let plan = run(guards, ram, load, read_only_task());
+        assert_eq!(plan["action"], "delegate", "{plan}");
+        assert_eq!(plan["placement"]["status"], "selected", "{plan}");
+        assert_eq!(plan["placement"]["node_id"], "linked.example.org", "{plan}");
+    }
+    // The peer is at its own guard too.
+    let full = json!([cpu, {"host":"linked.example.org","max_cpu_pct":10}]);
+    assert_eq!(run(full, 20., Some(75.), read_only_task())["reason"], "cpu_guard");
+    // Worktree work stays on this computer.
+    let edit = json!({"prompt":"Adjust the palette","task_kind":"implementation","risk_level":"medium"});
+    assert_eq!(run(json!([cpu]), 20., Some(75.), edit)["reason"], "cpu_guard");
+}

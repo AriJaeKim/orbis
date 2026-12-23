@@ -33,6 +33,8 @@ export interface PoolsDraft {
 }
 
 export const ANY_HOST = "*";
+/** The slug has only ASCII characters, so this is also the daemon's limit in bytes. */
+const MAX_ID = 128;
 const MAX_WORKERS = 100_000;
 const MAX_WEIGHT = 10_000;
 const DEFAULT_WEIGHT = 100;
@@ -43,7 +45,8 @@ const key = () => ++nextKey;
 
 /** The daemon identifies a project by its lowercase repository name. */
 export function projectSlug(name: string): string {
-  return name.trim().toLowerCase().replace(/[^a-z0-9._/-]+/g, "-").replace(/^-+|-+$/g, "");
+  return name.trim().toLowerCase().replace(/[^a-z0-9._/-]+/g, "-").replace(/^-+|-+$/g, "")
+    .replace(/\/+/g, "/").replace(/^\/+|\/+$/g, "");
 }
 
 export function newPool(projectId: string, label = projectId): PoolDraft {
@@ -85,6 +88,7 @@ export function fromDraft(draft: PoolsDraft): PoolSettings {
     const id = pool.projectId;
     if (!id || ids.has(id)) throw new Error(id ? `${id} is listed twice.` : "Enter a repository name.");
     ids.add(id);
+    if (id.length > MAX_ID) throw new Error(`Shorten the repository name to ${MAX_ID} characters: ${id}`);
     const min = whole(pool.min, 0, MAX_WORKERS, `${id}: minimum workers`);
     const max = optional(pool.max, 1, MAX_WORKERS, `${id}: maximum workers`);
     if (max !== null && max < min) throw new Error(`${id}: maximum workers must be at least the minimum.`);

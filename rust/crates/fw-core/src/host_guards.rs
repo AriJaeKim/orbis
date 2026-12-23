@@ -30,6 +30,20 @@ pub struct HostLimits {
     pub max_ram_pct: Option<u8>,
 }
 
+impl HostLimits {
+    /// The limit that stops new work at these readings. An unknown reading stops it.
+    pub fn held_by(&self, ram_pct: Option<f64>, cpu_pct: Option<f64>) -> Option<&'static str> {
+        let held = |limit: Option<u8>, used: Option<f64>| {
+            limit.is_some_and(|max| !used.is_some_and(|pct| (0.0..f64::from(max)).contains(&pct)))
+        };
+        if held(self.max_ram_pct, ram_pct) {
+            Some("ram_guard")
+        } else {
+            held(self.max_cpu_pct, cpu_pct).then_some("cpu_guard")
+        }
+    }
+}
+
 pub fn valid_host(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= MAX_HOST_BYTES
@@ -67,21 +81,21 @@ pub fn valid_guards(guards: &[HostGuard]) -> bool {
         })
 }
 
-/// Limits for the host known by `names`. The most specific match wins, and each
-/// limit it leaves out comes from the [`ANY_HOST`] guard.
+/// Limits for the host known by `names`. When several names match, the lowest value
+/// of each limit wins. A limit none of them sets comes from the [`ANY_HOST`] guard.
 pub fn limits_for(guards: &[HostGuard], names: &[&str]) -> HostLimits {
-    let own = guards
-        .iter()
-        .filter(|guard| guard.host != ANY_HOST && host_matches(&guard.host, names))
-        .max_by_key(|guard| guard.host.len());
     let any = guards.iter().find(|guard| guard.host == ANY_HOST);
+    let lowest = |limit: fn(&HostGuard) -> Option<u8>| {
+        guards
+            .iter()
+            .filter(|guard| guard.host != ANY_HOST && host_matches(&guard.host, names))
+            .filter_map(limit)
+            .min()
+            .or_else(|| any.and_then(limit))
+    };
     HostLimits {
-        max_cpu_pct: own
-            .and_then(|guard| guard.max_cpu_pct)
-            .or_else(|| any.and_then(|guard| guard.max_cpu_pct)),
-        max_ram_pct: own
-            .and_then(|guard| guard.max_ram_pct)
-            .or_else(|| any.and_then(|guard| guard.max_ram_pct)),
+        max_cpu_pct: lowest(|guard| guard.max_cpu_pct),
+        max_ram_pct: lowest(|guard| guard.max_ram_pct),
     }
 }
 
@@ -112,7 +126,7 @@ mod tests {
     }
 
     #[test]
-    fn host_guard_prefers_the_specific_host_then_the_default() {
+    fn host_guard_takes_the_lowest_match_then_the_default() {
         let guards = [
             guard("*", Some(80), Some(85)),
             guard("tower", Some(90), None),
@@ -120,10 +134,25 @@ mod tests {
         ];
         let cpu = |names: &[&str]| limits_for(&guards, names).max_cpu_pct;
         assert_eq!(cpu(&["local", "TOWER"]), Some(90));
-        assert_eq!(cpu(&["tower.example.ts.net."]), Some(95));
+        // Both names match, so the longer one cannot loosen the shorter one.
+        assert_eq!(cpu(&["tower.example.ts.net."]), Some(90));
+        assert_eq!(limits_for(&guards, &["tower.example.ts.net"]).max_ram_pct, Some(70));
         assert_eq!(cpu(&["laptop"]), Some(80));
         assert_eq!(limits_for(&guards, &["Tower"]).max_ram_pct, Some(85));
         assert_eq!(limits_for(&guards[1..2], &["laptop"]), HostLimits::default());
+    }
+
+    #[test]
+    fn host_guard_names_the_limit_that_stops_work() {
+        let limits = HostLimits { max_cpu_pct: Some(90), max_ram_pct: Some(80) };
+        assert_eq!(limits.held_by(Some(79.9), Some(89.9)), None);
+        assert_eq!(limits.held_by(Some(79.9), Some(90.0)), Some("cpu_guard"));
+        assert_eq!(limits.held_by(Some(80.0), Some(10.0)), Some("ram_guard"));
+        for unknown in [None, Some(f64::NAN), Some(-1.0)] {
+            assert_eq!(limits.held_by(Some(10.0), unknown), Some("cpu_guard"));
+            assert_eq!(limits.held_by(unknown, Some(10.0)), Some("ram_guard"));
+        }
+        assert_eq!(HostLimits::default().held_by(None, None), None);
     }
 
     #[test]

@@ -87,7 +87,10 @@
   let timer = null;
 
   // The daemon identifies a project by its lowercase repository name.
-  const slug = (name) => name.trim().toLowerCase().replace(/[^a-z0-9._/-]+/g, "-").replace(/^-+|-+$/g, "");
+  const slug = (name) => name.trim().toLowerCase().replace(/[^a-z0-9._/-]+/g, "-").replace(/^-+|-+$/g, "")
+    .replace(/\/+/g, "/").replace(/^\/+|\/+$/g, "");
+  const MAX_ID = 128;
+  const longId = (id) => id.length > MAX_ID && "Shorten the repository name to " + MAX_ID + " characters.";
   const percent = (value) => value == null ? "unknown" : Math.round(value * 10) / 10 + "%";
 
   async function request(name, body) {
@@ -292,6 +295,10 @@
     row(newName.label, button("Add project", () => {
       const id = slug(newName.input.value);
       if (!id || pools.some((pool) => pool.id === id)) return;
+      if (longId(id)) {
+        status.textContent = longId(id);
+        return;
+      }
       addPool({project_id: id, label: newName.input.value.trim()});
       newName.input.value = "";
       showLive();

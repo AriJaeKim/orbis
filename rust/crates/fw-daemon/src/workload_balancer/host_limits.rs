@@ -2,7 +2,7 @@
 use super::{BalancePolicy, MAX_HEAVY_JOBS_PER_NODE};
 use fw_core::{
     elastic_pools::LOCAL_HOST,
-    host_guards::{HostGuard, limits_for},
+    host_guards::{HostGuard, HostLimits, limits_for},
     resource_scaling::ResourceScalingResult,
 };
 use std::{io, path::Path};
@@ -16,11 +16,15 @@ pub(super) fn saved(dir: &Path) -> io::Result<Vec<HostGuard>> {
 }
 
 impl BalancePolicy {
-    /// RAM and CPU limits for one node. A guard replaces the shared limit.
-    pub(crate) fn limits(&self, id: &str) -> (f64, f64) {
+    fn guard(&self, id: &str) -> HostLimits {
         let local = [LOCAL_HOST, crate::host::name()];
         let peer = [id];
-        let guard = limits_for(&self.host_guards, if id == LOCAL_HOST { &local } else { &peer });
+        limits_for(&self.host_guards, if id == LOCAL_HOST { &local } else { &peer })
+    }
+
+    /// RAM and CPU limits for one node. A guard replaces the shared limit.
+    pub(crate) fn limits(&self, id: &str) -> (f64, f64) {
+        let guard = self.guard(id);
         (
             guard.max_ram_pct.map_or(self.max_ram_pct, f64::from),
             guard.max_cpu_pct.map_or(self.max_cpu_pct, f64::from),
@@ -47,6 +51,8 @@ impl BalancePolicy {
         require_known_cpu: bool,
     ) -> ResourceScalingResult {
         let (max_ram_pct, max_cpu_pct) = self.limits(id);
+        // An explicit CPU guard cannot hold without a reading, so it always needs one.
+        let require_known_cpu = require_known_cpu || self.guard(id).max_cpu_pct.is_some();
         Self { max_ram_pct, max_cpu_pct, ..self.clone() }
             .effective_max_heavy_jobs(ram_pct, cpu_pct, allow_scale_up, require_known_cpu)
     }

@@ -283,6 +283,7 @@ pub(super) fn respond_dispatch_evaluate(
         let snap = &Snapshot { status: &status, providers: snap.providers };
         let reuse = crate::oss_reuse::directive(&settings, task.task_kind.requires_worktree(input.text_only));
         policy.claude_ml_context_isolation = settings.safety_guardrails.claude_ml_context_isolation;
+        let guard = delegate_guards::host_guard(&settings, live, telemetry);
         let rules = settings.auto_routing_rules;
         let prefer = settings.prefer_local_colab_mesh_delegates;
         let rule = crate::auto_task_routing::resolve_task(&rules, &input.prompt, &policy);
@@ -302,7 +303,10 @@ pub(super) fn respond_dispatch_evaluate(
             .ok_or_else(|| error(503, "auto_policy_unavailable"))
             .and_then(|_| sessions.ok_or_else(|| error(503, "sessions_unavailable")))
             .and_then(|svc| {
-                delegate_guards::admit(&admitted, &classification, svc, live, now, false)
+                // A guarded computer starts nothing, so its own RAM limit does not stop a peer.
+                delegate_guards::admit_placement(
+                    &admitted, &classification, svc, live, now, false, guard.is_some(),
+                )
                     .map(|(_, ram)| (svc, ram))
             });
         let mut endpoint = None;
@@ -363,7 +367,8 @@ pub(super) fn respond_dispatch_evaluate(
                 plan.hold(reason);
             }
         }
-        let local_allowed = project.as_ref().is_none_or(|p| p.runs_locally());
+        let project_local = project.as_ref().is_none_or(|p| p.runs_locally());
+        let local_allowed = project_local && guard.is_none();
         if head.path == "/v1/dispatch/evaluate" && matches!(plan.action, Action::Delegate)
             && endpoint.is_none() && plan.isolation == "none"
             && !input.task_packet.as_ref().is_some_and(|p| p.requires_worktree())
@@ -384,7 +389,7 @@ pub(super) fn respond_dispatch_evaluate(
         if !local_allowed && matches!(plan.action, Action::Delegate)
             && !matches!(plan.placement, Some(crate::workload_balancer::BalanceDecision::Selected { .. }))
         {
-            plan.hold("project_host_unavailable");
+            plan.hold(guard.filter(|_| project_local).unwrap_or("project_host_unavailable"));
         }
         Ok(plan)
     };

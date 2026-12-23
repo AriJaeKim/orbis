@@ -91,6 +91,37 @@ pub(crate) fn admit_delegate_launch(
     Ok(guard)
 }
 
+/// RAM and CPU percent in use on this computer.
+fn host_load(
+    live: Option<&LiveServices>,
+    telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
+) -> (Option<f64>, Option<f64>) {
+    let hw = live
+        .and_then(|l| l.hardware_prober.as_ref())
+        .map(|p| p.probe_hardware());
+    let (tele_ram, tele_cpu) = telemetry.map_or((None, None), |t| t.host_load());
+    (
+        hw.as_ref().and_then(|h| h.ram.used_pct).or(tele_ram),
+        tele_cpu.or_else(|| hw.as_ref().and_then(|h| h.cpu.used_pct.or(h.cpu_pct))),
+    )
+}
+
+/// The saved host guard that stops new work on this computer, if one does.
+pub(super) fn host_guard(
+    toggles: &crate::toggles::ToggleState,
+    live: Option<&LiveServices>,
+    telemetry: Option<&crate::resource_telemetry::ResourceTelemetry>,
+) -> Option<&'static str> {
+    use fw_core::{elastic_pools::LOCAL_HOST, host_guards::{HostLimits, limits_for}};
+    let guards = toggles.engine_settings.as_ref()?.slot_refill.guards();
+    let limits = limits_for(guards, &[LOCAL_HOST, crate::host::name()]);
+    if limits == HostLimits::default() {
+        return None;
+    }
+    let (ram_pct, cpu_pct) = host_load(live, telemetry);
+    limits.held_by(ram_pct, cpu_pct)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reserve_checked(
     store: Option<&crate::toggles::ToggleStore>,
@@ -140,12 +171,7 @@ fn reserve_checked(
         .and_then(|l| l.max_open_prs)
         .and_then(|_| open_count(live?, now))
         .map(|n| n as usize);
-    let hw = live
-        .and_then(|l| l.hardware_prober.as_ref())
-        .map(|p| p.probe_hardware());
-    let (tele_ram, tele_cpu) = telemetry.map_or((None, None), |t| t.host_load());
-    let ram_pct = hw.as_ref().and_then(|h| h.ram.used_pct).or(tele_ram);
-    let cpu_pct = tele_cpu.or_else(|| hw.as_ref().and_then(|h| h.cpu.used_pct.or(h.cpu_pct)));
+    let (ram_pct, cpu_pct) = host_load(live, telemetry);
     let policy =
         crate::slot_refill_publisher::live::effective_policy_for_state(store.state_dir(), &state);
     let constrained = crate::slot_refill_concurrency::host_constrained(&policy, ram_pct, cpu_pct);
@@ -181,17 +207,6 @@ fn reserve_checked(
     Ok(guard)
 }
 
-pub(super) fn admit(
-    policy: &AutoPolicy,
-    classification: &crate::auto_policy::ClassifyPromptResponse,
-    svc: &SessionService,
-    live: Option<&LiveServices>,
-    now: DateTime<Utc>,
-    read_only: bool,
-) -> Result<(LiveServices, f64), Response> {
-    admit_placement(policy, classification, svc, live, now, read_only, false)
-}
-
 pub(super) fn admit_placement(
     policy: &AutoPolicy,
     classification: &crate::auto_policy::ClassifyPromptResponse,
@@ -199,7 +214,7 @@ pub(super) fn admit_placement(
     live: Option<&LiveServices>,
     now: DateTime<Utc>,
     read_only: bool,
-    portable: bool,
+    peers_can_run: bool,
 ) -> Result<(LiveServices, f64), Response> {
     let mut services = live.cloned().unwrap_or_default();
     let hw = services
@@ -218,7 +233,7 @@ pub(super) fn admit_placement(
         _ => Vec::new(),
     };
     let observed: Vec<_> = peers.iter().map(AutoDelegatePeer::from).collect();
-    let peers_only = portable && read_only && policy.auto_delegate_mode == AutoDelegateMode::FullFleet
+    let peers_only = peers_can_run && policy.auto_delegate_mode == AutoDelegateMode::FullFleet
         && resources.ram_pct.is_some_and(|ram| ram >= policy.resource_guards.max_ram_pct);
     let decision = evaluate_placement_resources(
         policy,
@@ -342,12 +357,13 @@ fn admission_denied_during_merged_fetch_after_open_pr_failure() {
     let store = crate::threads::ThreadStore::open(&root).unwrap();
     let svc = SessionService::new(store, Arc::new(crate::runner::StubAgentRunner::new()));
     let check = || {
-        admit(
+        admit_placement(
             &AutoPolicy::default(),
             &AutoPolicy::default().classify_prompt("Adjust the palette", &[]),
             &svc,
             Some(&live),
             Utc::now(),
+            false,
             false,
         )
     };
