@@ -423,3 +423,20 @@ fn status_polls_reuse_the_verified_copy_until_the_file_changes() {
     std::fs::remove_file(sync.root.join(FILE)).unwrap();
     assert!(sync.read_for_view().unwrap().is_none());
 }
+
+#[test]
+fn config_sync_status_shows_a_same_size_role_change_within_one_clock_tick() {
+    let node = machine();
+    let path = node.config_sync.root.join(FILE);
+    node.set_sync_role(None, Backup).unwrap();
+    assert_eq!(status(&node)["local_role"], "backup");
+    let before = std::fs::metadata(&path).unwrap();
+    node.set_sync_role(None, Worker).unwrap();
+    // Force the same tick, so only clearing the copy can reveal the new role.
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(before.modified().unwrap()).unwrap();
+    drop(file);
+    let after = std::fs::metadata(&path).unwrap();
+    assert_eq!((after.len(), after.modified().unwrap()), (before.len(), before.modified().unwrap()));
+    assert_eq!(status(&node)["local_role"], "worker");
+}

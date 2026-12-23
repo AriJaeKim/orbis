@@ -211,8 +211,9 @@ impl ConfigSync {
     fn read_for_view(&self) -> Result<Option<Arc<State>>, Code> {
         // Taken before the read, so a write in between is picked up by the next poll.
         let stamp = std::fs::symlink_metadata(self.root.join(FILE))
-            .and_then(|meta| Ok((meta.len(), meta.modified()?)))
-            .ok();
+            .ok()
+            .filter(|meta| meta.file_type().is_file())
+            .and_then(|meta| Some((meta.len(), meta.modified().ok()?)));
         let mut viewed = locked(&self.viewed);
         if let Some((at, state)) = viewed.as_ref()
             && Some(*at) == stamp
@@ -255,6 +256,8 @@ impl ConfigSync {
                 return Err(UNAVAILABLE);
             }
             storage::atomic_private(&path, &bytes).map_err(|_| UNAVAILABLE)?;
+            // A same-size write within one clock tick leaves the file stamp unchanged.
+            *locked(&self.viewed) = None;
         }
         Ok(Some(next))
     }
