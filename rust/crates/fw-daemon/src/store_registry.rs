@@ -75,6 +75,8 @@ pub const STORES: &[StoreSpec] = &[
     store!("project_memory", "index/docs.sqlite3", CanonicalSqlite, "project_memory", None),
     store!("provider_outages", "provider-outages.sqlite3", CanonicalSqlite, "provider_outage::store", None),
     store!("backlog", "backlog.sqlite3", CanonicalSqlite, "backlog", None),
+    store!("delivery_obligations_lock", "delivery-obligations.lock", LockOrLog, "delivery_ledger::schema", None),
+    store!("delivery_obligations", "delivery-obligations.sqlite3", CanonicalSqlite, "delivery_ledger::schema", None),
     store!("blind_review_receipts", "blind-review-receipts.json", CanonicalJson, "review_process_routes::receipts", None),
     store!("toggles", "toggles.json", CanonicalJson, "toggles::store", None),
     store!("schedule_submit", "schedule-submit.lock", LockOrLog, "schedules::store", None),

@@ -3,6 +3,7 @@
 //! intended consumer, not an access control decision.
 
 pub mod delegation_contract;
+pub mod delivery;
 pub mod dispatch;
 pub mod hook_health;
 pub mod mailbox;
@@ -204,6 +205,13 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("GET", mailbox::MESSAGES, Internal, "Poll mailbox message envelopes for a recipient", true),
     route("POST", mailbox::MESSAGES, Internal, "Send a mailbox message envelope", true),
     route("POST", mailbox::MESSAGE_ACK, Internal, "Acknowledge a mailbox message envelope", true),
+    route("GET", delivery::DELIVERIES, Operator, "List mailbox delivery obligations", true),
+    route("POST", delivery::DELIVERY_REPLAY, Operator, "Send an unconfirmed or failed delivery again", true),
+    route("POST", delivery::DELIVERY_DISCARD, Operator, "Stop retrying a delivery", true),
+    route("GET", delivery::DEAD_TARGETS, Operator, "List archived or deleted delivery targets", true),
+    route("POST", delivery::DEAD_TARGETS_CLEAR, Operator, "Clear dead targets and retry waiting deliveries", true),
+    route("GET", delivery::LOOP_GUARD, Operator, "Read mailbox loop limits and active holds", true),
+    route("PUT", delivery::LOOP_GUARD, Operator, "Replace mailbox loop limits", true),
     route("GET", "/v1/telemetry/resources", Operator, "Read resource telemetry", true),
     route("GET", "/v1/token-economics", Operator, "Read token economics", true),
     route("GET", "/v1/prs", Operator, "List watched pull requests", true),

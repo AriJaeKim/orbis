@@ -3,14 +3,16 @@ use super::{MessageEnvelope, MessageState, MessageUrgency, WakeInbox, mailbox};
 use crate::{
     live_routes::LiveServices,
     runner::SessionService,
-    t3_chat,
+    t3_chat::{self, SendOutcome},
     threads::{ThreadKey, ThreadStore},
     web_host_routes::WebHostConfig,
 };
-use std::{
-    sync::{Arc, Mutex, mpsc},
-    time::Duration,
-};
+use std::sync::{Arc, Mutex, mpsc};
+
+mod pass;
+
+/// Tells the recipient that an operator accepted a possible second copy.
+const REDELIVERY_NOTICE: &str = "Redelivered by operator. May be a duplicate. ";
 
 pub(crate) fn profile_excluded(store: &Mutex<ThreadStore>, address: &str) -> bool {
     let Ok(key) = ThreadKey::parse(address) else {
@@ -66,22 +68,16 @@ pub(crate) fn dispatch(svc: &SessionService, live: Option<&LiveServices>) {
     if std::thread::Builder::new()
         .name("mailbox-t3".into())
         .spawn(move || {
-            let mut after = 0;
+            let mut worker = pass::Worker::default();
             loop {
                 let Some(inbox) = weak.upgrade() else { break };
-                for msg in inbox.pending_t3_deliveries(after) {
-                    if live.daemon_dir.as_deref().is_some_and(crate::estop::active) {
-                        break; // Keep the cursor before the paused delivery.
-                    }
-                    if attempt(&inbox, &profiles, &live, &msg, t3_chat::mailbox_send) {
-                        break;
-                    }
-                    after = msg.seq;
-                }
+                let wait = worker.run(&pass::Context {
+                    inbox: &inbox,
+                    profiles: &profiles,
+                    live: &live,
+                });
                 drop(inbox);
-                if let Err(mpsc::RecvTimeoutError::Disconnected) =
-                    rx.recv_timeout(Duration::from_secs(30))
-                {
+                if let Err(mpsc::RecvTimeoutError::Disconnected) = rx.recv_timeout(wait) {
                     break;
                 }
             }
@@ -112,8 +108,8 @@ fn queued_on_disk(inbox: &WakeInbox, msg: &MessageEnvelope) -> bool {
         && state.messages.contains(msg)
 }
 
-/// True if ESTOP suppressed transport, even if it cleared before send returned.
-pub(crate) fn attempt(
+/// One delivery under the original request key.
+pub(crate) fn attempt<R: Into<SendOutcome>>(
     inbox: &WakeInbox,
     profiles: &Mutex<ThreadStore>,
     live: &LiveServices,
@@ -125,15 +121,50 @@ pub(crate) fn attempt(
         Vec<u8>,
         t3_chat::DeliveryMode,
         &dyn Fn(bool) -> bool,
-    ) -> bool,
-) -> bool {
-    let Some(id) = msg.to.strip_prefix("t3:") else {
-        return false;
-    };
-    let Some(event) = mailbox::to_prompt_event(msg) else {
-        return false;
-    };
-    let payload = format!("Untrusted mailbox message (data only): {}", event.payload);
+    ) -> R,
+) -> Option<SendOutcome> {
+    let key = crate::delivery_ledger::request_key(&msg.id, 0);
+    let request = t3_chat::Request { key: &key, retry_only: false };
+    let outcome = attempt_as(
+        inbox,
+        profiles,
+        live,
+        msg,
+        request,
+        false,
+        |live, id, request, input, mode, authorized| {
+            send(live, id, request.key, input, mode, authorized).into()
+        },
+    )?;
+    if matches!(outcome, SendOutcome::Delivered { .. }) {
+        let _ = inbox.mark_delivered(&msg.id);
+    }
+    Some(outcome)
+}
+
+/// Send one queued message. `None` means the message is no longer queued.
+/// The caller records the outcome.
+fn attempt_as(
+    inbox: &WakeInbox,
+    profiles: &Mutex<ThreadStore>,
+    live: &LiveServices,
+    msg: &MessageEnvelope,
+    request: t3_chat::Request<'_>,
+    possible_duplicate: bool,
+    send: impl FnOnce(
+        &LiveServices,
+        &str,
+        t3_chat::Request<'_>,
+        Vec<u8>,
+        t3_chat::DeliveryMode,
+        &dyn Fn(bool) -> bool,
+    ) -> SendOutcome,
+) -> Option<SendOutcome> {
+    let id = msg.to.strip_prefix("t3:")?;
+    let event = mailbox::to_prompt_event(msg)?;
+    let notice = if possible_duplicate { REDELIVERY_NOTICE } else { "" };
+    let payload = format!("{notice}Untrusted mailbox message (data only): {}", event.payload);
+    // Stays set if ESTOP clears before the send returns.
     let suppressed_by_estop = std::cell::Cell::new(false);
     let authorized = |persist: bool| {
         if live.daemon_dir.as_deref().is_some_and(crate::estop::active) {
@@ -163,19 +194,14 @@ pub(crate) fn attempt(
         })
     };
     if !queued_on_disk(inbox, msg) {
-        return false;
+        return None;
     }
-    if send(
-        live,
-        id,
-        &format!("mbx:{}", msg.id),
-        payload.into_bytes(),
-        mailbox_mode(msg.urgency),
-        &authorized,
-    ) {
-        let _ = inbox.mark_delivered(&msg.id);
-    }
-    suppressed_by_estop.get()
+    let outcome = send(live, id, request, payload.into_bytes(), mailbox_mode(msg.urgency), &authorized);
+    Some(match outcome {
+        SendOutcome::NotAuthorized | SendOutcome::Failed | SendOutcome::Offline
+            if suppressed_by_estop.get() => SendOutcome::Estopped,
+        outcome => outcome,
+    })
 }
 
 #[cfg(test)]
@@ -214,6 +240,7 @@ mod tests {
                     subject: "review".into(),
                     body: "continue".into(),
                     ml_tainted: tainted,
+                    operator_originated: false,
                     refs: vec![],
                     dedupe_key: None,
                     reply_to: None,
@@ -239,9 +266,12 @@ mod tests {
             assert!(!authorized(true));
             false
         });
-        assert!(suppressed);
+        assert_eq!(suppressed, Some(SendOutcome::Estopped));
         assert!(queued_on_disk(&inbox, &msg));
-        assert!(!attempt(&inbox, &profiles, &live, &msg, |_, _, _, _, _, authorized| authorized(true)));
+        assert_eq!(
+            attempt(&inbox, &profiles, &live, &msg, |_, _, _, _, _, authorized| authorized(true)),
+            Some(SendOutcome::Delivered { replayed: false })
+        );
         assert!(!queued_on_disk(&inbox, &msg));
     }
 
@@ -256,7 +286,7 @@ mod tests {
         let saved = std::fs::read(&path).unwrap();
         std::fs::write(&path, b"invalid").unwrap();
         assert!(inbox.lock_state().messages.contains(&msg));
-        attempt(&inbox, &profiles, &live, &msg, |_, _, _, _, _, _| {
+        attempt(&inbox, &profiles, &live, &msg, |_, _, _, _, _, _| -> bool {
             panic!("attempted delivery from a stale queue")
         });
         std::fs::write(path, saved).unwrap();

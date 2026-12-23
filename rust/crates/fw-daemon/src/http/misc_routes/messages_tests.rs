@@ -470,6 +470,8 @@ fn http_bot_loop_breaker_and_wake_poll_backward_compatibility() {
     assert_eq!(tripped.status, 429);
     let err: Value = serde_json::from_slice(&tripped.body).unwrap();
     assert_eq!(err["error"]["code"], "bot_loop_blocked");
+    assert_eq!(err["error"]["reason"], "pair");
+    assert!(err["error"]["retry_after_ms"].as_u64().is_some_and(|ms| ms > 0));
 
     // Verify POST /v1/wake/poll route stays intact alongside /v1/messages.
     let wake_poll_resp = send_http(&svc, "POST", "/v1/wake/poll", "", &[], t0);
@@ -763,3 +765,6 @@ fn message_poll_and_ack_return_unavailable_until_sidecar_recovers() {
 
 #[path = "messages_delivery_tests.rs"]
 mod delivery;
+
+#[path = "deliveries_tests.rs"]
+mod deliveries;

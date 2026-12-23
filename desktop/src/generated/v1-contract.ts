@@ -33,14 +33,22 @@ export type {
   ThreadLifecycleEvaluation, ThreadLifecycleObservation
 };
 import type {
-  AckMessageRequest, AckMessageResponse, MessageEnvelope, MessageKind, MessageState,
-  MessageUrgency, PollMessagesResponse, RefusedMessageResponse, SendMessageRequest,
-  SendMessageResponse
+  AckMessageRequest, AckMessageResponse, DeadTarget, DeadTargetsClearRequest,
+  DeadTargetsClearResponse, DeadTargetsResponse, DeliveriesResponse,
+  DeliveryActionResponse, DeliveryCode, DeliveryCounts, DeliveryDiscardRequest,
+  DeliveryHold, DeliveryHoldReason, DeliveryLedgerStatus, DeliveryRecord,
+  DeliveryReplayRequest, DeliveryState, LoopGuardResponse, LoopGuardSettings,
+  MessageEnvelope, MessageKind, MessageState, MessageUrgency, PollMessagesResponse,
+  RefusedMessageResponse, SendMessageRequest, SendMessageResponse
 } from "./v1-mailbox";
 export type {
-  AckMessageRequest, AckMessageResponse, MessageEnvelope, MessageKind, MessageState,
-  MessageUrgency, PollMessagesResponse, RefusedMessageResponse, SendMessageRequest,
-  SendMessageResponse
+  AckMessageRequest, AckMessageResponse, DeadTarget, DeadTargetsClearRequest,
+  DeadTargetsClearResponse, DeadTargetsResponse, DeliveriesResponse,
+  DeliveryActionResponse, DeliveryCode, DeliveryCounts, DeliveryDiscardRequest,
+  DeliveryHold, DeliveryHoldReason, DeliveryLedgerStatus, DeliveryRecord,
+  DeliveryReplayRequest, DeliveryState, LoopGuardResponse, LoopGuardSettings,
+  MessageEnvelope, MessageKind, MessageState, MessageUrgency, PollMessagesResponse,
+  RefusedMessageResponse, SendMessageRequest, SendMessageResponse
 };
 import type {
   AuthInitRequest, AuthInitResponse, AuthStatus, ClientHealth, DoctorCli, DoctorDaemon,
@@ -362,6 +370,10 @@ export type V1Requests = {
   postIntegrationsT3ThreadsIdSend: T3SendRequest;
   postLoopsToggle: LoopRequest;
   postMessages: SendMessageRequest;
+  postMessagesDeadTargetsClear: DeadTargetsClearRequest;
+  postMessagesDeliveriesIdDiscard: DeliveryDiscardRequest;
+  postMessagesDeliveriesIdReplay: DeliveryReplayRequest;
+  putMessagesLoopGuard: LoopGuardSettings;
   postMessagesIdAck: AckMessageRequest;
   postPairingApprove: PairingApproveRequest;
   postPairingBegin: PairingBeginRequest;
@@ -423,6 +435,13 @@ export type V1Responses = {
   getMediaLocal: Uint8Array;
   getMessages: PollMessagesResponse;
   postMessages: SendMessageResponse;
+  getMessagesDeadTargets: DeadTargetsResponse;
+  postMessagesDeadTargetsClear: DeadTargetsClearResponse;
+  getMessagesDeliveries: DeliveriesResponse;
+  postMessagesDeliveriesIdDiscard: DeliveryActionResponse;
+  postMessagesDeliveriesIdReplay: DeliveryActionResponse;
+  getMessagesLoopGuard: LoopGuardResponse;
+  putMessagesLoopGuard: LoopGuardResponse;
   postMessagesIdAck: AckMessageResponse;
   postPairingApprove: PairingApproved;
   postPairingBegin: PairingGrant;

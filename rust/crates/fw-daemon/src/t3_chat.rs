@@ -16,6 +16,10 @@ use cli::{client, run};
 pub(crate) mod history;
 mod journal;
 pub(crate) use journal::pending_mailbox_keys;
+mod mailbox_send;
+#[cfg(test)]
+use mailbox_send::mailbox_send_with;
+pub(crate) use mailbox_send::{Request, SendOutcome, TargetState, mailbox_send, target_state, thread_provider};
 mod mcp;
 mod project;
 pub(crate) use project::project_export;
@@ -444,40 +448,6 @@ pub(crate) fn respond(
 fn sendable(root: &Path, id: &str) -> bool {
     crate::http::t3_thread_available(root, id)
         && matches!(crate::t3_handoff::send_allowed(root, id), Ok(true))
-}
-
-pub(crate) fn mailbox_send(
-    live: &LiveServices, id: &str, request_id: &str, input: Vec<u8>,
-    mode: DeliveryMode, authorized: &dyn Fn(bool) -> bool,
-) -> bool {
-    mailbox_send_with(live, id, request_id, input, mode, authorized, deliver)
-}
-
-fn mailbox_send_with(
-    live: &LiveServices, id: &str, request_id: &str, input: Vec<u8>,
-    mode: DeliveryMode, authorized: &dyn Fn(bool) -> bool,
-    deliver: impl FnOnce(&Path, &str, &str, Vec<u8>, Delivery<'_>) -> Result<Value, DeliveryError>,
-) -> bool {
-    let (Some(dir), Some(root)) = (live.bridge_userdata.as_deref(), live.daemon_dir.as_deref()) else { return false };
-    let Some(service) = bridge(Some(live)).filter(|s| s.up) else { return false };
-    let recheck = |persist| {
-        valid(id) && sendable(root, id)
-            && open(dir).is_ok_and(|db| {
-                db.prepare(&format!("SELECT 1{ACTIVE} AND t.thread_id=?1"))
-                    .and_then(|mut stmt| stmt.exists([id])).unwrap_or(false)
-                    && matches!(active_question(&db, id), Ok(false))
-            }) && authorized(persist)
-    };
-    let options = Delivery {
-        port: service.port, mode, request_id: Some(request_id),
-        retry_only: false, waiting: false, recheck: Some(&recheck),
-    };
-    journal::once(Some(root), id, input, options, |bytes| {
-        if !local_runtime(dir, service.port) || !recheck(false) {
-            return Err(DeliveryError::Unavailable);
-        }
-        deliver(dir, "send", id, bytes, options)
-    }).status == 200
 }
 
 fn active_question(db: &Connection, id: &str) -> rusqlite::Result<bool> {

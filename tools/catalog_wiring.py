@@ -483,8 +483,9 @@ T3_DELIVERY_AND_RESTORE = (
     "Auto and Queue can use the installed T3 CLI after an explicit MCP runtime refusal. Steer keeps its "
     "runtime restriction. Restricted transfers return HTTP 403. Check T3 runtime permissions before "
     "retrying the same takeover. An uncertain send stays in the delivery journal. POST /v1/messages "
-    "queues T3 delivery independently of admission. The daemon retries queued envelopes in batches of "
-    "eight and rechecks restricted recipients. Urgent messages notify verified native threads and "
+    "queues T3 delivery independently of admission. The daemon sends queued envelopes in batches of "
+    "eight, rechecks restricted recipients and records each delivery in `delivery-obligations.sqlite3`. "
+    "A failed send is tried up to six times. An uncertain send is repeated only by the operator. Urgent messages notify verified native threads and "
     "delegates without copying the body into a wake.",
     "**Bookmark restore** — Live & Wired. With automatic restore enabled, the next recorded prompt uses "
     "the verified bookmark once and saves its digest with the user turn. An existing clear snapshot can "

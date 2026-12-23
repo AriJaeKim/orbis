@@ -314,6 +314,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/styles/thread_media.css"),
     ),
     (
+        "delivery_panel.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/delivery_panel.js"),
+    ),
+    (
         "ops_panels.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/ops_panels.js"),

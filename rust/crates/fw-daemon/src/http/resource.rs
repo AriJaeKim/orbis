@@ -241,6 +241,8 @@ pub(super) enum Resource<'a> {
     Messages,
     /// `POST /v1/messages/{id}/ack`: acknowledge a mailbox envelope.
     MessageAck(&'a str),
+    /// Delivery ledger, dead targets and loop limits under `/v1/messages/`.
+    Deliveries(misc_routes::DeliveryRoute<'a>),
     /// `GET /v1/prs`.
     PrWatches,
     /// `PUT /v1/prs/settings`.

@@ -145,6 +145,13 @@ pub struct MessageEnvelope {
     /// Effective ML context, including inherited reply and sender signals.
     #[serde(default = "default_ml_tainted_true")]
     pub ml_tainted: bool,
+    /// Sent from a signed-in browser session. A local bearer token never sets this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub operator_originated: bool,
+    /// Automatic delivery stopped, or an operator replayed or discarded it. The
+    /// original request must not be sent again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivery_stopped: bool,
     pub state: MessageState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal_reason: Option<String>,

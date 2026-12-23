@@ -309,6 +309,17 @@ def helper_operations(root, dispatch, constants):
             for key, variant in re.findall(r'rest.strip_suffix\((\w+)\).*?Self::(\w+)\(id\)', source, re.S):
                 for verb in policy[variant]:
                     yield verb, item + constants["crate::experiment_routes::" + key]
+    if "misc_routes::DeliveryRoute::parse(path)" in dispatch and "Resource::Deliveries(" in dispatch:
+        source = rust(root / "http/misc_routes/deliveries.rs")
+        contract = rust(root.parent.parent / "fw-contract/src/delivery.rs")
+        paths = dict(re.findall(r'pub const (\w+): &str = "([^"]+)";', contract))
+        policy = helper_policy(source, "allow")
+        for key, variant in re.findall(r"(\w+) => return Some\(Self::(\w+)\)", source):
+            for verb in policy[variant]:
+                yield verb, paths[key]
+        for action, variant in re.findall(r'"([\w-]+)" => Some\(Self::(\w+)\(id\)\)', source):
+            for verb in policy[variant]:
+                yield verb, paths["DELIVERIES"] + "/{id}/" + action
     if "cores::suffix(p)" in dispatch:
         source = rust(root / "cores.rs")
         prefix = re.search(r'path.strip_prefix\("([^"]+)"\)', source)[1]

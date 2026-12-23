@@ -624,6 +624,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             if let Some(error) = cli_runner_io::prompt_exit_error(
                 (program, is_agy_json), status, &err_bytes, &out_bytes, complete,
             ) {
+                cli_runner_io::report_account(self.media_state.as_deref(), program, api_key.is_some(), (&err_bytes, &out_bytes), Some(&error));
                 push_trace(PromptTraceEvent::new(
                     "error",
                     "CLI failed",
@@ -702,7 +703,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             };
             outputs.merge(parsed, &images, self.media_state.as_deref())?
         };
-        let reply = match api_key {
+        let reply = match &api_key {
             Some(key) => reply.replace(key.expose(), secrets::REDACTED),
             None => reply,
         };
@@ -726,6 +727,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             ).with_execution(api_usage));
         }
 
+        cli_runner_io::report_account(self.media_state.as_deref(), program, api_key.is_some(), (&[], &[]), None);
         Ok(PromptExecutionOutput {
             reply,
             provider: request.provider.clone(),

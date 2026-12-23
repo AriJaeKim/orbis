@@ -167,7 +167,9 @@
     }
     // 2. Wake Router & Inbox (/v1/wake/status, /v1/wake/inbox, /v1/wake/poll, /v1/wake/delivery)
     const wakeCard = makeCard("fwOpsWake", "Wake Router & Inbox", () => loadWake());
+    const deliveries = window.fwDeliveryPanel?.mount(wakeCard.card);
     async function loadWake() {
+      void deliveries?.load();
       const [statusRes, inboxRes] = await Promise.allSettled([
         request("/v1/wake/status"),
         request("/v1/wake/inbox")
@@ -189,6 +191,7 @@
           catch (err) { wakeCard.body.append(note(formatErr(err))); }
         })
       ])];
+      if (st && st.delivery_holds === null) rows.push(kv("Holds", UNKNOWN));
       for (const h of (st && Array.isArray(st.delivery_holds) ? st.delivery_holds : [])) {
         rows.push(el("div", { className: "list-row" }, [
           el("span", { className: "mono", textContent: "Hold: " + fmtText(h.target) + " (" + fmtText(h.reason) + ")" }),

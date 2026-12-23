@@ -376,6 +376,9 @@ pub(super) fn respond_preflighted(
             res, head, sessions, token, live_services, web_host, now,
         );
     }
+    if let Resource::Deliveries(route) = res {
+        return misc_routes::respond_deliveries(route, head, sessions, token, live_services, now);
+    }
     if matches!(
         res,
         Resource::Threads

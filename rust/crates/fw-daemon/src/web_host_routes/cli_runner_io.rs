@@ -6,7 +6,7 @@ use fw_core::repetition_guard::RepetitionGuard;
 mod exit;
 mod outage;
 #[cfg(test)] pub(super) use exit::agy_exit_error;
-pub(super) use exit::{agy_result_error, known_agy_status, prompt_exit_error};
+pub(super) use exit::{agy_result_error, known_agy_status, prompt_exit_error, report_account};
 pub(crate) use exit::{CliExit, captured_exit_failure, cli_exit_failure, stderr_indicates_auth_prompt};
 
 /// Use the operator-selected workspace or Documents for scheduled Claude runs.

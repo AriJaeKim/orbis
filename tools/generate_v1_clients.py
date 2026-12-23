@@ -102,6 +102,10 @@ DELEGATION_TYPES = {
 }
 
 
+# Longer string unions are written one choice per line (file-size gate line limit).
+MAX_ENUM_LINE = 200
+
+
 def contract_types(spec, routes):
     output = ""
     exports = {}
@@ -112,6 +116,9 @@ def contract_types(spec, routes):
     memory = delegation = onboarding = approvals = lifecycle = HEADER
     for name, schema in sorted(spec["components"]["schemas"].items()):
         definition = f"export type {name} = {ts_type(schema)};\n"
+        if "enum" in schema and len(definition) > MAX_ENUM_LINE:
+            choices = "".join(f"\n  | {json.dumps(value)}" for value in schema["enum"])
+            definition = f"export type {name} ={choices};\n"
         if "ProjectMemory" in name:
             memory += definition
             module = "v1-project-memory"
@@ -126,7 +133,8 @@ def contract_types(spec, routes):
         elif name in DELEGATION_TYPES:
             delegation += definition
             module = "v1-delegation"
-        elif name.startswith(("Message", "AckMessage", "PollMessages", "SendMessage", "RefusedMessage")):
+        elif name.startswith(("Message", "AckMessage", "PollMessages", "SendMessage", "RefusedMessage",
+                              "Deliver", "DeadTarget", "LoopGuard")):
             mailbox += definition
             module = "v1-mailbox"
         elif name.startswith("ThreadLifecycle"):
@@ -184,6 +192,7 @@ def contract_types(spec, routes):
 
 QUERY_PATHS = {
     ("GET", "/v1/messages"),
+    ("GET", "/v1/messages/deliveries"),
     ("GET", "/v1/threads"),
     ("GET", "/v1/threads/{id}"),
     ("GET", "/v1/integrations/t3/threads"),
