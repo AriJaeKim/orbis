@@ -194,6 +194,8 @@ class StoreRegistry(unittest.TestCase):
             ("failover_leases_lock", "failover-leases.json.lock", "LockOrLog", "failover_leases"),
             # Written on the first outbound remote delegate claim only.
             ("delegation_placement_claims", "delegation-placement-claims.json", "CanonicalJson", "workload_balancer::claims"),
+            # Written only when a version 1 capability store is upgraded.
+            ("provider_capabilities_v1_backup", "provider-capabilities.v1.bak", "CanonicalJson", "provider_eval::migration"),
         ):
             self.assertIn(entry, stores())
             paths.remove(entry[1])

@@ -86,6 +86,8 @@ pub const STORES: &[StoreSpec] = &[
     store!("failover_leases", "failover-leases.json", CanonicalJson, "failover_leases", None),
     store!("failover_leases_lock", "failover-leases.json.lock", LockOrLog, "failover_leases", None),
     store!("delegation_placement_claims", "delegation-placement-claims.json", CanonicalJson, "workload_balancer::claims", None),
+    // Written once, before the first version 2 write replaces a version 1 capability store.
+    store!("provider_capabilities_v1_backup", "provider-capabilities.v1.bak", CanonicalJson, "provider_eval::migration", None),
     store!("balance_input", "balance_input.json", ProjectionReadOnly, "balance_input", None),
     store!("local_api", "local-api.json", ProjectionReadOnly, "api", None),
     store!("status", "status.json", ProjectionReadOnly, "runtime::daemon_loop", None),
