@@ -7,6 +7,7 @@ import {
   DEFAULT_RESET_MARKERS,
   MAX_SWIMLANE_ZOOM,
   MIN_SWIMLANE_ZOOM,
+  SWIMLANE_ZOOM_PRESETS,
   createSwimlaneViewportController,
   type SwimlanePointerEventLike,
   type SwimlaneWheelEventLike,
@@ -199,7 +200,7 @@ describe("AgentWorkSwimlanes", () => {
     expect(byProp(tree, "data-testid", "swimlane-zoom-readout")?.props.children).toBe("100%");
   });
 
-  it("applies zoom presets (1h, 6h, 24h, 7d) and aligns axis, guides, and lane tracks identically", () => {
+  it("applies zoom presets (1h, 6h, 8h, 12h) and aligns axis, guides, and lane tracks identically", () => {
     const controller = createSwimlaneViewportController({
       getNowPct: () => 33.3,
     });
@@ -250,12 +251,20 @@ describe("AgentWorkSwimlanes", () => {
       });
     }
 
-    // Click 24h preset -> 75% zoom, centered (panPct = 12.5%)
-    (byProp(tree, "data-swimlane-preset", "24h")!.props.onClick as () => void)();
+    // Click 8h preset -> 75% zoom, centered (panPct = 12.5%)
+    (byProp(tree, "data-swimlane-preset", "8h")!.props.onClick as () => void)();
     tree = renderView();
     expect(controller.getState()).toEqual({ zoom: 0.75, panPct: 12.5 });
     expect(byProp(tree, "data-testid", "swimlane-zoom-readout")?.props.children).toBe("75%");
-    expect(byProp(tree, "data-swimlane-preset", "24h")?.props["aria-pressed"]).toBe(true);
+    expect(byProp(tree, "data-swimlane-preset", "8h")?.props["aria-pressed"]).toBe(true);
+  });
+
+  it("labels each zoom preset with the span its zoom actually shows", () => {
+    const TRACK_HOURS = 6;
+    for (const preset of SWIMLANE_ZOOM_PRESETS) {
+      expect(preset.label).toBe(`${TRACK_HOURS / preset.zoom}h`);
+      expect(preset.title.startsWith(`${preset.label.slice(0, -1)}-hour`)).toBe(true);
+    }
   });
 
   it("scales around the midpoint on 2-pointer pinch-zoom and pans with 1-pointer drag when zoomed in", () => {

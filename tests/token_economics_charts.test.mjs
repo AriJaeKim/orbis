@@ -381,3 +381,23 @@ test("token mix reports missing fields as unknown and never as 0%", () => {
   assert.match(byClass(empty, "fwte-mix-note")[0].textContent, /share is unknown/);
   assert.doesNotMatch(empty.textContent, /\b0%/);
 });
+
+test("unreported calendar days stay visible as gaps, never as zero", () => {
+  const { api, window } = load();
+  const day = (d, tok, usd) => ({ day: d, processed_tokens: tok, cache_hit_pct: 80, cost_complete: true, total_cost_usd: usd });
+  const daily = [day("2026-02-27", 100, 1), day("2026-02-28", 200, 2), day("2026-03-03", 300, 3), day("2026-03-04", 400, 4)];
+  const root = api.buildCharts({ available: true, processed_tokens: 1000, cost_complete: true, total_cost_usd: 10, daily }, "all");
+  const cols = byClass(root, "fwte-col");
+  assert.deepEqual(cols.map(c => c.dataset["day"] ?? c.getAttribute("data-day")),
+    ["2026-02-27", "2026-02-28", "2026-03-01", "2026-03-02", "2026-03-03", "2026-03-04"]);
+  const gaps = byClass(root, "fwte-col-gap");
+  assert.equal(gaps.length, 2);
+  for (const gap of gaps) {
+    assert.match(gap.getAttribute("aria-label"), /not reported$/);
+    assert.equal(byClass(gap, "fwte-bar").length, 0);
+  }
+  assert.equal(byClass(root, "fwte-line").length, 2, "cost line breaks across the gap");
+  assert.equal(byClass(root, "fwte-unpriced-mark").length, 0, "a gap is not an unpriced day");
+  assert.match(root.textContent, /6 days \(2 not reported\)/);
+  assert.equal(window.fwTokenEconFillDayGaps(daily)[2].processed_tokens, undefined);
+});

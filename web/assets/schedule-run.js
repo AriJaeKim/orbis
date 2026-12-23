@@ -25,6 +25,19 @@
     return raw;
   }
 
+  // How long after its scheduled time the scheduler actually fired a run. Unknown or manual runs read "".
+  function lateness(run) {
+    const due = run?.scheduled_for_ms, fired = run?.fired_at_ms;
+    if (!(due > 0) || !(fired > due)) return "";
+    const seconds = Math.floor((fired - due) / 1000);
+    if (seconds < 1) return "fired on time";
+    const minutes = Math.floor(seconds / 60), hours = Math.floor(minutes / 60), days = Math.floor(hours / 24);
+    const span = days ? days + "d " + (hours % 24) + "h"
+      : hours ? hours + "h " + (minutes % 60) + "m"
+        : minutes ? minutes + "m " + (seconds % 60) + "s" : seconds + "s";
+    return "fired " + span + " late";
+  }
+
   function state(schedule, row = schedule.run_history?.at(-1)) {
     const latest = row === schedule.run_history?.at(-1);
     const live = latest && (schedule.running ? "running" : schedule.last_run_status);
@@ -96,5 +109,5 @@
     });
   }
 
-  root.ScheduleRun = { detail, failure, state, eligible, inFlight, track, message, confirmDelete, confirmRemoval };
+  root.ScheduleRun = { detail, failure, lateness, state, eligible, inFlight, track, message, confirmDelete, confirmRemoval };
 })(globalThis);

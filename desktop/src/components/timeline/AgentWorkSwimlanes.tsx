@@ -14,7 +14,7 @@ export const DEFAULT_SWIMLANE_ZOOM = 1.0;
 
 export const SWIMLANE_ZOOM_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6] as const;
 
-export type SwimlaneZoomPresetId = "1h" | "6h" | "24h" | "7d";
+export type SwimlaneZoomPresetId = "1h" | "6h" | "8h" | "12h";
 
 export interface SwimlaneZoomPreset {
   id: SwimlaneZoomPresetId;
@@ -26,8 +26,8 @@ export interface SwimlaneZoomPreset {
 export const SWIMLANE_ZOOM_PRESETS: readonly SwimlaneZoomPreset[] = [
   { id: "1h", label: "1h", zoom: 6.0, title: "1-hour focus (600%)" },
   { id: "6h", label: "6h", zoom: 1.0, title: "6-hour default window (100%)" },
-  { id: "24h", label: "24h", zoom: 0.75, title: "24-hour context (75%)" },
-  { id: "7d", label: "7d", zoom: 0.5, title: "7-day overview (50%)" },
+  { id: "8h", label: "8h", zoom: 0.75, title: "8-hour context (75%)" },
+  { id: "12h", label: "12h", zoom: 0.5, title: "12-hour overview (50%)" },
 ];
 
 export interface SwimlaneViewportState {
