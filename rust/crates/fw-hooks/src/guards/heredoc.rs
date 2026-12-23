@@ -488,7 +488,8 @@ pub(super) fn mask_nested_heredoc_bodies(
 
 /// Whether text nested in this command must keep its heredoc bodies.
 pub(super) fn redefines_commands(command: &str) -> Result<bool, Failure> {
-    let masked = super::heredoc_commit::mask_inert_commit_heredocs(command)?;
+    let mut budget = ScanBudget::for_masking(command);
+    let masked = super::heredoc_commit::mask_inert_commit_heredocs(command, &mut budget)?;
     heredoc_shadow::redefines_commands(&masked)
 }
 
@@ -498,7 +499,8 @@ pub(super) fn mask_inert_heredoc_bodies(command: &str) -> Result<String, Failure
     if !command.contains("<<") {
         return Ok(command.to_owned());
     }
-    let command_owned = super::heredoc_commit::mask_inert_commit_heredocs(command)?;
+    let mut budget = ScanBudget::for_masking(command);
+    let command_owned = super::heredoc_commit::mask_inert_commit_heredocs(command, &mut budget)?;
     if heredoc_shadow::redefines_commands(&command_owned)? {
         return Ok(command.to_owned());
     }
@@ -538,7 +540,7 @@ pub(super) fn mask_inert_heredoc_bodies(command: &str) -> Result<String, Failure
                 &op.delimiter,
                 op.strip_tabs,
                 !op.quoted,
-                None,
+                Some(&mut budget),
             )?
             else {
                 return Ok(command.to_owned());

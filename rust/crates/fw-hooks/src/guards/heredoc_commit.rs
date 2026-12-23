@@ -1,6 +1,7 @@
 //! Quote- and heredoc-aware masking of inert commit/PR message heredoc substitutions.
 #![forbid(unsafe_code)]
 
+use super::deobfuscate::ScanBudget;
 use super::heredoc::{
     find_heredoc_close, is_fd_redirect_ampersand, parse_heredoc_operator, HeredocOp,
 };
@@ -57,10 +58,69 @@ fn skip_double_quoted(command: &str, start: usize) -> Option<usize> {
     None
 }
 
+/// The body to mask, and the end of the argument, if the quote at `quote` opens an inert message
+/// such as `"$(cat <<'EOF'`. A command can hold many openings without an end, and each one reads
+/// the text before and after it again, so those reads are charged to `budget`.
+fn inert_body(
+    command: &str,
+    cmd_start: usize,
+    quote: usize,
+    budget: &mut ScanBudget,
+) -> Result<Option<(Range<usize>, usize)>, Failure> {
+    let Some(inner) = command[quote..].strip_prefix("\"$(") else {
+        return Ok(None);
+    };
+    let blank = |c: char| c.is_whitespace() && c != '\n';
+    let inner = inner.trim_start_matches(blank);
+    let Some(rest) = ["cat", "/bin/cat", "/usr/bin/cat"]
+        .iter()
+        .find_map(|name| inner.strip_prefix(name))
+    else {
+        return Ok(None);
+    };
+    let op_start = command.len() - rest.trim_start_matches(blank).len();
+    let Some(op) = parse_heredoc_operator(command, op_start).filter(|op| op.quoted) else {
+        return Ok(None);
+    };
+    let after_op = command[op.end..].trim_start_matches(blank);
+    if !after_op.starts_with('\n') {
+        return Ok(None);
+    }
+    budget.spend(quote - cmd_start)?;
+    if !is_inert_commit_prefix(&command[cmd_start..quote]) {
+        return Ok(None);
+    }
+    let body_start = command.len() - after_op.len() + 1;
+    let Some(close_end) = find_heredoc_close(
+        command,
+        body_start,
+        &op.delimiter,
+        op.strip_tabs,
+        false,
+        Some(budget),
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(after) = command[close_end..].trim_start().strip_prefix(")\"") else {
+        return Ok(None);
+    };
+    let body_and_term = &command[body_start..close_end];
+    let term_start = body_and_term
+        .strip_suffix('\n')
+        .unwrap_or(body_and_term)
+        .rfind('\n')
+        .map_or(body_start, |r| body_start + r + 1);
+    Ok(Some((body_start..term_start, command.len() - after.len())))
+}
+
 /// Mask a quoted-delimiter heredoc body inside an inert message argument such as
 /// `git commit -m "$(cat <<'EOF'\n...\nEOF\n)"` so prose/apostrophes do not false-prompt.
 /// Quote- and heredoc-aware: never matches inside single/double quotes or earlier heredoc bodies.
-pub(super) fn mask_inert_commit_heredocs(command: &str) -> Result<String, Failure> {
+pub(super) fn mask_inert_commit_heredocs(
+    command: &str,
+    budget: &mut ScanBudget,
+) -> Result<String, Failure> {
     if !command.contains("\"$(") || !command.contains("<<") {
         return Ok(command.to_owned());
     }
@@ -107,47 +167,10 @@ pub(super) fn mask_inert_commit_heredocs(command: &str) -> Result<String, Failur
             continue;
         }
         if b == b'"' {
-            if command[i..].starts_with("\"$(") && is_inert_commit_prefix(&command[cmd_start..i]) {
-                let sub_start = i + 3;
-                if let Some(line_rel) = command[sub_start..].find('\n') {
-                    let line_end = sub_start + line_rel;
-                    let header = &command[sub_start..line_end];
-                    if let Some(op_rel) = header.find("<<") {
-                        if let Some(op) = parse_heredoc_operator(command, sub_start + op_rel) {
-                            let before_op = header[..op_rel].trim();
-                            let after_op = command[op.end..line_end].trim();
-                            if op.quoted
-                                && op.end <= line_end
-                                && matches!(before_op, "cat" | "/bin/cat" | "/usr/bin/cat")
-                                && after_op.is_empty()
-                            {
-                                let body_start = line_end + 1;
-                                if let Some(close_end) = find_heredoc_close(
-                                    command,
-                                    body_start,
-                                    &op.delimiter,
-                                    op.strip_tabs,
-                                    false,
-                                    None,
-                                )? {
-                                    let rest_after = command[close_end..].trim_start();
-                                    if rest_after.starts_with(")\"") {
-                                        let body_and_term = &command[body_start..close_end];
-                                        let term_start = body_and_term
-                                            .strip_suffix('\n')
-                                            .unwrap_or(body_and_term)
-                                            .rfind('\n')
-                                            .map_or(body_start, |r| body_start + r + 1);
-                                        ranges.push(body_start..term_start);
-                                        let ws = command[close_end..].len() - rest_after.len();
-                                        i = close_end + ws + 2;
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            if let Some((body, end)) = inert_body(command, cmd_start, i, budget)? {
+                ranges.push(body);
+                i = end;
+                continue;
             }
             let Some(after_dq) = skip_double_quoted(command, i) else {
                 break;
@@ -178,7 +201,7 @@ pub(super) fn mask_inert_commit_heredocs(command: &str) -> Result<String, Failur
                         &op.delimiter,
                         op.strip_tabs,
                         !op.quoted,
-                        None,
+                        Some(budget),
                     )? {
                         Some(end) => i = end,
                         None => {
