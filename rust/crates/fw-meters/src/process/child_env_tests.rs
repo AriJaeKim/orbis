@@ -22,14 +22,14 @@ fn meter_children_keep_only_their_own_credentials() {
         ["/d", "/c", "set"].as_slice(),
     );
     #[cfg(unix)]
-    let (dump, args) = (Path::new("/usr/bin/env"), [].as_slice());
+    let (dump, args) = (std::path::PathBuf::from("/usr/bin/env"), [].as_slice());
     use fw_core::child_env::Child as Policy;
     for (policy, kept) in [
         (Policy::Codex, Some("OPENAI_API_KEY")),
         (Policy::Agy, Some("GEMINI_API_KEY")),
         (Policy::Tool, None),
     ] {
-        let mut guard = spawn(dump.as_ref(), args, Stdio::null(), policy, None).unwrap();
+        let mut guard = spawn(&dump, args, Stdio::null(), policy, None).unwrap();
         let mut out = String::new();
         std::io::Read::read_to_string(&mut guard.child_mut().stdout.take().unwrap(), &mut out).unwrap();
         let keys: Vec<_> = out

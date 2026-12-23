@@ -11,15 +11,14 @@
 //! through [`PASSTHROUGH_ENV`], but never a daemon credential.
 #![forbid(unsafe_code)]
 
-use crate::secrets::{has_url_credentials, is_forbidden_secret_field, looks_like_raw_secret};
+use crate::secrets::{env_value_has_secret, is_forbidden_secret_field};
 use std::{
     ffi::{OsStr, OsString},
-    path::Path,
     process::Command,
 };
 
 /// Comma-separated names of credentials the operator lets provider CLIs and
-/// operator-configured commands inherit.
+/// operator-configured commands inherit. Every other child ignores it.
 pub const PASSTHROUGH_ENV: &str = "FW_CHILD_ENV_PASSTHROUGH";
 
 /// OS variables copied into a child that starts from `env_clear()`.
@@ -87,13 +86,21 @@ const SECRET_SEGMENTS: &[&str] = &[
     "PASSWORD",
     "PASSWD",
     "PASSPHRASE",
+    "PASS",
     "PWD",
     "PAT",
     "APIKEY",
     "AUTHKEY",
     "CREDENTIAL",
     "CREDENTIALS",
+    "WEBHOOK",
+    "BEARER",
+    "COOKIE",
+    "COOKIES",
 ];
+
+/// Trailing segments that say how a key is encoded, as in `SIGNING_KEY_HEX`.
+const ENCODING_SEGMENTS: &[&str] = &["BASE64", "BASE64URL", "B64", "BASE32", "HEX", "PEM", "DER", "JWK"];
 
 /// Who is being started, and therefore which credentials it may inherit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,8 +126,9 @@ impl Child {
     /// The policy for a provider CLI name or path. Unknown programs count as operator
     /// commands.
     pub fn for_program(program: &str) -> Self {
-        let stem = Path::new(program).file_stem().and_then(OsStr::to_str);
-        match stem.unwrap_or_default() {
+        let file = program.rsplit(['/', '\\']).next().unwrap_or_default();
+        let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+        match stem.to_ascii_lowercase().as_str() {
             "claude" => Self::Claude,
             "codex" => Self::Codex,
             "agy" | "gemini" | "antigravity" => Self::Agy,
@@ -171,7 +179,7 @@ impl Child {
     }
 
     fn accepts_passthrough(self) -> bool {
-        !matches!(self, Self::Github | Self::Tool)
+        matches!(self, Self::Claude | Self::Codex | Self::Agy | Self::Operator)
     }
 }
 
@@ -191,8 +199,19 @@ fn is_secret_name(name: &str) -> bool {
         return false;
     }
     let upper = name.to_ascii_uppercase();
-    let segments: Vec<&str> = upper.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+    // `KEY_HEX`, `KEY1` and `KEY_1` all name a key.
+    let mut segments: Vec<&str> = upper.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+    while segments
+        .last()
+        .is_some_and(|s| ENCODING_SEGMENTS.contains(s) || s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        segments.pop();
+    }
+    for segment in &mut segments {
+        *segment = segment.trim_end_matches(|c: char| c.is_ascii_digit());
+    }
     is_forbidden_secret_field(name)
+        || is_forbidden_secret_field(&segments.join("_"))
         || segments.iter().any(|s| SECRET_SEGMENTS.contains(s))
         || segments.last().is_some_and(|s| matches!(*s, "KEY" | "AUTH"))
         || segments
@@ -200,16 +219,19 @@ fn is_secret_name(name: &str) -> bool {
             .any(|w| matches!(w, ["API" | "ACCESS" | "PRIVATE", "KEY"]))
 }
 
+fn is_daemon_name(name: &str) -> bool {
+    DAEMON_PREFIXES.iter().any(|p| starts_with(name, p))
+}
+
 /// A proxy URL may hold a login, but the child cannot reach the network without it.
 fn is_secret_value(name: &str, value: &OsStr) -> bool {
     if contains(BASELINE_ENV_VARS, name)
         || contains(RUNTIME_ENV_VARS, name)
-        || name.to_ascii_uppercase().ends_with("_PROXY")
+        || (name.to_ascii_uppercase().ends_with("_PROXY") && !is_daemon_name(name))
     {
         return false;
     }
-    let value = value.to_string_lossy();
-    looks_like_raw_secret(&value, false) || has_url_credentials(&value)
+    env_value_has_secret(&value.to_string_lossy())
 }
 
 /// The names in `env` that `child` must not inherit.
@@ -234,12 +256,11 @@ pub fn withheld(child: Child, env: &[(OsString, OsString)]) -> Vec<OsString> {
     env.iter()
         .filter(|(name, value)| {
             let name = name.to_string_lossy();
-            let secret = is_secret_name(&name);
-            if secret && DAEMON_PREFIXES.iter().any(|p| starts_with(&name, p)) {
-                return true;
+            if !is_secret_name(&name) && !is_secret_value(&name, value) {
+                return false;
             }
-            child != Child::UserCommand
-                && (secret || is_secret_value(&name, value))
+            is_daemon_name(&name)
+                || child != Child::UserCommand
                 && !contains(child.credentials(), &name)
                 && !child.backend_credentials(&name, enabled)
                 && !opted_in(&name)

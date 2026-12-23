@@ -137,9 +137,9 @@ pub(super) fn resolve_npm_cmd_shim(cmd_path: &Path, path_var: &OsStr) -> Option<
 }
 
 #[cfg(windows)]
-pub(super) fn cmd_shim_command(cmd_path: &Path, args: &[String]) -> Result<Command, PromptError> {
+pub(super) fn cmd_shim_command(cmd_path: &Path, args: &[String], child: fw_core::child_env::Child) -> Result<Command, PromptError> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    crate::windows_spawn::batch_command(cmd_path, &args).map_err(|err| {
+    crate::windows_spawn::batch_command(cmd_path, &args, child).map_err(|err| {
         if err.kind() == std::io::ErrorKind::InvalidInput {
             PromptError::InvalidInput("invalid path or arguments for CLI shim".into())
         } else {

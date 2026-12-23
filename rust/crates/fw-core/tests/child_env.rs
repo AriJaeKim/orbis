@@ -130,19 +130,17 @@ fn without_test_modules(text: &str) -> String {
 /// other test. Files listed here start a child from `env_clear()` or start the daemon.
 #[test]
 fn production_spawners_use_the_shared_policy() {
-    const REVIEWED: &[(&str, &str)] = &[
-        ("fw-core/src/child_env.rs", "defines the policy"),
-        ("fw-core/src/direct_cli_runner.rs", "env_clear"),
-        ("fw-daemon/src/custom_scripts.rs", "env_clear"),
-        ("fw-daemon/src/golden/linux.rs", "env_clear"),
-        ("fw-daemon/src/hook_timers/bounded_command.rs", "env_clear"),
-        ("fw-daemon/src/subprocess_runner.rs", "env_clear"),
-        ("fw-daemon/src/workspace_routes.rs", "env_clear"),
-        ("fw-daemon/src/worktrees.rs", "env_clear"),
-        ("fw-daemon/src/service.rs", "starts the daemon itself"),
-        ("fw-daemon/src/windows_spawn.rs", "builder; its callers scrub"),
-        ("fw-daemon/src/model_catalog_routes.rs", "scrubs after building"),
-        ("fw-daemon/src/web_host_routes/cli_prompt_runner.rs", "scrubs after building"),
+    // (file, why it may call `Command::new`, how many times it does)
+    const REVIEWED: &[(&str, &str, usize)] = &[
+        ("fw-core/src/child_env.rs", "defines the policy", 1),
+        ("fw-core/src/direct_cli_runner.rs", "env_clear", 1),
+        ("fw-daemon/src/custom_scripts.rs", "env_clear", 5),
+        ("fw-daemon/src/golden/linux.rs", "env_clear", 1),
+        ("fw-daemon/src/hook_timers/bounded_command.rs", "env_clear", 1),
+        ("fw-daemon/src/subprocess_runner.rs", "env_clear", 1),
+        ("fw-daemon/src/workspace_routes.rs", "env_clear", 1),
+        ("fw-daemon/src/worktrees.rs", "env_clear", 1),
+        ("fw-daemon/src/service.rs", "starts the daemon itself", 1),
     ];
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = Vec::new();
@@ -158,25 +156,26 @@ fn production_spawners_use_the_shared_policy() {
     for file in files {
         let text = fs::read_to_string(&file).unwrap();
         let code = without_test_modules(&text);
-        let spawns = code.lines().any(|line| {
-            !line.trim_start().starts_with("//") && line.contains("Command::new(")
-        });
-        if !spawns {
+        let spawns: usize = code
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .map(|line| line.matches("Command::new(").count())
+            .sum();
+        if spawns == 0 {
             continue;
         }
         let name = file.strip_prefix(crates).unwrap().to_string_lossy().replace('\\', "/");
-        let Some((_, why)) = REVIEWED.iter().find(|(path, _)| *path == name) else {
+        let Some((_, why, expected)) = REVIEWED.iter().find(|(path, ..)| *path == name) else {
             unreviewed.push(name);
             continue;
         };
         seen.push(name.clone());
-        match *why {
-            "env_clear" => assert!(code.contains("env_clear()"), "{name}"),
-            "scrubs after building" => assert!(code.contains("child_env::scrub("), "{name}"),
-            _ => {}
+        assert_eq!(spawns, *expected, "{name}: review the changed spawners, then update the count");
+        if *why == "env_clear" {
+            assert!(code.contains("env_clear()"), "{name}");
         }
     }
     assert!(unreviewed.is_empty(), "start children with child_env::command: {unreviewed:?}");
-    let stale: Vec<_> = REVIEWED.iter().filter(|(path, _)| !seen.iter().any(|s| s == path)).collect();
+    let stale: Vec<_> = REVIEWED.iter().filter(|(path, ..)| !seen.iter().any(|s| s == path)).collect();
     assert!(stale.is_empty(), "REVIEWED lists files that no longer spawn: {stale:?}");
 }

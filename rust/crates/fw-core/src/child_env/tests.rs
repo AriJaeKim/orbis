@@ -29,6 +29,9 @@ fn daemon_credentials_reach_no_child_even_when_opted_in() {
         "ORBIS_CODEX_WORK_API_KEY",
         "ORBIS_TLS_KEY",
         "FLEET_WATCH_SESSION_SECRET",
+        "FW_DB_PASS",
+        "FW_BEARER",
+        "ORBIS_COOKIES",
         "fw_daemon_token",
     ] {
         for child in CHILDREN {
@@ -38,6 +41,41 @@ fn daemon_credentials_reach_no_child_even_when_opted_in() {
             );
         }
     }
+}
+
+#[test]
+fn daemon_secrets_under_plain_names_reach_no_child() {
+    let jwt = format!("{}.{}.sig", "eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0In0");
+    for (name, value) in [
+        ("FW_SESSION", jwt.as_str()),
+        ("FW_AUTH_HEADER", "Authorization: Bearer abc123"),
+        ("ORBIS_DB_URL", "postgres://u:p@host"),
+        ("FW_HTTP_PROXY", "http://u:p@proxy.example"),
+    ] {
+        for child in CHILDREN {
+            assert!(
+                withholds(child, &[(name, value), (PASSTHROUGH_ENV, name)], name),
+                "{child:?} inherits {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn build_flags_and_endpoints_are_kept() {
+    for (name, value) in [
+        ("CFLAGS", "-DFOO=1"),
+        ("CMAKE_ARGS", "-DCMAKE_BUILD_TYPE=Release"),
+        ("JAVA_TOOL_OPTIONS", "-DAPP_ENV=prod"),
+        ("MAKEFLAGS", "FOO=bar"),
+        ("OPENAI_BASE_URL", "https://host/v1?API_VERSION=2024-02-01"),
+    ] {
+        for child in CHILDREN {
+            assert!(!withholds(child, &[(name, value)], name), "{child:?} loses {name}");
+        }
+    }
+    let real = [("JAVA_TOOL_OPTIONS", "-Ddb.password=hunter2")];
+    assert!(withholds(Child::Tool, &real, "JAVA_TOOL_OPTIONS"));
 }
 
 #[test]
@@ -79,6 +117,15 @@ fn unrelated_credentials_are_withheld_by_name() {
         "TS_AUTHKEY",
         "NPM_CONFIG__AUTH",
         "npm_config_//registry.npmjs.org/:_authToken",
+        "DB_PASS",
+        "SMTP_PASS",
+        "GH_TOKEN2",
+        "SIGNING_KEY1",
+        "SIGNING_KEY_2",
+        "ENCRYPTION_KEY_BASE64",
+        "SIGNING_KEY_HEX",
+        "SLACK_WEBHOOK_URL",
+        "SITE_COOKIE",
     ] {
         for child in [Child::Claude, Child::Codex, Child::Agy, Child::Operator, Child::Tool] {
             assert!(withholds(child, &[(name, "x")], name), "{child:?} inherits {name}");
@@ -168,8 +215,9 @@ fn operator_opt_in_covers_configured_commands_but_not_tools() {
         assert!(!withholds(child, &pairs, "OPENROUTER_API_KEY"));
         assert!(withholds(child, &pairs, "MISTRAL_API_KEY"));
     }
-    assert!(withholds(Child::Tool, &pairs, "OPENROUTER_API_KEY"));
-    assert!(withholds(Child::Github, &pairs, "OPENROUTER_API_KEY"));
+    for child in [Child::Tool, Child::Github, Child::LlamaServer, Child::ModelRuntime] {
+        assert!(withholds(child, &pairs, "OPENROUTER_API_KEY"), "{child:?}");
+    }
 }
 
 #[test]
@@ -190,4 +238,9 @@ fn provider_names_and_paths_select_their_policy() {
     assert_eq!(Child::for_program("agy.exe"), Child::Agy);
     assert_eq!(Child::for_program("gemini"), Child::Agy);
     assert_eq!(Child::for_program("aider"), Child::Operator);
+    // Windows names ignore case.
+    assert_eq!(Child::for_program("CLAUDE.EXE"), Child::Claude);
+    assert_eq!(Child::for_program("Codex.cmd"), Child::Codex);
+    assert_eq!(Child::for_program(r"C:\Tools\Agy.EXE"), Child::Agy);
+    assert_eq!(Child::for_program(r"C:\Tools\Gemini.Cmd"), Child::Agy);
 }

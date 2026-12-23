@@ -5124,7 +5124,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             let shim = root.join(format!("codex.{extension}"));
             for invalid in ["a\rb", "a\nb", "a\0b", "100%"] {
                 assert!(matches!(
-                    cmd_shim_command(&shim, &[invalid.into()]),
+                    cmd_shim_command(&shim, &[invalid.into()], fw_core::child_env::Child::Codex),
                     Err(PromptError::InvalidInput(_))
                 ));
             }
