@@ -284,11 +284,6 @@ pub(super) fn build_hook_child_env(
     out
 }
 
-pub(super) fn apply_hook_child_env(cmd: &mut Command, custom: &BTreeMap<String, String>) {
-    let child_env = build_hook_child_env(custom, |key| std::env::var_os(key));
-    cmd.envs(child_env);
-}
-
 pub(crate) fn validate_timeout_ms(timeout_ms: u64) -> Result<u64, HookTimerError> {
     if !(MIN_HOOK_TIMER_TIMEOUT_MS..=MAX_HOOK_TIMER_TIMEOUT_MS).contains(&timeout_ms) {
         return Err(HookTimerError::InvalidInput(format!(

@@ -30,6 +30,7 @@ ONBOARDING_TYPES = tuple(path.replace("v1-client", "v1-onboarding") for path in 
 MAILBOX_TYPES = tuple(path.replace("v1-client", "v1-mailbox") for path in CLIENTS)
 SCHEDULE_TYPES = tuple(path.replace("v1-client", "v1-schedules") for path in CLIENTS)
 APPROVAL_TYPES = tuple(path.replace("v1-client", "v1-approvals") for path in CLIENTS)
+AUTHORING_CLIENTS = tuple(path.replace("v1-client", "v1-authoring") for path in CLIENTS)
 PACING = ("web/assets/generated/pacing-modes.js",
           *(path.replace("v1-client", "pacing-modes") for path in CLIENTS))
 WEB = "web/assets/generated/v1-routes.js"
@@ -181,7 +182,7 @@ def bind_ids(path):
         return path.replace("{id}", "apr-test").replace("{message_id}", "mem-test")
     if "{project_id}" in path:
         return path.replace("{project_id}", "apr-test").replace("{id}", "mem-test")
-    return path.replace("{id}", "apr-test")
+    return path.replace("{id}", "apr-test").replace("{run}", "mem-test")
 
 
 def node(script, source):
@@ -235,7 +236,8 @@ class GeneratedClients(unittest.TestCase):
             subprocess.run([sys.executable, "-I", "tools/generate_v1_clients.py", "--output-root", tmp],
                            check=True, cwd=ROOT)
             for path in (*CLIENTS, *THREAD_CLIENTS, *CONTRACTS, *WORK_TYPES, *MEMORY_TYPES, *DELEGATION_TYPES,
-                         *ONBOARDING_TYPES, *APPROVAL_TYPES, *MAILBOX_TYPES, *LIFECYCLE_TYPES, *SCHEDULE_TYPES, *PACING, WEB):
+                         *ONBOARDING_TYPES, *APPROVAL_TYPES, *MAILBOX_TYPES, *AUTHORING_CLIENTS, *LIFECYCLE_TYPES,
+                         *SCHEDULE_TYPES, *PACING, WEB):
                 with self.subTest(path=path):
                     self.assertEqual((ROOT / path).read_bytes(), (Path(tmp) / path).read_bytes())
 
@@ -294,7 +296,9 @@ class GeneratedClients(unittest.TestCase):
             thread_source = (ROOT / path).with_name("v1-threads.ts").read_text(encoding="utf-8")
             onboarding = (ROOT / path).with_name("v1-onboarding.ts").read_text(encoding="utf-8")
             schedules = (ROOT / path).with_name("v1-schedules.ts").read_text(encoding="utf-8")
-            methods = re.findall(r"^ +async (\w+)<", source + thread_source + onboarding + schedules, re.M)
+            authoring = (ROOT / path).with_name("v1-authoring.ts").read_text(encoding="utf-8")
+            methods = re.findall(
+                r"^ +async (\w+)<", source + thread_source + onboarding + schedules + authoring, re.M)
             self.assertCountEqual(methods, expected.keys())
 
     def test_typescript_dispatch(self):
@@ -447,7 +451,7 @@ class GeneratedClients(unittest.TestCase):
                 compiled = (Path(tmp) / path).with_suffix(".js")
                 # Resolve generated runtime imports without a package install.
                 source = compiled.read_bytes()
-                for name in ("v1-threads", "v1-onboarding", "v1-schedules"):
+                for name in ("v1-threads", "v1-onboarding", "v1-schedules", "v1-authoring"):
                     script = compiled.with_name(name + ".js").read_bytes()
                     module = b"data:text/javascript;base64," + base64.b64encode(script)
                     source = source.replace(f'"./{name}"'.encode(), b'"' + module + b'"')
@@ -458,7 +462,8 @@ class GeneratedClients(unittest.TestCase):
                     for (const [key, method] of Object.entries(mod.V1_CLIENT)) {
                         const route = mod.V1_ROUTES[key];
                         const args = route.includes("{") || ["getMediaLocal", "getThreadOutput"].includes(key) ? ["apr-test"] : [];
-                        if (route.includes("{message_id}") || (route.includes("{project_id}") && route.includes("{id}")))
+                        if (route.includes("{message_id}") || route.includes("{run}")
+                                || (route.includes("{project_id}") && route.includes("{id}")))
                             args.push("mem-test");
                         calls[key] = await method(async (verb, path) => [verb, path], ...args);
                         if (mod.V1_ROUTES[key].includes("{project_id}") && mod.V1_ROUTES[key].includes("{id}")) {

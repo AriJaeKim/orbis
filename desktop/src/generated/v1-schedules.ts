@@ -128,6 +128,22 @@ export function scheduleClient(
       return request("GET", V1_ROUTES.getSchedules); },
     async postSchedules<T>(request: Request<"POST", typeof V1_ROUTES.postSchedules, T>) {
       return request("POST", V1_ROUTES.postSchedules); },
+    async getSchedulesBlueprints<T>(request: Request<"GET", typeof V1_ROUTES.getSchedulesBlueprints, T>) {
+      return request("GET", V1_ROUTES.getSchedulesBlueprints); },
+    async postSchedulesBlueprints<T>(request: Request<"POST", typeof V1_ROUTES.postSchedulesBlueprints, T>) {
+      return request("POST", V1_ROUTES.postSchedulesBlueprints); },
+    async deleteSchedulesBlueprintsId<T>(request: Request<"DELETE", string, T>, id: string) {
+      return request("DELETE", bind(V1_ROUTES.deleteSchedulesBlueprintsId, id)); },
+    async putSchedulesBlueprintsId<T>(request: Request<"PUT", string, T>, id: string) {
+      return request("PUT", bind(V1_ROUTES.putSchedulesBlueprintsId, id)); },
+    async postSchedulesBlueprintsIdInstantiate<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postSchedulesBlueprintsIdInstantiate, id)); },
+    async deleteSchedulesId<T>(request: Request<"DELETE", string, T>, id: string) {
+      return request("DELETE", bind(V1_ROUTES.deleteSchedulesId, id)); },
+    async getSchedulesId<T>(request: Request<"GET", string, T>, id: string) {
+      return request("GET", bind(V1_ROUTES.getSchedulesId, id)); },
+    async patchSchedulesId<T>(request: Request<"PATCH", string, T>, id: string) {
+      return request("PATCH", bind(V1_ROUTES.patchSchedulesId, id)); },
     async deleteSchedulesIdNotepad<T>(request: Request<"DELETE", string, T>, id: string, query?: V1Queries["deleteSchedulesIdNotepad"]) {
       return request("DELETE", withQuery(bind(V1_ROUTES.deleteSchedulesIdNotepad, id), query)); },
     async getSchedulesIdNotepad<T>(request: Request<"GET", string, T>, id: string) {
@@ -136,5 +152,7 @@ export function scheduleClient(
       return request("PUT", bind(V1_ROUTES.putSchedulesIdNotepad, id)); },
     async postSchedulesIdRun<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", bind(V1_ROUTES.postSchedulesIdRun, id)); },
+    async getSchedulesIdRunsRunArtifact<T>(request: Request<"GET", string, T>, id: string, runId: string) {
+      return request("GET", bind(V1_ROUTES.getSchedulesIdRunsRunArtifact, id).replace("{run}", bind("{id}", runId))); },
   };
 }

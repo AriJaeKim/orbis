@@ -31,11 +31,13 @@ export type DoctorCli = {
 export type DoctorDaemon = {
   environment: string;
   snapshot: string;
+  started_at_ms?: number | null;
   status: string;
   version: string;
 };
 export type DoctorResource = {
   available_bytes?: number | null;
+  level: string;
   status: string;
   total_bytes?: number | null;
   used_percent?: number | null;

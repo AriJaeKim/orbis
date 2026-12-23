@@ -73,6 +73,7 @@ pub struct ScheduleStore {
 }
 
 impl ScheduleStore {
+    /// The directory of a durable store, for files that live beside it.
     pub(crate) fn state_dir(&self) -> Option<&Path> {
         let parent = self.path.as_deref()?.parent().unwrap_or(Path::new("."));
         Some(if parent.as_os_str().is_empty() {

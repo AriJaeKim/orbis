@@ -193,6 +193,10 @@ pub(super) fn representation_for(
         | Resource::ScheduleRun(_)
         | Resource::ScheduleNotepad(_)
         | Resource::ScheduleArtifact(..)
+        | Resource::ScheduleBlueprints
+        | Resource::ScheduleBlueprint(_)
+        | Resource::ScheduleBlueprintInstantiate(_)
+        | Resource::PromptBudget
         | Resource::HarnessPrompt
         | Resource::WebUiIndex
         | Resource::WebUiSpaFallback

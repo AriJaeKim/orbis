@@ -1,0 +1,80 @@
+[
+  {
+    "key": "queue-gate-tick",
+    "title": "Queue and Gate Tick",
+    "description": "Check the gate queue and open pull requests, and record a short status note.",
+    "fields": [
+      {"name": "repo", "label": "Repository (owner/name)", "type": "text"},
+      {"name": "provider", "label": "Provider ID", "type": "text"},
+      {"name": "model", "label": "Orchestrator model", "type": "text"},
+      {"name": "every", "label": "Repeat every (seconds)", "type": "enum", "options": ["900", "1800", "3600"], "default": "900"}
+    ],
+    "schedule": {
+      "name": "Queue and Gate Tick",
+      "category": "autopilot",
+      "cadence": {"kind": "interval", "interval_secs": "{{every}}"},
+      "timezone": "UTC",
+      "provider": "{{provider}}",
+      "model": "{{model}}",
+      "prompt": "Check gate_queue status, list open PRs in {{repo}}, remove any CONFLICTING queue entries, enqueue unverified ready heads into the serial CORE slot, and record a concise status note if any action was taken."
+    }
+  },
+  {
+    "key": "worktree-hygiene-sweep",
+    "title": "Worktree Hygiene Sweep",
+    "description": "Dry-run report of merged or orphaned worktrees every six hours.",
+    "fields": [
+      {"name": "worktree_root", "label": "Worktree root", "type": "text"},
+      {"name": "provider", "label": "Provider ID", "type": "text"},
+      {"name": "model", "label": "Worker model", "type": "text"}
+    ],
+    "schedule": {
+      "name": "Worktree Hygiene Sweep",
+      "category": "autopilot",
+      "cadence": {"kind": "cron", "expression": "15 */6 * * *"},
+      "timezone": "UTC",
+      "provider": "{{provider}}",
+      "model": "{{model}}",
+      "prompt": "Run a dry-run scan via tools/worktree_hygiene.py against {{worktree_root}}. Report merged or orphaned worktrees older than 24 hours without deleting outside task scratch directories."
+    }
+  },
+  {
+    "key": "smart-glasses-footprint-audit",
+    "title": "Smart-Glasses Footprint Audit",
+    "description": "Daily read-only footprint, memory and cold-start audit for constrained clients.",
+    "fields": [
+      {"name": "time", "label": "Run time (UTC)", "type": "time", "default": "03:30"},
+      {"name": "provider", "label": "Provider ID", "type": "text"},
+      {"name": "model", "label": "Worker model", "type": "text"}
+    ],
+    "schedule": {
+      "name": "Smart-Glasses Footprint Audit",
+      "category": "autopilot",
+      "cadence": {"kind": "cron", "expression": "{{time}} * * *"},
+      "timezone": "UTC",
+      "provider": "{{provider}}",
+      "model": "{{model}}",
+      "prompt": "Run a read-only footprint, memory, and cold-start latency audit across constrained client targets (mobile/smart-glasses builds). Summarize regressions over budget with file:line evidence."
+    }
+  },
+  {
+    "key": "morning-review-digest",
+    "title": "Morning Review Digest",
+    "description": "A short digest of merged and open pull requests, gate results and provider headroom.",
+    "fields": [
+      {"name": "time", "label": "Run time (UTC)", "type": "time", "default": "15:00"},
+      {"name": "days", "label": "Days", "type": "weekdays", "default": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]},
+      {"name": "provider", "label": "Provider ID", "type": "text"},
+      {"name": "model", "label": "Orchestrator model", "type": "text"}
+    ],
+    "schedule": {
+      "name": "Morning Review Digest",
+      "category": "autopilot",
+      "cadence": {"kind": "cron", "expression": "{{time}} * * {{days}}"},
+      "timezone": "America/Los_Angeles",
+      "provider": "{{provider}}",
+      "model": "{{model}}",
+      "prompt": "Compile a concise morning digest covering: (1) PRs merged overnight with SHAs, (2) open PRs awaiting owner decision or review, (3) gate verification pass/fail summary, and (4) current provider pace and headroom."
+    }
+  }
+]

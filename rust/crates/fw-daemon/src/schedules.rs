@@ -7,6 +7,7 @@
 //! Quota recovery inspired by NousResearch/hermes-agent (cron/quota_hold.py), MIT. See NOTICE.
 #![forbid(unsafe_code)]
 
+pub(crate) mod blueprints;
 mod config;
 mod cron;
 mod dispatch;

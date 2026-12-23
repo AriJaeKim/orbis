@@ -483,6 +483,11 @@ use executor::resolve_command_for_exec;
 pub use service::*;
 pub use validation::*;
 
+fn apply_hook_child_env(cmd: &mut Command, custom: &BTreeMap<String, String>) {
+    let child_env = build_hook_child_env(custom, |key| std::env::var_os(key));
+    cmd.envs(child_env);
+}
+
 fn generate_hook_timer_id(
     existing: &BTreeMap<String, HookTimerRecord>,
 ) -> Result<String, HookTimerError> {

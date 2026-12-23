@@ -56,7 +56,9 @@ spilling (agent/hook_output_spill.py, utils/spill_safety.py), process-tree
 stop order with a survivor check
 (terminal_backends/process_registry_termination.py), bounded event replay
 (tui_gateway/event_replay.py), and open server-request re-delivery
-(tui_gateway/server_requests.py) from Hermes Agent
+(tui_gateway/server_requests.py), and the designs of tiered slash-command
+ranking, typed-slot automation blueprints, the memory pressure banner, stale
+chunk reload recovery and the prompt budget breakdown from Hermes Agent
 under the MIT License below. The upstream LICENSE credits
 Copyright (c) 2025 Nous Research.
 The ESTOP sentinel adapts agent/estop.py from NousResearch/hermes-agent,

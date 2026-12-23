@@ -20,10 +20,12 @@ def method_name(verb, path):
 def operations(spec):
     result = {}
     for path, item in sorted(spec["paths"].items()):
-        if not re.fullmatch(V1_PREFIX + r"[a-z0-9_-]+(?:/(?:[a-z0-9_-]+|\{id\}|\{project_id\}|\{message_id\}))*", path):
+        if not re.fullmatch(V1_PREFIX + r"[a-z0-9_-]+(?:/(?:[a-z0-9_-]+|\{id\}|\{project_id\}|\{message_id\}|\{run\}))*", path):
             raise ValueError(f"Unsupported route (check parameter encoding): {path}")
         if "{message_id}" in path and path != "/v1/integrations/t3/threads/{id}/messages/{message_id}":
             raise ValueError(f"Unsupported message path: {path}")
+        if "{run}" in path and path != "/v1/schedules/{id}/runs/{run}/artifact":
+            raise ValueError(f"Unsupported run path: {path}")
         for verb in sorted(item):
             if verb in {"parameters", "summary", "description", "servers", "$ref"} or verb.startswith("x-"):
                 continue
@@ -314,10 +316,16 @@ export function v1Route(operation, id, itemId, query) {
   }
   if (!path.includes("{id}")) return withQuery(path, query);
   if (!id || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid resource identifier");
-  return withQuery(path.replace("{id}", id), query);
+  path = path.replace("{id}", id);
+  if (path.includes("{run}")) {
+    if (!itemId || !/^[a-zA-Z0-9_-]+$/.test(itemId)) throw new Error("Invalid resource identifier");
+    path = path.replace("{run}", itemId);
+  }
+  return withQuery(path, query);
 }
 """
     client = HEADER + 'import { onboardingClient } from "./v1-onboarding";\n'
+    client += 'import { authoringClient } from "./v1-authoring";\n'
     client += 'import { scheduleClient } from "./v1-schedules";\n'
     client += 'import { threadClient, withQuery } from "./v1-threads";\n'
     client += 'export type { V1Queries } from "./v1-threads";\n'
@@ -356,10 +364,16 @@ export function scheduleClient(
 ) {
   return {
 """
+    authoring = HEADER + """type Request<M, P, T> = (method: M, path: P) => Promise<T>;
+export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
+  bind: (path: string, id: string, project?: boolean) => string) {
+  return {
+"""
     client += """export const V1_CLIENT = Object.freeze({
   ...threadClient(V1_ROUTES, bind),
   ...onboardingClient(V1_ROUTES),
   ...scheduleClient(V1_ROUTES, bind, withQuery),
+  ...authoringClient(V1_ROUTES, bind),
 """
     for name, (verb, path) in routes.items():
         target = f"V1_ROUTES.{name}"
@@ -382,6 +396,9 @@ export function scheduleClient(
             else:
                 target = f"bind({target}, id)"
             parameters += ", id: string"
+        if "{run}" in path:
+            target += '.replace("{run}", bind("{id}", runId))'
+            parameters += ", runId: string"
         if "{message_id}" in path:
             target += '.replace("{message_id}", t3Id(messageId, true))'
             parameters += ", messageId: string"
@@ -418,11 +435,14 @@ export function scheduleClient(
         elif (path.startswith(("/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/", "/v1/updater/"))
                 or path in {"/v1/doctor", "/v1/estop"}):
             onboarding += "".join("  " + line for line in method.splitlines(keepends=True))
+        elif path.startswith(("/v1/cores", "/v1/projects", "/v1/prompt")):
+            authoring += "".join("  " + line for line in method.splitlines(keepends=True))
         else:
             client += method
     onboarding += "  };\n}\n"
     schedules += "  };\n}\n"
     threads += "  };\n}\n"
+    authoring += "  };\n}\n"
     client += "});\n"
     pacing_web, pacing_ts = pacing_modes(spec)
     for target, content in (
@@ -449,6 +469,8 @@ export function scheduleClient(
         ("mobile/src/generated/v1-project-memory.ts", memory),
         ("desktop/src/generated/v1-contract.ts", payloads),
         ("mobile/src/generated/v1-contract.ts", payloads),
+        ("desktop/src/generated/v1-authoring.ts", authoring),
+        ("mobile/src/generated/v1-authoring.ts", authoring),
         ("desktop/src/generated/v1-client.ts", client),
         ("mobile/src/generated/v1-client.ts", client),
         ("web/assets/generated/v1-routes.js", web),

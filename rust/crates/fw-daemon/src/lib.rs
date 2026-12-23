@@ -93,6 +93,7 @@ pub mod queued_run_order;
 pub mod preview_routes;
 mod context_packet;
 mod project_memory;
+mod prompt_budget_report;
 mod provider_outage;
 mod provider_outage_budget;
 pub mod project_rules;

@@ -51,6 +51,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         | Resource::Healthz
         | Resource::PromptHistory
         | Resource::PromptTrace
+        | Resource::PromptBudget
         | Resource::TurnEvents
         | Resource::TurnSettlement
         | Resource::ThreadOutput
@@ -201,9 +202,10 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::WakePoll | Resource::WakeDelivery => method == "POST",
         Resource::T3Read(_) => matches!(method, "GET" | "HEAD"),
         Resource::T3Send(_) => method == "POST",
-        Resource::T3Threads | Resource::Schedules => matches!(method, "GET" | "HEAD" | "POST"),
+        Resource::T3Threads | Resource::Schedules | Resource::ScheduleBlueprints => matches!(method, "GET" | "HEAD" | "POST"),
         Resource::Schedule(_) => matches!(method, "GET" | "HEAD" | "PATCH" | "DELETE"),
-        Resource::ScheduleRun(_) => method == "POST",
+        Resource::ScheduleRun(_) | Resource::ScheduleBlueprintInstantiate(_) => method == "POST",
+        Resource::ScheduleBlueprint(_) => matches!(method, "PUT" | "DELETE"),
         Resource::ScheduleNotepad(_) => matches!(method, "GET" | "HEAD" | "PUT" | "DELETE"),
         Resource::Desktop(route) => route.methods().split(", ").any(|m| m == method),
         Resource::HookTimers | Resource::HooksCustom => matches!(method, "GET" | "HEAD" | "POST"),

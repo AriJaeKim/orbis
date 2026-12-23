@@ -1,6 +1,9 @@
 use super::*;
 use crate::schedules::{DueScheduleRun, ExecutionMode};
 
+#[path = "schedule_blueprint_routes.rs"]
+mod blueprint_routes;
+
 pub(super) fn respond_schedules(
     res: Resource<'_>,
     head: &Head<'_>,
@@ -127,6 +130,12 @@ pub(super) fn respond_schedules(
                 Err(err) => map_schedule_error(err),
             }
         }
+        (
+            Resource::ScheduleBlueprints
+            | Resource::ScheduleBlueprint(_)
+            | Resource::ScheduleBlueprintInstantiate(_),
+            _,
+        ) => blueprint_routes::respond(res, head, service, now_ms),
         _ => error_with_allow(405, "method_not_allowed", Some(allowed_methods(res))),
     }
 }

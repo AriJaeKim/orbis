@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { fuzzyMatchScore, rankSlash } from "./slashScore";
 import "./commandPalette.css";
 
 export interface CommandPaletteAction {
@@ -6,6 +7,8 @@ export interface CommandPaletteAction {
   label: string;
   category?: string;
   keywords?: readonly string[];
+  aliases?: readonly string[];
+  description?: string;
   shortcut?: string;
   disabled?: boolean;
   onSelect: () => void;
@@ -18,58 +21,18 @@ export interface CommandPaletteProps {
   placeholder?: string;
 }
 
-/**
- * Compute a deterministic fuzzy match score (higher is better), or null when `query` does not match `text`.
- * Substring matches outrank scattered subsequence matches; word-boundary hits add a small bonus.
- */
-export function fuzzyMatchScore(query: string, text: string): number | null {
-  const q = query.trim().toLowerCase();
-  if (!q) return 0;
-  const target = text.toLowerCase();
-  const exactIdx = target.indexOf(q);
-  if (exactIdx !== -1) {
-    return 1000 - exactIdx * 2 + (exactIdx === 0 ? 50 : 0);
-  }
-
-  let qi = 0;
-  let score = 0;
-  let consecutive = 0;
-  for (let ti = 0; ti < target.length && qi < q.length; ti += 1) {
-    if (target[ti] === q[qi]) {
-      consecutive += 1;
-      const atBoundary = ti === 0 || target[ti - 1] === " " || target[ti - 1] === "/" || target[ti - 1] === "-";
-      score += 10 + consecutive * 6 + (atBoundary ? 8 : 0);
-      qi += 1;
-    } else {
-      consecutive = 0;
-    }
-  }
-  return qi === q.length ? score : null;
-}
+export { fuzzyMatchScore };
 
 export function filterCommandActions(
   actions: readonly CommandPaletteAction[],
   query: string,
 ): CommandPaletteAction[] {
-  const q = query.trim();
-  if (!q) return [...actions];
-
-  const scored: { action: CommandPaletteAction; score: number; index: number }[] = [];
-  for (let i = 0; i < actions.length; i += 1) {
-    const action = actions[i];
-    const haystack = [action.label, action.category ?? "", ...(action.keywords ?? [])].join(" ");
-    const labelScore = fuzzyMatchScore(q, action.label);
-    const fullScore = fuzzyMatchScore(q, haystack);
-    const best = labelScore !== null
-      ? labelScore + 100
-      : fullScore;
-    if (best !== null) {
-      scored.push({ action, score: best, index: i });
-    }
-  }
-
-  scored.sort((a, b) => b.score - a.score || a.index - b.index);
-  return scored.map((entry) => entry.action);
+  return rankSlash(actions, query, (action) => ({
+    id: action.id,
+    label: action.label,
+    aliases: [...(action.aliases ?? []), ...(action.keywords ?? [])],
+    description: [action.category, action.description].filter(Boolean).join(" "),
+  }));
 }
 
 export function useCommandPaletteShortcut(toggle: () => void) {

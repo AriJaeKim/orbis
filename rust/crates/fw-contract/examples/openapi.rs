@@ -361,7 +361,7 @@ fn main() {
             );
         }
         let mut parameters = Vec::new();
-        for name in ["project_id", "id"] {
+        for name in ["project_id", "id", "run"] {
             if route.path.contains(&format!("{{{name}}}")) {
                 parameters.push(object([
                     ("name", name.into()),

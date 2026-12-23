@@ -29,6 +29,7 @@ const MAX_MEMORY_PUT_BODY_BYTES: usize = 48 * 1024;
 const SKILLS: &str = "/v1/skills";
 const CONNECTORS: &str = "/v1/connectors";
 const PRETOOL_RULES: &str = "/v1/hooks/pretool-rules";
+const BLUEPRINT_INSTANTIATE: &str = "/v1/schedules/blueprints/{id}/instantiate";
 
 fn panel_deadline(route: &str) -> std::time::Duration {
     match route {
@@ -61,7 +62,7 @@ fn matches_route(pattern: &str, route: &str) -> bool {
     match pattern {
         DECIDE | RUNTIME_CANCEL => id.starts_with("apr-") && id.len() > 4 && valid_identifier(id),
         WORKTREE => item_id(id) && id != "prune",
-        CONNECTOR_TEST => item_id(id),
+        CONNECTOR_TEST | BLUEPRINT_INSTANTIATE => item_id(id),
         AGENT_MEMORY => memory_id(id),
         _ => false,
     }
@@ -128,6 +129,9 @@ pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("PUT", CONNECTORS, true),
     ("GET", PRETOOL_RULES, true),
     ("PUT", PRETOOL_RULES, true),
+    // Automation blueprints: list them, and create a paused schedule from one.
+    ("GET", "/v1/schedules/blueprints", true),
+    ("POST", BLUEPRINT_INSTANTIATE, true),
 ];
 
 #[derive(Debug, serde::Deserialize)]
@@ -245,6 +249,14 @@ fn valid_settings_put(route: &str, payload: &Value) -> Option<usize> {
     (body.len() == 1 && items.len() <= max_items && ids.len() == items.len() && items.iter().all(valid_item)).then_some(limit)
 }
 
+// Slot values only: the panel cannot choose a status, so the daemon creates the schedule paused.
+fn valid_instantiate(body: &serde_json::Map<String, Value>) -> bool {
+    let value = |v: &Value| v.is_string() || v.as_array().is_some_and(|items| items.len() <= 7 && items.iter().all(Value::is_string));
+    body.len() == 2
+        && body.get("client_request_id").and_then(Value::as_str).is_some_and(valid_identifier)
+        && body.get("values").and_then(Value::as_object).is_some_and(|values| values.len() <= 12 && values.values().all(value))
+}
+
 fn valid_post(route: &str, payload: &Value) -> bool {
     let Some(body) = payload.as_object() else { return false };
     let fields = |keys: &[&str]| body.len() == keys.len() && keys.iter().all(|key| {
@@ -270,6 +282,7 @@ fn valid_post(route: &str, payload: &Value) -> bool {
             && payload["draft"]["kind"].is_string()
             && payload["draft"]["id"].as_str().is_some_and(valid_identifier),
         CONNECTOR_TEST => body.is_empty(),
+        BLUEPRINT_INSTANTIATE => valid_instantiate(body),
         "/v1/diagnostics/export" | "/v1/updater/remove" | "/v1/updater/restore" => body.is_empty(),
         RESTART_WHEN_IDLE => body.iter().all(|(key, value)| match key.as_str() {
             "deadline_s" => value.as_u64().is_some_and(|s| (10..=1800).contains(&s)),
@@ -647,6 +660,22 @@ mod tests {
         for (route, body) in cases {
             let err = daemon_request(&api(unused_port()), request(json!({"method":"PUT","route":route,"body":body}))).unwrap_err();
             assert_eq!(err.code, DaemonErrorCode::InvalidInput, "{route}");
+        }
+    }
+
+    #[test]
+    fn instantiates_a_blueprint_with_slot_values_only() {
+        let route = "/v1/schedules/blueprints/morning-review-digest/instantiate";
+        assert!(matches_route(BLUEPRINT_INSTANTIATE, route));
+        assert!(!matches_route(BLUEPRINT_INSTANTIATE, "/v1/schedules/blueprints/../instantiate"));
+        let ok = serde_json::json!({"client_request_id": "blueprint-1", "values": {"time": "07:05", "days": ["mon"]}});
+        assert!(valid_post(BLUEPRINT_INSTANTIATE, &ok));
+        for bad in [
+            serde_json::json!({"client_request_id": "blueprint-1", "values": {}, "status": "active"}),
+            serde_json::json!({"client_request_id": "blueprint-1", "values": {"days": [1]}}),
+            serde_json::json!({"values": {}}),
+        ] {
+            assert!(!valid_post(BLUEPRINT_INSTANTIATE, &bad), "{bad}");
         }
     }
 }
