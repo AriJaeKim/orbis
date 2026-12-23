@@ -37,6 +37,11 @@ impl ScanBudget {
         }
     }
 
+    /// Room to read `command` a few times, also when it is over the usual size.
+    pub(super) fn for_masking(command: &str) -> Self {
+        Self::for_fallback(command.len().max(2 * MAX_DEOBF_BYTES))
+    }
+
     pub(super) fn spend(&mut self, units: usize) -> Result<(), Failure> {
         self.steps = self
             .steps
