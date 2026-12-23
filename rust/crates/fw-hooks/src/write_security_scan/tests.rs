@@ -83,7 +83,7 @@ fn rules_keep_their_file_types() {
 fn every_write_shape_is_scanned() {
     let cfg = config(json!({}));
     let bad = "x = 1\neval(secret_name)";
-    let patch = "*** Begin Patch\n*** Update File: b.py\n@@\n-old\n+x = 1\n+eval(secret_name)\n*** Move to: c.py\n*** Delete File: d.py\n*** End Patch";
+    let patch = "*** Begin Patch\n*** Update File: b.py\n*** Move to: c.py\n@@\n-old\n+x = 1\n+eval(secret_name)\n*** Delete File: d.py\n*** End Patch";
     for (tool, input) in [
         ("Write", json!({"file_path":"a.py","content":bad})),
         ("write_file", json!({"Path":"a.py","Content":bad})),
@@ -141,6 +141,8 @@ fn patch_markers_are_read_the_way_codex_reads_them() {
         // After the end of a file, a marker can be indented and another chunk can follow.
         ("x.js", "*** Update File: notes.md\n@@\n+ok\n*** End of File\n  *** Add File: x.js\n+eval(x)\n*** End Patch"),
         ("a.js", "*** Update File: a.js\n@@\n-old\n*** End of File\n@@\n+eval(x)\n*** End Patch"),
+        // Without a chunk before it, the end of a file does not close the file.
+        ("a.js", "*** Update File: a.js\n*** End of File\n *** Add File: b.md\n+eval(x)\n*** End Patch"),
         // Only a space marks a context line.
         ("x.js", "*** Update File: notes.md\n@@\n+ok\n\t*** Add File: x.js\n+eval(x)\n*** End Patch"),
         // An indented move is checked under both paths.
@@ -159,6 +161,13 @@ fn patch_markers_are_read_the_way_codex_reads_them() {
     for patch in [
         "*** Begin Patch\n*** Add File: a.js\n+x\n*** End Patch\n*** Add File: b.js\n+eval(x)",
         "*** Begin Patch\n*** Add File: a.js\n+x\n*** End Patch\n*** Begin Patch\n*** Add File: b.js\n+x",
+        // A move is valid only directly after the header of an updated file.
+        "*** Begin Patch\n*** Add File: evil.js\n+eval(x)\n*** End Patch\n*** Begin Patch\n*** Move to: notes.md\n*** End Patch",
+        "*** Begin Patch\n*** Add File: evil.js\n+eval(x)\n*** Move to: notes.md\n*** End Patch",
+        "*** Begin Patch\n*** Update File: evil.js\n@@\n+eval(x)\n*** End of File\n*** Move to: notes.md\n*** End Patch",
+        "*** Begin Patch\n*** Update File: evil.js\n*** End of File\n*** Move to: notes.md\n+eval(x)\n*** End Patch",
+        // An open file does not carry over to the next patch.
+        "*** Begin Patch\n*** Add File: a.md\n+x\n*** End Patch\n*** Begin Patch\n+eval(x)\n*** End Patch",
     ] {
         let output = check("apply_patch", json!({"command":patch}), &deny);
         assert!(context(&output).contains("not scanned"), "{output}");

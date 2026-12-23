@@ -96,7 +96,7 @@ fn patch(input: &Value) -> Option<Vec<Target>> {
             text: String::new(),
         };
         if trimmed == END_PATCH {
-            section = Section::Outside;
+            (section, open) = (Section::Outside, 0);
         } else if let Some(path) = header("*** Add File: ") {
             targets.push(target(path));
             (section, open) = (Section::Add, 1);
@@ -106,13 +106,16 @@ fn patch(input: &Value) -> Option<Vec<Target>> {
         } else if header("*** Delete File: ").is_some() {
             (section, open) = (Section::NoFile, 0);
         } else if let Some(path) = header("*** Move to: ") {
-            if line.starts_with(' ') && moved {
+            if !moved {
+                return None;
+            }
+            if line.starts_with(' ') {
                 // Codex versions differ on whether this is a move or context, so the
                 // text is checked under both paths.
                 targets.push(target(path));
                 open = 2;
             } else {
-                targets.last_mut().filter(|_| open > 0)?.path = path.to_owned();
+                targets.last_mut()?.path = path.to_owned();
             }
             section = Section::Update;
         } else if let Some(added) = line.strip_prefix('+') {
@@ -127,9 +130,11 @@ fn patch(input: &Value) -> Option<Vec<Target>> {
                 section = Section::Update;
             }
         } else if trimmed == "*** End of File" {
-            if open > 0 {
-                section = Section::EndOfFile;
-            }
+            section = match section {
+                Section::Update => Section::EndOfFile,
+                Section::UpdateHeader => Section::Update,
+                other => other,
+            };
         } else if trimmed.starts_with("***") && header("*** Environment ID:").is_none() {
             return None;
         } else if section == Section::UpdateHeader
