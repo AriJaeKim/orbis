@@ -85,6 +85,10 @@ SESSION_OR_BEARER = {
         "put": ("Ui", "SetScheduleNote", "ScheduleNotepadResponse"),
         "delete": ("Ui", None, "ScheduleNotepadResponse"),
     },
+    "/v1/schedules/incidents": {"get": ("Ui", None, "ScheduleIncidentsResponse")},
+    "/v1/schedules/incidents/{id}": {
+        "patch": ("Ui", "UpdateScheduleIncident", "ScheduleIncidentResponse"),
+    },
 }
 
 
