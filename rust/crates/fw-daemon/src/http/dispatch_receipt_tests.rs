@@ -517,14 +517,30 @@ fn guarded_dispatch(path: &str, guards: Value, ram: f64, cpu: Option<f64>, link:
         balancer.simulated_link();
     }
     let telemetry = crate::resource_telemetry::ResourceTelemetry::with_host_sample_for_test(ram, cpu);
+    let status = dispatch_status(50., 10., 70.);
+    let snap = Snapshot { status: &status, providers: &json!({}) };
+    let live = delegate_guards::sample(Some(ram), Some(200.), Some(0));
+    if path == "/v1/delegates" {
+        // The server places delegates itself, with this context, before the shared router.
+        let balance = BalanceContext {
+            balancer: Some(&balancer), live: Some(&live), telemetry: Some(&telemetry),
+            authenticated: true, ..Default::default()
+        };
+        return match place_delegate(
+            task.to_string().as_bytes(), &svc, &snap, Some(&toggles), Some(&policy), balance, at(NOW),
+        ) {
+            Ok(DelegatePlacement::Local(response)) | Err(response) => body(&response),
+            Ok(DelegatePlacement::Remote { id, .. }) => panic!("{id} left this computer"),
+        };
+    }
     body(&route_full(
         &post(path, &auth(&format!("Bearer {TOKEN}")), task.to_string().as_bytes()),
-        &Snapshot { status: &dispatch_status(50., 10., 70.), providers: &json!({}) },
+        &snap,
         RouteServices {
             sessions: Some(&svc),
             auto_policy: Some(&policy),
             toggles: Some(&toggles),
-            live_services: Some(&delegate_guards::sample(Some(ram), Some(200.), Some(0))),
+            live_services: Some(&live),
             resource_telemetry: Some(&telemetry),
             workload_balancer: Some(&balancer),
             ..Default::default()
