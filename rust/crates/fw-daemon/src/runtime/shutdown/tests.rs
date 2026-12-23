@@ -237,7 +237,7 @@ fn a_running_ad_hoc_prompt_blocks_idle_and_a_drain_refuses_new_ones() {
     let restart = server.restart_control().unwrap();
     let reading = || census(&restart, Some(&server), None, None);
     // The HTTP handlers carry the gate; here the test thread serves the requests.
-    interrupt::install(restart.gate());
+    let _installed = interrupt::install_scoped(restart.gate());
     assert!(reading().is_idle());
 
     let (code, reply) = post_ad_hoc(&server);

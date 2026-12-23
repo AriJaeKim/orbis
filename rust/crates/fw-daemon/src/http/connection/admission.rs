@@ -18,10 +18,12 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         Resource::WebPrompt | Resource::AdHocThreads => WorkKind::Prompt,
         Resource::HarnessPrompt => WorkKind::Harness,
         Resource::Delegates => WorkKind::Delegate,
-        // A linked peer places work here. Its other scopes, and local changes, do not start any.
+        // A linked peer places work here. Its other scopes do not.
         Resource::Peers if matches!(query, Some("scope=delegate" | "scope=schedule" | "scope=handoff")) => {
             WorkKind::Delegate
         }
+        // Starts a T3 thread, like `Resource::T3Threads`.
+        Resource::Peers if query == Some("scope=t3_resume") => WorkKind::Job,
         Resource::DispatchT3 => WorkKind::Dispatch,
         Resource::CustomScriptRun(_) => WorkKind::Script,
         Resource::ScheduleRun(_) => WorkKind::Schedule,
@@ -218,6 +220,7 @@ mod tests {
             (Some("scope=delegate"), WorkKind::Delegate),
             (Some("scope=schedule"), WorkKind::Delegate),
             (Some("scope=handoff"), WorkKind::Delegate),
+            (Some("scope=t3_resume"), WorkKind::Job),
             (Some("scope=lease_handoff"), WorkKind::Callback),
             (Some("scope=t3_checkpoints"), WorkKind::Callback),
             (Some("scope=t3_drain"), WorkKind::Callback),

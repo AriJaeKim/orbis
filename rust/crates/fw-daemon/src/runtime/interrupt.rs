@@ -17,6 +17,19 @@ pub(crate) fn install(gate: &AdmissionGate) {
     GATE.set(Some(gate.clone()));
 }
 
+/// [`install`] for a test thread, which other tests reuse: dropping the value removes the gate.
+#[cfg(test)]
+pub(crate) fn install_scoped(gate: &AdmissionGate) -> impl Drop {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            GATE.set(None);
+        }
+    }
+    install(gate);
+    Clear
+}
+
 /// Wraps `work` for a new thread, which then carries the gate of the current one.
 pub(crate) fn inherit<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
     let gate = GATE.with_borrow(Clone::clone);

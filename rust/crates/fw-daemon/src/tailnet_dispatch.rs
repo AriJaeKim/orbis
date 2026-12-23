@@ -94,7 +94,7 @@ pub(crate) fn dispatch_outcome(
         let body = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
         if matches!(body["error"]["code"].as_str(), Some("delegation_saturated"
             | "delegate_provider_unavailable" | "balance_unavailable" | "peer_dispatch_unavailable"
-            | "ram_limit_exceeded" | "local_request_limit_reached")) {
+            | "ram_limit_exceeded" | "local_request_limit_reached" | "daemon_draining")) {
             return Attempt::RejectedUnavailable(rejection(503, &endpoint.name, id));
         }
         return Attempt::Final(lookup());
