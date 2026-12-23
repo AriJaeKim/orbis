@@ -56,6 +56,7 @@ export interface StreamEntry extends TranscriptMedia {
   kind: StreamEntryKind;
   text: string;
   agent?: string;
+  model?: string;
   status?: string;
   createdAt?: string;
   partial?: boolean;

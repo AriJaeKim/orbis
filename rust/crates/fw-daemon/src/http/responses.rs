@@ -121,6 +121,26 @@ pub(crate) fn tagged_json(head: &Head<'_>, body: Vec<u8>, cache: &'static str) -
     response
 }
 
+/// Like [`tagged_json`], for a body that was already encoded and tagged. Copies it only for a 200.
+pub(crate) fn tagged_bytes(
+    head: &Head<'_>,
+    body: &[u8],
+    coding: Option<&'static str>,
+    tag: &str,
+    cache: &'static str,
+) -> Response {
+    let mut response = if head.if_none_match.is_some_and(|h| none_match(h, tag)) {
+        Response { status: 304, headers: base_headers(cache), body: Vec::new() }
+    } else {
+        let mut response = json_with_cache(200, body.to_vec(), cache);
+        response.headers.extend(coding.map(|name| ("Content-Encoding", name.into())));
+        response
+    };
+    response.headers.push(("Vary", "Accept-Encoding".into()));
+    response.headers.push(("ETag", tag.into()));
+    response
+}
+
 pub(super) fn json_etag_response(value: &Value, head: &Head<'_>) -> Response {
     tagged_json(head, serde_json::to_vec(value).expect("serializable JSON response"), "no-cache")
 }

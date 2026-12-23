@@ -52,6 +52,7 @@ pub use state::{
     AutoDelegationSettings, MaximizeUsageModules, MaximizeUsageSettings, PaceGoal, TogglePatch,
     ToggleState,
 };
+pub(crate) use store::config_sync::SyncableConfigSnapshot;
 pub use store::{ToggleError, ToggleStore};
 
 /// Fail-closed check of `safety_guardrails.claude_ml_context_isolation`.

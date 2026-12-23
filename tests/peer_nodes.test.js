@@ -22,8 +22,10 @@ function mount(hasBackdrop = true) {
   class MutationObserver { constructor(fn) { backdrop.close = fn; } observe() {} }
   const list = make();
   const options = make();
+  const configArea = make();
   const projectForm = {querySelector: key => key === "button" ? {} : options};
-  const selectors = {"[data-options]":options, "[data-projects]":projectForm, "[data-output]":output, "form":form, "[role=status]":status, "[data-share]":share, "[data-linked]":list};
+  const selectors = {"[data-options]":options, "[data-projects]":projectForm, "[data-output]":output, "form":form, "[role=status]":status,
+    "[data-share]":share, "[data-linked]":list, "[data-config-sync]":configArea};
   const section = {querySelector: key => selectors[key], open:true};
   const document = {
     getElementById: id => ({overviewParallelLanesPanel:panel,settingsPageGeneral:settings,settingsBackdrop:hasBackdrop ? backdrop : null})[id],
@@ -34,22 +36,23 @@ function mount(hasBackdrop = true) {
     addEventListener(){}, clearTimeout(){},
     setTimeout(fn,ms){this.expire=fn;this.ttl=ms;}, setInterval(fn) { this.poll = fn; }
   };
-  let peers = [], t3;
+  let peers = [], t3, config_sync, ok = true;
   const fetch = async (url, opts) => {
     calls.push({url,opts});
-    return {ok:true, json:async () => ({
+    return {ok, json:async () => ({
       pairing_code:"a".repeat(32), expires_in_s:300,
       projects:[{id:"one",name:"One"},{id:"two",name:"Two"},{id:"old",archived:true}],
       toggles:{fleet_sharing:{shared_project_ids:["one"]}},
       delegate:{id:"office.test:worker",state:"completed",summary:"<img>",peer_receipt:{summary:"verified"},transcript:"done"},
-      peers, t3, revoked:false, policy:{local_capabilities:["os:linux","provider:codex"], max_heavy_jobs:2}})};
+      peers, t3, config_sync, revoked:false, policy:{local_capabilities:["os:linux","provider:codex"], max_heavy_jobs:2}})};
   };
   const filename = path.resolve(__dirname, "../web/assets/peer_nodes.js");
   vm.runInNewContext(fs.readFileSync(filename, "utf8"), {window, document, fetch, MutationObserver}, {
     filename, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
   });
   assert.equal(panel.children[0],section);
-  return {button, output, backdrop, calls, options, projectForm, status, form, share, boxes, window, section, list, set: (rows, data) => {peers = rows; t3 = data;}};
+  return {button, output, backdrop, calls, options, projectForm, status, form, share, boxes, window, section, list, configArea,
+    fail: () => {ok = false;}, set: (rows, data, config) => {peers = rows; t3 = data; config_sync = config;}};
 }
 test("settings without a backdrop skip the close observer", () => {
   assert.equal(mount(false).backdrop.close, undefined);
@@ -105,6 +108,42 @@ test("live peer data is text only, and offline nodes drop stale workers", async 
   await list.children[0].children.at(-1).onclick();
   assert.deepEqual(JSON.parse(calls.at(-1).opts.body),{action:"unlink",node_id:"office"});
   assert.match(status.textContent, /Remote sign-out unconfirmed/);
+});
+const flat = node => [node.textContent, ...(node.children || []).flatMap(flat)].filter(Boolean);
+test("config sync shows each role and status, and sends role and sync actions", async () => {
+  const {window, set, configArea, calls, status, fail} = mount();
+  set([{node_id:"office", status:"online", role:"backup", sync_status:"stale"}], null,
+    {local_role:"main", status:"in_sync", config_revision:7, last_sync_at_ms:1, error:null});
+  await window.poll();
+  const text = flat(configArea);
+  assert.ok(text.includes("Main · In Sync"));
+  assert.ok(text.includes("Backup · Stale"));
+  assert.ok(text.some(t => t.startsWith("In Sync · Revision 7 · Last sync ")));
+  const selects = configArea.children.flatMap(row => row.children || []).filter(node => node.onchange);
+  assert.deepEqual(selects.map(s => s.value), ["main", "backup"]);
+  selects[0].value = "worker";
+  await selects[0].onchange();
+  assert.equal(calls.at(-1).url, "/v1/peers");
+  assert.deepEqual(JSON.parse(calls.at(-1).opts.body), {action:"set_role", role:"worker"});
+  assert.equal(status.textContent, "Computer role saved.");
+  selects[1].value = "main";
+  await selects[1].onchange();
+  assert.deepEqual(JSON.parse(calls.at(-1).opts.body), {action:"set_role", role:"main", node_id:"office"});
+  await configArea.children.at(-1).onclick();
+  assert.deepEqual(JSON.parse(calls.at(-1).opts.body), {action:"sync_config"});
+  fail();
+  await configArea.children.at(-1).onclick();
+  assert.match(status.textContent, /Could not update config sync/);
+  assert.ok(flat(configArea).includes("Main · In Sync"));
+});
+test("config sync names fallback and explains a stopped sync", async () => {
+  const {window, set, configArea} = mount();
+  set([], null, {local_role:"worker", status:"fallback_active", config_revision:3});
+  await window.poll();
+  assert.ok(flat(configArea).includes("Worker · Fallback Active"));
+  set([], null, {local_role:"main", status:"stale", error:"another_main"});
+  await window.poll();
+  assert.ok(flat(configArea).includes("Another computer is also set as Main. Keep only one."));
 });
 test("sharing sends a partial local_capabilities patch without clobbering unrelated fields", async () => {
   const {section,share,boxes,calls} = mount();

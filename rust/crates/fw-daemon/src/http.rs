@@ -2619,6 +2619,7 @@ mod tests {
     }
 
     include!("http/balance_tests.rs");
+    include!("http/peer_config_sync_tests.rs");
 
     include!("http/route_pipeline_tests.rs");
 

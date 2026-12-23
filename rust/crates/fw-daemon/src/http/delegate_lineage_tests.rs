@@ -26,6 +26,14 @@ fn delegate_lineage_enforces_depth_one_and_worker_grants() {
     let list = send_session(Some(&svc), &get("/v1/threads", &hdr));
     assert!(body(&list)["threads"].as_array().unwrap().iter().any(|row|
         row["id"] == format!("delegate:{id}") && row["parent_thread_id"] == "main-console"));
+    let host = json!(crate::host_label::local());
+    assert_eq!(delegate["host_name"], host);
+    assert!(body(&list)["threads"].as_array().unwrap().iter().all(|row| row["host_name"] == host));
+    for path in ["/v1/threads/main-console", "/v1/delegates", &format!("/v1/delegates/{id}")] {
+        let reply = body(&send_session(Some(&svc), &get(path, &hdr)));
+        let row = reply.get("thread").or(reply.get("delegate")).unwrap_or(&reply["delegates"][0]);
+        assert_eq!(row["host_name"], host, "{path}");
+    }
     let stored = svc.get_delegate(&id).unwrap();
     assert_eq!(stored.task_packet.as_ref().map(|p| p.task_id.as_str()), Some("task-9"));
     assert_eq!(stored.seat_id.as_deref(), Some("seat-a"));

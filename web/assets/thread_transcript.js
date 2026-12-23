@@ -199,6 +199,11 @@
     };
   }
 
+  // Rows mounted outside a reconcile pass stay retainable.
+  function remember(row, version) {
+    if (version) rowVersions.set(row, version);
+  }
+
   function captureOpen(stream) {
     const opened = new Set();
     const key = el => {
@@ -239,13 +244,39 @@
     const end = active ? now : [agent.completed_at, agent.updated_at].map(time).find(Number.isFinite);
     return duration(end - start) || "elapsed unknown";
   }
+  // Delegated work stays a one-line pill until opened. The choice survives re-renders.
+  const openPills = new Set();
+  const DETAIL_LIMIT = 4000;
+  function pillBody(body, agent, open) {
+    const meta = [agent.provider, agent.reasoning_effort || agent.effort].filter(Boolean).join(" · ");
+    const parts = [["", meta], ["Task", agent.task || agent.prompt],
+      ["Output", agent.output || agent.summary || agent.result || agent.reply || agent.text || agent.snippet],
+      ["Error", agent.error]];
+    for (const [label, value] of parts) {
+      if (typeof value !== "string" || !value.trim()) continue;
+      const block = document.createElement("div");
+      block.className = "fw-chat-subagent-detail";
+      block.textContent = (label ? label + ": " : "") +
+        (value.length > DETAIL_LIMIT ? value.slice(0, DETAIL_LIMIT) + "…" : value);
+      body.appendChild(block);
+    }
+    const link = document.createElement("button");
+    link.type = "button";
+    link.className = "mini-btn fw-chat-subagent-open";
+    link.textContent = "Open thread →";
+    link.addEventListener("click", open);
+    body.appendChild(link);
+  }
   function subagentCard(agent, status, tone, open, active = false, now = Date.now()) {
-    const card = document.createElement("button");
-    card.type = "button";
+    const card = document.createElement("div");
     card.className = "fw-chat-subagent-card";
-    card.dataset.subagentId = String(agent.id ?? agent.subagent_id ?? "");
+    const id = String(agent.id ?? agent.subagent_id ?? agent.run_id ?? agent.child_thread_id ?? "");
+    card.dataset.subagentId = id;
+    const head = document.createElement("button");
+    head.type = "button";
+    head.className = "fw-chat-subagent-head";
     const led = document.createElement("span");
-    led.className = "led " + tone;
+    led.className = "led " + tone + (active ? " is-spinning" : "");
     const name = document.createElement("span");
     name.className = "fw-chat-subagent-title";
     name.textContent = agent.role || agent.title || agent.id || "Subagent";
@@ -262,8 +293,26 @@
     const start = time(agent.started_at ?? agent.created_at);
     if (active && Number.isFinite(start)) clock.dataset.startedMs = String(start);
     tag.append(model, clock);
-    card.append(led, name, badge, tag);
-    card.addEventListener("click", open);
+    const chevron = document.createElement("span");
+    chevron.className = "fw-chat-subagent-chevron";
+    chevron.setAttribute?.("aria-hidden", "true");
+    chevron.textContent = "›";
+    head.append(led, name, badge, tag, chevron);
+    const body = document.createElement("div");
+    body.className = "fw-chat-subagent-body";
+    const show = expanded => {
+      head.setAttribute?.("aria-expanded", String(expanded));
+      body.hidden = !expanded;
+      if (expanded && !body.firstChild) pillBody(body, agent, open);
+    };
+    head.addEventListener("click", () => {
+      const expanded = body.hidden;
+      if (id && expanded) openPills.add(id);
+      else openPills.delete(id);
+      show(expanded);
+    });
+    show(openPills.has(id));
+    card.append(head, body);
     return card;
   }
   // Advance the clocks of running cards between transcript refreshes.
@@ -291,6 +340,6 @@
     return !!old;
   }
 
-  root.fwThreadTranscript = { project, time, reconcile, captureOpen, subagentCard, nested, expandControl, elapsed,
+  root.fwThreadTranscript = { project, time, remember, reconcile, captureOpen, subagentCard, nested, expandControl, elapsed,
     tickElapsed, upsertSubagentCard, removeSubagentCard };
 })(globalThis);

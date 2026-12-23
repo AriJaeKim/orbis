@@ -333,30 +333,30 @@
     const floatAgentsEl = document.getElementById("orchFloatingAgents");
     const floatQueueEl = document.getElementById("orchFloatingQueue");
     const floatPillEl = document.getElementById("orchFloatingPill");
-    if (floatAgentsEl) floatAgentsEl.textContent = info.floatAgentsText;
+    setProp(floatAgentsEl, "textContent", info.floatAgentsText);
     // Compact badge for Default/Vibe: shows only while agents run, hidden by CSS otherwise.
     const runMatch = /^Agents (\d+) run/.exec(String(info.floatAgentsText || ""));
     const badgeEl = document.getElementById("orchFloatingBadge");
-    if (badgeEl) badgeEl.textContent = runMatch ? (runMatch[1] + " running") : "";
-    if (floatQueueEl) floatQueueEl.textContent = info.floatQueueText;
+    setProp(badgeEl, "textContent", runMatch ? (runMatch[1] + " running") : "");
+    setProp(floatQueueEl, "textContent", info.floatQueueText);
     if (floatPillEl) {
-      floatPillEl.dataset.active = runMatch ? "1" : "0";
+      setProp(floatPillEl.dataset, "active", runMatch ? "1" : "0");
       const activeNames = info.agentSummary && info.agentSummary.allActiveNamesTitle;
       const agentTitle = activeNames ? "Active: " + activeNames : info.floatAgentsText;
-      floatPillEl.title = info.floatQueueText ? agentTitle + " · " + info.floatQueueText : agentTitle;
+      setProp(floatPillEl, "title", info.floatQueueText ? agentTitle + " · " + info.floatQueueText : agentTitle);
     }
   }
 
+  function setProp(target, key, value) { if (target && target[key] !== value) target[key] = value; } // unchanged writes still invalidate
   let stageVersion;
   function renderPipelineTracker() {
     const info = buildStageStates();
     syncFloatingAgentPill(info);
-    if (pillLabel) pillLabel.textContent = info.pillText;
+    setProp(pillLabel, "textContent", info.pillText);
     pillBtn.classList.toggle("is-active", info.anyActive);
     const dotCls = "fw-gem-dot " + (info.anyActive ? "is-working" : (info.anyWarn ? "is-warn" : "is-ready"));
-    if (pillDot) pillDot.className = dotCls;
-    if (cardDot) cardDot.className = dotCls;
-    if (cardMeta) cardMeta.textContent = info.metaText;
+    for (const dot of [pillDot, cardDot]) setProp(dot, "className", dotCls);
+    setProp(cardMeta, "textContent", info.metaText);
     if (card.hidden) return;
     const version = JSON.stringify(info.stages);
     if (stageVersion === version && stagesHost.childElementCount === info.stages.length) return;

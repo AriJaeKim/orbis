@@ -163,6 +163,9 @@ pub struct ThreadClearEvent {
 
 #[derive(JsonSchema)]
 pub struct ThreadRecord {
+    /// The computer that runs this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
     pub id: String,
     pub title: String,
     pub provider: String,

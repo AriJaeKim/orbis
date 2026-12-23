@@ -252,7 +252,8 @@ test("T3 subagents and system wakes preserve child navigation without interpreti
     [{ title: "<img src=x>", child_thread_id: "thread:def" }], true);
   assert.equal(ctx.stream.querySelector("img"), null);
   ctx.stream.querySelector(".fw-t3-wake-link").click();
-  ctx.stream.querySelector(".fw-chat-subagent-card").click();
+  ctx.stream.querySelector(".fw-chat-subagent-head").click();
+  ctx.stream.querySelector(".fw-chat-subagent-open").click();
   assert.deepEqual(opened, ["t3:thread:abc", "t3:thread:def"]);
 });
 
@@ -457,4 +458,12 @@ test("timestamped pages reuse one local clock and untouched polls create none", 
   render();
   assert.equal(count, 2);
   assert.equal(ctx.stream.children[1].querySelector(".fw-md-ts").textContent, label(rows[1].created_at));
+});
+
+test("subagent pills take their identity from any T3 id field", t => {
+  const T = client(t).fwThreadTranscript;
+  for (const field of ["id", "subagent_id", "run_id", "child_thread_id"]) {
+    const card = T.subagentCard({ [field]: "t3:" + field }, "Running", "accent", () => {});
+    assert.equal(card.dataset.subagentId, "t3:" + field);
+  }
 });

@@ -6,6 +6,7 @@ pub mod child_checkpoint;
 pub mod child_env;
 pub mod commit_pin;
 pub mod compact_log;
+pub mod config_sync;
 pub mod connectors;
 pub mod context_precedence;
 pub mod file_policy;

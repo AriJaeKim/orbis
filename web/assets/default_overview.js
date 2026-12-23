@@ -186,5 +186,5 @@
   if (simpleMachinesEl) {
     new MutationObserver(() => scheduleDefaultModeOverviewCollapse(false)).observe(simpleMachinesEl, { childList: true });
   }
-  fwVisibleInterval(refreshInlineTraces, INLINE_TRACES_POLL_MS);
+  fwVisibleInterval(refreshInlineTraces, INLINE_TRACES_POLL_MS, 60000);
 })();

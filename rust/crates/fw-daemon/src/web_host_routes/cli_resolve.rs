@@ -136,8 +136,18 @@ pub(super) fn resolve_npm_cmd_shim(cmd_path: &Path, path_var: &OsStr) -> Option<
     Some((node_exe, script))
 }
 
+/// Starts a resolved `exe` with the environment policy of the CLI named `program`.
+pub(super) fn cli_command(exe: PathBuf, program: &str) -> Command {
+    fw_core::child_env::command(exe, fw_core::child_env::Child::for_program(program))
+}
+
 #[cfg(windows)]
-pub(super) fn cmd_shim_command(cmd_path: &Path, args: &[String], child: fw_core::child_env::Child) -> Result<Command, PromptError> {
+pub(super) fn cmd_shim_command(
+    cmd_path: &Path,
+    args: &[String],
+    program: &str,
+) -> Result<Command, PromptError> {
+    let child = fw_core::child_env::Child::for_program(program);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     crate::windows_spawn::batch_command(cmd_path, &args, child).map_err(|err| {
         if err.kind() == std::io::ErrorKind::InvalidInput {

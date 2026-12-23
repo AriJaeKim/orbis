@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { HostBadge } from "../HostBadge";
 import { formatCompactThreadLabel } from "../threadLabel";
 import { FLEET_ORCHESTRATOR_ID } from "./subagentTreeAdapter";
 import "./subagentInspectorDrawer.css";
@@ -18,6 +19,7 @@ export interface SubagentNode {
   status: SubagentStatus;
   model: string;
   provider?: string;
+  hostName?: string;
   effort?: string;
   canStop?: boolean;
   elapsedMs?: number;
@@ -222,6 +224,7 @@ function TreeBranch({
         </span>
         <span className="fw-subagent-tree-meta">
           <span className="fw-mono-meta">{node.model}</span>
+          <HostBadge name={node.hostName} />
           <span className="fw-mono-meta fw-tabular">{formatElapsedMs(elapsedMs)}</span>
         </span>
       </button>
@@ -400,6 +403,7 @@ export function SubagentInspectorDrawer({
                 <div className="fw-subagent-detail-meta-row">
                   <span className="fw-mono-meta">{selectedNode.status}</span>
                   <span className="fw-mono-meta">{agentMetadata(selectedNode).label}</span>
+                  <HostBadge name={selectedNode.hostName} />
                   <span className="fw-mono-meta fw-tabular">
                     {formatElapsedMs(selectedElapsedMs)}
                   </span>
@@ -454,6 +458,7 @@ export function SubagentInspectorDrawer({
                     <span className="fw-agent-meta">
                       <span className="fw-agent-provider" aria-hidden="true">{metadata.badge}</span>
                       <span className="fw-agent-metadata" id={`${descriptionId}-meta`} title={metadata.label}>{metadata.label}</span>
+                      <HostBadge name={node.hostName} />
                     </span>
                     {preview ? <span className="fw-agent-summary" id={`${descriptionId}-summary`}>{preview}</span> : null}
                   </button>

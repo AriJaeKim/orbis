@@ -9,6 +9,11 @@ pub(super) const EMBEDDED_WEB_UI_INDEX: &[u8] = include_bytes!("../../../../../.
 /// Every entry must remain strictly allowlisted and pass [`super::parse_safe_asset_segments`].
 pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
     (
+        "state_classes.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/state_classes.js"),
+    ),
+    (
         "notify_bubble_prefs.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/notify_bubble_prefs.js"),
@@ -177,6 +182,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "chat_execution.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/chat_execution.js"),
+    ),
+    (
+        "chat_viewport.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/chat_viewport.js"),
     ),
     (
         "thread_transcript.js",
@@ -657,6 +667,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         "ui_theme_sync.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/ui_theme_sync.js"),
+    ),
+    (
+        "host_labels.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/host_labels.js"),
     ),
     (
         "thread_main_model.js",

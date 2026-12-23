@@ -2,7 +2,7 @@ import { PromptInput, attachmentEvents } from "./PromptInput";
 import { usePromptQueue } from "./usePromptQueue";
 import { ThreadRouteFields, type RouteChoice } from "./ThreadRouteFields";
 import { type ReplyToggle, useReplyDisclosure } from "../ReplyDisclosure";
-import { memo, useEffect, useRef, useState, type RefObject } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import "./orchestratorPage.css";
 import { StreamInput, useDelegateSettings } from "../streamSettings";
 import { ChatMessageContent } from "../ChatMessageContent";
@@ -13,6 +13,8 @@ import {
 } from "../../releaseUx";
 import { SideChatsStrip, type SideChatItem } from "./SideChatsStrip";
 import { DelegateActivityRow } from "./DelegateActivityRow";
+import { TailList, useRepin } from "../../chatViewport";
+import { HostBadge } from "../../HostBadge";
 import { ThreadDensityToggle } from "../../ThreadDensityToggle";
 import { resolveThreadDensityPreset, useCustomThreadLayout, useThreadDensity, type CustomThreadLayout, type ThreadDensity } from "../../threadDensity";
 import {
@@ -84,6 +86,8 @@ export interface OrchestratorPageViewProps {
   onJumpToBottom?: () => void;
   onSend?: () => void;
   sideChats?: readonly SideChatItem[];
+  /** The computer that runs the open thread. */
+  hostName?: string | null;
   activeSideChatId?: string | null;
   onSelectSideChat?: (id: string, item: SideChatItem) => void;
   onInspectSubagents?: () => void;
@@ -94,7 +98,7 @@ export interface OrchestratorPageViewProps {
 
 export interface OrchestratorPageProps {
   syncDelegation?: boolean;
-  routeThread?: { id: string; model: string; provider: string };
+  routeThread?: { id: string; model: string; provider: string; host_name?: string };
   state: OrchestratorState;
   entries: readonly StreamEntry[];
   /** Host-injected write path. Absent => fail-closed read-only. */
@@ -116,24 +120,19 @@ export interface OrchestratorPageProps {
   experienceMode?: UiComplexityMode;
 }
 
+/** Stable across live updates: a delegate's `seq` moves whenever messages are appended or prepended. */
+const entryKey = (e: StreamEntry) => e.replyId ??
+  (e.kind === "delegate" && e.agent ? `delegate:${e.agent}` : `${e.kind}|${e.createdAt ?? e.seq}`);
+
 const StreamRow = memo(function StreamRow({ entry: e, density, ...disclosure }: { entry: StreamEntry; density?: ThreadDensity } & ReplyToggle) {
-  if (e.kind === "delegate" && density !== "cards") return <DelegateActivityRow entry={e} />;
+  if (e.kind === "delegate") return <DelegateActivityRow entry={e} />;
   const isPartial = e.kind === "orchestrator" && Boolean(e.partial);
-  const rawAgent = e.agent ?? "agent";
-  const compactAgent = e.kind === "delegate"
-    ? formatCompactThreadLabel(rawAgent, { isSubagent: true })
-    : rawAgent;
   return (
     <li
       className={`orch-entry orch-${e.kind}${isPartial ? " orch-entry-partial" : ""}`}
       data-kind={e.kind}
       data-partial={isPartial ? "true" : undefined}
     >
-      {e.kind === "delegate" && (
-        <span className="orch-agent" title={rawAgent}>
-          {compactAgent}{e.status ? ` (${e.status})` : ""}:{" "}
-        </span>
-      )}
       <ChatMessageContent {...e} disclosure={disclosure} />
     </li>
   );
@@ -169,6 +168,7 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
       <header className="orch-top" style={{ position: "sticky", top: 0 }}>
         <button type="button" className="orch-back" onClick={p.onBack}>← Back</button>
         <strong>Orchestrator</strong>
+        <HostBadge name={p.hostName} className="orch-pill" />
         <span className={`orch-pill orch-${p.state.status}`} role="status">● {formatStatusPill(p.state)}</span>
         {output.toolbar}
         {p.onDensityChange && <ThreadDensityToggle density={density} onChange={p.onDensityChange} customLayout={p.customLayout} className="orch-density-toggle" />}
@@ -200,11 +200,9 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
           Read-only: no write endpoint is wired. Prompts cannot be sent from this page.
         </div>
       )}
-      <ol className="orch-stream" aria-live="polite" aria-label="Orchestrator events" ref={p.streamRef} onScroll={p.onStreamScroll}>
-        {entries.map(e => (
-          <StreamRow key={e.replyId ?? e.seq} entry={e} density={preset} {...output.props(replyKey(e))} />
-        ))}
-      </ol>
+      <TailList as="ol" className="orch-stream" aria-live="polite" aria-label="Orchestrator events" listRef={p.streamRef} onScroll={p.onStreamScroll}
+        items={entries} scope={p.activeSideChatId ?? thread} identity={entryKey}
+        renderItem={e => <StreamRow key={entryKey(e)} entry={e} density={preset} {...output.props(replyKey(e))} />} />
       {p.error && (
         <div className="orch-error" role="alert">
           {p.error}
@@ -361,14 +359,14 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
     return () => { if (track) window.removeEventListener("resize", on); };
   }, [props.viewportWidthPx]);
 
-  const send = () => composer.submit({
+  const send = () => { jumpToBottom(); return composer.submit({
     clarify,
     delegate: lockedAuto
       ? { mode: "smart", streams: "auto", ...(always ? { always } : {}) }
       : { mode, streams, ...(always ? { always } : {}) },
     ...(!lockedAuto && route?.model?.trim() ? { model: route.model.trim() } : {}),
     ...(!lockedAuto && route?.effort ? { effort: route.effort } : {}),
-  });
+  }); };
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [density, setDensity] = useThreadDensity();
@@ -379,9 +377,13 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
   const atBottomRef = useRef(true);
   const seenSeq = useRef(-1);
   const { entries, onBack, disableEscape } = props;
+  const shownTarget = useRef(target);
+  useRepin(streamRef, atBottomRef);
 
   // Autoscroll stays on at bottom; scrolled up, incoming entries raise the "↓ New" chip.
-  useEffect(() => {
+  // Layout effect: a newly opened thread paints at the bottom, never jumping from the top.
+  useLayoutEffect(() => {
+    if (shownTarget.current !== target) { shownTarget.current = target; atBottomRef.current = true; setAtBottom(true); }
     const maxSeq = entries.reduce((a, e) => Math.max(a, e.seq), -1);
     if (atBottomRef.current) {
       const el = streamRef.current;
@@ -391,7 +393,7 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
     } else {
       setUnread(countUnread(entries, seenSeq.current));
     }
-  }, [entries]);
+  }, [entries, target]);
 
   const onStreamScroll = () => {
     const el = streamRef.current;
@@ -470,6 +472,7 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
       onJumpToBottom={jumpToBottom}
       onSend={send}
       sideChats={props.sideChats}
+      hostName={thread?.host_name ?? props.sideChats?.find(chat => chat.id === props.activeSideChatId)?.hostName}
       activeSideChatId={props.activeSideChatId}
       onSelectSideChat={props.onSelectSideChat}
       onInspectSubagents={props.onInspectSubagents}

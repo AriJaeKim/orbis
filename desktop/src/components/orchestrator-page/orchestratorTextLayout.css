@@ -57,6 +57,18 @@
 .orch-activity-row[data-status="error"] .orch-activity-dot { background: var(--bad, #f2686b); }
 .orch-activity-row[data-status="completed"] .orch-activity-dot,
 .orch-activity-row[data-status="ok"] .orch-activity-dot { background: var(--accent, #38d39f); }
+.orch-activity-dot.is-spinning {
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--info, #5aa9ff);
+  border-top-color: transparent;
+  background: transparent;
+  animation: orch-activity-spin 0.9s linear infinite;
+}
+@keyframes orch-activity-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .orch-activity-dot.is-spinning { animation: none; } }
+.orch-activity-model { flex: none; padding: 0 6px; border: 1px solid var(--line, #243049); border-radius: 999px; font-size: 11px; }
+.chat-window-bar { display: flex; justify-content: center; list-style: none; flex: none; }
 .orch-activity-row .orch-agent { flex: none; margin: 0; font-size: 12px; }
 .orch-activity-preview { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .orch-activity-body {

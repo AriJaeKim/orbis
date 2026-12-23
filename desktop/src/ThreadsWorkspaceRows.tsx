@@ -9,6 +9,7 @@ import {
   type CustomThreadLayout,
   type ThreadDensity,
 } from "./threadDensity";
+import { HostBadge } from "./HostBadge";
 import { THREAD_STATUS_META, formatRelativeAge, type ThreadSummaryView } from "./threadsWorkspaceModel";
 import { BADGE_PILL_STYLE, HEADER_ROW_STYLE, STATUS_COLOR } from "./threadsWorkspaceStyles";
 
@@ -136,6 +137,7 @@ function ThreadTextRow({ thread, selected, isChild, nowEpochS, onSelect, hasActi
         {thread.orchestratorProject && <span className="threads-row-tag">Orchestrator · {thread.orchestratorProject}</span>}
         {thread.pinned && <span className="threads-row-tag">Pinned</span>}
         {thread.starred && <span className="threads-row-tag">Starred</span>}
+        <HostBadge name={thread.hostName} className="threads-row-tag" />
         {rowOpts.showUnread && unread > 0 && (
           <span className="threads-row-unread thread-unread-pill" data-unread-count={unread}>
             {unread}<span className="sr-only"> unread</span>
@@ -195,6 +197,7 @@ function ThreadCardRow({ thread, selected, isChild, nowEpochS, onSelect, hasActi
         {thread.orchestratorProject && <span style={BADGE_PILL_STYLE}>Orchestrator · {thread.orchestratorProject}</span>}
         {thread.pinned && <span style={BADGE_PILL_STYLE}>Pinned</span>}
         {thread.starred && <span style={BADGE_PILL_STYLE}>Starred</span>}
+        <HostBadge name={thread.hostName} className="badge" style={BADGE_PILL_STYLE} />
         <span
           className={`badge thread-status status-${thread.runState}`}
           data-status={thread.runState}
