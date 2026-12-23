@@ -146,7 +146,9 @@
     }
   }
 
-  function group(state, title, rows) {
+  // A long group mounts one page at a time; the rest waits behind "Show more".
+  const PAGE_ROWS = 30;
+  function group(state, title, entries, now) {
     let wrap = state.groups.get(title);
     if (!wrap) {
       const doc = state.el.ownerDocument;
@@ -157,7 +159,22 @@
       wrap.append(head);
       state.groups.set(title, wrap);
     }
-    text(wrap.firstChild, title + " (" + rows.length + ")");
+    text(wrap.firstChild, title + " (" + entries.length + ")");
+    const limit = wrap.limit || PAGE_ROWS;
+    const rows = entries.slice(0, limit).map(entry => row(state, entry, now));
+    if (entries.length > limit) {
+      if (!wrap.more) {
+        wrap.more = wrap.ownerDocument.createElement("button");
+        wrap.more.type = "button";
+        wrap.more.className = "mini-btn fw-show-more";
+        wrap.more.addEventListener("click", () => {
+          wrap.limit = (wrap.limit || PAGE_ROWS) + PAGE_ROWS;
+          paint(state);
+        });
+      }
+      text(wrap.more, "Show " + Math.min(PAGE_ROWS, entries.length - limit) + " more");
+      rows.push(wrap.more);
+    }
     place(wrap, [wrap.firstChild, ...rows]);
     return wrap;
   }
@@ -193,11 +210,11 @@
       const { agent, info } = entry;
       if (query && ![agentTitle(agent), agent.model, info.label, agentId(agent)]
         .some(v => String(v ?? "").toLowerCase().includes(query))) continue;
-      rows[bucket(info)].push(row(state, entry, now));
+      rows[bucket(info)].push(entry);
     }
     const groups = [];
     for (const [title, items] of Object.entries(rows)) {
-      if (items.length) groups.push(group(state, title, items));
+      if (items.length) groups.push(group(state, title, items, now));
       else state.groups.delete(title);
     }
     place(state.list, groups);

@@ -6,6 +6,7 @@
 import { DelegatePicker, type DelegatePickerProps } from "./DelegatePicker";
 import type { CSSProperties } from "react";
 import type { ThreadChange } from "./daemonApi";
+import { WindowedList } from "./chatViewport";
 import { ThreadActionScope } from "./ThreadActionScope";
 import { isChildLinkId } from "./threadChildLinks";
 import {
@@ -204,7 +205,8 @@ export function ThreadsWorkspaceDrawer({
           {hasFiltersActive ? "No threads match your current filter." : "No threads yet."}
         </div>
       ) : (
-        <ul
+        <WindowedList
+          keep={new Set(groups.filter((g) => g.thread.id === selectedThreadId || g.children.some((c) => c.id === selectedThreadId)).map((g) => g.thread.id))}
           role="list"
           aria-label="Threads"
           className="threads-list"
@@ -225,7 +227,9 @@ export function ThreadsWorkspaceDrawer({
                 customLayout={customLayout}
               />
               {group.children.length > 0 && (
-                <ul
+                <WindowedList
+                  step={30}
+                  keep={new Set(selectedThreadId ? [selectedThreadId] : [])}
                   role="list"
                   aria-label={`Child threads of ${group.thread.title}`}
                   data-child-list-for={group.thread.id}
@@ -268,11 +272,11 @@ export function ThreadsWorkspaceDrawer({
                       </li>
                     );
                   })}
-                </ul>
+                </WindowedList>
               )}
             </li>
           ))}
-        </ul>
+        </WindowedList>
       )}
     </>
   );

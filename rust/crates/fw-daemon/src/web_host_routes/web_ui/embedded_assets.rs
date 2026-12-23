@@ -184,6 +184,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/chat_execution.js"),
     ),
     (
+        "chat_viewport.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/chat_viewport.js"),
+    ),
+    (
         "thread_transcript.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/thread_transcript.js"),

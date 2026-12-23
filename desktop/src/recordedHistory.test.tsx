@@ -62,7 +62,8 @@ it("reconciles a recorded completion once with 48 loaded messages and continues 
   const reads = serve(() => summaries("one"));
   render(<App />);
   fireEvent.click(await screen.findByRole("button", { name: /Prompter/i }));
-  fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }));
+  // The button mounts with the lazy Prompter list, whose first cold transform can outlast the 1 s default.
+  fireEvent.click(await screen.findByRole("button", { name: "Load older messages" }, { timeout: 4000 }));
   expect(await screen.findByText("History 2")).toBeTruthy();
   fireEvent.change(screen.getByLabelText("Prompt"), { target: { value: "send" } });
   fireEvent.click(screen.getByRole("button", { name: "Send" }));
