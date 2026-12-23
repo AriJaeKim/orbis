@@ -159,6 +159,39 @@ fn disabled_engine_records_nothing_and_config_is_strict() {
 }
 
 #[test]
+fn hysteresis_accepts_an_exact_five_point_gap_and_rejects_less() {
+    // Every whole-percent pair, so no pair fails on binary rounding alone.
+    for low in 0..=95_u32 {
+        let (enter, exit) = (f64::from(low) / 100.0, f64::from(low + 5) / 100.0);
+        let health = DriftConfig {
+            degraded_enter_health: enter,
+            degraded_exit_health: exit,
+            ..Default::default()
+        };
+        assert_eq!(health.validate(), Ok(()), "health {enter} -> {exit}");
+        let errors = DriftConfig {
+            throttled_enter_error_rate: exit,
+            throttled_exit_error_rate: enter,
+            ..Default::default()
+        };
+        assert_eq!(errors.validate(), Ok(()), "errors {exit} -> {enter}");
+    }
+    let too_small = Err(DriftError::InvalidInput("hysteresis_gap_too_small"));
+    let health = DriftConfig {
+        degraded_enter_health: 0.65,
+        degraded_exit_health: 0.6999,
+        ..Default::default()
+    };
+    assert_eq!(health.validate(), too_small);
+    let errors = DriftConfig {
+        throttled_enter_error_rate: 0.6999,
+        throttled_exit_error_rate: 0.65,
+        ..Default::default()
+    };
+    assert_eq!(errors.validate(), too_small);
+}
+
+#[test]
 fn blocked_pins_never_fall_back_to_an_unpinned_candidate() {
     let mut pin = cand("pinned", 0.8);
     pin.user_pinned = true;

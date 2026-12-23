@@ -224,6 +224,8 @@ class StoreRegistry(unittest.TestCase):
              "LockOrLog", "service::relaunch"),
             ("restart_result", "restart-result.json",
              "LockOrLog", "service::relaunch"),
+            # Written only when a version 1 capability store is upgraded.
+            ("provider_capabilities_v1_backup", "provider-capabilities.v1.bak", "CanonicalJson", "provider_eval::migration"),
         ):
             self.assertIn(entry, stores())
             paths.remove(entry[1])

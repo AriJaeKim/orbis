@@ -295,12 +295,13 @@ fn measure_process_rss_bytes(pid: u32) -> Option<u64> {
     Some(kib.saturating_mul(BYTES_PER_KIB))
 }
 
+/// Nearest-rank percentile, the same definition the daemon's telemetry uses.
 fn percentile_ms(sorted_ms: &[u64], numerator: usize, denominator: usize) -> u64 {
     if sorted_ms.is_empty() {
         return 0;
     }
-    let idx = ((sorted_ms.len() - 1) * numerator) / denominator;
-    sorted_ms[idx]
+    let rank = (sorted_ms.len() * numerator).div_ceil(denominator).max(1);
+    sorted_ms[rank - 1]
 }
 
 #[test]

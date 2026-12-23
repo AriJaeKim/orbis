@@ -1,6 +1,7 @@
 //! Three-query A/B/C eval: lexical-only (FTS5 BM25 + symbol index) vs vector-only (compact
 //! int8 collections) vs the live RRF hybrid, on one exact-symbol, one conceptual-architecture
-//! and one error/diagnostic query. Reports Recall@k, MRR, NDCG@k and median latency per mode.
+//! and one error/diagnostic query. Reports Recall@k, MRR, NDCG@k and, per mode, the median
+//! latency over every timed run of every query.
 //! Run with numbers: `cargo test --release -p fw-daemon hybrid_ab -- --nocapture`.
 use super::*;
 use crate::storage::tests::TempDir;
@@ -11,7 +12,7 @@ const DIAGNOSTIC: usize = 10;
 const DIAGNOSTIC_SHADE: f32 = 0.4;
 const DOC_TROUBLE: &str = "docs/TROUBLESHOOTING.md";
 const DOC_DYNAMIC: &str = "docs/DYNAMIC_RAG.md";
-/// Timed runs per query per mode; the median is reported.
+/// Timed runs per query per mode; the median of all queries' runs together is reported.
 const LATENCY_RUNS: usize = 15;
 /// Graded relevance: the answer itself vs a supporting document.
 const PRIMARY: u32 = 2;
@@ -184,16 +185,35 @@ fn metrics(q: &Query, ranked: &[String]) -> Scores {
     (found as f64 / q.relevant.len() as f64, rr, dcg / idcg)
 }
 
-fn median_latency(fx: &Fixture, mode: Mode, text: &str) -> Duration {
-    let mut samples: Vec<Duration> = (0..LATENCY_RUNS)
+fn time_runs(fx: &Fixture, mode: Mode, text: &str) -> Vec<Duration> {
+    (0..LATENCY_RUNS)
         .map(|_| {
             let started = Instant::now();
             std::hint::black_box(retrieve(fx, mode, text));
             started.elapsed()
         })
-        .collect();
-    samples.sort();
-    samples[LATENCY_RUNS / 2]
+        .collect()
+}
+
+/// Median of an odd number of timings (3 queries x [`LATENCY_RUNS`]).
+fn median(mut samples: Vec<Duration>) -> Duration {
+    assert!(
+        samples.len() % 2 == 1,
+        "the median needs an odd sample count"
+    );
+    samples.sort_unstable();
+    samples[samples.len() / 2]
+}
+
+#[test]
+fn latency_median_pools_every_timing_instead_of_averaging_query_medians() {
+    let fast = vec![Duration::from_millis(1); LATENCY_RUNS];
+    let medium = vec![Duration::from_millis(2); LATENCY_RUNS];
+    let slow = vec![Duration::from_millis(90); LATENCY_RUNS];
+    let pooled = [slow, fast, medium].concat();
+    assert_eq!(pooled.len(), 45);
+    // The mean of the three per-query medians would be 31 ms.
+    assert_eq!(median(pooled), Duration::from_millis(2));
 }
 
 #[test]
@@ -205,12 +225,12 @@ fn hybrid_ab_rrf_matches_or_beats_each_single_mode_on_three_queries() {
     let mut table: Vec<(Mode, [Scores; 3], Duration)> = Vec::new();
     for mode in [Mode::Lexical, Mode::Vector, Mode::Hybrid] {
         let mut per_query = [(0.0, 0.0, 0.0); 3];
-        let mut latency = Duration::ZERO;
+        let mut timings = Vec::with_capacity(qs.len() * LATENCY_RUNS);
         let mut ranked_lists = Vec::new();
         for (i, q) in qs.iter().enumerate() {
             let ranked = retrieve(fx, mode, q.text);
             per_query[i] = metrics(q, &ranked);
-            latency += median_latency(fx, mode, q.text);
+            timings.extend(time_runs(fx, mode, q.text));
             println!(
                 "hybrid-ab {mode:?} {}: {:?} top={ranked:?}",
                 q.label, per_query[i]
@@ -218,7 +238,8 @@ fn hybrid_ab_rrf_matches_or_beats_each_single_mode_on_three_queries() {
             ranked_lists.push(ranked);
         }
         lists.push(ranked_lists);
-        table.push((mode, per_query, latency / qs.len() as u32));
+        assert_eq!(timings.len(), qs.len() * LATENCY_RUNS);
+        table.push((mode, per_query, median(timings)));
     }
     let mean =
         |m: &[Scores; 3], f: fn(&Scores) -> f64| m.iter().map(f).sum::<f64>() / m.len() as f64;

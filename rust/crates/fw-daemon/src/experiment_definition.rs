@@ -3,6 +3,7 @@ use super::*;
 const MAX_ID_BYTES: usize = 64;
 const MAX_NAME_BYTES: usize = 120;
 const MAX_EVAL_FIELD_BYTES: usize = 1_024;
+const SHA256_HEX_LEN: usize = 64;
 pub(crate) const MAX_PARAMS_BYTES: usize = 16 << 10;
 /// Upper bound on `max_epochs`, which also bounds the append-only history.
 pub const MAX_EPOCHS_LIMIT: u32 = 500;
@@ -39,6 +40,14 @@ pub struct Baseline {
     pub epoch: Option<u32>,
 }
 
+/// Minimum score a candidate must reach on one held-out case to be kept.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeldoutCaseFloor {
+    pub case_id: String,
+    pub min_score: f64,
+}
+
 /// One append-only epoch record.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +61,9 @@ pub struct EpochRecord {
     pub cumulative_cost_usd: f64,
     pub budget_cap_usd: f64,
     pub min_heldout_delta: f64,
+    /// Candidate score on the floored case, present only when the experiment sets a floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heldout_floor_score: Option<f64>,
     pub verdict: Verdict,
     pub source: ScoreSource,
     pub candidate_params: Map<String, Value>,
@@ -74,8 +86,13 @@ pub struct Experiment {
     pub eval_suite: Option<String>,
     pub search_split_ratio: f64,
     pub heldout_cases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heldout_case_floor: Option<HeldoutCaseFloor>,
     /// All case IDs are pinned after the first measurement, including search cases.
     pub case_ids: Vec<String>,
+    /// SHA-256 of the evaluation inputs, pinned by the first epoch when the caller sends one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_inputs_sha256: Option<String>,
     pub candidate_params: Map<String, Value>,
     pub baseline: Option<Baseline>,
     pub spent_usd: f64,
@@ -102,6 +119,8 @@ pub struct ExperimentFields {
     pub eval_suite: Option<String>,
     pub search_split_ratio: Option<f64>,
     pub heldout_cases: Option<Vec<String>>,
+    /// An empty `case_id` clears the field.
+    pub heldout_case_floor: Option<HeldoutCaseFloor>,
     pub candidate_params: Option<Map<String, Value>>,
 }
 
@@ -116,6 +135,9 @@ pub struct EpochResult {
     pub candidate_case_scores: BTreeMap<String, f64>,
     /// Required on the first epoch only: the real eval of the starting params.
     pub baseline_case_scores: Option<BTreeMap<String, f64>>,
+    /// SHA-256 of the evaluation inputs (cases, prompts, expected answers). Every epoch must
+    /// send the first epoch's value, or omit it if the first epoch did.
+    pub eval_inputs_sha256: Option<String>,
 }
 
 /// Seeded Thread RAG ranking pilot; its starting params mirror live `thread_rag` knobs.
@@ -140,7 +162,9 @@ pub fn builtin_thread_rag(now: DateTime<Utc>) -> Experiment {
         eval_suite: Some(BUILTIN_EVAL_SUITE.into()),
         search_split_ratio: DEFAULT_SEARCH_SPLIT_RATIO,
         heldout_cases: Vec::new(),
+        heldout_case_floor: None,
         case_ids: Vec::new(),
+        eval_inputs_sha256: None,
         candidate_params: params.as_object().cloned().unwrap_or_default(),
         baseline: None,
         spent_usd: 0.0,
@@ -203,10 +227,43 @@ pub(super) fn validate(exp: &Experiment) -> Result<()> {
             return Err(ExperimentError::Invalid("duplicate_heldout_case"));
         }
     }
+    if let Some(floor) = &exp.heldout_case_floor {
+        experiment_eval::validate_case_id(&floor.case_id)?;
+        if !floor.min_score.is_finite() {
+            return Err(ExperimentError::Invalid("invalid_heldout_floor"));
+        }
+        // An empty set is partitioned at the first epoch, which checks membership then.
+        if !exp.heldout_cases.is_empty() {
+            require_heldout_floor_case(floor, &exp.heldout_cases)?;
+        }
+    }
+    if let Some(digest) = &exp.eval_inputs_sha256 {
+        validate_inputs_digest(digest)?;
+    }
     if exp.history.len() > exp.max_epochs as usize {
         return Err(ExperimentError::Invalid("max_epochs_below_history"));
     }
     validate_params(&exp.candidate_params)
+}
+
+pub(super) fn require_heldout_floor_case(
+    floor: &HeldoutCaseFloor,
+    heldout: &[String],
+) -> Result<()> {
+    if heldout.contains(&floor.case_id) {
+        Ok(())
+    } else {
+        Err(ExperimentError::Invalid("floor_case_not_heldout"))
+    }
+}
+
+pub(super) fn validate_inputs_digest(digest: &str) -> Result<()> {
+    let hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    if digest.len() == SHA256_HEX_LEN && digest.bytes().all(hex) {
+        Ok(())
+    } else {
+        Err(ExperimentError::Invalid("invalid_eval_inputs_sha256"))
+    }
 }
 
 pub(super) fn validate_params(params: &Map<String, Value>) -> Result<()> {
@@ -217,7 +274,7 @@ pub(super) fn validate_params(params: &Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
-/// Apply editable fields. `heldout_cases` and `search_split_ratio` freeze once history exists.
+/// Apply editable fields. The evaluation protocol and held-out rules freeze once history exists.
 pub(super) fn apply_fields(exp: &mut Experiment, fields: ExperimentFields) -> Result<()> {
     let frozen = !exp.history.is_empty();
     if let Some(name) = fields.name {
@@ -268,6 +325,13 @@ pub(super) fn apply_fields(exp: &mut Experiment, fields: ExperimentFields) -> Re
         }
         exp.heldout_cases = cases;
     }
+    if let Some(floor) = fields.heldout_case_floor {
+        let floor = (!floor.case_id.is_empty()).then_some(floor);
+        if frozen && floor != exp.heldout_case_floor {
+            return Err(ExperimentError::Conflict("heldout_frozen"));
+        }
+        exp.heldout_case_floor = floor;
+    }
     if let Some(params) = fields.candidate_params {
         exp.candidate_params = params;
     }
@@ -278,7 +342,11 @@ pub(super) fn apply_fields(exp: &mut Experiment, fields: ExperimentFields) -> Re
 pub(super) fn validate_history(exp: &Experiment) -> Result<()> {
     let invalid = || unavailable("inconsistent experiment history");
     let Some(first) = exp.history.first() else {
-        return if exp.baseline.is_none() && exp.spent_usd == 0.0 && exp.case_ids.is_empty() {
+        return if exp.baseline.is_none()
+            && exp.spent_usd == 0.0
+            && exp.case_ids.is_empty()
+            && exp.eval_inputs_sha256.is_none()
+        {
             Ok(())
         } else {
             Err(invalid())
@@ -317,7 +385,16 @@ pub(super) fn validate_history(exp: &Experiment) -> Result<()> {
             search: record.candidate_search_score,
             heldout: record.candidate_heldout_score,
         };
+        let heldout_floor = match (&exp.heldout_case_floor, record.heldout_floor_score) {
+            (Some(floor), Some(score)) => Some(FloorCheck {
+                score,
+                min_score: floor.min_score,
+            }),
+            (None, None) => None,
+            _ => return Err(invalid()),
+        };
         let policy = RatchetPolicy {
+            heldout_floor,
             budget_cap_usd: record.budget_cap_usd,
             min_heldout_delta: record.min_heldout_delta,
         };

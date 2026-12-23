@@ -12,6 +12,11 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 - **RAG statement reuse:** Pooled SQLite readers keep a bounded set of prepared statements (16 on desktop, 8 on mobile, 4 on smart glasses).
 - **Faster thread and delegate lists:** `GET /v1/threads` and `GET /v1/delegates` now return slim, paged rows from a cached index and no longer read every message log or delegate file. Thread rows leave out messages. Delegate rows leave out task packets, receipts and logs, and shorten the summary. Read `/v1/threads/{id}` or `/v1/delegates/{id}` for the rest, or pass `view=full`.
 - **Subthreads are paged:** Thread lists and thread details return exact subthread totals, the running subthreads and the 20 newest others. Read older ones with `subthreads_limit` and `subthreads_cursor`, or with "Load older subthreads" on the web.
+- **Experiment evaluation:** Epochs can pin their evaluation inputs with `eval_inputs_sha256`, and `heldout_case_floor` sets a minimum score for one held-out case. Split means no longer depend on score order.
+- **Regression receipts:** Shard reports and cancellation records no longer take up places in the 25-receipt sample. The summary and panel show pass and fail counts by test lane, with `unknown` for receipts that name none.
+- **Latency accuracy:** Doctor's soak percentiles use the same nearest-rank method as Orbis telemetry. Provider profiles report a missing timing as `null` and keep a measured 0 ms as `0`; zeros saved by earlier versions become `null`.
+- **Retrieval telemetry:** Completed TreeIndex searches are now counted.
+- **Model Drift:** Settings accept an exact five-point gap between enter and exit thresholds, and telemetry adds `baseline_samples`.
 
 ## [0.5.1] - 2026-12-22
 

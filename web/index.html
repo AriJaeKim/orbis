@@ -45075,7 +45075,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       if (corrupt !== null && corrupt > 0) {
         metaParts.push("Skipped corrupt: " + corrupt);
       }
-      metaParts.push("Latest " + REGRESSION_RECEIPT_DISPLAY_CAP + " receipts");
+      const lanes = (summaryData.lanes && typeof summaryData.lanes === "object" && !Array.isArray(summaryData.lanes)) ? summaryData.lanes : {};
+      Object.keys(lanes).sort().forEach((lane) => {
+        const row = lanes[lane] || {};
+        const lanePassed = typeof row.passed === "number" ? row.passed : "—";
+        const laneFailed = typeof row.failed === "number" ? row.failed : "—";
+        metaParts.push(lane + ": " + lanePassed + " pass / " + laneFailed + " fail");
+      });
+      metaParts.push("Showing latest " + REGRESSION_RECEIPT_DISPLAY_CAP + " receipts");
       meta.textContent = metaParts.join(" · ");
     }
 
@@ -45101,7 +45108,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         const prLabel = prMatch ? ("PR #" + prMatch[1] + " · ") : "";
         const headFull = rec && rec.head ? String(rec.head) : "";
         const headShort = headFull ? headFull.slice(0, REGRESSION_HEAD_SHORT_LEN) : "unknown";
-        const lane = rec && rec.core_lane ? String(rec.core_lane) : "core";
+        const lane = rec && rec.core_lane ? String(rec.core_lane) : "unknown";
         pill.className = "tag mono" + (pillTone ? (" " + pillTone) : "");
         pill.textContent = icon + prLabel + headShort + " · " + lane;
         const coreSuite = rec && rec.suites && rec.suites.core ? rec.suites.core : null;
