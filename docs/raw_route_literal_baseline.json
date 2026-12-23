@@ -299,7 +299,6 @@
     "/v1/delegates/": 1,
     "/v1/delegates?": 2,
     "/v1/delegates?limit=": 2,
-    "/v1/delegates?limit=500": 2,
     "/v1/delegation/balance": 2,
     "/v1/delegation/balance/policy": 1,
     "/v1/export/configs-md": 1,

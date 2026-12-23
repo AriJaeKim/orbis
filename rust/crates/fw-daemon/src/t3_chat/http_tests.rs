@@ -629,7 +629,7 @@ mod t3_chat_pagination {
     }
 
     #[test]
-    fn subthread_list_caps_at_one_hundred_and_reports_the_total() {
+    fn subthreads_default_to_running_and_newest_and_page_to_the_oldest() {
         const CHILDREN: usize = 101;
         let f = Fixture::new();
         f.db.execute(
@@ -640,13 +640,36 @@ mod t3_chat_pagination {
             [CHILDREN as i64],
         )
         .unwrap();
-        let page = f.json(THREAD);
-        let agents = page["subagents"].as_array().unwrap();
-        assert_eq!(agents.len(), 100);
-        // Newest first: the oldest child is the one past the cap.
-        assert_eq!(agents[0]["id"], "s101");
+        // The oldest child still runs, so it leads the newest 20.
+        f.db.execute_batch(
+            "UPDATE orchestration_v2_projection_subagents SET completed_at=NULL WHERE subagent_id='s001'",
+        )
+        .unwrap();
+        let ids = |page: &Value| -> Vec<String> {
+            let rows = page["subagents"].as_array().unwrap();
+            rows.iter().map(|row| row["id"].as_str().unwrap().to_owned()).collect()
+        };
+        let mut page = f.json(THREAD);
+        let mut seen = ids(&page);
+        assert_eq!(seen.len(), 21);
+        assert_eq!(seen[..2], ["s001", "s101"]);
         assert_eq!(page["subagents_total"], CHILDREN);
         assert_eq!(page["subagents_truncated"], true);
+        assert_eq!(page["subthread_total"], CHILDREN);
+        assert_eq!(page["subthread_running"], 1);
+        while let Some(cursor) = page["subthreads_next_cursor"].as_str() {
+            assert_eq!(page["subthreads_has_more"], true);
+            page = f.json(&format!(
+                "{THREAD}?limit=1&subthreads_limit=30&subthreads_cursor={cursor}"
+            ));
+            seen.extend(ids(&page));
+        }
+        assert_eq!(page["subthreads_has_more"], false);
+        assert_eq!(seen.len(), CHILDREN);
+        assert_eq!(seen.last().unwrap(), "s002");
+        for query in ["subthreads_limit=0", "subthreads_limit=101", "subthreads_cursor=zz"] {
+            assert_eq!(f.request(&format!("{THREAD}?{query}")).status, 400, "{query}");
+        }
     }
 
     #[test]

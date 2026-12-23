@@ -16,6 +16,22 @@ pub(super) struct ThreadPageQuery {
     pub(super) cursor: Option<String>,
     pub(super) preview: bool,
     pub(super) include_delegates: bool,
+    pub(super) subthreads: SubthreadQuery,
+}
+
+/// Newest finished subthreads sent with a thread, on top of its running ones.
+pub(super) const DEFAULT_SUBTHREADS: usize = 20;
+pub(super) const MAX_SUBTHREADS: usize = 100;
+
+pub(super) struct SubthreadQuery {
+    pub(super) limit: usize,
+    pub(super) cursor: Option<crate::threads::DelegateKey>,
+}
+
+impl Default for SubthreadQuery {
+    fn default() -> Self {
+        Self { limit: DEFAULT_SUBTHREADS, cursor: None }
+    }
 }
 
 pub(super) fn thread_page_query(query: Option<&str>) -> Result<Option<ThreadPageQuery>, &'static str> {
@@ -25,6 +41,8 @@ pub(super) fn thread_page_query(query: Option<&str>) -> Result<Option<ThreadPage
     let mut include_delegates = true;
     let mut max_bytes = None;
     let mut cursor = None;
+    let mut subthreads_limit = None;
+    let mut subthreads_cursor = None;
     for pair in query.split('&').filter(|_| !query.is_empty()) {
         let Some((key, value)) = pair.split_once('=') else { return Err("invalid_query_parameter") };
         match key {
@@ -42,8 +60,24 @@ pub(super) fn thread_page_query(query: Option<&str>) -> Result<Option<ThreadPage
                     return Err("invalid_thread_page_cursor");
                 }
             }
+            "subthreads_limit" => {
+                let parsed = value.parse::<usize>().map_err(|_| "invalid_subthreads_limit")?;
+                if !(1..=MAX_SUBTHREADS).contains(&parsed) || subthreads_limit.replace(parsed).is_some() {
+                    return Err("invalid_subthreads_limit");
+                }
+            }
+            "subthreads_cursor" => {
+                let key = crate::threads::DelegateKey::decode(value).ok_or("invalid_subthreads_cursor")?;
+                if subthreads_cursor.replace(key).is_some() {
+                    return Err("invalid_subthreads_cursor");
+                }
+            }
             _ => return Err("unknown_query_parameter"),
         }
+    }
+    let paged = subthreads_limit.is_some() || subthreads_cursor.is_some();
+    if !include_delegates && paged {
+        return Err("invalid_query_parameter");
     }
     if !include_delegates && (preview || cursor.is_none()) {
         return Err("invalid_query_parameter");
@@ -54,7 +88,13 @@ pub(super) fn thread_page_query(query: Option<&str>) -> Result<Option<ThreadPage
         (false, Some(bytes)) => (bytes, usize::MAX),
         (false, None) => (THREAD_PAGE_MAX_BYTES, 20),
     };
-    Ok(Some(ThreadPageQuery { max_bytes, max_rows, cursor, preview, include_delegates }))
+    // A preview leaves subthreads out unless the caller pages through them.
+    let include_delegates = include_delegates && (!preview || paged);
+    let subthreads = SubthreadQuery {
+        limit: subthreads_limit.unwrap_or(DEFAULT_SUBTHREADS),
+        cursor: subthreads_cursor,
+    };
+    Ok(Some(ThreadPageQuery { max_bytes, max_rows, cursor, preview, include_delegates, subthreads }))
 }
 
 pub(super) fn thread_tail_query(query: Option<&str>) -> Result<(usize, Option<String>), &'static str> {
@@ -84,6 +124,8 @@ pub(super) fn thread_tail_query(query: Option<&str>) -> Result<(usize, Option<St
 }
 
 const MAX_THREAD_LIST_CURSOR_BYTES: usize = 4 * 1024;
+/// Rows in a page when the caller names neither a view nor a limit.
+const DEFAULT_THREAD_LIST_ROWS: usize = 100;
 
 #[derive(Default)]
 pub(super) struct ThreadsListQuery {
@@ -92,16 +134,16 @@ pub(super) struct ThreadsListQuery {
     pub(super) archived: Option<bool>,
     pub(super) summary: bool,
     pub(super) include_children: bool,
+    /// Keep child links after every thread instead of mixing them in.
+    pub(super) children_last: bool,
     pub(super) cursor: Option<String>,
 }
 
 pub(super) fn threads_list_query(query: Option<&str>) -> Result<ThreadsListQuery, &'static str> {
-    let Some(query) = query.filter(|q| !q.is_empty()) else {
-        return Ok(ThreadsListQuery::default());
-    };
+    let query = query.unwrap_or_default();
     let mut result = ThreadsListQuery::default();
     let mut view = None;
-    for pair in query.split('&') {
+    for pair in query.split('&').filter(|_| !query.is_empty()) {
         let Some((key, value)) = pair.split_once('=') else {
             return Err("invalid_query_parameter");
         };
@@ -154,7 +196,14 @@ pub(super) fn threads_list_query(query: Option<&str>) -> Result<ThreadsListQuery
             _ => return Err("unknown_query_parameter"),
         }
     }
-    result.summary = view == Some("summary");
+    // Message bodies are opt-in: one busy thread holds megabytes of them.
+    result.summary = view != Some("full");
+    if view.is_none() && result.limit.is_none() {
+        // The unfiltered list has always carried child links, after its threads.
+        result.children_last = !result.include_children;
+        result.include_children |= result.project.is_none() && result.archived != Some(true);
+        result.limit = Some(DEFAULT_THREAD_LIST_ROWS);
+    }
     if result.include_children && !result.summary {
         return Err("invalid_query_parameter");
     }

@@ -351,7 +351,9 @@ fn main() {
                         "Returns up to 20 messages by default. Use cursor for older messages ",
                         "with or without max_bytes. Setting max_bytes replaces the row limit. ",
                         "Use full=1 alone for a full export or preview=1 for a single truncated ",
-                        "message preview. Preview accepts cursor but excludes max_bytes."
+                        "message preview. Preview accepts cursor but excludes max_bytes. ",
+                        "subthread_total and subthread_running are exact. delegates holds the ",
+                        "running subthreads and the newest finished ones."
                     ).into(),
                 );
             }

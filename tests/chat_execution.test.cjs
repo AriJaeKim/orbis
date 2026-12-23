@@ -90,7 +90,7 @@ test("T3, native delegates and Ad-Hoc flow through one live strip and worker lis
   const doc = { createElement() { return { children: [], append(...items) { this.children.push(...items); },
     appendChild(child) { this.children.push(child); }, addEventListener() {} }; } };
   const strip = { ...doc.createElement(), replaceChildren() { this.children = []; } };
-  const ctx = vm.createContext({ window, document: doc, allDelegates, orchSubStrip: strip,
+  const ctx = vm.createContext({ window, document: doc, DELEGATE_LIST_URL: "/v1/delegates?limit=100", allDelegates, orchSubStrip: strip,
     orchFloatAgents: null, orchFloatQueue: null, orchThreadsLastActive: 0, orchThreadsLastCount: 0, syncOrchThreadsVisibility() {},
     fwTimedRequest: (_, fn) => fn(), adhocIso: () => "", normStatus: t => t.status,
     fwPanelRead: async url => ({ data: url.includes("delegates") ? { delegates: allDelegates } : { threads: [] } }),

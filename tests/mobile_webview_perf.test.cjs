@@ -64,7 +64,7 @@ test("desktop keeps its frame budget while scrolling", t => {
 test("identical thread polls keep buttons but refresh metadata and recover after replacement", () => {
   let writes = 0, mounted = false;
   const listEl = { set innerHTML(value) { writes++; mounted = true; },
-    querySelector: sel => sel === "[data-chat-tid]" && mounted, querySelectorAll: () => [] };
+    querySelector: sel => sel === "[data-chat-tid]" && mounted || null, querySelectorAll: () => [] };
   const row = { id: "a", title: "A", archived: true };
   const renderedThreads = new Map();
   const render = vm.runInNewContext(section("let lastThreadMarkup =", "function openScheduleAsThread") +

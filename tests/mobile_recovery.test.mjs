@@ -216,7 +216,7 @@ function chats(t, fetch) {
   });
   vm.runInContext([
     between("let allThreads = [];", "const LONG_PRESS_MS"),
-    between("const THREAD_LIST_LIMIT =", "const threadActionDialog"),
+    between("const THREAD_LIST_PAGE =", "const threadActionDialog"),
     "let archivedThreads = [];",
     between("const pendingAdhocIds = new Set();", "function saveMainConsoleSnapshot()"),
     between("function isScheduledThreadRecord(", "const SCHEDULED_SORT_STORAGE_KEY"),

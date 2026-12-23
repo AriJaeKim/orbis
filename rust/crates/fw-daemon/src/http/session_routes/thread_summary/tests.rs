@@ -28,6 +28,14 @@ fn body(response: &Response) -> Value {
     serde_json::from_slice(&response.body).unwrap()
 }
 
+fn page<T: serde::Serialize>(
+    rows: &[T],
+    query: &ThreadsListQuery,
+    start: usize,
+) -> Result<Vec<u8>, Response> {
+    page_as(rows, query, start, |row| row)
+}
+
 fn thread(id: &str) -> NewThread {
     NewThread {
         id: Some(id.into()),
@@ -96,11 +104,14 @@ fn bootstrap_omits_large_history_and_never_reconciles_logs() {
     let headers = format!("Authorization: Bearer {TOKEN}\r\nIf-None-Match: {tag}\r\n");
     assert_eq!(send(&svc, summary, &headers).status, 304);
 
-    let full = get(&svc, "/v1/threads");
+    // The bare list is slim too. Message bodies need an explicit view.
+    let bare = get(&svc, "/v1/threads");
+    assert_eq!(body(&bare)["threads"], data["threads"]);
+    assert_eq!(body(&bare)["total"], 2);
+    let full = get(&svc, "/v1/threads?view=full");
     assert_eq!(full.status, 200);
     assert!(full.body.len() > 2 * 1024 * 1024);
     assert!(response.body.len() * 100 < full.body.len());
-    assert_eq!(get(&svc, "/v1/threads?view=full").body, full.body);
     assert_eq!(
         body(&get(&svc, "/v1/threads/large?full=1"))["thread"]["messages"][63]["content"],
         content
@@ -115,7 +126,8 @@ fn bootstrap_omits_large_history_and_never_reconciles_logs() {
     assert!(unchanged["threads"][0]["message_count"].is_null());
     assert_eq!(unchanged["threads"][1], *large);
     assert_eq!(fs::read(&pending).unwrap(), b"invalid audit");
-    assert_ne!(get(&svc, "/v1/threads").status, 200);
+    assert_eq!(get(&svc, "/v1/threads").status, 200);
+    assert_ne!(get(&svc, "/v1/threads?view=full").status, 200);
 }
 
 #[test]
@@ -163,7 +175,7 @@ fn cursor_binds_order_filters_and_whole_snapshot() {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            ids(list(filters)),
+            ids(list(&format!("view=full&{filters}"))),
             ids(list(&format!("view=summary&{filters}")))
         );
     }
@@ -228,7 +240,6 @@ fn list_query_rejects_invalid_modes_and_cursors() {
         "view=",
         "view=unknown",
         "view=full&view=summary",
-        "cursor=abc",
         "view=full&cursor=abc",
         "view=summary&cursor=",
         "view=summary&cursor=../",
@@ -237,7 +248,7 @@ fn list_query_rejects_invalid_modes_and_cursors() {
         "view=summary&limit=1001",
         "view=summary&archived=1",
         "view=summary&project=..",
-        "include_children=1",
+        "include_children=0",
         "view=full&include_children=1",
         "view=summary&include_children=0",
         "view=summary&include_children=true",
@@ -279,7 +290,7 @@ fn page_caps_rows_and_escaped_bytes_without_skipping_a_boundary() {
     rows.truncate(3);
     rows[0].title = "雪\"\n".repeat(1024);
     let cursor = "0".repeat(CURSOR_LEN);
-    let padding = MAX_BYTES - encode(&rows[..2], Some(&cursor)).len();
+    let padding = MAX_BYTES - encode(&rows[..2], Some(&cursor), rows.len()).len();
     rows[1].title.push_str(&"a".repeat(padding));
     let exact = page(&rows, &query, 0).unwrap();
     assert_eq!(exact.len(), 512 * 1024);
@@ -296,6 +307,23 @@ fn page_caps_rows_and_escaped_bytes_without_skipping_a_boundary() {
     query.cursor = None;
     rows[0].title = "x".repeat(MAX_BYTES);
     assert_eq!(page(&rows, &query, 0).unwrap_err().status, 413);
+}
+
+#[test]
+fn the_bare_list_resumes_from_its_own_cursor() {
+    let root = TempDir::new("fw-summary-bare");
+    let store = ThreadStore::open(root.path()).unwrap();
+    for id in ["one", "two"] {
+        store.create_thread(thread(id), Utc::now()).unwrap();
+    }
+    let svc = SessionService::without_runner(store);
+    for query in ["limit=1", "limit=1&include_children=1"] {
+        let first = body(&get(&svc, &format!("/v1/threads?{query}")));
+        let token = first["next_cursor"].as_str().unwrap();
+        let second = get(&svc, &format!("/v1/threads?{query}&cursor={token}"));
+        assert_eq!(second.status, 200);
+        assert_ne!(first["threads"][0]["id"], body(&second)["threads"][0]["id"]);
+    }
 }
 
 #[test]
@@ -366,7 +394,12 @@ fn mixed_pages_deduplicate_before_slicing_and_expire_on_child_drift() {
         json!({"id":"delegate:b","source":"delegate","parent_thread_id":"later"}),
         json!({"id":"t3:c","source":"t3","parent_thread_id":"t3:p","updated_at":1}),
     ];
-    let mixed = interleave(&rows, &links);
+    // The bare list keeps its old order: every thread, then the links.
+    assert!(threads_list_query(None).unwrap().children_last);
+    let last = serde_json::to_value(arrange(&rows, &links, true)).unwrap();
+    let ids: Vec<_> = last.as_array().unwrap().iter().map(|row| &row["id"]).collect();
+    assert_eq!(ids, ["main-console", "later", "t3:a", "delegate:b", "t3:c"]);
+    let mixed = arrange(&rows, &links, false);
     let mut query = threads_list_query(Some("include_children=1&limit=1&view=summary")).unwrap();
     let mut first_token = None;
     for (index, id) in ["main-console", "t3:a", "later", "delegate:b", "t3:c"]
@@ -386,7 +419,7 @@ fn mixed_pages_deduplicate_before_slicing_and_expire_on_child_drift() {
     assert!(query.cursor.is_none());
     query.cursor = first_token;
     links[5]["updated_at"] = json!(2);
-    let changed = interleave(&rows, &links);
+    let changed = arrange(&rows, &links, false);
     assert_eq!(page(&changed, &query, 1).unwrap_err().status, 409);
 }
 
@@ -400,7 +433,7 @@ fn child_rows_share_native_row_and_escaped_byte_limits() {
     }
     let mut links = [json!({"id":"t3:a","title":"x"})];
     let mut query = threads_list_query(Some("view=summary&include_children=1")).unwrap();
-    let first = page(&interleave(&rows, &links), &query, 0).unwrap();
+    let first = page(&arrange(&rows, &links, false), &query, 0).unwrap();
     let data: Value = serde_json::from_slice(&first).unwrap();
     assert_eq!(data["threads"].as_array().unwrap().len(), MAX_ROWS);
     assert_eq!(data["has_more"], true);
@@ -408,9 +441,9 @@ fn child_rows_share_native_row_and_escaped_byte_limits() {
     rows.truncate(2);
     links[0]["title"] = json!("雪\n\"".repeat(1024));
     let cursor = "0".repeat(CURSOR_LEN);
-    let size = encode(&interleave(&rows, &links)[..2], Some(&cursor)).len();
+    let size = encode(&arrange(&rows, &links, false)[..2], Some(&cursor), 3).len();
     rows[0].title.push_str(&"x".repeat(MAX_BYTES - size + 1));
-    let mixed = interleave(&rows, &links);
+    let mixed = arrange(&rows, &links, false);
     let split: Value = serde_json::from_slice(&page(&mixed, &query, 0).unwrap()).unwrap();
     assert_eq!(split["threads"].as_array().unwrap().len(), 1);
     query.cursor = Some(split["next_cursor"].as_str().unwrap().to_owned());

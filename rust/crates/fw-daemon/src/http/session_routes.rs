@@ -13,26 +13,13 @@ mod context_policy_tests;
 #[cfg(test)]
 mod delegate_tests;
 
+mod delegate_pages;
 mod thread_summary;
 mod bookmark;
 mod profile;
 
 #[cfg(test)]
 mod receipt_tests;
-
-// A failed lookup must neither hide the transcript nor claim the parent has no workers.
-fn attach_parent_delegates(
-    body: &mut Value,
-    svc: &SessionService,
-    id: &str,
-    field: &str,
-    limit: usize,
-) {
-    match svc.list_delegates_for_parent(id, limit) {
-        Ok(runs) => body[field] = json!(runs.iter().map(here).collect::<Vec<_>>()),
-        Err(_) => body[format!("{field}_unavailable")] = json!(true),
-    }
-}
 
 /// Absent when nothing is waiting, or when outage recovery is off.
 fn attach_outage(body: &mut Value, svc: &SessionService, owner: Owner<'_>) {
@@ -163,14 +150,15 @@ pub(super) fn respond_session(
                 Err(code) => return error(400, code),
             };
             if query.summary {
-                return thread_summary::respond(head, svc, &query, || child_links(live, svc));
+                return thread_summary::respond(head, svc, &query, |index| child_links(live, index));
             }
             let listed = svc.list_thread_page(query.project.as_deref(), query.archived, query.limit);
             match listed {
                 Ok(threads) => {
                     let mut page: Vec<_> = threads.iter().map(|t| ThreadEntry::Native(here(t))).collect();
                     if query.project.is_none() && query.archived != Some(true) && query.limit.is_none() {
-                        page.extend(child_links(live, svc).into_iter().map(ThreadEntry::Child));
+                        let index = delegate_pages::index(svc);
+                        page.extend(child_links(live, index.as_deref()).into_iter().map(ThreadEntry::Child));
                     }
                     tagged_json(
                         head,
@@ -253,7 +241,7 @@ pub(super) fn respond_session(
             };
             match paging {
                 Some(ThreadPageQuery {
-                    max_bytes, max_rows, cursor: encoded_cursor, preview, include_delegates,
+                    max_bytes, max_rows, cursor: encoded_cursor, preview, include_delegates, subthreads,
                 }) => {
                     let decoded_cursor = match encoded_cursor {
                         Some(encoded) => match decode_thread_page_cursor(id, &encoded) {
@@ -280,8 +268,8 @@ pub(super) fn respond_session(
                                     body["content_truncated"] = json!(truncated);
                                 }
                                 // Older clients still replace the tray on each cursor page.
-                                if !preview && include_delegates {
-                                    attach_parent_delegates(&mut body, svc, id, "delegates", 100);
+                                if include_delegates {
+                                    delegate_pages::attach_children(&mut body, svc, id, &subthreads);
                                 }
                                 attach_outage(&mut body, svc, Owner::Thread(id));
                                 json_etag_response(&body, head)
@@ -304,7 +292,7 @@ pub(super) fn respond_session(
                 None => match svc.get_thread(id) {
                     Ok(thread) => {
                         let mut body = json!({"schema_version": SCHEMA_VERSION, "thread": here(thread)});
-                        attach_parent_delegates(&mut body, svc, id, "delegates", 100);
+                        delegate_pages::attach_children(&mut body, svc, id, &SubthreadQuery::default());
                         attach_outage(&mut body, svc, Owner::Thread(id));
                         json_etag_response(&body, head)
                     }
@@ -470,26 +458,7 @@ pub(super) fn respond_session(
                 Err(e) => map_service_error(e),
             }
         }
-        (Resource::Delegates, "GET" | "HEAD") => {
-            let limit = match delegate_list_limit(head.query) {
-                Ok(limit) => limit,
-                Err(code) => return error(400, code),
-            };
-            match svc.list_delegates(limit) {
-                Ok(delegates) => {
-                    let mut delegates: Vec<_> = delegates.into_iter().map(|d| json!(here(d))).collect();
-                    if let Some(b) = balancer.filter(|b| b.linked()) {
-                        b.extend_delegates(&mut delegates, limit);
-                    }
-                    tagged_json(
-                    head,
-                    serde_json::to_vec(&sanitize(&json!({"schema_version": SCHEMA_VERSION, "delegates": delegates})))
-                        .expect("serializable delegate list"),
-                    "private, no-cache",
-                )},
-                Err(e) => map_service_error(e),
-            }
-        }
+        (Resource::Delegates, "GET" | "HEAD") => delegate_pages::list(head, svc, balancer),
         (Resource::Delegates, "POST") => {
             let balance = BalanceContext { live, caller_run_id: head.fw_run_id, ..Default::default() };
             match place_delegate(head.body, svc, snap, toggles, auto_policy, balance, now) {

@@ -245,7 +245,7 @@
       const [threadsRes, t3Res, delRes, profileRes, togglesRes] = await Promise.all([
         request(V1_ROUTES.getThreads + "?view=summary").catch(() => null),
         request(V1_ROUTES.getIntegrationsT3Threads).catch(() => null),
-        request(V1_ROUTES.getDelegates).catch(() => null),
+        request(V1_ROUTES.getDelegates + "?limit=" + DELEGATES_CAP).catch(() => null),
         request(v1Route("getThreadsIdProfile", "orbis:main-console")).catch(() => null),
         request(V1_ROUTES.getToggles).catch(() => null),
       ]);

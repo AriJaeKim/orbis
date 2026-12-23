@@ -21739,6 +21739,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="/assets/chat_viewport.js"></script>
 <script src="/assets/thread_transcript.js"></script>
 <script src="/assets/subthreads_tray.js"></script>
+<script src="/assets/thread_pages.js"></script>
 <script src="/assets/event_stream_cursor.js"></script>
 <script src="/assets/delegate_events.js"></script>
 <script src="/assets/schedule-compute.js"></script>
@@ -59539,7 +59540,7 @@ function subsCardPreview(item) {
     if (!status && Array.isArray(node.messages)) {
       const latest = node.messages[node.messages.length - 1];
       if (latest && latest.role === "assistant" && !latest.partial) return "completed";
-    }
+    } else if (!status && Number(node.message_count) > 0) return "completed"; // slim list row
     return "waiting";
   }
 
@@ -60128,13 +60129,15 @@ function subsCardPreview(item) {
   };
 
   let inspectorVersion;
+  // Shared by the inspector and the strip, so both join one read.
+  const DELEGATE_LIST_URL = "/v1/delegates?limit=" + 100;
   async function loadThreads() {
     const request = ++threadLoadSequence;
     if (meta) meta.textContent = "Refreshing…";
     if (!body.firstChild) body.textContent = "Loading threads…";
     try {
       const [threadsRead, delegatesRead] = await Promise.allSettled([
-        fwPanelRead("/v1/threads?limit=40"), fwPanelRead("/v1/delegates?limit=500")
+        fwPanelRead("/v1/threads?limit=40"), fwPanelRead(DELEGATE_LIST_URL)
       ]);
       if (request !== threadLoadSequence || !dlg.open) return;
       const data = threadsRead.value?.data || {};
@@ -60156,7 +60159,8 @@ function subsCardPreview(item) {
         if (!byParent.has(parent)) byParent.set(parent, []);
         byParent.get(parent).push(d);
       }
-      currentThreads = (data.threads || []).map((thread) => {
+      const listed = data.threads || [];
+      currentThreads = (globalThis.fwThreadPages?.attach(listed) ?? listed).map((thread) => {
         const id = thread.thread_id || thread.id;
         const children = new Map((thread.children || []).map((child) => [child.thread_id || child.id, child]));
         (byParent.get(id) || []).forEach((d) => {
@@ -60294,7 +60298,7 @@ function subsCardPreview(item) {
       const adhocEpoch = (window.__fwAdhocFetchEpoch ??= 0);
       const [threadsRead, delegatesRead, adhocRead, t3Read] = await Promise.allSettled([
         fwPanelRead("/v1/threads?limit=20"),
-        fwPanelRead("/v1/delegates?limit=500"),
+        fwPanelRead(DELEGATE_LIST_URL),
         fwReadAdhoc(),
         window.__fwReadT3Subs?.()
       ]);
@@ -67098,7 +67102,8 @@ function fwRecentWork(host, work) {
   const LONG_PRESS_MS = 450;
   const LONG_PRESS_MOVE_THRESHOLD_PX = 10;
   const THREAD_TITLE_MAX_BYTES = 256;
-  const THREAD_LIST_LIMIT = 60;
+  const THREAD_LIST_PAGE = 60, THREAD_LIST_MAX = 250; // the daemon's page cap
+  let THREAD_LIST_LIMIT = THREAD_LIST_PAGE; // grows by a page with "Load more threads"
   const threadActionDialog = document.createElement("dialog");
   threadActionDialog.className = "fw-thread-actions-dialog";
   threadActionDialog.setAttribute("aria-label", "Thread actions");
@@ -68742,6 +68747,12 @@ function fwRecentWork(host, work) {
     if (!isSearch && activeFilter === "all" && (allDelegates.length || filtered.some(t => t.parent_thread_id))) {
       ({ rows: filtered, controls: childControls, childCounts } = drawerThreadRows(filtered));
     }
+    // Rows the daemon holds beyond this window. Older ephemeral rows already loaded come first.
+    const listTotal = !isSearch && (viewingArchive || activeFilter === "all") && !hiddenEphemeralCount
+      ? window.__fwThreadListTotals?.[viewingArchive ? "archived" : "active"] || 0 : 0;
+    const moreThreadsHtml = !listTotal ? "" : THREAD_LIST_LIMIT < THREAD_LIST_MAX
+      ? '<button type="button" class="mini-btn" data-chat-threads-more style="width:100%;margin-top:6px;justify-content:center;">Load more threads (' + listTotal + ' total)</button>'
+      : '<div class="live-empty-note">Showing the newest ' + THREAD_LIST_MAX + ' of ' + listTotal + ' threads. Search to find older ones.</div>';
     const markup = filtered.slice(0, THREAD_LIST_LIMIT).map((t) => {
       const tid = String(t.thread_id || t.id || "");
       const record = persistedById.get(tid);
@@ -68796,7 +68807,7 @@ function fwRecentWork(host, work) {
       return childToggleHtml
         ? ('<div class="fw-chats-thread-wrap">' + rowBtnHtml + childToggleHtml + '</div>')
         : rowBtnHtml;
-    }).join("") + childControls + olderToggleHtml;
+    }).join("") + childControls + olderToggleHtml + moreThreadsHtml;
 
     // Preserve focus and handlers on identical polls. Empty and T3 views
     // replace these buttons independently. Recent T3 rows refresh separately.
@@ -68826,6 +68837,13 @@ function fwRecentWork(host, work) {
       toggle.addEventListener("keydown", (ev) => {
         if (ev.key === "Enter" || ev.key === " ") onToggle(ev);
       });
+    });
+    listEl.querySelector("[data-chat-threads-more]")?.addEventListener("click", event => {
+      event.currentTarget.disabled = true;
+      event.currentTarget.textContent = "Loading threads…";
+      lastThreadMarkup = ""; // repaint even if the next page adds no visible row
+      THREAD_LIST_LIMIT = Math.min(THREAD_LIST_MAX, THREAD_LIST_LIMIT + THREAD_LIST_PAGE);
+      fetchThreads(true);
     });
     const toggleOlderBtn = listEl.querySelector("#fwToggleOlderThreadsBtn");
     if (toggleOlderBtn) {
@@ -70526,7 +70544,8 @@ function fwRecentWork(host, work) {
     const data = chat.tail;
     const messages = chat.ranges.slice().reverse().flatMap(p => p.messages).map(m => t3ExpandedMessage(chat, m));
     const snapshot = JSON.stringify([messages, chat.ranges[0].before, data.traces || [], data.subagents || [],
-      data.subagents_total ?? null, data.subagents_truncated === true, chat.thread.parent_thread_id, data.detached === true]);
+      data.subagents_total ?? null, data.subagents_truncated === true,
+      data.subthread_running ?? null, data.subthreads_next_cursor ?? null, chat.thread.parent_thread_id, data.detached === true]);
     if (chat.snapshot === snapshot) return;
     const stream = activeChatStream();
     // A background refresh of a hidden page waits until it can be seen.
@@ -70539,7 +70558,10 @@ function fwRecentWork(host, work) {
     renderConversation(chat.tid, { ...chat.thread, source: chat.deliveryLabel || chat.sourceLabel }, messages,
       Array.isArray(data.subagents) ? data.subagents : [], true, data.traces,
       (message, button) => expandT3Message(chat, message, button),
-      { total: data.subagents_total, truncated: data.subagents_truncated === true });
+      { total: data.subagents_total, truncated: data.subagents_truncated === true,
+        running: data.subthread_running, next: data.subthreads_next_cursor,
+        older: data.subthreads_next_cursor && (cursor => t3Request(chat.path + "?limit=1&subthreads_limit=50&subthreads_cursor=" + encodeURIComponent(cursor), null, chat.signal)
+          .then(page => ({ agents: page.subagents, next: page.subthreads_next_cursor }))) });
     chat.messages = messages;
     reattachWorkingTurn(stream, { ...chat.work, messages }, messages.at(-1));
     t3HistoryBar(chat, stream);
@@ -70705,7 +70727,7 @@ function fwRecentWork(host, work) {
   // stream client retries instead of moving its cursor past the gap.
   async function onStreamResync(delegatesRoute) {
     window.fwEstopBanner?.refresh?.({ preserveError: true }).catch?.(() => {});
-    const url = delegatesRoute + "?limit=500";
+    const url = delegatesRoute + "?limit=100";
     // A read that started before the gap was reported can be older than the gap.
     fwPanelReadsInvalidate(url);
     const { data } = await fwPanelRead(url);
@@ -70997,7 +71019,7 @@ function fwRecentWork(host, work) {
       if (target && prevTid !== tid) target.textContent = "Loading subagents…";
       fwAfterPaint(() => {
         if (activeThreadId !== tid) return;
-        void pollChatList("delegates", "/v1/delegates?limit=" + DELEGATE_LIST_LIMIT, false);
+        void pollDelegateList(false);
         renderSubsConsoleStream(target);
         window.__fwFetchSubs?.();
         renderThreadList(allThreads, false);
@@ -71056,9 +71078,11 @@ function fwRecentWork(host, work) {
     }
     if (String(tid).startsWith("t3del_") || String(tid).startsWith("delegate:")) {
       const fastSub = findSubagentById(tid);
-      if (fastSub && renderSubagentThreadFallback(fastSub, tsDirect)) return;
-      if (String(tid).startsWith("delegate:")) {
-        const delId = String(known?.delegate_id || tid.slice(9)).trim();
+      const shown = fastSub && renderSubagentThreadFallback(fastSub, tsDirect);
+      // List rows leave out the brief and long summaries. Show the row, then the whole run.
+      if (shown && (fastSub.task_packet || !fastSub.execution_role)) return;
+      if (shown || String(tid).startsWith("delegate:")) {
+        const delId = String(known?.delegate_id || String(tid).replace(/^delegate:/, "")).trim();
         if (delId) {
           try {
             const routes = await loadV1Routes();
@@ -71075,6 +71099,7 @@ function fwRecentWork(host, work) {
           } catch (_) {}
           if (activeThreadId !== tid || (ctrl && loadThread._abort !== ctrl)) return;
         }
+        if (shown) return;
         if (known && renderSubagentThreadFallback(known, tsDirect)) return;
       }
     }
@@ -71153,7 +71178,11 @@ function fwRecentWork(host, work) {
       work = { ...(thread.status || thread.state ? thread : work), messages: msgs };
       last = msgs.at(-1);
       renderConversation(tid, thread, msgs, unavailable ? [] : delegates || [], false, data.traces || thread.traces,
-        null, { keepDelegates, unavailable });
+        null, { keepDelegates, unavailable, total: data.subthread_total, running: data.subthread_running,
+          next: data.subthreads_next_cursor,
+          older: subCursor => fetchChatList(threadsRouteBase() + "/" + encodeURIComponent(tid)
+            + "?preview=1&subthreads_limit=50&subthreads_cursor=" + encodeURIComponent(subCursor), null)
+            .then(page => ({ agents: page.delegates, next: page.subthreads_next_cursor })) });
       const olderCursor = data.has_more === true && typeof data.older_cursor === "string" && data.older_cursor ? data.older_cursor : null;
       if (olderCursor && tsDirect && typeof document !== "undefined" && typeof document.createElement === "function") {
         const olderBar = document.createElement("div");
@@ -71445,6 +71474,7 @@ function fwRecentWork(host, work) {
       total: subMeta.total, truncated: subMeta.truncated === true,
       describe: describeTrayAgent,
       open: isT3 ? openT3Subthread : openNativeSubthread,
+      running: subMeta.running, next: subMeta.next, older: subMeta.older,
     };
   }
 
@@ -71510,7 +71540,7 @@ function fwRecentWork(host, work) {
   };
 
   const THREAD_FETCH_TIMEOUT_MS = 12000;
-  const DELEGATE_LIST_LIMIT = 500;
+  const DELEGATE_LIST_LIMIT = 100;
   const THREAD_POLL_GRACE_MS = 2500;
   const THREADS_QUERY_PREFIX = "/v1/threads?";
   let v1RoutesCache = window.V1_ROUTES || null;
@@ -71611,6 +71641,19 @@ function fwRecentWork(host, work) {
     }
   }
 
+  // Slim rows have no messages. Follow the newest threads for the feed, cards and bubbles.
+  let followedThreads = [];
+  function followThreadTails(items) {
+    followedThreads = items;
+    void window.fwThreadPages?.hydrate(items, path => fetchChatList(threadsRouteBase() + path, null)).then(changed => {
+      if (!changed) return;
+      window.__fwMessageBubblePoll?.(window.fwThreadPages.attach(followedThreads));
+      allThreads = window.fwThreadPages.attach(allThreads);
+      window.__fwAllThreads = allThreads;
+      updateFloatingPill();
+    });
+  }
+
   // Join overlapping reads of the same list. Only a successful mutation invalidates them.
   async function pollChatList(key, url, force, reason, fallbacks, childrenUrl) {
     const current = threadPolls.get(key);
@@ -71635,6 +71678,10 @@ function fwRecentWork(host, work) {
       let items = key === "delegates" ? data?.delegates ?? data?.items ?? data : data?.threads ?? data;
       if (!Array.isArray(items) || items.some(item => !item || typeof item !== "object")) {
         throw new Error("Invalid chat list");
+      }
+      if (key !== "delegates") {
+        (window.__fwThreadListTotals ??= {})[key] = data?.has_more === true ? Number(data.total) || 0 : 0;
+        items = window.fwThreadPages?.attach(items) ?? items;
       }
       if (childrenPromise) {
         const summaryData = await childrenPromise;
@@ -71661,6 +71708,7 @@ function fwRecentWork(host, work) {
         window.fwHost?.learn(items);
         window.fwHost?.header(activeThreadId);
         window.__fwMessageBubblePoll?.(items);
+        followThreadTails(items);
         const current = items.find(t => String(t.thread_id || t.id) === activeThreadId);
         window.chatContext?.refresh(current);
         if (current?.status || current?.state) syncRemoteWork(current);
@@ -71691,10 +71739,13 @@ function fwRecentWork(host, work) {
     }
   }
 
+  function pollDelegateList(force, reason) {
+    return pollChatList("delegates", "/v1/delegates?limit=" + DELEGATE_LIST_LIMIT, force, reason);
+  }
   function fetchThreads(force, reason) {
     const activeReq = buildThreadsListRequest(false);
     const active = pollChatList("active", activeReq.url, force, reason, activeReq.fallbacks, activeReq.childrenUrl);
-    void pollChatList("delegates", "/v1/delegates?limit=" + DELEGATE_LIST_LIMIT, force, reason);
+    void pollDelegateList(force, reason);
     if (activeFilter === "archived") {
       const archivedReq = buildThreadsListRequest(true);
       void pollChatList("archived", archivedReq.url, force, reason, archivedReq.fallbacks);
@@ -85673,6 +85724,11 @@ html.fw-pip-mode body { font-size: 13px; }
     for (const t of threads) {
       const id = t?.thread_id || t?.id;
       if (!id || t.archived) continue;
+      if (!adhoc && !Array.isArray(t.messages)) {
+        // Not read yet. Keep the baseline so the first read cannot repeat old replies.
+        if (previous?.has(id)) next.set(id, previous.get(id));
+        continue;
+      }
       const messages = adhoc ? [{ id: t.reply_id || (t.reply ? `${id}:${t.finished_at_ms || t.updated_at_ms || t.completed_at || t.updated_at || t.reply.length}` : id),
         role: "assistant", content: t.reply, status: t.status, created_at: t.completed_at || t.updated_at, finishedAtMs: t.finished_at_ms }] : (Array.isArray(t.messages) ? t.messages : []);
       const old = previous?.get(id);
@@ -88281,7 +88337,7 @@ import("./assets/generated/v1-routes.js").then(({ V1_ROUTES }) => {
     const request = ++laneRequest;
     if (refreshBtn) refreshBtn.disabled = true;
     const [delRes, wtRes, balRes] = await Promise.all([
-      readJson(V1_ROUTES.getDelegates),
+      readJson(V1_ROUTES.getDelegates + "?limit=200"),
       readJson("/v1/worktrees"),
       readJson("/v1/delegation/balance")
     ]);

@@ -514,16 +514,16 @@ impl WorkloadBalancer {
         }
     }
 
-    pub(crate) fn extend_delegates(&self, rows: &mut Vec<Value>, limit: usize) {
+    /// Every run a linked machine currently reports, unsorted.
+    pub(crate) fn peer_delegates(&self) -> Vec<Value> {
         self.refresh_links();
         let cache = self.cache();
-        for name in cache.links.keys() {
-            if let Some(report) = cache.fresh(name) {
-                for agent in &report.agents {
-                    rows.push(project(name, agent));
-                }
-            }
-        }
+        let reports = cache.links.keys().filter_map(|name| Some((name, cache.fresh(name)?)));
+        reports.flat_map(|(name, r)| r.agents.iter().map(move |a| project(name, a))).collect()
+    }
+
+    pub(crate) fn extend_delegates(&self, rows: &mut Vec<Value>, limit: usize) {
+        rows.extend(self.peer_delegates());
         rows.sort_by_cached_key(|v| {
             std::cmp::Reverse(
                 v["updated_at"]

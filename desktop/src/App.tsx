@@ -78,6 +78,7 @@ import { isChildLinkId } from "./threadChildLinks";
 import { mapThreadRunStateToSideChatStatus, type SideChatItem } from "./components/orchestrator-page/SideChatsStrip";
 import { ProvidersPacing } from "./ProvidersPacingPanel";
 import { usePersistedDaemonLists } from "./usePersistedDaemonLists";
+import { useFullDelegate } from "./useFullDelegate";
 import { changePacing } from "./providersPacing";
 import {
   countActiveHooks, getBrowserStorage, loadGuideDismissed, loadMinimizedMap, loadMode, loadOnboardingState,
@@ -258,6 +259,7 @@ export function App(
   }, []);
   const lastEventIdRef = useRef<string | null>(null);
   const delegateSeqRef = useRef(0);
+  useFullDelegate(selectedSubagentId, workspace, setWorkspace, delegateSeqRef);
   const [mode, setMode] = useState<ExperienceMode>(() => loadMode());
   const [onboarding, setOnboarding] = useState<OnboardingState>(() => loadOnboardingState());
   // Keep the modal mounted after its first open so it can restore focus on close.
