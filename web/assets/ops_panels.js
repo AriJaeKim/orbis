@@ -119,8 +119,7 @@
       const data = await fn();
       if (data !== undefined) { pre.hidden = false; pre.textContent = [heading?.(data), JSON.stringify(data, null, 2)].filter(Boolean).join("\n\n"); }
     } catch (err) {
-      pre.hidden = false;
-      pre.textContent = formatErr(err);
+      pre.hidden = false; pre.textContent = formatErr(err);
     }
   }
 

@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const test = require("node:test");
-const { JSDOM } = require("jsdom");
+const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
 
 const read = (file) => readFileSync(join(__dirname, "..", "web", "assets", file), "utf8");
 
