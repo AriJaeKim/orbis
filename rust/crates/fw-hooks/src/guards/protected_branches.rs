@@ -89,6 +89,11 @@ impl Guard<'_> {
             match exe.as_str() {
                 "git" | "git.exe" => break,
                 e if super::wrappers::is_shell_keyword(e) => continue,
+                // `for name do command` loops over the arguments of the script.
+                "for" | "select" if args.get(1).is_some_and(|word| word == "do") => {
+                    args = &args[2..];
+                    continue;
+                }
                 e if is_command_carrier(e, args) => {
                     let command = shell_command(e, args)?;
                     if let Some(rule) = self.inspect(&command, depth + 1, false)? {

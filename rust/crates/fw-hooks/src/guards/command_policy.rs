@@ -677,7 +677,9 @@ impl Policy {
                 && args
                     .iter()
                     .any(|a| a.ends_with("\\run") || a.ends_with("\\runonce")))
-            || self_repo::writes_to(exe, args, &|path| is_startup_path(path, local))
+            || self_repo::writes_to(exe, args, redirects::plain(raw_args), &|path| {
+                is_startup_path(path, local)
+            })
         {
             return Some(Finding::Startup);
         }

@@ -526,11 +526,14 @@ pub(super) fn scope_args(exe: &str, args: &[String], cwd: Option<&str>) -> Vec<S
     if exe == "find" {
         // The path in `-f/x` is a starting point, too.
         let (roots, expression) = find_parts(args);
-        // A root such as `-a` needs the option again, to be no part of the expression.
-        let is_named = |root: &str| root.starts_with('-') || matches!(root, "(" | "!" | "\\");
+        // A root such as `-a` needs the option again, to be no part of the expression. The option
+        // has to come before any plain root, so then each root gets it.
+        let named = roots
+            .iter()
+            .any(|root| root.starts_with('-') || matches!(*root, "(" | "!" | "\\"));
         ordered = roots
             .into_iter()
-            .flat_map(|root| is_named(root).then_some("-f").into_iter().chain([root]))
+            .flat_map(|root| named.then_some("-f").into_iter().chain([root]))
             .map(str::to_owned)
             .chain(expression.iter().cloned())
             .collect();

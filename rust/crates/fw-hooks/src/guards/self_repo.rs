@@ -193,7 +193,7 @@ pub(super) fn self_repo_guard(
     if let Some(git) = git_commands::invocation(exe, raw_args) {
         return git.removes() && git_removes_grants(&git, local);
     }
-    writes_to(exe, args, &|path| protected(path, local))
+    writes_to(exe, args, raw_args, &|path| protected(path, local))
         || replaces_grants(exe, args, raw_args, local)
 }
 
@@ -204,11 +204,7 @@ fn git_removes_grants(git: &git_commands::Invocation, local: Option<&str>) -> bo
     let mut paths = Vec::new();
     let mut it = git.rest.iter();
     while let Some(arg) = it.next() {
-        // These options name what `git clean` keeps.
-        let pattern = command_context::short_value(arg, "e").filter(|_| cleans);
-        if cleans
-            && (arg == "--exclude" || pattern.is_some_and(|(_, attached)| attached.is_empty()))
-        {
+        if cleans && git_commands::takes_exclusion(arg) {
             it.next();
         } else if !cleans || !arg.starts_with('-') {
             paths.push(arg.clone());
@@ -246,7 +242,7 @@ fn split_name(path: &str) -> (&str, &str) {
 }
 
 /// The sources and the destination of a move, a copy, or a rename.
-type Transfer<'a> = (Vec<&'a str>, Option<&'a str>);
+pub(super) type Transfer<'a> = (Vec<&'a str>, Option<&'a str>);
 
 /// The operands as `mv` and `cp` read them, or `None` for options that they do not have. PowerShell
 /// has aliases with the same names.
@@ -302,7 +298,7 @@ fn posix_transfer<'a>(exe: &str, args: &'a [String]) -> Option<Transfer<'a>> {
 }
 
 /// The operands as PowerShell and cmd read them.
-fn ps_transfer<'a>(exe: &str, args: &'a [String]) -> Transfer<'a> {
+pub(super) fn ps_transfer<'a>(exe: &str, args: &'a [String]) -> Transfer<'a> {
     let renames = matches!(exe, "ren" | "rename-item" | "rni");
     // Parameters can take the paths in any order, and the other operands fill what is left.
     let (mut named, mut operands) = (Vec::new(), Vec::new());
@@ -624,8 +620,14 @@ fn replaces_grants(exe: &str, args: &[String], raw_args: &[String], local: Optio
     }
 }
 
-/// Whether a command can change a file that `selects` accepts. Arguments are already lowercase.
-pub(super) fn writes_to(exe: &str, args: &[String], selects: &dyn Fn(&str) -> bool) -> bool {
+/// Whether a command can change a file that `selects` accepts. `args` are lowercase, and `raw_args`
+/// are the same arguments as written.
+pub(super) fn writes_to(
+    exe: &str,
+    args: &[String],
+    raw_args: &[String],
+    selects: &dyn Fn(&str) -> bool,
+) -> bool {
     if fetch_exec::is_fetch_command(exe) {
         return download_outputs(exe, args).into_iter().any(selects);
     }
@@ -647,6 +649,9 @@ pub(super) fn writes_to(exe: &str, args: &[String], selects: &dyn Fn(&str) -> bo
             .iter()
             .filter_map(|a| a.strip_prefix("of="))
             .any(selects);
+    }
+    if let Some(path) = file_removal::output_file(exe, raw_args) {
+        return !path.is_empty() && selects(&path.to_ascii_lowercase());
     }
     let write = matches!(
         exe,
@@ -690,7 +695,7 @@ pub(super) fn writes_to(exe: &str, args: &[String], selects: &dyn Fn(&str) -> bo
             | "ni"
             | "si"
     ) || (exe == "find" && args.iter().any(|a| a == "-delete"))
-        || file_removal::edits_in_place(exe, args);
+        || file_removal::edits_in_place(exe, raw_args);
     // The expression of a Perl `rename` is no path.
     let expression = unwritten(exe, args);
     write
