@@ -34420,6 +34420,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       fwFormatRagTraceSummary(trace),
       "injected_bytes=" + (trace.injectedBytes !== null ? Math.trunc(trace.injectedBytes) : RAG_TRACE_UI.unknownLabel)
     ];
+    if (trace.modeLabel) lines.push("retrieval_mode=" + trace.modeLabel);
+    if (trace.stages.length) lines.push("stages: " + trace.stages.join(" · "));
     if (trace.sources.length) lines.push("sources=" + trace.sources.join(", "));
     if (trace.items.length) {
       lines.push("items:");
@@ -47713,6 +47715,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       sw.style.background = shape === "ring" ? "transparent" : color;
       if (shape === "ring") { sw.style.border = "2px solid " + color; sw.style.borderRadius = "50%"; }
       if (shape === "line") { sw.style.height = "3px"; }
+      if (shape === "gap") { sw.style.background = "transparent"; sw.style.border = "1px dashed " + color; }
       it.append(sw, document.createTextNode(label));
       row.append(it);
     }
@@ -47722,19 +47725,39 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     if (t.cost_complete !== false) return "";
     return measured(t.unpriced_pct) ? "partial pricing · " + (t.unpriced_pct < 0.01 ? "<0.01" : t.unpriced_pct.toFixed(t.unpriced_pct < 10 ? 2 : 1)) + "% unpriced" : "partial pricing";
   }
+  /* Calendar days the daemon did not report stay as explicit gaps: unknown, never zero. */
+  function fillDayGaps(daily) {
+    const dayMs = 86400000, maxSpanDays = 3660;
+    const byDay = new Map();
+    for (const d of daily) {
+      if (d && typeof d.day === "string") byDay.set(d.day, d);
+    }
+    const keys = [...byDay.keys()].sort();
+    const at = (key) => (/^\d{4}-\d{2}-\d{2}$/.test(key) ? Date.parse(key + "T00:00:00Z") : NaN);
+    const first = at(keys[0] || ""), last = at(keys[keys.length - 1] || "");
+    if (!keys.every((k) => Number.isFinite(at(k))) || !((last - first) / dayMs < maxSpanDays)) return keys.map((k) => byDay.get(k));
+    const out = [];
+    for (let t = first; t <= last; t += dayMs) {
+      const key = new Date(t).toISOString().slice(0, 10);
+      out.push(byDay.get(key) || { day: key, gap: true });
+    }
+    return out;
+  }
+  window.fwTokenEconFillDayGaps = fillDayGaps;
   /* ---------- (a) Daily tokens & cost trend ---------- */
   function trendChart(scope) {
     const G = GEOM.trend;
-    const c = card("Daily tokens & cost" + (scope.daily.length ? " · " + scope.daily.length + " days" : ""), unpricedBadgeText(scope.totals || {}));
+    const days = fillDayGaps(scope.daily);
+    const gaps = days.filter((d) => d.gap).length;
+    const c = card("Daily tokens & cost" + (days.length ? " · " + days.length + " days" + (gaps ? " (" + gaps + " not reported)" : "") : ""), unpricedBadgeText(scope.totals || {}));
     if (!scope.daily.length) { c.append(htmlEl("div", "fwte-empty-inline", "No daily rows reported for this range.")); return c; }
-    const days = scope.daily.filter((d) => d && typeof d.day === "string");
     if (!days.length) { c.append(htmlEl("div", "fwte-empty-inline", "No daily rows reported for this range.")); return c; }
     const plotW = G.w - G.padL - G.padR, plotH = G.h - G.padT - G.padB, base = G.padT + plotH;
     const slot = plotW / days.length, barW = Math.max(G.barMinPx, slot * G.barFill);
     const maxTok = niceCeil(Math.max(...days.map((d) => (measured(d.processed_tokens) ? d.processed_tokens : 0)), 0));
-    const costs = days.map(costOf);
+    const costs = days.map((d) => (d.gap ? { kind: "gap", usd: null } : costOf(d)));
     const maxCost = niceCeil(Math.max(...costs.map((k) => (k.usd == null ? 0 : k.usd)), 0));
-    const anyCost = costs.some((k) => k.kind !== "unknown");
+    const anyCost = costs.some((k) => k.usd != null);
     const svg = svgRoot(G.w, G.h, "Daily processed tokens (bars) and USD cost (line) across " + days.length + " days");
     for (let i = 0; i <= G.yTicks; i++) {
       const y = base - (plotH * i) / G.yTicks;
@@ -47748,6 +47771,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const tok = measured(d.processed_tokens) ? d.processed_tokens : null;
       const h = tok == null ? 0 : Math.max(tok > 0 ? 1 : 0, (tok / maxTok) * plotH);
       const col = svgEl("g", { class: "fwte-col", "data-day": d.day });
+      if (d.gap) {
+        const gapCol = svgEl("g", { class: "fwte-col fwte-col-gap", "data-day": d.day });
+        const gapTip = d.day + " · not reported";
+        gapCol.setAttribute("aria-label", gapTip);
+        gapCol.append(svgTitle(gapTip));
+        gapCol.append(svgEl("rect", { class: "fwte-hit", x: num(x), y: G.padT, width: num(slot), height: num(plotH) }));
+        svg.append(gapCol);
+        pts.push(null);
+        return;
+      }
       const tip = d.day + " · " + (tok == null ? "tokens unknown" : compact(tok) + " tok") + " · cache hit " + pct(d.cache_hit_pct) + " · " + costText(costs[i]);
       col.setAttribute("aria-label", tip);
       col.append(svgTitle(tip));
@@ -47785,6 +47818,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const items = [["Tokens (left axis)", "var(--accent, #38bdf8)", "box"]];
     if (anyCost) items.push(["Cost USD (right axis)", COLORS.cost, "line"]);
     if (costs.some((k) => k.kind === "partial")) items.push(["Priced subset only", COLORS.cost, "ring"]);
+    if (gaps) items.push(["Blank column: day not reported", "var(--ink-2, #94a3b8)", "gap"]);
     if (costs.some((k) => k.kind === "unknown")) items.push(["× Unpriced day (no cost plotted)", "var(--ink-2, #94a3b8)", "box"]);
     c.append(legend(items));
     return c;
@@ -48401,13 +48435,20 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
       }
 
-      if (scope.daily.length > 0) {
+      const days = window.fwTokenEconFillDayGaps?.(scope.daily) ?? scope.daily;
+      if (days.length > 0) {
         const sec = el("div", "tok-subsec");
-        sec.append(el("div", "tok-section-title", "Daily activity (" + scope.daily.length + " days)"));
+        sec.append(el("div", "tok-section-title", "Daily activity (" + days.length + " days)"));
         const chart = el("div", "tok-daily-chart");
         const maxTok = Math.max(...scope.daily.map(d => measured(d.processed_tokens) ? d.processed_tokens : 0), 1);
-        for (const d of scope.daily) {
+        for (const d of days) {
           const col = el("div", "tok-bar-col");
+          if (d.gap) {
+            col.title = d.day + " · not reported";
+            col.style.borderBottom = "1px dashed var(--ink-2, #94a3b8)";
+            chart.append(col);
+            continue;
+          }
           const bar = el("div", "tok-bar");
           const h = Math.max(4, Math.round(((d.processed_tokens || 0) / maxTok) * 100));
           bar.style.height = h + "%";
@@ -48418,7 +48459,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         }
         sec.append(chart);
         const axis = el("div", "tok-daily-axis mono");
-        axis.append(el("span", "", scope.daily[0].day), el("span", "", scope.daily[scope.daily.length - 1].day));
+        axis.append(el("span", "", days[0].day), el("span", "", days[days.length - 1].day));
         sec.append(axis);
         frag.append(sec);
       }
@@ -68955,7 +68996,8 @@ function fwRecentWork(host, work) {
       const rNum = run.run_number != null ? ("Run #" + run.run_number) : "Run";
       const rSt = String(run.run_status || run.status || "done");
       const tsMs = run.finished_at_ms || run.fired_at_ms || run.scheduled_for_ms;
-      const title = rNum + " · " + rSt + (tsMs ? " · " + new Date(tsMs).toLocaleString() : "");
+      const late = window.ScheduleRun?.lateness?.(run);
+      const title = rNum + " · " + rSt + (tsMs ? " · " + new Date(tsMs).toLocaleString() : "") + (late ? " · " + late : "");
       const heading = node("strong", "", title);
       const body = node("div", "fw-md");
       const streaming = scheduleRunActive(rSt);
@@ -84166,6 +84208,14 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
 
   /* ── T3-Style Inline Execution Timeline Renderer (Zero Fake Data) ─────── */
 
+  /* Execution start of a delegate; queue time (created_at) is only a fallback. */
+  function delegateStampMs(raw) {
+    if (raw == null || raw === "") return null;
+    const epoch = typeof raw === "number" || /^\d+$/.test(raw) ? Number(raw) : NaN;
+    const ms = Number.isFinite(epoch) ? (epoch < 1e11 ? epoch * 1000 : epoch) : Date.parse(raw);
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  }
+
   function renderInlineTimelineInto(host, snap, delegateSnapshot) {
     if (!host) return;
     const openKeys = new Set();
@@ -84361,7 +84411,8 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
         summary: String(rec.summary || rec.reply || rec.detail || "").trim(),
         isRunning: isRun,
         isDone: isDone,
-        createdAtMs: typeof rec.created_at_ms === "number" ? rec.created_at_ms : null,
+        createdAtMs: delegateStampMs(rec.created_at_ms ?? rec.created_at),
+        startedAtMs: delegateStampMs(rec.started_at_ms ?? rec.started_at),
         elapsedMs: typeof rec.elapsed_ms === "number"
           ? rec.elapsed_ms
           : (typeof rec.duration_ms === "number"
@@ -84382,7 +84433,7 @@ details.fw-declutter-details.fw-declutter-compact > summary.fw-declutter-summary
     delegates.filter((d) => d.isRunning).slice(0, 4).forEach((d) => {
       const dur = d.elapsedMs != null
         ? formatDurationShort(d.elapsedMs)
-        : (d.createdAtMs != null ? formatDurationShort(Date.now() - d.createdAtMs) : "live");
+        : ((d.startedAtMs ?? d.createdAtMs) != null ? formatDurationShort(Math.max(0, Date.now() - (d.startedAtMs ?? d.createdAtMs))) : "live");
       const old = host.children[rows.length];
       if (old?._fwDelegateId === d.id && old._fwTitle === d.title) {
         const label = old.querySelector(".fw-p3-delegate-right span");
