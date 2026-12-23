@@ -247,21 +247,8 @@ pub(super) fn serve_web_ui_index_response(
         WEB_UI_INDEX_CACHE_CONTROL
     };
     let variant = negotiate(accept_encoding, cached.raw_bytes.len()).and_then(|coding| {
-        let slot = match coding {
-            Coding::Gzip => &cached.gzip,
-            Coding::Zstd => &cached.zstd,
-        };
-        slot.get_or_init(|| {
-            // Pay once per file generation for a smaller mobile transfer.
-            let bytes = match coding {
-                Coding::Gzip => gzip_compress(&cached.raw_bytes),
-                Coding::Zstd => zstd_compress(&cached.raw_bytes),
-            }.ok()?;
-            let tag = etag(&bytes);
-            Some((bytes, tag))
-        })
-        .as_ref()
-        .map(|(bytes, tag)| (bytes.as_slice(), tag, Some(coding)))
+        let (bytes, tag) = cached.encoded(coding)?;
+        Some((bytes.as_slice(), tag, Some(coding)))
     });
     let (bytes, tag, coding) = variant.unwrap_or((&cached.raw_bytes, &cached.etag, None));
     const WEB_UI_CSP: &str = concat!(
@@ -477,6 +464,7 @@ pub fn respond_web_ui_asset(
 
 mod asset_cache;
 mod embedded_assets;
+mod index_variants;
 use embedded_assets::EMBEDDED_WEB_UI_ASSETS;
 
 fn respond_embedded_web_ui_asset(

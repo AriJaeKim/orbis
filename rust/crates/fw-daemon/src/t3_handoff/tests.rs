@@ -369,6 +369,7 @@ fn unlinked_source_can_still_view_and_cancel_a_local_mirror_without_t3() {
     let mut mirror = record();
     mirror.originated_here = true;
     persist(root, mirror);
+    reload(&live, false);
     let view = view(&live, false).unwrap();
     let c = &view["checkpoints"][0]["checkpoint"];
     let request = serde_json::from_value(serde_json::json!({

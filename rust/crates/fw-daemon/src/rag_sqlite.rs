@@ -1006,7 +1006,7 @@ fn load_repo_scopes(
         let rcols = load_table_columns(conn, "repos");
         if has_col(&rcols, "name") {
             let sql = "SELECT \"name\" FROM \"repos\" ORDER BY \"name\" LIMIT ?";
-            if let Ok(mut stmt) = conn.prepare(sql)
+            if let Ok(mut stmt) = conn.prepare_cached(sql)
                 && let Ok(rows) =
                     stmt.query_map([MAX_INDEXED_REPOS_LOOKUP as i64], |r| r.get::<_, String>(0))
             {
@@ -1021,7 +1021,7 @@ fn load_repo_scopes(
         let sql = format!(
             "SELECT DISTINCT \"{src_col}\" FROM \"files\" ORDER BY \"{src_col}\" LIMIT ?"
         );
-        if let Ok(mut stmt) = conn.prepare(&sql)
+        if let Ok(mut stmt) = conn.prepare_cached(&sql)
             && let Ok(rows) =
                 stmt.query_map([MAX_INDEXED_REPOS_LOOKUP as i64], |r| r.get::<_, String>(0))
         {
@@ -1316,7 +1316,7 @@ fn probe_one_db(
                     };
 
                     if let Some(ref esql) = exact_sql
-                        && let Ok(mut estmt) = conn.prepare(esql)
+                        && let Ok(mut estmt) = conn.prepare_cached(esql)
                     {
                         for term in terms {
                             if term.contains('%') || term.contains('*') {
@@ -1439,7 +1439,7 @@ fn probe_one_db(
                     // Indexed prefix lookup when exact hits haven't already filled `top_k`.
                     if hits.len() < top_k
                         && let Some(ref psql) = prefix_sql
-                        && let Ok(mut pstmt) = conn.prepare(psql)
+                        && let Ok(mut pstmt) = conn.prepare_cached(psql)
                     {
                         for term in terms {
                             if term.len() < MIN_PREFIX_TERM_LEN
@@ -1587,7 +1587,7 @@ fn probe_one_db(
                      WHERE \"symbols_fts\" MATCH ? AND {joined_scope} {order} LIMIT ?"
                 );
                 let mut run_fts = |query_expr: &str| -> Result<usize, rusqlite::Error> {
-                    let mut stmt = conn.prepare(&fts_sql)?;
+                    let mut stmt = conn.prepare_cached(&fts_sql)?;
                     let rows = stmt.query_map(&*joined_scope.params(&[&query_expr], &[&limit]), |r| {
                         Ok((
                             r.get::<_, String>(0)?,
@@ -1814,7 +1814,7 @@ fn probe_one_db(
                  FROM \"symbols_fts\" WHERE \"symbols_fts\" MATCH ? AND {scope} ORDER BY \"symbols_fts\".rank LIMIT ?"
             );
             let limit = (top_k * FTS_CANDIDATE_MULTIPLIER) as i64;
-            if let Ok(mut stmt) = conn.prepare(&sql)
+            if let Ok(mut stmt) = conn.prepare_cached(&sql)
                 && let Ok(rows) = stmt.query_map(&*scope.params(&[fts_q], &[&limit]), |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -1919,7 +1919,7 @@ fn probe_one_db(
                      WHERE \"chunks_fts\" MATCH ?{rank_clause} AND {joined_scope} ORDER BY \"chunks_fts\".rank LIMIT ?"
                 );
                 let mut run_chunks_fts = |query_expr: &str| -> Result<usize, rusqlite::Error> {
-                    let mut stmt = conn.prepare(&fts_sql)?;
+                    let mut stmt = conn.prepare_cached(&fts_sql)?;
                     let rows = stmt.query_map(&*joined_scope.params(&[&query_expr], &[&candidate_limit]), |r| {
                         Ok((
                             r.get::<_, String>(0)?,
