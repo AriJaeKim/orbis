@@ -1,7 +1,7 @@
 //! Metadata-only bootstrap pages. The cursor describes a single filtered snapshot.
 //! Restart from page one on drift, even when the boundary row itself still exists.
 use super::*;
-use crate::threads::ThreadMetadata;
+use crate::{host_label::{OnHost, here}, threads::ThreadMetadata};
 
 #[cfg(test)]
 mod tests;
@@ -39,7 +39,7 @@ pub(super) fn respond(
             Vec::new()
         };
     let result = if children.is_empty() {
-        page(&rows, query, start)
+        page(&rows.iter().map(here).collect::<Vec<_>>(), query, start)
     } else {
         page(&interleave(&rows, &children), query, start)
     };
@@ -52,7 +52,7 @@ pub(super) fn respond(
 #[derive(serde::Serialize)]
 #[serde(untagged)]
 enum SummaryRow<'a> {
-    Native(&'a ThreadMetadata),
+    Native(OnHost<&'a ThreadMetadata>),
     Child(&'a Value),
 }
 
@@ -77,7 +77,7 @@ fn interleave<'a>(rows: &'a [ThreadMetadata], children: &'a [Value]) -> Vec<Summ
         .map(SummaryRow::Child);
     let mut mixed = Vec::with_capacity(rows.len() + children.len());
     for row in rows {
-        mixed.push(SummaryRow::Native(row));
+        mixed.push(SummaryRow::Native(here(row)));
         if let Some(link) = links.next() {
             mixed.push(link);
         }

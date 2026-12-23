@@ -108,7 +108,11 @@ impl LoopbackServer {
                     } else if peers::local_transfer(&head) {
                         peers::transfer(&head, &balancer, live.as_ref())
                     } else {
-                        peers::change(head.body, &balancer).unwrap_or_else(|err| err)
+                        let changed = peers::change(head.body, &balancer).unwrap_or_else(|err| err);
+                        if let Some(live) = &live {
+                            crate::t3_handoff::reload(live, balancer.linked());
+                        }
+                        changed
                     };
                     if head.method == "POST" && (200..300).contains(&response.status) && let Some(live) = live {
                         live.invalidate_live_cache();

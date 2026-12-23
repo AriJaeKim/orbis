@@ -21,6 +21,8 @@ export interface ThreadSummaryView {
   parentThreadId: string | null;
   unreadCount: number;
   category?: string;
+  /** The computer that runs this thread. */
+  hostName?: string;
   /** True for the permanent Main Console thread (pinned first, shown with a "Main" pill). */
   isMain?: boolean;
   orchestratorProject?: string;

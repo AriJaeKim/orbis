@@ -144,7 +144,7 @@
     border-radius: 12px;
     padding: 6px;
   }
-  :is(.fw4-dd, .fw4-card, .fw-routing-rule-card):has(.fw4-dd-panel:not([hidden])) {
+  :is(.fw4-dd, .fw4-card, .fw-routing-rule-card).fw-dd-open.fw-dd-open {
     position: relative;
     overflow: visible !important;
     z-index: 51;

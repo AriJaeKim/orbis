@@ -1,6 +1,7 @@
 //! HTTP session routes (extracted from `http.rs`).
 
 use super::*;
+use crate::host_label::{here, stamp};
 use crate::provider_outage::Owner;
 
 #[path = "child_links.rs"]
@@ -28,7 +29,7 @@ fn attach_parent_delegates(
     limit: usize,
 ) {
     match svc.list_delegates_for_parent(id, limit) {
-        Ok(runs) => body[field] = json!(runs),
+        Ok(runs) => body[field] = json!(runs.iter().map(here).collect::<Vec<_>>()),
         Err(_) => body[format!("{field}_unavailable")] = json!(true),
     }
 }
@@ -117,7 +118,7 @@ pub(super) fn respond_session(
                 return crate::http_guards::internal_error_response();
             };
             match store.import_handoff(title, messages, now) {
-                Ok(thread) => json_response(201, &json!({"schema_version": SCHEMA_VERSION, "thread": thread})),
+                Ok(thread) => json_response(201, &json!({"schema_version": SCHEMA_VERSION, "thread": here(thread)})),
                 Err(err) => map_service_error(err.into()),
             }
         }
@@ -150,7 +151,7 @@ pub(super) fn respond_session(
                     }
                     json_response(
                         200,
-                        &json!({"schema_version": SCHEMA_VERSION, "thread": thread}),
+                        &json!({"schema_version": SCHEMA_VERSION, "thread": here(thread)}),
                     )
                 }
                 Err(err) => map_service_error(err),
@@ -167,7 +168,7 @@ pub(super) fn respond_session(
             let listed = svc.list_thread_page(query.project.as_deref(), query.archived, query.limit);
             match listed {
                 Ok(threads) => {
-                    let mut page: Vec<_> = threads.iter().map(ThreadEntry::Native).collect();
+                    let mut page: Vec<_> = threads.iter().map(|t| ThreadEntry::Native(here(t))).collect();
                     if query.project.is_none() && query.archived != Some(true) && query.limit.is_none() {
                         page.extend(child_links(live, svc).into_iter().map(ThreadEntry::Child));
                     }
@@ -214,7 +215,7 @@ pub(super) fn respond_session(
             ) {
                 Ok(thread) => json_response(
                     201,
-                    &json!({"schema_version": SCHEMA_VERSION, "thread": thread}),
+                    &json!({"schema_version": SCHEMA_VERSION, "thread": here(thread)}),
                 ),
                 Err(e) => map_service_error(e),
             }
@@ -231,7 +232,7 @@ pub(super) fn respond_session(
                 Ok(page) => json_etag_response(
                     &json!({
                         "schema_version": SCHEMA_VERSION,
-                        "thread": page.thread,
+                        "thread": here(page.thread),
                         "has_more": page.has_more,
                         "oldest_message_id": page.oldest_message_id,
                         "page_bytes": page.page_bytes,
@@ -302,7 +303,7 @@ pub(super) fn respond_session(
                 }
                 None => match svc.get_thread(id) {
                     Ok(thread) => {
-                        let mut body = json!({"schema_version": SCHEMA_VERSION, "thread": thread});
+                        let mut body = json!({"schema_version": SCHEMA_VERSION, "thread": here(thread)});
                         attach_parent_delegates(&mut body, svc, id, "delegates", 100);
                         attach_outage(&mut body, svc, Owner::Thread(id));
                         json_etag_response(&body, head)
@@ -463,7 +464,7 @@ pub(super) fn respond_session(
                     &json!({
                         "schema_version": SCHEMA_VERSION,
                         "message": message,
-                        "thread": thread,
+                        "thread": here(thread),
                     }),
                 ),
                 Err(e) => map_service_error(e),
@@ -476,7 +477,7 @@ pub(super) fn respond_session(
             };
             match svc.list_delegates(limit) {
                 Ok(delegates) => {
-                    let mut delegates: Vec<_> = delegates.into_iter().map(|d| json!(d)).collect();
+                    let mut delegates: Vec<_> = delegates.into_iter().map(|d| json!(here(d))).collect();
                     if let Some(b) = balancer.filter(|b| b.linked()) {
                         b.extend_delegates(&mut delegates, limit);
                     }
@@ -530,7 +531,7 @@ pub(super) fn respond_session(
             match svc.get_delegate(id) {
                 Ok(delegate) => {
                     let structured = svc.structured_output(&delegate);
-                    let mut body = json!({"schema_version": SCHEMA_VERSION, "delegate": delegate});
+                    let mut body = json!({"schema_version": SCHEMA_VERSION, "delegate": here(delegate)});
                     if let Some(view) = structured {
                         body["structured_output"] = json!(view);
                     }
@@ -555,6 +556,7 @@ pub(super) fn respond_session(
             match svc.cancel_delegate(id, reason, now) {
                 Ok(delegate) => {
                     let mut body = json!({"schema_version": SCHEMA_VERSION, "delegate": delegate});
+                    stamp(&mut body["delegate"]);
                     // Present while a lease owner has yet to honor the recorded request.
                     if let Some(intent) = svc.delegate_cancel_intent(&delegate.id) {
                         body["cancel_requested_at"] = json!(intent.cancel_requested_at);

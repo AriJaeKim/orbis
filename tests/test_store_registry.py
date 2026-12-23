@@ -215,6 +215,8 @@ class StoreRegistry(unittest.TestCase):
              "CanonicalJson", "packs::removals"),
             ("write_scan_waivers", "write_scan.json",
              "CanonicalJson", "web_host_routes::hooks_write_scan"),
+            ("config_sync", "config-sync.json", "CanonicalJson", "config_sync"),
+            ("config_sync_lock", "config-sync.json.lock", "LockOrLog", "config_sync"),
             # Written on the first outbound remote delegate claim only.
             ("delegation_placement_claims", "delegation-placement-claims.json", "CanonicalJson", "workload_balancer::claims"),
             # Written by a requested restart only.

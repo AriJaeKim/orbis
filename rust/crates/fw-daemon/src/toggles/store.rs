@@ -449,6 +449,17 @@ impl ToggleStore {
         {
             return Err(ToggleError::TooManyProviders);
         }
+        self.commit(next, policy.as_ref(), now_ms, mirror)
+    }
+
+    /// Finish a change begun under [`WRITE_LOCK`].
+    fn commit(
+        &self,
+        mut next: ToggleState,
+        policy: Option<&fw_core::managed_policy::ManagedPolicy>,
+        now_ms: i64,
+        mirror: impl FnOnce(&ToggleState) -> Result<(), ToggleError>,
+    ) -> Result<ToggleState, ToggleError> {
         next.schema_version = TOGGLES_SCHEMA_VERSION;
         next.persisted_revision = next
             .persisted_revision
@@ -457,7 +468,7 @@ impl ToggleStore {
         next.updated_at_ms = now_ms;
         project_colab(&mut next);
         next.validate()?;
-        let next = managed_settings(next, policy.as_ref(), false, true)?;
+        let next = managed_settings(next, policy, false, true)?;
 
         ensure_dir_no_reparse(&self.state_dir).map_err(|_| ToggleError::StoreUnavailable)?;
         let path = self.path();
@@ -475,6 +486,7 @@ impl ToggleStore {
 #[path = "managed.rs"]
 mod managed;
 use managed::managed_settings;
+pub(super) mod config_sync;
 
 #[cfg(test)]
 mod tests {

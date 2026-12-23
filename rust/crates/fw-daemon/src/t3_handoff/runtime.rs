@@ -16,7 +16,7 @@ const SHUTDOWN_DRAIN_BUDGET_MS: u64 = 1500;
 const NO_LINK: &str = "t3_link_unavailable";
 const NO_T3: &str = "t3_unavailable";
 
-fn local(live: &LiveServices) -> Result<String> {
+pub(super) fn local(live: &LiveServices) -> Result<String> {
     let peers = live.fleet_peers.as_ref().ok_or(NO_LINK)?.list_peers();
     let mut nodes = peers.iter().filter(|p| p.is_self);
     let node = nodes.next().ok_or(NO_LINK)?;
@@ -32,7 +32,7 @@ fn local(live: &LiveServices) -> Result<String> {
         .ok_or(NO_LINK)
 }
 
-fn root(live: &LiveServices) -> Result<&Path> {
+pub(super) fn root(live: &LiveServices) -> Result<&Path> {
     live.daemon_dir.as_deref().ok_or(UNAVAILABLE)
 }
 
@@ -42,20 +42,6 @@ fn linked(b: &WorkloadBalancer, root: &Path, name: &str, healthy: bool) -> bool 
             FleetSharingConfig::from_store(Some(&ToggleStore::new(root)))
                 .effective(&[name, &e.ip], FleetCapability::Services)
         })
-}
-
-pub(crate) fn view(live: &LiveServices, has_links: bool) -> Result<Value> {
-    let rows = load(root(live)?)?;
-    if !has_links && rows.is_empty() {
-        return Ok(Value::Null);
-    }
-    let node = local(live)?;
-    let threads = live
-        .bridge_userdata
-        .as_deref()
-        .filter(|_| has_links)
-        .and_then(transfer::discover);
-    Ok(json!({"local_node":node,"checkpoints":rows,"threads":threads}))
 }
 
 pub(crate) fn receive(
@@ -493,6 +479,7 @@ pub(crate) fn start(weak: Weak<WorkloadBalancer>, live: LiveServices) {
         .spawn(move || {
             while let Some(b) = weak.upgrade() {
                 let _ = tick(&live, &b);
+                super::view::keep_warm(&live, b.linked());
                 drop(b);
                 std::thread::sleep(Duration::from_secs(15));
             }

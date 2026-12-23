@@ -43,6 +43,13 @@ pub(crate) const SMART_GLASSES_MMAP_BYTES: i64 = 0;
 /// whole-daemon RSS envelope `headless_doctor` checks.
 pub(crate) const SMART_GLASSES_SOFT_HEAP_LIMIT_BYTES: i64 = 4 * MIB;
 
+/// Prepared statements each pooled desktop reader keeps. One search needs at most seven.
+pub(crate) const DESKTOP_STATEMENT_CACHE: usize = 16;
+/// Mobile statement cache: one search shape per connection.
+pub(crate) const MOBILE_STATEMENT_CACHE: usize = 8;
+/// Smart-glasses statement cache.
+pub(crate) const SMART_GLASSES_STATEMENT_CACHE: usize = 4;
+
 /// Windows mapped-file locks can block a concurrent WAL checkpoint/truncate by the index owner,
 /// so every tier disables `mmap_size` there.
 const WINDOWS_MMAP_BYTES: i64 = 0;
@@ -116,6 +123,8 @@ pub struct SqliteMemoryProfile {
     pub temp_store: SqliteTempStore,
     /// Process-wide `PRAGMA soft_heap_limit` in bytes; `None` leaves SQLite's default untouched.
     pub soft_heap_limit_bytes: Option<i64>,
+    /// Least-recently-used prepared statements retained per connection.
+    pub statement_cache_capacity: usize,
 }
 
 /// Desktop profile: byte-for-byte the settings used before device-tier profiles existed.
@@ -125,6 +134,7 @@ pub const DESKTOP_PROFILE: SqliteMemoryProfile = SqliteMemoryProfile {
     mmap_bytes: DESKTOP_MMAP_BYTES,
     temp_store: SqliteTempStore::Memory,
     soft_heap_limit_bytes: None,
+    statement_cache_capacity: DESKTOP_STATEMENT_CACHE,
 };
 
 impl SqliteMemoryProfile {
@@ -139,6 +149,7 @@ impl SqliteMemoryProfile {
                 mmap_bytes: MOBILE_MMAP_BYTES,
                 temp_store: SqliteTempStore::Memory,
                 soft_heap_limit_bytes: Some(MOBILE_SOFT_HEAP_LIMIT_BYTES),
+                statement_cache_capacity: MOBILE_STATEMENT_CACHE,
             },
             SqliteMemoryTier::SmartGlasses => Self {
                 tier,
@@ -149,6 +160,7 @@ impl SqliteMemoryProfile {
                 // temp storage in RAM and relies on `soft_heap_limit` + `cache_size` bounds.
                 temp_store: SqliteTempStore::File,
                 soft_heap_limit_bytes: Some(SMART_GLASSES_SOFT_HEAP_LIMIT_BYTES),
+                statement_cache_capacity: SMART_GLASSES_STATEMENT_CACHE,
             },
         }
     }
@@ -163,8 +175,9 @@ impl SqliteMemoryProfile {
         }
     }
 
-    /// Apply the per-connection settings (`mmap_size`, `temp_store`, `cache_size`).
+    /// Apply the per-connection settings (`mmap_size`, `temp_store`, `cache_size`, statement cache).
     pub fn apply_to_connection(&self, conn: &Connection) -> rusqlite::Result<()> {
+        conn.set_prepared_statement_cache_capacity(self.statement_cache_capacity);
         conn.pragma_update(None, "mmap_size", self.effective_mmap_bytes())?;
         conn.pragma_update(None, "temp_store", self.temp_store.pragma_value())?;
         conn.pragma_update(None, "cache_size", self.cache_size_kib)

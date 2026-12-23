@@ -93,6 +93,8 @@ pub const STORES: &[StoreSpec] = &[
     store!("steer_queue_lock", "steer_queue.lock", LockOrLog, "web_host_routes::steer_journal", None),
     store!("steer_reservation", "steer/steer-reservation-<hash>.lock", LockOrLog, "web_host_routes::steer_journal", None),
     store!("steer_queue", "steer_queue.json", CanonicalJson, "web_host_routes::steer_journal", None),
+    store!("config_sync", "config-sync.json", CanonicalJson, "config_sync", None),
+    store!("config_sync_lock", "config-sync.json.lock", LockOrLog, "config_sync", None),
     store!("failover_leases", "failover-leases.json", CanonicalJson, "failover_leases", None),
     store!("failover_leases_lock", "failover-leases.json.lock", LockOrLog, "failover_leases", None),
     store!("delegation_placement_claims", "delegation-placement-claims.json", CanonicalJson, "workload_balancer::claims", None),

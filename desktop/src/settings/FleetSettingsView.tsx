@@ -7,6 +7,7 @@ import { AutoTaskRoutingSettings } from "../components/auto-task-routing/AutoTas
 import { DelegationPolicy } from "../components/DaemonControls";
 import { DYNAMIC_RAG_CARD_ID, DynamicRagSettingsCard } from "../components/dynamic-rag";
 import { FleetMeshSharingCard } from "../components/FleetMeshSharingCard";
+import { PEER_CONFIG_SYNC_CARD_ID, PeerConfigSyncCard } from "../components/PeerConfigSyncCard";
 import { TAILSCALE_PAIRING_CARD_ID, TailscalePairingCard } from "../components/tailscale-qr";
 import type { ThemeStudioState } from "../components/theme-studio/themeStudioState";
 import { ThemeStudioPanel, UpdatesPanel } from "../lazyPanels";
@@ -135,6 +136,10 @@ export function FleetSettingsView(props: FleetSettingsViewProps) {
           />
           <FleetMeshSharingCard
             minimized={Boolean(minimized["fleet-mesh-sharing"])}
+            onToggleMinimize={onToggleMinimize}
+          />
+          <PeerConfigSyncCard
+            minimized={Boolean(minimized[PEER_CONFIG_SYNC_CARD_ID])}
             onToggleMinimize={onToggleMinimize}
           />
           {fleetEnvelopeCard}

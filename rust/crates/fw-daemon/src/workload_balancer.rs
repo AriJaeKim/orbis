@@ -359,6 +359,7 @@ pub(crate) struct WorkloadBalancer {
     policy_write: Mutex<()>,
     claim_write: Mutex<()>,
     pub(crate) fence: crate::failover_leases::Fence,
+    pub(crate) config_sync: crate::config_sync::ConfigSync,
 }
 
 impl WorkloadBalancer {
@@ -366,6 +367,7 @@ impl WorkloadBalancer {
         let cache = PeerCache::restore(&state_dir);
         Self {
             fence: crate::failover_leases::Fence::new(&state_dir),
+            config_sync: crate::config_sync::ConfigSync::new(&state_dir),
             state_dir,
             recent: Mutex::default(),
             peers: Arc::new(Mutex::new(cache)),

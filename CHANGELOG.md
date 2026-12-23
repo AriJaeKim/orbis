@@ -2,6 +2,15 @@
 
 All notable changes to Orbis are recorded here. Versions follow the `VERSION` file.
 
+## [Unreleased]
+
+- **Chats open at the bottom:** Web and Desktop chats open on the newest message and keep your place when you have scrolled up.
+- **Collapsed subagent pills:** Subagent activity starts as a compact pill with status and model; an expanded pill stays expanded during live updates.
+- **Faster long chats:** Long chats and sidebars mount a bounded window with a control to load older items, live text updates once per frame, and hidden panels wait to repaint.
+- **Faster dashboard polling:** `GET /v1/peers` and repeat `GET /v1/live` polls answer from memory and refresh in the background, so what they show can be one poll old. Settings changes, other mutations and `refresh=1` still rebuild first. `GET /v1/live?view=summary` returns status and counts for lightweight clients, with `304` while nothing has changed.
+- **Faster first page load:** The daemon compresses the dashboard page at startup instead of during the first request.
+- **RAG statement reuse:** Pooled SQLite readers keep a bounded set of prepared statements (16 on desktop, 8 on mobile, 4 on smart glasses).
+
 ## [0.5.1] - 2026-12-22
 
 - **Background permissions now default to full access:** Scheduled, direct, ad hoc and interactive runs start Antigravity, Claude, Codex and Gemini CLIs with full access unless a managed limit, a permission you chose for the thread, Plan, read-only or calibration lowers it. X watch turns start with auto-accept edits. Scheduled Antigravity runs no longer stall on unanswerable tool prompts. `supervised` saved before 0.5.1 no longer limits these runs, even if you chose it. Select Supervised again on each thread you want limited.

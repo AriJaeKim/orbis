@@ -2,6 +2,29 @@
 use super::*;
 
 impl WorkloadBalancer {
+    /// Every linked peer, or `None` when the link store is unreadable.
+    pub(crate) fn sync_links(&self) -> Option<BTreeMap<String, PeerEndpoint>> {
+        let cache = self.cache();
+        (!cache.links_unavailable).then(|| cache.links.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulated_named_link(&self, name: &str, ip: &str) {
+        let mut cache = self.cache();
+        cache.link_refresh.running = true;
+        cache.links.insert(
+            name.into(),
+            PeerEndpoint {
+                name: name.into(),
+                ip: ip.into(),
+                config: PeerConfig { port: 8444 },
+                session: Some(Arc::new(
+                    crate::http::BearerToken::new(&"a".repeat(48)).unwrap(),
+                )),
+            },
+        );
+    }
+
     pub(crate) fn lease_links(&self) -> Option<BTreeMap<String, PeerEndpoint>> {
         let cache = self.cache();
         if cache.links_unavailable {

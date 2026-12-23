@@ -202,6 +202,7 @@ export function fromDaemonThreadSummary(wire: unknown): ThreadSummaryView | null
     return null;
   }
   const category = asNonEmptyString(wire.category);
+  const hostName = asNonEmptyTrimmed(wire.host_name);
   const project = wire.role === "project_feed" && asNonEmptyTrimmed(wire.project_id);
   const isMain = isMainConsoleThread({ id, role: wire.role });
   return {
@@ -220,6 +221,7 @@ export function fromDaemonThreadSummary(wire: unknown): ThreadSummaryView | null
     ...(wire.starred === true ? { starred: true } : {}),
     ...(wire.archived === true ? { archived: true } : {}),
     ...(category ? { category } : {}),
+    ...(hostName ? { hostName } : {}),
     ...(isMain ? { isMain: true } : {}),
     ...(project ? { orchestratorProject: project } : {}),
   };
@@ -241,6 +243,7 @@ export function fromDaemonDelegateRun(wire: unknown): ThreadSummaryView | null {
   const createdAtEpochS =
     wire.created_at !== undefined ? parseEpochSeconds(wire.created_at) : updatedAtEpochS;
   const category = asNonEmptyString(wire.category);
+  const hostName = asNonEmptyTrimmed(wire.host_name);
   return {
     id,
     title: asNonEmptyString(wire.title) ?? asNonEmptyString(wire.summary) ?? id,
@@ -253,6 +256,7 @@ export function fromDaemonDelegateRun(wire: unknown): ThreadSummaryView | null {
     parentThreadId: asNonEmptyTrimmed(wire.parent_thread_id),
     unreadCount: parseUnreadCount(wire.unread_count),
     ...(category ? { category } : {}),
+    ...(hostName ? { hostName } : {}),
   };
 }
 
@@ -297,6 +301,7 @@ export function fromDaemonThreads(
       parentThreadId: existing.parentThreadId ?? adaptedDelegate.parentThreadId,
       runState: existing.runState === "idle" ? adaptedDelegate.runState : existing.runState,
       updatedAtEpochS: mergedUpdated,
+      hostName: existing.hostName ?? adaptedDelegate.hostName,
     });
   }
 

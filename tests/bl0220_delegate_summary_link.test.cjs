@@ -67,7 +67,8 @@ test("native running cards and failed tray rows open their specific delegate run
   const cards = streamEl.querySelectorAll(".fw-chat-subagent-card");
   assert.equal(cards.length, 1);
   assert.equal(cards[0].dataset.subagentId, running.id);
-  cards[0].click();
+  cards[0].querySelector(".fw-chat-subagent-head").click();
+  cards[0].querySelector(".fw-chat-subagent-open").click();
   assert.deepEqual(openedIds, [running.id]);
   streamEl.querySelector(".fw-subthreads-toggle").click();
   const rows = streamEl.querySelectorAll(".fw-subthreads-row");

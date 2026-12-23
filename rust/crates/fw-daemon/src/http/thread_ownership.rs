@@ -675,6 +675,7 @@ fn detached_rows(
         row["id"] = json!(id);
         row["source"] = json!("t3");
         row["detached"] = json!(true);
+        crate::host_label::stamp(&mut row);
         row["status"] = json!("detached");
         if row["title"].is_null() {
             row["title"] = row["original_title"].clone()
@@ -694,7 +695,7 @@ pub(super) fn bridge(
     // early 304 skips snapshot refresh and can retain deleted child links.
     let response = project_bridge(svc, head, target, live, read);
     if matches!(head.method, "GET" | "HEAD") && is_thread_detail(target) && response.status == 200 {
-        return tagged_json(head, response.body, "no-store");
+        return tagged_json(head, crate::host_label::stamp_body(response.body), "no-store");
     }
     response
 }

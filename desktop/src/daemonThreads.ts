@@ -64,6 +64,8 @@ export interface DaemonThreadRecord {
   source?: string;
   traces?: readonly unknown[];
   project_id?: string | null;
+  /** The computer that runs this thread. */
+  host_name?: string;
   title: string;
   provider: string;
   model: string;
@@ -123,6 +125,7 @@ export interface DaemonDelegateRun {
   started_at?: string;
   completed_at?: string;
   worktree?: string | null;
+  host_name?: string;
   state: DelegateState;
   summary?: string | null;
   updated_at: string;

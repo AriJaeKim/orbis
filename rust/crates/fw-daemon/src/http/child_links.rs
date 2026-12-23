@@ -3,7 +3,7 @@ use super::*;
 #[derive(serde::Serialize)]
 #[serde(untagged)]
 pub(super) enum ThreadEntry<'a> {
-    Native(&'a crate::threads::ThreadRecord),
+    Native(crate::host_label::OnHost<&'a crate::threads::ThreadRecord>),
     Child(serde_json::Value),
 }
 
@@ -30,5 +30,7 @@ pub(super) fn child_links(
             "provider":run.provider,"model":run.model,"updated_at":run.updated_at}),
         );
     }
+    // Remote delegates are not in this list. Every child here runs on this computer.
+    rows.iter_mut().for_each(crate::host_label::stamp);
     rows
 }

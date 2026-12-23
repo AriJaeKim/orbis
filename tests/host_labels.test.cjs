@@ -1,0 +1,70 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const vm = require("node:vm");
+
+const ROOT = join(__dirname, "..");
+const source = readFileSync(join(ROOT, "web/assets/host_labels.js"), "utf8");
+const page = readFileSync(join(ROOT, "web/index.html"), "utf8").replace(/\r\n/g, "\n");
+
+function load(rows = [], delegates = []) {
+  const badge = { hidden: true, textContent: "", title: "" };
+  const window = { __fwAllThreads: rows, __fwAllDelegates: delegates };
+  const document = {
+    getElementById: id => id === "orchHost" ? badge : null,
+    createElement: tag => ({ tag }),
+  };
+  vm.runInNewContext(source, { window, document });
+  return { host: window.fwHost, badge };
+}
+
+test("rows name the local or remote computer that runs them", () => {
+  const { host } = load();
+  assert.equal(host.name({ id: "new" }), "", "nothing is claimed before the daemon names itself");
+  host.learn([
+    { id: "delegate:d1", host_name: "office" },
+    { id: "r1", host_name: "office", target_node: "office.example" },
+    { id: "thread_1", host_name: "desk" },
+  ]);
+  assert.equal(host.name({ id: "new" }), "desk");
+  assert.equal(host.name({ host_name: "office", target_node: "office.example" }), "office");
+  assert.equal(host.name({ target_node: "office.example.ts.net" }), "office");
+  assert.equal(host.name({ target_node: "100.64.0.2" }), "100.64.0.2");
+  assert.equal(host.name({ _t3Thread: { host_name: "laptop" } }), "laptop");
+  const badge = host.node({ host_name: "office" });
+  assert.deepEqual([badge.tag, badge.textContent, badge.title], ["span", "office", "Runs on office"]);
+});
+
+test("a computer name cannot add markup", () => {
+  const markup = load().host.html({ host_name: `<img src=x onerror="a('b')">&` });
+  assert.equal((markup.match(/</g) || []).length, 2, markup);
+  assert.doesNotMatch(markup, /onerror="/);
+  assert.equal(load().host.html({}), "");
+});
+
+test("the thread header follows the open thread", () => {
+  const { host, badge } = load(
+    [{ id: "main-console", host_name: "desk" }], [{ id: "d1", host_name: "office", target_node: "office" }]);
+  host.learn([{ id: "main-console", host_name: "desk" }]);
+  host.header("main-console");
+  assert.deepEqual([badge.hidden, badge.textContent, badge.title], [false, "desk", "Runs on desk"]);
+  host.header("delegate:d1");
+  assert.equal(badge.textContent, "office");
+  host.header(null);
+  assert.deepEqual([badge.hidden, badge.textContent], [true, ""]);
+});
+
+test("Running now, thread lists, workers and the header use the label", () => {
+  const between = (start, end) => {
+    const from = page.indexOf(start);
+    assert.ok(from >= 0, start);
+    return page.slice(from, page.indexOf(end, from));
+  };
+  assert.match(between('row.className = "orch-feed-run"', "row.appendChild(snipSpan)"), /fwHost\?\.node\(it\)/);
+  assert.match(between("  function t3Row(thread)", "  function t3Recent()"), /fwHost\?\.html\(thread\)/);
+  assert.match(between("  function renderThreadList(items, isSearch) {", "const rowBtnHtml"), /fwHost\?\.html\(t\)/);
+  assert.match(between("  function buildDelegateItem(", "  function collectRunningIdSet("), /host_name: d\.host_name/);
+  assert.match(between("  function setActiveChatThread(tid)", "  function clearThreadLoad("), /fwHost\?\.header\(tid\)/);
+  assert.match(between("sbWorkersList.innerHTML = filtered.map", "sbWorkersList.querySelectorAll"), /it\.host/);
+});
