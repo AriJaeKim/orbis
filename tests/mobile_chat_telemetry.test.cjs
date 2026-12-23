@@ -891,9 +891,9 @@ test("a delegate event adds the spawned run's card to its open parent chat and i
   const card = ctx.orchStream.children.at(-1);
   assert.equal(card.className, "fw-chat-subagent-card");
   assert.equal(card.dataset.subagentId, "run-1");
-  assert.equal(card.children[2].textContent, "Running");
-  assert.equal(card.children[2].className, "fw-chat-subagent-status is-accent");
-  const clock = node => node.children[3].children.find(child => child.className === "fw-chat-subagent-elapsed");
+  assert.equal(card.children[0].children[2].textContent, "Running");
+  assert.equal(card.children[0].children[2].className, "fw-chat-subagent-status is-accent");
+  const clock = node => node.children[0].children[3].children.find(child => child.className === "fw-chat-subagent-elapsed");
   assert.ok(clock(card).dataset.startedMs, "a running card ticks");
   const inlineCards = () => ctx.orchStream.children.filter(child => child.className === "fw-chat-subagent-card");
   // Idle, queued and finished runs leave the stream and live only in the Subthreads tray.

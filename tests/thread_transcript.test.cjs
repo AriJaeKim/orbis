@@ -252,7 +252,8 @@ test("T3 subagents and system wakes preserve child navigation without interpreti
     [{ title: "<img src=x>", child_thread_id: "thread:def" }], true);
   assert.equal(ctx.stream.querySelector("img"), null);
   ctx.stream.querySelector(".fw-t3-wake-link").click();
-  ctx.stream.querySelector(".fw-chat-subagent-card").click();
+  ctx.stream.querySelector(".fw-chat-subagent-head").click();
+  ctx.stream.querySelector(".fw-chat-subagent-open").click();
   assert.deepEqual(opened, ["t3:thread:abc", "t3:thread:def"]);
 });
 

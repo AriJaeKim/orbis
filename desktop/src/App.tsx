@@ -62,6 +62,7 @@ import {
   coalesceSnapshots, expiredCursor, extendHistory, readWorkspaceSummaries,
   type WorkspaceHistory,
 } from "./workspaceSnapshots";
+import { createDeltaBatcher, SkipWhileHidden } from "./chatViewport";
 import { DaemonEventStreamClosed } from "./daemonEvents";
 import { ThreadsToggleButton } from "./ThreadsToggleButton";
 import { buildDelegateSwimlanes } from "./timeline/swimlanes";
@@ -231,6 +232,8 @@ export function App(
   const setWorkspace = useCallback((update: (state: DaemonWorkspaceState) => DaemonWorkspaceState) => {
     setHistory(prev => ({ ...prev, workspace: update(prev.workspace) }));
   }, []);
+  const [deltas] = useState(() => createDeltaBatcher(batch =>
+    setHistory(prev => ({ ...prev, workspace: batch.reduce(applyWorkspaceEvent, prev.workspace) }))));
   const setThreadPageById = useCallback((update: (pages: WorkspaceHistory["pages"]) => WorkspaceHistory["pages"]) => {
     setHistory(prev => {
       const pages = update(prev.pages);
@@ -493,7 +496,7 @@ export function App(
   }, [runCycle]);
   const connStatus = conn === null ? null : connectionStatus(conn, now, connection.current.config);
   useEffect(() => {
-    const id = window.setInterval(() => setNow(Date.now()), TICK_MS);
+    const id = window.setInterval(() => { if (document.visibilityState !== "hidden") setNow(Date.now()); }, TICK_MS);
     return () => window.clearInterval(id);
   }, []);
   useEffect(() => { // Re-read the daemon-fed release panels on every tick; the commands are Tauri-only.
@@ -538,6 +541,7 @@ export function App(
       setPageError(null);
       // Invalidate any older request still using the previous cursor.
       nextThreadPageGeneration(id);
+      deltas.flush();
       setHistory(prev => prev.workspace.selectedThreadId === id ? applyHistoryPage(prev, page, replace) : prev);
     } catch (err) {
       if (!current()) return;
@@ -615,6 +619,8 @@ export function App(
         if (parsed.id || parsed.event.type === "stream_reset" || parsed.event.type === "lagged") {
           lastEventIdRef.current = parsed.id;
         }
+        if (parsed.event.type === "thread_message_delta" && !parsed.event.done) { deltas.push(parsed); return; }
+        deltas.flush();
         if (parsed.event.type === "delegate_state_changed") {
           const eventSeq = ++delegateSeqRef.current;
           setWorkspace((prev) => applyDaemonLiveEvent(prev, parsed.event, parsed.id, eventSeq));
@@ -628,10 +634,11 @@ export function App(
           else if (!workspaceRef.current.threads[threadId]) void refreshThreads();
         }
       },
-      onResnapshot: refreshDaemonWorkspace,
+      onResnapshot: () => { deltas.flush(); refreshDaemonWorkspace(); },
       onError: (err) => {
         const recovery = err instanceof DaemonEventStreamClosed ? err.recovery : null;
         if (recovery) lastEventIdRef.current = recovery.id;
+        deltas.flush();
         void refreshDaemonWorkspace();
         setWorkspace((prev) => ({
           ...(recovery ? applyDaemonLiveEvent(prev, recovery.event, recovery.id) : prev),
@@ -644,6 +651,7 @@ export function App(
       retrySummaries.current = null;
       lastEventIdRef.current = handle.lastEventId();
       handle.stop();
+      deltas.flush();
       delegateDetails.dispose();
     };
   }, [live]);
@@ -797,6 +805,7 @@ export function App(
             return;
           }
           nextThreadPageGeneration(updated.id);
+          deltas.flush();
           setHistory(prev => page ? applyHistoryPage(prev, page) : applyHistoryAppend(prev, updated));
         },
       }, {
@@ -1243,7 +1252,7 @@ export function App(
                 </Suspense>
               )}
               <div style={{ flex: 1, minWidth: 0 }}>
-                <Suspense fallback={null}>
+                <SkipWhileHidden active={prompter.open}><Suspense fallback={null}>
                   <OrchestratorPage
                     syncDelegation={live}
                     routeThread={live && activeThread?.role !== "project_feed" ? activeThread ?? undefined : undefined}
@@ -1261,7 +1270,7 @@ export function App(
                     onInspectSubagents={() => setSubagentsOpen(true)}
                     experienceMode={mode}
                   />
-                </Suspense>
+                </Suspense></SkipWhileHidden>
                 {selectedThreadId && threadPageById[selectedThreadId]?.gapCursor && (
                   <button type="button" onClick={() => void handleLoadOlderMessages(true)} disabled={!live || threadPageById[selectedThreadId].loading}>
                     Load missing messages

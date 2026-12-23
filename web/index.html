@@ -14856,10 +14856,6 @@ html[data-mode="complex"] #chatContext { display: inline-block; }
   font-variant-numeric: tabular-nums;
 }
 .fw-chat-subagent-card {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
   padding: 8px 12px;
   border-radius: 10px;
   background: var(--bg-raised);
@@ -14872,7 +14868,37 @@ html[data-mode="complex"] #chatContext { display: inline-block; }
   border-color: var(--accent-line);
   background: var(--bg-hover);
 }
-.fw-chat-subagent-card { width: 100%; color: var(--ink); font: inherit; text-align: left; }
+.fw-chat-subagent-card { width: 100%; box-sizing: border-box; color: var(--ink); }
+.fw-chat-subagent-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.fw-chat-subagent-chevron { flex: none; transition: transform 120ms ease; }
+.fw-chat-subagent-head[aria-expanded="true"] .fw-chat-subagent-chevron { transform: rotate(90deg); }
+.fw-chat-subagent-head .led.is-spinning {
+  background: transparent;
+  border: 2px solid var(--accent);
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: fwPillSpin 0.9s linear infinite;
+}
+@keyframes fwPillSpin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .fw-chat-subagent-head .led.is-spinning { animation: none; } }
+.fw-chat-subagent-body:not([hidden]) { margin-top: 8px; animation: fwPillOpen 140ms ease; }
+@keyframes fwPillOpen { from { opacity: 0; transform: translateY(-4px); } }
+.fw-chat-subagent-detail { margin-bottom: 6px; max-height: 240px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: 12px; color: var(--ink-2); }
+.fw-chat-window-bar, .fw-show-more { display: block; margin: 6px auto; text-align: center; }
+/* The server's older page waits until every already-loaded row is mounted. */
+.fw-thread-older-bar:has(~ .fw-chat-window-bar) { display: none; }
 .fw-chat-subagent-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fw-chat-subagent-status {
   flex: none;
@@ -21671,6 +21697,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="/assets/onboarding_cards.js" defer></script>
 <script type="module" src="/assets/auth_init_card.js"></script>
 <script src="/assets/chat_execution.js"></script>
+<script src="/assets/chat_viewport.js"></script>
 <script src="/assets/thread_transcript.js"></script>
 <script src="/assets/subthreads_tray.js"></script>
 <script src="/assets/event_stream_cursor.js"></script>
@@ -35355,6 +35382,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (stream.scrollTop >= tracePinnedTop) stream.scrollTop = stream.scrollHeight;
       }
 
+      // Stream deltas can arrive faster than the display: one row rewrite per frame.
+      const inFrame = (key, job) => window.fwChatViewport ? window.fwChatViewport.frame(key, job) : job();
+      const paintTraceRow = row => { if (row._el) inFrame(row._el, () => updateTraceRowElement(row._el, row)); };
       function ingestTraceEvent(raw) {
         if (!raw || typeof raw !== "object") return;
         // Measure once before any row in the burst can change the bottom gap.
@@ -35443,7 +35473,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             if (prev.kind === "tool_call" && (toolFrame.reset || (terminal && prev.ambiguous))) prev.status = "unknown";
             else if (terminal || ["thinking", "status"].includes(prev.kind)) prev.status = terminal && status === "error" ? "error" : "ok";
             else continue;
-            if (prev._el) updateTraceRowElement(prev._el, prev);
+            paintTraceRow(prev);
           }
         }
 
@@ -35462,14 +35492,14 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           target.status = status;
           target.detail = [command, detail !== command && detail].filter(Boolean).join("\n");
           target.preview = detail !== command ? detail.replace(/\s+/g, " ").slice(0, 120) : "";
-          if (target._el) updateTraceRowElement(target._el, target);
+          paintTraceRow(target);
         } else if (target) {
           if (title && kind !== "delta") target.title = title;
           if (detail) {
             target.detail = kind === "delta" ? (target.detail || "") + detail : detail;
           }
           target.status = status;
-          if (target._el) updateTraceRowElement(target._el, target);
+          paintTraceRow(target);
         } else {
           const entry = { id: evId, kind, title, detail, status };
           if (toolFrame.toolKey) Object.assign(entry, { toolKey: toolFrame.toolKey, toolLabel: toolFrame.toolLabel });
@@ -35487,7 +35517,8 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         else if (kind === "delta") setExecutionPhase("Responding");
         else if (kind === "status" && /^(Running .+ CLI|Session \u00b7)/i.test(title)) setExecutionPhase("Executing");
         traceFeed.hidden = traceEvents.length === 0;
-        fwRecentWork(wrap, { traceEvents });
+        inFrame(wrap, () => fwRecentWork(wrap, { traceEvents }));
+        if (terminal) window.fwChatViewport?.flush();
         if (traceEvents.length > 0 && !thinkDetails.dataset.userToggled) {
           thinkDetails.open = false;
         }
@@ -68994,7 +69025,7 @@ function fwRecentWork(host, work) {
           emptyNote.textContent = sec.empty;
           listWrap.appendChild(emptyNote);
         } else {
-          entries.forEach(({ targetTid, title, meta, preview, info }) => {
+          const buildCard = ({ targetTid, title, meta, preview, info }) => {
             const card = document.createElement("article");
             card.className = "orch-entry fw-subs-card";
             card.dataset.kind = "assistant";
@@ -69038,8 +69069,10 @@ function fwRecentWork(host, work) {
                 openSubThread();
               }
             });
-            listWrap.appendChild(card);
-          });
+            return card;
+          };
+          if (window.fwChatViewport) window.fwChatViewport.paged(listWrap, entries, buildCard, "subs:" + sec.key);
+          else entries.forEach(entry => listWrap.appendChild(buildCard(entry)));
         }
         secEl.appendChild(listWrap);
         content.appendChild(secEl);
@@ -69050,6 +69083,7 @@ function fwRecentWork(host, work) {
     const subsSnapshots = new WeakMap();
     window.__fwRefreshSubsConsole = () => {
       const target = isDockedOrch && orchStream ? orchStream : streamEl;
+      if (window.fwChatViewport?.defer(target, "subs-console", window.__fwRefreshSubsConsole)) return;
       if (activeThreadId === "subs-console") return renderSubsConsoleStream(target);
       if (!activeThreadId || target?._fwDelegate !== activeThreadId) return;
       const sub = findSubagentById(activeThreadId);
@@ -70256,6 +70290,7 @@ function fwRecentWork(host, work) {
       if (!Array.isArray(page) || (id != null && id !== MAIN_CONSOLE_ID)) throw new Error("Invalid history");
       const messages = joinHistory(page, tail);
       const next = data.has_more && typeof data.older_cursor === "string" && data.older_cursor !== cursor && data.older_cursor;
+      if (cursor) window.fwChatViewport?.reveal(stream);
       const restore = preserveHistoryScroll(stream, !!cursor);
       const reopen = window.fwThreadTranscript.captureOpen(stream);
       const clear = thread.clear_events?.at(-1);
@@ -70408,6 +70443,10 @@ function fwRecentWork(host, work) {
       data.subagents_total ?? null, data.subagents_truncated === true, chat.thread.parent_thread_id, data.detached === true]);
     if (chat.snapshot === snapshot) return;
     const stream = activeChatStream();
+    // A background refresh of a hidden page waits until it can be seen.
+    if (chat.snapshot && !prepend && window.fwChatViewport?.defer(stream, "t3-history",
+      () => { if (currentT3() === chat) paintT3History(chat); })) return;
+    if (prepend) window.fwChatViewport?.reveal(stream);
     const restoreScroll = chat.snapshot && preserveHistoryScroll(stream, prepend);
     const restore = window.fwThreadTranscript.captureOpen(stream);
     stream.querySelector(".fw-thread-older-bar")?.remove();
@@ -70959,6 +70998,8 @@ function fwRecentWork(host, work) {
     const cursor = opts && typeof opts.cursor === "string" && opts.cursor ? opts.cursor : null;
     const maxBytes = (opts && Number(opts.maxBytes) > 0) ? Math.floor(Number(opts.maxBytes)) : THREAD_LOAD_MAX_BYTES;
     const timeoutMs = (opts && Number(opts.timeoutMs) > 0) ? Number(opts.timeoutMs) : THREAD_LOAD_TIMEOUT_MS;
+    if (prevTid !== tid) window.fwChatViewport?.reset(tsDirect);
+    if (cursor) window.fwChatViewport?.reveal(tsDirect);
     if (!cursor && tsDirect && (prevTid !== tid || tsDirect.querySelector?.(".fw-thread-load-error"))) {
       tsDirect.textContent = "Loading conversation…";
     }
@@ -71149,6 +71190,7 @@ function fwRecentWork(host, work) {
   }
   function reattachWorkingTurn(targetStream, work, last) {
     if (!targetStream) return;
+    const stick = window.fwChatViewport?.nearBottom(targetStream) ?? true;
     const turn = window.__fwWorkingTurn, old = targetStream.querySelector?.(".fw-remote-work");
     if (turn?.wrap) {
       old?.remove();
@@ -71177,7 +71219,7 @@ function fwRecentWork(host, work) {
       }
       targetStream.appendChild(row);
     }
-    targetStream.scrollTop = targetStream.scrollHeight;
+    if (stick) targetStream.scrollTop = targetStream.scrollHeight;
   }
 
   function renderConversation(tid, thread, msgs, delegates, isT3 = false, traces = thread.traces, onExpand = null, subMeta = {}) {
@@ -71188,6 +71230,7 @@ function fwRecentWork(host, work) {
       if (orchTitleEl) orchTitleEl.textContent = loadedIsMain ? MAIN_CONSOLE_TITLE : (thread.title || thread.name || MAIN_CONSOLE_TITLE);
       if (srcTagEl) srcTagEl.textContent = thread.source || thread.connector || "Native";
       const targetStream = (isDockedOrch && orchStream) ? orchStream : streamEl;
+      const settle = window.fwChatViewport?.hold(targetStream, tid);
       // Reuse the live nodes, including any delegate events received since the last page.
       const existing = subMeta.keepDelegates && targetStream.querySelector(":scope > .fw-subthreads-tray");
       const priorTray = existing && existing.dataset.threadId === String(tid) ? existing : null;
@@ -71224,21 +71267,29 @@ function fwRecentWork(host, work) {
         rows.add(row);
       }
       rows.finish();
-      targetStream.scrollTop = targetStream.scrollHeight;
+      if (settle) settle();
+      else targetStream.scrollTop = targetStream.scrollHeight;
+  }
+
+  function transcriptLabel(m, thread, isT3) {
+    const kind = fwThreadMessageKind(m.role);
+    const model = m.model || (isT3 && kind === "assistant" ? thread.model || "T3" : "");
+    const label = kind === "user" ? "You" : kind === "system" ? "Fleet Watch" : model || m.provider || "Fleet Watch";
+    return { kind, model, label };
+  }
+  // Expand controls close over this specific load. Recreate them when switching views.
+  function transcriptVersion(m, thread, loadedIsMain, isT3) {
+    if (m.expandable || !(m.id ?? m.message_id)) return null;
+    const { label, model } = transcriptLabel(m, thread, isT3);
+    return JSON.stringify([loadedIsMain, isT3, label, model, m]);
   }
 
   function renderTranscriptRows(rows, targetStream, tid, thread, msgs, loadedIsMain, isT3, onExpand, liveById) {
     // Build one formatter lazily for new timestamps. A later render can pick up a new locale or zone.
     const clock = {};
-    msgs.forEach((m) => {
-      const kind = fwThreadMessageKind(m.role);
-      const model = m.model || (isT3 && kind === "assistant" ? thread.model || "T3" : "");
-      const label = kind === "user" ? "You" : kind === "system" ? "Fleet Watch" : model || m.provider || "Fleet Watch";
-      // Expand controls close over this specific load. Recreate them when switching views.
-      const version = !m.expandable && (m.id ?? m.message_id)
-        ? JSON.stringify([loadedIsMain, isT3, label, model, m]) : null;
+    const build = (m) => {
+      const { kind, model, label } = transcriptLabel(m, thread, isT3);
       const live = liveById?.get(historyId(m));
-      if (!live && rows.retain(m, version)) return;
       const cut = m.expandable && !onExpand ? " [truncated]" : "";
       const row = live || window.__fwCreateChatEntry(targetStream, kind, label, m.content + cut, {
         ...m, model, rag_trace: m.rag_trace || m.metadata?.rag_trace || m.metadata?.rag || m.rag,
@@ -71260,7 +71311,20 @@ function fwRecentWork(host, work) {
       }
       if (m.expandable && onExpand) row.appendChild(window.fwThreadTranscript.expandControl(m, onExpand));
       // A live turn can still be streaming ahead of the persisted text.
-      rows.add(row, live && live.dataset.rawMessage !== m.content ? null : version);
+      const version = transcriptVersion(m, thread, loadedIsMain, isT3);
+      return { row, version: live && live.dataset.rawMessage !== m.content ? null : version };
+    };
+    const viewport = window.fwChatViewport;
+    // Live rows that history does not own yet must stay in the mounted tail.
+    const from = viewport ? viewport.start(targetStream, tid, msgs, liveById && (m => {
+      const el = liveById.get(historyId(m));
+      return el && !el.dataset.mainHistory;
+    })) : 0;
+    if (from) rows.add(viewport.olderBar(targetStream, msgs, from, build));
+    msgs.slice(from).forEach((m) => {
+      if (!liveById?.get(historyId(m)) && rows.retain(m, transcriptVersion(m, thread, loadedIsMain, isT3))) return;
+      const { row, version } = build(m);
+      rows.add(row, version);
     });
   }
 
@@ -71450,6 +71514,7 @@ function fwRecentWork(host, work) {
   }
 
   function renderChatPoll() {
+    if (window.fwChatViewport?.defer(null, "chat-poll", renderChatPoll)) return;
     const uiSnap = window.__fwCapturePollUiState?.();
     try {
       if (!searchInput?.value.trim()) renderThreadList(allThreads, false);

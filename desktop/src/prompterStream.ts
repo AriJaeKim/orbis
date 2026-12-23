@@ -116,8 +116,8 @@ export function threadMessagesToStreamEntries(
     const seq = entries.length + 1;
     const text = d.summary && d.summary.trim().length > 0 ? d.summary : `${d.provider}/${d.model}`;
     const prior = last?.entries[seq - 1];
-    const unchanged = prior?.agent === d.id && prior.status === d.state && prior.text === text;
-    entries.push(unchanged ? prior : { seq, kind: "delegate", agent: d.id, status: d.state, text });
+    const unchanged = prior?.agent === d.id && prior.status === d.state && prior.model === d.model && prior.text === text;
+    entries.push(unchanged ? prior : { seq, kind: "delegate", agent: d.id, model: d.model, status: d.state, text });
   }
 
   return entries;

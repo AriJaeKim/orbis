@@ -177,10 +177,11 @@ describe("text-first conversation layout", () => {
     expect(html).toContain('<footer class="orch-composer">');
   });
 
-  it("keeps card entries when density is cards", () => {
+  it("keeps delegates as collapsed pills when density is cards", () => {
     const html = renderToStaticMarkup(<OrchestratorPageView {...orchBase} entries={entries} density="cards" />);
     expect(html).toContain("orch-density-cards");
-    expect(html).not.toContain("orch-activity-row");
+    expect(html).toContain("orch-activity-row");
+    expect(html).not.toContain('open=""');
     expect(html).toContain("Sub · cdef (working): ");
     expect(html).not.toContain('data-action="toggle-density"');
   });

@@ -1,4 +1,5 @@
 import { useChatLayoutEffect } from "./useChatLayoutEffect";
+import { TailList, useStickToBottom } from "../../chatViewport";
 import { PendingAttachment, useAttachmentStore, useLiveChatAttachments, type AttachmentStore } from "./LiveChatAttachments";
 import { COMPOSER_FILE_ACCEPT } from "../../composerUploads";
 import { modelEffort } from "../../carbon";
@@ -144,6 +145,8 @@ export function LiveChatComposerView({
   }
 
   const output = useReplyDisclosure(state.threadId, state.messages.filter(m => m.role === "assistant"));
+  const sent = state.messages.filter(m => m.role === "user");
+  const feed = useStickToBottom<HTMLElement>(state.threadId, state.messages, sent[sent.length - 1]?.id);
 
   return (
     <section className="lc-panel" aria-label="Live thread chat and prompt composer">
@@ -187,26 +190,23 @@ export function LiveChatComposerView({
         </div>
       </div>
 
-      <div className="lc-feed" role="log" aria-live="polite" aria-label="Thread messages">
-        {state.messages.length === 0 ? (
-          <div className="lc-empty">
-            {!recordedThread && "Describe your goal to start a live thread. "}Press Enter to send, Shift+Enter for a newline.
-          </div>
-        ) : (
-          state.messages.map((msg) => (
-            <MessageItem
-              key={msg.id}
-              message={msg}
-              disclosure={output.props(msg.id)}
-              onToggleCard={(cardId) => dispatch({ type: "TOGGLE_TOOL_CARD", messageId: msg.id, cardId })}
-              onApprove={msg.streaming && onApproveTool ? (cardId) => onApproveTool(msg.id, cardId) : undefined}
-              onReject={msg.streaming && onRejectTool ? (cardId) => onRejectTool(msg.id, cardId) : undefined}
-              pendingToolIds={msg.streaming ? pendingToolIds : undefined}
-              onRestore={onRestoreSubmission ? () => onRestoreSubmission(msg.id) : undefined}
-            />
-          ))
-        )}
-      </div>
+      <TailList as="div" className="lc-feed" role="log" aria-live="polite" aria-label="Thread messages"
+        listRef={feed.ref} onScroll={feed.onScroll} items={state.messages} scope={state.threadId} identity={msg => msg.id}
+        empty={<div className="lc-empty">
+          {!recordedThread && "Describe your goal to start a live thread. "}Press Enter to send, Shift+Enter for a newline.
+        </div>}
+        renderItem={msg => (
+          <MessageItem
+            key={msg.id}
+            message={msg}
+            disclosure={output.props(msg.id)}
+            onToggleCard={(cardId) => dispatch({ type: "TOGGLE_TOOL_CARD", messageId: msg.id, cardId })}
+            onApprove={msg.streaming && onApproveTool ? (cardId) => onApproveTool(msg.id, cardId) : undefined}
+            onReject={msg.streaming && onRejectTool ? (cardId) => onRejectTool(msg.id, cardId) : undefined}
+            pendingToolIds={msg.streaming ? pendingToolIds : undefined}
+            onRestore={onRestoreSubmission ? () => onRestoreSubmission(msg.id) : undefined}
+          />
+        )} />
 
       {onResumeFollowUps && (
         <div className="lc-status" role="status">
