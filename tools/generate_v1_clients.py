@@ -139,10 +139,10 @@ def contract_types(spec, routes):
                               "Deliver", "DeadTarget", "LoopGuard")):
             mailbox += definition
             module = "v1-mailbox"
-        elif name.startswith("ThreadLifecycle"):
+        elif name.startswith(("ThreadLifecycle", "Turn", "Dependency", "Settlement")):
             lifecycle += definition
             module = "v1-lifecycle"
-        elif name.startswith(("T3", "Turn", "Dependency", "Settlement", "Bookmark", "ClearThread",
+        elif name.startswith(("T3", "Bookmark", "ClearThread",
                               "ThreadBookmark", "ThreadClearResponse", "ThreadAppend", "ThreadAssistant",
                               "ThreadReceipt", "ThreadSummary", "ThreadList", "ThreadOutput",
                               "ThreadInterrupt", "ThreadTool")):
@@ -435,7 +435,7 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
         elif (path.startswith(("/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/", "/v1/updater/"))
                 or path in {"/v1/doctor", "/v1/estop"}):
             onboarding += "".join("  " + line for line in method.splitlines(keepends=True))
-        elif path.startswith(("/v1/cores", "/v1/projects", "/v1/prompt")):
+        elif path.startswith(("/v1/backlog", "/v1/cores", "/v1/custom-scripts", "/v1/projects", "/v1/prompt")):
             authoring += "".join("  " + line for line in method.splitlines(keepends=True))
         else:
             client += method

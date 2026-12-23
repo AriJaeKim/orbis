@@ -263,18 +263,6 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", V1_ROUTES.postAuthLogout); },
   async getAuthStatus<T>(request: Request<"GET", typeof V1_ROUTES.getAuthStatus, T>) {
     return request("GET", V1_ROUTES.getAuthStatus); },
-  async getBacklog<T>(request: Request<"GET", typeof V1_ROUTES.getBacklog, T>) {
-    return request("GET", V1_ROUTES.getBacklog); },
-  async postBacklog<T>(request: Request<"POST", typeof V1_ROUTES.postBacklog, T>) {
-    return request("POST", V1_ROUTES.postBacklog); },
-  async getBacklogBookmarks<T>(request: Request<"GET", typeof V1_ROUTES.getBacklogBookmarks, T>) {
-    return request("GET", V1_ROUTES.getBacklogBookmarks); },
-  async putBacklogBookmarks<T>(request: Request<"PUT", typeof V1_ROUTES.putBacklogBookmarks, T>) {
-    return request("PUT", V1_ROUTES.putBacklogBookmarks); },
-  async getBacklogStatusSummary<T>(request: Request<"GET", typeof V1_ROUTES.getBacklogStatusSummary, T>) {
-    return request("GET", V1_ROUTES.getBacklogStatusSummary); },
-  async postBacklogIdClose<T>(request: Request<"POST", string, T>, id: string) {
-    return request("POST", bind(V1_ROUTES.postBacklogIdClose, id)); },
   async getCapabilities<T>(request: Request<"GET", typeof V1_ROUTES.getCapabilities, T>) {
     return request("GET", V1_ROUTES.getCapabilities); },
   async postClarify<T>(request: Request<"POST", typeof V1_ROUTES.postClarify, T>) {
@@ -287,12 +275,6 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getColabPacing); },
   async getColabStatus<T>(request: Request<"GET", typeof V1_ROUTES.getColabStatus, T>) {
     return request("GET", V1_ROUTES.getColabStatus); },
-  async getCustomScripts<T>(request: Request<"GET", typeof V1_ROUTES.getCustomScripts, T>) {
-    return request("GET", V1_ROUTES.getCustomScripts); },
-  async postCustomScripts<T>(request: Request<"POST", typeof V1_ROUTES.postCustomScripts, T>) {
-    return request("POST", V1_ROUTES.postCustomScripts); },
-  async getCustomScriptsConfig<T>(request: Request<"GET", typeof V1_ROUTES.getCustomScriptsConfig, T>) {
-    return request("GET", V1_ROUTES.getCustomScriptsConfig); },
   async getCutoverReadiness<T>(request: Request<"GET", typeof V1_ROUTES.getCutoverReadiness, T>) {
     return request("GET", V1_ROUTES.getCutoverReadiness); },
   async getDashboardSnapshot<T>(request: Request<"GET", typeof V1_ROUTES.getDashboardSnapshot, T>) {

@@ -4,6 +4,18 @@ type Request<M, P, T> = (method: M, path: P) => Promise<T>;
 export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES,
   bind: (path: string, id: string, project?: boolean) => string) {
   return {
+    async getBacklog<T>(request: Request<"GET", typeof V1_ROUTES.getBacklog, T>) {
+      return request("GET", V1_ROUTES.getBacklog); },
+    async postBacklog<T>(request: Request<"POST", typeof V1_ROUTES.postBacklog, T>) {
+      return request("POST", V1_ROUTES.postBacklog); },
+    async getBacklogBookmarks<T>(request: Request<"GET", typeof V1_ROUTES.getBacklogBookmarks, T>) {
+      return request("GET", V1_ROUTES.getBacklogBookmarks); },
+    async putBacklogBookmarks<T>(request: Request<"PUT", typeof V1_ROUTES.putBacklogBookmarks, T>) {
+      return request("PUT", V1_ROUTES.putBacklogBookmarks); },
+    async getBacklogStatusSummary<T>(request: Request<"GET", typeof V1_ROUTES.getBacklogStatusSummary, T>) {
+      return request("GET", V1_ROUTES.getBacklogStatusSummary); },
+    async postBacklogIdClose<T>(request: Request<"POST", string, T>, id: string) {
+      return request("POST", bind(V1_ROUTES.postBacklogIdClose, id)); },
     async getCores<T>(request: Request<"GET", typeof V1_ROUTES.getCores, T>) {
       return request("GET", V1_ROUTES.getCores); },
     async postCores<T>(request: Request<"POST", typeof V1_ROUTES.postCores, T>) {
@@ -18,6 +30,12 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
       return request("PATCH", bind(V1_ROUTES.patchCoresId, id)); },
     async postCoresIdDuplicate<T>(request: Request<"POST", string, T>, id: string) {
       return request("POST", bind(V1_ROUTES.postCoresIdDuplicate, id)); },
+    async getCustomScripts<T>(request: Request<"GET", typeof V1_ROUTES.getCustomScripts, T>) {
+      return request("GET", V1_ROUTES.getCustomScripts); },
+    async postCustomScripts<T>(request: Request<"POST", typeof V1_ROUTES.postCustomScripts, T>) {
+      return request("POST", V1_ROUTES.postCustomScripts); },
+    async getCustomScriptsConfig<T>(request: Request<"GET", typeof V1_ROUTES.getCustomScriptsConfig, T>) {
+      return request("GET", V1_ROUTES.getCustomScriptsConfig); },
     async getProjects<T>(request: Request<"GET", typeof V1_ROUTES.getProjects, T>) {
       return request("GET", V1_ROUTES.getProjects); },
     async getProjectsProjectIdMemory<T>(request: Request<"GET", string, T>, projectId: string) {
