@@ -299,7 +299,19 @@ export type ProjectPool = {
   project_id: string;
   stretch_enabled?: boolean;
 };
-export type ProjectPoolReason = "disabled" | "no_demand" | "demand_met" | "at_max_workers" | "stretch_disabled" | "global_limit" | "draining" | "ram_gated" | "cpu_gated" | "provider_held" | "no_eligible_host" | "no_launchable_work";
+export type ProjectPoolReason =
+  | "disabled"
+  | "no_demand"
+  | "demand_met"
+  | "at_max_workers"
+  | "stretch_disabled"
+  | "global_limit"
+  | "draining"
+  | "ram_gated"
+  | "cpu_gated"
+  | "provider_held"
+  | "no_eligible_host"
+  | "no_launchable_work";
 export type ProjectPoolStatus = {
   active_workers: number;
   allocated_budget: number;
