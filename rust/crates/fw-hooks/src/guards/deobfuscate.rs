@@ -549,7 +549,7 @@ pub(super) fn normalize_for_detection(
         }
         // Keep separators throughout a Windows path, including relative script launches.
         if bytes[i] == b'\\' {
-            if !ps && matches!(bytes.get(i + 1), Some(b'\'' | b'"')) {
+            if !ps && matches!(bytes.get(i + 1), Some(b'\'' | b'"' | b'`')) {
                 // An escaped quote opens nothing. Keep the pair, or the rest of the line
                 // reads as quoted text.
                 windows_path = false;
@@ -629,8 +629,9 @@ pub(super) fn normalize_for_detection(
         let ch = joined[i..].chars().next().unwrap();
         dollars.push_char(&mut out, ch, ps);
         i += ch.len_utf8();
-        if ch == '$' && bytes.get(i) == Some(&b'{') {
-            out.push('{');
+        if ch == '$' && matches!(bytes.get(i), Some(b'{' | b'(')) {
+            windows_path &= bytes[i] == b'{';
+            out.push(bytes[i] as char);
             i += 1;
         }
     }
@@ -740,9 +741,9 @@ pub(super) fn deobfuscated_variants(command: &str, ps: bool) -> Result<Vec<Strin
     // read the text with only ESC removed.
     let literal = masked.contains('\x1b').then(|| masked.replace('\x1b', ""));
     for source in std::iter::once(masked).chain(literal) {
-        let normalized = normalize_for_detection(&source, ps, &mut budget)?;
-        let unquoted = unquote_simple_words(&normalized, ps, &mut budget)?;
-        for cand in [source, normalized, unquoted] {
+        let readings = ansi_c::readings(&source, ps, &mut budget)?;
+        let rewritten = readings.into_iter().flat_map(<[String; 2]>::from);
+        for cand in std::iter::once(source).chain(rewritten) {
             if cand != command && !out.contains(&cand) {
                 out.push(cand);
             }

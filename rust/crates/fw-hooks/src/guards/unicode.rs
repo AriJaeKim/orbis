@@ -207,7 +207,8 @@ pub(super) fn strip_ansi_invisible_and_fold(input: &str) -> String {
             // The shell does not read these two as the process ID.
             out.insert(out.len() - 1, '\\');
         }
-        if (ch == '\u{ff5b}' || (ch == '{' && changed == Some(out.len())))
+        if (matches!(ch, '\u{ff5b}' | '\u{ff08}')
+            || (matches!(ch, '{' | '(') && changed == Some(out.len())))
             && ends_in_plain_dollar(&out)
         {
             // The shell does not read these two as the start of an expansion.
