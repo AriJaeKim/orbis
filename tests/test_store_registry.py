@@ -158,6 +158,7 @@ class StoreRegistry(unittest.TestCase):
             ("estop_lock", "<parent>/.<state_dir>.estop-lock", "LockOrLog", "estop"),
             ("execution_unknown", "execution-unknown-*.json", "CanonicalJson", "execution_journal"),
             ("delegates", "sessions/delegates/*", "CanonicalJson", "threads::store"),
+            ("delegate_structured", "sessions/delegates/*.structured", "CanonicalJson", "threads::structured_output"),
             ("child_checkpoints", "child-checkpoints/*", "CanonicalJson", "runner::service::checkpoint"),
             ("restart_runs", "sessions/restart-runs/*", "CanonicalJson", "threads::store"),
             ("clear_events", "sessions/clear-events/*", "CanonicalJson", "threads::store"),
@@ -192,6 +193,8 @@ class StoreRegistry(unittest.TestCase):
             # Created only when a failover group is configured.
             ("failover_leases", "failover-leases.json", "CanonicalJson", "failover_leases"),
             ("failover_leases_lock", "failover-leases.json.lock", "LockOrLog", "failover_leases"),
+            # Written on the first replayed provider outage or held prompt only.
+            ("provider_outages", "provider-outages.sqlite3", "CanonicalSqlite", "provider_outage::store"),
             # Written on the first outbound remote delegate claim only.
             ("delegation_placement_claims", "delegation-placement-claims.json", "CanonicalJson", "workload_balancer::claims"),
         ):

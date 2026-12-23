@@ -75,3 +75,18 @@ fn delegate_task_single_and_batched_refuse_limited_caller_permission_modes() {
         assert_ne!(out.payload["reason"], "delegate_requires_full_access", "{tool}");
     }
 }
+
+#[test]
+fn delegate_task_forwards_an_optional_output_schema() {
+    let schema = json!({"type": "object", "required": ["count"]});
+    let mut args = map(json!({"prompt": "count files", "output_schema": schema}));
+    let sent = |args: &Map<String, Value>| match parse_request(DELEGATE_TASK, args) {
+        Ok(DelegateRequest::Create { task, .. }) => task.get("output_schema").cloned(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(sent(&args), Some(schema));
+    args.remove("output_schema");
+    assert_eq!(sent(&args), None);
+    args.insert("output_schema".into(), json!("object"));
+    assert!(parse_request(DELEGATE_TASK, &args).is_err());
+}

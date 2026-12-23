@@ -137,6 +137,12 @@ impl PromptTraceStore {
         inner.entries.get(id).is_some_and(|e| e.defer_terminal && !e.replay_blocked)
     }
 
+    /// A tool ran or an event was lost. A missing trace counts too, since it proves nothing.
+    pub(super) fn replay_blocked(&self, id: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.entries.get(id).is_none_or(|e| e.replay_blocked)
+    }
+
     pub(super) fn block_replay(&self, id: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = inner.entries.get_mut(id) {

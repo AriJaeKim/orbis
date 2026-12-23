@@ -194,6 +194,7 @@ pub(super) fn validate(descriptor: &Value, args: &Map<String, Value>) -> Result<
                     }))
             }),
             Some("boolean") => value.is_boolean(),
+            Some("object") => value.is_object(),
             Some("integer") => value.as_u64().is_some_and(|n| {
                 n >= prop["minimum"].as_u64().unwrap_or(0)
                     && n <= prop["maximum"].as_u64().unwrap_or(u64::MAX)

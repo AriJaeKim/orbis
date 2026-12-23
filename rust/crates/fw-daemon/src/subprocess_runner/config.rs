@@ -71,6 +71,8 @@ pub struct SubprocessRunnerConfig {
     /// Also sizes the separate limit on reservations and runs awaiting monitor cleanup,
     /// with a minimum of two and enough room for `max_concurrent_runs`.
     pub max_retained_finished_runs: usize,
+    /// Gap between delegate launches that share a provider route, in milliseconds (`0` = off).
+    pub prefix_stagger_ms: u64,
     /// Context tokens at which a delegated child checkpoints and a fresh one takes over.
     /// `None` leaves the choice to `child_checkpoint_hooks`.
     pub child_checkpoint_tokens: Option<u64>,
@@ -93,6 +95,7 @@ impl Default for SubprocessRunnerConfig {
             program_paths: BTreeMap::new(),
             max_concurrent_runs: 8,
             max_retained_finished_runs: MAX_RETAINED_FINISHED_RUNS,
+            prefix_stagger_ms: 0,
             child_checkpoint_tokens: None,
             child_checkpoint_hooks: None,
         }

@@ -27,6 +27,7 @@ mod auth;
 mod peers;
 mod peer_source;
 mod authority;
+mod delegate_schema;
 mod dispatch_pool;
 pub(crate) mod project_counts;
 pub(crate) mod projects;

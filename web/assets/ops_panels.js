@@ -114,10 +114,10 @@
     ]), ...(known ? [note(known[1])] : []));
   }
 
-  async function showDetail(pre, fn) {
+  async function showDetail(pre, fn, heading) {
     try {
       const data = await fn();
-      if (data !== undefined) { pre.hidden = false; pre.textContent = JSON.stringify(data, null, 2); }
+      if (data !== undefined) { pre.hidden = false; pre.textContent = [heading?.(data), JSON.stringify(data, null, 2)].filter(Boolean).join("\n\n"); }
     } catch (err) {
       pre.hidden = false;
       pre.textContent = formatErr(err);
@@ -269,8 +269,9 @@
         for (const d of list.slice(0, 12)) {
           const actions = [btn("Inspect", () => showDetail(delegateDetail, async () => {
             const res = await request("/v1/delegates/" + encodeURIComponent(d.id));
-            return res && res.delegate ? res.delegate : res;
-          }))];
+            const { delegate, structured_output, provider_outage } = res || {};
+            return delegate ? { ...delegate, structured_output, provider_outage } : res;
+          }, d => window.FwChatsDelegateRecovery?.outageText(d?.provider_outage)))];
           if (ACTIVE_STATES.has(String(d && d.state || "").toLowerCase()) && d.id) {
             actions.push(btn("Cancel", () => showDetail(delegateDetail, async () => {
               await request("/v1/delegates/" + encodeURIComponent(d.id) + "/cancel", { method: "POST", body: {} });

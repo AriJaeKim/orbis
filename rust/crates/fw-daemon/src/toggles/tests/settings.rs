@@ -74,6 +74,14 @@ fn dashboard_engine_apply_round_trips_and_rejects_form_data() {
         assert_eq!(loaded["max_ram_pct"], ram);
         assert_eq!(json!(saved_engine.limits.max_open_prs), open_prs);
     }
+    for (sent, status) in [(json!(30_001), 400), (json!(-1), 400), (json!("5"), 400), (json!(5_000), 200)] {
+        body["engine_settings"]["prefix_stagger_ms"] = sent;
+        assert_eq!(send(&body).status, status);
+    }
+    assert_eq!(store.load().unwrap().engine_settings.unwrap().prefix_stagger_ms, Some(5_000));
+    body["engine_settings"]["prefix_stagger_ms"] = Value::Null;
+    assert_eq!(send(&body).status, 200);
+    assert_eq!(store.load().unwrap().engine_settings.unwrap().prefix_stagger_ms, None);
     body["engine_settings"]["disk_free_gb"] = Value::Null;
     assert_eq!(send(&body).status, 200);
     assert_eq!(

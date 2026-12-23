@@ -183,6 +183,27 @@ def child_checkpoint_relaunch(wiring_status):
     )
 
 
+def delegate_hardening(wiring_status):
+    daemon = "rust/crates/fw-daemon/src/"
+    status = wiring_status((
+        (daemon + "http/delegate_schema.rs", "parse_output_schema"),
+        (daemon + "runner/structured.rs", "impl CompletionSink for StructuredSink"),
+        (daemon + "runner/outage_sink.rs", "impl CompletionSink for OutageSink"),
+        (daemon + "runner/service/launch.rs", "self.prefix_stagger("),
+        ("rust/crates/fw-mcp/src/tools/delegate_tools.rs", '"output_schema"'),
+        ("web/assets/ops_panels.js", "outageText("),
+    ))
+    return (
+        f"**Structured results, provider outages & launch gap** \u00b7 {status}. "
+        "`POST /v1/delegates` and `delegate_task` accept an optional `output_schema`. A reply "
+        "that does not match gets one read-only repair attempt. "
+        "With `usage_limit_recovery` on, a prompt or delegate that failed on a provider outage "
+        "before doing any work is retried up to seven times within an hour. A delegate waits "
+        "at most 15 minutes. `prefix_stagger_ms` (default 0) spaces out delegates that start on "
+        "the same model. See [Delegate results and recovery](DELEGATES.md)."
+    )
+
+
 def context_precedence(wiring_status):
     checks = (
         (

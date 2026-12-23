@@ -195,6 +195,7 @@ def evidence(settings, tools):
     details[ROUTING].extend([
         catalog_notes.tool_schema_sanitization(wiring_status),
         catalog_notes.child_checkpoint_relaunch(wiring_status),
+        catalog_notes.delegate_hardening(wiring_status),
         f"**OSS reuse check** \u00b7 {reuse_status}. Settings > General saves `oss_reuse_check` (default on) "
         "through /v1/toggles. Implementation and fix workers receive a pre-build search directive. "
         "Workers perform the search, locally only in air-gap mode. The daemon does not download code. "

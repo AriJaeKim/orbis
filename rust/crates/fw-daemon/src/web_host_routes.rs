@@ -446,6 +446,7 @@ pub struct WebHostConfig {
     pub(crate) schedule_pinned_quota_fallback: bool,
     pub(crate) scheduled_compute: Option<Arc<crate::http::schedule_dispatch::ScheduledConsole>>,
     held_prompts: Option<Arc<Mutex<BTreeMap<String, HeldPrompt>>>>,
+    pub(crate) outages: Option<Arc<crate::provider_outage::ProviderOutages>>,
     prompt_threads: Option<Arc<Mutex<ThreadStore>>>,
     prompt_wake_inbox: Arc<WakeInbox>,
     pub dynamic_rag: Option<Arc<DynamicRagStage>>,
@@ -455,8 +456,7 @@ pub struct WebHostConfig {
     pub(crate) cache_monitor: Arc<crate::cache_advice::Monitor>,
     pub(crate) local_llm: Arc<crate::local_llm::LocalLlm>,
     index_cache: Arc<Mutex<WebUiIndexCacheState>>,
-    /// Managed policy file read for the `limits.max_runtime_mode` ceiling on Claude permission
-    /// modes; injectable for tests.
+    /// Managed policy file with the `limits.max_runtime_mode` ceiling. Tests inject their own.
     pub(crate) managed_policy_path: PathBuf,
 }
 
@@ -5847,7 +5847,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         ] {
             let input = format!("{noise}{frame}");
             assert!(input.len() > limit);
-            let (out, _) = read_and_stream_stdout(
+            let (out, ..) = read_and_stream_stdout(
                 input.as_bytes(),
                 limit,
                 true,
@@ -5864,7 +5864,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         }
         let failed = format!(r#"{noise}{{"type":"result","result":"stale"}}
 {{"type":"turn.failed","error":{{"message":"failed"}}}}"#);
-        let (out, _) = read_and_stream_stdout(
+        let (out, ..) = read_and_stream_stdout(
             failed.as_bytes(),
             limit,
             true,
@@ -5879,7 +5879,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
         let huge = "x".repeat(limit + 1);
         let input = format!("{huge}\n{event}");
         let mut traced = Vec::new();
-        let (out, _) = read_and_stream_stdout(
+        let (out, _, cut) = read_and_stream_stdout(
             input.as_bytes(),
             limit,
             true,
@@ -5888,11 +5888,11 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             Instant::now(),
             &activity,
         );
-        assert_eq!(out.len(), limit + 1);
+        assert_eq!((out.len(), cut), (limit + 1, true));
         assert_eq!(traced, event.trim().as_bytes());
 
         let mut plain = noise.as_bytes();
-        let (out, _) = read_and_stream_stdout(
+        let (out, ..) = read_and_stream_stdout(
             &mut plain, limit, false, None, || {}, Instant::now(), &activity,
         );
         assert_eq!(out.len(), limit + 1);

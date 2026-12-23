@@ -58,6 +58,7 @@ export type DelegateRequest = {
   id?: string | null;
   isolation?: string | null;
   model?: string | null;
+  output_schema?: unknown;
   parent_run_id?: string | null;
   parent_thread_id: string;
   permission_mode?: PermissionMode;

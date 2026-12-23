@@ -4,8 +4,10 @@ use super::*;
 use fw_core::repetition_guard::RepetitionGuard;
 
 mod exit;
-pub(super) use exit::{agy_exit_error, agy_result_error, known_agy_status};
-pub(crate) use exit::{CliExit, cli_exit_failure, stderr_indicates_auth_prompt};
+mod outage;
+#[cfg(test)] pub(super) use exit::agy_exit_error;
+pub(super) use exit::{agy_result_error, known_agy_status, prompt_exit_error};
+pub(crate) use exit::{CliExit, captured_exit_failure, cli_exit_failure, stderr_indicates_auth_prompt};
 
 /// Use the operator-selected workspace or Documents for scheduled Claude runs.
 /// Do not silently promote the entire profile (or the daemon's cwd) to a
@@ -178,17 +180,17 @@ pub(super) fn drain_cli_pipe(
     started: Instant,
     last_activity_ms: &std::sync::atomic::AtomicU64,
     mut consume: impl FnMut(&[u8]),
-) {
+) -> bool {
     let mut chunk = [0u8; PROMPT_STDOUT_READ_CHUNK_BYTES];
     loop {
         match reader.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => return true,
             Ok(n) => {
                 last_activity_ms.store(elapsed_millis_u64(started), Ordering::Release);
                 consume(&chunk[..n]);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(_) => return false, // The rest of the output is lost.
         }
     }
 }
@@ -320,7 +322,8 @@ fn observe_response(
     }
 }
 
-pub(super) type CliCapture = (Vec<u8>, Vec<PathBuf>);
+/// Output, generated images, and whether any output was cut or lost.
+pub(super) type CliCapture = (Vec<u8>, Vec<PathBuf>, bool);
 
 // Keep the normal parser and overflow sentinel for short streams and plain
 // output. For verbose NDJSON, retain one complete reply frame independently
@@ -349,7 +352,7 @@ pub(super) fn read_and_stream_stdout(
     if !stream_json {
         let mut out = Vec::with_capacity(hard_cap.min(MAX_CLI_STDERR_BYTES));
         let mut observed = 0;
-        drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
+        let eof = drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
             out.extend_from_slice(&bytes[..bytes.len().min(hard_cap - out.len())]);
             // Borrow the capture buffer so a split UTF-8 scalar waits for its next byte.
             while observed < out.len() {
@@ -372,7 +375,8 @@ pub(super) fn read_and_stream_stdout(
                 }
             }
         });
-        return (out, Vec::new());
+        let cut = !eof || out.len() > limit;
+        return (out, Vec::new(), cut);
     }
 
     let mut images = Vec::new();
@@ -440,7 +444,7 @@ pub(super) fn read_and_stream_stdout(
             }
         }
     };
-    drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
+    let eof = drain_cli_pipe(reader, started, last_activity_ms, |bytes| {
         out.extend_from_slice(&bytes[..bytes.len().min(hard_cap - out.len())]);
         for part in bytes.split_inclusive(|&b| b == b'\n') {
             let content = part.strip_suffix(b"\n").unwrap_or(part);
@@ -457,12 +461,13 @@ pub(super) fn read_and_stream_stdout(
         }
     });
     finish_line(&line, overflowed);
+    let cut = !eof || out.len() > limit || lost_frame;
     // An image-only completion can have no agent_message at all. Never
     // use an image to turn a discarded oversized frame into success.
     if out.len() > limit && (!reply.is_empty() || (!lost_frame && !images.is_empty())) {
         out = reply;
     }
-    (out, images)
+    (out, images, cut)
 }
 
 pub(super) enum StdoutMsg {
@@ -654,9 +659,10 @@ mod tests {
         for tail in ["", message] {
             let input = format!("{image}\n{noise}{image}\n{tail}");
             assert!(input.len() > limit);
-            let (bytes, images) = read_and_stream_stdout(
+            let (bytes, images, cut) = read_and_stream_stdout(
                 input.as_bytes(), limit, true, None, || {}, Instant::now(), &AtomicU64::new(0),
             );
+            assert!(cut);
             assert_eq!(bytes, tail.as_bytes());
             assert_eq!(images, [PathBuf::from("one.png")]);
         }
@@ -672,7 +678,7 @@ mod tests {
         );
         for (input, json) in [(text, false), (&stream, true)] {
             let (a, b) = input.as_bytes().split_at(input.len() / 2);
-            let (out, _) = read_and_stream_stdout(
+            let (out, _, cut) = read_and_stream_stdout(
                 a.chain(b),
                 input.len(),
                 json,
@@ -681,6 +687,7 @@ mod tests {
                 Instant::now(),
                 &AtomicU64::new(0),
             );
+            assert!(!cut);
             assert_eq!(out, input.as_bytes());
         }
     }
@@ -701,7 +708,7 @@ mod tests {
         let input = format!("{first}{rest}");
         let mut traces = Vec::new();
         let mut warned = false;
-        let (out, _) = read_and_stream_stdout(
+        let (out, ..) = read_and_stream_stdout(
             first.as_bytes().chain(rest.as_bytes()),
             input.len(),
             true,
@@ -755,7 +762,7 @@ mod tests {
             (format!("{assistant_msg}"), true),
         ] {
             let mut warned = false;
-            let (out, _) = read_and_stream_stdout(
+            let (out, ..) = read_and_stream_stdout(
                 input.as_bytes(),
                 input.len(),
                 true,
@@ -776,7 +783,7 @@ mod tests {
         let (a, b) = input.as_bytes().split_at(phrase.len() - 2);
         let mut reader = a.chain(b).chain(&b"extra bytes past the capture limit"[..]);
         let mut warned = false;
-        let (out, _) = read_and_stream_stdout(
+        let (out, _, cut) = read_and_stream_stdout(
             &mut reader,
             input.len() - 1,
             false,
@@ -785,7 +792,7 @@ mod tests {
             Instant::now(),
             &AtomicU64::new(0),
         );
-        assert!(warned);
+        assert!(warned && cut);
         assert_eq!(out, input.as_bytes());
         assert_eq!(reader.read(&mut [0]).unwrap(), 0);
     }

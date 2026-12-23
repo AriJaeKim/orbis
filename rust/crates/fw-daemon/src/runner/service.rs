@@ -21,6 +21,7 @@ mod cancel_intent;
 mod checkpoint;
 mod dispatch;
 mod delivery;
+mod launch;
 mod packet;
 
 /// Per-subscriber bounded queue capacity for live [`OutputChunk`] fan-out.
@@ -107,6 +108,14 @@ impl CompletionSink for CoordinatedSink {
         ).map(Some).map_err(std::io::Error::other)
     }
 
+    fn relaunch_guard(
+        &self, id: &str, request: &super::RunRequest,
+    ) -> std::io::Result<Option<super::LaunchGuard>> {
+        self.guard_relaunch(
+            id, &request.parent_thread_id, request.provider.as_str(), request.permission_mode,
+        ).map(Some).map_err(std::io::Error::other)
+    }
+
     fn worker_launching(&self, id: &str) -> std::io::Result<()> {
         if id.starts_with("refill-BL-") {
             let dir = self.store.lock().map_err(|_| std::io::Error::other("store poisoned"))?
@@ -175,7 +184,10 @@ pub struct SessionService {
     pub(crate) project_rules: Option<crate::project_rules::Source>,
     store: Arc<Mutex<ThreadStore>>,
     pub(crate) loopback_executor: Option<Arc<crate::web_host_routes::HarnessPromptExecutor>>,
+    /// Outage budgets shared with held prompts. `None` unless recovery is on.
+    pub(crate) outages: Option<Arc<crate::provider_outage::ProviderOutages>>,
     loopback_cancels: Arc<Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
+    prefix_gate: super::prefix_gate::PrefixGate,
     pub(crate) delegate_logs_enabled: bool,
     pub(crate) verify_endpoint_enabled: bool,
     runner: Option<Arc<dyn AgentRunner>>,
@@ -234,6 +246,8 @@ impl SessionService {
             store: Arc::new(Mutex::new(store)),
             project_rules: None,
             loopback_executor: None,
+            outages: None,
+            prefix_gate: Default::default(),
             delegate_logs_enabled: false,
             verify_endpoint_enabled: false,
             runner,

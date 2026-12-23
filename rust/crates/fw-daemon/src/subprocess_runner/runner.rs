@@ -41,6 +41,8 @@ struct ExitedContext<'a> {
     stdout: &'a str,
     stdout_truncated: bool,
     stderr: &'a str,
+    /// Both streams were read to their end and nothing was cut.
+    complete: bool,
     survivors: fw_meters::Survivors,
 }
 
@@ -74,15 +76,21 @@ fn resolve_exited_outcome(
             ),
         }
     } else {
+        if ctx.complete
+            && let Some(wait) = crate::runner::replayable_outage(ctx.program, ctx.code, ctx.stdout, ctx.stderr)
+        {
+            sink.provider_outage(wait);
+        }
         let summary = if ctx.run_id.starts_with("sched-") {
             // Preserve machine-read cli_failed {json} receipts intact; survivors are
             // recorded on RunOutput.survivors and logged to stderr.
-            // Pass actual stdout so cli_exit_failure refuses replay after output.
-            crate::web_host_routes::cli_exit_failure(
+            // Pass actual stdout so the classifier refuses replay after output.
+            crate::web_host_routes::captured_exit_failure(
                 ctx.program,
                 ctx.code,
                 ctx.stderr.as_bytes(),
                 ctx.stdout.as_bytes(),
+                ctx.complete,
             )
             .to_string()
         } else {
@@ -100,8 +108,23 @@ fn resolve_exited_outcome(
     }
 }
 
-fn scheduled_reply(run_id: &str, state: DelegateState, stdout: &str) -> Option<String> {
-    (run_id.starts_with("sched-") && state.has_reply()).then(|| stdout.to_owned())
+fn scheduled_reply(run_id: &str, state: DelegateState, stdout: &str, wanted: bool) -> Option<String> {
+    ((wanted || run_id.starts_with("sched-")) && state.has_reply()).then(|| stdout.to_owned())
+}
+
+/// Holds one slot for work that follows a run. Taken before the run frees its own, so the
+/// two never exceed the limit.
+fn reserve_follow_up(
+    runs: &std::sync::Weak<Mutex<super::config::RunsState>>,
+    owner: u64,
+) -> Option<RunnerPermit> {
+    let runs = runs.upgrade()?;
+    runs.lock().ok()?.reserved_slots += 1;
+    Some(RunnerPermit::for_owner(owner, move || {
+        if let Ok(mut state) = runs.lock() {
+            state.reserved_slots = state.reserved_slots.saturating_sub(1);
+        }
+    }))
 }
 
 fn verified_agy(exe: &std::path::Path) -> bool {
@@ -125,8 +148,16 @@ impl AgentRunner for SubprocessAgentRunner {
                 .is_ok_and(|(exe, shim)| shim.is_none() && verified_agy(&exe)))
     }
 
+    fn run_timeout(&self) -> Option<Duration> {
+        (self.config.timeout_ms > 0).then(|| Duration::from_millis(self.config.timeout_ms))
+    }
+
     fn child_checkpoint_tokens(&self) -> Option<u64> {
         self.config.child_checkpoint_tokens.or_else(|| self.config.hook_checkpoint_tokens())
+    }
+
+    fn prefix_stagger_ms(&self) -> u64 {
+        self.config.prefix_stagger_ms
     }
 
     fn refill_occupancy(&self, persisted: usize, own_permit: bool) -> Option<usize> {
@@ -356,7 +387,7 @@ impl AgentRunner for SubprocessAgentRunner {
             if control.cancel_requested {
                 return Err(std::io::Error::other("delegate cancelled before spawn"));
             }
-            ChildGuard::spawn_in_tree(&mut cmd).map(|child| (child, guard.map(|g| g.live)))
+            ChildGuard::spawn_in_tree(&mut cmd).map(|child| (child, guard.and_then(|g| g.live)))
         });
         let (mut child_guard, live) = match spawned {
             Ok(guard) => guard,
@@ -527,6 +558,8 @@ impl AgentRunner for SubprocessAgentRunner {
         let timeout_ms = self.config.timeout_ms;
         let max_retained_finished_runs = self.config.max_retained_finished_runs;
         let runs_weak = Arc::downgrade(&self.runs);
+        let follow_up_runs = runs_weak.clone();
+        let owner_id = self.instance_id;
 
         // Keep a second reference until monitor startup succeeds or abort reaps the child.
         let workspace = Arc::new((workspace, private_home));
@@ -551,9 +584,9 @@ impl AgentRunner for SubprocessAgentRunner {
                 let (reason, survivors) = monitor_child(&monitor_entry, deadline);
 
                 let drain_deadline = Instant::now() + Duration::from_millis(PIPE_DRAIN_GRACE_MS);
-                let (stdout, stdout_truncated) =
+                let (stdout, stdout_truncated, stdout_complete) =
                     stdout_capture.wait_and_snapshot(drain_deadline, max_capture);
-                let (stderr, stderr_truncated) =
+                let (stderr, stderr_truncated, stderr_complete) =
                     stderr_capture.wait_and_snapshot(drain_deadline, max_capture);
 
                 // After a normal exit the guard is still in its slot: kill any grandchildren left
@@ -564,7 +597,8 @@ impl AgentRunner for SubprocessAgentRunner {
                 if let Some(note) = survivors.note() {
                     eprintln!("delegate {run_id} cleanup: {note}");
                 }
-                drop(monitor_workspace);
+                // A sink that may follow up keeps the workspace until it holds its own lease.
+                let monitor_workspace = sink.wants_full_reply().then_some(monitor_workspace);
 
                 let (state, exit_code, timed_out, cancelled, summary, reply_source) = match reason {
                     ExitReason::Cancelled => (
@@ -612,6 +646,7 @@ impl AgentRunner for SubprocessAgentRunner {
                                 stdout: &stdout,
                                 stdout_truncated,
                                 stderr: &stderr,
+                                complete: stdout_complete && stderr_complete,
                                 survivors,
                             },
                             sink.as_ref(),
@@ -622,7 +657,9 @@ impl AgentRunner for SubprocessAgentRunner {
 
                 // wait_and_snapshot already redacted stdout. Keep the normal
                 // 32 KiB delegate summary independent of scheduled output.
-                let reply = scheduled_reply(&run_id, state, &reply_source);
+                let reply = scheduled_reply(&run_id, state, &reply_source, sink.wants_full_reply());
+                let follow_up = reply.as_ref().filter(|_| sink.wants_full_reply())
+                    .and_then(|_| reserve_follow_up(&follow_up_runs, owner_id));
                 let run_output = RunOutput {
                     run_id: run_id.clone(),
                     state,
@@ -658,6 +695,10 @@ impl AgentRunner for SubprocessAgentRunner {
                 let _ = drained_rx
                     .recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
                 stop_output.store(true, Ordering::Release);
+                if let Some(permit) = follow_up {
+                    sink.keep_slot(permit);
+                }
+                drop(monitor_workspace);
                 sink.emit_with_reply(event, reply.as_deref());
             });
 

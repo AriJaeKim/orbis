@@ -486,6 +486,9 @@ pub struct DelegateRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Text targets accept bounded prompts only. No worktree, edit grant, tools or MCP.
     pub text_only: Option<bool>,
+    /// JSON Schema for the final reply. One read-only repair attempt when it does not match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub risk_level: Option<RiskLevel>,
     #[serde(skip_serializing_if = "Option::is_none")]

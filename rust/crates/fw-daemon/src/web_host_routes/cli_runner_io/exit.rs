@@ -1,6 +1,7 @@
 //! CLI output can contain prompts, paths and credentials. Only copy recognized
 //! diagnostic phrases, never arbitrary bytes, even from nominally redacted stderr.
 use super::super::{AGY_NEEDS_PERMISSION, PromptError, agy_reply_text};
+use super::outage;
 use serde::{Deserialize, Serialize};
 
 const PREFIX: &str = "cli_failed ";
@@ -8,6 +9,7 @@ const MAX_DIAGNOSTIC_BYTES: usize = 48;
 const GEMINI_AUTH_EXIT: i32 = 41;
 const GEMINI_AUTH_HINT: &str = "Sign in again with Gemini CLI on this host";
 const AMBIGUOUS_OUTPUT: &str = "ambiguous_output";
+const PROVIDER_OUTAGE: &str = "provider_outage";
 const OUTPUT_HINT: &str = "CLI failed after producing output";
 const MARKERS: &[(&str, &[&str])] = &[
     (
@@ -97,10 +99,21 @@ pub(crate) struct CliExit {
     exit_code: Option<i32>,
     pub(crate) failure_category: String,
     diagnostic: String,
+    /// Wait the provider asked for. Only set for an outage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retry_after_ms: Option<i64>,
 }
 
 impl CliExit {
+    /// A provider outage before the model said or did anything.
+    pub(crate) fn replay_safe_outage(&self) -> bool {
+        self.failure_category == PROVIDER_OUTAGE && self.diagnostic != OUTPUT_HINT
+    }
+
     pub(crate) fn retryable(&self) -> bool {
+        if self.failure_category == PROVIDER_OUTAGE {
+            return self.replay_safe_outage();
+        }
         !matches!(
             self.failure_category.as_str(),
             "auth_error" | "authentication" | AMBIGUOUS_OUTPUT
@@ -109,6 +122,12 @@ impl CliExit {
     }
 
     fn valid(&self) -> bool {
+        let outage = self.failure_category == PROVIDER_OUTAGE;
+        if self.retry_after_ms.is_some_and(|wait| {
+            !outage || !(0..=crate::provider_outage_budget::OUTAGE_WINDOW_MS).contains(&wait)
+        }) {
+            return false;
+        }
         if self.provider == "gemini" && self.exit_code == Some(GEMINI_AUTH_EXIT) {
             return self.failure_category == "auth_error" && self.diagnostic == GEMINI_AUTH_HINT;
         }
@@ -116,7 +135,9 @@ impl CliExit {
             self.provider.as_str(),
             "claude" | "codex" | "agy" | "gemini" | "unknown"
         ) && self.diagnostic.len() <= MAX_DIAGNOSTIC_BYTES
-            && ((self.failure_category == AMBIGUOUS_OUTPUT && self.diagnostic == OUTPUT_HINT)
+            && ((matches!(self.failure_category.as_str(), AMBIGUOUS_OUTPUT | PROVIDER_OUTAGE)
+                && self.diagnostic == OUTPUT_HINT)
+                || (outage && outage::known(&self.diagnostic))
                 || MARKERS.iter().any(|(category, markers)| {
                     *category == self.failure_category
                         && markers.contains(&self.diagnostic.as_str())
@@ -242,6 +263,10 @@ pub(in crate::web_host_routes) fn agy_result_error(
         {
             return Some(err);
         }
+        // The frame does not say whether tools ran first, so this outage is never replayed.
+        if !denied && outage::error_object(error).is_some() {
+            return Some(PromptError::ProviderOutage(outage_receipt("agy", None, None).summary()));
+        }
     }
     let code = AGY_STATUSES
         .iter()
@@ -278,17 +303,70 @@ pub(in crate::web_host_routes) fn agy_exit_error(
     None
 }
 
+/// Receipt for an outage. Without a replay-safe `found`, output may already have been produced.
+fn outage_receipt(provider: &str, exit_code: Option<i32>, found: Option<outage::Outage>) -> CliExit {
+    let retry_after_ms = found.as_ref().and_then(|found| found.retry_after_ms);
+    CliExit {
+        provider: provider.to_owned(),
+        exit_code,
+        failure_category: PROVIDER_OUTAGE.to_owned(),
+        diagnostic: found.filter(|found| found.replay_safe)
+            .map_or(OUTPUT_HINT, |found| found.diagnostic).to_owned(),
+        retry_after_ms,
+    }
+}
+
 pub(crate) fn cli_exit_failure(
     program: &'static str,
     code: Option<i32>,
     stderr: &[u8],
     stdout: &[u8],
 ) -> PromptError {
+    captured_exit_failure(program, code, stderr, stdout, true)
+}
+
+/// The error of a finished prompt, or `None` when the CLI succeeded.
+pub(in crate::web_host_routes) fn prompt_exit_error(
+    (program, agy_json): (&'static str, bool),
+    status: Option<std::process::ExitStatus>,
+    stderr: &[u8],
+    stdout: &[u8],
+    complete: bool,
+) -> Option<PromptError> {
+    let code = status.and_then(|status| status.code());
+    let agy = agy_json.then(|| agy_exit_error(code, stderr, stdout)).flatten();
+    agy.or_else(|| {
+        (!status.is_some_and(|status| status.success()))
+            .then(|| captured_exit_failure(program, code, stderr, stdout, complete))
+    })
+}
+
+/// `complete` is false when output or a trace event was lost. The lost part can be work,
+/// so such an outage is never replayed.
+pub(crate) fn captured_exit_failure(
+    program: &'static str,
+    code: Option<i32>,
+    stderr: &[u8],
+    stdout: &[u8],
+    complete: bool,
+) -> PromptError {
     let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    let stdout = String::from_utf8_lossy(stdout).to_ascii_lowercase();
+    let raw_stdout = String::from_utf8_lossy(stdout);
+    let stdout = raw_stdout.to_ascii_lowercase();
+    let mut found_outage = None;
     let (category, diagnostic) = MARKERS
         .iter()
         .find_map(|(category, markers)| {
+            // Quota, permission and sign-in failures come first. They need a person, not a replay.
+            if *category == "process_error" {
+                found_outage = outage::detect(program, &stderr, &raw_stdout);
+                if let Some(found) = &mut found_outage {
+                    found.replay_safe &= complete;
+                }
+                if found_outage.is_some() {
+                    return Some((PROVIDER_OUTAGE, OUTPUT_HINT));
+                }
+            }
             let marker = markers.iter().find(|m| {
                 stderr.contains(**m) || (*category != "timeout" && stdout.contains(**m))
             })?;
@@ -312,7 +390,11 @@ pub(crate) fn cli_exit_failure(
         exit_code: code,
         failure_category: category.to_owned(),
         diagnostic: diagnostic.to_owned(),
+        retry_after_ms: None,
     };
+    if found_outage.is_some() {
+        exit = outage_receipt(program, code, found_outage);
+    }
     if !matches!(program, "claude" | "codex" | "agy" | "gemini") {
         exit.provider = "unknown".into();
     }
@@ -321,6 +403,7 @@ pub(crate) fn cli_exit_failure(
     match exit.failure_category.as_str() {
         "quota_exhausted" => PromptError::QuotaExhausted(summary),
         "timeout" => PromptError::Timeout(summary),
+        PROVIDER_OUTAGE => PromptError::ProviderOutage(summary),
         _ => PromptError::Backend(summary),
     }
 }
@@ -330,6 +413,17 @@ mod tests {
     use super::*;
     use crate::web_host_routes::prompt_backend_error_response;
     use serde_json::{Value, json};
+
+    #[test]
+    fn an_incomplete_capture_is_never_replayable() {
+        for (complete, diagnostic) in [(true, "http_503"), (false, OUTPUT_HINT)] {
+            let error = captured_exit_failure("codex", Some(1), b"HTTP 503", b"", complete);
+            let PromptError::ProviderOutage(summary) = error else { panic!("{error:?}") };
+            let exit = CliExit::parse(&summary).unwrap();
+            assert_eq!(exit.diagnostic, diagnostic);
+            assert_eq!(exit.replay_safe_outage(), complete);
+        }
+    }
 
     #[test]
     fn agy_terminal_status_precedes_denied_actions() {
@@ -404,6 +498,40 @@ mod tests {
             b"",
             b"not logged in",
         )));
+    }
+
+    #[test]
+    fn an_outage_ranks_after_account_failures_and_replays_only_before_output() {
+        let classify = |stderr: &str, stdout: &str| {
+            let error = cli_exit_failure("codex", Some(1), stderr.as_bytes(), stdout.as_bytes());
+            let exit = CliExit::parse(&error.to_string()).unwrap();
+            (matches!(error, PromptError::ProviderOutage(_)), exit)
+        };
+        for (stderr, category) in [
+            ("HTTP 503: usage limit", "quota_exhausted"),
+            ("HTTP 503: permission denied", "permission_denied"),
+            ("HTTP 503: unauthorized", "authentication"),
+            ("connection refused", "process_error"),
+        ] {
+            let (outage, exit) = classify(stderr, "");
+            assert_eq!((outage, exit.failure_category.as_str()), (false, category), "{stderr}");
+        }
+        let (outage, exit) = classify("HTTP 503 broken pipe\nretry-after: 90", "");
+        assert!(outage && exit.replay_safe_outage() && exit.retryable());
+        assert_eq!((exit.diagnostic.as_str(), exit.retry_after_ms), ("http_503", Some(90_000)));
+        let (outage, exit) = classify("HTTP 503", "half a reply");
+        assert!(outage && !exit.replay_safe_outage() && !exit.retryable());
+        let mut forged = json!(classify("HTTP 503", "").1);
+        for (field, value) in [("retry_after_ms", json!(-1)), ("diagnostic", json!("SECRET"))] {
+            let kept = std::mem::replace(&mut forged[field], value);
+            assert!(CliExit::from_error(&forged).is_none(), "{field}");
+            forged[field] = kept;
+        }
+        let frame = json!({"result":{"status":"ERROR","error":{"code":503,"message":"busy"}}});
+        let Some(PromptError::ProviderOutage(raw)) = agy_result_error(frame.as_object().unwrap()) else {
+            panic!("expected an outage");
+        };
+        assert!(!CliExit::parse(&raw).unwrap().replay_safe_outage());
     }
 
     #[test]

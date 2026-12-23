@@ -90,3 +90,70 @@ fn input_confirmation_obeys_deadline_and_interrupt() {
     assert!(matches!(confirm_input(rx, || None, timeout),
         Err(PromptError::InvalidInput(code)) if code == "prompt_interrupted"));
 }
+
+/// Runs a `codex` stub that writes `stderr` and fails. Tells whether its outage may be replayed.
+fn stub_outage_is_replayable(label: &str, stderr: &str, traces: Option<&PromptTraceStore>) -> bool {
+    let dir = crate::storage::tests::temp_root(&format!("fw-prompt-outage-{label}"));
+    fs::write(dir.join("err"), stderr).unwrap();
+    #[cfg(windows)]
+    fs::write(dir.join("codex.cmd"), "@echo off\r\ntype \"%~dp0err\" 1>&2\r\nexit /b 1\r\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let cli = dir.join("codex");
+        fs::write(&cli, "#!/bin/sh\ncat \"$(dirname \"$0\")/err\" >&2\nexit 1\n").unwrap();
+        fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = std::env::join_paths(
+        std::iter::once(dir.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    ).unwrap();
+    let runner = StdCliPromptRunner::new().with_path_override(path).with_workspace_dir(&dir);
+    let exec = HarnessPromptExecutor::unavailable().with_cli_runner(Arc::new(runner));
+    let req = ResolvedPromptRequest {
+        prompt: "task".into(), provider: "codex".into(), model: None,
+        effort: None, project: None, attachments: vec![], history: vec![],
+        prompt_id: Some("outage-turn".into()),
+        permission_mode: None,
+        agy_mode: Default::default(),
+    };
+    let error = exec.execute_with_trace(&req, traces).unwrap_err();
+    let PromptError::ProviderOutage(summary) = &error else { panic!("{error:?}") };
+    CliExit::parse(summary).unwrap().replay_safe_outage()
+}
+
+#[test]
+fn an_outage_with_cut_output_or_a_blocked_trace_is_not_replayed() {
+    let outage = "HTTP 503: overloaded\n";
+    let traces = PromptTraceStore::new();
+    assert!(stub_outage_is_replayable("plain", outage, Some(&traces)));
+    let long = format!("{outage}{}", "x".repeat(MAX_CLI_STDERR_BYTES));
+    assert!(!stub_outage_is_replayable("cut", &long, None));
+    traces.block_replay("outage-turn");
+    assert!(!stub_outage_is_replayable("blocked", outage, Some(&traces)));
+}
+
+#[test]
+fn a_read_error_marks_the_output_as_cut() {
+    struct Fails(Option<std::io::ErrorKind>);
+    impl std::io::Read for Fails {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            self.0.take().map_or(Ok(0), |kind| Err(kind.into()))
+        }
+    }
+    let line = b"{\"type\":\"turn.started\"}\n";
+    let activity = std::sync::atomic::AtomicU64::new(0);
+    for (error, lost) in [
+        (None, false),
+        (Some(std::io::ErrorKind::Interrupted), false),
+        (Some(std::io::ErrorKind::Other), true),
+    ] {
+        let reader = || std::io::Read::chain(line.as_slice(), Fails(error));
+        assert_eq!(drain_cli_pipe(reader(), Instant::now(), &activity, |_| {}), !lost);
+        for json in [false, true] {
+            let (out, _, cut) = read_and_stream_stdout(
+                reader(), 1024, json, None, || {}, Instant::now(), &activity,
+            );
+            assert_eq!((out.as_slice(), cut), (line.as_slice(), lost), "{error:?} {json}");
+        }
+    }
+}

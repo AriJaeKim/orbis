@@ -308,7 +308,11 @@ impl LoopbackServer {
                 probe.headers.push(("Access-Control-Allow-Origin", "*".into()));
                 probe
             } else {
-                json_response(200, &health_value(self.environment, self.web_host.demo_mode))
+                let mut health = health_value(self.environment, self.web_host.demo_mode);
+                if let Some(outages) = &self.web_host.outages {
+                    health["outage_store_degraded"] = json!(outages.degraded());
+                }
+                json_response(200, &health)
             };
             encode_api_json(&head, &mut response);
             if head.method == "HEAD" {

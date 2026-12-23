@@ -93,6 +93,14 @@ impl DelegateRunnerConfig {
                 })?;
             runner.max_retained_finished_runs = cap;
         }
+        if !section["prefix_stagger_ms"].is_null() {
+            runner.prefix_stagger_ms = section["prefix_stagger_ms"]
+                .as_u64()
+                .filter(|&n| n <= crate::runner::MAX_PREFIX_STAGGER_MS)
+                .ok_or_else(|| {
+                    invalid("delegate_runner.prefix_stagger_ms must be an integer in 0..=30000")
+                })?;
+        }
         if !section["child_checkpoint_tokens"].is_null() {
             let tokens = section["child_checkpoint_tokens"]
                 .as_u64()

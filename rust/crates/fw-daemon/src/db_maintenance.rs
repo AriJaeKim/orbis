@@ -121,6 +121,7 @@ fn dispatch_canonical_store(state_dir: &Path, id: &str) -> Option<StoreOutcome> 
         )),
         "project_memory" => Some(crate::project_memory::maintain_store(state_dir)),
         "backlog" => Some(crate::backlog::maintain_store(state_dir)),
+        "provider_outages" => Some(crate::provider_outage::maintain_store(state_dir)),
         _ => None,
     }
 }

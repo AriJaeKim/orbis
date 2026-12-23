@@ -47,6 +47,11 @@ impl ThreadStore {
         Ok(self.delegate_path(id)?.with_extension("handover.lock"))
     }
 
+    /// Structured-output state beside the record. Folder scans skip it: it is not `.json`.
+    pub(super) fn delegate_structured_path(&self, id: &str) -> Result<PathBuf, StoreError> {
+        Ok(self.delegate_path(id)?.with_extension("structured"))
+    }
+
     pub(super) fn messages_path(&self, id: &str) -> PathBuf {
         self.threads_dir.join(format!("{id}.messages.jsonl"))
     }

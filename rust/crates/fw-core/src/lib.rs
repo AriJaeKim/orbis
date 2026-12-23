@@ -41,6 +41,7 @@ pub mod resource_scaling;
 pub mod routing_receipt;
 pub mod schedule_actions;
 pub mod scheduler;
+pub mod output_schema;
 pub mod schema_sanitizer;
 pub mod secret_references;
 pub mod secrets;

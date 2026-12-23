@@ -446,7 +446,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             );
             let _ = out_tx.send(StdoutMsg::Done(capture));
         });
-        let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+        let (err_tx, err_rx) = mpsc::channel::<(Vec<u8>, bool)>();
         // Background server diagnostics do not constitute interactive Gemini progress.
         let interactive_gemini = !self.scheduled && matches!(program, "agy" | "gemini");
         let err_activity = if interactive_gemini {
@@ -456,14 +456,16 @@ impl CliPromptRunner for StdCliPromptRunner {
         };
         let err_auth = Arc::clone(&saw_stderr_auth);
         thread::spawn(move || {
-            let mut out = Vec::with_capacity(MAX_CLI_STDERR_BYTES);
-            drain_cli_pipe(stderr, started, &err_activity, |bytes| {
-                out.extend_from_slice(&bytes[..bytes.len().min(MAX_CLI_STDERR_BYTES - out.len())]);
+            let (mut out, mut cut) = (Vec::with_capacity(MAX_CLI_STDERR_BYTES), false);
+            let eof = drain_cli_pipe(stderr, started, &err_activity, |bytes| {
+                let kept = bytes.len().min(MAX_CLI_STDERR_BYTES - out.len());
+                cut |= kept < bytes.len();
+                out.extend_from_slice(&bytes[..kept]);
                 if is_agy_json && !err_auth.load(Ordering::Relaxed) && stderr_indicates_auth_prompt(&out) {
                     err_auth.store(true, Ordering::Release);
                 }
             });
-            let _ = err_tx.send(out);
+            let _ = err_tx.send((out, cut || !eof));
         });
         let emit_line = |line: &[u8]| {
             if let (Some(pid), Some(store)) = (trace_prompt_id.as_deref(), effective_trace) {
@@ -500,7 +502,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             ));
             PromptError::Timeout(code.into())
         };
-        let (out_bytes, images) = (|| -> Result<CliCapture, PromptError> {
+        let (out_bytes, images, _) = (|| -> Result<CliCapture, PromptError> {
             let mut stdout_done: Option<CliCapture> = None;
             let mut auth_detected_at: Option<Instant> = None;
             let status = loop {
@@ -580,7 +582,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 }
             };
 
-            let (out_bytes, images) = match stdout_done {
+            let (out_bytes, images, out_cut) = match stdout_done {
                 Some(b) => b,
                 None => loop {
                     let Some((timeout_code, wait_dur)) = remaining_wait() else {
@@ -597,27 +599,23 @@ impl CliPromptRunner for StdCliPromptRunner {
                     }
                 },
             };
-            let err_bytes = {
+            let (err_bytes, err_cut) = {
                 let Some((timeout_code, wait_dur)) = remaining_wait() else {
                     return Err(timeout_err("cli_idle_timeout"));
                 };
                 match err_rx.recv_timeout(wait_dur) {
                     Ok(b) => b,
                     Err(mpsc::RecvTimeoutError::Timeout) => return Err(timeout_err(timeout_code)),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => (Vec::new(), true),
                 }
             };
 
-            let code = status.and_then(|s| s.code());
-            let agy_error = if is_agy_json {
-                cli_runner_io::agy_exit_error(code, &err_bytes, &out_bytes)
-            } else {
-                None
-            };
-            if let Some(error) = agy_error.or_else(|| {
-                (!status.is_some_and(|s| s.success()))
-                    .then(|| cli_exit_failure(program, code, &err_bytes, &out_bytes))
-            }) {
+            let blocked = trace_prompt_id.as_deref().zip(effective_trace)
+                .is_some_and(|(pid, store)| store.replay_blocked(pid));
+            let complete = !(out_cut || err_cut || blocked);
+            if let Some(error) = cli_runner_io::prompt_exit_error(
+                (program, is_agy_json), status, &err_bytes, &out_bytes, complete,
+            ) {
                 push_trace(PromptTraceEvent::new(
                     "error",
                     "CLI failed",
@@ -631,7 +629,7 @@ impl CliPromptRunner for StdCliPromptRunner {
             if let Some(input) = input
                 && let Err(err) = confirm_input(input, remaining_wait, timeout_err)
             {
-                if matches!(err, PromptError::Backend(_)) {
+                if matches!(err, PromptError::Backend(_) | PromptError::ProviderOutage(_)) {
                     push_trace(PromptTraceEvent::new(
                         "error",
                         "CLI input incomplete",
@@ -654,7 +652,7 @@ impl CliPromptRunner for StdCliPromptRunner {
                 return Err(PromptError::Backend("cli_output_too_large".into()));
             }
 
-            Ok((out_bytes, images))
+            Ok((out_bytes, images, out_cut))
         })()?;
 
         let raw_out = String::from_utf8_lossy(&out_bytes);

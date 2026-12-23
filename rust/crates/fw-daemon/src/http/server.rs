@@ -520,7 +520,7 @@ impl LoopbackServer {
             })
             .is_err()
         {
-            self.web_host.restore_held_prompt(held);
+            let _ = self.web_host.restore_held_prompt(held);
         }
     }
 
