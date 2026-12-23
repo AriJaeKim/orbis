@@ -1,18 +1,32 @@
 use super::daemon_client::{
     boolean, caller_requires_full_access, client_request_id, descriptor, id, integer, output,
-    string, validate, DaemonClient, PERMISSION_MODE_ENV,
+    string, text, validate, DaemonClient, PERMISSION_MODE_ENV,
 };
+use super::rag_search::percent_encode;
 use super::{BadArguments, ToolOutput};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-pub(super) const NAMES: &[&str] = &["schedule_task", "schedule_list", "schedule_delete"];
+/// 128 characters of at most four UTF-8 bytes; the daemon counts the characters.
+const MAX_NOTE_KEY_BYTES: usize = 4 * 128;
+const MAX_NOTE_VALUE_BYTES: usize = 16 * 1024;
+
+pub(super) const NAMES: &[&str] = &[
+    "schedule_task",
+    "schedule_list",
+    "schedule_delete",
+    "schedule_notepad",
+];
 
 fn caller_schedule_blocker(permission_mode: Option<&str>) -> Option<ToolOutput> {
     caller_requires_full_access(
         permission_mode,
         "schedule_creation_requires_full_access",
-        "Limited agent sessions cannot create, edit, or delete schedules via schedule_task or schedule_delete because scheduled runs can execute outside the caller's permission limit.",
+        concat!(
+            "Limited agent sessions cannot create, edit, or delete schedules via schedule_task or ",
+            "schedule_delete, or set or delete their notes via schedule_notepad, because scheduled ",
+            "runs can execute outside the caller's permission limit."
+        ),
     )
 }
 
@@ -77,7 +91,46 @@ pub(super) fn tool(name: &str) -> Value {
             false,
             true,
         ),
+        "schedule_notepad" => descriptor(
+            name,
+            concat!(
+                "Notes a saved schedule keeps between runs and adds to its next prompt. ",
+                "get reads them, set needs key and value, delete needs key. ",
+                "A value holds 16 KiB and one schedule 64 KiB."
+            ),
+            json!({
+                "id": id(),
+                "action": {"type":"string","enum":["get","set","delete"]},
+                "key": string(MAX_NOTE_KEY_BYTES), "value": text(MAX_NOTE_VALUE_BYTES)
+            }),
+            &["id", "action"],
+            false,
+            true,
+        ),
         _ => unreachable!("unknown schedule tool"),
+    }
+}
+
+/// Method, route and body of one notepad call.
+fn notepad_request(
+    args: &Map<String, Value>,
+) -> Result<(&'static str, String, Option<Value>), BadArguments> {
+    let route = format!(
+        "/v1/schedules/{}/notepad",
+        args["id"].as_str().expect("validated ID")
+    );
+    match (args["action"].as_str(), args.get("key"), args.get("value")) {
+        (Some("get"), None, None) => Ok(("GET", route, None)),
+        (Some("set"), Some(key), Some(value)) => {
+            Ok(("PUT", route, Some(json!({"key":key,"value":value}))))
+        }
+        (Some("delete"), Some(key), None) => {
+            let key = percent_encode(key.as_str().expect("validated key"));
+            Ok(("DELETE", format!("{route}?key={key}"), None))
+        }
+        _ => Err(BadArguments(
+            "get takes no key, set takes key and value, delete takes key".into(),
+        )),
     }
 }
 
@@ -161,6 +214,18 @@ fn handle_call_with_permission(
             return Ok(blocker);
         }
     }
+    if name == "schedule_notepad" {
+        let (method, route, body) = notepad_request(args)?;
+        // Notes join the prompt of later runs, so writing one is a schedule change.
+        if let Some(blocker) =
+            caller_schedule_blocker(caller_permission_mode).filter(|_| method != "GET")
+        {
+            return Ok(blocker);
+        }
+        return Ok(output(DaemonClient::connect(skill_dir).and_then(
+            |client| client.request(method, &route, body.as_ref()),
+        )));
+    }
     let once = args.get("once") == Some(&Value::Bool(true));
     Ok(output((|| {
         let client = DaemonClient::connect(skill_dir)?;
@@ -200,6 +265,19 @@ fn handle_call_with_permission(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_value_may_be_blank_and_keeps_its_other_bounds() {
+        let check = |key: &str, value: &str| {
+            let args = json!({"id":"sch-1","action":"set","key":key,"value":value});
+            validate(&tool("schedule_notepad"), args.as_object().unwrap()).is_ok()
+        };
+        assert!(check("k", "") && check("k", " \n"));
+        assert!(check("k", &"v".repeat(MAX_NOTE_VALUE_BYTES)));
+        assert!(!check("k", &"v".repeat(MAX_NOTE_VALUE_BYTES + 1)));
+        assert!(!check("k", "a\0b"));
+        assert!(!check("", "v") && !check(" ", "v"), "a key is still required");
+    }
 
     #[test]
     fn schedule_rejects_invalid_compute_before_connecting() {
@@ -282,6 +360,8 @@ mod tests {
             "reset_compute": true
         });
         let delete = json!({"id": "sch-1"});
+        let set_note = json!({"id": "sch-1", "action": "set", "key": "k", "value": "v"});
+        let delete_note = json!({"id": "sch-1", "action": "delete", "key": "k"});
         let list = json!({"compact": true});
         let missing = Path::new("unused-nonexistent-skill-dir");
 
@@ -291,6 +371,8 @@ mod tests {
                 ("schedule_task", &edit_compute),
                 ("schedule_task", &reset_compute),
                 ("schedule_delete", &delete),
+                ("schedule_notepad", &set_note),
+                ("schedule_notepad", &delete_note),
             ] {
                 let out = handle_call_with_permission(
                     tool,
@@ -317,6 +399,19 @@ mod tests {
             assert_ne!(
                 list_out.payload["reason"], "schedule_creation_requires_full_access",
                 "schedule_list {mode}"
+            );
+        }
+        for args in [&set_note, &delete_note] {
+            let out = handle_call_with_permission(
+                "schedule_notepad",
+                args.as_object().unwrap(),
+                missing,
+                Some("full_access"),
+            )
+            .expect("full access reaches the daemon call");
+            assert_ne!(
+                out.payload["reason"], "schedule_creation_requires_full_access",
+                "{args}"
             );
         }
         assert!(caller_schedule_blocker(None).is_none());

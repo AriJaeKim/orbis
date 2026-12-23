@@ -86,12 +86,13 @@ impl ScheduleStore {
                 item.finished_at_ms,
                 cleaned,
                 summary,
+                (item.tool_calls_attempted, item.no_change),
             ));
         }
         let publications = self.mutate_and_persist(|staged| {
             let mut changed = false;
             let mut publications = Vec::new();
-            for (output, schedule_id, occurrence_id, status, finished_at_ms, cleaned, summary) in
+            for (output, schedule_id, occurrence_id, status, finished_at_ms, cleaned, summary, (tool_calls_attempted, no_change)) in
                 prepared
             {
                 // A schedule deleted while its run was in flight has nowhere to record.
@@ -107,9 +108,17 @@ impl ScheduleStore {
                     run.status = status;
                     run.finished_at_ms = Some(finished_at_ms);
                     run.summary = summary;
+                    run.tool_calls_attempted = tool_calls_attempted;
                     let number = run.run_number;
                     record.last_outcome = Some(cleaned.clone());
                     stall::terminal(record, number, status, &cleaned);
+                    retry_ladder::terminal(record, retry_ladder::Finished {
+                        run_number: number,
+                        status,
+                        finished_at_ms,
+                        tool_calls_attempted,
+                        no_change,
+                    });
                     changed = true;
                 }
             }
@@ -166,7 +175,7 @@ impl ScheduleService {
                     for item in &outcomes {
                         retries.manual_occurrences.remove(&item.occurrence_id);
                         retries.manual_claims.remove(&item.occurrence_id);
-                        retries.busy_since.remove(&item.occurrence_id);
+                        retries.forget_busy(&item.occurrence_id);
                     }
                     retries.pending_outputs.extend(failed_outputs);
                 }
@@ -275,7 +284,7 @@ impl ScheduleService {
                             let mut retries = self.lock_retries();
                             retries.manual_occurrences.remove(&run.occurrence_id);
                             retries.attempted.remove(&run.occurrence_id);
-                            retries.busy_since.remove(&run.occurrence_id);
+                            retries.forget_busy(&run.occurrence_id);
                             continue;
                         }
                         Err(err) => Err((err, Some(lock))),
@@ -285,7 +294,7 @@ impl ScheduleService {
                         Ok(Some(lock)) => Ok(Some(lock)),
                         Ok(None) => {
                             let mut retries = self.lock_retries();
-                            retries.busy_since.remove(&run.occurrence_id);
+                            retries.forget_busy(&run.occurrence_id);
                             retries.recover_orphans = true;
                             continue;
                         }
@@ -302,7 +311,7 @@ impl ScheduleService {
                     report.failed += 1;
                     let mut retries = self.lock_retries();
                     retries.attempted.remove(&run.occurrence_id);
-                    retries.busy_since.remove(&run.occurrence_id);
+                    retries.forget_busy(&run.occurrence_id);
                     drop(retries);
                     let outcome = DispatchedOccurrenceOutcome {
                         schedule_id: run.schedule_id.clone(),
@@ -310,6 +319,8 @@ impl ScheduleService {
                         status: OccurrenceStatus::Failed,
                         finished_at_ms: Utc::now().timestamp_millis().max(now_ms),
                         outcome: sanitize_outcome(&format!("{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}")),
+                        tool_calls_attempted: Some(0),
+                        no_change: false,
                     };
                     let output = Output::new(&format!("{SCHEDULE_OUTCOME_ERROR_PREFIX}{msg}"));
                     match self.store.record_with_outputs(
@@ -361,7 +372,7 @@ impl ScheduleService {
                     Ok(None) => {
                         let mut retries = self.lock_retries();
                         retries.attempted.remove(&run.occurrence_id);
-                        retries.busy_since.remove(&run.occurrence_id);
+                        retries.forget_busy(&run.occurrence_id);
                         retries.recover_orphans = true;
                         continue;
                     }
@@ -370,13 +381,17 @@ impl ScheduleService {
                         report.store_error = Some(format_error_outcome(&e));
                         let mut retries = self.lock_retries();
                         retries.attempted.remove(&run.occurrence_id);
-                        retries.busy_since.remove(&run.occurrence_id);
+                        retries.forget_busy(&run.occurrence_id);
                         retries.recover_orphans = true;
                         continue;
                     }
                 }
             } else { None };
-            self.lock_retries().running.insert(run.occurrence_id.clone());
+            let attempt = {
+                let mut retries = self.lock_retries();
+                retries.running.insert(run.occurrence_id.clone());
+                prompt_context::Attempt::resuming(retries.monitor_seen.remove(&run.occurrence_id))
+            };
             let dispatched = catch_unwind(AssertUnwindSafe(|| {
                 // Earlier runs and claim I/O can consume the remaining busy
                 // window after the tick's initial reconciliation; check before
@@ -391,11 +406,26 @@ impl ScheduleService {
                 }
                 if self.failover.get().is_some_and(|b|
                     !b.reserve_launch("schedules", &run.schedule_id, run.scheduled_for_ms)) {
+                    attempt.fence();
                     return Err("lease_fenced".into());
+                }
+                let run = &*match self.store.prepare_dispatch(run, now_ms, &attempt)? {
+                    prompt_context::Prepared::Dispatch(run) => run,
+                    prompt_context::Prepared::Suppressed(receipt) => return Ok(receipt),
+                };
+                if attempt.monitored() {
+                    // The monitor command takes time, so check both limits again.
+                    if admission_expired() {
+                        return Err(admission_timeout(effective_mode).into());
+                    }
+                    self.check_lease()?;
                 }
                 if backlog {
                     let dir = self.store.state_dir();
-                    return crate::backlog::enqueue_scheduled(dir, run);
+                    return attempt.launch(|| ObservedDispatch {
+                        result: crate::backlog::enqueue_scheduled(dir, run),
+                        tool_calls_attempted: None,
+                    });
                 }
                 if let Some(id) = run.core_id.as_deref() {
                     let mut task = run.clone();
@@ -413,13 +443,13 @@ impl ScheduleService {
                         return Err(admission_timeout(effective_mode).into());
                     }
                     self.check_lease()?;
-                    let reply = self.dispatcher.dispatch(&task)?;
+                    let reply = attempt.launch(|| self.dispatcher.dispatch_observed(&task))?;
                     if evidence && !crate::cores::verified(&reply) {
                         return Err("core_evidence_missing".into());
                     }
                     return Ok(reply);
                 }
-                self.dispatcher.dispatch(run)
+                attempt.launch(|| self.dispatcher.dispatch_observed(run))
             }));
             // Anchor retry backoff to the dispatch result. Releasing the durable
             // receipt and settling the claim can each block on filesystem I/O.
@@ -429,7 +459,12 @@ impl ScheduleService {
             self.lock_retries().running.remove(&run.occurrence_id);
             let mut journal_release_failed = false;
             if let Some(ticket) = ticket
-                && let Err(e) = receipts::settle(ticket, &dispatched, effective_mode)
+                && let Err(e) = receipts::settle(
+                    ticket,
+                    &dispatched,
+                    effective_mode,
+                    attempt.withheld() || !attempt.launched(),
+                )
             {
                 report.store_error = Some(format_error_outcome(&ScheduleError::from(e)));
                 if matches!(&dispatched, Ok(Err(reason)) if is_deferrable_admission(effective_mode, reason))
@@ -437,7 +472,19 @@ impl ScheduleService {
                     journal_release_failed = true;
                 }
             }
+            if matches!(
+                &dispatched,
+                Ok(Ok(detail)) if !crate::web_host_routes::schedule_runner::bounded_text::is_skip(run, detail)
+            ) && let Err(e) = attempt.commit_baseline(&self.store)
+            {
+                // The next run compares with the old baseline and dispatches again.
+                report.store_error.get_or_insert_with(|| format_error_outcome(&e));
+            }
             let (status, outcome) = match dispatched {
+                Ok(Ok(detail)) if attempt.no_change() => {
+                    outputs.push(Output::new(&detail));
+                    (OccurrenceStatus::Skipped, detail)
+                }
                 Ok(Ok(detail)) if crate::web_host_routes::schedule_runner::bounded_text::is_skip(run, &detail) => {
                     outputs.push(Output::new(&detail));
                     (OccurrenceStatus::Skipped, detail)
@@ -497,6 +544,9 @@ impl ScheduleService {
                                             entry.finished_at_ms =
                                                 Some(Utc::now().timestamp_millis().max(now_ms));
                                             entry.summary = summary;
+                                            let (manual, run_number) =
+                                                (entry.manual, entry.run_number);
+                                            record.drop_retry_after(manual, run_number);
                                             return Ok((true, Some(err)));
                                         }
                                         return Ok((false, Some(err)));
@@ -516,7 +566,7 @@ impl ScheduleService {
                                     report.failed += 1;
                                     let mut retries = self.lock_retries();
                                     retries.attempted.remove(&run.occurrence_id);
-                                    retries.busy_since.remove(&run.occurrence_id);
+                                    retries.forget_busy(&run.occurrence_id);
                                     settled_in_place = true;
                                 }
                                 Err(err) => {
@@ -537,6 +587,7 @@ impl ScheduleService {
                                 .busy_since
                                 .entry(run.occurrence_id.clone())
                                 .or_insert(failed_at_ms);
+                            state.keep_monitor_seen(&run.occurrence_id, attempt.take_seen());
                             // Busy console work is eligible on the very next tick, even
                             // when several admissions shared one logical tick time.
                             let ready_at_ms = if reason == STALE_TELEMETRY {
@@ -582,7 +633,7 @@ impl ScheduleService {
             {
                 let mut retries = self.lock_retries();
                 retries.attempted.remove(&run.occurrence_id);
-                retries.busy_since.remove(&run.occurrence_id);
+                retries.forget_busy(&run.occurrence_id);
             }
             if let Some(lock) = run_claim {
                 commit_claims.push((run.occurrence_id.clone(), lock));
@@ -600,6 +651,8 @@ impl ScheduleService {
                 status,
                 finished_at_ms,
                 outcome,
+                tool_calls_attempted: attempt.tool_calls_attempted(),
+                no_change: attempt.no_change(),
             });
         }
         if !outcomes.is_empty() {
@@ -654,6 +707,8 @@ pub(super) fn admission_timeout(mode: ExecutionMode) -> &'static str {
 mod artifacts;
 pub(super) use artifacts::Output;
 use artifacts::*;
+#[path = "schedules/stored_outputs.rs"]
+mod stored_outputs;
 const MARKER: &str = "\n... [truncated at 64 KiB]";
 
 pub(super) fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
@@ -701,98 +756,6 @@ pub(super) fn output_path(store: &Path, id: &str, occ: &str) -> io::Result<PathB
         .with_file_name("schedule-outputs")
         .join(id)
         .join(format!("{number}.txt")))
-}
-
-impl ScheduleStore {
-    pub(super) fn prune_outputs(
-        &self,
-        old: &BTreeMap<String, ScheduleRecord>,
-        new: &BTreeMap<String, ScheduleRecord>,
-    ) {
-        let Some(path) = self.path.as_deref() else {
-            return;
-        };
-        for (id, record) in old {
-            let retained = new.get(id);
-            if retained.is_some_and(|r| r.run_count == record.run_count) {
-                continue;
-            }
-            for entry in &record.run_history {
-                if retained.is_some_and(|r| {
-                    r.run_history
-                        .iter()
-                        .any(|e| e.occurrence_id == entry.occurrence_id)
-                }) {
-                    continue;
-                }
-                let Ok(file) = output_path(path, id, &entry.occurrence_id) else {
-                    continue;
-                };
-                if crate::storage::verify_parent_no_reparse(&file).is_err() {
-                    continue;
-                }
-                let started = file.with_extension("started");
-                let claim = file.with_extension("claim");
-                // After a crash, deletion must leave the unlocked claim for the primary tick.
-                let keep_claim = (retained.is_none() && entry.status == OccurrenceStatus::Pending)
-                    || crate::storage::is_locked(&started).unwrap_or(true);
-                let artifacts: [&Path; 5] = [
-                    &file, &started, &claim, &file.with_extension("full"), &file.with_extension("meta"),
-                ];
-                for artifact in artifacts {
-                    if keep_claim && (artifact == started || artifact == claim) { continue; }
-                    if !crate::storage::regular_exists_no_follow(artifact).unwrap_or(false) { continue; }
-                    if let Err(e) = crate::storage::remove_if_present(artifact) && e.kind() != io::ErrorKind::NotFound {
-                        eprintln!("fw-daemon: cannot prune schedule output: {e}");
-                    }
-                }
-                if retained.is_none() {
-                    let _ = std::fs::remove_dir(file.parent().unwrap());
-                }
-            }
-        }
-    }
-
-    pub(crate) fn run_artifact(
-        &self,
-        id: &str,
-        number: u64,
-    ) -> Result<serde_json::Value, ScheduleError> {
-        // Only retained runs own output. Never resolve an artifact_ref supplied by a client.
-        let missing = || ScheduleError::NotFound(id.into());
-        let path = self.path.as_deref().ok_or_else(missing)?;
-        let record = self.get(id)?.ok_or_else(missing)?;
-        let run = record
-            .run_history
-            .iter()
-            .find(|run| run.run_number == number)
-            .ok_or_else(missing)?;
-        let file = output_path(path, id, &run.occurrence_id)?;
-        artifacts::read_artifact(&file).map_err(|err| match err.kind() {
-            io::ErrorKind::NotFound => missing(),
-            _ => err.into(),
-        })
-    }
-
-    pub(crate) fn detail(&self, id: &str) -> Result<serde_json::Value, ScheduleError> {
-        let record = self
-            .get(id)?
-            .ok_or_else(|| ScheduleError::NotFound(id.into()))?;
-        let mut value = serde_json::json!(record);
-        if let Some(path) = self.path.as_deref() {
-            for (index, entry) in record.run_history.iter().enumerate() {
-                if let Ok(file) = output_path(path, id, &entry.occurrence_id)
-                    && let Ok(bytes) = crate::storage::read(&file, LIMIT)
-                    && let Ok(output) = String::from_utf8(bytes)
-                {
-                    let row = &mut value["run_history"][index];
-                    row["output"] = output.into();
-                    artifacts::attach_metadata(&file, row);
-                }
-            }
-        }
-        Ok(value)
-    }
 }
 
 #[cfg(test)]

@@ -77,6 +77,18 @@ export type {
   ProjectMemoryList, ProjectMemoryResponse
 };
 import type {
+  CreateScheduleRequest, ExecutionMode, InitialScheduleStatus, NotepadEntry, RunRoute,
+  RunScheduleRequest, Schedule, ScheduleCadence, ScheduleCategory, ScheduleCounts,
+  ScheduleMonitor, ScheduleNotepad, ScheduleNotepadResponse, ScheduleQueued,
+  ScheduleResponse, ScheduleStatus, Scheduler, SchedulesResponse, SetScheduleNote
+} from "./v1-schedules";
+export type {
+  CreateScheduleRequest, ExecutionMode, InitialScheduleStatus, NotepadEntry, RunRoute,
+  RunScheduleRequest, Schedule, ScheduleCadence, ScheduleCategory, ScheduleCounts,
+  ScheduleMonitor, ScheduleNotepad, ScheduleNotepadResponse, ScheduleQueued,
+  ScheduleResponse, ScheduleStatus, Scheduler, SchedulesResponse, SetScheduleNote
+};
+import type {
   BookmarkPaths, BookmarkRestoreBundle, BookmarkRestoreState, BookmarkSaveSource,
   BookmarkSource, ClearThreadBody, DependencyKind, DependencyStatus, SettlementState,
   T3Accepted, T3Attachment, T3CreateRequest, T3DetachedSummary, T3Message, T3Output,
@@ -105,32 +117,24 @@ export type {
 import type {
   ActionsMode, AdHocStatus, AdHocThreadRecord, AutoClearTrigger, BacklogClosed,
   BacklogCounts, BacklogEntry, BacklogItem, BacklogMutationResponse, BacklogRequest,
-  BacklogResponse, BindingPatch, CloseBacklogRequest, CloseStatus,
-  CreateScheduleRequest, ExecutionMode, InitialScheduleStatus, OverridePatch,
+  BacklogResponse, BindingPatch, CloseBacklogRequest, CloseStatus, OverridePatch,
   PromptRequest, PromptResponse, RagEngineConfig, RagEngineOption, RagEngineResponse,
-  RagEngineType, RagEngineUpdate, RagEngineUpdated, ReceiptKind, RunRoute,
-  RunScheduleRequest, Schedule, ScheduleCadence, ScheduleCategory, ScheduleCounts,
-  ScheduleQueued, ScheduleResponse, ScheduleStatus, Scheduler, SchedulesResponse,
-  TerminalReceipt, ThreadBindings, ThreadClearEvent, ThreadDeleted,
-  ThreadHealthResponse, ThreadMessage, ThreadMetadata, ThreadOverrides, ThreadPatch,
-  ThreadPatched, ThreadProfilePatch, ThreadProfileResponse, ThreadRagHit,
-  ThreadRagQuery, ThreadRagSearchResult, ThreadRecord, ThreadResponse, ThreadRuntime,
-  TokenSource
+  RagEngineType, RagEngineUpdate, RagEngineUpdated, ReceiptKind, TerminalReceipt,
+  ThreadBindings, ThreadClearEvent, ThreadDeleted, ThreadHealthResponse, ThreadMessage,
+  ThreadMetadata, ThreadOverrides, ThreadPatch, ThreadPatched, ThreadProfilePatch,
+  ThreadProfileResponse, ThreadRagHit, ThreadRagQuery, ThreadRagSearchResult,
+  ThreadRecord, ThreadResponse, ThreadRuntime, TokenSource
 } from "./v1-work";
 export type {
   ActionsMode, AdHocStatus, AdHocThreadRecord, AutoClearTrigger, BacklogClosed,
   BacklogCounts, BacklogEntry, BacklogItem, BacklogMutationResponse, BacklogRequest,
-  BacklogResponse, BindingPatch, CloseBacklogRequest, CloseStatus,
-  CreateScheduleRequest, ExecutionMode, InitialScheduleStatus, OverridePatch,
+  BacklogResponse, BindingPatch, CloseBacklogRequest, CloseStatus, OverridePatch,
   PromptRequest, PromptResponse, RagEngineConfig, RagEngineOption, RagEngineResponse,
-  RagEngineType, RagEngineUpdate, RagEngineUpdated, ReceiptKind, RunRoute,
-  RunScheduleRequest, Schedule, ScheduleCadence, ScheduleCategory, ScheduleCounts,
-  ScheduleQueued, ScheduleResponse, ScheduleStatus, Scheduler, SchedulesResponse,
-  TerminalReceipt, ThreadBindings, ThreadClearEvent, ThreadDeleted,
-  ThreadHealthResponse, ThreadMessage, ThreadMetadata, ThreadOverrides, ThreadPatch,
-  ThreadPatched, ThreadProfilePatch, ThreadProfileResponse, ThreadRagHit,
-  ThreadRagQuery, ThreadRagSearchResult, ThreadRecord, ThreadResponse, ThreadRuntime,
-  TokenSource
+  RagEngineType, RagEngineUpdate, RagEngineUpdated, ReceiptKind, TerminalReceipt,
+  ThreadBindings, ThreadClearEvent, ThreadDeleted, ThreadHealthResponse, ThreadMessage,
+  ThreadMetadata, ThreadOverrides, ThreadPatch, ThreadPatched, ThreadProfilePatch,
+  ThreadProfileResponse, ThreadRagHit, ThreadRagQuery, ThreadRagSearchResult,
+  ThreadRecord, ThreadResponse, ThreadRuntime, TokenSource
 };
 export type CoreMode = "bundled" | "custom";
 export type CustomCorePatch = {
@@ -372,6 +376,7 @@ export type V1Requests = {
   postRuntimeRequestsIdCancel: RuntimeRequestCancel;
   postRuntimeRequestsIdConsume: RuntimeRequestConsume;
   postSchedules: CreateScheduleRequest;
+  putSchedulesIdNotepad: SetScheduleNote;
   postSchedulesIdRun: RunScheduleRequest;
   patchThreadsId: ThreadPatch;
   postThreadsIdBookmark: ThreadBookmarkSaveRequest;
@@ -442,6 +447,9 @@ export type V1Responses = {
   postRuntimeRequestsIdConsume: RuntimeRequestResponse;
   getSchedules: SchedulesResponse;
   postSchedules: ScheduleResponse;
+  deleteSchedulesIdNotepad: ScheduleNotepadResponse;
+  getSchedulesIdNotepad: ScheduleNotepadResponse;
+  putSchedulesIdNotepad: ScheduleNotepadResponse;
   postSchedulesIdRun: ScheduleQueued;
   getStatus: StatusResponse;
   getThreadOutput: ThreadOutputResponse;

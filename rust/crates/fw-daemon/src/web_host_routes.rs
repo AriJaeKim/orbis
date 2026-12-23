@@ -5855,7 +5855,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
                 || panic!("non-response frames must not trigger repetition"),
                 Instant::now(),
                 &activity,
-            );
+            ).unwrap();
             assert!(out.len() <= limit);
             assert_eq!(
                 extract_cli_stream_reply(std::str::from_utf8(&out).unwrap()).unwrap(),
@@ -5872,7 +5872,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             || panic!("non-response frames must not trigger repetition"),
             Instant::now(),
             &activity,
-        );
+        ).unwrap();
         let err = extract_cli_stream_reply(std::str::from_utf8(&out).unwrap()).unwrap_err();
         assert!(err.to_string().contains("failed"));
 
@@ -5887,14 +5887,14 @@ echo '{"type":"turn.completed","usage":{"input_tokens":8,"cached_input_tokens":0
             || panic!("non-response frames must not trigger repetition"),
             Instant::now(),
             &activity,
-        );
+        ).unwrap();
         assert_eq!((out.len(), cut), (limit + 1, true));
         assert_eq!(traced, event.trim().as_bytes());
 
         let mut plain = noise.as_bytes();
         let (out, ..) = read_and_stream_stdout(
             &mut plain, limit, false, None, || {}, Instant::now(), &activity,
-        );
+        ).unwrap();
         assert_eq!(out.len(), limit + 1);
         assert!(plain.is_empty());
     }

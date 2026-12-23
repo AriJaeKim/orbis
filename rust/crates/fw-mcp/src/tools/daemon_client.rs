@@ -133,6 +133,11 @@ pub(super) fn string(max: usize) -> Value {
     json!({"type": "string", "minLength": 1, "maxLength": max})
 }
 
+/// Text that may also be empty or blank.
+pub(super) fn text(max: usize) -> Value {
+    json!({"type": "string", "minLength": 0, "maxLength": max})
+}
+
 pub(super) fn id() -> Value {
     json!({"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"})
 }
@@ -181,7 +186,7 @@ pub(super) fn validate(descriptor: &Value, args: &Map<String, Value>) -> Result<
                     }
                     Some(_) => valid_id(text),
                 };
-                !text.trim().is_empty()
+                (prop["minLength"].as_u64() == Some(0) || !text.trim().is_empty())
                     && !text.contains('\0')
                     && (text.len() as u64) <= prop["maxLength"].as_u64().unwrap_or(64)
                     && pattern_ok

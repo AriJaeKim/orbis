@@ -182,6 +182,8 @@ class StoreRegistry(unittest.TestCase):
             ("agent_rules_lock", "<fw>/agent-rules.lock", "LockOrLog", "agent_rules"),
             ("x_watch_lock", "<fw>/x-watch-config.json.lock", "LockOrLog", "x_watch"),
             ("generated_media", "media/*.png", "StagedMedia", "storage::local_paths"),
+            # Created on the first schedule note or dispatched monitor change only.
+            ("schedule_state", "schedule-state.sqlite3", "CanonicalSqlite", "schedules::state_db"),
             # Written on the first remembered browser approval only.
             ("pairing", "pairing.json", "CanonicalJson", "pairing"),
             ("pairing_lock", "pairing.json.lock", "LockOrLog", "pairing"),

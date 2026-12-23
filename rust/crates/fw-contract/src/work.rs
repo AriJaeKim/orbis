@@ -1,6 +1,7 @@
 //! Scheduler, backlog and delegation wire types. Store validation stays in the daemon.
 use crate::delegation_contract::{CapabilityGrant, ExecutionRole, ResultReceipt, TaskPacket};
 use crate::dispatch::{AuthorProvider, DispatchTaskKind, RiskLevel, ScopeSize};
+use crate::schedule_state::ScheduleMonitor;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -158,6 +159,8 @@ pub struct CreateScheduleRequest {
     pub actions_mode: Option<ActionsMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compute: Option<BTreeMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<ScheduleMonitor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backlog_repo: Option<String>,
     #[serde(

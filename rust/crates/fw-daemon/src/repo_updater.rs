@@ -1263,6 +1263,7 @@ mod tests {
             store
                 .create(
                     CreateScheduleRequest {
+                        monitor: None,
                         read_only: false, target_node: None,
                         route: Default::default(),
                         actions_mode: Default::default(),
@@ -1489,6 +1490,7 @@ mod tests {
         let keep_sched = schedule_store
             .create(
                 CreateScheduleRequest {
+                    monitor: None,
                     read_only: false, target_node: None,
                     route: Default::default(),
                     actions_mode: Default::default(),
@@ -1641,6 +1643,7 @@ mod tests {
         disk_store
             .create(
                 CreateScheduleRequest {
+                    monitor: None,
                     read_only: false, target_node: None,
                     route: Default::default(),
                     actions_mode: Default::default(),

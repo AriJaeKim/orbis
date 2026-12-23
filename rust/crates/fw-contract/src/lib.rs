@@ -11,6 +11,7 @@ pub mod operations;
 pub mod pairing;
 pub mod payload;
 pub mod project_memory;
+pub mod schedule_state;
 pub mod settings;
 pub mod thread_api;
 pub mod thread_bookmark;
@@ -274,6 +275,9 @@ pub const CANONICAL_V1_ROUTES: &[Route] = &[
     route("DELETE", "/v1/threads/{id}", Ui, "Delete a thread", true),
     route("POST", "/v1/backlog/{id}/close", Operator, "Close a backlog item with a terminal receipt", true),
     route("POST", "/v1/schedules/{id}/run", Operator, "Queue a manual schedule run", true),
+    route("GET", schedule_state::NOTEPAD, Ui, "Read the notes a schedule keeps between runs", true),
+    route("PUT", schedule_state::NOTEPAD, Ui, "Insert or replace one schedule note", true),
+    route("DELETE", schedule_state::NOTEPAD, Ui, "Remove one schedule note, or all with all=true", true),
     route("GET", "/v1/thread-output", Ui, "Read bounded redacted thread output", true),
     route(GET, turn_events::TURN_EVENTS, Ui, "Read durable turn lifecycle events after a sequence cursor", true),
     route(GET, turn_settlement::TURN_SETTLEMENT, Ui, "Read whether a thread or turn may settle and what it waits on", true),

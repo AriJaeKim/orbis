@@ -136,7 +136,7 @@ pub(super) fn parse_stream_json_object(
                     return out;
                 }
             }
-            "stream_event" if depth < 2 => {
+            "stream_event" if depth < MAX_STREAM_EVENT_DEPTH => {
                 if let Some(inner) = obj.get("event").and_then(Value::as_object) {
                     return parse_stream_json_object(inner, depth + 1);
                 }
@@ -312,11 +312,13 @@ pub(super) fn parse_stream_json_object(
                                 elapsed_ms,
                             )];
                         }
-                        "command_execution" => {
-                            let cmd = item
+                        "command_execution" | "local_shell" => {
+                            let cmd_owned = item
                                 .get("command")
-                                .and_then(Value::as_str)
+                                .or_else(|| item.get("action").and_then(|a| a.get("command")))
+                                .map(compact_json_or_str)
                                 .unwrap_or_default();
+                            let cmd = cmd_owned.as_str();
                             if !is_completed {
                                 return vec![PromptTraceEvent::new(
                                     "tool_call",
@@ -367,9 +369,12 @@ pub(super) fn parse_stream_json_object(
                             )
                             .with_tool(item, Some(item_type))];
                         }
-                        "mcp_tool_call" | "web_search" | "tool_call" => {
+                        "mcp_tool_call" | "web_search" | "tool_call" | "collab_tool_call"
+                        | "sub_agent_activity" => {
                             let name = item.get("tool").or_else(|| item.get("name"));
                             let tool = name
+                                // A web search has an object here, which is not a title.
+                                .or_else(|| item.get("action").filter(|v| v.is_string()))
                                 .or_else(|| item.get("query"))
                                 .and_then(Value::as_str)
                                 .unwrap_or(item_type);
@@ -379,6 +384,7 @@ pub(super) fn parse_stream_json_object(
                                 let args = item
                                     .get("arguments")
                                     .or_else(|| item.get("input"))
+                                    .or_else(|| item.get("prompt"))
                                     .map(compact_json_or_str)
                                     .unwrap_or_default();
                                 return vec![PromptTraceEvent::new(
@@ -395,6 +401,7 @@ pub(super) fn parse_stream_json_object(
                                 || item.get("status").and_then(Value::as_str) == Some("failed");
                             let detail = err_val
                                 .or_else(|| item.get("result"))
+                                .or_else(|| item.get("output"))
                                 .map(compact_json_or_str)
                                 .unwrap_or_default();
                             return vec![PromptTraceEvent::new(
@@ -432,9 +439,10 @@ pub(super) fn parse_stream_json_object(
                                 elapsed_ms,
                             )];
                         }
-                        _ => {}
+                        _ => return Vec::new(),
                     }
                 }
+                return Vec::new();
             }
             // Agy `--output-format stream-json` & generic stream-json events
             "thinking" | "thought" => {

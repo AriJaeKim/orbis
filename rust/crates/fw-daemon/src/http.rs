@@ -45,6 +45,7 @@ pub(crate) mod peer_export;
 mod connection;
 mod head;
 mod hook_timer_routes;
+mod schedule_notepad_routes;
 mod interaction_routes;
 mod live_rag_routes;
 mod pairing_routes;
@@ -277,6 +278,7 @@ const SCHEDULES_PATH: &str = "/v1/schedules";
 const SCHEDULE_ITEM_PREFIX: &str = "/v1/schedules/";
 const SCHEDULE_PREVIEW_PATH: &str = "/v1/schedules/preview";
 const SCHEDULE_RUN_SUFFIX: &str = "/run";
+const SCHEDULE_NOTEPAD_SUFFIX: &str = "/notepad";
 const PROJECTS_PREFIX: &str = "/v1/projects/";
 const DESIGN_DOC_SUFFIX: &str = "/design-doc";
 
@@ -405,6 +407,10 @@ mod tests {
     mod dispatch_plan_delegate_tests {
         use super::*;
         include!("http/dispatch_plan_delegate_tests.rs");
+    }
+    mod schedule_notepad_routes_tests {
+        use super::*;
+        include!("http/schedule_notepad_routes_tests.rs");
     }
     include!("http/dispatch_receipt_tests.rs");
     include!("http/project_memory_tests.rs");
@@ -7390,6 +7396,10 @@ mod tests {
         assert!(
             resource("/v1/schedules/sched_1/run") == Some(Resource::ScheduleRun("sched_1"))
         );
+        assert!(
+            resource("/v1/schedules/sched_1/notepad")
+                == Some(Resource::ScheduleNotepad("sched_1"))
+        );
         assert!(resource("/v1/schedules/").is_none());
         assert!(resource("/v1/schedules/a/b").is_none());
         assert!(
@@ -8972,6 +8982,7 @@ mod tests {
             .store()
             .create(
                 crate::schedules::CreateScheduleRequest {
+                    monitor: None,
                     read_only: false, target_node: None,
                     route: Default::default(),
                     actions_mode: Default::default(),

@@ -428,6 +428,9 @@ pub(super) fn resource(path: &str) -> Option<Resource<'_>> {
                 if let Some(id) = rest.strip_suffix(SCHEDULE_RUN_SUFFIX) {
                     return single_segment(id).then_some(Resource::ScheduleRun(id));
                 }
+                if let Some(id) = rest.strip_suffix(SCHEDULE_NOTEPAD_SUFFIX) {
+                    return single_segment(id).then_some(Resource::ScheduleNotepad(id));
+                }
                 return single_segment(rest).then_some(Resource::Schedule(rest));
             }
             if let Some(rest) = path.strip_prefix(HOOK_TIMER_ITEM_PREFIX) {

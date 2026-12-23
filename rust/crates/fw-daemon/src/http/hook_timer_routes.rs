@@ -8,6 +8,7 @@ pub(super) fn is_schedule_resource(res: Resource<'_>) -> bool {
         Resource::Schedules
             | Resource::Schedule(_)
             | Resource::ScheduleRun(_)
+            | Resource::ScheduleNotepad(_)
             | Resource::ScheduleArtifact(..)
     )
 }
@@ -206,6 +207,8 @@ pub(super) fn map_schedule_error(err: ScheduleError) -> Response {
         ScheduleError::PinnedBonsaiQwen => error(400, "cannot_pin_bonsai_to_qwen_model"),
         ScheduleError::NotFound(_) => error(404, "not_found"),
         ScheduleError::CapacityExceeded => error(409, "schedule_limit_reached"),
+        ScheduleError::NotepadValueTooLarge(_) => error(413, "notepad_value_too_large"),
+        ScheduleError::NotepadFull(_) => error(409, "notepad_full"),
         ScheduleError::Backlogged => error(429, "schedule_run_backlog_full"),
         ScheduleError::Io(_) => crate::http_guards::internal_error_response(),
     }

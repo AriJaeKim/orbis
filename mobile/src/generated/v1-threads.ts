@@ -385,11 +385,12 @@ export type V1Queries = {
   getIntegrationsT3Threads: { offset?: number; };
   getIntegrationsT3ThreadsId: { limit?: number; max_chars?: number; max_bytes?: number; before_id?: string; before_seq?: number; before_trace_id?: string; };
   getMessages: { to?: string; since?: number; limit?: number; include_refused?: boolean; };
+  deleteSchedulesIdNotepad: { key?: string; all?: boolean; };
   getThreads: { view?: "full" | "summary"; include_children?: "1"; project?: string; archived?: boolean; limit?: number; cursor?: string; };
   getThreadsId: { max_bytes?: number; cursor?: string; full?: 1; preview?: 1; include_delegates?: 0; };
 };
 
-function withQuery(path: string, query?: Record<string, string | number | boolean | undefined>) {
+export function withQuery(path: string, query?: Record<string, string | number | boolean | undefined>) {
   const pairs = Object.entries(query ?? {}).filter(([, value]) => value !== undefined);
   if (!pairs.length) return path;
   return path + "?" + pairs.map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(String(value))).join("&");

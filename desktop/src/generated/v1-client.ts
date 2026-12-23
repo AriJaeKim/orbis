@@ -1,7 +1,8 @@
 // GENERATED — DO NOT EDIT
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 import { onboardingClient } from "./v1-onboarding";
-import { threadClient } from "./v1-threads";
+import { scheduleClient } from "./v1-schedules";
+import { threadClient, withQuery } from "./v1-threads";
 export type { V1Queries } from "./v1-threads";
 export const V1_ROUTES = Object.freeze({
   getAgentRules: "/v1/agent-rules",
@@ -139,6 +140,9 @@ export const V1_ROUTES = Object.freeze({
   postRuntimeRequestsIdConsume: "/v1/runtime-requests/{id}/consume",
   getSchedules: "/v1/schedules",
   postSchedules: "/v1/schedules",
+  deleteSchedulesIdNotepad: "/v1/schedules/{id}/notepad",
+  getSchedulesIdNotepad: "/v1/schedules/{id}/notepad",
+  putSchedulesIdNotepad: "/v1/schedules/{id}/notepad",
   postSchedulesIdRun: "/v1/schedules/{id}/run",
   getSecretsPending: "/v1/secrets/pending",
   postSecretsIdCancel: "/v1/secrets/{id}/cancel",
@@ -202,6 +206,7 @@ const bind = (path: string, id: string, project = false): string => {
 export const V1_CLIENT = Object.freeze({
   ...threadClient(V1_ROUTES, bind),
   ...onboardingClient(V1_ROUTES),
+  ...scheduleClient(V1_ROUTES, bind, withQuery),
   async getAgentRules<T>(request: Request<"GET", typeof V1_ROUTES.getAgentRules, T>) {
     return request("GET", V1_ROUTES.getAgentRules); },
   async putAgentRules<T>(request: Request<"PUT", typeof V1_ROUTES.putAgentRules, T>) {
@@ -428,12 +433,6 @@ export const V1_CLIENT = Object.freeze({
     return request("POST", bind(V1_ROUTES.postRuntimeRequestsIdCancel, id)); },
   async postRuntimeRequestsIdConsume<T>(request: Request<"POST", string, T>, id: string) {
     return request("POST", bind(V1_ROUTES.postRuntimeRequestsIdConsume, id)); },
-  async getSchedules<T>(request: Request<"GET", typeof V1_ROUTES.getSchedules, T>) {
-    return request("GET", V1_ROUTES.getSchedules); },
-  async postSchedules<T>(request: Request<"POST", typeof V1_ROUTES.postSchedules, T>) {
-    return request("POST", V1_ROUTES.postSchedules); },
-  async postSchedulesIdRun<T>(request: Request<"POST", string, T>, id: string) {
-    return request("POST", bind(V1_ROUTES.postSchedulesIdRun, id)); },
   async getSecretsPending<T>(request: Request<"GET", typeof V1_ROUTES.getSecretsPending, T>) {
     return request("GET", V1_ROUTES.getSecretsPending); },
   async postSecretsIdCancel<T>(request: Request<"POST", string, T>, id: string) {

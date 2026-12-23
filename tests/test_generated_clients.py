@@ -28,6 +28,7 @@ WORK_TYPES = tuple(path.replace("v1-client", "v1-work") for path in CLIENTS)
 MEMORY_TYPES = tuple(path.replace("v1-client", "v1-project-memory") for path in CLIENTS)
 ONBOARDING_TYPES = tuple(path.replace("v1-client", "v1-onboarding") for path in CLIENTS)
 MAILBOX_TYPES = tuple(path.replace("v1-client", "v1-mailbox") for path in CLIENTS)
+SCHEDULE_TYPES = tuple(path.replace("v1-client", "v1-schedules") for path in CLIENTS)
 APPROVAL_TYPES = tuple(path.replace("v1-client", "v1-approvals") for path in CLIENTS)
 PACING = ("web/assets/generated/pacing-modes.js",
           *(path.replace("v1-client", "pacing-modes") for path in CLIENTS))
@@ -104,6 +105,7 @@ AUDITED_ROUTES = {
     "/v1/dispatch/evaluate": {"POST"},
     "/v1/cutover/readiness": {"GET"},
     "/v1/standalone/cutover": {"GET"},
+    "/v1/schedules/{id}/notepad": {"DELETE", "GET", "PUT"},
 }
 
 
@@ -233,7 +235,7 @@ class GeneratedClients(unittest.TestCase):
             subprocess.run([sys.executable, "-I", "tools/generate_v1_clients.py", "--output-root", tmp],
                            check=True, cwd=ROOT)
             for path in (*CLIENTS, *THREAD_CLIENTS, *CONTRACTS, *WORK_TYPES, *MEMORY_TYPES, *DELEGATION_TYPES,
-                         *ONBOARDING_TYPES, *APPROVAL_TYPES, *MAILBOX_TYPES, *LIFECYCLE_TYPES, *PACING, WEB):
+                         *ONBOARDING_TYPES, *APPROVAL_TYPES, *MAILBOX_TYPES, *LIFECYCLE_TYPES, *SCHEDULE_TYPES, *PACING, WEB):
                 with self.subTest(path=path):
                     self.assertEqual((ROOT / path).read_bytes(), (Path(tmp) / path).read_bytes())
 
@@ -291,7 +293,8 @@ class GeneratedClients(unittest.TestCase):
                              {name: route for name, (_, route) in expected.items()})
             thread_source = (ROOT / path).with_name("v1-threads.ts").read_text(encoding="utf-8")
             onboarding = (ROOT / path).with_name("v1-onboarding.ts").read_text(encoding="utf-8")
-            methods = re.findall(r"^ +async (\w+)<", source + thread_source + onboarding, re.M)
+            schedules = (ROOT / path).with_name("v1-schedules.ts").read_text(encoding="utf-8")
+            methods = re.findall(r"^ +async (\w+)<", source + thread_source + onboarding + schedules, re.M)
             self.assertCountEqual(methods, expected.keys())
 
     def test_typescript_dispatch(self):
@@ -378,6 +381,10 @@ class GeneratedClients(unittest.TestCase):
                     const engine: API.V1Requests["postRagEngine"] = {engine: "tree_index"};
                     const edit: API.V1Requests["patchThreadsId"] = {pinned: true};
                     const queue: API.V1Requests["postSchedulesIdRun"] = {};
+                    V1_CLIENT.deleteSchedulesIdNotepad(request, "sched-1", {key: "last seen"});
+                    V1_CLIENT.deleteSchedulesIdNotepad(request, "sched-1", {all: true});
+                    // @ts-expect-error all must be a boolean
+                    V1_CLIENT.deleteSchedulesIdNotepad(request, "sched-1", {all: "true"});
                     const close: API.V1Requests["postBacklogIdClose"] = {status: "done", receipt: {
                         kind: "merged_pr", reference: "pr", at: "2026-01-01T00:00:00Z", note: "merged"}};
                     // @ts-expect-error only GET accepts the q alias
@@ -440,7 +447,7 @@ class GeneratedClients(unittest.TestCase):
                 compiled = (Path(tmp) / path).with_suffix(".js")
                 # Resolve generated runtime imports without a package install.
                 source = compiled.read_bytes()
-                for name in ("v1-threads", "v1-onboarding"):
+                for name in ("v1-threads", "v1-onboarding", "v1-schedules"):
                     script = compiled.with_name(name + ".js").read_bytes()
                     module = b"data:text/javascript;base64," + base64.b64encode(script)
                     source = source.replace(f'"./{name}"'.encode(), b'"' + module + b'"')
@@ -494,6 +501,12 @@ class GeneratedClients(unittest.TestCase):
                         throw new Error("pagination encoding");
                     const page = await client.getThreads(pathOnly, {view:"summary", cursor:"af", archived:false});
                     if (page !== "/v1/threads?view=summary&cursor=af&archived=false") throw new Error("summary encoding");
+                    const delKey = await client.deleteSchedulesIdNotepad(pathOnly, "sched-1", {key: "last seen"});
+                    if (delKey !== "/v1/schedules/sched-1/notepad?key=last%20seen")
+                        throw new Error("delete notepad key encoding");
+                    const delAll = await client.deleteSchedulesIdNotepad(pathOnly, "sched-1", {all: true});
+                    if (delAll !== "/v1/schedules/sched-1/notepad?all=true")
+                        throw new Error("delete notepad all encoding");
                     let rejected = false;
                     try { await client.getMediaLocal(pathOnly); } catch { rejected = true; }
                     if (!rejected) throw new Error("missing local path accepted");

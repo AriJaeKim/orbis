@@ -36,6 +36,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod bounded_command;
+
 /// Collection route path for hook timers.
 pub const HOOK_TIMERS_PATH: &str = "/v1/hook-timers";
 /// Item route prefix for individual hook timers (`/v1/hook-timers/{id}`).
@@ -478,30 +480,9 @@ mod store;
 mod validation;
 
 pub use executor::{HookTimerExecutor, SubprocessHookTimerExecutor};
-#[cfg(test)]
 use executor::resolve_command_for_exec;
 pub use service::*;
 pub use validation::*;
-
-fn hook_command(resolved: &Path, timer: &HookTimerRecord) -> Command {
-    let mut cmd = Command::new(resolved);
-    cmd.args(&timer.args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env_clear();
-    if let Some(ref wd) = timer.working_dir {
-        cmd.current_dir(wd);
-    }
-    let child_env = build_hook_child_env(&timer.env, |key| std::env::var_os(key));
-    cmd.envs(child_env);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
-    }
-    cmd
-}
 
 fn generate_hook_timer_id(
     existing: &BTreeMap<String, HookTimerRecord>,

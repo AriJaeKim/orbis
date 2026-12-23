@@ -333,6 +333,7 @@ fn paired_scope_denies_every_sensitive_resource() {
         Resource::DeviceAction("d1"),
         Resource::Schedules,
         Resource::ScheduleRun("sched_1"),
+        Resource::ScheduleNotepad("sched_1"),
         Resource::HookTimers,
         Resource::HookTimerRun("h1"),
         Resource::HarnessPrompt,

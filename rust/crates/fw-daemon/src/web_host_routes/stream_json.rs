@@ -212,23 +212,210 @@ pub(super) fn rate_limit_event_trace(
 }
 
 
+const KNOWN_CODEX_ITEM_TYPES: &[&str] = &[
+    "reasoning",
+    "command_execution",
+    "local_shell",
+    "file_change",
+    "mcp_tool_call",
+    "web_search",
+    "tool_call",
+    "collab_tool_call",
+    "sub_agent_activity",
+    "agent_message",
+    "error",
+];
+
+fn is_unrecognized_codex_item(obj: &Map<String, Value>) -> bool {
+    matches!(
+        obj.get("type").and_then(Value::as_str),
+        Some("item.started" | "item.updated" | "item.completed")
+    ) && !obj
+        .get("item")
+        .and_then(Value::as_object)
+        .and_then(|item| item.get("type"))
+        .and_then(Value::as_str)
+        .is_some_and(|ty| KNOWN_CODEX_ITEM_TYPES.contains(&ty))
+}
+
+/// `stream_event` envelopes that are opened before the frame counts as unreadable.
+pub(super) const MAX_STREAM_EVENT_DEPTH: u8 = 2;
+
+/// Content blocks of `frame` that are either plain text or traced as a tool event
+/// there. Tools that run on the provider's side (`server_tool_use`, `mcp_tool_use`,
+/// ...) are neither, and a tool block in any other frame is not traced.
+fn known_content_blocks(frame: &str) -> &'static [&'static str] {
+    match frame {
+        "assistant" | "content_block_start" => {
+            &["text", "thinking", "redacted_thinking", "tool_use"]
+        }
+        "user" => &["text", "thinking", "redacted_thinking", "tool_result"],
+        _ => &["text", "thinking", "redacted_thinking"],
+    }
+}
+
+/// Deltas that never carry tool input.
+const KNOWN_DELTA_TYPES: &[&str] = &["text_delta", "thinking_delta", "signature_delta"];
+
+/// `step_type` values of an agy `step_update` that are traced.
+const KNOWN_AGY_STEPS: &[&str] = &[
+    "agent_response",
+    "thinking",
+    "thought",
+    "planner_thought",
+    "tool",
+    "tool_call",
+    "tool_use",
+    "run_command",
+    "tool_result",
+];
+
+/// Frame types that carry no tool activity, or that are traced as a tool event.
+const KNOWN_FRAME_TYPES: &[&str] = &[
+    // Claude
+    "system",
+    "rate_limit_event",
+    "assistant",
+    "user",
+    "message",
+    "message_start",
+    "message_delta",
+    "message_stop",
+    "content_block_start",
+    "content_block_delta",
+    "content_block_stop",
+    "ping",
+    "keep_alive",
+    "result",
+    // Codex
+    "turn_context",
+    "thread.started",
+    "turn.started",
+    "turn.completed",
+    "turn.failed",
+    "item.started",
+    "item.updated",
+    "item.completed",
+    // Shared
+    "thinking",
+    "thought",
+    "tool_call",
+    "tool_use",
+    "tool_result",
+    "delta",
+    "text",
+    "status",
+    "done",
+    "complete",
+    "completed",
+    "error",
+];
+
+/// Frames that agy names in `event` instead of `type`.
+const KNOWN_AGY_EVENTS: &[&str] = &[
+    "init",
+    "step_update",
+    "result",
+    "error",
+    "tool_call",
+    "tool_use",
+    "tool_result",
+];
+
+fn has_known_type(value: &Value, known: &[&str]) -> bool {
+    value
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|ty| known.contains(&ty))
+}
+
+/// Whether a frame may hide tool activity that the trace does not show.
+fn is_unrecognized_activity(obj: &Map<String, Value>) -> bool {
+    let mut frame = obj;
+    for _ in 0..MAX_STREAM_EVENT_DEPTH {
+        if frame.get("type").and_then(Value::as_str) != Some("stream_event") {
+            break;
+        }
+        let Some(inner) = frame.get("event").and_then(Value::as_object) else {
+            return true;
+        };
+        frame = inner;
+    }
+    let Some(ty) = frame.get("type").and_then(Value::as_str) else {
+        return match frame.get("event").and_then(Value::as_str) {
+            Some("step_update") => {
+                let step = frame.get("step_update").and_then(Value::as_object).unwrap_or(frame);
+                !step
+                    .get("step_type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|step| KNOWN_AGY_STEPS.contains(&step))
+            }
+            Some(event) => !KNOWN_AGY_EVENTS.contains(&event),
+            // The one-object reply of a CLI in plain JSON mode lists no tool calls.
+            None => true,
+        };
+    };
+    let unknown_content = match ty {
+        "assistant" | "user" | "message" | "message_start" => {
+            let content = frame
+                .get("message")
+                .and_then(|message| message.get("content"))
+                .or_else(|| frame.get("content"));
+            match content {
+                Some(Value::Array(blocks)) => blocks
+                    .iter()
+                    .any(|block| !has_known_type(block, known_content_blocks(ty))),
+                Some(Value::String(_)) => false,
+                None | Some(Value::Null) => matches!(ty, "assistant" | "user"),
+                Some(_) => true,
+            }
+        }
+        "content_block_start" => !frame
+            .get("content_block")
+            .is_some_and(|block| has_known_type(block, known_content_blocks(ty))),
+        "content_block_delta" => !frame
+            .get("delta")
+            .is_some_and(|delta| has_known_type(delta, KNOWN_DELTA_TYPES)),
+        "message_delta" => frame
+            .get("delta")
+            .and_then(|delta| delta.get("stop_reason"))
+            .and_then(Value::as_str)
+            == Some("tool_use"),
+        _ => false,
+    };
+    unknown_content || !KNOWN_FRAME_TYPES.contains(&ty) || is_unrecognized_codex_item(frame)
+}
+
+/// Parse one CLI stream line and also report whether it may hide tool activity:
+/// an unrecognized frame, content block or Codex item, or a line that is not a
+/// JSON object. Such a run cannot be certified as having called no tool.
+pub(super) fn parse_cli_stream_line_observed(line: &str) -> (Vec<PromptTraceEvent>, bool) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return (Vec::new(), false);
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(obj)) => {
+            let unknown = is_unrecognized_activity(&obj);
+            (parse_stream_json_object(&obj, 0), unknown)
+        }
+        _ => (
+            vec![PromptTraceEvent::new(
+                "delta",
+                "Output",
+                trimmed,
+                "running",
+                0,
+            )],
+            true,
+        ),
+    }
+}
+
 /// Pure NDJSON / plain-text parser for live CLI stdout streaming (`claude -p --output-format
 /// stream-json --verbose`, `codex exec --json`, `agy --output-format stream-json`, or plain
 /// JSON/text fallback).
 #[must_use]
 pub fn parse_cli_stream_line(line: &str) -> Vec<PromptTraceEvent> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    match serde_json::from_str::<Value>(trimmed) {
-        Ok(Value::Object(obj)) => parse_stream_json_object(&obj, 0),
-        _ => vec![PromptTraceEvent::new(
-            "delta",
-            "Output",
-            trimmed,
-            "running",
-            0,
-        )],
-    }
+    parse_cli_stream_line_observed(line).0
 }

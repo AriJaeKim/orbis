@@ -26,6 +26,12 @@ pub(super) struct PromptTraceEntry {
     replay_blocked: bool,
     // Kept outside `events`, whose ring drops early calls once a reply streams.
     tool_calls: Vec<ToolCallRecord>,
+    // Tool-call evidence for scheduled runs. See `schedule_tool_evidence`.
+    // `tool_calls` is bounded, so the total is counted separately.
+    tool_call_count: u64,
+    stream_lost: bool,
+    cli_started: u32,
+    cli_complete: u32,
     execution: Map<String, Value>,
     events: VecDeque<PromptTraceEvent>,
     base_seq: usize,
@@ -92,6 +98,7 @@ impl PromptTraceStore {
             inner.entries.remove(&evict_key);
         }
         let entry = inner.entries.entry(prompt_id.to_owned()).or_default();
+        entry.tool_call_count = entry.tool_call_count.saturating_add(u64::from(event.kind == "tool_call"));
         entry.replay_blocked |= matches!(event.kind.as_str(), "tool_call" | "tool_result");
         tool_calls::record(&mut entry.tool_calls, &event);
         // Retain only the latest attempt, even if its start leaves the event ring.
@@ -147,7 +154,41 @@ impl PromptTraceStore {
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = inner.entries.get_mut(id) {
             entry.replay_blocked = true;
+            entry.stream_lost = true;
         }
+    }
+
+    /// A CLI process now owns the prompt. Its tool use is unknown until
+    /// [`Self::cli_stream_complete`] confirms the whole event stream was read.
+    pub(super) fn cli_started(&self, id: &str) {
+        self.with_entry(id, |entry| entry.cli_started = entry.cli_started.saturating_add(1));
+    }
+
+    /// CLI processes started so far under `id`.
+    pub(super) fn cli_starts(&self, id: &str) -> usize {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.entries.get(id).map_or(0, |entry| entry.cli_started as usize)
+    }
+
+    pub(super) fn cli_stream_complete(&self, id: &str) {
+        self.with_entry(id, |entry| entry.cli_complete = entry.cli_complete.saturating_add(1));
+    }
+
+    fn with_entry(&self, id: &str, edit: impl FnOnce(&mut PromptTraceEntry)) {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = inner.entries.get_mut(id) {
+            edit(entry);
+        }
+    }
+
+    /// `None`: no CLI started. `Some(None)`: one did, but its tool use is unknown.
+    pub(super) fn cli_tool_calls(&self, id: &str) -> Option<Option<u64>> {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = inner.entries.get(id).filter(|entry| entry.cli_started > 0)?;
+        let observed = entry.cli_started == entry.cli_complete
+            && !entry.stream_lost
+            && !(entry.replay_blocked && entry.tool_call_count == 0);
+        Some(observed.then_some(entry.tool_call_count))
     }
 
     pub(super) fn defer_terminal(&self, prompt_id: &str, defer: bool) {

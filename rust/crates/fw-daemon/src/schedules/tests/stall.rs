@@ -11,6 +11,8 @@ fn create(store: &ScheduleStore) -> String {
 fn finish(store: &ScheduleStore, id: &str, status: OccurrenceStatus, text: &str) -> u32 {
     let (_, run) = store.run_now(id, OUTCOME_TEST_START_MS).unwrap();
     let receipt = DispatchedOccurrenceOutcome {
+        tool_calls_attempted: None,
+        no_change: false,
         schedule_id: id.into(),
         occurrence_id: run.occurrence_id,
         status,

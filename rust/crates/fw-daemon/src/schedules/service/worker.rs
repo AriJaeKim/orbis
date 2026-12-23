@@ -252,12 +252,7 @@ impl ScheduleService {
             return;
         }
         let timeout = crate::web_host_routes::SCHEDULED_CLI_PROMPT_TIMEOUT.as_millis() as i64;
-        let queued: BTreeSet<String> = state
-            .waiting
-            .iter()
-            .map(|e| e.run.occurrence_id.clone())
-            .collect();
-        state.busy_since.retain(|id, _| queued.contains(id));
+        state.forget_unqueued_busy();
         let mut expired: BTreeSet<String> = state
             .busy_since
             .iter()
@@ -312,7 +307,7 @@ impl ScheduleService {
                     .waiting
                     .retain(|e| !targets.contains(&e.run.occurrence_id));
                 for id in &targets {
-                    state.busy_since.remove(id);
+                    state.forget_busy(id);
                     state.attempted.remove(id);
                     state.manual_claims.remove(id);
                 }
@@ -390,7 +385,7 @@ impl ScheduleService {
             Ok((failed, active, recovered)) => {
                 report.failed += failed;
                 for id in &targets {
-                    state.busy_since.remove(id);
+                    state.forget_busy(id);
                     state.attempted.remove(id);
                     state.manual_claims.remove(id);
                     if !active {

@@ -85,7 +85,35 @@ def governance(wiring_status):
         preview_url_policy(wiring_status),
         process_tree_teardown(wiring_status),
         handoff_lifecycle(wiring_status),
+        schedule_state(wiring_status),
     ]
+
+
+def schedule_state(wiring_status):
+    status = wiring_status((
+        ("rust/crates/fw-daemon/src/schedule_output.rs", "self.store.prepare_dispatch(run,"),
+        ("rust/crates/fw-daemon/src/schedule_output.rs", "retry_ladder::terminal(record,"),
+        ("rust/crates/fw-daemon/src/schedules/store/runs.rs", "retry_ladder::terminal(record,"),
+        ("rust/crates/fw-daemon/src/schedules/prompt_context.rs", "self.check_monitor(&run.schedule_id,"),
+        ("rust/crates/fw-daemon/src/schedules/prompt_context.rs", ".notepad_entries(&run.schedule_id)"),
+        ("rust/crates/fw-daemon/src/schedule_dispatch.rs", "respond_schedule_notepad(id, head,"),
+        ("rust/crates/fw-mcp/src/tools/schedule_tools.rs", 'if name == "schedule_notepad"'),
+        ("web/index.html", "ScheduleState?.editor(document, fwsCall)"),
+        ("web/index.html", "ScheduleState?.retryLabel(s)"),
+    ))
+    return (
+        f"**Schedule monitors, retries and notes** \u00b7 {status}. "
+        "A schedule can name a `monitor` command. Orbis runs it before each cadence run, without a shell, and skips "
+        "the run with a `no_change` receipt when the output bytes match the last dispatched run. A command that fails, "
+        "times out or prints over 256 KiB fails the run. Default timeout 30 s, maximum 120 s. Manual runs skip the monitor. "
+        "A run that failed with a proven zero tool calls retries after 5, 15, then 30 minutes. Unknown tool counts never retry. "
+        "Each schedule keeps notes through the notepad route or the `schedule_notepad` MCP tool, which requires a "
+        "full-access session: 16 KiB per value, "
+        "64 KiB in total, deleted with the schedule. Up to 8 KiB of them join each run's prompt. "
+        "Backlog schedules and fixed-prompt local jobs keep their saved prompt: a monitor still decides whether they run, "
+        "but its change and the notes are not added. "
+        "Edit monitors and notes in the schedule editor. Monitors cannot be set over MCP."
+    )
 
 
 def tool_schema_sanitization(wiring_status):

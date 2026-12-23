@@ -84,7 +84,13 @@ impl HeldPrompt {
         if config.prompt_threads.as_ref().is_some_and(|threads| {
             threads.lock().map_or(true, |store| crate::estop::active(store.state_dir()))
         }) {
-            config.restore_held_prompt(self);
+            if self.outage_scope.is_some() && let Some(outages) = &config.outages {
+                outages.release_probe(&self.route());
+            }
+            let id = self.candidate.id.clone();
+            if let Err(code) = config.restore_held_prompt(self) {
+                eprintln!("warning: thread {id} is no longer held for recovery: {code}");
+            }
             return;
         }
         let mut in_flight = InFlightHeldGuard {
