@@ -195,7 +195,7 @@ pub(super) fn split_pipe_stages(text: &str, ps: bool) -> Vec<&str> {
         }
         if b == b'(' || (b == b'{' && bytes.get(i + 1).is_some_and(u8::is_ascii_whitespace)) {
             let prefix = &text[start..i];
-            if prefix.trim().is_empty() || (!ps && precedes_group(prefix)) {
+            if prefix.trim().is_empty() || (!ps && super::groups::precedes_group(prefix)) {
                 group_stack.push(true);
                 if !prefix.trim().is_empty() {
                     stages.push(prefix);
@@ -323,22 +323,6 @@ pub(super) fn executes_stdin(exe: &str, args: &[String], depth: usize) -> bool {
                 })
             })
         })
-}
-
-/// Whether every word is a keyword or a `time` option that a command group can follow.
-pub(super) fn precedes_group(prefix: &str) -> bool {
-    let words: Vec<&str> = prefix.split_whitespace().collect();
-    let (mut at, mut after_time) = (0, false);
-    while let Some(word) = words.get(at) {
-        let timed = std::mem::replace(&mut after_time, *word == "time");
-        after_time |= timed && *word == "-p";
-        at += match super::wrappers::keywords(&words[at..]) {
-            0 if *word == "time" || (timed && matches!(*word, "-p" | "--")) => 1,
-            0 => return false,
-            count => count,
-        };
-    }
-    true
 }
 
 /// Count the compound commands closed and opened by the leading keywords of a command.

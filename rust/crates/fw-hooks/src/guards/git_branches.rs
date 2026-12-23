@@ -194,6 +194,11 @@ pub(super) fn collapse_subst_placeholders(text: &str, ps: bool) -> String {
             i += 1;
             continue;
         }
+        if let Some(end) = super::ansi_c::skip_dollar(text, i, true).filter(|_| !ps) {
+            out.push_str("$$");
+            i = end;
+            continue;
+        }
         if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
             let mut depth = 1usize;
             let mut j = i + 2;

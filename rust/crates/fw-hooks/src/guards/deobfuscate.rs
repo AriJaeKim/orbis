@@ -159,6 +159,10 @@ fn measure_substitution_depth(
             i += 1 + next.len_utf8();
             continue;
         }
+        if let Some(end) = ansi_c::skip_dollar(command, i, true) {
+            i = end;
+            continue;
+        }
         if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
             let is_arith = bytes.get(i + 2) == Some(&b'(');
             frames.push(SubstFrame {
@@ -388,6 +392,13 @@ fn mask_spans(
             } else {
                 out.push_str(&command[i..end]);
             }
+            i = end;
+            continue;
+        }
+        if let Some(end) = ansi_c::skip_dollar(command, i, true).filter(|_| !ps) {
+            // The process ID. The second `$` never starts a substitution.
+            let id = command[i..end].chars();
+            out.extend(id.map(|ch| if quoted { quoted_char(ch) } else { ch }));
             i = end;
             continue;
         }

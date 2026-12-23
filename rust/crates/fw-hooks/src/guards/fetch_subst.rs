@@ -62,16 +62,25 @@ fn skip_single_quote(text: &str, i: usize) -> usize {
 /// End of the substitution body that starts at `start`: the offset of its closing `)`.
 pub(super) fn body_end(text: &str, start: usize) -> usize {
     let bytes = text.as_bytes();
-    let mut frames = vec![(SubstParenState::new(), false)];
+    // The last part tells whether `#` can start a comment: not in arithmetic, and not after a `${`
+    // or a backtick.
+    let frame = |at: usize| (SubstParenState::new(), false, bytes.get(at) != Some(&b'('));
+    let mut frames = vec![frame(start)];
     let mut i = start;
     while i < bytes.len() {
-        let (state, double) = frames.last_mut().unwrap();
+        let (state, double, comments) = frames.last_mut().unwrap();
         let b = bytes[i];
+        if b == b'`' || (b == b'$' && bytes.get(i + 1) == Some(&b'{')) {
+            *comments = false;
+        }
         if matches!(b, b'\\' | b'\'' | b'"') && !*double {
             state.note_word_at(text, i);
         }
         if b == b'\\' {
             i += 2;
+        } else if !*double && *comments && ansi_c::is_shell_comment_start(text, i) {
+            // A `)` in a comment does not end the substitution.
+            i += text[i..].find('\n').unwrap_or(text.len() - i);
         } else if b == b'"' {
             *double = !*double;
             i += 1;
@@ -86,8 +95,8 @@ pub(super) fn body_end(text: &str, start: usize) -> usize {
             if !*double {
                 state.note_word_at(text, i);
             }
-            frames.push((SubstParenState::new(), false));
             i += 2;
+            frames.push(frame(i));
         } else {
             if !*double && state.observe(text, i) {
                 frames.pop();
@@ -112,6 +121,11 @@ pub(super) fn document_substitutions(text: &str) -> Vec<(usize, std::ops::Range<
         let start = match bytes[i] {
             b'\\' => {
                 i += 2;
+                continue;
+            }
+            b'$' if ansi_c::skip_dollar(text, i, true).is_some() => {
+                // The second `$` of a process ID does not start a substitution.
+                i = ansi_c::skip_dollar(text, i, true).unwrap_or(end);
                 continue;
             }
             b'$' if bytes.get(i + 1) == Some(&b'(') => {

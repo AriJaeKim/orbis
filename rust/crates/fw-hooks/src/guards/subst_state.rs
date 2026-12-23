@@ -95,6 +95,21 @@ impl SubstParenState {
         }
     }
 
+    /// Whether the next `(` or `)` belongs to a `case` pattern.
+    pub(super) fn in_pattern(&self) -> bool {
+        self.in_case_pattern
+    }
+
+    /// Whether a command, and so also a group, can start here.
+    pub(super) fn starts_command(&self) -> bool {
+        self.cmd_pos && !self.in_case_pattern && !self.in_cond && self.soft_group.is_none()
+    }
+
+    /// Whether the word that starts at `i` is this one.
+    pub(super) fn is_word(text: &str, i: usize, word: &[u8]) -> bool {
+        at_word_start(text.as_bytes(), i) && word_at(text.as_bytes(), i) == word
+    }
+
     /// Record a word that begins with a quote, escape, or expansion.
     pub(super) fn note_word_at(&mut self, command: &str, i: usize) {
         if at_word_start(command.as_bytes(), i) {

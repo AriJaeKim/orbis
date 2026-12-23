@@ -203,6 +203,10 @@ pub(super) fn extract_fetched_var_assignments(stage: &str) -> (Vec<String>, Opti
                 i += 1;
                 continue;
             }
+            if let Some(end) = super::ansi_c::skip_dollar(after_eq, i, true) {
+                i = end;
+                continue;
+            }
             if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
                 let end = super::fetch_subst::body_end(after_eq, i + 2);
                 let body = &after_eq[i + 2..end];

@@ -8,7 +8,7 @@ use super::{
     command_policy::process_name,
     deobfuscate::ScanBudget,
     directories::{Dir, Tracker},
-    fetch_exec, file_removal, hardline,
+    fetch_exec, file_removal, groups, hardline,
     inputs::{self, Reader},
     listings::{self, Listing},
     printf, ps_text,
@@ -407,18 +407,42 @@ pub(super) fn stdin_commands(text: &str, ps: bool, dir: &Dir) -> (Vec<String>, O
         text.into()
     };
     let script = Script::new(&text);
-    let mut finding = scan_pipelines(&text, &script, ps, dir, &mut bodies);
-    if !ps && !finding.is_some_and(Finding::is_deny) {
+    let whole = groups::stages(&text, ps);
+    let mut finding = scan_pipelines(&text, whole.clone(), &script, ps, dir, &mut bodies);
+    let mut scan = |text: &str, stages: Vec<&str>| {
+        if !finding.is_some_and(Finding::is_deny) {
+            let found = scan_pipelines(text, stages, &script, ps, dir, &mut Vec::new());
+            finding = found.filter(|f| f.is_deny()).or(finding);
+        }
+    };
+    if !ps {
         // Text that a here-document gives can look like the end of a quote or of a loop.
-        if let Some(text) = script.without_documents() {
-            let blanked = scan_pipelines(&text, &script, ps, dir, &mut Vec::new());
-            finding = blanked.filter(|f| f.is_deny()).or(finding);
+        let blanked = script.without_documents();
+        let (text, stages) = match &blanked {
+            Some(text) => (text.as_ref(), groups::stages(text, ps)),
+            None => (&*text, whole),
+        };
+        let structured = groups::structured(text, &stages);
+        if blanked.is_some() {
+            scan(text, stages);
+        }
+        // The stages do not show a group inside a substitution, or the end of one after a `case`.
+        if let Some(stages) = structured {
+            scan(text, stages);
         }
     }
     if !finding.is_some_and(Finding::is_deny) && (ps || text.contains(['`', '^'])) {
         let win = command_context::windows_variant(&text);
         if win != text {
-            let win_finding = scan_pipelines(&win, &Script::new(&win), true, dir, &mut bodies);
+            let nested = script.nested(&win);
+            let win_finding = scan_pipelines(
+                &win,
+                groups::stages(&win, true),
+                &nested,
+                true,
+                dir,
+                &mut bodies,
+            );
             if win_finding.is_some_and(Finding::is_deny) {
                 finding = win_finding;
             }
@@ -440,17 +464,17 @@ pub(super) fn stdin_commands(text: &str, ps: bool, dir: &Dir) -> (Vec<String>, O
 /// `text` has the same offsets as `script`, which has the lines of all here-documents.
 fn scan_pipelines(
     text: &str,
+    stages: Vec<&str>,
     script: &Script,
     ps: bool,
     dir: &Dir,
     bodies: &mut Vec<Rc<str>>,
 ) -> Option<Finding> {
     let mut review = None;
-    let has = |marks: &[&str]| marks.iter().any(|mark| text.contains(mark));
-    // `read` also takes the lines of a here-document.
-    if !has(&["|", "<(", "<<"]) {
+    if stages.is_empty() {
         return None;
     }
+    let has = |marks: &[&str]| marks.iter().any(|mark| text.contains(mark));
     // Other checks read the commands around a here-document. Only a `read` of it is for this one.
     let only_documents = !has(&["|", "<(", "<<<", "read", "mapfile"]);
     let mut ran = false;
@@ -483,17 +507,18 @@ fn scan_pipelines(
     let mut keyword = false;
     // Whether a producer can write more than was read.
     let mut partial = false;
-    let mut stages = fetch_exec::split_pipe_stages(text, ps)
-        .into_iter()
-        .peekable();
+    let mut piped = false;
+    let mut stages = stages.into_iter().peekable();
     while let Some(stage) = stages.next() {
-        let piped = joined;
+        let before = std::mem::replace(&mut piped, joined);
         joined = match stage {
             ";" | "||" => false,
             "(" => joined && !keyword,
+            // The group reads what the command around it reads.
+            groups::INNER => before,
             _ => true,
         };
-        if stage == "(" {
+        if matches!(stage, "(" | groups::INNER) {
             groups.push(Group {
                 read: objects,
                 written: ObjectPipe::default(),
@@ -505,7 +530,7 @@ fn scan_pipelines(
             });
             continue;
         }
-        keyword = !ps && fetch_exec::precedes_group(stage);
+        keyword = !ps && groups::precedes_group(stage);
         if stage == ")" {
             let input = close(&mut groups, &mut objects);
             // The redirections of the group follow it.

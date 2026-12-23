@@ -260,6 +260,9 @@ impl<'a> Reader<'a> {
     ) -> Inputs {
         let mut found = Inputs::default();
         for start in places.next(words, runs) {
+            if self.script.exhausted() {
+                break;
+            }
             let own = self.redirected(*start, shared());
             for (found, own) in found.iter_mut().zip(own) {
                 found.add(own);
@@ -272,7 +275,7 @@ impl<'a> Reader<'a> {
         let text = self.script.text;
         let bytes = text.as_bytes();
         let mut i = start;
-        while let Some(&b) = bytes.get(i) {
+        while let Some(&b) = bytes.get(i).filter(|_| !self.script.exhausted()) {
             let next = bytes.get(i + 1);
             match b {
                 b'&' if next == Some(&b'>') => i += 1,
@@ -339,6 +342,9 @@ impl<'a> Reader<'a> {
     /// What the lines of a here-document give. Quotes and `#` have no meaning there.
     fn document(self, document: &Document, inputs: &Inputs, depth: usize) -> Input {
         let text = &self.script.text[document.body.clone()];
+        if self.script.exhausted() || (document.quoted && !self.script.spend(text.len())) {
+            return Input::default();
+        }
         if document.quoted {
             let mut found = Input::default();
             found.files.grants = Listing::text(text, self.dir).grants;
@@ -356,6 +362,9 @@ impl<'a> Reader<'a> {
         inputs: &Inputs,
         depth: usize,
     ) -> Input {
+        if !self.script.spend(text.len()) {
+            return Input::default();
+        }
         let mut found = self.variables.named(text, self.dir);
         let mut end = 0;
         for (open, body) in parts {
@@ -369,6 +378,9 @@ impl<'a> Reader<'a> {
 
     /// What the commands of a substitution write.
     fn output(self, body: &str, inputs: &Inputs, depth: usize) -> Input {
+        if !self.script.spend(body.len()) {
+            return Input::default();
+        }
         let mut found = self.variables.named(body, self.dir);
         found.files.add(Listing::commands(body, self.dir));
         if depth >= MAX_NESTED {
