@@ -202,7 +202,8 @@ pub(super) fn skip_dollar(text: &str, i: usize, quoted: bool) -> Option<usize> {
 }
 
 /// Writes the `$` signs of a text from which quotes and escapes are taken out. Only the ones that
-/// the shell reads as the process ID may stand next to each other there.
+/// the shell reads as the process ID may stand next to each other there, and only one that starts
+/// an expansion may stand before a `{`.
 #[derive(Default)]
 pub(super) struct Dollars {
     /// The length of the output after a `$` that is not a part of `$$`.
@@ -224,6 +225,9 @@ impl Dollars {
         if ch == '$' && !ps {
             self.push(out, "$");
         } else {
+            if ch == '{' && !ps && self.single == Some(out.len()) {
+                out.insert(out.len() - 1, '\\');
+            }
             out.push(ch);
         }
     }

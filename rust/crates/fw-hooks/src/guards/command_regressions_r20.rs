@@ -169,7 +169,7 @@ fn many_open_documents_are_read_in_bounded_time() {
         let script = Script::new(&text);
         let taken = start.elapsed();
         assert!(taken < LIMIT, "{taken:?}: {:?}", &text[..24]);
-        assert_eq!(script.exhausted(), exhausted, "{:?}", &text[..24]);
+        assert_eq!(script.steps().exhausted(), exhausted, "{:?}", &text[..24]);
     }
     for text in [
         format!("read -r f {operators}\n{line}"),

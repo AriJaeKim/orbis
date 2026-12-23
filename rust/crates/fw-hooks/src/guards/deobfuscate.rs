@@ -629,6 +629,10 @@ pub(super) fn normalize_for_detection(
         let ch = joined[i..].chars().next().unwrap();
         dollars.push_char(&mut out, ch, ps);
         i += ch.len_utf8();
+        if ch == '$' && bytes.get(i) == Some(&b'{') {
+            out.push('{');
+            i += 1;
+        }
     }
     Ok(out)
 }
