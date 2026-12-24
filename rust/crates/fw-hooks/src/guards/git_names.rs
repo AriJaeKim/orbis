@@ -3,6 +3,7 @@
 use super::bash_escapes::{decode_anywhere, AfterZero};
 use super::bash_quotes::{is_assignment, requote, strip_quotes, Heredocs, Rules};
 use super::powershell::{self, suspects, Extent};
+use super::protected_branches::may_be_git;
 use super::redirects::{drop_redirects, Reading, HERE_STRING};
 use fw_core::threat_patterns::shell_args::{is_posix_shell, is_powershell};
 
@@ -154,18 +155,66 @@ fn may_hide_git(text: &str) -> bool {
         })
 }
 
+/// Whether texts around a `+` make the name of Git, as in `('g' + 'it').Trim()`.
+pub(super) fn adds_git(text: &str) -> bool {
+    if !text.contains('+') {
+        return false;
+    }
+    let (mut plain, mut quote, mut joins) = (String::with_capacity(text.len()), None, false);
+    for c in text.chars() {
+        // PowerShell takes the curly ones for these.
+        let kind = match c {
+            '\u{2018}'..='\u{201b}' => '\'',
+            '\u{201c}'..='\u{201e}' => '"',
+            _ => c,
+        };
+        let blank = c.is_whitespace() || matches!(c, '(' | ')');
+        match quote {
+            Some(open) if open == kind => quote = None,
+            Some(_) => plain.push(c),
+            None if matches!(kind, '\'' | '"') => (quote, joins) = (Some(kind), false),
+            None if c == '+' => {
+                plain.truncate(plain.trim_end_matches('\0').len());
+                joins = true;
+            }
+            None if blank && joins => {}
+            // This ends a name, as does the dot of a member.
+            None if blank || c == '.' => plain.push('\0'),
+            None => plain.push(c),
+        }
+    }
+    plain.split(|c| ends_name(c) || c == ',').any(is_git)
+}
+
+/// Whether only running `line` tells the name of its program, and that may be Git with a verb.
+fn may_start_git(line: &str) -> bool {
+    let quoted = line
+        .strip_prefix('\'')
+        .and_then(|line| line.split_once('\''));
+    quoted.is_some_and(|(name, args)| {
+        let verb = |word: &str| matches!(word, "push" | "commit");
+        name.contains(powershell::UNKNOWN) && may_be_git(name) && args.split(' ').any(verb)
+    })
+}
+
 /// Whether a command in `text` may run Git.
 pub(super) fn mentions_git(text: &str) -> bool {
     if named(text) {
         return true;
     }
-    if !may_hide_git(text) {
+    let acts = text.contains("push") || text.contains("commit");
+    if !may_hide_git(text) && !(acts && text.contains(['(', '|'])) {
         return false;
     }
     // Such as `$a=git push` and g`it, which only PowerShell reads as Git.
     let mut powershell = powershell::commands(text).into_iter();
     if powershell.any(|(commands, extent)| match extent {
         Extent::Part => true,
+        Extent::Unclear | Extent::Broken if adds_git(text) => true,
+        // Such as `iex ('g{0} push' -f 'it')`.
+        Extent::Unclear if acts => true,
+        // Such as `& ('g{0}' -f 'it') push`.
+        _ if acts && commands.lines().any(may_start_git) => true,
         Extent::Broken if suspects(text).is_none_or(|found| !found.is_empty()) => true,
         _ => named(&commands),
     }) {
@@ -261,8 +310,17 @@ pub(super) fn names_interpreter(text: &str) -> bool {
                 | "php"
                 | "lua"
                 | "tclsh"
+                | "expect"
                 | "osascript"
-        )
+                | "rscript"
+                | "julia"
+                | "groovy"
+                | "swift"
+                | "elixir"
+                | "uv"
+                | "tsx"
+                | "ts-node"
+        ) || (matches!(name, "awk" | "gawk" | "mawk" | "nawk") && text.contains("-f"))
     })
 }
 
@@ -281,6 +339,18 @@ pub(super) fn starts_programs(script: &str) -> bool {
         "run",
         "$(",
         "fork",
+        "passthru",
+        "proc_open",
+        "io.read",
+        "io.foreach",
+        "io.binread",
+        "shell script",
+        "getline",
+        // Ruby and Perl run what stands before or after a `|` in the name of a file.
+        "open(",
+        "open ",
+        // `awk` has `print a | "sh"`.
+        "| \"",
     ];
     ways.iter().any(|way| script.contains(way))
 }

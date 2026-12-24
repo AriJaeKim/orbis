@@ -3,7 +3,7 @@ use super::{
     bash_quotes::{is_assignment, requote, requote_apart, Heredocs, Rules},
     cmd, envelope,
     git_names::{forms, is_git, mentions_git, names_self, runs_words, ESCAPES, MAX_DEPTH},
-    marks::{mark, AGAIN, OTHERWISE},
+    marks::{mark, AGAIN, LEAVES, OTHERWISE, RETURNS},
     powershell::{self, Extent, UNKNOWN},
     redirects::{drop_redirects, take_here_strings, Reading},
     Checked,
@@ -17,8 +17,8 @@ use fw_core::threat_patterns::shell_args::{
 use serde_json::Value;
 
 mod git;
-use git::{acts, may_be_git};
-pub(super) use git::skip_options;
+use git::acts;
+pub(super) use git::{may_be_git, skip_options};
 
 /// The branch that the next command is on.
 #[derive(Clone, Default)]
@@ -28,6 +28,10 @@ struct Branch {
     unsure: bool,
     /// The name of the one before, for `git switch -`.
     previous: String,
+    /// Where `git -C` and the like went to it. Empty if a command without them did.
+    place: String,
+    /// The branches in other places, which have none of their own.
+    others: Vec<Branch>,
 }
 
 struct Guard<'a> {
@@ -43,6 +47,8 @@ struct Guard<'a> {
 enum Trust {
     /// Only what it finds counts.
     Guess,
+    /// So does what it cannot tell, as it has values that only running the text would tell.
+    Likely,
     Certain,
     /// The text may mean something else, so finding nothing proves nothing.
     Unsure,
@@ -205,6 +211,7 @@ impl Guard<'_> {
             broken |= extent == Extent::Broken;
             let trust = match extent {
                 Extent::Part | Extent::Unclear => Trust::Unsure,
+                _ if powershell::computes(&commands) => Trust::Likely,
                 _ => Trust::Guess,
             };
             add(commands, Reading::Bash, trust);
@@ -268,8 +275,8 @@ impl Guard<'_> {
                 Ok(None) if trust == Trust::Unsure => found = Err(Invalid),
                 // A later commit counts if any reading is on a protected branch.
                 Ok(None) => {
-                    let known = current.as_ref().map(|branch| self.risk(branch));
-                    if self.risk(&self.current) > known.unwrap_or(0)
+                    let known = current.as_ref().map(|branch| self.danger(branch));
+                    if self.danger(&self.current) > known.unwrap_or(0)
                         || (known.is_none() && trust == Trust::Certain)
                     {
                         current = Some(self.current.clone());
@@ -329,7 +336,8 @@ impl Guard<'_> {
         let commands = super::shell::split(&marked)?.into_iter();
         let commands: Vec<_> = commands
             .map(|mut words| {
-                let is_sign = |word: &String| matches!(word.as_str(), OTHERWISE | AGAIN);
+                let is_sign =
+                    |word: &String| matches!(word.as_str(), OTHERWISE | AGAIN | LEAVES | RETURNS);
                 signs.push(words.iter().filter(|word| is_sign(word)).cloned().collect());
                 words.retain(|word| !is_sign(word));
                 (take_here_strings(&mut words), words)
@@ -347,13 +355,22 @@ impl Guard<'_> {
             && (runs_self || commands.iter().any(|(_, words)| runs(words)));
         // The branches before each `||` that still counts, as nothing after it may run.
         let mut kept: Vec<Branch> = Vec::new();
+        // The branch before each `cd` in a subshell that has not ended.
+        let mut left: Vec<Branch> = Vec::new();
         let mut unclear = false;
         for (command, signs) in commands.iter().zip::<Vec<Vec<String>>>(signs) {
             for sign in signs {
-                if sign == OTHERWISE {
-                    kept.push(self.current.clone());
-                } else {
-                    kept.pop();
+                match sign.as_str() {
+                    OTHERWISE => kept.push(self.current.clone()),
+                    LEAVES => left.push(self.current.clone()),
+                    RETURNS => {
+                        // It may have been the same repository all along.
+                        let riskier = |b: &Branch| self.danger(b) > self.danger(&self.current);
+                        if let Some(before) = left.pop().filter(riskier) {
+                            self.current = before;
+                        }
+                    }
+                    _ => drop(kept.pop()),
                 }
             }
             match self.inspect_command(command, &commands, shell, depth) {
@@ -362,9 +379,9 @@ impl Guard<'_> {
                 found => return found,
             }
             for branch in &kept {
-                if self.risk(branch) > self.risk(&self.current) {
+                if self.danger(branch) > self.danger(&self.current) {
                     self.current.clone_from(branch);
-                    self.current.unsure = true;
+                    self.doubt();
                 }
             }
         }
@@ -429,7 +446,10 @@ impl Guard<'_> {
             args = tail;
             // Such as `$(which git) push`, with or without double quotes.
             if expands(program) && may_be_git(program) && !is_assignment(program) {
-                *unclear |= acts(args) || (args.is_empty() && acts_later(commands, 1));
+                let hides = |verb: &String| verb.contains(UNKNOWN);
+                *unclear |= acts(args)
+                    || args.first().is_some_and(hides)
+                    || (args.is_empty() && acts_later(commands, 1));
             }
             // This stands for the end of a word, as in `$(true)git`.
             let program = program.trim_start_matches(UNKNOWN);
@@ -504,7 +524,7 @@ impl Guard<'_> {
             let plain: Vec<_> = args.iter().map(|a| a.replace(ESCAPES, "")).collect();
             let first = std::mem::replace(&mut self.current, start);
             let other = self.git(&plain, depth);
-            if self.risk(&first) > self.risk(&self.current) {
+            if self.danger(&first) > self.danger(&self.current) {
                 self.current = first;
             }
             if found.is_ok() || matches!(other, Ok(Some(_))) {
@@ -538,8 +558,8 @@ impl Guard<'_> {
                     found => return found,
                 }
             }
-            let known = current.as_ref().map(|branch| self.risk(branch));
-            if known.is_none_or(|known| self.risk(&self.current) > known) {
+            let known = current.as_ref().map(|branch| self.danger(branch));
+            if known.is_none_or(|known| self.danger(&self.current) > known) {
                 current = Some(self.current.clone());
             }
         }
@@ -565,7 +585,8 @@ fn acts_later(commands: &[(Vec<String>, Vec<String>)], others: usize) -> bool {
         Some((rest, words)) if rest.starts_with(UNKNOWN) => acts(words),
         _ => acts(words),
     };
-    let expansions = commands().filter(|words| matches!(words, [word] if word.trim_end_matches('$') == UNKNOWN));
+    let expansions =
+        commands().filter(|words| matches!(words, [word] if word.trim_end_matches('$') == UNKNOWN));
     commands().any(verbs)
         || (expansions.count() > others
             && commands()

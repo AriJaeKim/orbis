@@ -2,9 +2,25 @@
 
 use super::{is_dash, is_double, is_quote, keyword, native, Numbers, Read, Reader, Stop};
 use super::{NESTING, UNKNOWN};
-use crate::guards::git_names::{is_git, names_git};
-use crate::guards::protected_branches::skip_options;
+use crate::guards::git_names::{adds_git, is_git, names_git};
+use crate::guards::protected_branches::{shell_command, skip_options};
 use fw_core::threat_patterns::shell_args::{is_posix_shell, is_powershell};
+
+/// Stands for what only running a `$(...)` in quotes would tell. That is one argument, while a
+/// lone `UNKNOWN` may be several.
+pub(in crate::guards) const TEXT: &str = "\u{fffd}\u{fffd}";
+
+/// Whether `commands`, as the reader writes them, have values that only running the text would
+/// tell, or texts that nothing else reads.
+pub(in crate::guards) fn computes(commands: &str) -> bool {
+    let run = |line: &str| line.starts_with("powershell -command ");
+    commands.contains(UNKNOWN) || commands.lines().any(run)
+}
+
+/// Whether `text` names Git or what it does to a branch.
+fn acts(text: &str) -> bool {
+    text.contains("push") || text.contains("commit") || names_git(text) || adds_git(text)
+}
 
 /// What a member does with its first argument.
 #[derive(Clone, Copy, PartialEq)]
@@ -13,7 +29,7 @@ pub(super) enum Runner {
     Script,
     /// Reads it like the text of `"..."`.
     Expand,
-    /// Starts it as a program.
+    /// May start it as a program, or a program that gets it.
     Launch,
 }
 
@@ -22,9 +38,19 @@ pub(super) fn runner(name: &str) -> Option<Runner> {
     let mut names = name.rsplit(['.', ':']);
     let name = names.find(|name| !name.eq_ignore_ascii_case("invoke"))?;
     match &*name.to_ascii_lowercase() {
-        "create" | "newscriptblock" | "invokescript" | "addscript" => Some(Runner::Script),
+        "create" | "newscriptblock" | "invokescript" | "addscript" | "createpipeline" => {
+            Some(Runner::Script)
+        }
         "expandstring" => Some(Runner::Expand),
-        "start" | "run" | "exec" | "shellexecute" => Some(Runner::Launch),
+        "start" | "run" | "exec" | "shellexecute" | "addcommand" | "parseinput" => {
+            Some(Runner::Launch)
+        }
+        // Only running it tells the name, as in `[scriptblock]::('Create')`.
+        name if (name.contains(UNKNOWN) && name.trim_matches('\u{fffd}').is_empty())
+            || name.starts_with('$') =>
+        {
+            Some(Runner::Launch)
+        }
         _ => None,
     }
 }
@@ -61,6 +87,7 @@ impl Reader<'_> {
         read(&mut Reader {
             text: self.text,
             at: from,
+            from,
             depth: self.depth,
             names: false,
             dry: true,
@@ -153,24 +180,24 @@ impl Reader<'_> {
         if self.dry || keyword::skip_blanks(args).is_empty() {
             return Ok(());
         }
-        if runner == Runner::Launch {
-            // Only the program knows how it reads them.
-            self.numbers
-                .asks
-                .set(self.numbers.asks.get() || names_git(args));
-            return Ok(());
-        }
-        let text = self.peek_at(from, |reader| {
-            let mut texts = reader.sum()?;
-            let ends = reader.peek().is_some_and(|c| matches!(c, ',' | ')'));
-            texts.pop().filter(|_| ends && texts.is_empty())
-        });
-        match text {
+        // Only the program knows how it reads them.
+        let text = (runner != Runner::Launch).then_some(from);
+        match text.and_then(|from| self.text_at(from, &[',', ')'])) {
+            None if acts(args) => self.numbers.asks.set(true),
             None => self.numbers.broken.set(true),
             Some(text) if runner == Runner::Expand => self.expand(&text)?,
             Some(text) => self.run_text(&text),
         }
         Ok(())
+    }
+
+    /// The text at `from` if it stands on its own before one of `ends`, as in `'a' + 'b' |`.
+    fn text_at(&self, from: usize, ends: &[char]) -> Option<String> {
+        self.peek_at(from, |reader| {
+            let mut texts = reader.sum()?;
+            let ends = reader.peek().is_some_and(|c| ends.contains(&c));
+            texts.pop().filter(|_| ends && texts.is_empty())
+        })
     }
 
     /// Reads the commands in `text`, which gets the value that it has in `"..."`.
@@ -179,6 +206,7 @@ impl Reader<'_> {
         let mut reader = Reader {
             text: &text,
             at: 0,
+            from: 0,
             depth: self.depth,
             names: false,
             dry: false,
@@ -212,18 +240,34 @@ impl Reader<'_> {
             "iex" | "invoke-expression" => {}
             "saps" | "start" | "start-process" => {
                 // The name may come from a `(...)`, which no other shell reads like this.
-                let asks = &self.numbers.asks;
-                asks.set(asks.get() || args.iter().any(|arg| names_git(arg)));
+                let hides = args.len() > 1 && args.iter().any(|arg| arg.contains(UNKNOWN));
+                if args.iter().any(|arg| names_git(arg)) || (hides && self.may_act()) {
+                    self.numbers.asks.set(true);
+                }
                 return;
             }
-            // These run what a pipe gives them.
-            _ if (is_powershell(program) || is_posix_shell(program) || program == "cmd")
-                && args.last().is_none_or(|arg| arg == "-" || arg == "-s") =>
-            {
-                self.numbers.broken.set(true);
+            _ if is_powershell(program) || is_posix_shell(program) || program == "cmd" => {
+                // These run what a pipe gives them.
+                if args.last().is_none_or(|arg| arg == "-" || arg == "-s") {
+                    self.run_piped(program);
+                } else if shell_command(program, args)
+                    .is_ok_and(|text| text.trim_start().starts_with(UNKNOWN))
+                    && self.may_act()
+                {
+                    self.numbers.asks.set(true);
+                }
                 return;
             }
             _ => return,
+        }
+        if args.is_empty() {
+            return self.run_piped(program);
+        }
+        // The text stands for the command, which no other shell knows.
+        let mut line = String::new();
+        native::write(words, &mut line);
+        if self.out.ends_with(&line) {
+            self.out.truncate(self.out.len() - line.len());
         }
         if let Some((first, rest)) = args.split_first() {
             let option = first.strip_prefix(is_dash).unwrap_or_default();
@@ -233,6 +277,38 @@ impl Reader<'_> {
             }
         }
         self.run_text(&args.join(" "));
+    }
+
+    /// Whether the commands up to this place name Git or what it does to a branch. Those after it
+    /// start anew, so that many of them take no quadratic time.
+    fn may_act(&mut self) -> bool {
+        acts(&self.text[std::mem::replace(&mut self.from, self.at)..self.at])
+    }
+
+    /// Writes what `program` runs if it gets the text before a `|`, as in `('a' + 'b') | iex`.
+    fn run_piped(&mut self, program: &str) {
+        let option = match program {
+            "cmd" => "/c",
+            _ if is_posix_shell(program) => "-c",
+            _ => "-command",
+        };
+        let shell = if option == "-command" {
+            "powershell"
+        } else {
+            program
+        };
+        let starts = keyword::skip_blanks(&self.text[self.from..]);
+        // A command such as `git log` writes something else.
+        let value = starts.starts_with(|c: char| is_quote(c) || "([$@".contains(c));
+        let text = self.text_at(self.from, &['|']);
+        match text.filter(|text| !text.contains(UNKNOWN)) {
+            Some(text) if !text.contains(['$', '`', '\0']) => {
+                let words = [shell, option, &text].map(str::to_owned);
+                native::write(&words, self.out);
+            }
+            None if value && self.may_act() => self.numbers.asks.set(true),
+            _ => self.numbers.broken.set(true),
+        }
     }
 
     /// Writes `text` as a command for PowerShell. Without one, it comes from somewhere else.

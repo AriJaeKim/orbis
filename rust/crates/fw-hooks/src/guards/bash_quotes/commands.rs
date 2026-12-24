@@ -239,8 +239,8 @@ impl Reader<'_> {
             let end = last.unwrap_or(self.at);
             let body = &text[start..end];
             // Only running such a text tells what it does.
-            self.sure &=
-                !(interpreter && body.contains("push") && starts_programs(body) && names_git(body));
+            let acts = interpreter && ["push", "commit"].iter().any(|verb| body.contains(verb));
+            self.sure &= !(acts && starts_programs(body) && names_git(body));
             // A shell joins lines at a backslash before it looks for the end.
             if !heredoc.literal && body.contains("\\\n") {
                 let joined = unescape(body, &['\\', '\n']);
