@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -79,6 +80,25 @@ class WebShellBuildTests(unittest.TestCase):
             (web / "assets" / "a b.js").write_bytes(b"x")
             with self.assertRaisesRegex(ValueError, "cannot serve"):
                 web_shell.build_shell(web)
+
+    def test_page_stays_unversioned_when_versions_pass_the_size_limit(self) -> None:
+        page = b'<script src="/assets/a.js"></script>'
+        with tempfile.TemporaryDirectory() as tmp:
+            web = Path(tmp)
+            (web / "assets").mkdir()
+            (web / "assets" / "a.js").write_bytes(b"one")
+            (web / "index.html").write_bytes(page)
+            versioned = web_shell.build_shell(web)["index.html"]
+            self.assertIn(b"a.js?v=", versioned)
+            for limit, expected in ((len(versioned), versioned), (len(versioned) - 1, page), (len(page), page)):
+                with self.subTest(limit=limit), mock.patch.object(web_shell, "MAX_FILE_BYTES", limit):
+                    files = web_shell.build_shell(web)
+                    self.assertEqual(files["index.html"], expected)
+                    self.assertEqual(json.loads(files["manifest.json"])["index_sha256"],
+                                     hashlib.sha256(expected).hexdigest())
+            with mock.patch.object(web_shell, "MAX_FILE_BYTES", len(page) - 1):
+                with self.assertRaisesRegex(ValueError, "Larger than the daemon serves"):
+                    web_shell.build_shell(web)
 
     def test_module_stays_python39(self) -> None:
         ast.parse(Path(web_shell.__file__).read_text(encoding="utf-8"), feature_version=(3, 9))

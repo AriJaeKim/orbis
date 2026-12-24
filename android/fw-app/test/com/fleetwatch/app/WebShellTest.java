@@ -45,6 +45,7 @@ public final class WebShellTest {
         final List<String> stored = new CopyOnWriteArrayList<>();
         final CountDownLatch reached = new CountDownLatch(1);
         volatile CountDownLatch gate;
+        volatile String gated = "";
         final WebShell shell;
 
         World(long syncTimeoutMs) {
@@ -84,7 +85,7 @@ public final class WebShellTest {
             sent.add(method + " " + url);
             sentHeaders.put(method, headers);
             CountDownLatch wait = gate;
-            if (wait != null && url.startsWith(PROD)) {
+            if (wait != null && url.startsWith(PROD) && method.startsWith(gated)) {
                 reached.countDown();
                 try {
                     wait.await();
@@ -112,6 +113,7 @@ public final class WebShellTest {
         changedFilesUseTheNetwork();
         otherRequestsUseTheNetwork();
         failedChecksUseTheNetwork();
+        failedHeadDoesNotWaitForTheManifest();
         failoverChecksTheNewServer();
         slowOrReplacedNavigationIsIgnored();
         unsafeManifestsAreRejected();
@@ -191,8 +193,18 @@ public final class WebShellTest {
         equal(null, world.fetch(PROD, CSS + "?v=" + CSS_HASH + "&x=1"));
 
         // The page can change between the two answers.
+        // Neither the old assets nor the cookie of that answer may be used then.
+        int stored = world.stored.size();
         world.replies.put("HEAD " + PROD + "/", head(sha("new")));
         equal(null, world.load(PROD));
+        equal(null, world.fetch(PROD, JS));
+        equal(null, world.fetch(PROD, CSS));
+        equal(stored, world.stored.size());
+        WebShell.Reply untagged = head(sha(PAGE));
+        untagged.headers.remove("ETag");
+        world.replies.put("HEAD " + PROD + "/", untagged);
+        equal(null, world.load(PROD));
+        equal(null, world.fetch(PROD, CSS));
         WebShell.Reply bare = head(sha(PAGE));
         bare.headers.remove("Content-Security-Policy");
         world.replies.put("HEAD " + PROD + "/", bare);
@@ -235,6 +247,17 @@ public final class WebShellTest {
         int before = world.sent.size();
         equal(null, world.shell.intercept(PROD, page("https://evil.example.com/")));
         equal(before, world.sent.size());
+    }
+
+    private static void failedHeadDoesNotWaitForTheManifest() {
+        World world = new World(SYNC_MS);
+        world.gate = new CountDownLatch(1);
+        world.gated = "GET";
+        world.replies.put("HEAD " + PROD + "/", reply(503, ""));
+        long start = System.nanoTime();
+        equal(null, world.load(PROD));
+        equal(true, System.nanoTime() - start < TimeUnit.MILLISECONDS.toNanos(SYNC_MS / 2));
+        world.gate.countDown();
     }
 
     private static void failedChecksUseTheNetwork() {

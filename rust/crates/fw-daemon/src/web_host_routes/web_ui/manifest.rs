@@ -229,6 +229,27 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The bundled hashes are shared by the process, but each config has its own limit.
+    #[test]
+    fn cached_bundled_hashes_respect_each_config() {
+        let name = "peer_nodes.js";
+        let warm = embedded();
+        assert_ne!(fetch(&warm)["assets"], json!({}));
+        assert!(asset_versions::served_version(&warm, name).is_some());
+
+        let limited = embedded().with_max_web_ui_asset_bytes(1);
+        assert!(limited.ui_dir.is_none());
+        assert_eq!(respond_web_ui_asset(name, None, Some(&limited), None, None).status, 503);
+        assert_eq!(fetch(&limited)["assets"], json!({}));
+        let page = respond_web_ui_index(None, Some(&limited));
+        assert!(!String::from_utf8(page.body).unwrap().contains("peer_nodes.js?v="));
+
+        let len = respond_web_ui_asset(name, None, Some(&warm), None, None).body.len();
+        let exact = embedded().with_max_web_ui_asset_bytes(len);
+        assert!(asset_versions::served_version(&exact, name).is_some());
+        assert_eq!(asset_versions::served_version(&WebHostConfig::new(), name), None);
+    }
+
     /// The APK builder reproduces the served index and hashes. Both sides check this fixture.
     #[test]
     fn apk_builder_fixture_matches_the_daemon() {

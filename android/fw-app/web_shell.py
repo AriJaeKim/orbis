@@ -154,7 +154,11 @@ def build_shell(web_dir: Path) -> dict[str, bytes]:
         versions[rel_path] = blake3_hex(files["assets/" + rel_path])[:VERSION_HEX_LEN]
     if not files:
         raise ValueError(f"No dashboard assets in {root}")
-    index = add_versions(_read(web_dir / "index.html").decode("utf-8"), versions).encode("utf-8")
+    index = _read(web_dir / "index.html")
+    versioned = add_versions(index.decode("utf-8"), versions).encode("utf-8")
+    # The daemon serves the page without versions when they would pass its size limit.
+    if len(versioned) <= MAX_FILE_BYTES:
+        index = versioned
     index_sha256 = hashlib.sha256(index).hexdigest()
     assets = {"/assets/" + rel_path: version for rel_path, version in versions.items()}
     manifest = {

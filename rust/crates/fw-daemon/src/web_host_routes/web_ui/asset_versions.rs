@@ -119,18 +119,20 @@ pub(super) fn served_version(cfg: &WebHostConfig, rel_path: &str) -> Option<Stri
         return None;
     }
     // Bundled bytes cannot change while the process runs, so hash each of them once.
-    static BUNDLED: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+    // The size is kept because each config has its own limit.
+    static BUNDLED: LazyLock<Mutex<HashMap<String, (String, usize)>>> =
+        LazyLock::new(Default::default);
     let bundled = || BUNDLED.lock().unwrap_or_else(|e| e.into_inner());
     if cfg.ui_dir.is_none()
-        && let Some(version) = bundled().get(rel_path).cloned()
+        && let Some((version, len)) = bundled().get(rel_path).cloned()
     {
-        return Some(version);
+        return (cfg.has_web_ui() && len <= cfg.max_web_ui_asset_bytes).then_some(version);
     }
     // Ask the route itself, so the version always describes what it would serve.
     let asset = respond_web_ui_asset(rel_path, None, Some(cfg), None, None);
     let version = (asset.status == 200).then(|| version_of(&blake3::hash(&asset.body)))?;
     if cfg.ui_dir.is_none() {
-        bundled().insert(rel_path.to_owned(), version.clone());
+        bundled().insert(rel_path.to_owned(), (version.clone(), asset.body.len()));
     }
     Some(version)
 }

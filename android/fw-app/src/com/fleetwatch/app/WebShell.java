@@ -272,8 +272,11 @@ final class WebShell {
         });
         try {
             Reply head = page.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
-            Manifest served = listed.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
             if (head.status != HttpURLConnection.HTTP_OK) return null;
+            Manifest served = listed.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+            // A server upgraded between the two answers would mix old assets into a new page.
+            String tag = '"' + served.indexSha256.substring(0, ETAG_HEX_LENGTH) + '"';
+            if (!head.all("ETag").equals(Collections.singletonList(tag))) return null;
             Snapshot fresh = new Snapshot(server, served, replayable(head, served, local));
             synchronized (lock) {
                 // A newer navigation, perhaps to another server, owns the state now.
@@ -295,10 +298,7 @@ final class WebShell {
     }
 
     private static Map<String, String> replayable(Reply head, Manifest served, Manifest local) {
-        // The tag proves that HEAD and the manifest describe the same page.
-        String tag = '"' + local.indexSha256.substring(0, ETAG_HEX_LENGTH) + '"';
         if (!local.indexSha256.equals(served.indexSha256)
-                || !head.all("ETag").equals(Collections.singletonList(tag))
                 || head.all("Content-Security-Policy").isEmpty()) return null;
         Map<String, String> headers = new LinkedHashMap<>();
         for (Map.Entry<String, List<String>> header : head.headers.entrySet()) {
