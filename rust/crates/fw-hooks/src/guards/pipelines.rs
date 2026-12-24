@@ -641,7 +641,7 @@ fn scan_pipelines(
             {
                 if let Some(at) = args.iter().position(|a| a.ends_with(redirects::PROCESS)) {
                     if fetch_exec::executes_stdin(&exe, plain(&args[..at]), 0)
-                        || (sourced && at == 0)
+                        || (sourced && args[..at].iter().all(|a| a == "--"))
                     {
                         process_sink = Some(0);
                     }

@@ -26,6 +26,7 @@ pub enum Failure {
     ParserBudgetExceeded,
 }
 use Failure::Invalid;
+mod aliases;
 mod ansi_c;
 mod brace_expand;
 mod command_context;
@@ -78,6 +79,8 @@ mod command_regressions_r29;
 mod command_regressions_r3;
 #[cfg(test)]
 mod command_regressions_r30;
+#[cfg(test)]
+mod command_regressions_r31;
 #[cfg(test)]
 mod command_regressions_r4;
 #[cfg(test)]

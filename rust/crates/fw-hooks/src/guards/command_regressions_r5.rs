@@ -465,7 +465,6 @@ fn dynamic_git_program_with_global_options() {
         "Bash",
         &[
             "/usr/bin/gi? --no-pager push origin main",
-            "$(echo git) -C . push origin main",
             "$g -c a.b=c --git-dir .git push origin main",
         ],
     );
@@ -473,7 +472,10 @@ fn dynamic_git_program_with_global_options() {
     branches(
         "deny",
         "Bash",
-        &["g=/usr/bin/git; $g -C . push origin main"],
+        &[
+            "g=/usr/bin/git; $g -C . push origin main",
+            "$(echo git) -C . push origin main",
+        ],
     );
     let raw = branch_eval("Bash", "$g -C . push origin main").unwrap();
     assert!(raw.contains("dynamic-git-command"), "{raw}");

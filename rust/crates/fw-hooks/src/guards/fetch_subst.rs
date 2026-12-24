@@ -255,7 +255,7 @@ fn runs_output(head: &str, process: bool, depth: usize) -> bool {
         return at_command_start(&code);
     }
     if matches!(exe.as_str(), "source" | ".") {
-        return prefix.is_empty() && before.is_empty();
+        return prefix.is_empty() && before.iter().all(|word| word == "--");
     }
     if matches!(exe.as_str(), "pwsh" | "powershell") {
         return match win::ps_invocation(plain) {

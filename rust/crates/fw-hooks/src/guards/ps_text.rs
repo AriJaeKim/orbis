@@ -264,6 +264,20 @@ pub(super) fn is_blank(c: char) -> bool {
     c.is_whitespace() && !matches!(c, '\r' | '\n')
 }
 
+/// The text after its blanks, block comments, and continued lines.
+pub(super) fn after_blanks(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start_matches(is_blank);
+        let comment = text.strip_prefix("<#").and_then(|x| x.split_once("#>"));
+        let after = comment
+            .map(|x| x.1)
+            .or_else(|| text.strip_prefix("`\r\n"))
+            .or_else(|| text.strip_prefix("`\n"));
+        let Some(after) = after else { return text };
+        text = after;
+    }
+}
+
 /// The text with a line end after each block that text follows. The end of the block in
 /// `if (1) { 1 } echo a` ends the statement, so `echo` starts the next one.
 pub(super) fn split_after_blocks(text: &str) -> Option<String> {
@@ -273,17 +287,7 @@ pub(super) fn split_after_blocks(text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len() + 1);
     let mut from = 0;
     for end in walk(text, false).blocks {
-        let mut next = &text[end..];
-        loop {
-            next = next.trim_start_matches(is_blank);
-            let comment = next.strip_prefix("<#").and_then(|x| x.split_once("#>"));
-            let after = comment
-                .map(|x| x.1)
-                .or_else(|| next.strip_prefix("`\r\n"))
-                .or_else(|| next.strip_prefix("`\n"));
-            let Some(after) = after else { break };
-            next = after;
-        }
+        let next = after_blanks(&text[end..]);
         let starts =
             |c: char| c.is_alphanumeric() || "&.$([`_%?@!\\".contains(c) || quote_kind(c).is_some();
         if next.starts_with(starts) && !next.starts_with("&&") {

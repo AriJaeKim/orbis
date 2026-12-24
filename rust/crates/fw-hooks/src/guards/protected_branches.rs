@@ -7,7 +7,7 @@ use super::{
     redirects::{self, plain},
     shell::Finding,
     text_readings, unicode,
-    wrappers::{is_command_carrier, shell_command, wrapper_args},
+    wrappers::{self, is_command_carrier, shell_command, wrapper_args},
     Checked, Failure,
     Failure::Invalid,
     ALLOW, BRANCHES,
@@ -102,7 +102,7 @@ impl Guard<'_> {
             }
             match exe.as_str() {
                 "git" | "git.exe" => break,
-                e if super::wrappers::is_shell_keyword(e) => continue,
+                e if wrappers::is_shell_keyword(e) || wrappers::returns(e, args) => continue,
                 // `for name do command` loops over the arguments of the script.
                 "for" | "select" if args.get(1).is_some_and(|word| word == "do") => {
                     args = &args[2..];
@@ -114,7 +114,7 @@ impl Guard<'_> {
                         return Ok(Some(rule));
                     }
                 }
-                e if super::wrappers::is_wrapper(e) => {
+                e if wrappers::is_wrapper(e) => {
                     args = wrapper_args(e, args)?;
                     continue;
                 }
@@ -174,11 +174,11 @@ impl Guard<'_> {
                 {
                     return Ok(Some("dynamic-git-command"));
                 }
-                _ if super::wrappers::may_expand_to_nothing(program) && !args.is_empty() => {
+                _ if wrappers::may_expand_to_nothing(program) && !args.is_empty() => {
                     unresolved |= args.iter().any(|a| git_branches::mentions_git(a))
                         && !args
                             .iter()
-                            .find(|a| !super::wrappers::may_expand_to_nothing(a))
+                            .find(|a| !wrappers::may_expand_to_nothing(a))
                             .is_some_and(|a| git_branches::is_git_program(a));
                     continue;
                 }

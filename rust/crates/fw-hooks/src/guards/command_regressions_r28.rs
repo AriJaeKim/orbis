@@ -203,7 +203,7 @@ fn a_variable_can_hold_a_protected_push() {
 #[test]
 fn a_quoted_parenthesis_does_not_end_a_substitution() {
     branches(
-        "ask",
+        "deny",
         &["$(echo ')' >/dev/null; echo git) push --force origin main # '"],
     );
     coded(

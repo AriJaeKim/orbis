@@ -299,8 +299,10 @@ impl<'a> Scanner<'a> {
                     _ => Group::Plain,
                 };
                 commands.groups.push(group);
+                // The parenthesis can touch a keyword, as in `if((1<<x))`.
+                let starts = commands.state.starts_arithmetic();
                 commands.state.observe(text, i);
-                if self.word_start && !arithmetic {
+                if starts && !arithmetic {
                     commands.arithmetic = self.ends.end(text, i).unwrap_or(commands.arithmetic);
                 }
                 self.out.push('(');
@@ -557,10 +559,10 @@ fn powershell_comments(text: &str, after_operators: bool) -> (Option<String>, Ve
                 // The value of `-name:value` starts after the colon.
                 ':' if is_option(&text[word_from..i]) => word_start = true,
                 '=' if hash || mode == Mode::Expression => {
-                    let value = text[end..].trim_start_matches(ps_text::is_blank);
+                    let value = ps_text::after_blanks(&text[end..]);
                     let command = |c: char| c.is_alphabetic() || "&._\\/%?`".contains(c);
                     if value.starts_with(command) {
-                        values.push(end);
+                        values.push(text.len() - value.len());
                     }
                     (mode, word_start) = (Mode::Start, true);
                 }

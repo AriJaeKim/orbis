@@ -2,7 +2,9 @@
 //! Text only. A value that is not literal in the text is not known here.
 #![forbid(unsafe_code)]
 
-use super::{ansi_c, deobfuscate::ScanBudget, fetch_subst, git_branches, redirects, shell};
+use super::{
+    ansi_c, deobfuscate::ScanBudget, fetch_subst, git_branches, redirects, shell, wrappers,
+};
 
 /// The most assignments to keep, and the most commands to build from them for one program word.
 const MAX_VALUES: usize = 256;
@@ -49,12 +51,15 @@ fn holds_git_write(text: &str) -> bool {
         && words.any(git_branches::is_git_write_verb)
 }
 
-/// The words of a simple command without the assignments, `builtin`, and `command` before it.
+/// The words of a simple command without the keywords, assignments, `builtin`, and `command` before
+/// it.
 fn unwrapped(mut words: &[String]) -> &[String] {
     let mut wrapped = false;
     while let Some((first, rest)) = words.split_first() {
-        let wrapper = matches!(first.as_str(), "builtin" | "command");
-        if !wrapper && !is_assignment(first, false) && !(wrapped && first.starts_with('-')) {
+        let wrapper = matches!(first.as_str(), "builtin" | "command" | "time");
+        let keyword = wrappers::is_shell_keyword(first) || first == "{";
+        let before = wrapper || keyword || is_assignment(first, false);
+        if !before && !(wrapped && first.starts_with('-')) {
             break;
         }
         wrapped |= wrapper;
