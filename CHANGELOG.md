@@ -4,6 +4,11 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## [Unreleased]
 
+- **Gemini meter timeouts:** The `agy --help` check waits up to 30 seconds instead of 5 and no longer lets `agy` update itself. A failed check records its stage, duration, binary date and redacted error output.
+- **One failed poll keeps the reading:** Codex and Gemini cards keep a recent reading through one timed-out or failed poll and say that the poll failed. A second failure in a row shows the error.
+- **Provider cards show the real error:** Claude, Codex and Gemini cards name the meter error and show the last good reading with its time. Pacing stays on Hold while a reading is unknown or stale.
+- **Copied sign-in files are cleaned up:** Orbis removes provider homes left by killed runs every 10 minutes, not only at startup. Homes in use are left alone.
+- **Slow phone connections:** Request bodies get 5 to 15 seconds to arrive, depending on size, instead of half a second. A body that stops arriving for 4 seconds is answered with `408`.
 - **Account watch triage:** Each account watch turn now carries read-only triage instructions. Edit them in Settings > Account Watch, or with `triage_instructions` or `triage_instructions_path` in `/v1/x-watch`. Queued posts can include body text and media links from the feed. Links to private hosts are removed, and these turns no longer add workspace search results.
 - **Chats open at the bottom:** Web and Desktop chats open on the newest message and keep your place when you have scrolled up.
 - **Collapsed subagent pills:** Subagent activity starts as a compact pill with status and model; an expanded pill stays expanded during live updates.

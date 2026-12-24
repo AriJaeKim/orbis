@@ -41,8 +41,26 @@ pub(super) fn read_request_head(stream: &mut crate::tls::HttpStream, until: Inst
     }
 }
 
-/// Read the remaining `POST` body bytes up to `body_start + content_len` within `until`.
+/// Read the remaining `POST` body bytes up to `body_start + content_len` within `until`,
+/// giving up sooner when the client goes silent for [`BODY_IDLE_DEADLINE`]. A late body is
+/// answered with 408, so the client can tell it from a lost connection.
 pub(super) fn read_request_body(
+    stream: &mut crate::tls::HttpStream,
+    buf: &mut Vec<u8>,
+    body_start: usize,
+    content_len: usize,
+    until: Instant,
+) -> io::Result<()> {
+    let result = read_body_until(stream, buf, body_start, content_len, until);
+    if result.as_ref().is_err_and(|e| {
+        matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+    }) {
+        reject_from_head(stream, &error(408, "request_body_timeout"));
+    }
+    result
+}
+
+fn read_body_until(
     stream: &mut crate::tls::HttpStream,
     buf: &mut Vec<u8>,
     body_start: usize,
@@ -59,7 +77,7 @@ pub(super) fn read_request_body(
         if remaining.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        stream.set_read_timeout(Some(remaining))?;
+        stream.set_read_timeout(Some(remaining.min(BODY_IDLE_DEADLINE)))?;
         let need = total_len - buf.len();
         let n = match stream.read(&mut chunk[..need.min(BODY_READ_CHUNK)]) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

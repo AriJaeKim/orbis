@@ -361,6 +361,10 @@ with at most one call in flight per source:
   previous good result). A failing or hung source is only marked stale; the daemon keeps running. Consumers
   should read `ok`, `stale`, `as_of` and `checked_at`, each window's `pct`, `resets_at`, `resets_at_epoch` and
   `reset_passed`, plus the file's `updated_at` and `interval_s`, and ignore any other keys.
+- The Rust daemon keeps a good Codex or Gemini reading through one timed-out or failed poll, within the same age
+  limit, and names the failure in `last_error`. A second failure in a row, or a refusal such as an unverified
+  account, shows the error at once. A failed `agy` run adds `diagnostics`: `stage` (`help` or `usage`),
+  `elapsed_ms`, `binary_mtime_epoch` and a redacted `stderr_tail`.
 - `stale` is written by a running daemon, so `stale: false` alone does not make a meter current: a daemon that
   stopped leaves its last `stale: false` behind. Treat a meter as current only under the saved view's rule
   ([SAVED_USAGE_VIEW.md](SAVED_USAGE_VIEW.md)): `ok: true`, `stale` exactly `false` (missing is not current), a

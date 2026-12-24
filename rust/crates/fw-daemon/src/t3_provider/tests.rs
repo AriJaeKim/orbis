@@ -2,6 +2,8 @@ use super::*;
 use crate::storage::tests::{RedirectGuard, TempDir};
 use serde_json::json;
 
+mod sweep_tests;
+
 const CODEX: &[u8] =
     br#"{"auth_mode":"chatgpt","tokens":{"access_token":"fixture","id_token":"identity"}}"#;
 

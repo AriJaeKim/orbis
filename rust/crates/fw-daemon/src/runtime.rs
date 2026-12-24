@@ -110,9 +110,10 @@ pub fn run_configured(
 ) -> io::Result<RunOutcome> {
     let options = Options::for_run(dir, &args)?;
     let _skill_scope = bind_skill_state(dir, options.demo_mode)?;
-    if !options.demo_mode && let Some(home) = std::env::home_dir() {
-        crate::t3_provider::sweep_stale(&home);
-    }
+    // Held for the whole run; the first sweep starts at once.
+    let _home_sweep = std::env::home_dir()
+        .filter(|_| !options.demo_mode)
+        .map(|home| crate::t3_provider::sweep_periodically(home, crate::t3_provider::SWEEP_EVERY));
     let runner = if options.http.enabled && !options.demo_mode {
         options.delegate_runner.build_runner()?
     } else {

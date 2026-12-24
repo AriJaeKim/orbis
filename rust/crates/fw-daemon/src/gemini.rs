@@ -23,13 +23,17 @@ const CLI_CADENCE_S: f64 = 600.0;
 /// Slightly above the CLI's own print timeout, so it ends cleanly first.
 const CLI_TIMEOUT: Duration = Duration::from_secs(65);
 const QUOTA_MAX_AGE: Duration = Duration::from_secs(60);
-const HELP_TIMEOUT: Duration = Duration::from_secs(5);
+/// A cold antivirus scan or the first launch after an update can exceed 5 s.
+const HELP_TIMEOUT: Duration = Duration::from_secs(30);
 const HELP_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Consecutive failed runs before the probe backs off.
 const BACKOFF_THRESHOLD: u32 = 2;
 const BACKOFF_S: f64 = 1800.0;
 const STATE_SCHEMA_VERSION: u64 = 2;
 const STATE_MAX_BYTES: usize = 1024 * 1024;
+
+mod diagnostics;
+use diagnostics::StderrTail;
 
 const BACKOFF_REASONS: [&str; 3] = ["cli_timeout", "cli_failed", "cli_output_overflow"];
 
@@ -203,9 +207,32 @@ pub(crate) trait Cli {
     fn help(&mut self, exe: &Path) -> Result<(bool, String), &'static str>;
     /// Run `agy usage --output-format json` and normalize its answer.
     fn usage(&mut self, exe: &Path, now: f64) -> Result<UsageReport, MeterError>;
+    /// What the last failed run looked like, once.
+    fn take_diagnostics(&mut self) -> Option<Value> {
+        None
+    }
 }
 
-pub(crate) struct SystemCli(pub(crate) Option<crate::t3_quota::T3QuotaConfig>);
+pub(crate) struct SystemCli {
+    quota: Option<crate::t3_quota::T3QuotaConfig>,
+    diagnostics: Option<Value>,
+}
+
+impl SystemCli {
+    pub(crate) fn new(quota: Option<crate::t3_quota::T3QuotaConfig>) -> Self {
+        Self {
+            quota,
+            diagnostics: None,
+        }
+    }
+}
+
+fn agy_command(exe: &Path) -> Command {
+    let mut command = fw_core::child_env::command(exe, fw_core::child_env::Child::Agy);
+    // A probe must never replace the binary it is probing.
+    command.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    command
+}
 
 fn is_valid_cli_executable(exe: &Path) -> bool {
     exe.is_absolute()
@@ -221,10 +248,19 @@ impl Cli for SystemCli {
         if !is_valid_cli_executable(exe) {
             return Err("cli_unavailable");
         }
-        let mut command = fw_core::child_env::command(exe, fw_core::child_env::Child::Agy);
+        let mut command = agy_command(exe);
         crate::t3_provider::discover("agy", None).map_err(|_| "cli_unavailable")?;
         command.arg("--help");
-        let (ok, output) = command_output(command, HELP_TIMEOUT, true, HELP_MAX_BYTES)?;
+        let (started, stderr) = (Instant::now(), StderrTail::default());
+        let result = command_output(command, HELP_TIMEOUT, true, HELP_MAX_BYTES, &stderr);
+        let error = match &result {
+            Ok((true, _)) => None,
+            Ok((false, _)) => Some("cli_failed"),
+            Err(why) => Some(*why),
+        };
+        self.diagnostics =
+            error.map(|why| diagnostics::failure(exe, "help", why, started, &stderr));
+        let (ok, output) = result?;
         Ok((ok, String::from_utf8_lossy(&output).into_owned()))
     }
 
@@ -235,17 +271,26 @@ impl Cli for SystemCli {
         if !is_valid_cli_executable(exe) {
             return Err(MeterError::Unavailable);
         }
-        let mut command = fw_core::child_env::command(exe, fw_core::child_env::Child::Agy);
+        let mut command = agy_command(exe);
         command.args(["usage", "--output-format", "json"]);
-        let _home = crate::t3_provider::configure(&mut command, "agy", self.0.as_ref())
-            .map_err(|_| MeterError::Unavailable)?;
-        run_usage(command, now)
+        let (started, stderr) = (Instant::now(), StderrTail::default());
+        let result = crate::t3_provider::configure(&mut command, "agy", self.quota.as_ref())
+            .map_err(|_| MeterError::Unavailable)
+            .and_then(|_home| run_usage(command, now, &stderr));
+        self.diagnostics = result.as_ref().err().map(|why| {
+            diagnostics::failure(exe, "usage", &why.to_string(), started, &stderr)
+        });
+        result
+    }
+
+    fn take_diagnostics(&mut self) -> Option<Value> {
+        self.diagnostics.take()
     }
 }
 
-fn run_usage(command: Command, now: f64) -> Result<UsageReport, MeterError> {
+fn run_usage(command: Command, now: f64, stderr: &StderrTail) -> Result<UsageReport, MeterError> {
     let start = Instant::now();
-    let (ok, stdout) = command_output(command, CLI_TIMEOUT, false, MAX_QUOTA_RESPONSE_BYTES)
+    let (ok, stdout) = command_output(command, CLI_TIMEOUT, false, MAX_QUOTA_RESPONSE_BYTES, stderr)
         .map_err(|why| match why {
             "cli_timeout" => MeterError::Timeout,
             "cli_output_overflow" => MeterError::InvalidData,
@@ -261,6 +306,7 @@ fn read_cli_pipe(
     mut pipe: impl Read,
     remaining: &Mutex<usize>,
     capture: bool,
+    tail: Option<StderrTail>,
 ) -> Result<Vec<u8>, &'static str> {
     let mut output = Vec::new();
     let mut chunk = [0; 8192];
@@ -275,6 +321,9 @@ fn read_cli_pipe(
         let mut left = remaining.lock().map_err(|_| "cli_failed")?;
         *left = left.checked_sub(count).ok_or("cli_output_overflow")?;
         drop(left);
+        if let Some(tail) = &tail {
+            tail.push(&chunk[..count]);
+        }
         if capture {
             output.extend_from_slice(&chunk[..count]);
         }
@@ -286,6 +335,7 @@ fn command_output(
     timeout: Duration,
     merge_stderr: bool,
     max_bytes: usize,
+    stderr: &StderrTail,
 ) -> Result<(bool, Vec<u8>), &'static str> {
     command
         .stdin(Stdio::null())
@@ -302,13 +352,13 @@ fn command_output(
     let (sender, receiver) = mpsc::channel();
     let remaining_bytes = Arc::new(Mutex::new(max_bytes));
     let mut readers = 0;
-    let mut pump = |pipe: Option<Box<dyn Read + Send>>, capture| {
+    let mut pump = |pipe: Option<Box<dyn Read + Send>>, capture, tail: Option<StderrTail>| {
         if let Some(pipe) = pipe {
             let sender = sender.clone();
             let remaining_bytes = Arc::clone(&remaining_bytes);
             readers += 1;
             thread::spawn(move || {
-                let _ = sender.send(read_cli_pipe(pipe, &remaining_bytes, capture));
+                let _ = sender.send(read_cli_pipe(pipe, &remaining_bytes, capture, tail));
             });
         }
     };
@@ -318,6 +368,7 @@ fn command_output(
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
         true,
+        None,
     );
     // Always count stderr, but only help needs it in the returned output.
     pump(
@@ -326,6 +377,7 @@ fn command_output(
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
         merge_stderr,
+        Some(stderr.clone()),
     );
     drop(sender);
 
@@ -628,11 +680,13 @@ pub(crate) struct Prober<C: Cli = SystemCli> {
     blocked: Option<(Identity, &'static str)>,
     failures: u32,
     backoff: Option<(f64, &'static str)>,
+    /// The last failed run, kept while the probe backs off.
+    diagnostics: Option<Value>,
 }
 
 impl Prober<SystemCli> {
     pub(crate) fn system(quota: Option<crate::t3_quota::T3QuotaConfig>) -> Self {
-        Self::new(SystemCli(quota), state_file())
+        Self::new(SystemCli::new(quota), state_file())
     }
 }
 
@@ -645,6 +699,7 @@ impl<C: Cli> Prober<C> {
             blocked: None,
             failures: 0,
             backoff: None,
+            diagnostics: None,
         }
     }
 
@@ -653,7 +708,16 @@ impl<C: Cli> Prober<C> {
         if self.failures >= BACKOFF_THRESHOLD {
             self.backoff = Some((now + BACKOFF_S, why));
         }
-        reason(why)
+        self.diagnostics = self.cli.take_diagnostics();
+        self.diagnosed(why)
+    }
+
+    fn diagnosed(&self, why: &str) -> Value {
+        let mut out = reason(why);
+        if let Some(diagnostics) = &self.diagnostics {
+            out["diagnostics"] = diagnostics.clone();
+        }
+        out
     }
 
     /// One collection at Unix time `now`: the `gemini_meter` object, or
@@ -685,7 +749,7 @@ impl<C: Cli> Prober<C> {
         }
         if let Some((until, why)) = self.backoff {
             if now < until {
-                return reason(why);
+                return self.diagnosed(why);
             }
             self.backoff = None;
         }
@@ -703,6 +767,7 @@ impl<C: Cli> Prober<C> {
         match self.cli.usage(exe, now) {
             Ok(report) => {
                 self.failures = 0;
+                self.diagnostics = None;
                 if let Some(expected) = expected_account.map(str::trim).filter(|s| !s.is_empty()) {
                     if !account_matches(report.account.as_deref(), expected) {
                         return reason("account_unverified");
@@ -749,7 +814,11 @@ pub(crate) fn meter_entry(result: &Value, zone: &Zone) -> Value {
     };
     let fail = |why| json!({"ok": false, "source": source, "error": why});
     if result["ok"] != Value::Bool(true) {
-        return fail(result["reason"].as_str().unwrap_or("discovery_failed"));
+        let mut out = fail(result["reason"].as_str().unwrap_or("discovery_failed"));
+        if result["diagnostics"].is_object() {
+            out["diagnostics"] = result["diagnostics"].clone();
+        }
+        return out;
     }
     let Some(as_of) = result["as_of"].as_f64().and_then(|t| zone.iso(t)) else {
         return fail("invalid meter observation clock");
@@ -773,6 +842,8 @@ pub(crate) fn meter_entry(result: &Value, zone: &Zone) -> Value {
     out
 }
 
+#[cfg(test)]
+mod diagnostics_tests;
 #[cfg(test)]
 mod window_tests;
 #[cfg(test)]
@@ -1725,7 +1796,13 @@ mod tests {
                 ])
                 .env(MODE_ENV, mode);
             let start = Instant::now();
-            let result = command_output(command, Duration::from_secs(6), merge_stderr, 1024);
+            let result = command_output(
+                command,
+                Duration::from_secs(6),
+                merge_stderr,
+                1024,
+                &StderrTail::default(),
+            );
             assert_eq!(
                 result,
                 Err("cli_output_overflow"),
@@ -1784,11 +1861,11 @@ mod tests {
         };
 
         fs::write(&path, &bytes).unwrap();
-        run_usage(command(), NOW).unwrap();
+        run_usage(command(), NOW, &StderrTail::default()).unwrap();
         let index = bytes.windows(6).position(|part| part == b"Gemini").unwrap();
         bytes[index] = 0xff;
         fs::write(&path, &bytes).unwrap();
-        let result = run_usage(command(), NOW);
+        let result = run_usage(command(), NOW, &StderrTail::default());
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(result, Err(MeterError::InvalidData));
     }
@@ -1834,7 +1911,13 @@ mod tests {
             .unwrap();
         let mut command = test_command();
         command.env(DIR_ENV, &dir);
-        let result = command_output(command, Duration::from_secs(3), false, HELP_MAX_BYTES);
+        let result = command_output(
+            command,
+            Duration::from_secs(3),
+            false,
+            HELP_MAX_BYTES,
+            &StderrTail::default(),
+        );
         assert!(
             dir.join("ready").is_file(),
             "grandchild did not acquire its lock"

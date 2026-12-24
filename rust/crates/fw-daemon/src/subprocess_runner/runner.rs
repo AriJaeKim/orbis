@@ -130,7 +130,7 @@ fn reserve_follow_up(
 fn verified_agy(exe: &std::path::Path) -> bool {
     use crate::gemini::{Cli, SystemCli};
     exe.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("agy"))
-        && SystemCli(None).help(exe).is_ok_and(|(ok, help)| ok && advertises_agy_modes(&help))
+        && SystemCli::new(None).help(exe).is_ok_and(|(ok, help)| ok && advertises_agy_modes(&help))
 }
 
 fn advertises_agy_modes(help: &str) -> bool {
