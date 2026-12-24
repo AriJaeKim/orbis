@@ -14,6 +14,31 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Longest file walk for a prompt that did not ask for its own files or logs.
+/// The walk keeps the hits found by then, or falls back to the index results.
+const IMPLICIT_FILE_WALK_BUDGET_MS: u64 = 15;
+
+/// Words that ask for personal files or logs, which may use the longer walk.
+fn asks_for_files(query: &str) -> bool {
+    query.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        matches!(
+            word.to_ascii_lowercase().as_str(),
+            "personal" | "log" | "logs" | "logging" | "crash" | "crashes" | "txt"
+        )
+    })
+}
+
+/// Time for the file walk, given what is `remaining` of the retrieval timeout.
+fn file_walk_budget(explicit_files: bool, remaining: Duration) -> Duration {
+    // Leave time for the worker to return after reaching the scanner's deadline.
+    let half = remaining / 2;
+    if explicit_files {
+        half
+    } else {
+        half.min(Duration::from_millis(IMPLICIT_FILE_WALK_BUDGET_MS))
+    }
+}
+
 /// Status string recorded for a pre-execution RAG stage in `PromptTraceStore`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -309,32 +334,20 @@ impl DynamicRagStage {
                 if !personal_enabled {
                     return existing;
                 }
-                let implicit_symbols = engine == RagEngineKind::SymbolAst
-                    && !query.split(|c: char| !c.is_alphanumeric()).any(|word| {
-                        matches!(
-                            word.to_ascii_lowercase().as_str(),
-                            "personal" | "log" | "logs" | "logging" | "crash" | "crashes" | "txt"
-                        )
-                    });
-                if implicit_symbols
+                let explicit_files = asks_for_files(&query);
+                if engine == RagEngineKind::SymbolAst
+                    && !explicit_files
                     && matches!(&existing, RagRetrievalOutcome::Hits(hits) if hits.len() >= max_hits)
                 {
                     return existing;
                 }
                 let remaining = timeout.saturating_sub(retrieval_started.elapsed());
-                // Leave time for the worker to return after reaching the scanner's deadline.
-                let mut scan_budget = remaining / 2;
-                if implicit_symbols {
-                    // Supplement sparse code results without spending the full stage budget.
-                    const SYMBOL_SUPPLEMENT_BUDGET: Duration = Duration::from_millis(15);
-                    scan_budget = scan_budget.min(SYMBOL_SUPPLEMENT_BUDGET);
-                }
                 let Some(personal) = personal_rag::search(
                     &visibility,
                     router.config(),
                     &query,
                     max_hits,
-                    scan_budget,
+                    file_walk_budget(explicit_files, remaining),
                 ) else {
                     return existing;
                 };
@@ -659,5 +672,25 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["thread:1", "thread:2", "notes/fresh.md"]
         );
+    }
+
+    #[test]
+    fn implicit_file_walk_is_capped_and_never_exceeds_half_the_remaining_time() {
+        let stage = Duration::from_millis(RAG_STAGE_TIMEOUT_MS);
+        assert_eq!(file_walk_budget(false, stage), Duration::from_millis(IMPLICIT_FILE_WALK_BUDGET_MS));
+        assert_eq!(file_walk_budget(true, stage), stage / 2);
+        let nearly_out = Duration::from_millis(IMPLICIT_FILE_WALK_BUDGET_MS);
+        assert_eq!(file_walk_budget(false, nearly_out), nearly_out / 2);
+        assert_eq!(file_walk_budget(false, Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn only_words_for_personal_files_or_logs_ask_for_the_longer_walk() {
+        for query in ["show the crash logs", "Personal notes", "open notes.TXT"] {
+            assert!(asks_for_files(query), "{query}");
+        }
+        for query in ["explain the login flow", "architecture of the catalog", ""] {
+            assert!(!asks_for_files(query), "{query}");
+        }
     }
 }

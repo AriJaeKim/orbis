@@ -100,7 +100,7 @@ use route_pipeline::route_full;
 pub(crate) use rw_options::*;
 use server::{ActiveSlotGuard, try_acquire_slot};
 use service_routes::*;
-use session_helpers::*;
+pub(crate) use session_helpers::map_service_error;
 use session_routes::*;
 use settings_io::*;
 use stream_io::*;

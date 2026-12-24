@@ -127,12 +127,12 @@ import type {
 export type {
   ActionsMode, AdHocStatus, AdHocThreadRecord, AutoClearTrigger, BacklogClosed, BacklogCounts,
   BacklogEntry, BacklogItem, BacklogMutationResponse, BacklogRequest, BacklogResponse, BindingPatch,
-  CloseBacklogRequest, CloseStatus, OverridePatch, PromptRequest, PromptResponse, RagEngineConfig,
-  RagEngineOption, RagEngineResponse, RagEngineType, RagEngineUpdate, RagEngineUpdated, ReceiptKind,
-  TerminalReceipt, ThreadBindings, ThreadClearEvent, ThreadDeleted, ThreadHealthResponse,
-  ThreadMessage, ThreadMetadata, ThreadOverrides, ThreadPatch, ThreadPatched, ThreadProfilePatch,
-  ThreadProfileResponse, ThreadRagHit, ThreadRagQuery, ThreadRagSearchResult, ThreadRecord,
-  ThreadResponse, ThreadRuntime, TokenSource
+  CloseBacklogRequest, CloseStatus, OverridePatch, PromptRequest, PromptResponse,
+  PromptThreadCreate, RagEngineConfig, RagEngineOption, RagEngineResponse, RagEngineType,
+  RagEngineUpdate, RagEngineUpdated, ReceiptKind, TerminalReceipt, ThreadBindings, ThreadClearEvent,
+  ThreadDeleted, ThreadHealthResponse, ThreadMessage, ThreadMetadata, ThreadOverrides, ThreadPatch,
+  ThreadPatched, ThreadProfilePatch, ThreadProfileResponse, ThreadRagHit, ThreadRagQuery,
+  ThreadRagSearchResult, ThreadRecord, ThreadResponse, ThreadRuntime, TokenSource
 } from "./v1-work";
 export type CoreMode = "bundled" | "custom";
 export type CustomCorePatch = {

@@ -1,10 +1,10 @@
 use super::{
     AgentRunner, CompletionEvent, CompletionSink, DelegateLogPage, DelegateWorktrees, LogCursor,
-    OutputChunk, PermissionMode, ServiceError, completion_message, completion_payload,
+    OutputChunk, PermissionMode, ServiceError, completion_message, completion_payload, new_chat::redact_title,
 };
 use crate::context_policy::ContextPolicy;
 use crate::threads::{
-    DelegateRun, DelegateState, MAX_MESSAGE_CONTENT_BYTES, NewMessage, NewThread, ThreadMessage,
+    DelegateRun, DelegateState, NewMessage, NewThread, ThreadMessage,
     ThreadPatch, ThreadRecord, ThreadStore,
 };
 use crate::wake_inbox::WakeInbox;
@@ -457,17 +457,11 @@ impl SessionService {
         pending_title: bool,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, ServiceError> {
-        let input = redact_title(input);
-        let redacted = initial_message.filter(|t| !t.trim().is_empty()).map(crate::harness_api::redact_text);
-        let initial = redacted.as_deref().map(|text| {
-            let bounded = crate::dynamic_rag::truncate_utf8_bytes(text, MAX_MESSAGE_CONTENT_BYTES);
-            (bounded, bounded.len() != text.len())
-        });
         let store = self
             .store
             .lock()
             .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
-        Ok(store.create_chat(input, initial, pending_title, now)?)
+        super::create_chat(&store, input, initial_message, pending_title, now)
     }
 
     pub fn get_thread(&self, id: &str) -> Result<ThreadRecord, ServiceError> {
@@ -649,13 +643,6 @@ impl SessionService {
     }
 }
 
-/// Redact credentials in a new thread's title, the same way message bodies
-/// are redacted, so a secret in a prompt cannot persist through the title.
-fn redact_title(mut input: NewThread) -> NewThread {
-    input.title = crate::harness_api::redact_text(&input.title);
-    input
-}
-
 #[cfg(test)]
 impl SessionService {
     pub(crate) fn test_launch_sink(&self) -> Arc<dyn CompletionSink> {
@@ -670,6 +657,7 @@ impl SessionService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::threads::MAX_MESSAGE_CONTENT_BYTES;
 
     fn thread(id: &str) -> NewThread {
         NewThread {

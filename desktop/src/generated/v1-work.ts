@@ -124,6 +124,7 @@ export type PromptRequest = {
   clarify?: boolean | null;
   client_request_id?: string;
   core_id?: string | null;
+  create_thread?: PromptThreadCreate | null;
   delegate_mode?: string | null;
   device_tier?: string | null;
   effort?: string | null;
@@ -194,6 +195,14 @@ export type PromptResponse = {
   reply?: string | null;
   run_id?: string | null;
   schema_version: number;
+};
+export type PromptThreadCreate = {
+  id?: string | null;
+  initial_message?: string | null;
+  model?: string | null;
+  project_id?: string | null;
+  provider?: string | null;
+  title?: string | null;
 };
 export type RagEngineConfig = {
   engine: RagEngineType;

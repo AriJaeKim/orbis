@@ -561,6 +561,8 @@ mod prompt_dispatch;
 mod prompt_request_validation;
 mod prompt_provider_selection;
 mod prompt_preparation;
+mod prompt_retrieval;
+mod prompt_new_thread;
 mod prompt_fast_path;
 mod prompt_execution_response;
 
@@ -570,6 +572,7 @@ use prompt_provider_selection::{
 };
 pub(crate) use prompt_provider_selection::thread_permission_limit;
 use prompt_preparation::prepare_prompt;
+use prompt_retrieval::AdmittedLimits;
 use prompt_execution_response::{PromptExecution, execution_response};
 
 mod trace_steer_output;
@@ -658,7 +661,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) struct StubPromptExecutor {
-        recorded: Mutex<Vec<ResolvedPromptRequest>>,
+        pub(crate) recorded: Mutex<Vec<ResolvedPromptRequest>>,
         reply: String,
         override_model: Option<String>,
         latency_ms: Option<u64>,

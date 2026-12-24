@@ -5,7 +5,9 @@ use super::prompt_execution_response::tool_calls;
 use crate::threads::ToolCallRecord;
 
 mod accounting;
+mod marks;
 pub(super) use accounting::{CompletedPrompt, SentPrompt};
+pub(super) use marks::TurnMarks;
 pub use accounting::PromptAccounting;
 
 /// Snapshot of buffered [`PromptTraceEvent`] entries for one `prompt_id`.
@@ -35,6 +37,7 @@ pub(super) struct PromptTraceEntry {
     // Tool-call evidence for scheduled runs. See `schedule_tool_evidence`.
     // `tool_calls` is bounded, so the total is counted separately.
     tool_call_count: u64,
+    marks: TurnMarks,
     stream_lost: bool,
     cli_started: u32,
     cli_complete: u32,
@@ -110,6 +113,7 @@ impl PromptTraceStore {
         entry.tool_call_count = entry.tool_call_count.saturating_add(u64::from(event.kind == "tool_call"));
         entry.replay_blocked |= matches!(event.kind.as_str(), "tool_call" | "tool_result");
         tool_calls::record(&mut entry.tool_calls, &event);
+        entry.marks.observe(&event);
         // Retain only the latest attempt, even if its start leaves the event ring.
         if let Some(Value::Object(fields)) = &event.execution {
             if fields.contains_key("provider") {

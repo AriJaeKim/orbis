@@ -84,7 +84,12 @@ fn durable_turn_dependency_migration_v3_to_v4_is_additive() {
     assert_eq!(version, 4);
     // v3 columns retain their positions. Old inserts omit the nullable additions.
     let mut before = before;
-    before[0].push(("tool_calls".into(), "TEXT".into()));
+    for (column, kind) in [
+        ("tool_calls", "TEXT"), ("accepted_at", "TEXT"), ("rag_ms", "INTEGER"),
+        ("spawned_at", "TEXT"), ("first_event_at", "TEXT"), ("first_token_at", "TEXT"),
+    ] {
+        before[0].push((column.into(), kind.into()));
+    }
     before[1].push(("halt_note_appended_at".into(), "TEXT".into()));
     assert_eq!(["turns", "continuation_runs", "turn_events"].map(|t| columns(&db, t)), before);
     assert!(!columns(&db, "turn_dependencies").is_empty());
@@ -311,6 +316,8 @@ fn settlement_cancelled_turn_closes_dependencies_with_its_status() {
         finished: false,
         reply_id: None,
         tool_calls: None,
+        rag_ms: None,
+        marks: TurnMarks::default(),
     };
     run.update("cancelled", Some("prompt_cancelled"));
     assert!(run.finished);

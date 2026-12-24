@@ -5,6 +5,8 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 ## [Unreleased]
 
 - **Account watch triage:** Each account watch turn now carries read-only triage instructions. Edit them in Settings > Account Watch, or with `triage_instructions` or `triage_instructions_path` in `/v1/x-watch`. Queued posts can include body text and media links from the feed. Links to private hosts are removed, and these turns no longer add workspace search results.
+- **Faster first message:** `POST /v1/prompt` with `async: true` answers 202 before RAG runs. It can also create the chat with `create_thread`, so the web and Desktop send a new chat in one request, show the work card at once and show "Sent" on the 202. Prompt traces add `accepted_at`, `rag_ms`, `spawned_at`, `first_event_at` and `first_token_at`.
+- **RAG file walk limit:** A prompt that does not mention personal files, logs or crashes spends at most 15 ms listing workspace files, then RAG uses what it found.
 - **Chats open at the bottom:** Web and Desktop chats open on the newest message and keep your place when you have scrolled up.
 - **Collapsed subagent pills:** Subagent activity starts as a compact pill with status and model; an expanded pill stays expanded during live updates.
 - **Faster long chats:** Long chats and sidebars mount a bounded window with a control to load older items, live text updates once per frame, and hidden panels wait to repaint.

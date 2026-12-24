@@ -484,6 +484,13 @@ pub(super) fn dispatch(
             turn.dispatched = true;
             turn.handoff_memory();
             augmentation.handoff(config, prompt_id.as_deref());
+            let spawned_at = Utc::now();
+            if let Some(running) = turn.durable.as_mut() {
+                running.marks.spawned_at = Some(spawned_at);
+            }
+            if let Some((store, id)) = trace_store.zip(prompt_id.as_deref()) {
+                store.mark_spawned(id, spawned_at);
+            }
         }
     };
     let (exec_result, exec_attempts): (

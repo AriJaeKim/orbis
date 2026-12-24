@@ -58,6 +58,16 @@ impl ResolvedPromptRequest {
         Ok(())
     }
 
+    /// Trim history that `window` no longer holds after the prompt grew.
+    pub(in crate::web_host_routes) fn refit_history(&mut self, window: u64) -> Result<(), &'static str> {
+        let (prefix, history) = crate::frozen_context::split_cli(&self.history);
+        let budget = restore_budget(window, &self.prompt, prefix.len() as u64, self.attachments.len());
+        if cli_command_spec::history_bytes(history.iter()) <= budget {
+            return Ok(());
+        }
+        cli_command_spec::trim_restore_history(&mut self.history, budget)
+    }
+
     pub(in crate::web_host_routes) fn trim_for_restore(&mut self, window: u64) -> Result<(), &'static str> {
         let (prefix, _) = crate::frozen_context::split_cli(&self.history);
         let budget = restore_budget(window, &self.prompt, prefix.len() as u64, self.attachments.len());

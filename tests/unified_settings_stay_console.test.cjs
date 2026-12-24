@@ -107,9 +107,10 @@ test("Stay in the console defaults off, persists as fw.stayInConsole and ignores
 test("default behavior still switches into the new thread", async () => {
   const { ctx, calls, prompts, toasts } = setup();
   await ctx.dispatchLiveOrchPrompt("unrelated payroll");
-  assert.deepEqual(calls, ["POST /v1/threads"]);
-  assert.equal(ctx.window.__fwActiveChatThreadId, "fresh");
-  assert.deepEqual(prompts, [{ active: "fresh", target: "fresh" }]);
+  assert.deepEqual(calls, [], "the prompt creates its thread");
+  const [id] = ctx.window.__fwPendingThreadCreates.keys();
+  assert.equal(ctx.window.__fwActiveChatThreadId, id);
+  assert.deepEqual(prompts, [{ active: id, target: id }]);
   assert.deepEqual(toasts, []);
 });
 
@@ -118,12 +119,13 @@ test("stay on: the new thread gets the prompt while Main Console stays active", 
   route.setStayInConsole(true);
   ctx.allThreads = [];
   await ctx.dispatchLiveOrchPrompt("unrelated payroll");
-  assert.deepEqual(calls, ["POST /v1/threads"]);
+  assert.deepEqual(calls, [], "the prompt creates its thread");
+  const [id] = ctx.window.__fwPendingThreadCreates.keys();
   assert.equal(ctx.window.__fwActiveChatThreadId, "main-console");
   assert.equal(ctx.activeThreadId, "main-console");
-  assert.deepEqual(prompts, [{ active: "main-console", target: "fresh" }]);
+  assert.deepEqual(prompts, [{ active: "main-console", target: id }]);
   assert.deepEqual(toasts, ['Sent to "unrelated payroll" \u00b7 staying in Main Console']);
-  assert.ok(ctx.allThreads.some(t => (t.thread_id || t.id) === "fresh"), "new thread is listed for RUNNING NOW");
+  assert.ok(ctx.allThreads.some(t => (t.thread_id || t.id) === id), "new thread is listed for RUNNING NOW");
 });
 
 test("stay on + auto_thread: matched thread receives the prompt without loading it", async () => {
@@ -142,8 +144,9 @@ test("stay on + auto_thread without a match still creates a thread and stays", a
   route.setStayInConsole(true);
   route.set("auto_thread");
   await ctx.dispatchLiveOrchPrompt("unrelated payroll");
-  assert.deepEqual(calls, ["POST /v1/threads"]);
-  assert.deepEqual(prompts, [{ active: "main-console", target: "fresh" }]);
+  assert.deepEqual(calls, [], "the prompt creates its thread");
+  const [id] = ctx.window.__fwPendingThreadCreates.keys();
+  assert.deepEqual(prompts, [{ active: "main-console", target: id }]);
 });
 
 test("stay on + auto_side_chat: saves a background draft note and never opens the thread", async () => {

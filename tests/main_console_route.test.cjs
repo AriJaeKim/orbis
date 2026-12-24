@@ -131,12 +131,6 @@ test("sends the original picture through a normal chat when the saved route acce
   const photo = { name: "screen.png", upload_id: "att-screen.png" };
   ctx.state.attachments.push(photo);
   const submit = ctx.submitComposer;
-  const fetch = ctx.fetch;
-  let resume;
-  ctx.fetch = async (...args) => {
-    await new Promise(resolve => { resume = resolve; });
-    return fetch(...args);
-  };
   let sent;
   ctx.submitComposer = (prompt, opts) => {
     sent = opts.attachments;
@@ -145,9 +139,9 @@ test("sends the original picture through a normal chat when the saved route acce
   const pending = ctx.dispatchLiveOrchPrompt("Ocean shaders", { attachments: ctx.state.attachments.slice() });
   const nextPhoto = { name: "next.png", upload_id: "att-next.png" };
   ctx.state.attachments.push(nextPhoto);
-  resume();
   await pending;
-  assert.deepEqual(calls, ["POST /v1/threads", "prompt fresh"]);
+  const [id] = ctx.window.__fwPendingThreadCreates.keys();
+  assert.deepEqual(calls, ["prompt " + id]);
   assert.deepEqual(sent, [photo]);
   assert.deepEqual(ctx.state.attachments, [nextPhoto]);
 });
@@ -157,9 +151,10 @@ test("both automatic modes create and send on no match and leave existing thread
     const { ctx, route, calls } = setup();
     route.set(mode);
     await ctx.dispatchLiveOrchPrompt("unrelated payroll");
-    assert.deepEqual(calls, ["POST /v1/threads", "prompt fresh"]);
-    assert.equal((await ctx.ensureConversationThread("Ocean shaders")).threadId, "fresh");
-    assert.equal(calls.length, 2);
+    const [id] = ctx.window.__fwPendingThreadCreates.keys();
+    assert.deepEqual(calls, ["prompt " + id]);
+    assert.equal((await ctx.ensureConversationThread("Ocean shaders")).threadId, id);
+    assert.equal(calls.length, 1);
   }
 });
 
@@ -457,14 +452,16 @@ test("unappointed project immediately links its new ad-hoc thread on acceptance"
   assert.deepEqual(calls, ["register worker", "load worker"]);
 });
 
-test("failed send leaves a saved idle thread and clears the live turn", async () => {
+test("failed send keeps its idle thread ready to retry and clears the live turn", async () => {
   const { ctx, calls } = setup();
   ctx.setOrchSendRunning = (active, _, id) => calls.push([active, id]);
   ctx.submitComposer = async () => ({ ok: false, error: "rejected" });
   assert.equal((await ctx.dispatchLiveOrchPrompt("New task")).ok, false);
-  assert.deepEqual(calls, ["POST /v1/threads", [true, "fresh"], [false, "fresh"]]);
+  const [[id, pending]] = ctx.window.__fwPendingThreadCreates;
+  assert.deepEqual(calls, [[true, id], [false, id]]);
+  assert.equal(pending.body.initial_message, "New task");
+  assert.equal(ctx.allThreads[0].id, id);
   assert.equal(ctx.allThreads[0].status, "idle");
-  assert.equal(ctx.allThreads[0].persisted, true);
 });
 
 test("Clarify persists and selects the conversation despite Stay and side-chat routing", async () => {

@@ -14,6 +14,8 @@ pub(super) struct PromptTurn<'a> {
     pub(super) durable: Option<durable_turn::Running>,
     pub(super) payload_sha256: Option<String>,
     pub(super) asynchronous: bool,
+    /// Context window the recorded history was sized for, when one target is known.
+    pub(super) history_window: Option<u64>,
     pub(super) delegation: Option<crate::http::PromptDelegation<'a>>,
     pub(super) unthreaded: Option<UnthreadedPrompt<'a>>,
     pub(super) restore_reservation: Option<crate::storage::FileLock>,
@@ -21,6 +23,8 @@ pub(super) struct PromptTurn<'a> {
     pub(super) log: Option<passive_thread_log::PassiveThreadLog<'a>>,
     pub(super) receipt: Option<crate::execution_journal::Ticket>,
     pub(super) delegate_id: Option<String>,
+    /// Thread this request creates, when it carries `create_thread`.
+    pub(super) new_thread: Option<String>,
     pub(super) prompt_fingerprint: Option<String>,
     pub(super) deferred_restore: Option<String>,
     pub(super) defer_cloud_window: bool,
@@ -106,6 +110,9 @@ pub(super) fn respond_api_prompt_inner<'a>(
         && cfg.has_held_prompt(id)
     {
         return error(409, "thread_prompt_already_running");
+    }
+    if let Err(response) = prompt_new_thread::create_missing(&mut req, config, now) {
+        return response;
     }
     let managed = match crate::managed::load(config) {
         Ok(policy) => policy,
@@ -563,6 +570,19 @@ pub(super) fn respond_api_prompt_inner<'a>(
                 "ok":true, "accepted":true, "prompt_id":options.prompt_id, "thread_id":thread_id
             })));
         }
+    }
+    augmentation.retrieve_accepted(
+        &mut resolved,
+        &mut explicit,
+        &AdmittedLimits {
+            cli_arguments,
+            history_window: turn.history_window,
+            interactive_pin: turn.interactive_pin,
+        },
+        config,
+    );
+    if let Some((running, (trace, _))) = turn.durable.as_mut().zip(augmentation.rag.as_ref()) {
+        running.rag_ms = Some(trace.rag_latency_ms);
     }
     let dispatch = prompt_dispatch::Dispatch {
         recording: recording.is_some(),
