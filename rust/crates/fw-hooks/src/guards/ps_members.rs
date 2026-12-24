@@ -4,8 +4,11 @@
 #![forbid(unsafe_code)]
 
 use super::ps_constant::constant;
-use super::ps_text::{arguments, string_end, variable_len};
+use super::ps_text::{
+    arguments, string_end, strip_block_comments, strip_glued_comments, variable_len,
+};
 use regex::{Captures, Regex};
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 /// The text with plain names of types and methods, and whether it uses such a method in a way that
@@ -16,16 +19,21 @@ pub(super) fn reading(text: &str) -> (Option<String>, bool) {
     static GROUP: OnceLock<Regex> = OnceLock::new();
     static VALUE: OnceLock<Regex> = OnceLock::new();
     static STORED: OnceLock<Regex> = OnceLock::new();
+    static COMPUTED: OnceLock<Regex> = OnceLock::new();
     let used = USED.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)script`?block|powershell|process|runspace|wscript|shell\.application",
-            r"|invoke|progid|new-object|executioncontext|setenvironmentvariable"
+            r"|invoke|progid|new-object|executioncontext|setenvironmentvariable",
+            r"|type\s*\]|gettype|::\W*(?:create|start)"
         ))
         .unwrap()
     });
     if !text.contains(['.', ':']) || !used.is_match(text) {
         return (None, false);
     }
+    // `[scriptblock]<#x#>::Create('text')` has a comment.
+    let plain = strip_glued_comments(text).map_or_else(|| strip_block_comments(text), Cow::Owned);
+    let typed = with_types(&plain);
     let types = TYPE.get_or_init(|| {
         Regex::new(concat!(
             r"(?i)((?:\(\s*)*)\[\s*(?:\w+\s*\.\s*)*(scriptblock|powershell|process(?:startinfo)?)",
@@ -33,7 +41,7 @@ pub(super) fn reading(text: &str) -> (Option<String>, bool) {
         ))
         .unwrap()
     });
-    let mut out = types.replace_all(text, |x: &Captures| {
+    let mut out = types.replace_all(&typed, |x: &Captures| {
         let count = |group: usize, c: char| x[group].matches(c).count();
         let name = x[2].to_ascii_lowercase();
         let module = match name.starts_with("process") {
@@ -83,8 +91,49 @@ pub(super) fn reading(text: &str) -> (Option<String>, bool) {
         ))
         .unwrap()
     });
-    let unknown = truncated || stored.is_match(&out);
+    // The type that a variable or an expression holds can be one that runs a text.
+    let computed = COMPUTED.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?i)(?:\$[\w:.]+(?:\[[^\[\]]*\])?|[)}])\s*::\s*",
+            r#"['"]?(?:create|start)['"]?\s*(?:\(|\.\s*['"]?invoke)"#
+        ))
+        .unwrap()
+    });
+    let unknown = truncated || stored.is_match(&out) || computed.is_match(&out);
     ((out != text).then_some(out), unknown)
+}
+
+/// The text with `[name]` for `([type]('na' + 'me'))` and `('na' + 'me' -as [type])`.
+fn with_types(text: &str) -> Cow<'_, str> {
+    static CAST: OnceLock<Regex> = OnceLock::new();
+    static AS: OnceLock<Regex> = OnceLock::new();
+    let name = |source: &str| {
+        let is_name = |x: &String| x.chars().all(|c| c.is_alphanumeric() || "._".contains(c));
+        let name = constant(source).filter(|x| !x.is_empty() && is_name(x));
+        name.map(|name| format!("[{name}]"))
+    };
+    // A group in the group can join the parts of the name.
+    let group = r"\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)";
+    let cast = CAST.get_or_init(|| {
+        let text = r#"'[^']*'|"[^"]*""#;
+        let cast = r"(?i)\[\s*(?:system\s*\.\s*)?type\s*\]\s*";
+        Regex::new(&format!("{cast}({group}|{text})")).unwrap()
+    });
+    let out = cast.replace_all(text, |x: &Captures| {
+        name(&x[1]).unwrap_or_else(|| x[0].to_owned())
+    });
+    let as_type = AS.get_or_init(|| {
+        let cast = r"\s*-as\s*\[\s*(?:system\s*\.\s*)?type\s*\]\s*\)";
+        Regex::new(&format!(r"(?i)\(((?:[^()]|{group})*?){cast}")).unwrap()
+    });
+    let named = as_type.replace_all(&out, |x: &Captures| {
+        let whole = || x[0].to_owned();
+        name(&format!("({})", &x[1])).map_or_else(whole, |name| format!("({name})"))
+    });
+    match named {
+        Cow::Owned(named) => named.into(),
+        _ => out,
+    }
 }
 
 /// The text with `$env:NAME = 'value'` for `[Environment]::SetEnvironmentVariable('NAME', 'value')`.
@@ -162,6 +211,10 @@ fn with_names(text: &str) -> (Option<String>, bool) {
             "[diagnostics.process]::" => Some("Start".to_owned()),
             _ => None,
         };
+        if name.is_none() && owner.ends_with("::") && !owner.starts_with('[') {
+            // Neither the type nor the method is known.
+            return (None, true);
+        }
         if let Some(name) = name {
             out.push_str(&text[from..at]);
             out.push_str(&name);

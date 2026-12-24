@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::ps_constant::constant;
-use super::ps_text::{fold_quotes, is_blank, starts_line_comment, string_end};
+use super::ps_text::{fold_quotes, is_blank, quote_kind, starts_line_comment, string_end};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -60,6 +60,12 @@ pub(super) fn readings(text: &str) -> (Vec<String>, bool) {
             let word = &text[program.clone()];
             let new = match word {
                 "." if calls_command(text, command) => Some("&".to_owned()),
+                _ if word.strip_prefix('.').is_some_and(starts_call) => {
+                    // `.'name'` needs no blank after the dot.
+                    let name = &word[1..];
+                    let is_file = word.contains('$') && (command.len() == 1 || is_script(word));
+                    (!is_file).then(|| format!("& {name}"))
+                }
                 _ if word.starts_with('(') && text[..program.start].trim_end().ends_with('&') => {
                     // `& ('g' + 'it')` runs the command that the group names.
                     constant(word).map(|name| match name.contains(|c: char| !is_name(c)) {
@@ -90,10 +96,48 @@ pub(super) fn readings(text: &str) -> (Vec<String>, bool) {
 fn calls_command(text: &str, command: &Command) -> bool {
     command.get(1).is_some_and(|word| {
         let word = &text[word.clone()];
-        let name = word.trim_end_matches(['\'', '"', ')']).to_ascii_lowercase();
-        let is_script = name.ends_with(".ps1") || name.ends_with(".psm1");
-        !(word.contains('$') && (command.len() == 2 || is_script))
+        !(word.contains('$') && (command.len() == 2 || is_script(word)))
     })
+}
+
+fn is_script(word: &str) -> bool {
+    let end = word.trim_end_matches(['\'', '"', ')']);
+    let end = end
+        .len()
+        .checked_sub(5)
+        .and_then(|at| end.get(at..))
+        .unwrap_or(end);
+    let end = end.to_ascii_lowercase();
+    end.ends_with(".ps1") || end.ends_with(".psm1")
+}
+
+/// Whether the text after a dot is the name of a command, as in `.'name'` and `.('na' + 'me')`.
+fn starts_call(rest: &str) -> bool {
+    let first = rest.chars().next();
+    first.is_some_and(|c| matches!(c, '(' | '$') || quote_kind(c).is_some())
+}
+
+/// Whether the command can write to a drive such as `alias:`.
+pub(super) fn sets_item(program: &str) -> bool {
+    let sets = [
+        "si",
+        "set-item",
+        "ni",
+        "new-item",
+        "sc",
+        "set-content",
+        "ac",
+        "add-content",
+    ];
+    sets.contains(&program)
+}
+
+/// The path that a command gets, or nothing when an expression makes one that is not known.
+pub(super) fn drive_path(raw: &str) -> Option<String> {
+    match raw.starts_with('(') || raw.contains('$') {
+        true => constant(raw).map(|path| path.to_lowercase()),
+        false => Some(plain(raw)),
+    }
 }
 
 fn is_name(c: char) -> bool {
@@ -116,7 +160,8 @@ pub(super) fn enters_drive(text: &str, command: &Command, drive: &str) -> bool {
         "push-location",
     ];
     let on_drive = |word: &Range<usize>| {
-        let word = plain(&text[word.clone()]);
+        let word = &text[word.clone()];
+        let word = drive_path(word).unwrap_or_else(|| plain(word));
         let path = word.strip_prefix('-').and_then(|x| x.split_once(':'));
         let path = path.map_or(word.as_str(), |(_, path)| path);
         name_on(drive, path).is_some() || name_on(drive, &word).is_some()
@@ -275,7 +320,7 @@ fn definition(text: &str, command: &Command, in_drive: bool) -> Option<(String, 
     } = given(text, args);
     let mut positional = positional.into_iter();
     if on_drive {
-        let path = plain(&path.or_else(|| positional.next())?);
+        let path = drive_path(&path.or_else(|| positional.next())?)?;
         // A name without a drive is in the current one.
         let here = (in_drive && !path.contains(':')).then_some(path.as_str());
         let from = on_alias_drive(&path)
@@ -284,7 +329,7 @@ fn definition(text: &str, command: &Command, in_drive: bool) -> Option<(String, 
             .to_owned();
         let to = value.or_else(|| positional.next());
         if program.starts_with(['c', 'r']) {
-            let to = plain(&to.or(name)?);
+            let to = drive_path(&to.or(name)?)?;
             return Some((on_alias_drive(&to).unwrap_or(&to).to_owned(), from));
         }
         let name = if from.is_empty() { plain(&name?) } else { from };

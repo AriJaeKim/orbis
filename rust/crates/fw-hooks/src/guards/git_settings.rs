@@ -6,6 +6,7 @@ use super::git_branches::is_git_program;
 use super::shell::split_lenient;
 use super::text_readings::Readings;
 use super::wrappers::quote_word;
+use super::{held_commands, redirects};
 use std::collections::HashMap;
 
 /// Variables whose value is a command.
@@ -63,6 +64,8 @@ const SETTINGS: [&str; 28] = [
     "smtpserver",
     "sendmailcmd",
 ];
+/// The most values of one variable that are read.
+const MAX_VALUES: usize = 8;
 const EXT: &str = "ext::";
 
 /// The commands that the settings in the text name.
@@ -103,7 +106,13 @@ pub(super) fn commands(text: &str, ps: bool, found: &mut Readings) {
             }
         }
     }
-    let by_name: HashMap<_, _> = variables.iter().map(|x| (x.0.as_str(), x.1)).collect();
+    let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (name, value) in &variables {
+        let values = by_name.entry(name).or_default();
+        if values.len() < MAX_VALUES {
+            values.push(value);
+        }
+    }
     for words in &statements {
         let program = |word: &String| {
             let helper = word
@@ -126,13 +135,25 @@ pub(super) fn commands(text: &str, ps: bool, found: &mut Readings) {
 
 /// The variables that the words set, as in `NAME=value`, `$env:NAME = 'value'`, and
 /// `Set-Item env:NAME value`. The names are in upper case when the case does not matter.
-fn variables(statements: &[Vec<String>], ps: bool) -> Vec<(String, &str)> {
+fn variables(statements: &[Vec<String>], ps: bool) -> Vec<(String, String)> {
     let mut found = Vec::new();
     let named = |name: &str, on_drive: bool| match ps || on_drive {
         true => name.to_ascii_uppercase(),
         false => name.to_owned(),
     };
     for words in statements {
+        if !ps {
+            // `printf -v NAME text` and `read NAME <<<text`
+            if let Some((Some(name), value)) = held_commands::printed(words) {
+                found.push((name.to_owned(), value));
+            }
+            let read = words.iter().position(|word| word == "read");
+            if let Some((at, value)) = read.zip(redirects::here_string(words)) {
+                let names = redirects::plain(words).get(at + 1..).unwrap_or_default();
+                let names = names.iter().filter(|x| !x.starts_with('-'));
+                found.extend(names.map(|name| (name.clone(), value.to_owned())));
+            }
+        }
         for (at, word) in words.iter().enumerate() {
             let is_drive = |at: &usize| {
                 let before = word.get(at.wrapping_sub(4)..*at);
@@ -147,20 +168,42 @@ fn variables(statements: &[Vec<String>], ps: bool) -> Vec<(String, &str)> {
                     value => value,
                 };
                 let name = named(name.trim_end_matches(['}', ' ']), colon.is_some());
-                found.push((name, value.trim_start()));
+                found.push((name, value.trim_start().to_owned()));
             } else if colon.is_some() {
                 let after = words[at + 1..].iter();
                 let after = after.map(|x| x.strip_prefix('=').unwrap_or(x));
-                let mut after = after.filter(|x| !x.is_empty() && !x.starts_with("-v"));
-                found.extend(
-                    after
-                        .next()
-                        .map(|value| (named(rest.trim_end_matches('}'), true), value)),
-                );
+                let mut after = after.filter_map(|x| match x.strip_prefix('-') {
+                    // `-Value:text` is one word, and other options are not the value.
+                    Some(option) => option
+                        .split_once(':')
+                        .filter(|x| is_value(x.0))
+                        .map(|x| x.1),
+                    None => Some(x).filter(|x| !x.is_empty()),
+                });
+                let value = after.next().or_else(|| {
+                    // The value can come before the path.
+                    let mut before = words[..at].iter().rev().zip(words[..=at].iter().rev());
+                    let is_option = |x: &str| x.strip_prefix('-').is_some_and(is_value);
+                    let glued = |x: &'_ str| {
+                        let (option, _) = x.split_once(':')?;
+                        is_option(option).then_some(option.len() + 1)
+                    };
+                    before.find_map(|(x, next)| match glued(x) {
+                        Some(from) => Some(&x[from..]),
+                        None => is_option(x).then_some(next.as_str()),
+                    })
+                });
+                let name = named(rest.trim_end_matches('}'), true);
+                found.extend(value.map(|value| (name, value.to_owned())));
             }
         }
     }
     found
+}
+
+/// Whether the option is `-Value`, which can be cut short.
+fn is_value(option: &str) -> bool {
+    !option.is_empty() && "value".starts_with(&option.to_ascii_lowercase())
 }
 
 /// The command of one setting.
@@ -215,7 +258,7 @@ fn external(word: &str, out: &mut Vec<String>) {
 /// The commands in the options and arguments of one `git`.
 fn invocation(
     args: &[String],
-    variables: &HashMap<&str, &str>,
+    variables: &HashMap<&str, Vec<&str>>,
     statements: &[Vec<String>],
     out: &mut Vec<String>,
 ) {
@@ -223,12 +266,17 @@ fn invocation(
     let (clones, configures) = (has("clone"), has("config"));
     let from_variable = |pair: &str, out: &mut Vec<String>| {
         if let Some((key, name)) = pair.rsplit_once('=') {
-            let value = variables
-                .get(name.to_ascii_uppercase().as_str())
-                .or(variables.get(name))
-                .copied()
-                .unwrap_or_default();
-            setting(key, value, statements, out);
+            let upper = name.to_ascii_uppercase();
+            let values = variables.get(name).or(variables.get(upper.as_str()));
+            // The text does not have to set the variable. A command in it is not known then, and also
+            // not when the value is that of an expansion.
+            let unknown = ["!bash <(eval)"];
+            let open = |x: &&str| x.trim_start_matches(['"', ' ']).starts_with(['$', '`']);
+            let known = values.is_some_and(|x| x.len() < MAX_VALUES && !x.iter().any(open));
+            let unknown = unknown.iter().filter(|_| !known);
+            for value in values.into_iter().flatten().chain(unknown) {
+                setting(key, value, statements, out);
+            }
         }
     };
     for (at, word) in args.iter().enumerate() {

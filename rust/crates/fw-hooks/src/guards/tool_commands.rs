@@ -62,6 +62,7 @@ pub(super) fn carried(exe: &str, args: &[String]) -> Vec<String> {
                 .then(|| value.trim_start_matches([' ', '\t', '=']).to_owned())
             }));
         }
+        "split" | "gsplit" => out.extend(option_values(args, "", "abClnt", &["--filter"])),
         "rsync" => out.extend(option_values(args, "e", "fTBM@", &["--rsh"])),
         "man" => out.extend(option_values(args, "P", "CRLmMSseEpr", &["--pager"])),
         "vim" | "vi" | "nvim" | "gvim" | "view" | "vimdiff" | "ex" | "less" | "more" | "ed" => {
@@ -149,13 +150,18 @@ pub(super) fn carried(exe: &str, args: &[String]) -> Vec<String> {
                 "ruby" => (Language::Ruby, "eICrE", "iFxKTW"),
                 _ => (Language::Php, "rBREFfdczSt", ""),
             };
-            let (options, _) = programs(args, valued, glued, &[], false);
+            let (options, words) = programs(args, valued, glued, &[], false);
             let is_script = |x: &&(char, String)| match language {
                 Language::Perl => "eE".contains(x.0),
                 Language::Ruby => x.0 == 'e',
                 _ => "rBRE".contains(x.0),
             };
             let scripts: Vec<_> = options.iter().filter(is_script).map(|x| &*x.1).collect();
+            if exe == "perl" {
+                // `<>` runs a file name such as `ls|`.
+                let files = words.iter().skip(usize::from(scripts.is_empty()));
+                out.extend(files.filter_map(|file| script_calls::piped_file(file)));
+            }
             out.extend(script_calls::commands(&scripts.join("\n"), language, &[]));
             for script in args {
                 script_commands(script, &mut out);
@@ -319,6 +325,15 @@ pub(super) fn editor_commands(command: &str, out: &mut Vec<String>) {
     let system = regex!(
         r#"\b(?:system|systemlist|termopen|jobstart|term_start|job_start|execute)\s*\(\s*(?:'([^']*)'|"([^"]*)")"#
     );
+    // `:set makeprg=ls\ -l` keeps a command for `:make`.
+    let set = regex!(
+        r"\bset?(?:l|lo|loc|loca|local|g|gl|glo|glob|globa|global)?\s[^|]*?\b(?:makeprg|mp|grepprg|gp|formatprg|fp|equalprg|ep|keywordprg|kp)\s*[+^]?[=:]((?:\\.|[^\s\\|])+)"
+    );
+    let programs = set.captures_iter(command).map(|x| x[1].replace('\\', ""));
+    out.extend(programs);
+    // Without backslashes the value can still be meant as one.
+    let line = regex!(r"\bset?[a-z]*\s[^|]*?\b(?:make|grep|format|equal|keyword)prg\s*=([^|]+)");
+    out.extend(line.captures_iter(command).map(|x| x[1].to_owned()));
     for calls in [terminal, system] {
         let found = calls.captures_iter(command);
         out.extend(

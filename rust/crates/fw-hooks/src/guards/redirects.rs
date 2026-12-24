@@ -145,6 +145,35 @@ pub(super) fn here_string<S: AsRef<str>>(words: &[S]) -> Option<&str> {
         .last()
 }
 
+/// Whether `source` with these arguments runs its input. The folders of `-p` are those of the file,
+/// and a file without a folder is also looked for in `PATH`.
+pub(super) fn sources_stdin<S: AsRef<str>>(args: &[S]) -> bool {
+    let mut args = args.iter().map(AsRef::as_ref).peekable();
+    if args.clone().any(is_stdin_path) {
+        return true;
+    }
+    let mut folders = "/dev";
+    while let Some(option) = args.next_if(|x| x.starts_with('-') && x.len() > 1) {
+        match option.strip_prefix("-p") {
+            Some("") => folders = args.next().unwrap_or(""),
+            Some(glued) => folders = glued,
+            None if option == "--" => break,
+            None => {}
+        }
+    }
+    let Some(file) = args.next().filter(|x| !x.starts_with('/')) else {
+        return false;
+    };
+    let can_be_input = |x: &str| x.starts_with("fd/") || x.bytes().all(|b| b.is_ascii_digit());
+    let is_input = file.ends_with("stdin") || can_be_input(file) || file.contains(['$', '`']);
+    folders
+        .split(':')
+        .any(|folder| match folder.contains(['$', '`']) {
+            true => is_input,
+            false => is_stdin_path(&format!("{}/{file}", folder.trim_end_matches('/'))),
+        })
+}
+
 /// Paths that name the standard input a command already has, also when a pattern such as
 /// `/dev/std?n` finds it. Another descriptor can be a copy of it, so all of them count.
 pub(super) fn is_stdin_path(path: &str) -> bool {

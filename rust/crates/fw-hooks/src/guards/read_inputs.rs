@@ -2,18 +2,23 @@
 #![forbid(unsafe_code)]
 
 use super::ansi_c::decode_base64;
+use super::brace_expand::expand;
 use super::evaluated::{self, base, is_prefix, statements, Statement, Word};
 use super::redirects::is_stdin_path;
 use super::text_readings::Readings;
 use super::tool_commands::runs_pattern_space;
 use super::wrappers::quote_word;
 use super::{fetch_exec, held_commands};
+use regex::Regex;
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 /// Lines of an input that `read` gets.
 const MAX_LINES: usize = 64;
 /// Statements of a group on a side of a pipe, and names that `read` writes to.
 const MAX_GROUP: usize = 16;
+/// The longest word with braces that can name a startup file.
+const MAX_LIST: usize = 1 << 10;
 
 /// The text that the commands print, as far as it is known. A program can print its input.
 pub(super) fn printed(commands: &str, left: &mut usize) -> Option<String> {
@@ -135,14 +140,29 @@ pub(super) fn piped_reads(text: &str, statements: &mut [Statement], left: &mut u
 pub(super) fn startup_shells(text: &str, statements: &[Statement]) -> Vec<String> {
     let mut names = evaluated::references(statements, "BASH_ENV");
     names.extend(evaluated::references(statements, "ENV"));
-    let startup = |x: &Statement| {
-        let words = || x.words.iter().map(|word| word.text.as_str());
+    // `export {BASH_ENV,x}=/dev/stdin` writes both variables.
+    let mut lists = 0;
+    let mut expanded = |x: &Statement| {
+        let mut all = Vec::new();
+        for word in x.words.iter().map(|word| &word.text) {
+            let is_list = word.contains('{') && (word.contains(',') || word.contains(".."));
+            lists += usize::from(is_list);
+            match is_list && word.len() <= MAX_LIST && lists <= MAX_LINES {
+                true => all.extend(expand(std::slice::from_ref(word)).unwrap_or_default()),
+                false => all.push(word.clone()),
+            }
+        }
+        all
+    };
+    let mut startup = |x: &Statement| {
+        let all = expanded(x);
+        let words = || all.iter().map(String::as_str);
         let mut pairs = words().filter_map(|word| {
             // `${ENV:=/dev/stdin}` writes a value too.
             let word = word.strip_prefix("${").unwrap_or(word);
             word.split_once('=')
         });
-        let is_name = |name: &str| names.contains(name.trim_end_matches(':'));
+        let is_name = |name: &str| names.contains(name.trim_end_matches([':', '+']));
         let is_path = |path: &str| is_stdin_path(path.trim().trim_end_matches('}'));
         let reads = |name: &&str| names.contains(name) && words().any(|word| word == "read");
         let mut values = words()
@@ -157,9 +177,7 @@ pub(super) fn startup_shells(text: &str, statements: &[Statement]) -> Vec<String
                 && listed.next().is_some_and(is_name)
                 && listed.any(is_path)
     };
-    if !["BASH_ENV", "ENV"].iter().any(|name| text.contains(name))
-        || !statements.iter().any(startup)
-    {
+    if !statements.iter().any(&mut startup) {
         return Vec::new();
     }
     let shell = |word: &Word| fetch_exec::is_shell_sink(base(&word.text));
@@ -259,15 +277,25 @@ pub(super) fn tool_scripts(
             _ => word.text.as_str(),
         });
         let args: Vec<_> = args.collect();
-        let filters = option == "--" || name.ends_with("sed");
+        let is_awk = option == "--";
+        let filters = is_awk || name.ends_with("sed");
         let is_process = |word: &str| word.starts_with("<(") && word.ends_with(')');
         // `sed` and `awk` read a script only after `-f`. Other tools read their first argument.
         let scripts: Vec<&str> = if filters {
-            let after = args
-                .windows(2)
-                .filter(|x| (x[0].starts_with('-') && x[0].ends_with('f')) || x[0] == "--file");
+            // `gawk` also reads scripts after `-E` and `-i`.
+            let short: &[char] = if is_awk { &['f', 'E', 'i'] } else { &['f'] };
+            let long = ["--file", "--exec", "--include"];
+            let long = &long[..if is_awk { 3 } else { 1 }];
+            let gives = |x: &str| match x.starts_with("--") {
+                true => x.len() > 3 && long.iter().any(|long| long.starts_with(x)),
+                false => x.starts_with('-') && x.ends_with(short),
+            };
+            let after = args.windows(2).filter(|x| gives(x[0]));
             let glued = args.iter().filter(|x| x.starts_with('-'));
-            let glued = glued.filter_map(|x| x.split_once("--file=").or(x.split_once('f')));
+            let glued = glued.filter_map(|x| match x.starts_with("--") {
+                true => x.split_once('=').filter(|x| gives(x.0)),
+                false => x.split_once(short),
+            });
             after.map(|x| x[1]).chain(glued.map(|x| x.1)).collect()
         } else {
             args.iter()
@@ -282,7 +310,8 @@ pub(super) fn tool_scripts(
                 None => found.add(text, vec![format!("bash {script}")]),
             }
         }
-        let from_stdin = scripts.iter().any(|x| *x == "-" || is_stdin_path(x));
+        let from_stdin = scripts.iter().any(|x| *x == "-" || is_stdin_path(x))
+            || args.iter().any(|x| loads_stdin(x));
         let runs = |x: &&str| !x.starts_with("--") && x.contains(['e', 'c', 'r', 'n', 'p']);
         let has_script = args.iter().filter(|x| x.starts_with('-')).any(runs);
         let edits = option == "-c" && name != "python";
@@ -308,6 +337,20 @@ pub(super) fn tool_scripts(
             );
         }
     }
+}
+
+/// Whether a script loads more code from its input, as in `do "/dev/stdin"`.
+fn loads_stdin(script: &str) -> bool {
+    static LOAD: OnceLock<Regex> = OnceLock::new();
+    let load = LOAD.get_or_init(|| {
+        let names = "do|require|load|include|require_once|include_once|require_relative|open";
+        Regex::new(&format!(
+            r#"(?:@include|\b(?:{names}))\b[\s(]*['"]([^'"]*)['"]"#
+        ))
+        .unwrap()
+    });
+    let mut files = load.captures_iter(script).map(|x| x[1].to_owned());
+    files.any(|file| is_stdin_path(&file) || file == "php://stdin")
 }
 
 /// The lines that `paste` makes from the lines of its inputs, with a blank or nothing between them.

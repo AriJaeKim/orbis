@@ -94,9 +94,16 @@ pub(super) fn needs_branch_inspection(text: &str) -> bool {
         "alias:",
         "function:",
         "start-process",
+        "vim",
+        "exe",
+        "type]",
+        "::create",
+        "gettype",
     ]
     .iter()
-    .any(|kw| low.contains(kw))
+    .any(|kw| low.contains(kw) || bare.contains(kw))
+        // A path that the text makes can be on the drive `alias:` or `function:`.
+        || text.contains(['(', '$']) && any_word(&bare, super::ps_aliases::sets_item)
 }
 
 pub(super) fn normalize_ref(spec: &str) -> &str {

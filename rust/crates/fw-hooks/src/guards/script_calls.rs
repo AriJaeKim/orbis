@@ -2,9 +2,9 @@
 //! them, as in `system("r" . 'm -r x')`. Text is read, never executed.
 #![forbid(unsafe_code)]
 
-use super::held_commands;
 use super::script_tokens::{tokens, Kind, Language, Part, Token};
-use super::wrappers::quote_word;
+use super::wrappers::{self, quote_word};
+use super::{evaluated, fetch_exec, held_commands};
 use std::collections::HashMap;
 
 /// A command that both guards ask about, for a text that is not known.
@@ -36,6 +36,20 @@ const READERS: [&str; 20] = [
     "die",
     "my",
     "local",
+];
+
+/// The options of Vim that hold a command, such as the one of `:make`.
+const PROGRAMS: [&str; 10] = [
+    "makeprg",
+    "mp",
+    "grepprg",
+    "gp",
+    "formatprg",
+    "fp",
+    "equalprg",
+    "ep",
+    "keywordprg",
+    "kp",
 ];
 
 /// The commands that the script runs. `given` has the variables that the arguments set.
@@ -212,7 +226,7 @@ impl Reader<'_> {
                 return;
             }
             Kind::Mark(mark) if language == Language::Awk => {
-                if mark == "|" {
+                if mark == "|" || mark == "|&" {
                     self.awk_pipe(at, out);
                 } else if mark == "@" && !self.name(at + 1).is_empty() && self.mark(at + 2) == "(" {
                     out.push(UNKNOWN.to_owned());
@@ -222,6 +236,7 @@ impl Reader<'_> {
             _ => {}
         }
         let name = self.name(at).rsplit("::").next().unwrap_or("").to_owned();
+        self.stored(at, &name, out);
         if name.is_empty() || !self.is_call(at) {
             return;
         }
@@ -269,7 +284,9 @@ impl Reader<'_> {
                 // The handles come first.
                 let items = self.arguments(at + 1);
                 let handles = if name == "open3" { 3 } else { 2 };
-                push(items.into_iter().skip(handles).collect(), out);
+                let items: Vec<_> = items.into_iter().skip(handles).collect();
+                self.written(&items, out);
+                push(items, out);
                 return;
             }
             _ => return,
@@ -294,35 +311,85 @@ impl Reader<'_> {
             }
             return;
         }
+        let input = items.get(1).cloned();
         if one {
             items.truncate(1);
         }
+        match (language, input) {
+            // `system('sh', 'ls')` gives the shell its input.
+            (Language::Vim, Some(input)) if name.starts_with("system") => {
+                if runs_input(&command_line(&items), self.left) {
+                    push(vec![input], out);
+                }
+            }
+            _ if name.starts_with("popen")
+                || name.starts_with("capture")
+                || name == "proc_open" =>
+            {
+                let is_input = |x: &&String| !x.contains("stdin_data");
+                let words: Vec<_> = items.iter().take_while(is_input).cloned().collect();
+                self.written(&words, out);
+            }
+            _ => {}
+        }
         push(items, out);
+    }
+
+    /// The commands that a script keeps for later, as in `let &makeprg = "ls"`, and the files of
+    /// `perl` that are commands, as in `@ARGV = ("ls|")`.
+    fn stored(&mut self, at: usize, name: &str, out: &mut Vec<String>) {
+        let after = self.mark(at + 1);
+        let is_set = matches!(after, "=" | "op=");
+        if self.language == Language::Vim {
+            let before = at.checked_sub(1).map_or("", |at| self.mark(at));
+            let is_option = name.starts_with('&') || matches!(before, "&" | ":");
+            if is_set && is_option && PROGRAMS.contains(&name.trim_start_matches('&')) {
+                let value = self.value(at + 2, 0).0;
+                push(vec![value], out);
+            }
+        } else if self.language == Language::Perl && name == "@ARGV" && (is_set || after == ",") {
+            let items = self.list(at + 2, 0).0;
+            out.extend(items.iter().filter_map(|item| piped_file(item)));
+        }
+    }
+
+    /// A program that runs its input gets text that is not known here.
+    fn written(&mut self, items: &[String], out: &mut Vec<String>) {
+        if runs_input(&command_line(items), self.left) {
+            out.push(UNKNOWN.to_owned());
+        }
     }
 
     /// `open(F, "command|")` and `open(F, "-|", "command")`.
     fn opened_command(&mut self, at: usize, out: &mut Vec<String>) {
         let start = at + 1;
         let items = self.arguments(start);
-        let list = matches!(items.get(1).map(|x| x.trim()), Some("-|" | "|-"));
-        if list {
-            push(items.into_iter().skip(2).collect(), out);
+        let is_perl = self.language == Language::Perl;
+        let mode = items.get(1).map_or("", |x| x.trim()).to_owned();
+        let unknown = is_perl && items.len() > 2 && mode.contains(HOLE);
+        if unknown || matches!(mode.as_str(), "-|" | "|-") {
+            let words: Vec<_> = items.into_iter().skip(2).collect();
+            if unknown || words.is_empty() && mode == "|-" {
+                out.push(UNKNOWN.to_owned());
+            } else if mode == "|-" {
+                self.written(&words, out);
+            }
+            push(words, out);
             return;
         }
-        let from = usize::from(self.language == Language::Perl);
-        for item in items.iter().skip(from).take(1) {
-            let text = item.trim();
-            let command = text.strip_prefix('|').or_else(|| text.strip_suffix('|'));
-            if let Some(command) = command {
-                push(vec![command.to_owned()], out);
-            } else if text.contains(HOLE) {
-                let end = (start + 16).min(self.tokens.len());
-                let names = (start..end).map(|at| self.name(at));
-                let mut names = names.take_while(|name| *name != "open");
-                if names.any(|name| matches!(name, "$ENV" | "ENV")) {
-                    out.push(UNKNOWN.to_owned());
-                }
-            }
+        // A file name can be a command, and what is not known of it can have the `|`.
+        let Some(text) = items.get(usize::from(is_perl)).map(|x| x.trim()) else {
+            return;
+        };
+        if let Some(command) = text.strip_prefix('|') {
+            self.written(&[command.to_owned()], out);
+            push(vec![command.to_owned()], out);
+        } else if let Some(command) = text.strip_suffix('|').filter(|_| is_perl) {
+            push(vec![command.to_owned()], out);
+        } else if text.starts_with(HOLE)
+            || is_perl && text.ends_with(HOLE) && !text.starts_with(['<', '>', '+'])
+        {
+            out.push(UNKNOWN.to_owned());
         }
     }
 
@@ -354,7 +421,7 @@ impl Reader<'_> {
         }
         let (target, _) = self.value(at + 1, 0);
         let program = target.split_whitespace().next().unwrap_or("");
-        if super::fetch_exec::is_shell_sink(super::evaluated::base(program)) {
+        if fetch_exec::is_shell_sink(evaluated::base(program)) || runs_input(&target, self.left) {
             // The shell runs what `print` gives it.
             let boundary = |x: &Token| match &x.kind {
                 Kind::Mark(mark) => matches!(mark.as_str(), ";" | "{" | "}"),
@@ -590,12 +657,17 @@ impl Reader<'_> {
     }
 }
 
-/// Adds the command with these words. One word is a command line.
+/// Adds the command with these words.
 fn push(items: Vec<String>, out: &mut Vec<String>) {
     if items.iter().any(|x| x.contains(HOLE)) {
         out.push(UNKNOWN.to_owned());
     }
-    let text = match &items[..] {
+    out.push(command_line(&items));
+}
+
+/// The command with these words. One word is a command line.
+fn command_line(items: &[String]) -> String {
+    let text = match items {
         [one] => one.clone(),
         many => {
             let words: Vec<_> = many.iter().map(|x| quote_word(x)).collect();
@@ -603,5 +675,22 @@ fn push(items: Vec<String>, out: &mut Vec<String>) {
         }
     };
     // What is known of it can be enough.
-    out.push(text.replace(HOLE, "$x"));
+    text.replace(HOLE, "$x")
+}
+
+/// The command that `perl` runs for a file name such as `ls|`.
+pub(super) fn piped_file(file: &str) -> Option<String> {
+    let file = file.trim();
+    let command = file.strip_prefix('|').or_else(|| file.strip_suffix('|'))?;
+    Some(command.replace(HOLE, "$x"))
+}
+
+/// Whether a stage of the command runs its input, as in `cat | env sh`.
+fn runs_input(command: &str, left: &mut usize) -> bool {
+    let stages = evaluated::statements(command, left);
+    stages.iter().any(|stage| {
+        let words: Vec<_> = stage.words.iter().map(|word| word.text.clone()).collect();
+        wrappers::peel_wrappers(&words)
+            .is_some_and(|(exe, args)| fetch_exec::executes_stdin(evaluated::base(exe), args, 0))
+    })
 }

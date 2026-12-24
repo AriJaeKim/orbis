@@ -3,8 +3,13 @@
 
 use super::script_calls::UNKNOWN;
 
-/// The commands that the script runs.
+/// The commands that the script runs. A script that this cannot read counts as unknown.
 pub(super) fn commands(script: &str) -> Vec<String> {
+    // The suffix in `sed -i .bak '…' file` of macOS. No `sed` has a command that starts so.
+    let is_suffix = |c: char| c.is_ascii_alphanumeric() || "._~-".contains(c);
+    if script.starts_with('.') && script.chars().all(is_suffix) {
+        return Vec::new();
+    }
     let mut reader = Reader {
         rest: script,
         line: None,
@@ -12,7 +17,7 @@ pub(super) fn commands(script: &str) -> Vec<String> {
     };
     while !reader.rest.is_empty() {
         if reader.command().is_none() {
-            // `sed` stops at a command that it does not know.
+            // `sed` runs nothing of a script that it cannot read.
             break;
         }
     }
@@ -60,7 +65,7 @@ impl<'a> Reader<'a> {
                 '[' if is_pattern => {
                     let rest = self.rest.strip_prefix('^').unwrap_or(self.rest);
                     let rest = rest.strip_prefix(']').unwrap_or(rest);
-                    let end = self.rest.len() - rest.len() + rest.find([']', '\n'])?;
+                    let end = self.rest.len() - rest.len() + bracket_end(rest)?;
                     out.push('[');
                     out.push_str(&self.rest[..end]);
                     self.rest = &self.rest[end..];
@@ -98,6 +103,7 @@ impl<'a> Reader<'a> {
         if self.rest.is_empty() {
             return Some(());
         }
+        let start = self.rest;
         let mut addressed = self.address()?;
         self.blanks(&[' ', '\t']);
         if addressed && self.rest.starts_with(',') {
@@ -144,10 +150,13 @@ impl<'a> Reader<'a> {
             'r' | 'R' | 'w' | 'W' => {
                 self.rest_of_line();
             }
-            ':' | 'b' | 't' | 'T' => {
-                // Another part of the script can come here.
-                self.line = None;
-                let end = self.rest.find(['\n', ';', '}']);
+            c @ (':' | 'b' | 't' | 'T' | 'v') => {
+                // Another part of the script can come here after a label. `v` has a version.
+                if c != 'v' {
+                    self.line = None;
+                }
+                self.blanks(&[' ', '\t']);
+                let end = self.rest.find([' ', '\t', '\r', '\n', ';', '}']);
                 self.rest = &self.rest[end.unwrap_or(self.rest.len())..];
             }
             'd' | 'D' | 'g' | 'G' | 'n' | 'N' | 'x' => self.line = None,
@@ -156,7 +165,13 @@ impl<'a> Reader<'a> {
                 let number = |c: char| c.is_ascii_digit() || c == ' ';
                 self.rest = self.rest.trim_start_matches(number);
             }
-            _ => return None,
+            _ => {
+                // `$name` in a script of the shell is a value, and not an address.
+                if !start.starts_with('$') {
+                    self.out.push(UNKNOWN.to_owned());
+                }
+                return None;
+            }
         }
         Some(())
     }
@@ -193,6 +208,24 @@ impl<'a> Reader<'a> {
             self.line = known.filter(|_| !addressed);
         }
         Some(())
+    }
+}
+
+/// Where the brackets of a pattern end. A class such as `[:alpha:]` can be in them.
+fn bracket_end(text: &str) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        at += text[at..].find([']', '\n', '['])?;
+        let class = text[at..].strip_prefix('[').and_then(|rest| {
+            let kind = rest.chars().next().filter(|c| ":.=".contains(*c))?;
+            let end = rest[1..].find([kind, '\n'])?;
+            rest[1 + end + 1..].starts_with(']').then_some(end + 3)
+        });
+        match class {
+            Some(length) => at += length,
+            None if text[at..].starts_with('[') => at += 1,
+            None => return Some(at),
+        }
     }
 }
 
