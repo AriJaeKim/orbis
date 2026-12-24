@@ -65,6 +65,8 @@ pub(super) struct ThreadAdmission<'a> {
     pub route_overridden: bool,
     pub generated_snapshot: bool,
     pub saved_route: Option<(String, String)>,
+    /// The thread's own effort. A held prompt keeps the level it was sent with.
+    pub saved_effort: Option<String>,
     pub recorded_thread_ml: bool,
 }
 
@@ -153,6 +155,7 @@ pub(super) fn admit_thread<'a>(
     let mut route_overridden = false;
     let mut generated_snapshot = false;
     let mut saved_route = None;
+    let mut saved_effort = None;
     let mut recorded_thread_ml = false;
     let auto_request = recovery.is_none()
         && !config.is_some_and(|cfg| cfg.scheduled_turn)
@@ -206,6 +209,10 @@ pub(super) fn admit_thread<'a>(
                 || thread.role.as_deref() == Some(crate::threads::SCHEDULED_WORK_ROLE)
                 || schedule_runner::admission::cloud_kind(&thread.provider).is_none());
         let inherit_route = reads_thread_route && !scheduled_target && !reselect;
+        // A level belongs to the thread's own route, never to a project's or a schedule's.
+        if interactive && inherit_route && !is_project_controlled_lead(id, project.as_ref()) {
+            saved_effort = thread.effort.clone();
+        }
         if inherit_route && auto_request && !is_project_controlled_lead(id, project.as_ref())
             && !auto_field(Some(&thread.provider))
             && thread.provider != crate::threads::MAIN_ORCHESTRATOR_PROVIDER
@@ -290,9 +297,10 @@ pub(super) fn admit_thread<'a>(
             if !config.is_some_and(|cfg| cfg.schedule_auto) {
                 return Err(error(503, "scheduled_thread_provider_unavailable"));
             }
-            // The inherited route is unhealthy. Re-select without its model hint.
+            // The inherited route is unhealthy. Re-select without its model or effort.
             req.provider = Some("auto".into());
             req.model = None;
+            saved_effort = None;
         }
         let (recorded_history, recorded_active) = if !thread.archived {
             thread
@@ -345,6 +353,13 @@ pub(super) fn admit_thread<'a>(
                         thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE);
                     let project_controlled = thread.project_id.is_some()
                         && is_project_controlled_lead(id, project.as_ref());
+                    // Scheduled work that is not recorded here brings its own route.
+                    if reads_thread_route
+                        && !config.is_some_and(|cfg| cfg.scheduled_turn)
+                        && !is_project_controlled_lead(id, project.as_ref())
+                    {
+                        saved_effort = thread.effort.clone();
+                    }
                     thread_project_id = thread.project_id.clone();
                     if thread_project_id.is_some() {
                         req.project = thread_project_id.clone();
@@ -501,6 +516,7 @@ pub(super) fn admit_thread<'a>(
         route_overridden,
         generated_snapshot,
         saved_route,
+        saved_effort: saved_effort.filter(|_| recovery.is_none() && !route_overridden),
         recorded_thread_ml,
     })
 }

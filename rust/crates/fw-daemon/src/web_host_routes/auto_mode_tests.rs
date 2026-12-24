@@ -367,6 +367,10 @@ mod auto_mode_tests {
     mod saved_route_tests {
         include!("auto_mode_saved_route_tests.rs");
     }
+
+    mod thread_effort_tests {
+        include!("thread_effort_tests.rs");
+    }
 }
 
 #[test]
@@ -525,6 +529,7 @@ mod auto_replay {
             requested_model: None,
             task_rule: None,
             toggles: None,
+            thread_effort: None,
             now,
         }
     }
@@ -546,6 +551,10 @@ mod auto_replay {
 
     mod restore {
         include!("auto_fallback/restore_tests.rs");
+    }
+
+    mod thread_effort {
+        include!("auto_fallback/thread_effort_tests.rs");
     }
 
     #[test]

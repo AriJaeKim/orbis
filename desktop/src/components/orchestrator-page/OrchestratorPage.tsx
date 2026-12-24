@@ -1,6 +1,7 @@
 import { PromptInput, attachmentEvents } from "./PromptInput";
 import { usePromptQueue } from "./usePromptQueue";
 import { ThreadRouteFields, type RouteChoice } from "./ThreadRouteFields";
+import { useThreadEffort } from "./useThreadEffort";
 import { type ReplyToggle, useReplyDisclosure } from "../ReplyDisclosure";
 import { memo, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import "./orchestratorPage.css";
@@ -50,6 +51,7 @@ export interface OrchestratorPageViewProps {
   route?: RouteChoice;
   changeRoute?: (patch: RouteChoice) => void;
   modelPinned?: boolean;
+  effortLevels?: readonly string[];
   layout: "fullscreen" | "split";
   state: OrchestratorState;
   entries: readonly StreamEntry[];
@@ -98,7 +100,9 @@ export interface OrchestratorPageViewProps {
 
 export interface OrchestratorPageProps {
   syncDelegation?: boolean;
-  routeThread?: { id: string; model: string; provider: string; host_name?: string };
+  routeThread?: { id: string; model: string; provider: string; host_name?: string; effort?: string };
+  /** Saves a thread's reasoning level. Null restores the default. Absent => the choice stays in this window. */
+  onSaveEffort?: (id: string, effort: string | null) => Promise<void>;
   state: OrchestratorState;
   entries: readonly StreamEntry[];
   /** Host-injected write path. Absent => fail-closed read-only. */
@@ -265,7 +269,7 @@ export function OrchestratorPageView(p: OrchestratorPageViewProps) {
             {formatClarifyLabel(p.clarify)}
           </button>
           {!lockedAuto && p.changeRoute && !p.readOnly &&
-            <ThreadRouteFields route={p.route} changeRoute={p.changeRoute} modelPinned={p.modelPinned} />}
+            <ThreadRouteFields route={p.route} changeRoute={p.changeRoute} modelPinned={p.modelPinned} levels={p.effortLevels} />}
           <span className="orch-delegate-wrap">
             {lockedAuto ? (
               <span
@@ -332,12 +336,14 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
   const [choices, setChoices] = useState<Record<string, RouteChoice>>({});
   const thread = props.routeThread;
   const id = thread && ["auto", "codex", "claude", "agy", "gemini"].includes(thread.provider) ? thread.id : undefined;
-  const route = id ? choices[id] : undefined;
+  const typed = id ? choices[id] : undefined;
+  const effort = useThreadEffort(id ? thread : undefined, typed?.model, props.onSaveEffort);
+  const route = effort.saves ? { ...typed, effort: effort.shown } : typed;
   const [clarify, setClarify] = useState(false);
   const lockedAuto = props.experienceMode !== undefined && isOrchestratorLockedAutomatic(props.experienceMode);
   const { mode, streams, always, pick, syncError } = useDelegateSettings(!!props.syncDelegation && !readOnly);
   const target = props.activeSideChatId ?? thread?.id ?? null;
-  const composer = usePromptQueue(target, props.onSendPrompt, props.activeSideChatId !== undefined);
+  const composer = usePromptQueue(target, effort.afterSave(props.onSendPrompt), props.activeSideChatId !== undefined);
   const initialWidth = props.viewportWidthPx ?? (typeof window !== "undefined" ? window.innerWidth : ORCHESTRATOR_PAGE_CONFIG.mobileBreakpointPx + 1);
   const [width, setWidth] = useState<number>(initialWidth);
   const [stageCollapsed, setStageCollapsed] = useState<boolean>(() =>
@@ -365,7 +371,7 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
       ? { mode: "smart", streams: "auto", ...(always ? { always } : {}) }
       : { mode, streams, ...(always ? { always } : {}) },
     ...(!lockedAuto && route?.model?.trim() ? { model: route.model.trim() } : {}),
-    ...(!lockedAuto && route?.effort ? { effort: route.effort } : {}),
+    ...(!lockedAuto && effort.toSend(typed?.effort)),
   }); };
 
   const [menuOpen, setMenuOpen] = useState(false);
@@ -438,7 +444,9 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
       state={props.state}
       route={route}
       modelPinned={thread?.model !== "auto"}
-      changeRoute={id ? patch => setChoices(prev => ({ ...prev, [id]: { ...prev[id], ...patch } })) : undefined}
+      effortLevels={effort.levels}
+      changeRoute={id ? patch => effort.saves && patch.effort !== undefined ? effort.pick(patch.effort)
+        : setChoices(prev => ({ ...prev, [id]: { ...prev[id], ...patch } })) : undefined}
       entries={props.entries}
       draft={composer.draft}
       files={composer.files} onFilesChange={composer.onFilesChange}
@@ -450,7 +458,7 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
       notice={composer.notice}
       resume={composer.resume}
       failure={composer.failure}
-      error={composer.error ?? syncError}
+      error={composer.error ?? effort.error ?? syncError}
       threadPills={props.threadPills}
       onSelectThread={props.onSelectThread}
       executionStage={resolvedStage}

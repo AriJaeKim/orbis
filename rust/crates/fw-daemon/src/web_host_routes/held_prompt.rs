@@ -595,6 +595,7 @@ mod tests {
             archived: false,
             settled: false,
             permission_ceiling: None,
+            effort: None,
         };
         let cases = [
             // Tightened before resume: current (AcceptEdits) is stricter than held (BypassPermissions).

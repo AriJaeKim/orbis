@@ -3,7 +3,7 @@ import { isObj } from "./daemonValues";
 import { isChildLinkId, parseChildLink, type ThreadChildLink } from "./threadChildLinks";
 
 export interface DaemonThreadSummary extends Pick<DaemonThreadRecord,
-  "id" | "title" | "provider" | "model" | "role" | "project_id" | "host_name" | "created_at" | "updated_at"
+  "id" | "title" | "provider" | "model" | "role" | "project_id" | "host_name" | "effort" | "created_at" | "updated_at"
 > {
   pinned: boolean;
   starred: boolean;
@@ -52,7 +52,7 @@ export function parseSummaryPage(
   const ids = new Set<string>();
   const summaries = threads.map((row: unknown): DaemonThreadSummary | ThreadChildLink => {
     if (!isObj(row) || "messages" in row || "clear_events" in row) malformed();
-    const { id, title, provider, model, role, project_id, created_at, updated_at, message_count, host_name } = row;
+    const { id, title, provider, model, role, project_id, created_at, updated_at, message_count, host_name, effort } = row;
     if (typeof id !== "string" || ids.has(id)) malformed();
     ids.add(id);
     if (isChildLinkId(id)) return parseChildLink(row, validId) ?? malformed();
@@ -60,13 +60,14 @@ export function parseSummaryPage(
         typeof provider !== "string" || typeof model !== "string" ||
         typeof created_at !== "string" || typeof updated_at !== "string" ||
         (role != null && typeof role !== "string") || (project_id != null && typeof project_id !== "string") ||
-        (host_name != null && typeof host_name !== "string") ||
+        (host_name != null && typeof host_name !== "string") || (effort != null && typeof effort !== "string") ||
         (message_count !== null && (typeof message_count !== "number" ||
           !Number.isSafeInteger(message_count) || message_count < 0))) malformed();
     return {
       id, title, provider, model, created_at, updated_at, message_count,
       ...(role != null && { role }), ...(project_id !== undefined && { project_id }),
       ...(host_name != null && { host_name }),
+      ...(effort != null && { effort }),
       pinned: flag(row.pinned), starred: flag(row.starred), archived: flag(row.archived),
     };
   });

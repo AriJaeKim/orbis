@@ -146,6 +146,7 @@ fn failed_steered_turn_does_not_replay_the_original_prompt() {
         requested_model: None,
         task_rule: None,
         toggles: None,
+        thread_effort: None,
         now,
     };
     let failure = dispatch_auto(

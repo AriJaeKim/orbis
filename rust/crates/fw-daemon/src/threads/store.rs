@@ -10,7 +10,7 @@ use super::{
         ThreadPreferences, ThreadRecord,
     },
     validation::{
-        canonical_project_thread_id, generate_id, parse_strict_record, validate_id,
+        canonical_project_thread_id, generate_id, normalize_effort, parse_strict_record, validate_id,
         validate_message_metadata, validate_model, validate_output_kind, validate_project_id,
         validate_thread_provider_name, validate_title,
     },
@@ -128,6 +128,7 @@ impl ThreadStore {
             project_id: None,
             role: Some(MAIN_CONSOLE_ROLE.to_owned()),
             permission_ceiling: Some(ThreadCeiling::unset()),
+            effort: None,
             pinned: false,
             settled: false,
             starred: false,
@@ -397,7 +398,7 @@ impl ThreadStore {
         partial: bool,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, StoreError> {
-        self.create_chat(input, Some((content, partial)), false, now)
+        self.create_chat(input, Some((content, partial)), false, None, now)
     }
 
     pub(crate) fn import_handoff(
@@ -428,7 +429,7 @@ impl ThreadStore {
         messages: Vec<ThreadMessage>,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, StoreError> {
-        self.create_chat_locked(input, role, messages, false, now)
+        self.create_chat_locked(input, role, messages, false, None, now)
     }
 
     pub(super) fn create_chat_locked(
@@ -437,6 +438,7 @@ impl ThreadStore {
         role: Option<String>,
         messages: Vec<ThreadMessage>,
         mut pending_title: bool,
+        effort: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, StoreError> {
         let explicit_id = input.id.is_some();
@@ -459,6 +461,7 @@ impl ThreadStore {
         }
         let provider = validate_thread_provider_name(&input.provider)?;
         validate_model(&input.model)?;
+        let effort = normalize_effort(effort)?;
         if let Some(project_id) = input.project_id.as_deref() {
             validate_project_id(project_id)?;
         }
@@ -492,12 +495,31 @@ impl ThreadStore {
             project_id: input.project_id,
             role,
             permission_ceiling: Some(ThreadCeiling::unset()),
+            effort,
             pinned: false,
             settled: false,
             starred: false,
             archived: false,
         };
-        self.initialize_log(&record)?;
+        // Save the level first, so a new thread never exists without its choice.
+        if record.effort.is_some() {
+            let previous = self.preference_bytes(&record.id)?;
+            let mut preferences = Self::parse_preferences(previous.as_deref())?;
+            preferences.effort = record.effort.clone();
+            if let Err(err) = self
+                .write_preferences(&record.id, &preferences)
+                .and_then(|()| self.initialize_log(&record))
+            {
+                return Err(match self.rollback_preferences_locked(&record.id, previous.as_deref()) {
+                    Ok(()) => err,
+                    Err(rollback) => StoreError::Io(io::Error::other(format!(
+                        "{err}; preferences rollback failed: {rollback}"
+                    ))),
+                });
+            }
+        } else {
+            self.initialize_log(&record)?;
+        }
         self.write_default_permission_ceiling(&record.id)?;
         Ok(record)
     }
@@ -553,6 +575,7 @@ impl ThreadStore {
             project_id: Some(project_id.to_owned()),
             role: Some(PROJECT_FEED_ROLE.to_owned()),
             permission_ceiling: Some(ThreadCeiling::unset()),
+            effort: None,
             pinned: false,
             settled: false,
             starred: false,

@@ -729,7 +729,7 @@ fn ml_isolation_auto_saved_route_task_rule_and_fallback_preserve_gemini_helium()
             restore: None, status: status.clone(), providers: providers.clone(),
             policy: ml_policy.clone(), cloud_risk: RiskLevel::Medium, has_image: false,
             local_auto_fallback: false, scheduled_auto: false, requested_model: None,
-            task_rule: Some(helium_rule), toggles: None, now: fixed_now(),
+            task_rule: Some(helium_rule), toggles: None, thread_effort: None, now: fixed_now(),
         },
         &mut || {},
     )
@@ -774,7 +774,7 @@ fn ml_isolation_auto_saved_route_task_rule_and_fallback_preserve_gemini_helium()
             restore: None, status, providers, policy: disabled_policy,
             cloud_risk: RiskLevel::Medium, has_image: false, local_auto_fallback: false,
             scheduled_auto: false, requested_model: Some("gpt-6.2-sol".into()),
-            task_rule: None, toggles: None, now: fixed_now(),
+            task_rule: None, toggles: None, thread_effort: None, now: fixed_now(),
         },
         &mut || {},
     )

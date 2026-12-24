@@ -30,7 +30,10 @@ T3 = "/v1/integrations/t3"
 MEDIA = {"/v1/media/local", T3 + "/attachments/{id}"}
 THREAD_READ = {
     "/v1/thread-output": {"get": ("Ui", None, "ThreadOutputResponse")},
-    "/v1/threads": {"get": ("Ui", None, "ThreadListResponse")},
+    "/v1/threads": {
+        "get": ("Ui", None, "ThreadListResponse"),
+        "post": ("Ui", "ThreadCreateRequest", "ThreadClearResponse"),
+    },
     "/v1/threads/{id}/profile": {
         "get": ("Ui", None, "ThreadProfileResponse"),
         "patch": ("Ui", "ThreadProfilePatch", "ThreadProfileResponse"),
@@ -172,8 +175,7 @@ class ContractTests(unittest.TestCase):
         routes.extend((app / "v1-client.ts").read_text(encoding="utf-8") for app in apps)
         contracts = [(app / "v1-contract.ts").read_text(encoding="utf-8") for app in apps]
         for path, methods in (SESSION_OR_BEARER | THREAD_READ).items():
-            extra = {"post"} if path == "/v1/threads" else set()
-            self.assertEqual(set(self.paths[path]), set(methods) | extra, path)
+            self.assertEqual(set(self.paths[path]), set(methods), path)
             for verb, (audience, request, response) in methods.items():
                 with self.subTest(path=path, verb=verb):
                     op = self.paths[path][verb]

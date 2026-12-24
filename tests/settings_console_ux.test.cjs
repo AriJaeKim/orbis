@@ -237,10 +237,12 @@ test("always delegation saves both transitions and a registered worker receives 
 });
 
 test("Always Delegate omits inferred Web effort and preserves explicit pins", () => {
-  const field = part("effort: sel.effort &&", "mode: (document.documentElement");
+  const field = part("effort: threadEffort.effort &&", "mode: (document.documentElement");
   const state = { delegation: { enabled: true, always: true } };
   const sel = { provider: "Auto", model: "Auto", effort: "Auto", resolvedEffort: "Medium" };
-  const send = () => JSON.parse(vm.runInNewContext("JSON.stringify({" + field + "})", { sel, state }));
+  let threadEffort;
+  const send = () => JSON.parse(vm.runInNewContext("JSON.stringify({" + field + "})",
+    { sel, state, threadEffort: threadEffort || { effort: sel.effort, saved: false } }));
   for (const routed of [true, false]) {
     sel.routed = routed;
     assert.deepEqual(send(), {});
@@ -251,4 +253,6 @@ test("Always Delegate omits inferred Web effort and preserves explicit pins", ()
   sel.effort = "Auto";
   sel.routed = true;
   assert.deepEqual(send(), { effort: "Medium" });
+  threadEffort = { effort: "Auto", saved: true };
+  assert.deepEqual(send(), { effort: "Auto" }, "a saved thread level beats the route's own");
 });

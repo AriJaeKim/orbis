@@ -52,7 +52,7 @@ import { TokenEconomicsCard } from "./components/token-economics";
 import type { SendPromptHandler, StreamEntry } from "./components/orchestrator-page/orchestratorPageModel";
 import {
   DEFAULT_THREAD_MODEL, DEFAULT_THREAD_PROVIDER, INITIAL_DAEMON_WORKSPACE, PROMPTER_CLOSED, PROMPTER_LABEL,
-  applyPromptThreadUpdate, updateLocalPromptCount, DEFAULT_DAEMON_DEPS,
+  applyPromptThreadUpdate, applyThreadChange, updateLocalPromptCount, DEFAULT_DAEMON_DEPS,
   promptUpdateMaySelectThread,
   applyAuthoritativeDelegate, applyDaemonLiveEvent, closePrompter, formatDaemonError, triageDaemonError,
   hydrateDaemonDelegatesSnapshot, openPrompter, prompterLive, prompterSendHandler, reconcileThreadsSnapshot,
@@ -73,7 +73,6 @@ import {
   threadPinRank,
   fromDaemonThreads,
   type ThreadFilter,
-  resolveSelectedThreadId,
 } from "./threadsWorkspaceModel";
 import { buildSubagentInspectorTree, countWorkingSubagents } from "./components/subagentTreeAdapter";
 import { isChildLinkId } from "./threadChildLinks";
@@ -720,15 +719,9 @@ export function App(
       else delete next[id];
       return next;
     });
-    setWorkspace((previous) => {
-      const threads = { ...previous.threads };
-      if (updated && threads[id]) threads[id] = { ...threads[id], ...updated };
-      if (!updated) delete threads[id];
-      const selectedThreadId = previous.selectedThreadId === id && (!updated || updated.archived)
-        ? resolveSelectedThreadId(null, Object.values(threads).filter((thread) => !thread.archived).map((thread) => thread.id))
-        : previous.selectedThreadId;
-      return { ...previous, threads, selectedThreadId };
-    });
+    // A prompt waiting for this save reads the ref before React renders again.
+    workspaceRef.current = applyThreadChange(workspaceRef.current, id, updated);
+    setWorkspace((previous) => applyThreadChange(previous, id, updated));
   };
 
   const handleCreateThread = useCallback(async () => {
@@ -1248,6 +1241,7 @@ export function App(
                     routeThread={live && activeThread?.role !== "project_feed" ? activeThread ?? undefined : undefined}
                     state={prompterStateFromThread(snap?.data ?? null, live, activeThread, workspace.promptInFlight)}
                     entries={activeEntries}
+                    onSaveEffort={live ? (id, effort) => handleChangeThread(id, { type: "update", patch: { effort } }) : undefined}
                     onSendPrompt={effectiveSendHandler}
                     threadPills={threadsOpen ? undefined : prompterThreadPills}
                     onSelectThread={handleSelectThread}
