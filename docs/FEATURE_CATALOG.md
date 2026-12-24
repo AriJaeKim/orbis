@@ -16,7 +16,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 67 |
 | Desktop views | 8 |
 | Desktop panels | 33 |
-| Test suites (files) | 511 |
+| Test suites (files) | 512 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -108,7 +108,7 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 
 With PR watching enabled, call `watch_pull_request` with `url` and `thread_id`. The daemon persists the watch and wakes that thread on check pass or failure, a merge conflict, a new review, merge or closure. Check, conflict and review wakes persist in `pr-wake-events.json`, so a restart delivers each once. A watch with `thread_id` also links the PR to that thread; the link stays listed by `pr_list` after unwatch or merge. `link_pull_request` adds a link without polling; `unlink_pull_request` and the PR Watch panel remove it. Use the returned `id` for `ci_logs`, `ci_rerun` or `unwatch_pull_request`. The [PR Watch panel](../web/assets/pr_watch_panel.js) shows polling status and failure logs. Enable or disable polling in Settings → PR Watch & CI Logs. The primary daemon saves `pr_watch.enabled` and applies it immediately.
 
-**Account Watch** · Live & Wired. Use Settings > Account Watch to add accounts, edit feeds and change polling intervals. The first poll records existing posts. New alerts wait in the saved configuration until the target thread’s inbox accepts the batch. Restarting retries the same batch without fetching those posts again.
+**Account Watch** · Live & Wired. Use Settings > Account Watch to add accounts, edit feeds, change polling intervals and edit the triage instructions. The first poll records existing posts. New alerts wait in the saved configuration until the target thread’s inbox accepts the batch. Restarting retries the same batch without fetching those posts again.
 
 **Restart when idle** · Live & Wired. Use Settings > Restart Daemon or `fw-daemon --restart-when-idle [--deadline-s N]`. The daemon refuses new work with 503 `daemon_draining`, waits for running work, then restarts. At the deadline (120 seconds by default) it accepts work again unless the request chose to restart. `GET /v1/updater/status` reports what is still running and the result of the last restart.
 
@@ -283,7 +283,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Web | 154 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
 | Rust integration | 58 | `rust/crates/*/tests/*.rs` |
-| Desktop | 207 | `desktop/src/**/*.test.*` |
+| Desktop | 208 | `desktop/src/**/*.test.*` |
 | Mobile | 6 | `mobile/tests/*.test.*` |
 | Android Java | 7 | `android/*/test/**/*Test.java` |
 | Android JS | 1 | `android/*/test/*.test.js` |

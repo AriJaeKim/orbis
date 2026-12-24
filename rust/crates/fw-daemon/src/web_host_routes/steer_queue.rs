@@ -429,6 +429,9 @@ impl PromptSteerQueue {
         });
         let mut applied_wakes = std::collections::HashSet::new();
         let mut applied_account_watch = false;
+        let steer_bytes: usize = reservation.items.iter().map(|s| s.message.len()).sum();
+        let mut account_notices =
+            super::batch_wake_notice::AccountNotices::new(prompt.len() + steer_bytes, &wakes);
         for run in queued_runs_in_delivery_order(&runs) {
             if run.lane == Lane::UserFollowUp {
                 let steer = &reservation.items[run.ordinal as usize];
@@ -447,13 +450,7 @@ impl PromptSteerQueue {
                         (secrets::redact_string(&summary), MAX_BATCH_WAKE_NOTICE_BYTES)
                     }
                     crate::wake_inbox::KIND_ACCOUNT_WATCH_ITEM => {
-                        let summary =
-                            super::batch_wake_notice::format_account_watch_wake_notice(&wake.payload)
-                                .unwrap_or_else(|| wake.payload.to_string());
-                        (
-                            secrets::redact_string(&summary),
-                            super::batch_wake_notice::MAX_ACCOUNT_WATCH_WAKE_NOTICE_BYTES,
-                        )
+                        (account_notices.notice(&wake.payload), usize::MAX)
                     }
                     _ => (
                         secrets::redact_string(&wake.payload.to_string()),

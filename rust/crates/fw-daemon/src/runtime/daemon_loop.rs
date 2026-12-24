@@ -774,12 +774,10 @@ where
             if let Some(svc) = sessions.as_ref() {
                 x_watcher.spawn_tick_if_due(&svc.wake_inbox(), permit.clone());
                 if let Some(server) = &http {
-                    server.tick_account_watch_drain(
-                        &account_watch_drainer,
-                        &Snapshot { status: &status, providers: &options.providers },
-                        svc,
-                        Utc::now(),
-                    );
+                    let snap = Snapshot { status: &status, providers: &options.providers };
+                    let dir = Some(x_watcher.fw_dir());
+                    let now = Utc::now();
+                    server.tick_account_watch_drain(&account_watch_drainer, &snap, svc, dir, now);
                 }
             }
         }

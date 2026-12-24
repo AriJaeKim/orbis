@@ -159,6 +159,9 @@ def evidence(settings, tools):
         ("web/index.html", "/assets/x_watch_panel.js"),
         ("web/assets/x_watch_panel.js", "V1_ROUTES.patchXWatch"),
         ("web/assets/x_watch_panel.js", "V1_ROUTES.getXWatch"),
+        ("web/assets/x_watch_panel.js", "triage.update(data.triage"),
+        (f"{daemon}/x_watch.rs", "triage::patch("),
+        (f"{daemon}/x_watch/drain.rs", "wake_rules("),
         (f"{daemon}/http/preflighted_dispatch.rs", "x_watch::respond("),
         (f"{daemon}/runtime/daemon_loop.rs", "x_watcher.spawn_tick_if_due("),
         (f"{daemon}/x_watch/outbox.rs", "inbox.push_account_batch("),
@@ -166,7 +169,7 @@ def evidence(settings, tools):
         (f"{daemon}/web_host_routes.rs", "self.inbox.mark_applied_to_prompt("),
     ))
     details[PLATFORM].append(
-        f"**Account Watch** · {watch_status}. Use Settings > Account Watch to add accounts, edit feeds and change polling intervals. "
+        f"**Account Watch** · {watch_status}. Use Settings > Account Watch to add accounts, edit feeds, change polling intervals and edit the triage instructions. "
         "The first poll records existing posts. New alerts wait in the saved configuration until the target thread’s inbox "
         "accepts the batch. Restarting retries the same batch without fetching those posts again."
     )
