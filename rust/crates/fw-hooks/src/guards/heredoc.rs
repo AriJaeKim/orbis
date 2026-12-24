@@ -5,9 +5,10 @@
 //! `approval/detection/shell_heredoc.py` and `approval/detection/parser_budget.py`.
 #![forbid(unsafe_code)]
 
+use super::ansi_c::is_shell_comment_start;
 use super::deobfuscate::{self, ScanBudget};
 use super::subst_state::QuoteCtx;
-use super::{heredoc_shadow, Failure};
+use super::{comments, heredoc_shadow, Failure};
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -28,8 +29,9 @@ fn is_heredoc_word_break(b: u8) -> bool {
     b.is_ascii_whitespace() || matches!(b, b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')')
 }
 
-/// Parse one `<<` / `<<-` heredoc operator at `index`. Ignores `<<<` here-strings
-/// and `$'...'` delimiters (fail-closed: returns `None` so nothing is masked).
+/// Parse one `<<` / `<<-` heredoc operator at `index`. Ignores `<<<` here-strings and delimiters
+/// with `$'...'`, `$(...)`, or `${...}` (fail-closed: returns `None` so nothing is masked).
+/// The shell does not expand a delimiter, so `$EOF` is plain text.
 pub(super) fn parse_heredoc_operator(command: &str, index: usize) -> Option<HeredocOp> {
     let bytes = command.as_bytes();
     if !command[index..].starts_with("<<") || command[index..].starts_with("<<<") {
@@ -48,7 +50,13 @@ pub(super) fn parse_heredoc_operator(command: &str, index: usize) -> Option<Here
     while cursor < bytes.len() && !is_heredoc_word_break(bytes[cursor]) {
         let ch = command[cursor..].chars().next()?;
         match ch {
-            '$' => return None,
+            '$' if matches!(
+                bytes.get(cursor + 1),
+                Some(b'\'' | b'"' | b'(' | b'{' | b'\\')
+            ) =>
+            {
+                return None;
+            }
             '\\' => {
                 cursor += 1;
                 let next = command[cursor..].chars().next()?;
@@ -152,11 +160,7 @@ fn scan_heredoc_command_unit(command: &str, start: usize) -> CommandUnit {
         } else if matches!(b, b'\'' | b'"' | b'`') {
             quote = Some(b);
             cursor += 1;
-        } else if b == b'#'
-            && (cursor == start
-                || bytes[cursor - 1].is_ascii_whitespace()
-                || matches!(bytes[cursor - 1], b';' | b'&' | b'|' | b'(' | b')'))
-        {
+        } else if b == b'#' && (cursor == start || is_shell_comment_start(command, cursor)) {
             comment = true;
             cursor += 1;
         } else if command[cursor..].starts_with("<<<") {
@@ -210,8 +214,55 @@ pub(super) fn find_heredoc_close(
     delimiter: &str,
     strip_tabs: bool,
     joins_continuations: bool,
+    budget: Option<&mut ScanBudget>,
+) -> Result<Option<usize>, Failure> {
+    let rules = Rules {
+        strip_tabs,
+        joins_continuations,
+        ..Rules::default()
+    };
+    find_close(command, body_start, delimiter, rules, budget)
+}
+
+/// Like `find_heredoc_close`, and also for a command whose lines end with `\r\n`. There the
+/// terminator has a carriage return too, on every platform. In a substitution, the line `EOF)`
+/// ends the heredoc and the substitution, so the end is at its `)`.
+pub(super) fn find_nested_close(
+    command: &str,
+    body_start: usize,
+    op: &HeredocOp,
+    substitution: bool,
+    budget: Option<&mut ScanBudget>,
+) -> Result<Option<usize>, Failure> {
+    let rules = Rules {
+        strip_tabs: op.strip_tabs,
+        joins_continuations: !op.quoted,
+        crlf: command[..body_start].ends_with("\r\n"),
+        substitution,
+    };
+    find_close(command, body_start, &op.delimiter, rules, budget)
+}
+
+#[derive(Default)]
+struct Rules {
+    strip_tabs: bool,
+    joins_continuations: bool,
+    /// Lines end with `\r\n`.
+    crlf: bool,
+    /// A `)` can follow the delimiter.
+    substitution: bool,
+}
+
+fn find_close(
+    command: &str,
+    body_start: usize,
+    delimiter: &str,
+    rules: Rules,
     mut budget: Option<&mut ScanBudget>,
 ) -> Result<Option<usize>, Failure> {
+    let Rules {
+        strip_tabs, crlf, ..
+    } = rules;
     let mut cursor = body_start;
     let mut line = String::new();
     loop {
@@ -223,11 +274,13 @@ pub(super) fn find_heredoc_close(
         let raw = &command[cursor..after];
         let trimmed = raw.strip_suffix('\n').unwrap_or(raw);
         if trimmed.trim_start_matches('\t').strip_suffix('\r') == Some(delimiter) {
-            return Ok(None);
+            // Platforms disagree on a carriage return that only the terminator has.
+            let closes = crlf && line.is_empty() && (strip_tabs || !trimmed.starts_with('\t'));
+            return Ok(closes.then_some(after));
         }
         line.push_str(trimmed);
         cursor = after;
-        if joins_continuations && newline.is_some() && trailing_backslashes(&line) % 2 == 1 {
+        if rules.joins_continuations && newline.is_some() && trailing_backslashes(&line) % 2 == 1 {
             line.pop();
             continue;
         }
@@ -237,7 +290,12 @@ pub(super) fn find_heredoc_close(
             line.as_str()
         };
         if candidate == delimiter {
-            return Ok(Some(after));
+            return Ok((!crlf).then_some(after));
+        }
+        if let Some(rest) = candidate.strip_prefix(delimiter) {
+            if rules.substitution && rest.starts_with(')') && rest.len() <= trimmed.len() {
+                return Ok(Some(cursor - (raw.len() - trimmed.len()) - rest.len()));
+            }
         }
         if newline.is_none() {
             return Ok(None);
@@ -589,18 +647,51 @@ pub(super) fn mask_inert_heredoc_bodies(command: &str) -> Result<String, Failure
     Ok(out)
 }
 
-/// Step over a heredoc written inside a double-quoted `$(...)`. Its body can hold a stray `)`
-/// or quote that would otherwise end the substitution early and hide the commands after it.
-/// The enclosing substitution is reinspected on its own, where the heredoc is at top level.
+/// The heredocs whose bodies start on the next line of a nested command.
+#[derive(Default)]
+pub(super) struct NestedDocuments {
+    pending: Vec<HeredocOp>,
+    unresolved: bool,
+}
+
+impl NestedDocuments {
+    /// Whether one of them has no known end, so that the end of its substitution is not known
+    /// either. Each one is reported once.
+    pub(super) fn take_unresolved(&mut self) -> bool {
+        std::mem::take(&mut self.unresolved)
+    }
+
+    /// Record a `<<` at `index` that could not be read, unless it is the shift of an arithmetic.
+    fn note_unresolved(&mut self, command: &str, index: usize) {
+        let arithmetic = command[..index].rfind("$((").is_some_and(|open| {
+            comments::arithmetic_end(command, open + 1, &mut command.len()) > Some(index)
+        });
+        self.unresolved |= !arithmetic;
+    }
+}
+
+/// Step over a heredoc written inside a `$(...)` that is itself in double quotes or in a heredoc.
+/// Its body can hold a stray `)` or quote that would otherwise end the substitution early and hide
+/// the commands after it. The enclosing substitution is reinspected on its own, where the heredoc
+/// is at top level.
 pub(super) fn skip_nested(
     command: &str,
     i: usize,
     stack: &[QuoteCtx],
-    pending: &mut Vec<HeredocOp>,
+    documents: &mut NestedDocuments,
     budget: &mut ScanBudget,
 ) -> Result<Option<usize>, Failure> {
-    if !matches!(stack.last(), Some(QuoteCtx::SubstParen(_))) || !stack.contains(&QuoteCtx::Double)
-    {
+    if !matches!(stack.last(), Some(QuoteCtx::SubstParen(_))) {
+        if !documents.pending.is_empty()
+            && !stack
+                .iter()
+                .any(|ctx| matches!(ctx, QuoteCtx::SubstParen(_)))
+        {
+            documents.pending.clear();
+        }
+        return Ok(None);
+    }
+    if !stack.contains(&QuoteCtx::Double) && !stack.contains(&QuoteCtx::Heredoc) {
         return Ok(None);
     }
     let rest = &command[i..];
@@ -608,29 +699,26 @@ pub(super) fn skip_nested(
         return Ok(Some(i + 3));
     }
     if rest.starts_with("<<") {
-        return Ok(parse_heredoc_operator(command, i).map(|op| {
-            let end = op.end;
-            pending.push(op);
-            end
-        }));
+        let Some(op) = parse_heredoc_operator(command, i) else {
+            budget.spend(rest.len())?;
+            documents.note_unresolved(command, i);
+            return Ok(Some(i + 2));
+        };
+        let end = op.end;
+        documents.pending.push(op);
+        return Ok(Some(end));
     }
-    if !rest.starts_with('\n') || pending.is_empty() {
+    if !rest.starts_with('\n') || documents.pending.is_empty() {
         return Ok(None);
     }
     budget.spend(rest.len())?;
     let mut cursor = i + 1;
-    for op in pending.drain(..) {
-        match find_heredoc_close(
-            command,
-            cursor,
-            &op.delimiter,
-            op.strip_tabs,
-            !op.quoted,
-            Some(budget),
-        )? {
-            Some(end) => cursor = end,
-            None => return Ok(None),
-        }
+    for op in std::mem::take(&mut documents.pending) {
+        let Some(end) = find_nested_close(command, cursor, &op, true, Some(budget))? else {
+            documents.note_unresolved(command, op.opener_index);
+            return Ok(None);
+        };
+        cursor = end;
     }
     // Leave the final newline so the next command starts after a separator.
     if command.as_bytes()[cursor - 1] == b'\n' {

@@ -33,7 +33,8 @@ pub(super) fn ends_in_escape(bytes: &[u8]) -> bool {
     bytes.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
 }
 
-fn skip_continuations(bytes: &[u8], mut i: usize) -> usize {
+/// The offset after the line continuations at `i`.
+pub(super) fn skip_continuations(bytes: &[u8], mut i: usize) -> usize {
     loop {
         if i + 1 < bytes.len() && bytes[i] == b'\\' && bytes[i + 1] == b'\n' {
             i += 2;
@@ -316,7 +317,7 @@ fn expand_spans(
     let bytes = command.as_bytes();
     let mut out = String::with_capacity(command.len());
     let mut stack = vec![QuoteCtx::Unquoted];
-    let mut heredocs = Vec::new();
+    let mut heredocs = heredoc::NestedDocuments::default();
     let mut i = 0;
     while i < bytes.len() {
         budget.spend(1)?;

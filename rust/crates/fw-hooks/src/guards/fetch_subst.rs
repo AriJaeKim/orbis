@@ -8,7 +8,8 @@
 
 use super::subst_state::SubstParenState;
 use super::{
-    ansi_c, fetch_exec, redirects, shell, windows_hardline as win, wrappers::shell_flags, Failure,
+    ansi_c, fetch_exec, heredoc, redirects, shell, windows_hardline as win, wrappers::shell_flags,
+    Failure,
 };
 use regex::Regex;
 use std::sync::OnceLock;
@@ -62,13 +63,16 @@ fn skip_single_quote(text: &str, i: usize) -> usize {
 /// End of the substitution body that starts at `start`: the offset of its closing `)`.
 pub(super) fn body_end(text: &str, start: usize) -> usize {
     let bytes = text.as_bytes();
-    // The last part tells whether `#` can start a comment: not in arithmetic, and not after a `${`
-    // or a backtick.
-    let frame = |at: usize| (SubstParenState::new(), false, bytes.get(at) != Some(&b'('));
+    // The last parts tell whether `#` can start a comment (not in arithmetic, and not after a `${`
+    // or a backtick), and which here-documents start on the next line.
+    let frame = |at: usize| {
+        let comments = bytes.get(at) != Some(&b'(');
+        (SubstParenState::new(), false, comments, Vec::new())
+    };
     let mut frames = vec![frame(start)];
     let mut i = start;
     while i < bytes.len() {
-        let (state, double, comments) = frames.last_mut().unwrap();
+        let (state, double, comments, documents) = frames.last_mut().unwrap();
         let b = bytes[i];
         if b == b'`' || (b == b'$' && bytes.get(i + 1) == Some(&b'{')) {
             *comments = false;
@@ -81,6 +85,20 @@ pub(super) fn body_end(text: &str, start: usize) -> usize {
         } else if !*double && *comments && ansi_c::is_shell_comment_start(text, i) {
             // A `)` in a comment does not end the substitution.
             i += text[i..].find('\n').unwrap_or(text.len() - i);
+        } else if !*double && *comments && bytes[i..].starts_with(b"<<") {
+            let here_string = bytes[i..].starts_with(b"<<<");
+            let found = heredoc::parse_heredoc_operator(text, i);
+            i = found.as_ref().map_or(i + 2, |op| op.end) + usize::from(here_string);
+            documents.extend(found);
+        } else if !*double && b == b'\n' && !documents.is_empty() {
+            state.observe(text, i);
+            i += 1;
+            for op in std::mem::take(documents) {
+                match heredoc::find_nested_close(text, i, &op, true, None) {
+                    Ok(Some(end)) => i = end,
+                    _ => break,
+                }
+            }
         } else if b == b'"' {
             *double = !*double;
             i += 1;

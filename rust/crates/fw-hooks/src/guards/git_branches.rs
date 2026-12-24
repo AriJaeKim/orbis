@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    command_context::short_value, git_commands, wrappers::may_expand_to_nothing, Checked,
-    Failure::Invalid,
+    command_context::short_value, fetch_subst, git_commands, ps_text,
+    wrappers::may_expand_to_nothing, Checked, Failure::Invalid,
 };
 
 /// Whether `arg` is the long option `name` or an abbreviation of at least `min` bytes, with or
@@ -13,8 +13,11 @@ pub(super) fn is_long(arg: &str, name: &str, min: usize) -> bool {
     key.len() >= min && key.starts_with("--") && name.starts_with(key)
 }
 
+/// Whether a word is Git or a program such as `git-push`.
 pub(super) fn mentions_git(text: &str) -> bool {
-    any_word(text, is_git_program)
+    any_word(text, |word| {
+        is_git_program(word) || dashed_verb(&base_name(word).to_ascii_lowercase()).is_some()
+    })
 }
 
 fn any_word(text: &str, accepts: impl Fn(&str) -> bool) -> bool {
@@ -44,7 +47,7 @@ pub(super) fn needs_branch_inspection(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     // The quotes are gone, since `git-"rebase"` is the same program.
     let bare = low.replace(['\'', '"'], "");
-    if any_word(&bare, |word| dashed_verb(base_name(word)).is_some()) {
+    if any_word(&bare, is_git_write_verb) {
         return true;
     }
     [
@@ -103,6 +106,12 @@ pub(super) fn is_git_write_verb(word: &str) -> bool {
             | "switch"
             | "worktree"
             | "symbolic-ref"
+            | "merge"
+            | "cherry-pick"
+            | "revert"
+            | "am"
+            | "rebase"
+            | "reset"
     )
 }
 
@@ -112,19 +121,8 @@ pub(super) fn dashed_verb(exe: &str) -> Option<&str> {
         .strip_suffix(".exe")
         .unwrap_or(exe)
         .strip_prefix("git-")?;
-    let moves = matches!(
-        verb,
-        "merge"
-            | "cherry-pick"
-            | "revert"
-            | "am"
-            | "rebase"
-            | "reset"
-            | "submodule"
-            | "bisect"
-            | "filter-branch"
-    );
-    (moves || is_git_write_verb(verb)).then_some(verb)
+    let runs_commands = matches!(verb, "submodule" | "bisect" | "filter-branch");
+    (runs_commands || is_git_write_verb(verb)).then_some(verb)
 }
 
 pub(super) fn global_option_takes_value(option: &str) -> bool {
@@ -200,8 +198,14 @@ pub(super) fn collapse_subst_placeholders(text: &str, ps: bool) -> String {
             continue;
         }
         if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
-            let mut depth = 1usize;
-            let mut j = i + 2;
+            // Quotes and comments can hold a `)`. Without an end, only count the parentheses.
+            let end = if ps {
+                ps_text::arguments(text, i + 2, 0).map(|(_, end)| end)
+            } else {
+                Some(fetch_subst::body_end(text, i + 2) + 1).filter(|&end| end <= bytes.len())
+            };
+            let mut depth = usize::from(end.is_none());
+            let mut j = end.unwrap_or(i + 2);
             while j < bytes.len() && depth > 0 {
                 match bytes[j] {
                     b'\\' if !ps && j + 1 < bytes.len() => j += 2,

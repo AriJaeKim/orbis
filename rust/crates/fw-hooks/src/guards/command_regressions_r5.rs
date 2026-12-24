@@ -59,7 +59,7 @@ fn branch_eval(tool: &str, cmd: &str) -> Result<String, Failure> {
     evaluate(BRANCHES, &cfg, &event)
 }
 
-fn branch_decision(tool: &str, cmd: &str) -> String {
+pub(super) fn branch_decision(tool: &str, cmd: &str) -> String {
     match branch_eval(tool, cmd) {
         Ok(raw) if raw == ALLOW => "allow".to_owned(),
         Ok(raw) => {
@@ -464,11 +464,16 @@ fn dynamic_git_program_with_global_options() {
         "ask",
         "Bash",
         &[
-            "g=/usr/bin/git; $g -C . push origin main",
             "/usr/bin/gi? --no-pager push origin main",
             "$(echo git) -C . push origin main",
             "$g -c a.b=c --git-dir .git push origin main",
         ],
+    );
+    // The value is in the text, so the command is known.
+    branches(
+        "deny",
+        "Bash",
+        &["g=/usr/bin/git; $g -C . push origin main"],
     );
     let raw = branch_eval("Bash", "$g -C . push origin main").unwrap();
     assert!(raw.contains("dynamic-git-command"), "{raw}");

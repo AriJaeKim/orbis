@@ -398,8 +398,15 @@ pub(super) fn is_command_carrier(exe: &str, args: &[String]) -> bool {
         "flock" => flock_command(args).is_some(),
         "parallel" => true,
         "start" => start_process::is_alias(args),
+        "." | "source" => sourced_text(args).is_some(),
         _ => false,
     }
+}
+
+/// `. /dev/stdin <<<TEXT` runs the text in the current shell.
+fn sourced_text(args: &[String]) -> Option<&str> {
+    let file = redirects::plain(args).iter().find(|a| *a != "--")?;
+    redirects::here_string(args).filter(|_| redirects::is_stdin_path(file))
 }
 
 /// `flock [options] FILE -c COMMAND`: the option follows the lock file.
@@ -638,6 +645,9 @@ pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
     }
     if super::tmux::is_send_keys(exe) {
         return Ok(super::tmux::typed_keys(redirects::plain(args)));
+    }
+    if matches!(exe, "." | "source") {
+        return Ok(sourced_text(args).unwrap_or_default().to_owned());
     }
     if exe == "flock" {
         return Ok(flock_command(args).unwrap_or_default());

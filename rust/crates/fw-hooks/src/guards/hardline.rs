@@ -107,9 +107,26 @@ fn collapse_substitutions(
         });
         plain = opened.into_owned();
     }
+    let mut passes = Vec::new();
+    if !ps {
+        // The passes below pair parentheses without reading the quotes and comments.
+        let (mut quoted, mut from) = (String::with_capacity(text.len()), 0);
+        for found in fetch_subst::outer_substitutions(text) {
+            let end = found.body.end + 1;
+            if text[found.open..].starts_with("$(") && end <= text.len() {
+                quoted.push_str(&text[from..found.open]);
+                quoted.push('$');
+                if names_protected_path(&text[found.body]) {
+                    quoted.push(RISKY);
+                }
+                from = end;
+            }
+        }
+        quoted.push_str(&text[from..]);
+        passes.push(quoted);
+    }
     let backticks = !ps && plain.contains('`');
     let restore = |text: &str| text.replace('\u{2}', "(").replace('\u{3}', "`");
-    let mut passes = Vec::new();
     for re in backticks.then_some(all).into_iter().chain([parens]) {
         let mut current = plain.clone();
         // Innermost first. The caller has already bounded substitution depth.
@@ -480,6 +497,10 @@ pub(super) fn inspect_hardline(
             .flat_map(|(normalized, unquoted)| [unquoted, normalized]);
         variants.extend(std::iter::once(expanded).chain(rewritten));
         variants.extend([newline_masked, windows]);
+        if is_ps {
+            // The readings above join a line that ends in a backslash, which PowerShell does not.
+            variants.push(heredoc_masked);
+        }
         if !is_ps {
             // The lexer below reads a carriage return as a line break, also in a quoted command.
             let others: Vec<_> = variants
