@@ -10,7 +10,9 @@ mod names;
 mod written;
 use names::unfold;
 pub(super) use names::{is_assignment, is_name};
-pub(super) use written::{first_expansion, heredoc_end, requote, requote_all, strip_quotes};
+pub(super) use written::{
+    first_expansion, heredoc_end, requote, requote_all, requote_apart, strip_quotes,
+};
 
 /// How many texts within a text, such as the lines of a heredoc, are read on their own.
 const NESTING: usize = 8;
@@ -34,6 +36,8 @@ pub(super) enum Heredocs {
     Text,
     /// Commands for another shell, if their quotes have an end.
     Commands,
+    /// Left out unless a shell may read them. What a shell expands in them stands apart.
+    Omitted,
     /// Part of the command, as `<<` may be a shift.
     Ignored,
 }
@@ -126,6 +130,8 @@ struct Reader<'a> {
     /// Heredocs whose lines have not started yet.
     waiting: usize,
     bodies: Bodies,
+    /// The expansions in the lines of heredocs that were left out.
+    apart: Vec<String>,
     /// Whether every shell with these rules agrees on this reading.
     sure: bool,
     steps: usize,
@@ -147,6 +153,7 @@ impl<'a> Reader<'a> {
             raw: None,
             waiting: 0,
             bodies: Bodies::default(),
+            apart: Vec::new(),
             sure: true,
             steps,
             nesting,
@@ -288,7 +295,19 @@ impl<'a> Reader<'a> {
         reader.in_backticks = in_backticks;
         reader.run();
         self.steps = reader.steps;
+        self.apart.append(&mut reader.apart);
         reader.sure.then_some(reader.out)
+    }
+
+    /// Finds the expansions in the lines of a heredoc. A shell runs them wherever they stand, so
+    /// even after a `#`.
+    fn expansions(&mut self, lines: &str) {
+        let nesting = self.nesting.saturating_sub(1);
+        let mut reader = Reader::new(lines, self.rules, self.steps, nesting);
+        reader.top().kind = Kind::Double;
+        reader.scan();
+        self.steps = reader.steps;
+        self.apart.extend(written::quoted_expansions(&reader.out));
     }
 
     fn run(&mut self) {
@@ -325,7 +344,8 @@ impl<'a> Reader<'a> {
             let kind = self.top().kind;
             let double = matches!(kind, Kind::Double);
             match (c, next) {
-                ('"', _) if double => self.close(),
+                // The text of a heredoc has no such end.
+                ('"', _) if double && self.frames.len() > 1 => self.close(),
                 ('\\', Some('\n')) => self.at += 1,
                 ('\\', Some(next)) if !double || "\"\\$`".contains(next) => {
                     self.begin_word(from);

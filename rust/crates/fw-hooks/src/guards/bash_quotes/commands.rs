@@ -233,8 +233,13 @@ impl Reader<'_> {
                 let joined = unescape(body, &['\\', '\n']);
                 self.sure &= joined.ends_with('\n') && !heredoc.ends(&joined);
             }
+            let omitted = self.raw.is_none() && self.rules.heredocs == Heredocs::Omitted;
+            if omitted && !heredoc.literal {
+                self.expansions(body);
+            }
+            let commands = self.rules.heredocs == Heredocs::Commands || (omitted && shell);
             let mut pieces = None;
-            if self.raw.is_none() && self.rules.heredocs == Heredocs::Commands {
+            if self.raw.is_none() && commands {
                 pieces = if heredoc.literal {
                     self.nested(body, false)
                 } else {
@@ -247,7 +252,7 @@ impl Reader<'_> {
             }
             if let Some(pieces) = pieces {
                 self.out.extend(pieces);
-            } else {
+            } else if !omitted {
                 self.put_text(body, |c| matches!(c, '\'' | '"' | '\\'));
             }
             self.put_text(&text[end..self.at], |c| matches!(c, '\'' | '"' | '\\'));

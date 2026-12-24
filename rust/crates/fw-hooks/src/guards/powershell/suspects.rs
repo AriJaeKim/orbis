@@ -217,7 +217,8 @@ fn is_foreign(text: &str) -> bool {
     let mut words = before.trim_end().rsplit(|c| !is_name(c));
     let follows = words.next().is_some_and(|word| !keyword::is_keyword(word));
     let mut words = words.map(str::to_lowercase);
-    follows && !before.contains("--%") && !words.any(|word| word == "break" || word == "continue")
+    let stops = before.replace(is_quote, "").contains("--%");
+    follows && !stops && !words.any(|word| word == "break" || word == "continue")
 }
 
 /// The arguments of each Git in `text`, in turn. Nothing if they are too many or hidden too

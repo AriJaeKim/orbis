@@ -121,8 +121,9 @@ pub(super) fn skip_blanks(text: &str) -> &str {
 /// label.
 pub(super) fn goes_on(after: &str, text: &str) -> bool {
     let text = skip_blanks(text);
-    let next = text.find(|c| !is_name(c)).unwrap_or(text.len());
-    let next = text[..next].to_lowercase();
+    // Any other sign goes on with the word. In a table, `foreach=a` starts with a name.
+    let ends = |c: char| c.is_whitespace() || "(){};,|&".contains(c);
+    let next = text[..text.find(ends).unwrap_or(text.len())].to_lowercase();
     match after {
         "if" | "elseif" => matches!(&*next, "else" | "elseif"),
         "try" | "catch" => matches!(&*next, "catch" | "finally"),
