@@ -142,13 +142,14 @@ fn drain_defers_to_queued_and_in_flight_held_recovery_prompts() {
     let server = LoopbackServer::bind(0, None).unwrap().with_web_host(web.clone());
     let drainer = AccountWatchDrainer::new();
     let t0 = Instant::now();
-    assert!(!server.tick_account_watch_drain(&drainer, &exhausted_snap, &svc, now()));
+    assert!(!server.tick_account_watch_drain(&drainer, &exhausted_snap, &svc, None, now()));
     let drain_ctx = DrainContext {
         web: web
             .clone()
             .for_account_watch()
             .with_prompt_threads(svc.thread_store())
             .with_prompt_wake_inbox(svc.wake_inbox()),
+        fw_dir: None,
         auto_policy: None,
         provider_eval: None,
         status: exhausted_status.clone(),
@@ -176,7 +177,7 @@ fn drain_defers_to_queued_and_in_flight_held_recovery_prompts() {
     let (dequeued, prompt_lock) = web
         .take_due_prompt(&svc.thread_store(), &recovered_status, after_reset)
         .expect("due held prompt claimed for recovery");
-    assert!(!server.tick_account_watch_drain(&drainer, &recovered_snap, &svc, after_reset));
+    assert!(!server.tick_account_watch_drain(&drainer, &recovered_snap, &svc, None, after_reset));
     // Even if `.prompt.lock` is momentarily not held (e.g. 409 requeue window),
     // the in-flight reservation in `held_prompts` still blocks background drain.
     drop(prompt_lock);
