@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 use super::subst_state::{QuoteCtx, SubstParenState};
+use super::text_readings::collapse_line_continuations;
 use super::{ansi_c, heredoc, ps_text, unicode, Failure};
 use std::ops::Range;
 
@@ -207,28 +208,6 @@ fn measure_substitution_depth(
         i += ch.len_utf8();
     }
     Ok(deepest)
-}
-
-pub(super) fn collapse_line_continuations(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' {
-            if bytes.get(i + 1) == Some(&b'\n') {
-                i += 2;
-                continue;
-            }
-            if bytes.get(i + 1) == Some(&b'\r') && bytes.get(i + 2) == Some(&b'\n') {
-                i += 3;
-                continue;
-            }
-        }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }
 
 /// Replace newlines inside quotes with spaces while keeping newlines inside `$(...)` / backticks.
@@ -737,7 +716,13 @@ pub(super) fn deobfuscated_variants(command: &str, ps: bool) -> Result<Vec<Strin
     // A terminal hides an escape sequence but the shell still parses its bytes, so also
     // read the text with only ESC removed.
     let literal = masked.contains('\x1b').then(|| masked.replace('\x1b', ""));
-    for source in std::iter::once(masked).chain(literal) {
+    let mut sources: Vec<String> = std::iter::once(masked).chain(literal).collect();
+    while let Some(source) = sources.pop() {
+        if !ps && source.contains(r"\)") {
+            // The rewritten text loses this escape, so the substitution would end there.
+            let bodies = extract_double_quoted_substitutions(&source, ps, &mut budget)?;
+            sources.extend(bodies.into_iter().filter(|body| body.len() < source.len()));
+        }
         let readings = ansi_c::readings(&source, ps, &mut budget)?;
         let rewritten = readings.into_iter().flat_map(<[String; 2]>::from);
         for cand in std::iter::once(source).chain(rewritten) {

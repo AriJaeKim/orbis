@@ -8,7 +8,7 @@
 
 use super::{
     ansi_c, command_context as context, deobfuscate, directories, fetch_exec, fetch_subst, heredoc,
-    lex_words, ps_parens, ps_text, redirects, start_process, unicode, windows_hardline,
+    lex_words, ps_parens, ps_text, redirects, start_process, text_readings, windows_hardline,
     wrappers::{
         extract_env_split_payload, is_env_assignment, may_expand_to_nothing, peel_wrappers,
         wrapper_dir,
@@ -359,8 +359,8 @@ pub(super) fn inspect_hardline(
             continue;
         }
         *seen = depth;
-        if let Some(plain) = unicode::decoded_plain(&current, depth, is_ps) {
-            queue.push((plain, depth, is_ps, stmt_whatif_ok, dir.clone()));
+        for reading in text_readings::nested(&current, depth, is_ps) {
+            queue.push((reading, depth, is_ps, stmt_whatif_ok, dir.clone()));
         }
         match lex_words::expose_param_hashes(&current, is_ps) {
             Ok(Some(exposed)) => queue.push((exposed, depth, is_ps, stmt_whatif_ok, dir.clone())),
@@ -391,14 +391,11 @@ pub(super) fn inspect_hardline(
             Some(super::shell::Finding::ParserBudgetExceeded) => budget_hit = true,
             _ => {}
         }
-        if is_ps {
-            for body in deobfuscate::extract_double_quoted_substitutions(
-                &heredoc_masked,
-                true,
-                &mut budget,
-            )? {
-                queue.push((body, depth + 1, true, false, dir.clone()));
-            }
+        // The rewritten text below has lost the escapes that tell where a substitution ends.
+        for body in
+            deobfuscate::extract_double_quoted_substitutions(&heredoc_masked, is_ps, &mut budget)?
+        {
+            queue.push((body, depth + 1, is_ps, false, dir.clone()));
         }
         for literal in bodies {
             if is_ps {
@@ -485,11 +482,11 @@ pub(super) fn inspect_hardline(
         variants.extend([newline_masked, windows]);
         if !is_ps {
             // The lexer below reads a carriage return as a line break, also in a quoted command.
-            let plain: Vec<_> = variants
+            let others: Vec<_> = variants
                 .iter()
-                .filter_map(|v| unicode::as_plain(v, false))
+                .flat_map(|v| text_readings::others(v, false))
                 .collect();
-            variants.extend(plain);
+            variants.extend(others);
         }
         let mut seen = std::collections::HashSet::new();
         variants.retain(|variant| seen.insert(variant.clone()));

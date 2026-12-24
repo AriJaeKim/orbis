@@ -1,7 +1,7 @@
 //! Command text rules are bounded and never start a shell.
 #![forbid(unsafe_code)]
 use super::{
-    ask, deobfuscate, envelope, guarded, unicode, Checked, Config,
+    ask, deobfuscate, envelope, guarded, text_readings, Checked, Config,
     Failure::{Invalid, ParserBudgetExceeded},
     ALLOW, COMMANDS, PREVIEW_POWERSHELL_TOOL,
 };
@@ -184,14 +184,14 @@ pub(super) fn evaluate(
         return Ok(reason.response());
     }
     // Only a comment or a heredoc can hide text from the rules below.
-    let plain = (!powershell && (cmd.contains('#') || cmd.contains("<<")))
-        .then(|| unicode::as_plain(cmd, false))
-        .flatten();
+    let hides = cmd.contains('#') || cmd.contains("<<");
+    let readings = text_readings::others(cmd, powershell || !hides);
+    let readings = || std::iter::once(cmd).chain(readings.iter().map(String::as_str));
     // Bound both normalization and Coach parsing after lexer exhaustion.
     let inputs: Vec<&str> = if finding == Some(super::shell::Finding::ParserBudgetExceeded) {
         windows(cmd).into_iter().map(|(text, _)| text).collect()
     } else {
-        std::iter::once(cmd).chain(plain.as_deref()).collect()
+        readings().collect()
     };
     let malformed = inputs.iter().any(|s| s.contains('\0'));
     let variants: Vec<_> = inputs
@@ -202,7 +202,7 @@ pub(super) fn evaluate(
     let mut deobf_budget_exceeded = false;
     let mut deobf_variants = Vec::new();
     if finding != Some(super::shell::Finding::ParserBudgetExceeded) {
-        for text in std::iter::once(cmd).chain(plain.as_deref()) {
+        for text in readings() {
             match deobfuscate::deobfuscated_variants(text, powershell) {
                 Ok(found) => deobf_variants.extend(found),
                 Err(failure) => deobf_budget_exceeded |= matches!(failure, ParserBudgetExceeded),

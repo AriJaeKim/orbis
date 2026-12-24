@@ -69,6 +69,8 @@ mod command_regressions_r25;
 #[cfg(test)]
 mod command_regressions_r26;
 #[cfg(test)]
+mod command_regressions_r27;
+#[cfg(test)]
 mod command_regressions_r3;
 #[cfg(test)]
 mod command_regressions_r4;
@@ -118,6 +120,7 @@ mod self_repo;
 mod shell;
 mod start_process;
 mod subst_state;
+mod text_readings;
 mod tmux;
 mod unicode;
 mod variables;

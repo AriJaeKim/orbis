@@ -201,12 +201,6 @@ pub(super) fn as_plain(text: &str, ps: bool) -> Option<String> {
     found.then_some(out)
 }
 
-/// The plain reading of a nested Bash command, which quotes may have held as an escape. The caller
-/// gives the outer command in both readings.
-pub(super) fn decoded_plain(text: &str, depth: usize, ps: bool) -> Option<String> {
-    (depth > 0 && !ps).then(|| as_plain(text, false)).flatten()
-}
-
 /// Strip well-formed ANSI CSI/OSC escape sequences, invisible/bidi/tag/variation-selector code
 /// points, and fold fullwidth ASCII / ideographic space so obfuscated commands normalize cleanly.
 /// Malformed or unterminated escape sequences drop only `ESC` (`0x1b`), preserving all following text.

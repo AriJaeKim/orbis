@@ -4,7 +4,7 @@ use super::{
     deobfuscate, envelope, git_branches, git_commands, lex_words, ps_parens, ps_text,
     redirects::{self, plain},
     shell::Finding,
-    unicode,
+    text_readings, unicode,
     wrappers::{is_command_carrier, shell_command, wrapper_args},
     Checked, Failure,
     Failure::Invalid,
@@ -226,9 +226,8 @@ impl Guard<'_> {
         });
         let flattened = ps.then(|| ps_parens::flatten(text)).flatten();
         let stripped = ps.then(|| ps_text::strip_glued_comments(text)).flatten();
-        let plain = unicode::decoded_plain(text, depth, ps);
         let variants = exposed.into_iter().chain(flattened).chain(stripped);
-        for variant in variants.chain(plain) {
+        for variant in variants.chain(text_readings::nested(text, depth, ps)) {
             let mut sub_guard = self.nested(&entry_current);
             let result = sub_guard.inspect(&variant, depth, ps);
             self.unqualified |= sub_guard.unqualified;
@@ -339,24 +338,21 @@ impl Guard<'_> {
     }
 }
 
-/// The stricter decision for the text and, in Bash, for its plain reading.
+/// The strictest decision for the text and its other readings.
 pub(super) fn evaluate(text: &str, opts: &Value, ps: bool) -> Checked<String> {
-    let found = evaluate_text(text, opts, ps);
-    let plain = (!ps).then(|| unicode::as_plain(text, false)).flatten();
-    let Some(plain) = plain else {
-        return found;
-    };
+    let mut found = evaluate_text(text, opts, ps);
     let denies = |decision: &Checked<String>| matches!(decision, Ok(raw) if raw.contains(r#""permissionDecision": "deny""#));
-    if denies(&found) {
-        return found;
+    for reading in text_readings::others(text, ps) {
+        if denies(&found) {
+            break;
+        }
+        let other = evaluate_text(&reading, opts, ps);
+        let allowed = matches!(&found, Ok(raw) if raw == ALLOW);
+        if allowed || denies(&other) {
+            found = other;
+        }
     }
-    let second = evaluate_text(&plain, opts, ps);
-    let allowed = matches!(&found, Ok(raw) if raw == ALLOW);
-    if allowed || denies(&second) {
-        second
-    } else {
-        found
-    }
+    found
 }
 
 fn evaluate_text(text: &str, opts: &Value, ps: bool) -> Checked<String> {
