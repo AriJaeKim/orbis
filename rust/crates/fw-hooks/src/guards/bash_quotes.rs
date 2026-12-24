@@ -3,12 +3,13 @@
 use super::bash_escapes::{ansi_end, ansi_escape, unescape, unescape_quotes};
 use super::git_names::runs_text;
 use super::heredocs::{heredoc, Bodies, Heredoc};
+use written::plain;
 
 mod descriptors;
 mod names;
 mod written;
 pub(super) use names::{is_assignment, is_name};
-pub(super) use written::{first_expansion, requote, requote_all, strip_quotes};
+pub(super) use written::{first_expansion, heredoc_end, requote, requote_all, strip_quotes};
 
 /// How many texts within a text, such as the lines of a heredoc, are read on their own.
 const NESTING: usize = 8;
@@ -280,6 +281,11 @@ impl<'a> Reader<'a> {
                 "for" => (top.command, top.named) = (false, true),
                 "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "{" | "}"
                 | "fi" | "done" | "time" | "-p" | "--" => {}
+                // The one in `a|esac)` is a pattern.
+                "esac"
+                    if text[..top.word]
+                        .trim_end_matches([' ', '\t'])
+                        .ends_with('|') => {}
                 "esac" => {
                     unknown = top.cases == 0;
                     top.cases = top.cases.saturating_sub(1);
@@ -661,7 +667,7 @@ impl<'a> Reader<'a> {
                 self.end_word(from);
                 let (heredoc, len) = heredoc(&text[from..]);
                 self.at = from + len;
-                self.put_text("<<", |_| false);
+                self.put_text(if heredoc.tabs { "<<-" } else { "<<" }, |_| false);
                 self.put_text(&heredoc.end, |_| true);
                 self.sure &= !heredoc.end.is_empty() && !text[from..self.at].contains(['`', '(']);
                 self.waiting += 1;
@@ -760,6 +766,11 @@ impl<'a> Reader<'a> {
             self.sure &= last.is_some();
             let end = last.unwrap_or(self.at);
             let body = &text[start..end];
+            // A shell joins lines at a backslash before it looks for the end.
+            if !heredoc.literal && body.contains("\\\n") {
+                let joined = unescape(body, &['\\', '\n']);
+                self.sure &= joined.ends_with('\n') && !heredoc.ends(&joined);
+            }
             let mut pieces = None;
             if self.raw.is_none() && self.rules.heredocs == Heredocs::Commands {
                 pieces = if heredoc.literal {
@@ -767,6 +778,8 @@ impl<'a> Reader<'a> {
                 } else {
                     self.nested(&unescape(body, &['`', '\\', '$', '\n']), false)
                 };
+                // The next reader finds the end by its text.
+                pieces = pieces.filter(|pieces| !heredoc.ends(&plain(pieces)));
                 self.sure &= pieces.is_some() || !shell;
                 self.bodies.push(start..end, pieces.is_some());
             }

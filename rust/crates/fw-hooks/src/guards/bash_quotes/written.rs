@@ -43,18 +43,29 @@ pub(in crate::guards) fn requote(text: &str, rules: Rules) -> (String, bool) {
     (write(reader.out), reader.sure)
 }
 
-/// The expansions within `"..."` as they stand.
-fn quoted_expansions(pieces: &[Piece]) -> Vec<String> {
-    let parts = pieces.split(|piece| matches!(piece, Piece::Break));
-    // One break stands before each of them, and one after it.
-    let expansions = parts.skip(1).step_by(2);
+/// How `requote` writes the line `end` of a heredoc.
+pub(in crate::guards) fn heredoc_end(end: &str) -> String {
+    let piece = |c| match c {
+        '\'' | '"' | '\\' => Piece::Quoted(c),
+        _ => Piece::Plain(c),
+    };
+    write(end.chars().map(piece).collect())
+}
+
+/// The text of `pieces` without quotes.
+pub(super) fn plain(pieces: &[Piece]) -> String {
     let text = |piece: &Piece| match piece {
         Piece::Plain(c) | Piece::Quoted(c) => Some(*c),
         Piece::Empty | Piece::Break => None,
     };
-    expansions
-        .map(|part| part.iter().filter_map(text).collect())
-        .collect()
+    pieces.iter().filter_map(text).collect()
+}
+
+/// The expansions within `"..."` as they stand.
+fn quoted_expansions(pieces: &[Piece]) -> Vec<String> {
+    let parts = pieces.split(|piece| matches!(piece, Piece::Break));
+    // One break stands before each of them, and one after it.
+    parts.skip(1).step_by(2).map(plain).collect()
 }
 
 /// Like `requote`, but returns the expansions within `"..."`, too.
@@ -87,11 +98,5 @@ pub(in crate::guards) fn first_expansion(
 /// Writes `text` without quotes and escapes.
 pub(in crate::guards) fn strip_quotes(text: &str, heredocs: Heredocs) -> String {
     let bash = true;
-    let pieces = read(text, Rules { bash, heredocs }).out.into_iter();
-    pieces
-        .filter_map(|piece| match piece {
-            Piece::Plain(c) | Piece::Quoted(c) => Some(c),
-            Piece::Empty | Piece::Break => None,
-        })
-        .collect()
+    plain(&read(text, Rules { bash, heredocs }).out)
 }
