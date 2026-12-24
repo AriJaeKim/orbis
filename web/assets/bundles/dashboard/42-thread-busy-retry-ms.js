@@ -206,13 +206,24 @@
         }) : {})
       });
       const postBody = (body) => newThread ? postNewThread(body) : postRequest(body);
-      const postRequest = (body) => fetch("/v1/prompt", {
-        method: "POST",
-        credentials: "same-origin",
-        headers: (window.fwHarnessTargets?.has(sel.provider) || window.userCores?.needsBearer?.(promptBody)) ? harnessHeaders() : { "Content-Type": "application/json" },
-        signal: ac.signal,
-        body,
-      });
+      const needsBearer = window.fwHarnessTargets?.has(promptPayload.provider)
+        || window.fwIsCustomProvider?.(promptPayload.provider) || window.userCores?.needsBearer?.(promptBody);
+      const postRequest = async (body) => {
+        // An empty bearer gets a 401 and a misleading login prompt. Refuse here with the way to fix it.
+        if (needsBearer && !window.fwPrivateFetch?.hasBearer()) {
+          return Response.json({ ok: false, error: { code: "private_bearer_required",
+            message: "This provider needs the private daemon bearer. On the host computer, open Orbis at 127.0.0.1, "
+              + "then use Settings > Custom CLI Harnesses > Connect for this tab." } }, { status: 401 });
+        }
+        return fetch("/v1/prompt", {
+          method: "POST",
+          credentials: "same-origin",
+          ...(needsBearer ? { redirect: "error" } : {}),
+          headers: needsBearer ? harnessHeaders() : { "Content-Type": "application/json" },
+          signal: ac.signal,
+          body,
+        });
+      };
       const postNewThread = async (body) => {
         const { create_thread: create, ...rest } = JSON.parse(body);
         if (!create) return postRequest(body);

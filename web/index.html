@@ -9488,8 +9488,11 @@ function openServerOrigin(raw) {
       return id ? {core_id:id} : {};
     },
     needsBearer(body) {
-      const id = JSON.parse(body).core_id;
-      return rows.some(r => r.id === id && r.harness);
+      const core = rows.find(r => r.id === JSON.parse(body).core_id);
+      // Same order as the daemon: local-only ignores the Core's harness and provider.
+      if (!core || core.profile === "local-only") return false;
+      const provider = (core.provider || "").trim().toLowerCase();
+      return Boolean(core.harness || provider.startsWith("harness:") || window.fwIsCustomProvider?.(provider));
     }
   };
   async function api(path = "", method = "GET", data) {

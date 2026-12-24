@@ -483,12 +483,12 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L695`, `projec
 | fwAutoReloadWatcher | 9197–9268 | — |
 | fwT3VisualsAndSecretsScript | 9269–9269 | `__fwPollPendingSecrets` |
 | orchReplyDisclosure | 9340–9475 | — |
-| userCoreEditor | 9476–9614 | — |
-| environmentProfiles | 9711–9830 | — |
-| fwSettingsSearchScript | 9832–9880 | — |
-| fwParallelLanesScript | 9882–10043 | — |
-| fwAgentRulesEditorScript | 10054–10054 | — |
-| fwRemoteAccessStatusScript | 10059–10059 | — |
+| userCoreEditor | 9476–9617 | — |
+| environmentProfiles | 9714–9833 | — |
+| fwSettingsSearchScript | 9835–9883 | — |
+| fwParallelLanesScript | 9885–10046 | — |
+| fwAgentRulesEditorScript | 10057–10057 | — |
+| fwRemoteAccessStatusScript | 10062–10062 | — |
 
 ### Scripts loaded on demand
 

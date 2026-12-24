@@ -27,7 +27,7 @@ function setup(respond) {
   const row = { ...element(), querySelector: (key) => key === ".orch-send-state" ? receipt : null };
   const window = { innerWidth: 1280, __fwActiveChatThreadId: "main-console", __fwWorkingTurns: new Map() };
   const ctx = vm.createContext({
-    window, AbortController, setTimeout, clearTimeout, URL, state: { attachments: [] }, apiProfiles: new Map(),
+    window, AbortController, Headers, Response, location: { origin: "http://127.0.0.1" }, setTimeout, clearTimeout, URL, state: { attachments: [] }, apiProfiles: new Map(),
     instanceIds: new Map(), harnessHeaders: noop,
     document: { getElementById: () => null, createElement: element, querySelectorAll: () => [],
       documentElement: { getAttribute: noop } },
@@ -51,7 +51,7 @@ function setup(respond) {
     fetch: async (url, init) => {
       const body = JSON.parse(init.body);
       events.push(init.method + " " + url);
-      requests.push([url, body]);
+      requests.push([url, body, init]);
       return respond(url, body);
     }
   });
@@ -179,4 +179,102 @@ test("a prompt that runs elsewhere saves its chat first", async () => {
   const [thread, prompt] = requests.map(([, body]) => body);
   assert.equal(prompt.create_thread, undefined);
   assert.equal(prompt.thread_id, thread.id);
+});
+
+/** The page's own catalog and private bearer code, with one registered provider of each kind. */
+function setupProviders(provider, bearer, respond = accept) {
+  const page = setup(respond);
+  page.ctx.resolveComposerSelection = () => ({ provider, model: "Auto", effort: "Auto" });
+  vm.runInContext([
+    section("  const BUILTIN_COMPOSER_PROVIDERS =", "  let discovered = {}") + "let discovered = {};",
+    section("  function formatEffortLabel(", "  window.__fwReloadModelCatalog ="),
+    section("  const harnessTargets =", "  window.sendProjectPrompt =")
+  ].join("\n"), page.ctx);
+  page.ctx.mergeModelCatalog(
+    { providers: [{ provider: "claude", available: true, models: ["claude-opus-5-5"] }],
+      catalog: [{ provider: "plugin", id: "plugin-model" }] }, {}, {},
+    { providers: [
+      { id: "unsloth", display_name: "Unsloth", kind: "openai_compatible", ingested_models: ["unsloth/model"] },
+      { id: "my-cli", display_name: "My CLI", kind: "custom_cli", default_model: "cli-model" },
+      { id: "ollama", display_name: "My Ollama", kind: "ollama", default_model: "llama" }
+    ] });
+  vm.runInContext("harnessTargets.set('harness:my-aider', 'Default'); harnessBearer = " + JSON.stringify(bearer), page.ctx);
+  return page;
+}
+
+test("a registered custom provider or harness is sent with the private bearer", async () => {
+  for (const [name, id] of [["Unsloth", "unsloth"], ["harness:my-aider", "harness:my-aider"]]) {
+    const { ctx, requests } = setupProviders(name, "synthetic");
+    assert.equal((await ctx.dispatchLiveOrchPrompt("Plan the picnic")).ok, true);
+    assert.equal(requests.length, 1);
+    const [url, body, init] = requests[0];
+    assert.deepEqual([url, body.provider], ["/v1/prompt", id]);
+    assert.equal(init.headers.Authorization, "Bearer synthetic", name);
+    assert.equal(init.credentials, "same-origin");
+    assert.equal(init.redirect, "error");
+    assert.doesNotMatch(init.body, /synthetic/);
+  }
+});
+
+test("the older-daemon retry for a custom provider keeps the private bearer", async () => {
+  const { ctx, requests } = setupProviders("Unsloth", "synthetic", (url, body) =>
+    url === "/v1/threads" ? threadSaved(body) : body.create_thread ? REJECTED : accept(url, body));
+  assert.equal((await ctx.dispatchLiveOrchPrompt("Plan the picnic")).ok, true);
+  const prompts = requests.filter(([url]) => url === "/v1/prompt");
+  assert.deepEqual(prompts.map(([, , init]) => init.headers.Authorization), ["Bearer synthetic", "Bearer synthetic"]);
+});
+
+test("built-in, catalog-only and CLI providers never receive the private bearer", async () => {
+  for (const name of ["Auto", "Claude", "plugin", "My CLI"]) {
+    const { ctx, requests } = setupProviders(name, "synthetic");
+    assert.equal((await ctx.dispatchLiveOrchPrompt("Plan the picnic")).ok, true, name);
+    assert.equal(requests[0][2].headers.Authorization, undefined, name);
+    assert.equal(requests[0][2].redirect, undefined, name);
+  }
+});
+
+test("with Auto selected, a Core sends the bearer when the daemon would run its custom target", async () => {
+  for (const [core, expected] of [
+    [{ provider: "unsloth" }, "Bearer synthetic"],
+    [{ provider: " Unsloth " }, "Bearer synthetic"],
+    [{ provider: "Harness:my-aider" }, "Bearer synthetic"],
+    [{ harness: "my-aider" }, "Bearer synthetic"],
+    [{ provider: "claude" }, undefined],
+    [{ provider: "" }, undefined],
+    [{ provider: "unsloth", harness: "my-aider", profile: "local-only" }, undefined]
+  ]) {
+    const { ctx, requests } = setupProviders("Auto", "synthetic");
+    const row = { id: "my-core", profile: "inherit", harness: "", ...core };
+    vm.runInContext("(() => { const rows = [" + JSON.stringify(row) + "], current = () => 'my-core';" +
+      section("  window.userCores = {", "  async function api(path") + "})()", ctx);
+    assert.equal((await ctx.dispatchLiveOrchPrompt("Plan the picnic")).ok, true);
+    const [, body, init] = requests[0];
+    assert.deepEqual([body.provider, body.core_id], ["auto", "my-core"]);
+    assert.equal(init.headers.Authorization, expected, JSON.stringify(core));
+  }
+});
+
+test("a saved provider that shares a built-in ID uses the bearer only when connected", async () => {
+  for (const [bearer, expected] of [["synthetic", "Bearer synthetic"], ["", undefined]]) {
+    const { ctx, requests } = setupProviders("Ollama", bearer);
+    assert.equal((await ctx.dispatchLiveOrchPrompt("Plan the picnic")).ok, true);
+    assert.equal(requests[0][1].provider, "ollama");
+    assert.equal(requests[0][2].headers.Authorization, expected);
+  }
+});
+
+test("without a bearer a custom provider prompt is not sent, says how to connect, and keeps the chat", async () => {
+  for (const name of ["Unsloth", "harness:my-aider"]) {
+    const { ctx, window, requests } = setupProviders(name, "", (url, body) =>
+      url === "/v1/threads" ? threadSaved(body) : accept(url, body));
+    const result = await ctx.dispatchLiveOrchPrompt("Plan the picnic");
+    assert.equal(result.ok, false);
+    assert.match(result.error, /private daemon bearer.*127\.0\.0\.1.*Connect for this tab/);
+    assert.deepEqual(requests.map(([url]) => url), ["/v1/threads"]);
+    assert.equal(window.__fwPendingThreadCreates.size, 0);
+
+    vm.runInContext('harnessBearer = "synthetic"', ctx);
+    assert.equal((await ctx.dispatchLiveOrchPrompt("Plan the picnic")).ok, true);
+    assert.equal(requests.at(-1)[2].headers.Authorization, "Bearer synthetic");
+  }
 });

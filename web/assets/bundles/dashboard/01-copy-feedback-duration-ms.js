@@ -228,6 +228,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   }
 
   let fallbackSources;
+  // The daemon resolves these saved providers only for prompts that carry the private bearer.
+  // Without one, a saved ID that matches a built-in, such as ollama, still runs the built-in.
+  window.fwIsCustomProvider = id => (harnessBearer !== "" || !modelAliases.has(id))
+    && (fallbackSources?.custom?.providers || []).some(p => p.id === id && p.kind !== "custom_cli");
   function mergeModelCatalog(data, registry = {}, capabilities = {}, custom = {}) {
     instanceIds.clear();
     discovered = {};
