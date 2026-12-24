@@ -5,6 +5,7 @@
 use super::steer_journal::{SteerJournal, SteerTargetSnapshot};
 use super::*;
 
+mod replay;
 mod transaction;
 use transaction::{QueueResult, UNAVAILABLE};
 
@@ -78,18 +79,6 @@ pub(super) struct SteerQueueInner {
 }
 
 impl SteerQueueInner {
-    /// The short-lived deduplication cache is empty after a restart. A retry of an
-    /// outstanding item must still resolve to the original delivery.
-    fn accepted(&mut self, target: &str, request_id: &str, now: Instant) -> bool {
-        self.submissions.contains(target, request_id, now)
-            || self.buckets.get(target).is_some_and(|bucket| {
-                bucket.items.iter()
-                    .chain(&bucket.in_flight)
-                    .chain(&bucket.awaiting_ack)
-                    .any(|item| item.request_id.as_deref() == Some(request_id))
-            })
-    }
-
     fn make_room(&mut self, target: &str, queue: &PromptSteerQueue) -> bool {
         if self.buckets.contains_key(target) || self.buckets.len() < MAX_STEER_QUEUES {
             return true;
@@ -268,22 +257,6 @@ impl PromptSteerQueue {
             }
             Ok((item, count))
         })
-    }
-
-    /// Whether `request_id` was already accepted for `target`, delivered or not.
-    pub(super) fn was_accepted(&self, target: &str, request_id: &str) -> QueueResult<bool> {
-        let now = Instant::now();
-        // A file-backed read stages the queue without this cache, so ask it first.
-        let cached = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .submissions
-            .contains(target, request_id, now);
-        if cached {
-            return Ok(true);
-        }
-        self.transact(false, |inner| Ok(inner.accepted(target, request_id, now)))
     }
 
     /// Return the latest pending list, including changes made by another host.
