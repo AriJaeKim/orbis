@@ -458,8 +458,13 @@ class FwAndroidBuildSdkSmokeTests(unittest.TestCase):
                 dex = z.read("classes.dex")
                 self.assertIn("res/raw/page_bubbles.js", z.namelist())
                 packed = json.loads(z.read("assets/web-shell/manifest.json"))
-                for asset in packed["assets"]:
-                    self.assertEqual(z.read("assets/web-shell" + asset), (ROOT / "web" / asset[1:]).read_bytes())
+                # test_android_web_shell.py checks these bytes against the daemon's rules.
+                shell = BFA.web_shell.build_shell(ROOT / "web")
+                self.assertEqual(len(shell), len(packed["assets"]) + 2)
+                for name, data in shell.items():
+                    self.assertTrue(z.read("assets/web-shell/" + name) == data, name)
+                    if name.startswith("assets/") and not name.startswith("assets/bundles/"):
+                        self.assertTrue(data == (ROOT / "web" / name).read_bytes(), name)
                 page = z.read("assets/web-shell/index.html")
                 self.assertEqual(hashlib.sha256(page).hexdigest(), packed["index_sha256"])
             self.assertIn(b"Lcom/fleetwatch/app/ApkUpdateVerifier;", dex)
