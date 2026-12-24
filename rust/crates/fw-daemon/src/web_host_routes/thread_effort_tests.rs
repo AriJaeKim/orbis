@@ -261,3 +261,54 @@ fn a_route_the_thread_does_not_own_ignores_its_saved_effort() {
         assert_eq!(req.effort.as_deref(), expected, "{case}");
     }
 }
+
+/// A recorded scheduled turn may inherit the thread's route, but never its saved level.
+#[test]
+fn a_recorded_scheduled_turn_without_a_provider_ignores_the_saved_effort() {
+    let root = temp_dir("thread-effort-scheduled-inherit");
+    let store = ThreadStore::open(&root).unwrap();
+    store
+        .create_thread(
+            NewThread {
+                id: Some("chat".into()),
+                title: "Chat".into(),
+                provider: "claude".into(),
+                model: "claude-sonnet-5-5".into(),
+                project_id: None,
+            },
+            fixed_now(),
+        )
+        .unwrap();
+    store
+        .patch_thread("chat", serde_json::from_value(json!({"effort": "high"})).unwrap())
+        .unwrap();
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let mut cfg = WebHostConfig::new()
+        .with_prompt_threads(Arc::new(Mutex::new(store)))
+        .with_prompt_executor(exec.clone());
+    let (status, mut providers) = cloud_snapshot_for_test()().unwrap();
+    for (scheduled, auto, healthy, provider, expected) in [
+        (false, false, true, "claude", Some("high")),
+        (true, false, true, "claude", None),
+        (true, true, true, "claude", None),
+        // The thread's provider is unavailable, so the schedule picks another one.
+        (true, true, false, "codex", None),
+    ] {
+        cfg.scheduled_turn = scheduled;
+        cfg.schedule_auto = auto;
+        providers["claude"]["enabled"] = json!(healthy);
+        let body = json!({"thread_id": "chat", "record_in_thread": true, "prompt": "Summarize status"});
+        let resp = route_with_web_host(
+            &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
+            &Snapshot { status: &status, providers: &providers },
+            &cfg,
+            None,
+            fixed_now(),
+        );
+        let case = format!("scheduled {scheduled} auto {auto} healthy {healthy}");
+        assert_eq!(resp.status, 200, "{case}: {}", parse_json_body(&resp));
+        let req = exec.recorded.lock().unwrap().pop().unwrap();
+        assert_eq!(req.provider, provider, "{case}");
+        assert_eq!(req.effort.as_deref(), expected, "{case}");
+    }
+}

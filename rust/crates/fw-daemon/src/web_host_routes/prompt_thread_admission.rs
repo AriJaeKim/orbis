@@ -210,7 +210,7 @@ pub(super) fn admit_thread<'a>(
                 || schedule_runner::admission::cloud_kind(&thread.provider).is_none());
         let inherit_route = reads_thread_route && !scheduled_target && !reselect;
         // A level belongs to the thread's own route, never to a project's or a schedule's.
-        if inherit_route && !is_project_controlled_lead(id, project.as_ref()) {
+        if interactive && inherit_route && !is_project_controlled_lead(id, project.as_ref()) {
             saved_effort = thread.effort.clone();
         }
         if inherit_route && auto_request && !is_project_controlled_lead(id, project.as_ref())
@@ -297,9 +297,10 @@ pub(super) fn admit_thread<'a>(
             if !config.is_some_and(|cfg| cfg.schedule_auto) {
                 return Err(error(503, "scheduled_thread_provider_unavailable"));
             }
-            // The inherited route is unhealthy. Re-select without its model hint.
+            // The inherited route is unhealthy. Re-select without its model or effort.
             req.provider = Some("auto".into());
             req.model = None;
+            saved_effort = None;
         }
         let (recorded_history, recorded_active) = if !thread.archived {
             thread
