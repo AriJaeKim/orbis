@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use expression::First;
-use statement::{Mode, Statement};
+use statement::{Mode, Place, Statement};
 
 /// How deep commands within a command are read.
 const NESTING: usize = 32;
@@ -39,20 +39,16 @@ enum Block {
     Commands,
     /// A text or a `{...}`, which may start with a `param`.
     Script,
+    /// The `{...}` after `clean`, which only newer versions take for a keyword.
+    Clean,
+    /// `(...)`, which holds one command. No keyword may start it.
+    Group,
+    /// The `{...}` of a `switch`, which has values before its commands.
+    Switch,
     /// `@{a = 1}`, which has names before its commands.
     Table,
     /// `[int]` or `$a[1]`, which has no commands.
     Index,
-}
-
-impl Block {
-    /// What each statement in it starts with.
-    fn mode(self) -> Mode {
-        match self {
-            Block::Commands | Block::Script => Mode::Start,
-            Block::Table | Block::Index => Mode::Expression,
-        }
-    }
 }
 
 /// How to read what one version of PowerShell takes for a number, and others for a command.
@@ -113,6 +109,12 @@ fn is_name(c: char) -> bool {
         return c == '_' || c.is_ascii_alphanumeric();
     }
     c.len_utf16() == 1 && NAME.is_match(c.encode_utf8(&mut [0; 4]))
+}
+
+/// Whether `text`, which follows a dot, starts the name of a member.
+fn names_member(text: &str) -> bool {
+    text.starts_with(|c| is_name(c) || "$({@#".contains(c) || is_quote(c))
+        || ["<#", "`\r", "`\n"].iter().any(|to| text.starts_with(to))
 }
 
 /// The length of `>`, `*>`, `2>&1` and the like at the start of a command.
@@ -210,10 +212,7 @@ impl Reader<'_> {
             return Err(Stop::Deep);
         }
         self.depth += 1;
-        let mut now = match block {
-            Block::Script => Statement::first(block.mode()),
-            _ => Statement::new(block.mode()),
-        };
+        let mut now = Statement::first(block);
         loop {
             let c = self.peek();
             if now.stops_parsing(c) {
@@ -226,6 +225,9 @@ impl Reader<'_> {
             }
             let c = c.ok_or(Stop::Broken)?;
             self.step(c, &mut now, block)?;
+            if block == Block::Clean && now.after() == "param" {
+                return Err(Stop::Deep);
+            }
         }
         self.at += end.map_or(0, char::len_utf8);
         self.depth -= 1;
@@ -261,40 +263,41 @@ impl Reader<'_> {
 
     /// Reads one character of a statement, or a group, quotes or a comment that starts there.
     fn step(&mut self, c: char, now: &mut Statement, block: Block) -> Read<()> {
-        let start = block.mode();
         let from = self.at;
         self.at += c.len_utf8();
         let next = self.peek();
         self.names = now.names_command();
-        let settled = now.settle(&self.text[from..])?;
+        now.end_label(&self.text[from..]);
+        let starts = now.is_empty() && self.starts_expression(from);
+        let settled = now.settle(&self.text[from..], starts)?;
         if settled > 0 {
             self.at = from + settled;
             return Ok(());
         }
-        let expression = now.is_empty() && self.starts_expression(from);
+        let expression = starts && now.is_empty();
+        let names = now.takes_name();
         match c {
             // The name of a member may stand anywhere after its dot.
             _ if c.is_whitespace() && now.is_open_member() => {}
-            _ if is_break(c) => {
-                now.end_word();
-                // The next line goes on with `a,`.
-                if !now.after_comma() && !now.in_header() {
-                    now.finish(self.out)?;
-                    now.next_line(start);
-                }
-            }
+            _ if is_break(c) => self.end_line(now, block)?,
             _ if c.is_whitespace() => now.end_word(),
-            ';' | '|' => {
+            ';' => {
                 now.finish(self.out)?;
-                now.next(start);
+                now.next(block);
             }
-            '&' => {
-                let calls = now.is_empty() && next != Some('&');
+            '|' | '&' if next == Some(c) => {
+                self.at += 1;
                 now.finish(self.out)?;
-                now.restart(if calls { Mode::Command } else { start });
-                if next == Some('&') {
-                    self.at += 1;
-                }
+                now.pipe(Place::Chain);
+            }
+            '|' => {
+                now.finish(self.out)?;
+                now.pipe(Place::Pipe);
+            }
+            '&' if now.is_empty() => now.restart(Mode::Command),
+            '&' => {
+                now.finish(self.out)?;
+                now.next(block);
             }
             ')' | '}' => return Err(Stop::Broken),
             ',' => {
@@ -309,19 +312,22 @@ impl Reader<'_> {
                 now.pause();
                 let end = self.rest()[1..].find("#>").ok_or(Stop::Broken)?;
                 self.at += 1 + end + 2;
-                // After a type and a blank, only the comment makes this a member.
+                // After a type and a blank, only the comment makes this a member. After a
+                // `break`, it also tells how the name is read.
                 let rest = self.rest();
                 let dot =
                     rest.starts_with("::") || (rest.starts_with('.') && !rest.starts_with(".."));
-                if dot && now.is_expression() && !now.takes_member() {
+                let types = now.is_expression() && !now.takes_member();
+                if dot && (types || now.has_label()) {
                     return Err(Stop::Deep);
                 }
             }
+            // A redirect without a command is the name of one.
+            '<' if names => now.command("<"),
             // PowerShell has no such redirect.
             '<' if !now.in_word() => return Err(Stop::Broken),
-            '>' if now.takes_redirect() => self.redirect(now)?,
-            // A redirect without a command is the name of one.
-            '>' | '*' | '1'..='6' if now.is_empty() && stream(&self.text[from..]).is_some() => {
+            '>' if now.takes_redirect() && !names => self.redirect(now)?,
+            '>' | '*' | '1'..='6' if names && stream(&self.text[from..]).is_some() => {
                 let text = &self.text[from..];
                 let len = stream(text).unwrap_or_default();
                 now.command(&text[..len]);
@@ -332,6 +338,9 @@ impl Reader<'_> {
                     // The backtick only escapes the first of the two, so the line ends here.
                     self.at += 1;
                     now.wrap();
+                } else if now.is_label() && self.skip_break() {
+                    // The backtick is part of the label.
+                    self.end_line(now, block)?;
                 } else if self.skip_break() {
                     now.wrap();
                 } else if !now.in_word() && next.is_some_and(char::is_whitespace) {
@@ -367,10 +376,10 @@ impl Reader<'_> {
             }
             '$' => self.variable(now)?,
             '(' if now.is_member() => {
-                self.block(Some(')'), Block::Commands)?;
+                self.block(Some(')'), Block::Group)?;
                 now.call();
             }
-            '{' if now.is_open_member() => {
+            '{' if now.is_member() => {
                 self.block(Some('}'), Block::Script)?;
                 now.call();
             }
@@ -381,27 +390,25 @@ impl Reader<'_> {
             '(' | '{' => {
                 now.end_word();
                 if c == '(' {
-                    self.block(Some(')'), Block::Commands)?;
-                } else if now.takes_body() {
-                    self.block(Some('}'), Block::Commands)?;
+                    self.block(Some(')'), Block::Group)?;
                 } else {
-                    self.block(Some('}'), Block::Script)?;
+                    self.block(Some('}'), now.body(block))?;
                 }
-                now.group(c);
+                now.group(c, block);
             }
             '[' if now.takes_index() => {
                 self.block(Some(']'), Block::Index)?;
                 now.index();
             }
-            ':' if next == Some(':') && now.takes_member() => {
+            ':' if self.rest().starts_with(':')
+                && now.takes_member()
+                && (now.is_expression() || !self.rest()[1..].starts_with(char::is_whitespace)) =>
+            {
                 self.at += 1;
                 now.member("::");
             }
             '.' if now.takes_member()
-                && (next.is_some_and(|c| is_name(c) || "$({@#".contains(c) || is_quote(c))
-                    || ["<#", "`\r", "`\n"]
-                        .iter()
-                        .any(|to| self.rest().starts_with(to))
+                && (names_member(self.rest())
                     || (now.is_expression() && next.is_some_and(char::is_whitespace))) =>
             {
                 now.member(".");
@@ -419,7 +426,7 @@ impl Reader<'_> {
             // The commands of `$a = b` start here.
             '=' if now.is_expression() => {
                 now.end_word();
-                now.restart(Mode::Start);
+                now.pipe(Place::Assigned);
             }
             _ if is_dash(c) && !expression && now.takes_parameter() => {
                 let rest = &self.text[from..];
@@ -428,6 +435,16 @@ impl Reader<'_> {
                 now.parameter(&rest[..len], ends);
             }
             _ => now.text(c, expression, false),
+        }
+        Ok(())
+    }
+
+    /// Goes on after a line break.
+    fn end_line(&mut self, now: &mut Statement, block: Block) -> Read<()> {
+        now.end_word();
+        if !now.goes_on() && block != Block::Switch {
+            now.finish(self.out)?;
+            now.next_line(block, self.rest());
         }
         Ok(())
     }

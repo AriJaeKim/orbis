@@ -37,7 +37,17 @@ pub(super) fn first(text: &str) -> First {
     {
         return First::Expression;
     }
-    number(value, !signs.is_empty())
+    number(value, !signs.is_empty()).0
+}
+
+/// The length of the number at the start of `text` with its signs, or 0.
+pub(super) fn number_len(text: &str) -> usize {
+    let value = text.trim_start_matches(|c: char| is_dash(c) || "+!".contains(c));
+    let signs = text.len() - value.len();
+    match number(value, signs > 0) {
+        (First::Command, _) => 0,
+        (_, len) => signs + len,
+    }
 }
 
 /// Skips the first character of `text` if it is one of `letters` in either case.
@@ -62,8 +72,8 @@ fn digits(text: &mut &str, radix: u32) -> (usize, usize) {
     (found.len() - blanks, blanks)
 }
 
-/// Whether `text` starts with a number that is a word of its own.
-fn number(text: &str, signed: bool) -> First {
+/// Whether `text` starts with a number that is a word of its own, and how long that is.
+fn number(text: &str, signed: bool) -> (First, usize) {
     let mut rest = text;
     let radix = match text.get(..2) {
         Some("0x" | "0X") => 16,
@@ -82,7 +92,7 @@ fn number(text: &str, signed: bool) -> First {
         (count, blanks) = (count + part.0, blanks + part.1);
     }
     if count == 0 {
-        return First::Command;
+        return (First::Command, 0);
     }
     let mut power = rest;
     let mut exponent = false;
@@ -105,7 +115,7 @@ fn number(text: &str, signed: bool) -> First {
     let goes_on =
         |c: char| !(c.is_whitespace() || is_dash(c) || "!\"#%&'()*+,./;<=>]{|}".contains(c));
     if rest.starts_with(|c: char| goes_on(c) || is_quote(c)) {
-        return First::Command;
+        return (First::Command, 0);
     }
     // Which numbers are too large depends on the type and on the version.
     large |= match kind {
@@ -114,11 +124,12 @@ fn number(text: &str, signed: bool) -> First {
         None if !unsigned && radix == 10 => count > 300,
         _ => count > SURE_DIGITS || exponent || (scaled && count > 2),
     };
-    if large || blanks > 0 || (signed && unsigned) {
+    let first = if large || blanks > 0 || (signed && unsigned) {
         First::Unclear
     } else if radix == 2 || unsigned || matches!(kind, Some('y' | 's' | 'n')) {
         First::Newer
     } else {
         First::Expression
-    }
+    };
+    (first, text.len() - rest.len())
 }
