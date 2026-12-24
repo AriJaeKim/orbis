@@ -1,13 +1,14 @@
 //! Reads the quotes and escapes of Bash, and writes them so that every shell agrees.
 
 use super::bash_escapes::{ansi_end, ansi_escape, unescape, unescape_quotes};
-use super::git_names::runs_text;
-use super::heredocs::{heredoc, Bodies, Heredoc};
-use written::plain;
+use super::heredocs::{Bodies, Heredoc};
+use super::keywords::{Keywords, Role, Syntax};
 
+mod commands;
 mod descriptors;
 mod names;
 mod written;
+use names::unfold;
 pub(super) use names::{is_assignment, is_name};
 pub(super) use written::{first_expansion, heredoc_end, requote, requote_all, strip_quotes};
 
@@ -86,16 +87,9 @@ struct Frame<'a> {
     /// If the word starts with `{a[`, the brackets open in it, and where the last one ended.
     subscript: Option<(usize, usize)>,
     last: &'a str,
-    /// Whether the next word may be a keyword.
-    command: bool,
-    /// Whether the next word may be an assignment.
-    assign: bool,
-    /// Whether the next word is a name, so that a keyword may follow, as in `for a do`.
-    named: bool,
+    words: Keywords,
     /// Whether the next word belongs to a redirect.
     target: bool,
-    /// Within `[[ ... ]]`.
-    test: bool,
     cases: usize,
     line: usize,
     pending: Vec<Heredoc>,
@@ -106,17 +100,12 @@ impl Frame<'_> {
         matches!(self.kind, Kind::Arithmetic(..))
     }
 
-    fn start_command(&mut self) {
-        self.command = !self.test && !matches!(self.kind, Kind::Array);
-        self.assign = self.command;
-    }
-
     /// Whether a `[` at `at` starts a subscript, as in `a[1]=b` and `a=([1]=b)`.
     fn takes_subscript(&self, text: &str, at: usize) -> bool {
         if matches!(self.kind, Kind::Array) {
             return self.start;
         }
-        let assign = self.assign && !self.test && !self.target;
+        let assign = self.words.assigns() && !self.target;
         !self.start && assign && is_name(&text[self.word..at])
     }
 }
@@ -203,6 +192,16 @@ impl<'a> Reader<'a> {
         if in_double && self.raw.is_none() {
             self.raw = Some((below - 1, from));
         }
+        let shell = if self.rules.bash {
+            Syntax::Bash
+        } else {
+            Syntax::Dash
+        };
+        let words = match (kind, self.frames.last()) {
+            (Kind::Group, Some(top)) => top.words.group(),
+            (Kind::Array, _) => Keywords::text(shell),
+            _ => Keywords::new(shell),
+        };
         self.frames.push(Frame {
             kind,
             start: true,
@@ -210,11 +209,8 @@ impl<'a> Reader<'a> {
             out: self.out.len(),
             subscript: None,
             last: "",
-            command: !matches!(kind, Kind::Array),
-            assign: !matches!(kind, Kind::Array),
-            named: false,
+            words,
             target: false,
-            test: false,
             cases: 0,
             line: self.at,
             pending: Vec::new(),
@@ -244,7 +240,7 @@ impl<'a> Reader<'a> {
         if group {
             let top = self.top();
             top.start = true;
-            top.start_command();
+            top.words.end_group();
         }
     }
 
@@ -258,53 +254,29 @@ impl<'a> Reader<'a> {
     }
 
     fn end_word(&mut self, at: usize) {
-        let (text, bash) = (self.text, self.rules.bash);
+        let text = self.text;
         let top = self.top();
         if std::mem::replace(&mut top.start, true) {
             return;
         }
         let word = &text[top.word..at];
-        let mut unknown = false;
-        let named = std::mem::take(&mut top.named);
-        if top.test {
-            top.command = word == "]]";
-            top.test = !top.command;
-        } else if std::mem::take(&mut top.target) {
-            top.command = false;
-        } else if named && !top.command {
-            top.start_command();
-        } else if top.command {
-            match word {
-                // A keyword or a name may follow.
-                "coproc" => top.named = true,
-                "function" | "select" if bash => (top.command, top.named) = (false, true),
-                "for" => (top.command, top.named) = (false, true),
-                "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "{" | "}"
-                | "fi" | "done" | "time" | "-p" | "--" => {}
-                // The one in `a|esac)` is a pattern.
-                "esac"
-                    if text[..top.word]
-                        .trim_end_matches([' ', '\t'])
-                        .ends_with('|') => {}
-                "esac" => {
-                    unknown = top.cases == 0;
-                    top.cases = top.cases.saturating_sub(1);
-                }
-                _ => {
-                    top.cases += usize::from(word == "case");
-                    top.test = bash && word == "[[";
-                    top.command = named && !top.test && word != "case";
-                    top.assign = bash && is_assignment(word);
-                }
-            }
-        } else if word == "esac" {
-            unknown = top.cases == 0 && !matches!(top.kind, Kind::Text);
-            top.cases -= usize::from(top.last == "in" && top.cases > 0);
+        if std::mem::take(&mut top.target) {
+            top.words.redirect();
         } else {
-            top.assign &= is_assignment(word);
+            let closer = if top.cases > 0 { "esac" } else { "" };
+            let role = if word.contains("\\\n") {
+                top.words.word(&unfold(word), closer)
+            } else {
+                top.words.word(word, closer)
+            };
+            match role {
+                Role::Opens("esac") => top.cases += 1,
+                Role::Closes => top.cases -= 1,
+                _ => {}
+            }
+            top.last = word;
+            self.sure &= role != Role::Stray;
         }
-        top.last = word;
-        self.sure &= !unknown;
     }
 
     /// Reads another text on its own. Returns nothing if it has no certain reading.
@@ -371,8 +343,12 @@ impl<'a> Reader<'a> {
                     self.push_frame(Kind::Double, from);
                 }
                 _ => match kind {
-                    Kind::Parameter(_) => {
-                        self.put_text(c.encode_utf8(&mut [0; 4]), |c| "#<".contains(c));
+                    Kind::Parameter(_) if "<>".contains(c) && self.process_in_name(from) => {}
+                    Kind::Parameter(name) => {
+                        // `${ a; }` has commands, and the others have none.
+                        let commands = self.text[name..].starts_with([' ', '\t', '\n', '|']);
+                        let quoted = if commands { "#<" } else { "#<>;|&()\n" };
+                        self.put_text(c.encode_utf8(&mut [0; 4]), |c| quoted.contains(c));
                         if c == '}' {
                             self.close();
                         }
@@ -510,7 +486,10 @@ impl<'a> Reader<'a> {
             dollar,
         };
         self.push_frame(Kind::Arithmetic(0, retry), from);
-        self.put_text(&self.text[from..self.at], |_| false);
+        // Nothing in it is a command, so all but its first `(` and its last `)` stands in
+        // quotes, as in `$('(1+2)')`.
+        self.put_text(&self.text[from..self.at - 1], |_| false);
+        self.put(Piece::Quoted('('));
     }
 
     fn arithmetic(&mut self, c: char, next: Option<char>) {
@@ -524,9 +503,7 @@ impl<'a> Reader<'a> {
             *depth += usize::from(c == open);
             *depth -= usize::from(c == end && inner);
         }
-        self.put_text(c.encode_utf8(&mut [0; 4]), |c| {
-            "#<>".contains(c) || (brackets && " \t\n;|&()".contains(c))
-        });
+        self.put_text(c.encode_utf8(&mut [0; 4]), |c| "#<> \t\n;|&()".contains(c));
         if c != end || inner {
             return;
         }
@@ -598,198 +575,5 @@ impl<'a> Reader<'a> {
             }
             self.put_text(end, |_| false);
         }
-    }
-
-    /// Reads `c` at `from`, which is not in quotes, where commands stand.
-    fn command(&mut self, c: char, from: usize) {
-        let (text, bash, raw) = (self.text, self.rules.bash, self.raw.is_some());
-        let rest = &text[self.at..];
-        let test = self.top().test;
-        match c {
-            '<' | '>' if bash && !rest.starts_with('(') => self.descriptor(from),
-            '[' | ']' | '(' | '<' | '>' if bash => self.bracket(c, from),
-            _ => {}
-        }
-        match c {
-            // Quotes in a comment mean nothing.
-            '#' if self.top().start => {
-                self.at += rest.find('\n').unwrap_or(rest.len());
-                return;
-            }
-            '#' => return self.put(Piece::Quoted(c)),
-            // A brace within a word starts or ends no group.
-            '{' | '}' if !self.top().start || !ends_word(rest) => {
-                self.begin_word(from);
-                return self.put(Piece::Quoted(c));
-            }
-            // Only Windows reads it as part of a line break.
-            '\r' if !rest.starts_with('\n') => {
-                self.begin_word(from);
-                return self.put(Piece::Quoted(c));
-            }
-            '[' if bash && self.top().takes_subscript(text, from) => {
-                self.begin_word(from);
-                self.put(Piece::Plain(c));
-                return self.push_frame(Kind::Brackets(0), from);
-            }
-            // `[[ a =~ b|(c) ]]` has one pattern.
-            '|' if test && !rest.starts_with('|') && !text[..from].ends_with('|') => {}
-            // In `>|`, `>&` and `&>` it belongs to a redirect.
-            '|' | '&'
-                if (self.top().target
-                    && self.top().start
-                    && text[..from].ends_with(['<', '>']))
-                    || (bash && !test && c == '&' && rest.starts_with('>')) =>
-            {
-                self.end_word(from);
-            }
-            ' ' | '\t' | '\n' | ';' | '|' | '&' => {
-                self.end_word(from);
-                let top = self.top();
-                if !" \t".contains(c) && !top.test {
-                    (top.named, top.target) = (false, false);
-                    top.start_command();
-                }
-            }
-            '<' | '>' if bash && rest.starts_with('(') => {
-                self.begin_word(from);
-                self.at += 1;
-                self.put_text(&text[from..self.at], |_| false);
-                return self.push_frame(Kind::Substitution, from);
-            }
-            '<' if rest.starts_with("<<") => {
-                self.end_word(from);
-                self.at += 2;
-                self.top().target = true;
-                return self.put_text("<<<", |_| false);
-            }
-            '<' if rest.starts_with('<') && (raw || self.rules.heredocs != Heredocs::Ignored) => {
-                self.end_word(from);
-                let (heredoc, len) = heredoc(&text[from..]);
-                self.at = from + len;
-                self.put_text(if heredoc.tabs { "<<-" } else { "<<" }, |_| false);
-                self.put_text(&heredoc.end, |_| true);
-                self.sure &= !heredoc.end.is_empty() && !text[from..self.at].contains(['`', '(']);
-                self.waiting += 1;
-                self.top().target = true;
-                self.top().pending.push(heredoc);
-                self.begin_word(from);
-                return;
-            }
-            '<' | '>' => {
-                self.end_word(from);
-                self.top().target = !test;
-            }
-            '(' => return self.parenthesis(from),
-            ')' => {
-                self.end_word(from);
-                self.put(Piece::Plain(c));
-                let top = self.top();
-                if top.cases == 0 && !matches!(top.kind, Kind::Text) {
-                    self.close();
-                } else {
-                    // The end of a pattern of `case`.
-                    top.start_command();
-                }
-                return;
-            }
-            _ => self.begin_word(from),
-        }
-        self.put(Piece::Plain(c));
-        if c == '\n' {
-            self.lines(from);
-        }
-    }
-
-    fn parenthesis(&mut self, from: usize) {
-        let (text, bash) = (self.text, self.rules.bash);
-        let double = text[self.at..].starts_with('(');
-        let top = self.top();
-        let word = if top.start { "" } else { &text[top.word..from] };
-        let compares = matches!(top.last, "=~" | "==" | "!=" | "=");
-        let command = top.command || top.last == "for";
-        let kind = if word.is_empty() {
-            if bash && !top.test && command && double {
-                return self.open_arithmetic(from, false);
-            }
-            if top.test && compares {
-                Kind::Pattern
-            } else {
-                Kind::Group
-            }
-        } else if word.ends_with('=') {
-            Kind::Array
-        } else if word == "!" && if top.test { !compares } else { top.command } {
-            Kind::Group
-        } else if top.test || word.ends_with(['@', '?', '*', '+', '!']) {
-            Kind::Pattern
-        } else {
-            Kind::Group
-        };
-        self.begin_word(from);
-        self.put(Piece::Plain('('));
-        self.push_frame(kind, from);
-    }
-
-    /// Reads the lines of the heredocs that the command before the line break at `from`
-    /// starts.
-    fn lines(&mut self, from: usize) {
-        let text = self.text;
-        let top = self.top();
-        let header = &text[std::mem::replace(&mut top.line, from + 1)..from];
-        let pending = std::mem::take(&mut top.pending);
-        self.waiting -= pending.len();
-        self.sure &= self.waiting == 0;
-        if pending.is_empty() {
-            return;
-        }
-        let shell = runs_text(header);
-        for heredoc in pending {
-            let (start, mut last) = (self.at, None);
-            while last.is_none() && self.at < text.len() {
-                let line = self.at;
-                let rest = &text[line..];
-                self.at += rest.find('\n').map_or(rest.len(), |end| end + 1);
-                let read = &text[line..self.at];
-                let read = read.strip_suffix('\n').unwrap_or(read);
-                let read = match heredoc.tabs {
-                    true => read.trim_start_matches('\t'),
-                    false => read,
-                };
-                let plain = read.strip_suffix('\r').unwrap_or(read);
-                if plain == heredoc.end {
-                    // Not every shell drops the `\r`.
-                    self.sure &= heredoc.windows == (plain != read);
-                    last = Some(line);
-                }
-            }
-            self.sure &= last.is_some();
-            let end = last.unwrap_or(self.at);
-            let body = &text[start..end];
-            // A shell joins lines at a backslash before it looks for the end.
-            if !heredoc.literal && body.contains("\\\n") {
-                let joined = unescape(body, &['\\', '\n']);
-                self.sure &= joined.ends_with('\n') && !heredoc.ends(&joined);
-            }
-            let mut pieces = None;
-            if self.raw.is_none() && self.rules.heredocs == Heredocs::Commands {
-                pieces = if heredoc.literal {
-                    self.nested(body, false)
-                } else {
-                    self.nested(&unescape(body, &['`', '\\', '$', '\n']), false)
-                };
-                // The next reader finds the end by its text.
-                pieces = pieces.filter(|pieces| !heredoc.ends(&plain(pieces)));
-                self.sure &= pieces.is_some() || !shell;
-                self.bodies.push(start..end, pieces.is_some());
-            }
-            if let Some(pieces) = pieces {
-                self.out.extend(pieces);
-            } else {
-                self.put_text(body, |c| matches!(c, '\'' | '"' | '\\'));
-            }
-            self.put_text(&text[end..self.at], |c| matches!(c, '\'' | '"' | '\\'));
-        }
-        self.top().line = self.at;
     }
 }

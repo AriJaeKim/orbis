@@ -1,18 +1,13 @@
 //! Reads the `{a}` or `{a[1]}` with which a redirect names its descriptor.
 
-use super::{is_name, Reader};
-
-/// Leaves out the line breaks that a backslash hides.
-fn unfold(text: &str) -> String {
-    text.replace("\\\n", "")
-}
+use super::{is_name, unfold, Reader};
 
 impl Reader<'_> {
     /// Reads the `[`, `]`, `<(` or `(` at `from`, which is not in quotes or an expansion.
     pub(super) fn bracket(&mut self, c: char, from: usize) {
         let (text, end) = (self.text, self.at);
         let top = self.top();
-        if top.start || top.test {
+        if top.start || top.words.test() {
             return;
         }
         top.subscript = match (c, top.subscript) {
@@ -34,10 +29,18 @@ impl Reader<'_> {
     /// descriptor. No other word starts with a plain `{`. Only its form matters, and the
     /// commands in its subscript, which run.
     pub(super) fn descriptor(&mut self, from: usize) {
-        let text = self.text;
+        let (text, bash) = (self.text, self.rules.bash);
         let top = self.top();
         let word = &text[top.word..from];
-        if top.start || top.test || !word.starts_with('{') {
+        if top.start || top.words.test() {
+            return;
+        }
+        // It stays as it is, but it is no word of the command.
+        if word.bytes().all(|c| c.is_ascii_digit()) && (bash || word.len() == 1) {
+            top.start = true;
+            return;
+        }
+        if !bash || !word.starts_with('{') {
             return;
         }
         let (out, start) = (top.out, top.word);

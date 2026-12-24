@@ -1,4 +1,4 @@
-//! Names of variables.
+//! Names of variables, and the words around them.
 
 pub(in crate::guards) fn is_name(word: &str) -> bool {
     !word.starts_with(|c: char| c.is_ascii_digit())
@@ -14,4 +14,9 @@ pub(in crate::guards) fn is_assignment(word: &str) -> bool {
         && (rest.starts_with('=')
             || rest.starts_with("+=")
             || (rest.starts_with('[') && (rest.contains("]=") || rest.contains("]+="))))
+}
+
+/// Leaves out the line breaks that a backslash hides.
+pub(super) fn unfold(text: &str) -> String {
+    text.replace("\\\n", "")
 }

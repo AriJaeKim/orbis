@@ -280,7 +280,8 @@ impl Guard<'_> {
         if depth > MAX_DEPTH {
             return Err(Invalid);
         }
-        let commands = super::shell::split(&drop_redirects(text, reading))?;
+        let (text, closed) = drop_redirects(text, reading);
+        let commands = super::shell::split(&text)?;
         let commands: Vec<_> = commands
             .into_iter()
             .map(|mut words| (take_here_strings(&mut words), words))
@@ -376,7 +377,8 @@ impl Guard<'_> {
                 return Ok(Some(rule));
             }
         }
-        Ok(None)
+        // A shell may read on where this reading stopped.
+        closed.then_some(None).ok_or(Invalid)
     }
 
     /// Checks the arguments of `git`.
