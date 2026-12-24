@@ -37,6 +37,7 @@ export type ClearThreadBody = {
 };
 export type T3Accepted = {
   accepted: true;
+  delivered_mode?: "steered" | "queued" | "started";
   delivery?: "accepted" | "steered" | "queued" | "started";
   message_id?: string | null;
   run_id?: string | null;

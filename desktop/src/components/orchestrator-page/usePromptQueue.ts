@@ -1,7 +1,7 @@
 import { useMemo, useReducer, useRef, useState } from "react";
 import { useChatLayoutEffect } from "../live-chat/useChatLayoutEffect";
 import { ATTACHMENT_ONLY_PROMPT, validateComposerFiles } from "../../composerUploads";
-import { shouldSteer, steerThread, SteerError } from "../../midTurn";
+import { shouldSteer, steerThread, SteerError, type SendMode } from "../../midTurn";
 import { canSend, loadDraft, saveDraft, type PromptRequest, type SendPromptHandler } from "./orchestratorPageModel";
 
 const MAX_WAITING = 16;
@@ -162,9 +162,9 @@ export function usePromptQueue(target: Target, handler: SendPromptHandler | unde
     refresh();
     try {
       item.steerId ??= crypto.randomUUID();
-      await steerThread(id, item.request.text, item.steerId, expectedRequestId);
+      const receipt = await steerThread(id, item.request.text, item.steerId, expectedRequestId);
       session.waiting.splice(session.waiting.indexOf(item), 1);
-      session.notice = "Queued for the agent.";
+      session.notice = receipt.status === "steered" ? "Steered the running turn." : "Queued for the agent.";
     } catch (error) {
       // A definite rejection cannot disprove delivery of an earlier ambiguous attempt.
       if (error instanceof SteerError && (error.code === "idle" || error.code === "mismatch")) {
@@ -182,7 +182,7 @@ export function usePromptQueue(target: Target, handler: SendPromptHandler | unde
     refresh();
   }
 
-  function submit(controls: Pick<PromptRequest, "clarify" | "delegate" | "model" | "effort">) {
+  function submit(controls: Pick<PromptRequest, "clarify" | "delegate" | "model" | "effort">, mode?: SendMode) {
     const { text, files, id } = current;
     if (!handler || !writable.current || !canSend(text, false, false, files.length)) return;
     const replacing = current.waiting[0]?.restored;
@@ -193,7 +193,8 @@ export function usePromptQueue(target: Target, handler: SendPromptHandler | unde
     }
     const item: Pending = {
       handler, draft: text,
-      turn: !replacing && shouldSteer(text, files.length > 0) ? current.running : undefined,
+      turn: !replacing && !files.length && mode !== "queue" && (mode === "steer" || shouldSteer(text, false))
+        ? current.running : undefined,
       awaitingTarget: !id && !replacing && (!!current.running || current.waiting.length > 0),
       request: { ...controls, text: text.trim() || ATTACHMENT_ONLY_PROMPT, ...(files.length ? { files } : {}) },
     };

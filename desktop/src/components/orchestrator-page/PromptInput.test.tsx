@@ -331,3 +331,24 @@ it("stops at an ambiguous normal failure and keeps the submitted file separate f
   expect(handler.mock.calls.map(([r]) => r.text)).toEqual(["first", "inspect", "inspect", "last\nturn"]);
   expect(handler.mock.calls[2][0].files?.[0]).toBe(file);
 });
+
+it("steers or queues on request while a turn runs and reports what the daemon did", async () => {
+  const handler = vi.fn<SendPromptHandler>().mockResolvedValue({ accepted: true })
+    .mockImplementationOnce(request => { request.onRequestId?.("parent"); return new Promise(() => {}); });
+  const steer = vi.mocked(midTurn.steerThread).mockResolvedValue({
+    status: "steered", threadId: "a", requestId: "r", steerId: "s", queuedCount: 1,
+  });
+  render(pageFor("a", handler));
+  expect(screen.queryByRole("button", { name: "Steer" })).toBeNull();
+  submit("Parent");
+  const input = screen.getByLabelText("Prompt") as HTMLTextAreaElement;
+  expect(input.disabled || input.readOnly).toBe(false);
+  type("Two\nlines");
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Steer" })); });
+  expect(steer).toHaveBeenLastCalledWith("a", "Two\nlines", expect.any(String), "parent");
+  expect(screen.getByText(/Steered the running turn/)).toBeTruthy();
+  type("Short");
+  fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+  expect(steer).toHaveBeenCalledOnce();
+  expect(screen.getByText(/1 queued locally/)).toBeTruthy();
+});

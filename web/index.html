@@ -21739,6 +21739,7 @@ body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;
 <script src="/assets/chat_execution.js"></script>
 <script src="/assets/chat_viewport.js"></script>
 <script src="/assets/thread_transcript.js"></script>
+<script src="/assets/t3_sent_badges.js"></script>
 <script src="/assets/subthreads_tray.js"></script>
 <script src="/assets/thread_pages.js"></script>
 <script src="/assets/event_stream_cursor.js"></script>
@@ -35465,7 +35466,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (kind === "tool_call" && status === "active") status = "running";
         if (title === "Steer accepted" && kind === "status" && status === "ok") {
           (turn.acceptedSteers ??= new Set()).add(detail);
-          turn.steerLabels?.get(detail)?.("accepted by Codex");
+          turn.steerLabels?.get(detail)?.("Steered");
           detail = "";
         }
         if (kind === "tool_result") detail = window.fwThreadMedia?.shellText?.(title, detail) ?? detail;
@@ -37316,8 +37317,15 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         keepAsFollowUp(STEER_STATE_UNSENT, "");
         return true;
       }
+      // The words are back in the composer or queue, so the bubble must not look sent.
+      const revert = (label) => {
+        setSteerState(label);
+        steerEntry?.row?.remove?.();
+        window.showToast?.("Steer failed · " + label);
+      };
       const uncertain = () => {
         setSteerState("Delivery unknown · check the thread before retrying");
+        window.showToast?.("Delivery unknown · check the thread before retrying");
         sq?.trackSteer(promptId, threadKey, requestId);
       };
       return fetch("/v1/prompt/steer", {
@@ -37330,10 +37338,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         const steer = data?.steer;
         if (steer && !sq?.matchesReceipt?.(data, promptId, requestId)) return uncertain();
         if (!resp?.ok || data?.ok !== true || !steer) {
-          const rolledBack = resp?.status === 503 && data?.error?.code === "steer_store_unavailable";
+          const stopped = resp?.status === 503 && ["estop_active", "estop_unavailable"].includes(data?.error?.code);
+          const rolledBack = stopped || (resp?.status === 503 && data?.error?.code === "steer_store_unavailable");
           if (rolledBack || resp?.status === 409 || resp?.status === 413) {
             const retainedInComposer = typeof opts?.onRetainDraft === "function" || !queuedId;
-            setSteerState(resp.status === 413
+            revert(stopped
+              ? "emergency stop is on · kept in " + (retainedInComposer ? "composer" : "queue")
+              : resp.status === 413
               ? (retainedInComposer ? "not delivered · message too large · kept in composer" : "Not sent · message too large")
               : (retainedInComposer ? "not delivered · kept in composer" : STEER_STATE_UNSENT));
             if (typeof opts?.onRetainDraft === "function") {
@@ -37345,13 +37356,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
               if (typeof syncRunningComposerButtons === "function") syncRunningComposerButtons();
             }
           } else if ([400, 403, 404, 422, 429].includes(resp?.status)) {
-            if (queuedId) setSteerState(STEER_STATE_UNSENT);
-            else keepAsFollowUp(STEER_STATE_UNSENT, "");
+            if (!queuedId) keepAsFollowUp(STEER_STATE_UNSENT, "");
+            revert(STEER_STATE_UNSENT);
           } else uncertain();
           return false;
         }
         if (turn?.acceptedSteers?.has(steer.id)) {
-          setSteerState("accepted by Codex");
+          setSteerState("Steered");
           if (sq) sq.trackSteer(promptId, threadKey, steer.id);
           return true;
         }
@@ -37359,6 +37370,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           keepAsFollowUp(STEER_STATE_FOLLOW_UP, steer.id);
           return true;
         }
+        // The daemon reports what happened. "steered" means the running turn took the message.
+        const delivered = { steered: "Steered", queued: "Queued · waiting to be read" }[data.delivered_mode];
+        if (delivered) setSteerState(delivered);
         if (turn) (turn.steerLabels ??= new Map()).set(steer.id, setSteerState);
         if (sq) sq.trackSteer(promptId, threadKey, steer.id);
         return true;
@@ -37399,6 +37413,16 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (turn?.pendingDraftSteer === intent) delete turn.pendingDraftSteer;
       }
     }
+
+    window.__fwSendT3 = (mode) => {
+      const t3 = window.__fwCurrentT3?.();
+      if (!t3) return false;
+      if (state.attachmentUploads) {
+        showToast("Wait for the attachments to finish uploading");
+        return false;
+      }
+      return sendT3Draft(t3, draft.value.trim(), undefined, [draft, inline], mode);
+    };
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
@@ -37615,10 +37639,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   });
   window.__fwHasComposerAttachments = () => Boolean(state.attachmentUploads || state.attachments.length);
 
-  async function sendT3Draft(chat, message, attachments, inputs = []) {
+  async function sendT3Draft(chat, message, attachments, inputs = [], requestedMode) {
     const owner = window.__fwAttachmentDraft?.() || state;
     const sent = (attachments ?? owner.attachments).slice();
-    const pref = window.__fwSteerQueuePref?.();
+    const pref = requestedMode || window.__fwSteerQueuePref?.();
     const mode = pref === "queue" || pref === "steer" ? pref : "auto";
     const submitted = inputs.map(input => input.value);
     // A user can retype the same text before the receipt arrives.
@@ -65308,6 +65332,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   const SEND_MODES = ["steer", "queue", "auto"];
   // Auto steers short single-line follow-ups and queues longer / multi-line prompts.
   const AUTO_STEER_MAX_CHARS = 160;
+  const STEER_TITLE = "Send this message into the running turn (Ctrl+Enter)";
   const AUTO_HINT = "Auto · steers short follow-ups, queues longer tasks";
   const STORE_KEY = "fw_followup_queue_v1";
   const DEFAULT_THREAD_KEY = "main";
@@ -65445,6 +65470,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const runKey = String(window.__fwOrchRunningThreadId || "") || "__main__";
     return runKey === currentKey();
   }
+  function isT3RunHere() {
+    return Boolean(window.__fwT3RunningHere?.());
+  }
   function toast(msg) {
     if (typeof window.showToast === "function") window.showToast(msg);
   }
@@ -65530,16 +65558,17 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     const uploading = attachmentsUploadingNow();
     const effective = effectiveMode();
     const preparing = window.__fwOrchIsPreparingHere?.();
+    const t3Here = isT3RunHere();
     const sig = [
-      key, running, runHere, preparing, hasText, hasAttach, uploading, sendMode, effective,
+      key, t3Here, running, runHere, preparing, hasText, hasAttach, uploading, sendMode, effective,
       t.paused, t.pauseReason || "",
       t.items.map((i) => i.id + ":" + (delivering.has(i.id) ? 1 : 0) + ":" + (hasMissingAttachments(i) ? 1 : 0)).join(",")
     ].join("|");
     if (sig === lastRenderSig) return;
     lastRenderSig = sig;
 
-    bar.hidden = !running && !t.items.length;
-    row.hidden = !running;
+    bar.hidden = !running && !t3Here && !t.items.length;
+    row.hidden = !running && !t3Here;
     modeButtons.forEach((btn) => {
       const on = btn.dataset.fwSendMode === sendMode;
       btn.classList.toggle("is-active", on);
@@ -65550,7 +65579,9 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       : sendMode === "queue"
         ? "Queue · Enter queues the message after the turn"
         : AUTO_HINT;
-    if (!runHere) {
+    if (t3Here && sendMode === "auto") {
+      hint.textContent = "Auto · T3 steers or queues";
+    } else if (!runHere && !t3Here) {
       hint.textContent = hasAttach
         ? "Another thread is running · attachments queue here"
         : "Another thread is running · Enter queues here";
@@ -65568,7 +65599,13 @@ html[data-mode="default"] .fw-inline-traces.is-active {
         : "Enter queues after this turn";
     }
     const canSteerFn = typeof window.__fwOrchSteer === "function" && !preparing;
-    if (hasAttach) {
+    if (t3Here) {
+      const altSteers = sendMode !== "steer";
+      altBtn.hidden = false;
+      altBtn.textContent = altSteers ? "Steer now ↪" : "Queue instead";
+      altBtn.title = altSteers ? STEER_TITLE : "Run this message after the turn finishes";
+      altBtn.disabled = uploading || (!hasText && !hasAttach);
+    } else if (hasAttach) {
       const canSteerTextOnly = runHere && hasText && canSteerFn && !uploading;
       altBtn.hidden = !canSteerTextOnly;
       altBtn.textContent = "Steer text only ↪";
@@ -65578,7 +65615,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       const altSteers = runHere && effective === "queue" && canSteerFn;
       altBtn.hidden = !runHere || preparing;
       altBtn.textContent = altSteers ? "Steer now ↪" : "Queue instead";
-      altBtn.title = altSteers ? "Send this message into the running turn" : "Run this message after the turn finishes";
+      altBtn.title = altSteers ? STEER_TITLE : "Run this message after the turn finishes";
       altBtn.disabled = !hasText;
     }
 
@@ -66003,6 +66040,10 @@ html[data-mode="default"] .fw-inline-traces.is-active {
   }
   altBtn.addEventListener("click", () => {
     if (attachmentsUploadingNow()) return;
+    if (isT3RunHere()) {
+      window.__fwSendT3?.(sendMode === "steer" ? "queue" : "steer");
+      return;
+    }
     const text = draft.value.trim();
     if (!text) return;
     if (effectiveMode() === "queue" && isRunHere() && typeof window.__fwOrchSteer === "function"
@@ -66041,6 +66082,23 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     queueDraft(intent, takeDraft(), attachments);
   }, true);
   draft.addEventListener("input", render);
+  // Ctrl+Enter (Cmd+Enter on a Mac) steers the running turn in any send mode. Otherwise Enter decides.
+  draft.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter" || !(ev.ctrlKey || ev.metaKey) || ev.shiftKey || ev.isComposing || ev.keyCode === 229) return;
+    const t3Here = isT3RunHere();
+    if (!t3Here) {
+      const destination = window.__fwSelectedDestination?.();
+      if (!isRunHere() || window.__fwOrchIsPreparingHere?.() || hasAttachmentsNow() || window.__fwCurrentT3?.()
+          || typeof window.__fwOrchSteer !== "function"
+          || (destination && destination.mainThreadId !== window.__fwActiveChatThreadId)) return;
+    }
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    if (ev.repeat) return;
+    const text = draft.value.trim();
+    if (t3Here) window.__fwSendT3?.("steer");
+    else if (text) window.__fwOrchSteer(text);
+  }, true);
 
   window.addEventListener("fw:orch-turn-stopped", (ev) => {
     const key = threadKeyOf(ev.detail && ev.detail.threadKey);
@@ -66073,7 +66131,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
     return false;
   }
   function needsActivePoll() {
-    return isRunActive() || hasQueuedItems();
+    return isRunActive() || isT3RunHere() || hasQueuedItems();
   }
   let runPollTimer = null;
   function stopRunPoll() {
@@ -68382,6 +68440,7 @@ function fwRecentWork(host, work) {
       if (chat && (live || Array.isArray(leases))) {
         chat.work = live || {};
         syncRemoteWork({ ...chat.work, messages: chat.messages });
+        window.__fwSteerQueue?.render?.();
       }
       t3Connected = bridge?.up === true || Array.isArray(leases) || Array.isArray(page?.threads);
       t3PublishAgents();
@@ -70614,9 +70673,11 @@ function fwRecentWork(host, work) {
     reattachWorkingTurn(stream, { ...chat.work, messages }, messages.at(-1));
     t3HistoryBar(chat, stream);
     restore();
+    window.fwT3Sent?.paint(chat, stream);
     if (restoreScroll) restoreScroll();
     else stream.scrollTop = stream.scrollHeight;
     chat.snapshot = snapshot;
+    window.__fwSteerQueue?.render?.();
   }
 
   function paintNativeT3(chat, { tail, title, model, parent_thread_id, etag }) {
@@ -70831,6 +70892,14 @@ function fwRecentWork(host, work) {
   }
 
   window.__fwCurrentT3 = currentT3;
+  window.__fwT3RunningHere = () => {
+    const work = currentT3()?.work;
+    return Boolean(work && (work.openRun || work.streaming || isRunningStatus(normStatus(work))));
+  };
+  // The bubble appears at once. History takes it over when T3 returns the message.
+  function paintT3Sent(chat) {
+    if (currentT3() === chat && !chat.removed) window.fwT3Sent?.paint(chat, activeChatStream());
+  }
   // Keep only the digest and opaque request identity between reloads.
   // A lost response is always followed by a receipt lookup, never a new send.
   const pendingT3Replies = new Set();
@@ -70879,7 +70948,7 @@ function fwRecentWork(host, work) {
         || (result.thread_id !== undefined && result.thread_id !== id)) return "";
     if (result.delivery === undefined || result.delivery === "accepted") return "T3 · Accepted";
     if (result.source !== "t3" || result.thread_id !== id) return "";
-    switch (result.delivery) {
+    switch (result.delivered_mode ?? result.delivery) {
       case "steered": return "T3 · Steered";
       case "queued": return "T3 · Queued";
       case "started": return "T3 · Started";
@@ -70903,7 +70972,7 @@ function fwRecentWork(host, work) {
     chat.deliveryLabel = "";
     chat.sourceLabel = "T3";
     if (srcTagEl) srcTagEl.textContent = "T3";
-    let key, receipt, retry, label;
+    let key, receipt, retry, label, sent;
     try {
       key = JSON.stringify([chat.id, mode, message, uploadIds]);
       // Reload may restore the words but lose the original uploads or send mode.
@@ -70934,6 +71003,9 @@ function fwRecentWork(host, work) {
         legacy: false, scope,
       };
       rememberT3Receipt(key, receipt);
+      sent = window.fwT3Sent?.add(chat, message);
+      paintT3Sent(chat);
+      if (sent) { const stream = activeChatStream(); stream.scrollTop = stream.scrollHeight; }
       const payload = uploadIds.length ? { message, upload_ids: uploadIds } : { message };
       const send = body => t3Request(chat.path + "/send", body, AbortSignal.timeout(T3_SEND_TIMEOUT_MS));
       let result;
@@ -70950,7 +71022,12 @@ function fwRecentWork(host, work) {
       label = t3DeliveryLabel(result, chat.id);
       if (!label) throw new Error("unconfirmed");
       rememberT3Receipt(key, null);
+      if (sent) sent.label = label.replace("T3 · ", "");
     } catch (err) {
+      if (sent) {
+        window.fwT3Sent.remove(chat, sent);
+        paintT3Sent(chat);
+      }
       const badUpload = /^(attachment_not_found|invalid_attachment|uploads_forbidden|uploads_unavailable)$/.test(err?.message);
       const rejected = err?.status === 400 && err.message === "invalid_request";
       const refusal = {
@@ -70960,6 +71037,8 @@ function fwRecentWork(host, work) {
         t3_local_runtime_unavailable: "The local T3 connection changed. Reconnect and try again.",
         t3_state_unavailable: "Orbis could not check for an open T3 question. Reconnect and try again.",
         t3_send_journal_unavailable: "Orbis could not record this send. Check local storage and T3 before retrying.",
+        estop_active: "Emergency stop is on. Message not sent.",
+        estop_unavailable: "Orbis could not check the emergency stop. Message not sent.",
         t3_request_conflict: "The saved request belongs to a different message. Check T3 before sending again.",
       };
       const reason = Object.hasOwn(refusal, err?.message) ? refusal[err.message] : "";
@@ -70980,6 +71059,7 @@ function fwRecentWork(host, work) {
     if (currentT3() === chat && !chat.removed) {
       chat.deliveryLabel = label;
       if (srcTagEl) srcTagEl.textContent = label;
+      paintT3Sent(chat);
       refreshNativeT3(chat);
       try { window.showToast?.(label); } catch { /* A display failure cannot undo acceptance. */ }
     }

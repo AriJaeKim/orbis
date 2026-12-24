@@ -28,6 +28,8 @@ pub(super) fn allowlisted_code(
         "steer_queue_full",
         "steer_queue_unavailable",
         "steer_store_unavailable",
+        "estop_active",
+        "estop_unavailable",
         "invalid_request_id",
         "invalid_id",
         "empty_steer",
@@ -48,6 +50,9 @@ pub(super) fn allowlisted_code(
         ),
         "steer_queue_full" | "steer_queue_unavailable" | "steer_store_unavailable" => {
             (Wait, "The steer queue is full or unavailable.")
+        }
+        "estop_active" | "estop_unavailable" => {
+            (CheckStatus, "Emergency stop is on. Message not sent.")
         }
         _ => (Configure, "Invalid request identifier, message or size."),
     };
@@ -111,6 +116,9 @@ pub(crate) fn steer_thread(
         "schema_version": reply["schema_version"],
         "ok": reply["ok"],
         "delivery": reply["delivery"],
+        "delivered_mode": reply["delivered_mode"],
+        "steer_id": reply["steer_id"],
+        "prompt_id": reply["prompt_id"],
         "target_active": reply["target_active"],
         "queued_count": reply["queued_count"],
         "steer": {
@@ -129,7 +137,7 @@ mod tests {
     fn post_binds_thread_and_request_without_forwarding_echoed_text() {
         let (port, server) = serve_once(concat!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n",
-            r#"{"schema_version":1,"ok":true,"delivery":"active_turn","target_active":true,"queued_count":1,"#,
+            r#"{"schema_version":1,"ok":true,"delivery":"active_turn","target_active":true,"queued_count":1,"delivered_mode":"steered","steer_id":"steer_1","prompt_id":"p1","#,
             r#""steer":{"id":"steer_1","target_id":"t:1","requestId":"req1","status":"waiting","message":"echo"}}"#
         ));
         let api = validate_local_api(&json!({
@@ -138,6 +146,9 @@ mod tests {
         .unwrap()
         .unwrap();
         let reply = steer_thread(&api, "t:1", "change\nthis", "req1", Some("parent.turn")).unwrap();
+        assert_eq!(reply["delivered_mode"], "steered");
+        assert_eq!(reply["steer_id"], "steer_1");
+        assert_eq!(reply["prompt_id"], "p1");
         let request = server.join().unwrap();
         assert!(request.starts_with("POST /v1/prompt/steer HTTP/1.1\r\n"));
         let body = request.split_once("\r\n\r\n").unwrap().1;
@@ -199,6 +210,8 @@ mod tests {
             (429, "prompt_busy"),
             (429, "steer_queue_full"),
             (503, "steer_store_unavailable"),
+            (503, "estop_active"),
+            (503, "estop_unavailable"),
         ] {
             let body = json!({"error": {"code": code, "message": "private"}}).to_string();
             let error = DaemonClientError::from_http_error(status, body.as_bytes());

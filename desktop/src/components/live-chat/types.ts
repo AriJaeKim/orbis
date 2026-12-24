@@ -138,13 +138,14 @@ export type ChatRole = "user" | "assistant" | "system";
  * Delivery state of a user submission.
  * - waiting: local FIFO, no request sent yet.
  * - steering: waiting on the daemon to confirm queueing.
+ * - steered: the runner confirmed it joined the current turn.
  * - queued: queued for the current turn, consumption unconfirmed.
  * - pending: sent, host has not yet accepted it (provisional).
  * - accepted: host accepted it; later failures keep the accepted status and partial output.
  * - rejected: host explicitly refused it before acceptance (safe to restore to the composer).
  * - unknown: no acknowledgement either way; it may or may not have been delivered. Never auto-retried.
  */
-export type SubmissionDelivery = "waiting" | "steering" | "queued" | "pending" | "accepted" | "rejected" | "unknown";
+export type SubmissionDelivery = "waiting" | "steering" | "steered" | "queued" | "pending" | "accepted" | "rejected" | "unknown";
 
 export interface ChatMessage extends TranscriptMedia {
   id: string;

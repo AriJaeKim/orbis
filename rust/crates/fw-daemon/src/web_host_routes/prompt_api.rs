@@ -30,6 +30,8 @@ pub(super) struct PromptTurn<'a> {
     pub(super) worker: Option<String>,
     pub(super) steer_carry_over: Option<(Arc<PromptSteerQueue>, String, String)>,
     pub(super) pending_wakes: Option<PendingWakeConsumption>,
+    /// The caller asked how its message was delivered.
+    pub(super) report_delivery: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -84,6 +86,14 @@ pub(super) fn respond_api_prompt_inner<'a>(
         && let Some(response) = journal.open_replay(id, thread_id.as_deref(), sent)
     {
         return response;
+    }
+    let mut prompt_lock = prompt_lock;
+    if recovery.is_none() && let Some(mode) = req.delivery_mode {
+        turn.report_delivery = true;
+        match prompt_delivery::deliver(mode, &req, &options, config, now) {
+            std::ops::ControlFlow::Continue(lock) => prompt_lock = prompt_lock.or(lock),
+            std::ops::ControlFlow::Break(response) => return response,
+        }
     }
     turn.active = match thread_id.as_deref().zip(config) {
         Some((id, config)) => match config.begin_thread_prompt_with_lock(id, prompt_lock) {
@@ -559,9 +569,13 @@ pub(super) fn respond_api_prompt_inner<'a>(
             return error(503, "thread_message_unavailable");
         }
         if let Some(accept) = config.and_then(|cfg| cfg.accept_prompt.as_ref()) {
-            accept(json_response(202, &json!({
+            let mut receipt = json!({
                 "ok":true, "accepted":true, "prompt_id":options.prompt_id, "thread_id":thread_id
-            })));
+            });
+            if turn.report_delivery {
+                receipt["delivered_mode"] = json!(prompt_delivery::STARTED);
+            }
+            accept(json_response(202, &receipt));
         }
     }
     let dispatch = prompt_dispatch::Dispatch {

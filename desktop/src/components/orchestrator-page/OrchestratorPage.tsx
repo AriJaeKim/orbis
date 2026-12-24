@@ -4,6 +4,7 @@ import { ThreadRouteFields, type RouteChoice } from "./ThreadRouteFields";
 import { type ReplyToggle, useReplyDisclosure } from "../ReplyDisclosure";
 import { memo, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import "./orchestratorPage.css";
+import type { SendMode } from "../../midTurn";
 import { StreamInput, useDelegateSettings } from "../streamSettings";
 import { ChatMessageContent } from "../ChatMessageContent";
 import {
@@ -84,7 +85,7 @@ export interface OrchestratorPageViewProps {
   onPickStreams?: (s: DelegateStreams) => void;
   onStreamScroll?: () => void;
   onJumpToBottom?: () => void;
-  onSend?: () => void;
+  onSend?: (mode?: SendMode) => void;
   sideChats?: readonly SideChatItem[];
   /** The computer that runs the open thread. */
   hostName?: string | null;
@@ -359,14 +360,14 @@ export function OrchestratorPage(props: OrchestratorPageProps) {
     return () => { if (track) window.removeEventListener("resize", on); };
   }, [props.viewportWidthPx]);
 
-  const send = () => { jumpToBottom(); return composer.submit({
+  const send = (sendMode?: SendMode) => { jumpToBottom(); return composer.submit({
     clarify,
     delegate: lockedAuto
       ? { mode: "smart", streams: "auto", ...(always ? { always } : {}) }
       : { mode, streams, ...(always ? { always } : {}) },
     ...(!lockedAuto && route?.model?.trim() ? { model: route.model.trim() } : {}),
     ...(!lockedAuto && route?.effort ? { effort: route.effort } : {}),
-  }); };
+  }, sendMode); };
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [density, setDensity] = useThreadDensity();

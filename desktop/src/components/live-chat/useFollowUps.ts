@@ -1,6 +1,6 @@
 import { useChatLayoutEffect } from "./useChatLayoutEffect";
 import { useRef, useState } from "react";
-import { shouldSteer, steerThread, SteerError } from "../../midTurn";
+import { shouldSteer, steerThread, SteerError, type SendMode } from "../../midTurn";
 import type { LiveChatAction } from "./liveChatState";
 import type { LiveChatState } from "./types";
 
@@ -36,10 +36,10 @@ export function useFollowUps(
     item.steering = true;
     dispatch({ type: "STEER_STATUS", userMessageId, delivery: "steering" });
     try {
-      await steerThread(state.threadId, item.prompt, requestId, expectedRequestId);
+      const receipt = await steerThread(state.threadId, item.prompt, requestId, expectedRequestId);
       waiting.current.shift();
       if (!waiting.current.length) setHeldBy(undefined);
-      dispatch({ type: "STEER_STATUS", userMessageId, delivery: "queued" });
+      dispatch({ type: "STEER_STATUS", userMessageId, delivery: receipt.status });
     } catch (error) {
       if (error instanceof SteerError && (error.code === "idle" || error.code === "mismatch")) {
         // Neither outcome admitted this steer. Wait out any other active turn.
@@ -70,7 +70,7 @@ export function useFollowUps(
     }
   });
 
-  function enqueue(item: FollowUp, parentRequestId?: string) {
+  function enqueue(item: FollowUp, parentRequestId?: string, mode?: SendMode) {
     // A user-restored parent must finish before the messages it blocked.
     if (restoringParent) {
       if (waiting.current[0]?.steering) {
@@ -85,7 +85,8 @@ export function useFollowUps(
       dispatch({ type: "SET_ERROR", error: "Follow-up queue full. Your draft is still here." });
       return false;
     }
-    if (!heldBy && state.streamingRunId && parentRequestId && item.requestId && shouldSteer(item.prompt, item.hasAttachments)) {
+    if (!heldBy && state.streamingRunId && parentRequestId && item.requestId && !item.hasAttachments
+      && mode !== "queue" && (mode === "steer" || shouldSteer(item.prompt, false))) {
       item.target = { runId: state.streamingRunId, clientRequestId: parentRequestId };
     }
     waiting.current.push(item);

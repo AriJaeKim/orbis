@@ -280,6 +280,10 @@ pub struct T3Accepted {
     #[serde(default)]
     #[schemars(with = "String", extend("enum" = ["accepted", "steered", "queued", "started"]))]
     pub delivery: Option<String>,
+    /// What T3 reported. Absent on a replay, which cannot confirm it.
+    #[serde(default)]
+    #[schemars(with = "String", extend("enum" = ["steered", "queued", "started"]))]
+    pub delivered_mode: Option<String>,
     pub thread_id: Option<String>,
     pub message_id: Option<String>,
     pub run_id: Option<String>,

@@ -14,9 +14,9 @@ fn fixture(delivery: &str) -> Value {
 fn distinguish_delivery_outcomes_without_trusting_unrelated_results() {
     use DeliveryMode::*;
     for (delivery, auto, queue, steer) in [
-        ("started", true, true, false),
+        ("started", true, true, true),
         ("steered", true, false, true),
-        ("queued", true, true, false),
+        ("queued", true, true, true),
         ("restarted", false, false, false),
         ("unknown", false, false, false),
     ] {
@@ -29,6 +29,7 @@ fn distinguish_delivery_outcomes_without_trusting_unrelated_results() {
             assert_eq!(receipt(&text, THREAD, mode), value);
             if let Some(value) = value {
                 assert_eq!(value["delivery"], delivery);
+                assert_eq!(value["delivered_mode"], delivery);
                 assert_eq!(value["run_id"], "run:one%3A1");
             }
         }
@@ -201,11 +202,15 @@ fn rebind_during_initialization_closes_without_tool_call() {
 fn local_send_negotiates_once_and_reports_the_actual_delivery() {
     for (mode, kind) in [
         (DeliveryMode::Steer, "steered"),
+        // T3 accepted the message but did not steer it. Never claim that it did.
+        (DeliveryMode::Steer, "queued"),
+        (DeliveryMode::Steer, "started"),
         (DeliveryMode::Auto, "queued"),
         (DeliveryMode::Queue, "started"),
     ] {
         let response = exchange(false, mode, kind).unwrap();
         assert_eq!(response["delivery"], kind);
+        assert_eq!(response["delivered_mode"], kind);
         assert_eq!(response["thread_id"], THREAD);
         assert_eq!(response["accepted"], true);
     }
@@ -243,7 +248,7 @@ fn lost_reply_or_wrong_mode_never_retries_the_send() {
         Err(Failure::Unconfirmed)
     );
     assert_eq!(
-        exchange(false, DeliveryMode::Steer, "queued"),
+        exchange(false, DeliveryMode::Queue, "steered"),
         Err(Failure::Unconfirmed)
     );
 }
