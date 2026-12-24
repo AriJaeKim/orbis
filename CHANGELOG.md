@@ -4,6 +4,7 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## [Unreleased]
 
+- **Steer a running chat:** While a turn runs, Web and Desktop keep the message box open and offer Steer and Queue. Ctrl+Enter (Cmd+Enter) steers. Each message shows **Steered** or **Queued** as the daemon reports it in `delivered_mode`. A refused message returns to the message box with the reason. Steer goes ahead of messages queued for the next turn. Running T3 threads offer the same controls on the web. Emergency stop refuses steers. API clients can also set `delivery_mode` (`steer` or `interrupt`) on `POST /v1/prompt`; the apps do not send it.
 - **Account watch triage:** Each account watch turn now carries read-only triage instructions. Edit them in Settings > Account Watch, or with `triage_instructions` or `triage_instructions_path` in `/v1/x-watch`. Queued posts can include body text and media links from the feed. Links to private hosts are removed, and these turns no longer add workspace search results.
 - **Chats open at the bottom:** Web and Desktop chats open on the newest message and keep your place when you have scrolled up.
 - **Collapsed subagent pills:** Subagent activity starts as a compact pill with status and model; an expanded pill stays expanded during live updates.

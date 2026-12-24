@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// How to deliver a prompt when its thread is already running a turn. When the thread
+/// is idle, both modes start a normal turn.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDeliveryMode {
+    /// Add the text to the running turn, or queue it when the agent cannot read it yet.
+    Steer,
+    /// Stop the running turn, then start a new one with this prompt.
+    Interrupt,
+}
+
 /// Raw JSON payload accepted by `POST /v1/prompt`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +82,8 @@ pub struct PromptRequest {
     pub delegate_mode: Option<String>,
     #[serde(default)]
     pub max_agents: Option<String>,
+    #[serde(default)]
+    pub delivery_mode: Option<PromptDeliveryMode>,
 }
 
 /// Permission a provider CLI gets when nobody can answer an approval prompt.

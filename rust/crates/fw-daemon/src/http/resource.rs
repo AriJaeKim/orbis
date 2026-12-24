@@ -344,6 +344,12 @@ impl EstopStore<'_> {
     }
 }
 
+/// Releasing already claimed steers adds no work, so ESTOP leaves it available.
+/// The handler refuses an `ack_ids` body that also carries a message.
+fn steer_ack(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body).is_ok_and(|body| body["ack_ids"].is_array())
+}
+
 impl Resource<'_> {
     // Both the socket server (including its short-circuit handlers) and the
     // in-process router call this after authentication and body preflight.
@@ -368,7 +374,7 @@ impl Resource<'_> {
                 | Self::RagSync | Self::RagRebuild
                 | Self::ProviderIngest | Self::ProviderEval
                 | Self::ProvidersScript | Self::ProvidersTest | Self::PrCiRerun(_)
-        ));
+        ) || (self == Self::PromptSteer && !steer_ack(head.body)));
         if self != Self::Estop && !admission {
             return None;
         }

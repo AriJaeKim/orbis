@@ -280,6 +280,10 @@ pub struct PromptRequest {
     pub delegate_mode: Option<String>,
     #[serde(default)]
     pub max_agents: Option<String>,
+    /// Delivery when the thread is already running a turn: add to it, or stop it first.
+    #[serde(default)]
+    #[schemars(with = "String", extend("enum" = ["steer", "interrupt"]))]
+    pub delivery_mode: Option<String>,
 }
 
 #[derive(JsonSchema)]
@@ -391,6 +395,21 @@ pub enum PromptResponse {
         pending_steers: Option<usize>,
         auto_classification: Option<Value>,
         rag_context_preview: Option<String>,
+        /// `started` when the request set `delivery_mode`.
+        delivered_mode: Option<String>,
+    },
+    /// The message joined a running turn (`steered`) or waits for the agent (`queued`).
+    Delivered {
+        ok: bool,
+        schema_version: u8,
+        #[schemars(extend("enum" = ["steered", "queued"]))]
+        delivered_mode: String,
+        steer_id: String,
+        prompt_id: Option<String>,
+        steer: Value,
+        queued_count: usize,
+        target_active: bool,
+        delivery: String,
     },
     Backlogged {
         ok: bool,

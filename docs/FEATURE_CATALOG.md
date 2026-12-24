@@ -16,7 +16,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 67 |
 | Desktop views | 8 |
 | Desktop panels | 33 |
-| Test suites (files) | 514 |
+| Test suites (files) | 515 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 
@@ -166,6 +166,8 @@ Delegate targets include Claude, Codex and Gemini (Agy). Qwen4/Colibri, Bonsai, 
 
 Interactive Codex turns send queued text through `turn/steer`. Only a matching turn acknowledgment removes the message. Unaccepted input stays available for the next turn. Hosts sharing a queue can append while a provider receives input. If a client gets HTTP 503 when confirming receipt, retry the same message IDs.
 
+**Live message steering (Live & Wired).** Web and Desktop offer Steer and Queue while a turn runs, and Ctrl+Enter steers. Both send through `POST /v1/prompt/steer`. `delivered_mode` is `steered` only after the running turn accepts the text. Agents without mid-turn input read it on their next turn, reported as `queued`. ESTOP refuses new steers. `delivery_mode` (`steer` or `interrupt`) on `POST /v1/prompt` is API only. No Orbis app sends it.
+
 Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. Pro rules can be saved and reloaded, but dispatch ignores those rows.
 
 **Never hold (Live & Wired).** Select Never hold per provider in pacing settings (`never_hold` via `POST /v1/providers/pacing-mode` or `provider_pacing` in `POST /v1/toggles`). Never hold (slow) (`never_hold_slow`) starts one worker when host occupancy is zero. Never hold (auto) (`never_hold_auto`) runs one worker over pace or near a host limit, several during burn or under pace. All skip meter pacing holds and step-downs. Explicit holds, meter checks and hard caps remain. Select Auto to return to automatic pacing.
@@ -180,7 +182,7 @@ Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. Pro rules 
 
 Auto classification stays in process. The loopback logprob classifier and decision receipt writer remain unused here to avoid forwarding prompts or creating a second log. Policy-only callers use the full risk and touched-path rules, since the generic heuristic predicts tiers. Dispatch uses `fw_core::routing_receipt::prepare_eligible_menu`. `revalidate_and_decide` handles provider selections, which GLiClass never makes.
 
-**T3 delivery and mailbox** — Live & Wired. The bridge reads SQLite projections in read-only mode. Auto and Queue can use the installed T3 CLI after an explicit MCP runtime refusal. Steer keeps its runtime restriction. Restricted transfers return HTTP 403. Check T3 runtime permissions before retrying the same takeover. An uncertain send stays in the delivery journal. POST /v1/messages queues T3 delivery independently of admission. The daemon sends queued envelopes in batches of eight, rechecks restricted recipients and records each delivery in `delivery-obligations.sqlite3`. A failed send is tried up to six times. An uncertain send is repeated only by the operator. Urgent messages notify verified native threads and delegates without copying the body into a wake.
+**T3 delivery and mailbox** — Live & Wired. The bridge reads SQLite projections in read-only mode. Auto and Queue can use the installed T3 CLI after an explicit MCP runtime refusal. Steer keeps its runtime restriction. The receipt's `delivered_mode` repeats what T3 reported: steered, queued or started. Restricted transfers return HTTP 403. Check T3 runtime permissions before retrying the same takeover. An uncertain send stays in the delivery journal. POST /v1/messages queues T3 delivery independently of admission. The daemon sends queued envelopes in batches of eight, rechecks restricted recipients and records each delivery in `delivery-obligations.sqlite3`. A failed send is tried up to six times. An uncertain send is repeated only by the operator. Urgent messages notify verified native threads and delegates without copying the body into a wake.
 
 **Bookmark restore** — Live & Wired. With automatic restore enabled, the next recorded prompt uses the verified bookmark once and saves its digest with the user turn. An existing clear snapshot can supply the same summary. Auto routing can replace older conversation with a verified summary. It preserves system instructions, pinned turns and handoffs, and stops if required context exceeds the model or CLI budget. T3 checkpoints carry up to 4 KiB of portable summary with the full bookmark digest and generation. After launch, the receiving node retries pending profile writes on reopen and during recovery without relaunching. The profile retains inherited ML restrictions even without a bookmark.
 
@@ -280,7 +282,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Suite | Files | Discovery |
 | --- | --- | --- |
 | Python | 77 | `tests/test_*.py` |
-| Web | 154 | `tests/*.test.*` |
+| Web | 155 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
 | Rust integration | 58 | `rust/crates/*/tests/*.rs` |
 | Desktop | 210 | `desktop/src/**/*.test.*` |

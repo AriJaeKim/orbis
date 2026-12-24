@@ -196,7 +196,7 @@ export type LiveChatAction =
       createdAt: string;
     }
   | { type: "START_WAITING"; userMessageId: string; assistantMessageId: string; runId: string; createdAt: string; afterRecordedId?: string }
-  | { type: "STEER_STATUS"; userMessageId: string; delivery: "steering" | "queued" | "waiting" | "unknown" | "rejected"; reason?: string }
+  | { type: "STEER_STATUS"; userMessageId: string; delivery: "steering" | "steered" | "queued" | "waiting" | "unknown" | "rejected"; reason?: string }
   | { type: "SUBMISSION_UPLOADED"; userMessageId: string; uploadIds: string[] }
   | { type: "SUBMISSION_ACCEPTED"; userMessageId: string; uploadIds?: string[]; endedAtMs: number }
   | { type: "SUBMISSION_FAILED"; userMessageId: string; assistantMessageId: string; outcome: "rejected" | "unknown"; reason: string; endedAtMs: number }

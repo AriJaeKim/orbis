@@ -91,7 +91,8 @@ fn only_explicit_runtime_refusal_can_switch_to_queue() {
             assert_eq!(
                 body,
                 json!({"accepted":true,"source":"t3","thread_id":"target",
-                "message_id":"message","run_id":"run","delivery":"queued","status":"queued"})
+                "message_id":"message","run_id":"run","delivery":"queued","delivered_mode":"queued",
+                "status":"queued"})
             );
         }
         for err in [

@@ -293,7 +293,7 @@ impl Session {
                         self.accepted_steer.store(true, Ordering::Relaxed);
                         store.push_event(
                             &self.prompt,
-                            PromptTraceEvent::new("status", "Steer accepted", &id, "ok", elapsed),
+                            PromptTraceEvent::new("status", crate::web_host_routes::prompt_delivery::ACCEPTED_EVENT, &id, "ok", elapsed),
                         );
                     }
                     if final_ack_deadline.is_some() && live.pending.is_none() {

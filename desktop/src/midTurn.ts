@@ -11,6 +11,9 @@ const MAX_MESSAGE_BYTES = 4096;
 const MAX_BODY_BYTES = 8192;
 const MAX_QUEUED_STEERS = 16;
 
+/** An explicit choice while a turn runs. Absent means Auto. */
+export type SendMode = "steer" | "queue";
+
 /** Auto only. An explicit steer can be longer or span multiple lines. */
 export function shouldSteer(text: string, hasAttachments: boolean): boolean {
   // A code point takes at most two UTF-16 units. Avoid splitting large pastes.
@@ -19,9 +22,9 @@ export function shouldSteer(text: string, hasAttachments: boolean): boolean {
     && Array.from(text).length <= MAX_AUTO_CHARS;
 }
 
-/** Accepted into the active turn's queue. The executor may not have read it yet. */
+/** "steered" only when the runner acknowledged it mid-turn. "queued" is accepted but may not be read yet. */
 export interface SteerReceipt {
-  status: "queued";
+  status: "steered" | "queued";
   threadId: string;
   requestId: string;
   steerId: string;
@@ -35,6 +38,8 @@ const errors = {
   busy: "The daemon is busy. Wait before trying again.",
   conflict: "This request ID was already used. Check the thread before resending.",
   queue: "The steer queue is full or unavailable.",
+  stopped: "Emergency stop is on. Message not sent.",
+  stop_unknown: "Orbis could not check the emergency stop. Message not sent.",
   unauthorized: "The daemon refused this session.",
   malformed: "Invalid steer receipt. Check the thread before resending.",
   delivery_unknown: "Delivery is unknown. Check the thread before resending.",
@@ -64,6 +69,8 @@ function classify(error: unknown): SteerErrorCode {
         case "prompt_busy": case "thread_busy": case "harness_busy":
         case "rate_limited": case "too_many_requests": return "busy";
         case "duplicate_request_id": case "client_request_id_conflict": return "conflict";
+        case "estop_active": return "stopped";
+        case "estop_unavailable": return "stop_unknown";
         case "steer_queue_full": case "steer_queue_unavailable": case "steer_store_unavailable": return "queue";
         case "invalid_request": case "invalid_request_id": case "invalid_id":
         case "empty_steer": case "invalid_steer": case "payload_too_large": return "invalid_input";
@@ -102,7 +109,9 @@ export async function steerThread(
     throw new SteerError(classify(error));
   }
 
-  if (!isObj(raw) || raw.schema_version !== DAEMON_API_SCHEMA_VERSION || raw.ok !== true
+  // A daemon without delivered_mode never confirmed a mid-turn delivery.
+  const status = isObj(raw) ? raw.delivered_mode ?? "queued" : undefined;
+  if (!isObj(raw) || (status !== "steered" && status !== "queued") || raw.schema_version !== DAEMON_API_SCHEMA_VERSION || raw.ok !== true
     || raw.delivery !== "active_turn" || raw.target_active !== true
     || typeof raw.queued_count !== "number" || !Number.isSafeInteger(raw.queued_count)
     || raw.queued_count < 1 || raw.queued_count > MAX_QUEUED_STEERS
@@ -111,5 +120,5 @@ export async function steerThread(
     || !/^steer_.+/.test(raw.steer.id) || !isValidResourceId(raw.steer.id)) {
     throw new SteerError("malformed");
   }
-  return { status: "queued", threadId, requestId, steerId: raw.steer.id, queuedCount: raw.queued_count };
+  return { status, threadId, requestId, steerId: raw.steer.id, queuedCount: raw.queued_count };
 }
