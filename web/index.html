@@ -23,6 +23,7 @@
 <style>
   html[data-fw-demo-mode="true"] body > :not(#ossDemoBanner) { display:none !important; }
 </style>
+<script src="/assets/boot_requests.js"></script>
 <script id="fwNetwork">
 if (window.location?.search && new URLSearchParams(window.location.search).getAll("demo").some(v => /^(1|true)$/i.test(v))) {
   document.documentElement.dataset.fwDemoMode = "true";
@@ -107,6 +108,7 @@ function fwPanelRead(url) {
 // After a successful mutation, drop in-flight reads (all, or those under a URL prefix) so later reads never join pre-mutation data.
 function fwPanelReadsInvalidate(prefix) {
   for (const url of [...fwPanelReads.keys()]) if (!prefix || url.startsWith(prefix)) fwPanelReads.delete(url);
+  globalThis.fwRequestCoalescer?.invalidate(prefix);
 }
 // A single in-flight read per mutation epoch. The strip may reuse the latest poll.
 let adhocSnapshot;
@@ -133,12 +135,29 @@ function fwReadAdhoc(force = false) {
 function fwAfterPaint(work) {
   window.requestAnimationFrame(() => setTimeout(work, 0));
 }
+// One resume arrives as several events. Every recovery runs once, after the last of them.
+const FW_RECONNECT_DEBOUNCE_MS = 100;
+const fwRecoveries = new Set();
+let fwReconnectTimer = 0;
 function fwOnReconnect(recover) {
-  const visible = () => { if (!document.hidden) recover(); };
-  window.addEventListener("online", visible);
-  window.addEventListener("pageshow", visible);
-  document.addEventListener("visibilitychange", visible);
-  document.addEventListener("resume", visible);
+  fwRecoveries.add(recover);
+  if (fwRecoveries.size > 1) return;
+  const schedule = () => {
+    if (document.hidden) return;
+    clearTimeout(fwReconnectTimer);
+    fwReconnectTimer = setTimeout(() => {
+      if (document.hidden) return;
+      for (const run of fwRecoveries) {
+        // One failed recovery must not stop the others.
+        try { run(); } catch (error) { console.error(error); }
+      }
+    }, FW_RECONNECT_DEBOUNCE_MS);
+  };
+  window.addEventListener("online", schedule);
+  // A first page load also fires pageshow. Only a page restored from the back-forward cache needs recovery.
+  window.addEventListener("pageshow", event => { if (event.persisted) schedule(); });
+  document.addEventListener("visibilitychange", schedule);
+  document.addEventListener("resume", schedule);
 }
 // Install before startup polls. Only a definite 401 can trigger a single retry.
 (function installSessionRefresh() {
@@ -45820,7 +45839,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     updateGoalClarity();
     renderCustomizeModal();
     wireEvents();
-    refreshLicenseTag();
+    window.fwWhenShown("settingsLicenseTag", refreshLicenseTag);
     wireLiveExtras();
     initPass8Ui();
     initPass13Ux();
@@ -74468,6 +74487,7 @@ function openServerOrigin(raw) {
   }
 
   var ragEngineLive = false;
+  var ragEngineShown = false;
   var ragEngineLoad = null;
   function loadRagEngine() {
     if (!ragEngineLoad) ragEngineLoad = fetchRagEngine().finally(() => { ragEngineLoad = null; });
@@ -77256,7 +77276,7 @@ function openServerOrigin(raw) {
   // returns, and tell the iOS shell so it hides its native gear, which otherwise sits on top
   // of the sheet's Close button (web z-index cannot reach a native view).
   function reloadOfflineSettingsData() {
-    if (!ragEngineLive) loadRagEngine();
+    if (ragEngineShown && !ragEngineLive) loadRagEngine();
     if (!loopsCatalogLive) loadLoopsCatalog();
   }
   const settingsSheetBackdrop = document.getElementById("settingsBackdrop");
@@ -77277,9 +77297,12 @@ function openServerOrigin(raw) {
 
   // Initial hydration
   loadCustomProviders();
-  loadRagEngine();
+  window.fwWhenShown(["tab-fleet", "fwEngineRagEngineGroup"], () => {
+    ragEngineShown = true;
+    loadRagEngine();
+  });
   loadLoopsCatalog();
-  refreshUpdaterStatus();
+  window.fwWhenShown(["fwUpdaterMetaPanel", "settingsCoreBundledStatus", "coreBundledStatus"], refreshUpdaterStatus);
   refreshBackingFileInfo();
   fwVisibleInterval(() => {
     if (document.hidden) return;
@@ -88002,7 +88025,7 @@ html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
         for (const peer of selectors()) if (peer.dataset.userCore === s.dataset.userCore) peer.value = s.value;
       };
     }
-    show(rows.find(r => r.id === id));
+    if (spec) show(rows.find(r => r.id === id));
   }
   function action(id,run) {
     el(id).onclick = async () => {
@@ -88010,10 +88033,13 @@ html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
       try { await run(); } catch (e) { message.textContent = e.message; }
     };
   }
-  async function init() {
-    spec = await api("/template");
+  async function openEditor() {
+    if (!rows.length) await refresh();
+    const template = await api("/template");
+    if (spec) return;
+    spec = template;
     fields();
-    await refresh();
+    show(rows.find(r => r.id === picker.value));
     picker.onchange = () => show(rows.find(r => r.id === picker.value));
     action("coreNew", () => show());
     action("coreClone", () => show(rows.find(r => r.id === editing),true));
@@ -88050,7 +88076,17 @@ html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
       message.textContent = "Review the imported Core before saving.";
     });
   }
-  init().catch(e => { message.textContent = e.message; });
+  const report = e => { message.textContent = e.message; };
+  const editor = el("userCores");
+  const load = () => {
+    if (!editor.open || spec) return;
+    message.textContent = "";
+    openEditor().catch(report);
+  };
+  // The composer lists need the Cores at startup. Only the editor needs the template.
+  refresh().catch(report);
+  editor.addEventListener("toggle", load);
+  load();
 })();
 </script>
 <style>

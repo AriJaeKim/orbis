@@ -484,7 +484,7 @@
     const api = { panel, refreshAll, selectTab, getState: () => state };
     panel.__fwSafetyHooksApi = api;
     host.append(panel);
-    if (cfg.autoLoad !== false) refreshAll();
+    if (cfg.autoLoad !== false) (globalThis.fwWhenShown || ((_, run) => run()))(panel, refreshAll);
     return api;
   }
   const exported = { mount, apiJson, SECTIONS, PANEL_ID };
