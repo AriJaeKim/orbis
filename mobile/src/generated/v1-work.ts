@@ -266,6 +266,15 @@ export type ThreadClearEvent = {
   cleared_count: number;
   handoff_message_id: string;
 };
+export type ThreadCreateRequest = {
+  effort?: string | null;
+  id?: string | null;
+  initial_message?: string | null;
+  model?: string;
+  project_id?: string | null;
+  provider?: string;
+  title?: string | null;
+};
 export type ThreadDeleted = {
   ok: boolean;
   schema_version: number;
@@ -290,6 +299,7 @@ export type ThreadMessage = {
 };
 export type ThreadMetadata = {
   archived: boolean;
+  effort: string | null;
   id: string;
   model: string;
   permission_ceiling?: string | null;
@@ -315,6 +325,7 @@ export type ThreadOverrides = {
 };
 export type ThreadPatch = {
   archived?: boolean | null;
+  effort?: string | null;
   model?: string | null;
   permission_ceiling?: string | null;
   pinned?: boolean | null;
@@ -385,6 +396,7 @@ export type ThreadRecord = {
   archived?: boolean;
   clear_events?: Array<ThreadClearEvent>;
   created_at: string;
+  effort?: string | null;
   host_name?: string | null;
   id: string;
   messages: Array<ThreadMessage>;

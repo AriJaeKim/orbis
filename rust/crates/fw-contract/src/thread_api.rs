@@ -90,6 +90,25 @@ pub enum Nullable<T> {
 }
 
 #[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadCreateRequest {
+    pub id: Option<String>,
+    pub title: Option<String>,
+    /// Omit to use the default provider. Null is rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub provider: Option<String>,
+    /// Omit to use the default model. Null is rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub model: Option<String>,
+    pub project_id: Option<String>,
+    /// Null or "" uses the model default.
+    pub effort: Option<String>,
+    pub initial_message: Option<String>,
+}
+
+#[derive(JsonSchema)]
 pub struct ThreadSummary {
     /// The computer that runs this thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,6 +123,9 @@ pub struct ThreadSummary {
     /// CLI runs. False with `read_only`: the saved ceiling is missing or invalid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_ceiling_user_selected: Option<bool>,
+    /// Saved reasoning effort. Absent uses the model default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub role: Nullable<String>,
     pub project_id: Nullable<String>,
     pub created_at: String,
@@ -630,6 +652,10 @@ pub fn describe(
         ),
         ("GET", THREAD_OUTPUT) => (None, content::<ThreadOutputResponse>(schemas)),
         ("GET", "/v1/threads") => (None, content::<ThreadListResponse>(schemas)),
+        ("POST", "/v1/threads") => (
+            Some(content::<ThreadCreateRequest>(schemas)),
+            content::<ThreadClearResponse>(schemas),
+        ),
         ("GET", "/v1/threads/{id}" | "/v1/delegates") => {
             thread_parameters(route.path, operation);
             return;

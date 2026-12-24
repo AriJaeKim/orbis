@@ -206,6 +206,7 @@ export function applyHistoryPage(state: WorkspaceHistory, page: DaemonThreadPage
     clear_events: result.thread.clear_events,
     ...(existing && {
       title: existing.title, pinned: existing.pinned, archived: existing.archived, starred: existing.starred,
+      effort: existing.effort,
     }),
   };
   const next = applyPromptThreadUpdate(workspace, thread);

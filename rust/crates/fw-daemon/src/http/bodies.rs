@@ -43,6 +43,9 @@ pub(super) struct CreateThreadBody {
     pub(super) model: String,
     #[serde(default)]
     pub(super) project_id: Option<String>,
+    /// Saved reasoning effort for the thread. Null or "" keeps the default.
+    #[serde(default)]
+    pub(super) effort: Option<String>,
     /// First user prompt, recorded atomically with the new thread so a send
     /// that fails afterwards cannot leave an empty thread behind.
     #[serde(default)]

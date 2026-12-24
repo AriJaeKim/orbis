@@ -3,6 +3,8 @@
 //! acknowledged the text, `queued` while it waits, `started` for a normal turn.
 
 use super::*;
+use crate::runner::AgyMode;
+use std::borrow::Cow;
 use std::ops::ControlFlow::{self, Break, Continue};
 
 /// A live runner reserves a steer within one 40 ms poll. An item still waiting after
@@ -114,8 +116,19 @@ fn estop_refusal(cfg: &WebHostConfig) -> Option<Response> {
 fn has_unsupported_steer_options(req: &PromptRequest) -> bool {
     !req.attachments.is_empty()
         || req.permission_mode.is_some()
-        || req.read_only == Some(true)
+        || AgyMode::resolve(req.mode.as_deref(), req.read_only == Some(true), None) == AgyMode::Plan
         || req.task_packet.is_some()
+}
+
+/// The queue's name for a request ID. Prompt IDs may hold characters or lengths the
+/// queue refuses, so those are hashed instead of losing their duplicate check.
+fn steer_key(id: &str) -> Cow<'_, str> {
+    use sha2::{Digest, Sha256};
+    if validate_id(id).is_ok() {
+        Cow::Borrowed(id)
+    } else {
+        Cow::Owned(hex::encode(Sha256::digest(id.as_bytes())))
+    }
 }
 
 /// Apply `delivery_mode` before the thread's prompt slot is taken. `Break` is the final
@@ -150,18 +163,20 @@ pub(super) fn deliver(
     }
     // A message already accepted as a steer must not run again as its own turn. Look
     // after reading `running`, so a turn that ends meanwhile cannot hide the steer.
-    let keys = || {
-        [req.client_request_id.as_deref(), prompt_id]
-            .into_iter()
-            .flatten()
-            .filter(|id| validate_id(id).is_ok())
+    let keys: Vec<_> = [req.client_request_id.as_deref(), prompt_id]
+        .into_iter()
+        .flatten()
+        .map(steer_key)
+        .collect();
+    let accepted_steer = || {
+        keys.iter().find_map(|key| match cfg.prompt_steer_queue.was_accepted(thread, key) {
+            Ok(false) => None,
+            Ok(true) => Some(error(409, "duplicate_request_id")),
+            Err((status, code)) => Some(error(status, code)),
+        })
     };
-    for key in keys() {
-        match cfg.prompt_steer_queue.was_accepted(thread, key) {
-            Ok(false) => {}
-            Ok(true) => return Break(error(409, "duplicate_request_id")),
-            Err((status, code)) => return Break(error(status, code)),
-        }
+    if let Some(refused) = accepted_steer() {
+        return Break(refused);
     }
     let Some(running) = running else { return Continue(None) };
     match mode {
@@ -170,7 +185,7 @@ pub(super) fn deliver(
                 return Break(error(409, "steer_options_unsupported"));
             }
             let body = json!({
-                "thread_id": thread, "message": req.prompt, "requestId": keys().next(), "whenIdle": "reject",
+                "thread_id": thread, "message": req.prompt, "requestId": keys.first(), "whenIdle": "reject",
             });
             let response =
                 respond_prompt_steer("POST", None, body.to_string().as_bytes(), Some(cfg), now);
@@ -212,6 +227,16 @@ pub(super) fn deliver(
                     return Break(refused);
                 }
                 if let Some(lock) = free {
+                    // A concurrent copy may have been queued, or have run, during the wait.
+                    // The journal answers for its own turns. Without it, ask the trace.
+                    if let Some(refused) = accepted_steer() {
+                        return Break(refused);
+                    }
+                    if !started_turn(None)
+                        && prompt_id.is_some_and(|id| cfg.prompt_trace_store.snapshot(id, None).found)
+                    {
+                        return Break(error(409, "duplicate_request_id"));
+                    }
                     return Continue(lock);
                 }
                 std::thread::sleep(POLL);
@@ -229,7 +254,7 @@ pub(super) fn deliver(
             }
             let active = cfg.is_thread_prompt_active(thread);
             match cfg.prompt_steer_queue.enqueue_submission(
-                thread, &req.prompt, now, keys().next(), IdleDispatchMode::Queue, active,
+                thread, &req.prompt, now, keys.first().map(AsRef::as_ref), IdleDispatchMode::Queue, active,
             ) {
                 Ok((item, count)) => Break(steer_receipt(cfg, thread, &item, count, active)),
                 Err((status, code)) => Break(error(status, code)),

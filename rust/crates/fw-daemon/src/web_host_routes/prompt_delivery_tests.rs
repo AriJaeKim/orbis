@@ -190,7 +190,13 @@ fn prompt_with_steer_mode_joins_the_running_turn_and_keeps_its_limits() {
         for mode in ["steer", "interrupt"] {
             assert_eq!(post(&cfg, "/v1/prompt", &prompt("first", "p1", Some(mode))).status, 409);
         }
-        for (field, value) in [("read_only", json!(true)), ("permission_mode", json!("default"))] {
+        for (field, value) in [
+            ("read_only", json!(true)),
+            ("permission_mode", json!("default")),
+            ("mode", json!("plan")),
+            ("mode", json!("read_only")),
+            ("mode", json!(" Read-Only ")),
+        ] {
             let mut limited = prompt("limited", "p3", Some("steer"));
             limited[field] = value;
             let refused = post(&cfg, "/v1/prompt", &limited);
@@ -251,6 +257,7 @@ fn interrupt_fallback_refuses_limits_it_cannot_apply() {
     let limits = [
         ("read_only", json!(true)),
         ("permission_mode", json!("default")),
+        ("mode", json!("plan")),
         ("task_packet", packet),
     ];
     // Every request waits out the interrupt, so run them side by side.
@@ -286,11 +293,7 @@ fn estop_pressed_during_the_interrupt_wait_refuses_the_message() {
             ready.recv_timeout(TURN).unwrap();
             let second = scope.spawn(|| post(&cfg, "/v1/prompt", &prompt("second", "p2", Some("interrupt"))));
             // Admission has passed once the running turn has been told to stop.
-            let until = Instant::now() + TURN;
-            while cfg.active_thread_prompts.lock().unwrap()["thread"].signal.load(Ordering::Acquire) != PROMPT_INTERRUPTED {
-                assert!(Instant::now() < until, "the turn was never interrupted");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            wait_for_interrupt(&cfg);
             crate::estop::engage(dir.path(), None, Utc::now()).unwrap();
             if stops_late {
                 release.send(()).unwrap();
@@ -367,4 +370,100 @@ fn steer_retried_after_its_turn_ended_never_runs_twice() {
         assert!(ready.try_recv().is_err(), "the steer ran again as its own turn");
         assert!(cfg.prompt_steer_queue.list("thread").is_empty());
     }
+}
+
+#[test]
+fn only_read_only_modes_count_as_a_limit() {
+    for (mode, limited) in [("plan", true), ("read_only", true), ("READ-ONLY", true), ("auto", false), ("accept-edits", false)] {
+        let req: PromptRequest = serde_json::from_value(json!({"prompt":"hi", "mode":mode})).unwrap();
+        assert_eq!(has_unsupported_steer_options(&req), limited, "{mode}");
+    }
+}
+
+#[test]
+fn every_valid_prompt_id_keeps_its_duplicate_check() {
+    let long = "a".repeat(128);
+    let ids = ["turn.1", "run:42", "_lead", "con", long.as_str()];
+    for id in ids {
+        assert!(is_valid_thread_output_id(id) && validate_id(id).is_err(), "{id}");
+        assert!(validate_id(&steer_key(id)).is_ok(), "{id}");
+        assert_eq!(steer_key(id), steer_key(id));
+    }
+    assert_ne!(steer_key("turn.1"), steer_key("turn:1"));
+    assert_eq!(steer_key("p2"), "p2");
+
+    let dir = TempDir::new("steer-any-id");
+    let (cfg, ready, release) = turns(&dir, false);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| post(&cfg, "/v1/prompt", &prompt("first", "p1", None)));
+        ready.recv_timeout(TURN).unwrap();
+        for id in ids {
+            let message = prompt("second", id, Some("steer"));
+            assert_eq!(body(&post(&cfg, "/v1/prompt", &message))["delivered_mode"], "queued", "{id}");
+            assert_eq!(code(&post(&cfg, "/v1/prompt", &message)), "duplicate_request_id", "{id}");
+        }
+        assert_eq!(cfg.prompt_steer_queue.list("thread").len(), ids.len());
+        release.send(()).unwrap();
+        first.join().unwrap();
+    });
+    // The retry is still refused once the turn has ended.
+    for id in ids {
+        let again = post(&cfg, "/v1/prompt", &prompt("second", id, Some("interrupt")));
+        assert_eq!(code(&again), "duplicate_request_id", "{id}");
+    }
+}
+
+/// Waits until the running turn has been told to stop.
+fn wait_for_interrupt(cfg: &WebHostConfig) {
+    let until = Instant::now() + TURN;
+    while cfg.active_thread_prompts.lock().unwrap()["thread"].signal.load(Ordering::Acquire) != PROMPT_INTERRUPTED {
+        assert!(Instant::now() < until, "the turn was never interrupted");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn interrupt_rechecks_for_a_copy_queued_while_it_waited() {
+    let dir = TempDir::new("steer-overlap-queued");
+    let (cfg, ready, release) = turns(&dir, true);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| post(&cfg, "/v1/prompt", &prompt("first", "p1", None)));
+        ready.recv_timeout(TURN).unwrap();
+        let second = scope.spawn(|| post(&cfg, "/v1/prompt", &prompt("second", "run:2", Some("interrupt"))));
+        wait_for_interrupt(&cfg);
+        // The other copy gave up waiting and was queued, then its text was delivered.
+        cfg.prompt_steer_queue.enqueue_submission(
+            "thread", "second", Utc::now(), Some(&steer_key("run:2")), IdleDispatchMode::Queue, true,
+        ).unwrap();
+        assert_eq!(cfg.prompt_steer_queue.drain("thread").len(), 1);
+        release.send(()).unwrap();
+        first.join().unwrap();
+        // Lets a wrongly started turn finish, so a regression fails instead of hanging.
+        release.send(()).unwrap();
+        assert_eq!(code(&second.join().unwrap()), "duplicate_request_id");
+    });
+    assert!(ready.try_recv().is_err(), "the message ran again");
+}
+
+#[test]
+fn overlapping_interrupts_with_one_prompt_id_run_once() {
+    let dir = TempDir::new("steer-overlap-ran");
+    let (cfg, ready, release) = turns(&dir, true);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| post(&cfg, "/v1/prompt", &prompt("first", "p1", None)));
+        ready.recv_timeout(TURN).unwrap();
+        let copies = [(); 2].map(|()| {
+            scope.spawn(|| post(&cfg, "/v1/prompt", &prompt("second", "p2", Some("interrupt"))))
+        });
+        wait_for_interrupt(&cfg);
+        for _ in 0..3 {
+            release.send(()).unwrap();
+        }
+        first.join().unwrap();
+        let mut statuses = copies.map(|copy| copy.join().unwrap().status);
+        statuses.sort_unstable();
+        assert_eq!(statuses, [200, 409]);
+    });
+    assert!(ready.recv_timeout(TURN).unwrap().contains("second"));
+    assert!(ready.try_recv().is_err(), "both copies ran");
 }
