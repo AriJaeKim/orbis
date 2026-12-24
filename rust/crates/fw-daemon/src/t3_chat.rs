@@ -23,6 +23,8 @@ use mailbox_send::mailbox_send_with;
 pub(crate) use mailbox_send::{Request, SendOutcome, TargetState, mailbox_send, target_state, thread_provider};
 mod mcp;
 pub(crate) use mcp::close_sessions;
+#[cfg(test)]
+pub(crate) use mcp::CLOSED;
 mod project;
 pub(crate) use project::project_export;
 pub(crate) mod transfer;
@@ -276,6 +278,8 @@ pub(crate) enum DeliveryError {
     Runtime,
     Interaction,
     NotSendable,
+    /// ESTOP was engaged before anything was sent.
+    Stopped,
 }
 
 impl From<std::io::Error> for DeliveryError {
@@ -424,7 +428,9 @@ pub(crate) fn respond(
                 && state.is_none_or(|root| sendable(root, thread))
         })
     };
-    let recheck = |persist| eligible() && allowed(persist);
+    let recheck = |persist| {
+        !state.is_some_and(crate::estop::active) && eligible() && allowed(persist)
+    };
     let options = Delivery {
         port: service.port, mode, request_id, retry_only: push.retry_only, waiting,
         recheck: Some(&recheck),

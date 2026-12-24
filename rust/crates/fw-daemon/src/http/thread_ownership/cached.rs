@@ -16,7 +16,7 @@ const MAX_SAVED_BYTES: u64 = 24 * 1024 * 1024;
 const MAX_LINK_FILES: usize = 16;
 const MAX_CHECKED: usize = 4096;
 const MAX_ENCODED: usize = 32;
-const MAX_ENCODED_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_ENCODED_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stamp {
@@ -202,17 +202,33 @@ impl ListKey {
     }
 }
 
-struct Encoded {
-    bytes: Vec<u8>,
-    coding: Option<Coding>,
-    tag: String,
+pub(super) struct Encoded {
+    pub(super) bytes: Vec<u8>,
+    pub(super) coding: Option<Coding>,
+    pub(super) tag: String,
 }
 
 type Key = (blake3::Hash, Option<Coding>);
+type Answers = Vec<(Key, Instant, Arc<Encoded>)>;
+
+pub(super) fn keep(kept: &mut Answers, key: Key, encoded: &Arc<Encoded>) {
+    kept.retain(|(k, used, _)| *k != key && used.elapsed() < UNUSED);
+    // An oversized answer would push out every other one and then itself.
+    if encoded.bytes.len() > MAX_ENCODED_BYTES {
+        return;
+    }
+    kept.push((key, Instant::now(), Arc::clone(encoded)));
+    while kept.len() > MAX_ENCODED
+        || kept.iter().map(|(.., entry)| entry.bytes.len()).sum::<usize>() > MAX_ENCODED_BYTES
+    {
+        let oldest = kept.iter().enumerate().min_by_key(|(_, (_, used, _))| *used).map(|(at, _)| at);
+        kept.swap_remove(oldest.unwrap_or(0));
+    }
+}
 
 /// Like `tagged_json`, but compress and tag each distinct body once.
 pub(super) fn tagged(head: &Head, body: Vec<u8>) -> Response {
-    static ENCODED: Mutex<Vec<(Key, Instant, Arc<Encoded>)>> = Mutex::new(Vec::new());
+    static ENCODED: Mutex<Answers> = Mutex::new(Vec::new());
     let coding = (head.method != "HEAD")
         .then(|| negotiate(head.accept_encoding.as_deref(), body.len()))
         .flatten();
@@ -228,15 +244,7 @@ pub(super) fn tagged(head: &Head, body: Vec<u8>) -> Response {
             None => (body, None),
         };
         let encoded = Arc::new(Encoded { tag: etag(&bytes), bytes, coding });
-        let mut kept = lock(&ENCODED);
-        kept.retain(|(k, used, _)| *k != key && used.elapsed() < UNUSED);
-        kept.push((key, Instant::now(), Arc::clone(&encoded)));
-        while kept.len() > MAX_ENCODED
-            || kept.iter().map(|(.., entry)| entry.bytes.len()).sum::<usize>() > MAX_ENCODED_BYTES
-        {
-            let oldest = kept.iter().enumerate().min_by_key(|(_, (_, used, _))| *used).map(|(at, _)| at);
-            kept.swap_remove(oldest.unwrap_or(0));
-        }
+        keep(&mut lock(&ENCODED), key, &encoded);
         encoded
     });
     tagged_bytes(head, &encoded.bytes, encoded.coding.map(Coding::name), &encoded.tag, "no-store")

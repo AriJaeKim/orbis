@@ -238,7 +238,7 @@ impl Page {
         for pair in query.split_terminator('&') {
             let (name, raw) = pair.split_once('=').ok_or("invalid_query")?;
             let value = decode_query_component(raw)?;
-            let number = || !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit());
+            let number = || digits(&value);
             match name {
                 "limit" if page.limit.is_none() && number() => {
                     let n = value.parse().map_err(|_| "invalid_limit")?;
@@ -302,6 +302,8 @@ impl Page {
             || (page.before_trace_id.is_some() && page.before_seq.is_none())
             || (page.tail && (anchored || page.since.is_some()))
             || (page.since.is_some() && anchored)
+            // A sequence only pages traces, which a summary omits.
+            || (page.before_seq.is_some() && page.view == Some(View::Summary))
         {
             return Err("invalid_query");
         }
@@ -566,7 +568,7 @@ pub(super) fn outputs(
 #[path = "pages.rs"]
 mod pages;
 pub(crate) use pages::ListPage;
-use pages::{View, since};
+use pages::{View, digits, since};
 #[path = "saved_history.rs"]
 mod saved;
 #[path = "subthreads.rs"]

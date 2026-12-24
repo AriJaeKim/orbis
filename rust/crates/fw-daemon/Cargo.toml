@@ -35,6 +35,8 @@ blake3 = "=1.8.9"
 memchr = "=2.8.3"
 # Atom/RSS parsing for the account watch. It never expands DTD or external entities.
 quick-xml = { version = "=0.42.0", default-features = false }
+# HTML tokenizer for feed bodies. It is tokenized for text and image URLs, never rendered.
+html5gum = { version = "=0.9.2", default-features = false }
 webpki-roots = "=1.0.12"
 httparse = "=1.10.1"
 rustls = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }

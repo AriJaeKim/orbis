@@ -3,6 +3,7 @@ use super::*;
 use std::sync::{Arc, Mutex, PoisonError};
 
 type Seen = Arc<Mutex<Vec<String>>>;
+type OnCall = Box<dyn Fn(&Value) + Send>;
 
 struct Server {
     port: u16,
@@ -12,6 +13,11 @@ struct Server {
 
 impl Server {
     fn start() -> Self {
+        Self::start_with(Box::new(|_| ()))
+    }
+
+    /// `on_call` sees each request before the reply.
+    fn start_with(on_call: OnCall) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let seen = Seen::default();
@@ -19,7 +25,7 @@ impl Server {
         let (log, refuse) = (Arc::clone(&seen), Arc::clone(&refuse_ping));
         thread::spawn(move || {
             for stream in listener.incoming() {
-                serve(stream.unwrap(), &log, refuse.load(std::sync::atomic::Ordering::Acquire));
+                serve(stream.unwrap(), &log, refuse.load(std::sync::atomic::Ordering::Acquire), &on_call);
             }
         });
         Self { port, seen, refuse_ping }
@@ -42,7 +48,7 @@ impl Server {
     }
 }
 
-fn serve(mut stream: TcpStream, log: &Seen, refuse_ping: bool) {
+fn serve(mut stream: TcpStream, log: &Seen, refuse_ping: bool, on_call: &OnCall) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
@@ -60,6 +66,7 @@ fn serve(mut stream: TcpStream, log: &Seen, refuse_ping: bool) {
     let body = if delete { Value::Null } else { wire::parse(&bytes).unwrap() };
     let method = body["method"].as_str().unwrap_or("DELETE").to_owned();
     log.lock().unwrap_or_else(PoisonError::into_inner).push(method.clone());
+    on_call(&body);
     let result = match method.as_str() {
         "initialize" => json!({"protocolVersion":PROTOCOL}),
         "ping" if refuse_ping => return,
@@ -147,8 +154,123 @@ fn an_emergency_stop_during_preparation_sends_nothing() {
         pool.close();
         Some(client::LocalClient::fixture("fixture-only"))
     });
-    assert_eq!(sent, Err(Failure::NotSendable));
+    assert_eq!(sent, Err(Failure::Stopped));
     assert_eq!(server.count("tools/call"), 0);
+}
+
+#[test]
+fn the_caller_is_asked_before_an_emergency_stop_is_reported() {
+    let server = Server::start();
+    let dir = runtime(server.port);
+    let pool = pool();
+    // Warm the session, so that only the check before the tool call can ask.
+    send_once(pool, dir.path(), server.port).unwrap();
+    let asked = std::cell::Cell::new(0);
+    let recheck = |_| {
+        asked.set(asked.get() + 1);
+        false
+    };
+    let options = Delivery {
+        port: server.port, mode: DeliveryMode::Queue, request_id: None, retry_only: false,
+        recheck: Some(&recheck), waiting: false,
+    };
+    let sent = send_with(pool, dir.path(), THREAD, "hello", options, || panic!("the session is warm"));
+    assert_eq!((sent, asked.get()), (Err(Failure::NotSendable), 1));
+    assert_eq!(server.count("tools/call"), 1);
+}
+
+struct Online(u16);
+impl crate::live_routes::ServiceProbeBackend for Online {
+    fn probe_services(
+        &self,
+    ) -> std::collections::BTreeMap<String, crate::live_routes::LocalServiceStatus> {
+        let status = crate::live_routes::LocalServiceStatus { up: true, port: self.0, latency_ms: None };
+        [("t3_code".into(), status)].into()
+    }
+}
+
+/// A T3 folder with one running thread, and services that reach it through the shared pool.
+fn running_thread(
+    on_call: impl FnOnce(std::path::PathBuf) -> OnCall,
+) -> (Server, crate::storage::tests::TempDir, crate::live_routes::LiveServices) {
+    let dir = crate::storage::tests::TempDir::new("t3-estop-transfer");
+    let path = dir.path().join("statev2.sqlite");
+    rusqlite::Connection::open(&path).unwrap().execute_batch(
+        "CREATE TABLE orchestration_v2_projection_threads(thread_id,archived_at,deleted_at);
+         INSERT INTO orchestration_v2_projection_threads VALUES('one',NULL,NULL);
+         CREATE TABLE orchestration_v2_projection_runs(thread_id,completed_at);
+         INSERT INTO orchestration_v2_projection_runs VALUES('one',NULL);
+         CREATE TABLE orchestration_v2_projection_subagents(thread_id,completed_at);",
+    ).unwrap();
+    let server = Server::start_with(on_call(path));
+    let data = json!({"port":server.port,"origin":format!("http://127.0.0.1:{}", server.port)});
+    std::fs::write(dir.path().join("server-runtime.json"), data.to_string()).unwrap();
+    std::fs::write(dir.path().join(client::FIXTURE_GRANT), "").unwrap();
+    let mut live = crate::live_routes::LiveServices::new()
+        .with_service_prober(Arc::new(Online(server.port)));
+    live.bridge_userdata = Some(dir.path().into());
+    live.daemon_dir = Some(dir.path().join("daemon"));
+    (server, dir, live)
+}
+
+#[test]
+fn a_transfer_stops_t3_work_while_estop_is_active_and_polled() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (server, _dir, live) = running_thread(|path| {
+        Box::new(move |body| {
+            // Every request that prepares a call races with another engage.
+            if body["method"] != "tools/call" {
+                return close_sessions();
+            }
+            let sql = match body["params"]["name"].as_str().unwrap() {
+                "t3_thread_interrupt" => "UPDATE orchestration_v2_projection_runs SET completed_at=1",
+                "t3_thread_organize" => "UPDATE orchestration_v2_projection_threads SET archived_at=1",
+                other => panic!("unexpected {other}"),
+            };
+            rusqlite::Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+        })
+    });
+    let root = live.daemon_dir.clone().unwrap();
+    crate::estop::engage(&root, None, chrono::Utc::now()).unwrap();
+    let done = AtomicBool::new(false);
+    let stopped = thread::scope(|scope| {
+        scope.spawn(|| {
+            let bus = crate::sse::EventBus::new();
+            while !done.load(Ordering::Acquire) {
+                crate::estop::poll(&root, &bus);
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let stopped = crate::t3_chat::transfer::stop(&live, "one");
+        done.store(true, Ordering::Release);
+        stopped
+    });
+    crate::estop::clear(&root).unwrap();
+    assert_eq!(stopped, Ok(()));
+    assert_eq!(server.count("tools/call"), 2);
+}
+
+#[test]
+fn a_transfer_launches_nothing_while_estop_is_active() {
+    let (server, _dir, live) = running_thread(|_| Box::new(|_| ()));
+    let root = live.daemon_dir.clone().unwrap();
+    let checkpoint = crate::t3_handoff::Checkpoint {
+        source_node: "source".into(), source_thread_id: "one".into(), title: "Demo".into(),
+        repo_remote_url: "https://git.example/team/demo".into(), branch: "topic".into(),
+        head_sha: "0".repeat(40), handoff_summary: "Demo".into(), bookmark_sha256: None,
+        generation: None, ml_tainted: false, auto_failover: false, epoch: 1,
+        active_node: "source".into(), tombstone_target_node: None, resumed_thread_id: None,
+        updated_at_secs: 0,
+    };
+    let launch = || crate::t3_chat::transfer::launch(&live, "p", &checkpoint, "key");
+    crate::estop::engage(&root, None, chrono::Utc::now()).unwrap();
+    // This code releases the takeover claim, so the launch can run after the stop is cleared.
+    assert_eq!(launch(), Err("t3_unavailable"));
+    assert_eq!(server.count("tools/call"), 0);
+    crate::estop::clear(&root).unwrap();
+    // Another test may engage ESTOP and close the shared sessions during one attempt.
+    let sent = (0..20).any(|_| launch() == Err("t3_launch_unconfirmed"));
+    assert!(sent && server.count("tools/call") == 1);
 }
 
 #[test]

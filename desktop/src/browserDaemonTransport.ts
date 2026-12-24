@@ -192,7 +192,8 @@ async function fetchWithTimeout(
 ): Promise<TimedFetch> {
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   if (init.signal?.aborted) controller?.abort();
-  init.signal?.addEventListener("abort", () => controller?.abort(), { once: true });
+  const forwardAbort = () => controller?.abort();
+  init.signal?.addEventListener("abort", forwardAbort, { once: true });
   const deadlineMs = Date.now() + timeoutMs;
   let timedOut = false;
   let timeoutListener: (() => void) | null = null;
@@ -204,6 +205,7 @@ async function fetchWithTimeout(
   const cleanup = () => {
     timeoutListener = null;
     clearTimeout(timer);
+    init.signal?.removeEventListener("abort", forwardAbort);
   };
   try {
     const response = await fetch(url, {

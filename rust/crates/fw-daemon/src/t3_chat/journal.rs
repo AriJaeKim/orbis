@@ -124,6 +124,7 @@ pub(super) fn once(
                     error(403, "t3_runtime_restricted")
                 }
                 DeliveryError::NotSendable => error(409, "t3_thread_not_sendable"),
+                DeliveryError::Stopped => error(503, crate::estop::BLOCKED),
                 DeliveryError::Unconfirmed => unreachable!(),
             }
         }
@@ -321,6 +322,7 @@ mod tests {
         for (refusal, status) in [
             (DeliveryError::RuntimeChanged, 503),
             (DeliveryError::NotSendable, 409),
+            (DeliveryError::Stopped, 503),
             (DeliveryError::Runtime, 403),
             (DeliveryError::Unavailable, 503),
         ] {

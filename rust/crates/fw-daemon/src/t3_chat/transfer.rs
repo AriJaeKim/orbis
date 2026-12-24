@@ -143,11 +143,17 @@ type Transfer<T> = Result<T, &'static str>;
 const STOP: &str = "t3_stop_unconfirmed";
 const LAUNCH: &str = "t3_launch_unconfirmed";
 
-fn call(live: &LiveServices, name: &str, args: Value) -> Transfer<Value> {
+/// Without `recheck` the call must only stop work, because ESTOP then does not refuse it.
+fn call(
+    live: &LiveServices, name: &str, args: Value, recheck: Option<&dyn Fn(bool) -> bool>,
+) -> Transfer<Value> {
     let dir = live.bridge_userdata.as_deref().ok_or("t3_unavailable")?;
-    let port = bridge(Some(live)).filter(|b| b.up).ok_or("t3_unavailable")?.port;
+    let Some(service) = bridge(Some(live)).filter(|b| b.up) else {
+        super::cache::forget(dir);
+        return Err("t3_unavailable");
+    };
     // No CLI equivalent preserves the takeover key or confirms an archive.
-    let result = mcp::handoff(dir, port, name, args).map_err(|err| transfer_error(name, err));
+    let result = mcp::handoff(dir, service.port, name, args, recheck).map_err(|err| transfer_error(name, err));
     super::cache::forget(dir);
     result
 }
@@ -156,7 +162,7 @@ pub(crate) fn transfer_error(name: &str, err: super::DeliveryError) -> &'static 
     use super::DeliveryError::*;
     match err {
         Runtime | Interaction => "t3_runtime_restricted",
-        Unavailable | RuntimeChanged | NotSendable if name == "t3_thread_launch" => "t3_unavailable",
+        Unavailable | RuntimeChanged | NotSendable | Stopped if name == "t3_thread_launch" => "t3_unavailable",
         Unconfirmed if name == "t3_thread_launch" => LAUNCH,
         _ => STOP,
     }
@@ -182,6 +188,7 @@ pub(crate) fn stop(live: &LiveServices, id: &str) -> Transfer<()> {
             live,
             "t3_thread_interrupt",
             json!({"threadId":id,"stop":true}),
+            None,
         )?;
     }
     // Interrupt acknowledgement can precede projection completion.
@@ -198,6 +205,7 @@ pub(crate) fn stop(live: &LiveServices, id: &str) -> Transfer<()> {
                 live,
                 "t3_thread_organize",
                 json!({"threadId":id,"action":"archive"}),
+                None,
             )?;
         }
         _ => {}
@@ -221,7 +229,9 @@ pub(crate) fn launch_args(project: &str, c: &Checkpoint, key: &str, ml_isolation
 
 pub(crate) fn launch(live: &LiveServices, project: &str, c: &Checkpoint, key: &str) -> Transfer<String> {
     let isolate = live.daemon_dir.as_deref().is_none_or(crate::toggles::ml_isolation_enabled);
-    let result = call(live, "t3_thread_launch", launch_args(project, c, key, isolate))?;
+    let allowed = |_| !live.daemon_dir.as_deref().is_some_and(crate::estop::active);
+    let args = launch_args(project, c, key, isolate);
+    let result = call(live, "t3_thread_launch", args, Some(&allowed))?;
     if result["projectId"] != project || !result["runId"].as_str().is_some_and(identifier) {
         return Err(LAUNCH);
     }

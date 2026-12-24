@@ -16,8 +16,14 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_millis(750);
 
 use super::DeliveryError as Failure;
 
+// How often this thread closed the pooled sessions.
+#[cfg(test)]
+thread_local! { pub(crate) static CLOSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// Close every pooled session. New calls open their own. This does not block.
 pub(crate) fn close_sessions() {
+    #[cfg(test)]
+    CLOSED.set(CLOSED.get() + 1);
     pool::SHARED.close();
 }
 
@@ -42,7 +48,7 @@ fn send_with(
     if let Some(id) = options.request_id {
         args["clientRequestId"] = json!(id);
     }
-    let call = pool::Call { port: options.port, name: "t3_thread_send", args, recheck: options.recheck };
+    let call = pool::Call { port: options.port, name: "t3_thread_send", args, recheck: options.recheck, during_estop: false };
     let tool = pool.call(dir, call, open)?;
     receipt(&tool, thread, options.mode).ok_or_else(|| refusal(&tool))
 }
@@ -58,8 +64,11 @@ pub(super) fn send_fixture(
     sent
 }
 
-pub(super) fn handoff(dir: &Path, port: u16, name: &str, args: Value) -> Result<Value, Failure> {
-    let call = pool::Call { port, name, args, recheck: None };
+/// Without `recheck` the call must only stop work, because ESTOP then does not refuse it.
+pub(super) fn handoff(
+    dir: &Path, port: u16, name: &str, args: Value, recheck: Option<&dyn Fn(bool) -> bool>,
+) -> Result<Value, Failure> {
+    let call = pool::Call { port, name, args, recheck, during_estop: recheck.is_none() };
     let tool = pool::SHARED.call(dir, call, || client::LocalClient::open(dir))?;
     if tool.get("isError").is_some_and(|v| v != false) { return Err(refusal(&tool)); }
     if let Some(data) = tool.get("structuredContent") { return Ok(data.clone()); }

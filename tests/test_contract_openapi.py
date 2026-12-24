@@ -414,12 +414,14 @@ class ContractTests(unittest.TestCase):
 
     def test_conditional_reads_have_bodyless_not_modified_responses(self):
         for resource in ("status", "providers", "delegates", "pacing", "capabilities",
-                         "live", "threads", "threads/{id}", "integrations/t3/threads/{id}", "rag/query"):
+                         "live", "threads", "threads/{id}", "integrations/t3/threads",
+                         "integrations/t3/threads/{id}", "rag/query"):
             responses = self.paths["/v1/" + resource]["get"]["responses"]
             self.assertNotIn("content", responses["304"])
             if resource in ("status", "providers", "delegates"):
                 self.assertIn("content", responses["default"])
-        self.assertNotIn("304", self.paths["/v1/threads"]["post"]["responses"])
+        for resource in ("threads", "integrations/t3/threads"):
+            self.assertNotIn("304", self.paths["/v1/" + resource]["post"]["responses"])
 
     def test_operations_are_dispatched(self):
         # Include mounted helper policies (notably DriftRoute::allow) alongside direct dispatch.

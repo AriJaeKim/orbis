@@ -1,7 +1,7 @@
 //! Mailbox delivery into a T3 thread, reported as a closed set of outcomes.
 use super::{
     Delivery, DeliveryError, DeliveryMode, LiveServices, Path, Value, active_question, bridge,
-    deliver, journal, local_runtime, open, sendable, valid,
+    cache, deliver, journal, local_runtime, open, sendable, valid,
 };
 use fw_contract::delivery::DeliveryCode;
 use rusqlite::OptionalExtension;
@@ -159,7 +159,10 @@ pub(super) fn mailbox_send_with<'a>(
     else {
         return SendOutcome::Offline;
     };
-    let Some(service) = bridge(Some(live)).filter(|s| s.up) else { return SendOutcome::Offline };
+    let Some(service) = bridge(Some(live)).filter(|s| s.up) else {
+        cache::forget(dir);
+        return SendOutcome::Offline;
+    };
     // The journal reports one code for several refusals. Keep the specific reason.
     let reason = Cell::new(None);
     let recheck = |persist| {
@@ -186,6 +189,8 @@ pub(super) fn mailbox_send_with<'a>(
         }
         deliver(dir, "send", id, bytes, options)
     });
+    // T3's own commit already invalidates later reads. Also cover a lost reply.
+    cache::forget(dir);
     let body: Value = serde_json::from_slice(&response.body).unwrap_or_default();
     if response.status == 200 {
         return SendOutcome::Delivered { replayed: body["replayed"] == true };
@@ -195,6 +200,7 @@ pub(super) fn mailbox_send_with<'a>(
         Some("t3_delivery_unconfirmed") => SendOutcome::Unconfirmed,
         Some("t3_request_conflict") => SendOutcome::Conflict,
         Some("t3_receipt_missing") => SendOutcome::ReceiptMissing,
+        Some(crate::estop::BLOCKED) => SendOutcome::Estopped,
         code => reason.get().unwrap_or(match code {
             Some("t3_runtime_restricted") => SendOutcome::Restricted,
             Some("t3_thread_not_sendable") => SendOutcome::NotSendable,

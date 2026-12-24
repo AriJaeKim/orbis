@@ -31,6 +31,10 @@ impl Default for ListPage {
     }
 }
 
+pub(super) fn digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit())
+}
+
 impl ListPage {
     pub(crate) fn parse(query: &str) -> Result<Self, &'static str> {
         let (mut offset, mut limit, mut view) = (None, None, None);
@@ -39,10 +43,10 @@ impl ListPage {
         }
         for pair in query.split('&') {
             match pair.split_once('=').ok_or("invalid_query")? {
-                ("offset", value) if offset.is_none() => {
+                ("offset", value) if offset.is_none() && digits(value) => {
                     offset = Some(value.parse().map_err(|_| "invalid_query")?);
                 }
-                ("limit", value) if limit.is_none() => {
+                ("limit", value) if limit.is_none() && digits(value) => {
                     limit = Some(
                         value.parse().ok().filter(|n| (1..=PAGE).contains(n)).ok_or("invalid_limit")?,
                     );
@@ -79,10 +83,14 @@ pub(super) fn since(
     let mut remaining = page.byte_budget();
     let mut more = false;
     while let Some(row) = rows.next()? {
+        if messages.len() == limit {
+            more = true;
+            break;
+        }
         // As in detail(), only the first row can be clipped to fit.
         let max_bytes = if messages.is_empty() { remaining } else { usize::MAX };
         let (item, bytes) = message(row, Some(page.chars()), max_bytes)?;
-        if messages.len() == limit || bytes > remaining {
+        if bytes > remaining {
             more = true;
             break;
         }

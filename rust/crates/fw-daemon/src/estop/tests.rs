@@ -615,3 +615,37 @@ fn estop_interrupted_latch_unlink_blocks_until_explicit_retry() {
     assert!(!staged.exists());
     assert!(!active(&dir));
 }
+
+#[test]
+fn estop_closes_t3_sessions_once_per_engage_and_repeats_only_the_stop_action() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let closed = || crate::t3_chat::CLOSED.get();
+    let tmp = storage::tests::TempDir::new("estop-sessions");
+    let dir = tmp.path().join("daemon");
+    // Without an event bus, for both the direct call and the HTTP path.
+    let before = closed();
+    engage(&dir, None, Utc::now()).unwrap();
+    assert_eq!(closed(), before + 1);
+    audit::mutate(&dir, true, None, Utc::now()).unwrap();
+    assert_eq!(closed(), before + 2);
+
+    // An ESTOP from another process is first seen by a poll.
+    let bus = crate::sse::EventBus::new();
+    let actions = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&actions);
+    on_active(&bus, move || { count.fetch_add(1, Ordering::SeqCst); });
+    let before = closed();
+    for _ in 0..5 {
+        poll(&dir, &bus);
+    }
+    notify(&bus, true);
+    assert_eq!((closed(), actions.load(Ordering::SeqCst)), (before + 1, 6));
+    clear(&dir).unwrap();
+    poll(&dir, &bus);
+    assert_eq!(closed(), before + 1);
+    engage(&dir, None, Utc::now()).unwrap();
+    let before = closed();
+    poll(&dir, &bus);
+    assert_eq!(closed(), before + 1);
+    clear(&dir).unwrap();
+}

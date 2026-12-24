@@ -77,10 +77,12 @@ fn slim_parameters_reject_unknown_anchors_and_mixed_directions() {
     for query in [
         "tail=0", "tail=101", "tail=5&limit=5", "tail=5&before=m001", "before=m001&before_id=m001",
         "since_position=m001&before=m002", "tail=5&since_position=m001", "view=other", "view=full&view=full",
+        "before_seq=1&view=summary", "limit=%2B5",
     ] {
         assert_eq!(f.request(&format!("{THREAD}?{query}")).status, 400, "{query}");
     }
-    for query in ["limit=0", "limit=101", "limit=x", "view=other", "offset=0&offset=0", "tail=1"] {
+    for query in ["limit=0", "limit=101", "limit=x", "view=other", "offset=0&offset=0", "tail=1", "offset=+0",
+        "offset=", "limit=+5", "limit="] {
         let path = format!("/v1/integrations/t3/threads?{query}");
         assert_eq!(f.request(&path).status, 400, "{query}");
     }

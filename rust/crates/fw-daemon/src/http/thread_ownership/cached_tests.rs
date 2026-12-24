@@ -195,3 +195,16 @@ fn repeated_reads_of_a_large_history_are_fast() {
     }
     assert!(slow.borrow().is_empty(), "{:?}", slow.borrow());
 }
+
+#[test]
+fn an_oversized_answer_does_not_evict_the_others() {
+    let encoded = |size| Arc::new(super::cached::Encoded { bytes: vec![0; size], coding: None, tag: String::new() });
+    let key = |name: &str| (blake3::hash(name.as_bytes()), None);
+    let limit = super::cached::MAX_ENCODED_BYTES;
+    let mut kept = Vec::new();
+    super::cached::keep(&mut kept, key("small"), &encoded(10));
+    super::cached::keep(&mut kept, key("large"), &encoded(limit + 1));
+    assert_eq!(kept.iter().map(|(key, ..)| *key).collect::<Vec<_>>(), [key("small")]);
+    super::cached::keep(&mut kept, key("exact"), &encoded(limit));
+    assert_eq!(kept.iter().map(|(key, ..)| *key).collect::<Vec<_>>(), [key("exact")]);
+}

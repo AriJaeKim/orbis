@@ -30,6 +30,10 @@ const ISSUE: &[&str] = &[
     "--json",
 ];
 
+/// A test folder with this file gets a fixture token instead of a grant from the real CLI.
+#[cfg(test)]
+pub(super) const FIXTURE_GRANT: &str = "fixture-grant";
+
 pub(super) struct LocalClient {
     /// `None` when there is no grant of ours to release.
     dir: Option<PathBuf>,
@@ -39,6 +43,10 @@ pub(super) struct LocalClient {
 
 impl LocalClient {
     pub(super) fn open(dir: &Path) -> Option<Self> {
+        #[cfg(test)]
+        if dir.join(FIXTURE_GRANT).is_file() {
+            return Some(Self::fixture("fixture-only"));
+        }
         let data = command(dir, ISSUE, ISSUE_TIMEOUT)?;
         let issued = wire::parse(&data)?;
         let id = issued.get("sessionId")?.as_str()?;

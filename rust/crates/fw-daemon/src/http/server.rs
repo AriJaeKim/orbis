@@ -544,6 +544,7 @@ impl LoopbackServer {
         drainer: &Arc<crate::x_watch::AccountWatchDrainer>,
         snap: &Snapshot<'_>,
         sessions: &SessionService,
+        fw_dir: Option<&std::path::Path>,
         now: DateTime<Utc>,
     ) -> bool {
         if self.web_host.prompt_executor.is_none() || sessions.check_estop().is_err() {
@@ -578,6 +579,7 @@ impl LoopbackServer {
             .with_prompt_wake_inbox(Arc::clone(&inbox));
         let ctx = crate::x_watch::DrainContext {
             web: config,
+            fw_dir: fw_dir.map(std::path::Path::to_path_buf),
             auto_policy: self.auto_policy.clone(),
             provider_eval: self.provider_eval.clone(),
             status: snap.status.clone(),

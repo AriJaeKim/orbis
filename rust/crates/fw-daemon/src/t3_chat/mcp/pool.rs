@@ -24,6 +24,8 @@ pub(super) struct Call<'a> {
     pub(super) name: &'a str,
     pub(super) args: Value,
     pub(super) recheck: Option<&'a dyn Fn(bool) -> bool>,
+    /// Set only for calls that stop work. ESTOP must never prevent those.
+    pub(super) during_estop: bool,
 }
 
 struct Session {
@@ -169,8 +171,13 @@ impl Pool {
             None => Session::open(runtime, epoch, dir, &call, open)?,
         };
         // Preparing the session can span a rebind, a new question or an emergency stop.
-        if self.state().epoch != epoch || call.recheck.is_some_and(|check| !check(false)) {
+        // Ask the caller first, so that it can record its own reason.
+        if call.recheck.is_some_and(|check| !check(false)) {
             return Err(Failure::NotSendable);
+        }
+        // Only ESTOP advances the epoch. It may already be cleared again.
+        if !call.during_estop && self.state().epoch != epoch {
+            return Err(Failure::Stopped);
         }
         let params = json!({"name":call.name,"arguments":call.args});
         let tool = session.request("tools/call", params, deadline, call.recheck)?;
