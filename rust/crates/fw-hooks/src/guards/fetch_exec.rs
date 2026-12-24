@@ -322,7 +322,8 @@ pub(super) fn executes_stdin(exe: &str, args: &[String], depth: usize) -> bool {
 
 /// Whether a command in the text that `eval` runs executes standard input.
 pub(super) fn eval_executes_stdin(args: &[String], depth: usize) -> bool {
-    script_executes_stdin(&redirects::plain(args).join(" "), depth)
+    let args = super::wrappers::eval_args(redirects::plain(args));
+    script_executes_stdin(&args.join(" "), depth)
 }
 
 fn script_executes_stdin(body: &str, depth: usize) -> bool {

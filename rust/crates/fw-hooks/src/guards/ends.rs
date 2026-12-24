@@ -26,10 +26,17 @@ impl Frame {
         Self::Commands(SubstParenState::new(), Vec::new())
     }
 
+    /// The `${...}` whose `{` is at `open`. `${ command; }` runs a command.
     fn brace(text: &str, open: usize, quoted: bool) -> Self {
+        if is_function(text, open) {
+            return Self::Commands(SubstParenState::function(), Vec::new());
+        }
+        if !quoted {
+            return Self::Brace(false);
+        }
         // The pattern in `"${x#'}'}"` has quotes of its own.
         let operator = text.as_bytes().get(expansions::name_end(text, open + 1));
-        Self::Brace(quoted && !matches!(operator, Some(b'#' | b'%' | b'/' | b'^' | b',')))
+        Self::Brace(!matches!(operator, Some(b'#' | b'%' | b'/' | b'^' | b',')))
     }
 }
 
@@ -101,6 +108,11 @@ impl Arithmetic {
         *self = scan.ends;
         end.ok().map(|end| end + 1)
     }
+}
+
+/// Whether the `{` at `open` starts the `${ command; }` or `${| command; }` of Bash 5.3.
+pub(super) fn is_function(text: &str, open: usize) -> bool {
+    text[open + 1..].starts_with([' ', '\t', '\r', '\n', '|', '('])
 }
 
 fn fuel(text: &str) -> usize {
@@ -373,6 +385,11 @@ pub(super) fn body_end_within(text: &str, start: usize, left: &mut usize) -> usi
         end(text, start, left, Frame::commands)
     };
     found.unwrap_or(text.len())
+}
+
+/// The offset of the `}` that ends the `${ command; }` whose `{` is at `open`.
+pub(super) fn function_end(text: &str, open: usize, left: &mut usize) -> Option<usize> {
+    end(text, open + 1, left, || Frame::brace(text, open, false))
 }
 
 /// The end of the word that goes on at `i`, such as the rest of `x=(a)'b'`. `left` is as in

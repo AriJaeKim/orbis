@@ -2,6 +2,7 @@
 //! or through `. name`, which runs a command as `& name` does. Text is read, never executed.
 #![forbid(unsafe_code)]
 
+use super::ps_constant::constant;
 use super::ps_text::{fold_quotes, is_blank, starts_line_comment, string_end};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -22,7 +23,9 @@ pub(super) fn readings(text: &str) -> (Vec<String>, bool) {
     let commands = commands(text);
     let mut aliases: HashMap<String, Vec<String>> = HashMap::new();
     let mut truncated = false;
+    let mut on_drive = false;
     for command in &commands {
+        on_drive |= enters_alias_drive(text, command);
         let long = command.first().filter(|word| word.len() > MAX_NAME);
         truncated |= long.is_some_and(|word| {
             let start = text[word.start..].chars().take(8).collect::<String>();
@@ -31,7 +34,7 @@ pub(super) fn readings(text: &str) -> (Vec<String>, bool) {
                 .trim_start_matches("${")
                 .contains("alias")
         });
-        if let Some((name, value)) = definition(text, command) {
+        if let Some((name, value)) = definition(text, command, on_drive) {
             let full = aliases.len() == MAX_ALIASES && !aliases.contains_key(&name);
             if full || name.len() > MAX_NAME {
                 truncated = true;
@@ -57,6 +60,13 @@ pub(super) fn readings(text: &str) -> (Vec<String>, bool) {
             let word = &text[program.clone()];
             let new = match word {
                 "." if calls_command(text, command) => Some("&".to_owned()),
+                _ if word.starts_with('(') && text[..program.start].trim_end().ends_with('&') => {
+                    // `& ('g' + 'it')` runs the command that the group names.
+                    constant(word).map(|name| match name.contains(|c: char| !is_name(c)) {
+                        true => format!("'{}'", name.replace('\'', "''")),
+                        false => name,
+                    })
+                }
                 _ if word.len() > MAX_NAME => None,
                 _ => resolve(&plain(word), &aliases, choice),
             };
@@ -76,12 +86,47 @@ pub(super) fn readings(text: &str) -> (Vec<String>, bool) {
     (found, truncated)
 }
 
-/// Whether `.` runs a command here. A path or one variable alone is a script to load.
+/// Whether `.` runs a command here. A script or one variable alone is a file to load.
 fn calls_command(text: &str, command: &Command) -> bool {
     command.get(1).is_some_and(|word| {
         let word = &text[word.clone()];
-        !(word.contains('$') && (command.len() == 2 || word.contains(['\\', '/'])))
+        let name = word.trim_end_matches(['\'', '"', ')']).to_ascii_lowercase();
+        let is_script = name.ends_with(".ps1") || name.ends_with(".psm1");
+        !(word.contains('$') && (command.len() == 2 || is_script))
     })
+}
+
+fn is_name(c: char) -> bool {
+    c.is_alphanumeric() || "-_.:\\/".contains(c)
+}
+
+/// Whether the command makes the aliases its current folder, as in `cd alias:`.
+fn enters_alias_drive(text: &str, command: &Command) -> bool {
+    let Some((program, args)) = command.split_first().filter(|(x, _)| x.len() <= MAX_NAME) else {
+        return false;
+    };
+    let program = plain(&text[program.clone()]);
+    let program = program.rsplit('\\').next().unwrap_or("");
+    let names = [
+        "cd",
+        "chdir",
+        "sl",
+        "set-location",
+        "pushd",
+        "push-location",
+    ];
+    let on_drive = |word: &Range<usize>| {
+        let word = plain(&text[word.clone()]);
+        let path = word.strip_prefix('-').and_then(|x| x.split_once(':'));
+        let path = path.map_or(word.as_str(), |(_, path)| path);
+        on_alias_drive(path).is_some() || on_alias_drive(&word).is_some()
+    };
+    names.contains(&program)
+        && args
+            .iter()
+            .take(4)
+            .filter(|x| x.len() <= MAX_NAME)
+            .any(on_drive)
 }
 
 /// The command that a name stands for in the end. An alias of itself stands for nothing.
@@ -114,10 +159,14 @@ fn on_alias_drive(path: &str) -> Option<&str> {
 }
 
 /// The alias that a command defines, and the text of its value.
-fn definition(text: &str, command: &Command) -> Option<(String, String)> {
+fn definition(text: &str, command: &Command, in_drive: bool) -> Option<(String, String)> {
     let (program, args) = command.split_first()?;
     let raw = |at: &Range<usize>| text[at.clone()].to_owned();
-    let value_of = |raw: String| match plain(&raw) {
+    let value_of = |raw: String| match constant(&raw).unwrap_or_else(|| plain(&raw)) {
+        value if raw.starts_with('(') && constant(&raw).is_some() => match value.trim() {
+            value if value.contains(|c: char| !is_name(c)) => format!("& '{value}'"),
+            value => value.to_owned(),
+        },
         // A name in quotes needs an operator to run.
         value if value.contains(char::is_whitespace) => format!("& {raw}"),
         _ if raw.starts_with(['$', '(']) => format!("& {raw}"),
@@ -134,6 +183,15 @@ fn definition(text: &str, command: &Command) -> Option<(String, String)> {
         if !glued.is_empty() {
             let raw = text[program.clone()].split_once('=')?.1.to_owned();
             return Some((name, value_of(raw)));
+        }
+        // The value can be an expression of many words.
+        let start = program.start + text[program.start..].find('=')? + 1;
+        let expression = args
+            .last()
+            .filter(|last| last.end > start)
+            .map(|last| &text[start..last.end]);
+        if let Some(value) = expression.and_then(constant) {
+            return Some((name, value_of(format!("('{}')", value.replace('\'', "''")))));
         }
         let mut rest = args.iter().map(raw);
         let value = match word.ends_with('=') {
@@ -191,7 +249,12 @@ fn definition(text: &str, command: &Command) -> Option<(String, String)> {
     let mut positional = positional.into_iter();
     if on_drive {
         let path = plain(&path.or_else(|| positional.next())?);
-        let from = on_alias_drive(&path)?.to_owned();
+        // A name without a drive is in the current one.
+        let here = (in_drive && !path.contains(':')).then_some(path.as_str());
+        let from = on_alias_drive(&path)
+            .or(here)?
+            .trim_start_matches(".\\")
+            .to_owned();
         let to = value.or_else(|| positional.next());
         if program.starts_with(['c', 'r']) {
             let to = plain(&to.or(name)?);

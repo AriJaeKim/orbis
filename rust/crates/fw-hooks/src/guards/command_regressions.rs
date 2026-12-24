@@ -383,7 +383,7 @@ fn branch_and_envelope() {
             "deny",
         ),
         (BRANCHES, "git push origin $b", "ask"),
-        (BRANCHES, "git push origin $(echo main)", "ask"),
+        (BRANCHES, "git push origin $(echo main)", "deny"),
         (BRANCHES, "git -c alias.p=push p origin main", "ask"),
     ] {
         let cfg=config(&json!({"enabled":true,"modules":{(COMMANDS):{"enabled":true},(BRANCHES):{"enabled":true,"branches":["main"],"action":"deny"}}}),module).unwrap();

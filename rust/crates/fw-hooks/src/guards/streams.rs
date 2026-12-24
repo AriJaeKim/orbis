@@ -10,11 +10,14 @@ use super::{
 };
 use std::ops::Range;
 
-/// Inputs and substitutions that are read in one text.
+/// Inputs or substitutions that are read for one statement, and `exec` commands in one text.
 const MAX_STREAMS: usize = 16;
 
+/// A place in the text, and the other text for it.
+type Part = (Range<usize>, String);
+
 /// The text with other text in the place of some parts, which can be in any order.
-fn replaced(text: &str, mut parts: Vec<(Range<usize>, String)>) -> String {
+fn replaced(text: &str, mut parts: Vec<Part>) -> String {
     parts.sort_by_key(|(at, _)| (at.start, at.end));
     let mut out = String::with_capacity(text.len());
     let mut from = 0;
@@ -33,37 +36,65 @@ fn process<'a>(word: &'a str, mark: &str) -> Option<&'a str> {
     word.strip_prefix(mark)?.strip_suffix(')')
 }
 
+/// Add the parts of the reading with this number, for one more statement. All statements change in
+/// the same readings, since a reading for each one would double their number each time.
+fn put(readings: &mut Vec<Vec<Part>>, number: usize, parts: Vec<Part>) {
+    if readings.len() <= number {
+        readings.push(Vec::new());
+    }
+    readings[number].extend(parts);
+}
+
+/// A `>(...)` among the words or redirects of a statement: its place, and its command.
+type Output<'a> = (&'a Range<usize>, &'a str);
+
+fn outputs<'a>(text: &'a str, statement: &'a Statement) -> Vec<Output<'a>> {
+    let words = statement.words.iter().map(|x| (&x.raw, &x.raw));
+    let targets = statement.redirects.iter().map(|x| (&x.all, &x.target));
+    let command = |target: &Range<usize>| process(&text[target.clone()], ">(");
+    let all = words.chain(targets);
+    all.filter_map(|(all, target)| Some((all, command(target)?)))
+        .collect()
+}
+
+/// The readings with a pipe for each `>(...)`. Each command reads all of the output, so a reading
+/// keeps one of those in a statement.
+fn output_readings(text: &str, statements: &[Statement], found: &mut Readings) -> Vec<Vec<Part>> {
+    let pipe = |end: usize, command: &str| (end..end, format!(" | ({command}) "));
+    let is_exec = |x: &Statement| x.words.last().is_some_and(|x| x.text == "exec");
+    let mut readings = Vec::new();
+    let mut shared = Vec::new();
+    for (at, statement) in statements.iter().enumerate() {
+        let outputs = outputs(text, statement);
+        if is_exec(statement) {
+            shared.extend(outputs.into_iter().map(|output| (at, output)));
+            continue;
+        }
+        for (number, (_, command)) in outputs.iter().enumerate() {
+            let blank = outputs.iter().map(|(all, _)| (*all).clone());
+            let mut parts: Vec<Part> = blank.map(|all| (all, " ".to_owned())).collect();
+            parts.push(pipe(statement.end, command));
+            put(&mut readings, number, parts);
+        }
+    }
+    // All commands after `exec > >(command)` write to it, so each one has its own reading.
+    found.truncated |= shared.len() > MAX_STREAMS;
+    for (at, (place, command)) in shared.iter().take(MAX_STREAMS) {
+        let others = shared.iter().map(|(_, (all, _))| (*all).clone());
+        // One that holds this command stays, or the command would be lost with it.
+        let others = others.filter(|x| x == *place || !x.contains(&place.start));
+        let mut parts: Vec<Part> = others.map(|all| (all, " ".to_owned())).collect();
+        let later = statements[at + 1..].iter().filter(|x| !x.words.is_empty());
+        parts.extend(later.map(|x| pipe(x.end, command)));
+        readings.push(parts);
+    }
+    readings
+}
+
 pub(super) fn commands(text: &str, statements: &[Statement], found: &mut Readings) {
-    let mut count = 0;
-    let mut add = |found: &mut Readings, reading: String| {
-        count += 1;
-        if count > MAX_STREAMS {
-            found.truncated = true;
-        } else {
-            found.add(text, vec![reading]);
-        }
-    };
     if text.contains(">(") {
-        for (at, statement) in statements.iter().enumerate() {
-            let words = statement.words.iter().map(|x| (&x.raw, &x.raw));
-            let targets = statement.redirects.iter().map(|x| (&x.all, &x.target));
-            for (all, target) in words.chain(targets) {
-                let Some(command) = process(&text[target.clone()], ">(") else {
-                    continue;
-                };
-                let pipe = |end: usize| (end..end, format!(" | ({command}) "));
-                let is_exec = |x: &Statement| x.words.last().is_some_and(|x| x.text == "exec");
-                let mut parts = vec![(all.clone(), " ".to_owned())];
-                if is_exec(statement) {
-                    // All commands after `exec > >(command)` write to it.
-                    let later = statements[at + 1..].iter().filter(|x| !x.words.is_empty());
-                    parts.extend(later.map(|x| pipe(x.end)));
-                } else {
-                    parts.push(pipe(statement.end));
-                }
-                add(found, replaced(text, parts));
-            }
-        }
+        let readings = output_readings(text, statements, found);
+        add(text, readings, found);
     }
     let is_xargs = |x: &Statement| x.words.iter().any(|x| reads_arguments(&x.text));
     if !statements.iter().any(is_xargs) {
@@ -74,23 +105,30 @@ pub(super) fn commands(text: &str, statements: &[Statement], found: &mut Reading
         let first = x.words.first().map(|x| x.text.as_str());
         first.is_none_or(|x| matches!(x, "}" | "done" | "fi" | "esac" | "exec"))
     };
-    let shared: Vec<Input> = statements
-        .iter()
-        .filter(|x| shares(x))
-        .flat_map(|x| inputs(text, x))
-        .collect();
+    let shared = statements.iter().filter(|x| shares(x));
+    let shared = shared.flat_map(|x| inputs(text, x));
+    let shared: Vec<Input> = shared.take(MAX_STREAMS + 1).collect();
+    let mut readings: Vec<Vec<Part>> = Vec::new();
     for statement in statements.iter().filter(|x| is_xargs(x)) {
         let mut words = statement.words.iter();
         let Some(first) = words.find(|x| !is_shell_keyword(&x.text) && x.text != "{") else {
             continue;
         };
         let start = first.raw.start;
-        for (command, option) in inputs(text, statement).iter().chain(&shared) {
+        let own = inputs(text, statement);
+        for (number, (command, option)) in own.iter().chain(&shared).enumerate() {
             let mut parts = vec![(start..start, format!("{command} | "))];
             parts.extend(option.clone().map(|at| (at, " ".to_owned())));
-            add(found, replaced(text, parts));
+            put(&mut readings, number, parts);
         }
     }
+    add(text, readings, found);
+}
+
+fn add(text: &str, readings: Vec<Vec<Part>>, found: &mut Readings) {
+    found.truncated |= readings.len() > MAX_STREAMS;
+    let readings = readings.into_iter().take(MAX_STREAMS);
+    found.add(text, readings.map(|parts| replaced(text, parts)).collect());
 }
 
 /// A command that writes an input, and the place of the `-a file` that names it.
@@ -107,7 +145,7 @@ fn inputs(text: &str, statement: &Statement) -> Vec<Input> {
     let files = statement.redirects.iter().filter(|x| {
         let operator = &text[x.all.start..x.target.start];
         let operator = operator.trim_end().trim_start_matches('0');
-        operator == "<"
+        matches!(operator, "<" | "<>")
     });
     let files = files.map(|x| (file(&text[x.target.clone()]), None));
     let mut out: Vec<Input> = known.chain(files).collect();

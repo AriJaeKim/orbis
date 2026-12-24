@@ -8,13 +8,15 @@
 use super::ansi_c::ends_in_escape;
 use super::unicode::as_plain;
 use super::{
-    comments, document_ends, evaluated, expansions, extglob, ps_aliases, ps_computed, ps_text,
-    shell::Finding,
+    comments, document_ends, evaluated, expansions, extglob, funsubs, git_settings, known_words,
+    ps_aliases, ps_computed, ps_objects, ps_text, shell::Finding,
 };
 
 /// The most readings of one text. A command needs a few.
 const MAX_READINGS: usize = 64;
 const MAX_READING_BYTES: usize = 1 << 20;
+/// A command that runs text of any kind, for PowerShell.
+const UNKNOWN: &str = "iex $unknown";
 
 /// Other texts to inspect for one command.
 #[derive(Default)]
@@ -121,6 +123,8 @@ pub(super) fn nested(text: &str, depth: usize, ps: bool) -> (Vec<(String, usize)
 /// The commands in the values of a Bash text, and the text with the default words of expansions.
 fn values(text: &str) -> Readings {
     let mut found = evaluated::commands(text);
+    known_words::commands(text, &mut found);
+    git_settings::commands(text, false, &mut found);
     let (words, truncated) = expansions::default_words(text);
     found.add(text, words);
     found.truncated |= truncated;
@@ -135,7 +139,16 @@ fn next(text: &str, ps: bool) -> (Vec<String>, bool) {
         found.extend(aliases);
         let (computed, unread) = ps_computed::reading(text);
         found.extend(computed);
-        return (found, truncated || unread);
+        let (objects, unknown) = ps_objects::commands(text);
+        found.extend(objects);
+        if text != UNKNOWN && (unknown || ps_computed::runs_unknown(text)) {
+            // The text is not known, so the command cannot be allowed.
+            found.push(UNKNOWN.to_owned());
+        }
+        let mut settings = Readings::default();
+        git_settings::commands(text, true, &mut settings);
+        found.extend(settings.texts);
+        return (found, truncated || unread || settings.truncated);
     }
     if let Some(pair) = crlf_continuations(text) {
         return (pair.into(), false);
@@ -147,7 +160,9 @@ fn next(text: &str, ps: bool) -> (Vec<String>, bool) {
     found.extend(comments::joined_operators(text));
     found.extend(document_ends::readings(text));
     found.extend(extglob::readings(text));
-    (found, truncated)
+    let (functions, unread) = funsubs::reading(text);
+    found.extend(functions);
+    (found, truncated || unread)
 }
 
 /// Git Bash drops the carriage return of `\<CR><LF>` and continues the line. On Linux the backslash

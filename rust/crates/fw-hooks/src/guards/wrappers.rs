@@ -664,8 +664,19 @@ fn posix_shell_command(exe: &str, args: &[String]) -> Checked<String> {
     Ok(positional::script(text.unwrap_or_default(), &given))
 }
 
+/// The words that `eval` runs. A `--` before them ends its options.
+pub(super) fn eval_args<T: AsRef<str>>(args: &[T]) -> &[T] {
+    match args {
+        [first, rest @ ..] if first.as_ref() == "--" => rest,
+        args => args,
+    }
+}
+
 pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
-    if matches!(exe, "eval" | "iex" | "invoke-expression") {
+    if exe == "eval" {
+        return Ok(eval_args(args).join(" "));
+    }
+    if matches!(exe, "iex" | "invoke-expression") {
         return Ok(args.join(" "));
     }
     if exe == "env" {

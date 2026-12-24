@@ -388,8 +388,9 @@ fn a_variable_holds_a_command_behind_a_wrapper() {
             "x[1]='CMD'; ${x[1]}",
         ],
     );
-    held("ask", &["x=(a 'CMD'); ${x[1]}", "x=([1]='CMD'); ${x[1]}"]);
+    held("ask", &["x=([1]='CMD'); ${x[1]}"]);
     runs(&[
+        "x=(a 'CMD'); ${x[1]}",
         "$(cat <<<'CMD')",
         "bash -c \"$(cat <<<'CMD')\"",
         "eval \"$(cat <<<'CMD')\"",

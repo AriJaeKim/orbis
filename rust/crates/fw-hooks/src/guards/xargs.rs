@@ -2,6 +2,9 @@
 //! executed.
 #![forbid(unsafe_code)]
 
+use super::ansi_c::decode_ansi_c_body;
+use super::command_context::short_value;
+use super::deobfuscate::ScanBudget;
 use super::{
     fetch_exec, parallel,
     pipelines::MAX_PIPED_TEXT,
@@ -52,7 +55,7 @@ fn runs_unknown(script: &str, depth: usize) -> bool {
         };
         let exe = normalize_exe(program);
         let body = match exe.as_str() {
-            "eval" => Some(args.join(" ")),
+            "eval" => Some(wrappers::eval_args(args).join(" ")),
             _ if fetch_exec::is_shell_sink(&exe) => wrappers::shell_command(&exe, args).ok(),
             _ => None,
         };
@@ -61,8 +64,43 @@ fn runs_unknown(script: &str, depth: usize) -> bool {
     })
 }
 
+/// What `-d` or `--delimiter` puts between the values, also as an escape such as `\\x3a`.
+fn delimiter(args: &[String]) -> Option<String> {
+    let mut words = args.iter();
+    while let Some(word) = words.next().filter(|word| word.starts_with('-')) {
+        let (name, value) = match word.strip_prefix("--") {
+            Some(long) => {
+                let (name, value) = long.split_once('=').unwrap_or((long, ""));
+                let is = |full: &str, least| name.len() >= least && full.starts_with(name);
+                let valued = is("arg-file", 1) || is("process-slot-var", 2);
+                let name = if is("delimiter", 1) { 'd' } else { 'x' };
+                if name == 'x' && !valued {
+                    continue;
+                }
+                (name, value)
+            }
+            // The value of the last three can only be in the same word.
+            None => match short_value(word, "adEILnPseil") {
+                None | Some(('e' | 'i' | 'l', _)) => continue,
+                Some(found) => found,
+            },
+        };
+        let value = match value {
+            "" => words.next()?,
+            value => value,
+        };
+        if name == 'd' {
+            let decoded = decode_ansi_c_body(value, &mut ScanBudget::for_fallback(value.len()));
+            return decoded.ok().filter(|mark| !mark.is_empty());
+        }
+    }
+    None
+}
+
 /// The commands that `xargs` runs for its input. The script of a shell can be the input itself.
 fn commands(xargs_args: &[String], input: &str) -> Vec<String> {
+    let split = delimiter(xargs_args).map(|mark| input.replace(&mark, "\n"));
+    let input = split.as_deref().unwrap_or(input);
     let tail = wrappers::wrapper_tail("xargs", xargs_args);
     let Some((program, _)) = peel_wrappers(tail) else {
         // A wrapper such as `env` runs the input itself.

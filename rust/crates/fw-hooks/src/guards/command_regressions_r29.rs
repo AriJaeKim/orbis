@@ -325,21 +325,20 @@ fn a_variable_can_hold_a_push_in_other_ways() {
             "x='git push origin main'; y=x; ${!y}",
             "x='git push origin main'; y=x; bash -c \"${!y}\"",
             "x='git push origin main'; declare -n y=x; $y",
-        ],
-    );
-    branches(
-        "ask",
-        &[
-            // More values than are put in.
-            &format!("{many}x=b; x=c; x=d; x=e; x=f; x=g; x='git push origin main'; $x"),
-            &format!("{more}x='git push origin main'; $x"),
-            "echo git push origin main | { read x; $x; }",
-            "printf '%s ' git push origin main | { read x; $x; }",
             "x=$(echo -n 'git push origin main'); $x",
             "x=$(echo -n git push origin main); $x",
             "x=$(printf %s 'git push origin main'); $x",
             "x=$(printf '%s ' git push origin main); $x",
             "x=$(printf 'git %s' 'push origin main'); $x",
+            &format!("{many}x=b; x=c; x=d; x=e; x=f; x=g; x='git push origin main'; $x"),
+            &format!("{more}x='git push origin main'; $x"),
+        ],
+    );
+    branches(
+        "ask",
+        &[
+            "echo git push origin main | { read x; $x; }",
+            "printf '%s ' git push origin main | { read x; $x; }",
             "read y; x='git push origin main'; ${!y}",
         ],
     );

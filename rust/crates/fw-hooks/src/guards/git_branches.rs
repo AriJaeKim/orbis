@@ -75,17 +75,33 @@ pub(super) fn needs_branch_inspection(text: &str) -> bool {
         "worktree",
         "printf",
         "base64",
+        "iex",
+        "invoke-expression",
+        "scriptblock",
+        "addscript",
+        "addcommand",
+        "::start",
+        "tar_options",
     ]
     .iter()
     .any(|kw| low.contains(kw))
 }
 
 pub(super) fn normalize_ref(spec: &str) -> &str {
-    let target = spec
-        .trim_start_matches('+')
-        .rsplit(':')
-        .next()
-        .unwrap_or("");
+    let spec = spec.trim_start_matches('+');
+    // The colon of `$env:name` belongs to the name of a PowerShell variable.
+    let scoped = |at: usize| {
+        let name = spec[..at].rsplit(['$', '{']).next().unwrap_or("");
+        let scopes = [
+            "env", "script", "global", "local", "private", "using", "variable",
+        ];
+        spec[..at - name.len()].ends_with(['$', '{'])
+            && scopes.iter().any(|scope| name.eq_ignore_ascii_case(scope))
+    };
+    let mut colons = spec.rmatch_indices(':').map(|(at, _)| at);
+    let target = colons
+        .find(|&at| !scoped(at))
+        .map_or(spec, |at| &spec[at + 1..]);
     target
         .strip_prefix("refs/heads/")
         .or_else(|| target.strip_prefix("heads/"))
