@@ -1,7 +1,9 @@
 //! Inspect literal command text without opening a repository or executing a shell.
 #![forbid(unsafe_code)]
 use super::{
-    deobfuscate, envelope, git_branches, git_commands, lex_words, ps_parens, ps_text,
+    deobfuscate, envelope, git_branches, git_commands,
+    held_commands::{self, Held},
+    lex_words, ps_parens, ps_text,
     redirects::{self, plain},
     shell::Finding,
     text_readings, unicode,
@@ -18,6 +20,8 @@ struct Guard<'a> {
     unqualified: bool,
     /// The command redefines names, so nested heredoc bodies stay visible.
     shadowed: bool,
+    /// The commands that variables hold.
+    held: Held,
 }
 
 /// Weaker results are kept until every statement was read, so that a deny outranks them.
@@ -68,6 +72,8 @@ impl Guard<'_> {
         let dashed: Vec<String>;
         // An unknown command whose arguments name Git, seen before the command was found.
         let mut unresolved = false;
+        // The rule for a command that a variable can hold. A known command outranks it.
+        let mut held = None;
         while let Some((program, tail)) = args.split_first() {
             args = tail;
             if redirects::is_operator(program) {
@@ -85,6 +91,14 @@ impl Guard<'_> {
                     .collect();
                 args = &dashed;
                 break;
+            }
+            if program.contains('$') && !held_commands::is_assignment(program, ps) {
+                match self.inspect_held(program, args, depth, ps) {
+                    Ok(Some(rule)) if git_branches::is_ask_rule(rule) => held = Some(rule),
+                    Ok(None) => {}
+                    Err(Invalid) => unresolved = true,
+                    decided => return decided,
+                }
             }
             match exe.as_str() {
                 "git" | "git.exe" => break,
@@ -198,8 +212,29 @@ impl Guard<'_> {
             &mut self.current,
             &mut self.unqualified,
         )?;
+        let found = found.or(held);
         if found.is_none() && unresolved {
             return Err(Invalid);
+        }
+        Ok(found)
+    }
+
+    /// Inspect the commands that a program word such as `$x` can stand for.
+    fn inspect_held(
+        &mut self,
+        program: &str,
+        args: &[String],
+        depth: usize,
+        ps: bool,
+    ) -> Checked<Option<&'static str>> {
+        let (commands, unnamed, several) = self.held.commands(program, args);
+        let mut found = unnamed.then_some("dynamic-git-command");
+        for command in &commands {
+            match self.inspect(command, depth + 1, ps)? {
+                Some(rule) if !several => return Ok(Some(rule)),
+                Some(_) => found = Some("dynamic-git-command"),
+                None => {}
+            }
         }
         Ok(found)
     }
@@ -220,6 +255,16 @@ impl Guard<'_> {
         };
         let entry_current = self.current.clone();
         let mut pending = Pending::default();
+        if text.contains('$') {
+            // The input of a shell below can use a variable that a later line assigns.
+            let kept = text.contains(['|', '>']);
+            for words in super::shell::split_dialect(text, ps).unwrap_or_default() {
+                self.held.record(&words, ps, kept);
+            }
+            if !ps {
+                self.held.record_printed(text);
+            }
+        }
         let exposed = lex_words::expose_param_hashes(text, ps).unwrap_or_else(|_| {
             pending.budget = true;
             None
@@ -334,6 +379,7 @@ impl Guard<'_> {
             current: current.to_owned(),
             unqualified: false,
             shadowed: self.shadowed,
+            held: self.held.clone(),
         }
     }
 }
@@ -384,6 +430,7 @@ fn evaluate_text(text: &str, opts: &Value, ps: bool) -> Checked<String> {
                 current: String::new(),
                 unqualified: false,
                 shadowed,
+                held: Held::default(),
             };
             if let (Ok(Some(rule)), "deny") = (
                 guard.inspect(&masked.replace('\0', sep), 0, ps),
@@ -407,6 +454,7 @@ fn evaluate_text(text: &str, opts: &Value, ps: bool) -> Checked<String> {
             current: String::new(),
             unqualified: false,
             shadowed,
+            held: Held::default(),
         };
         match guard.inspect(candidate, 0, ps) {
             Ok(Some(rule)) if git_branches::is_ask_rule(rule) => {

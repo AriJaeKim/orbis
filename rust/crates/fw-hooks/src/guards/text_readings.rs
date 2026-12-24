@@ -5,38 +5,99 @@
 //! result, so a reading can add a finding but never remove one.
 #![forbid(unsafe_code)]
 
-use super::ansi_c::{ends_in_escape, is_shell_comment_start};
+use super::ansi_c::ends_in_escape;
+use super::comments;
 use super::unicode::as_plain;
 
-/// All other readings of the text. PowerShell has none.
+/// All other readings of the text, and the commands in its values that Bash can run later.
 pub(super) fn others(text: &str, ps: bool) -> Vec<String> {
     let mut found = next(text, ps);
     let mut at = 0;
     while let Some(reading) = found.get(at) {
-        let more = next(reading, ps);
+        let mut more = next(reading, ps);
+        more.retain(|x| x != text && !found.contains(x));
         found.extend(more);
         at += 1;
     }
+    if !ps {
+        let evaluated: Vec<_> = std::iter::once(text)
+            .chain(found.iter().map(String::as_str))
+            .flat_map(|x| comments::evaluated(x).into_iter().chain(default_words(x)))
+            .collect();
+        for command in evaluated {
+            if !found.contains(&command) {
+                found.push(command);
+            }
+        }
+    }
     found
+}
+
+/// The text in which each `${x:-words}` has been replaced with its words, which Bash uses when the
+/// variable has no value, or for `+` when it has one. The words of a quoted expansion stay in the
+/// quotes around it.
+fn default_words(text: &str) -> Option<String> {
+    const MAX_DEPTH: usize = 16;
+    if !text.contains("${") {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    let (mut quoted, mut changed) = (false, false);
+    for ch in text.chars() {
+        if ch == '}' {
+            if let Some((start, outside)) = open.pop() {
+                quoted = outside;
+                if let Some(at) = word_start(&out[start..]) {
+                    let words = out.split_off(start + at);
+                    out.truncate(start);
+                    if quoted && !words.contains(['(', '`']) {
+                        out.extend(words.split('"'));
+                    } else {
+                        out.push_str(&words);
+                    }
+                    changed = true;
+                    continue;
+                }
+            }
+        } else if ch == '{' && out.ends_with('$') && open.len() < MAX_DEPTH {
+            open.push((out.len() - 1, std::mem::take(&mut quoted)));
+        } else if ch == '"' && !out.ends_with('\\') {
+            quoted = !quoted;
+        }
+        out.push(ch);
+    }
+    changed.then_some(out)
+}
+
+/// The offset of the words in an expansion that starts with `${`.
+fn word_start(expansion: &str) -> Option<usize> {
+    let name =
+        expansion[2..].trim_start_matches(|c: char| c.is_ascii_alphanumeric() || "_@*".contains(c));
+    let operator = name.strip_prefix(':').unwrap_or(name);
+    (name.len() + 2 < expansion.len() && operator.starts_with(['-', '=', '+']))
+        .then(|| expansion.len() - operator.len() + 1)
 }
 
 /// The next readings of a nested command, which quotes may have held as an escape. The caller gives
 /// the outer command in all of its readings, and asks again for each one that this returns.
 pub(super) fn nested(text: &str, depth: usize, ps: bool) -> Vec<String> {
-    next(text, ps || depth == 0)
+    if depth == 0 {
+        return Vec::new();
+    }
+    next(text, ps)
 }
 
 fn next(text: &str, ps: bool) -> Vec<String> {
     if ps {
-        return Vec::new();
+        return comments::powershell(text);
     }
     if let Some(pair) = crlf_continuations(text) {
         return pair.into();
     }
     as_plain(text, false)
-        .or_else(|| visible_comments(text))
-        .into_iter()
-        .collect()
+        .or_else(|| comments::joined_operators(text))
+        .map_or_else(|| comments::bash(text), |reading| vec![reading])
 }
 
 /// Git Bash drops the carriage return of `\<CR><LF>` and continues the line. On Linux the backslash
@@ -56,50 +117,6 @@ fn crlf_continuations(text: &str) -> Option<[String; 2]> {
     joined.push_str(&text[from..]);
     split.push_str(&text[from..]);
     (from > 0).then_some([joined, split])
-}
-
-/// The text with a blank before each comment that follows a group, as in `(true)#`, and after each
-/// comment that ends with a backslash, which continues no line. Quotes are not read here, so the
-/// result can also show a comment that is none.
-fn visible_comments(text: &str) -> Option<String> {
-    if !text.contains('#') {
-        return None;
-    }
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len() + 1);
-    // Whether each open parenthesis belongs to a word, as in `$(` and `<(`.
-    let mut groups = Vec::new();
-    let mut comment = false;
-    let mut chars = text.char_indices().peekable();
-    while let Some((i, ch)) = chars.next() {
-        if comment {
-            if ch == '\n' {
-                comment = false;
-                if out.ends_with('\\') {
-                    out.push(' ');
-                }
-            }
-            out.push(ch);
-            continue;
-        }
-        out.push(ch);
-        match ch {
-            '\\' => out.extend(chars.next().map(|(_, escaped)| escaped)),
-            '(' => groups.push(i > 0 && b"$<>=@?*+".contains(&bytes[i - 1])),
-            ')' if groups.pop() != Some(true) => {
-                let mut rest = &text[i + 1..];
-                while let Some(joined) = rest.strip_prefix("\\\n") {
-                    rest = joined;
-                }
-                if rest.starts_with('#') {
-                    out.push(' ');
-                }
-            }
-            '#' => comment = is_shell_comment_start(&out, out.len() - 1),
-            _ => {}
-        }
-    }
-    (out.len() > text.len()).then_some(out)
 }
 
 /// Remove each `\<LF>` and `\<CR><LF>`. The second backslash of a pair continues no line.

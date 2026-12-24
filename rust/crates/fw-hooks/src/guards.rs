@@ -71,6 +71,8 @@ mod command_regressions_r26;
 #[cfg(test)]
 mod command_regressions_r27;
 #[cfg(test)]
+mod command_regressions_r28;
+#[cfg(test)]
 mod command_regressions_r3;
 #[cfg(test)]
 mod command_regressions_r4;
@@ -85,6 +87,7 @@ mod command_regressions_r8;
 #[cfg(test)]
 mod command_regressions_r9;
 mod commands;
+mod comments;
 mod deobfuscate;
 mod desktop;
 mod directories;
@@ -97,6 +100,7 @@ mod git_branches;
 mod git_commands;
 mod groups;
 mod hardline;
+mod held_commands;
 mod heredoc;
 mod heredoc_commit;
 mod heredoc_shadow;

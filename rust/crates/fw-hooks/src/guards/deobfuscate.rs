@@ -325,7 +325,7 @@ fn mask_spans(
     if mask.heredoc {
         stack.push(QuoteCtx::Heredoc);
     }
-    let mut heredocs = Vec::new();
+    let mut heredocs = heredoc::NestedDocuments::default();
     let quoted_char = |ch: char| {
         if blank_all || matches!(ch, '\r' | '\n') {
             ' '
@@ -333,6 +333,7 @@ fn mask_spans(
             ch
         }
     };
+    let mut unresolved = false;
     let mut i = 0;
     while i < bytes.len() {
         budget.spend(1)?;
@@ -464,7 +465,13 @@ fn mask_spans(
             continue;
         }
         if !ps {
-            if let Some(end) = heredoc::skip_nested(command, i, &stack, &mut heredocs, budget)? {
+            let skipped = heredoc::skip_nested(command, i, &stack, &mut heredocs, budget)?;
+            if heredocs.take_unresolved() && !unresolved {
+                // Read all of the rest as its commands, because its end is not known.
+                unresolved = true;
+                substitutions.extend(open.map(|(start, _)| start..bytes.len()));
+            }
+            if let Some(end) = skipped {
                 for ch in command[i..end].chars() {
                     out.push(if blank_all && ch != '\n' { ' ' } else { ch });
                 }

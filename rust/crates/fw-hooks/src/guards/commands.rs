@@ -183,9 +183,7 @@ pub(super) fn evaluate(
     if let Some(reason @ super::shell::Finding::SelfRepo) = finding {
         return Ok(reason.response());
     }
-    // Only a comment or a heredoc can hide text from the rules below.
-    let hides = cmd.contains('#') || cmd.contains("<<");
-    let readings = text_readings::others(cmd, powershell || !hides);
+    let readings = text_readings::others(cmd, powershell);
     let readings = || std::iter::once(cmd).chain(readings.iter().map(String::as_str));
     // Bound both normalization and Coach parsing after lexer exhaustion.
     let inputs: Vec<&str> = if finding == Some(super::shell::Finding::ParserBudgetExceeded) {

@@ -142,13 +142,14 @@ fn readings_keep_the_rest_of_the_text() {
     assert_eq!(list("(a)#b"), ["(a) #b"]);
     assert_eq!(list("#a\\\n#b"), ["#a\\ \n#b"]);
     assert_eq!(list("a\r(b)#"), ["a\u{fffd}(b)#", "a\u{fffd}(b) #"]);
-    for text in ["", "a # b\nc", "$(a)#b", "x=(a)#b", "a\\\n#b", "a)\n#b"] {
+    for text in ["", "a # b\nc", "$(a)#b", "x=(a)b#c", "a\\\n#b", "a)\n#b"] {
         assert!(list(text).is_empty(), "{text:?}");
     }
     let text = "a\\\r\nb\r(c)#";
-    assert!(others(text, true).is_empty());
+    // PowerShell reads a comment after the group, and its backslash is a plain character.
+    assert_eq!(others(text, true), ["a\\\r\nb\r(c) #"]);
     assert!(nested(text, 0, false).is_empty());
-    assert!(nested(text, 1, true).is_empty());
+    assert_eq!(nested(text, 1, true).len(), 1);
     assert_eq!(nested(text, 1, false).len(), 2);
 }
 

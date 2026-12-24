@@ -136,11 +136,7 @@ pub(super) fn mask_inert_commit_heredocs(
             i += 1 + next.len_utf8();
             continue;
         }
-        if b == b'#'
-            && (i == cmd_start
-                || bytes[i - 1].is_ascii_whitespace()
-                || matches!(bytes[i - 1], b';' | b'&' | b'|' | b'(' | b')'))
-        {
+        if b == b'#' && (i == cmd_start || super::ansi_c::is_shell_comment_start(command, i)) {
             i += command[i..].find('\n').unwrap_or(bytes.len() - i);
             continue;
         }
