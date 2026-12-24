@@ -3,7 +3,7 @@
 use super::written::plain;
 use super::{ends_word, Heredocs, Kind, Piece, Reader};
 use crate::guards::bash_escapes::unescape;
-use crate::guards::git_names::runs_text;
+use crate::guards::git_names::{names_git, names_interpreter, runs_text, starts_programs};
 use crate::guards::heredocs::heredoc;
 
 /// Whether a `}` in `text` ends something that starts before it.
@@ -215,6 +215,7 @@ impl Reader<'_> {
             return;
         }
         let shell = runs_text(header);
+        let interpreter = !shell && names_interpreter(header);
         for (place, heredoc) in pending {
             let (start, mut last) = (self.at, None);
             while last.is_none() && self.at < text.len() {
@@ -237,6 +238,9 @@ impl Reader<'_> {
             self.sure &= last.is_some();
             let end = last.unwrap_or(self.at);
             let body = &text[start..end];
+            // Only running such a text tells what it does.
+            self.sure &=
+                !(interpreter && body.contains("push") && starts_programs(body) && names_git(body));
             // A shell joins lines at a backslash before it looks for the end.
             if !heredoc.literal && body.contains("\\\n") {
                 let joined = unescape(body, &['\\', '\n']);

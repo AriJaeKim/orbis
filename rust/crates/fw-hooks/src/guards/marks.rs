@@ -1,0 +1,185 @@
+//! Signs for what the splitter drops: which words have a `$(...)`, and which commands only run
+//! if the one before them fails.
+
+use super::powershell::UNKNOWN;
+
+/// Stands after a `||`, before what may not run.
+pub(super) const OTHERWISE: &str = "\u{e002}";
+
+/// Stands where the last one of these ends.
+pub(super) const AGAIN: &str = "\u{e003}";
+
+/// What has yet to end.
+#[derive(Clone, Copy, PartialEq)]
+enum Open {
+    Expansion,
+    Tick,
+    Group,
+    /// Such as the `if` before a `fi`.
+    Keyword,
+}
+
+#[derive(Default)]
+struct Marker {
+    out: String,
+    open: Vec<Open>,
+    /// How many groups stood open at each `||` that still counts.
+    choices: Vec<usize>,
+    word: String,
+    /// Whether the current word is not the first one of its command.
+    begun: bool,
+}
+
+/// Adds these signs to `text`. A sign stands before each `$(...)` and `` `...` `` that no quotes
+/// hold, and before what goes on with the same word. The splitter ends the command there, so
+/// nothing else tells that a word has one.
+pub(super) fn mark(text: &str) -> String {
+    let mut marker = Marker::default();
+    let (mut quote, mut before) = (None, ' ');
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let before = std::mem::replace(&mut before, c);
+        let next = chars.peek().copied();
+        if c == '\\' && quote != Some('\'') {
+            marker.push(c);
+            chars.next().into_iter().for_each(|c| marker.push(c));
+            continue;
+        }
+        if quote.is_some() || matches!(c, '\'' | '"') {
+            quote = match quote {
+                None => Some(c),
+                open => open.filter(|&open| open != c),
+            };
+            marker.push(c);
+            continue;
+        }
+        match c {
+            '$' if next == Some('(') => {
+                chars.next();
+                marker.start(UNKNOWN, "$(", Open::Expansion);
+            }
+            '`' => match marker.open.iter().rposition(|&open| open == Open::Tick) {
+                Some(at) => {
+                    marker.open.truncate(at);
+                    marker.end(c, next);
+                }
+                None => marker.start(UNKNOWN, "`", Open::Tick),
+            },
+            '(' => {
+                marker.end_word();
+                marker.start("", "(", Open::Group);
+            }
+            ')' => {
+                marker.end_word();
+                let last = marker.open.last().copied();
+                // The one after a pattern of a `case` ends no group.
+                if !matches!(last, Some(Open::Expansion | Open::Group)) {
+                    marker.next_command(")");
+                    continue;
+                }
+                marker.open.pop();
+                marker.end(c, next.filter(|_| last == Some(Open::Expansion)));
+            }
+            '|' if next == Some('|') => {
+                chars.next();
+                marker.end_word();
+                marker.next_command("||");
+                marker.choices.push(marker.open.len());
+                marker.out.extend([" ", OTHERWISE, " "]);
+            }
+            '&' if next == Some('&') => {
+                chars.next();
+                marker.end_command("&&");
+            }
+            '&' if before != '>' && next != Some('>') => marker.end_command("&"),
+            ';' => marker.end_command(";"),
+            '\n' => marker.end_command("\n"),
+            '|' => {
+                marker.end_word();
+                marker.next_command("|");
+            }
+            _ if c.is_whitespace() => {
+                marker.end_word();
+                marker.out.push(c);
+            }
+            _ => marker.push(c),
+        }
+    }
+    marker.out
+}
+
+impl Marker {
+    fn push(&mut self, c: char) {
+        self.word.push(c);
+        self.out.push(c);
+    }
+
+    /// Starts a group, which has commands of its own.
+    fn start(&mut self, sign: &str, text: &str, open: Open) {
+        self.out.push_str(sign);
+        self.open.push(open);
+        self.next_command(text);
+    }
+
+    /// Ends a group with `c`. `next` goes on with the word around it.
+    fn end(&mut self, c: char, next: Option<char>) {
+        self.out.push(c);
+        self.word.clear();
+        self.begun = true;
+        self.settle(self.open.len() + 1);
+        let ends = |c: char| c.is_whitespace() || ";|&()<>`}".contains(c);
+        if next.is_some_and(|c| !ends(c)) {
+            self.out.push_str(UNKNOWN);
+        }
+    }
+
+    /// Ends the choices that stand in at least `depth` groups.
+    fn settle(&mut self, depth: usize) {
+        while self.choices.last().is_some_and(|&at| at >= depth) {
+            self.choices.pop();
+            self.out.extend([" ", AGAIN, " "]);
+        }
+    }
+
+    /// Goes on after `text`, where a command starts.
+    fn next_command(&mut self, text: &str) {
+        self.out.push_str(text);
+        self.word.clear();
+        self.begun = false;
+    }
+
+    /// Ends a command and the choice that it is in with `text`.
+    fn end_command(&mut self, text: &str) {
+        self.end_word();
+        let begun = self.begun;
+        self.next_command(text);
+        // The command may stand in the line after the `||`.
+        if begun {
+            self.settle(self.open.len());
+        }
+    }
+
+    /// Ends a word, which may be a keyword.
+    fn end_word(&mut self) {
+        let word = std::mem::take(&mut self.word);
+        if self.begun || word.is_empty() {
+            return;
+        }
+        match &*word {
+            "{" | "if" | "while" | "until" => self.open.push(Open::Keyword),
+            "for" | "case" | "select" => {
+                self.open.push(Open::Keyword);
+                self.begun = true;
+            }
+            "}" | "fi" | "done" | "esac" => {
+                self.begun = true;
+                if self.open.last() == Some(&Open::Keyword) {
+                    self.open.pop();
+                    self.settle(self.open.len() + 1);
+                }
+            }
+            "then" | "do" | "else" | "elif" | "!" | "time" => {}
+            _ => self.begun = true,
+        }
+    }
+}

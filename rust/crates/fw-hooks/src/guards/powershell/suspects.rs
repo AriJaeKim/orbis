@@ -177,7 +177,8 @@ fn arguments(text: &str, quotes: bool) -> (Vec<(String, bool)>, usize) {
                 break;
             }
             _ if !quoted || !quotes => {
-                if !(c.is_whitespace() || ",;|&<>".contains(c)) {
+                // A bracket here is in quotes, or right after those that hold the command.
+                if !(c.is_whitespace() || ",;|&<>()".contains(c)) {
                     words.word.push(c);
                     lists = false;
                     continue;
@@ -204,7 +205,8 @@ fn is_foreign(text: &str) -> bool {
         let plain = r"(?-u:[\w\s./\\=,+~%*?!|;&>$^-]|@\w|\w:)";
         let single = r"'[\x00-\x7f&&[^']]*'";
         let double = r#""(?:[\x00-\x7f&&[^"`$]]|\$(?-u:\w))*""#;
-        let word = r"(?-u:\w)[ \t]+";
+        // A `-` alone, as in `python - <<E`, is an argument or an operator. Neither helps.
+        let word = r"(?:(?-u:\w)|[ \t]-)[ \t]+";
         let nested = format!(r#"(?:"\$\({plain}*?{word})?"#);
         let pattern = format!("^(?:{plain}|{single}|{double})*?{word}{nested}<[^#]");
         Regex::new(&pattern).expect("a valid pattern")

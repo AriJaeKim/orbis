@@ -1,61 +1,9 @@
 //! Collects the words of one PowerShell command.
 
 use super::{expression, is_dash, is_name, is_quote, keyword, names_member, native, stream};
-use super::{Block, Read, Stop, UNKNOWN};
+use super::{runners, Block, Read, Stop, UNKNOWN};
 
-/// What the reader expects.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Mode {
-    /// The first word tells whether a command or an expression follows.
-    Start,
-    Command,
-    Expression,
-}
-
-/// Where a command may start, which tells what words are keywords there.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Place {
-    Statement,
-    /// After a `=`. The value may stand in any later line.
-    Assigned,
-    /// After `:a`. Only a loop may follow it.
-    Label,
-    /// After `return` and the like. No word is a keyword.
-    Value,
-    /// After `|` and in `(...)`, where the same goes. The command may stand in any later line.
-    Pipe,
-    /// After `&&` or `||`. Only `return` and the like may follow.
-    Chain,
-}
-
-/// How a word began, which tells what ends it.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Kind {
-    /// Nearly any character goes on with it, as in `a#b` and `a>b`.
-    Plain,
-    Variable,
-    /// A number, a name or an operator in an expression.
-    Operand,
-    /// The name in `$a.b`, which starts after the dot.
-    Member {
-        named: bool,
-    },
-    /// The whole name in `$a."b"` or `$a.(1)`. No letter goes on with it.
-    Named,
-    /// A string or a group. Only `.b`, `::b` and `[1]` go on with it.
-    Ended,
-}
-
-/// What stands before a word.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Link {
-    Blank,
-    Comma,
-    /// A comma and a blank. PowerShell passes on all elements of such a list one by one.
-    Gap,
-    /// The colon of `-a:`, which needs a value.
-    Colon,
-}
+pub(super) use super::parts::{Kind, Link, Mode, Place};
 
 struct Word {
     text: String,
@@ -399,10 +347,21 @@ impl Statement {
         matches!(self.kind(), Some(Kind::Member { .. } | Kind::Named))
     }
 
-    /// Whether a member such as `[scriptblock]::Create` follows, which makes a command of a text.
-    pub(super) fn names_runner(&self) -> bool {
-        let word = self.word.as_ref();
-        word.is_some_and(|word| keyword::makes_command(&word.text))
+    /// What the member before this place does if it runs its arguments.
+    pub(super) fn names_runner(&self) -> Option<runners::Runner> {
+        runners::runner(&self.word.as_ref()?.text)
+    }
+
+    /// Whether a group is an argument here, or the name of a command.
+    pub(super) fn takes_value(&self) -> bool {
+        self.mode == Mode::Command && !self.target && !self.header
+    }
+
+    /// Whether a group is an argument of a push.
+    pub(super) fn pushes(&self) -> bool {
+        // The verb stands near the start. Many groups must not take quadratic time.
+        let words: Vec<_> = self.words.iter().take(64).map(|(_, word)| &**word).collect();
+        self.takes_value() && runners::pushes(&words)
     }
 
     /// What the next `(...)` holds.
@@ -488,6 +447,14 @@ impl Statement {
             self.go_on(Kind::Plain, text, true);
         } else {
             self.start(Kind::Ended, text, true);
+        }
+    }
+
+    /// Adds the texts of a group, which are arguments of their own.
+    pub(super) fn strings(&mut self, texts: &[String]) {
+        for text in texts {
+            self.end_word();
+            self.string(text);
         }
     }
 
@@ -782,16 +749,17 @@ impl Statement {
         self.first |= first;
     }
 
-    /// Ends the command, and writes it to `out`. Returns whether it may hide the text after it.
-    pub(super) fn finish(&mut self, out: &mut String) -> Read<bool> {
+    /// Ends the command, and writes it to `out`. Returns whether it may hide the text after it,
+    /// and its words.
+    pub(super) fn finish(&mut self, out: &mut String) -> Read<(bool, Vec<String>)> {
         self.end_word();
         self.needs_no_target()?;
         if self.mode != Mode::Command || self.words.is_empty() || self.header {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         }
         let hides = native::may_stop(self.words.iter().map(|(_, word)| &**word));
         let words = native::join(std::mem::take(&mut self.words));
         native::write_passed(&words, out);
-        Ok(hides)
+        Ok((hides, words))
     }
 }

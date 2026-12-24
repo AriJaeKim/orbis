@@ -103,7 +103,7 @@ pub(super) fn write_passed(words: &[String], out: &mut String) {
 }
 
 /// Writes a command with quotes that all shells read in the same way.
-pub(super) fn write(words: &[String], out: &mut String) {
+pub(in crate::guards) fn write(words: &[String], out: &mut String) {
     for (i, word) in words.iter().enumerate() {
         out.push_str(if i > 0 { " " } else { "" });
         let plain = |c: char| c.is_ascii_alphanumeric() || "_./:=@%+,-".contains(c);
