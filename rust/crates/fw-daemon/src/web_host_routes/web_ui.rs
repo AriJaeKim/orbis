@@ -472,6 +472,8 @@ mod bundles;
 mod embedded_assets;
 mod embedded_bundles;
 mod index_variants;
+mod manifest;
+pub(super) use manifest::CachedManifest;
 pub(super) use asset_versions::AssetStamp;
 use embedded_bundles::embedded_assets;
 
@@ -540,6 +542,9 @@ pub(crate) fn respond_web_ui_asset_conditional(
     let Some(cfg) = config else {
         return error(404, "not_found");
     };
+    if rel_path == manifest::MANIFEST_ASSET {
+        return manifest::respond(query, cfg, accept_encoding, if_none_match);
+    }
     let Some(ui_dir) = cfg.ui_dir.as_deref() else {
         return respond_embedded_web_ui_asset(rel_path, version, cfg, accept_encoding, if_none_match)
             .unwrap_or_else(|| error(404, "not_found"));

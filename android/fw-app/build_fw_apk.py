@@ -4,7 +4,8 @@
 Produces android/fw-app/build/fleet-watch-<version>.apk + fleet-watch.json manifest
 (or -unsigned.apk with --unsigned). Signed release builds require explicit release
 signing credentials via environment variables or --signing-properties and fail closed
-if credentials are absent or point to a debug keystore.
+if credentials are absent or point to a debug keystore. The dashboard in web/ is packed
+as assets/web-shell/ (see web_shell.py).
 """
 from __future__ import annotations
 
@@ -22,6 +23,11 @@ import zipfile
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+try:
+    import web_shell
+finally:
+    sys.path.pop(0)
 VERSION_NAME = (Path(HERE).parents[1] / "VERSION").read_text(encoding="utf-8").strip()
 if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", VERSION_NAME):
     raise ValueError("Expected major.minor.patch in VERSION")
@@ -315,6 +321,11 @@ def main(argv: list[str] | None = None) -> int:
     dex_path = os.path.join(dex_dir, "classes.dex")
     with zipfile.ZipFile(unaligned, "a", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.write(dex_path, "classes.dex")
+        try:
+            packed = web_shell.add_to_apk(zf, Path(HERE).parents[1] / "web")
+        except (OSError, ValueError) as exc:
+            raise Stop(f"Cannot pack the dashboard: {exc}") from exc
+    print(f"PACKED web-shell files={packed}")
 
     aligned_tmp = os.path.join(obj_dir, "aligned.apk")
     run([zipalign, "-p", "-f", "4", unaligned, aligned_tmp], env)

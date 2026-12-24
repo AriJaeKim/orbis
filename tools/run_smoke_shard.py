@@ -26,6 +26,7 @@ PURE = (
     "test_android_phone_meter_transport.py",
     "test_android_rules_parity.py",
     "test_android_static.py",
+    "test_android_web_shell.py",
     "test_api_sunset.py",
     "test_architecture_map.py",
     "test_bounded_schedule_managers.py",

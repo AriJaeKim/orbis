@@ -220,7 +220,8 @@ class FwAndroidBuildSigningTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="fw-app-build-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        self.here = self.tmp / "fw-app"
+        self.here = self.tmp / "android" / "fw-app"
+        shutil.copytree(ROOT / "tests" / "fixtures" / "web_shell" / "web", self.tmp / "web")
         shutil.copytree(FW_APP / "src", self.here / "src")
         shutil.copytree(FW_APP / "res", self.here / "res")
         shutil.copyfile(FW_APP / "AndroidManifest.xml", self.here / "AndroidManifest.xml")
@@ -417,6 +418,8 @@ class FwAndroidBuildSdkSmokeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="fw-app-sdk-smoke-") as tmp:
             tmp_path = Path(tmp)
             shutil.copyfile(ROOT / "VERSION", tmp_path / "VERSION")
+            shutil.copytree(ROOT / "web" / "assets", tmp_path / "web" / "assets")
+            shutil.copyfile(ROOT / "web" / "index.html", tmp_path / "web" / "index.html")
             app_copy = tmp_path / "android" / "fw-app"
             shutil.copytree(FW_APP, app_copy, ignore=shutil.ignore_patterns("build", "__pycache__"))
             script = app_copy / "build_fw_apk.py"
@@ -454,6 +457,11 @@ class FwAndroidBuildSdkSmokeTests(unittest.TestCase):
             with zipfile.ZipFile(unsigned_apk) as z:
                 dex = z.read("classes.dex")
                 self.assertIn("res/raw/page_bubbles.js", z.namelist())
+                packed = json.loads(z.read("assets/web-shell/manifest.json"))
+                for asset in packed["assets"]:
+                    self.assertEqual(z.read("assets/web-shell" + asset), (ROOT / "web" / asset[1:]).read_bytes())
+                page = z.read("assets/web-shell/index.html")
+                self.assertEqual(hashlib.sha256(page).hexdigest(), packed["index_sha256"])
             self.assertIn(b"Lcom/fleetwatch/app/ApkUpdateVerifier;", dex)
             self.assertIn(b"Lcom/fleetwatch/app/PageBubbleActivity;", dex)
 
