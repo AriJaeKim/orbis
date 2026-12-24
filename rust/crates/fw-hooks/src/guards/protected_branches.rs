@@ -215,7 +215,7 @@ impl Guard<'_> {
         };
         // PowerShell runs nothing of a text that it cannot read. What is unclear in it is so in
         // the text as typed, too.
-        if let Some((commands, whole)) = powershell::commands(text) {
+        for (commands, whole) in powershell::commands(text) {
             let trust = if whole {
                 Trust::Guess
             } else {

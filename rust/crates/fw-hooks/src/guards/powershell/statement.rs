@@ -1,6 +1,7 @@
 //! Collects the words of one PowerShell command.
 
-use super::{native, Read, Stop, UNKNOWN};
+use super::expression::{self, First};
+use super::{is_dash, is_name, is_quote, keyword, native, Read, Stop, UNKNOWN};
 
 /// What the reader expects.
 #[derive(Clone, Copy, PartialEq)]
@@ -23,6 +24,8 @@ pub(super) enum Kind {
     Member {
         named: bool,
     },
+    /// The whole name in `$a."b"` or `$a.(1)`. No letter goes on with it.
+    Named,
     /// A string or a group. Only `.b`, `::b` and `[1]` go on with it.
     Ended,
 }
@@ -43,6 +46,18 @@ struct Word {
     quoted: bool,
 }
 
+impl Word {
+    /// Whether it is a value, so that a member may follow. Of the operands, only numbers are.
+    fn is_value(&self) -> bool {
+        let number = self.text.trim_start_matches(|c| is_dash(c) || c == '+');
+        match self.kind {
+            Kind::Plain => false,
+            Kind::Operand => number.starts_with(|c: char| c == '.' || c.is_ascii_digit()),
+            _ => true,
+        }
+    }
+}
+
 /// Whether a group belongs to a keyword, so that a command may follow it.
 #[derive(Clone, Copy, PartialEq)]
 enum Keyword {
@@ -51,6 +66,12 @@ enum Keyword {
     Open,
     /// Follows its `(...)`.
     Tested,
+    /// Follows `param` in the same line. Without a `(`, that is the name of a command.
+    Param,
+    /// Follows `break` or `continue`, which take one value at most.
+    Label,
+    /// Follows that value.
+    Labeled,
 }
 
 pub(super) struct Statement {
@@ -59,102 +80,27 @@ pub(super) struct Statement {
     word: Option<Word>,
     link: Link,
     keyword: Keyword,
-    /// Whether a keyword or its group stands right before this place.
-    follows: bool,
+    /// The keyword that stands right before this place, maybe with its group.
+    after: &'static str,
+    /// Whether the words so far are the name in `function a {}` and the like.
+    header: bool,
+    /// Whether no other statement stands before this one.
+    first: bool,
     /// Whether the next word is the name of a file.
     target: bool,
-}
-
-/// Keywords whose `(...)` and `{...}` are no values.
-const KEYWORDS: [&str; 29] = [
-    "if",
-    "elseif",
-    "else",
-    "while",
-    "until",
-    "for",
-    "foreach",
-    "switch",
-    "do",
-    "try",
-    "catch",
-    "finally",
-    "trap",
-    "function",
-    "filter",
-    "param",
-    "data",
-    "class",
-    "enum",
-    "begin",
-    "process",
-    "end",
-    "dynamicparam",
-    "workflow",
-    "parallel",
-    "sequence",
-    "configuration",
-    "clean",
-    "using",
-];
-
-/// Operators that may start an expression.
-const OPERATORS: [&str; 6] = ["-not", "-bnot", "-join", "-split", "-isplit", "-csplit"];
-
-/// Whether `text` starts an expression, unlike the name of a command such as `7z`.
-fn starts_expression(text: &str) -> bool {
-    let value = text.trim_start_matches(['-', '+', '!']);
-    let values = |c: char| c.is_whitespace() || "$(@[{#<`".contains(c) || super::is_quote(c);
-    if value.len() < text.len() && value.starts_with(values) {
-        return true;
-    }
-    let word = text.trim_start_matches(['+', '!']);
-    let end = word.find(|c: char| c != '-' && !c.is_ascii_alphanumeric());
-    let word = &word[..end.unwrap_or(word.len())];
-    OPERATORS.iter().any(|name| word.eq_ignore_ascii_case(name)) || starts_with_number(value)
-}
-
-/// Whether `text` starts with a number that is a word of its own.
-fn starts_with_number(text: &str) -> bool {
-    let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
-    let mut rest = text;
-    if text.starts_with("0x") || text.starts_with("0X") {
-        rest = text[2..].trim_start_matches(|c: char| c.is_ascii_hexdigit());
-        if rest.len() + 2 == text.len() {
-            return false;
-        }
-    } else {
-        let whole = digits(text);
-        rest = &rest[whole..];
-        let mut part = 0;
-        // `1..2` is a range.
-        if rest.starts_with('.') && !rest.starts_with("..") {
-            part = digits(&rest[1..]);
-            rest = &rest[1 + part..];
-        }
-        if whole + part == 0 {
-            return false;
-        }
-        if let Some(power) = rest.strip_prefix(['e', 'E']) {
-            let power = power.strip_prefix(['+', '-']).unwrap_or(power);
-            if digits(power) > 0 {
-                rest = &power[digits(power)..];
-            }
-        }
-    }
-    let rest = rest.strip_prefix(['d', 'D', 'l', 'L']).unwrap_or(rest);
-    let mut unit = rest.chars();
-    let rest = match (unit.next(), unit.next()) {
-        (Some('k' | 'K' | 'm' | 'M' | 'g' | 'G' | 't' | 'T' | 'p' | 'P'), Some('b' | 'B')) => {
-            unit.as_str()
-        }
-        _ => rest,
-    };
-    let goes_on = |c: char| super::is_name(c) || "[$\\:@?`".contains(c) || super::is_quote(c);
-    !rest.starts_with(goes_on)
+    /// Whether all words so far are attributes, as in `[A()] [B()] param()`.
+    attributes: bool,
 }
 
 impl Statement {
+    /// Starts a text or a `{...}`. A `param` may only stand there.
+    pub(super) fn first(mode: Mode) -> Self {
+        Self {
+            first: true,
+            ..Self::new(mode)
+        }
+    }
+
     pub(super) fn new(mode: Mode) -> Self {
         Self {
             mode,
@@ -162,8 +108,11 @@ impl Statement {
             word: None,
             link: Link::Blank,
             keyword: Keyword::None,
-            follows: false,
+            after: "",
+            header: false,
+            first: false,
             target: false,
+            attributes: false,
         }
     }
 
@@ -202,9 +151,76 @@ impl Statement {
         self.mode() == Mode::Start && self.in_word()
     }
 
-    /// Whether the dash at the start of `rest` starts a parameter.
-    pub(super) fn takes_parameter(&self, rest: &str) -> bool {
-        !self.in_word() && !self.is_expression() && !(self.is_empty() && starts_expression(rest))
+    /// Whether a keyword still needs its `{`, which may stand in any later line.
+    pub(super) fn in_header(&self) -> bool {
+        let types = self.keyword == Keyword::Open && matches!(self.after, "trap" | "catch");
+        (self.header && self.after != "using") || (types && self.mode == Mode::Expression)
+    }
+
+    /// Whether the next `{...}` is the body of an `if` or the like, where `param` is no keyword.
+    pub(super) fn takes_body(&self) -> bool {
+        matches!(self.keyword, Keyword::Open | Keyword::Tested)
+    }
+
+    /// Tells what `param` or `break` is, now that `text` follows. Returns the length of a label.
+    pub(super) fn settle(&mut self, text: &str) -> Read<usize> {
+        // The value of `break (1)a` ends before the `a`.
+        let ended = matches!(self.kind(), Some(Kind::Ended | Kind::Named));
+        if ended && self.keyword == Keyword::Label && text.starts_with(is_name) {
+            self.end_word();
+        }
+        let skips = |c: char| c.is_whitespace() || c == '#' || c == '`';
+        if !self.is_empty() || text.starts_with(skips) || text.starts_with("<#") {
+            return Ok(0);
+        }
+        match self.keyword {
+            Keyword::Param if !text.starts_with('(') => self.name_param(),
+            Keyword::Label => return self.label(text),
+            Keyword::Labeled => {
+                self.keyword = Keyword::None;
+                // PowerShell has rules of its own for `break $a ++` and the like.
+                if ["++", "--", "..", "="]
+                    .iter()
+                    .any(|to| text.starts_with(to))
+                {
+                    return Err(Stop::Deep);
+                }
+            }
+            _ => {}
+        }
+        Ok(0)
+    }
+
+    /// Takes the `param` before this place for the name of a command.
+    fn name_param(&mut self) {
+        self.restart(Mode::Command);
+        self.words.push((Link::Blank, "param".to_owned()));
+    }
+
+    /// Reads the start of `text`, which follows a `break`.
+    fn label(&mut self, text: &str) -> Read<usize> {
+        let mut rest = text.chars();
+        let sign = rest.next().is_some_and(|c| is_dash(c) || "+!".contains(c));
+        if sign && rest.as_str().starts_with(char::is_whitespace) {
+            return Err(Stop::Deep);
+        }
+        let number = text.starts_with(|c: char| c == '.' || c.is_ascii_digit());
+        if text.starts_with(|c| "$({@".contains(c) || is_quote(c))
+            || (number && expression::first(text) != First::Command)
+        {
+            self.mode = Mode::Expression;
+            return Ok(0);
+        }
+        self.keyword = Keyword::None;
+        if text.starts_with(|c: char| is_name(c) && !c.is_numeric()) {
+            return Ok(text.find(|c| !is_name(c)).unwrap_or(text.len()));
+        }
+        Ok(0)
+    }
+
+    /// Whether a dash starts a parameter here, unless it starts an expression.
+    pub(super) fn takes_parameter(&self) -> bool {
+        !self.in_word() && !self.is_expression()
     }
 
     pub(super) fn takes_comment(&self) -> bool {
@@ -235,13 +251,13 @@ impl Statement {
     pub(super) fn takes_member(&self) -> bool {
         matches!(
             self.kind(),
-            Some(Kind::Variable | Kind::Ended | Kind::Member { named: true })
+            Some(Kind::Variable | Kind::Ended | Kind::Named | Kind::Member { named: true })
         )
     }
 
     /// Whether a `(` holds the arguments or the name of a member.
     pub(super) fn is_member(&self) -> bool {
-        matches!(self.kind(), Some(Kind::Member { .. }))
+        matches!(self.kind(), Some(Kind::Member { .. } | Kind::Named))
     }
 
     pub(super) fn is_open_member(&self) -> bool {
@@ -264,12 +280,15 @@ impl Statement {
         if self.mode() == Mode::Start && kind != Kind::Plain {
             self.mode = Mode::Expression;
         }
+        // The next name may be a keyword.
+        self.attributes &= kind == Kind::Operand;
         let text = text.to_owned();
         self.word = Some(Word { text, kind, quoted });
     }
 
     /// Adds `text` to the current word, and says how the word goes on.
     fn go_on(&mut self, kind: Kind, text: &str, quoted: bool) {
+        self.attributes &= kind == Kind::Operand;
         if let Some(word) = &mut self.word {
             word.kind = kind;
             word.quoted |= quoted;
@@ -277,12 +296,13 @@ impl Statement {
         }
     }
 
-    /// Reads the character `c`, with which `rest` starts, or what an escape makes of it.
-    pub(super) fn text(&mut self, c: char, rest: &str, escaped: bool) {
+    /// Reads the character `c`, or what an escape makes of it. `starts` says whether an
+    /// expression starts with it.
+    pub(super) fn text(&mut self, c: char, starts: bool, escaped: bool) {
         let mut buffer = [0; 4];
         let text = &*c.encode_utf8(&mut buffer);
         let mode = self.mode();
-        if mode == Mode::Start && self.word.is_none() && !escaped && starts_expression(rest) {
+        if starts {
             return self.start(Kind::Operand, text, false);
         }
         match self.kind() {
@@ -298,7 +318,7 @@ impl Statement {
 
     pub(super) fn string(&mut self, text: &str) {
         if self.is_open_member() {
-            self.go_on(Kind::Member { named: true }, text, true);
+            self.go_on(Kind::Named, text, true);
         } else if self.in_word() {
             self.go_on(Kind::Plain, text, true);
         } else {
@@ -308,7 +328,7 @@ impl Statement {
 
     pub(super) fn variable(&mut self, name: &str) {
         if self.is_open_member() {
-            self.go_on(Kind::Member { named: true }, name, true);
+            self.go_on(Kind::Named, name, true);
         } else if self.in_word() {
             self.go_on(Kind::Plain, name, true);
         } else if matches!(name, "$?" | "$$" | "$^") && self.mode() == Mode::Command {
@@ -342,15 +362,21 @@ impl Statement {
 
     /// Goes on after a `(...)` or `{...}`.
     pub(super) fn group(&mut self, c: char) {
-        let tests = c == '(' && self.keyword == Keyword::Open;
-        if tests || (c == '{' && self.keyword != Keyword::None) {
+        if c == '{' && self.keyword == Keyword::Param {
+            self.name_param();
+        }
+        let opens = matches!(self.keyword, Keyword::Open | Keyword::Param);
+        let tests = c == '(' && opens;
+        let runs = opens || self.keyword == Keyword::Tested || self.header;
+        if tests || (c == '{' && runs) {
             let keyword = if tests {
                 Keyword::Tested
             } else {
                 Keyword::None
             };
+            let after = self.after;
             self.restart(Mode::Start);
-            (self.keyword, self.follows) = (keyword, true);
+            (self.keyword, self.after) = (keyword, after);
         } else {
             self.value();
         }
@@ -359,7 +385,7 @@ impl Statement {
     /// Goes on after the `(...)` of a member.
     pub(super) fn call(&mut self) {
         let kind = match self.is_open_member() {
-            true => Kind::Member { named: true },
+            true => Kind::Named,
             false => Kind::Ended,
         };
         self.go_on(kind, UNKNOWN, true);
@@ -367,11 +393,18 @@ impl Statement {
 
     /// Goes on after a `[...]`.
     pub(super) fn index(&mut self) {
+        let attributes = self.is_empty() || (self.attributes && self.names_nothing());
         if matches!(self.kind(), None | Some(Kind::Operand)) {
             self.value();
         } else {
             self.go_on(Kind::Ended, UNKNOWN, true);
         }
+        self.attributes = attributes;
+    }
+
+    /// Whether no name stands between the last attribute and this place.
+    fn names_nothing(&self) -> bool {
+        matches!(self.kind(), None | Some(Kind::Ended))
     }
 
     pub(super) fn member(&mut self, dot: &str) {
@@ -382,6 +415,7 @@ impl Statement {
     pub(super) fn comma(&mut self, gap: bool) {
         let gap = gap || self.word.is_none();
         self.end_word();
+        self.attributes = false;
         if self.mode == Mode::Start {
             self.mode = Mode::Expression;
         }
@@ -415,6 +449,26 @@ impl Statement {
         }
     }
 
+    /// Goes on after a comment, which may also stand around the dot of a member.
+    pub(super) fn pause(&mut self) {
+        match &mut self.word {
+            Some(word) if word.kind == (Kind::Member { named: false }) => {}
+            Some(word) if word.is_value() => {
+                word.kind = Kind::Ended;
+            }
+            _ => self.end_word(),
+        }
+    }
+
+    /// Goes on in the next line after a backtick, which splits no word of a command.
+    pub(super) fn wrap(&mut self) {
+        if self.in_word() {
+            self.go_on(Kind::Plain, "", true);
+        } else if !self.is_open_member() {
+            self.end_word();
+        }
+    }
+
     pub(super) fn end_word(&mut self) {
         let Some(word) = self.word.take() else {
             return;
@@ -428,27 +482,46 @@ impl Statement {
         } else {
             word.text.to_lowercase()
         };
+        let keyword = keyword::find(&name, self.after, self.first);
         match self.mode {
+            Mode::Expression if self.keyword == Keyword::Label => {
+                self.restart(Mode::Start);
+                self.keyword = Keyword::Labeled;
+            }
             // The values of `foreach ($a in b)` may be a command.
             Mode::Expression if name == "in" => self.restart(Mode::Start),
-            Mode::Expression => {}
+            Mode::Expression if self.attributes && keyword.is_some() => self.start_keyword(keyword),
+            Mode::Expression => self.attributes &= word.kind == Kind::Ended,
             Mode::Command => self.words.push((link, word.text)),
             Mode::Start
                 if matches!(&*name, "return" | "throw" | "exit") || name.starts_with(':') =>
             {
                 self.restart(Mode::Start);
             }
-            Mode::Start if KEYWORDS.contains(&&*name) => {
+            Mode::Start if matches!(&*name, "break" | "continue") => {
                 self.restart(Mode::Start);
-                (self.keyword, self.follows) = (Keyword::Open, true);
+                self.keyword = Keyword::Label;
             }
+            Mode::Start if keyword.is_some() => self.start_keyword(keyword),
             Mode::Start => {
-                if self.keyword == Keyword::Tested {
-                    self.keyword = Keyword::None;
-                }
+                self.keyword = Keyword::None;
                 self.mode = Mode::Command;
                 self.words.push((link, word.text));
             }
+        }
+    }
+
+    /// Goes on after a keyword.
+    fn start_keyword(&mut self, keyword: Option<&'static str>) {
+        let (first, keyword) = (self.first, keyword.unwrap_or_default());
+        self.restart(Mode::Start);
+        self.after = keyword;
+        if keyword::is_header(keyword) {
+            (self.mode, self.header, self.first) = (Mode::Command, true, first);
+        } else if keyword == "param" {
+            self.keyword = Keyword::Param;
+        } else {
+            self.keyword = Keyword::Open;
         }
     }
 
@@ -456,7 +529,8 @@ impl Statement {
     pub(super) fn stops_parsing(&self, next: Option<char>) -> bool {
         let word = self.word.as_ref();
         !self.target
-            && self.mode == Mode::Command
+            && !self.header
+            && (self.mode == Mode::Command || self.after == "param")
             && self.link == Link::Blank
             && word.is_some_and(|w| w.text == "--%" && w.kind == Kind::Plain)
             && next.is_none_or(|c| c.is_whitespace() || ";|&,(){}".contains(c))
@@ -475,10 +549,23 @@ impl Statement {
         *self = Self::new(mode);
     }
 
+    /// Goes on after the end of a statement. Only attributes and `using` may
+    /// stand before a `param`.
+    pub(super) fn next(&mut self, mode: Mode) {
+        let blank = self.is_empty() && self.after.is_empty();
+        let first = self.first && (blank || self.attributes || self.after == "using");
+        self.restart(mode);
+        self.first = first;
+    }
+
     /// Goes on after a line break. The `{...}` of an `if` may stand in the next line.
     pub(super) fn next_line(&mut self, mode: Mode) {
-        if !(self.is_empty() && self.follows) {
-            self.restart(mode);
+        if self.is_empty() && !self.after.is_empty() {
+            if self.keyword == Keyword::Param {
+                self.keyword = Keyword::Open;
+            }
+        } else {
+            self.next(mode);
         }
     }
 
@@ -486,7 +573,7 @@ impl Statement {
     pub(super) fn finish(&mut self, out: &mut String) -> Read<()> {
         self.end_word();
         self.needs_no_target()?;
-        if self.mode != Mode::Command || self.words.is_empty() {
+        if self.mode != Mode::Command || self.words.is_empty() || self.header {
             return Ok(());
         }
         let mut words: Vec<String> = Vec::new();
