@@ -3,7 +3,7 @@
 //! The steps live in the sibling `prompt_*` modules; this module sequences them.
 
 use super::*;
-use super::prompt_provider_selection::task_target;
+use super::prompt_provider_selection::{supported_thread_effort, task_target};
 
 /// What one `/v1/prompt` request holds while it runs: the thread's prompt slot
 /// and, for `log_in_thread` sends, the turn being saved in that thread.
@@ -359,7 +359,10 @@ pub(super) fn respond_api_prompt_inner<'a>(
         if prompt_thread_admission::auto_field(req.model.as_deref()) {
             req.model = Some(model.to_owned());
         }
-        if prompt_thread_admission::auto_field(req.effort.as_deref()) {
+        // The thread's own level outranks the task route, so leave it for select_provider.
+        if prompt_thread_admission::auto_field(req.effort.as_deref())
+            && supported_thread_effort(admission.saved_effort.as_deref(), req.model.as_deref()).is_none()
+        {
             req.effort = Some(effort.as_str().to_owned());
         }
     }
@@ -421,6 +424,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         has_image,
         local_auto_fallback: local_auto_fallback && !config.is_some_and(|cfg| cfg.schedule_auto),
         orchestrator,
+        thread_effort: admission.saved_effort.as_deref(),
     };
     let SelectedProvider {
         mut target,

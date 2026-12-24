@@ -224,6 +224,9 @@ pub struct ThreadRecord {
     pub role: Option<String>,
     #[serde(flatten)]
     pub permission_ceiling: Option<ThreadCeiling>,
+    /// The saved reasoning effort. None uses the provider or model default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -259,6 +262,13 @@ pub struct ThreadPatch {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub permission_ceiling: Option<String>,
+    /// Omitted keeps the saved level. Null or "" clears it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::toggles::deserialize_double_option"
+    )]
+    pub effort: Option<Option<String>>,
     pub title: Option<String>,
     pub pinned: Option<bool>,
     pub settled: Option<bool>,
@@ -273,6 +283,8 @@ pub(super) struct ThreadPreferences {
     pub(super) provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) effort: Option<String>,
     pub(super) title: Option<String>,
     pub(super) pinned: bool,
     pub(super) starred: bool,

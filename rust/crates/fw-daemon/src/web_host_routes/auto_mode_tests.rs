@@ -367,6 +367,10 @@ mod auto_mode_tests {
     mod saved_route_tests {
         include!("auto_mode_saved_route_tests.rs");
     }
+
+    mod thread_effort_tests {
+        include!("thread_effort_tests.rs");
+    }
 }
 
 #[test]

@@ -193,6 +193,8 @@ pub(crate) struct ThreadMetadata {
     pub model: String,
     #[serde(flatten)]
     pub permission_ceiling: Option<super::model::ThreadCeiling>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub role: Option<String>,
     pub project_id: Option<String>,
     pub created_at: String,
@@ -259,6 +261,7 @@ impl ThreadStore {
             provider: row.provider,
             model: row.model,
             permission_ceiling: row.permission_ceiling,
+            effort: row.effort,
             role: row.role,
             project_id: row.project_id,
             created_at: row.created_at,

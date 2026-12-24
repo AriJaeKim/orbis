@@ -65,6 +65,8 @@ pub(super) struct ThreadAdmission<'a> {
     pub route_overridden: bool,
     pub generated_snapshot: bool,
     pub saved_route: Option<(String, String)>,
+    /// The thread's own effort. A held prompt keeps the level it was sent with.
+    pub saved_effort: Option<String>,
     pub recorded_thread_ml: bool,
 }
 
@@ -153,6 +155,7 @@ pub(super) fn admit_thread<'a>(
     let mut route_overridden = false;
     let mut generated_snapshot = false;
     let mut saved_route = None;
+    let mut saved_effort = None;
     let mut recorded_thread_ml = false;
     let auto_request = recovery.is_none()
         && !config.is_some_and(|cfg| cfg.scheduled_turn)
@@ -184,6 +187,7 @@ pub(super) fn admit_thread<'a>(
         {
             return Err(error(409, "recovery_superseded"));
         }
+        saved_effort = thread.effort.clone();
         let (history, generated) = recent_thread_context(&thread);
         generated_snapshot = generated;
         req.history = Some(history);
@@ -340,6 +344,7 @@ pub(super) fn admit_thread<'a>(
         {
             match threads.get_thread_with_lead(id) {
                 Ok((thread, appointment)) => {
+                    saved_effort = thread.effort.clone();
                     let project = resolve_thread_project(&threads, &thread, appointment)?;
                     let reads_thread_route =
                         thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE);
@@ -501,6 +506,7 @@ pub(super) fn admit_thread<'a>(
         route_overridden,
         generated_snapshot,
         saved_route,
+        saved_effort: saved_effort.filter(|_| recovery.is_none()),
         recorded_thread_ml,
     })
 }

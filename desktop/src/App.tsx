@@ -1251,6 +1251,7 @@ export function App(
                     routeThread={live && activeThread?.role !== "project_feed" ? activeThread ?? undefined : undefined}
                     state={prompterStateFromThread(snap?.data ?? null, live, activeThread, workspace.promptInFlight)}
                     entries={activeEntries}
+                    onSaveEffort={live ? (id, effort) => handleChangeThread(id, { type: "update", patch: { effort } }) : undefined}
                     onSendPrompt={effectiveSendHandler}
                     threadPills={threadsOpen ? undefined : prompterThreadPills}
                     onSelectThread={handleSelectThread}

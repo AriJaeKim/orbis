@@ -12,6 +12,8 @@ use child_links::{ThreadEntry, ThreadPage, child_links};
 mod context_policy_tests;
 #[cfg(test)]
 mod delegate_tests;
+#[cfg(test)]
+mod effort_tests;
 
 mod delegate_pages;
 mod thread_summary;
@@ -199,6 +201,7 @@ pub(super) fn respond_session(
                 },
                 input.initial_message.as_deref(),
                 pending_title,
+                input.effort.as_deref(),
                 now,
             ) {
                 Ok(thread) => json_response(
@@ -345,6 +348,7 @@ pub(super) fn respond_session(
                                     .permission_ceiling
                                     .as_ref()
                                     .map(|ceiling| ceiling.permission_ceiling_user_selected),
+                                "effort": thread.effort,
                                 "pinned": thread.pinned,
                                 "settled": thread.settled,
                                 "starred": thread.starred,

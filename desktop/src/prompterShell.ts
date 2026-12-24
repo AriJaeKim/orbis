@@ -113,7 +113,8 @@ export function reconcileThreadsSnapshot(
     }
     if (changed.has(summary.id)) continue;
     const current = prev.threads[summary.id];
-    threads[summary.id] = { ...current, ...summary, messages: current?.messages ?? [] };
+    // A level cleared elsewhere is absent from the summary.
+    threads[summary.id] = { ...current, ...summary, effort: summary.effort, messages: current?.messages ?? [] };
   }
   for (const id of changed) {
     if (prev.threads[id]) threads[id] = prev.threads[id];
@@ -412,12 +413,12 @@ export async function sendPromptToDaemonThread(
     options.onThreadUpdated?.(thread, "created");
   }
 
-  const { automatic, selected, effort } = await resolveThreadRoute(
+  const { automatic, selected, effort, saved } = await resolveThreadRoute(
     thread, request, deps.providerDefaults, options.model, options.effort);
   requireCurrent();
   // The harness has no Clarify, delegation or parent request ID for steering.
   const { onRequestId } = request;
-  if (automatic || effort || attachments.length || request.clarify || request.delegate.mode !== "off" || onRequestId) {
+  if (automatic || effort || saved || attachments.length || request.clarify || request.delegate.mode !== "off" || onRequestId) {
     const pinnedProvider = automatic ? undefined : thread.provider;
     // Do not release queued steering for a draft that went stale during hashing.
     const guardedRequest = onRequestId && options.isCurrent

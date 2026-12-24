@@ -206,7 +206,7 @@ fn read_only_console<'a>(
     let selection = select_provider(&req, model_preferences(&req)?, services, ProviderContext {
         snap, managed: managed.as_ref(), toggle_state: state, raw_provider: Some("auto"),
         executor: Some(executor), has_harness: false, has_image: false,
-        local_auto_fallback: true, orchestrator: false,
+        local_auto_fallback: true, orchestrator: false, thread_effort: None,
     })?;
     let mut policy = selection.auto_route_policy.ok_or_else(denied)?;
     if selection.target.provider != "auto" || policy.is_high_risk || selection.target.effort.is_some()

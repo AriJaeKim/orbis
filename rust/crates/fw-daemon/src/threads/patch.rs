@@ -1,7 +1,7 @@
 use super::{
     PROJECT_FEED_ROLE, StoreError, ThreadKey, ThreadPatch, ThreadRecord, ThreadStore,
     is_main_console_id, project_assignment,
-    validation::{validate_model, validate_thread_provider_name, validate_title},
+    validation::{normalize_effort, validate_model, validate_thread_provider_name, validate_title},
 };
 use crate::dispatch_eval::ml_isolation::marker;
 use std::{io, path::Path};
@@ -66,6 +66,7 @@ impl ThreadStore {
             && patch.provider.is_none()
             && patch.model.is_none()
             && patch.permission_ceiling.is_none()
+            && patch.effort.is_none()
         {
             return Err(StoreError::InvalidInput(
                 "at least one thread field is required".into(),
@@ -77,6 +78,11 @@ impl ThreadStore {
             })?),
             None => None,
         };
+        let effort = patch
+            .effort
+            .as_ref()
+            .map(|level| normalize_effort(level.as_deref()))
+            .transpose()?;
         use crate::dispatch_eval::ml_isolation::is_claude_identifier;
         let routing = patch.provider.is_some() || patch.model.is_some();
         if routing
@@ -135,6 +141,7 @@ impl ThreadStore {
             ));
         }
         let has_pref_patch = routing
+            || effort.is_some()
             || patch.title.is_some()
             || patch.pinned.is_some()
             || patch.settled.is_some()
@@ -144,6 +151,9 @@ impl ThreadStore {
             thread.title = validate_title(&title)?;
             thread.pending_title = false;
             preferences.title = Some(thread.title.clone());
+        }
+        if let Some(effort) = effort {
+            preferences.effort = effort;
         }
         preferences.pinned = patch.pinned.unwrap_or(preferences.pinned);
         preferences.settled_override = patch.settled.unwrap_or(preferences.settled_override);
@@ -192,6 +202,7 @@ impl ThreadStore {
         {
             return Err(rollback(permission_ceiling.is_some(), err));
         }
+        thread.effort = preferences.effort;
         thread.pinned = preferences.pinned;
         thread.settled = preferences.settled_override;
         thread.starred = preferences.starred;

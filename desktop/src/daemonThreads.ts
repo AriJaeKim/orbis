@@ -82,9 +82,13 @@ export interface DaemonThreadRecord {
   archived?: boolean;
 }
 
-export type ThreadPatch = Partial<Pick<DaemonThreadRecord, "title" | "pinned" | "starred" | "archived">>;
+export type ThreadPatch = Partial<Pick<DaemonThreadRecord, "title" | "pinned" | "starred" | "archived">> & {
+  /** Reasoning level saved with the thread. Null restores the default. */
+  effort?: string | null;
+};
 export type ThreadChange = { type: "update"; patch: ThreadPatch } | { type: "delete" };
-export type ThreadPresentation = Required<Pick<DaemonThreadRecord, "id" | "title" | "pinned" | "starred" | "archived">>;
+export type ThreadPresentation = Required<Pick<DaemonThreadRecord, "id" | "title" | "pinned" | "starred" | "archived">>
+  & Pick<DaemonThreadRecord, "effort">;
 
 export interface DaemonThreadPage {
   thread: DaemonThreadRecord;
@@ -218,7 +222,13 @@ export async function changeDaemonThread(id: string, change: ThreadChange): Prom
   if (change.type === "delete" && isObj(result) && result.ok === true) return null;
   if (change.type === "update" && isObj(result) && result.id === id && typeof result.title === "string"
     && typeof result.pinned === "boolean" && typeof result.starred === "boolean" && typeof result.archived === "boolean") {
-    return { id, title: result.title, pinned: result.pinned, starred: result.starred, archived: result.archived };
+    const effort = typeof result.effort === "string" ? result.effort : undefined;
+    // An older daemon ignores the field. Never show its choice as saved.
+    if (change.patch.effort === undefined || (change.patch.effort ?? undefined) === effort) {
+      return { id, title: result.title, pinned: result.pinned, starred: result.starred, archived: result.archived,
+        // An explicit undefined clears the cached level.
+        ...("effort" in result && { effort }) };
+    }
   }
   throw new Error("The daemon returned an invalid thread update.");
 }
