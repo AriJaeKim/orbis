@@ -146,6 +146,35 @@ test("the trace consumes every delta but paints once, preserves open rows and su
   assert.ok(orbit.closed);
 });
 
+test("the stage shows the timeline when the 3D orbit script does not load, and can retry", async t => {
+  const ctx = page(t, '<html data-mode="engineer"><body><div id="bubble"></div></body></html>');
+  vm.runInNewContext('const SVG_NS = "http://www.w3.org/2000/svg";\n' +
+    section("const ICON_PATHS = Object.freeze({", "/* ── Standalone Delegate Finished"), ctx);
+  const loads = [];
+  ctx.window.fwLoadScript = id => new Promise((resolve, reject) => loads.push({ id, resolve, reject }));
+  const stage = ctx.mountStageInBubble(ctx.$("bubble"));
+  const hidden = name => ctx.document.querySelector(name).hidden;
+  const settle = async run => { run(); await new Promise(setImmediate); };
+  for (const fail of [load => load.reject(Error("offline")), load => load.resolve()]) {
+    stage.setStageView("orbit", true);
+    assert.equal(hidden(".fw-p3-orbit-host"), false);
+    assert.equal(loads.at(-1).id, "fwOrbisTraceOrbitScript");
+    await settle(() => fail(loads.at(-1)));
+    assert.equal(hidden(".fw-p3-orbit-host"), true);
+    assert.equal(hidden(".fw-p3-timeline-host"), false);
+  }
+  stage.setStageView("orbit", true);
+  let mounted = 0;
+  ctx.window.FwOrbisTraceOrbit = { mount() {
+    mounted++;
+    return { setView() {}, setSuspended() {}, updateTrace() {}, destroy() {} };
+  } };
+  await settle(() => loads.at(-1).resolve());
+  assert.equal(mounted, 1);
+  assert.equal(hidden(".fw-p3-orbit-host"), false);
+  stage.destroy();
+});
+
 test("without an observer the stage shows existing live text on mount", t => {
   const ctx = page(t, '<div id="bubble"></div>');
   vm.runInNewContext('const SVG_NS = "http://www.w3.org/2000/svg";\n' +

@@ -101,9 +101,12 @@
     function ensureOrbitMounted() {
       if (orbitInst) return;
       if (!window.FwOrbisTraceOrbit) {
-        window.fwLoadScript?.("fwOrbisTraceOrbitScript").then(() => {
-          if (window.FwOrbisTraceOrbit && !disposed && currentView === "orbit") setStageView("orbit", false);
-        }, () => {});
+        // Without the script the orbit panel would stay empty. Choosing 3D Orbit again retries.
+        const showLoaded = () => {
+          if (disposed || currentView !== "orbit") return;
+          setStageView(window.FwOrbisTraceOrbit ? "orbit" : "timeline", false);
+        };
+        window.fwLoadScript?.("fwOrbisTraceOrbitScript").then(showLoaded, showLoaded);
         return;
       }
       try {

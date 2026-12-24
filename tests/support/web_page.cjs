@@ -7,7 +7,7 @@ const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 
 const WEB = join(__dirname, "../../web");
-const PART = /^(?:\/\/|\/\*)#part ([\w./-]+?)(?:\*\/)?\r?\n/gm;
+const PART = /^(?:\/\/|\/\*)#part ([\w./-]+?)[ \t]*(?:\*\/)?[ \t]*\r?\n/gm;
 
 /** Reads a file under web/. Benchmarks pass their own reader for another revision. */
 const readWeb = path => readFileSync(join(WEB, path), "utf8");

@@ -18,7 +18,10 @@ fn parts<'a>(rel_path: &str, source: &'a [u8]) -> Option<Vec<&'a str>> {
     };
     let listed: Vec<&str> = source
         .lines()
-        .filter_map(|line| line.trim_end().strip_prefix(open)?.strip_suffix(close))
+        .filter_map(|line| {
+            let part = line.trim_end().strip_prefix(open)?.strip_suffix(close)?;
+            Some(part.trim())
+        })
         .collect();
     (!listed.is_empty()).then_some(listed)
 }
@@ -167,7 +170,7 @@ mod tests {
             ("assets/bundles/up.js", "//#part ../../index.html\n"),
             ("assets/bundles/kind.js", "//#part kind/01.css\n"),
             ("assets/bundles/kind/01.css", "a{}"),
-            ("assets/bundles/big.css", "/*#part big/01.css*/\n/*#part big/01.css*/\n"),
+            ("assets/bundles/big.css", "/*#part big/01.css*/\n/*#part big/01.css */\n"),
             ("assets/bundles/big/01.css", &"a{}\n".repeat(20)),
             ("assets/plain.js", "//#part bundles/kind/01.js\n"),
         ]);
