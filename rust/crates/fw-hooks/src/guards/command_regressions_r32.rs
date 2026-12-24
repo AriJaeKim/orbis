@@ -285,7 +285,7 @@ fn powershell_can_compute_the_text_that_it_runs() {
     ]);
     branches_with(
         "PowerShell",
-        "ask",
+        "deny",
         &["iex 'git push origin XX'.Replace('XX','main')"],
     );
     branches_with("PowerShell", "allow", &["iex 'git status'"]);

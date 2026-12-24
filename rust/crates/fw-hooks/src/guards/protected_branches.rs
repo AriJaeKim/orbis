@@ -3,7 +3,7 @@
 use super::{
     deobfuscate, envelope, git_branches, git_commands,
     held_commands::{self, Held},
-    lex_words, ps_computed, ps_parens, ps_text,
+    lex_words, ps_computed, ps_objects, ps_parens, ps_text,
     redirects::{self, plain},
     shell::Finding,
     text_readings, tool_commands, unicode,
@@ -218,6 +218,14 @@ impl Guard<'_> {
                     .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(name)))
             })
         };
+        // PowerShell gives the elements of `@name` as arguments.
+        let splats = |word: &String| {
+            let name = word.strip_prefix('@').unwrap_or("");
+            name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
+        };
+        if ps && plain(args).iter().any(splats) {
+            return Ok(Some("dynamic-git-verb"));
+        }
         // Commands such as those of `git submodule foreach` start on the current branch.
         for command in git_commands::carried("git", plain(args)) {
             let current = self.current.clone();
@@ -341,7 +349,8 @@ impl Guard<'_> {
                 return Ok(Some(rule));
             }
         }
-        if ps && ps_computed::may_run_git(text) {
+        let unknown = || ps_computed::runs_unknown(text) || ps_objects::commands(text).1;
+        if ps && (unknown() || ps_computed::group_writes(text)) {
             pending.ask.get_or_insert("dynamic-git-command");
         }
         for raw_words in super::shell::split_dialect(text, ps)? {

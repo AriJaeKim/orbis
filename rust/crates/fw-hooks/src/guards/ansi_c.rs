@@ -472,6 +472,19 @@ pub(super) fn quoted_brace_apostrophe(command: &str, i: usize) -> Result<usize, 
 
 /// Decode a PowerShell `-EncodedCommand` Base64 UTF-16LE payload, ignoring embedded ASCII whitespace.
 pub(super) fn decode_powershell_base64(arg: &str) -> Option<String> {
+    let bytes = decode_base64(arg)?;
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    if pairs.is_empty() || !remainder.is_empty() {
+        return None;
+    }
+    let units = pairs.iter().copied().map(u16::from_le_bytes);
+    char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .ok()
+}
+
+/// The bytes of a Base64 text, with or without its `=` signs.
+pub(super) fn decode_base64(arg: &str) -> Option<Vec<u8>> {
     let cleaned: Vec<u8> = arg.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     let mut end = cleaned.len();
     while end > 0 && cleaned[end - 1] == b'=' {
@@ -496,12 +509,5 @@ pub(super) fn decode_powershell_base64(arg: &str) -> Option<String> {
             bytes.push((buffer >> bits) as u8);
         }
     }
-    let (pairs, remainder) = bytes.as_chunks::<2>();
-    if bits == 6 || pairs.is_empty() || !remainder.is_empty() {
-        return None;
-    }
-    let units = pairs.iter().copied().map(u16::from_le_bytes);
-    char::decode_utf16(units)
-        .collect::<Result<String, _>>()
-        .ok()
+    (bits != 6).then_some(bytes)
 }

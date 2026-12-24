@@ -7,6 +7,9 @@ use super::ansi_c::{
     decode_ansi_c_body, ends_in_escape, is_shell_comment_start, skip_continuations, skip_dollar,
 };
 use super::deobfuscate::ScanBudget;
+use super::read_inputs::{
+    pasted, piped_reads, printed, process_outputs, read_values, startup_shells, tool_scripts,
+};
 use super::text_readings::Readings;
 use super::{ends, fetch_exec, held_commands, heredoc, streams, wrappers};
 use std::collections::{HashMap, HashSet};
@@ -17,10 +20,8 @@ const PROMPTS: [&str; 6] = ["ENV", "PS4", "PS0", "PS1", "PS2", PROMPT_COMMAND];
 const PROMPT_COMMAND: &str = "PROMPT_COMMAND";
 /// The most bytes of a value that others are put into.
 const MAX_VALUE: usize = 65_536;
-/// Lines of an input that `read` gets.
-const MAX_LINES: usize = 64;
-/// Statements of a group before a pipe, and names that `read` writes to.
-const MAX_GROUP: usize = 16;
+/// The most `eval` in each other that are read at once.
+const MAX_EVALS: usize = 4;
 
 pub(super) struct Word {
     pub(super) raw: Range<usize>,
@@ -71,6 +72,11 @@ pub(super) fn commands(text: &str) -> Readings {
         "xargs",
         "parallel",
         "`",
+        "ENV=",
+        "BASH_FUNC_",
+        "hash",
+        "read",
+        "<(",
     ];
     if features.iter().any(|feature| text.contains(feature)) {
         let mut statements = statements(text, left);
@@ -81,6 +87,9 @@ pub(super) fn commands(text: &str) -> Readings {
         aliases::commands(text, &statements, left, &mut found);
         streams::commands(text, &statements, &mut found);
         inputs(text, &statements, &mut found);
+        found.add(text, startup_shells(text, &statements));
+        tool_scripts(text, &statements, left, &mut found);
+        exported(&statements, &mut found);
         if text.contains(PROMPT_COMMAND) {
             printed_prompts(&statements, &mut found);
         }
@@ -259,6 +268,21 @@ pub(super) fn references<'a>(statements: &'a [Statement], variable: &'a str) -> 
     names
 }
 
+/// The bodies of the functions that the environment carries, as in `BASH_FUNC_ls%%=() { command; }`,
+/// and the lists that a quoted word gives to `declare`.
+fn exported(statements: &[Statement], found: &mut Readings) {
+    for statement in statements {
+        let words = statement.words.iter().map(|word| word.text.as_str());
+        let bodies = words.clone().filter(|word| word.starts_with("BASH_FUNC_"));
+        let bodies = bodies.filter_map(|word| Some(word.split_once("=()")?.1.to_owned()));
+        found.add("", bodies.collect());
+        let declares = |word: &str| matches!(word, "declare" | "typeset" | "local" | "readonly");
+        let lists = words.skip_while(|word| !declares(word) && *word != "export");
+        let lists = lists.filter(|word| word.contains("=(")).map(str::to_owned);
+        found.add("", lists.collect());
+    }
+}
+
 fn is_name(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -359,7 +383,7 @@ fn word_end(text: &str, at: usize, left: &mut usize) -> usize {
 }
 
 /// The text of a word after Bash has removed its quotes.
-fn unquote(word: &str, left: &mut usize) -> String {
+pub(super) fn unquote(word: &str, left: &mut usize) -> String {
     let mut out = String::with_capacity(word.len());
     let (mut double, mut i) = (false, 0);
     while let Some(c) = word[i..].chars().next() {
@@ -479,90 +503,6 @@ pub(super) fn statements(text: &str, left: &mut usize) -> Vec<Statement> {
     done
 }
 
-/// The text that the commands print, as far as it is known. A program can print its input.
-fn printed(commands: &str, left: &mut usize) -> Option<String> {
-    let mut out = None;
-    for statement in statements(commands, left) {
-        let words = statement.words.iter().skip_while(|word| is_prefix(word));
-        let words: Vec<_> = words.map(|word| word.text.clone()).collect();
-        if let Some((None, text)) = held_commands::printed(&words) {
-            let out = out.get_or_insert_with(String::new);
-            out.push_str(&text);
-            let mut options = words[1..].iter().take_while(|word| word.starts_with('-'));
-            if base(&words[0]) == "echo" && !options.any(|word| word.contains('n')) {
-                out.push('\n');
-            }
-        } else if !words.is_empty() {
-            for (_, input) in &statement.inputs {
-                let out = out.get_or_insert_with(String::new);
-                out.extend([input.trim_end_matches('\n'), "\n"]);
-            }
-        }
-    }
-    out.map(|text| text.trim_end_matches('\n').to_owned())
-}
-
-/// Give each `read` after a pipe the text that the commands before the pipe print. With `lastpipe`,
-/// it writes to a variable of the shell itself.
-fn piped_reads(text: &str, statements: &mut [Statement], left: &mut usize) {
-    for at in 1..statements.len() {
-        let after = &text[statements[at - 1].end..];
-        let piped = after.starts_with('|') && !after.starts_with("||");
-        if !piped || !statements[at].words.iter().any(|x| x.text == "read") {
-            continue;
-        }
-        // The output of a group is that of the statements before its end.
-        let is_group = |x: &Statement| x.words.first().is_none_or(|word| word.text == "}");
-        let from = if is_group(&statements[at - 1]) {
-            at.saturating_sub(MAX_GROUP)
-        } else {
-            at - 1
-        };
-        let words = statements[from..at].iter().find_map(|x| x.words.first());
-        let Some(start) = words.map(|word| word.raw.start) else {
-            continue;
-        };
-        if let Some(output) = printed(&text[start..statements[at - 1].end], left) {
-            statements[at].inputs.push((true, output));
-        }
-    }
-}
-
-/// The values that a command such as `read a b` can write to `target`: its input, and what is left
-/// of it after the fields of the names before the target.
-pub(super) fn read_values(
-    statements: &[Statement],
-    statement: &Statement,
-    target: &str,
-) -> Vec<String> {
-    let mut values: Vec<String> = statement.inputs.iter().map(|x| x.1.clone()).collect();
-    let names = statement.words.iter().skip_while(|x| x.text != "read");
-    let names = names.skip(1).take_while(|x| x.text != target).count();
-    let words = statements.iter().flat_map(|x| &x.words);
-    let mut separators: Vec<&str> = words.filter_map(|x| x.text.strip_prefix("IFS=")).collect();
-    separators.push(" \t");
-    separators.dedup();
-    for (_, input) in &statement.inputs {
-        for separators in separators.iter().rev().take(MAX_GROUP) {
-            let is_blank = |c: char| c.is_whitespace() && separators.contains(c);
-            let mut rest: Vec<&str> = input.lines().take(MAX_LINES).collect();
-            for _ in 0..=names.min(MAX_GROUP) {
-                // The target can also be before other names, which get the later fields.
-                let fields = rest.iter().map(|x| x.split(|c| separators.contains(c)));
-                let first: Vec<&str> = fields.filter_map(|mut x| x.next()).collect();
-                values.extend([rest.join("\n"), first.join("\n")]);
-                for line in &mut rest {
-                    let after = line.split_once(|c| separators.contains(c));
-                    *line = after.map_or("", |x| x.1).trim_start_matches(is_blank);
-                }
-            }
-        }
-    }
-    values.sort_unstable();
-    values.dedup();
-    values
-}
-
 fn blanks(text: &str) -> usize {
     text.len() - text.trim_start_matches([' ', '\t']).len()
 }
@@ -575,7 +515,8 @@ fn is_descriptor(word: &str) -> bool {
 /// `eval "$(cat <<<'command')"`, and those that a substitution gives to the shell itself.
 fn substituted(text: &str, statements: &[Statement], left: &mut usize, found: &mut Readings) {
     // The text with each command that `eval` runs in the place of `eval`, which can give an input
-    // to the commands after it.
+    // or an alias to the commands after it.
+    let inlines = ["exec", "alias", "ALIAS"].iter().any(|x| text.contains(x));
     let (mut inlined, mut from) = (String::new(), 0);
     let reads = |word: &Word| wrappers::reads_script(base(&word.text));
     let shell = |statement: &Statement| statement.words.iter().any(reads);
@@ -590,17 +531,29 @@ fn substituted(text: &str, statements: &[Statement], left: &mut usize, found: &m
                     found.add(text, vec![line]);
                 }
             }
+            found.add(text, pasted(&process_outputs(text, statement, left)));
         }
         let mut line = String::new();
         let mut known = false;
         let program = statement.words.iter().position(|word| !is_prefix(word));
         let program = program.filter(|&at| statement.words[at].text.starts_with(['$', '`']));
         let eval = statement.words.iter().position(|x| x.text == "eval");
-        let mut words = statement.words[eval.unwrap_or(statement.words.len())..].iter();
-        if let Some(eval) = words.next().filter(|_| text.contains("exec")) {
-            let words: Vec<_> = words.map(|word| word.text.as_str()).collect();
-            inlined.extend([&text[from..eval.raw.start], &words.join(" ")]);
+        let sourced = statement.words.iter().find(|word| !is_prefix(word));
+        let sourced = sourced.filter(|x| matches!(x.text.as_str(), "." | "source"));
+        if let Some(at) = eval.filter(|_| inlines) {
+            let words = statement.words[at + 1..].iter().map(|x| x.text.as_str());
+            let words: Vec<_> = words.collect();
+            let line = evaluated_line(&words, left);
+            inlined.extend([&text[from..statement.words[at].raw.start], &line]);
             from = statement.words.last().map_or(from, |word| word.raw.end);
+        } else if let Some(word) = sourced.filter(|_| inlines) {
+            let mut lines = process_outputs(text, statement, left);
+            lines.extend(statement.inputs.iter().map(|x| x.1.clone()));
+            if lines.is_empty() {
+                continue;
+            }
+            inlined.extend([&text[from..word.raw.start], &lines.join("\n")]);
+            from = statement.end;
         }
         let start = eval.or(program).unwrap_or(statement.words.len());
         for word in &statement.words[start..] {
@@ -618,6 +571,24 @@ fn substituted(text: &str, statements: &[Statement], left: &mut usize, found: &m
         inlined.push_str(&text[from..]);
         found.add(text, vec![inlined]);
     }
+}
+
+/// The text that `eval` runs for the words, also when it is another `eval`.
+fn evaluated_line(words: &[&str], left: &mut usize) -> String {
+    let mut line = wrappers::eval_args(words).join(" ");
+    for _ in 0..MAX_EVALS {
+        if !line.trim_start().starts_with("eval ") {
+            break;
+        }
+        let mut inner = statements(&line, left);
+        if inner.len() != 1 {
+            break;
+        }
+        let words = inner.pop().map(|x| x.words).unwrap_or_default();
+        let words: Vec<_> = words.iter().skip(1).map(|x| x.text.as_str()).collect();
+        line = wrappers::eval_args(&words).join(" ");
+    }
+    line
 }
 
 /// The text with the known outputs of its substitutions, and these outputs.
@@ -690,7 +661,7 @@ pub(super) fn is_prefix(word: &Word) -> bool {
     word.text.contains('=') || wrappers::is_shell_keyword(name) || wrappers::is_wrapper(name)
 }
 
-fn base(path: &str) -> &str {
+pub(super) fn base(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or("")
 }
 
@@ -744,16 +715,16 @@ fn script_reads(statement: &Statement) -> bool {
 /// The words of the commands that `eval` runs.
 fn evaluated_words(statement: &Statement) -> impl Iterator<Item = &str> {
     let words = statement.words.iter().skip_while(|x| x.text != "eval");
-    words.skip(1).flat_map(|word| {
-        let words = word
-            .text
-            .split(|c: char| c.is_whitespace() || ";|&(){}".contains(c));
+    let words: Vec<_> = words.skip(1).map(|word| word.text.as_str()).collect();
+    let words = wrappers::eval_args(&words).to_vec();
+    words.into_iter().flat_map(|word| {
+        let words = word.split(|c: char| c.is_whitespace() || ";|&(){}".contains(c));
         words.filter(|word| !word.is_empty())
     })
 }
 
 /// The names of the functions: a name before `()`, or after `function`.
-fn functions<'a>(text: &str, statements: &'a [Statement]) -> HashSet<&'a str> {
+pub(super) fn functions<'a>(text: &str, statements: &'a [Statement]) -> HashSet<&'a str> {
     let ends_with = |x: &Statement, end| text.as_bytes().get(x.end) == Some(&end);
     let mut names = HashSet::new();
     for (at, statement) in statements.iter().enumerate() {

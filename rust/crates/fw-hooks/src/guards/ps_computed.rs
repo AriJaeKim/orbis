@@ -2,7 +2,9 @@
 //! Text is read, never executed.
 #![forbid(unsafe_code)]
 
-use super::ps_text::{arguments, fold_quotes, string_end};
+use super::git_branches::is_git_write_verb;
+use super::ps_constant::constant;
+use super::ps_text::{arguments, string_end};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -12,6 +14,8 @@ struct Code<'a> {
     source: &'a str,
     /// Whether the result is a script block.
     block: bool,
+    /// Whether the call has the name of its module, or gives the text to an option.
+    spelled: bool,
 }
 
 /// The text with each expression of constants as the command that it makes, and whether a limit left
@@ -24,7 +28,7 @@ pub(super) fn reading(text: &str) -> (Option<String>, bool) {
         let Some(value) = constant(code.source).filter(|_| code.at.start >= from) else {
             continue;
         };
-        if !code.block && !is_computed(code.source) {
+        if !code.block && !code.spelled && !is_computed(code.source) {
             continue;
         }
         out.push_str(&text[from..code.at.start]);
@@ -39,22 +43,42 @@ pub(super) fn reading(text: &str) -> (Option<String>, bool) {
     ((from > 0).then_some(out), truncated)
 }
 
-/// Whether an expression that could not be read as a constant can make a Git command.
-pub(super) fn may_run_git(text: &str) -> bool {
+/// Whether the text runs an expression whose value is not known.
+pub(super) fn runs_unknown(text: &str) -> bool {
     calls(text).0.iter().any(|code| {
-        is_computed(code.source) && constant(code.source).is_none() && names_git(code.source)
+        let source = code.source.trim();
+        // An argument of another command can have the same name.
+        let before = text[..code.at.start].trim_end_matches([' ', '\t']);
+        let runs = code.block
+            || before.is_empty()
+            || before.ends_with([';', '|', '&', '(', '{', '=', '\n', '\r', '.', '}']);
+        runs && !source.is_empty()
+            && !source.starts_with('#')
+            && source.contains(['$', '(', '[', '@'])
+            && constant(source).is_none()
     })
 }
 
-/// Whether the letters of the text name Git when the quotes and operators are gone.
-fn names_git(text: &str) -> bool {
-    static NAME: OnceLock<Regex> = OnceLock::new();
-    let name = NAME.get_or_init(|| Regex::new(r"(?i)git(?:$|[^hle]|h[^u]|l[^a]|e[^a])").unwrap());
-    let joined: String = text
-        .chars()
-        .filter(|c| !c.is_whitespace() && !"'\"+()`".contains(*c))
-        .collect();
-    name.is_match(&joined)
+/// Whether a program that a group gives gets the name of a Git command that writes, as in
+/// `& (Get-Command g*t) push`.
+pub(super) fn group_writes(text: &str) -> bool {
+    static GROUP: OnceLock<Regex> = OnceLock::new();
+    let group = GROUP.get_or_init(|| Regex::new(r"(?:^|[\s;|({=&])[&.]\s*\(").unwrap());
+    // Groups can hold others.
+    let mut left = 4 * text.len() + 4096;
+    group.find_iter(text).any(|x| {
+        let Some((_, end)) = arguments(text, x.end(), 0) else {
+            return false;
+        };
+        left = left.saturating_sub(end - x.end());
+        let rest = text[end..].trim_start_matches(|c: char| c == '.' || c.is_alphanumeric());
+        let mut words = rest
+            .split([';', '|', '\n'])
+            .next()
+            .unwrap_or("")
+            .split_whitespace();
+        left == 0 || words.any(|word| is_git_write_verb(word.trim_matches(['\'', '"'])))
+    })
 }
 
 fn calls(text: &str) -> (Vec<Code<'_>>, bool) {
@@ -62,8 +86,9 @@ fn calls(text: &str) -> (Vec<Code<'_>>, bool) {
     static RUN: OnceLock<Regex> = OnceLock::new();
     let call = CALL.get_or_init(|| {
         Regex::new(concat!(
-            r"(?i)(?:^|[\s;|&({=])((?:iex|invoke-expression)\b(?:\s+-c[a-z]*:?)?)",
-            r"|\[(?:system\.)?(?:management\.automation\.)?scriptblock\]\s*::\s*create\s*\("
+            r"(?i)(?:^|[\s;|&({=])((?:[\w.]+\\)?(?:iex|invoke-expression)\b(?:\s+-c[a-z]*:?)?)",
+            r"|\[(?:system\.)?(?:management\.automation\.)?scriptblock\]\s*::\s*",
+            r#"(?:create|['"]create['"]|\([^()]*\)|\$[\w:]+|"[^"]*")\s*\("#
         ))
         .unwrap()
     });
@@ -85,6 +110,7 @@ fn calls(text: &str) -> (Vec<Code<'_>>, bool) {
                 at: command.start()..stop,
                 source: &text[end..stop],
                 block: false,
+                spelled: command.as_str().contains(['\\', ' ', ':']),
             });
             continue;
         }
@@ -97,14 +123,18 @@ fn calls(text: &str) -> (Vec<Code<'_>>, bool) {
         let Some((given, mut stop)) = given else {
             continue;
         };
+        let read_to = stop;
         while let Some(method) = run.find(&text[stop..]) {
             stop += method.end();
         }
-        if let [source] = given[..] {
+        // An operator such as `-f` takes a list, so a comma does not always end the argument.
+        let source = &text[end..read_to - 1];
+        if !given.is_empty() {
             found.push(Code {
                 at: x.get(0).map_or(0, |x| x.start())..stop,
                 source,
                 block: true,
+                spelled: false,
             });
         }
     }
@@ -148,52 +178,4 @@ fn is_computed(source: &str) -> bool {
         i += c.len_utf8();
     }
     false
-}
-
-/// The text of literals that are joined, or changed only in the case or the blanks around them.
-fn constant(source: &str) -> Option<String> {
-    static SAME: OnceLock<Regex> = OnceLock::new();
-    let same = SAME.get_or_init(|| {
-        Regex::new(
-            r"(?i)^\.(?:trim|trimstart|trimend|tostring|tolower|tolowerinvariant|normalize)\(\s*\)",
-        )
-        .unwrap()
-    });
-    let mut value = None;
-    let mut i = 0;
-    while let Some(c) = source[i..].chars().next() {
-        if let Some(end) = string_end(source, i).filter(|&end| end > i) {
-            value
-                .get_or_insert_with(String::new)
-                .push_str(&literal(&source[i..end])?);
-            i = end;
-        } else if let Some(method) = same.find(&source[i..]) {
-            i += method.end();
-        } else if c.is_whitespace() || "()+".contains(c) {
-            i += c.len_utf8();
-        } else {
-            return None;
-        }
-    }
-    value
-}
-
-/// The text of a literal, or `None` when a variable is a part of it.
-fn literal(source: &str) -> Option<String> {
-    let folded = fold_quotes(source);
-    let (body, here) = match folded.strip_prefix('@') {
-        Some(body) => (body, true),
-        None => (&*folded, false),
-    };
-    let quote = body.chars().next()?;
-    let body = body.strip_prefix(quote)?;
-    let body = if here { body.strip_suffix('@')? } else { body };
-    let body = body.strip_suffix(quote)?;
-    if quote == '"' && body.contains(['$', '`']) {
-        return None;
-    }
-    if here {
-        return Some(body.trim_matches(['\r', '\n']).to_owned());
-    }
-    Some(body.replace(&format!("{quote}{quote}"), &quote.to_string()))
 }

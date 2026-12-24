@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use super::evaluated::{self, body, is_prefix, printed_to, references, Statement, Word};
+use super::read_inputs::read_values;
 use super::text_readings::Readings;
 use std::collections::{HashMap, HashSet};
 
@@ -55,7 +56,7 @@ impl<'a> Aliases<'a> {
                 } else if let Some((name, _)) = key(rest) {
                     // `printf -v` prints to the element, and `read` writes its input there.
                     let printed = printed_to(statement).map(|x| x.1);
-                    let inputs = evaluated::read_values(statements, statement, &word.text);
+                    let inputs = read_values(statements, statement, &word.text);
                     for value in inputs.into_iter().chain(printed) {
                         aliases.add(name, value.trim_end_matches('\n'));
                     }
@@ -83,6 +84,7 @@ impl<'a> Aliases<'a> {
 
     /// Add what the command `alias` defines, also when the command is the value of another alias.
     fn define(&mut self, statement: &Statement, level: usize, left: &mut usize) {
+        self.hash(statement);
         let words = statement.words.iter().skip_while(|x| x.text != "alias");
         for word in words.skip(1) {
             let Some((name, value)) = word.text.split_once('=') else {
@@ -93,6 +95,21 @@ impl<'a> Aliases<'a> {
                 for statement in evaluated::statements(value, left) {
                     self.define(&statement, level + 1, left);
                 }
+            }
+        }
+    }
+
+    /// Add the names to which `hash -p path` gives the program at the path.
+    fn hash(&mut self, statement: &Statement) {
+        let words = statement.words.iter().map(|word| word.text.as_str());
+        let mut args = words.skip_while(|word| *word != "hash").skip(1);
+        while let Some(option) = args.next().and_then(|x| x.strip_prefix('-')) {
+            let Some((_, path)) = option.split_once('p') else {
+                continue;
+            };
+            let path = Some(path).filter(|x| !x.is_empty()).or_else(|| args.next());
+            for name in args.by_ref() {
+                self.add(name, path.unwrap_or_default());
             }
         }
     }

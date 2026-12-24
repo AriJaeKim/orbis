@@ -84,6 +84,10 @@ mod command_regressions_r31;
 #[cfg(test)]
 mod command_regressions_r32;
 #[cfg(test)]
+mod command_regressions_r33;
+#[cfg(test)]
+mod command_regressions_r33_ps;
+#[cfg(test)]
 mod command_regressions_r4;
 #[cfg(test)]
 mod command_regressions_r5;
@@ -103,6 +107,7 @@ mod directories;
 mod document_ends;
 mod ends;
 mod evaluated;
+mod expansion_edits;
 mod expansions;
 mod extglob;
 mod fetch_download;
@@ -110,8 +115,10 @@ mod fetch_exec;
 mod fetch_subst;
 mod file_removal;
 mod finding;
+mod funsubs;
 mod git_branches;
 mod git_commands;
+mod git_settings;
 mod groups;
 mod hardline;
 mod held_commands;
@@ -119,6 +126,7 @@ mod heredoc;
 mod heredoc_commit;
 mod heredoc_shadow;
 mod inputs;
+mod known_words;
 mod lex_words;
 mod listings;
 mod nested_documents;
@@ -134,8 +142,11 @@ mod printf;
 mod protected_branches;
 mod ps_aliases;
 mod ps_computed;
+mod ps_constant;
+mod ps_objects;
 mod ps_parens;
 mod ps_text;
+mod read_inputs;
 mod redirects;
 mod script_text;
 mod self_repo;

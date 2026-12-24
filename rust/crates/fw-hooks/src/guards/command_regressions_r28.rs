@@ -172,19 +172,14 @@ fn a_variable_can_hold_a_protected_push() {
             "g=git; $g push origin main",
             "$EMPTY sh -c 'git push origin main'",
             "printf -v x 'git push origin main'; $x",
-        ],
-    );
-    // Which of the values runs is not known.
-    branches(
-        "ask",
-        &[
             "x=git; x+=' push origin main'; $x",
-            "x='git push origin main'; x=ls; $x",
             "read x <<<'git push origin main'; $x",
             "x=$(echo git push origin main); $x",
             "echo 'git push origin main' | while read -r x; do $x; done",
         ],
     );
+    // Which of the values runs is not known.
+    branches("ask", &["x='git push origin main'; x=ls; $x"]);
     branches(
         "allow",
         &[

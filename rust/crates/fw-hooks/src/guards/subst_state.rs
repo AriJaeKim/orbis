@@ -41,6 +41,8 @@ pub(super) struct SubstParenState {
     after_coproc: bool,
     in_cond: bool,
     last_semicolon: Option<usize>,
+    /// The open `{` groups of a `${ command; }`, which a `}` ends.
+    groups: Option<usize>,
 }
 
 fn is_word_end(b: u8) -> bool {
@@ -100,6 +102,14 @@ impl SubstParenState {
         }
     }
 
+    /// The commands of `${ command; }`.
+    pub(super) fn function() -> Self {
+        Self {
+            groups: Some(0),
+            ..Self::new()
+        }
+    }
+
     /// Whether the next `(` or `)` belongs to a `case` pattern.
     pub(super) fn in_pattern(&self) -> bool {
         self.in_case_pattern
@@ -143,6 +153,14 @@ impl SubstParenState {
             b if b.is_ascii_whitespace() => {}
             _ if at_word_start(bytes, i) => {
                 let word = word_at(bytes, i);
+                let starts = self.starts_command() && self.paren_depth == 0;
+                if let Some(groups) = self.groups.as_mut().filter(|_| starts) {
+                    match (bytes[i], *groups) {
+                        (b'}', 0) => return true,
+                        (b'}', _) => *groups -= 1,
+                        _ => *groups += usize::from(word == b"{"),
+                    }
+                }
                 self.observe_word(&word);
             }
             _ => {}

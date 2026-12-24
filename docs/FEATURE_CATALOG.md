@@ -16,7 +16,7 @@ Generated from repository source. Some capabilities depend on build flags, confi
 | Settings groups | 67 |
 | Desktop views | 8 |
 | Desktop panels | 33 |
-| Test suites (files) | 519 |
+| Test suites (files) | 521 |
 
 Workspace · `fw-cli`, `fw-contract`, `fw-core`, `fw-daemon`, `fw-hooks`, `fw-mcp`, `fw-meters`
 

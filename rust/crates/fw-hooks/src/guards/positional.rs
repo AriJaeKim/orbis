@@ -93,7 +93,7 @@ fn fill(script: &str, given: &[String]) -> Option<String> {
 }
 
 /// The word as one word of a command. Patterns stay patterns.
-fn quote(word: &str) -> String {
+pub(super) fn quote(word: &str) -> String {
     let plain = |c: char| c.is_alphanumeric() || "_-./:=+,@%*?[]~{}^".contains(c);
     if !word.is_empty() && word.chars().all(plain) {
         return word.to_owned();
