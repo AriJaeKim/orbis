@@ -2,6 +2,11 @@
 
 use super::*;
 
+mod explicit;
+mod launch_gate;
+pub(super) use explicit::{check_explicit, explicit_policy};
+pub(super) use launch_gate::estopped;
+
 use super::prompt_provider_selection::supported_thread_effort;
 use fw_core::managed_policy::ManagedPolicy;
 
@@ -33,47 +38,6 @@ pub(super) struct Outcome {
     pub attempts: Vec<PromptAttemptRecord>,
     pub started: Instant,
     pub sent: SentPrompt,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn explicit_policy(
-    auto: Option<&AutoRoutePolicy>,
-    config: Option<&WebHostConfig>,
-    toggles: Option<&ToggleState>,
-    mut task: DispatchEvalRequest,
-    raw_prompt: &str,
-    resolved: &ResolvedPromptRequest,
-    interactive_pin: bool,
-) -> Result<Option<AutoRoutePolicy>, Response> {
-    if auto.is_some() || config.is_some_and(|cfg| cfg.schedule_auto) {
-        return Ok(None);
-    }
-    let mut policy = AutoRoutePolicy::default();
-    policy.sync_ml_isolation(toggles);
-    task.inspect_prompt(raw_prompt);
-    policy.task = Some(task);
-    check_explicit(&mut policy, resolved, interactive_pin)?;
-    Ok(Some(policy))
-}
-
-/// Check both the initial context and the final outbound request before any thread write.
-pub(super) fn check_explicit(
-    policy: &mut AutoRoutePolicy,
-    resolved: &ResolvedPromptRequest,
-    interactive_pin: bool,
-) -> Result<(), Response> {
-    resolved.inspect_outbound(policy);
-    if policy.excludes_ml_target(&resolved.provider, resolved.model.as_deref()) {
-        return Err(error(409, "claude_ml_context_excluded"));
-    }
-    if policy.claude_ml_context_isolation
-        && policy.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
-        && !(interactive_pin && crate::runner::targets::ml_model(&resolved.provider).is_some())
-        && !crate::runner::targets::ml_target(&resolved.provider, resolved.model.as_deref().unwrap_or_default())
-    {
-        return Err(error(409, "ml_provider_excluded"));
-    }
-    Ok(())
 }
 
 pub(super) enum PromptRoute<'a> {
@@ -247,14 +211,6 @@ fn read_only_console<'a>(
         augmentation: Some(augmentation), auto_route_policy: Some(policy),
         started: outcome.started, evidence: false, has_image: false, user_message,
         sent: Some(outcome.sent),
-    })
-}
-
-/// ESTOP is on, or its state cannot be read. Without a thread store there is no
-/// state directory to hold it.
-pub(super) fn estopped(config: &WebHostConfig) -> bool {
-    config.prompt_threads.as_ref().is_some_and(|threads| {
-        threads.lock().map_or(true, |store| crate::estop::active(store.state_dir()))
     })
 }
 
