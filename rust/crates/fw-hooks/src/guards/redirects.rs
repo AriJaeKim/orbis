@@ -56,8 +56,9 @@ fn unescaped(text: &str, end: char) -> Option<usize> {
     })
 }
 
-/// The lines of heredocs that were read, by the places where they start and end.
-type Bodies = RefCell<HashMap<(usize, usize), String>>;
+/// The lines of heredocs that were read, by the places where they start and end, and whether
+/// all of them were read.
+type Bodies = RefCell<HashMap<(usize, usize), (String, bool)>>;
 
 struct Reader<'a> {
     text: &'a str,

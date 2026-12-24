@@ -4,8 +4,17 @@
 //! file in a redirect may be any expression. `commands` writes what it would run as plain
 //! commands with single quotes only, so that nothing has to guess at its rules afterwards.
 
+mod expression;
+mod keyword;
 mod native;
 mod statement;
+
+use std::cell::Cell;
+use std::sync::LazyLock;
+
+use regex::Regex;
+
+use expression::First;
 use statement::{Mode, Statement};
 
 /// How deep commands within a command are read.
@@ -28,6 +37,8 @@ type Read<T> = Result<T, Stop>;
 #[derive(Clone, Copy, PartialEq)]
 enum Block {
     Commands,
+    /// A text or a `{...}`, which may start with a `param`.
+    Script,
     /// `@{a = 1}`, which has names before its commands.
     Table,
     /// `[int]` or `$a[1]`, which has no commands.
@@ -38,9 +49,27 @@ impl Block {
     /// What each statement in it starts with.
     fn mode(self) -> Mode {
         match self {
-            Block::Commands => Mode::Start,
+            Block::Commands | Block::Script => Mode::Start,
             Block::Table | Block::Index => Mode::Expression,
         }
+    }
+}
+
+/// How to read what one version of PowerShell takes for a number, and others for a command.
+#[derive(Default)]
+struct Numbers {
+    /// Whether it is a number.
+    newer: bool,
+    /// How many of them were read.
+    found: Cell<usize>,
+    /// Whether one was found that not each newer version reads in the same way.
+    unclear: Cell<bool>,
+}
+
+impl Numbers {
+    /// Whether some version may read one as a number and another as a command.
+    fn may_differ(&self) -> bool {
+        self.unclear.get() && self.found.get() > 1
     }
 }
 
@@ -50,6 +79,7 @@ struct Reader<'a> {
     depth: usize,
     /// Whether the current word is the name of a command. In there, `$(...)` is only text.
     names: bool,
+    numbers: &'a Numbers,
     out: &'a mut String,
 }
 
@@ -69,8 +99,20 @@ fn is_break(c: char) -> bool {
     matches!(c, '\r' | '\n')
 }
 
+/// A dash of any kind may start a parameter, an operator or a negative number.
+fn is_dash(c: char) -> bool {
+    matches!(c, '-' | '\u{2013}'..='\u{2015}')
+}
+
+/// Whether `c` may stand in the name of a variable. PowerShell looks at 16 bits at a time, so
+/// letters beyond those are none to it. Neither are marks and digits such as `²`.
 fn is_name(c: char) -> bool {
-    c == '_' || c.is_alphanumeric()
+    static NAME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[\p{L}\p{Nd}]$").expect("a valid pattern"));
+    if c.is_ascii() {
+        return c == '_' || c.is_ascii_alphanumeric();
+    }
+    c.len_utf16() == 1 && NAME.is_match(c.encode_utf8(&mut [0; 4]))
 }
 
 /// The length of `>`, `*>`, `2>&1` and the like at the start of a command.
@@ -92,7 +134,7 @@ fn parameter(text: &str) -> (usize, bool) {
     let mut chars = text.chars();
     let dash = chars.next().map_or(0, char::len_utf8);
     let name = chars.as_str();
-    if !name.starts_with(|c: char| c == '_' || c == '?' || c.is_alphabetic()) {
+    if !name.starts_with(|c: char| c == '?' || (is_name(c) && !c.is_numeric())) {
         return (dash, false);
     }
     let ends = |c: char| c.is_whitespace() || ";|&(){},.[:".contains(c) || is_quote(c);
@@ -103,21 +145,35 @@ fn parameter(text: &str) -> (usize, bool) {
 
 /// Writes the commands that PowerShell would find in `text`, one in each line. Those in the
 /// arguments and in the names of files stand before the command that has them. Redirects,
-/// comments and expressions are left out. Returns nothing if PowerShell cannot read the
-/// text, and also whether all of it was read.
-pub(super) fn commands(text: &str) -> Option<(String, bool)> {
+/// comments and expressions are left out. Returns also whether all of the text was read.
+/// Versions of PowerShell may read it in different ways, and none may be able to read it.
+pub(super) fn commands(text: &str) -> Vec<(String, bool)> {
+    let read = |newer| {
+        let numbers = Numbers {
+            newer,
+            ..Numbers::default()
+        };
+        (commands_of(text, &numbers), numbers.found.get() > 0)
+    };
+    let (older, differs) = read(false);
+    let newer = differs.then(|| read(true).0).flatten();
+    older.into_iter().chain(newer).collect()
+}
+
+/// The commands as one version of PowerShell finds them. Nothing if it cannot read the text.
+fn commands_of(text: &str, numbers: &Numbers) -> Option<(String, bool)> {
     let mut out = String::new();
     let mut reader = Reader {
         text,
         at: 0,
         depth: 0,
         names: false,
+        numbers,
         out: &mut out,
     };
-    match reader.block(None, Block::Commands) {
-        Ok(()) => Some((out, true)),
-        Err(Stop::Deep) => Some((out, false)),
-        Err(Stop::Broken) => None,
+    match reader.block(None, Block::Script) {
+        Err(Stop::Broken) if !numbers.may_differ() => None,
+        read => Some((out, read.is_ok() && !numbers.may_differ())),
     }
 }
 
@@ -154,7 +210,10 @@ impl Reader<'_> {
             return Err(Stop::Deep);
         }
         self.depth += 1;
-        let mut now = Statement::new(block.mode());
+        let mut now = match block {
+            Block::Script => Statement::first(block.mode()),
+            _ => Statement::new(block.mode()),
+        };
         loop {
             let c = self.peek();
             if now.stops_parsing(c) {
@@ -173,16 +232,31 @@ impl Reader<'_> {
         Ok(())
     }
 
-    /// Reads the commands of `text`, which stands on its own.
+    /// Reads the commands of `text`, which stands on its own, up to its first `)`. PowerShell
+    /// ignores all that follows.
     fn nested(&mut self, text: &str) -> Read<()> {
         let mut reader = Reader {
             text,
             at: 0,
             depth: self.depth,
             names: false,
+            numbers: self.numbers,
             out: self.out,
         };
-        reader.block(None, Block::Commands)
+        reader.block(Some(')'), Block::Commands)
+    }
+
+    /// Whether an expression starts at `from`, where a statement starts.
+    fn starts_expression(&self, from: usize) -> bool {
+        let first = expression::first(&self.text[from..]);
+        if matches!(first, First::Command | First::Expression) {
+            return first == First::Expression;
+        }
+        self.numbers.found.set(self.numbers.found.get() + 1);
+        if first == First::Unclear {
+            self.numbers.unclear.set(true);
+        }
+        self.numbers.newer
     }
 
     /// Reads one character of a statement, or a group, quotes or a comment that starts there.
@@ -192,10 +266,19 @@ impl Reader<'_> {
         self.at += c.len_utf8();
         let next = self.peek();
         self.names = now.names_command();
+        let settled = now.settle(&self.text[from..])?;
+        if settled > 0 {
+            self.at = from + settled;
+            return Ok(());
+        }
+        let expression = now.is_empty() && self.starts_expression(from);
         match c {
+            // The name of a member may stand anywhere after its dot.
+            _ if c.is_whitespace() && now.is_open_member() => {}
             _ if is_break(c) => {
+                now.end_word();
                 // The next line goes on with `a,`.
-                if !now.after_comma() {
+                if !now.after_comma() && !now.in_header() {
                     now.finish(self.out)?;
                     now.next_line(start);
                 }
@@ -203,7 +286,7 @@ impl Reader<'_> {
             _ if c.is_whitespace() => now.end_word(),
             ';' | '|' => {
                 now.finish(self.out)?;
-                now.restart(start);
+                now.next(start);
             }
             '&' => {
                 let calls = now.is_empty() && next != Some('&');
@@ -219,13 +302,20 @@ impl Reader<'_> {
                 now.comma(gap);
             }
             '#' if now.takes_comment() => {
-                now.end_word();
+                now.pause();
                 self.at += self.rest().find(is_break).unwrap_or(self.rest().len());
             }
             '<' if next == Some('#') && now.takes_comment() => {
-                now.end_word();
+                now.pause();
                 let end = self.rest()[1..].find("#>").ok_or(Stop::Broken)?;
                 self.at += 1 + end + 2;
+                // After a type and a blank, only the comment makes this a member.
+                let rest = self.rest();
+                let dot =
+                    rest.starts_with("::") || (rest.starts_with('.') && !rest.starts_with(".."));
+                if dot && now.is_expression() && !now.takes_member() {
+                    return Err(Stop::Deep);
+                }
             }
             // PowerShell has no such redirect.
             '<' if !now.in_word() => return Err(Stop::Broken),
@@ -238,15 +328,17 @@ impl Reader<'_> {
                 self.at = from + len;
             }
             '`' => {
-                if self.skip_break() {
-                    if !now.in_word() {
-                        now.end_word();
-                    }
+                if now.in_word() && self.rest().starts_with("\r\n") {
+                    // The backtick only escapes the first of the two, so the line ends here.
+                    self.at += 1;
+                    now.wrap();
+                } else if self.skip_break() {
+                    now.wrap();
                 } else if !now.in_word() && next.is_some_and(char::is_whitespace) {
                     now.end_word();
                 } else if let Some(escaped) = next {
                     self.at += escaped.len_utf8();
-                    now.text(self.escape(escaped), "", true);
+                    now.text(self.escape(escaped), false, true);
                 }
             }
             _ if is_quote(c) => {
@@ -254,7 +346,10 @@ impl Reader<'_> {
                 now.string(&text);
             }
             '@' if next.is_some_and(|c| "({".contains(c) || is_quote(c)) && !now.in_word() => {
-                now.end_word();
+                let member = now.is_open_member();
+                if !member {
+                    now.end_word();
+                }
                 match self.next()? {
                     '(' => self.block(Some(')'), Block::Commands)?,
                     '{' => self.block(Some('}'), Block::Table)?,
@@ -264,11 +359,19 @@ impl Reader<'_> {
                         return Ok(());
                     }
                 }
-                now.value();
+                if member {
+                    now.call();
+                } else {
+                    now.value();
+                }
             }
             '$' => self.variable(now)?,
             '(' if now.is_member() => {
                 self.block(Some(')'), Block::Commands)?;
+                now.call();
+            }
+            '{' if now.is_open_member() => {
+                self.block(Some('}'), Block::Script)?;
                 now.call();
             }
             '(' if block == Block::Index && now.is_attribute() => {
@@ -277,8 +380,13 @@ impl Reader<'_> {
             }
             '(' | '{' => {
                 now.end_word();
-                let end = if c == '(' { ')' } else { '}' };
-                self.block(Some(end), Block::Commands)?;
+                if c == '(' {
+                    self.block(Some(')'), Block::Commands)?;
+                } else if now.takes_body() {
+                    self.block(Some('}'), Block::Commands)?;
+                } else {
+                    self.block(Some('}'), Block::Script)?;
+                }
                 now.group(c);
             }
             '[' if now.takes_index() => {
@@ -290,28 +398,36 @@ impl Reader<'_> {
                 now.member("::");
             }
             '.' if now.takes_member()
-                && next.is_some_and(|c| is_name(c) || "$({".contains(c) || is_quote(c)) =>
+                && (next.is_some_and(|c| is_name(c) || "$({@#".contains(c) || is_quote(c))
+                    || ["<#", "`\r", "`\n"]
+                        .iter()
+                        .any(|to| self.rest().starts_with(to))
+                    || (now.is_expression() && next.is_some_and(char::is_whitespace))) =>
             {
                 now.member(".");
             }
             // `. a` and `."a"` run it, as `& a` does.
             '.' if now.is_empty()
-                && next.is_some_and(|c| c.is_whitespace() || "$({&".contains(c) || is_quote(c)) =>
+                && next.is_some_and(|c| c.is_whitespace() || "$({&'\"".contains(c)) =>
             {
                 now.restart(Mode::Command);
+            }
+            // An argument such as `."a"` is two of them.
+            '.' if now.takes_parameter() && next.is_some_and(|c| "$'\"".contains(c)) => {
+                now.parameter(".", true);
             }
             // The commands of `$a = b` start here.
             '=' if now.is_expression() => {
                 now.end_word();
                 now.restart(Mode::Start);
             }
-            '-' | '\u{2013}'..='\u{2015}' if now.takes_parameter(&self.text[from..]) => {
+            _ if is_dash(c) && !expression && now.takes_parameter() => {
                 let rest = &self.text[from..];
                 let (len, ends) = parameter(rest);
                 self.at = from + len;
                 now.parameter(&rest[..len], ends);
             }
-            _ => now.text(c, &self.text[from..], false),
+            _ => now.text(c, expression, false),
         }
         Ok(())
     }
@@ -399,7 +515,7 @@ impl Reader<'_> {
                 self.at += len;
                 now.variable(&name);
             }
-            _ => now.text('$', "", false),
+            _ => now.text('$', false, false),
         }
         Ok(())
     }
@@ -531,6 +647,7 @@ impl Reader<'_> {
                 }
                 _ => {}
             }
+            text.push(c);
             if open == 0 {
                 let len = self.out.len();
                 return match self.nested(&text) {
@@ -541,7 +658,6 @@ impl Reader<'_> {
                     read => read,
                 };
             }
-            text.push(c);
         }
     }
 

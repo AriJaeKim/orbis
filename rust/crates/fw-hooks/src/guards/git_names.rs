@@ -138,8 +138,8 @@ pub(super) fn mentions_git(text: &str) -> bool {
         return false;
     }
     // Such as `$a=git push` and g`it, which only PowerShell reads as Git.
-    let powershell = powershell::commands(text);
-    if powershell.is_some_and(|(commands, whole)| !whole || named(&commands)) {
+    let mut powershell = powershell::commands(text).into_iter();
+    if powershell.any(|(commands, whole)| !whole || named(&commands)) {
         return true;
     }
     forms(text).into_iter().any(|form| {

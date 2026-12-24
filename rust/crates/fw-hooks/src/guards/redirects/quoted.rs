@@ -56,18 +56,18 @@ impl Reader<'_> {
             };
             let (from, bodies) = (self.at, self.bodies);
             let known = bodies.borrow_mut().remove(&(from, last));
-            let body = known.unwrap_or_else(|| {
+            let (body, whole) = known.unwrap_or_else(|| {
                 let nesting = (self.depth, self.heredocs + 1);
                 let read = read_within(&text[from..last], false, nesting, self.reading, self.left);
                 // Its lines may be any text, so they may leave something open.
-                self.whole &= read.whole;
-                read.text
+                (read.text, read.whole)
             });
+            self.whole &= whole;
             let top = self.top();
             top.out.push_str(&body);
             top.out.push_str(&text[last..next]);
             top.begin();
-            bodies.borrow_mut().insert((from, last), body);
+            bodies.borrow_mut().insert((from, last), (body, whole));
             self.at = next;
         }
     }
