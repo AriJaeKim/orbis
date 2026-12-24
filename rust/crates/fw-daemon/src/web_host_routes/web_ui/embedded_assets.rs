@@ -199,6 +199,11 @@ pub(super) const EMBEDDED_WEB_UI_ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("../../../../../../web/assets/thread_transcript.js"),
     ),
     (
+        "t3_sent_badges.js",
+        WEB_UI_CONTENT_TYPE_JS,
+        include_bytes!("../../../../../../web/assets/t3_sent_badges.js"),
+    ),
+    (
         "subthreads_tray.js",
         WEB_UI_CONTENT_TYPE_JS,
         include_bytes!("../../../../../../web/assets/subthreads_tray.js"),

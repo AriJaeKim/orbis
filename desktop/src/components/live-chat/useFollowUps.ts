@@ -1,6 +1,6 @@
 import { useChatLayoutEffect } from "./useChatLayoutEffect";
 import { useRef, useState } from "react";
-import { shouldSteer, steerThread, SteerError } from "../../midTurn";
+import { shouldSteer, steerThread, SteerError, type SendMode } from "../../midTurn";
 import type { LiveChatAction } from "./liveChatState";
 import type { LiveChatState } from "./types";
 
@@ -16,8 +16,9 @@ interface FollowUp {
 
 const MAX_WAITING = 16;
 
-/** One FIFO per mounted thread. A steer stays at the head until its outcome is
- * known, even when the parent turn finishes before the acknowledgement. */
+/** One FIFO per mounted thread, except that an explicit Steer goes ahead of messages
+ * waiting for the next turn. A steer stays at the head until its outcome is known,
+ * even when the parent turn finishes before the acknowledgement. */
 export function useFollowUps(
   state: LiveChatState, dispatch: (action: LiveChatAction) => void,
   writable: boolean, lastRecordedId?: string, streamingReplyId?: string,
@@ -31,15 +32,19 @@ export function useFollowUps(
     if (waiting.current.length) setHeldBy(userMessageId);
   }
 
+  function settle(item: FollowUp) {
+    waiting.current = waiting.current.filter(other => other !== item);
+  }
+
   async function steer(item: FollowUp, requestId: string, expectedRequestId: string) {
     const { userMessageId } = item;
     item.steering = true;
     dispatch({ type: "STEER_STATUS", userMessageId, delivery: "steering" });
     try {
-      await steerThread(state.threadId, item.prompt, requestId, expectedRequestId);
-      waiting.current.shift();
+      const receipt = await steerThread(state.threadId, item.prompt, requestId, expectedRequestId);
+      settle(item);
       if (!waiting.current.length) setHeldBy(undefined);
-      dispatch({ type: "STEER_STATUS", userMessageId, delivery: "queued" });
+      dispatch({ type: "STEER_STATUS", userMessageId, delivery: receipt.status });
     } catch (error) {
       if (error instanceof SteerError && (error.code === "idle" || error.code === "mismatch")) {
         // Neither outcome admitted this steer. Wait out any other active turn.
@@ -48,7 +53,7 @@ export function useFollowUps(
         dispatch({ type: "STEER_STATUS", userMessageId, delivery: "waiting" });
         return;
       }
-      waiting.current.shift();
+      settle(item);
       if (waiting.current.length) setHeldBy(previous => previous ?? userMessageId);
       else setHeldBy(undefined);
       const refused = error instanceof SteerError && !error.deliveryUnknown;
@@ -70,7 +75,7 @@ export function useFollowUps(
     }
   });
 
-  function enqueue(item: FollowUp, parentRequestId?: string) {
+  function enqueue(item: FollowUp, parentRequestId?: string, mode?: SendMode) {
     // A user-restored parent must finish before the messages it blocked.
     if (restoringParent) {
       if (waiting.current[0]?.steering) {
@@ -85,10 +90,15 @@ export function useFollowUps(
       dispatch({ type: "SET_ERROR", error: "Follow-up queue full. Your draft is still here." });
       return false;
     }
-    if (!heldBy && state.streamingRunId && parentRequestId && item.requestId && shouldSteer(item.prompt, item.hasAttachments)) {
+    if (!heldBy && state.streamingRunId && parentRequestId && item.requestId && !item.hasAttachments
+      && mode !== "queue" && (mode === "steer" || shouldSteer(item.prompt, false))) {
       item.target = { runId: state.streamingRunId, clientRequestId: parentRequestId };
     }
-    waiting.current.push(item);
+    // Explicit Steer means now, not after messages held for the next turn. Earlier
+    // steers of this turn keep their place, and so does one awaiting its receipt.
+    const runId = mode === "steer" ? item.target?.runId : undefined;
+    const next = runId ? waiting.current.findIndex(other => !other.steering && other.target?.runId !== runId) : -1;
+    waiting.current.splice(next < 0 ? waiting.current.length : next, 0, item);
     return true;
   }
   return {
