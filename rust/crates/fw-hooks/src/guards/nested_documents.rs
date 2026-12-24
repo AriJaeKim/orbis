@@ -5,7 +5,7 @@ use super::{
     deobfuscate::ScanBudget,
     ends,
     heredoc::{find_nested_close, parse_heredoc_operator, HeredocOp},
-    subst_state::QuoteCtx,
+    subst_state::{QuoteCtx, SubstParenState},
     Failure,
 };
 
@@ -14,8 +14,9 @@ use super::{
 pub(super) struct NestedDocuments {
     pending: Vec<HeredocOp>,
     unresolved: bool,
-    /// The start and the end of the last arithmetic.
-    arithmetic: (usize, usize),
+    ends: Option<ends::Arithmetic>,
+    /// The end of the last arithmetic, in which `<<` is a shift.
+    arithmetic: usize,
 }
 
 impl NestedDocuments {
@@ -25,14 +26,29 @@ impl NestedDocuments {
         std::mem::take(&mut self.unresolved)
     }
 
-    /// The end of the arithmetic that starts at `open`, or 0 when it is a group.
-    fn arithmetic_end(&mut self, command: &str, open: usize) -> usize {
-        if self.arithmetic.0 != open {
-            let mut fuel = 2 * command.len() + 64;
-            let end = ends::arithmetic_end(command, open, &mut fuel);
-            self.arithmetic = (open, end.unwrap_or(0));
+    /// Find the end of the arithmetic whose first or second parenthesis is at `i`.
+    fn open_arithmetic(
+        &mut self,
+        command: &str,
+        i: usize,
+        state: &SubstParenState,
+        budget: &mut ScanBudget,
+    ) -> Result<(), Failure> {
+        let ends = self
+            .ends
+            .get_or_insert_with(|| ends::Arithmetic::new(8 * command.len() + 4096));
+        let before = ends.fuel;
+        let expansion = command[..i].ends_with("$(").then(|| i - 1);
+        let end = expansion
+            .into_iter()
+            .chain(state.starts_arithmetic().then_some(i))
+            .find_map(|open| ends.end(command, open));
+        self.arithmetic = end.unwrap_or(self.arithmetic);
+        budget.spend(before - ends.fuel)?;
+        if ends.fuel == 0 {
+            return Err(Failure::ParserBudgetExceeded);
         }
-        self.arithmetic.1
+        Ok(())
     }
 }
 
@@ -61,15 +77,15 @@ pub(super) fn skip_nested(
         return Ok(None);
     }
     let rest = &command[i..];
+    if rest.starts_with('(') && i >= documents.arithmetic {
+        documents.open_arithmetic(command, i, state, budget)?;
+    }
     if rest.starts_with("<<<") {
         return Ok(Some(i + 3));
     }
     if rest.starts_with("<<") {
-        if let Some(open) = state.arithmetic() {
-            budget.spend(rest.len())?;
-            if documents.arithmetic_end(command, open) > i {
-                return Ok(Some(i + 2));
-            }
+        if i < documents.arithmetic {
+            return Ok(Some(i + 2));
         }
         let Some(op) = parse_heredoc_operator(command, i) else {
             documents.unresolved = true;

@@ -9,13 +9,13 @@ use super::ansi_c::{is_shell_comment_start, skip_dollar};
 use super::expansions;
 use super::heredoc::{self, HeredocOp};
 use super::subst_state::SubstParenState;
+use std::collections::HashMap;
 
 enum Frame {
     /// The commands of a substitution, and the here-documents that start on the next line.
     Commands(SubstParenState, Vec<HeredocOp>),
-    /// `((...))`, in which `#` and `<<` are operators: the offset of the first parenthesis, and the
-    /// number of open ones.
-    Arithmetic(usize, usize),
+    /// `((...))`, in which `#` and `<<` are operators: the offsets of the open parentheses.
+    Arithmetic(Vec<usize>),
     Double,
     /// `${...}`, and whether a single quote is text in it.
     Brace(bool),
@@ -46,10 +46,61 @@ struct Scan<'a> {
     braces: bool,
     /// Whether the first frame can only be arithmetic.
     arithmetic: bool,
-    /// The places where `((` turned out to open two groups.
-    groups: Vec<usize>,
-    /// The bytes that may still be read.
-    fuel: usize,
+    ends: Arithmetic,
+}
+
+/// The parentheses of a text, read as arithmetic. Each one is read once, because `((((` can open
+/// several arithmetics and groups that end at the same place.
+pub(super) struct Arithmetic {
+    /// The offset of the `)` for each `(`, if there is one.
+    closes: HashMap<usize, Option<usize>>,
+    /// The bytes that may still be read, and 0 when an end was not found because of it.
+    pub(super) fuel: usize,
+}
+
+impl Arithmetic {
+    pub(super) fn new(fuel: usize) -> Self {
+        Self {
+            closes: HashMap::new(),
+            fuel,
+        }
+    }
+
+    fn spend(&mut self, bytes: usize) -> Result<(), Unclosed> {
+        let left = self.fuel.checked_sub(bytes);
+        self.fuel = left.unwrap_or(0);
+        left.map(|_| ()).ok_or(Unclosed::Other)
+    }
+
+    /// The offset after the `))` of the `((` at `open`, when its parentheses have been read. That
+    /// is `Some(None)` for two groups, whose last parentheses do not stand together.
+    fn known(&self, text: &str, open: usize) -> Option<Option<usize>> {
+        let close = *self.closes.get(&(open + 1))?;
+        Some(
+            close
+                .filter(|close| text.as_bytes().get(close + 1) == Some(&b')'))
+                .map(|close| close + 2),
+        )
+    }
+
+    /// The offset after the `))` of the arithmetic that starts at `i`.
+    pub(super) fn end(&mut self, text: &str, i: usize) -> Option<usize> {
+        if !text.as_bytes()[i..].starts_with(b"((") {
+            return None;
+        }
+        if let Some(end) = self.known(text, i) {
+            return end;
+        }
+        let mut scan = Scan {
+            text,
+            braces: true,
+            arithmetic: true,
+            ends: std::mem::replace(self, Self::new(0)),
+        };
+        let end = scan.run(i + 2, Frame::Arithmetic(vec![i, i + 1]));
+        *self = scan.ends;
+        end.ok().map(|end| end + 1)
+    }
 }
 
 fn fuel(text: &str) -> usize {
@@ -90,6 +141,8 @@ impl Scan<'_> {
             let b = bytes[i];
             let double = matches!(frames.last(), Some(Frame::Double));
             let quoted = matches!(frames.last(), Some(Frame::Double | Frame::Brace(true)));
+            let arithmetic = bytes[i..].starts_with(b"((")
+                && matches!(frames.last(), Some(Frame::Commands(state, _)) if state.starts_arithmetic());
             let dollar = skip_dollar(text, i, quoted);
             let closing = (b == b'`').then(|| backtick(text, i)).flatten();
             let special = matches!(b, b'\\' | b'"') || (b == b'\'' && !quoted) || closing.is_some();
@@ -118,16 +171,19 @@ impl Scan<'_> {
                 i += 1;
             } else if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
                 i += 2;
-                if bytes.get(i) == Some(&b'(') && !self.groups.contains(&(i - 1)) {
-                    frames.push(Frame::Arithmetic(i - 1, 2));
-                    i += 1;
-                } else {
-                    frames.push(Frame::commands());
+                match self.arithmetic(&mut frames, i - 1) {
+                    Some(end) => i = end,
+                    None => frames.push(Frame::commands()),
                 }
             } else if b == b'$' && self.braces && bytes.get(i + 1) == Some(&b'{') {
                 let expansion = Frame::brace(text, i + 1, quoted);
                 frames.push(expansion);
                 i += 2;
+            } else if let Some(end) = arithmetic
+                .then(|| self.arithmetic(&mut frames, i))
+                .flatten()
+            {
+                i = end;
             } else {
                 i = match frames.last_mut() {
                     Some(Frame::Commands(state, documents)) => {
@@ -137,24 +193,23 @@ impl Scan<'_> {
                         }
                         end
                     }
-                    Some(Frame::Arithmetic(open, depth)) => match b {
-                        b')' if *depth > 2 => {
-                            *depth -= 1;
-                            i + 1
+                    Some(Frame::Arithmetic(open)) => {
+                        if b == b'(' {
+                            open.push(i);
+                        } else if b == b')' {
+                            let paren = open.pop().unwrap_or(0);
+                            self.ends.closes.insert(paren, Some(i));
                         }
-                        b')' if bytes.get(i + 1) == Some(&b')') => {
-                            frames.pop();
-                            i + 2
+                        match open[..] {
+                            [first] if bytes.get(i + 1) == Some(&b')') => {
+                                frames.pop();
+                                close(text, first, &mut frames);
+                                i + 2
+                            }
+                            [first] => self.regroup(&mut frames, first)?,
+                            _ => i + 1,
                         }
-                        b')' => {
-                            let open = *open;
-                            self.regroup(&mut frames, open)?
-                        }
-                        _ => {
-                            *depth += usize::from(b == b'(');
-                            i + 1
-                        }
-                    },
+                    }
                     Some(Frame::Brace(_)) if b == b'}' => {
                         frames.pop();
                         i + 1
@@ -165,39 +220,51 @@ impl Scan<'_> {
                     return Ok(i - 1);
                 }
             }
-            self.fuel = self
-                .fuel
-                .checked_sub(i.saturating_sub(from))
-                .ok_or(Unclosed::Other)?;
+            self.ends.spend(i.saturating_sub(from))?;
         }
     }
 
-    /// Read the last frame, an arithmetic that did not end, as a group in a substitution.
+    /// Open the `((` at `open` as arithmetic, or step over it when its end is known. `None` when it
+    /// opens two groups.
+    fn arithmetic(&self, frames: &mut Vec<Frame>, open: usize) -> Option<usize> {
+        if !self.text[open..].starts_with("((") {
+            return None;
+        }
+        match self.ends.known(self.text, open) {
+            Some(end) => end.inspect(|_| close(self.text, open, frames)),
+            None => {
+                frames.push(Frame::Arithmetic(vec![open, open + 1]));
+                Some(open + 2)
+            }
+        }
+    }
+
+    /// Read the last frame, an arithmetic that did not end, as two groups.
     fn regroup(&mut self, frames: &mut Vec<Frame>, open: usize) -> Result<usize, Unclosed> {
         frames.pop();
-        self.groups.push(open);
         if frames.is_empty() && self.arithmetic {
             return Err(Unclosed::Other);
         }
+        self.ends.spend(1)?;
+        if !is_expansion(self.text, open) {
+            return Ok(open);
+        }
         frames.push(Frame::commands());
-        self.fuel = self.fuel.checked_sub(1).ok_or(Unclosed::Other)?;
         Ok(open + 1)
     }
 
     /// Where to read again when the text ends too early.
     fn reopen(&mut self, frames: &mut Vec<Frame>) -> Result<usize, Unclosed> {
-        let arithmetic = |frame: &Frame| match frame {
-            Frame::Arithmetic(open, _) => Some(*open),
-            _ => None,
-        };
         let last = frames
             .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(at, frame)| Some((at, arithmetic(frame)?)));
-        if let Some((at, open)) = last {
+            .rposition(|frame| matches!(frame, Frame::Arithmetic(_)));
+        if let Some(at) = last {
             frames.truncate(at + 1);
-            return self.regroup(frames, open);
+            if let Some(Frame::Arithmetic(open)) = frames.last() {
+                let first = open[0];
+                self.ends.closes.extend(open.iter().map(|&at| (at, None)));
+                return self.regroup(frames, first);
+            }
         }
         let brace = frames.iter().any(|frame| matches!(frame, Frame::Brace(_)));
         Err(if brace {
@@ -205,6 +272,20 @@ impl Scan<'_> {
         } else {
             Unclosed::Other
         })
+    }
+}
+
+/// Whether the `((` at `open` is the one of `$((`.
+fn is_expansion(text: &str, open: usize) -> bool {
+    text[..open].ends_with('$')
+}
+
+/// Go on after the arithmetic that started at `open`. After a command, another one can start.
+fn close(text: &str, open: usize, frames: &mut [Frame]) {
+    if let Some(Frame::Commands(state, _)) = frames.last_mut() {
+        if !is_expansion(text, open) {
+            state.note_arithmetic();
+        }
     }
 }
 
@@ -261,12 +342,11 @@ fn end(text: &str, start: usize, left: &mut usize, first: impl Fn() -> Frame) ->
             text,
             braces,
             arithmetic: false,
-            groups: Vec::new(),
-            fuel: limit,
+            ends: Arithmetic::new(limit),
         };
         let end = scan.run(start, first());
         // Each scan costs something, also when it could not read the next part.
-        *left = left.saturating_sub((limit - scan.fuel).max(1));
+        *left = left.saturating_sub((limit - scan.ends.fuel).max(1));
         end
     };
     match scan(true) {
@@ -286,29 +366,13 @@ pub(super) fn body_end_within(text: &str, start: usize, left: &mut usize) -> usi
     let bytes = text.as_bytes();
     let arithmetic = start >= 2 && bytes[start - 2] == b'$' && bytes.get(start) == Some(&b'(');
     let found = if arithmetic {
-        end(text, start + 1, left, || Frame::Arithmetic(start - 1, 2))
+        end(text, start + 1, left, || {
+            Frame::Arithmetic(vec![start - 1, start])
+        })
     } else {
         end(text, start, left, Frame::commands)
     };
     found.unwrap_or(text.len())
-}
-
-/// The offset after the `))` of the arithmetic that starts at `i`. Bash reads `((` as two groups
-/// when the last two parentheses do not stand together. `fuel` limits the bytes that are read.
-pub(super) fn arithmetic_end(text: &str, i: usize, fuel: &mut usize) -> Option<usize> {
-    if !text.as_bytes()[i..].starts_with(b"((") {
-        return None;
-    }
-    let mut scan = Scan {
-        text,
-        braces: true,
-        arithmetic: true,
-        groups: Vec::new(),
-        fuel: *fuel,
-    };
-    let end = scan.run(i + 2, Frame::Arithmetic(i, 2));
-    *fuel = scan.fuel;
-    end.ok().map(|end| end + 1)
 }
 
 /// The end of the word that goes on at `i`, such as the rest of `x=(a)'b'`. `left` is as in

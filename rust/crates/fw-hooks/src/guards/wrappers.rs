@@ -605,7 +605,6 @@ fn posix_shell_command(exe: &str, args: &[String]) -> Checked<String> {
     let mut operand = None;
     while let Some(word) = it.next() {
         match word.as_str() {
-            path if redirects::is_stdin_path(path) => {}
             "--rcfile" | "--init-file" => {
                 it.next().ok_or(Invalid)?;
             }
@@ -630,8 +629,9 @@ fn posix_shell_command(exe: &str, args: &[String]) -> Checked<String> {
     if command {
         return operand.cloned().ok_or(Invalid);
     }
-    // A script operand runs instead of standard input.
-    let text = redirects::here_string(args).filter(|_| stdin || operand.is_none());
+    // A script operand runs instead of standard input, unless it is that input.
+    let script = operand.filter(|path| !redirects::is_stdin_path(path));
+    let text = redirects::here_string(args).filter(|_| stdin || script.is_none());
     Ok(text.unwrap_or_default().to_owned())
 }
 

@@ -330,7 +330,7 @@ pub(super) fn is_startup_path(path: &str, local: Option<&str>) -> bool {
         || path.contains(".git/hooks/")
         || path.ends_with(".git/hooks")
 }
-fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
+pub(super) fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
     let (mut pi, mut ti) = (0, 0);
     let (mut star_p, mut star_t) = (None, 0);
     while ti < text.len() {

@@ -2,12 +2,14 @@
 //! Text only. A value that is not literal in the text is not known here.
 #![forbid(unsafe_code)]
 
-use super::{ansi_c, deobfuscate::ScanBudget, fetch_subst, git_branches, shell};
+use super::{ansi_c, deobfuscate::ScanBudget, fetch_subst, git_branches, redirects, shell};
 
 /// The most assignments to keep, and the most commands to build from them for one program word.
 const MAX_VALUES: usize = 256;
 const MAX_COMMANDS: usize = 16;
 const MAX_COMMAND_BYTES: usize = 65_536;
+/// The most blanks that a width such as `%9s` adds.
+const MAX_WIDTH: usize = 256;
 
 #[derive(Clone, Default)]
 pub(super) struct Held {
@@ -22,7 +24,14 @@ fn assignment(word: &str, ps: bool) -> Option<(&str, &str, bool)> {
     let (key, value) = word.split_once('=')?;
     let appends = key.ends_with('+');
     let key = key.strip_suffix('+').unwrap_or(key).trim_end();
-    let name = if ps { key.strip_prefix('$')? } else { key };
+    let name = if ps {
+        key.strip_prefix('$')?
+    } else {
+        // All elements of an array are values of its name.
+        key.split_once('[')
+            .filter(|_| key.ends_with(']'))
+            .map_or(key, |(name, _)| name)
+    };
     let valid = |c: char| c.is_alphanumeric() || c == '_' || (ps && c == ':');
     let value = if ps { value.trim_start() } else { value };
     (!name.is_empty() && name.chars().all(valid)).then_some((name, value, appends))
@@ -33,14 +42,77 @@ pub(super) fn is_assignment(word: &str, ps: bool) -> bool {
 }
 
 fn holds_git_write(text: &str) -> bool {
-    let mut words = text.split_whitespace();
+    // The list of an array can name the index of a value: `[1]=value`.
+    let element = text.strip_prefix('[').and_then(|x| x.split_once("]="));
+    let mut words = element.map_or(text, |x| x.1).split_whitespace();
     words.next().is_some_and(git_branches::mentions_git)
         && words.any(git_branches::is_git_write_verb)
 }
 
-/// The variable that `echo` or `printf` prints to, if it is one, and the text it prints.
-fn printed(words: &[String]) -> Option<(Option<&str>, String)> {
-    let (program, mut args) = words.split_first()?;
+/// The words of a simple command without the assignments, `builtin`, and `command` before it.
+fn unwrapped(mut words: &[String]) -> &[String] {
+    let mut wrapped = false;
+    while let Some((first, rest)) = words.split_first() {
+        let wrapper = matches!(first.as_str(), "builtin" | "command");
+        if !wrapper && !is_assignment(first, false) && !(wrapped && first.starts_with('-')) {
+            break;
+        }
+        wrapped |= wrapper;
+        words = rest;
+    }
+    words
+}
+
+/// A value as a `printf` conversion such as `%-5.2s` prints it, and the rest of the format after
+/// the conversion. `next` gives the arguments.
+fn converted<'a>(format: &'a str, next: &mut dyn FnMut() -> &'a str) -> (String, &'a str) {
+    let mut number = |rest: &mut &'a str| {
+        if let Some(after) = rest.strip_prefix('*') {
+            *rest = after;
+            return next().parse::<i64>().unwrap_or(0);
+        }
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let value = rest[..digits].parse().unwrap_or(0);
+        *rest = &rest[digits..];
+        value
+    };
+    let mut rest = format.trim_start_matches(['-', '+', ' ', '#', '0', '\'']);
+    let flags = &format[..format.len() - rest.len()];
+    let width = number(&mut rest);
+    let precision = rest.strip_prefix('.').map(|after| {
+        rest = after;
+        number(&mut rest)
+    });
+    if let Some(time) = rest.strip_prefix('(') {
+        next();
+        return (String::new(), time.split_once(")T").map_or("", |x| x.1));
+    }
+    rest = rest.trim_start_matches(['h', 'l', 'L', 'j', 'z', 't']);
+    let mut chars = rest.chars();
+    let kind = chars.next();
+    let mut value = next().to_owned();
+    match (kind, precision) {
+        (Some('c'), _) => value.truncate(value.chars().next().map_or(0, char::len_utf8)),
+        (Some('s' | 'b' | 'q'), Some(most)) if most >= 0 => {
+            value = value.chars().take(most.unsigned_abs() as usize).collect();
+        }
+        _ => {}
+    }
+    let left = flags.contains('-') || width < 0;
+    let width = (width.unsigned_abs() as usize).min(MAX_WIDTH);
+    let blanks = " ".repeat(width.saturating_sub(value.chars().count()));
+    let value = if left {
+        value + &blanks
+    } else {
+        blanks + &value
+    };
+    (value, chars.as_str())
+}
+
+/// The variable that `echo` or `printf` prints to, if it is one, and the text it prints. `cat`
+/// prints its here-string.
+pub(super) fn printed(words: &[String]) -> Option<(Option<&str>, String)> {
+    let (program, mut args) = unwrapped(words).split_first()?;
     let program = program.rsplit(['/', '\\']).next()?;
     let text = match program {
         "echo" => {
@@ -52,6 +124,9 @@ fn printed(words: &[String]) -> Option<(Option<&str>, String)> {
                 (_, args) = (option, rest);
             }
             return Some((None, unescaped(&args.join(" "))));
+        }
+        "cat" if redirects::plain(args).iter().all(|arg| arg == "-") => {
+            return redirects::here_string(args).map(|text| (None, text.to_owned()));
         }
         "printf" => &mut args,
         _ => return None,
@@ -80,9 +155,9 @@ fn printed(words: &[String]) -> Option<(Option<&str>, String)> {
                 rest = after;
                 continue;
             }
-            let end = rest.find(|c: char| c.is_ascii_alphabetic());
-            rest = end.map_or("", |end| &rest[end + 1..]);
-            out.push_str(values.next().map_or("", String::as_str));
+            let (value, after) = converted(rest, &mut || values.next().map_or("", String::as_str));
+            out.push_str(&value);
+            rest = after;
         }
         out.push_str(rest);
         // The format is used again for the values that are left.
@@ -98,7 +173,7 @@ fn unescaped(text: &str) -> String {
 
 /// Whether the words declare a name for another variable, such as `declare -n y=x`.
 fn declares_reference(words: &[String]) -> bool {
-    let mut words = words.iter().map(String::as_str);
+    let mut words = unwrapped(words).iter().map(String::as_str);
     match words.next() {
         Some("nameref") => true,
         Some("declare" | "typeset" | "local") => words
@@ -113,7 +188,11 @@ impl Held {
     /// what this one prints.
     pub(super) fn record(&mut self, words: &[String], ps: bool, kept: bool) {
         match printed(words) {
-            Some((Some(name), value)) => return self.assign(name, &value, false),
+            Some((Some(name), value)) => {
+                // Bash can print another text than the one that is known here.
+                self.unnamed |= words.iter().any(|word| holds_git_write(word));
+                return self.assign(name, &value, false);
+            }
             Some((None, value)) => self.unnamed |= kept && holds_git_write(&value),
             None => {}
         }
@@ -168,10 +247,12 @@ impl Held {
     /// Record the commands that only print a Git write command into a variable.
     pub(super) fn record_printed(&mut self, text: &str) {
         self.unnamed |= fetch_subst::outer_substitutions(text).iter().any(|found| {
-            if !text[..found.open].trim_end_matches('"').ends_with('=') {
+            let body = &text[found.body.clone()];
+            // `eval "$(cat <<<'command')"` holds a command too.
+            let assigned = text[..found.open].trim_end_matches('"').ends_with('=');
+            if !assigned && !(body.contains("cat") && body.contains("<<<")) {
                 return false;
             }
-            let body = &text[found.body.clone()];
             let prints = |words: &Vec<String>| {
                 printed(words).is_some_and(|(_, value)| holds_git_write(&value))
             };

@@ -161,64 +161,35 @@ fn continues_word(text: &str, i: usize) -> bool {
     !starts_token(text, i) && !text[..i].ends_with(|p: char| p == ':' || quote_kind(p).is_some())
 }
 
-/// Whether an argument that starts with this word ends after it, as `$x.member` and `$x[0]` do.
-/// A `#` after it then starts a comment.
-pub(super) fn is_member_access(word: &str) -> bool {
-    let name = |text: &str| {
-        text.find(|c: char| !c.is_alphanumeric() && c != '_')
-            .unwrap_or(text.len())
+fn name_len(text: &str) -> usize {
+    text.find(|c: char| !c.is_alphanumeric() && c != '_')
+        .unwrap_or(text.len())
+}
+
+/// The length of the variable at the start of the text, such as `$x` or `$env:x`.
+pub(super) fn variable_len(text: &str) -> Option<usize> {
+    let name = text.strip_prefix('$')?;
+    let end = name_len(name);
+    let scope = name[end..]
+        .strip_prefix(':')
+        .filter(|x| end > 0 && !x.starts_with(':'));
+    let end = end + scope.map_or(0, |x| 1 + name_len(x));
+    (end > 0).then_some(end + 1)
+}
+
+/// The length of a member access such as `.name` or `::'name'` at the start of the text after a
+/// value.
+pub(super) fn member_len(text: &str) -> Option<usize> {
+    let access = text.strip_prefix('?').unwrap_or(text);
+    let member = access.strip_prefix("::").or(access.strip_prefix('.'))?;
+    let len = match member.chars().next() {
+        None | Some('(' | '#') => 0,
+        Some(c) if quote_kind(c).is_some() => string_end(member, 0)?,
+        Some(c) if (c.is_alphabetic() || c == '_') => name_len(member),
+        _ if member.starts_with("<#") => 0,
+        _ => return None,
     };
-    let mut rest = word;
-    if let Some(option) = word.strip_prefix('-') {
-        let Some((_, value)) = option.split_once(':').filter(|x| name(x.0) == x.0.len()) else {
-            return false;
-        };
-        if value.is_empty() {
-            return true;
-        }
-        rest = value;
-    }
-    let Some(variable) = rest.strip_prefix('$') else {
-        return false;
-    };
-    let mut end = match variable.strip_prefix('{') {
-        Some(braced) => braced.find('}').map_or(variable.len(), |at| at + 2),
-        None => name(variable),
-    };
-    let after = &variable[end..];
-    if after.starts_with(':') && !after.starts_with("::") {
-        end += 1 + name(&after[1..]);
-    }
-    rest = &variable[end..];
-    let mut accessed = false;
-    while !rest.is_empty() {
-        let access = rest.strip_prefix('?').unwrap_or(rest);
-        if let Some(index) = access.strip_prefix('[') {
-            let Some(close) = index.find(']') else {
-                return false;
-            };
-            rest = &index[close + 1..];
-        } else if let Some(member) = access.strip_prefix("::").or(access.strip_prefix('.')) {
-            let end = name(member);
-            let quoted = member[end..].starts_with(['"', '\'']);
-            if member.starts_with(|c: char| c.is_ascii_digit())
-                || (end == 0 && !quoted && !member.is_empty())
-            {
-                return false;
-            }
-            rest = &member[end..];
-            if quoted {
-                let Some(close) = string_end(member, end) else {
-                    return false;
-                };
-                rest = &member[close..];
-            }
-        } else {
-            return false;
-        }
-        accessed = true;
-    }
-    accessed
+    Some(text.len() - member.len() + len)
 }
 
 /// What starts or ends in code, outside of strings and comments.
@@ -288,6 +259,11 @@ fn walk(text: &str, glued: bool) -> Parts {
     parts
 }
 
+/// White space inside of a line.
+pub(super) fn is_blank(c: char) -> bool {
+    c.is_whitespace() && !matches!(c, '\r' | '\n')
+}
+
 /// The text with a line end after each block that text follows. The end of the block in
 /// `if (1) { 1 } echo a` ends the statement, so `echo` starts the next one.
 pub(super) fn split_after_blocks(text: &str) -> Option<String> {
@@ -299,15 +275,17 @@ pub(super) fn split_after_blocks(text: &str) -> Option<String> {
     for end in walk(text, false).blocks {
         let mut next = &text[end..];
         loop {
-            next = next.trim_start_matches([' ', '\t']);
-            let line = next
-                .strip_prefix("`\r\n")
+            next = next.trim_start_matches(is_blank);
+            let comment = next.strip_prefix("<#").and_then(|x| x.split_once("#>"));
+            let after = comment
+                .map(|x| x.1)
+                .or_else(|| next.strip_prefix("`\r\n"))
                 .or_else(|| next.strip_prefix("`\n"));
-            let Some(line) = line else { break };
-            next = line;
+            let Some(after) = after else { break };
+            next = after;
         }
         let starts =
-            |c: char| c.is_alphanumeric() || "&.$([`_".contains(c) || quote_kind(c).is_some();
+            |c: char| c.is_alphanumeric() || "&.$([`_%?@!\\".contains(c) || quote_kind(c).is_some();
         if next.starts_with(starts) && !next.starts_with("&&") {
             out.push_str(&text[from..end]);
             out.push('\n');

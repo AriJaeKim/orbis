@@ -5,13 +5,15 @@
 use super::ansi_c::{decode_ansi_c_body, is_shell_comment_start, skip_continuations, skip_dollar};
 use super::deobfuscate::ScanBudget;
 use super::text_readings::Readings;
-use super::{ends, heredoc, wrappers};
-use std::collections::HashMap;
+use super::{ends, held_commands, heredoc, wrappers};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 /// Variables whose text a shell expands, runs, or reads as a startup file.
 const PROMPTS: [&str; 6] = ["ENV", "PS4", "PS0", "PS1", "PS2", PROMPT_COMMAND];
 const PROMPT_COMMAND: &str = "PROMPT_COMMAND";
+/// The array that holds the aliases.
+const BASH_ALIASES: &str = "BASH_ALIASES";
 /// The most aliases that replace each other.
 const MAX_ALIASES: usize = 8;
 
@@ -44,6 +46,7 @@ pub(super) fn commands(text: &str) -> Readings {
         "mapfile",
         "readarray",
         "alias",
+        BASH_ALIASES,
         "compgen",
         "complete",
         "<<",
@@ -53,8 +56,10 @@ pub(super) fn commands(text: &str) -> Readings {
     ];
     if features.iter().any(|feature| text.contains(feature)) {
         let statements = statements(text, left);
+        appended_indexes(text, &statements, left, &mut found);
         options(&statements, left, &mut found);
-        aliases(text, &statements, &mut found);
+        substituted(text, &statements, left, &mut found);
+        aliases(text, &statements, left, &mut found);
         inputs(text, &statements, &mut found);
         if text.contains(PROMPT_COMMAND) {
             printed_prompts(&statements, &mut found);
@@ -69,17 +74,26 @@ pub(super) fn commands(text: &str) -> Readings {
 /// text when a value is expanded as a prompt.
 fn indexes(text: &str, expands: bool, left: &mut usize, found: &mut Readings) {
     let bytes = text.as_bytes();
-    // The end of the last body, and the last `[` that can start an index.
-    let (mut after, mut index) = (0, None);
-    for (at, mark) in text.match_indices(['[', ']', '\n', '$', '`']) {
+    // The end of the last body, the open brackets since the one that started an index, and the quote
+    // in it. An index can hold other indexes, quotes, and line ends.
+    let (mut after, mut depth, mut quote) = (0, 0usize, None);
+    for (at, mark) in text.match_indices(['[', ']', '"', '\'', '$', '`']) {
         if at < after || found.truncated {
             continue;
         }
+        let escaped = at > 0 && bytes[at - 1] == b'\\';
         match mark {
-            "[" if at > 0 && is_name(bytes[at - 1]) => index = Some(at),
-            "[" => {}
-            "]" | "\n" => index = None,
-            _ if index.is_some() || expands => {
+            "[" if depth == 0 => depth = usize::from(at > 0 && is_name(bytes[at - 1])),
+            "[" if quote.is_none() && !escaped => depth += 1,
+            "]" if quote.is_none() && !escaped => depth = depth.saturating_sub(1),
+            "\"" | "'" if depth > 0 && !escaped => {
+                quote = if quote == Some(mark) {
+                    None
+                } else {
+                    quote.or(Some(mark))
+                };
+            }
+            "$" | "`" if depth > 0 || expands => {
                 if let Some(body) = body(text, at, left) {
                     after = body.end;
                     found.add(text, vec![text[body].to_owned()]);
@@ -87,6 +101,41 @@ fn indexes(text: &str, expands: bool, left: &mut usize, found: &mut Readings) {
             }
             _ => {}
         }
+        if depth == 0 {
+            quote = None;
+        }
+    }
+}
+
+/// The commands in the indexes of values that `x+=` or several quotes put together.
+fn appended_indexes(text: &str, statements: &[Statement], left: &mut usize, found: &mut Readings) {
+    let mut values: HashMap<&str, (String, bool)> = HashMap::new();
+    for word in statements.iter().flat_map(|statement| &statement.words) {
+        let Some((name, value)) = word.text.split_once('=') else {
+            continue;
+        };
+        let (name, appends) = match name.strip_suffix('+') {
+            Some(name) => (name, true),
+            None => (name, false),
+        };
+        if !name.split('[').next().unwrap_or("").bytes().all(is_name) {
+            continue;
+        }
+        let held = values.entry(name).or_default();
+        if !appends {
+            let (done, joined) = std::mem::take(held);
+            if joined {
+                indexes(&done, false, left, found);
+            }
+        }
+        held.0.push_str(value);
+        let split = value.contains('[') && !text[word.raw.clone()].contains(value);
+        held.1 |= appends || split;
+    }
+    let mut joined: Vec<_> = values.into_values().filter(|(_, joined)| *joined).collect();
+    joined.sort_unstable();
+    for (value, _) in joined {
+        indexes(&value, false, left, found);
     }
 }
 
@@ -279,6 +328,11 @@ fn statements(text: &str, left: &mut usize) -> Vec<Statement> {
                     .filter(|&at| at == 0)
                     .map_or(0, |_| blanks(&text[i..]));
                 let end = word_end(text, i, left);
+                let process = text[i..end].strip_prefix("<(");
+                let body = process.and_then(|x| x.strip_suffix(')'));
+                if let Some(printed) = body.and_then(|body| printed(body, left)) {
+                    now.inputs.push((stdin, printed));
+                }
                 if string {
                     now.inputs.push((stdin, unquote(&text[i..end], left)));
                 }
@@ -299,12 +353,37 @@ fn statements(text: &str, left: &mut usize) -> Vec<Statement> {
     done
 }
 
+/// The text that a single command prints, if it is known.
+fn printed(command: &str, left: &mut usize) -> Option<String> {
+    let mut statements = statements(command, left);
+    let last = statements.pop().filter(|_| statements.is_empty())?;
+    let words: Vec<_> = last.words.into_iter().map(|word| word.text).collect();
+    match last.inputs.into_iter().next() {
+        // `cat` prints its input.
+        Some((_, input)) => (words == ["cat"]).then_some(input),
+        None => Some(held_commands::printed(&words)?.1),
+    }
+}
+
 fn blanks(text: &str) -> usize {
     text.len() - text.trim_start_matches([' ', '\t']).len()
 }
 
 fn is_descriptor(word: &str) -> bool {
     word.bytes().all(|b| b.is_ascii_digit()) || (word.starts_with('{') && word.ends_with('}'))
+}
+
+/// The commands that `eval` takes from a substitution, as in `eval "$(cat <<<'command')"`.
+fn substituted(text: &str, statements: &[Statement], left: &mut usize, found: &mut Readings) {
+    for statement in statements {
+        for word in statement.words.iter().skip_while(|x| x.text != "eval") {
+            let raw = text[word.raw.clone()].trim_matches('"');
+            let body = raw.strip_prefix("$(").and_then(|x| x.strip_suffix(')'));
+            let body = body.or_else(|| raw.strip_prefix('`')?.strip_suffix('`'));
+            let printed = body.and_then(|body| printed(body, left));
+            found.add(text, printed.into_iter().collect());
+        }
+    }
 }
 
 /// The callbacks of `mapfile -C`, and the words and commands of `compgen`.
@@ -320,7 +399,15 @@ fn options(statements: &[Statement], left: &mut usize, found: &mut Readings) {
         };
         let reads = matches!(words[at].text.as_str(), "mapfile" | "readarray");
         let with_value = if reads { "dnOsucC" } else { "oAGWFCXPS" };
-        let mut args = words[at + 1..].iter().map(|word| word.text.as_str());
+        // `{-C,x}` gives the two words `-C` and `x`.
+        let mut args = words[at + 1..].iter().flat_map(|word| {
+            let list = word
+                .text
+                .strip_prefix('{')
+                .and_then(|x| x.strip_suffix('}'));
+            let parts = list.map(|list| list.split(',').collect());
+            parts.unwrap_or_else(|| vec![word.text.as_str()])
+        });
         while let Some(arg) = args.next() {
             let Some(flags) = arg.strip_prefix('-') else {
                 continue;
@@ -341,38 +428,101 @@ fn options(statements: &[Statement], left: &mut usize, found: &mut Readings) {
     }
 }
 
-/// The commands with each alias replaced by its value.
-fn aliases(text: &str, statements: &[Statement], found: &mut Readings) {
-    let mut values: HashMap<&str, Vec<&str>> = HashMap::new();
+/// Whether another word can be the command after this one, which is an assignment, a keyword, or a
+/// program that runs its arguments.
+fn is_prefix(word: &Word) -> bool {
+    let name = base(&word.text);
+    word.text.contains('=') || wrappers::is_shell_keyword(name) || wrappers::is_wrapper(name)
+}
+
+fn base(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or("")
+}
+
+/// The names and values of the aliases that `alias` and `BASH_ALIASES` define.
+fn alias_values(
+    text: &str,
+    statements: &[Statement],
+    left: &mut usize,
+) -> HashMap<String, Vec<String>> {
+    let mut pairs = Vec::new();
+    let split = |text: &str| {
+        let (name, value) = text.split_once('=')?;
+        Some((name.to_owned(), value.to_owned()))
+    };
+    let element = |text: &str| {
+        let (name, value) = text.strip_prefix('[')?.split_once(']')?;
+        let value = value.strip_prefix('+').unwrap_or(value).strip_prefix('=')?;
+        Some((name.to_owned(), value.to_owned()))
+    };
     for statement in statements {
-        let mut words = statement.words.iter().skip_while(|x| x.text != "alias");
-        words.next();
-        for (name, value) in words.filter_map(|word| word.text.split_once('=')) {
-            values.entry(name).or_default().push(value);
+        let words = statement.words.iter().skip_while(|x| x.text != "alias");
+        pairs.extend(words.skip(1).filter_map(|word| split(&word.text)));
+        for word in &statement.words {
+            let Some(array) = word.text.strip_prefix(BASH_ALIASES) else {
+                continue;
+            };
+            pairs.extend(element(array));
+            // The quotes count in `BASH_ALIASES=([x]='value')`.
+            let list = text[word.raw.clone()].split_once("=(");
+            let list = list.map(|(_, list)| self::statements(list, left));
+            let words = list.into_iter().flatten().flat_map(|x| x.words);
+            pairs.extend(words.filter_map(|word| element(&word.text)));
         }
     }
+    let mut values: HashMap<String, Vec<String>> = HashMap::new();
+    for (name, value) in pairs {
+        values.entry(name).or_default().push(value);
+    }
+    values
+}
+
+/// The commands with each alias replaced by its value.
+fn aliases(text: &str, statements: &[Statement], left: &mut usize, found: &mut Readings) {
+    let values = alias_values(text, statements, left);
     if values.is_empty() {
         return;
     }
+    // The value of an alias, whose first word can be another alias.
+    let expanded = |value: &str| {
+        let mut value = value.to_owned();
+        for _ in 0..MAX_ALIASES {
+            let start = value.trim_start();
+            let first = start.split([' ', '\t']).next().unwrap_or("");
+            let Some(next) = values.get(first).and_then(|values| values.last()) else {
+                break;
+            };
+            value = [next, &start[first.len()..]].concat();
+        }
+        value
+    };
     for statement in statements {
-        if statement.words.iter().any(|word| word.text == "alias") {
+        let words = &statement.words;
+        let command = words.iter().find(|word| !is_prefix(word));
+        if command.is_some_and(|word| word.text == "alias") {
             continue;
         }
-        for word in &statement.words {
+        for (at, word) in words.iter().enumerate() {
             // Quotes keep a word from being an alias.
             let known = values.get(&text[word.raw.clone()]);
             for value in known.into_iter().flatten() {
-                let mut value = (*value).to_owned();
-                for _ in 0..MAX_ALIASES {
-                    let first = value.trim_start().split([' ', '\t']).next().unwrap_or("");
-                    let Some(next) = values.get(first).and_then(|values| values.last()) else {
+                let mut value = expanded(value);
+                let mut end = word.raw.end;
+                // After a value that ends with a blank, the next word can be an alias too.
+                for next in words[at + 1..].iter().take(MAX_ALIASES) {
+                    let blank = value.ends_with([' ', '\t']);
+                    let known = values.get(&text[next.raw.clone()]).filter(|_| blank);
+                    let Some(other) = known.and_then(|values| values.last()) else {
                         break;
                     };
-                    value = [next, &value.trim_start()[first.len()..]].concat();
+                    value.push_str(&text[end..next.raw.start]);
+                    value.push_str(&expanded(other));
+                    end = next.raw.end;
                 }
-                value.push_str(&text[word.raw.end..statement.end]);
+                value.push_str(&text[end..statement.end]);
+                *left = left.saturating_sub(value.len());
                 found.add(text, vec![value]);
-                if found.truncated {
+                if found.truncated || *left == 0 {
                     return;
                 }
             }
@@ -384,34 +534,53 @@ fn aliases(text: &str, statements: &[Statement], found: &mut Readings) {
 /// input, when a command in the text can run it. A single shell with its own standard input is
 /// read elsewhere.
 fn inputs(text: &str, statements: &[Statement], found: &mut Readings) {
-    let name = |word: &Word| word.text.rsplit('/').next().unwrap_or("").to_owned();
     let runs = |statement: &Statement| {
-        let before = |word: &&Word| {
-            let name = name(word);
-            word.text.contains('=')
-                || wrappers::is_shell_keyword(&name)
-                || wrappers::is_wrapper(&name)
-        };
         let mut words = statement.words.iter();
-        let program = words.clone().find(|word| !before(word));
+        let program = words.clone().find(|word| !is_prefix(word));
         program.is_some_and(|word| word.text.starts_with(['$', '`']))
-            || words.any(|word| wrappers::reads_script(&name(word)))
+            || words.any(|word| wrappers::reads_script(base(&word.text)))
     };
     if statements.iter().all(|x| x.inputs.is_empty()) || !statements.iter().any(runs) {
         return;
     }
+    let functions = functions(text, statements);
     for statement in statements {
-        let first = statement.words.first().map_or("", |word| &word.text);
-        let shared = matches!(first, "" | "exec" | "}" | "done" | "fi" | "esac")
-            || [format!("{first}()"), format!("{first} ()")]
+        let shared = statement.words.is_empty()
+            || statement
+                .words
                 .iter()
-                .any(|function| text.contains(function));
+                .find_map(|word| match word.text.as_str() {
+                    "exec" | "}" | "done" | "fi" | "esac" => Some(true),
+                    name if functions.contains(name) => Some(true),
+                    name if name.starts_with('-') || is_prefix(word) => None,
+                    _ => Some(false),
+                })
+                .unwrap_or(false);
         for (stdin, input) in &statement.inputs {
             if shared || !stdin {
                 found.add(text, vec![input.clone()]);
             }
         }
     }
+}
+
+/// The names of the functions: a name before `()`, or after `function`.
+fn functions<'a>(text: &str, statements: &'a [Statement]) -> HashSet<&'a str> {
+    let ends_with = |x: &Statement, end| text.as_bytes().get(x.end) == Some(&end);
+    let mut names = HashSet::new();
+    for (at, statement) in statements.iter().enumerate() {
+        let mut words = statement.words.iter().map(|word| word.text.as_str());
+        let named = words.clone().skip_while(|word| *word != "function").nth(1);
+        let list = statements.get(at + 1);
+        let empty = list.is_some_and(|x| x.words.is_empty() && ends_with(x, b')'));
+        names.extend(named);
+        names.extend(
+            words
+                .next_back()
+                .filter(|_| ends_with(statement, b'(') && empty),
+        );
+    }
+    names
 }
 
 /// The values that `read` or `printf -v` can write into `PROMPT_COMMAND`.
@@ -421,6 +590,14 @@ fn printed_prompts(statements: &[Statement], found: &mut Readings) {
         if words().any(|word| word == PROMPT_COMMAND) {
             found.add("", words().filter(|x| x.contains(' ')).cloned().collect());
             found.add("", statement.inputs.iter().map(|x| x.1.clone()).collect());
+            let words: Vec<_> = words().cloned().collect();
+            found.add(
+                "",
+                held_commands::printed(&words)
+                    .map(|x| x.1)
+                    .into_iter()
+                    .collect(),
+            );
         }
     }
 }
