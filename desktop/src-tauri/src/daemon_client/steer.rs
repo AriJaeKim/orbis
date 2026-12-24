@@ -51,9 +51,11 @@ pub(super) fn allowlisted_code(
         "steer_queue_full" | "steer_queue_unavailable" | "steer_store_unavailable" => {
             (Wait, "The steer queue is full or unavailable.")
         }
-        "estop_active" | "estop_unavailable" => {
-            (CheckStatus, "Emergency stop is on. Message not sent.")
-        }
+        "estop_active" => (CheckStatus, "Emergency stop is on. Message not sent."),
+        "estop_unavailable" => (
+            CheckStatus,
+            "Orbis could not check the emergency stop. Message not sent.",
+        ),
         _ => (Configure, "Invalid request identifier, message or size."),
     };
     Some((code, action, message))
@@ -219,5 +221,8 @@ mod tests {
             assert!(!error.message.contains("private"));
         }
         assert!(allowlisted_code("private").is_none());
+        let message = |code| allowlisted_code(code).unwrap().2;
+        assert!(message("estop_active").contains("Emergency stop is on"));
+        assert!(message("estop_unavailable").contains("could not check the emergency stop"));
     }
 }

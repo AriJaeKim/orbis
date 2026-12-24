@@ -352,3 +352,33 @@ it("steers or queues on request while a turn runs and reports what the daemon di
   expect(steer).toHaveBeenCalledOnce();
   expect(screen.getByText(/1 queued locally/)).toBeTruthy();
 });
+
+it("sends an explicit Steer ahead of queued turns, but never past a failure", async () => {
+  const turn = deferred<{ accepted: boolean }>();
+  const receipt = deferred<midTurn.SteerReceipt>();
+  const handler = vi.fn<SendPromptHandler>().mockResolvedValue({ accepted: true })
+    .mockImplementationOnce(request => { request.onRequestId?.("parent"); return turn.promise; });
+  const accepted = { status: "steered" as const, threadId: "a", requestId: "r", steerId: "s", queuedCount: 1 };
+  const steer = vi.mocked(midTurn.steerThread).mockResolvedValue(accepted)
+    .mockReturnValueOnce(receipt.promise).mockRejectedValueOnce(new midTurn.SteerError("stop_unknown"));
+  render(pageFor("a", handler));
+  submit("Parent");
+  const press = async (value: string, name: string) => {
+    type(value);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name })); });
+  };
+  await press("Later", "Queue");
+  await press("Now", "Steer");
+  await press("Refused", "Steer");
+  expect(steer).toHaveBeenCalledOnce();
+  await act(async () => receipt.resolve(accepted));
+  expect(steer.mock.calls.map(call => call[1])).toEqual(["Now", "Refused"]);
+  expect(screen.getByText(/could not check the emergency stop/)).toBeTruthy();
+  await press("After", "Steer");
+  expect(steer).toHaveBeenCalledTimes(2);
+  await act(async () => { fireEvent.click(screen.getByText("Dismiss")); });
+  expect(steer.mock.calls.map(call => call[1])).toEqual(["Now", "Refused", "After"]);
+  expect(handler).toHaveBeenCalledOnce();
+  await act(async () => turn.resolve({ accepted: true }));
+  expect(handler.mock.calls.map(([request]) => request.text)).toEqual(["Parent", "Later"]);
+});

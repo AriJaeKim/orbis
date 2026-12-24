@@ -39,6 +39,7 @@ const errors = {
   conflict: "This request ID was already used. Check the thread before resending.",
   queue: "The steer queue is full or unavailable.",
   stopped: "Emergency stop is on. Message not sent.",
+  stop_unknown: "Orbis could not check the emergency stop. Message not sent.",
   unauthorized: "The daemon refused this session.",
   malformed: "Invalid steer receipt. Check the thread before resending.",
   delivery_unknown: "Delivery is unknown. Check the thread before resending.",
@@ -68,7 +69,8 @@ function classify(error: unknown): SteerErrorCode {
         case "prompt_busy": case "thread_busy": case "harness_busy":
         case "rate_limited": case "too_many_requests": return "busy";
         case "duplicate_request_id": case "client_request_id_conflict": return "conflict";
-        case "estop_active": case "estop_unavailable": return "stopped";
+        case "estop_active": return "stopped";
+        case "estop_unavailable": return "stop_unknown";
         case "steer_queue_full": case "steer_queue_unavailable": case "steer_store_unavailable": return "queue";
         case "invalid_request": case "invalid_request_id": case "invalid_id":
         case "empty_steer": case "invalid_steer": case "payload_too_large": return "invalid_input";

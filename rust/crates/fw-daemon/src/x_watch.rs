@@ -11,6 +11,7 @@ mod drain;
 mod feed;
 mod fetch;
 mod outbox;
+mod triage;
 #[cfg(test)]
 pub(crate) use drain::DrainOutcome;
 pub(crate) use drain::{AccountWatchDrainer, DrainContext};
@@ -24,6 +25,7 @@ use crate::{
     wake_inbox::WakeInbox,
 };
 use chrono::{DateTime, Utc};
+pub(crate) use feed::{valid_media, valid_summary};
 use feed::{FeedItem, parse_feed, parse_github_starred, parse_x_timeline, status_id};
 pub(crate) use fetch::{CurlFetch, Fetch};
 use fetch::validate_url;
@@ -46,6 +48,7 @@ pub(crate) const MAX_BODY_BYTES: usize = 8 * 1024;
 pub(crate) const TICK_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const DEFAULT_TARGET_THREAD: &str = "link-investigation-triage";
 const CONFIG_FILE: &str = "x-watch-config.json";
+const CONFIG_TOO_LARGE: &str = "x_watch_config_too_large";
 const LOCK_FILE: &str = "x-watch-config.json.lock";
 // Up to 20 accounts with 1,000 feed keys and 1,000 status IDs each, plus
 // one pending poll of up to 6,000 clipped items. Check the actual encoding too.
@@ -87,6 +90,12 @@ struct Config {
     interval_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     orbis_thread_id: Option<String>,
+    /// Replaces the default triage instructions in wake prompts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    triage_instructions: Option<String>,
+    /// A `.md` or `.txt` file below the Fleet Watch directory, used without inline text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    triage_instructions_path: Option<String>,
     #[serde(default)]
     accounts: Vec<Account>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,6 +162,23 @@ struct Patch {
     github_starred_url: Option<Option<String>>,
     interval_seconds: Option<u64>,
     enabled: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    triage_instructions: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    triage_instructions_path: Option<Option<String>>,
+}
+
+impl Patch {
+    /// The triage instructions apply to every account, so changing them needs no handle.
+    fn is_triage_only(&self) -> bool {
+        (self.triage_instructions.is_some() || self.triage_instructions_path.is_some())
+            && self.handle.is_none()
+            && self.rss_atom_url.is_none()
+            && self.github_atom_url.is_none()
+            && self.github_starred_url.is_none()
+            && self.interval_seconds.is_none()
+            && self.enabled.is_none()
+    }
 }
 
 type EnvLookup = dyn Fn(&str) -> Option<String> + Send + Sync;
@@ -275,7 +301,7 @@ fn save(fw_dir: &Path, config: &Config) -> Result<(), &'static str> {
     let mut bytes = serde_json::to_vec(config).map_err(|_| "x_watch_unavailable")?;
     bytes.push(b'\n');
     if bytes.len() > MAX_CONFIG_BYTES {
-        return Err("x_watch_config_too_large");
+        return Err(CONFIG_TOO_LARGE);
     }
     atomic(&path, &bytes, None).map_err(|_| "x_watch_unavailable")
 }
@@ -322,7 +348,7 @@ fn account_view(config: &Config, account: &Account, env: &EnvLookup) -> Value {
     })
 }
 
-fn view(config: Option<&Config>, env: &EnvLookup) -> Value {
+fn view(fw_dir: &Path, config: Option<&Config>, env: &EnvLookup) -> Value {
     let accounts: Vec<Value> = config
         .map(|c| {
             c.accounts
@@ -338,6 +364,7 @@ fn view(config: Option<&Config>, env: &EnvLookup) -> Value {
         "target_thread_id": config.map_or_else(|| DEFAULT_TARGET_THREAD.to_owned(), target_thread),
         "interval_bounds_seconds": [MIN_INTERVAL_SECS, MAX_INTERVAL_SECS],
         "accounts": accounts,
+        "triage": triage::Contract::resolve(fw_dir, config).view(config),
     })
 }
 
@@ -355,7 +382,19 @@ fn reset_source(account: &mut Account, kind: &str) {
     }
 }
 
-fn apply_patch(config: &mut Config, patch: Patch, now: DateTime<Utc>) -> Result<(), Response> {
+fn apply_patch(
+    fw_dir: &Path,
+    config: &mut Config,
+    patch: Patch,
+    now: DateTime<Utc>,
+) -> Result<(), Response> {
+    let triage_only = patch.is_triage_only();
+    triage::patch(fw_dir, config, patch.triage_instructions, patch.triage_instructions_path)
+        .map_err(|code| error(400, code))?;
+    if triage_only {
+        config.updated_at = Some(now.to_rfc3339());
+        return Ok(());
+    }
     if let Some(secs) = patch.interval_seconds
         && !(MIN_INTERVAL_SECS..=MAX_INTERVAL_SECS).contains(&secs)
     {
@@ -454,11 +493,11 @@ fn write_patch(fw_dir: &Path, body: &[u8], env: &EnvLookup, now: DateTime<Utc>) 
         Ok(config) => config.unwrap_or_default(),
         Err(code) => return error(503, code),
     };
-    if let Err(response) = apply_patch(&mut config, patch, now) {
+    if let Err(response) = apply_patch(fw_dir, &mut config, patch, now) {
         return response;
     }
     match save(fw_dir, &config) {
-        Ok(()) => json_response(200, &view(Some(&config), env)),
+        Ok(()) => json_response(200, &view(fw_dir, Some(&config), env)),
         Err(code) => error(503, code),
     }
 }
@@ -472,7 +511,7 @@ fn respond_with(head: &Head<'_>, fw_dir: Option<&Path>, env: &EnvLookup) -> Resp
     }
     match head.method {
         "GET" | "HEAD" => match load(fw_dir) {
-            Ok(config) => json_response(200, &view(config.as_ref(), env)),
+            Ok(config) => json_response(200, &view(fw_dir, config.as_ref(), env)),
             Err(code) => error(503, code),
         },
         "PATCH" => write_patch(fw_dir, head.body, env, Utc::now()),
@@ -710,6 +749,10 @@ impl XWatcher {
             running: AtomicBool::new(false),
             last_tick: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn fw_dir(&self) -> &Path {
+        &self.fw_dir
     }
 
     /// Start a worker when `TICK_CHECK_INTERVAL` has passed and none is running.

@@ -85,7 +85,7 @@ test("Ctrl+Enter and Cmd+Enter steer in Queue mode, other keys keep their meanin
 
 test("a refused steer reverts the bubble, keeps the words and says why", async () => {
   for (const [status, code, reason] of [
-    [503, "estop_active", /emergency stop is on/i], [503, "estop_unavailable", /emergency stop/i],
+    [503, "estop_active", /emergency stop is on/i], [503, "estop_unavailable", /could not check the emergency stop/i],
     [409, "no_active_prompt", /kept in composer/i], [413, "too_large", /too large/i],
   ]) {
     const m = steerHarness(() => ({ status, data: { ok: false, error: { code } } }));
@@ -186,6 +186,24 @@ test("T3 messages appear at once and take the badge T3 reported", async () => {
     assert.equal(h.stream.lastElementChild.dataset.replyId, "m2");
     assert.equal(h.stream.firstElementChild.textContent, "Same");
   }
+});
+
+test("an attachment-only T3 send never badges a message with text", async () => {
+  const h = t3Harness(() => ({ accepted: true, source: "t3", thread_id: "one", delivery: "queued", delivered_mode: "queued" }));
+  assert.equal(await h.window.__fwReplyT3(h.chat, "", [{ upload_id: "u1" }], "queue"), true);
+  h.chat.messages.push({ message_id: "m2", role: "user", content: "Someone else" });
+  h.stream.append(h.user("m2", "Someone else"));
+  h.window.fwT3Sent.paint(h.chat, h.stream);
+  assert.equal(h.stream.querySelector('[data-reply-id="m2"]').textContent, "Someone else");
+  assert.equal(h.stream.lastElementChild.textContent, "AttachmentQueued");
+
+  // Its own row returns with the image and no text.
+  h.chat.messages.push({ message_id: "m3", role: "user", content: "", attachments: [{ url: "/a" }] });
+  h.stream.append(h.user("m3", ""));
+  h.window.fwT3Sent.paint(h.chat, h.stream);
+  assert.deepEqual(h.badges(), ["Queued"]);
+  assert.equal(h.stream.lastElementChild.dataset.replyId, "m3");
+  assert.equal(h.stream.lastElementChild.textContent, "Queued");
 });
 
 test("a refused T3 send removes the bubble and explains the emergency stop", async () => {

@@ -112,6 +112,7 @@ fn healthy_context(
             .with_prompt_executor(executor)
             .with_prompt_threads(Arc::clone(store))
             .with_prompt_wake_inbox(Arc::clone(inbox)),
+        fw_dir: None,
         auto_policy: None,
         provider_eval: None,
         status: json!({
@@ -607,7 +608,7 @@ fn loopback_server_tick_spawns_background_drain_and_marks_applied() {
         providers: &providers,
     };
 
-    assert!(server.tick_account_watch_drain(&drainer, &snap, &svc, now()));
+    assert!(server.tick_account_watch_drain(&drainer, &snap, &svc, None, now()));
     for _ in 0..100 {
         if svc.wake_inbox().pending_account_watch_threads().is_empty() {
             break;
@@ -625,6 +626,9 @@ mod regressions;
 
 #[path = "drain_regressions_r2.rs"]
 mod regressions_r2;
+
+#[path = "drain_triage.rs"]
+mod triage;
 
 #[test]
 fn restart_retry_after_chat_or_clear_records_a_fresh_wake() {

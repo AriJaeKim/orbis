@@ -22,6 +22,8 @@
   }
   function matches(entry, m) {
     const text = String(m.content ?? "");
+    // Every text includes "". A send with only attachments matches only such a row.
+    if (!entry.message) return !text.trim() && m.attachments?.length > 0;
     return text.includes(entry.message) || Boolean(m.truncated && text && entry.message.startsWith(text));
   }
   function badge(label) {

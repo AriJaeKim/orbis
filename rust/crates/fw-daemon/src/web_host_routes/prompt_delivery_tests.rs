@@ -217,17 +217,154 @@ fn interrupt_mode_stops_the_running_turn_and_starts_the_new_one() {
     });
 }
 
+fn code(response: &Response) -> Value {
+    body(response)["error"]["code"].clone()
+}
+
 #[test]
-fn interrupt_that_cannot_stop_in_time_queues_the_message() {
+fn interrupt_that_cannot_stop_in_time_queues_the_message_once() {
     let dir = TempDir::new("steer-slow-stop");
     let (cfg, ready, release) = turns(&dir, true);
     std::thread::scope(|scope| {
         let first = scope.spawn(|| post(&cfg, "/v1/prompt", &prompt("first", "p1", None)));
         ready.recv_timeout(TURN).unwrap();
-        let kept = body(&post(&cfg, "/v1/prompt", &prompt("second", "p2", Some("interrupt"))));
+        let second = prompt("second", "p2", Some("interrupt"));
+        let kept = body(&post(&cfg, "/v1/prompt", &second));
         assert_eq!(kept["delivered_mode"], "queued");
-        assert_eq!(cfg.prompt_steer_queue.list("thread")[0].message, "second");
+        // The old turn is still running, and the receipt says so.
+        assert_eq!(kept["target_active"], true);
+        assert_eq!(kept["delivery"], STEER_DELIVERY_ACTIVE_TURN);
+        assert_eq!(kept["prompt_id"], "p1");
+        assert_eq!(kept["steer"]["requestId"], "p2");
+        assert_eq!(code(&post(&cfg, "/v1/prompt", &second)), "duplicate_request_id");
+        let waiting = cfg.prompt_steer_queue.list("thread");
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].message, "second");
         release.send(()).unwrap();
         first.join().unwrap();
     });
+}
+
+#[test]
+fn interrupt_fallback_refuses_limits_it_cannot_apply() {
+    let packet = json!({"version": 1, "task_id": "t", "objective": "Check"});
+    let limits = [
+        ("read_only", json!(true)),
+        ("permission_mode", json!("default")),
+        ("task_packet", packet),
+    ];
+    // Every request waits out the interrupt, so run them side by side.
+    std::thread::scope(|scope| {
+        for (field, value) in limits {
+            scope.spawn(move || {
+                let dir = TempDir::new("steer-fallback-limits");
+                let (cfg, ready, release) = turns(&dir, true);
+                std::thread::scope(|scope| {
+                    let first = scope.spawn(|| post(&cfg, "/v1/prompt", &prompt("first", "p1", None)));
+                    ready.recv_timeout(TURN).unwrap();
+                    let mut limited = prompt("limited", "p2", Some("interrupt"));
+                    limited[field] = value;
+                    let refused = post(&cfg, "/v1/prompt", &limited);
+                    release.send(()).unwrap();
+                    first.join().unwrap();
+                    assert_eq!(code(&refused), "steer_options_unsupported", "{field}");
+                    assert_eq!(refused.status, 409);
+                    assert!(cfg.prompt_steer_queue.list("thread").is_empty(), "{field}");
+                });
+            });
+        }
+    });
+}
+
+#[test]
+fn estop_pressed_during_the_interrupt_wait_refuses_the_message() {
+    for stops_late in [false, true] {
+        let dir = TempDir::new("steer-estop-wait");
+        let (cfg, ready, release) = turns(&dir, true);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| post(&cfg, "/v1/prompt", &prompt("first", "p1", None)));
+            ready.recv_timeout(TURN).unwrap();
+            let second = scope.spawn(|| post(&cfg, "/v1/prompt", &prompt("second", "p2", Some("interrupt"))));
+            // Admission has passed once the running turn has been told to stop.
+            let until = Instant::now() + TURN;
+            while cfg.active_thread_prompts.lock().unwrap()["thread"].signal.load(Ordering::Acquire) != PROMPT_INTERRUPTED {
+                assert!(Instant::now() < until, "the turn was never interrupted");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            crate::estop::engage(dir.path(), None, Utc::now()).unwrap();
+            if stops_late {
+                release.send(()).unwrap();
+            }
+            let refused = second.join().unwrap();
+            if !stops_late {
+                release.send(()).unwrap();
+            }
+            first.join().unwrap();
+            assert_eq!(refused.status, 503);
+            assert_eq!(code(&refused), crate::estop::BLOCKED);
+        });
+        assert!(cfg.prompt_steer_queue.list("thread").is_empty());
+        assert!(ready.try_recv().is_err(), "the refused message ran");
+    }
+}
+
+#[test]
+fn interrupt_estop_check_fails_closed_without_a_state_directory() {
+    let missing = estop_refusal(&WebHostConfig::new()).unwrap();
+    assert_eq!(missing.status, 503);
+    assert_eq!(code(&missing), "estop_unavailable");
+
+    // The same fallbacks as admission: the thread store, then the routing toggles.
+    let dir = TempDir::new("steer-estop-dir");
+    let threads = Arc::new(Mutex::new(ThreadStore::open(dir.path()).unwrap()));
+    let by_threads = WebHostConfig::new().with_prompt_threads(Arc::clone(&threads));
+    let mut by_toggles = WebHostConfig::new();
+    by_toggles.task_routing_toggles = Some(ToggleStore::new(dir.path()));
+    assert!(estop_refusal(&by_threads).is_none());
+    assert!(estop_refusal(&by_toggles).is_none());
+    crate::estop::engage(dir.path(), None, Utc::now()).unwrap();
+    for cfg in [&by_threads, &by_toggles] {
+        assert_eq!(code(&estop_refusal(cfg).unwrap()), crate::estop::BLOCKED);
+    }
+    std::thread::scope(|scope| {
+        let _ = scope.spawn(|| {
+            let _held = threads.lock().unwrap();
+            panic!("poison the thread store");
+        }).join();
+    });
+    assert_eq!(code(&estop_refusal(&by_threads).unwrap()), "estop_unavailable");
+}
+
+#[test]
+fn steer_retried_after_its_turn_ended_never_runs_twice() {
+    for durable in [false, true] {
+        let dir = TempDir::new("steer-lost-response");
+        let (mut cfg, ready, release) = turns(&dir, false);
+        if durable {
+            cfg.prompt_steer_queue = Arc::new(PromptSteerQueue::durable(dir.path()));
+        }
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| post(&cfg, "/v1/prompt", &prompt("first", "p1", None)));
+            ready.recv_timeout(TURN).unwrap();
+            // The caller never sees this answer.
+            let lost = post(&cfg, "/v1/prompt", &prompt("second", "p2", Some("steer")));
+            assert_eq!(body(&lost)["delivered_mode"], "queued");
+            release.send(()).unwrap();
+            assert_eq!(first.join().unwrap().status, 200);
+        });
+        assert!(!cfg.is_thread_prompt_active("thread"));
+        // Refused while the message waits, and after a turn has read it.
+        for delivered in [false, true] {
+            if delivered {
+                assert_eq!(cfg.prompt_steer_queue.drain("thread").len(), 1);
+            }
+            for mode in ["steer", "interrupt"] {
+                let again = post(&cfg, "/v1/prompt", &prompt("second", "p2", Some(mode)));
+                assert_eq!(again.status, 409);
+                assert_eq!(code(&again), "duplicate_request_id", "{durable} {delivered} {mode}");
+            }
+        }
+        assert!(ready.try_recv().is_err(), "the steer ran again as its own turn");
+        assert!(cfg.prompt_steer_queue.list("thread").is_empty());
+    }
 }

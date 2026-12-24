@@ -91,6 +91,33 @@ pub(super) fn steer_receipt(
     )
 }
 
+/// Admission checked ESTOP before the wait, so check again. As at admission, a state
+/// directory that cannot be found or read refuses the message.
+fn estop_refusal(cfg: &WebHostConfig) -> Option<Response> {
+    let dir = match cfg.core_dir.clone() {
+        Some(dir) => Some(dir),
+        None => match cfg.prompt_state_dir() {
+            Ok(dir) => dir.or_else(|| {
+                cfg.task_routing_toggles.as_ref().map(|store| store.state_dir().to_owned())
+            }),
+            Err(()) => None,
+        },
+    };
+    match dir {
+        None => Some(error(503, "estop_unavailable")),
+        Some(dir) => crate::estop::active(&dir).then(|| error(503, crate::estop::BLOCKED)),
+    }
+}
+
+/// A queued message is text inside a turn whose files and permissions are already fixed.
+/// Refuse limits it cannot apply instead of dropping them.
+fn has_unsupported_steer_options(req: &PromptRequest) -> bool {
+    !req.attachments.is_empty()
+        || req.permission_mode.is_some()
+        || req.read_only == Some(true)
+        || req.task_packet.is_some()
+}
+
 /// Apply `delivery_mode` before the thread's prompt slot is taken. `Break` is the final
 /// answer. `Continue` starts a normal turn, with the thread lock when an interrupt won it.
 pub(super) fn deliver(
@@ -104,40 +131,46 @@ pub(super) fn deliver(
         return Continue(None);
     };
     let prompt_id = options.prompt_id.as_deref();
-    let running = {
-        let active = cfg
-            .active_thread_prompts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match active.get(thread) {
-            Some(state) => state.prompt_id.clone(),
-            None => return Continue(None),
-        }
-    };
+    // Outer `None` when the thread is idle. A running turn may have no prompt ID.
+    let running = cfg
+        .active_thread_prompts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(thread)
+        .map(|state| state.prompt_id.clone());
     // A repeated request must never steer or interrupt the turn it started.
-    if prompt_id.is_some_and(|id| {
-        running.as_deref() == Some(id)
-            || cfg.journal.as_ref().is_some_and(|journal| journal.lookup(id).is_some())
-    }) {
+    let started_turn = |running: Option<&str>| {
+        prompt_id.is_some_and(|id| {
+            running == Some(id)
+                || cfg.journal.as_ref().is_some_and(|journal| journal.lookup(id).is_some())
+        })
+    };
+    if running.as_ref().is_some_and(|running| started_turn(running.as_deref())) {
         return Continue(None);
     }
+    // A message already accepted as a steer must not run again as its own turn. Look
+    // after reading `running`, so a turn that ends meanwhile cannot hide the steer.
+    let keys = || {
+        [req.client_request_id.as_deref(), prompt_id]
+            .into_iter()
+            .flatten()
+            .filter(|id| validate_id(id).is_ok())
+    };
+    for key in keys() {
+        match cfg.prompt_steer_queue.was_accepted(thread, key) {
+            Ok(false) => {}
+            Ok(true) => return Break(error(409, "duplicate_request_id")),
+            Err((status, code)) => return Break(error(status, code)),
+        }
+    }
+    let Some(running) = running else { return Continue(None) };
     match mode {
         PromptDeliveryMode::Steer => {
-            // A steer is text inside a turn whose files and permissions are already fixed.
-            // Refuse limits it cannot apply instead of dropping them.
-            if !req.attachments.is_empty()
-                || req.permission_mode.is_some()
-                || req.read_only == Some(true)
-                || req.task_packet.is_some()
-            {
+            if has_unsupported_steer_options(req) {
                 return Break(error(409, "steer_options_unsupported"));
             }
-            let key = [req.client_request_id.as_deref(), prompt_id]
-                .into_iter()
-                .flatten()
-                .find(|id| validate_id(id).is_ok());
             let body = json!({
-                "thread_id": thread, "message": req.prompt, "requestId": key, "whenIdle": "reject",
+                "thread_id": thread, "message": req.prompt, "requestId": keys().next(), "whenIdle": "reject",
             });
             let response =
                 respond_prompt_steer("POST", None, body.to_string().as_bytes(), Some(cfg), now);
@@ -148,6 +181,10 @@ pub(super) fn deliver(
             Break(response)
         }
         PromptDeliveryMode::Interrupt => {
+            // Do not stop a turn for a message that cannot be sent.
+            if let Some(refused) = estop_refusal(cfg) {
+                return Break(refused);
+            }
             let stopped = cfg.interrupt_thread_prompt(thread, running.as_deref());
             // A turn that is already finishing needs no signal, only the wait below.
             if stopped.status != 202
@@ -157,33 +194,44 @@ pub(super) fn deliver(
             }
             let started = Instant::now();
             while started.elapsed() < INTERRUPT_WAIT {
-                if !cfg.is_thread_prompt_active(thread) {
-                    let lock = cfg
-                        .prompt_threads
-                        .as_ref()
-                        .map(|store| store.lock().map(|store| store.try_lock_thread_prompt(thread)));
-                    let lock = match lock {
-                        None => None,
-                        Some(Ok(Ok(Some(lock)))) => Some(lock),
-                        Some(_) => {
-                            std::thread::sleep(POLL);
-                            continue;
-                        }
-                    };
-                    // The stop may have been pressed while the old turn was ending.
-                    if cfg.core_dir.as_deref().is_some_and(crate::estop::active) {
-                        return Break(error(503, crate::estop::BLOCKED));
+                // `Some` once the thread is free, with its lock when it has a store.
+                let free = if cfg.is_thread_prompt_active(thread) {
+                    None
+                } else {
+                    match &cfg.prompt_threads {
+                        None => Some(None),
+                        Some(store) => store
+                            .lock()
+                            .ok()
+                            .and_then(|store| store.try_lock_thread_prompt(thread).ok().flatten())
+                            .map(Some),
                     }
+                };
+                // The stop may be pressed at any point while the old turn is ending.
+                if let Some(refused) = estop_refusal(cfg) {
+                    return Break(refused);
+                }
+                if let Some(lock) = free {
                     return Continue(lock);
                 }
                 std::thread::sleep(POLL);
             }
-            // The old turn is still stopping. Keep the message for the thread's next turn.
-            if !req.attachments.is_empty() {
-                return Break(error(409, "thread_prompt_already_running"));
+            // The old turn is still stopping. Keep the message for the thread's next turn,
+            // unless a concurrent copy of this request started a turn during the wait.
+            if started_turn(cfg.running_prompt(thread).as_deref()) {
+                return Continue(None);
             }
-            match cfg.prompt_steer_queue.enqueue(thread, &req.prompt, now) {
-                Ok((item, count)) => Break(steer_receipt(cfg, thread, &item, count, false)),
+            if has_unsupported_steer_options(req) {
+                return Break(error(409, "steer_options_unsupported"));
+            }
+            if let Some(refused) = estop_refusal(cfg) {
+                return Break(refused);
+            }
+            let active = cfg.is_thread_prompt_active(thread);
+            match cfg.prompt_steer_queue.enqueue_submission(
+                thread, &req.prompt, now, keys().next(), IdleDispatchMode::Queue, active,
+            ) {
+                Ok((item, count)) => Break(steer_receipt(cfg, thread, &item, count, active)),
                 Err((status, code)) => Break(error(status, code)),
             }
         }

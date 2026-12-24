@@ -159,6 +159,9 @@ def evidence(settings, tools):
         ("web/index.html", "/assets/x_watch_panel.js"),
         ("web/assets/x_watch_panel.js", "V1_ROUTES.patchXWatch"),
         ("web/assets/x_watch_panel.js", "V1_ROUTES.getXWatch"),
+        ("web/assets/x_watch_panel.js", "triage.update(data.triage"),
+        (f"{daemon}/x_watch.rs", "triage::patch("),
+        (f"{daemon}/x_watch/drain.rs", "wake_rules("),
         (f"{daemon}/http/preflighted_dispatch.rs", "x_watch::respond("),
         (f"{daemon}/runtime/daemon_loop.rs", "x_watcher.spawn_tick_if_due("),
         (f"{daemon}/x_watch/outbox.rs", "inbox.push_account_batch("),
@@ -166,7 +169,7 @@ def evidence(settings, tools):
         (f"{daemon}/web_host_routes.rs", "self.inbox.mark_applied_to_prompt("),
     ))
     details[PLATFORM].append(
-        f"**Account Watch** · {watch_status}. Use Settings > Account Watch to add accounts, edit feeds and change polling intervals. "
+        f"**Account Watch** · {watch_status}. Use Settings > Account Watch to add accounts, edit feeds, change polling intervals and edit the triage instructions. "
         "The first poll records existing posts. New alerts wait in the saved configuration until the target thread’s inbox "
         "accepts the batch. Restarting retries the same batch without fetching those posts again."
     )
@@ -218,9 +221,9 @@ def evidence(settings, tools):
         "Hosts sharing a queue can append while a provider receives input. If a client gets HTTP 503 "
         "when confirming receipt, retry the same message IDs.",
         "**Live message steering (Live & Wired).** Web and Desktop offer Steer and Queue while a turn runs, and "
-        "Ctrl+Enter steers. `POST /v1/prompt` accepts `delivery_mode` (`steer` or `interrupt`); an idle thread starts "
-        "a normal turn. `delivered_mode` is `steered` only after the running turn accepts the text. Agents without "
-        "mid-turn input read it on their next turn, reported as `queued`. ESTOP refuses new steers.",
+        "Ctrl+Enter steers. Both send through `POST /v1/prompt/steer`. `delivered_mode` is `steered` only after the running turn accepts the text. Agents without "
+        "mid-turn input read it on their next turn, reported as `queued`. ESTOP refuses new steers. "
+        "`delivery_mode` (`steer` or `interrupt`) on `POST /v1/prompt` is API only. No Orbis app sends it.",
         "Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. "
         "Pro rules can be saved and reloaded, but dispatch ignores those rows.",
         "**Never hold (Live & Wired).** Select Never hold per provider in pacing settings "

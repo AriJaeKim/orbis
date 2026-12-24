@@ -382,3 +382,27 @@ it("shows why an emergency stop refused a steer and gives the text back", async 
   fireEvent.click(screen.getByRole("button", { name: "Restore to composer" }));
   expect(draft().value).toBe("Correction");
 });
+
+it("sends an explicit Steer ahead of messages queued for the next turn, in Steer order", async () => {
+  const turn = deferred<typeof done>();
+  const receipt = deferred<midTurn.SteerReceipt>();
+  const web = vi.spyOn(daemon, "sendDaemonWebPrompt").mockResolvedValue(done).mockReturnValueOnce(turn.promise);
+  const steer = vi.spyOn(midTurn, "steerThread").mockResolvedValue(queued).mockReturnValueOnce(receipt.promise);
+  render(chat());
+  submit("Parent");
+  const press = async (value: string, name: string) => {
+    type(value);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name })); });
+  };
+  await press("Later", "Queue");
+  await press("Now", "Steer");
+  expect(steer).toHaveBeenCalledOnce();
+  await press("Then this", "Steer");
+  expect(steer).toHaveBeenCalledOnce();
+  await act(async () => receipt.resolve(queued));
+  expect(steer.mock.calls.map(call => call[1])).toEqual(["Now", "Then this"]);
+  expect(web).toHaveBeenCalledOnce();
+  expect(screen.getAllByText("Queued for next turn")).toHaveLength(1);
+  await act(async () => turn.resolve(done));
+  expect(web.mock.calls.map(([request]) => request.prompt)).toEqual(["Parent", "Later"]);
+});

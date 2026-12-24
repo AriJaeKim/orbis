@@ -108,7 +108,7 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 
 With PR watching enabled, call `watch_pull_request` with `url` and `thread_id`. The daemon persists the watch and wakes that thread on check pass or failure, a merge conflict, a new review, merge or closure. Check, conflict and review wakes persist in `pr-wake-events.json`, so a restart delivers each once. A watch with `thread_id` also links the PR to that thread; the link stays listed by `pr_list` after unwatch or merge. `link_pull_request` adds a link without polling; `unlink_pull_request` and the PR Watch panel remove it. Use the returned `id` for `ci_logs`, `ci_rerun` or `unwatch_pull_request`. The [PR Watch panel](../web/assets/pr_watch_panel.js) shows polling status and failure logs. Enable or disable polling in Settings → PR Watch & CI Logs. The primary daemon saves `pr_watch.enabled` and applies it immediately.
 
-**Account Watch** · Live & Wired. Use Settings > Account Watch to add accounts, edit feeds and change polling intervals. The first poll records existing posts. New alerts wait in the saved configuration until the target thread’s inbox accepts the batch. Restarting retries the same batch without fetching those posts again.
+**Account Watch** · Live & Wired. Use Settings > Account Watch to add accounts, edit feeds, change polling intervals and edit the triage instructions. The first poll records existing posts. New alerts wait in the saved configuration until the target thread’s inbox accepts the batch. Restarting retries the same batch without fetching those posts again.
 
 **Restart when idle** · Live & Wired. Use Settings > Restart Daemon or `fw-daemon --restart-when-idle [--deadline-s N]`. The daemon refuses new work with 503 `daemon_draining`, waits for running work, then restarts. At the deadline (120 seconds by default) it accepts work again unless the request chose to restart. `GET /v1/updater/status` reports what is still running and the result of the last restart.
 
@@ -166,7 +166,7 @@ Delegate targets include Claude, Codex and Gemini (Agy). Qwen4/Colibri, Bonsai, 
 
 Interactive Codex turns send queued text through `turn/steer`. Only a matching turn acknowledgment removes the message. Unaccepted input stays available for the next turn. Hosts sharing a queue can append while a provider receives input. If a client gets HTTP 503 when confirming receipt, retry the same message IDs.
 
-**Live message steering (Live & Wired).** Web and Desktop offer Steer and Queue while a turn runs, and Ctrl+Enter steers. `POST /v1/prompt` accepts `delivery_mode` (`steer` or `interrupt`); an idle thread starts a normal turn. `delivered_mode` is `steered` only after the running turn accepts the text. Agents without mid-turn input read it on their next turn, reported as `queued`. ESTOP refuses new steers.
+**Live message steering (Live & Wired).** Web and Desktop offer Steer and Queue while a turn runs, and Ctrl+Enter steers. Both send through `POST /v1/prompt/steer`. `delivered_mode` is `steered` only after the running turn accepts the text. Agents without mid-turn input read it on their next turn, reported as `queued`. ESTOP refuses new steers. `delivery_mode` (`steer` or `interrupt`) on `POST /v1/prompt` is API only. No Orbis app sends it.
 
 Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. Pro rules can be saved and reloaded, but dispatch ignores those rows.
 

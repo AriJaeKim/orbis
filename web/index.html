@@ -37343,7 +37343,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           if (rolledBack || resp?.status === 409 || resp?.status === 413) {
             const retainedInComposer = typeof opts?.onRetainDraft === "function" || !queuedId;
             revert(stopped
-              ? "emergency stop is on · kept in " + (retainedInComposer ? "composer" : "queue")
+              ? (data.error.code === "estop_active" ? "emergency stop is on" : "could not check the emergency stop") + " · kept in " + (retainedInComposer ? "composer" : "queue")
               : resp.status === 413
               ? (retainedInComposer ? "not delivered · message too large · kept in composer" : "Not sent · message too large")
               : (retainedInComposer ? "not delivered · kept in composer" : STEER_STATE_UNSENT));

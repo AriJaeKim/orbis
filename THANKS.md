@@ -31,6 +31,7 @@ Huge thank-you to everyone who tested, gave feedback, and helped shape Orbis:
 - **[flate2](https://github.com/rust-lang/flate2-rs) & [miniz_oxide](https://github.com/Frommi/miniz_oxide)** — Pure-Rust deflate/gzip compression for release archive verification and backups.
 - **[ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek) & [sha2](https://github.com/RustCrypto/hashes)** — Ed25519 signature verification and SHA-256 hashing for signed updates and evidence receipts.
 - **[regex](https://github.com/rust-lang/regex)** — Fast regular-expression matching for secret redaction and hook guards.
+- **[html5gum](https://github.com/untitaker/html5gum)** — HTML tokenizer that turns feed post bodies into plain text.
 - **[windows-sys](https://github.com/microsoft/windows-rs)** — Direct Windows API bindings for file locking, headless process management, and system diagnostics.
 
 ## Desktop & Web

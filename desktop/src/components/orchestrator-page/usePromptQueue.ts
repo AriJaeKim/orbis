@@ -94,7 +94,8 @@ export function usePromptQueue(target: Target, handler: SendPromptHandler | unde
   function drain(session: Composer) {
     const head = session.waiting[0];
     if (!writable.current || session.paused || !head || head.steering || head.failure) return;
-    // No other entry may overtake a file, a full turn or an outstanding receipt.
+    // Only an explicit Steer (see submit) may overtake a file or a full turn. Nothing
+    // overtakes an outstanding receipt.
     // Never retarget a correction when another turn reaches the front.
     if (session.running) {
       if (head.turn === session.running && session.running.requestId && !session.running.interrupted && session.id) {
@@ -201,7 +202,13 @@ export function usePromptQueue(target: Target, handler: SendPromptHandler | unde
     current.error = current.notice = undefined;
     edit(current, "", []);
     if (replacing) current.waiting[0] = item;
-    else current.waiting.push(item);
+    else {
+      // Explicit Steer means now, not after messages held for the next turn. Earlier
+      // steers of this turn, an open receipt and a failure needing a decision stay ahead.
+      const next = mode === "steer" && item.turn
+        ? current.waiting.findIndex(other => !other.steering && !other.failure && other.turn !== item.turn) : -1;
+      current.waiting.splice(next < 0 ? current.waiting.length : next, 0, item);
+    }
     drain(current);
   }
 

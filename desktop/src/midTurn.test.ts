@@ -71,7 +71,7 @@ describe("steerThread", () => {
     ["duplicate_request_id", 409, "conflict"], ["client_request_id_conflict", 409, "conflict"],
     ["steer_queue_full", 429, "queue"], ["steer_queue_unavailable", 503, "queue"],
     ["steer_store_unavailable", 503, "queue"], ["estop_active", 503, "stopped"],
-    ["estop_unavailable", 503, "stopped"], ["invalid_request_id", 400, "invalid_input"],
+    ["estop_unavailable", 503, "stop_unknown"], ["invalid_request_id", 400, "invalid_input"],
     ["unknown_failure", 500, "delivery_unknown"], ["unknown_conflict", 409, "delivery_unknown"],
   ] as const)("classifies %s on both transports", async (daemonCode, status, code) => {
     const failure = { code, deliveryUnknown: code === "conflict" || code === "delivery_unknown" };
@@ -84,6 +84,12 @@ describe("steerThread", () => {
     expect(tauri.invoke).toHaveBeenCalledWith("daemon_steer_thread", { threadId, message, requestId, expectedRequestId });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(tauri.invoke).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not claim the emergency stop is on when its state is unknown", () => {
+    expect(new SteerError("stopped").message).toBe("Emergency stop is on. Message not sent.");
+    expect(new SteerError("stop_unknown").message)
+      .toBe("Orbis could not check the emergency stop. Message not sent.");
   });
 
   it("treats a lost reply as ambiguous without replaying the send or exposing raw errors", async () => {

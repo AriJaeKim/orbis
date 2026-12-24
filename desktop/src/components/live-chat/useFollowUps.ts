@@ -16,8 +16,9 @@ interface FollowUp {
 
 const MAX_WAITING = 16;
 
-/** One FIFO per mounted thread. A steer stays at the head until its outcome is
- * known, even when the parent turn finishes before the acknowledgement. */
+/** One FIFO per mounted thread, except that an explicit Steer goes ahead of messages
+ * waiting for the next turn. A steer stays at the head until its outcome is known,
+ * even when the parent turn finishes before the acknowledgement. */
 export function useFollowUps(
   state: LiveChatState, dispatch: (action: LiveChatAction) => void,
   writable: boolean, lastRecordedId?: string, streamingReplyId?: string,
@@ -31,13 +32,17 @@ export function useFollowUps(
     if (waiting.current.length) setHeldBy(userMessageId);
   }
 
+  function settle(item: FollowUp) {
+    waiting.current = waiting.current.filter(other => other !== item);
+  }
+
   async function steer(item: FollowUp, requestId: string, expectedRequestId: string) {
     const { userMessageId } = item;
     item.steering = true;
     dispatch({ type: "STEER_STATUS", userMessageId, delivery: "steering" });
     try {
       const receipt = await steerThread(state.threadId, item.prompt, requestId, expectedRequestId);
-      waiting.current.shift();
+      settle(item);
       if (!waiting.current.length) setHeldBy(undefined);
       dispatch({ type: "STEER_STATUS", userMessageId, delivery: receipt.status });
     } catch (error) {
@@ -48,7 +53,7 @@ export function useFollowUps(
         dispatch({ type: "STEER_STATUS", userMessageId, delivery: "waiting" });
         return;
       }
-      waiting.current.shift();
+      settle(item);
       if (waiting.current.length) setHeldBy(previous => previous ?? userMessageId);
       else setHeldBy(undefined);
       const refused = error instanceof SteerError && !error.deliveryUnknown;
@@ -89,7 +94,11 @@ export function useFollowUps(
       && mode !== "queue" && (mode === "steer" || shouldSteer(item.prompt, false))) {
       item.target = { runId: state.streamingRunId, clientRequestId: parentRequestId };
     }
-    waiting.current.push(item);
+    // Explicit Steer means now, not after messages held for the next turn. Earlier
+    // steers of this turn keep their place, and so does one awaiting its receipt.
+    const runId = mode === "steer" ? item.target?.runId : undefined;
+    const next = runId ? waiting.current.findIndex(other => !other.steering && other.target?.runId !== runId) : -1;
+    waiting.current.splice(next < 0 ? waiting.current.length : next, 0, item);
     return true;
   }
   return {
