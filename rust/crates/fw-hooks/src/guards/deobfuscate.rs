@@ -8,7 +8,7 @@
 
 use super::subst_state::{QuoteCtx, SubstParenState};
 use super::text_readings::collapse_line_continuations;
-use super::{ansi_c, heredoc, ps_text, unicode, Failure};
+use super::{ansi_c, heredoc, nested_documents, ps_text, unicode, Failure};
 use std::ops::Range;
 
 pub(super) const MAX_DEOBF_BYTES: usize = 64 * 1024;
@@ -325,7 +325,7 @@ fn mask_spans(
     if mask.heredoc {
         stack.push(QuoteCtx::Heredoc);
     }
-    let mut heredocs = heredoc::NestedDocuments::default();
+    let mut heredocs = nested_documents::NestedDocuments::default();
     let quoted_char = |ch: char| {
         if blank_all || matches!(ch, '\r' | '\n') {
             ' '
@@ -465,7 +465,7 @@ fn mask_spans(
             continue;
         }
         if !ps {
-            let skipped = heredoc::skip_nested(command, i, &stack, &mut heredocs, budget)?;
+            let skipped = nested_documents::skip_nested(command, i, &stack, &mut heredocs, budget)?;
             if heredocs.take_unresolved() && !unresolved {
                 // Read all of the rest as its commands, because its end is not known.
                 unresolved = true;

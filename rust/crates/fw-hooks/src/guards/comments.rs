@@ -6,10 +6,10 @@
 #![forbid(unsafe_code)]
 
 use super::ansi_c::{is_shell_comment_start, skip_continuations, skip_dollar};
+use super::ends::{arithmetic_end, documents_end, single_quote, word_end};
 use super::heredoc::{self, HeredocOp};
 use super::ps_text;
 use super::subst_state::SubstParenState;
-use std::ops::Range;
 
 /// What an open parenthesis belongs to.
 #[derive(Clone, Copy, PartialEq)]
@@ -67,13 +67,16 @@ struct Scanner<'a> {
     has_pattern: bool,
     /// The bytes that may still be read to find the ends of arithmetic.
     fuel: usize,
+    /// Parts of words that Bash ignores after it has run their substitutions.
+    ignored: Vec<String>,
 }
 
 /// The text of a Bash command with a blank before each comment that the scanners would not see, and
-/// after each comment that ends with a backslash, which continues no line.
+/// after each comment that ends with a backslash, which continues no line. The words that go on
+/// after the list of an array, such as `x=(a)b`, end at the list.
 pub(super) fn bash(text: &str) -> Vec<String> {
     let mut found = Vec::new();
-    if !text.contains('#') {
+    if !text.contains('#') && !text.contains("=(") {
         return found;
     }
     let scan = |braces, patterns| {
@@ -89,6 +92,7 @@ pub(super) fn bash(text: &str) -> Vec<String> {
     for reading in std::iter::once(first.out)
         .chain(without_patterns)
         .chain(without_braces)
+        .chain(first.ignored)
     {
         if reading != text && !found.contains(&reading) {
             found.push(reading);
@@ -108,6 +112,7 @@ impl<'a> Scanner<'a> {
             word_start: true,
             has_pattern: false,
             fuel: 4 * text.len() + 4096,
+            ignored: Vec::new(),
         }
     }
 
@@ -148,8 +153,7 @@ impl<'a> Scanner<'a> {
             }
             b'\'' if !quoted => {
                 self.note_word(i);
-                let end = text[i + 1..].find('\'').map_or(text.len(), |at| i + at + 2);
-                self.copy(i, end)
+                self.copy(i, single_quote(text, i))
             }
             b'"' => {
                 self.note_word(i);
@@ -189,6 +193,7 @@ impl<'a> Scanner<'a> {
         let mut inside = Scanner::new(&self.text[i + 1..end], self.choice, true);
         inside.run();
         self.has_pattern |= inside.has_pattern;
+        self.ignored.append(&mut inside.ignored);
         self.out.push('`');
         self.out.push_str(&inside.out);
         self.word_start = false;
@@ -294,11 +299,15 @@ impl<'a> Scanner<'a> {
                 };
                 self.out.push(')');
                 self.word_start = matches!(group, None | Some(Group::Plain));
-                if group == Some(Group::List) && bytes.get(i + 1) == Some(&b'#') {
-                    // The `#` belongs to the word, but the scanners read a comment.
-                    let rest = &text[i + 1..];
-                    let word = rest.find(|c: char| " \t\n;&|<>()'\"`$\\".contains(c));
-                    return i + 1 + word.unwrap_or(rest.len());
+                if group == Some(Group::List) && !arithmetic {
+                    // Bash ignores the rest of the word, but the scanners read a comment, or the
+                    // name of a program. The substitutions in it still run.
+                    let end = word_end(text, i + 1, &mut self.fuel);
+                    let word = &text[i + 1..end];
+                    if word.contains(['(', '`']) {
+                        self.ignored.push(word.to_owned());
+                    }
+                    return end;
                 }
                 if closes && group.is_none() {
                     if self.frames.len() > 1 {
@@ -313,8 +322,7 @@ impl<'a> Scanner<'a> {
             }
             b'\n' => {
                 commands.state.observe(text, i);
-                let pending = std::mem::take(&mut commands.pending);
-                let end = documents_end(text, i + 1, &pending, substitution);
+                let end = documents_end(text, i + 1, &mut commands.pending, substitution);
                 self.copy(i, end);
                 self.word_start = true;
                 return end;
@@ -348,45 +356,8 @@ impl<'a> Scanner<'a> {
     }
 }
 
-/// The offset after the `))` of the arithmetic that starts at `i`. Bash reads `((` as two groups
-/// when the last two parentheses do not stand together. `fuel` limits the bytes that are read.
-pub(super) fn arithmetic_end(text: &str, i: usize, fuel: &mut usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    if !bytes[i..].starts_with(b"((") {
-        return None;
-    }
-    let (mut at, mut depth) = (i + 2, 2);
-    while at < bytes.len() && *fuel > 0 {
-        let from = at;
-        match bytes[at] {
-            b'\\' => at += 1,
-            b'\'' => at += bytes[at + 1..].iter().position(|&b| b == b'\'')? + 1,
-            b'(' => depth += 1,
-            b')' if depth == 2 => {
-                return (bytes.get(at + 1) == Some(&b')')).then_some(at + 2);
-            }
-            b')' => depth -= 1,
-            _ => {}
-        }
-        at += 1;
-        *fuel = fuel.saturating_sub(at - from);
-    }
-    None
-}
-
-/// The end of the here-documents that start at `at`. One that does not end is read as commands.
-fn documents_end(text: &str, mut at: usize, pending: &[HeredocOp], substitution: bool) -> usize {
-    for op in pending {
-        match heredoc::find_nested_close(text, at, op, substitution, None) {
-            Ok(Some(end)) => at = end,
-            _ => break,
-        }
-    }
-    at
-}
-
-/// The text without the line continuations directly after `$`, `<`, and `>`, where they would hide
-/// an operator such as `$(` or `<<`.
+/// The text without the line continuations directly after `$`, `<`, `>`, and `=`, where they would
+/// hide an operator such as `$(`, `<<`, or `=(`.
 pub(super) fn joined_operators(text: &str) -> Option<String> {
     if !text.contains("\\\n") {
         return None;
@@ -394,7 +365,7 @@ pub(super) fn joined_operators(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut from = 0;
-    for (at, _) in text.match_indices(['$', '<', '>']) {
+    for (at, _) in text.match_indices(['$', '<', '>', '=']) {
         let end = skip_continuations(bytes, at + 1);
         if end > at + 1 {
             out.push_str(&text[from..=at]);
@@ -441,6 +412,7 @@ fn powershell_comments(text: &str, after_operators: bool) -> Option<String> {
     // The mode outside of each open parenthesis or brace, and whether it is a hash table.
     let mut open: Vec<(Mode, bool)> = Vec::new();
     let (mut mode, mut hash, mut word_start) = (Mode::Start, false, true);
+    let mut word_from = 0;
     let mut unclosed = 0;
     let mut i = 0;
     while let Some(ch) = text[i..].chars().next() {
@@ -448,10 +420,17 @@ fn powershell_comments(text: &str, after_operators: bool) -> Option<String> {
         let previous = text[..i].chars().next_back();
         let mut end = i + ch.len_utf8();
         let was_start = std::mem::replace(&mut word_start, false);
+        if was_start {
+            word_from = i;
+        }
         if ch == '#' {
             let operator = previous
                 .is_some_and(|p| "=+-*/%!]<>:.".contains(p) || ps_text::quote_kind(p).is_some());
-            if was_start || mode == Mode::Expression || (after_operators && operator) {
+            if was_start
+                || mode == Mode::Expression
+                || (after_operators && operator)
+                || ps_text::is_member_access(&text[word_from..i])
+            {
                 if previous.is_some_and(|p| !p.is_whitespace() && !";&|(".contains(p)) {
                     out.push(' ');
                 }
@@ -464,7 +443,11 @@ fn powershell_comments(text: &str, after_operators: bool) -> Option<String> {
             if mode == Mode::Start && !word_start {
                 mode = Mode::Arguments;
             }
-        } else if rest.starts_with("<#") && (was_start || mode == Mode::Expression) {
+        } else if rest.starts_with("<#")
+            && (was_start
+                || mode == Mode::Expression
+                || ps_text::is_member_access(&text[word_from..i]))
+        {
             end = rest.find("#>").map_or(text.len(), |at| i + at + 2);
             word_start = true;
         } else if let Some(close) = (unclosed < 16
@@ -535,92 +518,4 @@ fn powershell_comments(text: &str, after_operators: bool) -> Option<String> {
         i = end;
     }
     (out.len() > text.len()).then_some(out)
-}
-
-/// The most texts to read from the values that a shell feature evaluates.
-const MAX_EVALUATED: usize = 16;
-
-/// The commands in quoted text that Bash runs when it reads a value again: the index of an array
-/// name in arithmetic, `${x@P}`, the callback of `mapfile`, and startup files and prompts.
-pub(super) fn evaluated(text: &str) -> Vec<String> {
-    let mut found: Vec<String> = Vec::new();
-    let expands = text.contains("@P}") || prompt_assignment(text).is_some();
-    let bytes = text.as_bytes();
-    if text.contains('[') || expands {
-        // The end of the last body, and the last `[` that can start an index.
-        let (mut after, mut index) = (0, None);
-        for (at, mark) in text.match_indices(['[', ']', '\n', '$', '`']) {
-            if at < after || found.len() >= MAX_EVALUATED {
-                continue;
-            }
-            match mark {
-                "[" if at > 0
-                    && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_') =>
-                {
-                    index = Some(at);
-                }
-                "[" => {}
-                "]" | "\n" => index = None,
-                _ if index.is_some() || expands => {
-                    if let Some(body) = body(text, at) {
-                        after = body.end;
-                        found.push(text[body].to_owned());
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    if let Some(at) = prompt_assignment(text) {
-        let value = &text[at..];
-        if value.starts_with("<(") {
-            let end = super::fetch_subst::body_end(text, at + 2);
-            found.push(format!(". {}", &text[at..(end + 1).min(text.len())]));
-        }
-    }
-    found.extend(callbacks(text));
-    found.retain(|command| !command.trim().is_empty());
-    found
-}
-
-/// The inside of the closed substitution at `at`.
-fn body(text: &str, at: usize) -> Option<Range<usize>> {
-    let rest = &text[at..];
-    if rest.starts_with("$(") {
-        let end = super::fetch_subst::body_end(text, at + 2);
-        (end < text.len()).then_some(at + 2..end)
-    } else {
-        let inside = rest.strip_prefix('`')?;
-        inside.find('`').map(|end| at + 1..at + 1 + end)
-    }
-}
-
-/// The value of the first variable whose text a shell expands or reads as a startup file.
-fn prompt_assignment(text: &str) -> Option<usize> {
-    ["ENV=", "PS4=", "PS0=", "PS1=", "PS2=", "PROMPT_COMMAND="]
-        .iter()
-        .filter_map(|name| {
-            let at = text.find(name)?;
-            let word = text[..at].trim_end_matches("BASH_");
-            let starts = !word.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
-            starts.then_some(at + name.len())
-        })
-        .min()
-}
-
-/// The commands that `mapfile -C` and an interactive shell with `PROMPT_COMMAND` run.
-fn callbacks(text: &str) -> Vec<String> {
-    let reads = text.contains("mapfile") || text.contains("readarray");
-    [("-C", reads), ("PROMPT_COMMAND=", true)]
-        .into_iter()
-        .filter(|(_, used)| *used)
-        .filter_map(|(mark, _)| {
-            let value = text[text.find(mark)? + mark.len()..].trim_start();
-            match value.chars().next().filter(|c| matches!(c, '\'' | '"')) {
-                Some(quote) => value[1..].split(quote).next(),
-                None => value.split([' ', '\t', '\n', ';', '|', '&']).next(),
-            }
-        })
-        .map(str::to_owned)
-        .collect()
 }

@@ -286,7 +286,7 @@ OSS and privacy gates · `test_oss_metadata`, `test_oss_privacy_guard`
 | Python | 78 | `tests/test_*.py` |
 | Web | 158 | `tests/*.test.*` |
 | Android web settings | 1 | `tests/fw_android/*.test.js` |
-| Rust integration | 58 | `rust/crates/*/tests/*.rs` |
+| Rust integration | 59 | `rust/crates/*/tests/*.rs` |
 | Desktop | 210 | `desktop/src/**/*.test.*` |
 | Mobile | 6 | `mobile/tests/*.test.*` |
 | Android Java | 8 | `android/*/test/**/*Test.java` |

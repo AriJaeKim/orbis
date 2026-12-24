@@ -272,7 +272,9 @@ impl Guard<'_> {
         let flattened = ps.then(|| ps_parens::flatten(text)).flatten();
         let stripped = ps.then(|| ps_text::strip_glued_comments(text)).flatten();
         let variants = exposed.into_iter().chain(flattened).chain(stripped);
-        for variant in variants.chain(text_readings::nested(text, depth, ps)) {
+        let (nested, truncated) = text_readings::nested(text, depth, ps);
+        pending.budget |= truncated;
+        for (variant, depth) in variants.map(|text| (text, depth)).chain(nested) {
             let mut sub_guard = self.nested(&entry_current);
             let result = sub_guard.inspect(&variant, depth, ps);
             self.unqualified |= sub_guard.unqualified;
@@ -388,7 +390,12 @@ impl Guard<'_> {
 pub(super) fn evaluate(text: &str, opts: &Value, ps: bool) -> Checked<String> {
     let mut found = evaluate_text(text, opts, ps);
     let denies = |decision: &Checked<String>| matches!(decision, Ok(raw) if raw.contains(r#""permissionDecision": "deny""#));
-    for reading in text_readings::others(text, ps) {
+    let readings = text_readings::others(text, ps);
+    let allowed = matches!(&found, Ok(raw) if raw == ALLOW);
+    if readings.truncated && allowed && git_branches::needs_branch_inspection(text) {
+        found = Err(Failure::ParserBudgetExceeded);
+    }
+    for reading in readings.texts {
         if denies(&found) {
             break;
         }

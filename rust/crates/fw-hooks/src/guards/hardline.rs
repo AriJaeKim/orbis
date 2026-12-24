@@ -376,7 +376,9 @@ pub(super) fn inspect_hardline(
             continue;
         }
         *seen = depth;
-        for reading in text_readings::nested(&current, depth, is_ps) {
+        let (nested, truncated) = text_readings::nested(&current, depth, is_ps);
+        budget_hit |= truncated;
+        for (reading, depth) in nested {
             queue.push((reading, depth, is_ps, stmt_whatif_ok, dir.clone()));
         }
         match lex_words::expose_param_hashes(&current, is_ps) {
@@ -505,7 +507,9 @@ pub(super) fn inspect_hardline(
             // The lexer below reads a carriage return as a line break, also in a quoted command.
             let others: Vec<_> = variants
                 .iter()
-                .flat_map(|v| text_readings::others(v, false))
+                .map(|v| text_readings::others(v, false))
+                .inspect(|readings| budget_hit |= readings.truncated)
+                .flat_map(|readings| readings.texts)
                 .collect();
             variants.extend(others);
         }

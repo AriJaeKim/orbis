@@ -73,6 +73,8 @@ mod command_regressions_r27;
 #[cfg(test)]
 mod command_regressions_r28;
 #[cfg(test)]
+mod command_regressions_r29;
+#[cfg(test)]
 mod command_regressions_r3;
 #[cfg(test)]
 mod command_regressions_r4;
@@ -91,6 +93,10 @@ mod comments;
 mod deobfuscate;
 mod desktop;
 mod directories;
+mod document_ends;
+mod ends;
+mod evaluated;
+mod expansions;
 mod fetch_download;
 mod fetch_exec;
 mod fetch_subst;
@@ -107,6 +113,7 @@ mod heredoc_shadow;
 mod inputs;
 mod lex_words;
 mod listings;
+mod nested_documents;
 pub use desktop::valid_matcher;
 mod parallel;
 mod path_text;
@@ -446,7 +453,9 @@ pub fn envelope(module: &str, action: &str, rule: &str, message: &str) -> String
         _ => message,
     };
     let ascii = to_python_json_string_literal(&format!("{message} [hooks-pack {module}:{rule}]"));
-    format!("{{\"hookSpecificOutput\": {{\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"{action}\", \"permissionDecisionReason\": {ascii}}}}}\n")
+    format!(
+        "{{\"hookSpecificOutput\": {{\"hookEventName\": \"PreToolUse\", \"permissionDecision\": \"{action}\", \"permissionDecisionReason\": {ascii}}}}}\n"
+    )
 }
 
 pub(crate) fn advisory(event: &str, message: &str) -> String {

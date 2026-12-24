@@ -6,9 +6,9 @@
 //! `approval/detection/fetch_exec.py` and `approval/detection/patterns.py`.
 #![forbid(unsafe_code)]
 
-use super::subst_state::SubstParenState;
+pub(super) use super::ends::body_end;
 use super::{
-    ansi_c, fetch_exec, heredoc, redirects, shell, windows_hardline as win, wrappers::shell_flags,
+    ansi_c, ends, fetch_exec, redirects, shell, windows_hardline as win, wrappers::shell_flags,
     Failure,
 };
 use regex::Regex;
@@ -51,81 +51,6 @@ pub(super) struct Substitution {
     pub open: usize,
     pub body: std::ops::Range<usize>,
     process: bool,
-}
-
-/// The offset after the `'...'` at `i`.
-fn skip_single_quote(text: &str, i: usize) -> usize {
-    text[i + 1..]
-        .find('\'')
-        .map_or(text.len(), |rel| i + rel + 2)
-}
-
-/// End of the substitution body that starts at `start`: the offset of its closing `)`.
-pub(super) fn body_end(text: &str, start: usize) -> usize {
-    let bytes = text.as_bytes();
-    // The last parts tell whether `#` can start a comment (not in arithmetic, and not after a `${`
-    // or a backtick), and which here-documents start on the next line.
-    let frame = |at: usize| {
-        let comments = bytes.get(at) != Some(&b'(');
-        (SubstParenState::new(), false, comments, Vec::new())
-    };
-    let mut frames = vec![frame(start)];
-    let mut i = start;
-    while i < bytes.len() {
-        let (state, double, comments, documents) = frames.last_mut().unwrap();
-        let b = bytes[i];
-        if b == b'`' || (b == b'$' && bytes.get(i + 1) == Some(&b'{')) {
-            *comments = false;
-        }
-        if matches!(b, b'\\' | b'\'' | b'"') && !*double {
-            state.note_word_at(text, i);
-        }
-        if b == b'\\' {
-            i += 2;
-        } else if !*double && *comments && ansi_c::is_shell_comment_start(text, i) {
-            // A `)` in a comment does not end the substitution.
-            i += text[i..].find('\n').unwrap_or(text.len() - i);
-        } else if !*double && *comments && bytes[i..].starts_with(b"<<") {
-            let here_string = bytes[i..].starts_with(b"<<<");
-            let found = heredoc::parse_heredoc_operator(text, i);
-            i = found.as_ref().map_or(i + 2, |op| op.end) + usize::from(here_string);
-            documents.extend(found);
-        } else if !*double && b == b'\n' && !documents.is_empty() {
-            state.observe(text, i);
-            i += 1;
-            for op in std::mem::take(documents) {
-                match heredoc::find_nested_close(text, i, &op, true, None) {
-                    Ok(Some(end)) => i = end,
-                    _ => break,
-                }
-            }
-        } else if b == b'"' {
-            *double = !*double;
-            i += 1;
-        } else if b == b'\'' && !*double {
-            i = skip_single_quote(text, i);
-        } else if let Some(end) = ansi_c::skip_dollar(text, i, *double) {
-            if !*double {
-                state.note_word_at(text, i);
-            }
-            i = end;
-        } else if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
-            if !*double {
-                state.note_word_at(text, i);
-            }
-            i += 2;
-            frames.push(frame(i));
-        } else {
-            if !*double && state.observe(text, i) {
-                frames.pop();
-                if frames.is_empty() {
-                    return i;
-                }
-            }
-            i += 1;
-        }
-    }
-    bytes.len()
 }
 
 /// The substitutions in the lines of a here-document, where quotes and `#` have no meaning: the
@@ -179,7 +104,7 @@ pub(super) fn outer_substitutions(text: &str) -> Vec<Substitution> {
         if b == b'\\' {
             i += 2;
         } else if b == b'\'' && !double {
-            i = skip_single_quote(text, i);
+            i = ends::single_quote(text, i);
         } else if let Some(end) = ansi_c::skip_dollar(text, i, double) {
             i = end;
         } else if b == b'#' && !double && ansi_c::is_shell_comment_start(text, i) {

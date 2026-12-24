@@ -183,7 +183,7 @@ pub(super) fn evaluate(
     if let Some(reason @ super::shell::Finding::SelfRepo) = finding {
         return Ok(reason.response());
     }
-    let readings = text_readings::others(cmd, powershell);
+    let readings = text_readings::others(cmd, powershell).texts;
     let readings = || std::iter::once(cmd).chain(readings.iter().map(String::as_str));
     // Bound both normalization and Coach parsing after lexer exhaustion.
     let inputs: Vec<&str> = if finding == Some(super::shell::Finding::ParserBudgetExceeded) {

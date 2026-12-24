@@ -7,8 +7,7 @@
 
 use super::ansi_c::is_shell_comment_start;
 use super::deobfuscate::{self, ScanBudget};
-use super::subst_state::QuoteCtx;
-use super::{comments, heredoc_shadow, Failure};
+use super::{heredoc_shadow, Failure};
 use std::borrow::Cow;
 use std::ops::Range;
 
@@ -645,86 +644,6 @@ pub(super) fn mask_inert_heredoc_bodies(command: &str) -> Result<String, Failure
     }
     out.push_str(&command[prev..]);
     Ok(out)
-}
-
-/// The heredocs whose bodies start on the next line of a nested command.
-#[derive(Default)]
-pub(super) struct NestedDocuments {
-    pending: Vec<HeredocOp>,
-    unresolved: bool,
-}
-
-impl NestedDocuments {
-    /// Whether one of them has no known end, so that the end of its substitution is not known
-    /// either. Each one is reported once.
-    pub(super) fn take_unresolved(&mut self) -> bool {
-        std::mem::take(&mut self.unresolved)
-    }
-
-    /// Record a `<<` at `index` that could not be read, unless it is the shift of an arithmetic.
-    fn note_unresolved(&mut self, command: &str, index: usize) {
-        let arithmetic = command[..index].rfind("$((").is_some_and(|open| {
-            comments::arithmetic_end(command, open + 1, &mut command.len()) > Some(index)
-        });
-        self.unresolved |= !arithmetic;
-    }
-}
-
-/// Step over a heredoc written inside a `$(...)` that is itself in double quotes or in a heredoc.
-/// Its body can hold a stray `)` or quote that would otherwise end the substitution early and hide
-/// the commands after it. The enclosing substitution is reinspected on its own, where the heredoc
-/// is at top level.
-pub(super) fn skip_nested(
-    command: &str,
-    i: usize,
-    stack: &[QuoteCtx],
-    documents: &mut NestedDocuments,
-    budget: &mut ScanBudget,
-) -> Result<Option<usize>, Failure> {
-    if !matches!(stack.last(), Some(QuoteCtx::SubstParen(_))) {
-        if !documents.pending.is_empty()
-            && !stack
-                .iter()
-                .any(|ctx| matches!(ctx, QuoteCtx::SubstParen(_)))
-        {
-            documents.pending.clear();
-        }
-        return Ok(None);
-    }
-    if !stack.contains(&QuoteCtx::Double) && !stack.contains(&QuoteCtx::Heredoc) {
-        return Ok(None);
-    }
-    let rest = &command[i..];
-    if rest.starts_with("<<<") {
-        return Ok(Some(i + 3));
-    }
-    if rest.starts_with("<<") {
-        let Some(op) = parse_heredoc_operator(command, i) else {
-            budget.spend(rest.len())?;
-            documents.note_unresolved(command, i);
-            return Ok(Some(i + 2));
-        };
-        let end = op.end;
-        documents.pending.push(op);
-        return Ok(Some(end));
-    }
-    if !rest.starts_with('\n') || documents.pending.is_empty() {
-        return Ok(None);
-    }
-    budget.spend(rest.len())?;
-    let mut cursor = i + 1;
-    for op in std::mem::take(&mut documents.pending) {
-        let Some(end) = find_nested_close(command, cursor, &op, true, Some(budget))? else {
-            documents.note_unresolved(command, op.opener_index);
-            return Ok(None);
-        };
-        cursor = end;
-    }
-    // Leave the final newline so the next command starts after a separator.
-    if command.as_bytes()[cursor - 1] == b'\n' {
-        cursor -= 1;
-    }
-    Ok(Some(cursor).filter(|&end| end > i))
 }
 
 /// Text that heredoc quoting hides from a word-level scan: each substitution in an unquoted
