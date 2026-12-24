@@ -176,8 +176,11 @@ fn exchange(lost_reply: bool, mode: DeliveryMode, outcome: &'static str) -> Resu
         assert_eq!(read(&s, "DELETE", true), None);
         write!(s, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n").unwrap();
     });
-    let token = SecretValue::new("fixture-only").unwrap();
-    let sent = send_on_port(
+    let dir = runtime(port);
+    let pool: &'static pool::Pool = Box::leak(Box::new(pool::Pool::new()));
+    let sent = send_with(
+        pool,
+        dir.path(),
         THREAD,
         "new input \u{754c}",
         Delivery {
@@ -187,11 +190,22 @@ fn exchange(lost_reply: bool, mode: DeliveryMode, outcome: &'static str) -> Resu
             retry_only: false,
             recheck: Some(&|_| allowed.load(Ordering::Acquire)), waiting: false,
         },
-        &token,
+        || Some(client::LocalClient::fixture("fixture-only")),
     );
+    pool.close();
     handler.join().unwrap();
     sent
 }
+
+fn runtime(port: u16) -> crate::storage::tests::TempDir {
+    let dir = crate::storage::tests::TempDir::new("t3-pool");
+    let data = json!({"port":port,"origin":format!("http://127.0.0.1:{port}")});
+    std::fs::write(dir.path().join("server-runtime.json"), data.to_string()).unwrap();
+    dir
+}
+
+#[path = "pool_tests.rs"]
+mod pool_tests;
 
 #[test]
 fn rebind_during_initialization_closes_without_tool_call() {

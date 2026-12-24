@@ -5,6 +5,7 @@ use crate::native_harness::SecretValue;
 use std::time::{Duration, Instant};
 
 mod client;
+mod pool;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -15,91 +16,66 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_millis(750);
 
 use super::DeliveryError as Failure;
 
+// How often this thread closed the pooled sessions.
+#[cfg(test)]
+thread_local! { pub(crate) static CLOSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// Close every pooled session. New calls open their own. This does not block.
+pub(crate) fn close_sessions() {
+    #[cfg(test)]
+    CLOSED.set(CLOSED.get() + 1);
+    pool::SHARED.close();
+}
+
 pub(super) fn send(
     dir: &Path,
     thread: &str,
     message: &str,
     options: Delivery<'_>,
 ) -> Result<Value, Failure> {
-    let session = client::LocalClient::open(dir).ok_or(Failure::Unavailable)?;
-    // The CLI and daemon must still agree on the local server after issuance.
-    if !super::local_runtime(dir, options.port) {
-        // No tools/call was sent, but do not switch transports on a different runtime.
-        return Err(Failure::RuntimeChanged);
-    }
-    if options.recheck.is_some_and(|check| !check(false)) {
-        return Err(Failure::NotSendable);
-    }
-    send_on_port(thread, message, options, &session.token)
+    send_with(&pool::SHARED, dir, thread, message, options, || client::LocalClient::open(dir))
 }
 
-pub(super) fn send_on_port(
+fn send_with(
+    pool: &'static pool::Pool,
+    dir: &Path,
     thread: &str,
     message: &str,
     options: Delivery<'_>,
-    token: &SecretValue,
+    open: impl FnOnce() -> Option<client::LocalClient>,
 ) -> Result<Value, Failure> {
     let mut args = json!({"threadId":thread, "message":message, "mode":options.mode});
     if let Some(id) = options.request_id {
         args["clientRequestId"] = json!(id);
     }
-    let tool = invoke(options.port, token, "t3_thread_send", args, options.recheck)?;
+    let call = pool::Call { port: options.port, name: "t3_thread_send", args, recheck: options.recheck, during_estop: false };
+    let tool = pool.call(dir, call, open)?;
     receipt(&tool, thread, options.mode).ok_or_else(|| refusal(&tool))
 }
 
-pub(super) fn handoff(dir: &Path, port: u16, name: &str, args: Value) -> Result<Value, Failure> {
-    let session = client::LocalClient::open(dir).ok_or(Failure::Unavailable)?;
-    if !super::local_runtime(dir, port) { return Err(Failure::RuntimeChanged); }
-    let tool = invoke(port, &session.token, name, args, None)?;
+/// One send on its own session, without the CLI that issues real grants.
+#[cfg(test)]
+pub(super) fn send_fixture(
+    dir: &Path, thread: &str, message: &str, options: Delivery<'_>,
+) -> Result<Value, Failure> {
+    let pool: &'static pool::Pool = Box::leak(Box::new(pool::Pool::new()));
+    let sent = send_with(pool, dir, thread, message, options, || Some(client::LocalClient::fixture("fixture-only")));
+    pool.close();
+    sent
+}
+
+/// Without `recheck` the call must only stop work, because ESTOP then does not refuse it.
+pub(super) fn handoff(
+    dir: &Path, port: u16, name: &str, args: Value, recheck: Option<&dyn Fn(bool) -> bool>,
+) -> Result<Value, Failure> {
+    let call = pool::Call { port, name, args, recheck, during_estop: recheck.is_none() };
+    let tool = pool::SHARED.call(dir, call, || client::LocalClient::open(dir))?;
     if tool.get("isError").is_some_and(|v| v != false) { return Err(refusal(&tool)); }
     if let Some(data) = tool.get("structuredContent") { return Ok(data.clone()); }
     let [only] = tool["content"].as_array().ok_or(Failure::Unconfirmed)?.as_slice() else {
         return Err(Failure::Unconfirmed);
     };
     wire::parse(only["text"].as_str().ok_or(Failure::Unconfirmed)?.as_bytes()).ok_or(Failure::Unconfirmed)
-}
-
-fn invoke(port: u16, token: &SecretValue, name: &str, args: Value, recheck: Option<&dyn Fn(bool) -> bool>) -> Result<Value, Failure> {
-    let deadline = Instant::now() + SEND_TIMEOUT;
-    let mut transport = wire::Transport::new(port, token);
-    let initialization = json!({
-        "jsonrpc":"2.0", "id":1, "method":"initialize",
-        "params":{
-            "protocolVersion": PROTOCOL, "capabilities": {},
-            "clientInfo":{"name":"orbis-chat","version":env!("CARGO_PKG_VERSION")}
-        }
-    });
-    let result = (|| {
-        let initial = transport
-            .post(initialization, deadline, None)
-            .map_err(|_| Failure::Unavailable)?;
-        let version = initial["protocolVersion"]
-            .as_str()
-            .ok_or(Failure::Unavailable)?;
-        transport.version = match version {
-            PROTOCOL => PROTOCOL,
-            "2025-03-26" => "2025-03-26",
-            _ => return Err(Failure::Unavailable),
-        };
-        transport
-            .post(
-                json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-                deadline,
-                None,
-            )
-            .map_err(|_| Failure::Unavailable)?;
-        let call = json!({
-            "jsonrpc":"2.0", "id":2, "method":"tools/call",
-            "params":{"name":name,"arguments":args}
-        });
-        // Initialization can span a rebind or a new question.
-        if recheck.is_some_and(|check| !check(false)) {
-            return Err(Failure::NotSendable);
-        }
-        transport.post(call, deadline, recheck)
-    })();
-    transport.close(Instant::now() + CLEANUP_TIMEOUT);
-    result
 }
 
 // Only errors known to precede submission may release an idempotency claim.

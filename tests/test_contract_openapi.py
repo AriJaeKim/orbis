@@ -201,9 +201,9 @@ class ContractTests(unittest.TestCase):
             ("rag/threads/search", {"q", "query", "project_id", "thread_id", "role", "limit", "include_delegates"}),
             ("threads", {"view", "include_children", "project", "archived", "limit", "cursor"}),
             ("threads/{id}", {"max_bytes", "cursor", "full", "preview", "include_delegates", "subthreads_limit", "subthreads_cursor"}),
-            ("integrations/t3/threads", {"offset"}),
+            ("integrations/t3/threads", {"offset", "limit", "view"}),
             ("integrations/t3/threads/{id}",
-             {"limit", "max_bytes", "max_chars", "before_id", "before_seq", "before_trace_id",
+             {"limit", "tail", "before", "since_position", "view", "max_bytes", "max_chars", "before_id", "before_seq", "before_trace_id",
               "subthreads_limit", "subthreads_cursor"}),
             ("integrations/t3/outputs", {"limit", "cursor"}),
         ):
@@ -416,12 +416,14 @@ class ContractTests(unittest.TestCase):
 
     def test_conditional_reads_have_bodyless_not_modified_responses(self):
         for resource in ("status", "providers", "delegates", "pacing", "capabilities",
-                         "live", "threads", "threads/{id}", "integrations/t3/threads/{id}", "rag/query"):
+                         "live", "threads", "threads/{id}", "integrations/t3/threads",
+                         "integrations/t3/threads/{id}", "rag/query"):
             responses = self.paths["/v1/" + resource]["get"]["responses"]
             self.assertNotIn("content", responses["304"])
             if resource in ("status", "providers", "delegates"):
                 self.assertIn("content", responses["default"])
-        self.assertNotIn("304", self.paths["/v1/threads"]["post"]["responses"])
+        for resource in ("threads", "integrations/t3/threads"):
+            self.assertNotIn("304", self.paths["/v1/" + resource]["post"]["responses"])
 
     def test_operations_are_dispatched(self):
         # Include mounted helper policies (notably DriftRoute::allow) alongside direct dispatch.

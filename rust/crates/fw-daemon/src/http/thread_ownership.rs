@@ -8,6 +8,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod cached;
+use cached::read_history as saved_history;
+mod detached;
+use detached::detached_rows;
 mod images;
 
 type Links = BTreeMap<String, Value>;
@@ -540,20 +544,6 @@ fn recent_page(head: &Head, target: t3_chat::Target) -> Option<t3_chat::history:
 
 pub(crate) use images::visit_saved_uploads;
 
-fn saved_history(dir: &Path, id: &str) -> Result<Value> {
-    let bytes = storage::read(&snapshot(dir, id), MAX_BYTES).map_err(|_| failed())?;
-    let data: Value = serde_json::from_slice(&bytes).map_err(|_| failed())?;
-    let messages = data["messages"].as_array().ok_or_else(failed)?;
-    if data["id"] != id
-        || messages
-            .iter()
-            .any(|row| !row.is_object() || row.get("thread_id").is_some_and(|thread| thread != id))
-    {
-        return Err(failed());
-    }
-    Ok(data)
-}
-
 // Keep only an index into each saved transcript. Losing a cursor just
 // restarts a sweep. Never hold this mutex during SQLite or filesystem I/O.
 fn prefix_matches(
@@ -600,7 +590,7 @@ fn refresh_history(
     live: Option<&LiveServices>,
 ) -> Result<()> {
     let latest = data["messages"].as_array().ok_or_else(failed)?;
-    if let Ok(saved) = saved_history(dir, id)
+    if let Ok(saved) = cached::saved_history(dir, id)
         && t3_chat::history::saved_tail_matches(&saved, data, page)
         && !images::needs_backfill(dir, id, link, &saved, live.and_then(|l| l.bridge_userdata.as_deref()))
     {
@@ -646,44 +636,6 @@ fn owns_history(id: &str, link: &Value) -> bool {
     t3_chat::valid(id) && link["original_title"].is_string() && link["deleted"] != true
 }
 
-fn detached_rows(
-    dir: &Path,
-    records: &Links,
-    rows: &mut Vec<Value>,
-    db: Option<&rusqlite::Connection>,
-) {
-    // A live page may omit active threads on later pages. Only a failed
-    // list request can use local history alone to determine membership.
-    let sql = format!("SELECT 1{} AND t.thread_id=?1", t3_chat::ACTIVE);
-    let mut active = match db.map(|db| db.prepare(&sql)).transpose() {
-        Ok(statement) => statement,
-        Err(_) => return,
-    };
-    for (id, link) in records {
-        if !owns_history(id, link) || (db.is_some() && rows.iter().any(|t| t["id"] == *id)) {
-            continue;
-        }
-        if let Some(stmt) = &mut active
-            && !matches!(stmt.exists([id]), Ok(false))
-        {
-            continue;
-        }
-        if saved_history(dir, id).is_err() {
-            continue;
-        }
-        let mut row = images::public_row(link);
-        row["id"] = json!(id);
-        row["source"] = json!("t3");
-        row["detached"] = json!(true);
-        crate::host_label::stamp(&mut row);
-        row["status"] = json!("detached");
-        if row["title"].is_null() {
-            row["title"] = row["original_title"].clone()
-        }
-        rows.push(row);
-    }
-}
-
 pub(super) fn bridge(
     svc: Option<&SessionService>,
     head: &Head,
@@ -694,14 +646,18 @@ pub(super) fn bridge(
     // Project plain JSON first. Early compression breaks local overlays, and an
     // early 304 skips snapshot refresh and can retain deleted child links.
     let response = project_bridge(svc, head, target, live, read);
-    if matches!(head.method, "GET" | "HEAD") && is_thread_detail(target) && response.status == 200 {
-        return tagged_json(head, crate::host_label::stamp_body(response.body), "no-store");
+    if !matches!(head.method, "GET" | "HEAD") || response.status != 200 {
+        return response;
     }
-    response
+    match target {
+        t3_chat::Target::Threads => cached::tagged(head, response.body),
+        _ if is_thread_detail(target) => cached::tagged(head, crate::host_label::stamp_body(response.body)),
+        _ => response,
+    }
 }
 
-fn current_links(dir: &Path, id: Option<&str>) -> Result<Links> {
-    let records = links(dir)?;
+fn current_links(dir: &Path, id: Option<&str>) -> Result<std::sync::Arc<Links>> {
+    let records = cached::links(dir)?;
     if id.and_then(|id| records.get(id)).is_some_and(|r| r["deleted"] == true) {
         return Err(error(404, "thread_deleted"));
     }
@@ -746,7 +702,7 @@ fn project_bridge(
     let recent = recent_page(head, target);
     let first_page = matches!(head.method, "GET" | "HEAD")
         && target == t3_chat::Target::Threads
-        && matches!(head.query, None | Some("" | "offset=0"));
+        && t3_chat::history::ListPage::parse(head.query.unwrap_or_default()).is_ok_and(|p| p.offset == 0);
     if matches!(resp.status, 404 | 503) && head.method == "GET" && first_page {
         let mut rows = Vec::new();
         detached_rows(&dir, &records, &mut rows, None);
@@ -761,13 +717,20 @@ fn project_bridge(
     if matches!(resp.status, 404 | 503)
         && head.method == "GET"
         && let Some(id) = owned
-        && let Ok(mut data) = saved_history(&dir, id)
+        && let Ok(data) = cached::saved_history(&dir, id)
     {
+        let mut data = Value::clone(&data);
         overlay(&mut data, &records);
         return t3_chat::history::saved_response(head, target, &resp, data).unwrap_or(resp);
     }
     if resp.status != 200 {
         return resp;
+    }
+    // Take the revision before the active-thread check, so a later commit misses.
+    let userdata = live.and_then(|l| l.bridge_userdata.as_deref()).filter(|_| first_page);
+    let list = userdata.and_then(|path| cached::ListKey::new(&dir, path, &records, &resp.body));
+    if let Some(body) = list.as_ref().and_then(cached::ListKey::find) {
+        return json_bytes_response(200, body);
     }
     let Ok(mut data) = serde_json::from_slice::<Value>(&resp.body) else {
         return failed();
@@ -784,15 +747,18 @@ fn project_bridge(
         data["snapshot_status"] = json!("degraded");
     }
     overlay(&mut data, &records);
-    if first_page
-        && let Some(db) = live
-            .and_then(|l| l.bridge_userdata.as_deref())
-            .and_then(|p| t3_chat::open(p).ok())
+    let checks = if let Some(db) = userdata.and_then(|path| t3_chat::open(path).ok())
         && let Some(rows) = data["threads"].as_array_mut()
     {
-        detached_rows(&dir, &records, rows, Some(&db));
+        detached_rows(&dir, &records, rows, Some(&db))
+    } else {
+        None
+    };
+    let response = json_response(200, &data);
+    if let Some((key, checks)) = list.zip(checks) {
+        key.keep(checks, &response.body);
     }
-    json_response(200, &data)
+    response
 }
 
 #[cfg(test)]

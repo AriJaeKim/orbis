@@ -15,7 +15,7 @@ pub(super) struct Transport<'a> {
     addr: SocketAddr,
     token: &'a SecretValue,
     pub(super) version: &'static str,
-    session: Option<String>,
+    pub(super) session: Option<String>,
 }
 
 impl<'a> Transport<'a> {
