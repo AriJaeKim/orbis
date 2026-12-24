@@ -1,5 +1,19 @@
 //! How Windows PowerShell passes arguments to a program, which is not always as they are.
 
+use super::{is_dash, UNKNOWN};
+
+/// Whether PowerShell may stop to parse at a `--%` in quotes. It does so after the name of a
+/// command, and after a parameter that follows such an argument. No real command needs this.
+pub(super) fn may_stop<'a>(words: impl Iterator<Item = &'a str>) -> bool {
+    let mut rest = words
+        .enumerate()
+        .skip_while(|(_, word)| !word.starts_with("--%"));
+    match rest.next() {
+        Some((at, _)) => at == 0 || rest.any(|(_, word)| word.starts_with(is_dash)),
+        None => false,
+    }
+}
+
 /// Reads a command line as most programs for Windows do.
 pub(super) fn split(line: &str) -> Vec<String> {
     let (mut words, mut word, mut quoted) = (Vec::new(), None::<String>, false);
@@ -52,4 +66,19 @@ pub(super) fn pass(args: &[String]) -> Vec<String> {
     }
     // The line ends at the first zero byte.
     split(line.split('\0').next().unwrap_or_default())
+}
+
+/// Writes a command with quotes that all shells read in the same way.
+pub(super) fn write(words: &[String], out: &mut String) {
+    for (i, word) in words.iter().enumerate() {
+        out.push_str(if i > 0 { " " } else { "" });
+        let plain = |c: char| c.is_ascii_alphanumeric() || "_./:=@%+,-".contains(c);
+        if !word.is_empty() && word.chars().all(plain) {
+            out.push_str(word);
+        } else {
+            let word = word.replace('\0', UNKNOWN).replace('\'', "'\"'\"'");
+            out.extend(["'", &word, "'"]);
+        }
+    }
+    out.push('\n');
 }

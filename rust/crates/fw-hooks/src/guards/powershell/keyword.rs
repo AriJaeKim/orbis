@@ -88,6 +88,13 @@ pub(super) fn is_named(keyword: &str) -> bool {
     )
 }
 
+/// Whether a `{...}` after `name`, which is no keyword there, may be the block of a script.
+pub(super) fn names_block(name: &str) -> bool {
+    let name = name.to_lowercase();
+    // Only newer versions know a `clean`. The others may follow its block.
+    name == "clean" || (name != "param" && is_named(&name))
+}
+
 /// Whether `name` is a label such as `:a`.
 pub(super) fn is_label(name: &str) -> bool {
     name.strip_prefix(':').is_some_and(|name| {
