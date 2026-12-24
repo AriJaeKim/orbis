@@ -3,6 +3,7 @@ use super::{
     bash_quotes::{is_assignment, requote, Heredocs, Rules},
     envelope,
     git_names::{forms, is_git, mentions_git, names_self, runs_words, ESCAPES, MAX_DEPTH},
+    powershell,
     redirects::{drop_redirects, take_here_strings, Reading},
     Checked,
     Failure::Invalid,
@@ -212,6 +213,16 @@ impl Guard<'_> {
                 None => readings.push((text, reading, trust)),
             }
         };
+        // PowerShell runs nothing of a text that it cannot read. What is unclear in it is so in
+        // the text as typed, too.
+        if let Some((commands, whole)) = powershell::commands(text) {
+            let trust = if whole {
+                Trust::Guess
+            } else {
+                Trust::Unsure
+            };
+            add(commands, Reading::Bash, trust);
+        }
         for form in forms(text) {
             for heredocs in [Heredocs::Text, Heredocs::Commands, Heredocs::Ignored] {
                 let bash = true;

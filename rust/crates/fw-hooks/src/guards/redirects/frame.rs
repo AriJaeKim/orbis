@@ -232,6 +232,12 @@ impl Frame {
             Role::Closes => {
                 self.start = self.levels.pop().map_or(self.start, |level| level.start);
             }
+            Role::Braces => {
+                let last = self.levels.last_mut();
+                if let Some(level) = last.filter(|level| level.closer == "done") {
+                    level.closer = "}";
+                }
+            }
             Role::Stray => self.stray = true,
         }
     }

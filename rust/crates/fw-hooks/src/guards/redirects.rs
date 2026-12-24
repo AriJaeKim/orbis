@@ -1,8 +1,7 @@
 //! Leaves redirects out of a command, as a shell does before it runs the command.
 
 use super::bash_quotes::heredoc_end;
-use super::git_names::MAX_DEPTH;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 mod frame;
@@ -21,8 +20,13 @@ const OPERATORS: [&str; 12] = [
 /// this character, so `'<<<'` is a plain word.
 pub(super) const HERE_STRING: &str = "\u{e000}";
 
-/// How deep heredocs in the lines of others are read.
-const MAX_HEREDOCS: usize = 8;
+/// How deep commands are read, as in `>"$(a >"$(b)")"`, and heredocs in the lines of others.
+/// What is nested deeper counts as unclear.
+const NESTING: usize = 8;
+
+/// How many bytes all the readers of a command may read together, for each byte that it has.
+/// Some read a part again, and so do the ones for the parts of that. The rest counts as unclear.
+const PASSES: usize = 64;
 
 const BREAKS: &str = " \t\r\n;|&()<>";
 
@@ -68,8 +72,12 @@ struct Reader<'a> {
     /// How many heredocs this text stands in.
     heredocs: usize,
     bodies: &'a Bodies,
+    /// How many more bytes may be read here and in the texts within.
+    left: &'a Cell<usize>,
     /// How many more steps the search for the ends of heredocs may take.
     steps: usize,
+    closed: bool,
+    whole: bool,
 }
 
 /// What a reader found.
@@ -81,20 +89,23 @@ struct Read {
     len: usize,
     /// Whether Bash and Dash would find an end for all that starts in it.
     closed: bool,
+    /// Whether all of it was read, rather than only what the limits allow.
+    whole: bool,
 }
 
-/// Reads `text`, and returns it without redirects and the bytes that were read.
-fn read(text: &str, inner: bool, depth: usize, reading: Reading) -> (String, usize) {
-    let read = read_within(text, inner, depth, reading, 0);
-    (read.text, read.len)
-}
-
-fn read_within(text: &str, inner: bool, depth: usize, reading: Reading, heredocs: usize) -> Read {
-    if depth > MAX_DEPTH || heredocs > MAX_HEREDOCS {
+fn read_within(
+    text: &str,
+    inner: bool,
+    (depth, heredocs): (usize, usize),
+    reading: Reading,
+    left: &Cell<usize>,
+) -> Read {
+    if depth > NESTING || heredocs > NESTING || left.get() == 0 {
         return Read {
             text: text.to_owned(),
             len: text.len(),
-            closed: true,
+            closed: false,
+            whole: false,
         };
     }
     let bodies = Bodies::default();
@@ -109,28 +120,15 @@ fn read_within(text: &str, inner: bool, depth: usize, reading: Reading, heredocs
             brackets,
             heredocs,
             bodies: &bodies,
+            left,
             steps: text.len().saturating_mul(16),
+            closed: true,
+            whole: true,
         };
         reader.run()
     };
     // A bracket without an end is a plain one.
     [true, false].into_iter().find_map(read).unwrap_or_default()
-}
-
-/// The bytes that a comment, an escape or a name in braces takes at the start of `text` in
-/// PowerShell, where a parenthesis in them starts and ends nothing.
-fn powershell(text: &str, top: &Frame) -> Option<usize> {
-    if let Some(rest) = text.strip_prefix('`') {
-        return rest.chars().next().map(|c| 1 + c.len_utf8());
-    }
-    let end = if text.starts_with("${") {
-        "}"
-    } else if text.starts_with("<#") && top.word == top.out.len() {
-        "#>"
-    } else {
-        return None;
-    };
-    text.find(end).map(|at| at + end.len())
 }
 
 impl Reader<'_> {
@@ -148,6 +146,7 @@ impl Reader<'_> {
                 break;
             }
         }
+        self.left.set(self.left.get().saturating_sub(self.at));
         let open = |frame: &Frame| {
             frame.is_open("]") || frame.target.as_ref().is_some_and(|name| name.braces > 0)
         };
@@ -165,11 +164,21 @@ impl Reader<'_> {
                 return Some(Read {
                     text: frame.finish(),
                     len: self.at,
-                    closed,
+                    closed: closed && self.closed,
+                    whole: self.whole,
                 });
             }
             self.end_frame();
         }
+    }
+
+    /// Reads `text`, which stands within this one, without its redirects. Returns also the bytes
+    /// that were read.
+    fn read(&mut self, text: &str, inner: bool, depth: usize) -> (String, usize) {
+        let read = read_within(text, inner, (depth, 0), self.reading, self.left);
+        self.closed &= read.closed;
+        self.whole &= read.whole;
+        (read.text, read.len)
     }
 
     /// Adds commands from the name of a file. The shell runs them before the command with
@@ -221,22 +230,13 @@ impl Reader<'_> {
         };
         let next = rest[c.len_utf8()..].chars().next();
         let mut len = c.len_utf8();
-        let typed = reading == Reading::Typed;
         match (c, next) {
             // It ends the `...` that the redirect stands in.
             ('`', _) if in_backticks => {
                 self.end_name();
                 return false;
             }
-            ('`', Some(escaped)) if typed => {
-                len += escaped.len_utf8();
-                name.text.push(escaped);
-            }
-            // The name of a file may be any expression in PowerShell.
-            ('(', _) if typed && name.text.is_empty() => {
-                self.frames.push(Frame::new(false, reading));
-            }
-            ('$' | '<' | '>', Some('(')) | ('@', Some('(')) if c != '@' || typed => {
+            ('$' | '<' | '>', Some('(')) => {
                 len = 2;
                 self.frames
                     .push(Frame::new(matches!(c, '<' | '>'), reading));
@@ -249,7 +249,8 @@ impl Reader<'_> {
             ('`', _) => {
                 let commands;
                 (commands, len) = backticks(rest, &['`', '\\', '$']);
-                self.add(read(&commands, false, depth, reading).0, false);
+                let (commands, _) = self.read(&commands, false, depth);
+                self.add(commands, false);
             }
             ('\'' | '"', _) => {
                 len = unit(rest);
@@ -288,18 +289,10 @@ impl Reader<'_> {
         let inner = self.inner || nested;
         let typed = self.reading == Reading::Typed;
         let top = self.top();
-        let powershell = if typed { powershell(rest, top) } else { None };
         let mut len = c.len_utf8();
         if matches!(c, '\\' | '\'' | '"') {
             len = unit(rest);
             top.out.push_str(&rest[..len]);
-        } else if let Some(skipped) = powershell {
-            len = skipped;
-            // A comment is as good as a blank.
-            top.out.push_str(if c == '<' { " " } else { &rest[..len] });
-            if c == '<' {
-                top.word = top.out.len();
-            }
         } else if c == '`' {
             if top.is_open("`") {
                 top.backtick();
@@ -397,14 +390,16 @@ impl Reader<'_> {
 
 /// Writes `text` without redirects such as `2>&1` and `>file`. The text of `<<<` stays,
 /// since a shell may run it. Commands in the name of a file stand before the command with
-/// the redirect. Also returns whether all that Bash or Dash would see open has an end.
+/// the redirect. Also returns whether all of it was read, and all that Bash or Dash would see
+/// open has an end.
 pub(super) fn drop_redirects(text: &str, reading: Reading) -> (String, bool) {
     let text = text.replace(HERE_STRING, "\u{fffd}");
     if !text.contains(['<', '>']) {
         return (text, true);
     }
-    let read = read_within(&text, false, 0, reading, 0);
-    (read.text, read.closed)
+    let left = Cell::new(text.len().saturating_mul(PASSES));
+    let read = read_within(&text, false, (0, 0), reading, &left);
+    (read.text, read.closed && read.whole)
 }
 
 /// Takes the texts of `<<<` out of `words`.
