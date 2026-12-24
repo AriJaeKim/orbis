@@ -108,7 +108,7 @@ impl Window {
         let queries = self.0.lock().unwrap_or_else(|err| err.into_inner()).clone();
         let hits = queries.iter().filter(|q| q.hit).count();
         let count = queries.len();
-        let rate = (!queries.is_empty()).then(|| hits as f64 / count as f64);
+        let rate = (!queries.is_empty()).then_some(hits as f64 / count as f64);
         let mut topics: Vec<(&str, usize)> = Vec::new();
         for q in queries.iter().rev() {
             if let Some((_, n)) = topics.iter_mut().find(|(tag, _)| *tag == q.topic) {

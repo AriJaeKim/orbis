@@ -472,7 +472,7 @@ fn context_full_window_pct(cw: &Map<String, Value>) -> Option<f64> {
         return None;
     }
     let used = input + cache_create + cache_read;
-    (used.is_finite() && used <= sz).then(|| 100.0 * (used / sz))
+    (used.is_finite() && used <= sz).then_some(100.0 * (used / sz))
 }
 
 /// Pair of `(auto_compact_pct, full_window_pct)` strings from `context_window`.

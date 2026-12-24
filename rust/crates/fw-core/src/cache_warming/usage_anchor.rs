@@ -230,7 +230,7 @@ fn drift(provider: u64, estimated: u64) -> (i64, Option<f64>) {
     let tokens = i64::try_from(tokens).unwrap_or(if tokens < 0 { i64::MIN } else { i64::MAX });
     (
         tokens,
-        (provider > 0).then(|| tokens as f64 / provider as f64),
+        (provider > 0).then_some(tokens as f64 / provider as f64),
     )
 }
 

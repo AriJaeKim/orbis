@@ -134,7 +134,7 @@ fn ratio(samples: &[Observation], counter: fn(&Observation) -> Option<u64>) -> O
         .fold((0u128, 0u128), |(a, b), (n, i)| {
             (a + u128::from(n), b + u128::from(i))
         });
-    (den > 0).then(|| num as f64 / den as f64)
+    (den > 0).then_some(num as f64 / den as f64)
 }
 // Only explicit billing identities seed a preset. A family alone says
 // nothing about how a third-party router charges for a model.
