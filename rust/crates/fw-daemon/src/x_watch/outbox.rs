@@ -11,14 +11,16 @@ pub(super) struct Delivery {
 }
 
 impl Delivery {
+    /// A batch saved by an older version can hold links that are no longer accepted, so the
+    /// links are filtered here too. Rejecting the batch would block every later alert.
     pub(super) fn payload(&self) -> Value {
         let mut payload = json!({
             "source": "x_watch",
             "account": self.handle,
             "source_kind": self.kind,
-            "id": self.item.id,
+            "id": feed::public_id(&self.item.id),
             "title": self.item.title,
-            "url": self.item.link,
+            "url": self.item.link.as_deref().and_then(feed::public_link),
         });
         if let Some(summary) = &self.item.summary {
             payload["summary"] = json!(summary);

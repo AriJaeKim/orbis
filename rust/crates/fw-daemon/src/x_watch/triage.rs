@@ -100,6 +100,7 @@ fn valid_path(raw: &str) -> bool {
 }
 
 fn read_file(fw_dir: &Path, raw: &str) -> Result<String, &'static str> {
+    let raw = raw.trim();
     if !valid_path(raw) {
         return Err("invalid_triage_instructions_path");
     }

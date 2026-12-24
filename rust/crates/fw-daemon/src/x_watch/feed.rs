@@ -4,9 +4,10 @@
 
 use quick_xml::{Reader, XmlVersion, escape::resolve_predefined_entity, events::Event};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 mod body;
-use body::{Body, Source};
+use body::{Body, Source, public_url};
 pub(crate) use body::{valid_media, valid_summary};
 #[cfg(test)]
 pub(crate) use body::{MAX_MEDIA_URL_BYTES, MAX_MEDIA_URLS, MAX_SUMMARY_BYTES};
@@ -61,6 +62,20 @@ fn http_link(raw: &str) -> Option<String> {
         .then(|| clip(link.to_owned(), MAX_LINK_BYTES))
 }
 
+/// A post link that is safe to hand to an agent: public host, default port, no credentials.
+pub(super) fn public_link(raw: &str) -> Option<String> {
+    public_url(raw, MAX_LINK_BYTES)
+}
+
+/// The item ID to show an agent. Feeds often use the post link as its ID, so a link to a
+/// private host becomes an opaque digest. The seen lists keep the original ID.
+pub(super) fn public_id(id: &str) -> String {
+    if http_link(id).is_none() {
+        return id.to_owned();
+    }
+    public_link(id).unwrap_or_else(|| format!("private-link:{}", hex::encode(&Sha256::digest(id)[..8])))
+}
+
 fn sanitize_inline(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -82,12 +97,16 @@ impl FeedItem {
     }
 }
 
-fn finish(id: String, title: String, link: Option<String>) -> Option<FeedItem> {
+/// `raw_link` still identifies the item when its host is not public, so an unsafe link is
+/// left out without losing the alert or repeating a post that was already seen.
+fn finish(id: String, title: String, raw_link: Option<String>) -> Option<FeedItem> {
     let id = sanitize_inline(&id);
-    let id = if id.is_empty() {
-        link.as_deref()?.to_owned()
-    } else {
-        id
+    let link = raw_link.as_deref().and_then(public_link);
+    let status = raw_link.as_deref().filter(|_| link.is_none()).and_then(status_in);
+    let id = match status {
+        Some(status) => status,
+        None if id.is_empty() => raw_link?,
+        None => id,
     };
     let title = sanitize_inline(&title);
     Some(FeedItem {
@@ -115,7 +134,7 @@ pub(crate) fn parse_feed(bytes: &[u8]) -> Option<Vec<FeedItem>> {
         match reader.read_event().ok()? {
             Event::Start(tag) if body.is_open() => {
                 add_image(&tag, &mut body);
-                body.enter();
+                body.enter(tag.local_name().as_ref());
             }
             Event::Start(tag) => {
                 let name = tag.local_name();
@@ -129,14 +148,11 @@ pub(crate) fn parse_feed(bytes: &[u8]) -> Option<Vec<FeedItem>> {
                     }
                     "id" | "guid" if in_item => field = Field::Id,
                     "title" if in_item && !media => field = Field::Title,
-                    "link" if in_item => {
+                    "link" if in_item && is_enclosure(&tag) => body.add_media(attr(&tag, "href")),
+                    "link" if in_item && is_post_link(&tag) => {
                         field = Field::Link;
                         link_text.clear();
-                        if is_enclosure(&tag) {
-                            body.add_media(attr(&tag, "href"));
-                        } else {
-                            link = link.or_else(|| atom_href(&tag));
-                        }
+                        link = link.or_else(|| atom_href(&tag));
                     }
                     "content" | "thumbnail" | "enclosure" if in_item && (media || name.as_ref() == "enclosure") => {
                         body.add_media(attr(&tag, "url"));
@@ -153,13 +169,7 @@ pub(crate) fn parse_feed(bytes: &[u8]) -> Option<Vec<FeedItem>> {
             }
             Event::Empty(tag) if in_item => match tag.local_name().as_ref() {
                 "link" if is_enclosure(&tag) => body.add_media(attr(&tag, "href")),
-                "link" => {
-                    // Atom: prefer rel="alternate" (or no rel) over replies.
-                    let rel = attr(&tag, "rel");
-                    if link.is_none() && rel.as_deref().is_none_or(|r| r == "alternate") {
-                        link = atom_href(&tag);
-                    }
-                }
+                "link" if is_post_link(&tag) => link = link.or_else(|| atom_href(&tag)),
                 "enclosure" => body.add_media(attr(&tag, "url")),
                 "content" | "thumbnail" if is_media(&tag) => body.add_media(attr(&tag, "url")),
                 _ => {}
@@ -240,6 +250,11 @@ fn is_enclosure(tag: &quick_xml::events::BytesStart<'_>) -> bool {
     attr(tag, "rel").as_deref() == Some("enclosure")
 }
 
+/// Atom: only rel="alternate" (or no rel) is the post itself. Others are replies and so on.
+fn is_post_link(tag: &quick_xml::events::BytesStart<'_>) -> bool {
+    attr(tag, "rel").is_none_or(|rel| rel == "alternate")
+}
+
 fn add_image(tag: &quick_xml::events::BytesStart<'_>, body: &mut Body) {
     if tag.local_name().as_ref() == "img" {
         body.add_media(attr(tag, "src"));
@@ -299,16 +314,18 @@ pub(crate) fn is_status_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_STATUS_ID_DIGITS && id.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn status_in(text: &str) -> Option<String> {
+    let (_, rest) = text.split_once("/status/")?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    is_status_id(&digits).then_some(digits)
+}
+
 /// Extract an X status ID from a feed item's link (`.../status/<digits>`), so items from
 /// an RSS bridge share one key with `seen_status_ids`.
 pub(crate) fn status_id(item: &FeedItem) -> Option<String> {
     [item.link.as_deref(), Some(item.id.as_str())]
         .into_iter()
         .flatten()
-        .find_map(|text| {
-            let (_, rest) = text.split_once("/status/")?;
-            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-            is_status_id(&digits).then_some(digits)
-        })
+        .find_map(status_in)
         .or_else(|| is_status_id(&item.id).then(|| item.id.clone()))
 }

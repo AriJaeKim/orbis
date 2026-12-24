@@ -4,7 +4,7 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## [Unreleased]
 
-- **Account watch triage:** Each account watch turn now carries read-only triage instructions. Replace them with `triage_instructions` or `triage_instructions_path` in `/v1/x-watch`. Queued posts can include body text and media links from the feed, and these turns no longer add workspace search results.
+- **Account watch triage:** Each account watch turn now carries read-only triage instructions. Edit them in Settings > Account Watch, or with `triage_instructions` or `triage_instructions_path` in `/v1/x-watch`. Queued posts can include body text and media links from the feed. Links to private hosts are removed, and these turns no longer add workspace search results.
 - **Chats open at the bottom:** Web and Desktop chats open on the newest message and keep your place when you have scrolled up.
 - **Collapsed subagent pills:** Subagent activity starts as a compact pill with status and model; an expanded pill stays expanded during live updates.
 - **Faster long chats:** Long chats and sidebars mount a bounded window with a control to load older items, live text updates once per frame, and hidden panels wait to repaint.

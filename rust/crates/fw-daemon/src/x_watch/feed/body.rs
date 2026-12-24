@@ -25,6 +25,8 @@ pub(super) struct Body {
     open: Option<Source>,
     /// Elements open inside the body, as in Atom `type="xhtml"`.
     depth: usize,
+    /// The depth of an open XHTML `<script>` or `<style>`. Nothing inside it is kept.
+    hidden: Option<usize>,
     raw: String,
     text: Option<(Source, String)>,
     media: Vec<String>,
@@ -38,15 +40,22 @@ impl Body {
     pub(super) fn start(&mut self, source: Source) {
         self.open = Some(source);
         self.depth = 0;
+        self.hidden = None;
         self.raw.clear();
     }
 
-    pub(super) fn enter(&mut self) {
+    pub(super) fn enter(&mut self, tag: &str) {
         self.depth += 1;
         self.push(" ");
+        if self.hidden.is_none() && is_hidden(tag.to_ascii_lowercase().as_bytes()) {
+            self.hidden = Some(self.depth);
+        }
     }
 
     pub(super) fn push(&mut self, text: &str) {
+        if self.hidden.is_some() {
+            return;
+        }
         let room = MAX_RAW_BYTES.saturating_sub(self.raw.len());
         self.raw.push_str(truncate_utf8_bytes(text, room));
     }
@@ -54,6 +63,9 @@ impl Body {
     /// Handle an end tag. The body ends with the element that started it.
     pub(super) fn leave(&mut self) {
         if self.depth > 0 {
+            if self.hidden == Some(self.depth) {
+                self.hidden = None;
+            }
             self.depth -= 1;
             self.push(" ");
             return;
@@ -69,7 +81,8 @@ impl Body {
     }
 
     pub(super) fn add_media(&mut self, raw: Option<String>) {
-        if self.media.len() < MAX_MEDIA_URLS
+        if self.hidden.is_none()
+            && self.media.len() < MAX_MEDIA_URLS
             && let Some(url) = raw.as_deref().and_then(media_url)
             && !self.media.contains(&url)
         {
@@ -132,15 +145,19 @@ fn is_inline(tag: &[u8]) -> bool {
     )
 }
 
-/// A public `http(s)` media link in normalized form. An oversized link is rejected, not
-/// cut, because a cut link points somewhere else.
-pub(crate) fn media_url(raw: &str) -> Option<String> {
+/// A public `http(s)` link in normalized form, under the same rules as a feed URL. An
+/// oversized link is rejected, not cut, because a cut link points somewhere else.
+pub(super) fn public_url(raw: &str, limit: usize) -> Option<String> {
     let raw = raw.trim_matches(|c: char| c.is_ascii_whitespace());
-    if raw.len() > MAX_MEDIA_URL_BYTES {
+    if raw.len() > limit {
         return None;
     }
     let url = super::super::fetch::validate_url(raw).ok()?.to_string();
-    (url.len() <= MAX_MEDIA_URL_BYTES).then_some(url)
+    (url.len() <= limit).then_some(url)
+}
+
+fn media_url(raw: &str) -> Option<String> {
+    public_url(raw, MAX_MEDIA_URL_BYTES)
 }
 
 pub(crate) fn valid_summary(text: &str) -> bool {

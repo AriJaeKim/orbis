@@ -70,6 +70,13 @@ fn wake_prompt_uses_configured_text_and_keeps_the_untrusted_rule() {
     let view = triage_view(&fw);
     assert_eq!(view["source"], "file");
     assert_eq!(view["instructions_path"], "triage/rules.md");
+
+    // A hand-edited path can carry spaces. The API trims them before saving.
+    let (_tmp, fw) = configured("triage_instructions_path", " rules.md ");
+    fs::write(fw.join("rules.md"), "Trimmed.").unwrap();
+    assert_eq!(triage_view(&fw)["instructions"], "Trimmed.");
+    assert_eq!(patch(&fw, json!({"triage_instructions_path": "\trules.md\n"})).status, 200);
+    assert_eq!(saved(&fw)["triage_instructions_path"], "rules.md");
 }
 
 #[test]

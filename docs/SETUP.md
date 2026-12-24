@@ -383,7 +383,8 @@ other people, so do this only if you accept that risk.
 
 Each X watch turn tells the thread how to triage the queued posts. The default is
 read-only: strip tracking parameters, then give a verdict, link and reason for each post.
-To change it, send one of these to `PATCH /v1/x-watch`. Neither needs a `handle`:
+To change it, open **Settings > Account Watch > Triage instructions**, or send one of these
+to `PATCH /v1/x-watch`. Neither needs a `handle`:
 
 - `triage_instructions`: the text, up to 4 KiB.
 - `triage_instructions_path`: a `.md` or `.txt` file below `~/.fleet-watch`, such as
