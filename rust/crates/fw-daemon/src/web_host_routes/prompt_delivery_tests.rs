@@ -173,6 +173,24 @@ fn idle_steer_starts_a_normal_turn_and_only_reports_when_asked() {
 }
 
 #[test]
+fn create_thread_with_a_delivery_mode_never_touches_the_running_thread() {
+    let dir = TempDir::new("steer-create");
+    let cfg = config(&dir);
+    let active = cfg.begin_thread_prompt("thread").unwrap();
+    active.bind_request(None, Some("run".into()));
+    for mode in ["steer", "interrupt"] {
+        let mut request = prompt("change", "p2", Some(mode));
+        request.as_object_mut().unwrap().remove("thread_id");
+        request["create_thread"] = json!({"id":"thread"});
+        let refused = post(&cfg, "/v1/prompt", &request);
+        assert_eq!((refused.status, code(&refused)), (400, json!("create_thread_conflict")), "{mode}");
+        assert!(cfg.prompt_steer_queue.list("thread").is_empty(), "{mode}");
+        let running = cfg.active_thread_prompts.lock().unwrap();
+        assert_eq!(running["thread"].signal.load(Ordering::Acquire), 0, "{mode}");
+    }
+}
+
+#[test]
 fn prompt_with_steer_mode_joins_the_running_turn_and_keeps_its_limits() {
     let dir = TempDir::new("steer-mode");
     let (cfg, ready, release) = turns(&dir, false);
@@ -323,11 +341,15 @@ fn interrupt_estop_check_fails_closed_without_a_state_directory() {
     let by_threads = WebHostConfig::new().with_prompt_threads(Arc::clone(&threads));
     let mut by_toggles = WebHostConfig::new();
     by_toggles.task_routing_toggles = Some(ToggleStore::new(dir.path()));
-    assert!(estop_refusal(&by_threads).is_none());
-    assert!(estop_refusal(&by_toggles).is_none());
+    let by_core = config(&dir);
+    for cfg in [&by_threads, &by_toggles, &by_core] {
+        assert!(estop_refusal(cfg).is_none());
+        assert!(!prompt_dispatch::estopped(cfg));
+    }
     crate::estop::engage(dir.path(), None, Utc::now()).unwrap();
-    for cfg in [&by_threads, &by_toggles] {
+    for cfg in [&by_threads, &by_toggles, &by_core] {
         assert_eq!(code(&estop_refusal(cfg).unwrap()), crate::estop::BLOCKED);
+        assert!(prompt_dispatch::estopped(cfg));
     }
     std::thread::scope(|scope| {
         let _ = scope.spawn(|| {
@@ -336,6 +358,7 @@ fn interrupt_estop_check_fails_closed_without_a_state_directory() {
         }).join();
     });
     assert_eq!(code(&estop_refusal(&by_threads).unwrap()), "estop_unavailable");
+    assert!(prompt_dispatch::estopped(&by_threads));
 }
 
 #[test]

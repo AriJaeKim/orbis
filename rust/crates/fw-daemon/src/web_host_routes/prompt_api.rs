@@ -14,6 +14,8 @@ pub(super) struct PromptTurn<'a> {
     pub(super) durable: Option<durable_turn::Running>,
     pub(super) payload_sha256: Option<String>,
     pub(super) asynchronous: bool,
+    /// Context window the recorded history was sized for, when one target is known.
+    pub(super) history_window: Option<u64>,
     pub(super) delegation: Option<crate::http::PromptDelegation<'a>>,
     pub(super) unthreaded: Option<UnthreadedPrompt<'a>>,
     pub(super) restore_reservation: Option<crate::storage::FileLock>,
@@ -21,6 +23,11 @@ pub(super) struct PromptTurn<'a> {
     pub(super) log: Option<passive_thread_log::PassiveThreadLog<'a>>,
     pub(super) receipt: Option<crate::execution_journal::Ticket>,
     pub(super) delegate_id: Option<String>,
+    /// Thread this request creates, when it carries `create_thread`.
+    pub(super) new_thread: Option<String>,
+    /// That thread, once this request stored it. A refusal before the prompt is
+    /// recorded deletes it again.
+    pub(super) created_thread: Option<prompt_new_thread::CreatedThread>,
     pub(super) prompt_fingerprint: Option<String>,
     pub(super) deferred_restore: Option<String>,
     pub(super) defer_cloud_window: bool,
@@ -117,6 +124,12 @@ pub(super) fn respond_api_prompt_inner<'a>(
     {
         return error(409, "thread_prompt_already_running");
     }
+    turn.created_thread = match prompt_new_thread::create_missing(
+        &mut req, options.prompt_id.as_deref(), config, now,
+    ) {
+        Ok(created) => created,
+        Err(response) => return response,
+    };
     let managed = match crate::managed::load(config) {
         Ok(policy) => policy,
         Err(_) => return error(503, crate::managed::UNAVAILABLE),
@@ -583,6 +596,20 @@ pub(super) fn respond_api_prompt_inner<'a>(
             accept(json_response(202, &receipt));
         }
     }
+    augmentation.retrieve_accepted(
+        &mut resolved,
+        &mut explicit,
+        &AdmittedLimits {
+            cli_arguments,
+            history_window: turn.history_window,
+            interactive_pin: turn.interactive_pin,
+            supplement_bytes: config
+                .and_then(|cfg| cfg.frozen_context.as_ref())
+                .map(|_| crate::context_packet::Audience::Orchestrator.bytes()),
+        },
+        config,
+    );
+    turn.note_retrieval(&augmentation);
     let dispatch = prompt_dispatch::Dispatch {
         recording: recording.is_some(),
         recorded_prompt: user_message.as_ref().map_or(&raw_prompt, |message| &message.content),

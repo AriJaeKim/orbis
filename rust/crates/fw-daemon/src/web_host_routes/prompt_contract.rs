@@ -56,6 +56,10 @@ pub struct PromptRequest {
     pub prompt_id: Option<String>,
     #[serde(default)]
     pub thread_id: Option<String>,
+    /// Create this thread and send the prompt to it. Excludes `thread_id`. A retry
+    /// with the same thread id, or the same request id, reuses the thread.
+    #[serde(default)]
+    pub(crate) create_thread: Option<crate::http::CreateThreadBody>,
     /// Dispatch using the stored thread's settings/history and save the turn there.
     #[serde(default)]
     pub record_in_thread: bool,

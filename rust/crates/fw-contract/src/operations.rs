@@ -215,6 +215,22 @@ pub struct ThreadPatch {
     pub archived: Option<bool>,
 }
 
+/// A thread to create, with the defaults of `POST /v1/threads`.
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PromptThreadCreate {
+    /// Omitted: derived from `client_request_id`, else `prompt_id`, so a retry finds the same thread.
+    pub id: Option<String>,
+    pub title: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub project_id: Option<String>,
+    /// Null or "" uses the model default.
+    pub effort: Option<String>,
+    /// Text stored as the first user message. Omitted: the prompt.
+    pub initial_message: Option<String>,
+}
+
 #[derive(JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PromptRequest {
@@ -256,6 +272,9 @@ pub struct PromptRequest {
     pub prompt_id: Option<String>,
     #[serde(default)]
     pub thread_id: Option<String>,
+    /// Create this thread and run the prompt in it. Replaces `thread_id`; safe to retry.
+    #[serde(default)]
+    pub create_thread: Option<PromptThreadCreate>,
     #[serde(default)]
     pub record_in_thread: bool,
     #[serde(default)]

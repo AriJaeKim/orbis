@@ -30,26 +30,52 @@ fn new_threads_default_to_auto_and_preserve_explicit_bonsai() {
     assert_eq!(explicit.model, "bonsai-2.5-27b");
 }
 
-#[derive(Deserialize)]
+/// A new thread, from `POST /v1/threads` or `create_thread` on `POST /v1/prompt`.
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct CreateThreadBody {
+pub(crate) struct CreateThreadBody {
     #[serde(default)]
-    pub(super) id: Option<String>,
+    pub(crate) id: Option<String>,
     #[serde(default, deserialize_with = "supplied_title")]
-    pub(super) title: Option<String>,
+    pub(crate) title: Option<String>,
     #[serde(default = "default_thread_provider")]
-    pub(super) provider: String,
+    pub(crate) provider: String,
     #[serde(default = "default_thread_model")]
-    pub(super) model: String,
+    pub(crate) model: String,
     #[serde(default)]
-    pub(super) project_id: Option<String>,
+    pub(crate) project_id: Option<String>,
     /// Saved reasoning effort for the thread. Null or "" keeps the default.
     #[serde(default)]
-    pub(super) effort: Option<String>,
+    pub(crate) effort: Option<String>,
     /// First user prompt, recorded atomically with the new thread so a send
     /// that fails afterwards cannot leave an empty thread behind.
     #[serde(default)]
-    pub(super) initial_message: Option<String>,
+    pub(crate) initial_message: Option<String>,
+}
+
+/// What `CreateThreadBody` asks the thread store to create.
+pub(crate) struct NewChat {
+    pub(crate) thread: NewThread,
+    pub(crate) initial_message: Option<String>,
+    /// The title is a placeholder that the first message replaces.
+    pub(crate) pending_title: bool,
+    pub(crate) effort: Option<String>,
+}
+
+impl CreateThreadBody {
+    pub(crate) fn into_parts(self) -> NewChat {
+        let pending_title = self.title.is_none();
+        let thread = NewThread {
+            id: self.id,
+            title: self.title.unwrap_or_else(|| {
+                crate::text_generation_prompts::placeholder_thread_title("Orbis", 0)
+            }),
+            provider: self.provider,
+            model: self.model,
+            project_id: self.project_id,
+        };
+        NewChat { thread, initial_message: self.initial_message, pending_title, effort: self.effort }
+    }
 }
 
 #[derive(Default, Deserialize, PartialEq)]

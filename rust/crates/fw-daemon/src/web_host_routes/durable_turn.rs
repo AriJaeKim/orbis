@@ -18,6 +18,7 @@ use std::sync::Mutex;
 mod dependencies;
 mod events;
 mod lineage;
+mod timing;
 #[cfg(test)]
 mod dependency_tests;
 #[cfg(test)]
@@ -116,6 +117,7 @@ fn connect(dir: &std::path::Path) -> rusqlite::Result<Connection> {
     {
         db.execute_batch("ALTER TABLE turns ADD COLUMN tool_calls TEXT")?;
     }
+    timing::add_columns(&db)?;
     db.execute_batch("CREATE INDEX IF NOT EXISTS turn_events_lookup
                       ON turn_events(thread_id, prompt_id, kind, seq)")?;
     // SQLite stores rowid after thread_id. A reverse scan yields the newest
@@ -231,8 +233,8 @@ impl Journal {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|_| unavailable())?;
         let n = db.execute(
-            "INSERT INTO turns(prompt_id, thread_id, provider, model, status, started_at, updated_at, owner, payload_sha256)
-             VALUES(?1,?2,?3,?4,'accepted',?5,?5,?6,?7) ON CONFLICT(prompt_id) DO NOTHING",
+            "INSERT INTO turns(prompt_id, thread_id, provider, model, status, started_at, updated_at, accepted_at, owner, payload_sha256)
+             VALUES(?1,?2,?3,?4,'accepted',?5,?5,?5,?6,?7) ON CONFLICT(prompt_id) DO NOTHING",
             params![id, thread, req.provider, req.model, Utc::now().to_rfc3339(), owner, payload],
         ).map_err(|_| unavailable())?;
         if n == 1 {
@@ -245,6 +247,8 @@ impl Journal {
                 finished: false,
                 reply_id: None,
                 tool_calls: None,
+                rag_ms: None,
+                marks: TurnMarks::default(),
             });
         }
         let (response, status) = stored_receipt(&db, id, thread, payload).map_err(|_| unavailable())?;
@@ -287,6 +291,7 @@ impl Journal {
                 {
                     result["tool_calls"] = calls;
                 }
+                timing::read(row, &mut result)?;
                 Ok(result)
             })
             .ok()
@@ -348,8 +353,15 @@ pub(super) struct Running {
     pub(super) reply_id: Option<String>,
     /// Serialized `ToolCallRecord` list of the attempt.
     pub(super) tool_calls: Option<String>,
+    /// Measured retrieval time, saved at launch and at the end, because a turn can end
+    /// without launching. `None` when no retrieval ran.
+    pub(super) rag_ms: Option<u64>,
+    pub(super) marks: TurnMarks,
 }
 impl Running {
+    fn rag_ms_column(&self) -> Option<i64> {
+        self.rag_ms.and_then(|ms| i64::try_from(ms).ok())
+    }
     /// `accepted -> running`, immediately before execution starts. Refused
     /// when this owner no longer holds an accepted row.
     pub(super) fn launch(&mut self) -> Result<(), Response> {
@@ -360,9 +372,9 @@ impl Running {
             .map_err(unavailable)?;
         let changed = db
             .execute(
-                "UPDATE turns SET status='running', launched_at=?1, updated_at=?1
+                "UPDATE turns SET status='running', launched_at=?1, updated_at=?1, rag_ms=?4
                  WHERE prompt_id=?2 AND owner=?3 AND status='accepted'",
-                params![Utc::now().to_rfc3339(), self.id, self.owner],
+                params![Utc::now().to_rfc3339(), self.id, self.owner, self.rag_ms_column()],
             )
             .map_err(unavailable)?;
         if changed != 1 {
@@ -392,15 +404,16 @@ impl Running {
     ) -> rusqlite::Result<bool> {
         let db = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let changed = db.execute(
-            "UPDATE turns SET status=?, error=?, reply_id=?, tool_calls=?, updated_at=?
+            "UPDATE turns SET status=?, error=?, reply_id=?, tool_calls=?, rag_ms=?, updated_at=?
              WHERE prompt_id=? AND owner=?
              AND status NOT IN ('completed','failed','cancelled')",
-            params![status, code, self.reply_id, self.tool_calls, Utc::now().to_rfc3339(),
-                self.id, self.owner],
+            params![status, code, self.reply_id, self.tool_calls, self.rag_ms_column(),
+                Utc::now().to_rfc3339(), self.id, self.owner],
         )?;
         if changed != 1 {
             return Ok(false);
         }
+        timing::save_marks(&db, &self.id, &self.marks)?;
         let payload = code.map(|code| json!({"error": code}));
         events::record_turn(&db, &self.id, status, payload.as_ref())?;
         if status == "cancelled" {

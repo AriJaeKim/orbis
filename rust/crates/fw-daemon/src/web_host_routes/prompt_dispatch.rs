@@ -2,6 +2,11 @@
 
 use super::*;
 
+mod explicit;
+mod launch_gate;
+pub(super) use explicit::{check_explicit, explicit_policy};
+pub(super) use launch_gate::{estop_dir, estopped};
+
 use super::prompt_provider_selection::supported_thread_effort;
 use fw_core::managed_policy::ManagedPolicy;
 
@@ -33,47 +38,6 @@ pub(super) struct Outcome {
     pub attempts: Vec<PromptAttemptRecord>,
     pub started: Instant,
     pub sent: SentPrompt,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn explicit_policy(
-    auto: Option<&AutoRoutePolicy>,
-    config: Option<&WebHostConfig>,
-    toggles: Option<&ToggleState>,
-    mut task: DispatchEvalRequest,
-    raw_prompt: &str,
-    resolved: &ResolvedPromptRequest,
-    interactive_pin: bool,
-) -> Result<Option<AutoRoutePolicy>, Response> {
-    if auto.is_some() || config.is_some_and(|cfg| cfg.schedule_auto) {
-        return Ok(None);
-    }
-    let mut policy = AutoRoutePolicy::default();
-    policy.sync_ml_isolation(toggles);
-    task.inspect_prompt(raw_prompt);
-    policy.task = Some(task);
-    check_explicit(&mut policy, resolved, interactive_pin)?;
-    Ok(Some(policy))
-}
-
-/// Check both the initial context and the final outbound request before any thread write.
-pub(super) fn check_explicit(
-    policy: &mut AutoRoutePolicy,
-    resolved: &ResolvedPromptRequest,
-    interactive_pin: bool,
-) -> Result<(), Response> {
-    resolved.inspect_outbound(policy);
-    if policy.excludes_ml_target(&resolved.provider, resolved.model.as_deref()) {
-        return Err(error(409, "claude_ml_context_excluded"));
-    }
-    if policy.claude_ml_context_isolation
-        && policy.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context)
-        && !(interactive_pin && crate::runner::targets::ml_model(&resolved.provider).is_some())
-        && !crate::runner::targets::ml_target(&resolved.provider, resolved.model.as_deref().unwrap_or_default())
-    {
-        return Err(error(409, "ml_provider_excluded"));
-    }
-    Ok(())
 }
 
 pub(super) enum PromptRoute<'a> {
@@ -229,6 +193,7 @@ fn read_only_console<'a>(
         state.map(|s| s.safety_guardrails.claude_ml_context_isolation), config,
         services.now, None, turn, None, None,
     )?;
+    turn.note_retrieval(&augmentation);
     if resolved.provider != "auto" || !resolved.attachments.is_empty() {
         return Err(denied());
     }
@@ -318,6 +283,9 @@ pub(super) fn delegate_turn<'a>(
     };
     if thread_prompt_interrupted() {
         return error(409, "prompt_interrupted");
+    }
+    if config.is_some_and(estopped) {
+        return error(503, crate::estop::BLOCKED);
     }
     // Placement owns prompt preparation. Never consume queued steers or wakes for a raw packet.
     input["prompt"] = Value::String(req.prompt);
@@ -460,6 +428,24 @@ pub(super) fn dispatch(
         policy
     });
     let explicit = explicit.unwrap_or_default();
+    // Stop or ESTOP can arrive during retrieval. Such a turn stays `accepted` until
+    // it ends: it never counts as running and no provider starts.
+    if thread_prompt_interrupted() {
+        return Ok(Outcome {
+            result: Err(PromptError::InvalidInput("prompt_interrupted".into())),
+            attempts: Vec::new(),
+            started: Instant::now(),
+            sent: SentPrompt {
+                as_prepared: true,
+                history_limit: executor.history_limit(
+                    resolved, auto_route_policy.is_some_and(|p| p.task_routing_applied),
+                ),
+            },
+        });
+    }
+    if config.is_some_and(estopped) {
+        return Err(error(503, crate::estop::BLOCKED));
+    }
     if let Some(running) = turn.durable.as_mut() {
         running.launch()?;
     }
@@ -489,6 +475,13 @@ pub(super) fn dispatch(
             turn.dispatched = true;
             turn.handoff_memory();
             augmentation.handoff(config, prompt_id.as_deref());
+            let spawned_at = Utc::now();
+            if let Some(running) = turn.durable.as_mut() {
+                running.marks.spawned_at = Some(spawned_at);
+            }
+            if let Some((store, id)) = trace_store.zip(prompt_id.as_deref()) {
+                store.mark_spawned(id, spawned_at);
+            }
         }
     };
     let (exec_result, exec_attempts): (
@@ -523,6 +516,7 @@ pub(super) fn dispatch(
             Ok(success) => (Ok(success.output), success.attempts),
             Err(failure) => {
                 if failure.no_eligible_provider && !thread_prompt_interrupted() {
+                    turn.note_marks(trace_store, prompt_id.as_deref());
                     return Err(prompt_execution_response::with_attempts(
                         error(503, "no_eligible_provider"), &failure.attempts,
                     ));

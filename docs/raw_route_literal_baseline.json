@@ -149,8 +149,7 @@
     "/v1/file-policy/check": 1
   },
   "desktop/src/instantSend.test.ts": {
-    "/v1/prompt": 1,
-    "/v1/threads": 3
+    "/v1/prompt": 1
   },
   "desktop/src/pacingPersistence.ts": {
     "/v1/providers/pacing-mode": 1,

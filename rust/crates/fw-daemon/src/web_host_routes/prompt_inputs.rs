@@ -415,6 +415,7 @@ pub(crate) fn respond_with_delegation(
         None,
         &mut turn,
     );
+    let response = prompt_new_thread::with_thread_id(response, turn.new_thread.as_deref());
     turn.finish(&response);
     response
 }

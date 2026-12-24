@@ -80,6 +80,10 @@ pub(super) fn validate_prompt(
         Ok(v) => v,
         Err(_) => return Break(error(400, "invalid_request")),
     };
+    turn.new_thread = match prompt_new_thread::assign_id(&mut req) {
+        Ok(id) => id,
+        Err(response) => return Break(response),
+    };
     normalize_request_project(&mut req.project);
     if let Some(target) = req.target_node.as_deref()
         && (target != "auto" || req.read_only != Some(true) || req.thread_id.is_none()
