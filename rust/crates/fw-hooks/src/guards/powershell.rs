@@ -7,6 +7,8 @@
 mod expression;
 mod keyword;
 mod native;
+mod parts;
+mod runners;
 mod statement;
 mod suspects;
 
@@ -16,7 +18,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use expression::First;
-pub(super) use native::{needs_quotes, split as split_words};
+pub(super) use native::{needs_quotes, split as split_words, write as write_words};
 use statement::{Mode, Place, Statement};
 
 /// How deep commands within a command are read.
@@ -41,6 +43,8 @@ pub(super) enum Extent {
     Whole,
     /// The rest is nested too deep, or versions of PowerShell read it in different ways.
     Part,
+    /// It runs something that only running the text would tell.
+    Unclear,
     /// It has a part that is broken. If the reader is right, no command is missing.
     Broken,
 }
@@ -77,6 +81,8 @@ struct Numbers {
     /// Whether something in the name of a command was left out as broken, or a `--%` in quotes may
     /// hide text that was read.
     broken: Cell<bool>,
+    /// Whether a command runs a text that only running it would tell.
+    asks: Cell<bool>,
 }
 
 impl Numbers {
@@ -92,6 +98,8 @@ struct Reader<'a> {
     depth: usize,
     /// Whether the current word is the name of a command. In there, `$(...)` is only text.
     names: bool,
+    /// Whether nobody uses the commands that it writes.
+    dry: bool,
     numbers: &'a Numbers,
     out: &'a mut String,
 }
@@ -193,6 +201,7 @@ fn commands_of(text: &str, numbers: &Numbers) -> (String, Extent) {
         at: 0,
         depth: 0,
         names: false,
+        dry: false,
         numbers,
         out: &mut out,
     };
@@ -200,6 +209,7 @@ fn commands_of(text: &str, numbers: &Numbers) -> (String, Extent) {
         _ if numbers.may_differ() => (out, Extent::Part),
         Err(Stop::Deep) => (out, Extent::Part),
         Err(Stop::Broken) => (String::new(), Extent::Broken),
+        Ok(()) if numbers.asks.get() => (out, Extent::Unclear),
         Ok(()) if numbers.broken.get() => (out, Extent::Broken),
         Ok(()) => (out, Extent::Whole),
     }
@@ -234,9 +244,11 @@ impl Reader<'_> {
 
     /// Ends the command, and writes it.
     fn finish(&mut self, now: &mut Statement) -> Read<()> {
-        if now.finish(self.out)? {
+        let (hides, words) = now.finish(self.out)?;
+        if hides {
             self.numbers.broken.set(true);
         }
+        self.evaluate(&words);
         Ok(())
     }
 
@@ -277,6 +289,7 @@ impl Reader<'_> {
             at: 0,
             depth: self.depth,
             names: false,
+            dry: self.dry,
             numbers: self.numbers,
             out: self.out,
         };
@@ -402,6 +415,12 @@ impl Reader<'_> {
                     now.end_word();
                 }
                 match self.next()? {
+                    '(' if !member => {
+                        if let Some(texts) = self.group(now, Block::Commands)? {
+                            now.strings(&texts);
+                            return Ok(());
+                        }
+                    }
                     '(' => self.block(Some(')'), Block::Commands)?,
                     '{' => self.block(Some('}'), Block::Table)?,
                     quote => {
@@ -418,10 +437,10 @@ impl Reader<'_> {
             }
             '$' => self.variable(now)?,
             '(' if now.is_member() => {
-                let (from, runs) = (self.at, now.names_runner());
+                let from = self.at;
                 self.block(Some(')'), Block::Group)?;
-                if runs {
-                    self.run_text(from)?;
+                if let Some(runner) = now.names_runner() {
+                    self.run_arguments(from, runner)?;
                 }
                 now.call();
             }
@@ -433,13 +452,16 @@ impl Reader<'_> {
                 self.block(Some(')'), Block::Table)?;
                 now.value();
             }
-            '(' | '{' => {
+            '(' => {
                 now.end_word();
-                if c == '(' {
-                    self.block(Some(')'), now.group_kind())?;
-                } else {
-                    self.block(Some('}'), now.body(block))?;
+                match self.group(now, now.group_kind())? {
+                    Some(texts) => now.strings(&texts),
+                    None => now.group(c, block),
                 }
+            }
+            '{' => {
+                now.end_word();
+                self.block(Some('}'), now.body(block))?;
                 now.group(c, block);
             }
             '[' if now.takes_index() => {
@@ -505,25 +527,16 @@ impl Reader<'_> {
         Ok(())
     }
 
-    /// Writes the text at `from` as a command if it is a string, as in `[scriptblock]::Create('a')`.
-    fn run_text(&mut self, from: usize) -> Read<()> {
-        let end = std::mem::replace(&mut self.at, from);
-        let blanks = self.rest().len() - keyword::skip_blanks(self.rest()).len();
-        self.at += blanks;
-        let text = match self.next()? {
-            c if is_quote(c) => self.string(c)?,
-            '@' if self.peek().is_some_and(is_quote) => {
-                let quote = self.next()?;
-                self.here_string(is_double(quote))?
-            }
-            _ => String::new(),
-        };
-        self.at = end;
-        if !text.is_empty() {
-            let words = ["powershell", "-command", &text].map(str::to_owned);
-            native::write(&words, self.out);
+    /// Reads the rest of a `(...)` that holds `block` and may be a value. Returns the texts in it
+    /// if those are arguments.
+    fn group(&mut self, now: &mut Statement, block: Block) -> Read<Option<Vec<String>>> {
+        now.end_word();
+        let texts = self.literals().filter(|_| now.takes_value());
+        if texts.is_none() && now.pushes() {
+            self.numbers.asks.set(true);
         }
-        Ok(())
+        self.block(Some(')'), block)?;
+        Ok(texts)
     }
 
     /// Reads a redirect after its `>`.
@@ -589,10 +602,11 @@ impl Reader<'_> {
                 now.call();
             }
             Some('(') => {
-                now.end_word();
                 self.at += 1;
-                self.block(Some(')'), Block::Commands)?;
-                now.value();
+                match self.group(now, Block::Commands)? {
+                    Some(texts) => now.strings(&texts),
+                    None => now.value(),
+                }
             }
             Some('{') => {
                 let name = self.braces()?;

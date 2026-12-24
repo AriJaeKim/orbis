@@ -102,13 +102,6 @@ pub(super) fn is_label(name: &str) -> bool {
     })
 }
 
-/// Whether the last member in `name` makes a command of a text.
-pub(super) fn makes_command(name: &str) -> bool {
-    let name = name.rsplit(['.', ':']).next().unwrap_or_default();
-    let known = ["create", "newscriptblock", "invokescript", "addscript"];
-    known.iter().any(|known| known.eq_ignore_ascii_case(name))
-}
-
 /// Skips blanks and comments.
 pub(super) fn skip_blanks(text: &str) -> &str {
     let mut text = text.trim_start();

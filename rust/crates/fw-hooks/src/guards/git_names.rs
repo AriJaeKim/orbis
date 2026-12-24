@@ -140,10 +140,13 @@ fn may_hide_git(text: &str) -> bool {
     if text.contains('$') && text.match_indices('\\').any(coded) || text.contains("`u{") {
         return true;
     }
+    // PowerShell joins the two in `'g' + ('it')`.
+    let joins = text.contains('+');
     let mut last = ['\0'; 3];
     text.chars()
         .filter(|c| {
             !"'\"\\^$`\r\n\u{2018}\u{2019}\u{201a}\u{201b}\u{201c}\u{201d}\u{201e}".contains(*c)
+                && !(joins && (c.is_whitespace() || "+()".contains(*c)))
         })
         .any(|c| {
             last = [last[1], last[2], c.to_ascii_lowercase()];
@@ -232,6 +235,54 @@ pub(super) fn runs_words<'a>(words: impl IntoIterator<Item = &'a str>) -> bool {
         starts = keyword || (starts && (word.starts_with('-') || is_assignment(word)));
     }
     false
+}
+
+/// Whether a command in `text` may be a program that runs its input, but not as a shell does.
+pub(super) fn names_interpreter(text: &str) -> bool {
+    let breaks = |c: char| c.is_whitespace() || ";|&(){}<>`'\"".contains(c);
+    text.split(breaks).any(|word| {
+        let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        let name = name.to_ascii_lowercase();
+        let name = name.strip_suffix(".exe").unwrap_or(&name);
+        // Such as `python3.12`.
+        let name = name.trim_end_matches(|c: char| c == '.' || c.is_ascii_digit());
+        matches!(
+            name,
+            "python"
+                | "pythonw"
+                | "pypy"
+                | "py"
+                | "node"
+                | "nodejs"
+                | "deno"
+                | "bun"
+                | "perl"
+                | "ruby"
+                | "php"
+                | "lua"
+                | "tclsh"
+                | "osascript"
+        )
+    })
+}
+
+/// Whether a script for such a program may start others. Many only write text that names Git.
+pub(super) fn starts_programs(script: &str) -> bool {
+    let script = script.to_ascii_lowercase();
+    let ways = [
+        "system",
+        "exec",
+        "spawn",
+        "popen",
+        "subprocess",
+        "`",
+        "qx",
+        "%x",
+        "run",
+        "$(",
+        "fork",
+    ];
+    ways.iter().any(|way| script.contains(way))
 }
 
 /// Whether a command in `text` may run what it reads from its input, or another text.

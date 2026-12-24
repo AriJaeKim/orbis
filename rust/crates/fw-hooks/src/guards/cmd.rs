@@ -89,6 +89,21 @@ fn unquote(text: &str) -> Vec<String> {
     texts
 }
 
+/// What `cmd` makes of `text` as it reads it once. In quotes, a `^` stands for itself.
+fn unescape(text: &str) -> String {
+    let (mut out, mut quoted) = (String::with_capacity(text.len()), false);
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        quoted ^= c == '"';
+        out.extend(if c == '^' && !quoted {
+            chars.next()
+        } else {
+            Some(c)
+        });
+    }
+    out
+}
+
 fn commands(text: &str, nesting: usize) -> Vec<Vec<String>> {
     let mut reader = Reader {
         text,
@@ -230,9 +245,13 @@ impl<'a> Reader<'a> {
                     let Some(set) = self.rest().strip_prefix('(') else {
                         continue;
                     };
-                    let mut quoted = false;
+                    let (mut quoted, mut escaped) = (false, false);
                     let end = set.find(|c| {
+                        if std::mem::take(&mut escaped) {
+                            return false;
+                        }
                         quoted ^= c == '"';
+                        escaped = c == '^' && !quoted;
                         c == ')' && !quoted
                     });
                     let set = &set[..end.unwrap_or(set.len())];
@@ -242,7 +261,10 @@ impl<'a> Reader<'a> {
                         (self.nesting.checked_sub(1), text.starts_with(['\'', '`']))
                     {
                         let text = text[1..].strip_suffix(['\'', '`']).unwrap_or(&text[1..]);
-                        self.out.extend(commands(&text.replace('^', ""), nesting));
+                        // It starts another `cmd` for that.
+                        for text in unquote(&unescape(text)) {
+                            self.out.extend(commands(&text, nesting));
+                        }
                     }
                 }
                 "" => {

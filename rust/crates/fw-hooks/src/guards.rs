@@ -35,6 +35,7 @@ mod desktop;
 mod git_names;
 mod heredocs;
 mod keywords;
+mod marks;
 mod powershell;
 pub use desktop::valid_matcher;
 mod protected_branches;

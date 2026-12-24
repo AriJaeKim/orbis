@@ -41,8 +41,8 @@ fn r21_commands_in_redirects_run_first() {
     ]);
     // The last checkout is on `topic`.
     all_allowed(&[
-        "cat < <(git checkout main); git checkout topic; git commit -m x",
-        "git checkout main; echo x > $(git checkout topic; echo a); git commit -m x",
+        "cat < <(git checkout main); git switch topic; git commit -m x",
+        "git checkout main; echo x > $(git switch topic; echo a); git commit -m x",
         "git commit -m x; echo x > $(git checkout main; echo a)",
     ]);
 }

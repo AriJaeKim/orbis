@@ -170,7 +170,6 @@ fn r33_asks_what_a_substitution_gives_to_a_push() {
         "git push `echo origin` main",
         "git push origin $(echo main)",
         "git push origin main$()",
-        "git push origin $('main')",
         "git push origin \"$(echo main)\"",
         "git push origin \"`echo main`\"",
         "git $(echo push) origin main",
