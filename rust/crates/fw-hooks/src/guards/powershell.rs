@@ -8,6 +8,7 @@ mod expression;
 mod keyword;
 mod native;
 mod statement;
+mod suspects;
 
 use std::cell::Cell;
 use std::sync::LazyLock;
@@ -25,13 +26,23 @@ const UNKNOWN: &str = "\u{fffd}";
 
 /// Why the reader stopped.
 enum Stop {
-    /// PowerShell cannot read the text either, so it runs nothing at all.
+    /// By these rules, PowerShell cannot read the text either, and runs nothing at all.
     Broken,
     /// The text is nested too deep to follow.
     Deep,
 }
 
 type Read<T> = Result<T, Stop>;
+
+/// How much of a text was read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Extent {
+    Whole,
+    /// The rest is nested too deep, or versions of PowerShell read it in different ways.
+    Part,
+    /// It has a part that is broken. If the reader is right, no command is missing.
+    Broken,
+}
 
 /// What a part of the text holds.
 #[derive(Clone, Copy, PartialEq)]
@@ -60,6 +71,8 @@ struct Numbers {
     found: Cell<usize>,
     /// Whether one was found that not each newer version reads in the same way.
     unclear: Cell<bool>,
+    /// Whether something in the name of a command was left out as broken.
+    broken: Cell<bool>,
 }
 
 impl Numbers {
@@ -117,15 +130,16 @@ fn names_member(text: &str) -> bool {
         || ["<#", "`\r", "`\n"].iter().any(|to| text.starts_with(to))
 }
 
-/// The length of `>`, `*>`, `2>&1` and the like at the start of a command.
-fn stream(text: &str) -> Option<usize> {
+/// The length of `>`, `*>`, `2>&1` and the like at the start of a command. `called` says
+/// whether that stands after an `&` or a dot.
+fn stream(text: &str, called: bool) -> Option<usize> {
     let number = usize::from(text.starts_with(|c| matches!(c, '*' | '1'..='6')));
     let to = text[number..].strip_prefix('>')?;
     let merges = to.starts_with("&1") || to.starts_with("&2");
     match to {
         _ if number > 0 && merges => Some(number + 3),
-        // `2>a` starts with a number.
-        _ if number > 0 && !text.starts_with('*') => None,
+        // `2>a` starts with a number, and `& 2>a` runs `2>`.
+        _ if number > 0 && !text.starts_with('*') && !called => None,
         _ => Some(number + 1 + usize::from(to.starts_with('>'))),
     }
 }
@@ -147,9 +161,9 @@ fn parameter(text: &str) -> (usize, bool) {
 
 /// Writes the commands that PowerShell would find in `text`, one in each line. Those in the
 /// arguments and in the names of files stand before the command that has them. Redirects,
-/// comments and expressions are left out. Returns also whether all of the text was read.
-/// Versions of PowerShell may read it in different ways, and none may be able to read it.
-pub(super) fn commands(text: &str) -> Vec<(String, bool)> {
+/// comments and expressions are left out. Versions of PowerShell may read the text in different
+/// ways. Without a command, `suspects` tells what a broken text may run after all.
+pub(super) fn commands(text: &str) -> Vec<(String, Extent)> {
     let read = |newer| {
         let numbers = Numbers {
             newer,
@@ -158,12 +172,17 @@ pub(super) fn commands(text: &str) -> Vec<(String, bool)> {
         (commands_of(text, &numbers), numbers.found.get() > 0)
     };
     let (older, differs) = read(false);
-    let newer = differs.then(|| read(true).0).flatten();
-    older.into_iter().chain(newer).collect()
+    let newer = differs.then(|| read(true).0);
+    std::iter::once(older).chain(newer).collect()
 }
 
-/// The commands as one version of PowerShell finds them. Nothing if it cannot read the text.
-fn commands_of(text: &str, numbers: &Numbers) -> Option<(String, bool)> {
+/// The arguments of each Git that may run in a broken text. Nothing if that cannot be told.
+pub(super) fn suspects(text: &str) -> Option<Vec<Vec<String>>> {
+    suspects::find(text)
+}
+
+/// The commands as one version of PowerShell finds them. None if the text is broken.
+fn commands_of(text: &str, numbers: &Numbers) -> (String, Extent) {
     let mut out = String::new();
     let mut reader = Reader {
         text,
@@ -174,8 +193,11 @@ fn commands_of(text: &str, numbers: &Numbers) -> Option<(String, bool)> {
         out: &mut out,
     };
     match reader.block(None, Block::Script) {
-        Err(Stop::Broken) if !numbers.may_differ() => None,
-        read => Some((out, read.is_ok() && !numbers.may_differ())),
+        _ if numbers.may_differ() => (out, Extent::Part),
+        Err(Stop::Deep) => (out, Extent::Part),
+        Err(Stop::Broken) => (String::new(), Extent::Broken),
+        Ok(()) if numbers.broken.get() => (out, Extent::Broken),
+        Ok(()) => (out, Extent::Whole),
     }
 }
 
@@ -215,7 +237,8 @@ impl Reader<'_> {
         let mut now = Statement::first(block);
         loop {
             let c = self.peek();
-            if now.stops_parsing(c) {
+            // The values of a `switch` are no arguments.
+            if block != Block::Switch && now.stops_parsing(c) {
                 self.verbatim(&mut now);
                 continue;
             }
@@ -294,10 +317,15 @@ impl Reader<'_> {
                 now.finish(self.out)?;
                 now.pipe(Place::Pipe);
             }
-            '&' if now.is_empty() => now.restart(Mode::Command),
             '&' => {
-                now.finish(self.out)?;
-                now.next(block);
+                // A `return` and the like may stand right before it.
+                now.end_word();
+                if now.is_empty() {
+                    now.restart(Mode::Command);
+                } else {
+                    now.finish(self.out)?;
+                    now.next(block);
+                }
             }
             ')' | '}' => return Err(Stop::Broken),
             ',' => {
@@ -327,9 +355,11 @@ impl Reader<'_> {
             // PowerShell has no such redirect.
             '<' if !now.in_word() => return Err(Stop::Broken),
             '>' if now.takes_redirect() && !names => self.redirect(now)?,
-            '>' | '*' | '1'..='6' if names && stream(&self.text[from..]).is_some() => {
+            '>' | '*' | '1'..='6'
+                if names && stream(&self.text[from..], !now.is_empty()).is_some() =>
+            {
                 let text = &self.text[from..];
-                let len = stream(text).unwrap_or_default();
+                let len = stream(text, !now.is_empty()).unwrap_or_default();
                 now.command(&text[..len]);
                 self.at = from + len;
             }
@@ -442,7 +472,7 @@ impl Reader<'_> {
     /// Goes on after a line break.
     fn end_line(&mut self, now: &mut Statement, block: Block) -> Read<()> {
         now.end_word();
-        if !now.goes_on() && block != Block::Switch {
+        if !now.goes_on(self.rest()) && block != Block::Switch {
             now.finish(self.out)?;
             now.next_line(block, self.rest());
         }
@@ -500,6 +530,11 @@ impl Reader<'_> {
                 self.at += 1;
                 self.expansion(false)?;
                 now.expansion();
+            }
+            // `function $({1}` names it `$(`.
+            Some('(') if now.names_function() => {
+                self.at += 1;
+                now.command("$(");
             }
             Some('(') if now.is_open_member() => {
                 self.at += 1;
@@ -670,6 +705,7 @@ impl Reader<'_> {
                 return match self.nested(&text) {
                     Err(Stop::Broken) if self.names => {
                         self.out.truncate(len);
+                        self.numbers.broken.set(true);
                         Ok(())
                     }
                     read => read,

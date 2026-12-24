@@ -39,6 +39,13 @@ const KEYWORDS: [&str; 33] = [
     "using",
 ];
 
+/// Whether `name` is a keyword in some place, in any case.
+pub(super) fn is_keyword(name: &str) -> bool {
+    KEYWORDS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(name))
+}
+
 /// Finds the keyword `name`, which stands at `place` after the group of the keyword `after`.
 /// `first` says whether no other statement stands before it.
 pub(super) fn find(name: &str, place: Place, after: &str, first: bool) -> Option<&'static str> {
@@ -52,7 +59,7 @@ pub(super) fn find(name: &str, place: Place, after: &str, first: bool) -> Option
     let flows = matches!(keyword, "return" | "throw" | "exit" | "break" | "continue");
     let takes = match place {
         Place::Statement | Place::Assigned => true,
-        Place::Label => matches!(keyword, "foreach" | "while" | "switch" | "do" | "for"),
+        Place::Label => is_loop(keyword),
         Place::Chain => flows,
         Place::Value | Place::Pipe => false,
     };
@@ -66,6 +73,11 @@ pub(super) fn find(name: &str, place: Place, after: &str, first: bool) -> Option
         _ => true,
     };
     (takes && stands).then_some(keyword)
+}
+
+/// Whether a label may stand before `keyword`.
+fn is_loop(keyword: &str) -> bool {
+    matches!(keyword, "foreach" | "while" | "switch" | "do" | "for")
 }
 
 /// Whether the block of a `begin` or the like may follow `keyword` and its group.
@@ -83,8 +95,8 @@ pub(super) fn is_label(name: &str) -> bool {
     })
 }
 
-/// Whether `text`, which starts a line, goes on with the statement of the keyword `after`.
-pub(super) fn goes_on(after: &str, text: &str) -> bool {
+/// Skips blanks and comments.
+pub(super) fn skip_blanks(text: &str) -> &str {
     let mut text = text.trim_start();
     loop {
         let end = if text.starts_with('#') {
@@ -92,16 +104,23 @@ pub(super) fn goes_on(after: &str, text: &str) -> bool {
         } else if text.starts_with("<#") {
             text.find("#>").map(|at| at + 2)
         } else {
-            break;
+            return text;
         };
         text = text[end.unwrap_or(text.len())..].trim_start();
     }
+}
+
+/// Whether a keyword that may follow `after` starts the next line, `text`. A colon stands for a
+/// label.
+pub(super) fn goes_on(after: &str, text: &str) -> bool {
+    let text = skip_blanks(text);
     let next = text.find(|c| !is_name(c)).unwrap_or(text.len());
     let next = text[..next].to_lowercase();
     match after {
         "if" | "elseif" => matches!(&*next, "else" | "elseif"),
         "try" | "catch" => matches!(&*next, "catch" | "finally"),
         "do" => matches!(&*next, "until" | "while"),
+        ":" => is_loop(&next),
         _ => false,
     }
 }
