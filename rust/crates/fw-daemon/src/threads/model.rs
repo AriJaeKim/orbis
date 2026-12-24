@@ -276,6 +276,16 @@ pub struct ThreadPatch {
     pub archived: Option<bool>,
 }
 
+impl ThreadPatch {
+    /// Whether this changes how prompts run, which an external thread's owner controls.
+    pub(crate) fn changes_route(&self) -> bool {
+        self.provider.is_some()
+            || self.model.is_some()
+            || self.permission_ceiling.is_some()
+            || self.effort.is_some()
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ThreadPreferences {
