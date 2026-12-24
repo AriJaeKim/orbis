@@ -2,6 +2,7 @@
 
 use super::bash_escapes::{decode_anywhere, AfterZero};
 use super::bash_quotes::{is_assignment, requote, strip_quotes, Heredocs, Rules};
+use super::powershell;
 use super::redirects::{drop_redirects, Reading, HERE_STRING};
 use fw_core::threat_patterns::shell_args::{is_posix_shell, is_powershell};
 
@@ -116,12 +117,12 @@ fn may_hide_git(text: &str) -> bool {
         let next = text[at + 1..].chars().next();
         next.is_some_and(|c| "xuUc01234567".contains(c))
     };
-    if text.contains('$') && text.match_indices('\\').any(coded) {
+    if text.contains('$') && text.match_indices('\\').any(coded) || text.contains("`u{") {
         return true;
     }
     let mut last = ['\0'; 3];
     text.chars()
-        .filter(|c| !"'\"\\^$\r\n".contains(*c))
+        .filter(|c| !"'\"\\^$`\r\n\u{2018}\u{2019}\u{201a}\u{201b}\u{201c}\u{201d}\u{201e}".contains(*c))
         .any(|c| {
             last = [last[1], last[2], c.to_ascii_lowercase()];
             last == ['g', 'i', 't']
@@ -135,6 +136,11 @@ pub(super) fn mentions_git(text: &str) -> bool {
     }
     if !may_hide_git(text) {
         return false;
+    }
+    // Such as `$a=git push` and g`it, which only PowerShell reads as Git.
+    let powershell = powershell::commands(text);
+    if powershell.is_some_and(|(commands, whole)| !whole || named(&commands)) {
+        return true;
     }
     forms(text).into_iter().any(|form| {
         names_git(&form.text)

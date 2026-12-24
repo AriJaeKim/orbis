@@ -102,12 +102,9 @@ fn r23_descriptors_take_any_subscript() {
         // Dash has no such descriptors.
         "git -C {a[1/1]}>x push origin main",
         "git -C {a[\"1\"]}>x push origin main",
+        // PowerShell passes the block as the folder.
+        "git -C {a[$(echo 1)]}>x push origin main",
     ]);
-    // The guard cannot tell the folder, so it asks.
-    assert_eq!(
-        pushes("git -C {a[$(echo 1)]}>x push origin main"),
-        "unclear"
-    );
 }
 
 #[test]

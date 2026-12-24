@@ -54,6 +54,8 @@ pub(super) enum Role {
     Opens(&'static str),
     /// It is the keyword that ends the innermost open group.
     Closes,
+    /// It is the `{` of `for a in b; { c; }`, so a `}` ends that instead of a `done`.
+    Braces,
     /// An `esac` without a `case`.
     Stray,
 }
@@ -64,6 +66,8 @@ pub(super) struct Keywords {
     next: Next,
     /// Whether the next word may be an assignment.
     assign: bool,
+    /// Whether the commands of a `for` or `select` have not started yet.
+    waits: bool,
 }
 
 impl Keywords {
@@ -73,6 +77,7 @@ impl Keywords {
             shell,
             next: Next::Command { piped: false },
             assign: true,
+            waits: false,
         }
     }
 
@@ -82,6 +87,7 @@ impl Keywords {
             shell,
             next: Next::Text,
             assign: false,
+            waits: false,
         }
     }
 
@@ -203,7 +209,12 @@ impl Keywords {
     fn keyword(&mut self, word: &str, closer: &str) -> Role {
         let bash = self.shell == Syntax::Bash;
         let posix = self.shell != Syntax::PowerShell;
+        let waits = std::mem::take(&mut self.waits);
         let (next, closer) = match word {
+            "{" if waits => {
+                self.next = Next::Command { piped: false };
+                return Role::Braces;
+            }
             "{" => (Next::Command { piped: false }, "}"),
             "}" => return self.end(word, closer),
             "if" if posix => (Next::Command { piped: false }, "fi"),
@@ -217,11 +228,14 @@ impl Keywords {
             "coproc" if bash => (Next::Coproc, ""),
             "[[" if bash => (Next::Test, ""),
             _ => {
+                // This may be the `in` after the name.
+                self.waits = waits;
                 self.assign &= is_assignment(word);
                 (Next::Argument, "")
             }
         };
         self.next = next;
+        self.waits |= bash && matches!(word, "for" | "select");
         match closer {
             "" => Role::Plain,
             closer => Role::Opens(closer),

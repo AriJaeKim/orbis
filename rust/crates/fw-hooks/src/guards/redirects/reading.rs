@@ -9,7 +9,8 @@ pub(in crate::guards) enum Reading {
     Bash,
     /// As Dash does, once `requote` wrote it.
     Dash,
-    /// As it was typed. PowerShell nests its quotes in other ways.
+    /// As it was typed, with quotes that nest nothing. `powershell::commands` writes what
+    /// PowerShell runs, so this one only finds more.
     Typed,
 }
 

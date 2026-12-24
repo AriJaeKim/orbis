@@ -1,11 +1,8 @@
 //! Reads the commands that stand in quotes, and the lines of heredocs.
 
-use super::{read, read_within, unescaped, unit, Reader, Reading};
+use super::{read_within, unescaped, unit, Reader, Reading, NESTING};
 use crate::guards::bash_escapes::unescape;
 use crate::guards::bash_quotes::{first_expansion, requote_all, strip_quotes, Heredocs, Rules};
-
-/// How deep quotes in the name of a file are read, as in `"$(a "$(b)")"`.
-const MAX_QUOTED: usize = 8;
 
 /// With only these after a `$(`, as in `a['$(']`, it runs nothing.
 const ENDS: [char; 5] = ['\'', '"', ')', ']', '}'];
@@ -25,7 +22,11 @@ impl Reader<'_> {
         let (text, mut at) = (self.text, self.at);
         let mut starts = true;
         while at < text.len() {
-            self.steps = self.steps.checked_sub(1)?;
+            let Some(steps) = self.steps.checked_sub(1) else {
+                self.whole = false;
+                return None;
+            };
+            self.steps = steps;
             let rest = &text[at..];
             if starts {
                 let len = rest.find('\n').unwrap_or(rest.len());
@@ -56,8 +57,11 @@ impl Reader<'_> {
             let (from, bodies) = (self.at, self.bodies);
             let known = bodies.borrow_mut().remove(&(from, last));
             let body = known.unwrap_or_else(|| {
-                let (depth, reading) = (self.depth, self.reading);
-                read_within(&text[from..last], false, depth, reading, self.heredocs + 1).text
+                let nesting = (self.depth, self.heredocs + 1);
+                let read = read_within(&text[from..last], false, nesting, self.reading, self.left);
+                // Its lines may be any text, so they may leave something open.
+                self.whole &= read.whole;
+                read.text
             });
             let top = self.top();
             top.out.push_str(&body);
@@ -100,22 +104,23 @@ impl Reader<'_> {
                     (commands, within) = requote_all(&commands, rules);
                 }
             } else if rest.starts_with("$(") && reading == Reading::Typed {
-                let (commands, end) = read(&rest[2..], true, depth, reading);
+                let (commands, end) = self.read(&rest[2..], true, depth);
                 self.add(commands, false);
                 len = end + 2;
             } else if rest.starts_with("$(") && !rest[2..].trim_matches(ENDS).is_empty() {
                 let Some(found) = first_expansion(rest, rules, &mut steps) else {
                     // It runs nothing without an end, but what follows it may.
+                    self.whole &= steps > 0;
                     rest = &rest[2..];
                     continue;
                 };
                 (commands, within, len) = found;
             }
-            self.add(read(&commands, false, depth, reading).0, false);
-            if depth < MAX_QUOTED {
-                for text in within {
-                    self.commands_within(&text, depth + 1);
-                }
+            let (commands, _) = self.read(&commands, false, depth);
+            self.add(commands, false);
+            self.whole &= depth < NESTING || within.is_empty();
+            for text in within.iter().filter(|_| depth < NESTING) {
+                self.commands_within(text, depth + 1);
             }
             rest = &rest[len..];
         }
@@ -134,6 +139,7 @@ impl Reader<'_> {
         // As arithmetic, it also runs the ones in `'$(a)'`.
         self.quoted_commands(&word);
         let text = format!(">{written}");
-        self.add(read(&text, false, self.depth + 1, self.reading).0, false);
+        let (commands, _) = self.read(&text, false, self.depth + 1);
+        self.add(commands, false);
     }
 }

@@ -6,6 +6,26 @@ use crate::guards::bash_escapes::unescape;
 use crate::guards::git_names::runs_text;
 use crate::guards::heredocs::heredoc;
 
+/// Whether a `}` in `text` ends something that starts before it.
+fn ends_brace(text: &str) -> bool {
+    let (mut open, mut quote, mut chars) = (0_usize, None, text.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quote != Some('\'') => {
+                chars.next();
+            }
+            '\'' | '"' if quote.is_none() => quote = Some(c),
+            _ if quote == Some(c) => quote = None,
+            _ if quote.is_some() => {}
+            '{' => open += 1,
+            '}' if open == 0 => return true,
+            '}' => open -= 1,
+            _ => {}
+        }
+    }
+    false
+}
+
 impl Reader<'_> {
     /// Reads `c` at `from`, which is not in quotes, where commands stand.
     pub(super) fn command(&mut self, c: char, from: usize) {
@@ -132,8 +152,8 @@ impl Reader<'_> {
         reader.read();
         self.steps = reader.steps;
         let ends = reader.frames.len() == 1 && reader.steps > 0;
-        // Bash looks for the `}` first, so `${a#<(}` holds none.
-        if !ends || rest[..reader.at].contains('}') {
+        // Some shells look for the `}` first, so `${a#<(}` may hold none.
+        if !ends || ends_brace(&rest[..reader.at]) {
             self.sure &= !ends && reader.steps > 0;
             return false;
         }
