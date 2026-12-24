@@ -509,7 +509,7 @@ impl PromptSteerQueue {
             for item in &mut moved {
                 to.clone_into(&mut item.target_id);
             }
-            moved.extend(bucket.items.drain(..));
+            moved.append(&mut bucket.items);
             moved.make_contiguous().sort_by_key(PromptSteerItem::arrival);
             bucket.items = moved;
             bucket.last_activity = Some(Instant::now());
