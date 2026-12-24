@@ -68,7 +68,27 @@ fn ends_name(c: char) -> bool {
 }
 
 fn named(text: &str) -> bool {
-    text.split(ends_name).any(is_git)
+    text.split(ends_name).any(is_git) || (names_cmd(text) && named_in_cmd(text))
+}
+
+/// Whether `cmd` may read a part of `text`.
+fn names_cmd(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("cmd") || text.contains("comspec")
+}
+
+/// Like `named`, but as `cmd` reads names. `@`, `,` and `=` end one, and the switch before it needs
+/// no blank, as in `/cgit`.
+fn named_in_cmd(text: &str) -> bool {
+    let ends = |c: char| ends_name(c) || "@,=".contains(c);
+    text.split(ends).any(|word| {
+        let glued = word
+            .rsplit('/')
+            .next()
+            .filter(|name| name.len() < word.len());
+        let glued = glued.and_then(|name| name.strip_prefix(['c', 'C', 'k', 'K', 'r', 'R']));
+        is_git(word) || glued.is_some_and(is_git)
+    })
 }
 
 /// Whether a zero byte cuts a word that is the name of Git or starts like it. The rest of

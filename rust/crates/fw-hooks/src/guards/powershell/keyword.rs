@@ -102,6 +102,13 @@ pub(super) fn is_label(name: &str) -> bool {
     })
 }
 
+/// Whether the last member in `name` makes a command of a text.
+pub(super) fn makes_command(name: &str) -> bool {
+    let name = name.rsplit(['.', ':']).next().unwrap_or_default();
+    let known = ["create", "newscriptblock", "invokescript", "addscript"];
+    known.iter().any(|known| known.eq_ignore_ascii_case(name))
+}
+
 /// Skips blanks and comments.
 pub(super) fn skip_blanks(text: &str) -> &str {
     let mut text = text.trim_start();
@@ -117,7 +124,7 @@ pub(super) fn skip_blanks(text: &str) -> &str {
     }
 }
 
-/// Whether a keyword that may follow `after` starts the next line, `text`. A colon stands for a
+/// Whether a keyword that may follow `after`, or stand in its `(...)`, starts the next line, `text`. A colon stands for a
 /// label.
 pub(super) fn goes_on(after: &str, text: &str) -> bool {
     let text = skip_blanks(text);
@@ -128,6 +135,7 @@ pub(super) fn goes_on(after: &str, text: &str) -> bool {
         "if" | "elseif" => matches!(&*next, "else" | "elseif"),
         "try" | "catch" => matches!(&*next, "catch" | "finally"),
         "do" => matches!(&*next, "until" | "while"),
+        "foreach" => next == "in",
         ":" => is_loop(&next),
         _ => false,
     }

@@ -16,13 +16,14 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use expression::First;
+pub(super) use native::{needs_quotes, split as split_words};
 use statement::{Mode, Place, Statement};
 
 /// How deep commands within a command are read.
 const NESTING: usize = 32;
 
 /// Stands for text that only running the command would tell.
-const UNKNOWN: &str = "\u{fffd}";
+pub(super) const UNKNOWN: &str = "\u{fffd}";
 
 /// Why the reader stopped.
 enum Stop {
@@ -54,6 +55,8 @@ enum Block {
     Clean,
     /// `(...)`, which holds one command. No keyword may start it.
     Group,
+    /// The `(...)` after `foreach`. Its `in` may stand in a later line.
+    Foreach,
     /// The `{...}` of a `switch`, which has values before its commands.
     Switch,
     /// `@{a = 1}`, which has names before its commands.
@@ -415,7 +418,11 @@ impl Reader<'_> {
             }
             '$' => self.variable(now)?,
             '(' if now.is_member() => {
+                let (from, runs) = (self.at, now.names_runner());
                 self.block(Some(')'), Block::Group)?;
+                if runs {
+                    self.run_text(from)?;
+                }
                 now.call();
             }
             '{' if now.is_member() => {
@@ -429,7 +436,7 @@ impl Reader<'_> {
             '(' | '{' => {
                 now.end_word();
                 if c == '(' {
-                    self.block(Some(')'), Block::Group)?;
+                    self.block(Some(')'), now.group_kind())?;
                 } else {
                     self.block(Some('}'), now.body(block))?;
                 }
@@ -481,6 +488,12 @@ impl Reader<'_> {
     /// Goes on after a line break.
     fn end_line(&mut self, now: &mut Statement, block: Block) -> Read<()> {
         now.end_word();
+        if block == Block::Foreach
+            && now.is_expression()
+            && keyword::goes_on("foreach", self.rest())
+        {
+            return Ok(());
+        }
         if !now.goes_on(self.rest()) && block != Block::Switch {
             let blocks = now.needs_block();
             self.finish(now)?;
@@ -488,6 +501,27 @@ impl Reader<'_> {
             if blocks {
                 now.expect_block();
             }
+        }
+        Ok(())
+    }
+
+    /// Writes the text at `from` as a command if it is a string, as in `[scriptblock]::Create('a')`.
+    fn run_text(&mut self, from: usize) -> Read<()> {
+        let end = std::mem::replace(&mut self.at, from);
+        let blanks = self.rest().len() - keyword::skip_blanks(self.rest()).len();
+        self.at += blanks;
+        let text = match self.next()? {
+            c if is_quote(c) => self.string(c)?,
+            '@' if self.peek().is_some_and(is_quote) => {
+                let quote = self.next()?;
+                self.here_string(is_double(quote))?
+            }
+            _ => String::new(),
+        };
+        self.at = end;
+        if !text.is_empty() {
+            let words = ["powershell", "-command", &text].map(str::to_owned);
+            native::write(&words, self.out);
         }
         Ok(())
     }

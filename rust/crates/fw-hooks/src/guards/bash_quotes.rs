@@ -55,8 +55,26 @@ pub(super) struct Rules {
 struct Retry {
     at: usize,
     out: usize,
+    apart: usize,
     sure: bool,
     dollar: bool,
+}
+
+/// Where a command starts in `Reader::out`.
+#[derive(Clone, Copy)]
+struct Place {
+    command: usize,
+    /// The same, or where the line with its heredocs starts, which no line break may split.
+    line: usize,
+}
+
+/// An expansion that `Heredocs::Omitted` keeps apart.
+struct Part {
+    /// The command that has it, which runs after it.
+    place: Place,
+    text: String,
+    /// Whether it stands in the lines of a heredoc.
+    lines: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -96,7 +114,10 @@ struct Frame<'a> {
     target: bool,
     cases: usize,
     line: usize,
-    pending: Vec<Heredoc>,
+    /// Where the current command, which may be one around this, starts in `Reader::out`.
+    command: usize,
+    /// The heredocs of this line, and the commands that have them.
+    pending: Vec<(Place, Heredoc)>,
 }
 
 impl Frame<'_> {
@@ -130,8 +151,8 @@ struct Reader<'a> {
     /// Heredocs whose lines have not started yet.
     waiting: usize,
     bodies: Bodies,
-    /// The expansions in the lines of heredocs that were left out.
-    apart: Vec<String>,
+    /// The expansions in the lines of heredocs that were left out, and those within `"..."`.
+    apart: Vec<Part>,
     /// Whether every shell with these rules agrees on this reading.
     sure: bool,
     steps: usize,
@@ -185,11 +206,53 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Writes an expansion within `"..."` as it stands.
+    /// Writes an expansion within `"..."` as it stands, or as `$()` if it is kept apart.
     fn put_raw(&mut self, text: &str) {
+        let apart = self.raw.is_none() && self.rules.heredocs == Heredocs::Omitted;
+        if apart {
+            self.apart.push(Part {
+                place: self.place(),
+                text: text.to_owned(),
+                lines: false,
+            });
+        }
         self.put(Piece::Break);
-        self.put_text(text, |_| true);
+        self.put_text(if apart { "$()" } else { text }, |_| true);
         self.put(Piece::Break);
+    }
+
+    /// Where the current command starts.
+    fn place(&self) -> Place {
+        let command = self.frames.last().map_or(0, |frame| frame.command);
+        let line = self.line().unwrap_or(command);
+        Place { command, line }
+    }
+
+    /// Where the line starts, if it has heredocs so far.
+    fn line(&self) -> Option<usize> {
+        if self.waiting == 0 {
+            return None;
+        }
+        let mut pending = self.frames.iter().flat_map(|frame| &frame.pending);
+        pending.next().map(|(place, _)| place.line)
+    }
+
+    /// Takes the parts of `reader`, whose text goes to the end of `out` if it is `kept`.
+    fn take_parts(&mut self, reader: &mut Reader<'_>, kept: bool) {
+        if reader.apart.is_empty() {
+            return;
+        }
+        let (place, line, end) = (self.place(), self.line(), self.out.len());
+        self.apart.extend(reader.apart.drain(..).map(|part| {
+            let moved = Place {
+                command: end + part.place.command,
+                line: line.unwrap_or(end + part.place.line),
+            };
+            Part {
+                place: if kept { moved } else { place },
+                ..part
+            }
+        }));
     }
 
     /// Opens a frame for the text that starts at `from`.
@@ -209,6 +272,12 @@ impl<'a> Reader<'a> {
             (Kind::Array, _) => Keywords::text(shell),
             _ => Keywords::new(shell),
         };
+        let command = match (kind, self.frames.last()) {
+            (Kind::Text | Kind::Group | Kind::Array | Kind::Substitution, _) | (_, None) => {
+                self.out.len()
+            }
+            (_, Some(top)) => top.command,
+        };
         self.frames.push(Frame {
             kind,
             start: true,
@@ -220,6 +289,7 @@ impl<'a> Reader<'a> {
             target: false,
             cases: 0,
             line: self.at,
+            command,
             pending: Vec::new(),
         });
     }
@@ -295,19 +365,24 @@ impl<'a> Reader<'a> {
         reader.in_backticks = in_backticks;
         reader.run();
         self.steps = reader.steps;
-        self.apart.append(&mut reader.apart);
-        reader.sure.then_some(reader.out)
+        let sure = reader.sure;
+        self.take_parts(&mut reader, sure);
+        sure.then_some(reader.out)
     }
 
-    /// Finds the expansions in the lines of a heredoc. A shell runs them wherever they stand, so
-    /// even after a `#`.
-    fn expansions(&mut self, lines: &str) {
+    /// Finds the expansions in the lines of a heredoc, which the command at `place` has. A shell
+    /// runs them wherever they stand, so even after a `#`.
+    fn expansions(&mut self, lines: &str, place: Place) {
         let nesting = self.nesting.saturating_sub(1);
         let mut reader = Reader::new(lines, self.rules, self.steps, nesting);
         reader.top().kind = Kind::Double;
         reader.scan();
         self.steps = reader.steps;
-        self.apart.extend(written::quoted_expansions(&reader.out));
+        self.apart.extend(reader.apart.into_iter().map(|part| Part {
+            place,
+            lines: true,
+            ..part
+        }));
     }
 
     fn run(&mut self) {
@@ -502,6 +577,7 @@ impl<'a> Reader<'a> {
         let retry = Retry {
             at: self.at,
             out: self.out.len(),
+            apart: self.apart.len(),
             sure: self.sure,
             dollar,
         };
@@ -545,6 +621,7 @@ impl<'a> Reader<'a> {
         };
         self.frames.truncate(at);
         self.out.truncate(retry.out);
+        self.apart.truncate(retry.apart);
         self.raw = self.raw.filter(|&(double, _)| double < at);
         self.waiting = self.frames.iter().map(|frame| frame.pending.len()).sum();
         (self.at, self.sure) = (retry.at, retry.sure);
@@ -560,7 +637,8 @@ impl<'a> Reader<'a> {
     }
 
     fn backtick(&mut self, from: usize) {
-        let double = matches!(self.top().kind, Kind::Double);
+        let kind = self.top().kind;
+        let double = matches!(kind, Kind::Double);
         self.begin_word(from);
         let rest = &self.text[self.at..];
         let mut escaped = false;
@@ -575,9 +653,27 @@ impl<'a> Reader<'a> {
             return;
         };
         self.at += end + 1;
+        let text = &self.text[from..self.at];
+        let quoted = unescape_quotes(text);
         if double {
-            self.put_raw(&unescape_quotes(&self.text[from..self.at]));
+            // In the lines of a heredoc, Bash keeps the backslash of `\"` and Dash drops it.
+            let lines = matches!(self.frames[0].kind, Kind::Double);
+            if lines {
+                self.put_raw(text);
+            }
+            if !lines || quoted != text {
+                self.put_raw(&quoted);
+            }
         } else if self.raw.is_none() {
+            // Dash also drops it in `"${a:-...}"` and `$((...))`.
+            let drops = matches!(kind, Kind::Parameter(_) | Kind::Arithmetic(..));
+            if drops && self.rules.heredocs == Heredocs::Omitted && quoted != text {
+                self.apart.push(Part {
+                    place: self.place(),
+                    text: quoted,
+                    lines: false,
+                });
+            }
             let body = unescape(&rest[..end], &['`', '\\', '$']);
             // Backticks cannot stand in others without an escape.
             let (open, end) = if self.in_backticks {

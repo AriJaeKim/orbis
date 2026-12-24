@@ -29,6 +29,7 @@ pub enum Failure {
 use Failure::Invalid;
 mod bash_escapes;
 mod bash_quotes;
+mod cmd;
 mod commands;
 mod desktop;
 mod git_names;
