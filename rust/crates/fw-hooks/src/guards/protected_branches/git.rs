@@ -1,6 +1,6 @@
 //! What the arguments of `git` do to a protected branch.
 
-use super::{Branch, Checked, Guard, Invalid};
+use super::{expands, Branch, Checked, Guard, Invalid, MAX_DEPTH};
 use crate::guards::git_names::mentions_git;
 use crate::guards::powershell::{write_words, UNKNOWN};
 
@@ -16,6 +16,8 @@ pub(super) enum Target<'a> {
     Unless(&'a str),
     /// To the branch before this one.
     Back,
+    /// To one that was the current one still earlier.
+    Earlier,
 }
 
 /// What a command does that the rules look at.
@@ -28,10 +30,46 @@ enum Action<'a> {
     Goes(Target<'a>),
     /// Renames the first branch, or the current one, to the second.
     Renames(Option<&'a str>, &'a str),
-    /// Runs these commands, and goes somewhere then.
+    /// Runs these commands on the way to a branch.
     Runs(Vec<String>, Target<'a>),
-    /// Runs this one in other repositories.
-    Elsewhere(String),
+    /// Runs these in other repositories.
+    Elsewhere(Vec<String>),
+    /// Runs Git with these arguments in several repositories, which may include this one.
+    Repeats(&'a [String]),
+}
+
+/// The verbs that the rules look at.
+const VERBS: [&str; 13] = [
+    "push",
+    "commit",
+    "checkout",
+    "switch",
+    "branch",
+    "symbolic-ref",
+    "stash",
+    "rebase",
+    "bisect",
+    "submodule",
+    "difftool",
+    "filter-branch",
+    "for-each-repo",
+];
+
+/// How many places are told apart.
+const PLACES: usize = 8;
+
+/// Whether this option of `git` takes the next argument.
+fn takes_value(option: &str) -> bool {
+    matches!(
+        option,
+        "-c" | "-C"
+            | "--work-tree"
+            | "--git-dir"
+            | "--config-env"
+            | "--namespace"
+            | "--attr-source"
+            | "--shallow-file"
+    )
 }
 
 /// Skips the options of `git` that stand before its verb.
@@ -41,22 +79,38 @@ pub(in crate::guards) fn skip_options<T: AsRef<str>>(mut args: &[T]) -> Checked<
         if !a.starts_with('-') {
             break;
         }
-        args = if matches!(
-            a,
-            "-c" | "-C"
-                | "--work-tree"
-                | "--git-dir"
-                | "--config-env"
-                | "--namespace"
-                | "--attr-source"
-                | "--shallow-file"
-        ) {
+        args = if takes_value(a) {
             tail.get(1..).ok_or(Invalid)?
         } else {
             tail
         };
     }
     Ok(args)
+}
+
+/// Names the repository that options such as `-C` choose. Empty for the one of the shell.
+fn place(args: &[String]) -> String {
+    let mut place = String::new();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next().filter(|arg| arg.starts_with('-')) {
+        let value = if takes_value(arg) {
+            args.next()
+        } else {
+            arg.split_once('=').map(|(_, value)| value)
+        };
+        let chooses = ["-C", "--git-dir", "--work-tree"];
+        if !chooses.contains(&arg.split('=').next().unwrap_or(arg)) {
+            continue;
+        }
+        let value = value.unwrap_or_default().trim_end_matches('/');
+        let here = [
+            "", ".", ".git", "./.git", "$PWD", "${PWD}", "$(pwd)", "`pwd`",
+        ];
+        if !here.contains(&value) {
+            place.extend([value, "\n"]);
+        }
+    }
+    place
 }
 
 /// Whether the rules look at what `git` does with `args`.
@@ -90,18 +144,15 @@ fn action(args: &[String]) -> Action<'_> {
             let rest = skip_flags(rest);
             match rest.split_first() {
                 Some((verb, rest)) if verb == "foreach" => {
-                    Action::Elsewhere(command(skip_flags(rest)))
+                    Action::Elsewhere(for_each(skip_flags(rest)))
                 }
                 _ => Action::Nothing,
             }
         }
         // These run what some of their options hold.
-        "difftool" | "filter-branch" | "for-each-repo"
-            if rest.iter().any(|arg| mentions_git(arg) || arg == "push") =>
-        {
-            Action::Unclear
-        }
-        verb if verb.contains(UNKNOWN) => Action::Unclear,
+        "difftool" | "filter-branch" if rest.iter().any(|arg| mentions_git(arg)) => Action::Unclear,
+        "for-each-repo" => Action::Repeats(repeated(rest)),
+        verb if expands(verb) && VERBS.iter().any(|name| may_be(verb, name)) => Action::Unclear,
         _ => Action::Nothing,
     }
 }
@@ -121,21 +172,56 @@ fn command(args: &[String]) -> String {
     text
 }
 
+/// The texts that `git submodule foreach` runs for `args`. A shell reads the first one, and gets
+/// the others as its arguments.
+fn for_each(args: &[String]) -> Vec<String> {
+    let Some((text, rest)) = args.split_first().filter(|(_, rest)| !rest.is_empty()) else {
+        return args.to_vec();
+    };
+    let mut more = String::new();
+    write_words(rest, &mut more);
+    let names = ["\"$@\"", "$@", "$*"].iter();
+    let filled = names.fold(text.clone(), |text, name| {
+        text.replacen(name, more.trim_end(), 2)
+    });
+    vec![text.clone(), format!("{filled} {more}")]
+}
+
+/// The arguments that `git for-each-repo` with `args` gives to Git.
+fn repeated(mut args: &[String]) -> &[String] {
+    while let Some((arg, tail)) = args.split_first().filter(|(arg, _)| arg.starts_with('-')) {
+        args = tail;
+        if arg == "--" {
+            break;
+        }
+        // Git takes the start of a name for the name.
+        if arg.len() > 2 && "--config".starts_with(arg.as_str()) {
+            args = tail.get(1..).unwrap_or_default();
+        }
+    }
+    args
+}
+
 /// The branch that `git branch` with `args` renames.
 fn renames(args: &[String]) -> Action<'_> {
     let (mut moves, mut names) = (false, Vec::new());
+    // Git refuses to delete or to copy a branch at the same time.
+    let mut others = false;
     for arg in args.iter().map(String::as_str) {
         if let Some(name) = arg.strip_prefix("--") {
             moves |= name.len() > 1 && "move".starts_with(name);
+            others |= name.len() > 2 && ["delete", "copy"].iter().any(|to| to.starts_with(name));
         } else if let Some(flags) = arg.strip_prefix('-') {
             // The rest of `-u` is the name of a branch.
             let flags = flags.split('u').next().unwrap_or_default();
             moves |= flags.contains(['m', 'M']);
+            others |= flags.contains(['d', 'D', 'c', 'C']);
         } else {
             names.push(arg);
         }
     }
     match *names {
+        _ if others => Action::Nothing,
         [name] if moves => Action::Renames(None, name),
         [.., old, new] if moves => Action::Renames(Some(old), new),
         _ => Action::Nothing,
@@ -219,17 +305,45 @@ fn around_expansion(word: &str) -> Option<(&str, &str)> {
     Some((&word[..start], &word[end..]))
 }
 
-/// Whether `word` is `name` for some value of what only the shell knows.
+/// The parts of `text` around its variables, such as `$a` and `${a}`.
+fn around_variables(text: &str) -> Vec<&str> {
+    let mut parts = text.split('$');
+    let mut around = vec![parts.next().unwrap_or_default()];
+    around.extend(parts.map(|part| {
+        let is_name = |c: char| c == '_' || c.is_alphanumeric();
+        let len = match part.find('}') {
+            Some(end) if part.starts_with('{') => end + 1,
+            _ if part.starts_with(is_name) => part.find(|c| !is_name(c)).unwrap_or(part.len()),
+            // Such as `$?`.
+            _ => part.chars().next().map_or(0, char::len_utf8),
+        };
+        &part[len..]
+    }));
+    around
+}
+
+/// Whether `word` is `name` for some value of what only the shell knows. Without a command in
+/// it, it is not.
 fn may_be(word: &str, name: &str) -> bool {
     let (word, name) = (word.to_lowercase(), name.to_lowercase());
-    around_expansion(&word).is_some_and(|(before, after)| {
-        let rest = name.strip_prefix(before);
-        rest.is_some_and(|rest| rest.ends_with(after))
-    })
+    let Some((before, after)) = around_expansion(&word) else {
+        return false;
+    };
+    let mut parts = around_variables(before);
+    parts.extend(around_variables(after));
+    let (first, last) = (parts.remove(0), parts.pop().unwrap_or_default());
+    let rest = name.strip_prefix(first);
+    let rest = rest.and_then(|rest| rest.strip_suffix(last));
+    let end = parts
+        .iter()
+        .try_fold(rest.unwrap_or_default(), |rest, part| {
+            rest.split_once(part).map(|(_, rest)| rest)
+        });
+    rest.is_some() && end.is_some()
 }
 
 /// Whether the program `word` may be Git, as in `/bin/$(echo git)`.
-pub(super) fn may_be_git(word: &str) -> bool {
+pub(in crate::guards) fn may_be_git(word: &str) -> bool {
     // The splitter leaves the dollar of a `$(` that it ends a command at.
     let word = word.trim_end_matches('$');
     let start = around_expansion(word).map_or(0, |(before, _)| before.len());
@@ -329,8 +443,12 @@ pub(super) fn switches_to<'a>(verb: &str, args: &'a [String]) -> Target<'a> {
     }
     // Git also finds the branch by this name.
     let name = name.strip_prefix("heads/").unwrap_or(name);
+    let earlier = name.strip_prefix("@{-");
+    let earlier = earlier.and_then(|name| name.strip_suffix('}')?.parse().ok());
     match name {
-        "-" | "@{-1}" => Target::Back,
+        "-" => Target::Back,
+        _ if earlier == Some(1_u32) => Target::Back,
+        _ if earlier.is_some() => Target::Earlier,
         _ if stays(name) || (checkout && plain.len() > 1) => Target::Stays,
         _ if checkout && names.len() > 1 => Target::Unless(name),
         _ if sure => Target::To(name),
@@ -348,6 +466,22 @@ impl Guard<'_> {
         }
     }
 
+    /// Like `risk`, but for all places at once.
+    pub(super) fn danger(&self, branch: &Branch) -> u8 {
+        let others = branch.others.iter().map(|other| self.risk(other));
+        self.risk(branch) + others.sum::<u8>()
+    }
+
+    /// Notes that no protected branch is surely the current one.
+    pub(super) fn doubt(&mut self) {
+        let mut current = std::mem::take(&mut self.current);
+        for other in &mut current.others {
+            other.unsure |= self.protected(&other.name);
+        }
+        current.unsure |= self.protected(&current.name);
+        self.current = current;
+    }
+
     /// Whether `name` is a protected branch for some value of what only the shell knows.
     fn may_be_protected(&self, name: &str) -> bool {
         let branches = self.opts["branches"].as_array();
@@ -361,6 +495,10 @@ impl Guard<'_> {
         let risky = self.risk(&self.current) > 0;
         let name = match target {
             Target::Stays => return,
+            Target::Earlier => {
+                self.current.unsure = true;
+                return;
+            }
             Target::Back => {
                 if !self.current.unsure {
                     let Branch { name, previous, .. } = &mut self.current;
@@ -384,12 +522,53 @@ impl Guard<'_> {
                 name: name.to_owned(),
                 unsure: false,
                 previous: std::mem::take(&mut self.current.name),
+                place: String::new(),
+                others: std::mem::take(&mut self.current.others),
             };
         }
     }
 
     /// Checks the arguments of `git`.
     pub(super) fn git(&mut self, args: &[String], depth: usize) -> Checked<Option<&'static str>> {
+        let place = place(args);
+        if place.is_empty() {
+            return self.git_there(args, depth);
+        }
+        let mut here = self.current.clone();
+        let known = here.others.iter().position(|other| other.place == place);
+        // Without a switch there, it may be the same repository.
+        let start = match known {
+            Some(at) => here.others.remove(at),
+            None => here.clone(),
+        };
+        self.current = Branch {
+            others: Vec::new(),
+            ..start.clone()
+        };
+        let found = self.git_there(args, depth);
+        let there = std::mem::replace(&mut self.current, here);
+        let moved = there.name != start.name
+            || there.unsure != start.unsure
+            || there.previous != start.previous;
+        if moved || known.is_some() {
+            let there = Branch { place, ..there };
+            let follows = moved && self.current.place == there.place;
+            if follows || self.risk(&there) > self.risk(&self.current) {
+                self.current = Branch {
+                    others: std::mem::take(&mut self.current.others),
+                    ..there.clone()
+                };
+            }
+            if self.current.others.len() == PLACES {
+                self.current.others.remove(0);
+            }
+            self.current.others.push(there);
+        }
+        found
+    }
+
+    /// Checks them in the repository that they choose.
+    fn git_there(&mut self, args: &[String], depth: usize) -> Checked<Option<&'static str>> {
         let (commands, target) = match action(skip_options(args)?) {
             Action::Nothing => return Ok(None),
             Action::Unclear => return Err(Invalid),
@@ -418,14 +597,28 @@ impl Guard<'_> {
                 }
                 return Ok(None);
             }
-            Action::Elsewhere(command) => {
-                let current = std::mem::take(&mut self.current);
-                let found = self.inspect(&command, depth + 1);
-                self.current = current;
+            Action::Repeats(_) if depth > MAX_DEPTH => return Err(Invalid),
+            Action::Repeats(args) => {
+                let start = self.current.clone();
+                let found = self.git(args, depth + 1);
+                if self.danger(&start) > self.danger(&self.current) {
+                    self.current = start;
+                }
                 return found;
             }
-            Action::Runs(commands, target) => (commands, target),
+            Action::Elsewhere(commands) => (commands, None),
+            Action::Runs(commands, target) => (commands, Some(target)),
         };
+        let mut start = self.current.clone();
+        match target {
+            None => self.current = Branch::default(),
+            Some(Target::Stays) => {}
+            // It is there before it runs them, and also at the end.
+            Some(target) => {
+                self.go_to(target);
+                start.clone_from(&self.current);
+            }
+        }
         let mut unclear = false;
         for command in commands {
             match self.inspect(&command, depth + 1) {
@@ -434,7 +627,9 @@ impl Guard<'_> {
                 found => return found,
             }
         }
-        self.go_to(target);
+        if target != Some(Target::Stays) {
+            self.current = start;
+        }
         (!unclear).then_some(None).ok_or(Invalid)
     }
 
@@ -442,6 +637,8 @@ impl Guard<'_> {
         let mut refs = Vec::new();
         let mut it = args.iter();
         let mut options = true;
+        // Only running such a command tells where this goes.
+        let mut unclear = false;
         while let Some(a) = it.next() {
             if options && a == "--" {
                 options = false;
@@ -451,6 +648,7 @@ impl Guard<'_> {
                 if a.len() > 2 && all.iter().any(|name| name.starts_with(a.as_str())) {
                     return Ok(Some("protected-push"));
                 }
+                unclear |= expands(a.split('=').next().unwrap_or(a));
                 match a.as_str() {
                     "-o"
                     | "--push-option"
@@ -458,11 +656,13 @@ impl Guard<'_> {
                     | "--receive-pack"
                     | "--exec"
                     | "--recurse-submodules" => {
-                        it.next().ok_or(Invalid)?;
+                        // Such a value may be several arguments.
+                        unclear |= it.next().ok_or(Invalid)? == UNKNOWN;
                     }
                     _ => {}
                 }
             } else {
+                unclear |= [UNKNOWN, "$(", "`"].iter().any(|by| a.contains(by));
                 refs.push(a);
             }
         }
@@ -482,9 +682,6 @@ impl Guard<'_> {
             }
             self.unqualified |= matches!(target, "" | "@" | "HEAD") || target.contains('*');
         }
-        // Only running such a command tells where this goes.
-        let expands = |arg: &String| arg.contains("$(") || arg.contains('`');
-        let unclear = args.iter().any(|arg| arg.contains(UNKNOWN)) || refs.into_iter().any(expands);
         (!unclear).then_some(None).ok_or(Invalid)
     }
 }

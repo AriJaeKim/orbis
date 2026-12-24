@@ -104,6 +104,24 @@ fn unescape(text: &str) -> String {
     out
 }
 
+/// Leaves out the names of `for`, such as `%i` and `%~nxi`.
+fn without_loop_names(word: &str) -> String {
+    let mut parts = word.split('%');
+    let mut text = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        text.push_str(UNKNOWN);
+        let name = part.strip_prefix('~').map_or(part, |name| {
+            // The last letter is the name, and any before it only choose a part of its value.
+            let letters = name.bytes().take_while(u8::is_ascii_alphabetic).count();
+            &name[letters.saturating_sub(1)..]
+        });
+        let mut rest = name.chars();
+        rest.next();
+        text.push_str(rest.as_str());
+    }
+    text
+}
+
 fn commands(text: &str, nesting: usize) -> Vec<Vec<String>> {
     let mut reader = Reader {
         text,
@@ -349,7 +367,7 @@ impl<'a> Reader<'a> {
         }
         if self.loops {
             for word in &mut words {
-                *word = word.replace('%', UNKNOWN);
+                *word = without_loop_names(word);
             }
         }
         self.out.push(words);

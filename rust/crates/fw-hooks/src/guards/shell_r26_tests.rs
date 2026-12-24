@@ -36,13 +36,14 @@ fn r26_case_may_be_an_operand() {
         "git >$([[ x && (case) ]]; echo 1) push origin main",
         "git >$([[ x =~ a|case ]]; echo 1) push origin main",
         "git >$(if [[ x ]]; then case x in x) echo 1;; esac; fi) push origin main",
-        "git >`a=(case); echo 1` push origin main",
         "git >\"$(a=(case); echo 1)\" push origin main",
     ]);
     denies(&[
         "git >$(((case)); echo 1) push origin main",
         "git >$(echo $((1+(case)))) push origin main",
         "git >$(echo $((esac+1))) push origin main",
+        // PowerShell runs `git (case)` here.
+        "git >`a=(case); echo 1` push origin main",
         "bash -c 'git >$(echo $((case))) push origin main'",
         "bash <<'E'\ngit >$(a=(case); echo 1) push origin main\nE\n",
     ]);

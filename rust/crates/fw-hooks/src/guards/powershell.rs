@@ -1,8 +1,7 @@
 //! Reads commands as PowerShell does.
 //!
-//! PowerShell reads quotes, escapes and comments in other ways than Bash, and the name of a
-//! file in a redirect may be any expression. `commands` writes what it would run as plain
-//! commands with single quotes only, so that nothing has to guess at its rules afterwards.
+//! Its quotes, escapes, comments and redirects differ from those of Bash. `commands` writes what
+//! it would run as plain commands with single quotes only, so that nothing has to guess at them.
 
 mod expression;
 mod keyword;
@@ -19,6 +18,7 @@ use regex::Regex;
 
 use expression::First;
 pub(super) use native::{needs_quotes, split as split_words, write as write_words};
+pub(super) use runners::{computes, TEXT};
 use statement::{Mode, Place, Statement};
 
 /// How deep commands within a command are read.
@@ -95,6 +95,8 @@ impl Numbers {
 struct Reader<'a> {
     text: &'a str,
     at: usize,
+    /// Where the commands start that are joined by a `|` here.
+    from: usize,
     depth: usize,
     /// Whether the current word is the name of a command. In there, `$(...)` is only text.
     names: bool,
@@ -199,6 +201,7 @@ fn commands_of(text: &str, numbers: &Numbers) -> (String, Extent) {
     let mut reader = Reader {
         text,
         at: 0,
+        from: 0,
         depth: 0,
         names: false,
         dry: false,
@@ -258,6 +261,7 @@ impl Reader<'_> {
             return Err(Stop::Deep);
         }
         self.depth += 1;
+        let from = std::mem::replace(&mut self.from, self.at);
         let mut now = Statement::first(block);
         loop {
             let c = self.peek();
@@ -277,6 +281,7 @@ impl Reader<'_> {
             }
         }
         self.at += end.map_or(0, char::len_utf8);
+        self.from = from;
         self.depth -= 1;
         Ok(())
     }
@@ -287,6 +292,7 @@ impl Reader<'_> {
         let mut reader = Reader {
             text,
             at: 0,
+            from: 0,
             depth: self.depth,
             names: false,
             dry: self.dry,
@@ -331,11 +337,13 @@ impl Reader<'_> {
             _ if c.is_whitespace() => now.end_word(),
             ';' => {
                 self.finish(now)?;
+                self.from = self.at;
                 now.next(block);
             }
             '|' | '&' if next == Some(c) => {
                 self.at += 1;
                 self.finish(now)?;
+                self.from = self.at;
                 now.pipe(Place::Chain);
             }
             '|' => {
@@ -462,7 +470,7 @@ impl Reader<'_> {
             '{' => {
                 now.end_word();
                 self.block(Some('}'), now.body(block))?;
-                now.group(c, block);
+                now.script(&self.text[from + 1..self.at - 1], block);
             }
             '[' if now.takes_index() => {
                 self.block(Some(']'), Block::Index)?;
@@ -519,6 +527,7 @@ impl Reader<'_> {
         if !now.goes_on(self.rest()) && block != Block::Switch {
             let blocks = now.needs_block();
             self.finish(now)?;
+            self.from = self.at;
             now.next_line(block, self.rest());
             if blocks {
                 now.expect_block();
@@ -728,7 +737,7 @@ impl Reader<'_> {
                 ('$', Some('(')) => {
                     self.at += 1;
                     self.expansion(here)?;
-                    text.push_str(UNKNOWN);
+                    text.push_str(TEXT);
                 }
                 ('$', Some('{')) => text.push_str(&self.braces()?),
                 (_, next) if !here && is_double(c) => match next.filter(|&c| is_double(c)) {

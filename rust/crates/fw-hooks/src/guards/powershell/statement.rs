@@ -2,6 +2,7 @@
 
 use super::{expression, is_dash, is_name, is_quote, keyword, names_member, native, stream};
 use super::{runners, Block, Read, Stop, UNKNOWN};
+use crate::guards::git_names::{is_git, ESCAPES};
 
 pub(super) use super::parts::{Kind, Link, Mode, Place};
 
@@ -12,6 +13,8 @@ struct Word {
     quoted: bool,
     /// Whether a backtick splits it into two lines.
     wrapped: bool,
+    /// Whether a member or an index makes another value of it, as in `'a'.Trim()`.
+    made: bool,
 }
 
 impl Word {
@@ -22,6 +25,15 @@ impl Word {
             Kind::Plain => false,
             Kind::Operand => number.starts_with(|c: char| c == '.' || c.is_ascii_digit()),
             _ => true,
+        }
+    }
+
+    /// Its text, if only running it does not tell another. A `--%` may still stop the parser.
+    fn result(self) -> String {
+        let kept = ["$", "--%"].iter().any(|by| self.text.starts_with(by));
+        match self.made && self.text.contains(UNKNOWN) && !kept {
+            true => UNKNOWN.to_owned(),
+            false => self.text,
         }
     }
 }
@@ -360,7 +372,12 @@ impl Statement {
     /// Whether a group is an argument of a push.
     pub(super) fn pushes(&self) -> bool {
         // The verb stands near the start. Many groups must not take quadratic time.
-        let words: Vec<_> = self.words.iter().take(64).map(|(_, word)| &**word).collect();
+        let words: Vec<_> = self
+            .words
+            .iter()
+            .take(64)
+            .map(|(_, word)| &**word)
+            .collect();
         self.takes_value() && runners::pushes(&words)
     }
 
@@ -407,6 +424,7 @@ impl Statement {
             kind,
             quoted,
             wrapped: false,
+            made: false,
         });
     }
 
@@ -415,6 +433,7 @@ impl Statement {
         self.attributes &= kind == Kind::Operand;
         if let Some(word) = &mut self.word {
             word.kind = kind;
+            word.made |= matches!(kind, Kind::Member { .. } | Kind::Ended);
             word.quoted |= quoted;
             word.text.push_str(text);
         }
@@ -523,6 +542,19 @@ impl Statement {
             (self.keyword, self.after) = (keyword, after);
         } else {
             self.value();
+        }
+    }
+
+    /// Goes on after a `{...}` that holds `text`. Git gets one as that text.
+    pub(super) fn script(&mut self, text: &str, block: Block) {
+        let words = self.words.len();
+        self.group('{', block);
+        let git = self.words.first().is_some_and(|(_, name)| {
+            // Other shells drop the escape of `g\\it`, and read this one as text as well.
+            is_git(name) || is_git(&name.replace(ESCAPES, ""))
+        });
+        if let Some(word) = self.word.as_mut().filter(|_| git && words > 0) {
+            word.text = text.replace(['$', '`', '\0'], UNKNOWN);
         }
     }
 
@@ -653,7 +685,7 @@ impl Statement {
                 self.place = if labels { Place::Label } else { Place::Value };
                 self.keyword = Keyword::None;
                 self.mode = Mode::Command;
-                self.words.push((link, word.text));
+                self.words.push((link, word.result()));
             }
         }
     }

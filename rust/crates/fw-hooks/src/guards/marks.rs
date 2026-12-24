@@ -1,5 +1,5 @@
-//! Signs for what the splitter drops: which words have a `$(...)`, and which commands only run
-//! if the one before them fails.
+//! Signs for what the splitter drops: which words have a `$(...)`, which commands only run if the
+//! one before them fails, and where a subshell with a `cd` ends.
 
 use super::powershell::UNKNOWN;
 
@@ -8,6 +8,12 @@ pub(super) const OTHERWISE: &str = "\u{e002}";
 
 /// Stands where the last one of these ends.
 pub(super) const AGAIN: &str = "\u{e003}";
+
+/// Stands in a `cd` within a subshell, where the shell may leave the repository.
+pub(super) const LEAVES: &str = "\u{e004}";
+
+/// Stands where a subshell with one of those ends.
+pub(super) const RETURNS: &str = "\u{e005}";
 
 /// What has yet to end.
 #[derive(Clone, Copy, PartialEq)]
@@ -25,6 +31,8 @@ struct Marker {
     open: Vec<Open>,
     /// How many groups stood open at each `||` that still counts.
     choices: Vec<usize>,
+    /// How many groups stand open in each subshell, and whether it has a `cd`.
+    shells: Vec<(usize, bool)>,
     word: String,
     /// Whether the current word is not the first one of its command.
     begun: bool,
@@ -118,6 +126,7 @@ impl Marker {
     fn start(&mut self, sign: &str, text: &str, open: Open) {
         self.out.push_str(sign);
         self.open.push(open);
+        self.shells.push((self.open.len(), false));
         self.next_command(text);
     }
 
@@ -127,6 +136,15 @@ impl Marker {
         self.word.clear();
         self.begun = true;
         self.settle(self.open.len() + 1);
+        while self
+            .shells
+            .last()
+            .is_some_and(|shell| shell.0 > self.open.len())
+        {
+            if self.shells.pop().is_some_and(|(_, leaves)| leaves) {
+                self.out.extend([" ", RETURNS, " "]);
+            }
+        }
         let ends = |c: char| c.is_whitespace() || ";|&()<>`}".contains(c);
         if next.is_some_and(|c| !ends(c)) {
             self.out.push_str(UNKNOWN);
@@ -179,6 +197,13 @@ impl Marker {
                 }
             }
             "then" | "do" | "else" | "elif" | "!" | "time" => {}
+            "cd" | "pushd" => {
+                self.begun = true;
+                if let Some((_, leaves @ false)) = self.shells.last_mut() {
+                    *leaves = true;
+                    self.out.extend([" ", LEAVES]);
+                }
+            }
             _ => self.begun = true,
         }
     }

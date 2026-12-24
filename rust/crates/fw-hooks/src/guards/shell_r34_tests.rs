@@ -108,15 +108,15 @@ fn r34_powershell_groups_hide_no_text() {
         "git push origin $('main')",
         "& ('g'+'it') push origin main",
         "git @('push','origin','main')",
+        "'git push origin main' | iex",
+        "('git push origin main') | iex",
+        "'git push origin main' | powershell -Command -",
     ]);
     asks(&[
         "iex ('git {0} origin main' -f 'push')",
         "iex ('push origin main'.Insert(0, 'git '))",
         "$a = 'git push origin main'; iex $a",
-        "'git push origin main' | iex",
-        "('git push origin main') | iex",
         "('git push ' + 'origin main') | % { iex $_ }",
-        "'git push origin main' | powershell -Command -",
         "echo 'git push origin main' | bash",
         "saps ('git') -ArgumentList push,origin,main",
         "Start-Process -FilePath ('git') -ArgumentList 'push origin main'",
