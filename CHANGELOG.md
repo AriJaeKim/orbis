@@ -4,6 +4,12 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## [Unreleased]
 
+- **Gemini meter timeouts:** The `agy --help` check waits up to 30 seconds instead of 5 and no longer lets `agy` update itself. A failed check records its stage, duration, binary date and redacted error output.
+- **One failed poll keeps the reading:** Codex and Gemini cards keep a recent reading through one timed-out or failed poll and say that the poll failed. A second failure in a row shows the error.
+- **Provider cards show the real error:** Claude, Codex and Gemini cards name the meter error and show the last good reading with its time. Pacing stays on Hold while a reading is unknown or stale.
+- **Copied sign-in files are cleaned up:** Orbis removes provider homes left by killed runs every 10 minutes, not only at startup. Homes in use are left alone.
+- **Slow phone connections:** Request bodies get 5 to 15 seconds to arrive, depending on size, instead of half a second. A body that stops arriving for 4 seconds is answered with `408`. Native HTTPS enforces the same limits.
+- **Faster dispatch checks for Gemini:** Orbis checks an `agy` build once, for at most 5 seconds, instead of before every dispatch, peer or delegate request. A check that gets no answer is retried after 30 seconds.
 - **Steer a running chat:** While a turn runs, Web and Desktop keep the message box open and offer Steer and Queue. Ctrl+Enter (Cmd+Enter) steers. Each message shows **Steered** or **Queued** as the daemon reports it in `delivered_mode`. A refused message returns to the message box with the reason. Steer goes ahead of messages queued for the next turn. Running T3 threads offer the same controls on the web. Emergency stop refuses steers. API clients can also set `delivery_mode` (`steer` or `interrupt`) on `POST /v1/prompt`; the apps do not send it.
 - **Account watch triage:** Each account watch turn now carries read-only triage instructions. Edit them in Settings > Account Watch, or with `triage_instructions` or `triage_instructions_path` in `/v1/x-watch`. Queued posts can include body text and media links from the feed. Links to private hosts are removed, and these turns no longer add workspace search results.
 - **Chats open at the bottom:** Web and Desktop chats open on the newest message and keep your place when you have scrolled up.

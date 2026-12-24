@@ -43,7 +43,7 @@ impl LoopbackServer {
                 }
             };
             let start = head.body_start;
-            let until = Instant::now() + IO_DEADLINE;
+            let until = Instant::now() + body_read_deadline(length);
             if read_request_body(&mut stream, &mut raw, start, length, until).is_ok() {
                 let caller = pairing_routes::Caller {
                     root,
@@ -66,7 +66,7 @@ impl LoopbackServer {
                 }
             };
             let start = head.body_start;
-            let until = Instant::now() + IO_DEADLINE;
+            let until = Instant::now() + body_read_deadline(length);
             if read_request_body(&mut stream, &mut raw, start, length, until).is_ok() {
                 let source = match peer_source::resolve(&raw, &source, self.live_services.as_ref()) {
                     Ok(source) => source,
@@ -249,11 +249,7 @@ impl LoopbackServer {
         };
 
         if let Some(content_len) = need_body {
-            let body_until = Instant::now() + if content_len > MAX_BODY_BYTES {
-                LARGE_BODY_IO_DEADLINE
-            } else {
-                IO_DEADLINE
-            };
+            let body_until = Instant::now() + body_read_deadline(content_len);
             if read_request_body(&mut stream, &mut raw, body_start, content_len, body_until)
                 .is_err()
             {

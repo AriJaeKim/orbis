@@ -121,7 +121,30 @@
         "checked_at": {"type": ["string", "null"], "format": "date-time"},
         "stale": {"type": "boolean"},
         "shadow_diagnostic": {"type": ["object", "null"], "description": "Shadow-only age diagnostic from observation_provenance; never feeds pacing or dispatch decisions."},
-        "last_ok": {"$ref": "#/$defs/meter"}
+        "last_ok": {"$ref": "#/$defs/meter"},
+        "diagnostics": {"$ref": "#/$defs/probeDiagnostics"},
+        "last_error": {
+          "type": "object",
+          "description": "The one transient failed poll behind a good Codex or Gemini reading that is still shown.",
+          "required": ["error", "checked_at"],
+          "properties": {
+            "error": {"type": "string"},
+            "checked_at": {"type": ["string", "null"], "format": "date-time"},
+            "diagnostics": {"$ref": "#/$defs/probeDiagnostics"}
+          }
+        }
+      }
+    },
+    "probeDiagnostics": {
+      "type": "object",
+      "description": "What a failed agy run looked like. stderr_tail is redacted.",
+      "required": ["stage", "error", "elapsed_ms", "binary_mtime_epoch", "stderr_tail"],
+      "properties": {
+        "stage": {"enum": ["help", "usage"]},
+        "error": {"type": "string"},
+        "elapsed_ms": {"type": "integer", "minimum": 0},
+        "binary_mtime_epoch": {"type": ["integer", "null"]},
+        "stderr_tail": {"type": "string"}
       }
     },
     "statuslineMeter": {"$ref": "#/$defs/savedMeterRecord", "properties": {"source": {"const": "statusline"}}},

@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+mod agy_verify;
 mod capture;
 pub(crate) use capture::{carry_survivor_note, with_survivor_note};
 mod config;
