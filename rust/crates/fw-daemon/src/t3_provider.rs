@@ -276,7 +276,9 @@ fn resolve(
 }
 
 mod staging;
-pub(crate) use staging::{PrivateHome, sweep_stale};
+#[cfg(test)]
+pub(crate) use staging::sweep_stale;
+pub(crate) use staging::{PrivateHome, SWEEP_EVERY, sweep_periodically};
 
 impl Auth {
     /// Changes when another account signs in or the credential file is replaced.

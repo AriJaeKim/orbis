@@ -145,6 +145,17 @@ fn report(result: io::Result<()>) {
     }
 }
 
+/// Time between sweeps for homes whose run was killed before its own cleanup.
+pub(crate) const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// [`sweep_stale`] at once and again `every` after that, off the heartbeat, until dropped.
+pub(crate) fn sweep_periodically(
+    home: PathBuf,
+    every: std::time::Duration,
+) -> crate::worker::Worker<()> {
+    crate::worker::Worker::spawn("provider-home-sweep", every, move || sweep_stale(&home))
+}
+
 pub(crate) fn sweep_stale(home: &Path) {
     let parent = home.join(PARENT);
     let scan = || {
@@ -173,7 +184,8 @@ pub(crate) fn sweep_stale(home: &Path) {
         }
         let root = entry.path();
         if let Err(e) = storage::verify_dir_no_reparse(&root) {
-            warn(e);
+            // Its own run may have removed it since the listing.
+            report(Err(e));
             continue;
         }
         // Take the lock even if a partial cleanup removed the lock file.
