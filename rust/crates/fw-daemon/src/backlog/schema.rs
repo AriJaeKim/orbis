@@ -9,6 +9,14 @@ CREATE TABLE IF NOT EXISTS backlog_items (
  owner TEXT, source TEXT, branch TEXT, worktree TEXT, pr_number INTEGER CHECK(pr_number>0),
  head_sha TEXT, notes TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
  terminal_receipt_json TEXT,
+ slice_id TEXT, parent_id TEXT REFERENCES backlog_items(id),
+ file_scope TEXT CHECK(file_scope IS NULL OR json_valid(file_scope)),
+ claim_owner_host TEXT, claim_worker_id TEXT, claim_lease_id TEXT UNIQUE,
+ claim_expires_at INTEGER, claim_pr_url TEXT,
+ CHECK ((claim_lease_id IS NULL) = (claim_expires_at IS NULL)
+   AND (claim_lease_id IS NULL) = (claim_owner_host IS NULL)
+   AND (claim_lease_id IS NULL) = (claim_worker_id IS NULL)),
+ CHECK (claim_lease_id IS NULL OR terminal_receipt_json IS NULL),
  CHECK ((status IN ('done','dropped')) = (terminal_receipt_json IS NOT NULL)),
  CHECK (terminal_receipt_json IS NULL OR coalesce((
    json_valid(terminal_receipt_json)
@@ -17,7 +25,7 @@ CREATE TABLE IF NOT EXISTS backlog_items (
    AND json_type(terminal_receipt_json,'$.note')='text'
    AND length(trim(json_extract(terminal_receipt_json,'$.note')))>0
    AND datetime(json_extract(terminal_receipt_json,'$.at')) IS NOT NULL
-   AND CASE status WHEN 'done' THEN json_extract(terminal_receipt_json,'$.kind') IN ('merged_pr','already_merged_history')
+   AND CASE status WHEN 'done' THEN json_extract(terminal_receipt_json,'$.kind') IN ('merged_pr','already_merged_history','completed_by_claim')
        WHEN 'dropped' THEN json_extract(terminal_receipt_json,'$.kind') IN ('dropped_by_owner','dropped_by_ariel','superseded_by') END
  ),0))
 );
@@ -37,6 +45,10 @@ CREATE INDEX IF NOT EXISTS idx_backlog_live ON backlog_items(priority,seq)
  WHERE terminal_receipt_json IS NULL;
 CREATE INDEX IF NOT EXISTS idx_backlog_counts ON backlog_items(status,priority)
  WHERE terminal_receipt_json IS NULL;
+CREATE INDEX IF NOT EXISTS idx_backlog_leases ON backlog_items(claim_expires_at)
+ WHERE claim_lease_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_backlog_children ON backlog_items(parent_id)
+ WHERE parent_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS refill_claims (
  item_id TEXT PRIMARY KEY REFERENCES backlog_items(id), run_id TEXT UNIQUE NOT NULL,
  claimed_at TEXT NOT NULL, owner_pid INTEGER NOT NULL CHECK(owner_pid>0),
@@ -80,11 +92,11 @@ pub(super) fn receipt_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Str
 }
 
 pub(super) fn initialize(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    // The newest receipt kind marks a current table. Older ones lack lease columns too.
     let legacy = || {
         conn.prepare(
-            "SELECT 1 FROM sqlite_schema WHERE name='backlog_items'
-             AND instr(sql, ?1)>0 AND instr(sql,'dropped_by_owner')=0",
-        )?.exists([LEGACY_DROP])
+            "SELECT 1 FROM sqlite_schema WHERE name='backlog_items' AND instr(sql,'completed_by_claim')=0",
+        )?.exists([])
     };
     if !legacy()? {
         return conn.execute_batch(SCHEMA);
@@ -100,7 +112,8 @@ pub(super) fn initialize(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
         )?;
         tx.execute_batch(SCHEMA)?;
         tx.execute_batch(
-            "INSERT INTO backlog_items
+            "INSERT INTO backlog_items(seq,repo,title,priority,status,owner,source,branch,worktree,pr_number,
+                   head_sha,notes,created_at,updated_at,terminal_receipt_json)
             SELECT seq,repo,title,priority,status,owner,source,branch,worktree,pr_number,
                    head_sha,notes,created_at,updated_at,terminal_receipt_json FROM saved_items;
             DROP TABLE saved_items;",

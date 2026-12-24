@@ -145,7 +145,11 @@ impl Ledger {
             if tx.query_row("SELECT EXISTS(SELECT 1 FROM refill_claims WHERE item_id=?)", [id], |r| r.get::<_,bool>(0))? {
                 return Ok(None);
             }
-            if !retry_allowed(tx, id, now)? {
+            if !retry_allowed(tx, id, now)? || distributed_claims::refill_conflict(tx, id, now)? {
+                return Ok(None);
+            }
+            if tx.path().and_then(|p| Path::new(p).parent()).is_none_or(authority::refill_held) {
+                denied = Some("not_backlog_main");
                 return Ok(None);
             }
             {

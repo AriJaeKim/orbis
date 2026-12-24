@@ -153,7 +153,7 @@ pub(super) fn preflight_head<'a>(
                 | Resource::ColabClearLock
                 | Resource::ColabSettings
                 | Resource::RegressionSummary
-                | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::FeatureRequests
+                | Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::BacklogLease | Resource::FeatureRequests
                 | Resource::FeatureRequest(_)
                 | Resource::Projects
                 | Resource::Project(_) | Resource::ProjectRules(_)

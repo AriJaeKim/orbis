@@ -122,6 +122,7 @@ def contract_types(spec, routes):
     mailbox = HEADER + 'import type { ErrorDetail } from "./v1-contract";\n'
     schedules = HEADER + 'import type { V1Queries } from "./v1-threads";\nimport type { ActionsMode } from "./v1-work";\n'
     memory = delegation = onboarding = approvals = lifecycle = pools = HEADER
+    backlog = HEADER + 'import type { BacklogItem } from "./v1-work";\n'
     for name, schema in sorted(spec["components"]["schemas"].items()):
         definition = f"export type {name} = {ts_type(schema)};\n"
         if "enum" in schema and len(definition) > MAX_ENUM_LINE:
@@ -141,6 +142,10 @@ def contract_types(spec, routes):
         elif name in POOL_TYPES:
             pools += definition
             module = "v1-pools"
+        elif re.match(r"(Claim|ClaimNext|Complete|Heartbeat|Release)BacklogRequest$"
+                      r"|Backlog(Heartbeat|Lease)|SliceChild|SplitSlice", name):
+            backlog += definition
+            module = "v1-backlog"
         elif name in DELEGATION_TYPES:
             delegation += definition
             module = "v1-delegation"
@@ -157,7 +162,7 @@ def contract_types(spec, routes):
                               "ThreadInterrupt", "ThreadTool")):
             threads += definition
             module = "v1-threads"
-        elif "Schedule" in name or name in {"ExecutionMode", "NotepadEntry", "RunRoute"}:
+        elif "Schedule" in name or name.startswith("Loop") or name in {"ExecutionMode", "NotepadEntry", "RunRoute"}:
             schedules += definition
             module = "v1-schedules"
         elif name.startswith(("AdHoc", "Backlog", "Prompt", "RagEngine", "Thread")) or name in {
@@ -199,7 +204,7 @@ def contract_types(spec, routes):
                                         subsequent_indent="  ", break_long_words=False)
                 declarations.append(f'{keyword} type {{\n{members}\n}} from "./{module}";\n')
     output = HEADER + "".join(declarations) + output
-    return output, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle, schedules, pools
+    return output, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle, schedules, pools, backlog
 
 
 QUERY_PATHS = {
@@ -295,7 +300,7 @@ def generate(root):
     spec = json.loads((ROOT / "docs/openapi.v1.json").read_bytes())
     routes = operations(spec)
     (payloads, memory, delegation, work, onboarding, approvals, threads, mailbox, lifecycle,
-     schedules, pools) = contract_types(spec, routes)
+     schedules, pools, backlog) = contract_types(spec, routes)
     queries = query_types(spec, routes)
     entries = "".join(f'  {name}: "{path}",\n' for name, (_, path) in routes.items())
     shared = HEADER + "export const V1_ROUTES = Object.freeze({\n" + entries
@@ -338,9 +343,8 @@ export function v1Route(operation, id, itemId, query) {
   return withQuery(path, query);
 }
 """
-    client = HEADER + 'import { onboardingClient } from "./v1-onboarding";\n'
-    client += 'import { authoringClient } from "./v1-authoring";\n'
-    client += 'import { scheduleClient } from "./v1-schedules";\n'
+    client = HEADER + "".join(f'import {{ {name}Client }} from "./v1-{module}";\n' for name, module in (
+        ("onboarding", "onboarding"), ("authoring", "authoring"), ("backlog", "backlog"), ("schedule", "schedules")))
     client += 'import { threadClient, withQuery } from "./v1-threads";\n'
     client += 'export type { V1Queries } from "./v1-threads";\n'
     client += shared.removeprefix(HEADER) + """} as const);
@@ -383,11 +387,17 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
   bind: (path: string, id: string, project?: boolean) => string) {
   return {
 """
+    backlog += """
+type Request<M, P, T> = (method: M, path: P) => Promise<T>;
+export function backlogClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTES, bind: (path: string, id: string) => string) {
+  return {
+"""
     client += """export const V1_CLIENT = Object.freeze({
   ...threadClient(V1_ROUTES, bind),
   ...onboardingClient(V1_ROUTES),
   ...scheduleClient(V1_ROUTES, bind, withQuery),
   ...authoringClient(V1_ROUTES, bind),
+  ...backlogClient(V1_ROUTES, bind),
 """
     for name, (verb, path) in routes.items():
         target = f"V1_ROUTES.{name}"
@@ -395,13 +405,8 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
         if "{project_id}" in path:
             target = f"bind({target}, projectId, true)"
             parameters += ", projectId: string"
-        profile = path in {
-            "/v1/threads/{id}/profile",
-            "/v1/threads/{id}/health",
-            "/v1/threads/{id}/bookmark",
-            "/v1/threads/{id}/restore",
-            "/v1/threads/{id}/lifecycle/evaluate",
-        }
+        profile = path in {f"/v1/threads/{{id}}/{leaf}" for leaf in (
+            "profile", "health", "bookmark", "restore", "lifecycle/evaluate")}
         if "{id}" in path:
             if profile:
                 target += '.replace("{id}", threadKey(id))'
@@ -449,16 +454,17 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
         elif (path.startswith(("/v1/token-efficiency/", "/v1/hooks/", "/v1/pairing/", "/v1/updater/"))
                 or path in {"/v1/doctor", "/v1/estop"}):
             onboarding += "".join("  " + line for line in method.splitlines(keepends=True))
+        # Desktop calls the list, bookmark and release routes, so they stay in v1-client.ts for the caller scan.
+        elif path.startswith("/v1/backlog") and name != "getBacklog" and not path.endswith(("/bookmarks", "/release")):
+            backlog += "".join("  " + line for line in method.splitlines(keepends=True))
         # The caller scan reads only v1-client.ts, so keep methods that desktop views call there.
         elif path.startswith(("/v1/agent-rules", "/v1/cores", "/v1/custom-scripts", "/v1/feature-requests",
                               "/v1/memory-files", "/v1/projects", "/v1/prompt", "/v1/skills")):
             authoring += "".join("  " + line for line in method.splitlines(keepends=True))
         else:
             client += method
-    onboarding += "  };\n}\n"
-    schedules += "  };\n}\n"
-    threads += "  };\n}\n"
-    authoring += "  };\n}\n"
+    onboarding, schedules, threads, authoring, backlog = (
+        text + "  };\n}\n" for text in (onboarding, schedules, threads, authoring, backlog))
     client += "});\n"
     pacing_web, pacing_ts = pacing_modes(spec)
     modules = {
@@ -475,6 +481,7 @@ export function authoringClient(V1_ROUTES: typeof import("./v1-client").V1_ROUTE
         "v1-project-memory": memory,
         "v1-contract": payloads,
         "v1-authoring": authoring,
+        "v1-backlog": backlog,
         "v1-client": client,
     }
     targets = {f"{app}/src/generated/{name}.ts": text for name, text in modules.items() for app in ("desktop", "mobile")}

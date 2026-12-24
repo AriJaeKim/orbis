@@ -2,6 +2,7 @@
 // Source: docs/openapi.v1.json via tools/generate_v1_clients.py
 import { onboardingClient } from "./v1-onboarding";
 import { authoringClient } from "./v1-authoring";
+import { backlogClient } from "./v1-backlog";
 import { scheduleClient } from "./v1-schedules";
 import { threadClient, withQuery } from "./v1-threads";
 export type { V1Queries } from "./v1-threads";
@@ -19,8 +20,14 @@ export const V1_ROUTES = Object.freeze({
   postBacklog: "/v1/backlog",
   getBacklogBookmarks: "/v1/backlog/bookmarks",
   putBacklogBookmarks: "/v1/backlog/bookmarks",
+  postBacklogClaimNext: "/v1/backlog/claim-next",
+  postBacklogSplitSlice: "/v1/backlog/split-slice",
   getBacklogStatusSummary: "/v1/backlog/status-summary",
+  postBacklogIdClaim: "/v1/backlog/{id}/claim",
   postBacklogIdClose: "/v1/backlog/{id}/close",
+  postBacklogIdComplete: "/v1/backlog/{id}/complete",
+  postBacklogIdHeartbeat: "/v1/backlog/{id}/heartbeat",
+  postBacklogIdRelease: "/v1/backlog/{id}/release",
   getCapabilities: "/v1/capabilities",
   postClarify: "/v1/clarify",
   getCoachLessons: "/v1/coach/lessons",
@@ -248,6 +255,7 @@ export const V1_CLIENT = Object.freeze({
   ...onboardingClient(V1_ROUTES),
   ...scheduleClient(V1_ROUTES, bind, withQuery),
   ...authoringClient(V1_ROUTES, bind),
+  ...backlogClient(V1_ROUTES, bind),
   async getApprovals<T>(request: Request<"GET", typeof V1_ROUTES.getApprovals, T>) {
     return request("GET", V1_ROUTES.getApprovals); },
   async postApprovalsIdDecide<T>(request: Request<"POST", string, T>, id: string) {
@@ -264,16 +272,12 @@ export const V1_CLIENT = Object.freeze({
     return request("GET", V1_ROUTES.getAuthStatus); },
   async getBacklog<T>(request: Request<"GET", typeof V1_ROUTES.getBacklog, T>) {
     return request("GET", V1_ROUTES.getBacklog); },
-  async postBacklog<T>(request: Request<"POST", typeof V1_ROUTES.postBacklog, T>) {
-    return request("POST", V1_ROUTES.postBacklog); },
   async getBacklogBookmarks<T>(request: Request<"GET", typeof V1_ROUTES.getBacklogBookmarks, T>) {
     return request("GET", V1_ROUTES.getBacklogBookmarks); },
   async putBacklogBookmarks<T>(request: Request<"PUT", typeof V1_ROUTES.putBacklogBookmarks, T>) {
     return request("PUT", V1_ROUTES.putBacklogBookmarks); },
-  async getBacklogStatusSummary<T>(request: Request<"GET", typeof V1_ROUTES.getBacklogStatusSummary, T>) {
-    return request("GET", V1_ROUTES.getBacklogStatusSummary); },
-  async postBacklogIdClose<T>(request: Request<"POST", string, T>, id: string) {
-    return request("POST", bind(V1_ROUTES.postBacklogIdClose, id)); },
+  async postBacklogIdRelease<T>(request: Request<"POST", string, T>, id: string) {
+    return request("POST", bind(V1_ROUTES.postBacklogIdRelease, id)); },
   async getCapabilities<T>(request: Request<"GET", typeof V1_ROUTES.getCapabilities, T>) {
     return request("GET", V1_ROUTES.getCapabilities); },
   async postClarify<T>(request: Request<"POST", typeof V1_ROUTES.postClarify, T>) {

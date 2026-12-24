@@ -29,6 +29,73 @@ export type CreateScheduleRequest = {
 };
 export type ExecutionMode = "console" | "delegate" | "direct";
 export type InitialScheduleStatus = "active" | "paused";
+export type LoopCatalogResponse = {
+  calibration: unknown;
+  groups: LoopGroups;
+  loops: Array<LoopEntry>;
+  scheduler: Scheduler;
+  schema_version: number;
+  updated_at_ms: number;
+};
+export type LoopCategory = "improvement" | "autopilot";
+export type LoopEdit = {
+  actions_mode?: ActionsMode;
+  cadence?: string | null;
+  category?: LoopCategory;
+  compute?: Record<string, unknown> | null;
+  enabled?: boolean;
+  id: string;
+  name?: string;
+  prompt?: string;
+  provider?: string | null;
+} & (
+  { "actions_mode": ActionsMode }
+  | { "cadence": string | null }
+  | { "category": LoopCategory }
+  | { "compute": Record<string, unknown> | null }
+  | { "enabled": boolean }
+  | { "name": string }
+  | { "prompt": string }
+  | { "provider": string | null }
+);
+export type LoopEntry = {
+  cadence: string;
+  category: string;
+  effective_active: boolean;
+  enabled: boolean;
+  id: string;
+  name: string;
+  opted_in: boolean;
+  prompt: string;
+  provider: string;
+  updated_at_ms: number;
+  [key: string]: unknown;
+};
+export type LoopGroups = {
+  autopilot: Array<LoopEntry>;
+  improvement: Array<LoopEntry>;
+};
+export type LoopRequest = {
+  id: string;
+  run_now: true;
+} | {
+  id: string;
+  reset: true;
+} | LoopEdit;
+export type LoopResponse = {
+  id: string;
+  occurrence_id: string;
+  ok: boolean;
+  queued: boolean;
+  schema_version: number;
+} | {
+  groups: LoopGroups;
+  loop: LoopEntry;
+  ok: boolean;
+  scheduler: Scheduler;
+  schema_version: number;
+  updated_at_ms: number;
+};
 export type NotepadEntry = {
   key: string;
   updated_at_ms: number;

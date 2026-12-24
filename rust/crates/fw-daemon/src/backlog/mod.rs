@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 
 //! Local queue authority. Reconciliation accepts observations, never infers completion from absence.
+mod authority;
+pub(crate) use authority::{forward, forwards, receive};
+mod distributed_claims;
+pub(crate) use distributed_claims::is_lease_path;
+mod file_scope;
 mod queue;
 pub(crate) use queue::QueueSync;
 mod routes;
@@ -91,6 +96,7 @@ const MAX_SOURCE_BYTES: usize = 256;
 const MAX_BRANCH_BYTES: usize = 512;
 const MAX_WORKTREE_BYTES: usize = 1024;
 const MAX_HEAD_SHA_BYTES: usize = 64;
+const MAX_SLICE_BYTES: usize = 128;
 const MAX_RECEIPT_NOTE_BYTES: usize = 2048;
 const MAX_RECEIPT_REFERENCE_BYTES: usize = 1024;
 const MAX_ACTIVE_BACKLOG_ITEMS: i64 = 10_000;
@@ -350,7 +356,8 @@ impl Ledger {
             }
             let receipt = serde_json::to_string(&r).map_err(|_| Error::Invalid)?;
             let changed = tx.execute(
-                "UPDATE backlog_items SET status=?1,terminal_receipt_json=?2,updated_at=?3
+                "UPDATE backlog_items SET status=?1,terminal_receipt_json=?2,updated_at=?3,
+                 claim_owner_host=NULL,claim_worker_id=NULL,claim_lease_id=NULL,claim_expires_at=NULL
                  WHERE id=?4 AND terminal_receipt_json IS NULL",
                 params![c.status, receipt, now, id],
             )?;
@@ -404,6 +411,8 @@ fn validate_entry(e: &Entry) -> Result<String> {
         || e.priority.as_deref().is_some_and(|p| !valid_priority(p))
         || e.status.as_deref().is_some_and(|s| !active(s))
         || e.pr_number.is_some_and(|n| n <= 0)
+        || [&e.slice_id, &e.parent_id].into_iter().flatten()
+            .any(|v| blank(v) || v.trim() != v || v.len() > MAX_SLICE_BYTES || v.chars().any(char::is_control))
     {
         return Err(Error::Invalid);
     }
@@ -411,8 +420,9 @@ fn validate_entry(e: &Entry) -> Result<String> {
 }
 fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
     let repo = validate_entry(e)?;
+    let scope = file_scope::store(&file_scope::normalize(&e.file_scope)?)?;
     let mut stmt = tx.prepare(
-        "SELECT id,pr_number FROM backlog_items WHERE repo=?1 AND terminal_receipt_json IS NULL
+        "SELECT id,pr_number,claim_lease_id IS NOT NULL,file_scope,parent_id FROM backlog_items WHERE repo=?1 AND terminal_receipt_json IS NULL
          AND (pr_number=?2 OR branch=?3) ORDER BY pr_number=?2 DESC",
     )?;
     let mut matches = stmt.query(params![repo, e.pr_number, e.branch])?;
@@ -420,15 +430,26 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
         let id: String = row.get(0)?;
         if kind == "queue_added" { return Err(Error::Conflict); }
         let old: Option<i64> = row.get(1)?;
+        let (leased, old_scope, old_parent): (bool, Option<String>, Option<String>) =
+            (row.get(2)?, row.get(3)?, row.get(4)?);
         if matches.next()?.is_some() || old.zip(e.pr_number).is_some_and(|(a, b)| a != b) {
             return Err(Error::Conflict);
         }
+        // Other leases were checked against the stored scope. A new parent could form a cycle.
+        if (leased && scope.is_some() && scope != old_scope)
+            || (e.parent_id.is_some() && e.parent_id != old_parent)
+        {
+            return Err(Error::Conflict);
+        }
+        // Only the lease API reopens a leased task.
         tx.execute(
             "UPDATE backlog_items SET title=?1, priority=coalesce(?2,priority),
-             status=coalesce(?3,status), owner=coalesce(?4,owner), source=coalesce(?5,source),
+             status=CASE WHEN claim_lease_id IS NOT NULL AND ?3='todo' THEN status ELSE coalesce(?3,status) END,
+             owner=coalesce(?4,owner), source=coalesce(?5,source),
              branch=coalesce(?6,branch), worktree=coalesce(?7,worktree),
              pr_number=coalesce(?8,pr_number), head_sha=coalesce(?9,head_sha),
-             notes=coalesce(?10,notes), updated_at=?11 WHERE id=?12",
+             notes=coalesce(?10,notes), updated_at=?11,
+             slice_id=coalesce(?13,slice_id), file_scope=coalesce(?14,file_scope) WHERE id=?12",
             params![
                 e.title,
                 e.priority,
@@ -441,7 +462,9 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
                 e.head_sha,
                 e.notes,
                 now,
-                id
+                id,
+                e.slice_id,
+                scope
             ],
         )?;
         id
@@ -458,10 +481,18 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
         {
             return Err(Error::Conflict);
         }
+        if let Some(parent) = &e.parent_id {
+            // An active parent would be worked on twice, once by its own holder.
+            let open: Option<bool> = tx.query_row(
+                "SELECT status='todo' AND claim_lease_id IS NULL FROM backlog_items WHERE id=? AND repo=?",
+                params![parent, repo], |row| row.get(0),
+            ).optional()?;
+            if !open.ok_or(Error::Invalid)? { return Err(Error::Conflict); }
+        }
         tx.query_row(
             "INSERT INTO backlog_items(repo,title,priority,status,owner,source,branch,worktree,
-             pr_number,head_sha,notes,created_at,updated_at)
-             VALUES(?1,?2,coalesce(?3,'P2'),coalesce(?4,'todo'),?5,?6,?7,?8,?9,?10,?11,?12,?12)
+             pr_number,head_sha,notes,created_at,updated_at,slice_id,parent_id,file_scope)
+             VALUES(?1,?2,coalesce(?3,'P2'),coalesce(?4,'todo'),?5,?6,?7,?8,?9,?10,?11,?12,?12,?13,?14,?15)
              RETURNING id",
             params![
                 repo,
@@ -475,7 +506,10 @@ fn merge(tx: &Transaction, e: &Entry, now: &str, kind: &str) -> Result<String> {
                 e.pr_number,
                 e.head_sha,
                 e.notes,
-                now
+                now,
+                e.slice_id,
+                e.parent_id,
+                scope
             ],
             |r| r.get(0),
         )?

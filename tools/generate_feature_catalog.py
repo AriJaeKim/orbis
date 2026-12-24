@@ -171,6 +171,7 @@ def evidence(settings, tools):
         "accepts the batch. Restarting retries the same batch without fetching those posts again."
     )
     details[PLATFORM].append(catalog_notes.restart_when_idle(wiring_status))
+    details[PLATFORM].append(catalog_notes.backlog_claims(wiring_status))
     classification_status = wiring_status((
         (f"{daemon}/auto_policy.rs", "store.classify_with_backend(&req)"),
         (f"{daemon}/auto_policy.rs", "policy.classify_for_auto(Some(self)"),

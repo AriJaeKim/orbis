@@ -69,7 +69,8 @@ fn transfer_runtime_ceiling_is_forbidden() {
 pub(super) fn peer_scope(head: &Head<'_>) -> bool {
     match (head.method, head.query) {
         ("GET", Some("scope=local" | "scope=projects" | "scope=lease" | "scope=config_sync"))
-        | ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff" | "scope=lease_handoff" | "scope=t3_checkpoints" | "scope=config_sync")) => true,
+        | ("POST", Some("scope=delegate" | "scope=schedule" | "scope=handoff" | "scope=lease_handoff" | "scope=t3_checkpoints" | "scope=config_sync"
+            | "scope=backlog_claim")) => true,
         ("GET", Some(query)) => result_id(query).is_some(),
         _ => false,
     }
@@ -533,6 +534,17 @@ pub(super) fn respond(
                 crate::t3_handoff::receive(live.ok_or_else(||error(503,"t3_unavailable"))?,b,sender,record)
                     .map_err(|code|error(409,code))?;
                 Ok(json_response(200,&json!({"schema_version":SCHEMA_VERSION,"accepted":true})))
+            }
+            ("POST", Some("scope=backlog_claim")) => {
+                owner()?;
+                let Some(auth::Browser::Peer(_, Some(source))) = token.map(|t| &t.browser) else {
+                    return Err(error(403, "peer_session_required"));
+                };
+                let names = b.linked_names_at(&source.to_canonical().to_string());
+                let [name] = names.as_slice() else { return Err(error(403, "unlinked_peer")); };
+                let store = toggles.ok_or_else(|| error(503, "backlog_unavailable"))?;
+                let projects = shared_projects(toggles, &sharing.shared_project_ids)?;
+                Ok(crate::backlog::receive(store, name, &projects, head.body))
             }
             ("GET", Some("scope=projects")) => {
                 owner()?;

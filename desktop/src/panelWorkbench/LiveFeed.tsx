@@ -14,7 +14,8 @@ export interface LiveFeedProps<T> {
   source: string;
   load: () => Promise<T>;
   pollMs?: number;
-  render: (data: T | null) => ReactNode;
+  /// `reload` reads the feed again, for example after a write.
+  render: (data: T | null, reload: () => void) => ReactNode;
 }
 
 function lastReading<T>(load: () => Promise<T>): FeedState<T> {
@@ -68,7 +69,7 @@ export function LiveFeed<T>({ source, load, render, pollMs }: LiveFeedProps<T>) 
           Live from the daemon. <button type="button" onClick={retry}>Refresh</button>
         </p>
       )}
-      {render("data" in state ? state.data : null)}
+      {render("data" in state ? state.data : null, retry)}
     </div>
   );
 }

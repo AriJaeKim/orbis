@@ -146,6 +146,53 @@ records to `POST /v1/peers?scope=lease_handoff`. Both require an identified
 source and schedule sharing. Replayed or conflicting epochs return HTTP 409.
 Keep `failover-leases.json` local to each daemon and preserve it through restarts.
 
+## Task claims across computers
+
+One computer, called Main, grants every backlog lease from its own ledger. Choose it once
+on each linked computer. Linked computers must allow service sharing. This choice is separate from the
+Main role for shared configuration, and Backup never grants leases.
+
+```sh
+fleet-watch backlog main local               # on Main
+fleet-watch backlog main main.example.ts.net # on the others: the linked name of Main
+```
+
+On Main, select the projects to share under **Allow incoming read-only work**. Linked
+computers can claim tasks only in those projects.
+
+Claim a task before you start it, and renew the lease while you work.
+
+```sh
+fleet-watch backlog claim-next --worker builder-1 --project fw
+fleet-watch backlog heartbeat BL-0001 --lease LEASE
+fleet-watch backlog complete BL-0001 --lease LEASE --pr https://github.com/example/app/pull/1
+```
+
+The MCP tools are `backlog_claim`, `backlog_claim_next`, `backlog_heartbeat`,
+`backlog_release` and `backlog_complete`. The same actions are available under
+`POST /v1/backlog`. A lease lasts 900 seconds unless you set `lease_ttl_s` (30 to 86400).
+
+- The first claim wins. Later claims return HTTP 409 with `already_claimed` and the holder.
+- An expired lease returns the task to the queue. The old holder can no longer renew or complete it.
+- Tasks with overlapping `file_scope` paths in one project are not leased together. A task without a
+  scope is not checked for overlap.
+- Main records the linked name of the computer that asks. It ignores a different `host_id`.
+- Only Main can force a release. Before you do, make sure that the worker has stopped.
+- If Main is offline, claims return HTTP 503 and no local lease is created. The same applies when
+  computers are linked and no Main is set (`main_not_configured`).
+- An emergency stop on a computer also blocks new claims that it would forward to Main.
+- Automatic refill starts tasks only on Main, or on a computer that does not follow another Main.
+  While computers are linked and no Main is set, claims are refused but refill still runs on each
+  computer, from that computer's own ledger. Set Main on every computer to stop refill on the others.
+
+Task IDs in claims are IDs in Main's ledger. Lists, new items and edits still use the local ledger
+of each computer, so create shared tasks on Main. `fleet-watch backlog split-slice` on Main divides a
+slice into child tasks. A child cannot be split again, and one parent can have at most 50 children in
+total. If a split gets no reply, you can repeat it when it names a parent: Main returns `already_split`
+while any child is unfinished. A split without a parent has no such check, so look for the tasks on
+Main before you repeat it. Schedule failover does not move Main. To change Main, stop the workers and
+run `backlog main` again on every computer.
+
 ## Check results
 
 Choose **View result** for a worker on its peer card or use

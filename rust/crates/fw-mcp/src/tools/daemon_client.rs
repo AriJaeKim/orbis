@@ -60,21 +60,53 @@ impl DaemonClient {
             Instant::now() + deadline,
             8 * 1024 * 1024,
         )
-        .map_err(|error| {
-            let mut output = tool_error(match error {
-                DaemonError::Unavailable => "daemon_endpoint_unavailable",
-                other => other.reason(),
-            });
-            if let Some(status) = match error {
-                DaemonError::HttpError(status) => Some(status),
-                DaemonError::Unavailable => Some(503),
-                _ => None,
-            } {
-                output.payload["http_status"] = json!(status);
-            }
-            output
-        })
+        .map_err(daemon_error)
     }
+
+    /// Like `request`, but a refusal keeps the daemon's own error fields, such as the holder of a lease.
+    pub(super) fn request_with_reason(
+        &self,
+        method: &str,
+        route: &str,
+        body: &Value,
+    ) -> Result<Value, ToolOutput> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (status, reply) = self
+            .0
+            .exchange(method, route, &body.to_string(), deadline, 1024 * 1024)
+            .map_err(daemon_error)?;
+        if (200..300).contains(&status) {
+            return reply.map_err(daemon_error);
+        }
+        let Ok(Value::Object(mut fields)) = reply else {
+            return Err(daemon_error(DaemonError::HttpError(status)));
+        };
+        let error = fields.remove("error").unwrap_or_default();
+        let Some(reason) = error.as_str().or_else(|| error["code"].as_str()) else {
+            return Err(daemon_error(DaemonError::HttpError(status)));
+        };
+        fields.insert("ok".into(), json!(false));
+        fields.insert("reason".into(), json!(reason));
+        fields.insert("http_status".into(), json!(status));
+        let mut payload = Value::Object(fields);
+        redact_text(&mut payload);
+        Err(ToolOutput { payload, is_error: true })
+    }
+}
+
+fn daemon_error(error: DaemonError) -> ToolOutput {
+    let mut output = tool_error(match error {
+        DaemonError::Unavailable => "daemon_endpoint_unavailable",
+        other => other.reason(),
+    });
+    if let Some(status) = match error {
+        DaemonError::HttpError(status) => Some(status),
+        DaemonError::Unavailable => Some(503),
+        _ => None,
+    } {
+        output.payload["http_status"] = json!(status);
+    }
+    output
 }
 
 pub(super) fn tool_error(reason: &str) -> ToolOutput {

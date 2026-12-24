@@ -17,6 +17,9 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 - **Latency accuracy:** Doctor's soak percentiles use the same nearest-rank method as Orbis telemetry. Provider profiles report a missing timing as `null` and keep a measured 0 ms as `0`; zeros saved by earlier versions become `null`.
 - **Retrieval telemetry:** Completed TreeIndex searches are now counted.
 - **Model Drift:** Settings accept an exact five-point gap between enter and exit thresholds, and telemetry adds `baseline_samples`.
+- **Task claims across computers:** One Main computer grants a timed lease for each backlog task, so two computers cannot start the same task. Agents claim, renew, release and complete tasks through HTTP, MCP (`backlog_claim` and four related tools) or `fleet-watch backlog`. A computer that cannot reach Main gets no lease. Linked computers must choose Main first (`fleet-watch backlog main`).
+- **Slice splitting:** `POST /v1/backlog/split-slice` and `fleet-watch backlog split-slice` divide a slice into child tasks with optional file scopes. Tasks with overlapping file scopes in one project are not leased together. Repeating the split of a parent with unfinished children is refused.
+- **Claims in the Backlog views:** Web and Desktop show the computer and remaining lease time, with a **Force Release** button.
 
 ## [0.5.1] - 2026-12-22
 

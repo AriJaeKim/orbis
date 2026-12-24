@@ -103,6 +103,7 @@ pub(super) enum Resource<'a> {
     Review(&'a str),
     Backlog,
     BacklogClose,
+    BacklogLease,
     BacklogSummary,
     FeatureRequests,
     FeatureRequest(&'a str),

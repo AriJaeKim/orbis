@@ -17,6 +17,7 @@ use crate::daemon_client::{
 
 const DECIDE: &str = "/v1/approvals/{id}/decide";
 const RUNTIME_CANCEL: &str = "/v1/runtime-requests/{id}/cancel";
+const BACKLOG_RELEASE: &str = "/v1/backlog/{id}/release";
 const WORKTREE: &str = "/v1/worktrees/{id}";
 const AGENT_MEMORY: &str = "/v1/memory-files/global__agent__{id}";
 const CONNECTOR_TEST: &str = "/v1/connectors/{id}/test";
@@ -63,7 +64,7 @@ fn matches_route(pattern: &str, route: &str) -> bool {
     match pattern {
         DECIDE | RUNTIME_CANCEL => id.starts_with("apr-") && id.len() > 4 && valid_identifier(id),
         WORKTREE => item_id(id) && id != "prune",
-        CONNECTOR_TEST | BLUEPRINT_INSTANTIATE => item_id(id),
+        CONNECTOR_TEST | BLUEPRINT_INSTANTIATE | BACKLOG_RELEASE => item_id(id),
         AGENT_MEMORY => memory_id(id),
         SCHEDULE_INCIDENT => id.parse::<i64>().is_ok_and(|n| n > 0 && n.to_string() == id),
         _ => false,
@@ -93,6 +94,7 @@ pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
     ("GET", "/v1/providers/auth", true),
     ("GET", "/v1/backlog", false),
     ("GET", "/v1/slot-refill/pools", true),
+    ("POST", BACKLOG_RELEASE, false),
     ("GET", "/v1/approvals", true),
     ("POST", DECIDE, true),
     ("GET", "/v1/runtime-requests", true),
@@ -272,6 +274,7 @@ fn valid_post(route: &str, payload: &Value) -> bool {
         DECIDE => fields(&["decision", "revision", "attemptId", "actor"])
             && matches!(payload["decision"].as_str(), Some("approve" | "reject"))
             && payload["actor"] == "desktop",
+        BACKLOG_RELEASE => payload == &serde_json::json!({"force": true}),
         RUNTIME_CANCEL => fields(&["reason"]) && payload["reason"] == "operator_cancelled",
         "/v1/team/invite" => fields(&["name", "handle", "role"]),
         "/v1/team/role" => fields(&["id", "role"]),
@@ -354,7 +357,7 @@ pub fn daemon_request(api: &LocalApi, request: PanelRequest) -> Result<Value, Da
         ("PUT", Some(payload @ Value::Object(_))) => Some(encode_json_body(&payload)?),
         ("POST", Some(payload)) if valid_post(route, &payload) => {
             let encoded = encode_json_body(&payload)?;
-            let small = matches!(route, "/v1/loops/toggle" | DECIDE | RUNTIME_CANCEL | "/v1/team/invite" | "/v1/team/role" | "/v1/hooks/safety" | CONNECTOR_TEST);
+            let small = matches!(route, "/v1/loops/toggle" | DECIDE | RUNTIME_CANCEL | BACKLOG_RELEASE | "/v1/team/invite" | "/v1/team/role" | "/v1/hooks/safety" | CONNECTOR_TEST);
             let limit = if small { 4096 } else { 64 * 1024 };
             if encoded.len() > limit {
                 return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
@@ -465,6 +468,7 @@ mod tests {
             (CONNECTOR_TEST, json!({})),
             ("/v1/diagnostics/export", json!({})),
             ("/v1/worktrees/prune", json!({"dry_run":true})),
+            (BACKLOG_RELEASE, json!({"force":true})),
         ] {
             assert!(valid_post(route, &body));
             let mut extra = body;
@@ -611,6 +615,10 @@ mod tests {
             json!({"method":"POST","route":"/v1/runtime-requests/apr-x/consume","body":{}}),
             json!({"method":"POST","route":"/v1/runtime-requests","body":{}}),
             json!({"method":"PUT","route":"/v1/backlog/bookmarks","body":{}}),
+            json!({"method":"POST","route":"/v1/backlog/BL-0001/release","body":{"force":false}}),
+            json!({"method":"POST","route":"/v1/backlog/BL-0001/release","body":{"lease_id":"x"}}),
+            json!({"method":"POST","route":"/v1/backlog/../release","body":{"force":true}}),
+            json!({"method":"POST","route":"/v1/backlog/BL-0001/claim","body":{"worker_id":"w"}}),
             json!({"method":"POST","route":"/v1/worktrees/prune"}),
             json!({"method":"DELETE","route":"/v1/worktrees/wt-1","body":{}}),
             json!({"method":"DELETE","route":"/v1/worktrees/wt-1?force=true"}),

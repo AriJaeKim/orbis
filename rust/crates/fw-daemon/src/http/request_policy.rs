@@ -122,7 +122,7 @@ pub(super) fn allowed_methods(res: Resource<'_>) -> &'static str {
         Resource::FileCheck
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
-        | Resource::BacklogClose | Resource::RagDocument | Resource::RagSyncConfig => "POST",
+        | Resource::BacklogClose | Resource::BacklogLease | Resource::RagDocument | Resource::RagSyncConfig => "POST",
         Resource::RagPolicy => "GET, HEAD, PUT, POST",
         Resource::ContextPolicy | Resource::AutoPolicy | Resource::Grants | Resource::AgentRules => {
             "GET, HEAD, PUT"
@@ -318,7 +318,7 @@ pub(super) fn max_body_bytes_for(res: Resource<'_>, web_host_uploads: bool) -> u
         Resource::DiagnosticsExport => {
             crate::export_import_routes::MAX_DIAGNOSTICS_EXPORT_BODY_BYTES
         }
-        Resource::Backlog | Resource::BacklogClose | Resource::FeatureRequests | Resource::FeatureRequest(_) => MAX_FEATURE_REQUEST_BODY_BYTES,
+        Resource::Backlog | Resource::BacklogClose | Resource::BacklogLease | Resource::FeatureRequests | Resource::FeatureRequest(_) => MAX_FEATURE_REQUEST_BODY_BYTES,
         Resource::CodexApiSettings => crate::codex_api::MAX_BODY_BYTES,
         Resource::Packs | Resource::Pack(_) | Resource::PackExport(_)
         | Resource::PackWaivers(_) | Resource::PackRemovals | Resource::PackRemoval(_) => crate::packs::MAX_BODY_BYTES,

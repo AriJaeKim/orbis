@@ -522,7 +522,7 @@ fn upgrades_legacy_drop_constraint_without_rewriting_history() {
     let path = validate_ledger_dir(root.path()).unwrap();
     let mut db = Ledger(Connection::open(path).unwrap());
     db.0.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-    db.0.execute_batch(&schema::SCHEMA.replace("'dropped_by_owner',", ""))
+    db.0.execute_batch(&schema::SCHEMA.replace("'dropped_by_owner',", "").replace(",'completed_by_claim'", ""))
         .unwrap();
     let old = db.upsert(&entry("old")).unwrap();
     let receipt = serde_json::to_string(&close().receipt)
@@ -556,4 +556,38 @@ fn upgrades_legacy_drop_constraint_without_rewriting_history() {
     c.status = "dropped".into();
     c.receipt.kind = "dropped_by_owner".into();
     db.close(&new, c).unwrap();
+}
+#[test]
+fn upgrades_a_ledger_without_leases_and_keeps_its_rows() {
+    let root = TempDir::new("backlog-before-leases");
+    let path = validate_ledger_dir(root.path()).unwrap();
+    let start = schema::SCHEMA.find(" slice_id TEXT").unwrap();
+    let end = schema::SCHEMA.find(" CHECK ((status IN").unwrap();
+    let indexes = schema::SCHEMA.find("CREATE INDEX IF NOT EXISTS idx_backlog_leases").unwrap();
+    let refill = schema::SCHEMA.find("CREATE TABLE IF NOT EXISTS refill_claims").unwrap();
+    let old = [&schema::SCHEMA[..start], &schema::SCHEMA[end..indexes], &schema::SCHEMA[refill..]]
+        .concat()
+        .replace(",'completed_by_claim'", "");
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    conn.execute_batch(&old).unwrap();
+    conn.execute_batch(
+        "INSERT INTO backlog_items(repo,title,priority,status,created_at,updated_at)
+         VALUES('fw','kept','P1','in_progress','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');
+         INSERT INTO refill_claims(item_id,run_id,claimed_at,owner_pid,epoch,heartbeat_ms)
+         SELECT id,'run-1','2026-01-01T00:00:00Z',1,'epoch-1',1 FROM backlog_items;",
+    )
+    .unwrap();
+    drop(conn);
+    for _ in 0..2 {
+        let db = Ledger::open(root.path()).unwrap();
+        let row: (String, String, Option<String>) = db.0
+            .query_row("SELECT id,status,claim_lease_id FROM backlog_items", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap();
+        assert_eq!(row, ("BL-0001".into(), "in_progress".into(), None));
+        assert_eq!(db.0.query_row("SELECT item_id FROM refill_claims", [], |r| r.get::<_, String>(0)).unwrap(), "BL-0001");
+        assert!(!db.0.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+    }
+    let mut db = Ledger::open(root.path()).unwrap();
+    assert_eq!(db.upsert(&entry("new")).unwrap(), "BL-0002");
 }

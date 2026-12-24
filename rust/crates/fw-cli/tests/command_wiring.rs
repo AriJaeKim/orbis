@@ -5,7 +5,7 @@ fn cli() -> Command {
 #[test]
 fn documented_commands_reach_the_binary() {
     let top = cli().arg("--help").output().unwrap();
-    for name in ["compact-output", "harness", "version", "update", "hooks"] {
+    for name in ["backlog", "compact-output", "harness", "version", "update", "hooks"] {
         assert!(String::from_utf8_lossy(&top.stdout).contains(name));
         let out = cli().args([name, "--help"]).output().unwrap();
         assert!(

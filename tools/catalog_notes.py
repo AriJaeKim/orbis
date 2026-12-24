@@ -24,6 +24,27 @@ def provider_tool_permissions(wiring_status):
     )
 
 
+def backlog_claims(wiring_status):
+    backlog = "rust/crates/fw-daemon/src/backlog/"
+    status = wiring_status((
+        (backlog + "authority.rs", "distributed_claims::execute("),
+        (backlog + "authority.rs", "relay(balancer.ask_backlog_main("),
+        ("rust/crates/fw-daemon/src/http/peers.rs", "crate::backlog::receive("),
+        ("rust/crates/fw-mcp/src/tools/mod.rs", "backlog_tools::"),
+        ("rust/crates/fw-cli/src/lib.rs", "backlog::run("),
+        ("web/assets/backlog_panel.js", '"/release", {force: true}'),
+        ("desktop/src/panelWorkbench/panelRegistry.tsx", "forceReleaseBacklog(id)"),
+    ))
+    return (
+        f"**Task claims across computers** \u00b7 {status}. "
+        "One Main computer grants timed leases on backlog tasks through HTTP, five `backlog_*` MCP tools and "
+        "`fleet-watch backlog`. A lost claim returns HTTP 409 with the holder. If Main is unreachable, the request "
+        "fails and no local lease is created. Overlapping file scopes in one project are not leased together. "
+        "Web and Desktop show the holder, the remaining time and **Force Release**. "
+        "See [Peer computers](PEER_NODES.md)."
+    )
+
+
 def redaction_and_spill(wiring_status):
     status = wiring_status((
         ("rust/crates/fw-core/src/redact.rs", "field_dumps::redact_labelled_fields_cow(out)"),

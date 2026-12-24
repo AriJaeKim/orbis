@@ -361,6 +361,19 @@ def contract_operations(root, http):
                 yield ("GET" if name == "PAIRING_SESSIONS" else "POST"), path
 
 
+def backlog_lease_operations(root, dispatch, http):
+    """Read the paths that the mounted backlog lease parser accepts."""
+    if "crate::backlog::is_lease_path(path) => Some(Resource::BacklogLease)" not in dispatch:
+        return
+    source = rust(root / "backlog/distributed_claims.rs").split("fn parse_path(", 1)[1].split("\n}", 1)[0]
+    prefix = re.search(r'path.strip_prefix\("([^"]+)"\)', source)[1]
+    for verb in method_policy(http)["BacklogLease"]:
+        for name in re.findall(r'"([a-z-]+)" => \(Op::\w+, None\)', source):
+            yield verb, prefix + name
+        for name in re.findall(r'"([a-z-]+)" => Op::\w+,', source):
+            yield verb, prefix + "{id}/" + name
+
+
 def operations(root, http):
     result = set()
     result.update(contract_operations(root, http))
@@ -370,6 +383,7 @@ def operations(root, http):
         result.update(dispatched_operations(http, constants))
         result.update(t3_message_operations(root, dispatch, http, result))
         result.update(helper_operations(root, dispatch, constants))
+        result.update(backlog_lease_operations(root, dispatch, http))
         if "auth::is_route(" in http:
             result.update(auth_operations(http, rust(root / "http/auth.rs"), constants))
     if ".nest(" in http or ".route(" in http or ".merge(" in http:
