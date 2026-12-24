@@ -69,62 +69,6 @@ pub fn gate_pre_reset_burn_active(
     in_window
 }
 
-#[cfg(test)]
-mod pre_reset_tests {
-    use super::*;
-
-    #[test]
-    fn queue_gate_requires_fresh_quota_for_both_windows() {
-        let now = 1_000_000.0;
-        let boundary = (DEFAULT_PRE_RESET_BURN_WINDOW_MINS * SECONDS_PER_MINUTE) as f64;
-        let reset = now + boundary;
-        let profiles = json!({});
-        let meters = |week_pct, week_reset: Option<f64>| {
-            move |window: &str| {
-                if window == "five_hour" {
-                    Some((99.5, reset))
-                } else {
-                    week_reset.map(|reset| (week_pct, reset))
-                }
-            }
-        };
-        assert!(gate_pre_reset_burn_active(
-            &profiles,
-            "anthropic",
-            meters(20.0, Some(reset + 1.0)),
-            now
-        ));
-        assert!(!gate_pre_reset_burn_active(
-            &profiles,
-            "anthropic",
-            meters(QUOTA_EXHAUSTED_PCT, Some(reset + 1.0)),
-            now
-        ));
-        assert!(!gate_pre_reset_burn_active(
-            &profiles,
-            "anthropic",
-            meters(20.0, None),
-            now
-        ));
-        let disabled =
-            json!({"claude": {"pre_reset_burn_window_mins": MIN_PRE_RESET_BURN_WINDOW_MINS}});
-        assert!(!gate_pre_reset_burn_active(
-            &disabled,
-            "anthropic",
-            meters(20.0, Some(reset)),
-            now
-        ));
-        assert!(!in_pre_reset_burn_window(
-            boundary + 1.0,
-            DEFAULT_PRE_RESET_BURN_WINDOW_MINS
-        ));
-        assert!(!in_pre_reset_burn_window(
-            0.0,
-            DEFAULT_PRE_RESET_BURN_WINDOW_MINS
-        ));
-    }
-}
-
 /// Check the configured window against a trusted, future reset countdown.
 pub fn in_pre_reset_burn_window(reset_in_s: f64, window_mins: u64) -> bool {
     window_mins <= MAX_PRE_RESET_BURN_WINDOW_MINS
@@ -384,4 +328,60 @@ pub fn spend_gap(
         left_pp: (99. - target).max(0.),
         reset_in_s,
     })
+}
+
+#[cfg(test)]
+mod pre_reset_tests {
+    use super::*;
+
+    #[test]
+    fn queue_gate_requires_fresh_quota_for_both_windows() {
+        let now = 1_000_000.0;
+        let boundary = (DEFAULT_PRE_RESET_BURN_WINDOW_MINS * SECONDS_PER_MINUTE) as f64;
+        let reset = now + boundary;
+        let profiles = json!({});
+        let meters = |week_pct, week_reset: Option<f64>| {
+            move |window: &str| {
+                if window == "five_hour" {
+                    Some((99.5, reset))
+                } else {
+                    week_reset.map(|reset| (week_pct, reset))
+                }
+            }
+        };
+        assert!(gate_pre_reset_burn_active(
+            &profiles,
+            "anthropic",
+            meters(20.0, Some(reset + 1.0)),
+            now
+        ));
+        assert!(!gate_pre_reset_burn_active(
+            &profiles,
+            "anthropic",
+            meters(QUOTA_EXHAUSTED_PCT, Some(reset + 1.0)),
+            now
+        ));
+        assert!(!gate_pre_reset_burn_active(
+            &profiles,
+            "anthropic",
+            meters(20.0, None),
+            now
+        ));
+        let disabled =
+            json!({"claude": {"pre_reset_burn_window_mins": MIN_PRE_RESET_BURN_WINDOW_MINS}});
+        assert!(!gate_pre_reset_burn_active(
+            &disabled,
+            "anthropic",
+            meters(20.0, Some(reset)),
+            now
+        ));
+        assert!(!in_pre_reset_burn_window(
+            boundary + 1.0,
+            DEFAULT_PRE_RESET_BURN_WINDOW_MINS
+        ));
+        assert!(!in_pre_reset_burn_window(
+            0.0,
+            DEFAULT_PRE_RESET_BURN_WINDOW_MINS
+        ));
+    }
 }
