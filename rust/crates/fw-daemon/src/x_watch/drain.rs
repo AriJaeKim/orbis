@@ -23,6 +23,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -75,6 +76,8 @@ impl Drop for InFlightGuard {
 /// Runtime snapshot and stores passed to a spawned background drain turn.
 pub(crate) struct DrainContext {
     pub web: WebHostConfig,
+    /// Holds the watch config. The thread store may live in another directory.
+    pub fw_dir: Option<PathBuf>,
     pub auto_policy: Option<AutoPolicyStore>,
     pub provider_eval: Option<ProviderEvalStore>,
     pub status: Value,
@@ -352,8 +355,9 @@ impl AccountWatchDrainer {
         let batch_len = pending.len().min(DRAIN_BATCH_SIZE_HINT);
         let first_seq = pending[0].sequence;
         let batch_last_seq = pending[batch_len - 1].sequence;
+        let rules = super::triage::wake_rules(ctx.fw_dir.as_deref());
         let prompt = format!(
-            "[Account watch wake] Triage {batch_len} queued update(s) from watched accounts (sequences {first_seq}..={batch_last_seq})."
+            "[Account watch wake] Triage {batch_len} queued update(s) from watched accounts (sequences {first_seq}..={batch_last_seq}).\n{rules}"
         );
         // Omit `provider` and `model` so `admit_thread` strictly inherits the thread's
         // persisted provider/model pin and enforces ML isolation before any write.
@@ -361,7 +365,8 @@ impl AccountWatchDrainer {
             "thread_id": thread_id,
             "prompt": prompt,
             "record_in_thread": true,
-            "rag_auto_inject": true,
+            // Posts link outside the workspace, whichever thread receives them.
+            "rag_auto_inject": false,
             "ad_hoc": false,
         });
         let snap = Snapshot {

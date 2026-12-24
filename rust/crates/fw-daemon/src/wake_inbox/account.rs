@@ -41,6 +41,21 @@ fn valid_payload(value: &Value) -> bool {
         && value["source_kind"].is_string()
         && value["title"].is_string()
         && (value["url"].is_null() || value["url"].is_string())
+        && valid_context(value)
+}
+
+/// Rows saved before posts carried a body have neither field.
+fn valid_context(value: &Value) -> bool {
+    let summary = value.get("summary").is_none_or(|summary| {
+        summary.as_str().is_some_and(crate::x_watch::valid_summary)
+    });
+    let media = value.get("media_urls").is_none_or(|urls| {
+        urls.as_array().is_some_and(|urls| {
+            urls.iter().all(Value::is_string)
+                && crate::x_watch::valid_media(urls.iter().map(|url| url.as_str().unwrap_or_default()))
+        })
+    });
+    summary && media
 }
 
 pub(super) fn valid_row(row: &RetainedEvent) -> bool {
@@ -353,6 +368,45 @@ mod tests {
         submit(&restored);
         assert_eq!(restored.latest_sequence(), cursor);
         assert!(restored.pending_for_prompt("thread").is_empty());
+    }
+
+    #[test]
+    fn rows_with_and_without_post_context_survive_a_restart() {
+        let tmp = TempDir::new("fw-account-context");
+        let row = |extra: Value| {
+            let mut row = json!({
+                "account": "example", "source": "x_watch", "source_kind": "github_atom",
+                "id": "a1", "title": "Post", "url": "https://example.com/a1",
+            });
+            row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            row
+        };
+        let media = |url: &str| row(json!({"media_urls": [url]}));
+        let rows = vec![
+            row(json!({})),
+            row(json!({"summary": "Body text", "media_urls": ["https://example.com/a.png"]})),
+        ];
+        let inbox = WakeInbox::open(tmp.path()).unwrap();
+        let push = |rows| {
+            let id = crate::storage::nonce().unwrap();
+            inbox.push_account_batch(&id, "thread", "2026-12-12T00:00:00Z", rows)
+        };
+        assert!(push(rows.clone()));
+        for bad in [
+            row(json!({"summary": 1})),
+            row(json!({"summary": "x".repeat(1025)})),
+            row(json!({"summary": "a\nb"})),
+            row(json!({"media_urls": "https://example.com/a.png"})),
+            row(json!({"media_urls": [1]})),
+            row(json!({"media_urls": vec!["https://example.com/a.png"; 5]})),
+            media("javascript:alert(1)"),
+            media("file:///etc/passwd"),
+            media(&format!("https://example.com/{}", "a".repeat(1024))),
+        ] {
+            assert!(!push(vec![bad.clone()]), "{bad}");
+        }
+        let restored = WakeInbox::open(tmp.path()).unwrap().pending_for_prompt("thread");
+        assert_eq!(restored.into_iter().map(|e| e.payload).collect::<Vec<_>>(), rows);
     }
 
     #[test]

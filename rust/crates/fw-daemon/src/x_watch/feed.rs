@@ -5,6 +5,12 @@
 use quick_xml::{Reader, XmlVersion, escape::resolve_predefined_entity, events::Event};
 use serde_json::Value;
 
+mod body;
+use body::{Body, Source};
+pub(crate) use body::{valid_media, valid_summary};
+#[cfg(test)]
+pub(crate) use body::{MAX_MEDIA_URL_BYTES, MAX_MEDIA_URLS, MAX_SUMMARY_BYTES};
+
 /// Items kept from one fetch. Feeds list newest first.
 pub(crate) const MAX_ITEMS_PER_FETCH: usize = 100;
 const MAX_ID_BYTES: usize = 512;
@@ -19,6 +25,11 @@ pub(crate) struct FeedItem {
     pub id: String,
     pub title: String,
     pub link: Option<String>,
+    /// Plain text of the post body, when the feed has one that differs from the title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_urls: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +77,8 @@ impl FeedItem {
             && self.title.len() <= MAX_TITLE_BYTES
             && !self.title.chars().any(char::is_control)
             && self.link.as_deref().is_none_or(|s| http_link(s).as_deref() == Some(s))
+            && self.summary.as_deref().is_none_or(valid_summary)
+            && valid_media(self.media_urls.iter().map(String::as_str))
     }
 }
 
@@ -81,6 +94,8 @@ fn finish(id: String, title: String, link: Option<String>) -> Option<FeedItem> {
         id: clip(id, MAX_ID_BYTES),
         title: clip(title, MAX_TITLE_BYTES),
         link,
+        summary: None,
+        media_urls: Vec::new(),
     })
 }
 
@@ -95,33 +110,62 @@ pub(crate) fn parse_feed(bytes: &[u8]) -> Option<Vec<FeedItem>> {
     let mut field = Field::None;
     let (mut id, mut title, mut link) = (String::new(), String::new(), None::<String>);
     let mut link_text = String::new();
+    let mut body = Body::default();
     loop {
         match reader.read_event().ok()? {
+            Event::Start(tag) if body.is_open() => {
+                add_image(&tag, &mut body);
+                body.enter();
+            }
             Event::Start(tag) => {
                 let name = tag.local_name();
+                let media = is_media(&tag);
                 match name.as_ref() {
                     "feed" | "rss" | "channel" | "RDF" => is_feed = true,
                     "entry" | "item" => {
                         in_item = true;
                         (id, title, link) = (String::new(), String::new(), None);
+                        body = Body::default();
                     }
                     "id" | "guid" if in_item => field = Field::Id,
-                    "title" if in_item => field = Field::Title,
+                    "title" if in_item && !media => field = Field::Title,
                     "link" if in_item => {
                         field = Field::Link;
                         link_text.clear();
-                        link = link.or_else(|| atom_href(&tag));
+                        if is_enclosure(&tag) {
+                            body.add_media(attr(&tag, "href"));
+                        } else {
+                            link = link.or_else(|| atom_href(&tag));
+                        }
                     }
+                    "content" | "thumbnail" | "enclosure" if in_item && (media || name.as_ref() == "enclosure") => {
+                        body.add_media(attr(&tag, "url"));
+                    }
+                    "description" if in_item && media => body.start(Source::Media),
+                    "description" | "summary" if in_item => body.start(Source::Summary),
+                    "content" | "encoded" if in_item => body.start(Source::Content),
                     _ => {}
                 }
             }
-            Event::Empty(tag) if in_item && tag.local_name().as_ref() == "link" => {
-                // Atom: prefer rel="alternate" (or no rel) over enclosures and replies.
-                let rel = attr(&tag, "rel");
-                if link.is_none() && rel.as_deref().is_none_or(|r| r == "alternate") {
-                    link = atom_href(&tag);
-                }
+            Event::Empty(tag) if body.is_open() => {
+                add_image(&tag, &mut body);
+                body.push(" ");
             }
+            Event::Empty(tag) if in_item => match tag.local_name().as_ref() {
+                "link" if is_enclosure(&tag) => body.add_media(attr(&tag, "href")),
+                "link" => {
+                    // Atom: prefer rel="alternate" (or no rel) over replies.
+                    let rel = attr(&tag, "rel");
+                    if link.is_none() && rel.as_deref().is_none_or(|r| r == "alternate") {
+                        link = atom_href(&tag);
+                    }
+                }
+                "enclosure" => body.add_media(attr(&tag, "url")),
+                "content" | "thumbnail" if is_media(&tag) => body.add_media(attr(&tag, "url")),
+                _ => {}
+            },
+            Event::Text(t) if body.is_open() => body.push(&t.xml10_content()),
+            Event::CData(t) if body.is_open() => body.push(&t.xml10_content()),
             Event::Text(t) if in_item => push(field, &t.xml10_content(), &mut id, &mut title, &mut link_text),
             Event::CData(t) if in_item => push(field, &t.xml10_content(), &mut id, &mut title, &mut link_text),
             Event::GeneralRef(r) if in_item => {
@@ -129,14 +173,22 @@ pub(crate) fn parse_feed(bytes: &[u8]) -> Option<Vec<FeedItem>> {
                     Ok(Some(c)) => c.to_string(),
                     _ => resolve_predefined_entity(&r).unwrap_or_default().to_owned(),
                 };
-                push(field, &resolved, &mut id, &mut title, &mut link_text);
+                if body.is_open() {
+                    body.push(&resolved);
+                } else {
+                    push(field, &resolved, &mut id, &mut title, &mut link_text);
+                }
             }
+            Event::End(_) if body.is_open() => body.leave(),
             Event::End(tag) => match tag.local_name().as_ref() {
                 "entry" | "item" if in_item => {
                     in_item = false;
                     field = Field::None;
                     let found = std::mem::take(&mut link);
-                    if let Some(item) = finish(std::mem::take(&mut id), std::mem::take(&mut title), found) {
+                    if let Some(mut item) = finish(std::mem::take(&mut id), std::mem::take(&mut title), found) {
+                        let (summary, media_urls) = std::mem::take(&mut body).finish();
+                        item.summary = summary.filter(|text| *text != item.title);
+                        item.media_urls = media_urls;
                         items.push(item);
                         if items.len() >= MAX_ITEMS_PER_FETCH {
                             break;
@@ -177,6 +229,21 @@ fn attr(tag: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
         .flatten()
         .find(|a| a.key.local_name().as_ref() == key)
         .and_then(|a| a.normalized_value(XmlVersion::Implicit1_0).ok().map(|v| v.into_owned()))
+}
+
+/// Media RSS reuses names such as `title` and `content` for elements about an attachment.
+fn is_media(tag: &quick_xml::events::BytesStart<'_>) -> bool {
+    tag.name().prefix().is_some_and(|prefix| prefix.as_ref() == "media")
+}
+
+fn is_enclosure(tag: &quick_xml::events::BytesStart<'_>) -> bool {
+    attr(tag, "rel").as_deref() == Some("enclosure")
+}
+
+fn add_image(tag: &quick_xml::events::BytesStart<'_>, body: &mut Body) {
+    if tag.local_name().as_ref() == "img" {
+        body.add_media(attr(tag, "src"));
+    }
 }
 
 fn atom_href(tag: &quick_xml::events::BytesStart<'_>) -> Option<String> {

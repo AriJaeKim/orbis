@@ -12,14 +12,21 @@ pub(super) struct Delivery {
 
 impl Delivery {
     pub(super) fn payload(&self) -> Value {
-        json!({
+        let mut payload = json!({
             "source": "x_watch",
             "account": self.handle,
             "source_kind": self.kind,
             "id": self.item.id,
             "title": self.item.title,
             "url": self.item.link,
-        })
+        });
+        if let Some(summary) = &self.item.summary {
+            payload["summary"] = json!(summary);
+        }
+        if !self.item.media_urls.is_empty() {
+            payload["media_urls"] = json!(self.item.media_urls);
+        }
+        payload
     }
 }
 
@@ -89,7 +96,16 @@ pub(super) fn commit(
                 items,
             });
         }
-        if let Err(code) = save(fw_dir, &config) {
+        let mut saved = save(fw_dir, &config);
+        if saved == Err(CONFIG_TOO_LARGE) && let Some(batch) = config.pending_wakes.as_mut() {
+            // A full backlog may not fit with post bodies. The alerts matter more.
+            for delivery in &mut batch.items {
+                delivery.item.summary = None;
+                delivery.item.media_urls.clear();
+            }
+            saved = save(fw_dir, &config);
+        }
+        if let Err(code) = saved {
             eprintln!("account watch commit failed: {code}");
             report.failed = config.pending_wakes.as_ref().map_or(0, |p| p.items.len());
             return;
