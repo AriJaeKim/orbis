@@ -152,7 +152,8 @@ pub(super) fn split_pipe_stages(text: &str, ps: bool) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut stages = Vec::new();
     let mut start = 0;
-    let mut group_stack: Vec<bool> = Vec::new();
+    // For each open bracket: whether it is a brace, and whether it is a group.
+    let mut open: Vec<(bool, bool)> = Vec::new();
     let mut quote: Option<u8> = None;
     let mut i = 0;
     while i < bytes.len() {
@@ -193,10 +194,12 @@ pub(super) fn split_pipe_stages(text: &str, ps: bool) -> Vec<&str> {
             }
             continue;
         }
-        if b == b'(' || (b == b'{' && bytes.get(i + 1).is_some_and(u8::is_ascii_whitespace)) {
+        if matches!(b, b'(' | b'{') {
             let prefix = &text[start..i];
-            if prefix.trim().is_empty() || (!ps && super::groups::precedes_group(prefix)) {
-                group_stack.push(true);
+            let group = b == b'(' || bytes.get(i + 1).is_some_and(u8::is_ascii_whitespace);
+            let begins = prefix.trim().is_empty() || (!ps && super::groups::precedes_group(prefix));
+            open.push((b == b'{', group && begins));
+            if group && begins {
                 if !prefix.trim().is_empty() {
                     stages.push(prefix);
                 }
@@ -205,12 +208,14 @@ pub(super) fn split_pipe_stages(text: &str, ps: bool) -> Vec<&str> {
                 start = i;
                 continue;
             }
-            group_stack.push(false);
             i += 1;
             continue;
         }
         if matches!(b, b')' | b'}') {
-            if group_stack.pop() == Some(true) {
+            // The braces of `{}` and `${x}` are words. One that is still open at a `)` is one too.
+            while b == b')' && open.pop_if(|(brace, _)| *brace).is_some() {}
+            let closed = open.pop_if(|(brace, _)| *brace == (b == b'}'));
+            if closed.is_some_and(|(_, group)| group) {
                 if !text[start..i].trim().is_empty() {
                     stages.push(&text[start..i]);
                 }
@@ -312,14 +317,23 @@ pub(super) fn executes_stdin(exe: &str, args: &[String], depth: usize) -> bool {
         _ if is_shell_sink(exe) => super::wrappers::shell_command(exe, args).ok(),
         _ => None,
     };
+    body.is_some_and(|body| script_executes_stdin(&body, depth))
+}
+
+/// Whether a command in the text that `eval` runs executes standard input.
+pub(super) fn eval_executes_stdin(args: &[String], depth: usize) -> bool {
+    script_executes_stdin(&redirects::plain(args).join(" "), depth)
+}
+
+fn script_executes_stdin(body: &str, depth: usize) -> bool {
     depth < 4
-        && body.is_some_and(|body| {
-            super::shell::split_lenient(&body, false).is_ok_and(|commands| {
-                commands.iter().any(|words| {
-                    super::wrappers::peel_wrappers(words).is_some_and(|(program, args)| {
-                        let exe = super::windows_hardline::normalize_exe(program);
-                        exe != "eval" && executes_stdin(&exe, args, depth + 1)
-                    })
+        && super::shell::split_lenient(body, false).is_ok_and(|commands| {
+            commands.iter().any(|words| {
+                super::wrappers::peel_wrappers(words).is_some_and(|(program, args)| {
+                    match super::windows_hardline::normalize_exe(program).as_str() {
+                        "eval" => eval_executes_stdin(args, depth + 1),
+                        exe => executes_stdin(exe, args, depth + 1),
+                    }
                 })
             })
         })

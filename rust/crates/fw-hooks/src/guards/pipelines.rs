@@ -18,21 +18,22 @@ use super::{
     variables::{redirects_shell, Variables},
     windows_hardline::{self as win, normalize_exe},
     wrappers::peel_wrappers,
+    xargs,
 };
-use regex::Regex;
-use std::{collections::HashSet, rc::Rc, sync::OnceLock};
+use std::{collections::HashSet, rc::Rc};
 
 /// Words with braces that are read as the end of what the shell expands for a producer.
 const MAX_BRACED_PREFIX: usize = 32;
 /// The size at which no more readings of a producer, or input lines of `xargs`, are added.
-const MAX_PIPED_TEXT: usize = 1 << 18;
+pub(super) const MAX_PIPED_TEXT: usize = 1 << 18;
 
-/// The literal text that a producer or a `cat` here-string writes.
+/// The literal text that a producer or the here-string of `cat` writes, with its last line end.
 fn literal_output(exe: &str, all_args: &[String], ps: bool) -> Option<String> {
     let args = plain(all_args);
     match exe {
-        "write-output" | "echo" | "write" if ps || exe == "write-output" => Some(
-            args.iter()
+        "write-output" | "echo" | "write" if ps || exe == "write-output" => {
+            let args = args
+                .iter()
                 .filter(|a| {
                     let flag = a.to_ascii_lowercase();
                     flag.len() < 2
@@ -40,12 +41,11 @@ fn literal_output(exe: &str, all_args: &[String], ps: bool) -> Option<String> {
                             .iter()
                             .any(|name| name.starts_with(&flag))
                 })
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(" "),
-        ),
+                .map(String::as_str);
+            Some(args.collect::<Vec<_>>().join(" ") + "\n")
+        }
         "echo" => {
-            let mut decode = false;
+            let (mut decode, mut end) = (false, "\n");
             let mut idx = 0;
             while idx < args.len()
                 && args[idx].starts_with('-')
@@ -59,9 +59,12 @@ fn literal_output(exe: &str, all_args: &[String], ps: bool) -> Option<String> {
                 } else if args[idx].contains('E') {
                     decode = false;
                 }
+                if args[idx].contains('n') {
+                    end = "";
+                }
                 idx += 1;
             }
-            let joined = args[idx..].join(" ");
+            let joined = args[idx..].join(" ") + end;
             Some(if decode {
                 printf::decode_escapes(&joined, true).0
             } else {
@@ -69,7 +72,7 @@ fn literal_output(exe: &str, all_args: &[String], ps: bool) -> Option<String> {
             })
         }
         "printf" => Some(printf::output(args)),
-        "cat" => redirects::here_string(all_args).map(str::to_owned),
+        "cat" | "tee" => redirects::here_string(all_args).map(|text| format!("{text}\n")),
         _ => None,
     }
 }
@@ -78,7 +81,7 @@ fn literal_output(exe: &str, all_args: &[String], ps: bool) -> Option<String> {
 fn stage_output(stage: &str, words: &[String], ps: bool) -> Option<String> {
     let (program, args) = peel_wrappers(words)?;
     if ps && plain(args).is_empty() && stage.trim_start().starts_with(['\'', '"', '@']) {
-        return Some(program.to_owned());
+        return Some(format!("{program}\n"));
     }
     literal_output(&normalize_exe(program), args, ps)
 }
@@ -142,7 +145,12 @@ impl PipeFrame {
     }
 }
 
-fn close_group(frames: &mut Vec<PipeFrame>, data: Option<Rc<str>>) -> Option<Rc<str>> {
+/// End a group, and return what it wrote. `partial` is set when that can be more.
+fn close_group(
+    frames: &mut Vec<PipeFrame>,
+    data: Option<Rc<str>>,
+    partial: &mut bool,
+) -> Option<Rc<str>> {
     if frames.len() < 2 {
         return data;
     }
@@ -151,7 +159,19 @@ fn close_group(frames: &mut Vec<PipeFrame>, data: Option<Rc<str>>) -> Option<Rc<
     match frame.output.len() {
         0 => None,
         1 => frame.output.pop(),
-        _ => Some(frame.output.join("\n").into()),
+        _ => {
+            // The end of one output and the start of the next one can be one line. An output can
+            // also end in a value that is not known.
+            let mut output = frame.output.concat();
+            let last = frame.output.len() - 1;
+            if frame.output[..last].iter().any(|x| !x.ends_with('\n')) {
+                *partial |= output.len() > MAX_PIPED_TEXT;
+                if output.len() <= MAX_PIPED_TEXT {
+                    output.extend(["\n", &frame.output.join("\n")]);
+                }
+            }
+            Some(output.into())
+        }
     }
 }
 
@@ -218,161 +238,6 @@ fn is_pipe_decoder(exe: &str) -> bool {
             | "uudecode"
             | "iconv"
     )
-}
-
-/// The commands that `xargs` runs for its input. The script of a shell can be the input itself.
-fn xargs_commands(xargs_args: &[String], input: &str) -> Vec<String> {
-    let tail = super::wrappers::wrapper_tail("xargs", xargs_args);
-    let Some((program, _)) = peel_wrappers(tail) else {
-        return Vec::new();
-    };
-    let shell = fetch_exec::is_shell_sink(&normalize_exe(program));
-    let mut out: Vec<String> = shell.then(|| input.to_owned()).into_iter().collect();
-    let replacement = super::parallel::replacement("xargs", xargs_args);
-    if let Some((repl, _)) = replacement {
-        out.extend(replaced_words(tail, repl, input));
-    }
-    if shell {
-        out.extend(script_commands(
-            tail,
-            replacement.map(|(repl, _)| repl),
-            input,
-        ));
-    } else {
-        out.extend(replacement.and_then(|(repl, _)| expand_xargs_command(tail, Some(repl), input)));
-        if replacement.is_none_or(|(_, may_append)| may_append) {
-            out.extend(expand_xargs_command(tail, None, input));
-        }
-    }
-    out
-}
-
-/// The script of `xargs sh -c 'rm "$1"' _` for each input word, which is an argument of it.
-fn script_commands(tail: &[String], repl: Option<&str>, input: &str) -> Option<String> {
-    static POSITIONAL: OnceLock<Regex> = OnceLock::new();
-    let positional = POSITIONAL.get_or_init(|| {
-        Regex::new(r#""\$\{?[@*]\}?"|\$(?:([0-9@*])|\{([0-9@*])[^}]*\})"#).unwrap()
-    });
-    let (_, args) = peel_wrappers(tail)?;
-    let is_script = |arg: &String| {
-        arg.strip_prefix('-')
-            .is_some_and(|flags| !flags.starts_with('-') && flags.contains('c'))
-    };
-    let at = args.iter().position(is_script)?;
-    let mut rest = args[at + 1..].iter().skip_while(|arg| arg.starts_with('-'));
-    let script = rest.next().filter(|script| script.contains('$'))?;
-    let given: Vec<&String> = rest.collect();
-    let input = input.replace('\0', "\n");
-    let lines = input.lines().map(str::trim);
-    let lines = lines.filter(|line| line.contains(char::is_whitespace));
-    let mut out = String::new();
-    for value in input.split_whitespace().chain(lines) {
-        let value = value.trim_matches(['\'', '"']);
-        let mut words: Vec<String> = given
-            .iter()
-            .map(|word| repl.map_or_else(|| (*word).clone(), |repl| word.replace(repl, value)))
-            .collect();
-        if repl.is_none() {
-            words.push(value.to_owned());
-        }
-        let command = with_loop_values(script, &words, value);
-        let command = positional.replace_all(&command, |found: &regex::Captures| {
-            let name = found
-                .get(1)
-                .or(found.get(2))
-                .map_or("@", |name| name.as_str());
-            match name.parse::<usize>() {
-                Ok(at) => words.get(at).map_or(value, String::as_str).to_owned(),
-                Err(_) => words[words.len().min(1)..].join(" ") + " " + value,
-            }
-        });
-        out.push_str(&command);
-        out.push('\n');
-        if out.len() > MAX_PIPED_TEXT {
-            break;
-        }
-    }
-    (!out.is_empty()).then_some(out)
-}
-
-/// A script, followed by its text for each value of a `for` loop over its arguments.
-fn with_loop_values(script: &str, words: &[String], value: &str) -> String {
-    static LOOP: OnceLock<Regex> = OnceLock::new();
-    let loops = LOOP.get_or_init(|| {
-        Regex::new(r#"\bfor\s+([A-Za-z_]\w*)\s*(?:[;\n]|do\b|in\s+"?\$\{?[@*])"#).unwrap()
-    });
-    let mut out = script.to_owned();
-    for found in loops.captures_iter(script) {
-        let name = &found[1];
-        let Ok(uses) = Regex::new(&format!(r"\$(?:{name}\b|\{{{name}\b[^}}]*\}})")) else {
-            continue;
-        };
-        let given = words.iter().skip(1).map(String::as_str);
-        for word in given.chain([value]) {
-            out.push('\n');
-            out.push_str(&uses.replace_all(script, regex::NoExpand(word)));
-            if out.len() > MAX_PIPED_TEXT {
-                return out;
-            }
-        }
-    }
-    out
-}
-
-/// The command of `xargs -I` for each input line, with every word quoted, so that the script in
-/// `sh -c 'rm {}'` stays one word. `xargs` removes the quotes that a line has.
-fn replaced_words(tail: &[String], repl: &str, input: &str) -> Option<String> {
-    let input = input.replace('\0', "\n");
-    let command = |value: &str| {
-        let words = tail.iter().map(|w| w.replace(repl, value));
-        let words: Vec<String> = words
-            .map(|w| super::wrappers::quote_word(&w).into_owned())
-            .collect();
-        words.join(" ") + "\n"
-    };
-    let mut out = String::new();
-    for value in input.lines().map(str::trim).filter(|v| !v.is_empty()) {
-        out.push_str(&command(value));
-        if value.contains(['\'', '"', '\\']) {
-            out.push_str(&command(&value.replace(['\'', '"', '\\'], "")));
-        }
-        if out.len() > MAX_PIPED_TEXT {
-            // The lines that are left are read as the values of one command.
-            let all: Vec<&str> = input.lines().collect();
-            out.insert_str(0, &command(&all.join(" ")));
-            break;
-        }
-    }
-    (!out.is_empty()).then_some(out)
-}
-
-fn expand_xargs_command(tail: &[String], repl: Option<&str>, body: &str) -> Option<String> {
-    let (prog, rest) = tail.split_first()?;
-    // `xargs -0` splits its input at each NUL.
-    let body = body.replace('\0', "\n");
-    let val = body.trim();
-    if val.is_empty() {
-        return None;
-    }
-    if let Some(repl) = repl {
-        // Each line is one value. The whole input comes first, in case there are too many.
-        let mut out = String::new();
-        for value in std::iter::once(val).chain(val.lines().filter(|_| val.contains('\n'))) {
-            let replaced: Vec<String> = tail.iter().map(|w| w.replace(repl, value)).collect();
-            out.push_str(&replaced.join(" "));
-            out.push('\n');
-            if out.len() > MAX_PIPED_TEXT {
-                break;
-            }
-        }
-        Some(out)
-    } else {
-        let mut out = Vec::with_capacity(rest.len() + 2);
-        out.push(prog.clone());
-        out.extend(rest.iter().cloned());
-        out.extend(val.lines().map(str::to_owned));
-        Some(out.join(" "))
-    }
 }
 
 /// Whether a command writes a protected root, or its children, to the object pipeline.
@@ -453,7 +318,8 @@ pub(super) fn stdin_commands(text: &str, ps: bool, dir: &Dir) -> (Vec<String>, O
     }
     let mut out: Vec<String> = Vec::with_capacity(bodies.len());
     for body in bodies {
-        if !out.iter().any(|seen| **seen == *body) {
+        let body = body.strip_suffix('\n').unwrap_or(&body);
+        if !out.iter().any(|seen| seen == body) {
             out.push(body.to_string());
         }
     }
@@ -539,7 +405,7 @@ fn scan_pipelines(
             if let Some(finding) = variables.close(&own, input, groups.len()) {
                 return Some(finding);
             }
-            data = close_group(&mut frames, data);
+            data = close_group(&mut frames, data, &mut partial);
             continue;
         }
         if matches!(stage, ";" | "||") {
@@ -586,7 +452,7 @@ fn scan_pipelines(
             let mut input_of_closed = None;
             for _ in 0..closed {
                 input_of_closed = close(&mut groups, &mut objects).or(input_of_closed);
-                data = close_group(&mut frames, data);
+                data = close_group(&mut frames, data, &mut partial);
             }
             for _ in 0..opened {
                 // Only the first command reads the input here, since a loop often reads it all.
@@ -612,6 +478,12 @@ fn scan_pipelines(
                 variables.redirect_shell(&own, groups.len());
             }
             let Some((p, args)) = peel_wrappers(&words) else {
+                // `xargs env` runs its input.
+                let (commands, unknown) = xargs::read(&words, &mut data, objects.opaque);
+                commands.into_iter().for_each(|command| run(command.into()));
+                if unknown {
+                    review = Some(Finding::Escape);
+                }
                 continue;
             };
             let exe = normalize_exe(p);
@@ -632,7 +504,9 @@ fn scan_pipelines(
                 continue;
             }
             let sourced = matches!(exe.as_str(), "source" | ".");
+            let evaluates = exe == "eval" && fetch_exec::eval_executes_stdin(args, 0);
             if fetch_exec::is_shell_sink(&exe)
+                || evaluates
                 || matches!(
                     exe.as_str(),
                     "cmd" | "env" | "iex" | "invoke-expression" | "parallel"
@@ -640,13 +514,13 @@ fn scan_pipelines(
                 || sourced
             {
                 if let Some(at) = args.iter().position(|a| a.ends_with(redirects::PROCESS)) {
-                    if fetch_exec::executes_stdin(&exe, plain(&args[..at]), 0)
+                    if (exe != "eval" && fetch_exec::executes_stdin(&exe, plain(&args[..at]), 0))
                         || (sourced && args[..at].iter().all(|a| a == "--"))
                     {
                         process_sink = Some(0);
                     }
                 }
-                if fetch_exec::executes_stdin(&exe, args, 0) {
+                if evaluates || fetch_exec::executes_stdin(&exe, args, 0) {
                     if objects.decoder || (objects.opaque && data.is_none()) {
                         review = Some(Finding::Escape);
                     } else if let Some(body) = data.take() {
@@ -662,8 +536,8 @@ fn scan_pipelines(
             }
             let mut input = objects.listed;
             // `xargs` turns piped literal input into command arguments or shell code.
-            let xargs = words.iter().position(|w| normalize_exe(w) == "xargs");
-            if let Some(text) = data.as_ref().filter(|_| xargs.is_some() || reads) {
+            let xargs = words.iter().any(|w| normalize_exe(w) == "xargs");
+            if let Some(text) = data.as_ref().filter(|_| xargs || reads) {
                 // The names can be meant for a directory that was entered after they were written.
                 let named = Listing::text(text, dirs.dir());
                 objects.listed.grants |= named.grants;
@@ -682,12 +556,10 @@ fn scan_pipelines(
             } else if let Some(finding) = variables.removed(&words, dirs.dir()) {
                 return Some(finding);
             }
-            if let Some(at) = xargs {
-                if let Some(body) = data.take() {
-                    for command in xargs_commands(plain(&words[at + 1..]), &body) {
-                        run(command.into());
-                    }
-                }
+            let (commands, unknown) = xargs::read(&words, &mut data, objects.opaque);
+            commands.into_iter().for_each(|command| run(command.into()));
+            if unknown {
+                review = Some(Finding::Escape);
             }
             if exe == "parallel" {
                 if let Some(cmd) = data

@@ -7,7 +7,10 @@
 
 use super::ansi_c::ends_in_escape;
 use super::unicode::as_plain;
-use super::{comments, document_ends, evaluated, expansions, ps_text, shell::Finding};
+use super::{
+    comments, document_ends, evaluated, expansions, extglob, ps_aliases, ps_computed, ps_text,
+    shell::Finding,
+};
 
 /// The most readings of one text. A command needs a few.
 const MAX_READINGS: usize = 64;
@@ -128,7 +131,11 @@ fn next(text: &str, ps: bool) -> (Vec<String>, bool) {
     if ps {
         let mut found = comments::powershell(text);
         found.extend(ps_text::split_after_blocks(text));
-        return (found, false);
+        let (aliases, truncated) = ps_aliases::readings(text);
+        found.extend(aliases);
+        let (computed, unread) = ps_computed::reading(text);
+        found.extend(computed);
+        return (found, truncated || unread);
     }
     if let Some(pair) = crlf_continuations(text) {
         return (pair.into(), false);
@@ -139,6 +146,7 @@ fn next(text: &str, ps: bool) -> (Vec<String>, bool) {
     let (mut found, truncated) = comments::bash(text);
     found.extend(comments::joined_operators(text));
     found.extend(document_ends::readings(text));
+    found.extend(extglob::readings(text));
     (found, truncated)
 }
 

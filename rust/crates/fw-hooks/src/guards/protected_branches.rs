@@ -3,10 +3,10 @@
 use super::{
     deobfuscate, envelope, git_branches, git_commands,
     held_commands::{self, Held},
-    lex_words, ps_parens, ps_text,
+    lex_words, ps_computed, ps_parens, ps_text,
     redirects::{self, plain},
     shell::Finding,
-    text_readings, unicode,
+    text_readings, tool_commands, unicode,
     wrappers::{self, is_command_carrier, shell_command, wrapper_args},
     Checked, Failure,
     Failure::Invalid,
@@ -155,6 +155,17 @@ impl Guard<'_> {
                     )? {
                         return Ok(Some(rule));
                     }
+                    // `bash -s git push` gives a command to the script that it reads.
+                    let reads =
+                        |a: &String| a.starts_with('-') && !a.starts_with("--") && a.contains('s');
+                    if plain(args)
+                        .first()
+                        .is_some_and(|a| reads(a) && !a.contains('c'))
+                        && super::fetch_exec::is_shell_sink(&exe)
+                        && plain(args).iter().any(|a| git_branches::is_git_program(a))
+                    {
+                        return Err(Invalid);
+                    }
                 }
                 e if super::tmux::is_send_keys(e) => {
                     let command = shell_command(e, args)?;
@@ -167,6 +178,16 @@ impl Guard<'_> {
                 }) =>
                 {
                     continue;
+                }
+                e if !tool_commands::carried(e, plain(args)).is_empty() => {
+                    for command in tool_commands::carried(e, plain(args)) {
+                        if let Some(rule) = self.inspect(&command, depth + 1, false)? {
+                            return Ok(Some(rule));
+                        }
+                    }
+                    if args.iter().any(|a| git_branches::mentions_git(a)) {
+                        return Err(Invalid);
+                    }
                 }
                 _ if (program.contains(['$', '{'])
                     || super::command_policy::is_glob_program(program, ps))
@@ -320,7 +341,13 @@ impl Guard<'_> {
                 return Ok(Some(rule));
             }
         }
+        if ps && ps_computed::may_run_git(text) {
+            pending.ask.get_or_insert("dynamic-git-command");
+        }
         for raw_words in super::shell::split_dialect(text, ps)? {
+            if git_commands::sets_alias_variable(&raw_words) {
+                pending.ask.get_or_insert("dynamic-git-alias");
+            }
             let before_cmd = self.current.clone();
             for words in super::command_context::readings(raw_words.clone(), &mut pending.budget) {
                 self.current.clone_from(&before_cmd);
