@@ -121,18 +121,18 @@ export type {
 import type {
   BacklogClosed, BacklogMutationResponse, BacklogRequest, BacklogResponse, CloseBacklogRequest,
   PromptRequest, PromptResponse, RagEngineResponse, RagEngineUpdate, RagEngineUpdated,
-  ThreadDeleted, ThreadHealthResponse, ThreadPatch, ThreadPatched, ThreadProfilePatch,
-  ThreadProfileResponse, ThreadRagQuery, ThreadRagSearchResult, ThreadResponse
+  ThreadCreateRequest, ThreadDeleted, ThreadHealthResponse, ThreadPatch, ThreadPatched,
+  ThreadProfilePatch, ThreadProfileResponse, ThreadRagQuery, ThreadRagSearchResult, ThreadResponse
 } from "./v1-work";
 export type {
   ActionsMode, AdHocStatus, AdHocThreadRecord, AutoClearTrigger, BacklogClosed, BacklogCounts,
   BacklogEntry, BacklogItem, BacklogMutationResponse, BacklogRequest, BacklogResponse, BindingPatch,
   CloseBacklogRequest, CloseStatus, OverridePatch, PromptRequest, PromptResponse, RagEngineConfig,
   RagEngineOption, RagEngineResponse, RagEngineType, RagEngineUpdate, RagEngineUpdated, ReceiptKind,
-  TerminalReceipt, ThreadBindings, ThreadClearEvent, ThreadDeleted, ThreadHealthResponse,
-  ThreadMessage, ThreadMetadata, ThreadOverrides, ThreadPatch, ThreadPatched, ThreadProfilePatch,
-  ThreadProfileResponse, ThreadRagHit, ThreadRagQuery, ThreadRagSearchResult, ThreadRecord,
-  ThreadResponse, ThreadRuntime, TokenSource
+  TerminalReceipt, ThreadBindings, ThreadClearEvent, ThreadCreateRequest, ThreadDeleted,
+  ThreadHealthResponse, ThreadMessage, ThreadMetadata, ThreadOverrides, ThreadPatch, ThreadPatched,
+  ThreadProfilePatch, ThreadProfileResponse, ThreadRagHit, ThreadRagQuery, ThreadRagSearchResult,
+  ThreadRecord, ThreadResponse, ThreadRuntime, TokenSource
 } from "./v1-work";
 export type CoreMode = "bundled" | "custom";
 export type CustomCorePatch = {
@@ -310,6 +310,7 @@ export type V1Requests = {
   patchSchedulesIncidentsId: UpdateScheduleIncident;
   putSchedulesIdNotepad: SetScheduleNote;
   postSchedulesIdRun: RunScheduleRequest;
+  postThreads: ThreadCreateRequest;
   patchThreadsId: ThreadPatch;
   postThreadsIdBookmark: ThreadBookmarkSaveRequest;
   postThreadsIdClear: ClearThreadBody;
@@ -402,6 +403,7 @@ export type V1Responses = {
   getStatus: StatusResponse;
   getThreadOutput: ThreadOutputResponse;
   getThreads: ThreadListResponse;
+  postThreads: ThreadClearResponse;
   deleteThreadsId: ThreadDeleted;
   getThreadsId: ThreadResponse;
   patchThreadsId: ThreadPatched;

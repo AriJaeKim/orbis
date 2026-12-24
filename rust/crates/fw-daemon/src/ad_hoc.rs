@@ -923,7 +923,7 @@ impl AdHocStore {
                 requested_model,
                 task_rule: configured_rule,
                 toggles: toggle_state,
-                now,
+                now, thread_effort: None,
             }))
         } else {
             let mut explicit = AutoRoutePolicy::default();

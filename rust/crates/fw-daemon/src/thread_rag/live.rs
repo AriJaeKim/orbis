@@ -66,6 +66,7 @@ fn read(
             clear_events: vec![],
             role: None,
             permission_ceiling: None,
+            effort: None,
             pinned: false,
             settled: false,
             starred: false,

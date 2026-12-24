@@ -493,8 +493,13 @@ it("sends daemon defaults and prioritizes thread model and effort on recorded tu
   await sendPromptToDaemonThread({ thread, request }, deps);
   expect(deps.providerDefaults).toHaveBeenCalledWith("codex");
   expect(webPrompt.mock.calls[0][0]).toMatchObject({ thread_id: "pinned", model: "gpt-6-luna", effort: "medium" });
-  await sendPromptToDaemonThread({ thread: { ...thread, model: "gpt-6.2-sol", effort: "high" }, request }, deps);
-  expect(webPrompt.mock.calls[1][0]).toMatchObject({ model: "gpt-6.2-sol", effort: "high" });
+  // The daemon applies the thread's saved level, so neither it nor a default is sent.
+  const saved = { ...thread, model: "gpt-6.2-sol", effort: "high" };
+  await sendPromptToDaemonThread({ thread: saved, request }, deps);
+  expect(webPrompt.mock.calls[1][0]).toMatchObject({ thread_id: "pinned", model: "gpt-6.2-sol" });
+  expect(webPrompt.mock.calls[1][0].effort).toBeUndefined();
+  await sendPromptToDaemonThread({ thread: saved, request: { ...request, effort: "low" } }, deps);
+  expect(webPrompt.mock.calls[2][0]).toMatchObject({ model: "gpt-6.2-sol", effort: "low" });
   expect(deps.harnessPrompt).not.toHaveBeenCalled();
 });
 

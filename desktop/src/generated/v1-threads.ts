@@ -320,6 +320,7 @@ export type ThreadReceipt = {
 export type ThreadSummary = {
   archived: boolean;
   created_at: string;
+  effort?: string | null;
   host_name?: string | null;
   id: string;
   message_count: number | null;
