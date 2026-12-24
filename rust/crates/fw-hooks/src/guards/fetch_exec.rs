@@ -290,7 +290,7 @@ pub(super) fn split_pipe_stages(text: &str, ps: bool) -> Vec<&str> {
 }
 
 pub(super) fn runs_stdin(exe: &str, args: &[&str]) -> bool {
-    (matches!(exe, "." | "source") && args.iter().any(|a| redirects::is_stdin_path(a)))
+    (matches!(exe, "." | "source") && redirects::sources_stdin(args))
         || matches!(exe, "at" | "crontab" | "cmd" | "eval")
         || (exe == "deno" && args.starts_with(&["run", "-"]))
         || (matches!(exe, "pwsh" | "powershell")
@@ -314,6 +314,7 @@ pub(super) fn executes_stdin(exe: &str, args: &[String], depth: usize) -> bool {
     }
     let body = match exe {
         "env" => super::wrappers::extract_env_split_payload(args),
+        "split" | "gsplit" => super::tool_commands::carried(exe, args).pop(),
         _ if is_shell_sink(exe) => super::wrappers::shell_command(exe, args).ok(),
         _ => None,
     };

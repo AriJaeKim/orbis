@@ -4,8 +4,9 @@
 
 use super::evaluated::{self, statements, Statement};
 use super::{ansi_c, ends};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 #[derive(Clone)]
 pub(super) struct Function {
@@ -13,9 +14,12 @@ pub(super) struct Function {
     /// The offset after the definition.
     pub(super) end: usize,
     pub(super) called: bool,
+    /// Whether an earlier definition has the same body.
+    pub(super) repeats: bool,
 }
 
-pub(super) fn functions(text: &str, left: &mut usize) -> HashMap<String, Function> {
+/// Each function with all its definitions, in their order.
+pub(super) fn functions(text: &str, left: &mut usize) -> HashMap<String, Rc<Vec<Function>>> {
     let mut found = HashMap::new();
     let mut parens = text.split('(').skip(1);
     let empty = parens.any(|rest| rest.trim_start().starts_with(')'));
@@ -33,13 +37,23 @@ pub(super) fn functions(text: &str, left: &mut usize) -> HashMap<String, Functio
                     .trim_start_matches([' ', '\t'])
                     .starts_with('(')
         };
-        let Some(at) = places.iter().find(defines).map(|x| x.end) else {
-            continue;
-        };
-        let start = after_parens(text, at);
-        if let Some((body, end)) = body(text, start, &statements, left) {
-            let called = places.len() > 1;
-            found.insert(name.to_owned(), Function { body, end, called });
+        let starts: Vec<_> = places.iter().filter(defines).map(|x| x.end).collect();
+        let called = places.len() > starts.len();
+        let mut bodies = HashSet::new();
+        let all = starts.into_iter().filter_map(|at| {
+            let start = after_parens(text, at);
+            let (body, end) = body(text, start, &statements, left)?;
+            let repeats = !bodies.insert(&text[body.clone()]);
+            Some(Function {
+                body,
+                end,
+                called,
+                repeats,
+            })
+        });
+        let all: Vec<_> = all.collect();
+        if !all.is_empty() {
+            found.insert(name.to_owned(), Rc::new(all));
         }
     }
     found

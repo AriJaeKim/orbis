@@ -44,6 +44,7 @@ const WRAPPERS: &[&str] = &[
     "firejail",
     "caffeinate",
     "arch",
+    "ssh-agent",
 ];
 
 /// Architecture names that `setarch` accepts before its options.
@@ -459,6 +460,10 @@ pub(super) fn wrapper_options(exe: &str) -> Options {
                 "--whole-seconds",
             ],
             &[],
+        ),
+        "ssh-agent" => (
+            &["-c", "-D", "-d", "-k", "-s", "-T", "-U", "-u", "-uu"],
+            &["-a", "-E", "-O", "-P", "-t"],
         ),
         // macOS launchers.
         "caffeinate" => (&["-d", "-i", "-m", "-s", "-u"], &["-t", "-w"]),

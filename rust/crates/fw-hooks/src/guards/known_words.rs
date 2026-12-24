@@ -11,12 +11,16 @@ use super::read_inputs::{piped_reads, printed, prints_known, read_values};
 use super::text_readings::Readings;
 use super::{ends, evaluated, wrappers};
 use std::collections::HashMap;
+use std::rc::Rc;
 
-/// The most values of one variable. More of them are read elsewhere, as those of a loop.
+/// The most values of one variable. More of them are read elsewhere, as those of a loop. A call also
+/// runs at most as many other definitions of its function.
 const MAX_VALUES: usize = 4;
 /// The most levels of functions, substitutions, and scripts in quotes.
 const MAX_LEVELS: usize = 4;
 const MAX_TEXT: usize = 1 << 18;
+/// The most values that are read when a command removes a root.
+const MAX_PARTS: usize = 64;
 /// Variables of the system, which hold a path or a number and no options.
 const SYSTEM: [&str; 24] = [
     "HOME",
@@ -62,7 +66,7 @@ struct State {
 }
 
 struct Filler<'a> {
-    functions: HashMap<String, Function>,
+    functions: HashMap<String, Rc<Vec<Function>>>,
     text: &'a str,
     /// Which of the values to take, from the newest one.
     pick: usize,
@@ -134,6 +138,24 @@ fn holds_message(option: &str, raw: &str) -> bool {
     value && raw.contains("<<") && !raw.contains("<<<")
 }
 
+/// Where the values of a word start. A shell keeps `$` in single quotes or after a backslash.
+fn expansions(word: &str) -> impl Iterator<Item = usize> + '_ {
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    word.char_indices().filter_map(move |(at, c)| {
+        if std::mem::take(&mut escaped) {
+            return None;
+        }
+        match c {
+            '\\' if !single => escaped = true,
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '$' | '`' if !single => return Some(at),
+            _ => {}
+        }
+        None
+    })
+}
+
 impl Filler<'_> {
     /// The text with the values, which its statements also change.
     fn run(&mut self, text: &str, state: &mut State, level: usize) -> String {
@@ -175,18 +197,20 @@ impl Filler<'_> {
             let maybe = branches > 0 || before.contains("&&") || before.contains("||");
             let program = statement.words.iter().position(|word| !is_prefix(word));
             let name = program.map_or("", |at| statement.words[at].text.as_str());
-            if let Some(function) = self
+            if let Some(definitions) = self
                 .functions
                 .get(name)
                 .cloned()
                 .filter(|_| level < MAX_LEVELS)
             {
                 let source = self.text;
-                let called = function.called;
-                let defines = text.len() == source.len()
-                    && function.body.start >= statement.end
-                    && text[statement.end..].starts_with('(');
-                if defines {
+                let is_source = text.len() == source.len();
+                let next = definitions.partition_point(|x| x.body.start < statement.end);
+                let defined = definitions
+                    .get(next)
+                    .filter(|_| is_source && text[statement.end..].starts_with('('));
+                if let Some(function) = defined.cloned() {
+                    let called = function.called;
                     // The calls read the body with their arguments.
                     if !called {
                         self.run(&source[function.body], &mut state.clone(), level + 1);
@@ -199,9 +223,27 @@ impl Filler<'_> {
                 let words = self.words(text, statement, state, level);
                 let args = words.into_iter().skip(program.unwrap_or(0)).collect();
                 let outer = state.args.replace(args);
-                let body = self.run(&source[function.body], state, level + 1);
+                // Which definition counts can depend on a condition, so the call runs all of them.
+                // The last one before the call comes last.
+                let last = if is_source {
+                    next.max(1)
+                } else {
+                    definitions.len()
+                } - 1;
+                let body = |at: usize| &source[definitions[at].body.clone()];
+                let mut runs: Vec<_> = (0..definitions.len())
+                    .filter(|&at| !definitions[at].repeats && body(at) != body(last))
+                    .collect();
+                self.found.truncated |= runs.len() > MAX_VALUES;
+                runs.truncate(MAX_VALUES);
+                for at in runs.into_iter().chain([last]) {
+                    let mut other = (at != last).then(|| state.clone());
+                    let state = other.as_mut().unwrap_or(&mut *state);
+                    let body = self.run(body(at), state, level + 1);
+                    out.extend(["{ ", body.trim(), "\n}"]);
+                    out.push_str(if at == last { "" } else { "; " });
+                }
                 state.args = outer;
-                out.extend(["{ ", body.trim(), "\n}"]);
                 from = statement.words.last().map_or(from, |word| word.raw.end);
                 self.filled = true;
                 continue;
@@ -339,15 +381,27 @@ impl Filler<'_> {
             named && protected_path(&word.text)
         };
         let root = words[at + 1..].iter().any(is_root);
+        let mut parts = Vec::new();
         for word in args {
-            let raw = &text[word.raw.clone()];
+            // Empty quotes add nothing to a word.
+            let mut raw = text[word.raw.clone()].to_owned();
+            for empty in ["$''", "$\"\"", "''", "\"\""] {
+                raw = raw.replace(empty, "");
+            }
             let unquoted = raw.trim_matches('"');
-            let raw = match unquoted.find(['$', '`']) {
+            if root && parts.len() < MAX_PARTS {
+                // Each value in the word can have more words, and one of them can be an option.
+                let ends = expansions(unquoted).take(MAX_PARTS - parts.len());
+                parts.extend(ends.map(|at| unquoted[at..].to_owned()));
+                continue;
+            }
+            parts.push(match unquoted.find(['$', '`']) {
                 // `-$x` and `--$x` are options.
-                Some(at) if unquoted.starts_with('-') => &unquoted[at..],
-                _ if root => unquoted,
+                Some(at) if unquoted.starts_with('-') => unquoted[at..].to_owned(),
                 _ => raw,
-            };
+            });
+        }
+        for raw in &parts {
             let unknown = match raw.strip_prefix('$') {
                 Some(rest) if rest.starts_with('(') => {
                     !rest.starts_with("(mktemp") && {

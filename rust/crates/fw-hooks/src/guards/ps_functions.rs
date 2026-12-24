@@ -3,7 +3,8 @@
 //! Text is read, never executed.
 #![forbid(unsafe_code)]
 
-use super::ps_aliases::{commands, enters_drive, given, name_on, plain, Command};
+use super::ps_aliases::{commands, drive_path, enters_drive, given, name_on};
+use super::ps_aliases::{plain, sets_item, Command};
 use super::ps_constant::constant;
 use super::ps_text::string_end;
 use std::collections::HashMap;
@@ -16,7 +17,12 @@ const MAX_PATH: usize = 1 << 10;
 /// known.
 pub(super) fn reading(text: &str) -> (Option<String>, bool) {
     let lower = text.to_lowercase();
-    let on_drive = lower.contains("function:") || (lower.contains("alias:") && text.contains('|'));
+    let bare = lower.replace(['\'', '"', '`'], "");
+    // `Set-Item ('func' + 'tion:f')` makes the path.
+    let sets = bare.split(|c: char| !c.is_alphanumeric() && c != '-');
+    let on_drive = bare.contains("function:")
+        || text.contains('|') && (bare.contains("alias:") || bare.contains("env:"))
+        || text.contains(['(', '$']) && { sets }.any(sets_item);
     if !on_drive && !text.contains('@') {
         return (None, false);
     }
@@ -91,28 +97,25 @@ fn definition(
     }
     let word = plain(&text[program.clone()]);
     let word = word.rsplit('\\').next()?;
-    let sets = [
-        "si",
-        "set-item",
-        "ni",
-        "new-item",
-        "sc",
-        "set-content",
-        "ac",
-        "add-content",
-    ];
-    if !sets.contains(&word) {
+    if !sets_item(word) {
         return None;
     }
     let found = given(text, args);
     let mut positional = found.positional.into_iter();
-    let path = plain(&found.path.or_else(|| positional.next())?);
-    let (is_function, name) = match (name_on("function", &path), name_on("alias", &path)) {
+    let path = found.path.or_else(|| positional.next())?;
+    let Some(path) = drive_path(&path) else {
+        // `Set-Item` writes no files, so a path that is not known can be a function.
+        let is_computed = path.trim_start_matches('"').starts_with(['$', '(']);
+        return (is_computed && matches!(word, "si" | "set-item")).then_some(Err(()));
+    };
+    let on = |drive: &str| name_on(drive, &path);
+    let (is_function, name) = match (on("function"), on("alias").or(on("env"))) {
         (Some(name), _) => (true, name),
         (_, Some(name)) => (false, name),
         _ if in_functions && !path.contains(':') => (true, path.trim_start_matches(".\\")),
         _ => return None,
     };
+    let is_variable = on("env").is_some();
     let name = match (name, found.name) {
         ("", Some(name)) => plain(&name),
         _ => name.to_owned(),
@@ -120,7 +123,7 @@ fn definition(
     let value = found.value.or_else(|| positional.next());
     let mut at = whole;
     let value = match value {
-        Some(_) if !is_function => return None,
+        Some(_) if !is_function && !is_variable => return None,
         Some(value) if value.starts_with('{') => return None,
         Some(value) => value,
         None => {
@@ -135,6 +138,10 @@ fn definition(
     };
     if is_function {
         return Some(function(&name, &value).map(|new| (at, new)));
+    }
+    if is_variable {
+        let value = constant(&value)?.replace('\'', "''");
+        return Some(Ok((at, format!("$env:{name} = '{value}'"))));
     }
     let Some(value) = constant(&value).filter(|value| !value.contains('\'')) else {
         return Some(Err(()));

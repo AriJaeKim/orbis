@@ -433,8 +433,7 @@ pub(super) fn is_command_carrier(exe: &str, args: &[String]) -> bool {
 
 /// `. /dev/stdin <<<TEXT` runs the text in the current shell.
 fn sourced_text(args: &[String]) -> Option<&str> {
-    let file = redirects::plain(args).iter().find(|a| *a != "--")?;
-    redirects::here_string(args).filter(|_| redirects::is_stdin_path(file))
+    redirects::here_string(args).filter(|_| redirects::sources_stdin(redirects::plain(args)))
 }
 
 /// `flock [options] FILE -c COMMAND`: the option follows the lock file.

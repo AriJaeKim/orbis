@@ -509,7 +509,7 @@ fn scan_pipelines(
                 || evaluates
                 || matches!(
                     exe.as_str(),
-                    "cmd" | "env" | "iex" | "invoke-expression" | "parallel"
+                    "cmd" | "env" | "iex" | "invoke-expression" | "parallel" | "split" | "gsplit"
                 )
                 || sourced
             {
