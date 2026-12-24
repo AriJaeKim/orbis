@@ -1,6 +1,6 @@
 //! Inspect literal command text without opening a repository or executing a shell.
 use super::{
-    bash_quotes::{is_assignment, requote, Heredocs, Rules},
+    bash_quotes::{is_assignment, requote, requote_apart, Heredocs, Rules},
     envelope,
     git_names::{forms, is_git, mentions_git, names_self, runs_words, ESCAPES, MAX_DEPTH},
     powershell::{self, Extent},
@@ -139,18 +139,30 @@ pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
         }
         return Ok(text);
     }
-    let i = args.iter().position(|a| match exe {
-        "cmd" => a.eq_ignore_ascii_case("/c"),
-        _ => a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c'),
-    });
-    let Some(i) = i else {
+    if exe == "cmd" {
+        return cmd_command(&args.join(" "));
+    }
+    let is_command = |a: &String| a.starts_with('-') && !a.starts_with("--") && a.contains('c');
+    let Some(i) = args.iter().position(is_command) else {
         return Ok(String::new());
     };
-    let tail = &args[i + 1..];
-    if exe == "cmd" {
-        return Ok(tail.join(" "));
+    args.get(i + 1).cloned().ok_or(Invalid)
+}
+
+/// The command in the arguments of `cmd`. It takes the first `/c`, `/k` or `/r` wherever that
+/// stands, as in `/d/c` and `/cgit`. Git for Windows turns `//c` into `/c`.
+fn cmd_command(line: &str) -> Checked<String> {
+    let mut switches = line.split('/').skip(1);
+    let at = |switch: &str| switch.as_ptr() as usize - line.as_ptr() as usize;
+    match switches.find(|switch| switch.starts_with(['c', 'C', 'k', 'K', 'r', 'R'])) {
+        Some(switch) => {
+            let command = &line[at(switch) + 1..];
+            let skipped = |c: char| c.is_whitespace() || ",;=@".contains(c);
+            Ok(command.trim_start_matches(skipped).to_owned())
+        }
+        None if mentions_git(line) => Err(Invalid),
+        None => Ok(String::new()),
     }
-    tail.first().cloned().ok_or(Invalid)
 }
 
 /// Skips the options of `git` that stand before its verb.
@@ -161,7 +173,13 @@ fn skip_options(mut args: &[String]) -> Checked<&[String]> {
         }
         args = if matches!(
             a.as_str(),
-            "-c" | "-C" | "--work-tree" | "--git-dir" | "--config-env" | "--namespace"
+            "-c" | "-C"
+                | "--work-tree"
+                | "--git-dir"
+                | "--config-env"
+                | "--namespace"
+                | "--attr-source"
+                | "--shallow-file"
         ) {
             tail.get(1..).ok_or(Invalid)?
         } else {
@@ -169,6 +187,53 @@ fn skip_options(mut args: &[String]) -> Checked<&[String]> {
         };
     }
     Ok(args)
+}
+
+/// The branch that `git checkout` or `git switch` with `args` goes to.
+fn switches_to<'a>(verb: &str, args: &'a [String]) -> Option<&'a str> {
+    let checkout = verb == "checkout";
+    let (mut created, mut named) = (None, None);
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            // In `checkout main -- a` and `checkout -- a` the names after it are files.
+            match args.next() {
+                Some(_) if checkout => named = None,
+                next => named = named.or(next),
+            }
+            break;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, value) = long.split_once('=').unzip();
+            let name = name.unwrap_or(long);
+            // Git takes the start of a name for the name if no other one starts like that.
+            let is = |full: &str, least: usize| name.len() >= least && full.starts_with(name);
+            let creates =
+                is("orphan", 2) || (!checkout && (is("create", 2) || is("force-create", 6)));
+            let files =
+                is("unified", 1) || is("inter-hunk-context", 3) || is("pathspec-from-file", 9);
+            if creates || is("conflict", 2) || (checkout && files) {
+                let value = value.or_else(|| args.next());
+                created = value.filter(|_| creates).or(created);
+            }
+        } else if let Some(flags) = arg.strip_prefix('-').filter(|_| arg != "-") {
+            // `-t` takes only what stands right after it.
+            let takes = if checkout { "bBUt" } else { "cCt" };
+            let Some(at) = flags.find(|c| takes.contains(c)) else {
+                continue;
+            };
+            let (flag, glued) = flags[at..].split_at(1);
+            let value = match glued {
+                _ if flag == "t" => None,
+                "" => args.next(),
+                _ => Some(glued),
+            };
+            created = value.filter(|_| flag != "U").or(created);
+        } else {
+            named = named.or(Some(arg));
+        }
+    }
+    created.or(named)
 }
 
 impl Guard<'_> {
@@ -187,8 +252,12 @@ impl Guard<'_> {
             if options && a == "--" {
                 options = false;
             } else if options && a.starts_with('-') && a.len() > 1 {
+                let all = ["--all", "--mirror", "--branches"];
+                // Git takes the start of a name for the name.
+                if a.len() > 2 && all.iter().any(|name| name.starts_with(a.as_str())) {
+                    return Ok(Some("protected-push"));
+                }
                 match a.as_str() {
-                    "--all" | "--mirror" | "--branches" => return Ok(Some("protected-push")),
                     "-o"
                     | "--push-option"
                     | "--repo"
@@ -210,7 +279,10 @@ impl Guard<'_> {
                 .rsplit(':')
                 .next()
                 .unwrap_or("");
-            let target = target.strip_prefix("refs/heads/").unwrap_or(target);
+            // Git also finds the branch by `heads/main`.
+            let mut roots = ["refs/heads/", "heads/"].iter();
+            let name = roots.find_map(|root| target.strip_prefix(root));
+            let target = name.unwrap_or(target);
             if self.protected(target) {
                 return Ok(Some("protected-push"));
             }
@@ -252,17 +324,26 @@ impl Guard<'_> {
                 };
                 add(reading, Reading::Bash, trust);
             }
+            let trust = if form.changed {
+                Trust::Guess
+            } else {
+                Trust::Certain
+            };
+            let apart = requote_apart(&form.text);
+            if !apart.lines.is_empty() {
+                add(apart.lines, Reading::Bash, trust);
+            }
+            if !apart.whole {
+                add(apart.quoted, Reading::Bash, Trust::Unsure);
+            } else if !apart.quoted.is_empty() {
+                add(apart.quoted, Reading::Bash, Trust::Guess);
+            }
             let (bash, heredocs) = (false, Heredocs::Text);
             let (reading, sure) = requote(&form.text, Rules { bash, heredocs });
             // Dash is not the usual shell, so what it cannot read is no failure.
             if sure {
                 add(reading, Reading::Dash, Trust::Guess);
             }
-            let trust = if form.changed {
-                Trust::Guess
-            } else {
-                Trust::Certain
-            };
             // Only Bash has `a[1<2]=b`, so there the other shells may fail to read the text.
             let assigns = ["]=", "]+="].iter().any(|end| form.text.contains(end));
             if assigns && form.text.contains(['<', '>']) {
@@ -481,20 +562,9 @@ impl Guard<'_> {
                 }
             }
             "commit" if self.protected(&self.current) => return Ok(Some("protected-commit")),
-            "checkout" | "switch" if !rest.iter().any(|a| a == "--") => {
-                let i = rest.iter().position(|a| {
-                    matches!(
-                        a.as_str(),
-                        "-b" | "-B" | "-c" | "-C" | "--orphan" | "--create" | "--force-create"
-                    )
-                });
-                let target = if let Some(i) = i {
-                    rest.get(i + 1)
-                } else {
-                    rest.iter().find(|a| !a.starts_with('-') || *a == "-")
-                };
-                if let Some(target) = target {
-                    self.current.clone_from(target);
+            verb @ ("checkout" | "switch") => {
+                if let Some(target) = switches_to(verb, rest) {
+                    target.clone_into(&mut self.current);
                 }
             }
             _ => {}

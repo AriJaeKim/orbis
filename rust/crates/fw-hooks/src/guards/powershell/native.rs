@@ -1,5 +1,6 @@
 //! How Windows PowerShell passes arguments to a program, which is not always as they are.
 
+use super::statement::Link;
 use super::{is_dash, UNKNOWN};
 
 /// Whether PowerShell may stop to parse at a `--%` in quotes. It does so after the name of a
@@ -12,6 +13,27 @@ pub(super) fn may_stop<'a>(words: impl Iterator<Item = &'a str>) -> bool {
         Some((at, _)) => at == 0 || rest.any(|(_, word)| word.starts_with(is_dash)),
         None => false,
     }
+}
+
+/// Puts the parts of each list in `words` together, as in `a,b`.
+pub(super) fn join(words: Vec<(Link, String)>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut words = words.into_iter().peekable();
+    while let Some((_, word)) = words.next() {
+        let (mut list, mut gap) = (vec![word], false);
+        while let Some((link, word)) =
+            words.next_if(|(link, _)| matches!(link, Link::Comma | Link::Gap))
+        {
+            gap |= link == Link::Gap;
+            list.push(word);
+        }
+        if gap {
+            out.append(&mut list);
+        } else {
+            out.push(list.join(","));
+        }
+    }
+    out
 }
 
 /// Reads a command line as most programs for Windows do.

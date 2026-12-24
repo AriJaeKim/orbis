@@ -48,7 +48,7 @@ pub(super) enum Kind {
 
 /// What stands before a word.
 #[derive(Clone, Copy, PartialEq)]
-enum Link {
+pub(super) enum Link {
     Blank,
     Comma,
     /// A comma and a blank. PowerShell passes on all elements of such a list one by one.
@@ -224,6 +224,8 @@ impl Statement {
         match block {
             Block::Switch if !self.words.is_empty() => Block::Commands,
             _ if self.header && self.after == "switch" => Block::Switch,
+            // The names and values of an `enum` or a `class` are no commands, as in a table.
+            _ if self.header && matches!(self.after, "enum" | "class") => Block::Table,
             _ if self.header && matches!(self.after, "data" | "foreach") => Block::Commands,
             _ if matches!(self.keyword, Keyword::Open | Keyword::Tested) => Block::Commands,
             // The other blocks may follow that of a `clean`.
@@ -656,7 +658,7 @@ impl Statement {
                 self.keyword = Keyword::Labeled;
             }
             // The values of `foreach ($a in b)` may be a command.
-            Mode::Expression if name == "in" => self.pipe(Place::Pipe),
+            Mode::Expression if name == "in" && self.place == Place::Pipe => self.pipe(Place::Pipe),
             Mode::Expression if self.attributes && keyword.is_some() => self.start_keyword(keyword),
             Mode::Expression => self.attributes &= word.kind == Kind::Ended,
             Mode::Start if keyword.is_some() => self.start_keyword(keyword),
@@ -767,22 +769,7 @@ impl Statement {
             return Ok(false);
         }
         let hides = native::may_stop(self.words.iter().map(|(_, word)| &**word));
-        let mut words: Vec<String> = Vec::new();
-        let mut lists = std::mem::take(&mut self.words).into_iter().peekable();
-        while let Some((_, word)) = lists.next() {
-            let (mut list, mut gap) = (vec![word], false);
-            while let Some((link, word)) =
-                lists.next_if(|(link, _)| matches!(link, Link::Comma | Link::Gap))
-            {
-                gap |= link == Link::Gap;
-                list.push(word);
-            }
-            if gap {
-                words.append(&mut list);
-            } else {
-                words.push(list.join(","));
-            }
-        }
+        let words = native::join(std::mem::take(&mut self.words));
         native::write(&words, out);
         let (program, args) = words.split_at(1);
         let passed = native::pass(args);

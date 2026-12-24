@@ -1,6 +1,7 @@
 //! Writes what the reader of Bash quotes found.
 
 use super::{Heredocs, Piece, Reader, Rules, NESTING};
+use std::collections::HashSet;
 
 /// How often each character may be read. `((` may be read twice, and more often if it is
 /// nested.
@@ -62,7 +63,7 @@ pub(super) fn plain(pieces: &[Piece]) -> String {
 }
 
 /// The expansions within `"..."` as they stand.
-fn quoted_expansions(pieces: &[Piece]) -> Vec<String> {
+pub(super) fn quoted_expansions(pieces: &[Piece]) -> Vec<String> {
     let parts = pieces.split(|piece| matches!(piece, Piece::Break));
     // One break stands before each of them, and one after it.
     parts.skip(1).step_by(2).map(plain).collect()
@@ -73,6 +74,55 @@ pub(in crate::guards) fn requote_all(text: &str, rules: Rules) -> (String, Vec<S
     let pieces = read(text, rules).out;
     let expansions = quoted_expansions(&pieces);
     (write(pieces), expansions)
+}
+
+/// What runs in the expansions that stand in the lines of heredocs or within `"..."`, and in
+/// the ones within those.
+#[derive(Default)]
+pub(in crate::guards) struct Apart {
+    /// Those that only heredocs hold.
+    pub lines: String,
+    pub quoted: String,
+    /// Whether these are all of them.
+    pub whole: bool,
+}
+
+/// Writes each expansion in `text` that may stand in a comment or in quotes for other readers.
+pub(in crate::guards) fn requote_apart(text: &str) -> Apart {
+    let (bash, heredocs) = (true, Heredocs::Omitted);
+    let mut apart = Apart::default();
+    // An empty text needs none, and none left means that there were too few.
+    let mut steps = text.len().saturating_mul(PASSES).saturating_add(1);
+    let mut known = HashSet::new();
+    let mut waiting = vec![(text.to_owned(), None)];
+    while let Some((text, quoted)) = waiting.pop() {
+        let mut reader = Reader::new(&text, Rules { bash, heredocs }, steps, NESTING);
+        reader.run();
+        steps = reader.steps;
+        if steps == 0 {
+            return apart;
+        }
+        let within = quoted_expansions(&reader.out).into_iter();
+        let within = within.map(|text| (text, true));
+        let lines = reader.apart.into_iter();
+        let lines = lines.map(|text| (text, quoted == Some(true)));
+        for (text, quoted) in within.chain(lines) {
+            if known.insert((text.clone(), quoted)) {
+                waiting.push((text, Some(quoted)));
+            }
+        }
+        if let Some(quoted) = quoted {
+            let out = if quoted {
+                &mut apart.quoted
+            } else {
+                &mut apart.lines
+            };
+            out.push_str(&write(reader.out));
+            out.push('\n');
+        }
+    }
+    apart.whole = true;
+    apart
 }
 
 /// Like `requote_all`, but only for the `$(...)` at the start of `text`. Returns the bytes
