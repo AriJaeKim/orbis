@@ -8,11 +8,15 @@ use super::ps_text::arguments;
 use regex::Regex;
 use std::sync::OnceLock;
 
+/// How a text gets an object that can run a program, such as `WScript.Shell`.
+const SHELLS: &str = r"(?i)wscript\.shell|shell\.application|progid|new-object\s[^;|\n]*?-c";
+
 /// The commands of the objects, and whether one of them has a program that is not a constant.
 pub(super) fn commands(text: &str) -> (Vec<String>, bool) {
     static CALL: OnceLock<Regex> = OnceLock::new();
     static NEXT: OnceLock<Regex> = OnceLock::new();
     static PART: OnceLock<Regex> = OnceLock::new();
+    static SHELL: OnceLock<Regex> = OnceLock::new();
     let call = CALL.get_or_init(|| {
         Regex::new(concat!(
             r#"(?i)\.\s*['"]?(addscript|invokescript|newscriptblock|addcommand|run|exec"#,
@@ -32,6 +36,11 @@ pub(super) fn commands(text: &str) -> (Vec<String>, bool) {
         PART.get_or_init(|| Regex::new(r"(?i)\b(filename|arguments)['\x22]?\s*=\s*").unwrap());
     let mut found = Vec::new();
     let mut unknown = false;
+    let runs_programs = || {
+        SHELL
+            .get_or_init(|| Regex::new(SHELLS).unwrap())
+            .is_match(text)
+    };
     // Each call is read to its end, and one can hold others.
     let mut left = 4 * text.len() + 4096;
     for x in call.captures_iter(text) {
@@ -62,7 +71,7 @@ pub(super) fn commands(text: &str) -> (Vec<String>, bool) {
             .map_or(String::new(), |x| x.as_str().to_ascii_lowercase());
         let Some(program) = constant(first) else {
             // `Run` and `Exec` are names of many other methods.
-            unknown |= !matches!(name.as_str(), "run" | "exec" | "shellexecute");
+            unknown |= !matches!(name.as_str(), "run" | "exec" | "shellexecute") || runs_programs();
             continue;
         };
         match name.as_str() {

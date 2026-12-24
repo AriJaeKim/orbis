@@ -67,16 +67,17 @@ const EXT: &str = "ext::";
 
 /// The commands that the settings in the text name.
 pub(super) fn commands(text: &str, ps: bool, found: &mut Readings) {
-    let named = ["git", "GIT", "TAR_OPTIONS", "VIMINIT", "EXINIT"];
-    let is_named = |name: &&str| text.contains(*name);
-    if !named.iter().chain(&COMMANDS).any(is_named) {
+    // Windows runs `Git`, and PowerShell reads the names of variables in any case.
+    let upper = text.to_ascii_uppercase();
+    let named = ["GIT", "TAR_OPTIONS", "VIMINIT", "EXINIT"];
+    if !named.iter().chain(&COMMANDS).any(|x| upper.contains(x)) {
         return;
     }
     let statements = split_lenient(text, ps).unwrap_or_default();
-    let variables = variables(&statements);
+    let variables = variables(&statements, ps);
     let mut out = Vec::new();
     for (name, value) in &variables {
-        match *name {
+        match name.as_str() {
             "TAR_OPTIONS" => out.push(format!("tar {value}")),
             "VIMINIT" | "EXINIT" => out.push(format!("vim -c {}", quote_word(value))),
             "GIT_CONFIG_PARAMETERS" => {
@@ -102,9 +103,14 @@ pub(super) fn commands(text: &str, ps: bool, found: &mut Readings) {
             }
         }
     }
-    let by_name: HashMap<_, _> = variables.iter().map(|x| (x.0, x.1)).collect();
+    let by_name: HashMap<_, _> = variables.iter().map(|x| (x.0.as_str(), x.1)).collect();
     for words in &statements {
-        let program = |word: &String| is_git_program(word) || word.starts_with("git-");
+        let program = |word: &String| {
+            let helper = word
+                .get(..4)
+                .is_some_and(|x| x.eq_ignore_ascii_case("git-"));
+            is_git_program(word) || helper
+        };
         if let Some(at) = words.iter().position(program) {
             invocation(&words[at + 1..], &by_name, &statements, &mut out);
         }
@@ -119,9 +125,13 @@ pub(super) fn commands(text: &str, ps: bool, found: &mut Readings) {
 }
 
 /// The variables that the words set, as in `NAME=value`, `$env:NAME = 'value'`, and
-/// `Set-Item env:NAME value`.
-fn variables(statements: &[Vec<String>]) -> Vec<(&str, &str)> {
+/// `Set-Item env:NAME value`. The names are in upper case when the case does not matter.
+fn variables(statements: &[Vec<String>], ps: bool) -> Vec<(String, &str)> {
     let mut found = Vec::new();
+    let named = |name: &str, on_drive: bool| match ps || on_drive {
+        true => name.to_ascii_uppercase(),
+        false => name.to_owned(),
+    };
     for words in statements {
         for (at, word) in words.iter().enumerate() {
             let is_drive = |at: &usize| {
@@ -136,7 +146,8 @@ fn variables(statements: &[Vec<String>]) -> Vec<(&str, &str)> {
                     "" if colon.is_some() => words.get(at + 1).map_or("", String::as_str),
                     value => value,
                 };
-                found.push((name.trim_end_matches(['}', ' ']), value.trim_start()));
+                let name = named(name.trim_end_matches(['}', ' ']), colon.is_some());
+                found.push((name, value.trim_start()));
             } else if colon.is_some() {
                 let after = words[at + 1..].iter();
                 let after = after.map(|x| x.strip_prefix('=').unwrap_or(x));
@@ -144,7 +155,7 @@ fn variables(statements: &[Vec<String>]) -> Vec<(&str, &str)> {
                 found.extend(
                     after
                         .next()
-                        .map(|value| (rest.trim_end_matches('}'), value)),
+                        .map(|value| (named(rest.trim_end_matches('}'), true), value)),
                 );
             }
         }
@@ -212,7 +223,11 @@ fn invocation(
     let (clones, configures) = (has("clone"), has("config"));
     let from_variable = |pair: &str, out: &mut Vec<String>| {
         if let Some((key, name)) = pair.rsplit_once('=') {
-            let value = variables.get(name).copied().unwrap_or_default();
+            let value = variables
+                .get(name.to_ascii_uppercase().as_str())
+                .or(variables.get(name))
+                .copied()
+                .unwrap_or_default();
             setting(key, value, statements, out);
         }
     };

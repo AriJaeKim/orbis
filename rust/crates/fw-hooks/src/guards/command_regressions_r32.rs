@@ -317,7 +317,7 @@ fn an_option_of_another_tool_can_run_a_command() {
         "perl -pe 's/a/`x`/' f",
         "awk -F'|' '{print $1 \"|\" $2}' f",
         "awk '{print | \"sort -k2\"}' f",
-        "sed -E 's/a|b/c/ge' f",
+        "sed -E 's/a|b/c/g' f",
         "sed 's/x/y/;s/e /z/' f",
         "tar -I 'zstd -19' -cf a b",
         "ssh -o ProxyCommand='ssh -W %h:%p jump' host uptime",

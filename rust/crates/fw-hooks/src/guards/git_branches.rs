@@ -82,6 +82,18 @@ pub(super) fn needs_branch_inspection(text: &str) -> bool {
         "addcommand",
         "::start",
         "tar_options",
+        "system",
+        "exec",
+        "popen",
+        "spawn",
+        "readpipe",
+        "jobstart",
+        "term_start",
+        "sed",
+        "wscript",
+        "alias:",
+        "function:",
+        "start-process",
     ]
     .iter()
     .any(|kw| low.contains(kw))

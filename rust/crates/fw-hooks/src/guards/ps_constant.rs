@@ -10,9 +10,12 @@ use std::sync::OnceLock;
 /// The most groups in each other that are read.
 const MAX_DEPTH: usize = 24;
 const MAX_VALUE: usize = 1 << 16;
+/// The longest text that `*` makes. A short source can repeat many times.
+const MAX_REPEATED: usize = 1 << 10;
 
 enum Value {
     Text(String),
+    Number(i64),
     List(Vec<String>),
     Bytes(Vec<u8>),
 }
@@ -21,6 +24,7 @@ impl Value {
     fn items(self) -> Option<Vec<String>> {
         match self {
             Value::Text(text) => Some(vec![text]),
+            Value::Number(number) => Some(vec![number.to_string()]),
             Value::List(items) => Some(items),
             Value::Bytes(_) => None,
         }
@@ -132,16 +136,33 @@ impl Reader<'_> {
     }
 
     fn sum(&mut self) -> Option<Value> {
+        let mut value = self.product()?;
+        loop {
+            if self.takes("+") {
+                let next = self.product()?;
+                value = added(value, next)?;
+            } else if matches!(value, Value::Number(_)) && self.subtracts() {
+                let Value::Number(next) = self.product()? else {
+                    return None;
+                };
+                value = added(value, Value::Number(next.checked_neg()?))?;
+            } else {
+                return Some(value);
+            }
+        }
+    }
+
+    /// Reads a minus that is not the start of an operator such as `-join`.
+    fn subtracts(&mut self) -> bool {
+        self.blanks();
+        let rest = self.rest().strip_prefix('-');
+        rest.is_some_and(|x| !x.starts_with(char::is_alphabetic)) && self.takes("-")
+    }
+
+    fn product(&mut self) -> Option<Value> {
         let mut value = self.format()?;
-        while self.takes("+") {
-            let next = self.format()?;
-            value = small(match value {
-                Value::List(mut items) => {
-                    items.extend(next.items()?);
-                    Value::List(items)
-                }
-                value => Value::Text(value.text()? + &next.text()?),
-            })?;
+        while self.takes("*") {
+            value = repeated(value, self.format()?)?;
         }
         Some(value)
     }
@@ -238,6 +259,10 @@ impl Reader<'_> {
             }
             let value = self.element()?;
             self.depth -= 1;
+            if let (true, Value::Number(code)) = (chars, &value) {
+                let code = char::from_u32(u32::try_from(*code).ok()?)?;
+                return Some(Value::Text(code.to_string()));
+            }
             if !chars {
                 return Some(if many {
                     value
@@ -263,13 +288,13 @@ impl Reader<'_> {
         let number =
             NUMBER.get_or_init(|| Regex::new(r"(?i)^(?:0x([0-9a-f]{1,6})|\d{1,7})\b").unwrap());
         if let Some(found) = number.captures(rest) {
-            let hex = found
-                .get(1)
-                .and_then(|x| u32::from_str_radix(x.as_str(), 16).ok());
-            let value = hex.map_or_else(|| found[0].to_owned(), |x| x.to_string());
+            let value = match found.get(1) {
+                Some(hex) => i64::from_str_radix(hex.as_str(), 16),
+                None => found[0].parse(),
+            };
             let length = found[0].len();
             self.at += length;
-            return Some(Value::Text(value));
+            return value.ok().map(Value::Number);
         }
         let is_list = self.takes("@(");
         if is_list || self.takes("$(") || self.takes("(") {
@@ -297,9 +322,9 @@ impl Reader<'_> {
         }
         loop {
             // A comma ends an argument.
-            let mut value = self.element()?;
+            let mut value = self.argument()?;
             while self.takes("+") {
-                value = Value::Text(value.text()? + &self.element()?.text()?);
+                value = added(value, self.argument()?)?;
             }
             found.push(value);
             if self.takes(")") {
@@ -308,6 +333,14 @@ impl Reader<'_> {
             }
             self.takes(",").then_some(())?;
         }
+    }
+
+    fn argument(&mut self) -> Option<Value> {
+        let mut value = self.element()?;
+        while self.takes("*") {
+            value = repeated(value, self.element()?)?;
+        }
+        Some(value)
     }
 
     /// The value after methods such as `.Replace('a', 'b')`.
@@ -351,9 +384,46 @@ impl Reader<'_> {
     }
 }
 
+/// `a + b`. The type of the first value decides what the operator does.
+fn added(value: Value, next: Value) -> Option<Value> {
+    small(match value {
+        Value::Number(number) => {
+            let next = next.text()?.trim().parse().ok()?;
+            Value::Number(number.checked_add(next)?)
+        }
+        Value::List(mut items) => {
+            items.extend(next.items()?);
+            Value::List(items)
+        }
+        value => Value::Text(value.text()? + &next.text()?),
+    })
+}
+
+/// `a * b`, which repeats a text or a list.
+fn repeated(value: Value, times: Value) -> Option<Value> {
+    let times: i64 = times.text()?.trim().parse().ok()?;
+    if let Value::Number(number) = value {
+        return number.checked_mul(times).map(Value::Number);
+    }
+    let times = usize::try_from(times).ok()?;
+    let size = |length: usize| length.checked_mul(times).filter(|x| *x <= MAX_REPEATED);
+    Some(match value {
+        Value::Text(text) => {
+            size(text.len().max(1))?;
+            Value::Text(text.repeat(times))
+        }
+        Value::List(items) => {
+            size(items.iter().map(|x| x.len() + 1).sum::<usize>().max(1))?;
+            Value::List(std::iter::repeat_n(items, times).flatten().collect())
+        }
+        _ => return None,
+    })
+}
+
 fn small(value: Value) -> Option<Value> {
     let size = match &value {
         Value::Text(text) => text.len(),
+        Value::Number(_) => 0,
         Value::List(items) => items.iter().map(|x| x.len() + 1).sum(),
         Value::Bytes(bytes) => bytes.len(),
     };
@@ -395,11 +465,51 @@ fn literal(source: &str) -> Option<String> {
     let body = body.strip_prefix(quote)?;
     let body = if here { body.strip_suffix('@')? } else { body };
     let body = body.strip_suffix(quote)?;
-    if quote == '"' && body.contains(['$', '`']) {
-        return None;
+    let body = if here {
+        body.trim_matches(['\r', '\n'])
+    } else {
+        body
+    };
+    if quote == '"' {
+        return expanded(body, here);
     }
     if here {
-        return Some(body.trim_matches(['\r', '\n']).to_owned());
+        return Some(body.to_owned());
     }
     Some(body.replace(&format!("{quote}{quote}"), &quote.to_string()))
+}
+
+/// The text between double quotes, which can hold escapes, or `None` when it holds a variable.
+fn expanded(body: &str, here: bool) -> Option<String> {
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '`' => match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                // A control character in a command hides something, so it is not read.
+                '0' | 'a' | 'b' | 'e' | 'f' | 'v' => return None,
+                'u' if chars.peek() == Some(&'{') => {
+                    chars.next();
+                    let code: String = chars.by_ref().take_while(|&c| c != '}').collect();
+                    out.push(char::from_u32(u32::from_str_radix(&code, 16).ok()?)?);
+                }
+                c => out.push(c),
+            },
+            '$' if chars
+                .peek()
+                .is_some_and(|&c| c.is_alphanumeric() || "_{($?^:".contains(c)) =>
+            {
+                return None;
+            }
+            '"' if !here && chars.peek() == Some(&'"') => {
+                chars.next();
+                out.push('"');
+            }
+            c => out.push(c),
+        }
+    }
+    Some(out)
 }

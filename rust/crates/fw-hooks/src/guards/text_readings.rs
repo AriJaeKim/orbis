@@ -9,7 +9,7 @@ use super::ansi_c::ends_in_escape;
 use super::unicode::as_plain;
 use super::{
     comments, document_ends, evaluated, expansions, extglob, funsubs, git_settings, known_words,
-    ps_aliases, ps_computed, ps_objects, ps_text, shell::Finding,
+    ps_aliases, ps_computed, ps_functions, ps_members, ps_objects, ps_text, shell::Finding,
 };
 
 /// The most readings of one text. A command needs a few.
@@ -141,6 +141,11 @@ fn next(text: &str, ps: bool) -> (Vec<String>, bool) {
         found.extend(computed);
         let (objects, unknown) = ps_objects::commands(text);
         found.extend(objects);
+        let (members, stored) = ps_members::reading(text);
+        found.extend(members);
+        let (functions, unread_code) = ps_functions::reading(text);
+        found.extend(functions);
+        let unknown = unknown || stored || unread_code;
         if text != UNKNOWN && (unknown || ps_computed::runs_unknown(text)) {
             // The text is not known, so the command cannot be allowed.
             found.push(UNKNOWN.to_owned());
