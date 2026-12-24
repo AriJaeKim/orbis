@@ -409,6 +409,7 @@ public final class MainActivity extends Activity {
                 return false;
             }
         });
+        WebShellClient webShell = new WebShellClient(this);
         view.setWebViewClient(new WebViewClient() {
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest request) {
@@ -423,7 +424,7 @@ public final class MainActivity extends Activity {
                             java.util.Collections.emptyMap(),
                             new ByteArrayInputStream(new byte[0]));
                 }
-                return super.shouldInterceptRequest(v, request);
+                return webShell.intercept(savedUrl(MainActivity.this), request);
             }
 
             @Override

@@ -50,6 +50,24 @@ pub(in super::super) struct AssetStamp {
 }
 
 impl AssetStamp {
+    /// Stamps of the `ui_dir` files behind `rel_path`, bundle parts included. Assets built
+    /// into the daemon have none.
+    pub(super) fn of_asset(cfg: &WebHostConfig, rel_path: &str) -> Vec<Self> {
+        let Some(dir) = cfg.ui_dir.as_deref() else {
+            return Vec::new();
+        };
+        let Some(segments) = parse_safe_asset_segments(rel_path) else {
+            return Vec::new();
+        };
+        let assets_dir = dir.join(WEB_UI_ASSETS_SUBDIR);
+        let mut path = assets_dir.clone();
+        path.extend(segments);
+        let mut stamps = vec![Self::read(path)];
+        let parts = bundles::part_paths(cfg, &assets_dir, rel_path);
+        stamps.extend(parts.into_iter().map(Self::read));
+        stamps
+    }
+
     fn read(path: PathBuf) -> Self {
         let seen = fs::symlink_metadata(&path)
             .ok()
@@ -77,16 +95,7 @@ pub(super) fn add_versions(cfg: &WebHostConfig, raw: &mut Vec<u8>) -> Vec<AssetS
     let mut copied = 0;
     for (end, rel_path) in asset_urls(html) {
         let version = versions.entry(rel_path).or_insert_with(|| {
-            if let Some(dir) = cfg.ui_dir.as_deref()
-                && let Some(segments) = parse_safe_asset_segments(rel_path)
-            {
-                let assets_dir = dir.join(WEB_UI_ASSETS_SUBDIR);
-                let mut path = assets_dir.clone();
-                path.extend(segments);
-                stamps.push(AssetStamp::read(path));
-                let parts = bundles::part_paths(cfg, &assets_dir, rel_path);
-                stamps.extend(parts.into_iter().map(AssetStamp::read));
-            }
+            stamps.extend(AssetStamp::of_asset(cfg, rel_path));
             served_version(cfg, rel_path)
         });
         if let Some(version) = version {
@@ -104,20 +113,26 @@ pub(super) fn add_versions(cfg: &WebHostConfig, raw: &mut Vec<u8>) -> Vec<AssetS
 }
 
 /// Version of the bytes the asset route would serve, or `None` when it has none.
-fn served_version(cfg: &WebHostConfig, rel_path: &str) -> Option<String> {
+pub(super) fn served_version(cfg: &WebHostConfig, rel_path: &str) -> Option<String> {
+    // The manifest hashes the index, so the index cannot name a version of it.
+    if rel_path == manifest::MANIFEST_ASSET {
+        return None;
+    }
     // Bundled bytes cannot change while the process runs, so hash each of them once.
-    static BUNDLED: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+    // The size is kept because each config has its own limit.
+    static BUNDLED: LazyLock<Mutex<HashMap<String, (String, usize)>>> =
+        LazyLock::new(Default::default);
     let bundled = || BUNDLED.lock().unwrap_or_else(|e| e.into_inner());
     if cfg.ui_dir.is_none()
-        && let Some(version) = bundled().get(rel_path).cloned()
+        && let Some((version, len)) = bundled().get(rel_path).cloned()
     {
-        return Some(version);
+        return (cfg.has_web_ui() && len <= cfg.max_web_ui_asset_bytes).then_some(version);
     }
     // Ask the route itself, so the version always describes what it would serve.
     let asset = respond_web_ui_asset(rel_path, None, Some(cfg), None, None);
     let version = (asset.status == 200).then(|| version_of(&blake3::hash(&asset.body)))?;
     if cfg.ui_dir.is_none() {
-        bundled().insert(rel_path.to_owned(), version.clone());
+        bundled().insert(rel_path.to_owned(), (version.clone(), asset.body.len()));
     }
     Some(version)
 }

@@ -4,6 +4,7 @@ All notable changes to Orbis are recorded here. Versions follow the `VERSION` fi
 
 ## [Unreleased]
 
+- **Android loads packed dashboard files:** The APK contains the dashboard page, scripts and styles. On each page load the app runs `HEAD /`, which keeps the session cookie current, and reads `GET /assets/manifest.json` from the saved server. It loads a packed file only when the server reports the same content hash. Everything else, including files changed by an upgrade or overlay, comes from the server.
 - **Gemini meter timeouts:** The `agy --help` check waits up to 30 seconds instead of 5 and no longer lets `agy` update itself. A failed check records its stage, duration, binary date and redacted error output.
 - **One failed poll keeps the reading:** Codex and Gemini cards keep a recent reading through one timed-out or failed poll and say that the poll failed. A second failure in a row shows the error.
 - **Provider cards show the real error:** Claude, Codex and Gemini cards name the meter error and show the last good reading with its time. Pacing stays on Hold while a reading is unknown or stale.

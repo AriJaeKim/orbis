@@ -405,6 +405,7 @@ struct CachedWebUiIndex {
 #[derive(Debug, Default)]
 struct WebUiIndexCacheState {
     entry: Option<Arc<CachedWebUiIndex>>,
+    manifest: Option<Arc<web_ui::CachedManifest>>,
     hits: u64,
     misses: u64,
 }
