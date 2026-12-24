@@ -135,8 +135,9 @@ fn receipt(tool: &Value, thread: &str, mode: DeliveryMode) -> Option<Value> {
     }
     let delivery = data["delivery"].as_str()?;
     match (mode, delivery) {
-        (DeliveryMode::Steer | DeliveryMode::Auto, "steered")
-        | (DeliveryMode::Queue | DeliveryMode::Auto, "queued" | "started") => {}
+        // T3 may queue or start a requested steer. The message was accepted, so report
+        // what happened. A queue request must never be reported as a steer.
+        (DeliveryMode::Steer | DeliveryMode::Auto, "steered") | (_, "queued" | "started") => {}
         _ => return None,
     }
     let status = data["status"].as_str()?;
@@ -161,7 +162,7 @@ fn receipt(tool: &Value, thread: &str, mode: DeliveryMode) -> Option<Value> {
         return None;
     }
     Some(json!({
-        "accepted":true, "source":"t3", "delivery":delivery,
+        "accepted":true, "source":"t3", "delivery":delivery, "delivered_mode":delivery,
         "thread_id":thread,"message_id":message,"run_id":run,"status":status
     }))
 }

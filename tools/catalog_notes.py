@@ -370,7 +370,8 @@ def restart_when_idle(wiring_status):
 T3_DELIVERY_AND_RESTORE = (
     "**T3 delivery and mailbox** — Live & Wired. The bridge reads SQLite projections in "
     "read-only mode. Auto and Queue can use the installed T3 CLI after an explicit MCP "
-    "runtime refusal. Steer keeps its runtime restriction. Restricted transfers return "
+    "runtime refusal. Steer keeps its runtime restriction. The receipt's `delivered_mode` "
+    "repeats what T3 reported: steered, queued or started. Restricted transfers return "
     "HTTP 403. Check T3 runtime permissions before retrying the same takeover. An "
     "uncertain send stays in the delivery journal. POST /v1/messages queues T3 delivery "
     "independently of admission. The daemon sends queued envelopes in batches of eight, "

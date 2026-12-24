@@ -5,6 +5,7 @@
 use super::steer_journal::{SteerJournal, SteerTargetSnapshot};
 use super::*;
 
+mod replay;
 mod transaction;
 use transaction::{QueueResult, UNAVAILABLE};
 
@@ -202,17 +203,7 @@ impl PromptSteerQueue {
 
         self.transact(true, |inner| {
             let admitted_at = Instant::now();
-            // The short-lived deduplication cache is empty after a restart. A retry of
-            // an outstanding item must still resolve to the original delivery.
-            if request_id.is_some_and(|id| {
-                inner.submissions.contains(target_id, id, admitted_at)
-                    || inner.buckets.get(target_id).is_some_and(|bucket| {
-                        bucket.items.iter()
-                            .chain(&bucket.in_flight)
-                            .chain(&bucket.awaiting_ack)
-                            .any(|item| item.request_id.as_deref() == Some(id))
-                    })
-            }) {
+            if request_id.is_some_and(|id| inner.accepted(target_id, id, admitted_at)) {
                 return Err((409, "duplicate_request_id"));
             }
             if when_idle.rejects(target_active) {

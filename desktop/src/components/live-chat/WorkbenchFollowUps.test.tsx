@@ -342,3 +342,67 @@ it("keeps a queued repeat distinct and uses request IDs to match late same-text 
   expect(rows()).toHaveLength(4);
   expect(web).toHaveBeenCalledTimes(2);
 });
+
+it("keeps the composer live while a turn runs and labels each explicit send honestly", async () => {
+  const turn = deferred<typeof done>();
+  vi.spyOn(daemon, "sendDaemonWebPrompt").mockResolvedValue(done).mockReturnValueOnce(turn.promise);
+  const steer = vi.spyOn(midTurn, "steerThread").mockResolvedValue(queued)
+    .mockResolvedValueOnce({ ...queued, status: "steered" });
+  render(chat());
+  expect(screen.queryByRole("button", { name: "Steer" })).toBeNull();
+  submit("First");
+  expect(draft().disabled || draft().readOnly).toBe(false);
+  const long = "Change course.\nUse the other file.";
+  type(long);
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Steer" })); });
+  expect(steer).toHaveBeenLastCalledWith("alpha", long, expect.any(String), expect.any(String));
+  expect(screen.getByText("Steered")).toBeTruthy();
+  expect(draft().value).toBe("");
+  type("And\nthis");
+  await act(async () => { fireEvent.keyDown(draft(), { key: "Enter", ctrlKey: true }); });
+  expect(steer).toHaveBeenCalledTimes(2);
+  expect(screen.getAllByText("Steered")).toHaveLength(1);
+  expect(screen.getByText("Queued for current turn")).toBeTruthy();
+  type("Later");
+  fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+  expect(steer).toHaveBeenCalledTimes(2);
+  expect(screen.getByText("Queued for next turn")).toBeTruthy();
+  await act(async () => turn.resolve(done));
+});
+
+it("shows why an emergency stop refused a steer and gives the text back", async () => {
+  vi.spyOn(daemon, "sendDaemonWebPrompt").mockReturnValue(new Promise(() => {}));
+  vi.spyOn(midTurn, "steerThread").mockRejectedValue(new midTurn.SteerError("stopped"));
+  render(chat());
+  submit("First");
+  type("Correction");
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Steer" })); });
+  expect(screen.getByText(/Not sent: Emergency stop is on/)).toBeTruthy();
+  expect(screen.queryByText("Steered")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Restore to composer" }));
+  expect(draft().value).toBe("Correction");
+});
+
+it("sends an explicit Steer ahead of messages queued for the next turn, in Steer order", async () => {
+  const turn = deferred<typeof done>();
+  const receipt = deferred<midTurn.SteerReceipt>();
+  const web = vi.spyOn(daemon, "sendDaemonWebPrompt").mockResolvedValue(done).mockReturnValueOnce(turn.promise);
+  const steer = vi.spyOn(midTurn, "steerThread").mockResolvedValue(queued).mockReturnValueOnce(receipt.promise);
+  render(chat());
+  submit("Parent");
+  const press = async (value: string, name: string) => {
+    type(value);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name })); });
+  };
+  await press("Later", "Queue");
+  await press("Now", "Steer");
+  expect(steer).toHaveBeenCalledOnce();
+  await press("Then this", "Steer");
+  expect(steer).toHaveBeenCalledOnce();
+  await act(async () => receipt.resolve(queued));
+  expect(steer.mock.calls.map(call => call[1])).toEqual(["Now", "Then this"]);
+  expect(web).toHaveBeenCalledOnce();
+  expect(screen.getAllByText("Queued for next turn")).toHaveLength(1);
+  await act(async () => turn.resolve(done));
+  expect(web.mock.calls.map(([request]) => request.prompt)).toEqual(["Parent", "Later"]);
+});

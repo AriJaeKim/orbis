@@ -263,6 +263,9 @@ pub(super) fn execution_response(
                 body_obj.insert("ack_required".to_owned(), json!(true));
                 body_obj.insert("drained_steers".to_owned(), val);
             }
+            if turn.report_delivery {
+                body_obj.insert("delivered_mode".to_owned(), json!(prompt_delivery::STARTED));
+            }
             if carried_steers > 0 {
                 body_obj.insert("carried_steers".to_owned(), json!(carried_steers));
             }

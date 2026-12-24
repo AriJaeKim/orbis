@@ -126,6 +126,7 @@ export type PromptRequest = {
   core_id?: string | null;
   create_thread?: PromptThreadCreate | null;
   delegate_mode?: string | null;
+  delivery_mode?: "steer" | "interrupt";
   device_tier?: string | null;
   effort?: string | null;
   env?: string | null;
@@ -157,6 +158,7 @@ export type PromptResponse = {
   attempts?: Array<unknown> | null;
   auto_classification?: unknown;
   carried_steers?: number | null;
+  delivered_mode?: string | null;
   drained_steers?: Array<unknown> | null;
   latency_ms: number;
   model: string;
@@ -172,6 +174,16 @@ export type PromptResponse = {
   thread_reply_truncated?: boolean | null;
   thread_run_settlement_pending?: boolean | null;
   usage?: unknown;
+} | {
+  delivered_mode: "steered" | "queued";
+  delivery: string;
+  ok: boolean;
+  prompt_id?: string | null;
+  queued_count: number;
+  schema_version: number;
+  steer: unknown;
+  steer_id: string;
+  target_active: boolean;
 } | {
   backlogged: boolean;
   id: string;

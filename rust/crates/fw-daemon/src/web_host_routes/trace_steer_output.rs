@@ -418,11 +418,6 @@ pub fn respond_prompt_steer(
             let target_active = reject_when_idle
                 || cfg.is_thread_prompt_active(target_id)
                 || (trace.found && !trace.done);
-            let delivery = if target_active {
-                STEER_DELIVERY_ACTIVE_TURN
-            } else {
-                STEER_DELIVERY_NEXT_TURN
-            };
             if trace.found {
                 cfg.prompt_trace_store.push_event(
                     target_id,
@@ -435,17 +430,7 @@ pub fn respond_prompt_steer(
                     ),
                 );
             }
-            json_response(
-                200,
-                &json!({
-                    "ok": true,
-                    "schema_version": SCHEMA_VERSION,
-                    "steer": item,
-                    "queued_count": queued_count,
-                    "target_active": target_active,
-                    "delivery": delivery,
-                }),
-            )
+            prompt_delivery::steer_receipt(cfg, target_id, &item, queued_count, target_active)
         }
         _ => error(405, "method_not_allowed"),
     }

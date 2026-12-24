@@ -565,6 +565,7 @@ mod prompt_retrieval;
 mod prompt_new_thread;
 mod prompt_fast_path;
 mod prompt_execution_response;
+mod prompt_delivery;
 
 use prompt_request_validation::{PromptOptions, ValidatedPrompt, validate_prompt};
 use prompt_provider_selection::{

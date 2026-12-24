@@ -220,6 +220,10 @@ def evidence(settings, tools):
         "acknowledgment removes the message. Unaccepted input stays available for the next turn. "
         "Hosts sharing a queue can append while a provider receives input. If a client gets HTTP 503 "
         "when confirming receipt, retry the same message IDs.",
+        "**Live message steering (Live & Wired).** Web and Desktop offer Steer and Queue while a turn runs, and "
+        "Ctrl+Enter steers. Both send through `POST /v1/prompt/steer`. `delivered_mode` is `steered` only after the running turn accepts the text. Agents without "
+        "mid-turn input read it on their next turn, reported as `queued`. ESTOP refuses new steers. "
+        "`delivery_mode` (`steer` or `interrupt`) on `POST /v1/prompt` is API only. No Orbis app sends it.",
         "Auto routing uses task tiers. Unpinned Codex research uses Astra 6.3. "
         "Pro rules can be saved and reloaded, but dispatch ignores those rows.",
         "**Never hold (Live & Wired).** Select Never hold per provider in pacing settings "
