@@ -43174,7 +43174,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         remainingText: gUnknown
           ? ("Unknown (" + (gemini.error || "unverified") + ")")
           : (gemini.session_left_s != null ? ("5h resets in " + fmtDurShort(gemini.session_left_s)) : "Live meter OK"),
-        simpleNote: meterNote(gemini, gUnknown, gUnknown ? "Unknown ≠ 0% — telemetry unverified (" + (gemini.error || "unknown") + ")" : ("Live " + (gemini.source || "agy_cli") + " · 7d " + fmtPctOrUnknown(g7))),
+        simpleNote: meterNote(gemini, gUnknown, gUnknown
+          ? "Unknown ≠ 0% — telemetry unverified (" + (gemini.error || "unknown") + ")"
+          : ("Live " + (gemini.source || "agy_cli") + " · 7d " + fmtPctOrUnknown(g7))),
         resetText: gUnknown ? ("Checked " + fmtClockShort(gemini.checked_at)) : ("5h " + fmtClockShort(gemini.session_resets_at) + " · 7d " + fmtDateTimeShort(gemini.weekly_resets_at)),
         color: gColor,
         enabledOnOverview: true

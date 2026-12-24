@@ -2,7 +2,8 @@ use super::*;
 
 /// Later than the 500 ms that used to cap the whole body.
 const LATE: Duration = Duration::from_millis(700);
-const BODY: &[u8] = b"{              }";
+/// This route takes no fields, so its body is only padding.
+const BODY: &[u8] = &[b' '; 16];
 
 fn body_server() -> (Arc<LoopbackServer>, Dispatch) {
     let (_release, wait) = mpsc::channel();
