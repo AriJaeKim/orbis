@@ -13,6 +13,19 @@ pub(super) struct Heredoc {
     pub windows: bool,
 }
 
+impl Heredoc {
+    /// Whether one of the lines in `body` looks like the end.
+    pub(super) fn ends(&self, body: &str) -> bool {
+        body.lines().any(|line| {
+            let line = match self.tabs {
+                true => line.trim_start_matches('\t'),
+                false => line,
+            };
+            line == self.end
+        })
+    }
+}
+
 /// Reads `<<` at the start of `text`, and returns the heredoc and the bytes it takes.
 pub(super) fn heredoc(text: &str) -> (Heredoc, usize) {
     let tabs = text[2..].starts_with('-');

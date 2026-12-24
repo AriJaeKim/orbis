@@ -2,9 +2,12 @@
 
 use super::bash_escapes::unescape;
 use super::bash_quotes::{
-    first_expansion, is_assignment, is_name, requote, requote_all, strip_quotes, Heredocs, Rules,
+    first_expansion, heredoc_end, is_assignment, is_name, requote, requote_all, strip_quotes,
+    Heredocs, Rules,
 };
 use super::git_names::MAX_DEPTH;
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 /// Two of these may overlap, so the longer one comes first.
 const OPERATORS: [&str; 12] = [
@@ -18,7 +21,13 @@ pub(super) const HERE_STRING: &str = "\u{e000}";
 /// How deep quotes in the name of a file are read, as in `"$(a "$(b)")"`.
 const MAX_QUOTED: usize = 8;
 
+/// How deep heredocs in the lines of others are read.
+const MAX_HEREDOCS: usize = 8;
+
 const BREAKS: &str = " \t\r\n;|&()<>";
+
+/// With only these after a `$(`, as in `a['$(']`, it runs nothing.
+const ENDS: [char; 5] = ['\'', '"', ')', ']', '}'];
 
 /// The bytes that a quote, an escape or one character takes at the start of `text`.
 fn unit(text: &str) -> usize {
@@ -89,6 +98,17 @@ impl Reading {
     }
 }
 
+/// What the next word of `case a in b) ...;; esac` is.
+#[derive(Clone, Copy, PartialEq)]
+enum Case {
+    /// Part of a command.
+    Command,
+    Subject,
+    In,
+    /// A pattern, or the `esac` in place of one.
+    Pattern,
+}
+
 /// Something open in a command, and where the reader was when it began.
 struct Level {
     /// The character or the keyword that ends it.
@@ -101,11 +121,14 @@ struct Level {
     word: usize,
     command: bool,
     assign: bool,
+    case: Case,
 }
 
-/// The name of the file in a redirect.
+/// The name of the file in a redirect, or the end of a heredoc.
 #[derive(Default)]
 struct Target {
+    /// `<<` or `<<-`
+    heredoc: Option<&'static str>,
     /// Its text without quotes and without the commands that were read.
     text: String,
     /// Where the last `'...'` in it ended.
@@ -131,9 +154,14 @@ struct Frame {
     assign: bool,
     /// Whether the next word is a name, as in `for a do`.
     named: bool,
+    /// Whether it is the name after `coproc`, which may be left out.
+    coproc: bool,
+    case: Case,
     /// Whether the next word is the text of `<<<`.
     input: bool,
     target: Option<Target>,
+    /// The heredocs whose lines have not started yet, each with its operator and its end.
+    pending: Vec<(&'static str, String)>,
     /// Whether it is `<(...)` or `>(...)`.
     process: bool,
 }
@@ -150,8 +178,11 @@ impl Frame {
             command: true,
             assign: true,
             named: false,
+            coproc: false,
+            case: Case::Command,
             input: false,
             target: None,
+            pending: Vec::new(),
             process,
         }
     }
@@ -176,6 +207,7 @@ impl Frame {
         let word = &self.out[self.word..];
         let array = c == '(' && word.ends_with('=');
         let pattern = word.ends_with('!') && word != "!";
+        let word_expands = word.ends_with(['$', '<', '>']);
         let inside =
             c != '(' || array || pattern || word.ends_with(['$', '<', '>', '@', '?', '*', '+']);
         if !inside {
@@ -189,9 +221,16 @@ impl Frame {
             word: self.word,
             command: self.command,
             assign: self.assign,
+            case: self.case,
         });
+        // `(a|b)` and `@(a|b)` belong to a pattern.
+        let pattern = self.case == Case::Pattern && c == '(' && !word_expands;
+        if !pattern {
+            self.case = Case::Command;
+        }
         self.out.push(c);
         self.start_command();
+        self.command = !pattern;
     }
 
     /// Ends the innermost level with `c`.
@@ -204,6 +243,11 @@ impl Frame {
         };
         self.start_command();
         self.start = level.start;
+        // The `)` of `(a|b)` ends the pattern.
+        self.case = match level.case {
+            Case::Pattern if !level.inside => Case::Command,
+            case => case,
+        };
         if level.inside {
             (self.word, self.command, self.assign) = (level.word, level.command, level.assign);
         }
@@ -211,6 +255,9 @@ impl Frame {
 
     /// Whether a `)` ends the frame.
     fn parenthesis(&mut self) -> bool {
+        // The word before it may be the `esac` that ends a level.
+        self.end_word();
+        self.word = self.out.len();
         let last = |level: &Level| matches!(level.closer, ")" | "esac" | "`");
         let Some(at) = self.levels.iter().rposition(last) else {
             return true;
@@ -221,10 +268,10 @@ impl Frame {
                 self.close(')');
             }
             closer => {
-                self.end_word();
                 if closer == "esac" {
                     // The end of a pattern.
                     self.levels.truncate(at + 1);
+                    self.case = Case::Command;
                 }
                 self.out.push(')');
                 self.start_command();
@@ -240,6 +287,22 @@ impl Frame {
         }
         let (command, assigns) = (self.command, is_assignment(word));
         let named = std::mem::take(&mut self.named);
+        match self.case {
+            Case::Command => {}
+            Case::Pattern if command && word == "esac" => self.case = Case::Command,
+            Case::Subject => {
+                self.case = Case::In;
+                return;
+            }
+            case => {
+                let begins = case == Case::In && word == "in";
+                if begins {
+                    self.case = Case::Pattern;
+                }
+                self.command = begins;
+                return;
+            }
+        }
         let closer = match word {
             "{" => "}",
             "if" => "fi",
@@ -251,8 +314,11 @@ impl Frame {
             word,
             "then" | "else" | "elif" | "do" | "!" | "time" | "-p" | "--" | "function" | "coproc"
         );
-        if command && !closer.is_empty() {
+        if command && named && word != "{" && !self.coproc {
+            // A name may look like a keyword.
+        } else if command && !closer.is_empty() {
             self.named = matches!(word, "for" | "select");
+            self.coproc = false;
             self.levels.push(Level {
                 closer,
                 inside: false,
@@ -261,15 +327,19 @@ impl Frame {
                 word: self.word,
                 command,
                 assign: self.assign,
+                case: self.case,
             });
             self.start = self.out.len();
-            self.command = closer != "esac";
+            if closer == "esac" {
+                self.case = Case::Subject;
+            }
         } else if command && word == self.closer() {
             self.start = self.levels.pop().map_or(self.start, |level| level.start);
         } else if command && (known || named) {
             self.named = matches!(word, "function" | "coproc");
+            self.coproc = word == "coproc";
         } else {
-            self.command = word == "in" && self.closer() == "esac";
+            self.command = false;
             self.assign &= assigns;
         }
     }
@@ -294,6 +364,9 @@ impl Frame {
     }
 }
 
+/// The lines of heredocs that were read, by the places where they start and end.
+type Bodies = RefCell<HashMap<(usize, usize), String>>;
+
 struct Reader<'a> {
     text: &'a str,
     at: usize,
@@ -304,13 +377,29 @@ struct Reader<'a> {
     inner: bool,
     /// Whether `a[...]` and `${...}` may hold blanks.
     brackets: bool,
+    /// How many heredocs this text stands in.
+    heredocs: usize,
+    bodies: &'a Bodies,
+    /// How many more steps the search for the ends of heredocs may take.
+    steps: usize,
 }
 
 /// Reads `text`, and returns it without redirects and the bytes that were read.
 fn read(text: &str, inner: bool, depth: usize, reading: Reading) -> (String, usize) {
-    if depth > MAX_DEPTH {
+    read_within(text, inner, depth, reading, 0)
+}
+
+fn read_within(
+    text: &str,
+    inner: bool,
+    depth: usize,
+    reading: Reading,
+    heredocs: usize,
+) -> (String, usize) {
+    if depth > MAX_DEPTH || heredocs > MAX_HEREDOCS {
         return (text.to_owned(), text.len());
     }
+    let bodies = Bodies::default();
     let read = |brackets| {
         let reader = Reader {
             text,
@@ -320,6 +409,9 @@ fn read(text: &str, inner: bool, depth: usize, reading: Reading) -> (String, usi
             reading,
             inner,
             brackets,
+            heredocs,
+            bodies: &bodies,
+            steps: text.len().saturating_mul(16),
         };
         reader.run()
     };
@@ -395,8 +487,61 @@ impl Reader<'_> {
             return;
         };
         self.quoted_commands(&name.text);
+        let typed = self.reading == Reading::Typed;
         let top = self.top();
         top.word = top.out.len();
+        if let Some(operator) = name.heredoc.filter(|_| !typed && !name.text.is_empty()) {
+            top.pending.push((operator, heredoc_end(&name.text)));
+        }
+    }
+
+    /// Finds the line `end` of a heredoc after the current position. Returns where it starts
+    /// and where the next one does.
+    fn end_line(&mut self, operator: &str, end: &str) -> Option<(usize, usize)> {
+        let (text, mut at) = (self.text, self.at);
+        let mut starts = true;
+        while at < text.len() {
+            self.steps = self.steps.checked_sub(1)?;
+            let rest = &text[at..];
+            if starts {
+                let len = rest.find('\n').unwrap_or(rest.len());
+                let line = rest[..len].strip_suffix('\r').unwrap_or(&rest[..len]);
+                let line = match operator {
+                    "<<-" => line.trim_start_matches('\t'),
+                    _ => line,
+                };
+                if line == end {
+                    return Some((at, text.len().min(at + len + 1)));
+                }
+            }
+            starts = rest.starts_with('\n');
+            // A line within quotes is no end.
+            at += unit(rest);
+        }
+        None
+    }
+
+    /// Reads the lines of the heredocs that start here. Each stands on its own, so nothing
+    /// that is open in it, such as a `(`, goes on after its end.
+    fn heredoc_lines(&mut self) {
+        let text = self.text;
+        for (operator, end) in std::mem::take(&mut self.top().pending) {
+            let Some((last, next)) = self.end_line(operator, &end) else {
+                continue;
+            };
+            let (from, bodies) = (self.at, self.bodies);
+            let known = bodies.borrow_mut().remove(&(from, last));
+            let body = known.unwrap_or_else(|| {
+                let (depth, reading) = (self.depth, self.reading);
+                read_within(&text[from..last], false, depth, reading, self.heredocs + 1).0
+            });
+            let top = self.top();
+            top.out.push_str(&body);
+            top.out.push_str(&text[last..next]);
+            top.start_command();
+            bodies.borrow_mut().insert((from, last), body);
+            self.at = next;
+        }
     }
 
     /// Adds the commands in `text`, which stood in quotes.
@@ -419,6 +564,11 @@ impl Reader<'_> {
             }
             let (mut commands, mut within, mut len) = (String::new(), Vec::new(), 1);
             if rest.starts_with('`') {
+                // A shell runs nothing after one without an end.
+                if reading != Reading::Typed && unescaped(&rest[1..], '`').is_none() {
+                    rest = &rest[1..];
+                    continue;
+                }
                 // In `"..."` a shell drops the backslash of `\"`, too.
                 (commands, len) = backticks(rest, &['`', '\\', '$', '"']);
                 if reading != Reading::Typed {
@@ -429,7 +579,7 @@ impl Reader<'_> {
                 let (commands, end) = read(&rest[2..], true, depth, reading);
                 self.add(commands, false);
                 len = end + 2;
-            } else if rest.starts_with("$(") {
+            } else if rest.starts_with("$(") && !rest[2..].trim_matches(ENDS).is_empty() {
                 (commands, within, len) = first_expansion(rest, rules, &mut steps);
             }
             self.add(read(&commands, false, depth, reading).0, false);
@@ -554,8 +704,18 @@ impl Reader<'_> {
                 '\n' | ';' | '|' | '&' => {
                     top.end_word();
                     top.flush();
+                    if ";&".contains(c) && top.closer() == "esac" && top.out.ends_with(';') {
+                        top.case = Case::Pattern;
+                    }
                     top.out.push(c);
                     top.start_command();
+                    // The `esac` in `a|esac)` is a pattern.
+                    top.command = c != '|' || top.case != Case::Pattern;
+                    if c == '\n' {
+                        self.at += len;
+                        self.heredoc_lines();
+                        return false;
+                    }
                 }
                 _ => top.out.push(c),
             }
@@ -569,12 +729,14 @@ impl Reader<'_> {
     fn subscript(&mut self, word: &str) {
         let (bash, heredocs) = (true, Heredocs::Commands);
         let word = strip_quotes(word, Heredocs::Text);
+        // Bash runs the ones in `"$(a "$(b)")"` and, as arithmetic, in `'$(a)'`, too.
+        self.quoted_commands(&word);
         let (word, _) = requote(&word, Rules { bash, heredocs });
         let text = format!(">{word}");
         self.add(read(&text, false, self.depth + 1, self.reading).0, false);
     }
 
-    fn redirect(&mut self, operator: &str) {
+    fn redirect(&mut self, operator: &'static str) {
         self.at += operator.len();
         let (text, reading) = (self.text, self.reading);
         let top = self.top();
@@ -592,7 +754,11 @@ impl Reader<'_> {
             top.out.push(' ');
             top.input = true;
         } else {
-            top.target = Some(Target::default());
+            let heredoc = operator.starts_with("<<").then_some(operator);
+            top.target = Some(Target {
+                heredoc,
+                ..Target::default()
+            });
         }
         top.word = top.out.len();
         while let Some(blank) = [" ", "\t", "\\\n"]
