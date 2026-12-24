@@ -16,6 +16,7 @@ import http.client
 import http.server
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -84,7 +85,6 @@ def node_syntax_errors(scripts):
 
 
 def inline_classic_scripts(html):
-    import re
     out = []
     for match in re.finditer(r"<script\b([^>]*)>([\s\S]*?)</script>", html, re.I):
         attrs, source = match.groups()
@@ -238,7 +238,10 @@ class LiveDaemonTest(unittest.TestCase):
         self.assertIn("text/html", headers["content-type"])
         self.assertEqual(headers.get("x-content-type-options"), "nosniff")
         html = raw.decode("utf-8")
-        self.assertEqual(html, WEB_INDEX.read_bytes().decode("utf-8"))
+        # The daemon adds content versions to asset URLs and changes nothing else.
+        unversioned, versions = re.subn(r"\?v=[0-9a-f]{16}(?=\")", "", html)
+        self.assertGreater(versions, 0)
+        self.assertEqual(unversioned, WEB_INDEX.read_bytes().decode("utf-8"))
         self.assertTrue(html.lstrip().lower().startswith("<!doctype html"))
         self.assertIn("<title>Orbis</title>", html)
         for tab in ("chats", "project", "constellation", "monitor", "fleet"):

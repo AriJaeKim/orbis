@@ -5,7 +5,9 @@ import test from "node:test";
 import vm from "node:vm";
 
 const require = createRequire(import.meta.url);
-const { createCoalescer, REPLAY_MS } = require("../web/assets/boot_requests.js");
+const { createCoalescer, shareRoutes, SHARED_PATHS, REPLAY_MS } = require("../web/assets/boot_requests.js");
+const routesModule = await import("../web/assets/generated/v1-routes.js");
+shareRoutes(routesModule.V1_ROUTES);
 const read = path => fs.readFileSync(new URL("../web/" + path, import.meta.url), "utf8");
 const source = read("assets/boot_requests.js");
 const html = read("index.html").replaceAll("\r\n", "\n");
@@ -149,19 +151,24 @@ test("one caller's abort does not cancel the others, and the last abort cancels 
   assert.equal(sent.length, 2, "a cancelled request is not joined");
 });
 
-function browser() {
+async function browser(loadRoutes = async () => routesModule) {
   const sent = [];
   const window = new EventTarget();
   const document = Object.assign(new EventTarget(), { baseURI: BASE, hidden: false, getElementById: () => null });
   Object.assign(window, { window, document, URL, Headers, Response, AbortController, DOMException,
     fetch: async url => { sent.push(url); return new Response("{}"); } });
   const ctx = vm.createContext(window);
-  vm.runInContext(source, ctx);
+  // A vm context has no module loader, so the test supplies the import.
+  const load = 'import("./generated/v1-routes.js")';
+  assert.ok(source.includes(load));
+  ctx.loadRoutes = loadRoutes;
+  vm.runInContext(source.replace(load, "loadRoutes()"), ctx);
+  await tick();
   return { ctx, sent, document };
 }
 
 test("the signals of one resume share one fresh read; hiding ends reuse", async () => {
-  const { ctx, sent, document } = browser();
+  const { ctx, sent, document } = await browser();
   await ctx.fetch("/v1/delegates");
   const signals = [[document, "visibilitychange"], [ctx, "pageshow"], [document, "resume"], [ctx, "online"]];
   const resume = async () => {
@@ -205,8 +212,28 @@ test("fwOnReconnect runs every recovery once per resume, and only when visible",
   assert.deepEqual(runs, ["a", "b"]);
 });
 
-test("a hidden panel loads once, when it is first shown", () => {
-  const { ctx } = browser();
+test("every shared path comes from a generated route", () => {
+  assert.equal(SHARED_PATHS.size, 15);
+  for (const path of SHARED_PATHS) assert.match(path, /^\/v1\/[a-z0-9/]+$/);
+  assert.doesNotMatch([...SHARED_PATHS].join(), /undefined/);
+});
+
+test("reads still work, unshared, while the generated routes are loading or missing", async () => {
+  let arrive;
+  const slow = await browser(() => new Promise(resolve => { arrive = resolve; }));
+  await Promise.all([slow.ctx.fetch("/v1/live"), slow.ctx.fetch("/v1/live")]);
+  assert.equal(slow.sent.length, 2);
+  arrive(routesModule);
+  await tick();
+  await Promise.all([slow.ctx.fetch("/v1/live"), slow.ctx.fetch("/v1/live")]);
+  assert.equal(slow.sent.length, 3);
+  const missing = await browser(async () => { throw new TypeError("404"); });
+  const reads = await Promise.all([missing.ctx.fetch("/v1/live"), missing.ctx.fetch("/v1/live")]);
+  assert.deepEqual([reads[0].status, reads[1].status, missing.sent.length], [200, 200, 2]);
+});
+
+test("a hidden panel loads once, when it is first shown", async () => {
+  const { ctx } = await browser();
   const observers = [];
   ctx.IntersectionObserver = class {
     constructor(callback) { this.callback = callback; this.targets = []; observers.push(this); }

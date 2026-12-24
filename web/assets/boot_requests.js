@@ -4,12 +4,16 @@
 (function (root) {
   "use strict";
   // Panels ask for these within milliseconds of each other. Other URLs, custom
-  // headers and explicit reloads always go straight to the daemon.
-  const SHARED_PATHS = new Set([
-    "/v1/toggles", "/v1/live", "/v1/schedules", "/v1/health", "/v1/status", "/v1/auth/status",
-    "/v1/loops/catalog", "/v1/projects", "/v1/providers", "/v1/providers/custom", "/v1/providers/auth",
-    "/v1/integrations/t3", "/v1/doctor", "/v1/threads", "/v1/delegates",
-  ]);
+  // headers and explicit reloads always go straight to the daemon. So does every
+  // read sent before the generated routes have loaded.
+  const SHARED_PATHS = new Set();
+  function shareRoutes(routes) {
+    for (const path of [
+      routes.getToggles, routes.getLive, routes.getSchedules, routes.getHealth, routes.getStatus, routes.getAuthStatus,
+      routes.getLoopsCatalog, routes.getProjects, routes.getProviders, routes.getProviders + "/custom", routes.getProvidersAuth,
+      routes.getIntegrationsT3, routes.getDoctor, routes.getThreads, routes.getDelegates,
+    ]) SHARED_PATHS.add(path);
+  }
   const KNOWN_INIT = new Set(["method", "credentials", "cache", "signal", "headers", "priority"]);
   const FRESH_CACHE = new Set([undefined, "default", "no-cache", "no-store"]);
   const NULL_BODY = new Set([204, 205, 304]);
@@ -187,10 +191,11 @@
     list.forEach(element => observer.observe(element));
   }
 
-  const api = { createCoalescer, install, whenShown, SHARED_PATHS, REPLAY_MS };
+  const api = { createCoalescer, install, whenShown, shareRoutes, SHARED_PATHS, REPLAY_MS };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (root.document) {
     root.fwWhenShown = whenShown;
     install(root);
+    import("./generated/v1-routes.js").then(({ V1_ROUTES }) => shareRoutes(V1_ROUTES)).catch(() => {});
   }
 })(globalThis);

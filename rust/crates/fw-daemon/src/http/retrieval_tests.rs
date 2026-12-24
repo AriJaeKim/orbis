@@ -27,7 +27,17 @@ fn webview_index_wire_variants() {
     let plain = send("");
     assert_eq!(plain.status, 200);
     assert!(plain.header("Content-Encoding").is_none());
-    assert_eq!(plain.body, std::fs::read(path).unwrap());
+    // The route adds content versions to asset URLs and changes nothing else.
+    let served = std::str::from_utf8(&plain.body).unwrap();
+    let mut parts = served.split("?v=");
+    let mut unversioned = parts.next().unwrap().to_owned();
+    for part in parts {
+        let (version, rest) = part.split_at(16);
+        assert!(version.bytes().all(|b| b.is_ascii_hexdigit()) && rest.starts_with('"'));
+        unversioned.push_str(rest);
+    }
+    assert_ne!(served, unversioned);
+    assert!(unversioned.as_bytes() == std::fs::read(path).unwrap());
     let gzip = "Accept-Encoding: gzip\r\n";
     let compressed = send(gzip);
     assert_eq!(compressed.header("Content-Encoding"), Some("gzip"));
