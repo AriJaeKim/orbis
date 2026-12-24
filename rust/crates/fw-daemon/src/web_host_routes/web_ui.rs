@@ -26,6 +26,7 @@ fn cached_index(
         && entry.raw_bytes.len() <= cfg.max_web_ui_bytes
         && entry.mtime == mtime
         && entry.len == len
+        && AssetStamp::all_current(&entry.asset_stamps)
     {
         let hit = Arc::clone(entry);
         guard.hits = guard.hits.saturating_add(1);
@@ -163,6 +164,7 @@ fn prepare_web_ui_index(
         raw.splice(insert_at..insert_at, panel.iter().copied());
     }
 
+    let asset_stamps = asset_versions::add_versions(cfg, &mut raw);
     let tag = etag(&raw);
     let raw_bytes: Arc<[u8]> = Arc::from(raw);
     let entry = Arc::new(CachedWebUiIndex {
@@ -174,6 +176,7 @@ fn prepare_web_ui_index(
         gzip: OnceLock::new(),
         zstd: OnceLock::new(),
         etag: tag,
+        asset_stamps,
     });
     let mut guard = cfg
         .index_cache
@@ -451,7 +454,8 @@ pub(super) fn parse_safe_asset_segments(rel_path: &str) -> Option<Vec<&str>> {
 /// Enforces strict relative path validation, allowlisted MIME types (`.js`, `.css`,
 /// `.svg`, `.png`, `.woff2`, `.json`, `.ico`), zero symlinks/reparse points, canonical
 /// path containment inside `ui_dir/assets`, bounded file size, and
-/// revalidation for stable filenames. Only Vite fingerprinted bundles are immutable.
+/// revalidation for stable filenames. Only Vite fingerprinted bundles and requests whose
+/// `?v=` names the current content are immutable.
 pub fn respond_web_ui_asset(
     rel_path: &str,
     query: Option<&str>,
@@ -463,12 +467,15 @@ pub fn respond_web_ui_asset(
 }
 
 mod asset_cache;
+mod asset_versions;
 mod embedded_assets;
 mod index_variants;
+pub(super) use asset_versions::AssetStamp;
 use embedded_assets::EMBEDDED_WEB_UI_ASSETS;
 
 fn respond_embedded_web_ui_asset(
     rel_path: &str,
+    version: Option<&str>,
     cfg: &WebHostConfig,
     accept_encoding: Option<&str>,
     if_none_match: Option<&str>,
@@ -485,11 +492,12 @@ fn respond_embedded_web_ui_asset(
     }
     let variant = asset_cache::representation(raw, negotiate(accept_encoding, raw.len()));
     let (body, coding, tag) = variant.parts(raw);
+    let cache_control = variant.cache_control(version, WEB_UI_INDEX_CACHE_CONTROL);
     if crate::http_guards::not_modified(&tag, None, if_none_match, None, chrono::Utc::now()) {
         return Some(Response {
             status: 304,
             headers: vec![
-                ("Cache-Control", WEB_UI_INDEX_CACHE_CONTROL.into()),
+                ("Cache-Control", cache_control.into()),
                 ("X-Content-Type-Options", "nosniff".into()),
                 ("Connection", "close".into()),
                 ("ETag", tag),
@@ -499,7 +507,7 @@ fn respond_embedded_web_ui_asset(
         });
     }
     let mut headers = vec![
-        ("Cache-Control", WEB_UI_INDEX_CACHE_CONTROL.into()),
+        ("Cache-Control", cache_control.into()),
         ("X-Content-Type-Options", "nosniff".into()),
         ("Connection", "close".into()),
         ("Content-Type", content_type.into()),
@@ -525,14 +533,15 @@ pub(crate) fn respond_web_ui_asset_conditional(
     if_none_match: Option<&str>,
     if_modified_since: Option<&str>,
 ) -> Response {
-    if query.is_some_and(|q| !q.is_empty()) {
-        return error(400, "unknown_query_parameter");
-    }
+    let version = match asset_versions::requested(query) {
+        Ok(version) => version,
+        Err(resp) => return resp,
+    };
     let Some(cfg) = config else {
         return error(404, "not_found");
     };
     let Some(ui_dir) = cfg.ui_dir.as_deref() else {
-        return respond_embedded_web_ui_asset(rel_path, cfg, accept_encoding, if_none_match)
+        return respond_embedded_web_ui_asset(rel_path, version, cfg, accept_encoding, if_none_match)
             .unwrap_or_else(|| error(404, "not_found"));
     };
     let Some(segments) = parse_safe_asset_segments(rel_path) else {
@@ -548,7 +557,7 @@ pub(crate) fn respond_web_ui_asset_conditional(
     };
     if let Err(err) = validate_dir_path(ui_dir) {
         return if err.kind() == io::ErrorKind::NotFound {
-            respond_embedded_web_ui_asset(rel_path, cfg, accept_encoding, if_none_match)
+            respond_embedded_web_ui_asset(rel_path, version, cfg, accept_encoding, if_none_match)
                 .unwrap_or_else(|| error(404, "not_found"))
         } else {
             error(403, "web_ui_asset_forbidden")
@@ -556,7 +565,7 @@ pub(crate) fn respond_web_ui_asset_conditional(
     }
     if let Err(err) = validate_dir_path(&assets_dir) {
         return if err.kind() == io::ErrorKind::NotFound {
-            respond_embedded_web_ui_asset(rel_path, cfg, accept_encoding, if_none_match)
+            respond_embedded_web_ui_asset(rel_path, version, cfg, accept_encoding, if_none_match)
                 .unwrap_or_else(|| error(404, "not_found"))
         } else {
             error(403, "web_ui_asset_forbidden")
@@ -564,7 +573,7 @@ pub(crate) fn respond_web_ui_asset_conditional(
     }
     if let Err(err) = validate_regular_file_path(&candidate) {
         return if err.kind() == io::ErrorKind::NotFound {
-            respond_embedded_web_ui_asset(rel_path, cfg, accept_encoding, if_none_match)
+            respond_embedded_web_ui_asset(rel_path, version, cfg, accept_encoding, if_none_match)
                 .unwrap_or_else(|| error(404, "not_found"))
         } else {
             error(403, "web_ui_asset_forbidden")
@@ -618,7 +627,7 @@ pub(crate) fn respond_web_ui_asset_conditional(
     let cache_control = if fingerprinted {
         WEB_UI_ASSET_CACHE_CONTROL
     } else {
-        WEB_UI_INDEX_CACHE_CONTROL
+        variant.cache_control(version, WEB_UI_INDEX_CACHE_CONTROL)
     };
     let modified = metadata.modified().ok().map(chrono::DateTime::<chrono::Utc>::from);
     let last_modified = modified.map(|m| m.format(crate::http_guards::HTTP_DATE).to_string());
@@ -674,7 +683,10 @@ mod embedded_tests {
     fn embedded_index_keeps_normal_and_demo_bytes_separate() {
         let mut cfg = WebHostConfig::new();
         let normal = load_embedded_index(&cfg).unwrap();
-        assert_eq!(normal.raw_bytes.as_ref(), embedded_assets::EMBEDDED_WEB_UI_INDEX);
+        let page = std::str::from_utf8(&normal.raw_bytes).unwrap();
+        let unversioned: String = page.split("?v=").enumerate()
+            .map(|(i, part)| if i == 0 { part } else { &part[16..] }).collect();
+        assert!(unversioned.as_bytes() == embedded_assets::EMBEDDED_WEB_UI_INDEX);
         cfg.demo_mode = true;
         let demo = load_embedded_index(&cfg).unwrap();
         assert_ne!(normal.etag, demo.etag);

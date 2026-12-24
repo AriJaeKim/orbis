@@ -57,6 +57,8 @@
       const changes = [...pending.values()];
       pending = new Map();
       if (changes.length) {
+        // An event means the lists changed: read them again, never replay an older answer.
+        root.fwRequestCoalescer?.invalidate();
         try { options.onChange(changes); } catch (_) {}
       }
       if (!gap) cursor.commit();
@@ -87,6 +89,7 @@
       resyncing = true;
       resyncAgain = false;
       let done = true;
+      root.fwRequestCoalescer?.invalidate();
       try { await options.onResync?.(); } catch (_) { done = false; }
       resyncing = false;
       if (closed) return;

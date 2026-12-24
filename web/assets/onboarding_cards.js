@@ -213,16 +213,21 @@
       return card;
     }
 
+    // The onboarding sheet is usually closed. Its cards load when it opens.
+    const whenShown = win.fwWhenShown || ((_, run) => run());
+
     function mountIntoDom() {
       const body = doc.querySelector(".onboarding-body");
       if (!body) return false;
       if (!doc.getElementById(CHECK_ID)) {
-        body.appendChild(buildCheckCard());
-        checkComputer();
+        const card = buildCheckCard();
+        body.appendChild(card);
+        whenShown(card, checkComputer);
       }
       if (!doc.getElementById(START_ID)) {
-        body.appendChild(buildStartCard());
-        loadFolders();
+        const card = buildStartCard();
+        body.appendChild(card);
+        whenShown(card, loadFolders);
       }
       return true;
     }

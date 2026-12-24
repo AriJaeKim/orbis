@@ -1,6 +1,10 @@
 //! Compressed forms of the dashboard index, built once per file generation.
 use super::*;
 
+/// The index is compressed once per generation, so it can afford more than the level 3
+/// used per response. That level left it larger than gzip.
+const INDEX_ZSTD_LEVEL: i32 = 11;
+
 impl CachedWebUiIndex {
     /// Bytes and entity tag for `coding`. A concurrent caller waits for the first compression.
     pub(super) fn encoded(&self, coding: Coding) -> Option<&(Vec<u8>, String)> {
@@ -11,7 +15,7 @@ impl CachedWebUiIndex {
         slot.get_or_init(|| {
             let bytes = match coding {
                 Coding::Gzip => gzip_compress(&self.raw_bytes),
-                Coding::Zstd => zstd_compress(&self.raw_bytes),
+                Coding::Zstd => zstd_with_level(&self.raw_bytes, INDEX_ZSTD_LEVEL),
             }
             .ok()?;
             let tag = etag(&bytes);
@@ -58,6 +62,10 @@ mod tests {
             .read_to_end(&mut decoded)
             .unwrap();
         assert!(decoded == plain.body, "gzip must decode to the identity bytes");
+        let zstd = get(Some("zstd"), None);
+        assert_eq!(zstd.header("Content-Encoding"), Some("zstd"));
+        assert!(zstd.body.len() < gzip.body.len(), "zstd {} gzip {}", zstd.body.len(), gzip.body.len());
+        assert!(zstd::bulk::decompress(&zstd.body, plain.body.len()).unwrap() == plain.body);
         let revalidated = get(Some("gzip"), gzip.header("ETag"));
         assert_eq!((revalidated.status, revalidated.body.len()), (304, 0));
         // The same generation was used throughout: nothing was loaded or compressed again.

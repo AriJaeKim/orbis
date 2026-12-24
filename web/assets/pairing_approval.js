@@ -196,7 +196,7 @@
       list.id = "fwPairedBrowsersList";
       card.append(head, desc, list);
       page.appendChild(card);
-      refreshCard();
+      (win.fwWhenShown || ((_, run) => run()))(card, refreshCard);
       return card;
     }
 

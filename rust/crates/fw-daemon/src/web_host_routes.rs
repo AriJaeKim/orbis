@@ -399,6 +399,7 @@ struct CachedWebUiIndex {
     gzip: OnceLock<Option<(Vec<u8>, String)>>,
     zstd: OnceLock<Option<(Vec<u8>, String)>>,
     etag: String,
+    asset_stamps: Vec<web_ui::AssetStamp>,
 }
 
 #[derive(Debug, Default)]
@@ -1027,8 +1028,9 @@ pub(crate) mod tests {
         let req_bytes = raw_request.to_vec();
         let client = thread::spawn(move || {
             let mut stream = TcpStream::connect(addr).unwrap();
+            // Password hashing in a debug build can take over 2 seconds under load.
             stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(10)))
                 .unwrap();
             stream
                 .set_write_timeout(Some(Duration::from_secs(2)))

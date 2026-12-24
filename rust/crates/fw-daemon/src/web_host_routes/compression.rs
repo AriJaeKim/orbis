@@ -80,7 +80,11 @@ pub(crate) fn negotiate(header: Option<&str>, len: usize) -> Option<Coding> {
 /// Exposed for the hot_paths benchmark.
 #[doc(hidden)]
 pub fn zstd_compress(input: &[u8]) -> io::Result<Vec<u8>> {
-    zstd::bulk::compress(input, 3)
+    zstd_with_level(input, 3)
+}
+
+pub(super) fn zstd_with_level(input: &[u8], level: i32) -> io::Result<Vec<u8>> {
+    zstd::bulk::compress(input, level)
 }
 
 /// Exposed for the hot_paths benchmark.
