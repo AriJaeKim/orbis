@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 
+pub(crate) mod cache;
 mod cli;
 use cli::{client, run};
 pub(crate) mod history;
@@ -21,6 +22,9 @@ mod mailbox_send;
 use mailbox_send::mailbox_send_with;
 pub(crate) use mailbox_send::{Request, SendOutcome, TargetState, mailbox_send, target_state, thread_provider};
 mod mcp;
+pub(crate) use mcp::close_sessions;
+#[cfg(test)]
+pub(crate) use mcp::CLOSED;
 mod project;
 pub(crate) use project::project_export;
 pub(crate) mod transfer;
@@ -111,7 +115,12 @@ fn redact_field(field: &mut Value, limit: i64) {
 mod children;
 pub(crate) use children::recent_children;
 
+#[cfg(test)]
 fn list(db: &Connection, offset: u32) -> rusqlite::Result<Value> {
+    list_page(db, &history::ListPage { offset, ..Default::default() })
+}
+
+fn list_page(db: &Connection, page: &history::ListPage) -> rusqlite::Result<Value> {
     // Match history::attachment_id before LIMIT so invalid images cannot crowd out
     // older replies. Bound the intermediate JSON to history's 16 images per message.
     let valid_images = "SELECT value AS item, json_extract(value,'$.id') AS image_id
@@ -166,15 +175,15 @@ fn list(db: &Connection, offset: u32) -> rusqlite::Result<Value> {
         &sql,
         params![
             PREVIEW_CHARS + REDACTION_LOOKAHEAD,
-            PAGE as i64 + 1,
-            offset,
+            page.limit as i64 + 1,
+            page.offset,
             MAX_TITLE_CHARS + REDACTION_LOOKAHEAD,
             OUTPUT_PREVIEW_CHARS + REDACTION_LOOKAHEAD,
-            RECENT_OUTPUTS_PER_THREAD
+            if page.summary { 0 } else { RECENT_OUTPUTS_PER_THREAD }
         ],
     )?;
-    let next = (threads.len() > PAGE).then_some(u64::from(offset) + PAGE as u64);
-    threads.truncate(PAGE);
+    let next = (threads.len() > page.limit).then_some(u64::from(page.offset) + page.limit as u64);
+    threads.truncate(page.limit);
     // The read transaction pins rowids. Keep full replies out of the page aggregate:
     // only fetch one at a time for selected Markdown rows beyond the SQL lookahead.
     let mut linked_text = db.prepare(
@@ -269,6 +278,8 @@ pub(crate) enum DeliveryError {
     Runtime,
     Interaction,
     NotSendable,
+    /// ESTOP was engaged before anything was sent.
+    Stopped,
 }
 
 impl From<std::io::Error> for DeliveryError {
@@ -291,28 +302,25 @@ pub(crate) fn respond(
         Err(reason) => return error(400, reason),
     };
     let id = request.thread_id();
+    let dir = live.and_then(|s| s.bridge_userdata.as_deref());
     let Some(service) = bridge(live).filter(|s| s.up) else {
+        // T3 may be stopped for an update or a restore. Do not hold its database open.
+        if let Some(dir) = dir { cache::forget(dir); }
         return error(503, "t3_offline");
     };
-    let Some(dir) = live.and_then(|s| s.bridge_userdata.as_deref()) else {
+    let Some(dir) = dir else {
         return error(503, "t3_state_unavailable");
     };
-    let Ok(db) = open(dir) else {
-        return error(503, "t3_state_unavailable");
-    };
-    if let Some(id) = id {
-        match db
-            .prepare(&format!("SELECT 1{ACTIVE} AND t.thread_id=?1"))
-            .and_then(|mut stmt| stmt.exists([id]))
-        {
-            Ok(true) => {}
-            Ok(false) => return error(404, "t3_thread_not_found"),
-            Err(_) => return error(503, "t3_state_unavailable"),
-        }
-    }
     if head.method != "POST" {
-        return request.read(&db).unwrap_or_else(|_| error(503, "t3_state_unavailable"));
+        return cache::read(dir, target.cache_key(head.query), || match active_db(dir, id) {
+            Ok(db) => request.read(&db).unwrap_or_else(|_| error(503, "t3_state_unavailable")),
+            Err(response) => response,
+        });
     }
+    let db = match active_db(dir, id) {
+        Ok(db) => db,
+        Err(response) => return response,
+    };
     let state = live.and_then(|s| s.daemon_dir.as_deref());
     if let (Some(id), Some(root)) = (id, state) {
         match crate::t3_handoff::send_allowed(root, id) {
@@ -420,7 +428,9 @@ pub(crate) fn respond(
                 && state.is_none_or(|root| sendable(root, thread))
         })
     };
-    let recheck = |persist| eligible() && allowed(persist);
+    let recheck = |persist| {
+        !state.is_some_and(crate::estop::active) && eligible() && allowed(persist)
+    };
     let options = Delivery {
         port: service.port, mode, request_id, retry_only: push.retry_only, waiting,
         recheck: Some(&recheck),
@@ -428,7 +438,7 @@ pub(crate) fn respond(
     if !local_runtime(dir, service.port) {
         return error(503, "t3_local_runtime_unavailable");
     }
-    journal::once(state, &target, input, options, |bytes| {
+    let response = journal::once(state, &target, input, options, |bytes| {
         if !recheck(false) {
             return Err(DeliveryError::NotSendable);
         }
@@ -442,7 +452,24 @@ pub(crate) fn respond(
             }
         }
         Ok(receipt)
-    })
+    });
+    // T3's own commit already invalidates later reads. Also cover a lost reply.
+    cache::forget(dir);
+    response
+}
+
+fn active_db(dir: &Path, id: Option<&str>) -> Result<Connection, Response> {
+    let unavailable = || error(503, "t3_state_unavailable");
+    let db = open(dir).map_err(|_| unavailable())?;
+    if let Some(id) = id
+        && !db
+            .prepare(&format!("SELECT 1{ACTIVE} AND t.thread_id=?1"))
+            .and_then(|mut stmt| stmt.exists([id]))
+            .map_err(|_| unavailable())?
+    {
+        return Err(error(404, "t3_thread_not_found"));
+    }
+    Ok(db)
 }
 
 // Re-read local ownership and drain state at each transport boundary.
@@ -461,11 +488,15 @@ fn active_question(db: &Connection, id: &str) -> rusqlite::Result<bool> {
 }
 
 fn local_runtime(dir: &Path, port: u16) -> bool {
-    let runtime = VerifiedDir::strict(dir)
-        .ok()
-        .and_then(|d| d.bounded_read("server-runtime.json", RUNTIME_BYTES).ok())
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    runtime.is_some_and(|r| r["port"] == port && r["origin"] == format!("http://127.0.0.1:{port}"))
+    runtime_digest(dir, port).is_some()
+}
+
+/// Identifies one run of the local T3 server on this port. A restart rewrites the file.
+fn runtime_digest(dir: &Path, port: u16) -> Option<blake3::Hash> {
+    let bytes = VerifiedDir::strict(dir).ok()?.bounded_read("server-runtime.json", RUNTIME_BYTES).ok()?;
+    let runtime: Value = serde_json::from_slice(&bytes).ok()?;
+    (runtime["port"] == port && runtime["origin"] == format!("http://127.0.0.1:{port}"))
+        .then(|| blake3::hash(&bytes))
 }
 
 pub(crate) fn deliver(
@@ -527,6 +558,8 @@ fn started_thread<'a>(data: &'a Value, target: &str) -> Result<&'a str, Delivery
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+mod cache_tests;
 #[cfg(test)]
 mod list_tests;
 #[cfg(test)]

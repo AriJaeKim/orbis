@@ -22665,8 +22665,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
   function populateComposerEfforts(providerVal, modelVal, preferredEffort) {
     const effortEl = $("composerEffort");
     if (!effortEl) return;
+    // An open thread's saved level replaces the composer's own choice.
+    const saved = window.fwThreadMainModel?.composerEffort?.();
+    if (saved) preferredEffort = saved.level ? formatEffortLabel(saved.level) : "Auto";
     const prev = normalizeComposerEffort(preferredEffort != null ? preferredEffort : effortEl.value, modelVal);
-    const efforts = window.fwModelEfforts(providerVal, modelVal);
+    const efforts = saved?.labels && (!modelVal || modelVal === "Auto") ? saved.labels : window.fwModelEfforts(providerVal, modelVal);
     setSelectOptionsSafe(effortEl, efforts.map(value => ({value, label: "Effort: " + value})));
     effortEl.value = efforts.includes(preferredEffort) ? preferredEffort : efforts.includes(prev) ? prev : "Auto";
   }
@@ -22765,6 +22768,13 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       saveLivePrefs();
     }
   }
+  window.__fwShowComposerEffort = (own) => {
+    populateComposerEfforts($("composerFamily")?.value || "Auto", $("composerModel")?.value || "Auto", own);
+    if (state?.composer) state.composer.effort = $("composerEffort")?.value || "Auto";
+    syncOrbitPrompterFromOverview();
+    window.__syncComposerTargetPill?.();
+    window.__fwSyncOrchTargetFromComposer?.();
+  };
   window.__fwSetComposerTarget = function fwSetComposerTarget(providerVal, modelVal, effortVal, opts) {
     const normProv = normalizeComposerProvider(providerVal);
     const normMod = modelVal || "Auto";
@@ -22937,6 +22947,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     };
   }
 
+  window.__fwComposerIntent = () => composerIntent();
   // Queue and Clarify compare the user's intent, even when reconnect changes the Auto pick.
   function composerIntent() {
     const routing = window.FW_AI_ROUTING || null;
@@ -23171,7 +23182,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const rawModel = (modEl && modEl.value) || (state.composer && state.composer.model) || validModels[0];
       const savedModel = validModels.includes(rawModel) ? rawModel : validModels[0];
       const savedEffort = normalizeComposerEffort(
-        (effEl && effEl.value) || (state.composer && state.composer.effort) || "Auto"
+        window.fwThreadMainModel?.composerOwnEffort?.() || (effEl && effEl.value) || (state.composer && state.composer.effort) || "Auto"
       );
       const enabledProvidersOut = {};
       BUILTIN_COMPOSER_PROVIDERS.forEach((p) => {
@@ -38541,6 +38552,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       const outboundPrompt = window.fwComplexTechSpecFirst
         ? window.fwComplexTechSpecFirst.applyPrefix(prompt, activeMode)
         : prompt;
+      const promptThreadId = submitOpts?.livePrompt && replyThreadId ? replyThreadId : "";
+      const savingEffort = window.fwThreadMainModel?.pendingEffort?.(promptThreadId);
+      if (savingEffort) await savingEffort;
+      const threadEffort = !project?.mainThreadId && window.fwThreadMainModel?.promptEffort?.(promptThreadId, sel.effort)
+        || { effort: sel.effort, saved: false };
       const promptPayload = {
           prompt_id: activePromptId,
           ...(submitOpts?.livePrompt && replyThreadId ? { thread_id: replyThreadId } : {}),
@@ -38579,9 +38595,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             const s = String(sel.resolvedModel || "").trim();
             return /\s/.test(s) ? "" : s;
           })(),
-          effort: sel.effort && sel.effort !== "Auto" ? sel.effort
+          effort: threadEffort.effort && threadEffort.effort !== "Auto" ? threadEffort.effort
             : sel.provider === "Auto" && sel.model === "Auto" && state.delegation?.always && state.delegation.enabled
-              ? undefined : (sel.routed ? sel.resolvedEffort : "Auto"),
+              ? undefined : (sel.routed && !threadEffort.saved ? sel.resolvedEffort : "Auto"),
           mode: (document.documentElement.getAttribute("data-mode") || "default").trim(),
           env,
           clarify: clarifyOn,
@@ -40126,6 +40142,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (state && state.composer) {
           state.composer.effort = normalizeComposerEffort(e.target.value);
         }
+        window.fwThreadMainModel?.saveEffort?.(e.target.value);
         syncOrbitPrompterFromOverview();
         saveLivePrefs();
       });
@@ -40164,6 +40181,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         const norm = normalizeComposerEffort(e.target.value);
         if ($("composerEffort")) $("composerEffort").value = norm;
         if (state && state.composer) state.composer.effort = norm;
+        window.fwThreadMainModel?.saveEffort?.(norm);
         syncOrbitPrompterFromOverview();
         saveLivePrefs();
       });
@@ -68358,15 +68376,17 @@ function fwRecentWork(host, work) {
     });
   }
   const T3_FIRST_PAGE_TTL_MS = 2500;
-  let t3FirstPending, t3FirstPage, t3FirstExpiresMs = 0;
+  let t3FirstPending, t3FirstPage, t3FirstTag, t3FirstExpiresMs = 0;
   function t3ListPage(offset = 0, force = false) {
     if (offset) return t3Request(T3_THREADS + "?offset=" + offset);
     if (t3FirstPending) return t3FirstPending;
     if (force) t3FirstExpiresMs = 0;
     if (Date.now() < t3FirstExpiresMs) return Promise.resolve(t3FirstPage);
-    t3FirstPending = t3Request(T3_THREADS + "?offset=0").then(page => {
+    const poll = { etag: t3FirstTag };
+    t3FirstPending = t3Request(T3_THREADS + "?offset=0", null, undefined, poll).then(fresh => {
+      const page = fresh || t3FirstPage; // An unchanged list answers 304 without a body.
       if (Array.isArray(page?.threads)) {
-        t3FirstPage = page;
+        [t3FirstPage, t3FirstTag] = [page, poll.etag];
         t3FirstExpiresMs = Date.now() + T3_FIRST_PAGE_TTL_MS;
       }
       return page;
@@ -69468,6 +69488,9 @@ function fwRecentWork(host, work) {
     // Saved with the thread, so a send that fails next cannot leave it empty.
     const initialMessage = String(displayText ?? promptText ?? "").trim();
     if (initialMessage) createBody.initial_message = initialMessage;
+    // A level picked in the composer is saved with the thread it starts.
+    const createEffort = String(window.__fwComposerIntent?.().effort || "Auto").toLowerCase();
+    if (createEffort !== "auto") createBody.effort = createEffort;
     let createdThread = null;
     // An explicit choice needs a confirmed project thread before the prompt can run.
     const isSlowLink = !clarify && !finishChoice && typeof window.__fwIsSlowConnection === "function" && window.__fwIsSlowConnection();
@@ -69550,6 +69573,7 @@ function fwRecentWork(host, work) {
         thread_id: localId,
         project_id,
         title: autoTitle,
+        ...(createBody.effort ? { effort: createBody.effort } : {}),
         status: "idle",
         source: "Native",
         persisted: false,

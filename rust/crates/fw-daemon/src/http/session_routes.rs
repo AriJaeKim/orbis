@@ -12,6 +12,8 @@ use child_links::{ThreadEntry, ThreadPage, child_links};
 mod context_policy_tests;
 #[cfg(test)]
 mod delegate_tests;
+#[cfg(test)]
+mod effort_tests;
 
 mod delegate_pages;
 mod thread_summary;
@@ -186,8 +188,10 @@ pub(super) fn respond_session(
             {
                 return error(400, "reserved_thread_id");
             }
-            let (thread, initial_message, pending_title) = input.into_parts();
-            match svc.create_chat(thread, initial_message.as_deref(), pending_title, now) {
+            let new = input.into_parts();
+            match svc.create_chat(
+                new.thread, new.initial_message.as_deref(), new.pending_title, new.effort.as_deref(), now,
+            ) {
                 Ok(thread) => json_response(
                     201,
                     &json!({"schema_version": SCHEMA_VERSION, "thread": here(thread)}),
@@ -332,6 +336,7 @@ pub(super) fn respond_session(
                                     .permission_ceiling
                                     .as_ref()
                                     .map(|ceiling| ceiling.permission_ceiling_user_selected),
+                                "effort": thread.effort,
                                 "pinned": thread.pinned,
                                 "settled": thread.settled,
                                 "starred": thread.starred,

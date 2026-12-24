@@ -1,6 +1,7 @@
 //! Wire schemas for thread, prompt, search and manual work operations.
 use crate::{
     delegation_contract::TaskPacket,
+    thread_api::Nullable,
     work::{BacklogItem, Schedule},
 };
 use schemars::JsonSchema;
@@ -185,6 +186,9 @@ pub struct ThreadRecord {
     /// CLI runs. False with `read_only`: the saved ceiling is missing or invalid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_ceiling_user_selected: Option<bool>,
+    /// Saved reasoning effort. Absent uses the model default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -201,6 +205,9 @@ pub struct ThreadPatch {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub permission_ceiling: Option<String>,
+    /// Omit to keep the saved level. Null or "" restores the model default.
+    #[serde(default, deserialize_with = "super::present")]
+    pub effort: Option<Option<String>>,
     pub title: Option<String>,
     pub pinned: Option<bool>,
     pub settled: Option<bool>,
@@ -218,6 +225,8 @@ pub struct PromptThreadCreate {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub project_id: Option<String>,
+    /// Null or "" uses the model default.
+    pub effort: Option<String>,
     /// Text stored as the first user message. Omitted: the prompt.
     pub initial_message: Option<String>,
 }
@@ -326,6 +335,8 @@ pub struct ThreadMetadata {
     /// CLI runs. False with `read_only`: the saved ceiling is missing or invalid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_ceiling_user_selected: Option<bool>,
+    /// Null means the model default.
+    pub effort: Nullable<String>,
     pub id: String,
     pub title: String,
     pub pinned: bool,

@@ -65,6 +65,27 @@ The daemon inspects allowlisted repositories and workspace roots. It prefers `or
 
 At startup the daemon discovers `userdata/statev2.sqlite` under `T3CODE_HOME` (default `~/.t3`). Once discovered, inaccessible or incompatible state blocks mutation. Managed worktree changes and subprocess delegates check active runs against canonical checkout paths. Local reservations cover the child lifetime. The external check is an admission snapshot. Preventing a new external run from starting after admission requires a lock shared by both processes.
 
+### Thread reads
+
+`GET /v1/integrations/t3/threads` and `GET /v1/integrations/t3/threads/{id}` read T3's local database. They never call T3's MCP server. All parameters below are optional, and a request without them keeps its original answer.
+
+| Parameter | List | Thread | Meaning |
+|---|---|---|---|
+| `limit` | 1 to 100, default 100 | 1 to 100, default 10 | Page size |
+| `offset` | yes | no | Rows to skip |
+| `tail` | no | 1 to 100 | The newest messages |
+| `before` or `before_id` | no | yes | Messages older than this message ID |
+| `since_position` | no | yes | Messages newer than this message ID, oldest first |
+| `view=summary` | empties `recent_outputs` | shortens long messages, omits traces | Smaller answer |
+
+- Read older messages by passing `next_before_id` as `before_id` until it is null. Read newer ones by passing `next_since_position` as `since_position` until it is null. An unknown message ID returns 409 `cursor_expired`.
+- `since_position` does not repeat a message that changed after it was read, for example one that was still streaming. Read the tail to see such edits.
+- Saved threads that T3 no longer has are added to the first list page beyond its `limit`.
+
+The daemon keeps recent answers in memory. Before each use it asks SQLite whether T3 has committed anything, and any commit discards every kept answer. Sends and transfers also discard them. The daemon closes the database when T3 goes offline and within 40 seconds of the last read. Saved copies of threads are parsed again only when their files change. Both routes return an `ETag`.
+
+Consecutive sends and transfers reuse one authenticated T3 session for up to 40 seconds. The daemon checks the session before each use and discards it after any failure, a T3 restart or an emergency stop. It never repeats a tool call.
+
 ## Verification Plan
 - Unit tests for `fw-mcp` deferred tool listing/search, `usage_merge` deduplication, and `workspace_lease` contention.
 - Live loopback smoke test verifying T3 → `fw-mcp` tool call round-trip and `/v1/integrations/t3` offline/online honesty.

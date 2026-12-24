@@ -359,6 +359,10 @@ pub(super) fn respond_api_prompt_inner<'a>(
         }
         req.provider = Some(provider);
     }
+    // The thread's level, unless this request names its own.
+    let effort_open = prompt_thread_admission::auto_field(req.effort.as_deref());
+    let thread_effort = admission.saved_effort.as_deref().filter(|_| effort_open);
+    let mut task_effort = None;
     if let Some((model, effort)) = saved_task
         .zip(req.provider.as_deref())
         .and_then(|(task, provider)| task_target(task, provider))
@@ -366,9 +370,8 @@ pub(super) fn respond_api_prompt_inner<'a>(
         if prompt_thread_admission::auto_field(req.model.as_deref()) {
             req.model = Some(model.to_owned());
         }
-        if prompt_thread_admission::auto_field(req.effort.as_deref()) {
-            req.effort = Some(effort.as_str().to_owned());
-        }
+        // select_provider ranks this below the thread's level once the final model is known.
+        task_effort = effort_open.then_some(effort);
     }
     let preferences = match model_preferences(&req) {
         Ok(preferences) => preferences,
@@ -428,6 +431,8 @@ pub(super) fn respond_api_prompt_inner<'a>(
         has_image,
         local_auto_fallback: local_auto_fallback && !config.is_some_and(|cfg| cfg.schedule_auto),
         orchestrator,
+        thread_effort,
+        task_effort,
     };
     let SelectedProvider {
         mut target,
@@ -590,7 +595,7 @@ pub(super) fn respond_api_prompt_inner<'a>(
         touched_paths: &touched_paths, explicit,
         executor, snap, managed: managed.as_ref(), assignment: assignment.as_deref(),
         toggle_state, toggle_unavailable, orchestrator, has_image, local_auto_fallback,
-        requested_model, cloud_risk, configured_rule, touches_ml,
+        requested_model, cloud_risk, configured_rule, touches_ml, thread_effort,
     };
     let outcome = match prompt_dispatch::dispatch(
         dispatch, &mut resolved, auto_route_policy.as_ref(), services, turn, &mut augmentation,

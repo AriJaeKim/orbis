@@ -90,6 +90,25 @@ pub enum Nullable<T> {
 }
 
 #[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadCreateRequest {
+    pub id: Option<String>,
+    pub title: Option<String>,
+    /// Omit to use the default provider. Null is rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub provider: Option<String>,
+    /// Omit to use the default model. Null is rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub model: Option<String>,
+    pub project_id: Option<String>,
+    /// Null or "" uses the model default.
+    pub effort: Option<String>,
+    pub initial_message: Option<String>,
+}
+
+#[derive(JsonSchema)]
 pub struct ThreadSummary {
     /// The computer that runs this thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,6 +123,9 @@ pub struct ThreadSummary {
     /// CLI runs. False with `read_only`: the saved ceiling is missing or invalid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_ceiling_user_selected: Option<bool>,
+    /// Saved reasoning effort. Absent uses the model default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub role: Nullable<String>,
     pub project_id: Nullable<String>,
     pub created_at: String,
@@ -455,6 +477,9 @@ pub struct T3ThreadResponse {
     pub next_before_id: Nullable<String>,
     pub next_before_seq: Nullable<i64>,
     pub next_before_trace_id: Nullable<String>,
+    /// Only with `since_position`. Null when no newer message is left.
+    #[serde(default)]
+    pub next_since_position: Option<String>,
 }
 
 #[derive(JsonSchema)]
@@ -491,6 +516,15 @@ fn query(name: &str, schema: Value) -> Value {
 fn history_id() -> Value {
     json!({"type":"string", "maxLength":1024,
         "pattern":"^(?!.*\\.\\.)[a-zA-Z0-9]([a-zA-Z0-9:_.-]|%[a-fA-F0-9]{2})*$"})
+}
+
+fn described(mut schema: Value, text: &str) -> Value {
+    schema["description"] = json!(text);
+    schema
+}
+
+fn view(text: &str) -> Value {
+    query("view", described(json!({"type":"string","enum":["full","summary"],"default":"full"}), text))
 }
 
 fn subthread_parameters() -> [Value; 2] {
@@ -561,14 +595,30 @@ fn thread_parameters(path: &str, operation: &mut BTreeMap<&str, Value>) {
                 query("view", json!({"type":"string","enum":["summary","full"],"default":"summary"})),
             ]);
         }
-        T3_THREADS => params.push(query("offset", json!({"type":"integer","minimum":0,"maximum":u32::MAX}))),
+        T3_THREADS => {
+            params.push(query("offset", json!({"type":"integer","minimum":0,"maximum":u32::MAX})));
+            params.push(query("limit", json!({
+                "type":"integer","minimum":1,"maximum":100,"default":100,
+                "description":"Detached saved threads are added to the first page beyond this limit."
+            })));
+            params.push(view("summary leaves recent_outputs empty."));
+        }
         T3_THREAD => {
             operation.insert("description", concat!(
                 "Use next_before_id for older messages. For traces pass next_before_seq ",
-                "and next_before_trace_id together. IDs are literal keys, URL-encoded once."
+                "and next_before_trace_id together. IDs are literal keys, URL-encoded once. ",
+                "An unknown before_id or since_position returns 409 cursor_expired."
             ).into());
             params.extend([
                 limit(),
+                query("tail", json!({"type":"integer","minimum":1,"maximum":100,
+                    "description":"The newest messages. The same as limit without a cursor."})),
+                query("before", described(history_id(), "The same as before_id.")),
+                query("since_position", described(history_id(), concat!(
+                    "Messages after this message_id, oldest first. Pass next_since_position until it is null. ",
+                    "Edits to earlier messages, including one still streaming, are not repeated."
+                ))),
+                view("summary shortens long messages and omits traces."),
                 query("max_chars", bytes()),
                 query("max_bytes", bytes()),
                 query("before_id", history_id()),
@@ -626,6 +676,10 @@ pub fn describe(
         ),
         ("GET", THREAD_OUTPUT) => (None, content::<ThreadOutputResponse>(schemas)),
         ("GET", "/v1/threads") => (None, content::<ThreadListResponse>(schemas)),
+        ("POST", "/v1/threads") => (
+            Some(content::<ThreadCreateRequest>(schemas)),
+            content::<ThreadClearResponse>(schemas),
+        ),
         ("GET", "/v1/threads/{id}" | "/v1/delegates") => {
             thread_parameters(route.path, operation);
             return;

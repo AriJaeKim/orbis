@@ -18,6 +18,7 @@ pub(crate) fn create_chat(
     input: NewThread,
     initial_message: Option<&str>,
     pending_title: bool,
+    effort: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<ThreadRecord, ServiceError> {
     let input = redact_title(input);
@@ -26,5 +27,5 @@ pub(crate) fn create_chat(
         let bounded = crate::dynamic_rag::truncate_utf8_bytes(text, MAX_MESSAGE_CONTENT_BYTES);
         (bounded, bounded.len() != text.len())
     });
-    Ok(store.create_chat(input, initial, pending_title, now)?)
+    Ok(store.create_chat(input, initial, pending_title, effort, now)?)
 }

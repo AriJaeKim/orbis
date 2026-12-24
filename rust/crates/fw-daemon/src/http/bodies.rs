@@ -44,16 +44,26 @@ pub(crate) struct CreateThreadBody {
     pub(crate) model: String,
     #[serde(default)]
     pub(crate) project_id: Option<String>,
+    /// Saved reasoning effort for the thread. Null or "" keeps the default.
+    #[serde(default)]
+    pub(crate) effort: Option<String>,
     /// First user prompt, recorded atomically with the new thread so a send
     /// that fails afterwards cannot leave an empty thread behind.
     #[serde(default)]
     pub(crate) initial_message: Option<String>,
 }
 
+/// What `CreateThreadBody` asks the thread store to create.
+pub(crate) struct NewChat {
+    pub(crate) thread: NewThread,
+    pub(crate) initial_message: Option<String>,
+    /// The title is a placeholder that the first message replaces.
+    pub(crate) pending_title: bool,
+    pub(crate) effort: Option<String>,
+}
+
 impl CreateThreadBody {
-    /// The thread to create, its first message, and whether its title is a
-    /// placeholder that the first message replaces.
-    pub(crate) fn into_parts(self) -> (NewThread, Option<String>, bool) {
+    pub(crate) fn into_parts(self) -> NewChat {
         let pending_title = self.title.is_none();
         let thread = NewThread {
             id: self.id,
@@ -64,7 +74,7 @@ impl CreateThreadBody {
             model: self.model,
             project_id: self.project_id,
         };
-        (thread, self.initial_message, pending_title)
+        NewChat { thread, initial_message: self.initial_message, pending_title, effort: self.effort }
     }
 }
 

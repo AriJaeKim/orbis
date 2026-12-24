@@ -318,6 +318,7 @@ fn main() {
                     | "/v1/live"
                     | "/v1/threads/{id}"
                     | "/v1/threads"
+                    | fw_contract::thread_api::T3_THREADS
                     | fw_contract::thread_api::T3_THREAD
                     | "/v1/rag/query"
             )

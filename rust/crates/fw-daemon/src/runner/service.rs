@@ -447,7 +447,7 @@ impl SessionService {
         initial_message: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, ServiceError> {
-        self.create_chat(input, initial_message, false, now)
+        self.create_chat(input, initial_message, false, None, now)
     }
 
     pub(crate) fn create_chat(
@@ -455,13 +455,14 @@ impl SessionService {
         input: NewThread,
         initial_message: Option<&str>,
         pending_title: bool,
+        effort: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<ThreadRecord, ServiceError> {
         let store = self
             .store
             .lock()
             .map_err(|_| ServiceError::Internal("store lock poisoned".into()))?;
-        super::create_chat(&store, input, initial_message, pending_title, now)
+        super::create_chat(&store, input, initial_message, pending_title, effort, now)
     }
 
     pub fn get_thread(&self, id: &str) -> Result<ThreadRecord, ServiceError> {
@@ -700,10 +701,10 @@ mod tests {
         let now = Utc::now();
         let empty = |id| NewThread { title: "Orbis thread 1".into(), ..thread(id) };
         let seeded = svc.create_chat(
-            empty("seed"), Some(&"\u{754c}".repeat(100)), true, now,
+            empty("seed"), Some(&"\u{754c}".repeat(100)), true, None, now,
         ).unwrap();
         assert_eq!(seeded.title, "\u{754c}".repeat(85));
-        svc.create_chat(empty("later"), None, true, now).unwrap();
+        svc.create_chat(empty("later"), None, true, None, now).unwrap();
         let svc = SessionService::without_runner(ThreadStore::open(&root).unwrap());
         for content in ["First line\nmore", "Second"] {
             svc.append_message("later", NewMessage {
@@ -731,7 +732,7 @@ mod tests {
         let root = crate::storage::tests::temp_root("fw-service-patched-title");
         let svc = SessionService::without_runner(ThreadStore::open(&root).unwrap());
         let input = NewThread { title: "Orbis thread 1".into(), ..thread("patched") };
-        svc.create_chat(input, None, true, Utc::now()).unwrap();
+        svc.create_chat(input, None, true, None, Utc::now()).unwrap();
         svc.patch_thread("patched", ThreadPatch {
             title: Some("Review thread 3".into()), ..Default::default()
         }).unwrap();

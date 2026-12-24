@@ -68,15 +68,15 @@ pub(super) fn create_missing(
         .and_then(|cfg| cfg.prompt_threads.as_deref())
         .and_then(|threads| threads.lock().ok())
         .ok_or_else(|| error(503, "threads_unavailable"))?;
-    let (mut thread, initial_message, pending_title) = create.into_parts();
-    thread.id.clone_from(&req.thread_id);
-    if thread.id.as_deref().is_some_and(|id| store.get_thread(id).is_ok()) {
+    let mut new = create.into_parts();
+    new.thread.id.clone_from(&req.thread_id);
+    if new.thread.id.as_deref().is_some_and(|id| store.get_thread(id).is_ok()) {
         return Ok(());
     }
     // The logged turn recognizes its own prompt as the last message and keeps one copy.
-    let initial_message = initial_message
+    let initial_message = new.initial_message
         .or_else(|| req.log_in_thread.then(|| passive_thread_log::stored_text(&req.prompt)));
-    crate::runner::create_chat(&store, thread, initial_message.as_deref(), pending_title, now)
+    crate::runner::create_chat(&store, new.thread, initial_message.as_deref(), new.pending_title, new.effort.as_deref(), now)
         .map(drop)
         .map_err(crate::http::map_service_error)
 }

@@ -35,6 +35,13 @@ mod t3_chat_pagination {
         live: LiveServices,
         _dir: TempGitFixture,
     }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // Release the database before the folder is deleted.
+            crate::t3_chat::cache::forget(&self._dir.outside);
+        }
+    }
+    include!("page_tests.rs");
     impl Fixture {
         fn new() -> Self {
             let dir = TempGitFixture::new("t3-pages");

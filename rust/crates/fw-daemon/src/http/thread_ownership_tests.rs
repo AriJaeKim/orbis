@@ -7,6 +7,9 @@ use crate::{
 };
 use std::sync::Arc;
 
+#[path = "thread_ownership/cached_tests.rs"]
+mod cached_tests;
+
 struct Online;
 impl ServiceProbeBackend for Online {
     fn probe_services(&self) -> BTreeMap<String, LocalServiceStatus> {
@@ -722,6 +725,8 @@ fn external_route_fields_are_rejected_before_ownership_changes() {
         json!({"provider":"codex","pinned":true}),
         json!({"model":"gpt-6.3-astra"}),
         json!({"permission_ceiling":"full_access"}),
+        json!({"effort":"high"}),
+        json!({"effort":null,"pinned":true}),
     ] {
         let response = prepare(dir.path(), None, "chat", serde_json::from_value(data).unwrap(), None)
             .err().unwrap();
