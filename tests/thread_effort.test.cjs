@@ -177,6 +177,32 @@ test("prompts leave a saved thread's level to the daemon", async () => {
   assert.deepEqual(plain(promptEffort("t3:x", "High")), { effort: "High", saved: false });
 });
 
+test("feeds, unsaved threads and project leads keep the composer's own effort", async () => {
+  const ui = await page(undefined, {
+    FW_PROJECTS_API: { forThread: id => id === "lead" ? { mainThreadId: "lead", orchestrator: "codex" } : null },
+  });
+  const api = ui.window.fwThreadMainModel;
+  ui.threads.push(
+    { id: "feed", provider: "codex", model: "gpt", role: "project_feed", effort: "low" },
+    { id: "draft", provider: "codex", model: "gpt", persisted: false },
+    { id: "lead", provider: "codex", model: "gpt", effort: "low" },
+  );
+  for (const id of ["feed", "draft", "lead", "not-loaded"]) {
+    ui.open("a");
+    assert.equal(ui.composer.value, "Low");
+    ui.open(id);
+    assert.equal(ui.composer.value, "Medium", id);
+    assert.equal(api.composerEffort(), undefined, id);
+    await api.saveEffort("High");
+    if (id !== "not-loaded") {
+      assert.deepEqual({ ...api.promptEffort(id, "High") }, { effort: "High", saved: false }, id);
+    }
+  }
+  assert.equal(ui.requests.length, 0);
+  ui.open("b");
+  assert.equal(ui.composer.value, "High");
+});
+
 test("the page saves composer choices and uses the saved level when it sends", () => {
   assert.match(html, /state\.composer\.effort = normalizeComposerEffort\(e\.target\.value\);\n\s+\}\n\s+window\.fwThreadMainModel\?\.saveEffort\?\.\(e\.target\.value\);/);
   assert.match(html, /window\.fwThreadMainModel\?\.saveEffort\?\.\(norm\);/);

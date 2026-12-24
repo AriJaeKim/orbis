@@ -1,6 +1,7 @@
 //! Auto provider fallback across loopback and cloud providers.
 
 use super::*;
+use super::prompt_provider_selection::supported_thread_effort;
 
 mod restore;
 pub(crate) use restore::RestoreSource;
@@ -17,6 +18,8 @@ pub(crate) struct AutoFallbackContext {
     pub(crate) requested_model: Option<String>,
     pub(crate) task_rule: Option<AutoRoutingRule>,
     pub(crate) toggles: Option<ToggleState>,
+    /// The thread's saved level, kept on every next model that supports it.
+    pub(crate) thread_effort: Option<String>,
     pub(crate) now: DateTime<Utc>,
 }
 
@@ -453,8 +456,14 @@ pub(crate) fn dispatch_auto(
                             ),
                         );
                     }
+                    let agy = matches!(next_provider.as_str(), "gemini" | "antigravity" | "agy");
+                    let next_effort = supported_thread_effort(
+                        ctx.thread_effort.as_deref(),
+                        next_model.as_deref().or(agy.then_some(AGY_DEFAULT_MODEL)),
+                    )
+                    .or(next_effort);
                     let effort = match next_provider.as_str() {
-                        "gemini" | "antigravity" | "agy" => fw_core::direct_cli_runner::agy_effort(
+                        _ if agy => fw_core::direct_cli_runner::agy_effort(
                             next_model.as_deref().unwrap_or(AGY_DEFAULT_MODEL),
                             normalize_agy_effort(next_effort.as_deref()),
                         ).map(str::to_owned),

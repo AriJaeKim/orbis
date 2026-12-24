@@ -529,6 +529,7 @@ mod auto_replay {
             requested_model: None,
             task_rule: None,
             toggles: None,
+            thread_effort: None,
             now,
         }
     }
@@ -550,6 +551,10 @@ mod auto_replay {
 
     mod restore {
         include!("auto_fallback/restore_tests.rs");
+    }
+
+    mod thread_effort {
+        include!("auto_fallback/thread_effort_tests.rs");
     }
 
     #[test]

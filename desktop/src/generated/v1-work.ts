@@ -258,9 +258,9 @@ export type ThreadCreateRequest = {
   effort?: string | null;
   id?: string | null;
   initial_message?: string | null;
-  model: string;
+  model?: string;
   project_id?: string | null;
-  provider: string;
+  provider?: string;
   title?: string | null;
 };
 export type ThreadDeleted = {

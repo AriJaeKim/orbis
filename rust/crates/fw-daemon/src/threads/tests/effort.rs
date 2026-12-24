@@ -83,3 +83,43 @@ fn a_failed_save_creates_no_thread() {
     assert_eq!(store.create_chat(input("a"), None, false, None, now).unwrap().effort, None);
     assert_eq!(store.get_thread("a").unwrap().effort, None);
 }
+
+#[test]
+fn a_project_controls_the_effort_of_its_feed_and_targeted_lead() {
+    let root = TempDir::new("fw-thread-effort-project");
+    let store = ThreadStore::open(root.path()).unwrap();
+    let feed = store.ensure_project_thread("demo", None).unwrap().id;
+    for id in ["target", "orch", "free", "member"] {
+        new_thread(&store, id);
+        store.patch_thread(id, set(json!("high"))).unwrap();
+    }
+    std::fs::write(
+        root.path().join("projects.json"),
+        json!([
+            {"id":"p1","orchestrator_thread_id":"target","target":{"provider":"codex"}},
+            {"id":"p2","orchestrator_thread_id":"orch","orchestrator":"claude"},
+            {"id":"p3","orchestrator_thread_id":"free"}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    for id in [feed.as_str(), "target", "orch"] {
+        let before = store.get_thread(id).unwrap().effort;
+        for level in [json!("low"), Value::Null] {
+            assert!(
+                matches!(
+                    store.patch_thread(id, set(level.clone())),
+                    Err(StoreError::InvalidInput(code)) if code == "project controls thread route"
+                ),
+                "{id} {level}"
+            );
+        }
+        assert_eq!(store.get_thread(id).unwrap().effort, before, "{id}");
+        // Other preferences stay editable.
+        let star = ThreadPatch { starred: Some(true), ..Default::default() };
+        assert!(store.patch_thread(id, star).unwrap().starred);
+    }
+    for id in ["free", "member"] {
+        assert_eq!(store.patch_thread(id, set(json!("low"))).unwrap().effort.as_deref(), Some("low"));
+    }
+}

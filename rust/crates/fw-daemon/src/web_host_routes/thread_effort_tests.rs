@@ -95,3 +95,169 @@ fn prompt_effort_prefers_request_then_thread_then_triage_then_model_default() {
     assert_eq!(req.model.as_deref(), Some("gemini-helium"));
     assert_eq!(req.effort.as_deref(), Some("xhigh"));
 }
+
+#[test]
+fn thread_effort_support_follows_each_models_own_levels() {
+    use super::prompt_provider_selection::supported_thread_effort;
+    for (level, model, kept) in [
+        ("high", Some("gemini-4-carbon"), true),
+        ("low", Some("google/gemini-4-carbon-xhigh"), true),
+        ("xhigh", Some("gemini-4-carbon"), false),
+        ("max", Some("gemini-4-carbon"), false),
+        ("xhigh", Some("gemini-4-neon"), true),
+        ("max", Some("gemini-helium"), false),
+        ("ultra", Some("gpt-6.3-astra"), true),
+        ("persistent", Some("gpt-6.3-astra"), true),
+        ("ultrathink", Some("claude-sonnet-5-5"), true),
+        ("ultrathink", Some("gpt-6.3-astra"), false),
+        ("ultra", None, false),
+        ("high", None, true),
+    ] {
+        let expected = kept.then(|| level.to_owned());
+        assert_eq!(supported_thread_effort(Some(level), model), expected, "{level} on {model:?}");
+    }
+    assert_eq!(supported_thread_effort(None, Some("gpt-6.3-astra")), None);
+}
+
+/// A task rule moves the prompt to another model, so the level is checked against that model.
+#[test]
+fn a_task_route_uses_the_thread_level_its_model_supports() {
+    let root = temp_dir("thread-effort-task-route");
+    let store = ThreadStore::open(&root).unwrap();
+    store
+        .create_thread(
+            NewThread {
+                id: Some("chat".into()),
+                title: "Chat".into(),
+                provider: "codex".into(),
+                model: "gpt-6.3-astra".into(),
+                project_id: None,
+            },
+            fixed_now(),
+        )
+        .unwrap();
+    let toggles = ToggleStore::new(&root);
+    let mut rules = crate::auto_task_routing::default_rules();
+    rules[0].model = "claude-haiku-5-5".into();
+    rules[0].match_keywords.push("palette".into());
+    toggles
+        .apply_patch(
+            &crate::toggles::TogglePatch { auto_routing_rules: Some(rules), ..Default::default() },
+            fixed_now().timestamp_millis(),
+        )
+        .unwrap();
+    let store = Arc::new(Mutex::new(store));
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let mut cfg = WebHostConfig::new()
+        .with_prompt_threads(store.clone())
+        .with_prompt_executor(exec.clone());
+    cfg.task_routing_toggles = Some(toggles);
+    let (status, providers) = cloud_snapshot_for_test()().unwrap();
+    for (saved, requested, expected) in [
+        (Some("ultrathink"), None, "ultrathink"),
+        (Some("ultra"), None, "low"),
+        (Some("high"), None, "high"),
+        (Some("high"), Some("medium"), "medium"),
+        (None, None, "low"),
+    ] {
+        store
+            .lock()
+            .unwrap()
+            .patch_thread("chat", serde_json::from_value(json!({"effort": saved})).unwrap())
+            .unwrap();
+        let body = json!({"thread_id":"chat", "provider":"auto", "log_in_thread":true,
+            "effort":requested, "prompt":"Adjust the palette"});
+        let resp = route_with_web_host(
+            &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
+            &Snapshot { status: &status, providers: &providers },
+            &cfg,
+            None,
+            fixed_now(),
+        );
+        assert_eq!(resp.status, 200, "{}", parse_json_body(&resp));
+        let req = exec.recorded.lock().unwrap().pop().unwrap();
+        assert_eq!(req.model.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(req.effort.as_deref(), Some(expected), "saved {saved:?} requested {requested:?}");
+    }
+}
+
+/// Projects, feeds and schedules pick their own route, so a thread's old level must not leak in.
+#[test]
+fn a_route_the_thread_does_not_own_ignores_its_saved_effort() {
+    let root = temp_dir("thread-effort-unowned-route");
+    let store = ThreadStore::open(&root).unwrap();
+    let feed = store.ensure_project_thread("demo", None).unwrap().id;
+    for id in ["target-lead", "orch-lead", "chat"] {
+        store
+            .create_thread(
+                NewThread {
+                    id: Some(id.into()),
+                    title: "Lead".into(),
+                    provider: "codex".into(),
+                    model: "gpt-6.3-astra".into(),
+                    project_id: None,
+                },
+                fixed_now(),
+            )
+            .unwrap();
+        store
+            .patch_thread(id, serde_json::from_value(json!({"effort": "max"})).unwrap())
+            .unwrap();
+    }
+    fs::write(
+        root.join("projects.json"),
+        json!([
+            {"id":"target", "orchestrator_thread_id":"target-lead", "providers":["codex"],
+             "target":{"provider":"codex", "model":"gpt-6.3-astra"}},
+            {"id":"orch", "orchestrator_thread_id":"orch-lead", "providers":["codex"],
+             "orchestrator":"codex"},
+            {"id":"demo", "providers":["codex"], "target":{"provider":"codex", "model":"gpt-6.3-astra"}}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    // A level saved for a feed before projects controlled it.
+    let prefs = root.join("sessions/threads").join(format!("{feed}.preferences"));
+    fs::write(&prefs, br#"{"effort":"max","title":null,"pinned":false,"starred":false,"archived":false}"#).unwrap();
+    assert_eq!(store.get_thread(&feed).unwrap().effort.as_deref(), Some("max"));
+
+    let exec = Arc::new(StubPromptExecutor::new("ok"));
+    let mut cfg = WebHostConfig::new()
+        .with_prompt_threads(Arc::new(Mutex::new(store)))
+        .with_prompt_executor(exec.clone());
+    let (status, providers) = cloud_snapshot_for_test()().unwrap();
+    let feed = feed.as_str();
+    for (id, record, scheduled, expected) in [
+        ("target-lead", true, false, None),
+        ("target-lead", false, false, None),
+        ("orch-lead", true, false, None),
+        ("orch-lead", false, false, None),
+        (feed, true, false, None),
+        (feed, false, false, None),
+        ("chat", true, true, None),
+        ("chat", false, true, None),
+        // The same thread still uses its level for its own prompts.
+        ("chat", true, false, Some("max")),
+        ("chat", false, false, Some("max")),
+    ] {
+        cfg.scheduled_turn = scheduled;
+        let mut body = json!({"thread_id": id, "provider": "auto", "prompt": "Summarize status"});
+        body[if record { "record_in_thread" } else { "log_in_thread" }] = json!(true);
+        if scheduled {
+            body["provider"] = json!("codex");
+            body["model"] = json!("gpt-6.3-astra");
+        }
+        let resp = route_with_web_host(
+            &http_post("/v1/prompt", body.to_string().as_bytes(), ""),
+            &Snapshot { status: &status, providers: &providers },
+            &cfg,
+            None,
+            fixed_now(),
+        );
+        let case = format!("{id} record {record} scheduled {scheduled}");
+        assert_eq!(resp.status, 200, "{case}: {}", parse_json_body(&resp));
+        let req = exec.recorded.lock().unwrap().pop().unwrap();
+        assert_eq!(req.provider, "codex", "{case}");
+        assert_eq!(req.effort.as_deref(), expected, "{case}");
+    }
+}

@@ -67,6 +67,7 @@ fn classified_retry_records_each_attempt_and_emits_one_terminal_event() {
             Some(&store),
             &plan,
             None,
+            None,
             &mut || {},
             |_, _| true,
         );
@@ -89,5 +90,41 @@ fn classified_retry_records_each_attempt_and_emits_one_terminal_event() {
             .filter(|k| matches!(*k, "done" | "error"))
             .collect();
         assert_eq!(terminals, [if success { "done" } else { "error" }]);
+    }
+}
+
+#[test]
+fn classified_retry_keeps_a_thread_level_the_alternative_supports() {
+    for (thread, model, expected) in [
+        (Some("ultra"), "gpt-6.3-astra", "ultra"),
+        (Some("ultra"), "gpt-6-luna", "medium"),
+        (None, "gpt-6.3-astra", "medium"),
+    ] {
+        let plan = ComputeAttempts {
+            local: None,
+            alternatives: vec![FallbackRoute {
+                provider: ProviderKind::Codex,
+                model: model.into(),
+                effort: EffortLevel::Medium,
+            }],
+        };
+        let store = PromptTraceStore::new();
+        let mut req = ResolvedPromptRequest {
+            prompt_id: Some("classified".into()),
+            prompt: "test".into(),
+            provider: "agy".into(),
+            model: Some("gemini-4-neon".into()),
+            effort: None,
+            project: None,
+            attachments: vec![],
+            history: vec![],
+            permission_mode: None,
+            agy_mode: Default::default(),
+        };
+        let (result, _) = dispatch_classified(
+            &FailedFirst(true), &mut req, Some(&store), &plan, thread, None, &mut || {}, |_, _| true,
+        );
+        assert!(result.is_ok());
+        assert_eq!(req.effort.as_deref(), Some(expected), "{thread:?} on {model}");
     }
 }

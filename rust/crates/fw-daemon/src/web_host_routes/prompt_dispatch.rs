@@ -2,6 +2,7 @@
 
 use super::*;
 
+use super::prompt_provider_selection::supported_thread_effort;
 use fw_core::managed_policy::ManagedPolicy;
 
 pub(super) struct Dispatch<'a> {
@@ -23,6 +24,8 @@ pub(super) struct Dispatch<'a> {
     pub cloud_risk: RiskLevel,
     pub configured_rule: Option<AutoRoutingRule>,
     pub touches_ml: bool,
+    /// The thread's saved level, kept on every fallback model that supports it.
+    pub thread_effort: Option<&'a str>,
 }
 
 pub(super) struct Outcome {
@@ -206,7 +209,7 @@ fn read_only_console<'a>(
     let selection = select_provider(&req, model_preferences(&req)?, services, ProviderContext {
         snap, managed: managed.as_ref(), toggle_state: state, raw_provider: Some("auto"),
         executor: Some(executor), has_harness: false, has_image: false,
-        local_auto_fallback: true, orchestrator: false, thread_effort: None,
+        local_auto_fallback: true, orchestrator: false, thread_effort: None, task_effort: None,
     })?;
     let mut policy = selection.auto_route_policy.ok_or_else(denied)?;
     if selection.target.provider != "auto" || policy.is_high_risk || selection.target.effort.is_some()
@@ -236,6 +239,7 @@ fn read_only_console<'a>(
         requested_model: selection.requested_model, cloud_risk: selection.cloud_risk,
         configured_rule: None,
         touches_ml: policy.task.as_ref().is_some_and(DispatchEvalRequest::has_ml_context),
+        thread_effort: None,
     }, &mut resolved, Some(&policy), services, turn, &mut augmentation)?;
     Ok(PromptExecution {
         result: outcome.result, attempts: outcome.attempts, resolved,
@@ -429,6 +433,7 @@ pub(super) fn dispatch(
         cloud_risk,
         configured_rule,
         touches_ml,
+        thread_effort,
     } = dispatch;
     let trace_store = config.map(|cfg| cfg.prompt_trace_store.as_ref());
     // A targeted chat or project can resolve Auto to a concrete first choice.
@@ -510,6 +515,7 @@ pub(super) fn dispatch(
             },
             task_rule: configured_rule,
             toggles: toggle_state,
+            thread_effort: thread_effort.map(str::to_owned),
             now,
         };
         match auto_fallback::dispatch_auto(executor, resolved, trace_store, fallback_ctx, &mut handoff)
@@ -535,6 +541,7 @@ pub(super) fn dispatch(
             resolved,
             trace_store,
             &compute.attempts,
+            thread_effort,
             restore.as_ref().map(|source| (source, &explicit)),
             &mut handoff,
             |name, model| {
@@ -634,6 +641,7 @@ pub(super) fn dispatch(
                     requested_model: None,
                     task_rule: configured_rule,
                     toggles: toggle_state,
+                    thread_effort: thread_effort.map(str::to_owned),
                     now,
                 };
                 match auto_fallback::dispatch_auto(
@@ -668,11 +676,13 @@ pub(super) fn dispatch(
 
 // A classified turn uses its own ordered alternatives, but like ordinary Auto
 // the turn owns the one terminal event, even when an executor emits its own.
+#[allow(clippy::too_many_arguments)]
 fn dispatch_classified(
     executor: &dyn PromptExecutor,
     resolved: &mut ResolvedPromptRequest,
     store: Option<&PromptTraceStore>,
     plan: &crate::http::schedule_dispatch::ComputeAttempts,
+    thread_effort: Option<&str>,
     restore: Option<(&auto_fallback::RestoreSource, &AutoRoutePolicy)>,
     handoff: &mut dyn FnMut(),
     allowed: impl Fn(&str, &str) -> bool,
@@ -752,7 +762,8 @@ fn dispatch_classified(
         };
         resolved.provider = route.provider.as_str().into();
         resolved.model = Some(route.model.clone());
-        resolved.effort = Some(route.effort.as_str().into());
+        resolved.effort = supported_thread_effort(thread_effort, Some(&route.model))
+            .or_else(|| Some(route.effort.as_str().into()));
     };
     if let Some((store, id)) = trace {
         store.defer_terminal(id, false);

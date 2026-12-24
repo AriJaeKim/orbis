@@ -84,7 +84,9 @@ impl ThreadStore {
             .map(|level| normalize_effort(level.as_deref()))
             .transpose()?;
         use crate::dispatch_eval::ml_isolation::is_claude_identifier;
-        let routing = patch.provider.is_some() || patch.model.is_some();
+        let retarget = patch.provider.is_some() || patch.model.is_some();
+        // Effort is part of the route, as in `changes_route`, so a project controls it too.
+        let routing = retarget || effort.is_some();
         if routing
             || (patch.title.is_some() && (is_claude_identifier(&thread.provider) || is_claude_identifier(&thread.model)))
         {
@@ -108,6 +110,8 @@ impl ThreadStore {
                     "project controls thread route".into(),
                 ));
             }
+        }
+        if retarget {
             let raw = patch.provider.as_deref().unwrap_or(&thread.provider);
             let provider = if raw.trim().eq_ignore_ascii_case("anthropic") {
                 "claude".to_owned()
@@ -130,7 +134,7 @@ impl ThreadStore {
             preferences.provider = Some(thread.provider.clone());
             preferences.model = Some(thread.model.clone());
         }
-        if (routing || patch.title.is_some())
+        if (retarget || patch.title.is_some())
             && (is_claude_identifier(&thread.provider) || is_claude_identifier(&thread.model))
             && crate::toggles::ml_isolation_enabled(self.state_dir())
             && (patch.title.as_deref().is_some_and(marker)
@@ -141,7 +145,6 @@ impl ThreadStore {
             ));
         }
         let has_pref_patch = routing
-            || effort.is_some()
             || patch.title.is_some()
             || patch.pinned.is_some()
             || patch.settled.is_some()

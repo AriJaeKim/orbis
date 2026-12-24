@@ -94,8 +94,12 @@ pub enum Nullable<T> {
 pub struct ThreadCreateRequest {
     pub id: Option<String>,
     pub title: Option<String>,
+    /// Omit to use the default provider. Null is rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub provider: Option<String>,
+    /// Omit to use the default model. Null is rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub model: Option<String>,
     pub project_id: Option<String>,

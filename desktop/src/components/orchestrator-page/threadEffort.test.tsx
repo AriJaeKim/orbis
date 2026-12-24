@@ -8,6 +8,7 @@ import { V1_ROUTES } from "../../generated/v1-client";
 import { INITIAL_DAEMON_WORKSPACE, reconcileThreadsSnapshot } from "../../prompterShell";
 import * as feeds from "../../panelWorkbench/panelFeeds";
 import { OrchestratorPage } from "./OrchestratorPage";
+import { loadEffortCatalog } from "./useThreadEffort";
 
 const THREADS = {
   a: { id: "a", provider: "codex", model: "gpt", effort: "low" as string | undefined },
@@ -115,12 +116,61 @@ it("saves quick changes in order and holds a prompt until the last one", async (
   expect(onSend).toHaveBeenCalledWith(expect.objectContaining({ text: "review", effort: "max" }));
 });
 
+it("never sends a level whose save failed", async () => {
+  let reject!: (error: Error) => void;
+  const onSend = vi.fn().mockResolvedValue({ accepted: true });
+  render(<Host save={() => new Promise((_, fail) => { reject = fail; })} onSend={onSend} />);
+  await waitFor(() => expect(options()).toContain("max"));
+  pick("max");
+  send("review");
+  expect(onSend).not.toHaveBeenCalled();
+  await act(async () => reject(new Error("Daemon offline.")));
+  expect(onSend).toHaveBeenCalledTimes(1);
+  expect(onSend.mock.calls[0][0]).toMatchObject({ text: "review" });
+  expect(onSend.mock.calls[0][0]).not.toHaveProperty("effort");
+});
+
+it("drops the failed level from a prompt queued behind a turn that outlasts the save", async () => {
+  let reject!: (error: Error) => void;
+  let finish!: (result: { accepted: boolean }) => void;
+  const onSend = vi.fn().mockResolvedValue({ accepted: true })
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  render(<Host save={() => new Promise((_, fail) => { reject = fail; })} onSend={onSend} />);
+  await waitFor(() => expect(options()).toContain("max"));
+  send("first");
+  await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+  pick("max");
+  send("second\nline");
+  await act(async () => reject(new Error("Daemon offline.")));
+  send("third\nline");
+  expect(onSend).toHaveBeenCalledTimes(1);
+  await act(async () => finish({ accepted: true }));
+  await waitFor(() => expect(onSend).toHaveBeenCalledTimes(3));
+  expect(onSend.mock.calls[1][0]).toMatchObject({ text: "second\nline" });
+  expect(onSend.mock.calls[1][0]).not.toHaveProperty("effort");
+  expect(onSend.mock.calls[2][0]).toMatchObject({ text: "third\nline", effort: "low" });
+});
+
+it("offers only levels the daemon saves, in lower case", async () => {
+  vi.mocked(feeds.apiJson).mockResolvedValue({ providers: [
+    { provider: "codex", models: [
+      { id: "gpt-6.3-astra", supported_effort_levels: ["auto", "none", "minimal", "Low", "HIGH", "high", "Ultra", "persistent", 3] },
+      { id: "gpt-6-luna", supported_effort_levels: ["low", "ultra", "persistent"] },
+    ] },
+    { provider: "claudeAgent", models: [{ id: "claude-opus-5-5", supported_effort_levels: ["max", "ultrathink", "ultra"] }] },
+  ] });
+  expect(await loadEffortCatalog()).toEqual({
+    codex: { "gpt-6.3-astra": ["low", "high", "ultra", "persistent"], "gpt-6-luna": ["low"] },
+    claudeAgent: { "claude-opus-5-5": ["max", "ultrathink"] },
+  });
+});
+
 it("patches the thread and rejects a reply that does not confirm the level", async () => {
   const thread = { id: "a", title: "A", pinned: false, starred: false, archived: false };
   const reply = (extra: object) => new Response(JSON.stringify({ schema_version: 1, thread: { ...thread, ...extra } }),
     { headers: { "Content-Type": "application/json" } });
   const fetch = vi.fn().mockResolvedValueOnce(reply({ effort: "high" })).mockResolvedValueOnce(reply({ effort: null }))
-    .mockResolvedValueOnce(reply({}));
+    .mockResolvedValueOnce(reply({})).mockResolvedValueOnce(reply({}));
   vi.stubGlobal("fetch", fetch);
   const change = (level: string | null) => changeDaemonThread("a", { type: "update", patch: { effort: level } });
   expect(await change("high")).toEqual({ ...thread, effort: "high" });
@@ -129,6 +179,8 @@ it("patches the thread and rejects a reply that does not confirm the level", asy
   const cleared = await change(null);
   expect(cleared).toHaveProperty("effort", undefined);
   expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ effort: null });
+  // A reply may omit a cleared level. The cached one still goes.
+  expect(await change(null)).toHaveProperty("effort", undefined);
   await expect(change("low")).rejects.toThrow("invalid thread update");
 });
 

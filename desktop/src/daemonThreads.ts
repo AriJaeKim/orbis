@@ -226,8 +226,8 @@ export async function changeDaemonThread(id: string, change: ThreadChange): Prom
     // An older daemon ignores the field. Never show its choice as saved.
     if (change.patch.effort === undefined || (change.patch.effort ?? undefined) === effort) {
       return { id, title: result.title, pinned: result.pinned, starred: result.starred, archived: result.archived,
-        // An explicit undefined clears the cached level.
-        ...("effort" in result && { effort }) };
+        // An explicit undefined clears the cached level. A reply may omit a cleared one.
+        ...(("effort" in result || change.patch.effort !== undefined) && { effort }) };
     }
   }
   throw new Error("The daemon returned an invalid thread update.");

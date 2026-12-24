@@ -75,7 +75,8 @@
     if (effortSaves.has(id)) return effortSaves.get(id).want;
     return effortValue((idOf(current) === id ? current : cachedThread(id))?.effort);
   }
-  const usesSavedEffort = () => activeId() && !activeId().includes(":") && !current?.projectControlled;
+  // hide() clears current for feeds and unsaved threads, so those keep the composer's own choice.
+  const usesSavedEffort = () => Boolean(idOf(current)) && idOf(current) === activeId() && !current.projectControlled;
   function renderEffort() {
     const labels = effortLabels(current);
     const level = savedEffort(idOf(current));
@@ -185,7 +186,7 @@
       status.textContent = "";
     }
   }
-  function hide() {
+  function hide(switching = false) {
     ++modelGen;
     ++permGen;
     modelError = "";
@@ -198,7 +199,7 @@
     select.disabled = false;
     permSelect.disabled = false;
     status.textContent = "";
-    syncComposerEffort();
+    if (!switching) syncComposerEffort();
   }
   function show(thread) {
     const id = thread?.id || thread?.thread_id;
@@ -333,8 +334,7 @@
     // Labels and level for the composer's effort list. Undefined when it keeps its own value.
     composerEffort() {
       if (!usesSavedEffort()) return undefined;
-      const thread = idOf(current) === activeId() ? current : cachedThread(activeId());
-      return { level: savedEffort(activeId()), labels: thread ? ["Auto", ...effortLabels(thread)] : null };
+      return { level: savedEffort(activeId()), labels: ["Auto", ...effortLabels(current)] };
     },
     composerOwnEffort: () => composerOwn,
     pendingEffort: id => effortSaves.get(String(id || ""))?.done,
@@ -343,17 +343,21 @@
       const key = String(id || "");
       if (!key || key.includes(":")) return { effort: chosen, saved: false };
       const row = cachedThread(key);
-      if (row?.persisted === false) return { effort: row.effort || "Auto", saved: Boolean(row.effort) };
+      if (row?.persisted === false) return { effort: row.effort || chosen, saved: Boolean(row.effort) };
+      if (row?.role === "project_feed" || (idOf(current) === key && current.projectControlled)) {
+        return { effort: chosen, saved: false };
+      }
       return { effort: "Auto", saved: Boolean(savedEffort(key)) };
     },
   };
   window.addEventListener("fw:active-thread-changed", event => {
     const active = event?.detail?.threadKey ?? window.__fwActiveChatThreadId;
     if (active === (current?.id || current?.thread_id)) return;
-    hide();
     // Show the cached thread now. Its history load refreshes it.
     const row = cachedThread(String(active || ""));
-    if (row?.provider && row.model && String(active) === activeId()) show(row);
+    const cached = Boolean(row?.provider && row.model) && String(active) === activeId();
+    hide(cached);
+    if (cached) show(row);
   });
   show();
 })();

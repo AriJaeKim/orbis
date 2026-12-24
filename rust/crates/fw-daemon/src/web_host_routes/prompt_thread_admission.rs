@@ -187,7 +187,6 @@ pub(super) fn admit_thread<'a>(
         {
             return Err(error(409, "recovery_superseded"));
         }
-        saved_effort = thread.effort.clone();
         let (history, generated) = recent_thread_context(&thread);
         generated_snapshot = generated;
         req.history = Some(history);
@@ -210,6 +209,10 @@ pub(super) fn admit_thread<'a>(
                 || thread.role.as_deref() == Some(crate::threads::SCHEDULED_WORK_ROLE)
                 || schedule_runner::admission::cloud_kind(&thread.provider).is_none());
         let inherit_route = reads_thread_route && !scheduled_target && !reselect;
+        // A level belongs to the thread's own route, never to a project's or a schedule's.
+        if inherit_route && !is_project_controlled_lead(id, project.as_ref()) {
+            saved_effort = thread.effort.clone();
+        }
         if inherit_route && auto_request && !is_project_controlled_lead(id, project.as_ref())
             && !auto_field(Some(&thread.provider))
             && thread.provider != crate::threads::MAIN_ORCHESTRATOR_PROVIDER
@@ -344,12 +347,18 @@ pub(super) fn admit_thread<'a>(
         {
             match threads.get_thread_with_lead(id) {
                 Ok((thread, appointment)) => {
-                    saved_effort = thread.effort.clone();
                     let project = resolve_thread_project(&threads, &thread, appointment)?;
                     let reads_thread_route =
                         thread.role.as_deref() != Some(crate::threads::PROJECT_FEED_ROLE);
                     let project_controlled = thread.project_id.is_some()
                         && is_project_controlled_lead(id, project.as_ref());
+                    // Scheduled work that is not recorded here brings its own route.
+                    if reads_thread_route
+                        && !config.is_some_and(|cfg| cfg.scheduled_turn)
+                        && !is_project_controlled_lead(id, project.as_ref())
+                    {
+                        saved_effort = thread.effort.clone();
+                    }
                     thread_project_id = thread.project_id.clone();
                     if thread_project_id.is_some() {
                         req.project = thread_project_id.clone();
@@ -506,7 +515,7 @@ pub(super) fn admit_thread<'a>(
         route_overridden,
         generated_snapshot,
         saved_route,
-        saved_effort: saved_effort.filter(|_| recovery.is_none()),
+        saved_effort: saved_effort.filter(|_| recovery.is_none() && !route_overridden),
         recorded_thread_ml,
     })
 }

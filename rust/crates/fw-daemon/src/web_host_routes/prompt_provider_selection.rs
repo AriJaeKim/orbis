@@ -110,6 +110,8 @@ pub(super) struct ProviderContext<'a> {
     pub orchestrator: bool,
     /// Applied below the request's own effort and above every default.
     pub thread_effort: Option<&'a str>,
+    /// The matched task rule's level, applied when the thread has no usable one.
+    pub task_effort: Option<EffortLevel>,
 }
 
 /// The limit a prompt's thread sets, whichever provider ends up running it.
@@ -235,8 +237,15 @@ pub(super) fn task_target<'a>(route: &'a TaskRoute, provider: &str) -> Option<(&
 
 /// The thread's saved effort, unless the selected model does not support it.
 pub(super) fn supported_thread_effort(saved: Option<&str>, model: Option<&str>) -> Option<String> {
+    let carbon = model.is_some_and(fw_core::direct_cli_runner::is_carbon);
     saved
-        .filter(|level| super::request_validation::model_effort(model, level))
+        .filter(|level| {
+            if carbon {
+                fw_core::direct_cli_runner::CARBON_EFFORTS.contains(level)
+            } else {
+                super::request_validation::model_effort(model, level)
+            }
+        })
         .map(str::to_owned)
 }
 
@@ -257,6 +266,7 @@ pub(super) fn select_provider(
         local_auto_fallback,
         orchestrator,
         thread_effort,
+        task_effort,
     } = context;
     let PromptServices {
         config,
@@ -456,6 +466,7 @@ pub(super) fn select_provider(
     // A saved level is a preference, so a model that lacks it uses its own default.
     let effort = effort
         .or_else(|| supported_thread_effort(thread_effort, resolved_model.as_deref()))
+        .or_else(|| task_effort.map(|level| level.as_str().to_owned()))
         .or_else(|| configured_route.as_ref().map(|route| route.effort.as_str().to_owned()));
     // Auto routing may select Helium after the initial request validation.
     if resolved_model.as_deref().is_some_and(fw_core::direct_cli_runner::is_helium)

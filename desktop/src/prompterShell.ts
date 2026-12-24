@@ -6,6 +6,7 @@ export * from "./prompterStream";
 /** Shell-side model and daemon orchestration helpers for the Prompter (OrchestratorPage) and Threads workspace. */
 import type { OrchestratorState, PromptRequest } from "./components/orchestrator-page/orchestratorPageModel";
 import { resolveSelectedThreadId } from "./threadsWorkspaceModel";
+import type { ThreadPresentation } from "./daemonThreads";
 import { isChildLinkId, type ThreadChildLink } from "./threadChildLinks";
 import {
   appendDaemonThreadMessage,
@@ -93,6 +94,19 @@ export function applyPromptThreadUpdate(
     threads: { ...state.threads, [thread.id]: thread },
     ...(selectThread ? { selectedThreadId: thread.id } : {}),
   };
+}
+
+/** Applies a confirmed thread edit. Null means the thread was deleted. */
+export function applyThreadChange(
+  state: DaemonWorkspaceState, id: string, updated: ThreadPresentation | null,
+): DaemonWorkspaceState {
+  const threads = { ...state.threads };
+  if (updated && threads[id]) threads[id] = { ...threads[id], ...updated };
+  if (!updated) delete threads[id];
+  const selectedThreadId = state.selectedThreadId === id && (!updated || updated.archived)
+    ? resolveSelectedThreadId(null, Object.values(threads).filter(thread => !thread.archived).map(thread => thread.id))
+    : state.selectedThreadId;
+  return { ...state, threads, selectedThreadId };
 }
 
 /** A partial scan cannot prove absence. Local mutations win per ID, without
