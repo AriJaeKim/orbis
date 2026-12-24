@@ -188,21 +188,9 @@ pub(super) fn respond_session(
             {
                 return error(400, "reserved_thread_id");
             }
-            let pending_title = input.title.is_none();
+            let new = input.into_parts();
             match svc.create_chat(
-                NewThread {
-                    id: input.id,
-                    title: input.title.unwrap_or_else(|| {
-                        crate::text_generation_prompts::placeholder_thread_title("Orbis", 0)
-                    }),
-                    provider: input.provider,
-                    model: input.model,
-                    project_id: input.project_id,
-                },
-                input.initial_message.as_deref(),
-                pending_title,
-                input.effort.as_deref(),
-                now,
+                new.thread, new.initial_message.as_deref(), new.pending_title, new.effort.as_deref(), now,
             ) {
                 Ok(thread) => json_response(
                     201,

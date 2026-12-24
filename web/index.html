@@ -35826,6 +35826,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             if (!current() || signal.aborted) break;
             if (page?.hidden || resumed) continue;
             if (snap?.found) lastSeen = Date.now();
+            if (matchesTurn(snap)) turn.savedByDaemon = true;
             if (snap?.status === "interrupted" && snap.done === true && matchesTurn(snap)
                 && snap.turn.error === "prompt_interrupted") {
               return { ok: false, aborted: true, error: "stopped" };
@@ -37140,7 +37141,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       }
       if (!createdProject && !opts?.skipEnsureThread) {
         try {
-          const target = await window.__fwEnsureConversationThread?.(promptText, userEntry.row, afterSendPaint, attachments.length > 0, displayText);
+          const target = await window.__fwEnsureConversationThread?.(promptText, userEntry.row, afterSendPaint, attachments.length > 0, displayText, true);
           if (target?.routedToSideChat) {
             if (detachedAttachments.length) {
               restoreOrStashDetachedAttachments(detachedAttachments, "");
@@ -38710,6 +38711,34 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           ...(submitOpts?.sideChat || submitOpts?.followUp ? { ad_hoc: false, save_to_backlog: false } : {}),
           attachments: attachmentsPayload,
         };
+      // The first prompt of a new chat also creates its thread. Kept until a send succeeds,
+      // so a retry repeats the same thread ID.
+      const newThread = submitOpts?.livePrompt && replyThreadId ? window.__fwPendingThreadCreates?.get(replyThreadId) : null;
+      let newThreadSaveTried = false;
+      const saveNewThread = async () => {
+        newThreadSaveTried = true;
+        const created = await newThread.create();
+        // 409: an earlier attempt already created it.
+        if (created.ok || created.status === 409) {
+          newThread.created();
+          return "";
+        }
+        const reason = (await created.json().catch(() => null))?.error;
+        return String(reason?.message || reason?.code || reason || "HTTP " + created.status);
+      };
+      if (newThread && promptPayload.log_in_thread && !promptPayload.ad_hoc && !promptPayload.save_to_backlog) {
+        delete promptPayload.thread_id;
+        promptPayload.create_thread = newThread.body;
+        if (liveTurn && !newThread.sent) {
+          // Nothing to read back: this thread does not exist yet.
+          liveTurn.priorMessageCount = 0;
+          delete liveTurn.snapshotHistory;
+        }
+      } else if (newThread) {
+        // Ad-hoc, backlog and side prompts run elsewhere: save this chat first.
+        const reason = await saveNewThread();
+        if (reason) return { ok: false, error: reason };
+      }
       if (liveTurn) {
         const { provider, model, effort } = promptPayload;
         liveTurn.sentTarget = { provider, model, effort: effort === "Auto" ? "" : effort };
@@ -38733,13 +38762,34 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           backlog: promptPayload.save_to_backlog === true
         }) : {})
       });
-      const postBody = (body) => fetch("/v1/prompt", {
+      const postBody = (body) => newThread ? postNewThread(body) : postRequest(body);
+      const postRequest = (body) => fetch("/v1/prompt", {
         method: "POST",
         credentials: "same-origin",
         headers: (window.fwHarnessTargets?.has(sel.provider) || window.userCores?.needsBearer?.(promptBody)) ? harnessHeaders() : { "Content-Type": "application/json" },
         signal: ac.signal,
         body,
       });
+      const postNewThread = async (body) => {
+        const { create_thread: create, ...rest } = JSON.parse(body);
+        if (!create) return postRequest(body);
+        const existing = JSON.stringify({ ...rest, thread_id: create.id });
+        if (!window.__fwPendingThreadCreates.has(create.id)) return postRequest(existing);
+        newThread.sent = true;
+        const resp = await postRequest(body);
+        if (resp.ok) newThread.created();
+        if (resp.status !== 400 && resp.status !== 409) return resp;
+        const err = (await resp.clone().json().catch(() => null))?.error;
+        if (resp.status === 409) {
+          if (err?.code !== "create_thread_exists") return resp;
+          // An earlier send, under another prompt ID, already created this chat.
+          newThread.created();
+          return postRequest(existing);
+        }
+        // Older daemons reject unknown `create_thread` with 400 invalid_request: create the thread first.
+        if ((err?.code ?? err) !== "invalid_request" || await saveNewThread()) return resp;
+        return postRequest(existing);
+      };
       // Older daemons reject unknown `permission_mode` with 400 invalid_request: retry without it.
       const post = () => window.fwClaudePermissionMode
         ? window.fwClaudePermissionMode.postWithFallback(postBody, promptBody, (hint) => showToast(hint))
@@ -38764,12 +38814,20 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         // exception, change the user's default or re-read the current composer.
         promptBody = inlinePromptBody(promptBody);
       }, recover);
+      if ((data?.ok || liveTurn?.savedByDaemon) && window.__fwPendingThreadCreates?.has(replyThreadId)) {
+        // The response was lost, but the daemon has the turn, so it has the thread too.
+        newThread?.created();
+      }
       if (data?.ok === false && data.aborted === true) return stoppedResult();
       if (!resp.ok || !data.ok) {
         const rawErr = data && data.error;
         const errMsg = (rawErr && typeof rawErr === "object")
           ? (rawErr.message || rawErr.code || JSON.stringify(rawErr))
           : (rawErr || ("HTTP " + resp.status));
+        if (newThread && !newThreadSaveTried && window.__fwPendingThreadCreates.has(replyThreadId)) {
+          // A refused prompt leaves no thread. Save the chat, so a reload keeps what was typed.
+          await saveNewThread().catch(() => "");
+        }
         if (ownsView()) {
           $("composerOutputMeta").textContent = "Live Prompter · Error";
           $("composerOutputBody").textContent = "Could not complete prompt: " + errMsg;
@@ -38879,7 +38937,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         if (!resp) throw err;
         data = { ok: false, error: resp.ok ? "invalid_response" : ("HTTP " + resp.status) };
       }
-      if (resp.status === 202 && data.ok && data.accepted && recover) return recover(null, data);
+      if (resp.status === 202 && data.ok && data.accepted && recover) {
+        // The daemon has saved the prompt. The work card shows the turn from here.
+        if (receipt?.classList?.contains("orch-send-state")) receipt.textContent = "Sent";
+        return recover(null, data);
+      }
       const code = data.error?.code ?? data.error;
       if (resp.status === 409 && code === "auto_delegate_requires_confirmation" && confirmInline) {
         await new Promise(resolve => {
@@ -69474,7 +69536,8 @@ function fwRecentWork(host, work) {
     }
   };
 
-  async function ensureConversationThread(promptText, pendingRow, afterPaint, hasAttachments, displayText) {
+  // `createWithPrompt`: the caller sends the prompt next, so a new thread needs no request of its own.
+  async function ensureConversationThread(promptText, pendingRow, afterPaint, hasAttachments, displayText, createWithPrompt) {
     if (pendingRow && window.innerWidth < 1024) setDrawerOpen(false);
     const cur = String(activeThreadId || window.__fwActiveChatThreadId || "");
     const routing = window.__fwPromptRouting;
@@ -69577,7 +69640,25 @@ function fwRecentWork(host, work) {
     };
     let slowLocalId = "";
     let threadCreateError = "";
-    if (pendingRow && isSlowLink) {
+    const deferCreate = Boolean(createWithPrompt && pendingRow && !clarify && !finishChoice);
+    if (deferCreate) {
+      const id = "thr_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6);
+      slowLocalId = id;
+      // submitComposer sends this with the prompt and clears it.
+      (window.__fwPendingThreadCreates ||= new Map()).set(id, {
+        body: { id, ...createBody },
+        sent: false,
+        create: () => requestThreadCreate(id),
+        created() {
+          window.__fwPendingThreadCreates.delete(id);
+          fwPanelReadsInvalidate();
+          const saved = (allThreads || []).find((t) => String(t && (t.thread_id || t.id) || "") === id);
+          if (!saved) return;
+          saved.persisted = true;
+          if (String(activeThreadId || "") === id) window.fwThreadMainModel?.show(saved);
+        }
+      });
+    } else if (pendingRow && isSlowLink) {
       // On slow/cellular links, pre-generate the thread id so POST /v1/prompt fires immediately
       // and background POST /v1/threads persists under the exact same id (no orphan duplicate).
       slowLocalId = "thr_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6);
@@ -69616,7 +69697,7 @@ function fwRecentWork(host, work) {
     // Navigation invalidates the view, not the newly created daemon thread.
     const background = String(activeThreadId || window.__fwActiveChatThreadId || "") !== cur
       || (pendingRow && !pendingRow.isConnected);
-    if (!createdThread && (pendingRow || finishChoice) && !isSlowLink) {
+    if (!createdThread && (pendingRow || finishChoice) && !isSlowLink && !deferCreate) {
       throw new Error(threadCreateError || "Could not create thread");
     }
     if (!createdThread) {

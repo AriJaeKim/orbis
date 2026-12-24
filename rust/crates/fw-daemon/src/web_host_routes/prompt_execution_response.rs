@@ -46,7 +46,10 @@ pub(super) fn execution_response(
         sent,
     } = execution;
     let (applied_steers, applied_wakes, rag_trace, rag_trace_payload) = augmentation
-        .map(|a| (a.applied_steers, a.applied_wakes, Some(a.rag_trace), Some(a.rag_trace_payload)))
+        .map(|a| {
+            let (trace, payload) = a.rag.unzip();
+            (a.applied_steers, a.applied_wakes, trace, payload)
+        })
         .unwrap_or_default();
     let prompt_id = &options.prompt_id;
     let thread_id = &options.thread_id;
@@ -58,6 +61,7 @@ pub(super) fn execution_response(
     if let Some(running) = turn.durable.as_mut() {
         running.tool_calls = tool_calls.as_ref().map(Value::to_string);
     }
+    turn.note_marks(trace_store, prompt_id.as_deref());
     if let Some(log) = turn.log.as_mut() {
         log.tool_calls.clone_from(&tool_calls);
     }

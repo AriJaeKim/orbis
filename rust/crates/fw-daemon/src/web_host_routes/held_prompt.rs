@@ -81,9 +81,7 @@ impl HeldPrompt {
         prompt_lock: Option<crate::storage::FileLock>,
     ) {
         // ESTOP can engage after the tick reserves a prompt but before this worker runs.
-        if config.prompt_threads.as_ref().is_some_and(|threads| {
-            threads.lock().map_or(true, |store| crate::estop::active(store.state_dir()))
-        }) {
+        if prompt_dispatch::estopped(config) {
             if self.outage_scope.is_some() && let Some(outages) = &config.outages {
                 outages.release_probe(&self.route());
             }

@@ -10,6 +10,7 @@ mod command;
 mod completion;
 mod execution;
 mod logs;
+mod new_chat;
 mod outage_sink;
 mod prefix_gate;
 mod request;
@@ -33,6 +34,7 @@ pub use execution::{
 };
 pub use logs::{DelegateLogPage, LogCursor};
 pub(crate) use logs::{DelegateLogTail, LogText};
+pub(crate) use new_chat::create_chat;
 pub(crate) use outage_sink::replayable_outage;
 pub(crate) use prefix_gate::MAX_PREFIX_STAGGER_MS;
 pub(crate) use request::{delegate_provider, validate_delegate_fields};

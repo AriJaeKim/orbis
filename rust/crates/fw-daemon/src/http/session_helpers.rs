@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn map_service_error(err: ServiceError) -> Response {
+pub(crate) fn map_service_error(err: ServiceError) -> Response {
     match err {
         ServiceError::InvalidInput(code) if code == "protected_context_too_large" => {
             error(413, "protected_context_too_large")

@@ -143,7 +143,7 @@ test("ensureConversationThread surfaces real POST /v1/threads error instead of g
     const fnSrc = `(async () => {
       const pendingRow = { isConnected: true };
       const finishChoice = null;
-      const isSlowLink = false;
+      const isSlowLink = false, clarify = false, createWithPrompt = false;
       const activeThreadId = "t1";
       const cur = "t1";
       const window = { __fwActiveChatThreadId: "t1" };

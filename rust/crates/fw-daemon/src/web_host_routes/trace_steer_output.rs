@@ -100,7 +100,13 @@ pub fn respond_prompt_trace(query: Option<&str>, config: Option<&WebHostConfig>)
         "events": snap.events,
         "next_index": snap.next_index,
     });
-    if let Some(turn) = config.and_then(|cfg| cfg.journal.as_ref()).and_then(|j| j.lookup(parsed.id)) {
+    if let Some(mut turn) = config.and_then(|cfg| cfg.journal.as_ref()).and_then(|j| j.lookup(parsed.id)) {
+        // The journal gets the marks when the turn ends. Until then they are live here.
+        if durable_turn::open_status(&turn["status"])
+            && let Some(marks) = config.and_then(|cfg| cfg.prompt_trace_store.marks(parsed.id))
+        {
+            marks.write(&mut turn);
+        }
         payload["found"] = json!(true);
         payload["done"] = json!(!durable_turn::open_status(&turn["status"]));
         payload["status"] = turn["status"].clone();

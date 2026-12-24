@@ -118,9 +118,9 @@ fn v2_database_upgrades_additively_and_v2_statements_still_work() {
             .query_map([], |row| row.get(0)).unwrap()
             .collect::<rusqlite::Result<_>>().unwrap();
         assert_eq!(tables, ["continuation_runs", "dependency_deliveries", "turn_dependencies", "turn_events", "turns"]);
-        // The turns table keeps its twelve columns and its row, and gains the nullable tool_calls.
+        // The turns table keeps its twelve columns and its row, and gains tool_calls and five timing columns, all nullable.
         let columns: i64 = db.query_row("SELECT count(*) FROM pragma_table_info('turns')", [], |r| r.get(0)).unwrap();
-        assert_eq!(columns, 13);
+        assert_eq!(columns, 18);
     }
     assert_eq!(journal.lookup("old").unwrap()["status"], "accepted");
     // Rows written before v3 have no events. The log starts at the upgrade.
