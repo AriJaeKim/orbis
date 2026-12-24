@@ -19,6 +19,18 @@ pub(super) fn is_shell_keyword(word: &str) -> bool {
     )
 }
 
+/// Whether the word is a PowerShell statement such as `return`, which runs the command after it. A
+/// POSIX shell reads a number or a variable there.
+pub(super) fn returns<S: AsRef<str>>(word: &str, after: &[S]) -> bool {
+    let command = |c: char| c.is_alphabetic() || matches!(c, '.' | '/' | '\\' | '_');
+    ["return", "throw", "exit"]
+        .iter()
+        .any(|keyword| word.eq_ignore_ascii_case(keyword))
+        && after
+            .first()
+            .is_some_and(|x| x.as_ref().starts_with(command))
+}
+
 /// The number of words of a command before the program that it runs: a keyword, or `for name do`,
 /// which loops over the arguments of the script.
 pub(super) fn keywords<S: AsRef<str>>(words: &[S]) -> usize {
@@ -26,11 +38,9 @@ pub(super) fn keywords<S: AsRef<str>>(words: &[S]) -> usize {
     if is(0, &["for", "select"]) && is(2, &["do"]) {
         3
     } else {
-        usize::from(
-            words
-                .first()
-                .is_some_and(|word| is_shell_keyword(word.as_ref())),
-        )
+        usize::from(words.split_first().is_some_and(|(word, rest)| {
+            is_shell_keyword(word.as_ref()) || returns(word.as_ref(), rest)
+        }))
     }
 }
 

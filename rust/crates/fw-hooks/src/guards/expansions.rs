@@ -79,11 +79,38 @@ enum Keep {
     Defaults,
     /// The words of `+`, for a variable with one.
     Alternatives,
+    /// The words of the expansions at these places in their command, among those that can be empty.
+    /// The expansions in the words stay, and get their own readings.
+    At(u32),
 }
 
+/// The most expansions of one command of which each choice is read.
+const MAX_CHOICES: usize = 4;
+/// The most of which some choices are read.
+const MAX_PLACES: usize = 12;
+
 impl Keep {
-    fn keeps(self, operator: u8) -> bool {
-        self == Self::All || (self == Self::Alternatives) == (operator == b'+')
+    fn keeps(self, operator: u8, place: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Defaults => operator != b'+',
+            Self::Alternatives => operator == b'+',
+            Self::At(places) => place < 32 && places >> place & 1 == 1,
+        }
+    }
+
+    /// The choices for a command with this many expansions: all of them, or else those without the
+    /// first ones, with a single one, and without a single one.
+    fn choices(count: usize) -> Vec<Self> {
+        let all = (1u32 << count.min(MAX_PLACES)) - 1;
+        let choices: Vec<u32> = if count <= MAX_CHOICES {
+            (0..=all).collect()
+        } else {
+            (0..MAX_PLACES)
+                .flat_map(|place| [all << place & all, 1 << place, all & !(1 << place)])
+                .collect()
+        };
+        choices.into_iter().map(Self::At).collect()
     }
 }
 
@@ -117,14 +144,34 @@ struct Words {
     keep: Keep,
     /// The operators of the expansions.
     operators: Vec<u8>,
+    /// The number of expansions so far in this command that can be empty, and the most in one.
+    place: usize,
+    most: usize,
+    /// Whether the command only has expansions so far.
+    start: bool,
     steps: usize,
     truncated: bool,
 }
 
+impl Words {
+    fn new(text: &str, quotes: Quotes, keep: Keep) -> Self {
+        Self {
+            quotes,
+            keep,
+            operators: Vec::new(),
+            place: 0,
+            most: 0,
+            start: true,
+            steps: 8 * text.len() + 65_536,
+            truncated: false,
+        }
+    }
+}
+
 /// The readings of the text in which each `${x:-words}` has been replaced with its words, which
 /// Bash uses when the variable has no value, or for `+` when it has one. The words of a quoted
-/// expansion stay in the quotes around it. A text with `+` also has the readings in which only one
-/// kind of words is used. Also returns whether a limit left some of them out.
+/// expansion stay in the quotes around it. Other readings use only one kind of words, or the words of
+/// some of the expansions in a command. Also returns whether a limit left some of them out.
 pub(super) fn default_words(text: &str) -> (Vec<String>, bool) {
     let mut found: Vec<String> = Vec::new();
     let mut truncated = false;
@@ -143,13 +190,7 @@ pub(super) fn default_words(text: &str) -> (Vec<String>, bool) {
             if keep != Keep::All && !others.contains(&keep) {
                 continue;
             }
-            let mut words = Words {
-                quotes,
-                keep,
-                operators: Vec::new(),
-                steps: 8 * text.len() + 65_536,
-                truncated: false,
-            };
+            let mut words = Words::new(text, quotes, keep);
             let mut out = String::with_capacity(text.len());
             words.copy(text, false, 0, &mut out);
             truncated |= words.truncated || words.steps == 0;
@@ -158,6 +199,21 @@ pub(super) fn default_words(text: &str) -> (Vec<String>, bool) {
             }
             if !words.operators.is_empty() && words.steps > 0 {
                 add(out);
+            }
+        }
+        // The value of each variable is its own, so any of the words can be left out.
+        let mut choices = vec![Keep::At(u32::MAX)];
+        while let Some(keep) = choices.pop() {
+            let mut words = Words::new(text, quotes, keep);
+            let mut out = String::with_capacity(text.len());
+            words.copy(text, false, 0, &mut out);
+            if words.operators.is_empty() || words.steps == 0 {
+                break;
+            }
+            add(out);
+            if keep == Keep::At(u32::MAX) {
+                truncated |= words.most > MAX_CHOICES;
+                choices = Keep::choices(words.most);
             }
         }
     }
@@ -203,7 +259,10 @@ impl Words {
                     let close = ends::body_end_within(text, end + 1, &mut self.steps);
                     if depth < NESTING {
                         out.push_str("$(");
+                        let place = std::mem::take(&mut self.place);
+                        self.start = true;
                         self.copy(&text[end + 1..close], false, depth + 1, out);
+                        (self.place, self.start) = (place, false);
                         i = close;
                         continue;
                     }
@@ -215,8 +274,17 @@ impl Words {
                         continue;
                     }
                 }
+                ';' | '|' | '&' | '\n' | '(' | ')' if !(shell && quoted) => {
+                    // `2>&1`, `&>file`, and `>|file` do not end the command.
+                    let redirects =
+                        i > 0 && matches!(bytes[i - 1], b'<' | b'>') || text[i..].starts_with("&>");
+                    if !redirects {
+                        (self.place, self.start) = (0, true);
+                    }
+                }
                 _ => {}
             }
+            self.start &= matches!(ch, ';' | '|' | '&' | '(' | ')' | '"') || ch.is_whitespace();
             out.push_str(&text[i..end]);
             i = end;
         }
@@ -242,11 +310,26 @@ impl Words {
         let name = name_end(text, open + 1);
         self.truncated |= text[name..].starts_with('[') && close - name.min(close) >= MAX_INDEX;
         match words_start(text, open).filter(|&(start, _)| start <= close) {
-            Some((_, operator)) if !self.keep.keeps(operator) => self.operators.push(operator),
             Some((start, operator)) => {
                 self.operators.push(operator);
+                // `${x:-words}` is not empty, but another program than the words can be there.
+                let colon = text[name..start].starts_with(':') && operator != b'+';
+                let place = (!colon || self.start).then_some(self.place);
+                self.place += usize::from(place.is_some());
+                self.most = self.most.max(self.place);
+                let kept = match self.keep {
+                    Keep::At(_) => place.is_none_or(|place| self.keep.keeps(operator, place)),
+                    _ => self.keep.keeps(operator, 0),
+                };
+                if !kept {
+                    return Some(close);
+                }
                 let mut words = String::new();
-                self.copy(&text[start..close], quoted, depth + 1, &mut words);
+                if matches!(self.keep, Keep::At(_)) {
+                    words.push_str(&text[start..close]);
+                } else {
+                    self.copy(&text[start..close], quoted, depth + 1, &mut words);
+                }
                 if quoted && !words.contains(['(', '`']) {
                     out.extend(words.split('"'));
                 } else {
@@ -254,6 +337,7 @@ impl Words {
                 }
             }
             None => {
+                self.start = false;
                 out.push_str("${");
                 self.copy(&text[open + 1..close], quoted, depth + 1, out);
                 out.push('}');
@@ -278,7 +362,7 @@ fn by_braces(text: &str, keep: Keep) -> (String, Vec<u8>) {
                     let words = out.split_off(start + at);
                     out.truncate(start);
                     operators.push(operator);
-                    if !keep.keeps(operator) {
+                    if !keep.keeps(operator, 0) {
                         continue;
                     }
                     if quoted && !words.contains(['(', '`']) {

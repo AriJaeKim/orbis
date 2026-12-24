@@ -165,10 +165,8 @@ pub(super) fn is_stdin_path(path: &str) -> bool {
         part == name || (part.contains(GLOB) && glob_match(&one_character(part), name.as_bytes()))
     };
     let number = |text: &str| {
-        !text.is_empty()
-            && text
-                .chars()
-                .all(|c| c.is_ascii_digit() || GLOB.contains(&c))
+        let digit = |b: &u8| b.is_ascii_digit() || GLOB.contains(&char::from(*b));
+        !text.is_empty() && one_character(text).iter().all(digit)
     };
     let process = |text: &str| {
         number(text) || is(text, "self") || is(text, "thread-self") || text.starts_with('$')
@@ -193,20 +191,39 @@ pub(super) fn is_stdin_path(path: &str) -> bool {
 
 const GLOB: [char; 4] = ['*', '?', '[', ']'];
 
-/// The pattern with `?` for each set such as `[a-z]`.
+/// The pattern with `?` for each set such as `[a-z]` or `[[:alpha:]]`.
 fn one_character(pattern: &str) -> Vec<u8> {
     let mut out = Vec::new();
     let mut rest = pattern;
     while let Some((before, set)) = rest.split_once('[') {
-        // A `]` directly after the start is a part of the set.
-        let Some(end) = set.char_indices().skip(1).find(|&(_, c)| c == ']') else {
+        let Some(end) = set_end(set) else {
             break;
         };
         out.extend(before.bytes().chain(*b"?"));
-        rest = &set[end.0 + 1..];
+        rest = &set[end..];
     }
     out.extend(rest.bytes());
     out
+}
+
+/// The offset after the `]` of the set whose `[` is before the text.
+fn set_end(set: &str) -> Option<usize> {
+    let bytes = set.as_bytes();
+    let mut i = usize::from(set.starts_with(['!', '^']));
+    let first = i;
+    while let Some(&b) = bytes.get(i) {
+        // `[:alpha:]`, `[=a=]`, and `[.a.]` are parts of the set.
+        let class = bytes.get(i + 1).filter(|c| b == b'[' && b":=.".contains(c));
+        let class = class.and_then(|&c| set[i + 2..].find(&format!("{}]", char::from(c))));
+        i += match (b, class) {
+            (_, Some(length)) => length + 4,
+            (b'\\', _) => 2,
+            // A `]` directly after the start is a part of the set too.
+            (b']', _) if i > first => return Some(i + 1),
+            _ => 1,
+        };
+    }
+    None
 }
 
 /// Whether a redirection takes standard input away from a pipe.
