@@ -28,6 +28,16 @@ const NESTING: usize = 8;
 /// Some read a part again, and so do the ones for the parts of that. The rest counts as unclear.
 const PASSES: usize = 64;
 
+/// The operator at the start of `text`.
+fn operator(text: &str) -> Option<&'static str> {
+    // Most characters start none.
+    if !text.starts_with(['<', '>', '&']) {
+        return None;
+    }
+    let mut operators = OPERATORS.into_iter();
+    operators.find(|operator| text.starts_with(operator))
+}
+
 const BREAKS: &str = " \t\r\n;|&()<>";
 
 /// The bytes that a quote, an escape or one character takes at the start of `text`.
@@ -140,7 +150,7 @@ impl Reader<'_> {
     /// Nothing if a bracket has no end.
     fn run(mut self) -> Option<Read> {
         while let Some(c) = self.text[self.at..].chars().next() {
-            if self.name(c) {
+            if self.plain() || self.name(c) {
                 continue;
             }
             if self.step(c) {
@@ -219,12 +229,29 @@ impl Reader<'_> {
         }
     }
 
+    /// Reads letters and digits in a command, if there are any here. They have no meaning.
+    fn plain(&mut self) -> bool {
+        let bytes = self.text[self.at..].bytes();
+        let len = bytes.take_while(u8::is_ascii_alphanumeric).count();
+        if len == 0 || self.top().target.is_some() {
+            return false;
+        }
+        let from = self.at;
+        self.at += len;
+        let word = &self.text[from..self.at];
+        self.top().out.push_str(word);
+        true
+    }
+
     /// Reads `c` in the name of a file. Returns false if it is not part of one.
     fn name(&mut self, c: char) -> bool {
         let rest = &self.text[self.at..];
         let (at, brackets) = (self.at, self.brackets);
         let (depth, reading) = (self.depth + 1, self.reading);
         let top = self.top();
+        if top.target.is_none() {
+            return false;
+        }
         let in_backticks = top.is_open("`");
         let Some(name) = &mut top.target else {
             return false;
@@ -314,7 +341,7 @@ impl Reader<'_> {
             top.out.push_str(&rest[..len]);
         } else if (c == '<' || (c == '>' && !typed)) && rest[1..].starts_with('(') {
             top.out.push(c);
-        } else if let Some(operator) = OPERATORS.iter().find(|op| rest.starts_with(**op)) {
+        } else if let Some(operator) = operator(rest) {
             self.redirect(operator);
             return false;
         } else {

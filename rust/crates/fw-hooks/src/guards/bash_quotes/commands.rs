@@ -32,6 +32,7 @@ impl Reader<'_> {
         let (text, bash, raw) = (self.text, self.rules.bash, self.raw.is_some());
         let rest = &text[self.at..];
         let test = self.top().words.test();
+        let mut ends = false;
         match c {
             '<' | '>' if !bash || !rest.starts_with('(') => self.descriptor(from),
             '[' | ']' | '(' | '<' | '>' if bash => self.bracket(c, from),
@@ -80,6 +81,7 @@ impl Reader<'_> {
                     let before = text[..from].trim_end_matches("\\\n");
                     let before = before.chars().next_back().filter(|_| joined);
                     top.words.separator(c, before, top.cases > 0);
+                    ends = true;
                 }
             }
             '<' | '>' if bash && rest.starts_with('(') => {
@@ -103,7 +105,8 @@ impl Reader<'_> {
                 self.sure &= !heredoc.end.is_empty() && !text[from..self.at].contains(['`', '(']);
                 self.waiting += 1;
                 self.top().target = true;
-                self.top().pending.push(heredoc);
+                let place = self.place();
+                self.top().pending.push((place, heredoc));
                 self.begin_word(from);
                 return;
             }
@@ -115,12 +118,14 @@ impl Reader<'_> {
             ')' => {
                 self.end_word(from);
                 self.put(Piece::Plain(c));
+                let out = self.out.len();
                 let top = self.top();
                 if top.cases == 0 && !matches!(top.kind, Kind::Text) {
                     self.close();
                 } else {
                     // The end of a pattern of `case`.
                     top.words.end_pattern();
+                    top.command = out;
                 }
                 return;
             }
@@ -129,6 +134,9 @@ impl Reader<'_> {
         self.put(Piece::Plain(c));
         if c == '\n' {
             self.lines(from);
+        }
+        if ends {
+            self.top().command = self.out.len();
         }
     }
 
@@ -159,6 +167,7 @@ impl Reader<'_> {
         }
         self.sure &= reader.sure;
         self.at = from + reader.at;
+        self.take_parts(&mut reader, true);
         self.out.append(&mut reader.out);
         true
     }
@@ -206,7 +215,7 @@ impl Reader<'_> {
             return;
         }
         let shell = runs_text(header);
-        for heredoc in pending {
+        for (place, heredoc) in pending {
             let (start, mut last) = (self.at, None);
             while last.is_none() && self.at < text.len() {
                 let line = self.at;
@@ -235,7 +244,7 @@ impl Reader<'_> {
             }
             let omitted = self.raw.is_none() && self.rules.heredocs == Heredocs::Omitted;
             if omitted && !heredoc.literal {
-                self.expansions(body);
+                self.expansions(body, place);
             }
             let commands = self.rules.heredocs == Heredocs::Commands || (omitted && shell);
             let mut pieces = None;

@@ -1,9 +1,9 @@
 //! Inspect literal command text without opening a repository or executing a shell.
 use super::{
     bash_quotes::{is_assignment, requote, requote_apart, Heredocs, Rules},
-    envelope,
+    cmd, envelope,
     git_names::{forms, is_git, mentions_git, names_self, runs_words, ESCAPES, MAX_DEPTH},
-    powershell::{self, Extent},
+    powershell::{self, Extent, UNKNOWN},
     redirects::{drop_redirects, take_here_strings, Reading},
     Checked,
     Failure::Invalid,
@@ -192,7 +192,7 @@ fn skip_options(mut args: &[String]) -> Checked<&[String]> {
 /// The branch that `git checkout` or `git switch` with `args` goes to.
 fn switches_to<'a>(verb: &str, args: &'a [String]) -> Option<&'a str> {
     let checkout = verb == "checkout";
-    let (mut created, mut named) = (None, None);
+    let (mut created, mut named, mut tracks) = (None, None, false);
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         if arg == "--" {
@@ -208,6 +208,7 @@ fn switches_to<'a>(verb: &str, args: &'a [String]) -> Option<&'a str> {
             let name = name.unwrap_or(long);
             // Git takes the start of a name for the name if no other one starts like that.
             let is = |full: &str, least: usize| name.len() >= least && full.starts_with(name);
+            tracks |= is("track", 1) || is("no-track", 4);
             let creates =
                 is("orphan", 2) || (!checkout && (is("create", 2) || is("force-create", 6)));
             let files =
@@ -223,6 +224,7 @@ fn switches_to<'a>(verb: &str, args: &'a [String]) -> Option<&'a str> {
                 continue;
             };
             let (flag, glued) = flags[at..].split_at(1);
+            tracks |= flag == "t";
             let value = match glued {
                 _ if flag == "t" => None,
                 "" => args.next(),
@@ -233,7 +235,51 @@ fn switches_to<'a>(verb: &str, args: &'a [String]) -> Option<&'a str> {
             named = named.or(Some(arg));
         }
     }
+    let named = named.map(|name: &str| {
+        if !tracks {
+            return name;
+        }
+        // `-t origin/main` makes a `main`. Git drops these and the name of the remote.
+        let name = name.strip_prefix("refs/").unwrap_or(name);
+        let name = name.strip_prefix("remotes/").unwrap_or(name);
+        name.split_once('/').map_or(name, |(_, branch)| branch)
+    });
     created.or(named)
+}
+
+/// Whether `word` is a verb of Git that the rules look at.
+fn is_verb(word: &str) -> bool {
+    matches!(
+        &*word.to_ascii_lowercase(),
+        "push" | "commit" | "checkout" | "switch"
+    )
+}
+
+/// Puts a sign before each `$(...)` and `` `...` `` that no quotes hold. The splitter reads those
+/// as commands of their own, so nothing else tells that a word has one.
+fn mark_expansions(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let (mut quote, mut open) = (None, false);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quote != Some('\'') => {
+                out.push(c);
+                out.extend(chars.next());
+                continue;
+            }
+            '\'' | '"' if quote.is_none() => quote = Some(c),
+            _ if quote == Some(c) => quote = None,
+            '$' if quote.is_none() && chars.peek() == Some(&'(') => out.push_str(UNKNOWN),
+            '`' if quote.is_none() => {
+                open = !open;
+                out.push_str(if open { UNKNOWN } else { "" });
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
 }
 
 impl Guard<'_> {
@@ -273,7 +319,7 @@ impl Guard<'_> {
             }
         }
         self.unqualified |= refs.len() <= 1;
-        for spec in refs.into_iter().skip(1) {
+        for spec in refs.iter().skip(1) {
             let target = spec
                 .trim_start_matches('+')
                 .rsplit(':')
@@ -288,7 +334,10 @@ impl Guard<'_> {
             }
             self.unqualified |= matches!(target, "" | "@" | "HEAD") || target.contains('*');
         }
-        Ok(None)
+        // Only running such a command tells where this goes.
+        let expands = |arg: &String| arg.contains("$(") || arg.contains('`');
+        let unclear = args.iter().any(|arg| arg.contains(UNKNOWN)) || refs.into_iter().any(expands);
+        (!unclear).then_some(None).ok_or(Invalid)
     }
 
     /// Bash and PowerShell read quotes, backslashes and `$'main'` in different ways, so
@@ -313,7 +362,10 @@ impl Guard<'_> {
             add(commands, Reading::Bash, trust);
         }
         for form in forms(text) {
-            for heredocs in [Heredocs::Text, Heredocs::Commands, Heredocs::Ignored] {
+            let ways = [Heredocs::Text, Heredocs::Commands, Heredocs::Ignored];
+            // They only differ if there may be a heredoc.
+            let ways = &ways[..if form.text.contains("<<") { 3 } else { 1 }];
+            for &heredocs in ways {
                 let bash = true;
                 let (reading, sure) = requote(&form.text, Rules { bash, heredocs });
                 let trust = match (heredocs, form.exact, sure) {
@@ -334,9 +386,9 @@ impl Guard<'_> {
                 add(apart.lines, Reading::Bash, trust);
             }
             if !apart.whole {
-                add(apart.quoted, Reading::Bash, Trust::Unsure);
-            } else if !apart.quoted.is_empty() {
-                add(apart.quoted, Reading::Bash, Trust::Guess);
+                add(apart.spliced, Reading::Bash, Trust::Unsure);
+            } else if !apart.spliced.is_empty() {
+                add(apart.spliced, Reading::Bash, Trust::Guess);
             }
             let (bash, heredocs) = (false, Heredocs::Text);
             let (reading, sure) = requote(&form.text, Rules { bash, heredocs });
@@ -419,7 +471,7 @@ impl Guard<'_> {
             return Err(Invalid);
         }
         let (text, closed) = drop_redirects(text, reading);
-        let commands = super::shell::split(&text)?;
+        let commands = super::shell::split(&mark_expansions(&text))?;
         let commands: Vec<_> = commands
             .into_iter()
             .map(|mut words| (take_here_strings(&mut words), words))
@@ -481,6 +533,18 @@ impl Guard<'_> {
         depth: usize,
     ) -> Checked<Option<&'static str>> {
         let all_inputs = || commands.iter().flat_map(|(inputs, _)| inputs);
+        // The splitter ends a command at a `$(...)`, so the verb may stand in a later one.
+        let verbs = |(_, words): &(_, Vec<String>)| words.first().is_some_and(|w| is_verb(w));
+        let later_verb = || commands.iter().any(verbs);
+        // Such as `$(which git) push`, with or without double quotes.
+        if let Some((program, tail)) = words.split_first() {
+            let expands = [UNKNOWN, "$(", "`"]
+                .iter()
+                .any(|by| program.starts_with(by));
+            if expands && tail.first().map_or_else(later_verb, |word| is_verb(word)) {
+                return Err(Invalid);
+            }
+        }
         let mut args = words.as_slice();
         let mut takes_input = false;
         while let Some((program, tail)) = args.split_first() {
@@ -508,10 +572,12 @@ impl Guard<'_> {
                     args = wrapper_args(exe, args)?;
                     continue;
                 }
-                _ if is_posix_shell(exe)
-                    || is_powershell(exe)
-                    || matches!(exe, "su" | "cmd" | "eval") =>
-                {
+                _ if cmd::is_cmd(program) => {
+                    if let Some(rule) = self.inspect_cmd(args, depth + 1)? {
+                        return Ok(Some(rule));
+                    }
+                }
+                _ if is_posix_shell(exe) || is_powershell(exe) || matches!(exe, "su" | "eval") => {
                     let command = shell_command(exe, args)?;
                     if let Some(rule) = self.inspect(&command, depth + 1)? {
                         return Ok(Some(rule));
@@ -522,6 +588,10 @@ impl Guard<'_> {
                 "fi" | "done" | "esac" if shell && args.is_empty() => {}
                 "echo" | "printf" | "grep" | "rg" | "cat" => {}
                 _ if args.iter().chain(inputs).any(|a| mentions_git(a)) => return Err(Invalid),
+                // `start cmd /c @git` has the name of Git in no word.
+                _ if args.iter().any(|a| cmd::is_cmd(a)) && mentions_git(&args.join(" ")) => {
+                    return Err(Invalid);
+                }
                 _ => {}
             }
             args = &[];
@@ -537,6 +607,11 @@ impl Guard<'_> {
         }
         if args.is_empty() {
             return Ok(None);
+        }
+        let cut = args.last().is_some_and(|a| a.contains(UNKNOWN))
+            && skip_options(args).is_ok_and(<[_]>::is_empty);
+        if cut && later_verb() {
+            return Err(Invalid);
         }
         let mut found = self.git(args);
         if !matches!(found, Ok(Some(_))) && args.iter().any(|a| a.contains(ESCAPES)) {
@@ -567,9 +642,42 @@ impl Guard<'_> {
                     target.clone_into(&mut self.current);
                 }
             }
+            _ if verb.contains(UNKNOWN) => return Err(Invalid),
             _ => {}
         }
         Ok(None)
+    }
+
+    /// Checks what `cmd` runs for `args`, in each way in which it may read them.
+    fn inspect_cmd(&mut self, args: &[String], depth: usize) -> Checked<Option<&'static str>> {
+        if depth > MAX_DEPTH {
+            return Err(Invalid);
+        }
+        let Some(readings) = cmd::readings(args) else {
+            let mentions = mentions_git(&format!("cmd {}", args.join(" ")));
+            return (!mentions).then_some(None).ok_or(Invalid);
+        };
+        let start = self.current.clone();
+        let (mut current, mut unclear) = (None, false);
+        for commands in readings {
+            self.readings += 1;
+            if self.readings > MAX_READINGS {
+                return Err(Invalid);
+            }
+            self.current.clone_from(&start);
+            for words in commands {
+                match self.inspect_words(&(Vec::new(), words), &[], false, depth) {
+                    Ok(None) => {}
+                    Err(_) => unclear = true,
+                    found => return found,
+                }
+            }
+            if current.is_none() || self.protected(&self.current) {
+                current = Some(self.current.clone());
+            }
+        }
+        self.current = current.unwrap_or(start);
+        (!unclear).then_some(None).ok_or(Invalid)
     }
 }
 

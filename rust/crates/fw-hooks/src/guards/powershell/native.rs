@@ -2,6 +2,7 @@
 
 use super::statement::Link;
 use super::{is_dash, UNKNOWN};
+use crate::guards::cmd;
 
 /// Whether PowerShell may stop to parse at a `--%` in quotes. It does so after the name of a
 /// command, and after a parameter that follows such an argument. No real command needs this.
@@ -37,7 +38,7 @@ pub(super) fn join(words: Vec<(Link, String)>) -> Vec<String> {
 }
 
 /// Reads a command line as most programs for Windows do.
-pub(super) fn split(line: &str) -> Vec<String> {
+pub(in crate::guards) fn split(line: &str) -> Vec<String> {
     let (mut words, mut word, mut quoted) = (Vec::new(), None::<String>, false);
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
@@ -70,7 +71,7 @@ pub(super) fn split(line: &str) -> Vec<String> {
 }
 
 /// Whether PowerShell puts quotes around `arg`. It does not escape the ones in it.
-fn needs_quotes(arg: &str) -> bool {
+pub(in crate::guards) fn needs_quotes(arg: &str) -> bool {
     let (mut quoted, mut before) = (false, ' ');
     arg.chars().any(|c| {
         quoted ^= c == '"' && before != '\\';
@@ -88,6 +89,17 @@ pub(super) fn pass(args: &[String]) -> Vec<String> {
     }
     // The line ends at the first zero byte.
     split(line.split('\0').next().unwrap_or_default())
+}
+
+/// Writes a command, and again as the program gets it if that differs.
+pub(super) fn write_passed(words: &[String], out: &mut String) {
+    write(words, out);
+    let (program, args) = words.split_at(1);
+    let passed = pass(args);
+    // `cmd` gets the whole line, so it needs them as they are.
+    if passed != args && !cmd::is_cmd(&program[0]) {
+        write(&[program, &passed].concat(), out);
+    }
 }
 
 /// Writes a command with quotes that all shells read in the same way.

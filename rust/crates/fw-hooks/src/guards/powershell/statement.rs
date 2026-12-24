@@ -129,7 +129,7 @@ impl Statement {
             Block::Switch => Mode::Command,
             _ => Mode::Start,
         };
-        let place = if block == Block::Group {
+        let place = if matches!(block, Block::Group | Block::Foreach) {
             Place::Pipe
         } else {
             Place::Statement
@@ -399,6 +399,20 @@ impl Statement {
         matches!(self.kind(), Some(Kind::Member { .. } | Kind::Named))
     }
 
+    /// Whether a member such as `[scriptblock]::Create` follows, which makes a command of a text.
+    pub(super) fn names_runner(&self) -> bool {
+        let word = self.word.as_ref();
+        word.is_some_and(|word| keyword::makes_command(&word.text))
+    }
+
+    /// What the next `(...)` holds.
+    pub(super) fn group_kind(&self) -> Block {
+        match self.after {
+            "foreach" if self.is_empty() || self.header => Block::Foreach,
+            _ => Block::Group,
+        }
+    }
+
     pub(super) fn is_open_member(&self) -> bool {
         self.kind() == Some(Kind::Member { named: false })
     }
@@ -660,6 +674,8 @@ impl Statement {
             // The values of `foreach ($a in b)` may be a command.
             Mode::Expression if name == "in" && self.place == Place::Pipe => self.pipe(Place::Pipe),
             Mode::Expression if self.attributes && keyword.is_some() => self.start_keyword(keyword),
+            // The words after `-SupportedCommand` are arguments.
+            Mode::Expression if self.header && self.after == "data" => self.mode = Mode::Command,
             Mode::Expression => self.attributes &= word.kind == Kind::Ended,
             Mode::Start if keyword.is_some() => self.start_keyword(keyword),
             Mode::Command if self.place == Place::Label && keyword.is_some() => {
@@ -685,7 +701,12 @@ impl Statement {
             _ => self.after = keyword,
         }
         if keyword::is_header(keyword) {
-            (self.mode, self.header, self.first) = (Mode::Command, true, first);
+            // A `#` right after the name of a type starts a comment, but not in that of a function.
+            let mode = match keyword {
+                "class" | "enum" | "data" => Mode::Expression,
+                _ => Mode::Command,
+            };
+            (self.mode, self.header, self.first) = (mode, true, first);
         } else if keyword == "param" {
             self.keyword = Keyword::Param;
         } else if !self.after.is_empty() {
@@ -770,12 +791,7 @@ impl Statement {
         }
         let hides = native::may_stop(self.words.iter().map(|(_, word)| &**word));
         let words = native::join(std::mem::take(&mut self.words));
-        native::write(&words, out);
-        let (program, args) = words.split_at(1);
-        let passed = native::pass(args);
-        if passed != args {
-            native::write(&[program, &passed].concat(), out);
-        }
+        native::write_passed(&words, out);
         Ok(hides)
     }
 }
