@@ -241,6 +241,20 @@ test("startup hands hidden panels to fwWhenShown and loads the script before any
   }
 });
 
+test("hidden panels load at startup when the daemon does not serve boot_requests.js", () => {
+  const fallback = between("window.fwWhenShown ||=", "\n");
+  assert.ok(html.indexOf(fallback) < html.indexOf('fwWhenShown("settingsLicenseTag"'));
+  const window = {};
+  vm.runInNewContext(fallback, { window });
+  let loads = 0;
+  window.fwWhenShown("settingsLicenseTag", () => loads++);
+  assert.equal(loads, 1);
+  const real = () => {};
+  const loaded = { fwWhenShown: real };
+  vm.runInNewContext(fallback, { window: loaded });
+  assert.equal(loaded.fwWhenShown, real);
+});
+
 test("Cores load at startup for the composer; the editor template waits until it is opened", async () => {
   const { JSDOM } = createRequire(new URL("../desktop/package.json", import.meta.url))("jsdom");
   const start = html.lastIndexOf("(", html.indexOf('const selectors = () => [...document.querySelectorAll("[data-user-core]")]'));
@@ -260,11 +274,15 @@ test("Cores load at startup for the composer; the editor template waits until it
   assert.deepEqual(calls, ["/v1/cores"]);
   assert.equal(window.document.querySelector("[data-user-core]").options.length, 2);
   const editor = window.document.getElementById("userCores");
-  for (const open of [true, false, true]) {
+  const toggle = open => {
     editor.open = open;
     editor.dispatchEvent(new window.Event("toggle"));
-    await tick();
-  }
+  };
+  // Reopening while the first read is still in flight must not send another.
+  for (const open of [true, false, true]) toggle(open);
+  await tick();
+  for (const open of [false, true]) toggle(open);
+  await tick();
   assert.deepEqual(calls, ["/v1/cores", "/v1/cores/template"]);
   assert.equal(window.document.getElementById("coreFields").children.length, 3);
   window.close();

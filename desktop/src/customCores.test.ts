@@ -25,6 +25,9 @@ it("imports, saves, reloads and dispatches a Core through the live composer", as
     doc.body.append(select);
     const win = Object.assign(new EventTarget(), {showToast:vi.fn()});
     new Function("window","document","fetch",html.split('<script id="userCoreEditor">')[1].split("</script>")[0])(win,doc,api);
+    const editor = doc.getElementById("userCores") as HTMLDetailsElement;
+    editor.open = true;
+    editor.dispatchEvent(new Event("toggle"));
     await vi.waitFor(() => expect(doc.getElementById("coreSave")!.onclick).toBeTruthy());
     return {doc,win,select};
   };

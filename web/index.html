@@ -25,6 +25,8 @@
 </style>
 <script src="/assets/boot_requests.js"></script>
 <script id="fwNetwork">
+// An older daemon may not serve boot_requests.js. Hidden panels then load at startup.
+window.fwWhenShown ||= (_, run) => run();
 if (window.location?.search && new URLSearchParams(window.location.search).getAll("demo").some(v => /^(1|true)$/i.test(v))) {
   document.documentElement.dataset.fwDemoMode = "true";
 }
@@ -139,9 +141,11 @@ function fwAfterPaint(work) {
 const FW_RECONNECT_DEBOUNCE_MS = 100;
 const fwRecoveries = new Set();
 let fwReconnectTimer = 0;
+let fwReconnectBound = false;
 function fwOnReconnect(recover) {
   fwRecoveries.add(recover);
-  if (fwRecoveries.size > 1) return;
+  if (fwReconnectBound) return;
+  fwReconnectBound = true;
   const schedule = () => {
     if (document.hidden) return;
     clearTimeout(fwReconnectTimer);
@@ -88035,9 +88039,7 @@ html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
   }
   async function openEditor() {
     if (!rows.length) await refresh();
-    const template = await api("/template");
-    if (spec) return;
-    spec = template;
+    spec = await api("/template");
     fields();
     show(rows.find(r => r.id === picker.value));
     picker.onchange = () => show(rows.find(r => r.id === picker.value));
@@ -88078,10 +88080,12 @@ html body #orchToolsMenu #orchSuggestBtn.fw-tools-suggest[aria-pressed="true"] {
   }
   const report = e => { message.textContent = e.message; };
   const editor = el("userCores");
+  let opening = false;
   const load = () => {
-    if (!editor.open || spec) return;
+    if (!editor.open || spec || opening) return;
+    opening = true;
     message.textContent = "";
-    openEditor().catch(report);
+    openEditor().catch(report).finally(() => { opening = false; });
   };
   // The composer lists need the Cores at startup. Only the editor needs the template.
   refresh().catch(report);

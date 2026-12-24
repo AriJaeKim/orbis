@@ -160,6 +160,7 @@ fn asset_urls(html: &str) -> Vec<(usize, &str)> {
         }
     }
     found.sort_unstable();
+    found.dedup_by_key(|(end, _)| *end);
     found
 }
 
@@ -259,6 +260,13 @@ mod tests {
         assert!(html.contains(&format!("\n  href=\"./assets/styles/app.css?v={css}\">")));
         assert!(html.contains(kept));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_url_reached_from_two_tag_openings_is_listed_once() {
+        let html = "<script <script src=\"/assets/app.js\"></script>";
+        let end = html.find("app.js").unwrap() + "app.js".len();
+        assert_eq!(asset_urls(html), [(end, "app.js")]);
     }
 
     #[test]
