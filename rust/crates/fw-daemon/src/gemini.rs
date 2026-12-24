@@ -23,7 +23,8 @@ const CLI_CADENCE_S: f64 = 600.0;
 /// Slightly above the CLI's own print timeout, so it ends cleanly first.
 const CLI_TIMEOUT: Duration = Duration::from_secs(65);
 const QUOTA_MAX_AGE: Duration = Duration::from_secs(60);
-/// A cold antivirus scan or the first launch after an update can exceed 5 s.
+/// For the background meter only: a cold antivirus scan or the first launch after an
+/// update can exceed 5 s. Request paths pass their own shorter limit.
 const HELP_TIMEOUT: Duration = Duration::from_secs(30);
 const HELP_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// Consecutive failed runs before the probe backs off.
@@ -126,14 +127,14 @@ fn state_file() -> Option<PathBuf> {
 
 /// One build of the CLI: a replaced binary is checked again from scratch.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Identity {
+pub(crate) struct Identity {
     path: PathBuf,
     mtime_ns: u128,
     size: u64,
 }
 
 impl Identity {
-    fn of(exe: &Path) -> Option<Self> {
+    pub(crate) fn of(exe: &Path) -> Option<Self> {
         let meta = fs::metadata(exe).ok()?;
         Some(Self {
             path: exe.to_path_buf(),
@@ -215,6 +216,7 @@ pub(crate) trait Cli {
 
 pub(crate) struct SystemCli {
     quota: Option<crate::t3_quota::T3QuotaConfig>,
+    help_timeout: Duration,
     diagnostics: Option<Value>,
 }
 
@@ -222,8 +224,14 @@ impl SystemCli {
     pub(crate) fn new(quota: Option<crate::t3_quota::T3QuotaConfig>) -> Self {
         Self {
             quota,
+            help_timeout: HELP_TIMEOUT,
             diagnostics: None,
         }
+    }
+
+    pub(crate) fn with_help_timeout(mut self, timeout: Duration) -> Self {
+        self.help_timeout = timeout;
+        self
     }
 }
 
@@ -245,6 +253,7 @@ fn is_valid_cli_executable(exe: &Path) -> bool {
 
 impl Cli for SystemCli {
     fn help(&mut self, exe: &Path) -> Result<(bool, String), &'static str> {
+        self.diagnostics = None;
         if !is_valid_cli_executable(exe) {
             return Err("cli_unavailable");
         }
@@ -252,7 +261,7 @@ impl Cli for SystemCli {
         crate::t3_provider::discover("agy", None).map_err(|_| "cli_unavailable")?;
         command.arg("--help");
         let (started, stderr) = (Instant::now(), StderrTail::default());
-        let result = command_output(command, HELP_TIMEOUT, true, HELP_MAX_BYTES, &stderr);
+        let result = command_output(command, self.help_timeout, true, HELP_MAX_BYTES, &stderr);
         let error = match &result {
             Ok((true, _)) => None,
             Ok((false, _)) => Some("cli_failed"),
@@ -265,6 +274,7 @@ impl Cli for SystemCli {
     }
 
     fn usage(&mut self, exe: &Path, now: f64) -> Result<UsageReport, MeterError> {
+        self.diagnostics = None;
         if !now.is_finite() || !(1.0..=253_402_300_799.0).contains(&now) {
             return Err(MeterError::InvalidClock);
         }

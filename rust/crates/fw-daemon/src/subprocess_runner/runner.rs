@@ -1,6 +1,7 @@
 use super::{
     CANCEL_FORCE_AFTER_MS, CANCEL_WAIT_DEADLINE_MS, MAX_CAPTURE_BYTES, OUTPUT_QUEUE_CHUNKS,
     PIPE_DRAIN_GRACE_MS, build_std_command, prepare_delegate_env,
+    agy_verify::verified_agy,
     capture::{
         ExitReason, MonitorCompletionGuard, OutputDispatchGuard, ProviderSuccessOutcome,
         StreamCapture, StreamOutput, count_in_flight, extract_provider_success_output,
@@ -125,20 +126,6 @@ fn reserve_follow_up(
             state.reserved_slots = state.reserved_slots.saturating_sub(1);
         }
     }))
-}
-
-fn verified_agy(exe: &std::path::Path) -> bool {
-    use crate::gemini::{Cli, SystemCli};
-    exe.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case("agy"))
-        && SystemCli::new(None).help(exe).is_ok_and(|(ok, help)| ok && advertises_agy_modes(&help))
-}
-
-fn advertises_agy_modes(help: &str) -> bool {
-    help.lines().any(|line| {
-        let mut words = line.split_whitespace();
-        words.next() == Some("--mode") && ["plan", "accept-edits", "auto"].iter().all(|mode|
-            line.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').any(|token| token == *mode))
-    })
 }
 
 impl AgentRunner for SubprocessAgentRunner {

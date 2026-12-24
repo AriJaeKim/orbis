@@ -64,6 +64,50 @@ fn a_token_cut_by_the_tail_limit_is_dropped_with_its_line() {
     assert_eq!(endless.redacted(), "");
 }
 
+#[test]
+fn bare_or_truncated_google_tokens_are_redacted() {
+    for token in [
+        FAKE_TOKEN,
+        "ya29.a0Af",
+        "1//0gFixture-Refresh_Token",
+        "1//0g",
+        r"1\/\/0gFixture",
+        "1%2F%2F0gFixture",
+    ] {
+        let stderr = StderrTail::default();
+        stderr.push(format!("refresh failed for {token}\nquota server unreachable").as_bytes());
+        assert_eq!(
+            stderr.redacted(),
+            "refresh failed for <redacted> | quota server unreachable",
+            "{token}"
+        );
+    }
+}
+
+#[test]
+fn redaction_that_grows_the_text_keeps_its_end() {
+    let stderr = StderrTail::default();
+    // Every short path grows into a longer marker, past the size of the raw text.
+    stderr.push("/a/b\n".repeat(700).as_bytes());
+    stderr.push(b"quota server unreachable\n");
+    let tail = stderr.redacted();
+    assert!(tail.contains(fw_core::feedback_scrub::REDACTED), "{tail}");
+    assert!(tail.ends_with("quota server unreachable"), "{tail}");
+}
+
+#[test]
+fn a_new_run_forgets_the_last_failure() {
+    // Neither path is absolute, so both runs stop before they start a process.
+    let exe = Path::new("agy.exe");
+    let mut cli = SystemCli::new(None);
+    cli.diagnostics = Some(json!({"stage": "usage"}));
+    assert_eq!(cli.help(exe), Err("cli_unavailable"));
+    assert_eq!(cli.take_diagnostics(), None);
+    cli.diagnostics = Some(json!({"stage": "help"}));
+    assert!(cli.usage(exe, NOW).is_err());
+    assert_eq!(cli.take_diagnostics(), None);
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn a_timed_out_run_still_yields_its_stderr() {

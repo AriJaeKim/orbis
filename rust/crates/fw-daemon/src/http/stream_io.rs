@@ -7,15 +7,17 @@ use super::*;
 /// consumed from the socket before [`preflight_head`] has verified route, Bearer
 /// authentication, HTTP method, and route-specific body cap.
 pub(super) fn read_request_head(stream: &mut crate::tls::HttpStream, until: Instant) -> io::Result<Vec<u8>> {
+    let result = read_head_until(stream, until);
+    stream.clear_read_deadline();
+    result
+}
+
+fn read_head_until(stream: &mut crate::tls::HttpStream, until: Instant) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     let mut chunk = [0; READ_CHUNK];
     let mut window = Vec::with_capacity(READ_CHUNK + HEAD_END.len() - 1);
     loop {
-        let remaining = until.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        stream.set_read_timeout(Some(remaining))?;
+        stream.set_read_deadline(until, Duration::MAX)?;
         let room = MAX_REQUEST_BYTES + 1 - buf.len();
         let n = match stream.peek(&mut chunk[..room.min(READ_CHUNK)]) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -52,6 +54,8 @@ pub(super) fn read_request_body(
     until: Instant,
 ) -> io::Result<()> {
     let result = read_body_until(stream, buf, body_start, content_len, until);
+    // The rejection below still has to drain what the client sent.
+    stream.clear_read_deadline();
     if result.as_ref().is_err_and(|e| {
         matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
     }) {
@@ -73,11 +77,7 @@ fn read_body_until(
     }
     let mut chunk = vec![0; BODY_READ_CHUNK];
     while buf.len() < total_len {
-        let remaining = until.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        stream.set_read_timeout(Some(remaining.min(BODY_IDLE_DEADLINE)))?;
+        stream.set_read_deadline(until, BODY_IDLE_DEADLINE)?;
         let need = total_len - buf.len();
         let n = match stream.read(&mut chunk[..need.min(BODY_READ_CHUNK)]) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,

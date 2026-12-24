@@ -144,7 +144,10 @@ impl Listener {
             result.map_err(io::Error::other)?;
         }
         let group = negotiated_group(&conn);
-        let tls = BufReader::new(StreamOwned::new(conn, socket.try_clone()?));
+        let tls = BufReader::new(StreamOwned::new(conn, DeadlineSocket {
+            socket: socket.try_clone()?,
+            limit: None,
+        }));
         Ok(HttpStream {
             socket,
             tls: Some(Arc::new(Mutex::new(tls))),
@@ -154,7 +157,51 @@ impl Listener {
     }
 }
 
-type Session = BufReader<StreamOwned<ServerConnection, TcpStream>>;
+/// When reads must end, and how long a single one may wait.
+#[derive(Clone, Copy)]
+struct ReadLimit {
+    until: Instant,
+    idle: Duration,
+}
+
+impl ReadLimit {
+    /// Set `socket` up for its next read, or fail once the time is over.
+    fn arm(self, socket: &TcpStream) -> io::Result<()> {
+        let remaining = self.until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        socket.set_read_timeout(Some(remaining.min(self.idle)))
+    }
+}
+
+/// The socket under a TLS session. One decrypted read can take many socket reads when a
+/// record arrives in pieces, so the limit has to apply here, to each of them. It must also be
+/// set on this handle: on Windows a timeout set on a socket does not reach its clones.
+struct DeadlineSocket {
+    socket: TcpStream,
+    limit: Option<ReadLimit>,
+}
+
+impl Read for DeadlineSocket {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        if let Some(limit) = self.limit {
+            limit.arm(&self.socket)?;
+        }
+        self.socket.read(b)
+    }
+}
+
+impl Write for DeadlineSocket {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.socket.write(b)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
+
+type Session = BufReader<StreamOwned<ServerConnection, DeadlineSocket>>;
 // Worker handoffs duplicate the socket handle. All handles must share the
 // same record sequence and decrypted buffer, including on spawn failure.
 pub struct HttpStream {
@@ -199,8 +246,19 @@ impl HttpStream {
         }
         self.socket.shutdown(how)
     }
-    pub(crate) fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
-        self.socket.set_read_timeout(d)
+    /// End the reads that follow at `until`, or sooner after `idle` without a byte. Plain TCP
+    /// callers must call this before every read; TLS applies it to each socket read itself.
+    pub(crate) fn set_read_deadline(&self, until: Instant, idle: Duration) -> io::Result<()> {
+        let limit = ReadLimit { until, idle };
+        if let Some(tls) = &self.tls {
+            tls.lock().unwrap().get_mut().sock.limit = Some(limit);
+        }
+        limit.arm(&self.socket)
+    }
+    pub(crate) fn clear_read_deadline(&self) {
+        if let Some(tls) = &self.tls {
+            tls.lock().unwrap().get_mut().sock.limit = None;
+        }
     }
     pub(crate) fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> {
         self.socket.set_write_timeout(d)

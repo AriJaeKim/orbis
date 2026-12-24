@@ -48,11 +48,18 @@ impl StderrTail {
         };
         let home = std::env::home_dir().map(|home| home.to_string_lossy().into_owned());
         let known: Vec<&str> = home.as_deref().into_iter().collect();
-        let safe = fw_core::redact::scrub_secrets_only_cow(whole);
+        let safe = fw_core::redact::scrub_google_oauth_cow(whole);
+        let safe = fw_core::redact::scrub_secrets_only_cow(&safe);
+        // Each replaced character can grow into a whole marker. The cap cuts the end, which
+        // is the part worth showing, so it must hold the longest possible result.
+        let max_chars = safe
+            .chars()
+            .count()
+            .saturating_mul(fw_core::feedback_scrub::REDACTED.len());
         let safe = fw_core::feedback_scrub::scrub_feedback_fail_closed(
             &safe,
             &known,
-            STDERR_TAIL_MAX_BYTES,
+            max_chars,
         )
         .text;
         let lines: Vec<&str> = safe

@@ -17,15 +17,6 @@ fn only_scheduled_reports_retain_full_stdout() {
 }
 
 #[test]
-fn agy_help_requires_the_complete_mode_vocabulary() {
-    assert!(advertises_agy_modes("  --mode   Set mode (accept-edits, auto, plan)"));
-    for help in ["", "--model plan auto accept-edits", "--mode auto accept-edits",
-        "--mode plan automatic accept-edits", "--mode unsupported\n--other plan auto accept-edits"] {
-        assert!(!advertises_agy_modes(help));
-    }
-}
-
-#[test]
 fn exited_outcome_appends_survivor_note_without_mutating_reply_source() {
     struct InspectSink;
     impl CompletionSink for InspectSink {

@@ -425,6 +425,18 @@ fn scrub_secret_rules(out: &mut Cow<'_, str>, sig: u16) {
     }
 }
 
+/// Google OAuth access tokens (`ya29.`) and refresh tokens (`1//`, also with JSON-escaped or
+/// percent-encoded slashes) of any length, so a truncated token still matches.
+static GOOGLE_OAUTH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:ya29\.|1(?:\\?/|%2[Ff]){2})[A-Za-z0-9._-]+").unwrap()
+});
+
+/// Redact bare Google OAuth tokens. `1//` also occurs in ordinary URLs with a doubled slash,
+/// so this is kept out of the shared rules and is for diagnostics that may over-redact.
+pub fn scrub_google_oauth_cow(text: &str) -> Cow<'_, str> {
+    GOOGLE_OAUTH.replace_all(text, "<redacted>")
+}
+
 /// Scrub credentials, auth headers, session ids and emails exactly like
 /// [`scrub_for_export_cow`], but keep local home-directory paths as written. Only for
 /// authenticated local display; exports, telemetry and anything that leaves the machine use
