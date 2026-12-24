@@ -102,12 +102,12 @@ fn server_id_is_stable_for_one_request_id() {
 }
 
 #[test]
-fn failed_first_attempt_leaves_one_thread_that_a_resend_continues() {
+fn a_prompt_refused_before_it_is_recorded_takes_its_new_thread_along() {
     let mut f = fixture("create-resend");
     let body = prompt(json!({"id":"thr_new"}), json!({"async":true,"prompt_id":"p1"}));
     let executor = f.config.prompt_executor.take();
     assert_eq!(f.send(&body).0, 503);
-    assert_eq!(f.turns("thr_new"), [pair("user", "Plan the picnic")]);
+    assert!(f.store.lock().unwrap().get_thread("thr_new").is_err());
 
     f.config.prompt_executor = executor;
     assert_eq!(f.send(&body).0, 200);
@@ -139,6 +139,7 @@ fn unusable_requests_create_nothing() {
         (id.clone(), json!({"target_node":"auto","read_only":true}), "create_thread_conflict"),
         (json!({"id":"thr_new","initial_message":"x"}), json!({"record_in_thread":true}), "create_thread_conflict"),
         (json!({"id":"sched-1"}), json!({}), "reserved_thread_id"),
+        (json!({"id":"main-console"}), json!({}), "reserved_thread_id"),
         (json!({"id":"../up"}), json!({}), "invalid_thread_id"),
         (json!({}), json!({}), "create_thread_requires_request_id"),
         (json!({"id":"thr_new","role":"main"}), json!({}), "invalid_request"),
@@ -148,4 +149,57 @@ fn unusable_requests_create_nothing() {
         assert_eq!((status, reply["error"]["code"].as_str().unwrap()), (400, code), "{reply}");
     }
     assert_eq!((f.runs(), f.threads()), (0, 0));
+}
+
+#[test]
+fn a_refusal_keeps_a_thread_someone_else_wrote_to() {
+    let f = fixture("create-discard");
+    let create = |id: &str| {
+        let mut req: PromptRequest = serde_json::from_value(prompt(json!({}), json!({}))).unwrap();
+        req.thread_id = Some(id.into());
+        create_missing(&mut req, Some("p1"), Some(&f.config), Utc::now()).ok().flatten().unwrap()
+    };
+    create("thr_untouched").discard();
+    let written = create("thr_written");
+    append_thread_prompt_message(&f.store.lock().unwrap(), "thr_written", "user", "Mine", Utc::now()).unwrap();
+    written.discard();
+    assert!(f.store.lock().unwrap().get_thread("thr_untouched").is_err());
+    assert_eq!(f.turns("thr_written"), [pair("user", "Mine")]);
+}
+
+#[test]
+fn an_unrelated_thread_is_a_conflict_and_stays_unchanged() {
+    let f = fixture("create-collision");
+    let first = prompt(json!({"id":"thr_new"}), json!({"async":true,"prompt_id":"p1"}));
+    assert_eq!(f.send(&first).0, 200);
+    let before = f.turns("thr_new");
+
+    let mut other = prompt(json!({"id":"thr_new"}), json!({"async":true,"prompt_id":"p2"}));
+    other["prompt"] = json!("Something else");
+    let (status, reply) = f.send(&other);
+    assert_eq!((status, &reply["error"]["code"]), (409, &json!("create_thread_exists")), "{reply}");
+    assert_eq!((f.turns("thr_new"), f.runs()), (before, 1));
+}
+
+#[test]
+fn an_image_prompt_is_saved_once_and_keeps_the_chosen_effort() {
+    let mut f = fixture("create-image");
+    f.config = f.config.with_uploads_dir(f._root.path().join("uploads"));
+    for (id, create) in [
+        ("thr_omitted", json!({"id":"thr_omitted","effort":"high"})),
+        ("thr_repeated", json!({"id":"thr_repeated","effort":"high","initial_message":"Plan the picnic"})),
+    ] {
+        let body = prompt(create, json!({
+            "log_in_thread":true, "prompt_id":id,
+            "attachments":[{"data_url":"data:image/png;base64,iVBORw0KGgpzaG90"}],
+        }));
+        let (status, reply) = f.send(&body);
+        assert_eq!(status, 200, "{reply}");
+        let turns = f.turns(id);
+        assert_eq!(turns.len(), 2, "{turns:?}");
+        assert!(turns[0].1.starts_with("Plan the picnic\n\n![Attached image](/v1/uploads/"), "{turns:?}");
+        let thread = f.store.lock().unwrap().get_thread(id).unwrap();
+        assert!(thread.title.starts_with("Plan the picnic"), "{}", thread.title);
+        assert_eq!(serde_json::to_value(&thread).unwrap()["effort"], "high");
+    }
 }

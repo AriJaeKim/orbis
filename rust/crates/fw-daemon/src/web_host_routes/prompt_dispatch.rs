@@ -229,6 +229,7 @@ fn read_only_console<'a>(
         state.map(|s| s.safety_guardrails.claude_ml_context_isolation), config,
         services.now, None, turn, None, None,
     )?;
+    turn.note_retrieval(&augmentation);
     if resolved.provider != "auto" || !resolved.attachments.is_empty() {
         return Err(denied());
     }
@@ -246,6 +247,14 @@ fn read_only_console<'a>(
         augmentation: Some(augmentation), auto_route_policy: Some(policy),
         started: outcome.started, evidence: false, has_image: false, user_message,
         sent: Some(outcome.sent),
+    })
+}
+
+/// ESTOP is on, or its state cannot be read. Without a thread store there is no
+/// state directory to hold it.
+pub(super) fn estopped(config: &WebHostConfig) -> bool {
+    config.prompt_threads.as_ref().is_some_and(|threads| {
+        threads.lock().map_or(true, |store| crate::estop::active(store.state_dir()))
     })
 }
 
@@ -318,6 +327,9 @@ pub(super) fn delegate_turn<'a>(
     };
     if thread_prompt_interrupted() {
         return error(409, "prompt_interrupted");
+    }
+    if config.is_some_and(estopped) {
+        return error(503, crate::estop::BLOCKED);
     }
     // Placement owns prompt preparation. Never consume queued steers or wakes for a raw packet.
     input["prompt"] = Value::String(req.prompt);
@@ -460,6 +472,24 @@ pub(super) fn dispatch(
         policy
     });
     let explicit = explicit.unwrap_or_default();
+    // Stop or ESTOP can arrive during retrieval. Such a turn stays `accepted` until
+    // it ends: it never counts as running and no provider starts.
+    if thread_prompt_interrupted() {
+        return Ok(Outcome {
+            result: Err(PromptError::InvalidInput("prompt_interrupted".into())),
+            attempts: Vec::new(),
+            started: Instant::now(),
+            sent: SentPrompt {
+                as_prepared: true,
+                history_limit: executor.history_limit(
+                    resolved, auto_route_policy.is_some_and(|p| p.task_routing_applied),
+                ),
+            },
+        });
+    }
+    if config.is_some_and(estopped) {
+        return Err(error(503, crate::estop::BLOCKED));
+    }
     if let Some(running) = turn.durable.as_mut() {
         running.launch()?;
     }
@@ -530,6 +560,7 @@ pub(super) fn dispatch(
             Ok(success) => (Ok(success.output), success.attempts),
             Err(failure) => {
                 if failure.no_eligible_provider && !thread_prompt_interrupted() {
+                    turn.note_marks(trace_store, prompt_id.as_deref());
                     return Err(prompt_execution_response::with_attempts(
                         error(503, "no_eligible_provider"), &failure.attempts,
                     ));

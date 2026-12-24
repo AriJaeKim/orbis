@@ -645,8 +645,7 @@ mod tests {
             excluded_paths: vec![root.join("private").to_str().unwrap().to_owned()],
             ..RagPolicyConfig::default()
         };
-        // Asking for personal files gives the walk its full time, so all of them are checked.
-        let prompt = "recall personal quartzguide";
+        let prompt = "recall quartzguide";
         let input = RagRouteInput::for_prompt(prompt);
         let disabled = DynamicRagStage::with_static_policy(policy.clone(), None);
         assert_eq!(disabled.execute(&input, prompt).prompt, prompt);

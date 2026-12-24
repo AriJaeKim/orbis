@@ -3,12 +3,17 @@
 //!
 //! The thread id is known before anything is stored: the client's own id, or one
 //! derived from its request id. A retry therefore names the same thread, finds it,
-//! and gets the same request receipts as any other send to that thread.
+//! and gets the same request receipts as any other send to that thread. An existing
+//! thread that this request did not create is a conflict, never a silent reuse.
+//!
+//! A request refused before its prompt was recorded takes its new thread with it.
 
 use super::*;
 
 /// Hex digits of the request digest in a derived thread id.
 const DERIVED_ID_DIGITS: usize = 32;
+/// `create_thread` named a thread that another request created.
+const THREAD_EXISTS: &str = "create_thread_exists";
 
 /// Point the request at the thread it wants created. Nothing is stored yet.
 /// Returns that thread's id, or `None` when the request creates no thread.
@@ -26,8 +31,11 @@ pub(super) fn assign_id(req: &mut PromptRequest) -> Result<Option<String>, Respo
         return Err(error(400, "create_thread_conflict"));
     }
     let id = match &create.id {
-        // `sched-` IDs belong to daemon-owned scheduled work threads.
-        Some(id) if crate::threads::is_reserved_scheduled_id(id) => {
+        // `sched-` IDs belong to daemon-owned scheduled work threads, and Main Console
+        // is created by the daemon.
+        Some(id) if crate::threads::is_reserved_scheduled_id(id)
+            || crate::threads::is_main_console_id(id) =>
+        {
             return Err(error(400, "reserved_thread_id"));
         }
         Some(id) => id.clone(),
@@ -54,31 +62,78 @@ fn derived_id(req: &PromptRequest) -> Result<String, Response> {
     Ok(format!("thr_{}", &digest[..DERIVED_ID_DIGITS]))
 }
 
-/// Create the assigned thread unless an earlier attempt already did. The caller
-/// holds the thread's prompt slot, so two attempts cannot both create it.
+/// The thread this request stored, as it was right after creation.
+pub(super) struct CreatedThread {
+    store: Arc<Mutex<ThreadStore>>,
+    id: String,
+    created_at: String,
+    messages: usize,
+}
+
+impl CreatedThread {
+    /// Delete the thread of a request refused before its prompt was recorded.
+    /// A thread that someone else already wrote to stays.
+    pub(super) fn discard(self) {
+        let Ok(store) = self.store.lock() else { return };
+        let untouched = store.get_thread(&self.id).is_ok_and(|thread| {
+            thread.created_at == self.created_at && thread.messages.len() == self.messages
+        });
+        if untouched && let Err(error) = store.delete_thread(&self.id) {
+            eprintln!("warning: failed to remove the thread of a refused prompt: {error}");
+        }
+    }
+}
+
+/// Create the assigned thread, or continue the one an earlier attempt of this same
+/// request created. The store refuses an existing id under its cross-process lock.
+/// Returns the thread only when this call created it.
 pub(super) fn create_missing(
     req: &mut PromptRequest,
+    prompt_id: Option<&str>,
     config: Option<&WebHostConfig>,
     now: DateTime<Utc>,
-) -> Result<(), Response> {
+) -> Result<Option<CreatedThread>, Response> {
     let Some(create) = req.create_thread.take() else {
-        return Ok(());
+        return Ok(None);
     };
-    let store = config
-        .and_then(|cfg| cfg.prompt_threads.as_deref())
-        .and_then(|threads| threads.lock().ok())
-        .ok_or_else(|| error(503, "threads_unavailable"))?;
+    let unavailable = || error(503, "threads_unavailable");
+    let threads = config.and_then(|cfg| cfg.prompt_threads.as_ref()).ok_or_else(unavailable)?;
+    let id = req.thread_id.clone().ok_or_else(unavailable)?;
+    // Only this request's id can produce a derived thread id.
+    let derived = create.id.is_none();
     let mut new = create.into_parts();
-    new.thread.id.clone_from(&req.thread_id);
-    if new.thread.id.as_deref().is_some_and(|id| store.get_thread(id).is_ok()) {
-        return Ok(());
+    new.thread.id = Some(id.clone());
+    if req.log_in_thread {
+        let repeats_prompt = new.initial_message.as_deref().is_none_or(|text| text.trim() == req.prompt.trim());
+        if repeats_prompt && !req.attachments.is_empty() {
+            // The log saves the prompt with its image links, so a first message
+            // without them would be a second copy.
+            new.initial_message = None;
+        } else if new.initial_message.is_none() {
+            // The log recognizes its own prompt as the last message and keeps one copy.
+            new.initial_message = Some(passive_thread_log::stored_text(&req.prompt));
+        }
     }
-    // The logged turn recognizes its own prompt as the last message and keeps one copy.
-    let initial_message = new.initial_message
-        .or_else(|| req.log_in_thread.then(|| passive_thread_log::stored_text(&req.prompt)));
-    crate::runner::create_chat(&store, new.thread, initial_message.as_deref(), new.pending_title, new.effort.as_deref(), now)
-        .map(drop)
-        .map_err(crate::http::map_service_error)
+    let store = threads.lock().map_err(|_| unavailable())?;
+    match crate::runner::create_chat(
+        &store, new.thread, new.initial_message.as_deref(), new.pending_title, new.effort.as_deref(), now,
+    ) {
+        Ok(thread) => Ok(Some(CreatedThread {
+            store: Arc::clone(threads),
+            id,
+            created_at: thread.created_at,
+            messages: thread.messages.len(),
+        })),
+        Err(crate::runner::ServiceError::Conflict(_)) if store.get_thread(&id).is_ok() => {
+            let same_request = derived || config
+                .and_then(|cfg| cfg.journal.as_ref())
+                .zip(prompt_id)
+                .and_then(|(journal, prompt_id)| journal.lookup(prompt_id))
+                .is_some_and(|turn| turn["thread_id"] == id);
+            if same_request { Ok(None) } else { Err(error(409, THREAD_EXISTS)) }
+        }
+        Err(err) => Err(crate::http::map_service_error(err)),
+    }
 }
 
 /// Name the created thread in every successful reply, replays included. The

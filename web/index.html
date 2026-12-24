@@ -35801,6 +35801,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
             if (!current() || signal.aborted) break;
             if (page?.hidden || resumed) continue;
             if (snap?.found) lastSeen = Date.now();
+            if (matchesTurn(snap)) turn.savedByDaemon = true;
             if (snap?.status === "interrupted" && snap.done === true && matchesTurn(snap)
                 && snap.turn.error === "prompt_interrupted") {
               return { ok: false, aborted: true, error: "stopped" };
@@ -38665,7 +38666,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
       // The first prompt of a new chat also creates its thread. Kept until a send succeeds,
       // so a retry repeats the same thread ID.
       const newThread = submitOpts?.livePrompt && replyThreadId ? window.__fwPendingThreadCreates?.get(replyThreadId) : null;
+      let newThreadSaveTried = false;
       const saveNewThread = async () => {
+        newThreadSaveTried = true;
         const created = await newThread.create();
         // 409: an earlier attempt already created it.
         if (created.ok || created.status === 409) {
@@ -38727,9 +38730,15 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         newThread.sent = true;
         const resp = await postRequest(body);
         if (resp.ok) newThread.created();
-        if (resp.status !== 400) return resp;
-        // Older daemons reject unknown `create_thread` with 400 invalid_request: create the thread first.
+        if (resp.status !== 400 && resp.status !== 409) return resp;
         const err = (await resp.clone().json().catch(() => null))?.error;
+        if (resp.status === 409) {
+          if (err?.code !== "create_thread_exists") return resp;
+          // An earlier send, under another prompt ID, already created this chat.
+          newThread.created();
+          return postRequest(existing);
+        }
+        // Older daemons reject unknown `create_thread` with 400 invalid_request: create the thread first.
         if ((err?.code ?? err) !== "invalid_request" || await saveNewThread()) return resp;
         return postRequest(existing);
       };
@@ -38757,12 +38766,20 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         // exception, change the user's default or re-read the current composer.
         promptBody = inlinePromptBody(promptBody);
       }, recover);
+      if ((data?.ok || liveTurn?.savedByDaemon) && window.__fwPendingThreadCreates?.has(replyThreadId)) {
+        // The response was lost, but the daemon has the turn, so it has the thread too.
+        newThread?.created();
+      }
       if (data?.ok === false && data.aborted === true) return stoppedResult();
       if (!resp.ok || !data.ok) {
         const rawErr = data && data.error;
         const errMsg = (rawErr && typeof rawErr === "object")
           ? (rawErr.message || rawErr.code || JSON.stringify(rawErr))
           : (rawErr || ("HTTP " + resp.status));
+        if (newThread && !newThreadSaveTried && window.__fwPendingThreadCreates.has(replyThreadId)) {
+          // A refused prompt leaves no thread. Save the chat, so a reload keeps what was typed.
+          await saveNewThread().catch(() => "");
+        }
         if (ownsView()) {
           $("composerOutputMeta").textContent = "Live Prompter · Error";
           $("composerOutputBody").textContent = "Could not complete prompt: " + errMsg;

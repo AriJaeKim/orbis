@@ -31,6 +31,18 @@ pub(super) struct AdmittedLimits {
     /// Context window that sized the recorded history, for a single known target.
     pub history_window: Option<u64>,
     pub interactive_pin: bool,
+    /// Bytes allowed on top of the user's own prompt, for a turn with frozen context.
+    pub supplement_bytes: Option<usize>,
+}
+
+/// The accepted prompt runs without the retrieved text, and the trace says why.
+fn left_out((mut record, _): RagTrace, reason: &str, prompt: &str) -> RagTrace {
+    record.rag_reason = reason.to_owned();
+    record.rag_status = crate::dynamic_rag::RagStageStatus::Skipped.as_str().to_owned();
+    record.injected_bytes = 0;
+    record.retrieval_receipt.injected_count = 0;
+    let payload = build_rag_trace_payload(&record, prompt.len(), prompt);
+    (record, payload)
 }
 
 impl AdmittedLimits {
@@ -39,7 +51,11 @@ impl AdmittedLimits {
         &self,
         request: &mut ResolvedPromptRequest,
         policy: Option<&mut AutoRoutePolicy>,
+        raw_bytes: usize,
     ) -> Result<(), &'static str> {
+        if let Some(limit) = self.supplement_bytes {
+            routine::refit_supplement(request, raw_bytes, limit).map_err(|()| "dropped_supplement_limit")?;
+        }
         if let Some(window) = self.history_window {
             request.refit_history(window).map_err(|_| "dropped_history_limit")?;
         }
@@ -55,9 +71,10 @@ impl AdmittedLimits {
 }
 
 impl Retrieval {
-    /// Append bounded context to the tail of `prompt`, or return it unchanged.
+    /// Append bounded context to the tail of `prompt`, or return it unchanged. Stop
+    /// ends the wait: this runs on the prompt worker, which owns the interrupt flag.
     pub(super) fn run(&self, prompt: &str) -> (String, RagTrace) {
-        let result = self.stage.execute(
+        let result = self.stage.execute_until(
             &RagRouteInput {
                 prompt: &self.raw_prompt,
                 category: Some(&self.category),
@@ -69,6 +86,7 @@ impl Retrieval {
                 has_inline_file_context: self.has_inline_file_context,
             },
             prompt,
+            &thread_prompt_interrupted,
         );
         let payload = build_rag_trace_payload(&result.trace, prompt.len(), &result.prompt);
         (result.prompt, (result.trace, payload))
@@ -83,26 +101,21 @@ impl Retrieval {
         limits: &AdmittedLimits,
     ) -> RagTrace {
         let (prompt, trace) = self.run(&resolved.prompt);
+        if thread_prompt_interrupted() {
+            return left_out(trace, "prompt_interrupted", &resolved.prompt);
+        }
         if prompt == resolved.prompt {
             return trace;
         }
         let mut candidate = ResolvedPromptRequest { prompt, ..resolved.clone() };
         let mut candidate_policy = policy.clone();
-        match limits.check(&mut candidate, candidate_policy.as_mut()) {
+        match limits.check(&mut candidate, candidate_policy.as_mut(), self.raw_prompt.len()) {
             Ok(()) => {
                 *resolved = candidate;
                 *policy = candidate_policy;
                 trace
             }
-            Err(reason) => {
-                let (mut record, _) = trace;
-                record.rag_reason = reason.to_owned();
-                record.rag_status = crate::dynamic_rag::RagStageStatus::Skipped.as_str().to_owned();
-                record.injected_bytes = 0;
-                record.retrieval_receipt.injected_count = 0;
-                let payload = build_rag_trace_payload(&record, resolved.prompt.len(), &resolved.prompt);
-                (record, payload)
-            }
+            Err(reason) => left_out(trace, reason, &resolved.prompt),
         }
     }
 }

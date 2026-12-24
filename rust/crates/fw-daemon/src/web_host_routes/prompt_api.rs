@@ -25,6 +25,9 @@ pub(super) struct PromptTurn<'a> {
     pub(super) delegate_id: Option<String>,
     /// Thread this request creates, when it carries `create_thread`.
     pub(super) new_thread: Option<String>,
+    /// That thread, once this request stored it. A refusal before the prompt is
+    /// recorded deletes it again.
+    pub(super) created_thread: Option<prompt_new_thread::CreatedThread>,
     pub(super) prompt_fingerprint: Option<String>,
     pub(super) deferred_restore: Option<String>,
     pub(super) defer_cloud_window: bool,
@@ -111,9 +114,12 @@ pub(super) fn respond_api_prompt_inner<'a>(
     {
         return error(409, "thread_prompt_already_running");
     }
-    if let Err(response) = prompt_new_thread::create_missing(&mut req, config, now) {
-        return response;
-    }
+    turn.created_thread = match prompt_new_thread::create_missing(
+        &mut req, options.prompt_id.as_deref(), config, now,
+    ) {
+        Ok(created) => created,
+        Err(response) => return response,
+    };
     let managed = match crate::managed::load(config) {
         Ok(policy) => policy,
         Err(_) => return error(503, crate::managed::UNAVAILABLE),
@@ -583,12 +589,13 @@ pub(super) fn respond_api_prompt_inner<'a>(
             cli_arguments,
             history_window: turn.history_window,
             interactive_pin: turn.interactive_pin,
+            supplement_bytes: config
+                .and_then(|cfg| cfg.frozen_context.as_ref())
+                .map(|_| crate::context_packet::Audience::Orchestrator.bytes()),
         },
         config,
     );
-    if let Some((running, (trace, _))) = turn.durable.as_mut().zip(augmentation.rag.as_ref()) {
-        running.rag_ms = Some(trace.rag_latency_ms);
-    }
+    turn.note_retrieval(&augmentation);
     let dispatch = prompt_dispatch::Dispatch {
         recording: recording.is_some(),
         recorded_prompt: user_message.as_ref().map_or(&raw_prompt, |message| &message.content),

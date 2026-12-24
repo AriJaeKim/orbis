@@ -90,17 +90,66 @@ test("the first prompt creates its thread in one request and shows Sent when acc
   assert.ok(events.includes("history read"), "an existing thread is still read first");
 });
 
-test("a retry repeats the same thread and prompt IDs", async () => {
-  let fail = true;
-  const { ctx, window, events, requests } = setup((...args) => fail ? reply(503, { ok: false, error: "busy" }) : accept(...args));
+const threadSaved = (body) => reply(201, { thread: { id: body.id } });
+const refusal = (status, code) => reply(status, { ok: false, error: { code } });
+
+test("a refused prompt saves its chat, and a retry continues it", async () => {
+  let refused = true;
+  const { ctx, window, requests } = setup((url, body) =>
+    url === "/v1/threads" ? threadSaved(body) : refused ? refusal(503, "estop_active") : accept(url, body));
+  const result = await ctx.dispatchLiveOrchPrompt("Plan the picnic");
+  assert.deepEqual([result.ok, result.error], [false, "estop_active"]);
+  const id = window.__fwActiveChatThreadId;
+  assert.deepEqual(requests.map(([url]) => url), ["/v1/prompt", "/v1/threads"]);
+  assert.equal(requests[1][1].id, id);
+  assert.equal(requests[1][1].initial_message, "Plan the picnic");
+  assert.equal(window.__fwPendingThreadCreates.size, 0);
+  assert.equal(ctx.allThreads[0].persisted, true);
+
+  refused = false;
+  const { prompt_id: promptId } = requests[0][1];
+  await ctx.dispatchLiveOrchPrompt("Plan the picnic", { targetThreadId: id, skipEnsureThread: true, promptId });
+  const retry = requests[2][1];
+  assert.deepEqual([retry.thread_id, retry.prompt_id, retry.create_thread], [id, promptId, undefined]);
+});
+
+test("a retry repeats the same thread and prompt IDs while the chat is unsaved", async () => {
+  let down = true;
+  const { ctx, window, events, requests } = setup((...args) => down ? refusal(503, "busy") : accept(...args));
   assert.equal((await ctx.dispatchLiveOrchPrompt("Plan the picnic")).ok, false);
   const id = window.__fwActiveChatThreadId;
   assert.equal(window.__fwPendingThreadCreates.get(id).sent, true);
-  fail = false;
-  const { prompt_id: promptId } = requests[0][1];
+  down = false;
+  const prompts = () => requests.filter(([url]) => url === "/v1/prompt").map(([, body]) => body);
+  const { prompt_id: promptId } = prompts()[0];
   await ctx.dispatchLiveOrchPrompt("Plan the picnic", { targetThreadId: id, skipEnsureThread: true, promptId });
-  assert.deepEqual(requests.map(([, body]) => [body.create_thread.id, body.prompt_id]), [[id, promptId], [id, promptId]]);
+  assert.deepEqual(prompts().map((body) => [body.create_thread.id, body.prompt_id]), [[id, promptId], [id, promptId]]);
   assert.ok(events.includes("history read"), "the first try may have saved a turn");
+});
+
+test("a first prompt whose response was lost marks its chat saved once recovered", async () => {
+  const { ctx, window, requests } = setup(() => { throw new TypeError("Failed to fetch"); });
+  const result = await ctx.dispatchLiveOrchPrompt("Plan the picnic");
+  assert.equal(result.reply, "answer", JSON.stringify(result));
+  assert.equal(window.__fwPendingThreadCreates.size, 0);
+  assert.equal(ctx.allThreads[0].persisted, true);
+  assert.equal(requests.length, 1);
+});
+
+test("a chat that an earlier send created continues without creating it again", async () => {
+  const { ctx, window, requests } = setup((url, body) =>
+    body.create_thread ? refusal(409, "create_thread_exists") : accept(url, body));
+  assert.equal((await ctx.dispatchLiveOrchPrompt("Plan the picnic")).ok, true);
+  const [first, second] = requests.map(([, body]) => body);
+  assert.deepEqual([requests.length, second.thread_id, second.create_thread], [2, first.create_thread.id, undefined]);
+  assert.equal(window.__fwPendingThreadCreates.size, 0);
+});
+
+test("another conflict is reported, not sent again", async () => {
+  const { ctx, requests } = setup((url, body) =>
+    url === "/v1/threads" ? threadSaved(body) : refusal(409, "thread_busy"));
+  assert.equal((await ctx.dispatchLiveOrchPrompt("Plan the picnic")).ok, false);
+  assert.deepEqual(requests.map(([url]) => url), ["/v1/prompt", "/v1/threads"]);
 });
 
 test("an older daemon gets the thread first, then the same prompt", async () => {

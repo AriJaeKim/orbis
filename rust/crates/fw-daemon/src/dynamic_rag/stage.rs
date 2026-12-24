@@ -18,21 +18,27 @@ use std::{
 /// The walk keeps the hits found by then, or falls back to the index results.
 const IMPLICIT_FILE_WALK_BUDGET_MS: u64 = 15;
 
-/// Words that ask for personal files or logs, which may use the longer walk.
+/// How often a waiting stage checks whether its caller gave up.
+const INTERRUPT_POLL_MS: u64 = 20;
+
+/// Words that ask for a file, note or log. The walk then gets its full time, even
+/// when the symbol index already filled the page.
 fn asks_for_files(query: &str) -> bool {
     query.split(|c: char| !c.is_alphanumeric()).any(|word| {
         matches!(
             word.to_ascii_lowercase().as_str(),
             "personal" | "log" | "logs" | "logging" | "crash" | "crashes" | "txt"
+                | "note" | "notes" | "file" | "files" | "document" | "documents" | "doc" | "docs"
+                | "md" | "pdf" | "recall" | "meeting" | "summary"
         )
     })
 }
 
 /// Time for the file walk, given what is `remaining` of the retrieval timeout.
-fn file_walk_budget(explicit_files: bool, remaining: Duration) -> Duration {
+fn file_walk_budget(full_walk: bool, remaining: Duration) -> Duration {
     // Leave time for the worker to return after reaching the scanner's deadline.
     let half = remaining / 2;
-    if explicit_files {
+    if full_walk {
         half
     } else {
         half.min(Duration::from_millis(IMPLICIT_FILE_WALK_BUDGET_MS))
@@ -170,6 +176,18 @@ impl DynamicRagStage {
     /// to the user-turn tail, and fails open cleanly when no index is available.
     #[must_use]
     pub fn execute(&self, input: &RagRouteInput<'_>, user_prompt: &str) -> RagStageResult {
+        self.execute_until(input, user_prompt, &|| false)
+    }
+
+    /// `execute`, given up as soon as `interrupted` says the caller no longer waits.
+    /// It is asked on the calling thread.
+    #[must_use]
+    pub fn execute_until(
+        &self,
+        input: &RagRouteInput<'_>,
+        user_prompt: &str,
+        interrupted: &dyn Fn() -> bool,
+    ) -> RagStageResult {
         let started = Instant::now();
         let mut retrieval_receipt = RetrievalReceipt {
             project_scope: if input.project.is_some() {
@@ -295,7 +313,7 @@ impl DynamicRagStage {
             PolicySource::Static(_) => None,
             PolicySource::Store(store) => Some(store.state_dir().to_owned()),
         };
-        let (outcome, mut stage_timings) = run_retriever_with_timeout(timeout, move |times| {
+        let (outcome, mut stage_timings) = run_retriever_with_timeout(timeout, interrupted, move |times| {
             let retrieval_started = Instant::now();
             let existing =
                 retriever
@@ -341,13 +359,15 @@ impl DynamicRagStage {
                 {
                     return existing;
                 }
+                // Without an index the files are the only source.
+                let full_walk = explicit_files || retriever.is_none();
                 let remaining = timeout.saturating_sub(retrieval_started.elapsed());
                 let Some(personal) = personal_rag::search(
                     &visibility,
                     router.config(),
                     &query,
                     max_hits,
-                    file_walk_budget(explicit_files, remaining),
+                    file_walk_budget(full_walk, remaining),
                 ) else {
                     return existing;
                 };
@@ -510,6 +530,7 @@ fn merge_personal_hits(
 
 fn run_retriever_with_timeout(
     timeout: Duration,
+    interrupted: &dyn Fn() -> bool,
     retrieve: impl FnOnce(&mut RagStageTimings) -> RagRetrievalOutcome + Send + 'static,
 ) -> (RagRetrievalOutcome, RagStageTimings) {
     static ACTIVE: std::sync::LazyLock<Arc<std::sync::atomic::AtomicUsize>> =
@@ -534,14 +555,20 @@ fn run_retriever_with_timeout(
     if spawn_res.is_err() {
         return (RagRetrievalOutcome::Unavailable, RagStageTimings::default());
     }
-    match rx.recv_timeout(timeout) {
-        Ok(outcome) => outcome,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            cancel.signal();
-            (RagRetrievalOutcome::Timeout, RagStageTimings::default())
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            (RagRetrievalOutcome::Unavailable, RagStageTimings::default())
+    let deadline = Instant::now() + timeout;
+    let poll = Duration::from_millis(INTERRUPT_POLL_MS);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left.min(poll)) {
+            Ok(outcome) => return outcome,
+            Err(mpsc::RecvTimeoutError::Timeout) if left > poll && !interrupted() => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                cancel.signal();
+                return (RagRetrievalOutcome::Timeout, RagStageTimings::default());
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return (RagRetrievalOutcome::Unavailable, RagStageTimings::default());
+            }
         }
     }
 }
@@ -675,6 +702,26 @@ mod tests {
     }
 
     #[test]
+    fn a_caller_that_gives_up_ends_the_wait_and_cancels_the_retriever() {
+        let (cancelled, seen) = mpsc::channel();
+        let polls = std::cell::Cell::new(0);
+        let interrupted = || {
+            polls.set(polls.get() + 1);
+            polls.get() == 2
+        };
+        // Only a cancel ends this retriever, so a missed one fails the test.
+        let (outcome, _) = run_retriever_with_timeout(Duration::from_secs(60), &interrupted, move |_| {
+            while !super::super::cancel::cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            cancelled.send(()).unwrap();
+            RagRetrievalOutcome::Timeout
+        });
+        assert!(matches!(outcome, RagRetrievalOutcome::Timeout));
+        seen.recv_timeout(Duration::from_secs(5)).expect("the retriever was cancelled");
+    }
+
+    #[test]
     fn implicit_file_walk_is_capped_and_never_exceeds_half_the_remaining_time() {
         let stage = Duration::from_millis(RAG_STAGE_TIMEOUT_MS);
         assert_eq!(file_walk_budget(false, stage), Duration::from_millis(IMPLICIT_FILE_WALK_BUDGET_MS));
@@ -685,11 +732,12 @@ mod tests {
     }
 
     #[test]
-    fn only_words_for_personal_files_or_logs_ask_for_the_longer_walk() {
-        for query in ["show the crash logs", "Personal notes", "open notes.TXT"] {
+    fn only_words_for_files_notes_or_logs_ask_for_the_longer_walk() {
+        for query in ["show the crash logs", "Personal notes", "open notes.TXT",
+            "recall quartzguide", "that README.md", "last meeting", "Summary of the PDF"] {
             assert!(asks_for_files(query), "{query}");
         }
-        for query in ["explain the login flow", "architecture of the catalog", ""] {
+        for query in ["explain the login flow", "architecture of the catalog", "profile the documentary", ""] {
             assert!(!asks_for_files(query), "{query}");
         }
     }

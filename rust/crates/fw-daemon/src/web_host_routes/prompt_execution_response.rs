@@ -60,10 +60,8 @@ pub(super) fn execution_response(
         .and_then(|(store, id)| tool_calls::collect(store, id));
     if let Some(running) = turn.durable.as_mut() {
         running.tool_calls = tool_calls.as_ref().map(Value::to_string);
-        if let Some(marks) = trace_store.zip(prompt_id.as_deref()).and_then(|(store, id)| store.marks(id)) {
-            running.marks = marks;
-        }
     }
+    turn.note_marks(trace_store, prompt_id.as_deref());
     if let Some(log) = turn.log.as_mut() {
         log.tool_calls.clone_from(&tool_calls);
     }
