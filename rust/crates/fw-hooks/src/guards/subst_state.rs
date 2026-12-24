@@ -5,6 +5,8 @@
 //! ambiguous position keeps the frame open: `case` is honored, `esac` is not.
 #![forbid(unsafe_code)]
 
+use super::ansi_c::ends_in_escape;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum QuoteCtx {
     Unquoted,
@@ -55,13 +57,16 @@ fn continuation_len(bytes: &[u8], i: usize) -> usize {
 
 fn at_word_start(bytes: &[u8], mut i: usize) -> bool {
     loop {
-        if i >= 2 && &bytes[i - 2..i] == b"\\\n" {
-            i -= 2;
-        } else if i >= 3 && &bytes[i - 3..i] == b"\\\r\n" {
-            i -= 3;
-        } else {
+        let len = match &bytes[..i] {
+            [.., b'\\', b'\n'] => 2,
+            [.., b'\\', b'\r', b'\n'] => 3,
+            _ => break,
+        };
+        // The second backslash of a pair continues no line.
+        if !ends_in_escape(&bytes[..=i - len]) {
             break;
         }
+        i -= len;
     }
     i == 0
         || bytes[i - 1].is_ascii_whitespace()

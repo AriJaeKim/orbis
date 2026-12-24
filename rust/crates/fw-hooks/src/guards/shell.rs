@@ -11,7 +11,7 @@ use super::{
         holds_grants, is_dotnet_file_op, is_dotnet_folder_op, names_controls, protected,
         self_repo_guard,
     },
-    start_process, unicode,
+    start_process, text_readings, unicode,
     wrappers::{shell_command, wrapper_dir},
     Checked, Failure,
 };
@@ -421,15 +421,17 @@ fn budget_or_hardline(text: &str) -> Finding {
     hardline::fallback_inspect(text).map_or(Finding::ParserBudgetExceeded, Finding::Hardline)
 }
 
-/// Bash has fewer blanks than most of the checks know, so text with others is also inspected with
-/// those as plain text.
+/// The strictest finding for the text and its other readings.
 pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option<Finding> {
-    let found = inspect_text(text, cwd, powershell);
-    if powershell || found.is_some_and(Finding::is_deny) {
-        return found;
+    let mut found = inspect_text(text, cwd, powershell);
+    for reading in text_readings::others(text, powershell) {
+        if found.is_some_and(Finding::is_deny) {
+            break;
+        }
+        let other = inspect_text(&reading, cwd, powershell);
+        found = other.filter(|f| f.is_deny()).or(found).or(other);
     }
-    let plain = unicode::as_plain(text, false).and_then(|v| inspect_text(&v, cwd, false));
-    plain.filter(|p| p.is_deny()).or(found).or(plain)
+    found
 }
 
 fn inspect_text(text: &str, cwd: Option<&str>, powershell: bool) -> Option<Finding> {
@@ -473,8 +475,8 @@ fn inspect_text(text: &str, cwd: Option<&str>, powershell: bool) -> Option<Findi
         if depth > 4 {
             return Some(budget_or_hardline(text));
         }
-        if let Some(plain) = unicode::decoded_plain(&raw_body, depth, powershell) {
-            pending.push((plain, depth, local.clone(), powershell, detection_only));
+        for reading in text_readings::nested(&raw_body, depth, powershell) {
+            pending.push((reading, depth, local.clone(), powershell, detection_only));
         }
         let body = if depth > 0 && !powershell && raw_body.contains("<<") {
             match heredoc::mask_nested_heredoc_bodies(&raw_body, shadowed) {

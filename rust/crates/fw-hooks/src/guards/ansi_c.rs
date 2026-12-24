@@ -10,25 +10,27 @@ use super::subst_state::{QuoteCtx, SubstParenState};
 use super::{heredoc, unicode, Failure};
 
 /// Whether `#` at `index` starts a shell comment (must begin a word and not follow an odd
-/// number of backslashes).
+/// number of backslashes). A line continuation before it joins it to the text of the line above.
 pub(super) fn is_shell_comment_start(command: &str, index: usize) -> bool {
     let bytes = command.as_bytes();
     if bytes.get(index) != Some(&b'#') {
         return false;
     }
-    if index == 0 {
-        return true;
+    let mut before = &bytes[..index];
+    while let Some((&prev, rest)) = before.split_last() {
+        let escaped = ends_in_escape(rest);
+        if prev != b'\n' || !escaped {
+            return !escaped
+                && (prev.is_ascii_whitespace() || matches!(prev, b';' | b'&' | b'|' | b'('));
+        }
+        before = &rest[..rest.len() - 1];
     }
-    let prev = bytes[index - 1];
-    if !(prev.is_ascii_whitespace() || matches!(prev, b';' | b'&' | b'|' | b'(')) {
-        return false;
-    }
-    let backslashes = bytes[..index - 1]
-        .iter()
-        .rev()
-        .take_while(|&&b| b == b'\\')
-        .count();
-    backslashes % 2 == 0
+    true
+}
+
+/// Whether the last backslash escapes the character after the text.
+pub(super) fn ends_in_escape(bytes: &[u8]) -> bool {
+    bytes.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
 }
 
 fn skip_continuations(bytes: &[u8], mut i: usize) -> usize {
