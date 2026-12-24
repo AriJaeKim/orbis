@@ -37,9 +37,9 @@ Line counts include inline tests.
 | Crate | Targets | Module files | Entry points and largest sources (lines) |
 | --- | --- | --- | --- |
 | fw-cli | `lib fw_cli`, `bin fleet-watch` | 26 | `lib.rs (1146)`, `main.rs (15)`, `doctor.rs (2061)`, `providers.rs (1184)`, `path_safety.rs (1003)` |
-| fw-contract | `lib fw_contract` | 24 | `lib.rs (352)`, `work.rs (705)`, `thread_api.rs (691)`, `delegation_contract.rs (545)` |
+| fw-contract | `lib fw_contract` | 24 | `lib.rs (352)`, `thread_api.rs (719)`, `work.rs (705)`, `delegation_contract.rs (545)` |
 | fw-core | `lib fw_core` | 110 | `lib.rs (74)`, `maximize_usage.rs (2906)`, `standalone_cutover.rs (2155)`, `rag_compact.rs (2133)` |
-| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1032 | `lib.rs (184)`, `main.rs (534)`, `web_host_routes.rs (10429)`, `http.rs (9988)`, `rag_sqlite.rs (2932)` |
+| fw-daemon | `lib fw_daemon`, `bin fw-daemon`, `bin fw-golden`, `bin fw-golden-worker` | 1041 | `lib.rs (184)`, `main.rs (534)`, `web_host_routes.rs (10429)`, `http.rs (9988)`, `rag_sqlite.rs (2932)` |
 | fw-hooks | `lib fw_hooks`, `bin fw-hook-shim` | 42 | `lib.rs (32)`, `main.rs (135)`, `team_gate.rs (2514)`, `handoff_snapshot.rs (2155)`, `core_compat/storage.rs (1599)` |
 | fw-mcp | `lib fw_mcp`, `bin fw-mcp` | 68 | `lib.rs (47)`, `main.rs (297)`, `tools/team_gate.rs (1807)`, `tools/delegate_tools.rs (1578)`, `tools/usage_history.rs (1434)` |
 | fw-meters | `lib fw_meters` | 23 | `lib.rs (41)`, `process.rs (841)`, `ledger.rs (767)`, `meter.rs (647)` |
@@ -454,40 +454,40 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L15352`, `proj
 | mainConsoleRouteScript | 66154–66230 | `__fwMainConsoleRoute` |
 | sideChatScript | 66232–66437 | `__fwSideChat` |
 | fwFleetMeshScript | 66442–67041 | — |
-| fwWebviewQuickWinsScript | 73268–73268 | `__fwLayerOccluded`, `__fwRenderDrawerButton`, `__fwSetDesktopSidebarCollapsed`, `__fwToggleLeftSidebar` |
-| fwOrchThinkingPipelineScript | 73275–73275 | `__fwRefreshOrchPipeline`, `__fwSyncFloatingAgentPill` |
-| fwServerOrigins | 73306–73326 | — |
-| fwWaveDEControlsScript | 73327–73814 | — |
-| fwWaveABCLogoScript | 73896–77189 | `__fwRefreshVectorCatalog` |
-| fwCustomConfigScript | 77229–78404 | `__fwOpenCustomConfigModal`, `__fwRenderCustomConfigs` |
-| fwAutoModePr4UiScript | 78493–78945 | `__fwAutoModePr4Wired`, `__fwRenderAdhocChips` |
-| fwUiPolishPass2Script | 79991–80069 | `__fwUiPolishPass2Wired` |
-| fwOrbisTraceOrbitScript | 80072–83688 | — |
-| fwPass3OrbitTimelineScript | 83691–85219 | `__fwFlushOfflinePrompts`, `__fwIsConnectionOffline`, `__fwPass3OrbitTimelineWired`, `__fwPendingOfflinePrompts`, `__fwQueueOfflinePrompt`, `__fwTailscaleOffline` |
-| fwPass4PhonePolishScript | 85221–85339 | — |
-| fwFinalBootRevealScript | 85340–85364 | — |
-| fwToolsMicAttach20261210Script | 85523–85523 | `__fwSaveBacklogOn` |
-| fwMessageBubbles | 85683–85822 | `__fwMessageBubblePoll` |
-| pqTlsSettings | 85823–85863 | — |
-| fwPhoneSettings20261210 | 85864–85981 | — |
-| fwDesktopDrawersResizerScript | 86040–86228 | `__fwResetDrawerWidths` |
-| fwPolishBatch10Items20261210Script | 86231–86322 | `__fwSyncScrollBottomBtn` |
-| fwHeaderAndGesturesPolish20261210Script | 86325–86325 | — |
-| fwFourItemMicropass20261210Script | 86434–86517 | — |
-| fwOrbisKpiCompactObserver20261210 | 86520–86540 | — |
-| fwEightItemPolish20261210Script | 86543–86543 | `__fwSyncCompactChatsBubble` |
-| fwSettingsSectionsScript | 86544–86544 | — |
-| studioWallpaperControls | 86776–86800 | — |
-| fwLiveWallpaper20261210Script | 86801–87546 | — |
-| fwAutoReloadWatcher | 87547–87618 | — |
-| fwT3VisualsAndSecretsScript | 87619–87619 | `__fwPollPendingSecrets` |
-| orchReplyDisclosure | 87690–87825 | — |
-| userCoreEditor | 87826–87951 | — |
-| environmentProfiles | 88178–88297 | — |
-| fwSettingsSearchScript | 88299–88347 | — |
-| fwParallelLanesScript | 88349–88510 | — |
-| fwAgentRulesEditorScript | 88521–88521 | — |
-| fwRemoteAccessStatusScript | 88526–88526 | — |
+| fwWebviewQuickWinsScript | 73270–73270 | `__fwLayerOccluded`, `__fwRenderDrawerButton`, `__fwSetDesktopSidebarCollapsed`, `__fwToggleLeftSidebar` |
+| fwOrchThinkingPipelineScript | 73277–73277 | `__fwRefreshOrchPipeline`, `__fwSyncFloatingAgentPill` |
+| fwServerOrigins | 73308–73328 | — |
+| fwWaveDEControlsScript | 73329–73816 | — |
+| fwWaveABCLogoScript | 73898–77191 | `__fwRefreshVectorCatalog` |
+| fwCustomConfigScript | 77231–78406 | `__fwOpenCustomConfigModal`, `__fwRenderCustomConfigs` |
+| fwAutoModePr4UiScript | 78495–78947 | `__fwAutoModePr4Wired`, `__fwRenderAdhocChips` |
+| fwUiPolishPass2Script | 79993–80071 | `__fwUiPolishPass2Wired` |
+| fwOrbisTraceOrbitScript | 80074–83690 | — |
+| fwPass3OrbitTimelineScript | 83693–85221 | `__fwFlushOfflinePrompts`, `__fwIsConnectionOffline`, `__fwPass3OrbitTimelineWired`, `__fwPendingOfflinePrompts`, `__fwQueueOfflinePrompt`, `__fwTailscaleOffline` |
+| fwPass4PhonePolishScript | 85223–85341 | — |
+| fwFinalBootRevealScript | 85342–85366 | — |
+| fwToolsMicAttach20261210Script | 85525–85525 | `__fwSaveBacklogOn` |
+| fwMessageBubbles | 85685–85824 | `__fwMessageBubblePoll` |
+| pqTlsSettings | 85825–85865 | — |
+| fwPhoneSettings20261210 | 85866–85983 | — |
+| fwDesktopDrawersResizerScript | 86042–86230 | `__fwResetDrawerWidths` |
+| fwPolishBatch10Items20261210Script | 86233–86324 | `__fwSyncScrollBottomBtn` |
+| fwHeaderAndGesturesPolish20261210Script | 86327–86327 | — |
+| fwFourItemMicropass20261210Script | 86436–86519 | — |
+| fwOrbisKpiCompactObserver20261210 | 86522–86542 | — |
+| fwEightItemPolish20261210Script | 86545–86545 | `__fwSyncCompactChatsBubble` |
+| fwSettingsSectionsScript | 86546–86546 | — |
+| studioWallpaperControls | 86778–86802 | — |
+| fwLiveWallpaper20261210Script | 86803–87548 | — |
+| fwAutoReloadWatcher | 87549–87620 | — |
+| fwT3VisualsAndSecretsScript | 87621–87621 | `__fwPollPendingSecrets` |
+| orchReplyDisclosure | 87692–87827 | — |
+| userCoreEditor | 87828–87953 | — |
+| environmentProfiles | 88180–88299 | — |
+| fwSettingsSearchScript | 88301–88349 | — |
+| fwParallelLanesScript | 88351–88512 | — |
+| fwAgentRulesEditorScript | 88523–88523 | — |
+| fwRemoteAccessStatusScript | 88528–88528 | — |
 
 ### Settings groups
 
@@ -557,9 +557,9 @@ Tab IDs (first button, Orbis uses the constellation ID) · `chats L15352`, `proj
 | Quick Connect | 50627 |
 | Per-Provider Granularity | 50632 |
 | Import & Export | 62328 |
-| Reset Layout (Per Page) | 72733 |
-| Drawer Swipes | 72872 |
-| Auto Mode Policy & Routing Matrix | 78619 |
+| Reset Layout (Per Page) | 72735 |
+| Drawer Swipes | 72874 |
+| Auto Mode Policy & Routing Matrix | 78621 |
 
 ### Global contracts
 
@@ -653,7 +653,7 @@ Native prompts and recorded web prompts both use `assemble_thread_messages`.
 | Web | 153 files matching `tests/*.test.*` |
 | Android web settings | `tests/fw_android/phone_settings.test.js` is counted separately from Web. |
 | Live daemon E2E | `tests/test_live_daemon_regression.py` starts a built `fw-daemon` on a loopback port with a temporary state directory and checks the HTTP and dashboard contract |
-| Desktop | 206 files matching `desktop/src/**/*.test.*` |
+| Desktop | 208 files matching `desktop/src/**/*.test.*` |
 | OSS metadata and privacy | 2 files matching `tests/test_oss_*.py` |
 | CORE | `python -I -B -X utf8 tools/verify.py --suite core` on the proposed commit |
 

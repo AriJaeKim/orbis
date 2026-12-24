@@ -7,6 +7,9 @@ use crate::{
 };
 use std::sync::Arc;
 
+#[path = "thread_ownership/cached_tests.rs"]
+mod cached_tests;
+
 struct Online;
 impl ServiceProbeBackend for Online {
     fn probe_services(&self) -> BTreeMap<String, LocalServiceStatus> {

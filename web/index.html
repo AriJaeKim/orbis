@@ -68313,15 +68313,17 @@ function fwRecentWork(host, work) {
     });
   }
   const T3_FIRST_PAGE_TTL_MS = 2500;
-  let t3FirstPending, t3FirstPage, t3FirstExpiresMs = 0;
+  let t3FirstPending, t3FirstPage, t3FirstTag, t3FirstExpiresMs = 0;
   function t3ListPage(offset = 0, force = false) {
     if (offset) return t3Request(T3_THREADS + "?offset=" + offset);
     if (t3FirstPending) return t3FirstPending;
     if (force) t3FirstExpiresMs = 0;
     if (Date.now() < t3FirstExpiresMs) return Promise.resolve(t3FirstPage);
-    t3FirstPending = t3Request(T3_THREADS + "?offset=0").then(page => {
+    const poll = { etag: t3FirstTag };
+    t3FirstPending = t3Request(T3_THREADS + "?offset=0", null, undefined, poll).then(fresh => {
+      const page = fresh || t3FirstPage; // An unchanged list answers 304 without a body.
       if (Array.isArray(page?.threads)) {
-        t3FirstPage = page;
+        [t3FirstPage, t3FirstTag] = [page, poll.etag];
         t3FirstExpiresMs = Date.now() + T3_FIRST_PAGE_TTL_MS;
       }
       return page;

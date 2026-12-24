@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { HostBadge } from "../HostBadge";
 import { formatCompactThreadLabel } from "../threadLabel";
 import { FLEET_ORCHESTRATOR_ID } from "./subagentTreeAdapter";
@@ -39,6 +39,8 @@ export interface SubagentInspectorDrawerProps {
   onClose: () => void;
   onBack?: () => void;
   onStop?: (nodeId: string) => Promise<void> | void;
+  /** Extra detail for the selected agent, such as its messages. */
+  renderDetail?: (nodeId: string) => ReactNode;
   disableEscape?: boolean;
   maxDepth?: number;
   title?: string;
@@ -262,6 +264,7 @@ export function SubagentInspectorDrawer({
   onClose,
   onBack,
   onStop,
+  renderDetail,
   disableEscape = false,
   maxDepth = DEFAULT_MAX_DEPTH,
   title = "Agents",
@@ -424,6 +427,8 @@ export function SubagentInspectorDrawer({
                   <p className="fw-subagent-prose">{redactedSummary}</p>
                 </div>
               ) : null}
+
+              {renderDetail?.(selectedNode.id)}
 
               <div className="fw-subagent-block">
                 <h4 className="fw-subagent-section-label">Redacted Log Stream</h4>

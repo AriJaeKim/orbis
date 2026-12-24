@@ -191,6 +191,8 @@ async function fetchWithTimeout(
   keepTimeoutForBody = false,
 ): Promise<TimedFetch> {
   const controller = typeof AbortController === "function" ? new AbortController() : null;
+  if (init.signal?.aborted) controller?.abort();
+  init.signal?.addEventListener("abort", () => controller?.abort(), { once: true });
   const deadlineMs = Date.now() + timeoutMs;
   let timedOut = false;
   let timeoutListener: (() => void) | null = null;
@@ -234,6 +236,7 @@ interface BrowserJsonRequestOptions {
   requireSchemaVersion?: boolean;
   allowAuthRefresh?: boolean;
   onResponse?: (response: Response, parsed: unknown) => JsonObject | undefined;
+  signal?: AbortSignal;
 }
 
 /**
@@ -275,8 +278,7 @@ async function authenticatedRequest(options: BrowserJsonRequestOptions, media = 
       active = await fetchWithTimeout(
         path,
         {
-          method,
-          headers,
+          method, headers, signal: options.signal,
           ...privacy,
           ...(serializedBody !== undefined ? { body: serializedBody } : {}),
         },

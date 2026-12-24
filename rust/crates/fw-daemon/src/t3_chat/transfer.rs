@@ -147,7 +147,9 @@ fn call(live: &LiveServices, name: &str, args: Value) -> Transfer<Value> {
     let dir = live.bridge_userdata.as_deref().ok_or("t3_unavailable")?;
     let port = bridge(Some(live)).filter(|b| b.up).ok_or("t3_unavailable")?.port;
     // No CLI equivalent preserves the takeover key or confirms an archive.
-    mcp::handoff(dir, port, name, args).map_err(|err| transfer_error(name, err))
+    let result = mcp::handoff(dir, port, name, args).map_err(|err| transfer_error(name, err));
+    super::cache::forget(dir);
+    result
 }
 
 pub(crate) fn transfer_error(name: &str, err: super::DeliveryError) -> &'static str {
@@ -183,11 +185,11 @@ pub(crate) fn stop(live: &LiveServices, id: &str) -> Transfer<()> {
         )?;
     }
     // Interrupt acknowledgement can precede projection completion.
-    for _ in 0..10 {
+    for _ in 0..40 {
         if !state(dir, id).ok_or(STOP)?.1 {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
     match state(dir, id).ok_or(STOP)? {
         (_, true) => return Err(STOP),

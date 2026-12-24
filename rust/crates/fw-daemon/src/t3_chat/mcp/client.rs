@@ -4,6 +4,7 @@ use super::{Path, SecretValue, id_field, wire};
 use crate::t3_chat::{CLI_POLL, client};
 use std::{
     io::Read,
+    path::PathBuf,
     process::Stdio,
     sync::mpsc,
     time::{Duration, Instant},
@@ -29,14 +30,15 @@ const ISSUE: &[&str] = &[
     "--json",
 ];
 
-pub(super) struct LocalClient<'a> {
-    dir: &'a Path,
+pub(super) struct LocalClient {
+    /// `None` when there is no grant of ours to release.
+    dir: Option<PathBuf>,
     session_id: String,
     pub(super) token: SecretValue,
 }
 
-impl<'a> LocalClient<'a> {
-    pub(super) fn open(dir: &'a Path) -> Option<Self> {
+impl LocalClient {
+    pub(super) fn open(dir: &Path) -> Option<Self> {
         let data = command(dir, ISSUE, ISSUE_TIMEOUT)?;
         let issued = wire::parse(&data)?;
         let id = issued.get("sessionId")?.as_str()?;
@@ -49,22 +51,25 @@ impl<'a> LocalClient<'a> {
         }
         let token = SecretValue::new(raw).ok()?;
         Some(Self {
-            dir,
+            dir: Some(dir.to_owned()),
             session_id: id.to_owned(),
             token,
         })
     }
+
+    #[cfg(test)]
+    pub(super) fn fixture(token: &str) -> Self {
+        Self { dir: None, session_id: "fixture".into(), token: SecretValue::new(token).unwrap() }
+    }
 }
 
-impl Drop for LocalClient<'_> {
+impl Drop for LocalClient {
     fn drop(&mut self) {
         // An unsuccessful cleanup expires after the short TTL. It cannot change
         // the send result or trigger a retry of an already accepted message.
-        let _ = command(
-            self.dir,
-            &["auth", "session", "revoke", &self.session_id],
-            REVOKE_TIMEOUT,
-        );
+        if let Some(dir) = &self.dir {
+            let _ = command(dir, &["auth", "session", "revoke", &self.session_id], REVOKE_TIMEOUT);
+        }
     }
 }
 

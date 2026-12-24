@@ -470,6 +470,7 @@ pub(crate) fn on_active(bus: &crate::sse::EventBus, action: impl Fn() + Send + S
 }
 
 fn run_stop_action(bus: &crate::sse::EventBus) {
+    crate::t3_chat::close_sessions();
     if let Some(action) = bus.on_estop.get() {
         action();
     }

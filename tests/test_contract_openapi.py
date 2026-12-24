@@ -199,9 +199,9 @@ class ContractTests(unittest.TestCase):
             ("rag/threads/search", {"q", "query", "project_id", "thread_id", "role", "limit", "include_delegates"}),
             ("threads", {"view", "include_children", "project", "archived", "limit", "cursor"}),
             ("threads/{id}", {"max_bytes", "cursor", "full", "preview", "include_delegates", "subthreads_limit", "subthreads_cursor"}),
-            ("integrations/t3/threads", {"offset"}),
+            ("integrations/t3/threads", {"offset", "limit", "view"}),
             ("integrations/t3/threads/{id}",
-             {"limit", "max_bytes", "max_chars", "before_id", "before_seq", "before_trace_id",
+             {"limit", "tail", "before", "since_position", "view", "max_bytes", "max_chars", "before_id", "before_seq", "before_trace_id",
               "subthreads_limit", "subthreads_cursor"}),
             ("integrations/t3/outputs", {"limit", "cursor"}),
         ):

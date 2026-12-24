@@ -455,6 +455,9 @@ pub struct T3ThreadResponse {
     pub next_before_id: Nullable<String>,
     pub next_before_seq: Nullable<i64>,
     pub next_before_trace_id: Nullable<String>,
+    /// Only with `since_position`. Null when no newer message is left.
+    #[serde(default)]
+    pub next_since_position: Option<String>,
 }
 
 #[derive(JsonSchema)]
@@ -491,6 +494,15 @@ fn query(name: &str, schema: Value) -> Value {
 fn history_id() -> Value {
     json!({"type":"string", "maxLength":1024,
         "pattern":"^(?!.*\\.\\.)[a-zA-Z0-9]([a-zA-Z0-9:_.-]|%[a-fA-F0-9]{2})*$"})
+}
+
+fn described(mut schema: Value, text: &str) -> Value {
+    schema["description"] = json!(text);
+    schema
+}
+
+fn view(text: &str) -> Value {
+    query("view", described(json!({"type":"string","enum":["full","summary"],"default":"full"}), text))
 }
 
 fn subthread_parameters() -> [Value; 2] {
@@ -561,14 +573,30 @@ fn thread_parameters(path: &str, operation: &mut BTreeMap<&str, Value>) {
                 query("view", json!({"type":"string","enum":["summary","full"],"default":"summary"})),
             ]);
         }
-        T3_THREADS => params.push(query("offset", json!({"type":"integer","minimum":0,"maximum":u32::MAX}))),
+        T3_THREADS => {
+            params.push(query("offset", json!({"type":"integer","minimum":0,"maximum":u32::MAX})));
+            params.push(query("limit", json!({
+                "type":"integer","minimum":1,"maximum":100,"default":100,
+                "description":"Detached saved threads are added to the first page beyond this limit."
+            })));
+            params.push(view("summary leaves recent_outputs empty."));
+        }
         T3_THREAD => {
             operation.insert("description", concat!(
                 "Use next_before_id for older messages. For traces pass next_before_seq ",
-                "and next_before_trace_id together. IDs are literal keys, URL-encoded once."
+                "and next_before_trace_id together. IDs are literal keys, URL-encoded once. ",
+                "An unknown before_id or since_position returns 409 cursor_expired."
             ).into());
             params.extend([
                 limit(),
+                query("tail", json!({"type":"integer","minimum":1,"maximum":100,
+                    "description":"The newest messages. The same as limit without a cursor."})),
+                query("before", described(history_id(), "The same as before_id.")),
+                query("since_position", described(history_id(), concat!(
+                    "Messages after this message_id, oldest first. Pass next_since_position until it is null. ",
+                    "Edits to earlier messages, including one still streaming, are not repeated."
+                ))),
+                view("summary shortens long messages and omits traces."),
                 query("max_chars", bytes()),
                 query("max_bytes", bytes()),
                 query("before_id", history_id()),
