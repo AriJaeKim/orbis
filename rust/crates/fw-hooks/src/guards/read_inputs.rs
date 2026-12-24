@@ -133,12 +133,33 @@ pub(super) fn piped_reads(text: &str, statements: &mut [Statement], left: &mut u
 /// The text with `bash` in the place of each shell whose startup file is its standard input, as in
 /// `BASH_ENV=/dev/stdin bash -c :`.
 pub(super) fn startup_shells(text: &str, statements: &[Statement]) -> Vec<String> {
+    let mut names = evaluated::references(statements, "BASH_ENV");
+    names.extend(evaluated::references(statements, "ENV"));
     let startup = |x: &Statement| {
-        let words = x.words.iter().filter_map(|word| word.text.split_once('='));
-        let mut paths = words.filter(|x| matches!(x.0, "BASH_ENV" | "ENV"));
-        paths.any(|(_, path)| is_stdin_path(path))
+        let words = || x.words.iter().map(|word| word.text.as_str());
+        let mut pairs = words().filter_map(|word| {
+            // `${ENV:=/dev/stdin}` writes a value too.
+            let word = word.strip_prefix("${").unwrap_or(word);
+            word.split_once('=')
+        });
+        let is_name = |name: &str| names.contains(name.trim_end_matches(':'));
+        let is_path = |path: &str| is_stdin_path(path.trim().trim_end_matches('}'));
+        let reads = |name: &&str| names.contains(name) && words().any(|word| word == "read");
+        let mut values = words()
+            .filter(reads)
+            .flat_map(|name| read_values(statements, x, name));
+        let mut listed = words().skip(1);
+        pairs.any(|(name, path)| is_name(name) && is_path(path))
+            || evaluated::printed_to(x).is_some_and(|x| is_name(&x.0) && is_path(&x.1))
+            || values.any(|path| is_path(&path))
+            // `for ENV in /dev/stdin`
+            || words().next() == Some("for")
+                && listed.next().is_some_and(is_name)
+                && listed.any(is_path)
     };
-    if !statements.iter().any(startup) {
+    if !["BASH_ENV", "ENV"].iter().any(|name| text.contains(name))
+        || !statements.iter().any(startup)
+    {
         return Vec::new();
     }
     let shell = |word: &Word| fetch_exec::is_shell_sink(base(&word.text));
@@ -175,6 +196,49 @@ fn tool(program: &str) -> Option<(&str, &'static str)> {
     Some((name, option))
 }
 
+/// The settings that `ssh -F` reads from its input or from `<(...)`, as options. What is not known
+/// can run a command.
+fn ssh_settings(text: &str, statement: &Statement, left: &mut usize, found: &mut Readings) {
+    let is_ssh = |word: &Word| {
+        let name = base(&word.text);
+        matches!(name.trim_end_matches(".exe"), "ssh" | "scp" | "sftp")
+    };
+    let mut words = statement.words.iter().skip_while(|word| !is_ssh(word));
+    if words.next().is_none() {
+        return;
+    }
+    let raw: Vec<_> = words.map(|word| &text[word.raw.clone()]).collect();
+    let bodies = raw.windows(2);
+    let bodies = bodies.filter(|x| x[0].starts_with('-') && x[0].ends_with('F'));
+    let bodies = bodies.map(|x| x[1]);
+    let glued = raw.iter().filter(|x| x.starts_with('-'));
+    let glued = glued.filter_map(|x| x.split_once('F').map(|x| x.1));
+    let files: Vec<_> = bodies.chain(glued).collect();
+    let mut settings: Vec<String> = Vec::new();
+    for file in files {
+        if let Some(body) = file.strip_prefix("<(") {
+            let known = prints_known(body.trim_end_matches(')'), left);
+            settings.extend(printed(body.trim_end_matches(')'), left));
+            if !known {
+                found.add(text, vec!["bash <(eval)".to_owned()]);
+            }
+        } else if is_stdin_path(file.trim_matches(['"', '\''])) {
+            settings.extend(statement.inputs.iter().map(|x| x.1.clone()));
+        }
+    }
+    for line in settings.iter().flat_map(|x| x.lines()).take(MAX_LINES) {
+        let line = line.trim();
+        let name = line.split([' ', '\t', '=']).next().unwrap_or("");
+        let name = name.to_ascii_lowercase();
+        if ["proxycommand", "localcommand", "knownhostscommand"].contains(&&*name) {
+            found.add(text, vec![format!("ssh -o {} host", quote_word(line))]);
+        } else if name == "match" || name == "include" {
+            // `Match exec` runs a command.
+            found.add(text, vec!["bash <(eval)".to_owned()]);
+        }
+    }
+}
+
 /// The scripts that a tool reads from `<(...)` or from its input, as in `sed -f <(echo '1e ls')`,
 /// as arguments of the tool. A shell stands for the tool when the script is not known.
 pub(super) fn tool_scripts(
@@ -184,6 +248,7 @@ pub(super) fn tool_scripts(
     found: &mut Readings,
 ) {
     for statement in statements {
+        ssh_settings(text, statement, left, found);
         let mut words = statement.words.iter();
         let Some((name, option)) = words.find_map(|word| tool(&word.text)) else {
             continue;

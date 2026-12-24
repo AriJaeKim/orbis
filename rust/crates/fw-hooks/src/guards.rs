@@ -88,6 +88,10 @@ mod command_regressions_r33;
 #[cfg(test)]
 mod command_regressions_r33_ps;
 #[cfg(test)]
+mod command_regressions_r34;
+#[cfg(test)]
+mod command_regressions_r34_ps;
+#[cfg(test)]
 mod command_regressions_r4;
 #[cfg(test)]
 mod command_regressions_r5;
@@ -115,6 +119,7 @@ mod fetch_exec;
 mod fetch_subst;
 mod file_removal;
 mod finding;
+mod function_bodies;
 mod funsubs;
 mod git_branches;
 mod git_commands;
@@ -143,12 +148,17 @@ mod protected_branches;
 mod ps_aliases;
 mod ps_computed;
 mod ps_constant;
+mod ps_functions;
+mod ps_members;
 mod ps_objects;
 mod ps_parens;
 mod ps_text;
 mod read_inputs;
 mod redirects;
+mod script_calls;
 mod script_text;
+mod script_tokens;
+mod sed_script;
 mod self_repo;
 mod shell;
 mod start_process;

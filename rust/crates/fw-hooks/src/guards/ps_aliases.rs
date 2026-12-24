@@ -15,7 +15,7 @@ const MAX_ALIASES: usize = 64;
 const MAX_NAME: usize = 1 << 10;
 
 /// A statement or a stage of a pipeline: the place of each word in the text.
-type Command = Vec<Range<usize>>;
+pub(super) type Command = Vec<Range<usize>>;
 
 /// The text with each alias as the command that it names, and with `&` for the dot of a call. The
 /// flag tells whether a limit left some aliases out.
@@ -25,7 +25,7 @@ pub(super) fn readings(text: &str) -> (Vec<String>, bool) {
     let mut truncated = false;
     let mut on_drive = false;
     for command in &commands {
-        on_drive |= enters_alias_drive(text, command);
+        on_drive |= enters_drive(text, command, "alias");
         let long = command.first().filter(|word| word.len() > MAX_NAME);
         truncated |= long.is_some_and(|word| {
             let start = text[word.start..].chars().take(8).collect::<String>();
@@ -100,8 +100,8 @@ fn is_name(c: char) -> bool {
     c.is_alphanumeric() || "-_.:\\/".contains(c)
 }
 
-/// Whether the command makes the aliases its current folder, as in `cd alias:`.
-fn enters_alias_drive(text: &str, command: &Command) -> bool {
+/// Whether the command makes the drive its current folder, as in `cd alias:`.
+pub(super) fn enters_drive(text: &str, command: &Command, drive: &str) -> bool {
     let Some((program, args)) = command.split_first().filter(|(x, _)| x.len() <= MAX_NAME) else {
         return false;
     };
@@ -119,7 +119,7 @@ fn enters_alias_drive(text: &str, command: &Command) -> bool {
         let word = plain(&text[word.clone()]);
         let path = word.strip_prefix('-').and_then(|x| x.split_once(':'));
         let path = path.map_or(word.as_str(), |(_, path)| path);
-        on_alias_drive(path).is_some() || on_alias_drive(&word).is_some()
+        name_on(drive, path).is_some() || name_on(drive, &word).is_some()
     };
     names.contains(&program)
         && args
@@ -145,17 +145,69 @@ fn resolve(name: &str, aliases: &HashMap<String, Vec<String>>, choice: usize) ->
 }
 
 /// The word without its quotes and escapes, in lower case.
-fn plain(word: &str) -> String {
+pub(super) fn plain(word: &str) -> String {
     fold_quotes(word)
         .replace(['\'', '"', '`'], "")
         .to_lowercase()
 }
 
 /// The name on a drive such as `alias:zz`.
-fn on_alias_drive(path: &str) -> Option<&str> {
+pub(super) fn name_on<'a>(wanted: &str, path: &'a str) -> Option<&'a str> {
     let (drive, name) = path.split_once(':')?;
-    let drive = drive.rsplit_once("::").map_or(drive, |(_, drive)| drive);
-    (drive == "alias").then(|| name.trim_start_matches([':', '\\', '/']))
+    // The name of a module can come first, as in `Microsoft.PowerShell.Core\Alias::zz`.
+    let drive = drive.rsplit('\\').next().unwrap_or(drive);
+    (drive == wanted).then(|| name.trim_start_matches([':', '\\', '/']))
+}
+
+fn on_alias_drive(path: &str) -> Option<&str> {
+    name_on("alias", path)
+}
+
+/// The options of a command such as `Set-Item`, and its other words.
+#[derive(Default)]
+pub(super) struct Given {
+    pub(super) path: Option<String>,
+    pub(super) name: Option<String>,
+    pub(super) value: Option<String>,
+    pub(super) positional: Vec<String>,
+}
+
+pub(super) fn given(text: &str, args: &[Range<usize>]) -> Given {
+    let mut found = Given::default();
+    let mut words = args.iter().map(|at| text[at.clone()].to_owned());
+    while let Some(word) = words.next() {
+        let Some(option) = word.strip_prefix(['-', '\u{2013}', '\u{2014}', '\u{2015}']) else {
+            found.positional.push(word);
+            continue;
+        };
+        let option = plain(option);
+        let (option, glued) = match option.split_once(':') {
+            Some((option, _)) => (
+                option.to_owned(),
+                word.split_once(':').map(|(_, x)| x.to_owned()),
+            ),
+            None => (option, None),
+        };
+        let is = |full: &str| !option.is_empty() && full.starts_with(option.as_str());
+        if ["force", "passthru", "confirm", "whatif", "verbose", "debug"]
+            .into_iter()
+            .any(is)
+        {
+            continue;
+        }
+        let glued = glued.filter(|x| !x.is_empty());
+        let Some(argument) = glued.or_else(|| words.next()) else {
+            break;
+        };
+        if is("name") || is("newname") {
+            found.name = Some(argument);
+        } else if is("value") || is("destination") {
+            found.value = Some(argument);
+        } else if is("path") || is("literalpath") {
+            found.path = Some(argument);
+        }
+    }
+    found
 }
 
 /// The alias that a command defines, and the text of its value.
@@ -193,6 +245,10 @@ fn definition(text: &str, command: &Command, in_drive: bool) -> Option<(String, 
         if let Some(value) = expression.and_then(constant) {
             return Some((name, value_of(format!("('{}')", value.replace('\'', "''")))));
         }
+        if let Some(expression) = expression.filter(|x| x.trim().contains(char::is_whitespace)) {
+            // The words are not known, so neither is the command.
+            return Some((name, format!("& ({})", expression.trim())));
+        }
         let mut rest = args.iter().map(raw);
         let value = match word.ends_with('=') {
             true => rest.next()?,
@@ -211,41 +267,12 @@ fn definition(text: &str, command: &Command, in_drive: bool) -> Option<(String, 
         "cp" | "copy" | "cpi" | "copy-item" | "rni" | "ren" | "rename-item" => true,
         _ => return None,
     };
-    let (mut path, mut name, mut value) = (None, None, None);
-    let mut words = args.iter().map(raw).peekable();
-    let mut positional = Vec::new();
-    while let Some(word) = words.next() {
-        let Some(option) = word.strip_prefix(['-', '\u{2013}', '\u{2014}', '\u{2015}']) else {
-            positional.push(word);
-            continue;
-        };
-        let option = plain(option);
-        let (option, glued) = match option.split_once(':') {
-            Some((option, _)) => (
-                option.to_owned(),
-                word.split_once(':').map(|(_, x)| x.to_owned()),
-            ),
-            None => (option, None),
-        };
-        let is = |full: &str| !option.is_empty() && full.starts_with(option.as_str());
-        if ["force", "passthru", "confirm", "whatif", "verbose", "debug"]
-            .into_iter()
-            .any(is)
-        {
-            continue;
-        }
-        let glued = glued.filter(|x| !x.is_empty());
-        let Some(argument) = glued.or_else(|| words.next()) else {
-            break;
-        };
-        if is("name") || is("newname") {
-            name = Some(argument);
-        } else if is("value") || is("destination") {
-            value = Some(argument);
-        } else if is("path") || is("literalpath") {
-            path = Some(argument);
-        }
-    }
+    let Given {
+        path,
+        name,
+        value,
+        positional,
+    } = given(text, args);
     let mut positional = positional.into_iter();
     if on_drive {
         let path = plain(&path.or_else(|| positional.next())?);
@@ -268,7 +295,7 @@ fn definition(text: &str, command: &Command, in_drive: bool) -> Option<(String, 
 }
 
 /// The commands of a text, with those in groups and blocks.
-fn commands(text: &str) -> Vec<Command> {
+pub(super) fn commands(text: &str) -> Vec<Command> {
     let mut found: Vec<Command> = Vec::new();
     // The commands around the group that is read, and the word that the group is in.
     let mut around: Vec<(usize, Option<usize>)> = Vec::new();

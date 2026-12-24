@@ -4,7 +4,7 @@
 
 use super::git_branches::is_git_write_verb;
 use super::ps_constant::constant;
-use super::ps_text::{arguments, string_end};
+use super::ps_text::{arguments, quote_kind, string_end};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -52,10 +52,11 @@ pub(super) fn runs_unknown(text: &str) -> bool {
         let runs = code.block
             || before.is_empty()
             || before.ends_with([';', '|', '&', '(', '{', '=', '\n', '\r', '.', '}']);
-        runs && !source.is_empty()
-            && !source.starts_with('#')
-            && source.contains(['$', '(', '[', '@'])
-            && constant(source).is_none()
+        // The text of `iex` can be words. An expression without a string is what is left of one after
+        // its quotes were read.
+        let quoted = || code.block && source.contains(|c| quote_kind(c).is_some());
+        let makes = || !source.starts_with('#') && source.contains(['$', '(', '[', '@']);
+        runs && !source.is_empty() && (quoted() || makes()) && constant(source).is_none()
     })
 }
 

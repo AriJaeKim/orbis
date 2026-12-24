@@ -112,7 +112,8 @@ impl Arithmetic {
 
 /// Whether the `{` at `open` starts the `${ command; }` or `${| command; }` of Bash 5.3.
 pub(super) fn is_function(text: &str, open: usize) -> bool {
-    text[open + 1..].starts_with([' ', '\t', '\r', '\n', '|', '('])
+    let start = super::ansi_c::skip_continuations(text.as_bytes(), open + 1);
+    text[start..].starts_with([' ', '\t', '\r', '\n', '|', '('])
 }
 
 fn fuel(text: &str) -> usize {

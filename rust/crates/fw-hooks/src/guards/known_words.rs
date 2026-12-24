@@ -2,14 +2,15 @@
 //! `$(echo word)`. The reading has the values in their place. Text is read, never executed.
 #![forbid(unsafe_code)]
 
+use super::command_context::protected_path;
 use super::evaluated::{base, body, is_prefix, statements, Statement, Word};
 use super::expansion_edits::changed;
+use super::function_bodies::{functions, Function};
 use super::positional::quote;
 use super::read_inputs::{piped_reads, printed, prints_known, read_values};
 use super::text_readings::Readings;
 use super::{ends, evaluated, wrappers};
 use std::collections::HashMap;
-use std::ops::Range;
 
 /// The most values of one variable. More of them are read elsewhere, as those of a loop.
 const MAX_VALUES: usize = 4;
@@ -61,7 +62,7 @@ struct State {
 }
 
 struct Filler<'a> {
-    functions: HashMap<String, (Range<usize>, bool)>,
+    functions: HashMap<String, Function>,
     text: &'a str,
     /// Which of the values to take, from the newest one.
     pick: usize,
@@ -133,38 +134,6 @@ fn holds_message(option: &str, raw: &str) -> bool {
     value && raw.contains("<<") && !raw.contains("<<<")
 }
 
-/// The bodies of the functions, and whether the text calls each of them.
-fn functions(text: &str, left: &mut usize) -> HashMap<String, (Range<usize>, bool)> {
-    let mut found = HashMap::new();
-    if !text.contains('{') {
-        return found;
-    }
-    let statements = statements(text, left);
-    for name in evaluated::functions(text, &statements) {
-        let words = statements.iter().flat_map(|x| &x.words);
-        let places = words.filter(|word| word.text == name);
-        let places: Vec<_> = places.map(|word| word.raw.clone()).collect();
-        let defines = |x: &&Range<usize>| {
-            text[..x.start].trim_end().ends_with("function")
-                || text[x.end..]
-                    .trim_start_matches([' ', '\t'])
-                    .starts_with('(')
-        };
-        let Some(at) = places.iter().find(defines).map(|x| x.end) else {
-            continue;
-        };
-        let open = text[at..].find(|c: char| !c.is_whitespace() && !"()".contains(c));
-        let open = open
-            .map(|open| at + open)
-            .filter(|&open| text[open..].starts_with('{'));
-        let end = open.and_then(|open| ends::function_end(text, open, left));
-        if let (Some(open), Some(end)) = (open, end) {
-            found.insert(name.to_owned(), (open + 1..end, places.len() > 1));
-        }
-    }
-    found
-}
-
 impl Filler<'_> {
     /// The text with the values, which its statements also change.
     fn run(&mut self, text: &str, state: &mut State, level: usize) -> String {
@@ -206,30 +175,31 @@ impl Filler<'_> {
             let maybe = branches > 0 || before.contains("&&") || before.contains("||");
             let program = statement.words.iter().position(|word| !is_prefix(word));
             let name = program.map_or("", |at| statement.words[at].text.as_str());
-            if let Some((range, called)) = self
+            if let Some(function) = self
                 .functions
                 .get(name)
                 .cloned()
                 .filter(|_| level < MAX_LEVELS)
             {
                 let source = self.text;
+                let called = function.called;
                 let defines = text.len() == source.len()
-                    && range.start > statement.end
+                    && function.body.start >= statement.end
                     && text[statement.end..].starts_with('(');
                 if defines {
                     // The calls read the body with their arguments.
                     if !called {
-                        self.run(&source[range.clone()], &mut state.clone(), level + 1);
+                        self.run(&source[function.body], &mut state.clone(), level + 1);
                     }
                     out.push(':');
-                    from = range.end + 1;
+                    from = function.end;
                     self.filled |= called;
                     continue;
                 }
                 let words = self.words(text, statement, state, level);
                 let args = words.into_iter().skip(program.unwrap_or(0)).collect();
                 let outer = state.args.replace(args);
-                let body = self.run(&source[range], state, level + 1);
+                let body = self.run(&source[function.body], state, level + 1);
                 state.args = outer;
                 out.extend(["{ ", body.trim(), "\n}"]);
                 from = statement.words.last().map_or(from, |word| word.raw.end);
@@ -362,8 +332,22 @@ impl Filler<'_> {
         if !wrapped && !words[..at].iter().all(is_prefix) {
             return;
         }
-        for word in words[at + 1..].iter().take_while(|word| word.text != "--") {
+        let args = words[at + 1..].iter().take_while(|word| word.text != "--");
+        // Any word can be the option that makes the removal of a root work.
+        let is_root = |word: &Word| {
+            let named = !word.text.contains('$') || word.text.contains("HOME");
+            named && protected_path(&word.text)
+        };
+        let root = words[at + 1..].iter().any(is_root);
+        for word in args {
             let raw = &text[word.raw.clone()];
+            let unquoted = raw.trim_matches('"');
+            let raw = match unquoted.find(['$', '`']) {
+                // `-$x` and `--$x` are options.
+                Some(at) if unquoted.starts_with('-') => &unquoted[at..],
+                _ if root => unquoted,
+                _ => raw,
+            };
             let unknown = match raw.strip_prefix('$') {
                 Some(rest) if rest.starts_with('(') => {
                     !rest.starts_with("(mktemp") && {

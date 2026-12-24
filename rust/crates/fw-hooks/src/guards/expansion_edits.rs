@@ -34,27 +34,33 @@ pub(super) fn changed(value: &str, operation: &str) -> Option<String> {
     if !plain(operation) {
         return None;
     }
-    let text = unquoted(operation.trim_start_matches(['#', '%', '/']));
-    Some(match operation.as_bytes()[0] {
-        b'#' => value.strip_prefix(&text).unwrap_or(value).to_owned(),
-        b'%' => value.strip_suffix(&text).unwrap_or(value).to_owned(),
-        b'/' => {
+    let mark = operation.chars().next()?;
+    let rest = operation.strip_prefix(mark)?;
+    // `##` and `//` are other operations than `#` and `/`. After those, a mark is text.
+    let rest = rest.strip_prefix(mark).unwrap_or(rest);
+    let text = unquoted(rest);
+    Some(match mark {
+        '#' => value.strip_prefix(&text).unwrap_or(value).to_owned(),
+        '%' => value.strip_suffix(&text).unwrap_or(value).to_owned(),
+        '/' => {
             let (old, new) = text.split_once('/').unwrap_or((&text, ""));
+            let all = operation.starts_with("//");
+            // `${x/#a/b}` and `${x/%a/b}` change only the start and the end.
+            if let Some(start) = old.strip_prefix('#').filter(|_| !all) {
+                let rest = value.strip_prefix(start);
+                return Some(rest.map_or(value.to_owned(), |rest| format!("{new}{rest}")));
+            }
+            if let Some(end) = old.strip_prefix('%').filter(|_| !all) {
+                let rest = value.strip_suffix(end);
+                return Some(rest.map_or(value.to_owned(), |rest| format!("{rest}{new}")));
+            }
             if old.is_empty() {
                 return None;
             }
-            value.replacen(
-                old,
-                new,
-                if operation.starts_with("//") {
-                    usize::MAX
-                } else {
-                    1
-                },
-            )
+            value.replacen(old, new, if all { usize::MAX } else { 1 })
         }
-        b'^' => value.to_uppercase(),
-        b',' => value.to_lowercase(),
+        '^' => value.to_uppercase(),
+        ',' => value.to_lowercase(),
         _ => return None,
     })
 }

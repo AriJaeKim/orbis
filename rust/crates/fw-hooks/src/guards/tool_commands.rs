@@ -3,6 +3,9 @@
 #![forbid(unsafe_code)]
 
 use super::command_context::{extract_quoted_list, short_value};
+use super::script_calls::{self, UNKNOWN};
+use super::script_tokens::{self, Language};
+use super::{redirects, sed_script};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -43,6 +46,11 @@ pub(super) fn carried(exe: &str, args: &[String]) -> Vec<String> {
             ));
         }
         "ssh" | "scp" | "sftp" => {
+            let files = option_values(args, "F", "BbcDEeIiJLlmOoPpQRSWwX", &[]);
+            // The settings of a file that another command writes can run a command.
+            if files.iter().any(|file| is_written_now(file)) {
+                out.push(UNKNOWN.to_owned());
+            }
             let options = option_values(args, "o", "BbcDEeFIiJLlmOPpQRSWwX", &[]);
             out.extend(options.iter().filter_map(|option| {
                 let (key, value) = option.trim_start().split_once(['=', ' ', '\t'])?;
@@ -66,9 +74,13 @@ pub(super) fn carried(exe: &str, args: &[String]) -> Vec<String> {
             );
             for command in commands {
                 editor_commands(&command, &mut out);
+                out.extend(script_calls::commands(&command, Language::Vim, &[]));
             }
         }
         "sed" | "gsed" => {
+            let (scripts, words) = programs(args, "ef", "il", &SED, true);
+            let script = chosen(&scripts, 'e', words.first()).join("\n");
+            out.extend(sed_script::commands(&script));
             for script in args {
                 sed_commands(script, &mut out);
             }
@@ -81,6 +93,18 @@ pub(super) fn carried(exe: &str, args: &[String]) -> Vec<String> {
             }
         }
         "awk" | "gawk" | "mawk" | "nawk" => {
+            let (options, words) = programs(args, "vefFEil", "", &AWK, false);
+            let has_program = options.iter().any(|x| "efE".contains(x.0));
+            let operands = words.get(usize::from(!has_program)..).unwrap_or_default();
+            let values = options.iter().filter(|x| x.0 == 'v').map(|x| &x.1);
+            let given = values.chain(operands).filter_map(|word| {
+                let (name, value) = word.split_once('=')?;
+                Some((name.to_owned(), script_tokens::awk_text(value)))
+            });
+            let given: Vec<_> = given.collect();
+            let program = words.first().filter(|_| !has_program);
+            let scripts = chosen(&options, 'e', program).join("\n");
+            out.extend(script_calls::commands(&scripts, Language::Awk, &given));
             let string = r#""(?:[^"\\]|\\.)*""#;
             static CALLS: OnceLock<Vec<Regex>> = OnceLock::new();
             let calls = CALLS.get_or_init(|| {
@@ -120,6 +144,19 @@ pub(super) fn carried(exe: &str, args: &[String]) -> Vec<String> {
             }
         }
         "perl" | "ruby" | "php" => {
+            let (language, valued, glued) = match exe {
+                "perl" => (Language::Perl, "eEI", "iFMmCDxV"),
+                "ruby" => (Language::Ruby, "eICrE", "iFxKTW"),
+                _ => (Language::Php, "rBREFfdczSt", ""),
+            };
+            let (options, _) = programs(args, valued, glued, &[], false);
+            let is_script = |x: &&(char, String)| match language {
+                Language::Perl => "eE".contains(x.0),
+                Language::Ruby => x.0 == 'e',
+                _ => "rBRE".contains(x.0),
+            };
+            let scripts: Vec<_> = options.iter().filter(is_script).map(|x| &*x.1).collect();
+            out.extend(script_calls::commands(&scripts.join("\n"), language, &[]));
             for script in args {
                 script_commands(script, &mut out);
             }
@@ -128,6 +165,99 @@ pub(super) fn carried(exe: &str, args: &[String]) -> Vec<String> {
     }
     out.retain(|command| !command.trim().is_empty());
     out
+}
+
+/// Whether a file name stands for text that comes with the command, such as `<(ls)`.
+fn is_written_now(file: &str) -> bool {
+    let is_open = |x: &str| file.starts_with(x);
+    redirects::is_stdin_path(file)
+        || ["<(", "/dev/fd/", "/proc/self/fd/"]
+            .into_iter()
+            .any(is_open)
+}
+
+/// The long options of `sed` with the letters that mean the same.
+const SED: [(&str, char); 4] = [
+    ("--expression", 'e'),
+    ("--file", 'f'),
+    ("--line-length", 'l'),
+    ("--in-place", 'i'),
+];
+const AWK: [(&str, char); 8] = [
+    ("--assign", 'v'),
+    ("--source", 'e'),
+    ("--file", 'f'),
+    ("--field-separator", 'F'),
+    ("--exec", 'E'),
+    ("--include", 'i'),
+    ("--load", 'l'),
+    ("--re-interval", 'r'),
+];
+
+/// The options with their values, and the other words. The options in `glued` have a value only in
+/// their own word. Without `mixed`, options end at the first other word.
+fn programs(
+    args: &[String],
+    valued: &str,
+    glued: &str,
+    long: &[(&str, char)],
+    mixed: bool,
+) -> (Vec<(char, String)>, Vec<String>) {
+    let mut options = Vec::new();
+    let mut words = Vec::new();
+    let mut rest = args.iter();
+    while let Some(word) = rest.next() {
+        if word == "--" {
+            break;
+        }
+        if word.starts_with("--") {
+            let (name, value) = match word.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_owned())),
+                None => (&**word, None),
+            };
+            let long = long.iter().find(|x| x.0.starts_with(name));
+            if let Some(&(_, letter)) = long {
+                let next = valued.contains(letter) && value.is_none();
+                let value = if next { rest.next().cloned() } else { value };
+                options.push((letter, value.unwrap_or_default()));
+            }
+            continue;
+        }
+        let Some(letters) = word.strip_prefix('-').filter(|x| !x.is_empty()) else {
+            words.push(word.clone());
+            if mixed {
+                continue;
+            }
+            break;
+        };
+        for (at, letter) in letters.char_indices() {
+            if valued.contains(letter) {
+                let value = &letters[at + letter.len_utf8()..];
+                let value = match value {
+                    "" => rest.next().cloned().unwrap_or_default(),
+                    value => value.to_owned(),
+                };
+                options.push((letter, value));
+                break;
+            }
+            // `perl -d:Module` has a value too.
+            if glued.contains(letter) || letter == ':' {
+                break;
+            }
+        }
+    }
+    words.extend(rest.cloned());
+    (options, words)
+}
+
+/// The programs that the option gives, or the word that is one without the option.
+fn chosen(options: &[(char, String)], letter: char, word: Option<&String>) -> Vec<String> {
+    let given = options.iter().filter(|x| x.0 == letter).map(|x| &x.1);
+    let has_program = options.iter().any(|x| x.0 == letter || x.0 == 'f');
+    given
+        .chain(word.filter(|_| !has_program))
+        .cloned()
+        .collect()
 }
 
 /// The options of `tar` that have a value, without those that hold a command.
@@ -181,7 +311,7 @@ fn option_values(args: &[String], wanted: &str, valued: &str, long: &[&str]) -> 
 }
 
 /// `:!command`, `:r !command`, `:term command`, and `:call system('command')`.
-fn editor_commands(command: &str, out: &mut Vec<String>) {
+pub(super) fn editor_commands(command: &str, out: &mut Vec<String>) {
     for (at, _) in command.match_indices('!').take(MAX_BANGS) {
         out.push(command[at + 1..].to_owned());
     }

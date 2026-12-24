@@ -1,8 +1,9 @@
 //! The substitutions of Bash 5.3 that run in the shell itself: `${ command; }` and `${| command; }`.
-//! Each one is written as `$( command; )`, which the other checks know. Text is read, never executed.
+//! Each one is written as `$( command; )`, which the other checks know. The second kind stands for
+//! the value of `REPLY`, which the new text prints. Text is read, never executed.
 #![forbid(unsafe_code)]
 
-use super::ansi_c::ends_in_escape;
+use super::ansi_c::{ends_in_escape, skip_continuations};
 use super::ends::{function_end, is_function};
 
 /// The text with each substitution as `$(...)`, and whether a limit left some of them out.
@@ -20,9 +21,14 @@ pub(super) fn reading(text: &str) -> (Option<String>, bool) {
         if left == 0 {
             return (None, true);
         }
-        let mark = usize::from(text[at + 2..].starts_with('|'));
-        edits.push((at..at + 2 + mark, "$( "));
-        edits.push((end..end + 1, ")"));
+        let start = skip_continuations(text.as_bytes(), at + 2);
+        if text[start..].starts_with('|') {
+            edits.push((at..start + 1, "$( "));
+            edits.push((end..end + 1, " printf %s \"$REPLY\"; )"));
+        } else {
+            edits.push((at..start, "$( "));
+            edits.push((end..end + 1, ")"));
+        }
     }
     edits.sort_by_key(|(at, _)| at.start);
     let mut out = String::with_capacity(text.len() + edits.len());
