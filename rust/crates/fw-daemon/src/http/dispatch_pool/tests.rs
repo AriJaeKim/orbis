@@ -6,6 +6,8 @@ use crate::{
 };
 use std::fs;
 
+mod body_deadline;
+
 const WAIT: Duration = Duration::from_secs(15);
 
 fn start(server: LoopbackServer) -> (Arc<LoopbackServer>, Dispatch) {

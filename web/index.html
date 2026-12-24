@@ -42694,7 +42694,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         claude: Object.assign({}, existingProvs.claude || {}, {
           ok: Boolean(cm.ok),
           source: cm.source || "statusline",
+          checked_at: cm.checked_at,
           stale: Boolean(cm.stale),
+          error: cm.error || null,
+          last_ok: cm.last_ok || null,
+          last_error: cm.last_error || null,
           as_of: cm.as_of,
           age_min: cm.age_min,
           session_pct: cm.five_hour ? cm.five_hour.pct : st.session_pct,
@@ -42714,6 +42718,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           source: xm.source || "app-server",
           plan_type: xm.plan_type || "live",
           stale: Boolean(xm.stale),
+          checked_at: xm.checked_at,
+          error: xm.error || null,
+          last_ok: xm.last_ok || null,
+          last_error: xm.last_error || null,
           as_of: xm.as_of,
           five_hour_applicable: typeof xm.five_hour_applicable === "boolean" ? xm.five_hour_applicable : null,
           has_session_window: !xmWeeklyOnly && xmFivePct != null,
@@ -42730,6 +42738,10 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
           ok: Boolean(gm.ok),
           source: gm.source || "agy_cli",
           stale: Boolean(gm.stale),
+          as_of: gm.as_of,
+          error: gm.error || null,
+          last_ok: gm.last_ok || null,
+          last_error: gm.last_error || null,
           checked_at: gm.checked_at || gm.as_of,
           session_pct: gm.primary ? gm.primary.pct : null,
           session_resets_at: gm.primary ? gm.primary.resets_at : null,
@@ -43054,6 +43066,26 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
     const codex = provs.codex || {};
     const gemini = provs.gemini || {};
 
+    // "Last good 5h 12% · 7d 40% at Dec 23 10:15", or "" when nothing good was read.
+    const lastGoodText = (last) => {
+      if (!last || typeof last !== "object") return "";
+      const LABELS = { 300: "5h", 10080: "7d" };
+      const shown = {};
+      [[last.five_hour, 300], [last.seven_day, 10080], [last.primary, null], [last.secondary, null]].forEach(([w, min]) => {
+        const label = w && LABELS[w.window_min != null ? w.window_min : min];
+        if (label && !shown[label] && w.pct != null && Number.isFinite(Number(w.pct))) shown[label] = label + " " + fmtPctOrUnknown(w.pct);
+      });
+      const parts = [shown["5h"], shown["7d"]].filter(Boolean);
+      return parts.length ? "Last good " + parts.join(" · ") + " at " + fmtDateTimeShort(last.as_of || last.checked_at) : "";
+    };
+    // Adds what the numbers alone hide: the last good reading, its age, or a poll that just failed.
+    const meterNote = (meter, unknown, note) => {
+      if (unknown) return [note, lastGoodText(meter.last_ok)].filter(Boolean).join(" · ");
+      if (meter.stale) return note + " · Stale since " + fmtDateTimeShort(meter.as_of || meter.checked_at);
+      if (meter.last_error && meter.last_error.error) return note + " · Last poll failed (" + meter.last_error.error + ")";
+      return note;
+    };
+
     const cUnknown = !claude.ok || (claude.session_pct == null && claude.weekly_pct == null);
     const cNoOpen5h = !cUnknown && claude.session_pct == null && /no open window/i.test(String(provs.pace_line || ""));
     const c5 = (!cUnknown && claude.session_pct != null) ? Number(claude.session_pct) : null;
@@ -43115,7 +43147,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         short: "5h Session",
         bar2Label: "7d Weekly",
         bar1NaText: cNoOpen5h ? "Idle (no open 5h window)" : null,
-        pace: cLevel === "STOP" ? "Hold" : paceFromGate("anthropic", c7, c7Exp, cLevel === "WARN" ? "Slow" : "Auto"),
+        pace: cLevel === "STOP" || cUnknown || claude.stale ? "Hold" : paceFromGate("anthropic", c7, c7Exp, cLevel === "WARN" ? "Slow" : "Auto"),
         win5h: c5,
         expected5h: c5Exp,
         win7d: c7,
@@ -43129,11 +43161,11 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
               : (cNoOpen5h
                   ? "5h idle · next message opens window"
                   : ("Reset " + fmtClockShort(claude.session_resets_at)))),
-        simpleNote: cUnknown
+        simpleNote: meterNote(claude, cUnknown, cUnknown
           ? "Meter unavailable — Unknown ≠ 0% enforced"
           : (cLevel === "STOP"
               ? ("STOP — 5h window at " + fmtPctOrUnknown(c5) + ", resets " + fmtClockShort(claude.session_resets_at))
-              : ("Live " + (claude.source || "meter") + " · 7d " + fmtPctOrUnknown(c7))),
+              : ("Live " + (claude.source || "meter") + " · 7d " + fmtPctOrUnknown(c7)))),
         resetText: cUnknown
           ? "Unknown"
           : ((c5 != null ? ("5h " + (claude.session_window || fmtClockShort(claude.session_resets_at)) + " · ") : "") + "7d " + fmtDateTimeShort(claude.weekly_resets_at)),
@@ -43148,7 +43180,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         short: xWeeklyOnly ? "Session (7d plan)" : "5h Session",
         bar2Label: "7d Weekly",
         bar1NaText: xWeeklyOnly ? "N/A (7d plan)" : null,
-        pace: xUnknown ? "Hold" : paceFromGate("openai", x7, x7Exp, "Auto"),
+        pace: xUnknown || codex.stale ? "Hold" : paceFromGate("openai", x7, x7Exp, "Auto"),
         win5h: x5,
         expected5h: x5Exp,
         win7d: x7,
@@ -43162,9 +43194,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
               : (codex.weekly_left_s != null
                   ? ("7d resets in " + fmtDurShort(codex.weekly_left_s))
                   : (codex.weekly_resets_at ? ("Reset " + fmtDateTimeShort(codex.weekly_resets_at)) : "Live meter OK"))),
-        simpleNote: xUnknown
+        simpleNote: meterNote(codex, xUnknown, xUnknown
           ? "Codex meter unavailable — Unknown ≠ 0%"
-          : ("Plan: " + (codex.plan_type || "live") + " · Source: " + (codex.source || "app-server")),
+          : ("Plan: " + (codex.plan_type || "live") + " · Source: " + (codex.source || "app-server"))),
         resetText: xUnknown
           ? "Unknown"
           : ([
@@ -43180,7 +43212,7 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         category: "Cloud",
         short: "5h / Rolling",
         bar2Label: "7d Weekly",
-        pace: gUnknown ? "Hold" : paceFromGate("gemini", g7, g7Exp, "Auto"),
+        pace: gUnknown || gemini.stale ? "Hold" : paceFromGate("gemini", g7, g7Exp, "Auto"),
         win5h: g5,
         expected5h: g5Exp,
         win7d: g7,
@@ -43190,7 +43222,9 @@ const COPY_FEEDBACK_DURATION_MS = 1400;
         remainingText: gUnknown
           ? ("Unknown (" + (gemini.error || "unverified") + ")")
           : (gemini.session_left_s != null ? ("5h resets in " + fmtDurShort(gemini.session_left_s)) : "Live meter OK"),
-        simpleNote: gUnknown ? "Unknown ≠ 0% — telemetry unverified (" + (gemini.error || "unknown") + ")" : ("Live " + (gemini.source || "agy_cli") + " · 7d " + fmtPctOrUnknown(g7)),
+        simpleNote: meterNote(gemini, gUnknown, gUnknown
+          ? "Unknown ≠ 0% — telemetry unverified (" + (gemini.error || "unknown") + ")"
+          : ("Live " + (gemini.source || "agy_cli") + " · 7d " + fmtPctOrUnknown(g7))),
         resetText: gUnknown ? ("Checked " + fmtClockShort(gemini.checked_at)) : ("5h " + fmtClockShort(gemini.session_resets_at) + " · 7d " + fmtDateTimeShort(gemini.weekly_resets_at)),
         color: gColor,
         enabledOnOverview: true
