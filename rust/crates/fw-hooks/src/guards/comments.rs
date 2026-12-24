@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use super::ansi_c::{is_shell_comment_start, skip_continuations, skip_dollar};
-use super::ends::{arithmetic_end, documents_end, single_quote, word_end};
+use super::ends::{documents_end, single_quote, word_end, Arithmetic};
 use super::heredoc::{self, HeredocOp};
 use super::ps_text;
 use super::subst_state::SubstParenState;
@@ -65,19 +65,23 @@ struct Scanner<'a> {
     /// Whether a new word can start here.
     word_start: bool,
     has_pattern: bool,
-    /// The bytes that may still be read to find the ends of arithmetic.
-    fuel: usize,
+    /// The ends of arithmetic, and the bytes that may still be read to find them.
+    ends: Arithmetic,
+    /// Whether a part of the text was not read.
+    truncated: bool,
     /// Parts of words that Bash ignores after it has run their substitutions.
     ignored: Vec<String>,
 }
 
 /// The text of a Bash command with a blank before each comment that the scanners would not see, and
 /// after each comment that ends with a backslash, which continues no line. The words that go on
-/// after the list of an array, such as `x=(a)b`, end at the list.
-pub(super) fn bash(text: &str) -> Vec<String> {
+/// after the list of an array, such as `x=(a)b`, end at the list. Also returns whether a limit left
+/// some of them out.
+pub(super) fn bash(text: &str) -> (Vec<String>, bool) {
     let mut found = Vec::new();
+    let mut truncated = false;
     if !text.contains('#') && !text.contains("=(") {
-        return found;
+        return (found, truncated);
     }
     let scan = |braces, patterns| {
         let mut scanner = Scanner::new(text, Choice { braces, patterns }, false);
@@ -87,18 +91,26 @@ pub(super) fn bash(text: &str) -> Vec<String> {
     let first = scan(true, true);
     let open_brace = first.frames.iter().any(|f| matches!(f, Frame::Brace(_)));
     // Without `extglob`, `f+()` defines a function.
-    let without_patterns = first.has_pattern.then(|| scan(true, false).out);
-    let without_braces = open_brace.then(|| scan(false, true).out);
-    for reading in std::iter::once(first.out)
+    let without_patterns = first.has_pattern.then(|| scan(true, false));
+    let without_braces = open_brace.then(|| scan(false, true));
+    let mut ignored = Vec::new();
+    for (at, mut scanner) in std::iter::once(first)
         .chain(without_patterns)
         .chain(without_braces)
-        .chain(first.ignored)
+        .enumerate()
     {
+        truncated |= scanner.is_truncated();
+        if at == 0 {
+            ignored.append(&mut scanner.ignored);
+        }
+        ignored.insert(at, scanner.out);
+    }
+    for reading in ignored {
         if reading != text && !found.contains(&reading) {
             found.push(reading);
         }
     }
-    found
+    (found, truncated)
 }
 
 impl<'a> Scanner<'a> {
@@ -111,9 +123,14 @@ impl<'a> Scanner<'a> {
             frames: vec![Frame::Commands(Commands::new())],
             word_start: true,
             has_pattern: false,
-            fuel: 4 * text.len() + 4096,
+            ends: Arithmetic::new(8 * text.len() + 4096),
+            truncated: false,
             ignored: Vec::new(),
         }
+    }
+
+    fn is_truncated(&self) -> bool {
+        self.truncated || self.ends.fuel == 0
     }
 
     fn run(&mut self) {
@@ -193,6 +210,7 @@ impl<'a> Scanner<'a> {
         let mut inside = Scanner::new(&self.text[i + 1..end], self.choice, true);
         inside.run();
         self.has_pattern |= inside.has_pattern;
+        self.truncated |= inside.is_truncated();
         self.ignored.append(&mut inside.ignored);
         self.out.push('`');
         self.out.push_str(&inside.out);
@@ -224,7 +242,7 @@ impl<'a> Scanner<'a> {
     /// Open the substitution whose `(` is at `paren`.
     fn open_commands(&mut self, i: usize, paren: usize) -> usize {
         let mut commands = Commands::new();
-        commands.arithmetic = arithmetic_end(self.text, paren, &mut self.fuel).unwrap_or(0);
+        commands.arithmetic = self.ends.end(self.text, paren).unwrap_or(0);
         self.frames.push(Frame::Commands(commands));
         self.copy(i, paren + 1);
         self.word_start = true;
@@ -283,8 +301,7 @@ impl<'a> Scanner<'a> {
                 commands.groups.push(group);
                 commands.state.observe(text, i);
                 if self.word_start && !arithmetic {
-                    commands.arithmetic =
-                        arithmetic_end(text, i, &mut self.fuel).unwrap_or(commands.arithmetic);
+                    commands.arithmetic = self.ends.end(text, i).unwrap_or(commands.arithmetic);
                 }
                 self.out.push('(');
                 self.word_start = true;
@@ -302,7 +319,7 @@ impl<'a> Scanner<'a> {
                 if group == Some(Group::List) && !arithmetic {
                     // Bash ignores the rest of the word, but the scanners read a comment, or the
                     // name of a program. The substitutions in it still run.
-                    let end = word_end(text, i + 1, &mut self.fuel);
+                    let end = word_end(text, i + 1, &mut self.ends.fuel);
                     let word = &text[i + 1..end];
                     if word.contains(['(', '`']) {
                         self.ignored.push(word.to_owned());
@@ -388,14 +405,30 @@ enum Mode {
 
 /// The text of a PowerShell command with a blank before each comment that the scanners would not
 /// see. The second reading also takes `#` for a comment after each operator, because the keys of a
-/// hash table and the members of a class are not told apart from arguments.
+/// hash table and the members of a class are not told apart from arguments. The last one has a line
+/// end after each `=` that a command follows, as in `$x=command`.
 pub(super) fn powershell(text: &str) -> Vec<String> {
-    if !text.contains('#') {
-        return Vec::new();
+    let mut found = Vec::new();
+    if !text.contains(['#', '=']) {
+        return found;
     }
-    let first = powershell_comments(text, false);
-    let second = powershell_comments(text, true).filter(|x| Some(x) != first.as_ref());
-    first.into_iter().chain(second).collect()
+    let (first, values) = powershell_comments(text, false);
+    found.extend(first);
+    if text.contains('#') {
+        let second = powershell_comments(text, true).0;
+        found.extend(second.filter(|x| !found.contains(x)));
+    }
+    if !values.is_empty() {
+        let mut split = String::with_capacity(text.len() + values.len());
+        let mut from = 0;
+        for at in values {
+            split.extend([&text[from..at], "\n"]);
+            from = at;
+        }
+        split.push_str(&text[from..]);
+        found.push(split);
+    }
+    found
 }
 
 /// Whether PowerShell reads another statement or value directly after the word.
@@ -407,10 +440,15 @@ fn is_prefix_keyword(word: &str) -> bool {
     .any(|keyword| word.eq_ignore_ascii_case(keyword))
 }
 
-fn powershell_comments(text: &str, after_operators: bool) -> Option<String> {
+/// The text with visible comments if they change it, and where a command starts after a `=`.
+fn powershell_comments(text: &str, after_operators: bool) -> (Option<String>, Vec<usize>) {
     let mut out = String::with_capacity(text.len() + 1);
-    // The mode outside of each open parenthesis or brace, and whether it is a hash table.
-    let mut open: Vec<(Mode, bool)> = Vec::new();
+    let mut values = Vec::new();
+    // The mode outside of each open bracket, whether it is a hash table, and whether the bracket
+    // starts an index.
+    let mut open: Vec<(Mode, bool, bool)> = Vec::new();
+    // The end of the last value. A `.member` or an index can follow it, and then ends the argument.
+    let mut value_end = None;
     let (mut mode, mut hash, mut word_start) = (Mode::Start, false, true);
     let mut word_from = 0;
     let mut unclosed = 0;
@@ -423,14 +461,11 @@ fn powershell_comments(text: &str, after_operators: bool) -> Option<String> {
         if was_start {
             word_from = i;
         }
+        let after_value = value_end.take() == Some(i);
         if ch == '#' {
             let operator = previous
                 .is_some_and(|p| "=+-*/%!]<>:.".contains(p) || ps_text::quote_kind(p).is_some());
-            if was_start
-                || mode == Mode::Expression
-                || (after_operators && operator)
-                || ps_text::is_member_access(&text[word_from..i])
-            {
+            if was_start || mode == Mode::Expression || (after_operators && operator) {
                 if previous.is_some_and(|p| !p.is_whitespace() && !";&|(".contains(p)) {
                     out.push(' ');
                 }
@@ -443,11 +478,15 @@ fn powershell_comments(text: &str, after_operators: bool) -> Option<String> {
             if mode == Mode::Start && !word_start {
                 mode = Mode::Arguments;
             }
-        } else if rest.starts_with("<#")
-            && (was_start
-                || mode == Mode::Expression
-                || ps_text::is_member_access(&text[word_from..i]))
-        {
+        } else if let Some(len) = after_value.then(|| ps_text::member_len(rest)).flatten() {
+            end = i + len;
+            value_end = Some(end);
+            word_start = true;
+        } else if after_value && (ch == '[' || rest.starts_with("?[")) {
+            end = i + rest.find('[').map_or(0, |at| at + 1);
+            open.push((mode, hash, true));
+            (mode, hash, word_start) = (Mode::Expression, false, true);
+        } else if rest.starts_with("<#") && (was_start || mode == Mode::Expression) {
             end = rest.find("#>").map_or(text.len(), |at| i + at + 2);
             word_start = true;
         } else if let Some(close) = (unclosed < 16
@@ -458,11 +497,19 @@ fn powershell_comments(text: &str, after_operators: bool) -> Option<String> {
             // A string that starts an argument also ends it.
             word_start = was_start;
             end = close;
+            value_end = was_start.then_some(end);
             if mode == Mode::Start {
                 mode = Mode::Expression;
             }
         } else if rest.starts_with("${") && rest.contains('}') {
             end = rest.find('}').map_or(end, |at| i + at + 1);
+            value_end = was_start.then_some(end);
+            if mode == Mode::Start {
+                mode = Mode::Expression;
+            }
+        } else if let Some(len) = was_start.then(|| ps_text::variable_len(rest)).flatten() {
+            end = i + len;
+            value_end = Some(end);
             if mode == Mode::Start {
                 mode = Mode::Expression;
             }
@@ -482,21 +529,39 @@ fn powershell_comments(text: &str, after_operators: bool) -> Option<String> {
                     if mode == Mode::Start {
                         mode = Mode::Expression;
                     }
-                    open.push((mode, hash));
+                    open.push((mode, hash, false));
                     hash = ch == '{' && previous == Some('@');
                     (mode, word_start) = (Mode::Start, true);
                 }
                 ')' | '}' => {
                     word_start = true;
-                    if let Some(outer) = open.pop() {
-                        (mode, hash) = outer;
+                    value_end = Some(end);
+                    while let Some((outer, in_hash, index)) = open.pop() {
+                        (mode, hash) = (outer, in_hash);
+                        if !index {
+                            break;
+                        }
                     }
                     if ch == '}' && mode == Mode::Arguments {
                         mode = Mode::Start;
                     }
                 }
+                ']' if open.last().is_some_and(|outer| outer.2) => {
+                    word_start = true;
+                    value_end = Some(end);
+                    if let Some(outer) = open.pop() {
+                        (mode, hash) = (outer.0, outer.1);
+                    }
+                }
                 ',' => word_start = true,
+                // The value of `-name:value` starts after the colon.
+                ':' if is_option(&text[word_from..i]) => word_start = true,
                 '=' if hash || mode == Mode::Expression => {
+                    let value = text[end..].trim_start_matches(ps_text::is_blank);
+                    let command = |c: char| c.is_alphabetic() || "&._\\/%?`".contains(c);
+                    if value.starts_with(command) {
+                        values.push(end);
+                    }
                     (mode, word_start) = (Mode::Start, true);
                 }
                 _ if mode == Mode::Start => {
@@ -517,5 +582,11 @@ fn powershell_comments(text: &str, after_operators: bool) -> Option<String> {
         out.push_str(&text[i..end]);
         i = end;
     }
-    (out.len() > text.len()).then_some(out)
+    ((out.len() > text.len()).then_some(out), values)
+}
+
+/// Whether the text is the name of an option such as `-Path`.
+fn is_option(word: &str) -> bool {
+    let name = word.strip_prefix('-').unwrap_or("");
+    !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
 }

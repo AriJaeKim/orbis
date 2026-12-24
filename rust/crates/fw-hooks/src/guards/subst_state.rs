@@ -41,8 +41,6 @@ pub(super) struct SubstParenState {
     after_coproc: bool,
     in_cond: bool,
     last_semicolon: Option<usize>,
-    /// The first parenthesis of a `$((`, which can open an arithmetic.
-    arithmetic: Option<usize>,
 }
 
 fn is_word_end(b: u8) -> bool {
@@ -107,9 +105,15 @@ impl SubstParenState {
         self.in_case_pattern
     }
 
-    /// The start of the text that can be an arithmetic, in which `<<` is a shift.
-    pub(super) fn arithmetic(&self) -> Option<usize> {
-        self.arithmetic
+    /// Whether `((` opens arithmetic here, in which `<<` is a shift: where a command starts, or
+    /// after `for`.
+    pub(super) fn starts_arithmetic(&self) -> bool {
+        self.starts_command() || (self.name_pending && !self.in_cond)
+    }
+
+    /// Record the arithmetic of a command, or of the head of a `for` loop.
+    pub(super) fn note_arithmetic(&mut self) {
+        (self.name_pending, self.cmd_pos, self.soft) = (false, true, true);
     }
 
     /// Whether a command, and so also a group, can start here.
@@ -133,12 +137,7 @@ impl SubstParenState {
     pub(super) fn observe(&mut self, command: &str, i: usize) -> bool {
         let bytes = command.as_bytes();
         match bytes[i] {
-            b'(' => {
-                if self.paren_depth == 0 && bytes[..i].ends_with(b"$(") {
-                    self.arithmetic = Some(i - 1);
-                }
-                self.open_paren(i.checked_sub(1).map(|p| bytes[p]));
-            }
+            b'(' => self.open_paren(i.checked_sub(1).map(|p| bytes[p])),
             b')' => return self.close_paren(),
             b';' | b'|' | b'&' | b'\n' | b'\r' => self.observe_sep(bytes, i),
             b if b.is_ascii_whitespace() => {}

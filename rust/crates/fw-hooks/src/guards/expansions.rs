@@ -16,10 +16,12 @@ pub(super) fn name_end(text: &str, at: usize) -> usize {
     };
     let special = |i: usize| bytes.get(i).is_some_and(|b| b"$#-!?*@".contains(b));
     let mut i = skip_continuations(bytes, at);
-    // `${!x}` reads the variable that `x` names, and `${!}` is a parameter itself.
+    // `${!x}` reads the variable that `x` names. `${!}` is a parameter itself, so `${!-x}` is that
+    // parameter with a default word, and only these special names can follow the `!`.
     let next = skip_continuations(bytes, i + 1);
     let operator = bytes.get(skip_continuations(bytes, next + 1));
-    let indirect = special(next) && operator.is_some_and(|b| b":-=+".contains(b));
+    let names = bytes.get(next).is_some_and(|b| b"#?@*".contains(b));
+    let indirect = names && operator.is_some_and(|b| b":-=+".contains(b));
     if bytes.get(i) == Some(&b'!') && (named(next) || indirect) {
         i = next;
     }
@@ -39,27 +41,54 @@ pub(super) fn name_end(text: &str, at: usize) -> usize {
 /// The most bytes of an index such as `[0]`.
 const MAX_INDEX: usize = 4096;
 
-/// The offset after the `]` of the index at `open`: the first one that the end of the expansion or
-/// an operator follows.
+/// The offset after the `]` of the index at `open`: the first one outside of quotes and other
+/// indexes that the end of the expansion or an operator follows. Without one, the first that these
+/// follow.
 fn index_end(text: &str, open: usize) -> Option<usize> {
     let bytes = &text.as_bytes()[..text.len().min(open + MAX_INDEX)];
-    let mut depth = 0usize;
-    for (i, &b) in bytes.iter().enumerate().skip(open) {
+    let (mut depth, mut quote, mut first) = (0usize, None, None);
+    let mut i = open;
+    while let Some(&b) = bytes.get(i) {
+        i += 1;
         match b {
-            b'[' => depth += 1,
-            b']' => depth = depth.saturating_sub(1),
-            _ => continue,
-        }
-        let next = bytes.get(skip_continuations(bytes, i + 1));
-        if depth == 0 && next.is_some_and(|b| b"}:-=+?#%/^,@".contains(b)) {
-            return Some(i + 1);
+            b'\\' if quote != Some(b'\'') => i += 1,
+            b'"' | b'\'' if quote.is_none() => quote = Some(b),
+            _ if quote == Some(b) => quote = None,
+            b'[' if quote.is_none() => depth += 1,
+            b']' => {
+                depth = depth.saturating_sub(usize::from(quote.is_none()));
+                let next = bytes.get(skip_continuations(bytes, i));
+                if next.is_some_and(|b| b"}:-=+?#%/^,@".contains(b)) {
+                    if depth == 0 && quote.is_none() {
+                        return Some(i);
+                    }
+                    first = first.or(Some(i));
+                }
+            }
+            _ => {}
         }
     }
-    None
+    first
 }
 
-/// The offset of the words in the expansion whose `{` is at `open`.
-fn words_start(text: &str, open: usize) -> Option<usize> {
+/// Which words a reading keeps. The variable of the others has the value that leaves them out.
+#[derive(Clone, Copy, PartialEq)]
+enum Keep {
+    All,
+    /// The words of `-` and `=`, for a variable without a value.
+    Defaults,
+    /// The words of `+`, for a variable with one.
+    Alternatives,
+}
+
+impl Keep {
+    fn keeps(self, operator: u8) -> bool {
+        self == Self::All || (self == Self::Alternatives) == (operator == b'+')
+    }
+}
+
+/// The offset of the words in the expansion whose `{` is at `open`, and the operator before them.
+fn words_start(text: &str, open: usize) -> Option<(usize, u8)> {
     let bytes = text.as_bytes();
     let name = name_end(text, open + 1);
     if name == open + 1 {
@@ -70,7 +99,8 @@ fn words_start(text: &str, open: usize) -> Option<usize> {
     } else {
         name
     };
-    matches!(bytes.get(operator), Some(b'-' | b'=' | b'+')).then_some(operator + 1)
+    let sign = *bytes.get(operator)?;
+    matches!(sign, b'-' | b'=' | b'+').then_some((operator + 1, sign))
 }
 
 /// How to find out which expansions are inside double quotes.
@@ -84,14 +114,17 @@ enum Quotes {
 
 struct Words {
     quotes: Quotes,
+    keep: Keep,
+    /// The operators of the expansions.
+    operators: Vec<u8>,
     steps: usize,
-    changed: bool,
     truncated: bool,
 }
 
 /// The readings of the text in which each `${x:-words}` has been replaced with its words, which
 /// Bash uses when the variable has no value, or for `+` when it has one. The words of a quoted
-/// expansion stay in the quotes around it. Also returns whether a limit left some of them out.
+/// expansion stay in the quotes around it. A text with `+` also has the readings in which only one
+/// kind of words is used. Also returns whether a limit left some of them out.
 pub(super) fn default_words(text: &str) -> (Vec<String>, bool) {
     let mut found: Vec<String> = Vec::new();
     let mut truncated = false;
@@ -99,23 +132,54 @@ pub(super) fn default_words(text: &str) -> (Vec<String>, bool) {
         return (found, truncated);
     }
     let document = text.contains("<<").then_some(Quotes::Unquoted);
+    let mut add = |reading: String| {
+        if !found.contains(&reading) {
+            found.push(reading);
+        }
+    };
     for quotes in [Quotes::Shell].into_iter().chain(document) {
-        let mut words = Words {
-            quotes,
-            steps: 8 * text.len() + 65_536,
-            changed: false,
-            truncated: false,
-        };
-        let mut out = String::with_capacity(text.len());
-        words.copy(text, false, 0, &mut out);
-        truncated |= words.truncated || words.steps == 0;
-        if words.changed && words.steps > 0 && !found.contains(&out) {
-            found.push(out);
+        let mut others = Vec::new();
+        for keep in [Keep::All, Keep::Defaults, Keep::Alternatives] {
+            if keep != Keep::All && !others.contains(&keep) {
+                continue;
+            }
+            let mut words = Words {
+                quotes,
+                keep,
+                operators: Vec::new(),
+                steps: 8 * text.len() + 65_536,
+                truncated: false,
+            };
+            let mut out = String::with_capacity(text.len());
+            words.copy(text, false, 0, &mut out);
+            truncated |= words.truncated || words.steps == 0;
+            if keep == Keep::All {
+                others = other_kinds(&words.operators);
+            }
+            if !words.operators.is_empty() && words.steps > 0 {
+                add(out);
+            }
         }
     }
-    let simple = by_braces(text).filter(|reading| !found.contains(reading));
-    found.extend(simple);
+    let (simple, operators) = by_braces(text, Keep::All);
+    if !operators.is_empty() {
+        add(simple);
+    }
+    for keep in other_kinds(&operators) {
+        add(by_braces(text, keep).0);
+    }
     (found, truncated)
+}
+
+/// The readings in which only one kind of the words is used, when the operators have both kinds or
+/// `+`, whose variable often has no value.
+fn other_kinds(operators: &[u8]) -> Vec<Keep> {
+    if !operators.contains(&b'+') {
+        return Vec::new();
+    }
+    let defaults = operators.iter().any(|&operator| operator != b'+');
+    let alternatives = defaults.then_some(Keep::Alternatives);
+    [Keep::Defaults].into_iter().chain(alternatives).collect()
 }
 
 impl Words {
@@ -177,9 +241,10 @@ impl Words {
         let close = param.ok()??.end;
         let name = name_end(text, open + 1);
         self.truncated |= text[name..].starts_with('[') && close - name.min(close) >= MAX_INDEX;
-        match words_start(text, open).filter(|&start| start <= close) {
-            Some(start) => {
-                self.changed = true;
+        match words_start(text, open).filter(|&(start, _)| start <= close) {
+            Some((_, operator)) if !self.keep.keeps(operator) => self.operators.push(operator),
+            Some((start, operator)) => {
+                self.operators.push(operator);
                 let mut words = String::new();
                 self.copy(&text[start..close], quoted, depth + 1, &mut words);
                 if quoted && !words.contains(['(', '`']) {
@@ -198,25 +263,29 @@ impl Words {
     }
 }
 
-/// The same with only the braces and double quotes, for a text whose quotes do not match.
-fn by_braces(text: &str) -> Option<String> {
+/// The same with only the braces and double quotes, for a text whose quotes do not match. Also
+/// returns the operators.
+fn by_braces(text: &str, keep: Keep) -> (String, Vec<u8>) {
     const MAX_DEPTH: usize = 16;
     let mut out = String::with_capacity(text.len());
     let mut open: Vec<(usize, bool)> = Vec::new();
-    let (mut quoted, mut changed) = (false, false);
+    let (mut quoted, mut operators) = (false, Vec::new());
     for ch in text.chars() {
         if ch == '}' {
             if let Some((start, outside)) = open.pop() {
                 quoted = outside;
-                if let Some(at) = words_start(&out[start..], 1) {
+                if let Some((at, operator)) = words_start(&out[start..], 1) {
                     let words = out.split_off(start + at);
                     out.truncate(start);
+                    operators.push(operator);
+                    if !keep.keeps(operator) {
+                        continue;
+                    }
                     if quoted && !words.contains(['(', '`']) {
                         out.extend(words.split('"'));
                     } else {
                         out.push_str(&words);
                     }
-                    changed = true;
                     continue;
                 }
             }
@@ -227,5 +296,5 @@ fn by_braces(text: &str) -> Option<String> {
         }
         out.push(ch);
     }
-    changed.then_some(out)
+    (out, operators)
 }

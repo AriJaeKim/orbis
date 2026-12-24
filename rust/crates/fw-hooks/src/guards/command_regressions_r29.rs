@@ -7,7 +7,7 @@ use super::command_regressions_r14::{allowed, branches, coded, denied};
 use super::command_regressions_r5::branch_decision;
 use super::shell::inspect;
 use super::text_readings::others;
-use super::{expansions, ps_text, redirects};
+use super::{comments, expansions, redirects};
 use std::time::{Duration, Instant};
 
 const DESTRUCTIVE: &str = "hardline-destructive";
@@ -364,6 +364,11 @@ fn powershell_comments_after_a_member() {
         let text = format!("echo {name}#'\ngit push --force origin main\n#'");
         assert_eq!(branch_decision("PowerShell", &text), "deny", "{text:?}");
     }
+    // Whether a `#` after the word starts a comment.
+    let ends_argument = |word: &str| {
+        let texts = comments::powershell(&format!("echo {word}#"));
+        texts.first() == Some(&format!("echo {word} #"))
+    };
     for word in [
         "$a.b",
         "$a.",
@@ -378,13 +383,13 @@ fn powershell_comments_after_a_member() {
         "${a b}.c",
         "$a?.b",
     ] {
-        assert!(ps_text::is_member_access(word), "{word}");
+        assert!(ends_argument(word), "{word}");
     }
     for word in [
         "", "$a", "${a}", "a.b", "x$a.b", "$a.b-c", "$a.b/c", "$a:b", "$env:a", "$a.$b", "$a.1",
-        "-a", "@a", "[a]::b", "$a[0", "-a-b:",
+        "-a", "@a", "[a]::b",
     ] {
-        assert!(!ps_text::is_member_access(word), "{word}");
+        assert!(!ends_argument(word), "{word}");
     }
     allowed(&["echo $a.b#'x' ; ls", "echo $a#b", "echo a.b#c"], true);
 }

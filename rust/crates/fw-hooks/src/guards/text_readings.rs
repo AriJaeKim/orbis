@@ -36,6 +36,12 @@ impl Readings {
         }
     }
 
+    fn add_next(&mut self, original: &str, text: &str, ps: bool) {
+        let (texts, truncated) = next(text, ps);
+        self.truncated |= truncated;
+        self.add(original, texts);
+    }
+
     fn add_values(&mut self, original: &str, text: &str) {
         let values = values(text);
         self.truncated |= values.truncated;
@@ -69,11 +75,10 @@ pub(super) fn strictest(
 /// All other readings of the text, and the commands in its values that Bash can run later.
 pub(super) fn others(text: &str, ps: bool) -> Readings {
     let mut found = Readings::default();
-    found.add(text, next(text, ps));
+    found.add_next(text, text, ps);
     let mut at = 0;
-    while let Some(reading) = found.texts.get(at) {
-        let more = next(reading, ps);
-        found.add(text, more);
+    while let Some(reading) = found.texts.get(at).cloned() {
+        found.add_next(text, &reading, ps);
         at += 1;
     }
     if !ps {
@@ -86,7 +91,7 @@ pub(super) fn others(text: &str, ps: bool) -> Readings {
         }
         for at in readings..found.texts.len() {
             let value = found.texts[at].clone();
-            found.add(text, next(&value, ps));
+            found.add_next(text, &value, ps);
             found.add_values(text, &value);
         }
     }
@@ -100,13 +105,14 @@ pub(super) fn nested(text: &str, depth: usize, ps: bool) -> (Vec<(String, usize)
     if depth == 0 {
         return (Vec::new(), false);
     }
-    let same = next(text, ps).into_iter().map(|reading| (reading, depth));
+    let (same, truncated) = next(text, ps);
+    let same = same.into_iter().map(|reading| (reading, depth));
     if ps {
-        return (same.collect(), false);
+        return (same.collect(), truncated);
     }
     let later = values(text);
     let deeper = later.texts.into_iter().map(|reading| (reading, depth + 1));
-    (same.chain(deeper).collect(), later.truncated)
+    (same.chain(deeper).collect(), truncated || later.truncated)
 }
 
 /// The commands in the values of a Bash text, and the text with the default words of expansions.
@@ -118,22 +124,22 @@ fn values(text: &str) -> Readings {
     found
 }
 
-fn next(text: &str, ps: bool) -> Vec<String> {
+fn next(text: &str, ps: bool) -> (Vec<String>, bool) {
     if ps {
         let mut found = comments::powershell(text);
         found.extend(ps_text::split_after_blocks(text));
-        return found;
+        return (found, false);
     }
     if let Some(pair) = crlf_continuations(text) {
-        return pair.into();
+        return (pair.into(), false);
     }
     if let Some(plain) = as_plain(text, false) {
-        return vec![plain];
+        return (vec![plain], false);
     }
-    let mut found = comments::bash(text);
+    let (mut found, truncated) = comments::bash(text);
     found.extend(comments::joined_operators(text));
     found.extend(document_ends::readings(text));
-    found
+    (found, truncated)
 }
 
 /// Git Bash drops the carriage return of `\<CR><LF>` and continues the line. On Linux the backslash

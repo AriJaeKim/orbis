@@ -6,6 +6,8 @@
 //! `'>'` stays an ordinary argument.
 #![forbid(unsafe_code)]
 
+use super::command_policy::glob_match;
+
 /// Starts each operator word: `MARK`, the file descriptor digits, then the operator. The lexer
 /// drops this character from its input, so text that is joined and split again keeps its meaning.
 pub(super) const MARK: char = '\u{2}';
@@ -143,8 +145,8 @@ pub(super) fn here_string<S: AsRef<str>>(words: &[S]) -> Option<&str> {
         .last()
 }
 
-/// Paths that name the standard input a command already has. Another descriptor can be a copy of
-/// it, so all of them count.
+/// Paths that name the standard input a command already has, also when a pattern such as
+/// `/dev/std?n` finds it. Another descriptor can be a copy of it, so all of them count.
 pub(super) fn is_stdin_path(path: &str) -> bool {
     if !path.starts_with('/') {
         return false;
@@ -159,18 +161,52 @@ pub(super) fn is_stdin_path(path: &str) -> bool {
             _ => parts.push(part),
         }
     }
-    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    match parts[..] {
-        ["dev", "stdin"] => true,
-        ["dev", "fd", fd] => number(fd),
-        ["proc", process, "fd", fd] => {
-            number(fd)
-                && (number(process)
-                    || matches!(process, "self" | "thread-self")
-                    || process.starts_with('$'))
+    let is = |part: &str, name: &str| {
+        part == name || (part.contains(GLOB) && glob_match(&one_character(part), name.as_bytes()))
+    };
+    let number = |text: &str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_digit() || GLOB.contains(&c))
+    };
+    let process = |text: &str| {
+        number(text) || is(text, "self") || is(text, "thread-self") || text.starts_with('$')
+    };
+    let mut parts = &parts[..];
+    // The root directory of a process is the usual one.
+    while let [proc, id, root, rest @ ..] = parts {
+        if !(is(proc, "proc") && process(id) && is(root, "root")) {
+            break;
+        }
+        parts = rest;
+    }
+    match parts {
+        [dev, stdin] => is(dev, "dev") && is(stdin, "stdin"),
+        [dev, fd, descriptor] => is(dev, "dev") && is(fd, "fd") && number(descriptor),
+        [proc, id, fd, descriptor] => {
+            is(proc, "proc") && process(id) && is(fd, "fd") && number(descriptor)
         }
         _ => false,
     }
+}
+
+const GLOB: [char; 4] = ['*', '?', '[', ']'];
+
+/// The pattern with `?` for each set such as `[a-z]`.
+fn one_character(pattern: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = pattern;
+    while let Some((before, set)) = rest.split_once('[') {
+        // A `]` directly after the start is a part of the set.
+        let Some(end) = set.char_indices().skip(1).find(|&(_, c)| c == ']') else {
+            break;
+        };
+        out.extend(before.bytes().chain(*b"?"));
+        rest = &set[end.0 + 1..];
+    }
+    out.extend(rest.bytes());
+    out
 }
 
 /// Whether a redirection takes standard input away from a pipe.
