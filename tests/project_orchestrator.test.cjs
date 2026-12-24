@@ -49,7 +49,7 @@ test("both sources lead the project once and clearing restores ordinary order", 
 });
 
 test("project detail combines live, manual, ad-hoc and T3 rows without making automatic links removable", () => {
-  const html = fs.readFileSync(require.resolve("../web/index.html"), "utf8");
+  const html = require("./support/web_page.cjs").dashboardPage();
   const project = { id: "demo", name: "Demo", mainThreadId: "t3:lead",
     threads: [{ id: "local-link", thread_id: "manual", role: "Worker" }] };
   const window = {
@@ -77,7 +77,7 @@ test("project detail combines live, manual, ad-hoc and T3 rows without making au
 });
 
 test("Project Prompter only clears the unchanged input for the submitted project", async () => {
-  const html = fs.readFileSync(require.resolve("../web/index.html"), "utf8");
+  const html = require("./support/web_page.cjs").dashboardPage();
   const start = html.indexOf('const sendBtn = byId("fwProjPrompterSendBtn")');
   const code = html.slice(start, html.indexOf('// Re-wire "Levers"', start));
   for (const change of ["none", "edit", "switch", "return"]) {

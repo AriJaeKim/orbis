@@ -157,6 +157,18 @@ def web_assets(page):
     return re.findall(r'<script\b[^>]*src="/?(assets/(?:[\w-]+/)*[\w.-]+\.js)"', page)
 
 
+def lazy_assets(page):
+    """Scripts that `fwLoadScript` runs when a view first needs them."""
+    return re.findall(r'<link\b[^>]*rel="lazy-script" href="/(assets/(?:[\w-]+/)*[\w.-]+\.js)"', page)
+
+
+def web_asset(path):
+    """Read a dashboard script. A bundle that lists parts is returned joined, as the daemon serves it."""
+    source = read(ROOT / "web" / path)
+    parts = re.findall(r"(?m)^//#part ([\w./-]+)$", source) if path.startswith("assets/bundles/") else []
+    return "".join(read(ROOT / "web/assets/bundles" / part) for part in parts) or source
+
+
 def setting_label(line):
     match = re.search(r'class="setting-group-label"[^>]*>([^<]+)<', line)
     if not match:
@@ -172,7 +184,7 @@ def setting_label(line):
 def asset_settings(line):
     """Keep a generated group's evidence inside the script that defines it."""
     for path in web_assets(line):
-        content = read(ROOT / "web" / path)
+        content = web_asset(path)
         if "setting-group-label" not in content:
             continue
         lines = content.splitlines()
@@ -195,7 +207,7 @@ def web_inventory():
             name, first = current
             block = "\n".join(lines[first - 1:number])
             if assets := web_assets(block):
-                block = read(ROOT / "web" / assets[0])
+                block = web_asset(assets[0])
             exports = sorted(set(re.findall(r"window\.(__fw\w+)\s*=(?!=)", block)))
             scripts.append([name, f"{first}–{number}", codes(exports) or "—"])
             current = None
@@ -206,19 +218,22 @@ def web_inventory():
         if "<script" in line and "src=" in line:
             for label, _ in asset_settings(line):
                 settings.setdefault(label, number)
-    sources = [page, *(read(ROOT / "web" / asset) for asset in web_assets(page))]
+    sources = [page, *map(web_asset, web_assets(page) + lazy_assets(page))]
     contracts = sorted(set(re.findall(r"window\.(__fw\w+)\s*=(?!=)", "\n".join(sources))))
     return tabs, settings, scripts, contracts
 
 
 def web():
     tabs, settings, scripts, contracts = web_inventory()
+    page = read(ROOT / "web/index.html")
     return "\n\n".join([
         "Tab IDs (first button, Orbis uses the constellation ID) · " + codes(f"{k} L{v}" for k, v in tabs.items()),
         "### Dashboard assets in document order",
-        codes(web_assets(read(ROOT / "web/index.html"))),
+        codes(web_assets(page)),
         "### Named scripts",
         table(["Script ID", "Inclusive lines", "Direct window assignments"], scripts),
+        "### Scripts loaded on demand",
+        codes(lazy_assets(page)) + " · each is a `rel=\"lazy-script\"` link that `window.fwLoadScript(id)` runs once.",
         "### Settings groups",
         table(["Label", "First line"], [[k, str(v)] for k, v in settings.items()]),
         "### Global contracts",
@@ -307,6 +322,9 @@ clients’ `src/generated/v1-client.ts` and `src/generated/v1-contract.ts`. Use 
 ## Web UI Architecture
 
 `web/index.html` uses one-based line numbers below. Search by ID after local edits.
+Large scripts and styles are bundles under `web/assets/bundles/`. A bundle either holds its code or lists `#part` files.
+The daemon joins the parts in list order (`web_host_routes/web_ui/bundles.rs`). Parts are fragments that share one scope, so
+they do not run alone. Keep the list and `web_ui/embedded_bundles.rs` in the same order.
 
 {web()}
 

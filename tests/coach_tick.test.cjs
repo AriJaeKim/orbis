@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const html = require("node:fs").readFileSync(require.resolve("../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const source = html.match(/\(function initFleetCoachLoopCard\(\)[\s\S]*?\}\)\(\);/)[0];
 
 function card(fetch, liveData) {

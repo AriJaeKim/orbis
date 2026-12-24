@@ -1,0 +1,85 @@
+#orb-stage-wrap{zoom:calc(1 / var(--fw-font-scale,1))}
+#fwFullEdit,.fw-size-tools,.fw-resize-edge,.fw-grid-drag-handle,.fw5-tile-handle{display:none}
+html body:not(.fw-full-edit) .fw-resize-edge,html body:not(.fw-full-edit) .fw-grid-drag-handle,
+  html body:not(.fw-full-edit) .fw5-tile-handle{display:none!important;pointer-events:none!important}
+body.fw-full-edit .fw5-tile-handle{display:inline-flex}
+@media(min-width:1024px){
+html body.fw-full-edit button.fw-resize-edge{
+  position:absolute!important;display:block;box-sizing:border-box!important;
+  min-width:0!important;min-height:0!important;padding:0!important;margin:0!important;
+  border:0!important;border-radius:0!important;background:transparent!important;
+  box-shadow:none!important;transform:none!important;appearance:none;touch-action:none;z-index:5
+}
+html body.fw-full-edit .fw-resize-edge[data-axis=x]{inset:10px -2px 24px auto!important;
+  width:8px!important;max-width:8px!important;height:auto!important;cursor:ew-resize}
+html body.fw-full-edit .fw-resize-edge[data-axis=y]{inset:auto 24px -2px 10px!important;
+  height:8px!important;max-height:8px!important;width:auto!important;cursor:ns-resize}
+html body.fw-full-edit .fw-resize-edge[data-axis=xy]{
+  inset:auto 2px 2px auto!important;width:22px!important;height:22px!important;
+  cursor:nwse-resize;z-index:7;display:inline-flex!important;align-items:flex-end;
+  justify-content:flex-end;padding:3px!important;color:var(--u-ink-2,var(--ink-2,#9aa7bd))
+}
+.fw-resize-edge::after{content:"";position:absolute;pointer-events:none;opacity:0;
+  transition:opacity 140ms ease}
+.fw-resize-edge:is(:hover,:active,:focus-visible)::after{opacity:1}
+.fw-resize-edge[data-axis=x]::after{inset:0 2px 0 auto;border-right:2px solid var(--u-accent,
+  var(--accent,#60a5fa))}
+.fw-resize-edge[data-axis=y]::after{inset:auto 0 2px;height:0;border-bottom:2px solid var(--u-accent,
+  var(--accent,#60a5fa))}
+.fw-resize-edge[data-axis=xy]::after{display:none!important}
+.fw-resize-edge[data-axis=xy] svg{display:block;width:12px;height:12px;opacity:.22;
+  transition:opacity 140ms ease,color 140ms ease;pointer-events:none}
+[data-size-card]:hover > .fw-resize-edge[data-axis=xy] svg{opacity:.58}
+body.fw-full-edit [data-size-card] > .fw-resize-edge[data-axis=xy] svg{opacity:.78}
+.fw-resize-edge[data-axis=xy]:is(:hover,:active,:focus-visible) svg,
+[data-size-card].is-resizing > .fw-resize-edge[data-axis=xy] svg{opacity:1;color:var(--u-accent,
+  var(--accent,#60a5fa))}
+[data-size-card],[data-size-card] *{scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.18) transparent}
+[data-size-card]::-webkit-scrollbar,[data-size-card] *::-webkit-scrollbar{width:6px;height:6px}
+[data-size-card]::-webkit-scrollbar-track,[data-size-card] *::-webkit-scrollbar-track{background:transparent}
+[data-size-card]::-webkit-scrollbar-thumb,[data-size-card] *::-webkit-scrollbar-thumb{
+  background:rgba(255,255,255,.18);border-radius:3px}
+.fw-size-tools{display:none!important}
+}
+@media(min-width:1024px){
+#fwFullEdit{display:inline-flex}
+html body .fw-size-grid:not([hidden]){grid-template-columns:repeat(24,minmax(0,1fr))!important;
+  grid-auto-rows:minmax(16px,auto)!important;row-gap:8px!important;column-gap:8px!important}
+html body .fw-size-grid:not([hidden]):not(.simple-only):not(.pro-only):not(.fleet-subpanel):not(.settings-page){display:grid}
+html body .fleet-subpanel:not(.is-active),html body .fleet-subpanel.fw-size-grid:not(.is-active){
+  display:none!important}
+html body .fleet-subpanel.is-active.fw-size-grid{display:grid}
+.fw-size-grid>.list-row:not([data-size-card]){grid-column:1/-1;grid-row:auto}
+.fleet-subpanel .list-row,[data-size-card] .list-row{flex-shrink:0;min-height:44px;line-height:1.35;
+  overflow-x:clip;overflow-y:visible}
+.fleet-subpanel .list-row-main{min-width:0;overflow-wrap:anywhere}
+[data-size-card] :is(.card-body,.panel-body){min-height:0;overflow-x:clip;overflow-y:visible}
+
+.fw-size-grid>*{grid-column:1/-1}
+html body .fw-size-grid>[data-size-card]{position:relative;grid-column:span var(--fw-columns)!important;
+  grid-row:span var(--fw-rows)!important;align-self:stretch;min-height:0;height:auto;max-height:none;
+  overflow-x:clip;overflow-y:visible}
+body.fw-full-edit [data-fw-inner-item]{cursor:grab;transition:outline-color 120ms ease,
+  transform 120ms ease,opacity 120ms ease}
+body.fw-full-edit [data-fw-inner-item]:hover{outline:1px dashed color-mix(in srgb,var(--u-accent,
+  var(--accent,#60a5fa)) 48%,transparent);outline-offset:2px}
+body.fw-full-edit .is-inner-dragging{opacity:.42;cursor:grabbing!important}
+body.fw-full-edit .fw-inner-drop-over{outline:2px solid var(--u-accent,var(--accent,#60a5fa))!important;
+  outline-offset:3px;box-shadow:0 0 0 3px color-mix(in srgb,var(--u-accent,var(--accent,#60a5fa)) 22%,
+  transparent)}
+body.fw-full-edit .fw-group-drop-over{outline:2px dashed var(--u-accent,var(--accent,#60a5fa))!important;
+  outline-offset:4px;background:color-mix(in srgb,var(--u-accent,var(--accent,#60a5fa)) 7%,transparent)}
+body.fw-full-edit .fw-size-grid.fw-grid-extract-over{outline:2px dashed color-mix(in srgb,var(--u-accent,
+  var(--accent,#60a5fa)) 75%,transparent);outline-offset:6px;border-radius:14px}
+.fw-detached-card{background:var(--u-surface,var(--surface,rgba(18,22,30,.72)));
+  border:1px solid var(--u-border,var(--border,rgba(255,255,255,.1)));border-radius:var(--u-radius-md,
+  14px);padding:12px}
+.fw-detach-return-btn{display:none;position:absolute;top:6px;right:30px;z-index:8;
+  border:1px solid color-mix(in srgb,var(--u-accent,var(--accent,#60a5fa)) 45%,transparent);
+  background:color-mix(in srgb,var(--u-surface,rgba(15,18,24,.9)) 92%,transparent);color:var(--u-ink,
+  var(--ink,#eef2f8));border-radius:999px;font-size:11px;line-height:1;padding:4px 8px;cursor:pointer;
+  -webkit-backdrop-filter:blur(8px); backdrop-filter:blur(8px)}
+body.fw-full-edit .fw-detached-card > .fw-detach-return-btn{display:inline-flex;align-items:center;gap:4px}
+.fw-detach-return-btn:hover{border-color:var(--u-accent,var(--accent,#60a5fa));color:var(--u-accent,
+  var(--accent,#60a5fa))}
+}

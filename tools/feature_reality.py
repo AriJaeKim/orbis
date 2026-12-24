@@ -217,8 +217,8 @@ def web_tabs(tabs, script, page):
 
 def web_scripts(page):
     scripts = re.findall(r"<script\b[^>]*>(.*?)</script>", page, re.S)
-    for path in atlas.web_assets(page):
-        source = atlas.read(ROOT / "web" / path)
+    for path in atlas.web_assets(page) + atlas.lazy_assets(page):
+        source = atlas.web_asset(path).replace('import("/assets/', 'import("./assets/')
         # Resolve the generated module relative to the script that imports it.
         if Path(path).parent == Path("assets"):
             source = source.replace('import("./generated/v1-routes.js")', 'import("./assets/generated/v1-routes.js")')

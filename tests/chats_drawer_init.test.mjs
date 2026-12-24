@@ -3,10 +3,11 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
 import vm from "node:vm";
+import { dashboardPage } from "./support/web_page.cjs";
 
 // Reuse the pinned desktop dependency (npm ci in desktop/).
 const { JSDOM, VirtualConsole } = createRequire(new URL("../desktop/package.json", import.meta.url))("jsdom");
-const html = fs.readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+const html = dashboardPage();
 // Parse the real markup without running unrelated scripts or loading external resources.
 const page = new JSDOM(html, { virtualConsole: new VirtualConsole() });
 const { document } = page.window;

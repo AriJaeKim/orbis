@@ -1,11 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
 let html: string;
 beforeAll(async () => {
-  const fsMod = "node:fs";
-  const fs = await import(/* @vite-ignore */ fsMod);
-  html = fs.readFileSync("../web/index.html", "utf8");
+  html = dashboardHtml;
 });
 afterEach(() => {
   vi.useRealTimers();

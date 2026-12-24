@@ -6,7 +6,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const ROOT = path.join(__dirname, "..");
-const html = fs.readFileSync(path.join(ROOT, "web", "index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const editorialCss = fs.readFileSync(path.join(ROOT, "web", "assets", "styles", "main-console-editorial.css"), "utf8");
 const geminiBCss = fs.readFileSync(path.join(ROOT, "web", "assets", "styles", "gemini-design-system-b.css"), "utf8");
 const navJs = fs.readFileSync(path.join(ROOT, "web", "assets", "collapsible_bottom_nav.js"), "utf8");
@@ -614,7 +614,7 @@ test("assistant chat bubble header wraps model label and Collapse button cleanly
 });
 
 test("chat stream anchors bottom-to-top and console stays pinned with collapse-into-pill toggle", () => {
-  const html = fs.readFileSync(path.join(ROOT, "web", "index.html"), "utf8");
+  const html = require("./support/web_page.cjs").dashboardPage();
   const css = fs.readFileSync(path.join(ROOT, "web", "assets", "styles", "main-console-editorial.css"), "utf8");
   const js = fs.readFileSync(path.join(ROOT, "web", "assets", "collapsible_bottom_nav.js"), "utf8");
 

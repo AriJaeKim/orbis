@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { fireEvent } from "@testing-library/react";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { html as dashboardHtml } from "../webDashboardFixture";
 
 let html: string;
 let settingsSections: string;
@@ -8,7 +9,7 @@ let page: Document;
 beforeAll(async () => {
   const moduleName = "node:fs";
   const fs = await import(/* @vite-ignore */ moduleName);
-  html = fs.readFileSync("../web/index.html", "utf8");
+  html = dashboardHtml;
   page = new DOMParser().parseFromString(html, "text/html");
   const script = page.getElementById("fwSettingsSectionsScript")!;
   settingsSections = fs.readFileSync("../web/" + script.getAttribute("src"), "utf8");

@@ -27,7 +27,9 @@ EXE = ".exe" if os.name == "nt" else ""
 
 if str(FW_APP) not in sys.path:
     sys.path.insert(0, str(FW_APP))
+sys.path.insert(0, str(ROOT))
 import build_fw_apk as BFA  # noqa: E402
+from tests.support.web_page import dashboard_source  # noqa: E402
 
 
 def find_jdk() -> tuple[str, str] | None:
@@ -670,7 +672,7 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
             "PhoneSettingsBridge.pipModeScript(",
         ):
             self.assertIn(token, main)
-        index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        index_html = dashboard_source()
         for token in ("fwPhonePipRow", "fwPhoneEnterPipBtn", "fwPhonePipToggle", "html.fw-pip-mode"):
             self.assertIn(token, index_html)
 
@@ -820,7 +822,7 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
         self.assertIn("static String bubblePreferenceLabel(Activity activity)", bubbles_java)
         self.assertIn("static void migrateLegacyPageChannelName(Activity activity)", bubbles_java)
 
-        html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        html = dashboard_source()
         self.assertIn("autoExpand: manual || document.hidden || autoFloat", html)
         self.assertIn("window.__fwMessageBubblePoll?.(list, true)", html)
 

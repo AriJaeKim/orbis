@@ -2,11 +2,9 @@
 // web/index.html: both blocks are sliced by their markers and run in a vm sandbox.
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
 
-const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 
 function slice(begin, end) {
   const a = html.indexOf(begin);

@@ -4,7 +4,7 @@
 def notes(wiring_status):
     estop_status = wiring_status((
         ("web/index.html", "assets/estop_banner.js"),
-        ("web/index.html", r"const panelRoute = /^\/v1\/(?:capabilities|estop|hooks\/write-scan|status)$/"),
+        ("web/assets/bundles/dashboard/01-copy-feedback-duration-ms.js", r"const panelRoute = /^\/v1\/(?:capabilities|estop|hooks\/write-scan|status)$/"),
         ("rust/crates/fw-mcp/src/tools/team_gate.rs", "estop_active("),
         ("web/assets/estop_banner.js", "handleSseEvent"),
         ("rust/crates/fw-daemon/src/http/connection.rs", "res.estop_response("),
@@ -109,7 +109,7 @@ def notes(wiring_status):
     )
     host_status = wiring_status((
         ("web/index.html", "/assets/host_labels.js"),
-        ("web/index.html", "window.fwHost?.node(it)"),
+        ("web/assets/bundles/console-polish/09-render-main-console-live-feed.js", "window.fwHost?.node(it)"),
         ("desktop/src/ThreadsWorkspaceRows.tsx", "<HostBadge"),
         ("desktop/src/components/SubagentInspectorDrawer.tsx", "<HostBadge"),
         ("rust/crates/fw-daemon/src/http/session_routes.rs", "host_label::"),

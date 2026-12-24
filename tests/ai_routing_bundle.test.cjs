@@ -5,7 +5,7 @@ const { join } = require("node:path");
 const { JSDOM, ResourceLoader } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
 
 const web = join(__dirname, "../web");
-const html = readFileSync(join(web, "index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const tags = html.match(/<script\b[^>]*\bid=["']fwAiRoutingScript["'][^>]*>[\s\S]*?<\/script>/g);
 assert.equal(tags?.length, 1, "expected one dashboard routing script");
 const tag = JSDOM.fragment(tags[0]).querySelector("script");

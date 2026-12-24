@@ -5,7 +5,7 @@ const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
 const read = path => readFileSync(join(__dirname, "../web", path), "utf8");
-const html = read("index.html");
+const html = require("./support/web_page.cjs").dashboardPage();
 function section(from, to) {
   const start = html.indexOf(from);
   const end = html.indexOf(to, start);

@@ -1,11 +1,10 @@
 ﻿// @vitest-environment jsdom
 import { beforeAll, expect, it } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
 let html: string;
 beforeAll(async () => {
-  const moduleName = "node:fs";
-  const fs = await import(/* @vite-ignore */ moduleName);
-  html = fs.readFileSync("../web/index.html", "utf8");
+  html = dashboardHtml;
 });
 
 function mount(bridge?: string) {

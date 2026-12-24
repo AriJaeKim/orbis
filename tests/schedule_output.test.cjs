@@ -3,7 +3,7 @@ const test = require("node:test");
 require("../web/assets/schedule-run.js");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const slice = (a,b) => html.slice(html.indexOf(a),html.indexOf(b,html.indexOf(a)));
 const scheduleSource = require("./chat_thread_selection.cjs")(html)
   + slice("function scheduleActivity(", "function collectScheduledItems(")

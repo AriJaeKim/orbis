@@ -4,7 +4,7 @@ const vm = require("node:vm");
 const { readFileSync } = require("node:fs");
 const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
 const read = path => readFileSync(require.resolve("../web/" + path), "utf8");
-const html = read("index.html");
+const html = require("./support/web_page.cjs").dashboardPage();
 function section(from, to) {
   const i = html.indexOf(from), j = html.indexOf(to, i);
   assert.ok(i >= 0 && j > i, from);

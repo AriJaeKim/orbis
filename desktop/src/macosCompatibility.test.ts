@@ -1,5 +1,6 @@
 import { readCss } from "./__tests__/readCss";
 import { beforeAll, expect, it, vi } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
 let html: string;
 let read: (file: string) => string;
@@ -7,7 +8,7 @@ beforeAll(async () => {
   const moduleName = "node:fs";
   const fs = await import(/* @vite-ignore */ moduleName);
   read = (file) => fs.readFileSync(file, "utf8");
-  html = read("../web/index.html");
+  html = dashboardHtml;
 });
 
 it.each(["sc", "mount"])("zooms %s with Command or Control and leaves ordinary scrolling alone", (target) => {

@@ -191,10 +191,33 @@
     list.forEach(element => observer.observe(element));
   }
 
-  const api = { createCoalescer, install, whenShown, shareRoutes, SHARED_PATHS, REPLAY_MS };
+  // Runs the script named by <link rel="lazy-script" id="..."> once. The daemon puts the
+  // content version in that link. A failed load can be tried again.
+  const scriptLoads = new Map();
+  function loadScript(id) {
+    if (scriptLoads.has(id)) return scriptLoads.get(id);
+    const load = new Promise((resolve, reject) => {
+      const href = root.document.getElementById(id)?.href;
+      if (!href) throw new Error("No lazy script " + id);
+      const script = root.document.createElement("script");
+      script.src = href;
+      script.onload = () => resolve();
+      script.onerror = () => {
+        script.remove();
+        reject(new Error("Could not load " + id));
+      };
+      root.document.head.appendChild(script);
+    });
+    scriptLoads.set(id, load);
+    load.catch(() => scriptLoads.delete(id));
+    return load;
+  }
+
+  const api = { createCoalescer, install, whenShown, loadScript, shareRoutes, SHARED_PATHS, REPLAY_MS };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   if (root.document) {
     root.fwWhenShown = whenShown;
+    root.fwLoadScript = loadScript;
     install(root);
     import("./generated/v1-routes.js").then(({ V1_ROUTES }) => shareRoutes(V1_ROUTES)).catch(() => {});
   }

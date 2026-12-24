@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const vm = require("node:vm");
 const { createRequire } = require("node:module");
 const { JSDOM } = createRequire(require.resolve("../desktop/package.json"))("jsdom");
-const html = require("node:fs").readFileSync(require.resolve("../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const scripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
 const section = (start, end) => {
   const i = html.indexOf(start), j = html.indexOf(end, i);

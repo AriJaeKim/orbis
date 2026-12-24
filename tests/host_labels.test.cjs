@@ -6,7 +6,7 @@ const vm = require("node:vm");
 
 const ROOT = join(__dirname, "..");
 const source = readFileSync(join(ROOT, "web/assets/host_labels.js"), "utf8");
-const page = readFileSync(join(ROOT, "web/index.html"), "utf8").replace(/\r\n/g, "\n");
+const page = require("./support/web_page.cjs").dashboardPage().replace(/\r\n/g, "\n");
 
 function load(rows = [], delegates = []) {
   const badge = { hidden: true, textContent: "", title: "" };

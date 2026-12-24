@@ -6,7 +6,7 @@ const vm = require("node:vm");
 const { JSDOM, VirtualConsole } = require("node:module").createRequire(path.resolve(__dirname, "../desktop/package.json"))("jsdom");
 
 const read = file => fs.readFileSync(path.resolve(__dirname, "../web", file), "utf8");
-const html = read("index.html").replaceAll("\r\n", "\n");
+const html = require("./support/web_page.cjs").dashboardPage().replaceAll("\r\n", "\n");
 const { window } = new JSDOM(html, { virtualConsole: new VirtualConsole() });
 const { document } = window;
 const $ = id => document.getElementById(id);

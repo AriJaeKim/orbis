@@ -1,12 +1,11 @@
 ﻿// @vitest-environment jsdom
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
 const promptPath = "/v1/prompt";
 let html: string;
 beforeAll(async () => {
-  const fsMod = "node:fs";
-  const fs = await import(/* @vite-ignore */ fsMod);
-  html = fs.readFileSync("../web/index.html", "utf8").replace(/\r\n/g, "\n");
+  html = dashboardHtml.replace(/\r\n/g, "\n");
 });
 afterEach(() => document.body.replaceChildren());
 

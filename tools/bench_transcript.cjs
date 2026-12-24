@@ -7,6 +7,7 @@ const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const vm = require("node:vm");
 const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
+const { dashboardPage } = require("../tests/support/web_page.cjs");
 
 const root = join(__dirname, "..");
 const [, , count = "3", source = "t3", timestamps = "undated", base = "4f7ac56c6ebb283f039f0564cddf2fdb49e44b8c"] = process.argv;
@@ -21,7 +22,7 @@ function load(revision) {
     ? execFileSync("git", ["--no-lazy-fetch", "show", revision + ":web/" + path],
       { cwd: root, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 })
     : readFileSync(join(root, "web", path), "utf8");
-  const html = read("index.html");
+  const html = dashboardPage(read);
   function section(from, to) {
     const start = html.indexOf(from), end = html.indexOf(to, start);
     assert.ok(start >= 0 && end > start, from);

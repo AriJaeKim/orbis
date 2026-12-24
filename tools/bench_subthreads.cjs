@@ -8,6 +8,7 @@ const { readFileSync } = require("node:fs");
 const { createRequire } = require("node:module");
 const { resolve } = require("node:path");
 const { setImmediate } = require("node:timers/promises");
+const { dashboardPage } = require("../tests/support/web_page.cjs");
 const desktop = createRequire(require.resolve("../desktop/package.json"));
 const { JSDOM } = desktop("jsdom");
 const root = resolve(__dirname, "..");
@@ -23,7 +24,7 @@ function source(revision) {
   const read = path => revision === "working" ? readFileSync(resolve(root, path), "utf8")
     : execFileSync("git", ["show", revision + ":" + path],
       { cwd: root, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
-  const html = read("web/index.html");
+  const html = dashboardPage(path => read("web/" + path));
   function section(from, to) {
     const start = html.indexOf(from), end = html.indexOf(to, start);
     assert.ok(start >= 0 && end > start, "Missing caller section " + from);

@@ -120,8 +120,8 @@ def schedule_state(wiring_status):
         ("rust/crates/fw-daemon/src/schedules/prompt_context.rs", ".notepad_entries(&run.schedule_id)"),
         ("rust/crates/fw-daemon/src/schedule_dispatch.rs", "respond_schedule_notepad(id, head,"),
         ("rust/crates/fw-mcp/src/tools/schedule_tools.rs", 'if name == "schedule_notepad"'),
-        ("web/index.html", "ScheduleState?.editor(document, fwsCall)"),
-        ("web/index.html", "ScheduleState?.retryLabel(s)"),
+        ("web/assets/bundles/ux-w4/04-fws-build-dialog.js", "ScheduleState?.editor(document, fwsCall)"),
+        ("web/assets/bundles/ux-w4/03-fws-output-label.js", "ScheduleState?.retryLabel(s)"),
     ))
     return (
         f"**Schedule monitors, retries and notes** \u00b7 {status}. "

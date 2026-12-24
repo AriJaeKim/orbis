@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 
 const SCRIPT = "turn_events_panel.js";
-const html = fs.readFileSync("web/index.html", "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const routes = fs.readFileSync("web/assets/generated/v1-routes.js", "utf8");
 
 function node(tag, text) {

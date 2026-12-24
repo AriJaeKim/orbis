@@ -462,7 +462,7 @@ def hooks(hook, cli, daemon, page, scripts, cli_connected):
 
 def token_efficiency(wiring_status):
     efficiency_status = wiring_status((
-        ("web/index.html", 'import("./assets/token_efficiency.js")'),
+        ("web/assets/bundles/custom-config/02-build-form-fields.js", 'import("/assets/token_efficiency.js")'),
         ("web/assets/token_efficiency.js", "V1_ROUTES.getTokenEfficiencyStatus"),
         ("web/assets/token_efficiency.js", "V1_ROUTES.postTokenEfficiencyApply"),
         ("web/assets/token_efficiency.js", "V1_ROUTES.postTokenEfficiencyRollback"),

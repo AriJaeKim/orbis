@@ -41,7 +41,7 @@ function harness(fetch) {
 const success = data => ({ ok: true, json: async () => data });
 
 test("the project detail view loads the embedded controller before mounting it", () => {
-  const html = fs.readFileSync("web/index.html", "utf8");
+  const html = require("./support/web_page.cjs").dashboardPage();
   const src = html.indexOf('src="/assets/project_memory_panel.js"');
   assert.ok(src > 0 && src < html.indexOf('window.fwProjectMemory.mount(byId("fwProjectMemory"), p.id)'));
   assert.match(html, /data-proj-card="memory" id="fwProjectMemory"/);

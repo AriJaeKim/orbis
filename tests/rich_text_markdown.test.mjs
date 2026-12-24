@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { createRequire } from "node:module";
+import { dashboardPage } from "./support/web_page.cjs";
 
 const require = createRequire(import.meta.url);
 const richMd = require("../web/assets/rich_text_markdown.js");
@@ -80,7 +81,7 @@ function createMockDocument() {
 }
 
 function loadWebRenderRichText(doc, media = false) {
-  const html = fs.readFileSync(path.resolve("web/index.html"), "utf8");
+  const html = dashboardPage();
   const start = html.indexOf("  function appendInlineRich(parent, text) {");
   const end = html.indexOf("  // 1. Compact Auto pill:", start);
   assert.ok(start !== -1 && end !== -1, "could not locate fwRenderRichText in web/index.html");

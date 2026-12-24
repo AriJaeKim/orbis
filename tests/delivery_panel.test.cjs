@@ -73,7 +73,7 @@ function setup(overrides = {}) {
 test("the asset is embedded, loaded before ops_panels.js, and builds text nodes only", () => {
   assert.ok(source.split("\n").length < 500);
   assert.doesNotMatch(source, /\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write|setInterval)\b/);
-  const html = read("web", "index.html");
+  const html = require("./support/web_page.cjs").dashboardPage();
   const at = html.indexOf('<script defer src="assets/delivery_panel.js"></script>');
   assert.ok(at > 0 && at < html.indexOf('<script defer src="assets/ops_panels.js"></script>'));
   assert.match(read("rust/crates/fw-daemon/src/web_host_routes/web_ui/embedded_assets.rs"), /web\/assets\/delivery_panel\.js/);

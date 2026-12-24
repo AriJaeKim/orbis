@@ -75,9 +75,9 @@ The [classifier](../tools/feature_reality.py) checks client requests, command an
 | --- | --- | --- |
 | API route families | `v1/harness` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Confirm the native harness is enabled for prompt execution. |
 | API route families | `v1/schedules`, `v1/loops` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Distinguish enrollment, recording and actual execution. |
-| Settings groups | `Pro Routing Rules` | [index.html](../web/index.html) · Rules save to the daemon as auto_routing_rules and reload from it. Dispatch still routes by the Auto Routing tiers and ignores Pro rows. |
-| Settings groups | `RAG Engine Type` | [index.html](../web/index.html) · Verify retrieval uses the selected engine after saving. |
-| Settings groups | `Quick Connect` | [index.html](../web/index.html) · Provider installation requires running the displayed script manually. |
+| Settings groups | `Pro Routing Rules` | [05-on-applied.js](../web/assets/bundles/ux-w2/05-on-applied.js) · Rules save to the daemon as auto_routing_rules and reload from it. Dispatch still routes by the Auto Routing tiers and ignores Pro rows. |
+| Settings groups | `RAG Engine Type` | [02-sync-rag-engine-controls.js](../web/assets/bundles/wave-abc-logo/02-sync-rag-engine-controls.js) · Verify retrieval uses the selected engine after saving. |
+| Settings groups | `Quick Connect` | [04-render-script-run.js](../web/assets/bundles/w4-controls-suite/04-render-script-run.js) · Provider installation requires running the displayed script manually. |
 | Desktop views | `Schedules` | [daemon_loop.rs](../rust/crates/fw-daemon/src/runtime/daemon_loop.rs) · Requires daemon scheduling to be enabled. The Schedules view shows whether the daemon scheduler is active or disabled. |
 | Mobile shells and screens | `cuw.companion` | [MainActivity.java](../android/src/cuw/companion/MainActivity.java) · Standalone link launcher. |
 | Desktop panels | `ProPowerPanel` | [panelRegistry.tsx](../desktop/src/panelWorkbench/panelRegistry.tsx) · Worktree scans, pruning, updater controls and the air-gap preference are live. Dispatcher enforcement is unconfirmed. Build rollback is a preview. |

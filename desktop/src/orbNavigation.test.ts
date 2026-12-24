@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
 let page: Document;
 let html: string;
@@ -8,7 +9,7 @@ const styles = new Map<string, string>();
 beforeAll(async () => {
   const moduleName = "node:fs";
   const fs = await import(/* @vite-ignore */ moduleName);
-  html = fs.readFileSync("../web/index.html", "utf8");
+  html = dashboardHtml;
   page = new DOMParser().parseFromString(html, "text/html");
   const nav = page.querySelector('script[src="assets/collapsible_bottom_nav.js"]')!;
   bottomNav = fs.readFileSync("../web/" + nav.getAttribute("src"), "utf8");

@@ -166,7 +166,7 @@ test("disabling provider:codex then editing RAM 80->79 keeps provider:codex disa
   assert.deepEqual(disablePatch, {local_capabilities:["os:linux"]});
 
   // Verify web/index.html persistProEnvPolicyToDaemon sends only gate fields (no local_capabilities)
-  const indexHtml = fs.readFileSync(path.resolve(__dirname, "../web/index.html"), "utf8");
+  const indexHtml = require("./support/web_page.cjs").dashboardPage();
   const match = indexHtml.match(/async function persistProEnvPolicyToDaemon\(\)[\s\S]*?\n    \}/);
   assert.ok(match, "persistProEnvPolicyToDaemon must exist in web/index.html");
   assert.doesNotMatch(match[0], /\.\.\._proEnvPolicyCache/, "must not spread stale full policy cache");

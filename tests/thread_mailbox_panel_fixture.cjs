@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 
 const SCRIPT = "thread_mailbox_panel.js";
-const html = fs.readFileSync("web/index.html", "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const generatedRoutes = fs.readFileSync("web/assets/generated/v1-routes.js", "utf8");
 
 function makeNode(tag, text) {
