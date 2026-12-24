@@ -56,6 +56,8 @@ mod r28;
 mod r29;
 #[path = "shell_r30_tests.rs"]
 mod r30;
+#[path = "shell_r31_tests.rs"]
+mod r31;
 #[path = "shell_r21_tests.rs"]
 mod r21;
 

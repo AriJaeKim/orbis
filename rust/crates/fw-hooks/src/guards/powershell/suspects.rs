@@ -55,11 +55,57 @@ fn name_end(text: &str, from: usize) -> Option<usize> {
     matches!(&*name, "git" | "git.exe").then_some(end)
 }
 
+/// The words of a command.
+#[derive(Default)]
+struct Words {
+    /// Each word, and whether it stands in a group.
+    found: Vec<(String, bool)>,
+    word: String,
+    /// Whether the next word is the name of a file.
+    target: bool,
+    /// The word around each open group with its `target`. A `$`, `@` or `(` stands for a
+    /// whole group, and a `{` for a block, which Git gets as the text in it.
+    outer: Vec<(String, bool)>,
+}
+
+impl Words {
+    fn end_word(&mut self) {
+        let word = std::mem::take(&mut self.word);
+        if !word.is_empty() && !std::mem::take(&mut self.target) {
+            self.found.push((word, !self.outer.is_empty()));
+        }
+    }
+
+    /// Starts a group with `c`. `goes_on` says whether it belongs to the current word, as in
+    /// `a$(b)`.
+    fn start_group(&mut self, c: char, goes_on: bool) {
+        if !goes_on {
+            self.end_word();
+            self.word.push(c);
+        }
+        let word = std::mem::take(&mut self.word);
+        self.outer.push((word, std::mem::take(&mut self.target)));
+    }
+
+    /// Ends a group. In quotes, the word around it always goes on.
+    fn end_group(&mut self, quoted: bool) {
+        self.end_word();
+        (self.word, self.target) = self.outer.pop().unwrap_or_default();
+        if !quoted && is_group(&self.word) {
+            self.end_word();
+        }
+    }
+}
+
+/// Whether nothing but a group is in `word`.
+fn is_group(word: &str) -> bool {
+    matches!(word, "$" | "@" | "(" | "{")
+}
+
 /// Reads the arguments at the start of `text`, up to the end of the command. Returns also how
 /// many bytes that took. With `quotes`, no blank in quotes ends an argument.
-fn arguments(text: &str, quotes: bool) -> (Vec<String>, usize) {
-    let mut words = Vec::new();
-    let mut word = String::new();
+fn arguments(text: &str, quotes: bool) -> (Vec<(String, bool)>, usize) {
+    let mut words = Words::default();
     let mut open: Vec<Open> = Vec::new();
     // Whether a comma stands before this place, so that the command goes on in the next line.
     let mut lists = false;
@@ -73,11 +119,11 @@ fn arguments(text: &str, quotes: bool) -> (Vec<String>, usize) {
         let before = std::mem::replace(&mut before, c);
         let group = c == '(' && before == '$' && last != Some(Open::Single);
         match c {
-            '`' if !next.is_some_and(is_break) => {
-                word.extend(chars.next().map(|(_, c)| c));
-                continue;
-            }
-            '`' => {
+            '`' if last != Some(Open::Single) => {
+                if !next.is_some_and(is_break) {
+                    words.word.extend(chars.next().map(|(_, c)| c));
+                    continue;
+                }
                 chars.next();
                 chars.next_if(|&(_, c)| c == '\n');
             }
@@ -85,7 +131,7 @@ fn arguments(text: &str, quotes: bool) -> (Vec<String>, usize) {
                 match last {
                     Some(Open::Single) if is_single(c) => drop(open.pop()),
                     Some(Open::Double) if is_double(c) => drop(open.pop()),
-                    Some(Open::Single | Open::Double) => word.push(c),
+                    Some(Open::Single | Open::Double) => words.word.push(c),
                     _ if is_single(c) => open.push(Open::Single),
                     _ => open.push(Open::Double),
                 }
@@ -94,46 +140,59 @@ fn arguments(text: &str, quotes: bool) -> (Vec<String>, usize) {
             }
             _ if group || (!quoted && matches!(c, '(' | '{')) => {
                 open.push(Open::Group);
-                if matches!(&*word, "$" | "@") {
-                    word.clear();
-                }
+                words.start_group(c, before == '$' || words.word == "@");
+                lists = false;
+                continue;
             }
             ')' | '}' if !quoted => {
                 if open.pop().is_none() {
                     len = at;
                     break;
                 }
+                let quoted = matches!(open.last(), Some(Open::Single | Open::Double));
+                words.end_group(quoted);
+                lists = false;
+                continue;
             }
             '<' if !quoted && next == Some('#') => {
                 let end = text[at..].find("#>").map_or(text.len(), |end| at + end);
                 while chars.next_if(|&(at, _)| at < end + 2).is_some() {}
             }
-            '#' if !quoted && word.is_empty() => {
+            '#' if !quoted && words.word.is_empty() => {
                 while chars.next_if(|&(_, c)| !is_break(c)).is_some() {}
             }
-            '&' if before == '>' => {}
+            '>' if !quoted => {
+                if matches!(&*words.word, "*" | "1" | "2" | "3" | "4" | "5" | "6") {
+                    words.word.clear();
+                }
+                words.end_word();
+                chars.next_if(|&(_, c)| c == '>');
+                let merges = chars.next_if(|&(_, c)| c == '&').is_some()
+                    && chars.next_if(|&(_, c)| c.is_ascii_digit()).is_some();
+                words.target = !merges;
+                continue;
+            }
             ';' | '|' | '&' | '\r' | '\n' if open.is_empty() && !(lists && is_break(c)) => {
                 len = at;
                 break;
             }
             _ if !quoted || !quotes => {
                 if !(c.is_whitespace() || ",;|&<>".contains(c)) {
-                    word.push(c);
+                    words.word.push(c);
                     lists = false;
                     continue;
                 }
             }
             _ => {
-                word.push(c);
+                words.word.push(c);
                 continue;
             }
         }
         lists |= c == ',';
-        words.push(std::mem::take(&mut word));
+        words.end_word();
     }
-    words.push(word);
-    words.retain(|word| !word.is_empty());
-    (words, len)
+    words.end_word();
+    (words.found, len)
 }
 
 /// Whether `text` has a `<` where no PowerShell can read it, such as a heredoc of Bash. Only
@@ -179,7 +238,11 @@ pub(super) fn find(text: &str) -> Option<Vec<Vec<String>>> {
         for quotes in [true, false] {
             let (words, len) = arguments(rest, quotes);
             left = left.checked_sub(len)?;
-            found.push(words);
+            // A group may be one value, or hold the arguments themselves.
+            let whole = words.iter().filter(|(_, inner)| !inner);
+            let parts = words.iter().filter(|(word, _)| !is_group(word));
+            found.push(whole.map(|(word, _)| word.clone()).collect());
+            found.push(parts.map(|(word, _)| word.clone()).collect());
         }
     }
     Some(found)

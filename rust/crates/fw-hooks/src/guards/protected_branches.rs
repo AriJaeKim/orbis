@@ -153,6 +153,24 @@ pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {
     tail.first().cloned().ok_or(Invalid)
 }
 
+/// Skips the options of `git` that stand before its verb.
+fn skip_options(mut args: &[String]) -> Checked<&[String]> {
+    while let Some((a, tail)) = args.split_first() {
+        if !a.starts_with('-') {
+            break;
+        }
+        args = if matches!(
+            a.as_str(),
+            "-c" | "-C" | "--work-tree" | "--git-dir" | "--config-env" | "--namespace"
+        ) {
+            tail.get(1..).ok_or(Invalid)?
+        } else {
+            tail
+        };
+    }
+    Ok(args)
+}
+
 impl Guard<'_> {
     fn protected(&self, name: &str) -> bool {
         self.opts["branches"].as_array().is_some_and(|a| {
@@ -287,8 +305,25 @@ impl Guard<'_> {
     /// Whether `text`, which PowerShell seems not to run at all, has something that would break
     /// a rule, or might, if it did.
     fn is_suspect(&mut self, text: &str) -> bool {
+        let unqualified = self.unqualified;
         let commands = powershell::suspects(text);
-        commands.is_none_or(|all| all.iter().any(|args| !matches!(self.git(args), Ok(None))))
+        let suspect = commands.is_none_or(|all| {
+            all.iter().any(|args| {
+                let hides = |args: &[String]| {
+                    args.split_first().is_some_and(|(verb, rest)| {
+                        // A variable or a group may hold the `push`, or the end of it.
+                        let name = verb.split_once('$').map(|(name, _)| name);
+                        name.is_some_and(|name| name.chars().all(char::is_alphabetic))
+                            || verb.starts_with('@')
+                            || (verb == "(" && !rest.is_empty())
+                    })
+                };
+                skip_options(args).is_ok_and(hides) || !matches!(self.git(args), Ok(None))
+            })
+        });
+        // This proves no push, so it must not deny one without a branch.
+        self.unqualified = unqualified;
+        suspect
     }
 
     /// Checks all commands of one reading. One that breaks a rule counts more than one that is
@@ -334,20 +369,37 @@ impl Guard<'_> {
     /// `shell` says whether one of them may run those texts.
     fn inspect_command(
         &mut self,
+        command: &(Vec<String>, Vec<String>),
+        commands: &[(Vec<String>, Vec<String>)],
+        shell: bool,
+        depth: usize,
+    ) -> Checked<Option<&'static str>> {
+        let (inputs, words) = command;
+        let runs = runs_words(words.iter().map(String::as_str));
+        let mut unclear = false;
+        for input in inputs.iter().filter(|_| shell) {
+            match self.inspect(input, depth + 1) {
+                Ok(None) => {}
+                Err(_) => unclear |= runs || mentions_git(input),
+                found => return found,
+            }
+        }
+        // What an unclear text does hides nothing in the words.
+        match self.inspect_words(command, commands, shell, depth) {
+            Ok(None) if unclear => Err(Invalid),
+            found => found,
+        }
+    }
+
+    /// Checks the words of such a command.
+    fn inspect_words(
+        &mut self,
         (inputs, words): &(Vec<String>, Vec<String>),
         commands: &[(Vec<String>, Vec<String>)],
         shell: bool,
         depth: usize,
     ) -> Checked<Option<&'static str>> {
-        let runs = |words: &[String]| runs_words(words.iter().map(String::as_str));
         let all_inputs = || commands.iter().flat_map(|(inputs, _)| inputs);
-        for input in inputs.iter().filter(|_| shell) {
-            match self.inspect(input, depth + 1) {
-                Ok(None) => {}
-                Err(_) if !runs(words) && !mentions_git(input) => {}
-                found => return found,
-            }
-        }
         let mut args = words.as_slice();
         let mut takes_input = false;
         while let Some((program, tail)) = args.split_first() {
@@ -418,21 +470,8 @@ impl Guard<'_> {
     }
 
     /// Checks the arguments of `git`.
-    fn git(&mut self, mut args: &[String]) -> Checked<Option<&'static str>> {
-        while let Some((a, tail)) = args.split_first() {
-            if !a.starts_with('-') {
-                break;
-            }
-            args = if matches!(
-                a.as_str(),
-                "-c" | "-C" | "--work-tree" | "--git-dir" | "--config-env" | "--namespace"
-            ) {
-                tail.get(1..).ok_or(Invalid)?
-            } else {
-                tail
-            };
-        }
-        let Some((verb, rest)) = args.split_first() else {
+    fn git(&mut self, args: &[String]) -> Checked<Option<&'static str>> {
+        let Some((verb, rest)) = skip_options(args)?.split_first() else {
             return Ok(None);
         };
         match verb.to_ascii_lowercase().as_str() {

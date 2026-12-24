@@ -62,6 +62,8 @@ struct Word {
     kind: Kind,
     /// Whether quotes or escapes keep it from being a keyword or a number.
     quoted: bool,
+    /// Whether a backtick splits it into two lines.
+    wrapped: bool,
 }
 
 impl Word {
@@ -225,15 +227,25 @@ impl Statement {
             _ if self.header && matches!(self.after, "data" | "foreach") => Block::Commands,
             _ if matches!(self.keyword, Keyword::Open | Keyword::Tested) => Block::Commands,
             // The other blocks may follow that of a `clean`.
-            _ if self.words.first().is_some_and(|(_, word)| {
-                let word = word.to_lowercase();
-                word == "clean" || (word != "param" && keyword::is_named(&word))
-            }) =>
-            {
-                Block::Clean
-            }
-            _ => Block::Script,
+            _ if self.is_empty() && self.after == "clean" => Block::Clean,
+            _ => match self.words.first() {
+                Some((_, word)) if keyword::names_block(word) => Block::Clean,
+                _ => Block::Script,
+            },
         }
+    }
+
+    /// Whether a block such as that of `clean` may stand in the next line.
+    pub(super) fn needs_block(&self) -> bool {
+        let names = |word: Option<&(Link, String)>| {
+            word.is_some_and(|(_, word)| keyword::names_block(word))
+        };
+        names(self.words.first()) && names(self.words.last())
+    }
+
+    /// Goes on after the line break in `clean` and its block. Older versions run a command there.
+    pub(super) fn expect_block(&mut self) {
+        self.after = "clean";
     }
 
     /// Whether the value of a `break` stands right before this place.
@@ -248,6 +260,13 @@ impl Statement {
         };
         if self.keyword != Keyword::Label || !self.is_expression() {
             return;
+        }
+        let sign = |c: char| is_dash(c) || "+*/%".contains(c);
+        let assigns = text.trim_start_matches('?');
+        let assigns = assigns.strip_prefix(sign).unwrap_or(assigns);
+        if kind == Kind::Variable && assigns.starts_with('=') {
+            // `break $a += b` ends before the sign, but `break $a+=b` assigns.
+            return self.restart(Mode::Expression);
         }
         let member = |to| text.strip_prefix(to).unwrap_or_default();
         let goes_on = match kind {
@@ -280,7 +299,7 @@ impl Statement {
                 self.keyword = Keyword::None;
                 // PowerShell has rules of its own for `break $a ++` and the like.
                 let dashes = text.chars().take(2).filter(|&c| is_dash(c)).count();
-                if dashes == 2 || ["++", "..", "="].iter().any(|to| text.starts_with(to)) {
+                if dashes == 2 || text.starts_with("++") || text.starts_with("..") {
                     return Err(Stop::Deep);
                 }
             }
@@ -320,7 +339,8 @@ impl Statement {
             self.mode = Mode::Expression;
             return Ok(signs);
         }
-        let number = match stream(text, false) {
+        // `2>a` starts a statement of its own.
+        let number = match stream(text, true) {
             Some(_) => 0,
             None => expression::number_len(text),
         };
@@ -407,7 +427,12 @@ impl Statement {
         // The next name may be a keyword.
         self.attributes &= kind == Kind::Operand;
         let text = text.to_owned();
-        self.word = Some(Word { text, kind, quoted });
+        self.word = Some(Word {
+            text,
+            kind,
+            quoted,
+            wrapped: false,
+        });
     }
 
     /// Adds `text` to the current word, and says how the word goes on.
@@ -474,8 +499,10 @@ impl Statement {
         }
         self.start(Kind::Plain, text, false);
         if ends {
+            // As a name, a value or a file, `-a:` takes no value.
+            let takes = !self.words.is_empty() && !self.target && self.link == Link::Blank;
             self.end_word();
-            if text.ends_with(':') {
+            if takes && text.ends_with(':') {
                 self.link = Link::Colon;
             }
         }
@@ -598,6 +625,9 @@ impl Statement {
     pub(super) fn wrap(&mut self) {
         if self.in_word() {
             self.go_on(Kind::Plain, "", true);
+            if let Some(word) = &mut self.word {
+                word.wrapped = true;
+            }
         } else if !self.is_open_member() {
             self.end_word();
         }
@@ -668,7 +698,7 @@ impl Statement {
             && !self.header
             && (self.mode == Mode::Command || self.after == "param")
             && self.link == Link::Blank
-            && word.is_some_and(|w| w.text == "--%" && w.kind == Kind::Plain)
+            && word.is_some_and(|w| w.text == "--%" && w.kind == Kind::Plain && !w.wrapped)
             && next.is_none_or(|c| c.is_whitespace() || ";|&,(){}".contains(c))
     }
 
@@ -729,13 +759,14 @@ impl Statement {
         self.first |= first;
     }
 
-    /// Ends the command, and writes it to `out`.
-    pub(super) fn finish(&mut self, out: &mut String) -> Read<()> {
+    /// Ends the command, and writes it to `out`. Returns whether it may hide the text after it.
+    pub(super) fn finish(&mut self, out: &mut String) -> Read<bool> {
         self.end_word();
         self.needs_no_target()?;
         if self.mode != Mode::Command || self.words.is_empty() || self.header {
-            return Ok(());
+            return Ok(false);
         }
+        let hides = native::may_stop(self.words.iter().map(|(_, word)| &**word));
         let mut words: Vec<String> = Vec::new();
         let mut lists = std::mem::take(&mut self.words).into_iter().peekable();
         while let Some((_, word)) = lists.next() {
@@ -752,27 +783,12 @@ impl Statement {
                 words.push(list.join(","));
             }
         }
-        write(&words, out);
+        native::write(&words, out);
         let (program, args) = words.split_at(1);
         let passed = native::pass(args);
         if passed != args {
-            write(&[program, &passed].concat(), out);
+            native::write(&[program, &passed].concat(), out);
         }
-        Ok(())
+        Ok(hides)
     }
-}
-
-/// Writes a command with quotes that all shells read in the same way.
-fn write(words: &[String], out: &mut String) {
-    for (i, word) in words.iter().enumerate() {
-        out.push_str(if i > 0 { " " } else { "" });
-        let plain = |c: char| c.is_ascii_alphanumeric() || "_./:=@%+,-".contains(c);
-        if !word.is_empty() && word.chars().all(plain) {
-            out.push_str(word);
-        } else {
-            let word = word.replace('\0', UNKNOWN).replace('\'', "'\"'\"'");
-            out.extend(["'", &word, "'"]);
-        }
-    }
-    out.push('\n');
 }

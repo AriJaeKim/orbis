@@ -71,7 +71,8 @@ struct Numbers {
     found: Cell<usize>,
     /// Whether one was found that not each newer version reads in the same way.
     unclear: Cell<bool>,
-    /// Whether something in the name of a command was left out as broken.
+    /// Whether something in the name of a command was left out as broken, or a `--%` in quotes may
+    /// hide text that was read.
     broken: Cell<bool>,
 }
 
@@ -228,6 +229,14 @@ impl Reader<'_> {
         len > 0
     }
 
+    /// Ends the command, and writes it.
+    fn finish(&mut self, now: &mut Statement) -> Read<()> {
+        if now.finish(self.out)? {
+            self.numbers.broken.set(true);
+        }
+        Ok(())
+    }
+
     /// Reads up to `end`, or to the end of the text without one.
     fn block(&mut self, end: Option<char>, block: Block) -> Read<()> {
         if self.depth >= NESTING {
@@ -243,7 +252,7 @@ impl Reader<'_> {
                 continue;
             }
             if c == end {
-                now.finish(self.out)?;
+                self.finish(&mut now)?;
                 break;
             }
             let c = c.ok_or(Stop::Broken)?;
@@ -305,16 +314,16 @@ impl Reader<'_> {
             _ if is_break(c) => self.end_line(now, block)?,
             _ if c.is_whitespace() => now.end_word(),
             ';' => {
-                now.finish(self.out)?;
+                self.finish(now)?;
                 now.next(block);
             }
             '|' | '&' if next == Some(c) => {
                 self.at += 1;
-                now.finish(self.out)?;
+                self.finish(now)?;
                 now.pipe(Place::Chain);
             }
             '|' => {
-                now.finish(self.out)?;
+                self.finish(now)?;
                 now.pipe(Place::Pipe);
             }
             '&' => {
@@ -323,7 +332,7 @@ impl Reader<'_> {
                 if now.is_empty() {
                     now.restart(Mode::Command);
                 } else {
-                    now.finish(self.out)?;
+                    self.finish(now)?;
                     now.next(block);
                 }
             }
@@ -473,8 +482,12 @@ impl Reader<'_> {
     fn end_line(&mut self, now: &mut Statement, block: Block) -> Read<()> {
         now.end_word();
         if !now.goes_on(self.rest()) && block != Block::Switch {
-            now.finish(self.out)?;
+            let blocks = now.needs_block();
+            self.finish(now)?;
             now.next_line(block, self.rest());
+            if blocks {
+                now.expect_block();
+            }
         }
         Ok(())
     }
