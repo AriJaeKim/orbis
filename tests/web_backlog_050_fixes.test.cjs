@@ -7,7 +7,7 @@ const vm = require("node:vm");
 const { ORBIS_PACING_MODES } = require("./pacing_modes_fixture.cjs");
 
 const ROOT = path.join(__dirname, "..");
-const html = fs.readFileSync(path.join(ROOT, "web", "index.html"), "utf8").replace(/\r\n/g, "\n");
+const html = require("./support/web_page.cjs").dashboardPage().replace(/\r\n/g, "\n");
 const paceJs = fs.readFileSync(path.join(ROOT, "web", "assets", "pace_goal.js"), "utf8");
 const transcriptJs = fs.readFileSync(path.join(ROOT, "web", "assets", "thread_transcript.js"), "utf8");
 

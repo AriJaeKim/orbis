@@ -6,7 +6,7 @@ const { join } = require("node:path");
 
 const web = join(__dirname, "..", "web");
 const read = file => readFileSync(join(web, file), "utf8");
-const html = read("index.html");
+const html = require("./support/web_page.cjs").dashboardPage();
 const css = readdirSync(join(web, "assets", "styles")).map(file => read(join("assets", "styles", file))).join("\n")
   + (html.match(/<style\b[\s\S]*?<\/style>/g) || []).join("\n");
 

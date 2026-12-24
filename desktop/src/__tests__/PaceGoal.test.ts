@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
 import { V1_ROUTES } from "../generated/v1-client";
+import { html as dashboardHtml } from "../webDashboardFixture";
 const { readFileSync } = await vi.importActual<{ readFileSync(path: string, encoding: string): string }>("node:fs");
-const html = readFileSync("../web/index.html", "utf8");
+const html = dashboardHtml;
 
 // Vitest serves the desktop root. Supply the matching generated routes to the classic web script.
 const paceGoal = readFileSync("../web/assets/pace_goal.js", "utf8")

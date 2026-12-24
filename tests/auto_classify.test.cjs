@@ -1,10 +1,8 @@
 const assert = require("node:assert/strict");
-const { readFileSync } = require("node:fs");
-const { join } = require("node:path");
 const { test } = require("node:test");
 const vm = require("node:vm");
 
-const html = readFileSync(join(__dirname, "../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const start = html.indexOf("async function testAutoClassify()");
 const end = html.indexOf("const headerRow =", start);
 assert.ok(start > 0 && end > start);

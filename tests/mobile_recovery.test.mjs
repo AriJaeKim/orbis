@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
+import { dashboardPage } from "./support/web_page.cjs";
 
-const html = fs.readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+const html = dashboardPage();
 function between(start, end) {
   const a = html.indexOf(start);
   const b = html.indexOf(end, a);

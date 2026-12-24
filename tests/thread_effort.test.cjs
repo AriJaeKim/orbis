@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 
-const html = fs.readFileSync("web/index.html", "utf8").replaceAll("\r\n", "\n");
+const html = require("./support/web_page.cjs").dashboardPage().replaceAll("\r\n", "\n");
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
 async function page(respond, extra = {}) {

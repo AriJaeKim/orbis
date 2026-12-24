@@ -105,7 +105,7 @@
       "items": [
         "Pro Routing Rules"
       ],
-      "source": "web/index.html",
+      "source": "web/assets/bundles/ux-w2/05-on-applied.js",
       "route": "/v1/toggles",
       "source_token": "dispatch keeps using the Auto Routing tiers until it supports Pro rules.",
       "note": "Rules save to the daemon as auto_routing_rules and reload from it. Dispatch still routes by the Auto Routing tiers and ignores Pro rows."
@@ -116,7 +116,7 @@
       "items": [
         "RAG Engine Type"
       ],
-      "source": "web/index.html",
+      "source": "web/assets/bundles/wave-abc-logo/02-sync-rag-engine-controls.js",
       "route": "/v1/rag/engine",
       "source_token": "engine === \"external_http\" ? { engine, external_url:",
       "note": "Verify retrieval uses the selected engine after saving."
@@ -127,7 +127,7 @@
       "items": [
         "Quick Connect"
       ],
-      "source": "web/index.html",
+      "source": "web/assets/bundles/w4-controls-suite/04-render-script-run.js",
       "source_token": "openScriptModal(r.provider, plat, installBtn)",
       "note": "Provider installation requires running the displayed script manually."
     },

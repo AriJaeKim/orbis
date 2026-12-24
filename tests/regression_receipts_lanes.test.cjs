@@ -1,11 +1,9 @@
 "use strict";
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
 
-const HTML = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+const HTML = require("./support/web_page.cjs").dashboardPage();
 
 function render(summary) {
   const start = HTML.indexOf("  function renderLiveRegressionSummary(");

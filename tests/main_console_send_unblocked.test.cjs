@@ -1,9 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 
-const html = fs.readFileSync(path.join(__dirname, "..", "web", "index.html"), "utf8").replace(/\r\n/g, "\n");
+const html = require("./support/web_page.cjs").dashboardPage().replace(/\r\n/g, "\n");
 
 function section(start, end) {
   const i = html.indexOf(start);

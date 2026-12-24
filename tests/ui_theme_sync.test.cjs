@@ -2,8 +2,6 @@
 
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 
 const syncMod = require("../web/assets/ui_theme_sync.js");
 
@@ -191,7 +189,7 @@ describe("ui_theme_sync live web bridge", () => {
   });
 
   it("is wired into web/index.html with __fwApplyTheme and __fwApplyDesignTheme hooks", () => {
-    const html = fs.readFileSync(path.resolve(__dirname, "../web/index.html"), "utf8");
+    const html = require("./support/web_page.cjs").dashboardPage();
     assert.ok(html.includes('src="assets/ui_theme_sync.js"'));
     assert.ok(html.includes("window.__fwApplyTheme = applyTheme;"));
     assert.ok(html.includes("window.__fwApplyDesignTheme = applyDesignTheme;"));

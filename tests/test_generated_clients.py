@@ -138,9 +138,26 @@ def relative_module_offsets(sources):
     """, json.dumps(sources).encode())
 
 
+def rejoin_wrapped(source):
+    """Undo the line wrapping of long page strings, where each continuation is indented further than the last.
+
+    Strings the page already split keep one indent and stay separate literals.
+    """
+    out, indent = [], 0
+    for line in source.splitlines():
+        deeper = len(line) - len(line.lstrip())
+        if out and out[-1].endswith('" +') and line.lstrip().startswith('"') and deeper > indent:
+            out[-1] = out[-1][:-3] + line.lstrip()[1:]
+        else:
+            out.append(line)
+        indent = deeper
+    return "\n".join(out)
+
+
 def inventory(root=ROOT):
     literals = {}
     candidates = {}
+    page = Counter()
     for folder in ("desktop/src", "mobile/src", "web"):
         for file in (root / folder).rglob("*"):
             path = file.relative_to(root).as_posix()
@@ -152,6 +169,10 @@ def inventory(root=ROOT):
                 continue
             source = file.read_text(encoding="utf-8")
             matches = list(LITERAL.finditer(source))
+            if path.startswith("web/assets/bundles/"):
+                # Code moved out of the page keeps the page's own baseline.
+                page.update(m["route"] for m in LITERAL.finditer(rejoin_wrapped(source)))
+                continue
             if matches:
                 literals[path] = {m.start(): m["route"] for m in matches}
                 if file.suffix != ".html" and any(m[0][1:].startswith(("./", "../")) for m in matches):
@@ -159,7 +180,10 @@ def inventory(root=ROOT):
     for path, offsets in relative_module_offsets(candidates).items():
         for offset in offsets:
             literals[path].pop(offset, None)
-    return {path: dict(Counter(entries.values())) for path, entries in literals.items() if entries}
+    counts = {path: Counter(entries.values()) for path, entries in literals.items() if entries}
+    if page:
+        counts["web/index.html"] = counts.get("web/index.html", Counter()) + page
+    return {path: dict(entries) for path, entries in counts.items()}
 
 
 def additions(current, previous):

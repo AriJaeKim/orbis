@@ -5,7 +5,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const web = path.join(__dirname, "../web");
-const html = fs.readFileSync(path.join(web, "index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const sources = [...html.matchAll(/<script(?: id="[^"]+")? src="([^"]+\.js)"><\/script>/g)]
   .map(match => match[1]);
 const scripts = sources.map(src => path.basename(src, ".js"));

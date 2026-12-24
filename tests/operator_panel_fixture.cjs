@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const { createRequire } = require("node:module");
 const { JSDOM } = createRequire(require.resolve("../desktop/package.json"))("jsdom");
 
-const html = fs.readFileSync("web/index.html", "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const asset = name => fs.readFileSync("web/assets/" + name, "utf8");
 
 async function openPanel(t, id, script, respond) {

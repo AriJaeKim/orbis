@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import vm from "node:vm";
+import { dashboardPage } from "./support/web_page.cjs";
 
-const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+const html = dashboardPage();
 const at = needle => {
   const i = html.indexOf(needle);
   assert.notEqual(i, -1, `missing ${needle}`);

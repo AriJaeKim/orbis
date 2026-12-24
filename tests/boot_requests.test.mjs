@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
 import vm from "node:vm";
+import { dashboardPage } from "./support/web_page.cjs";
 
 const require = createRequire(import.meta.url);
 const { createCoalescer, shareRoutes, SHARED_PATHS, REPLAY_MS } = require("../web/assets/boot_requests.js");
@@ -10,7 +11,7 @@ const routesModule = await import("../web/assets/generated/v1-routes.js");
 shareRoutes(routesModule.V1_ROUTES);
 const read = path => fs.readFileSync(new URL("../web/" + path, import.meta.url), "utf8");
 const source = read("assets/boot_requests.js");
-const html = read("index.html").replaceAll("\r\n", "\n");
+const html = dashboardPage().replaceAll("\r\n", "\n");
 const between = (start, end) => {
   const from = html.indexOf(start), to = html.indexOf(end, from);
   assert.ok(from >= 0 && to > from, start);
@@ -312,5 +313,32 @@ test("Cores load at startup for the composer; the editor template waits until it
   await tick();
   assert.deepEqual(calls, ["/v1/cores", "/v1/cores/template"]);
   assert.equal(window.document.getElementById("coreFields").children.length, 3);
+  window.close();
+});
+
+test("a lazy script runs once, and a failed load can be tried again", async () => {
+  const { JSDOM } = createRequire(new URL("../desktop/package.json", import.meta.url))("jsdom");
+  const dom = new JSDOM('<head><link id="tour" rel="lazy-script" href="/assets/bundles/tour.js?v=1"></head>',
+    { url: BASE, runScripts: "outside-only" });
+  const { window } = dom;
+  window.fetch = async () => new Response("{}");
+  window.eval(source.replace(/import\([^)]*\)/, "new Promise(() => {})"));
+  const scripts = () => [...window.document.querySelectorAll("script")];
+  assert.equal(scripts().length, 0, "nothing loads before it is asked for");
+
+  const failed = window.fwLoadScript("tour");
+  assert.equal(window.fwLoadScript("tour"), failed);
+  assert.deepEqual(scripts().map(script => script.src), [BASE + "assets/bundles/tour.js?v=1"]);
+  scripts()[0].onerror();
+  await assert.rejects(failed, /Could not load tour/);
+  assert.equal(scripts().length, 0);
+
+  const loaded = window.fwLoadScript("tour");
+  assert.notEqual(loaded, failed);
+  scripts()[0].onload();
+  await loaded;
+  assert.equal(window.fwLoadScript("tour"), loaded);
+  assert.equal(scripts().length, 1);
+  await assert.rejects(window.fwLoadScript("missing"), /No lazy script missing/);
   window.close();
 });

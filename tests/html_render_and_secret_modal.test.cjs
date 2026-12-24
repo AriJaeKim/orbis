@@ -5,7 +5,7 @@ const path = require("node:path");
 const { JSDOM } = require("node:module").createRequire(require.resolve("../desktop/package.json"))("jsdom");
 
 const read = (file) => fs.readFileSync(path.join(__dirname, "../web", file), "utf8");
-const html = read("index.html").replaceAll("\r\n", "\n");
+const html = require("./support/web_page.cjs").dashboardPage().replaceAll("\r\n", "\n");
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const reply = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
 

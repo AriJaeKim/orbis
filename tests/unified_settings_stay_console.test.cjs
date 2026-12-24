@@ -1,9 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const fs = require("node:fs");
-const path = require("node:path");
-const raw = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+const raw = require("./support/web_page.cjs").dashboardPage();
 const html = raw;
 
 function section(start, end) {

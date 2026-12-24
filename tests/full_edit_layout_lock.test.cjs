@@ -5,7 +5,7 @@ const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 
 const read = (file) => readFileSync(join(__dirname, "..", file), "utf8").replace(/\r\n/g, "\n");
-const html = read("web/index.html");
+const html = require("./support/web_page.cjs").dashboardPage().replace(/\r\n/g, "\n");
 const resizeCss = read("web/assets/styles/desktop-resize-universal.css");
 
 function slice(start, end, source = html) {
@@ -211,7 +211,7 @@ test("CSS hides drag/resize handles and HTML removes hardcoded draggable when Fu
       'html body:not\\(\\.fw-full-edit\\) \\.fw-grid-drag-handle,',
       'html body:not\\(\\.fw-full-edit\\) \\.fw5-tile-handle',
       '\\{display:none!important;pointer-events:none!important\\}',
-    ].join('')
+    ].join('\\s*')
   );
   const cssRuleRe = new RegExp(
     [

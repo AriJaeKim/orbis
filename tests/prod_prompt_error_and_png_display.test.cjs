@@ -4,7 +4,7 @@ const { readFileSync } = require("node:fs");
 const vm = require("node:vm");
 
 const read = (p) => readFileSync(require.resolve("../web/" + p), "utf8");
-const html = read("index.html").replace(/\r\n/g, "\n");
+const html = require("./support/web_page.cjs").dashboardPage().replace(/\r\n/g, "\n");
 
 function section(start, end) {
   const i = html.indexOf(start);
@@ -41,10 +41,11 @@ function makeDom() {
 }
 
 test("web/index.html loads thread_media and core asset scripts via root-absolute /assets/ URLs", () => {
-  const block = section(
-    '<script src="/assets/backlog_panel.js" defer></script>',
-    "<script>\nconst COPY_FEEDBACK_DURATION_MS"
-  );
+  const page = require("./support/web_page.cjs").rawPage();
+  const start = page.indexOf('<script src="/assets/backlog_panel.js" defer></script>');
+  const end = page.indexOf('<script src="/assets/bundles/dashboard.js"></script>', start);
+  assert.ok(start >= 0 && end > start);
+  const block = page.slice(start, end);
   assert.match(block, /<link rel="stylesheet" href="\/assets\/styles\/thread_media\.css">/);
   assert.match(block, /<script src="\/assets\/thread_media\.js"><\/script>/);
   assert.doesNotMatch(block, /(?:src|href)="assets\//);

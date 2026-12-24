@@ -13,10 +13,7 @@ const DELEGATE_SCRIPT = fs.readFileSync(
   path.join(__dirname, "../web/assets/delegate_events.js"),
   "utf8"
 );
-const INDEX_HTML = fs.readFileSync(
-  path.join(__dirname, "../web/index.html"),
-  "utf8"
-);
+const INDEX_HTML = require("./support/web_page.cjs").dashboardPage();
 
 async function loadRoutes() {
   const mod = await import("../web/assets/generated/v1-routes.js");

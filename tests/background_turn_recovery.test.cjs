@@ -2,7 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { getEventListeners } = require("node:events");
 const vm = require("node:vm");
-const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const start = html.indexOf("const TRACE_TIMEOUT_MS =", html.indexOf("const current = () => fwWorkingTurns.get(key) === turn"));
 const end = html.indexOf("if (promptId && !window.FW_DEMO", start);
 assert.ok(start > 0 && end > start);

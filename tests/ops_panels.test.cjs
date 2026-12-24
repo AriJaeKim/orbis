@@ -9,7 +9,7 @@ const vm = require("node:vm");
 
 const rootDir = path.join(__dirname, "..");
 const source = readFileSync(path.join(rootDir, "web", "assets", "ops_panels.js"), "utf8");
-const indexHtml = readFileSync(path.join(rootDir, "web", "index.html"), "utf8");
+const indexHtml = require("./support/web_page.cjs").dashboardPage();
 const embeddedAssetsRs = readFileSync(
   path.join(rootDir, "rust", "crates", "fw-daemon", "src", "web_host_routes", "web_ui", "embedded_assets.rs"),
   "utf8"

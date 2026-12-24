@@ -5,10 +5,14 @@ import json
 import plistlib
 import re
 import struct
+import sys
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tests.support.web_page import dashboard_source  # noqa: E402
+
 IOS_DIR = ROOT / "ios"
 IOS_APP = IOS_DIR / "FleetWatchApp"
 EXPECTED_FILES = (
@@ -113,7 +117,7 @@ class IosFleetWatchAppContractTests(unittest.TestCase):
         # the web Settings sheet's Close button; the page must tell the shell instead.
         content_swift = (IOS_APP / "Sources" / "ContentView.swift").read_text(encoding="utf-8")
         webview_swift = (IOS_APP / "Sources" / "WebView.swift").read_text(encoding="utf-8")
-        index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
+        index_html = dashboard_source()
 
         self.assertIn('static let chromeMessageName = "fwChrome"', webview_swift)
         self.assertIn("WeakScriptMessageHandler(target: context.coordinator)", webview_swift)

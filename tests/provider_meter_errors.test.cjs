@@ -2,12 +2,10 @@
 // Provider cards name the real meter error and the last good reading, and hold pacing.
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
 const { ORBIS_PACING_MODES } = require("./pacing_modes_fixture.cjs");
 
-const html = fs.readFileSync(path.join(__dirname, "..", "web", "index.html"), "utf8").replace(/\r\n/g, "\n");
+const html = require("./support/web_page.cjs").dashboardPage().replace(/\r\n/g, "\n");
 const NOW_S = 1797300000;
 const READ_AT = "2026-12-15T01:00:00Z";
 

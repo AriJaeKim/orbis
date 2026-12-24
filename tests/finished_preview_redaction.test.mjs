@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
+import { dashboardPage } from "./support/web_page.cjs";
 
 const htmlPath = path.resolve("web/index.html");
-const html = fs.readFileSync(htmlPath, "utf8").replace(/\r\n/g, "\n");
+const html = dashboardPage().replace(/\r\n/g, "\n");
 
 function extractBlock(source, signature, endMarker) {
   const start = source.indexOf(signature);

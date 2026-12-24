@@ -1,10 +1,9 @@
 ﻿const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const script = html.match(/<script id="fwCustomConfigScript">([\s\S]*?)<\/script>/)[1];
 const entry = { id:"custom-1", name:"notes", description:"Write notes", instructions:"Review notes", enabled:true };
 const data = {

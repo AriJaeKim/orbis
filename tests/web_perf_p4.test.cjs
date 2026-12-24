@@ -5,7 +5,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const web = path.join(__dirname, "..", "web");
-const html = fs.readFileSync(path.join(web, "index.html"), "utf8").replace(/\r\n/g, "\n");
+const html = require("./support/web_page.cjs").dashboardPage().replace(/\r\n/g, "\n");
 const styles = path.join(web, "assets", "styles");
 const sources = [["index.html", html], ...fs.readdirSync(styles).filter(n => n.endsWith(".css"))
   .map(n => [n, fs.readFileSync(path.join(styles, n), "utf8")])]

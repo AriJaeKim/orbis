@@ -1,8 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { readFileSync } = require("node:fs");
-const { join } = require("node:path");
-const html = readFileSync(join(__dirname, "../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const setup = html.slice(html.indexOf("  function setupAutomation()"), html.indexOf("  function setupHarnesses()"));
 
 async function dashboard(bearer = "test") {

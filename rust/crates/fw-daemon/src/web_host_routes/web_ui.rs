@@ -468,10 +468,12 @@ pub fn respond_web_ui_asset(
 
 mod asset_cache;
 mod asset_versions;
+mod bundles;
 mod embedded_assets;
+mod embedded_bundles;
 mod index_variants;
 pub(super) use asset_versions::AssetStamp;
-use embedded_assets::EMBEDDED_WEB_UI_ASSETS;
+use embedded_bundles::embedded_assets;
 
 fn respond_embedded_web_ui_asset(
     rel_path: &str,
@@ -483,9 +485,7 @@ fn respond_embedded_web_ui_asset(
     if !cfg.has_web_ui() {
         return None;
     }
-    let (_, content_type, raw) = EMBEDDED_WEB_UI_ASSETS
-        .iter()
-        .copied()
+    let (_, content_type, raw) = embedded_assets()
         .find(|(path, _, _)| *path == rel_path)?;
     if raw.len() > cfg.max_web_ui_asset_bytes {
         return Some(error(503, "web_ui_asset_too_large"));
@@ -604,6 +604,10 @@ pub(crate) fn respond_web_ui_asset_conditional(
         Ok(bytes) => bytes,
         Err(resp) => return resp,
     };
+    let (raw, modified) = match bundles::join(cfg, &assets_dir, rel_path, raw, metadata.modified().ok()) {
+        Ok(joined) => joined,
+        Err(resp) => return resp,
+    };
     if matches!(content_type, MIME_PNG | MIME_SVG)
         && file_header_mime_type(&raw) != Some(content_type)
     {
@@ -629,7 +633,7 @@ pub(crate) fn respond_web_ui_asset_conditional(
     } else {
         variant.cache_control(version, WEB_UI_INDEX_CACHE_CONTROL)
     };
-    let modified = metadata.modified().ok().map(chrono::DateTime::<chrono::Utc>::from);
+    let modified = modified.map(chrono::DateTime::<chrono::Utc>::from);
     let last_modified = modified.map(|m| m.format(crate::http_guards::HTTP_DATE).to_string());
     if crate::http_guards::not_modified(&tag, modified, if_none_match, if_modified_since, chrono::Utc::now()) {
         let mut headers = vec![
@@ -748,7 +752,7 @@ mod embedded_tests {
     fn embedded_web_ui_assets_are_unique_safe_and_served_with_etag_and_fallback() {
         let mut seen = HashSet::new();
         let single_file = WebHostConfig::new().with_web_ui_index_path("index.html");
-        for &(rel_path, content_type, bytes) in EMBEDDED_WEB_UI_ASSETS {
+        for (rel_path, content_type, bytes) in embedded_assets() {
             assert!(seen.insert(rel_path), "duplicate embedded asset {rel_path}");
             assert!(parse_safe_asset_segments(rel_path).is_some(), "unsafe path {rel_path}");
             assert!(!bytes.is_empty(), "empty embedded asset {rel_path}");

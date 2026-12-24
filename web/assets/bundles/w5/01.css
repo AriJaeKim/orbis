@@ -1,0 +1,559 @@
+  /* ═══ UX WAVE 5 ═══ */
+  #fwxVizModes { display: none !important; }
+  .fw5-viz-head { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .fw5-viz-select { min-width: 150px; }
+  .fw5-dup-btn, .fw5-remove-btn, .fw5-tile-handle, .fw5-pz-btn { color: inherit; background: var(--orb-bg-inset, #0b1220);
+    border: 1px solid var(--line, #475569); border-radius: 6px; padding: 4px 9px; font: inherit; font-size: 12px; cursor: pointer; }
+  .fw5-dup-btn { border-color: rgba(56,189,248,.55); color: #7dd3fc; }
+  .fw5-dup-btn:disabled { opacity: .45; cursor: not-allowed; }
+  .fw5-remove-btn:hover { border-color: #f87171; color: #fca5a5; }
+  :is(.fw5-dup-btn, .fw5-remove-btn, .fw5-tile-handle, .fw5-pz-btn, .fw5-viz-select):focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+  .fw5-pz-ctl { position: absolute; top: 10px; right: 10px; z-index: 3; display: flex; align-items: center; gap: 4px; padding: 4px;
+    border-radius: 8px; background: rgba(11,18,32,.82); border: 1px solid var(--line, rgba(148,163,184,.25)); font-size: 12px; }
+  .fw5-pz-pct { min-width: 42px; text-align: center; font-variant-numeric: tabular-nums; color: #cbd5e1; }
+  .fwx-graph.fw-vp-pz-host { cursor: grab; }
+  .fwx-graph.fw-vp-pz-host[data-pz-panning] { cursor: grabbing; }
+  .fw5-pulse-host { position: absolute; inset: 0; display: none; }
+  .fwx-viz-pane.fw5-pulse-on .fw5-pulse-host { display: block; }
+  .fwx-viz-pane.fw5-pulse-on #fwxPulseCanvas, .fwx-viz-pane.fw5-pulse-on .fwx-pulse-legend { display: none; }
+  .fw5-pulse-host > .fw-vp-pulse-root, .fw5-tile-pulse > .fw-vp-pulse-root { width: 100%; height: 100%; }
+  .fwx-viz-pane[data-pane="rag"] { overflow-y: auto; overflow-x: hidden; background: var(--bg-card, #0b0e14); }
+  .fw5-rag-dir { padding: 0 12px 14px; }
+  /* RAG fix 12-07: the W5 explorer replaces the W4 stats layer (#fwxRag is absolute, so both used to overlap) */
+  .fwx-viz-pane[data-pane="rag"].fw5-rag-on > #fwxRag { display: none !important; }
+  .fwx-viz-pane[data-pane="rag"].fw5-rag-on > .fw5-rag-dir { position: relative; z-index: 1; min-height: 100%; box-sizing: border-box; padding: 12px; background: var(--bg-card, #0b0e14); }
+  /* One mode selector: W5 dropdown owns the 4 active visualizers (Orbit 3D, Orbit 3D Flashy, Orbit 2D, Obsidian Graph) */
+  #orb-title-bar[data-fw5-mode] #orb-type-select,
+  #orb-title-bar[data-fw5-mode] #orb-dim-select { display: none !important; }
+  #orb-title-bar[data-fw5-mode="graph"] :is(#orb-btn-legend, #orb-btn-live-feed, #orb-btn-density) { display: none !important; }
+  .fw5-dup-grid { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 10px; min-width: 0; }
+  .fw5-dup-grid[hidden] { display: none; }
+  .fw5-tile { min-width: 0; display: flex; flex-direction: column; border: 1px solid var(--line, #334155); border-radius: 14px;
+    background: var(--orb-bg-inset, #0b1220); color: var(--ink, #e2e8f0); overflow: hidden; }
+  .fw5-tile-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--line, #334155); }
+  .fw5-tile-title { margin-inline-end: auto; font-size: 13px; }
+  .fw5-tile-handle { cursor: grab; padding: 2px 7px; }
+  .fw5-tile-body { position: relative; min-height: 300px; height: 340px; padding: 10px; overflow: auto; }
+  .fw5-tile-body > svg { display: block; width: 100%; height: 100%; touch-action: none; user-select: none; }
+  .fw5-tile-pulse { position: absolute; inset: 0; }
+  .fw5-tile-body.fw-has-pulse, .fw5-tile-body.fw-has-graph { padding: 0; overflow: hidden; }
+  .fw5-chart { display: grid; grid-template-columns: 1fr auto; gap: 6px; padding: 6px 0; }
+  .fw5-chart svg { grid-column: 1 / -1; width: 100%; height: 35px; }
+  .fw5-pipeline { list-style: none; display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 8px; padding: 0; margin: 0; }
+  .fw5-pipeline li { display: grid; gap: 6px; padding: 12px; border: 1px solid var(--line, #334155); border-top: 2px solid #38bdf8; border-radius: 8px; }
+  .fw5-wait { color: #94a3b8; }
+  @media (max-width: 640px) { .fw5-viz-select { min-width: 0; } .fw5-tile-body { height: 300px; } }
+
+  /* === MODERN PROMPTER DESIGN PASS === */
+  #promptComposer.composer {
+    border-radius: 18px;
+    background: linear-gradient(180deg, color-mix(in srgb, var(--bg-card) 94%, rgb(255 255 255 / 4%)) 0%, var(--bg-card) 100%);
+    border: 1px solid rgb(255 255 255 / 9%);
+    box-shadow: 0 1px 0 inset rgb(255 255 255 / 6%), 0 10px 30px -16px rgb(0 0 0 / 55%);
+    overflow: visible;
+    transition: border-color 180ms ease;
+  }
+  #promptComposer.composer:focus-within {
+    border-color: color-mix(in srgb, var(--accent, #60a5fa) 48%, rgb(255 255 255 / 14%));
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent, #60a5fa) 22%, transparent), 0 14px 36px -14px rgb(0 0 0 / 65%);
+  }
+  #promptComposer .composer-head {
+    padding: 12px 14px 4px;
+    border-bottom: none;
+    background: transparent;
+  }
+  #promptComposer .composer-title {
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--ink);
+  }
+  #promptComposer .orch-button.orch-open {
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    background: rgb(255 255 255 / 4%);
+    border: 1px solid rgb(255 255 255 / 9%);
+    color: var(--ink-2);
+    box-shadow: none;
+  }
+  #promptComposer .orch-button.orch-open:hover {
+    background: rgb(255 255 255 / 9%);
+    color: var(--ink);
+    border-color: rgb(255 255 255 / 16%);
+  }
+  #promptComposer .goal-starters {
+    padding: 4px 14px 2px;
+    gap: 6px;
+  }
+  #promptComposer .goal-chip {
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgb(255 255 255 / 3.5%);
+    border: 1px solid rgb(255 255 255 / 8%);
+    box-shadow: none;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--ink-2);
+    letter-spacing: -0.005em;
+  }
+  #promptComposer .goal-chip:hover {
+    background: rgb(255 255 255 / 8%);
+    border-color: rgb(255 255 255 / 16%);
+    color: var(--ink);
+    transform: translateY(-0.5px);
+  }
+  #promptComposer .goal-chip.is-selected {
+    background: color-mix(in srgb, var(--accent, #60a5fa) 14%, transparent);
+    border-color: color-mix(in srgb, var(--accent, #60a5fa) 38%, transparent);
+    color: var(--ink);
+  }
+  #promptComposer .composer-input-wrap {
+    padding: 8px 14px 10px;
+  }
+  #promptComposer .composer-textarea {
+    min-height: 52px;
+    font-size: 14.5px;
+    line-height: 1.5;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+  }
+  #promptComposer .composer-toggles-bar {
+    padding: 0 14px 8px;
+    border-top: none;
+    background: transparent;
+  }
+  #promptComposer .clarify-pill,
+  #promptComposer .delegate-pill {
+    height: 26px;
+    padding: 0 9px;
+    border-radius: 999px;
+    background: rgb(255 255 255 / 3.5%);
+    border: 1px solid rgb(255 255 255 / 8%);
+    box-shadow: none;
+    font-size: 11px;
+    font-weight: 500;
+  }
+  #promptComposer .clarify-pill:hover,
+  #promptComposer .delegate-pill:hover {
+    background: rgb(255 255 255 / 7.5%);
+    border-color: rgb(255 255 255 / 16%);
+  }
+  #promptComposer .composer-toolbar {
+    border-top: 1px solid rgb(255 255 255 / 6%);
+    background: transparent;
+    border-radius: 0 0 18px 18px;
+    padding: 8px 12px 10px;
+    gap: 8px;
+  }
+  #promptComposer .composer-target-pill {
+    height: 28px;
+    padding: 0 10px 0 8px;
+    background: rgb(255 255 255 / 4.5%);
+    border: 1px solid rgb(255 255 255 / 10%);
+    box-shadow: none;
+    font-size: 11.5px;
+  }
+  #promptComposer .composer-target-pill:hover,
+  #promptComposer .composer-target-pill[aria-expanded="true"] {
+    background: rgb(255 255 255 / 9%);
+    border-color: color-mix(in srgb, var(--accent, #60a5fa) 45%, rgb(255 255 255 / 18%));
+  }
+  #promptComposer .composer-target-menu {
+    top: calc(100% + 8px);
+    bottom: auto;
+    max-height: min(65vh, 420px);
+    overflow-y: auto;
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--bg-card) 97%, #000);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border: 1px solid rgb(255 255 255 / 14%);
+    box-shadow: 0 18px 44px rgb(0 0 0 / 68%);
+    padding: 12px;
+    z-index: 1005 !important;
+  }
+  #promptComposer .tool-btn {
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 999px;
+    background: transparent;
+    border: 1px solid transparent;
+    box-shadow: none;
+    color: var(--ink-2);
+    font-size: 11.5px;
+    font-weight: 500;
+  }
+  #promptComposer .tool-btn:hover {
+    background: rgb(255 255 255 / 6%);
+    border-color: rgb(255 255 255 / 10%);
+    color: var(--ink);
+  }
+  #promptComposer .send-btn {
+    height: 30px;
+    padding: 0 14px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    box-shadow: 0 4px 14px -4px color-mix(in srgb, var(--accent, #60a5fa) 55%, transparent);
+    transition: transform 120ms ease, filter 140ms ease;
+  }
+  #promptComposer .send-btn:hover {
+    filter: brightness(1.08);
+    transform: translateY(-0.5px);
+  }
+  #promptComposer .send-btn:active {
+    transform: translateY(0.5px);
+  }
+
+  /* === 3 SWITCHABLE DESIGN THEMES (gallery | instrument | glass) === */
+  .design-theme-seg {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: 999px;
+    background: rgb(255 255 255 / 4%);
+    border: 1px solid rgb(255 255 255 / 8%);
+    gap: 1px;
+  }
+  .design-theme-btn {
+    height: 20px;
+    padding: 0 7px;
+    border-radius: 999px;
+    border: none;
+    background: transparent;
+    color: var(--ink-3);
+    font-size: 10px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 140ms ease, color 140ms ease;
+  }
+  .design-theme-btn:hover { color: var(--ink); }
+  .design-theme-btn[aria-pressed="true"] {
+    background: rgb(255 255 255 / 12%);
+    color: var(--ink);
+  }
+
+  /* ══════════════════════════════════════════════════════════
+     GLOBAL INTERFACE STYLES (Glass | Gallery | Instrument)
+     ══════════════════════════════════════════════════════════ */
+
+  /* ── Style A: Calm Frosted Glass (Default — Raycast · Arc · Apple Music) ── */
+  :root[data-design-theme="glass"] {
+    --fw-surface-card: color-mix(in srgb, var(--bg-card) 74%, transparent);
+    --fw-surface-shell: color-mix(in srgb, var(--bg-shell) 78%, transparent);
+    --fw-surface-raised: color-mix(in srgb, var(--bg-raised) 76%, transparent);
+    --fw-glass-blur: blur(18px);
+    --fw-glass-edge: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+    --fw-glass-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.58);
+  }
+  :root[data-design-theme="glass"][data-theme="light"],
+  :root[data-design-theme="glass"][data-theme-id="alabaster"] {
+    --fw-surface-card: rgba(255, 255, 255, 0.72);
+    --fw-surface-shell: rgba(245, 245, 242, 0.78);
+    --fw-surface-raised: rgba(247, 247, 244, 0.76);
+    --fw-glass-edge: inset 0 1px 0 rgba(255, 255, 255, 0.88);
+    --fw-glass-shadow: 0 10px 28px -12px rgba(15, 17, 21, 0.14);
+  }
+
+  :root[data-design-theme="glass"] .panel,
+  :root[data-design-theme="glass"] .card,
+  :root[data-design-theme="glass"] .kpi-card,
+  :root[data-design-theme="glass"] .kpi-box,
+  :root[data-design-theme="glass"] .quota-card,
+  :root[data-design-theme="glass"] .modal,
+  :root[data-design-theme="glass"] .composer {
+    background: var(--fw-surface-card);
+    backdrop-filter: var(--fw-glass-blur);
+    -webkit-backdrop-filter: var(--fw-glass-blur);
+    border-radius: 18px;
+    border-color: var(--line-strong);
+    box-shadow: var(--fw-glass-edge), var(--fw-glass-shadow);
+  }
+  :root[data-design-theme="glass"] .topbar,
+  :root[data-design-theme="glass"] .app-header,
+  :root[data-design-theme="glass"] .bottom-nav {
+    background: var(--fw-surface-shell);
+    backdrop-filter: var(--fw-glass-blur);
+    -webkit-backdrop-filter: var(--fw-glass-blur);
+    box-shadow: var(--fw-glass-edge);
+  }
+  :root[data-design-theme="glass"] .settings-sheet {
+    background: var(--fw-surface-shell);
+    backdrop-filter: var(--fw-touch-filter, blur(22px));
+    -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px));
+    border-radius: 18px 18px 0 0;
+    box-shadow: var(--fw-glass-edge), 0 -14px 40px -10px rgba(0, 0, 0, 0.45);
+  }
+  :root[data-design-theme="glass"] .setting-group,
+  :root[data-design-theme="glass"] .theme-card {
+    background: var(--fw-surface-raised);
+    border-radius: 14px;
+    box-shadow: var(--fw-glass-edge);
+  }
+  :root[data-design-theme="glass"] .composer-toolbar {
+    background: color-mix(in srgb, var(--bg-shell) 64%, transparent);
+    border-radius: 0 0 18px 18px;
+  }
+  :root[data-design-theme="glass"] .tool-btn,
+  :root[data-design-theme="glass"] .mini-btn,
+  :root[data-design-theme="glass"] .seg-btn,
+  :root[data-design-theme="glass"] .tag,
+  :root[data-design-theme="glass"] .design-theme-seg,
+  :root[data-design-theme="glass"] .design-theme-btn {
+    border-radius: 999px;
+  }
+  :root[data-design-theme="glass"] .panel:focus-within,
+  :root[data-design-theme="glass"] .composer:focus-within,
+  :root[data-design-theme="glass"] .tool-btn:focus-visible,
+  :root[data-design-theme="glass"] .mini-btn:focus-visible,
+  :root[data-design-theme="glass"] .seg-btn:focus-visible,
+  :root[data-design-theme="glass"] .theme-card:focus-visible {
+    outline: none;
+    border-color: var(--accent-line);
+    box-shadow: var(--fw-glass-edge), 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent);
+  }
+  :root[data-design-theme="glass"] #promptComposer.composer {
+    border-radius: 20px;
+  }
+  :root[data-design-theme="glass"] #promptComposer .composer-target-pill {
+    background: color-mix(in srgb, var(--bg-raised) 70%, transparent);
+    border-color: var(--line-strong);
+  }
+  :root[data-design-theme="glass"] #promptComposer .composer-target-effort {
+    background: var(--accent-soft);
+    border-color: var(--accent-line);
+    color: var(--accent);
+  }
+  :root[data-design-theme="glass"] #promptComposer .composer-target-menu {
+    background: var(--fw-surface-shell);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    border-radius: 16px;
+    border-color: var(--line-strong);
+  }
+  :root[data-design-theme="glass"] #promptComposer .send-btn {
+    background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 72%, var(--violet)));
+    color: #ffffff;
+    box-shadow: 0 6px 18px -4px color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+
+  /* ── Style B: Gallery Editorial Monochrome (MoMA · v0 · Claude · Are.na) ── */
+  :root[data-design-theme="gallery"] .panel,
+  :root[data-design-theme="gallery"] .card,
+  :root[data-design-theme="gallery"] .kpi-card,
+  :root[data-design-theme="gallery"] .kpi-box,
+  :root[data-design-theme="gallery"] .quota-card,
+  :root[data-design-theme="gallery"] .modal,
+  :root[data-design-theme="gallery"] .composer {
+    background: var(--bg-card);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    box-shadow: none;
+  }
+  :root[data-design-theme="gallery"] .topbar,
+  :root[data-design-theme="gallery"] .app-header,
+  :root[data-design-theme="gallery"] .bottom-nav {
+    background: var(--bg-shell);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    box-shadow: none;
+    border-color: var(--line);
+  }
+  :root[data-design-theme="gallery"] .settings-sheet {
+    background: var(--bg-shell);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: 1px solid var(--line-strong);
+    border-radius: 14px 14px 0 0;
+    box-shadow: none;
+  }
+  :root[data-design-theme="gallery"] .setting-group,
+  :root[data-design-theme="gallery"] .theme-card {
+    background: var(--bg-card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    box-shadow: none;
+  }
+  :root[data-design-theme="gallery"] .theme-card.is-active {
+    border-color: var(--ink);
+    box-shadow: 0 0 0 1px var(--ink);
+  }
+  :root[data-design-theme="gallery"] .panel-title,
+  :root[data-design-theme="gallery"] .composer-title {
+    font-weight: 500;
+    letter-spacing: 0.015em;
+    color: var(--ink-2);
+  }
+  :root[data-design-theme="gallery"] .display-head {
+    font-weight: 500;
+    letter-spacing: -0.02em;
+  }
+  :root[data-design-theme="gallery"] .tool-btn,
+  :root[data-design-theme="gallery"] .mini-btn,
+  :root[data-design-theme="gallery"] .seg-btn,
+  :root[data-design-theme="gallery"] .tag {
+    border-radius: 8px;
+    box-shadow: none;
+  }
+  :root[data-design-theme="gallery"] .seg-btn.is-active {
+    background: var(--bg-card);
+    border: 1px solid var(--line-strong);
+    box-shadow: none;
+  }
+  :root[data-design-theme="gallery"] .composer-toolbar {
+    background: var(--bg-shell);
+    border-top: 1px solid var(--line);
+    border-radius: 0 0 14px 14px;
+  }
+  :root[data-design-theme="gallery"] #promptComposer.composer:focus-within,
+  :root[data-design-theme="gallery"] .panel:focus-within {
+    border-color: var(--line-focus);
+    box-shadow: none;
+  }
+  :root[data-design-theme="gallery"] #promptComposer .goal-chip {
+    background: transparent;
+    border: 1px solid var(--line);
+    color: var(--ink-2);
+  }
+  :root[data-design-theme="gallery"] #promptComposer .composer-target-pill {
+    background: var(--bg-raised);
+    border: 1px solid var(--line);
+  }
+  :root[data-design-theme="gallery"] #promptComposer .composer-target-effort {
+    background: transparent;
+    border: none;
+    border-left: 1px solid var(--line);
+    border-radius: 0;
+    padding: 0 0 0 6px;
+    color: var(--ink-2);
+  }
+  :root[data-design-theme="gallery"] #promptComposer .composer-target-menu {
+    background: var(--bg-card);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border-radius: 12px;
+    border: 1px solid var(--line-strong);
+    box-shadow: none;
+  }
+  :root[data-design-theme="gallery"] #promptComposer .send-btn,
+  :root[data-design-theme="gallery"] .mini-btn.is-accent {
+    background: var(--ink);
+    color: var(--bg);
+    border-color: var(--ink);
+    box-shadow: none;
+  }
+
+  /* ── Style C: Precision Instrument (Linear · Teenage Engineering · Zed) ── */
+  :root[data-design-theme="instrument"] .panel,
+  :root[data-design-theme="instrument"] .card,
+  :root[data-design-theme="instrument"] .kpi-card,
+  :root[data-design-theme="instrument"] .kpi-box,
+  :root[data-design-theme="instrument"] .quota-card,
+  :root[data-design-theme="instrument"] .modal,
+  :root[data-design-theme="instrument"] .composer,
+  :root[data-design-theme="instrument"] .setting-group,
+  :root[data-design-theme="instrument"] .theme-card {
+    background: var(--bg-card);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border-radius: 8px;
+    border: 1px solid var(--line-strong);
+    box-shadow: var(--inset-top);
+  }
+  :root[data-design-theme="instrument"] .topbar,
+  :root[data-design-theme="instrument"] .app-header,
+  :root[data-design-theme="instrument"] .bottom-nav {
+    background: var(--bg-shell);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border-color: var(--line-strong);
+    box-shadow: var(--inset-top);
+  }
+  :root[data-design-theme="instrument"] .settings-sheet {
+    background: var(--bg-shell);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: 1px solid var(--line-strong);
+    border-radius: 8px 8px 0 0;
+    box-shadow: var(--inset-top), 0 -10px 30px rgba(0, 0, 0, 0.45);
+  }
+  :root[data-design-theme="instrument"] .panel-title,
+  :root[data-design-theme="instrument"] .composer-title,
+  :root[data-design-theme="instrument"] .setting-group-label,
+  :root[data-design-theme="instrument"] .kpi-box-title {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--ink-2);
+  }
+  :root[data-design-theme="instrument"] .panel-head,
+  :root[data-design-theme="instrument"] .sheet-head,
+  :root[data-design-theme="instrument"] #promptComposer .composer-head {
+    border-bottom: 1px solid var(--line);
+    padding-bottom: 8px;
+  }
+  :root[data-design-theme="instrument"] .design-theme-seg,
+  :root[data-design-theme="instrument"] .design-theme-btn,
+  :root[data-design-theme="instrument"] .tool-btn,
+  :root[data-design-theme="instrument"] .mini-btn,
+  :root[data-design-theme="instrument"] .seg-btn,
+  :root[data-design-theme="instrument"] .tag,
+  :root[data-design-theme="instrument"] #promptComposer .goal-chip,
+  :root[data-design-theme="instrument"] #promptComposer .composer-target-pill,
+  :root[data-design-theme="instrument"] #promptComposer .clarify-pill,
+  :root[data-design-theme="instrument"] #promptComposer .delegate-pill,
+  :root[data-design-theme="instrument"] #promptComposer .orch-button.orch-open,
+  :root[data-design-theme="instrument"] #promptComposer .send-btn {
+    border-radius: 6px;
+    font-family: var(--font-mono);
+  }
+  :root[data-design-theme="instrument"] .tool-btn:active,
+  :root[data-design-theme="instrument"] .mini-btn:active,
+  :root[data-design-theme="instrument"] .seg-btn:active,
+  :root[data-design-theme="instrument"] .theme-card:active {
+    transform: translateY(1px);
+    box-shadow: var(--inset-pressed);
+  }
+  :root[data-design-theme="instrument"] .composer-toolbar {
+    background: var(--bg-shell);
+    border-top: 1px solid var(--line-strong);
+    border-radius: 0 0 8px 8px;
+  }
+  :root[data-design-theme="instrument"] #promptComposer.composer:focus-within {
+    border-color: var(--accent);
+    box-shadow: var(--inset-top), 0 0 0 1px var(--accent-line);
+  }
+  :root[data-design-theme="instrument"] #promptComposer .composer-target-pill {
+    background: var(--bg-raised);
+    border-color: var(--line-strong);
+  }
+  :root[data-design-theme="instrument"] #promptComposer .composer-target-effort {
+    background: transparent;
+    border: none;
+    color: var(--amber);
+    padding: 0 2px;
+  }
+  :root[data-design-theme="instrument"] #promptComposer .composer-target-menu {
+    background: var(--bg-shell);
+    border-radius: 8px;
+    border-color: var(--line-strong);
+  }
+  :root[data-design-theme="instrument"] #promptComposer .send-btn {
+    background: var(--accent);
+    color: #ffffff;
+    box-shadow: var(--inset-keycap);
+  }
+
+  /* ══════════════════════════════════════════════════════════
+     7 CURATED THEME PRESETS — DISTINCT DESIGN CHARACTER
+     (Layered via data-theme-id without breaking Interface Style)
+     ══════════════════════════════════════════════════════════ */
+

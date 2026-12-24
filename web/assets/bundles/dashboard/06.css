@@ -1,0 +1,549 @@
+  .composer-textarea::placeholder { color: var(--ink-3); }
+
+  .composer-toolbar {
+    border-top: 1px solid var(--line);
+    background: var(--bg-shell);
+    border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+    padding: 7px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .composer-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .composer-row.row-selects {
+    width: 100%;
+  }
+
+  .composer-selects {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    align-items: center;
+    gap: 4px;
+    width: 100%;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .tool-select {
+    appearance: none;
+    -webkit-appearance: none;
+    background-color: color-mix(in srgb, var(--bg-raised) 72%, transparent);
+    border: 1px solid var(--line);
+    box-shadow: none;
+    border-radius: 6px;
+    padding: 2px 16px 2px 6px;
+    font-size: 10.5px;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    color: var(--ink-muted, var(--ink));
+    min-width: 0;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8' viewBox='0 0 10 10'%3E\
+%3Cpath d='M2.5 3.75L5 6.25L7.5 3.75' fill='none' stroke='%2398A0AD' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 5px center;
+    cursor: pointer;
+    transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+  }
+
+  .tool-select:hover, .tool-select:focus-visible {
+    border-color: var(--line-focus);
+    color: var(--ink);
+    background-color: var(--bg-raised);
+  }
+
+  .composer-selects .tool-select { width: 100%; min-width: 0; height: 24px; }
+
+  .composer-target-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    max-width: 100%;
+  }
+
+  .composer-target-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 9px 0 7px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--bg-raised) 82%, transparent);
+    border: 1px solid var(--line);
+    color: var(--ink);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    max-width: 100%;
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+
+  .composer-target-pill:hover,
+  .composer-target-pill[aria-expanded="true"] {
+    border-color: var(--line-focus);
+    background: var(--bg-raised);
+  }
+
+  .composer-target-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+
+  .composer-target-label {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 150px;
+  }
+
+  .composer-target-effort {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--accent, #60a5fa) 16%, transparent);
+    color: var(--ink);
+    border: 1px solid color-mix(in srgb, var(--accent, #60a5fa) 32%, transparent);
+    white-space: nowrap;
+  }
+
+  .composer-target-caret {
+    font-size: 10px;
+    color: var(--ink-muted, #98a0ad);
+    margin-left: -1px;
+  }
+
+  .composer-target-menu {
+    position: absolute;
+    bottom: calc(100% + 6px);
+    left: 0;
+    width: 264px;
+    max-width: min(280px, calc(100vw - 24px));
+    background: var(--bg-card);
+    border: 1px solid var(--line-strong);
+    border-radius: 12px;
+    padding: 10px;
+    box-shadow: 0 12px 32px rgb(0 0 0 / 48%);
+    z-index: 1005 !important;
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .composer-target-menu.is-open {
+    display: flex;
+  }
+
+  .composer-target-menu-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .composer-target-field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .composer-target-field label {
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--ink-muted, #98a0ad);
+  }
+
+  .composer-target-field .tool-select {
+    width: 100%;
+    height: 28px;
+    font-size: 11.5px;
+    padding: 3px 22px 3px 8px;
+    color: var(--ink);
+  }
+
+  .composer-target-done {
+    align-self: flex-end;
+    height: 24px;
+    padding: 0 10px;
+    border-radius: 6px;
+    border: 1px solid var(--line-strong);
+    background: var(--bg-raised);
+    color: var(--ink);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .composer-target-done:hover {
+    border-color: var(--line-focus);
+  }
+
+  .composer-actions-left {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    position: relative;
+  }
+
+  .tool-btn {
+    height: 28px;
+    padding: 0 8px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-raised);
+    border: 1px solid var(--line-strong);
+    box-shadow: var(--inset-keycap);
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--ink-2);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .tool-btn:hover { color: var(--ink); background: var(--bg-hover); }
+  .tool-btn.is-listening {
+    color: var(--danger);
+    border-color: var(--danger-line);
+    background: var(--danger-soft);
+  }
+  .tool-btn.is-fw {
+    color: var(--amber);
+    border-color: var(--amber-line);
+    background: var(--amber-soft);
+  }
+
+  .send-btn {
+    height: 28px;
+    padding: 0 12px;
+    border-radius: var(--radius-xs);
+    background: var(--ink);
+    color: var(--bg-well);
+    font-size: 11.5px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: opacity var(--t-fast), transform var(--t-fast);
+  }
+
+  .send-btn:hover { opacity: 0.9; }
+  .send-btn:active { transform: translateY(0.5px); }
+
+  /* Customize FW Popover */
+  .fw-menu {
+    position: absolute;
+    left: 0;
+    bottom: 34px;
+    width: 248px;
+    max-width: min(320px, calc(100vw - 24px));
+    background: var(--bg-card);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-md);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45), var(--inset-top);
+    padding: 6px;
+    z-index: 35;
+    display: none;
+  }
+
+  .fw-menu.is-open { display: block; }
+
+  .fw-menu-label {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--ink-3);
+    padding: 4px 6px 3px;
+  }
+
+  .fw-menu-item {
+    width: 100%;
+    text-align: left;
+    padding: 6px 7px;
+    border-radius: var(--radius-xs);
+    font-size: 12px;
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .fw-menu-item:hover { background: var(--bg-raised); }
+  .fw-menu-hint { font-family: var(--font-mono); font-size: 10px; color: var(--ink-3); }
+  .fw-menu-div { height: 1px; background: var(--line); margin: 4px 0; }
+
+  /* Composer Live Output Feed */
+  .composer-output {
+    margin-top: 8px;
+    background: var(--bg-shell);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    padding: 9px 11px;
+    display: none;
+  }
+
+  .composer-output.is-open { display: block; }
+
+  .output-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 5px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--ink-3);
+  }
+
+  .output-body {
+    font-size: 14px;
+    color: var(--ink, #d4d8e1);
+    line-height: 1.58;
+  }
+
+  /* T3-inspired rich text formatting for Live Prompter, Full Chat & Project Prompter */
+  .fw-md { font-size: 14px; line-height: 1.58; color: color-mix(in srgb, var(--ink, #e5e7eb) 88%, var(--ink-2, #9ca3af)); word-break: break-word; }
+  .fw-md > :first-child { margin-top: 0; }
+  .fw-md > :last-child { margin-bottom: 0; }
+  .fw-md p { margin: 0 0 10px; }
+  .fw-md strong { font-weight: 650; color: var(--ink, #f8fafc); }
+  .fw-md em { font-style: italic; color: var(--ink, #e2e8f0); }
+  .fw-md code {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 0.88em;
+    color: color-mix(in srgb, var(--ink-2, #94a3b8) 92%, #cbd5e1);
+    background: rgb(255 255 255 / 5%);
+    padding: 1px 5px;
+    border-radius: 5px;
+  }
+  .fw-md pre {
+    margin: 8px 0 10px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: rgb(0 0 0 / 34%);
+    border: 1px solid var(--line, rgb(255 255 255 / 10%));
+    overflow-x: auto;
+  }
+  .fw-md pre code { background: transparent; padding: 0; font-size: 12.5px; line-height: 1.5; color: #e2e8f0; }
+  .fw-md ul, .fw-md ol { margin: 4px 0 10px; padding-left: 20px; }
+  .fw-md li { margin: 4px 0; }
+  .fw-md h1, .fw-md h2, .fw-md h3 { margin: 12px 0 6px; font-weight: 650; color: var(--ink, #f8fafc); line-height: 1.35; }
+  .fw-md h1 { font-size: 16px; }
+  .fw-md h2 { font-size: 15px; }
+  .fw-md h3 { font-size: 14px; }
+  .fw-md a { color: #2dd4bf; text-decoration: none; border-bottom: 1px solid rgb(45 212 191 / 35%); }
+  .fw-md a:hover { border-bottom-color: #2dd4bf; }
+  .fw-md-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    row-gap: 4px;
+    column-gap: 10px;
+    margin-top: 8px;
+    padding-top: 6px;
+    font-size: 11.5px;
+    color: var(--ink-3, #94a3b8);
+    min-width: 0;
+    max-width: 100%;
+  }
+  .fw-md-copy {
+    appearance: none;
+    background: transparent;
+    border: 1px solid var(--line, rgb(255 255 255 / 12%));
+    color: var(--ink-2, #cbd5e1);
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 11px;
+    cursor: pointer;
+    flex-shrink: 0;
+    white-space: nowrap;
+    word-break: normal;
+  }
+  .fw-md-copy:hover { border-color: var(--accent, #2dd4bf); color: var(--ink, #f8fafc); }
+  .fw-md-ts,
+  .fw-md-foot > span:not(.fw-md-usage):not(.tag) {
+    flex-shrink: 0;
+    white-space: nowrap;
+    word-break: normal;
+  }
+  .fw-md-usage-row {
+    flex: 1 0 100%;
+    display: flex;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .fw-md-foot .fw-md-usage,
+  .fw-md-foot > .tag {
+    display: inline-block;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    font-size: 10.5px;
+    line-height: 1.35;
+    padding: 2px 7px;
+    margin-left: 0;
+    opacity: 0.9;
+    white-space: normal;
+    overflow-wrap: break-word;
+    word-break: break-word;
+  }
+
+  /* ──────────────────────────────────────────────────────────
+     7. QUOTAS PAGE (ZERO-WRAP CODEX ROW VERIFIED AT 390px!)
+     ────────────────────────────────────────────────────────── */
+  .quota-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .quota-card {
+    background: var(--bg-card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    box-shadow: var(--inset-top);
+    padding: 12px;
+    min-width: 0;
+  }
+
+  /* Strict single-line provider header — NEVER wraps at 390px */
+  .quota-header-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: nowrap;
+    min-width: 0;
+    margin-bottom: 10px;
+  }
+
+  .quota-provider-id {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex: 1 1 auto;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  .quota-provider-name {
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .quota-pace-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .quota-pace-label {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--ink-3);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+  }
+
+  .quota-pace-select {
+    flex-shrink: 0;
+    white-space: nowrap;
+    width: auto;
+    min-width: 96px;
+    padding: 4px 20px 4px 8px;
+    font-size: 11.5px;
+    font-family: var(--font-mono);
+    transition: border-color var(--t-fast), background-color var(--t-fast);
+  }
+
+  .quota-pace-select.is-auto-mode {
+    border-color: rgba(239, 68, 68, 0.78);
+    background-color: rgba(239, 68, 68, 0.12);
+    box-shadow: 0 0 10px rgba(239, 68, 68, 0.5), 0 0 2px rgba(239, 68, 68, 0.75);
+    color: var(--ink);
+  }
+
+  .quota-pace-select.is-auto-mode:hover,
+  .quota-pace-select.is-auto-mode:focus-visible {
+    border-color: rgba(248, 113, 113, 0.95);
+    box-shadow: 0 0 14px rgba(239, 68, 68, 0.68), 0 0 3px rgba(248, 113, 113, 0.9);
+  }
+
+  .meter-block { margin-top: 8px; }
+  .meter-block:first-of-type { margin-top: 0; }
+
+  .meter-meta {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 4px;
+    font-size: 11.5px;
+  }
+
+  .meter-label { color: var(--ink-2); white-space: nowrap; }
+  .meter-nums { font-family: var(--font-mono); font-size: 11.5px; color: var(--ink); white-space: nowrap; }
+
+  .meter-track {
+    position: relative;
+    height: 7px;
+    background: var(--track);
+    border-radius: 3px;
+    overflow: visible;
+  }
+
+  .meter-fill {
+    height: 100%;
+    border-radius: 3px;
+    background: var(--accent);
+    transition: none;
+  }
+  .meter-fill.ok { background: var(--ok); }
+  .meter-fill.amber { background: var(--amber); }
+  .meter-fill.danger { background: var(--danger); }
+
+  .meter-tick {
+    position: absolute;
+    top: -2px;
+    bottom: -2px;
+    width: 2px;
+    background: var(--ink);
+    border-radius: 1px;
+    opacity: 0.8;
+  }
+

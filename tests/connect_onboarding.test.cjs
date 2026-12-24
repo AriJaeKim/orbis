@@ -488,7 +488,7 @@ test("cross-origin paired mode disables first-project Start and explains read-on
 });
 
 test("new helpers are loaded by the page and never hard-code a /v1 route", () => {
-  const html = fs.readFileSync("web/index.html", "utf8");
+  const html = require("./support/web_page.cjs").dashboardPage();
   for (const name of ["connect_onboarding", "pairing_approval", "onboarding_cards"]) {
     assert.ok(html.includes('<script src="/assets/' + name + '.js" defer></script>'), name + " script tag");
     const source = fs.readFileSync("web/assets/" + name + ".js", "utf8");

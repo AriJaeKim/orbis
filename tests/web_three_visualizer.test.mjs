@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import test from "node:test";
+import { dashboardPage } from "./support/web_page.cjs";
 
 test("the visualizer loads pinned Three.js and OrbitControls from the same site", t => {
   const root = new URL("../web/", import.meta.url);
-  const html = readFileSync(new URL("index.html", root), "utf8");
+  const html = dashboardPage();
   const { imports } = JSON.parse(html.match(/<script type="importmap">([\s\S]*?)<\/script>/)[1]);
   const hooks = registerHooks({
     resolve(specifier, context, next) {

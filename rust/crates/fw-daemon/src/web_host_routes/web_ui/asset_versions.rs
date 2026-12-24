@@ -80,9 +80,12 @@ pub(super) fn add_versions(cfg: &WebHostConfig, raw: &mut Vec<u8>) -> Vec<AssetS
             if let Some(dir) = cfg.ui_dir.as_deref()
                 && let Some(segments) = parse_safe_asset_segments(rel_path)
             {
-                let mut path = dir.join(WEB_UI_ASSETS_SUBDIR);
+                let assets_dir = dir.join(WEB_UI_ASSETS_SUBDIR);
+                let mut path = assets_dir.clone();
                 path.extend(segments);
                 stamps.push(AssetStamp::read(path));
+                let parts = bundles::part_paths(cfg, &assets_dir, rel_path);
+                stamps.extend(parts.into_iter().map(AssetStamp::read));
             }
             served_version(cfg, rel_path)
         });

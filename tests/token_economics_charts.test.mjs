@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import vm from "node:vm";
+import { dashboardPage } from "./support/web_page.cjs";
 
-const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+const html = dashboardPage();
 const script = html.match(/<script id="fwTokenEconChartsScript">([\s\S]*?)<\/script>/)[1];
 const orbisPanel = html.slice(html.indexOf('id="tab-constellation"'), html.indexOf('id="tab-constellation"') + 40000);
 

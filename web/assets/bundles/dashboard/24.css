@@ -1,0 +1,555 @@
+  .orch-entry[data-kind="user"] {
+    align-self: flex-end;
+    background: var(--bg-raised) !important;
+    border: 1px solid var(--line-strong) !important;
+    border-radius: 18px !important;
+    padding: 10px 14px !important;
+    max-width: 84% !important;
+  }
+  .orch-entry > strong,
+  .orch-entry > .orch-entry-head > strong {
+    display: none;
+  }
+  .orch-entry[data-kind="assistant"] .fw-md,
+  .orch-entry[data-kind="system"] .fw-md {
+    font-size: 14.5px;
+    line-height: 1.52;
+    color: var(--ink);
+  }
+  .orch-entry .fw-md-foot {
+    opacity: 0.65;
+    margin-top: 6px;
+  }
+
+  /* Inline T3-style embedded subagent cards inside chat stream */
+  #orchPageOverlay,
+  #orchPageOverlay .orch-page-stream,
+  #orchPageOverlay .orch-entry,
+  #orchPageOverlay .orch-entry .fw-md {
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    overflow-wrap: anywhere;
+  }
+  #orchPageOverlay { overflow-x: hidden; }
+  .orch-subagent-strip {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 0 14px 8px;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    max-height: 175px;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+  .orch-subagent-strip:empty { display: none; }
+  .orch-sub-card {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    overflow: hidden;
+    text-align: left;
+    border: 1px solid var(--line-strong);
+    border-radius: 14px;
+    background: var(--bg-card);
+    padding: 10px 12px;
+    color: var(--ink);
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .orch-sub-card:hover { border-color: var(--accent-line); background: var(--bg-raised); }
+  .orch-sub-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .orch-sub-card-title {
+    display: inline-flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; overflow: hidden;
+    font: 600 13px/1.25 var(--font-sans); color: var(--ink);
+  }
+  .orch-sub-card-title span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .orch-sub-dot { width: 8px; height: 8px; border-radius: 999px; flex: none; background: var(--ok, #22c55e); }
+  .orch-sub-dot.is-working { background: var(--accent); box-shadow: 0 0 8px var(--accent-soft); }
+  .orch-sub-dot.is-failed { background: var(--danger, #ef4444); }
+  .orch-sub-card-status { font: 600 11.5px/1.2 var(--font-sans); color: var(--accent); white-space: nowrap; flex: none; }
+  .orch-sub-card-status.is-done { color: var(--ok, #22c55e); }
+  .orch-sub-card-meta { font: 500 11.5px/1.25 var(--font-sans); color: var(--ink-3); }
+  .orch-sub-card-preview {
+    font: 400 12px/1.38 var(--font-sans); color: var(--ink-2);
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+
+  /* Floating T3-style agent count pill above composer */
+  .orch-threads-block {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 4px 14px 4px;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+  .orch-threads-block[hidden] { display: none !important; }
+  .orch-threads-block .orch-subagent-strip { padding: 0 0 4px; }
+  .orch-threads-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 2px 4px;
+    font: 600 11.5px/1.2 var(--font-sans);
+    color: var(--ink-3);
+  }
+  .orch-threads-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .orch-threads-min-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--bg-card);
+    color: var(--ink-2);
+    font: 600 14px/1 var(--font-sans);
+    cursor: pointer;
+    padding: 0;
+  }
+  .orch-threads-min-btn:hover { border-color: var(--accent-line); color: var(--ink); }
+  .orch-floating-bar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: nowrap;
+    overflow: hidden;
+    touch-action: none;
+    gap: 6px;
+    padding: 0 2px 5px;
+    width: 100%;
+    box-sizing: border-box;
+  }
+  .orch-floating-bar::-webkit-scrollbar { display: none; }
+  .orch-floating-pill {
+    display: inline-flex;
+    align-items: center;
+    flex: 0 0 auto;
+    white-space: nowrap;
+    gap: 5px;
+    padding: 4px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--bg-card);
+    color: var(--ink-2);
+    font: 600 10.5px/1.15 var(--font-sans);
+    cursor: pointer;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+  }
+  .orch-floating-pill svg { width: 11px; height: 11px; flex: 0 0 auto; }
+  .orch-floating-pill[hidden] { display: none !important; }
+  .orch-floating-pill:hover { border-color: var(--accent-line); color: var(--ink); }
+  #orchFloatingQueue:empty { display: none; }
+  #orchFloatingQueue::before { content: "|" / ""; opacity: .35; margin-inline-end: 5px; }
+  .orch-threads-pill { display: none !important; }
+
+  /* Remove mobile blue tap flash on buttons, headers, toggles, pills & collapsible triggers; keep :focus-visible */
+  button,
+  a,
+  summary,
+  select,
+  input,
+  textarea,
+  label,
+  [role="button"],
+  [role="switch"],
+  [role="tab"],
+  [data-min-target],
+  [data-min-id] > .panel-head,
+  .panel-head,
+  .fw-min-btn,
+  .fw-help-btn,
+  .tool-btn,
+  .tool-select,
+  .mini-btn,
+  .goal-chip,
+  .attach-chip,
+  .composer-target-pill,
+  .clarify-pill,
+  .delegate-pill,
+  .rocker-opt,
+  .tab-btn,
+  .orch-floating-pill,
+  .orch-threads-min-btn,
+  .orch-sub-card,
+  .orch-starter-chip,
+  .orch-pill-icon,
+  .orch-pill-target,
+  .orch-send-circle {
+    -webkit-tap-highlight-color: transparent;
+  }
+  button:focus:not(:focus-visible),
+  a:focus:not(:focus-visible),
+  summary:focus:not(:focus-visible),
+  [role="button"]:focus:not(:focus-visible),
+  [role="switch"]:focus:not(:focus-visible),
+  [data-min-target]:focus:not(:focus-visible) {
+    outline: none;
+  }
+  button:focus-visible,
+  a:focus-visible,
+  summary:focus-visible,
+  select:focus-visible,
+  [role="button"]:focus-visible,
+  [role="switch"]:focus-visible,
+  [data-min-target]:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  .orch-compose {
+    position: relative;
+    z-index: 2;
+    min-width: 0;
+    padding: 4px 12px max(12px, env(safe-area-inset-bottom));
+    border-top: 0;
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .orch-compose-card {
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    flex-wrap: nowrap !important;
+    gap: 6px !important;
+    padding: 6px 8px 6px 10px !important;
+    border: 1px solid var(--line-strong);
+    border-radius: 26px !important;
+    background: var(--bg-card);
+    box-shadow: var(--inset-top);
+  }
+  .orch-compose-card:focus-within {
+    border-color: var(--accent-line);
+    box-shadow: 0 0 0 1px var(--accent-soft), var(--inset-top);
+  }
+  .orch-compose-card textarea {
+    flex: 1 1 auto !important;
+    width: auto !important;
+    min-width: 0 !important;
+    min-height: 24px !important;
+    max-height: 20dvh;
+    padding: 6px 4px !important;
+    border: 0 !important;
+    background: transparent !important;
+    color: var(--ink);
+    font: 15px/1.35 var(--font-sans);
+    resize: none;
+    outline: none;
+  }
+  .orch-pill-icon {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--ink-2);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex: none;
+  }
+  .orch-pill-icon:hover { background: var(--bg-hover); color: var(--ink); }
+  .orch-pill-icon[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
+  .orch-pill-target {
+    height: 32px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--ink);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font: 600 12px/1 var(--font-sans);
+    cursor: pointer;
+    flex: none;
+    max-width: 112px;
+  }
+  .orch-pill-target:hover { background: var(--bg-hover); }
+  .orch-pill-target #orchTargetLabel { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .orch-send-circle {
+    width: 34px;
+    height: 34px;
+    min-height: 34px;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #fff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font: 700 15px/1 var(--font-sans);
+    cursor: pointer;
+    flex: none;
+  }
+  .orch-send-circle:hover:not(:disabled) { filter: brightness(1.08); }
+  .orch-send-circle:disabled { opacity: 0.35; cursor: default; }
+  .orch-send-circle.is-stop {
+    background: rgba(239, 68, 68, 0.22);
+    color: #ef4444;
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    box-shadow: 0 0 10px rgba(239, 68, 68, 0.3);
+  }
+  .orch-t3-quick-bar {
+    position: absolute;
+    left: 12px;
+    bottom: calc(100% + 8px);
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    min-width: 196px;
+    padding: 8px;
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--bg, #140f19) 94%, var(--ink, #ffffff) 6%) !important;
+    border: 1px solid var(--line-strong, rgba(255, 255, 255, 0.18)) !important;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.65) !important;
+    backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(150%)) !important;
+    -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(150%)) !important;
+  }
+  .orch-t3-quick-bar[hidden] { display: none !important; }
+  .orch-t3-quick-bar .orch-starter-chip {
+    width: 100%;
+    justify-content: flex-start;
+    text-align: left;
+    padding: 8px 11px;
+    border-radius: 10px;
+  }
+  .orch-tools-pill {
+    width: 34px;
+    height: 34px;
+    min-height: 34px;
+    padding: 0;
+    border-radius: 999px;
+    border: 1px solid var(--line, rgba(255, 255, 255, 0.14));
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--ink-2, #d4d4d8);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    position: relative;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+  .orch-tools-pill[aria-expanded="true"],
+  .orch-tools-pill.has-active {
+    border-color: var(--accent, #ec4899);
+    color: var(--ink, #fff);
+    background: rgba(236, 72, 153, 0.16);
+  }
+  .orch-tools-pill.has-active::after {
+    content: "";
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--ok, #10b981);
+  }
+  .orch-compose-card {
+    position: relative;
+    display: flex !important;
+    flex-wrap: wrap !important;
+    align-items: center;
+    gap: 6px;
+    padding: 10px 10px 8px 12px !important;
+    border-radius: var(--radius-lg, 22px) !important;
+    background: var(--bg-card);
+    border-color: var(--line);
+  }
+  .orch-compose-card #orchDraft {
+    order: -1;
+    flex: 1 0 100% !important;
+    width: 100% !important;
+    min-height: 44px !important;
+    max-height: 150px;
+    padding: 2px 4px 6px !important;
+    font-size: 15px !important;
+    line-height: 1.4;
+  }
+  .orch-compose-card #orchTargetBtn { margin-left: auto; }
+  /* Overview prompter matches Full Chat T3 2-row frosted card design language */
+  #promptComposer.fw-t3-pill-composer {
+    background: transparent !important;
+    border: 0 !important;
+    box-shadow: none !important;
+    padding: 4px 0 8px !important;
+    position: relative;
+  }
+  #promptComposer.fw-t3-pill-composer.has-open-menu {
+    z-index: 60;
+  }
+  #promptComposer.fw-t3-pill-composer .composer-head {
+    margin-bottom: 6px;
+    padding: 0 4px;
+    min-height: 0;
+  }
+  #promptComposer.fw-t3-pill-composer #composerModeHint,
+  #promptComposer.fw-t3-pill-composer #goalClarity,
+  #promptComposer.fw-t3-pill-composer #composerClarifyNote {
+    display: none !important;
+  }
+  #promptComposer.fw-t3-pill-composer .fw-ov-pill-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 10px 10px 8px 12px;
+    border-radius: var(--radius-lg, 22px);
+    background: var(--bg-card);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow-card, 0 8px 24px rgba(0, 0, 0, 0.22));
+    position: relative;
+  }
+  #promptComposer.fw-t3-pill-composer #composerTextarea {
+    order: -1;
+    flex: 1 0 100%;
+    width: 100%;
+    min-width: 0;
+    min-height: 48px !important;
+    max-height: 150px;
+    padding: 2px 4px 6px !important;
+    border: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    resize: none;
+    font-size: 15px;
+    line-height: 1.4;
+    color: var(--ink);
+  }
+  #promptComposer.fw-t3-pill-composer #composerTargetWrap { margin-left: auto; }
+  #promptComposer.fw-t3-pill-composer #composerAttachBtn,
+  #promptComposer.fw-t3-pill-composer #composerVoiceBtn {
+    width: 34px;
+    height: 34px;
+    min-height: 34px;
+    padding: 0;
+    border-radius: 999px;
+    border: 0;
+    background: transparent;
+    color: var(--ink-2);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  #promptComposer.fw-t3-pill-composer #composerSendBtn {
+    width: 34px !important;
+    height: 34px !important;
+    min-height: 34px !important;
+    min-width: 34px !important;
+    padding: 0 !important;
+    border-radius: 999px !important;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0 !important;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+  #promptComposer.fw-t3-pill-composer #composerSendBtn > * {
+    display: none !important;
+  }
+  #promptComposer.fw-t3-pill-composer #composerSendBtn::after {
+    content: "↑";
+    font-size: 16px;
+    font-weight: 700;
+    line-height: 1;
+  }
+  #promptComposer.fw-t3-pill-composer #composerSendBtn.is-stop::after {
+    content: "■";
+    font-size: 13px;
+  }
+  #promptComposer.fw-t3-pill-composer .composer-actions,
+  #promptComposer.fw-t3-pill-composer .composer-foot {
+    flex-wrap: nowrap !important;
+    gap: 6px !important;
+  }
+  #promptComposer.fw-t3-pill-composer .fw-target-pill,
+  #promptComposer.fw-t3-pill-composer #composerTargetWrap {
+    min-width: 0 !important;
+    max-width: 172px !important;
+    overflow: hidden !important;
+  }
+  #promptComposer.fw-t3-pill-composer #composerTogglesBar {
+    display: none !important;
+  }
+  #promptComposer.fw-t3-pill-composer .fw-ov-tools-menu {
+    position: absolute;
+    left: 8px;
+    top: calc(100% + 8px);
+    bottom: auto;
+    z-index: 120;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    min-width: 268px;
+    max-width: calc(100vw - 24px);
+    max-height: min(65vh, 460px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 8px;
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--bg, #140f19) 94%, var(--ink, #ffffff) 6%) !important;
+    border: 1px solid var(--line-strong, rgba(255, 255, 255, 0.18)) !important;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.65) !important;
+    backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(150%)) !important;
+    -webkit-backdrop-filter: var(--fw-touch-filter, blur(22px) saturate(150%)) !important;
+  }
+  #promptComposer.fw-t3-pill-composer .fw-ov-tools-menu #composerDelegateWrap {
+    width: 100% !important;
+    max-width: 100% !important;
+    margin-left: 0 !important;
+    flex: 0 0 auto !important;
+  }
+  #promptComposer.fw-t3-pill-composer .fw-ov-tools-menu #composerDelegateMenu {
+    position: static !important;
+    inset: auto !important;
+    transform: none !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+    margin-top: 6px !important;
+    box-shadow: none !important;
+  }
+  #promptComposer.fw-t3-pill-composer .fw-ov-tools-menu.open-up {
+    top: auto;
+    bottom: calc(100% + 8px);
+  }
+  #promptComposer.fw-t3-pill-composer .fw-ov-tools-menu[hidden] { display: none !important; }
+  /* Live Working / Thinking animation bubble in Full Chat */
+  @keyframes fwSpinOrb { to { transform: rotate(360deg); } }
+  @keyframes fwDotPulse { 0%, 80%, 100% { opacity: 0.25; transform: scale(0.75); } 40% { opacity: 1; transform: scale(1.1); } }
+  @keyframes fwShimmer { 0% { background-position: -200% 0; } 100% { background-position: 200% 0; } }

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
 // Behavioral containment tests for the shipping inline HTML preview sandbox in web/index.html.
 type Sandbox = {
@@ -16,9 +17,7 @@ const DATA_ONLY = ["img-src", "font-src"];
 
 let html: string;
 beforeAll(async () => {
-  const mod = "node:fs";
-  const fs = (await import(/* @vite-ignore */ mod)) as { readFileSync(path: string, enc: string): string };
-  html = fs.readFileSync("../web/index.html", "utf8").replace(/\r\n/g, "\n");
+  html = dashboardHtml.replace(/\r\n/g, "\n");
 });
 
 afterEach(() => {

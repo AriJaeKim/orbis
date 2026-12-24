@@ -30,7 +30,7 @@ test("BL-0091: the concurrency chart subtitle counts only measured samples", () 
 });
 
 test("BL-0093: CORE Gate elapsed time rounds total seconds before splitting", () => {
-  const html = read("web/index.html");
+  const html = require("./support/web_page.cjs").dashboardPage().replace(/\r\n/g, "\n");
   const start = html.indexOf("function pcRenderSubagents(data) {");
   const end = html.indexOf("\n  }\n", start) + "\n  }\n".length;
   assert.ok(start >= 0 && end > start);

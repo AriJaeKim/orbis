@@ -1,12 +1,11 @@
 // @vitest-environment jsdom
 import { beforeAll, beforeEach, expect, it, vi } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
 let html: string;
 let setup: Function;
 beforeAll(async () => {
-  const fsMod = "node:fs";
-  const fs = await import(/* @vite-ignore */ fsMod);
-  html = fs.readFileSync("../web/index.html", "utf8");
+  html = dashboardHtml;
   setup = new Function("document", "fetch",
     html.slice(html.indexOf("function isRunningStatus(st)"), html.indexOf("function isCompletedStatus(st)")) +
     html.slice(html.indexOf("const T3_ROOT ="), html.indexOf("  t3Monitor();")) +

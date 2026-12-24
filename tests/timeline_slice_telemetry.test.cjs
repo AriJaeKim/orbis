@@ -3,7 +3,7 @@ const test = require("node:test");
 require("../web/assets/schedule-run.js");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const html = require("node:fs").readFileSync(require.resolve("../web/index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const slice = (a, b) => html.slice(html.indexOf(a), html.indexOf(b, html.indexOf(a)));
 
 test("schedule lateness is shown only when a run fired after its scheduled time", () => {

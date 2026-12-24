@@ -1047,12 +1047,8 @@ mod tests {
     // until this watchdog exits. Ordinary test discovery exits immediately.
     #[test]
     fn local_llm_toggle_requires_ownership_to_stop() {
-        let html = fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../web/index.html"
-        ))
-        .unwrap();
-        let (_, controls) = html
+        let source = include_str!("../../../../web/assets/bundles/dashboard/57-fetch-live.js");
+        let (_, controls) = source
             .split_once("function initLocalLlmControls() {")
             .unwrap();
         let (render, _) = controls.split_once("async function request(").unwrap();

@@ -144,7 +144,7 @@ def evidence(settings, tools):
         "at clear or deletion. [Input and limits](tool-receipts.md)."
     )
     delegation_status = wiring_status((
-        ("web/index.html", "persistDelegationToDaemon({ always_delegate:"),
+        ("web/assets/bundles/dashboard/46-target-btn.js", "persistDelegationToDaemon({ always_delegate:"),
         ("desktop/src/components/streamSettings.tsx", "always_delegate: change.always"),
         ("desktop/src/prompterShell.ts", "await sendRecordedTurn("),
         ("desktop/src/prompterShell.ts", "webPrompt: sendDaemonWebPrompt"),
@@ -191,7 +191,7 @@ def evidence(settings, tools):
         "keep the policy category and report `fallback_reason` with null confidence.",
     ])
     reuse_status = wiring_status((
-        ("web/index.html", 'bindDaemonSwitch($("ossReuseCheck"), "oss_reuse_check"'),
+        ("web/assets/bundles/dashboard/09-save-maximize-usage.js", 'bindDaemonSwitch($("ossReuseCheck"), "oss_reuse_check"'),
         ("rust/crates/fw-daemon/src/toggles/store.rs", "next.oss_reuse_check = enabled"),
         ("rust/crates/fw-daemon/src/http/dispatch_evaluate.rs", "plan.oss_reuse_check = reuse"),
         ("rust/crates/fw-daemon/src/delegate_placement.rs", "crate::oss_reuse::append"),
@@ -312,7 +312,7 @@ def evidence(settings, tools):
             "Timed-out workers signal cancellation. Repeated searches reuse verified conversation snippets "
             "and read-only SQLite queries until the underlying data changes. Each prompt applies the current visibility policy.")
     if "orchestrator_thread_id" in atlas.production(DAEMON / "http/projects.rs") and (
-        "fwProjectOrchestrator" in atlas.read(ROOT / "web/index.html")
+        "fwProjectOrchestrator" in atlas.web_asset("assets/bundles/projects-overhaul.js")
         and "orchestratorThreadId" in atlas.read(ROOT / "desktop/src/App.tsx")
     ):
         details[KNOWLEDGE].append(

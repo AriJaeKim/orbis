@@ -2,6 +2,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { existsSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
+const { bundle } = require("./support/web_page.cjs");
 
 const ROOT = join(__dirname, "..");
 const html = readFileSync(join(ROOT, "web", "index.html"), "utf8");
@@ -9,6 +10,24 @@ const embeddedAssetsRs = readFileSync(
   join(ROOT, "rust", "crates", "fw-daemon", "src", "web_host_routes", "web_ui", "embedded_assets.rs"),
   "utf8",
 );
+const embeddedBundlesRs = readFileSync(
+  join(ROOT, "rust", "crates", "fw-daemon", "src", "web_host_routes", "web_ui", "embedded_bundles.rs"),
+  "utf8",
+);
+const bundleNames = [...html.matchAll(/["']\/assets\/bundles\/([^"']+)["']/g)].map(m => m[1]);
+
+test("every bundle the page names is embedded with the parts its list gives, in order", () => {
+  const embedded = new Map([...embeddedBundlesRs.matchAll(/\("bundles\/([^"]+)", (?:JS|CSS), ([\s\S]*?)\.as_bytes\(\)\)/g)]
+    .map(([, name, parts]) => [name, [...parts.matchAll(/web\/assets\/bundles\/([^"]+)"/g)].map(m => m[1])]));
+  assert.equal(new Set(bundleNames).size, bundleNames.length, "a bundle is loaded twice");
+  assert.deepEqual([...embedded.keys()].sort(), [...bundleNames].sort());
+  for (const name of bundleNames) {
+    const list = readFileSync(join(ROOT, "web/assets/bundles", name), "utf8");
+    const parts = [...list.matchAll(/^(?:\/\/|\/\*)#part ([\w./-]+?)(?:\*\/)?\r?$/gm)].map(m => m[1]);
+    assert.deepEqual(embedded.get(name), parts.length ? parts : [name], name);
+    assert.ok(bundle(name).trim(), "empty bundle " + name);
+  }
+});
 
 test("the embedded dashboard includes every local stylesheet, script and dynamic import", () => {
   const source = join(ROOT, "rust", "crates", "fw-daemon", "src", "web_host_routes", "web_ui");
@@ -23,7 +42,8 @@ test("the embedded dashboard includes every local stylesheet, script and dynamic
     assert.ok(!assets.has(name), 'duplicate asset ' + name);
     assets.set(name, { type, file: join(source, file) });
   }
-  const refs = new Set([...html.matchAll(/["'](?:\.?\/)?assets\/([^"']+)["']/g)].map(m => m[1]));
+  const text = html + bundleNames.map(name => bundle(name)).join("\n");
+  const refs = new Set([...text.matchAll(/["'](?:\.?\/)?assets\/(?!bundles\/)([^"']+)["']/g)].map(m => m[1]));
   for (const name of ["peer_nodes.js", "project_pools.js", "generated/pacing-modes.js", "generated/v1-routes.js", "styles/projects-overhaul.css"]) {
     assert.ok(refs.has(name), "expected dashboard dependency " + name);
   }

@@ -7,7 +7,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const ROOT = path.join(__dirname, "..");
-const INDEX_HTML = fs.readFileSync(path.join(ROOT, "web", "index.html"), "utf8");
+const INDEX_HTML = require("./support/web_page.cjs").dashboardPage();
 const V1_ROUTES_SRC = fs.readFileSync(
   path.join(ROOT, "web", "assets", "generated", "v1-routes.js"),
   "utf8"

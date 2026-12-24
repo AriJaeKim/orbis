@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 import { expect, it, vi } from "vitest";
+import { html as dashboardHtml } from "./webDashboardFixture";
 
 it("imports, saves, reloads and dispatches a Core through the live composer", async () => {
   const fsMod = "node:fs";
   const fs = await import(/* @vite-ignore */ fsMod);
-  const html = fs.readFileSync("../web/index.html","utf8") as string;
+  const html = dashboardHtml;
   const schema = JSON.parse(fs.readFileSync("../docs/custom-core.schema.json","utf8"));
   const items: unknown[] = [];
   const requests: unknown[] = [];

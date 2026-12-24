@@ -1,0 +1,558 @@
+  /* New to AI single "Safe & Guided" indicator card */
+  .guided-indicator-card {
+    background: var(--bg-card);
+    border: 1px solid var(--ok-line);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--inset-top);
+    padding: 12px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .guided-indicator-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .guided-shield {
+    width: 30px;
+    height: 30px;
+    border-radius: var(--radius-sm);
+    background: var(--ok-soft);
+    border: 1px solid var(--ok-line);
+    color: var(--ok);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .guided-indicator-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--ink);
+  }
+
+  .guided-indicator-desc {
+    font-size: 11.5px;
+    color: var(--ink-2);
+    margin-top: 1px;
+  }
+
+  /* ──────────────────────────────────────────────────────────
+     5. PRO MODE OVERVIEW (KPI STRIP, GUIDANCE, VISUALIZER, RAG)
+     ────────────────────────────────────────────────────────── */
+  .kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .kpi-cell {
+    background: var(--bg-card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    box-shadow: var(--inset-top);
+    padding: 9px 10px;
+    min-width: 0;
+  }
+
+  .kpi-label {
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--ink-3);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    white-space: nowrap;
+  }
+
+  .kpi-val {
+    margin-top: 4px;
+    font-family: var(--font-mono);
+    font-size: 14.5px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .kpi-sub {
+    margin-top: 2px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--ink-2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .guidance-strip {
+    background: var(--bg-shell);
+    border: 1px solid var(--line-strong);
+    border-left: 2px solid var(--accent);
+    border-radius: var(--radius-sm);
+    padding: 9px 11px;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--ink);
+  }
+
+  .guidance-kicker {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    color: var(--accent);
+    text-transform: uppercase;
+    padding-top: 2px;
+    flex-shrink: 0;
+  }
+
+  .pro-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .rag-panel {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .rag-budget-wrap {
+    margin-top: auto;
+    padding-top: 8px;
+  }
+
+  /* Compact 3D Orbit Visualizer Launcher Card (Pro Overview) */
+  .orbit-launcher-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .orbit-launcher-stage {
+    position: relative;
+    background: var(--bg-well);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-sm);
+    padding: 12px;
+    display: grid;
+    grid-template-columns: 112px minmax(0, 1fr);
+    align-items: center;
+    gap: 12px;
+    overflow: hidden;
+  }
+
+  .orbit-launcher-stage::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image: radial-gradient(var(--dot-grid) 1px, transparent 1px);
+    background-size: 16px 16px;
+    pointer-events: none;
+  }
+
+  .orbit-launcher-visual {
+    position: relative;
+    width: 112px;
+    height: 112px;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+
+  .orbit-launcher-copy {
+    position: relative;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .orbit-launcher-headline {
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    color: var(--ink);
+  }
+
+  .orbit-launcher-desc {
+    font-size: 11.5px;
+    color: var(--ink-2);
+    line-height: 1.4;
+  }
+
+  .orbit-launcher-metrics {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .orbit-metric-box {
+    background: var(--bg-shell);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-xs);
+    padding: 6px 8px;
+    min-width: 0;
+  }
+
+  .orbit-metric-lbl {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--ink-3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .orbit-metric-val {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink);
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .orbit-launcher-nodes {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .orbit-launcher-foot {
+    margin-top: auto;
+    padding-top: 8px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .orbit-open-btn {
+    height: 32px;
+    padding: 0 12px;
+    border-radius: var(--radius-sm);
+    background: var(--orbit-accent-soft);
+    border: 1px solid var(--orbit-accent-line);
+    box-shadow: var(--inset-keycap);
+    color: var(--ink);
+    font-size: 12px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    transition: border-color var(--t-fast), background var(--t-fast), transform var(--t-fast);
+  }
+
+  .orbit-open-btn:hover {
+    border-color: var(--orbit-accent);
+    box-shadow: 0 0 12px var(--orbit-glow), var(--inset-keycap);
+  }
+
+  .orbit-open-btn:active {
+    transform: translateY(0.5px);
+  }
+
+  .orbit-open-btn .orbit-arrow {
+    color: var(--orbit-accent);
+    font-family: var(--font-mono);
+  }
+
+  .mini-btn {
+    height: 24px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-raised);
+    border: 1px solid var(--line-strong);
+    box-shadow: var(--inset-keycap);
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--ink-2);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+  }
+
+  .mini-btn:hover { color: var(--ink); background: var(--bg-hover); }
+  .mini-btn.is-active {
+    color: var(--amber);
+    border-color: var(--amber-line);
+    background: var(--amber-soft);
+  }
+  .mini-btn.is-accent {
+    color: var(--accent);
+    border-color: var(--accent-line);
+    background: var(--accent-soft);
+  }
+
+  /* ──────────────────────────────────────────────────────────
+     5B. DEDICATED 3D ORBIT VISUALIZER TAB (#tab-constellation)
+         Scoped completely under #tab-constellation / .orb-*
+     ────────────────────────────────────────────────────────── */
+  #tab-constellation {
+    --orb-bg: #06080C;
+    --orb-bg-elev: #0C1017;
+    --orb-bg-panel: #0E121B;
+    --orb-bg-panel-glass: rgba(14, 18, 27, 0.88);
+    --orb-bg-inset: #080B10;
+    --orb-bg-hover: #161C29;
+    --orb-line: rgba(255, 255, 255, 0.10);
+    --orb-line-strong: rgba(255, 255, 255, 0.19);
+    --orb-reticle: rgba(255, 255, 255, 0.36);
+    --orb-text: #EEF1F6;
+    --orb-text-muted: #939CAD;
+    --orb-text-dim: #5D6677;
+    --orb-accent: #FF7A1A;
+    --orb-accent-gold: #FFB536;
+    --orb-accent-soft: rgba(255, 122, 26, 0.16);
+    --orb-ok: #2FD396;
+    --orb-warn: #F5A524;
+    --orb-crit: #F24B59;
+    --orb-info: #4DA6FF;
+    --orb-violet: #A78BFA;
+    --orb-unknown: #757E8F;
+    --orb-btn-active-bg: #EEF1F6;
+    --orb-btn-active-fg: #06080C;
+    --orb-stage-glow: radial-gradient(circle at 50% 48%, rgba(255, 145, 36, 0.13) 0%, rgba(77, 166, 255, 0.05) 38%, rgba(6, 8, 12, 0) 72%);
+    --orb-label-bg: rgba(8, 11, 16, 0.84);
+    --orb-label-border: rgba(255, 255, 255, 0.16);
+  }
+
+  [data-theme="light"] #tab-constellation {
+    --orb-bg: #F4F4EF;
+    --orb-bg-elev: #EAEAE3;
+    --orb-bg-panel: #FAFAF6;
+    --orb-bg-panel-glass: rgba(250, 250, 246, 0.93);
+    --orb-bg-inset: #EFEFE8;
+    --orb-bg-hover: #E3E3DA;
+    --orb-line: rgba(18, 21, 27, 0.12);
+    --orb-line-strong: rgba(18, 21, 27, 0.25);
+    --orb-reticle: rgba(18, 21, 27, 0.45);
+    --orb-text: #12151B;
+    --orb-text-muted: #505765;
+    --orb-text-dim: #7C8492;
+    --orb-accent: #D94E00;
+    --orb-accent-gold: #C26B00;
+    --orb-accent-soft: rgba(217, 78, 0, 0.11);
+    --orb-ok: #0E8A5E;
+    --orb-warn: #B86F00;
+    --orb-crit: #C92A38;
+    --orb-info: #175CD3;
+    --orb-violet: #6D46C9;
+    --orb-unknown: #727A88;
+    --orb-btn-active-bg: #12151B;
+    --orb-btn-active-fg: #F4F4EF;
+    --orb-stage-glow: radial-gradient(circle at 50% 48%, rgba(217, 78, 0, 0.08) 0%, rgba(23, 92, 211, 0.04) 40%, rgba(244, 244, 239, 0) 72%);
+    --orb-label-bg: rgba(250, 250, 246, 0.92);
+    --orb-label-border: rgba(18, 21, 27, 0.22);
+  }
+
+  [data-theme="high-contrast"] #tab-constellation {
+    --orb-bg: #000000;
+    --orb-bg-elev: #070707;
+    --orb-bg-panel: #080A0F;
+    --orb-bg-panel-glass: rgba(0, 0, 0, 0.96);
+    --orb-bg-inset: #000000;
+    --orb-bg-hover: #1A1A1A;
+    --orb-line: rgba(255, 255, 255, 0.36);
+    --orb-line-strong: rgba(255, 255, 255, 0.78);
+    --orb-reticle: #FFD000;
+    --orb-text: #FFFFFF;
+    --orb-text-muted: #E0E4EC;
+    --orb-text-dim: #B8C0CE;
+    --orb-accent: #FFD000;
+    --orb-accent-gold: #FFE55C;
+    --orb-accent-soft: rgba(255, 208, 0, 0.22);
+    --orb-ok: #00FF88;
+    --orb-warn: #FFB700;
+    --orb-crit: #FF3355;
+    --orb-info: #00E5FF;
+    --orb-violet: #D29EFF;
+    --orb-unknown: #C8D0DC;
+    --orb-btn-active-bg: #FFD000;
+    --orb-btn-active-fg: #000000;
+    --orb-stage-glow: none;
+    --orb-label-bg: #000000;
+    --orb-label-border: #FFFFFF;
+  }
+
+  .orb-fallback-banner {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 11px;
+    border: 1px solid var(--orb-warn);
+    border-radius: var(--radius-xs);
+    background: var(--orb-bg-panel);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--orb-text);
+  }
+
+  .orb-fallback-banner.is-visible {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  .orb-fallback-badge {
+    padding: 2px 6px;
+    border: 1px solid var(--orb-warn);
+    color: var(--orb-warn);
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    font-size: 9px;
+    flex-shrink: 0;
+  }
+
+  .orb-app {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .orb-bezel {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--orb-line);
+  }
+
+  .orb-bezel-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .orb-brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .orb-brand-mark {
+    width: 24px;
+    height: 24px;
+    border: 1px solid var(--orb-line-strong);
+    background: var(--orb-bg-panel);
+    color: var(--orb-text);
+    display: grid;
+    place-items: center;
+    flex: 0 0 auto;
+    border-radius: var(--radius-xs);
+  }
+
+  .orb-brand-titles {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .orb-brand-name {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--orb-text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .orb-brand-sub {
+    font-family: var(--font-mono);
+    font-size: 9px;
+    letter-spacing: 0.08em;
+    color: var(--orb-text-muted);
+    text-transform: uppercase;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .orb-bezel-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 0 auto;
+  }
+
+  .orb-hw-btn {
+    height: 28px;
+    padding: 0 9px;
+    border: 1px solid var(--orb-line-strong);
+    border-radius: var(--radius-xs);
+    background: var(--orb-bg-panel);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--orb-text);
+    transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+    white-space: nowrap;
+  }
+
+  .orb-hw-btn:hover {
+    background: var(--orb-bg-hover);
+    border-color: var(--orb-reticle);
+  }
+
+  .orb-hw-btn.is-active {
+    border-color: var(--orb-accent);
+    background: var(--orb-accent-soft);
+    color: var(--orb-text);
+  }
+
+  .orb-led {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--orb-ok);
+    flex: 0 0 auto;
+  }
+
+  .orb-led.is-paused { background: var(--orb-warn); }
+  .orb-led.is-crit { background: var(--orb-crit); }
+  .orb-led.is-unknown { background: var(--orb-unknown); }
+  .orb-led.is-orbit { background: var(--orb-accent); }
+  .orb-led.is-off { background: var(--orb-text-dim); }
+
+  .orb-bezel-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+

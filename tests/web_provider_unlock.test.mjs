@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import vm from "node:vm";
-const html = readFileSync(new URL("../web/index.html", import.meta.url), "utf8");
+import { dashboardPage } from "./support/web_page.cjs";
+const html = dashboardPage();
 function block(start, end) {
   const i = html.indexOf(start), j = html.indexOf(end, i);
   assert.ok(i >= 0 && j > i);

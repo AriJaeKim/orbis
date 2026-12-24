@@ -2,7 +2,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const vm = require("node:vm");
-const html = require("node:fs").readFileSync("web/index.html", "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 
 function inspector() {
   const renders = [], requests = [], timers = new Map();

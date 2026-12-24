@@ -7,7 +7,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const rootDir = path.join(__dirname, "..");
-const html = fs.readFileSync(path.join(rootDir, "web", "index.html"), "utf8");
+const html = require("./support/web_page.cjs").dashboardPage();
 const routeLoader = {
   filename: path.join(rootDir, "web", "index.html"),
   importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER
