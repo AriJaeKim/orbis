@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ from tests import test_fw_android_app as fw  # noqa: E402
 
 import web_shell  # noqa: E402  (test_fw_android_app adds android/fw-app to the path)
 
+WEB_UI_RS = ROOT / "rust" / "crates" / "fw-daemon" / "src" / "web_host_routes" / "web_ui"
 FIXTURE = ROOT / "tests" / "fixtures" / "web_shell"
 JAVA = fw.FW_APP / "src" / "com" / "fleetwatch" / "app"
 JAVA_TEST = fw.FW_APP / "test" / "com" / "fleetwatch" / "app" / "WebShellTest.java"
@@ -45,7 +47,8 @@ class WebShellBuildTests(unittest.TestCase):
     def test_fixture_matches_the_manifest_the_daemon_test_checks(self) -> None:
         files = web_shell.build_shell(FIXTURE / "web")
         self.assertEqual(files["manifest.json"], (FIXTURE / "expected-manifest.json").read_bytes())
-        self.assertEqual(sorted(files), ["assets/peer_nodes.js", "assets/styles/projects-overhaul.css",
+        self.assertEqual(sorted(files), ["assets/bundles/dashboard.css", "assets/bundles/tour.js",
+                                         "assets/peer_nodes.js", "assets/styles/projects-overhaul.css",
                                          "index.html", "manifest.json"])
 
     def test_dashboard_manifest_hashes_every_packed_file(self) -> None:
@@ -54,12 +57,28 @@ class WebShellBuildTests(unittest.TestCase):
         self.assertEqual(manifest["schema_version"], 1)
         self.assertEqual(manifest["index_sha256"], hashlib.sha256(files["index.html"]).hexdigest())
         self.assertEqual({"/" + name for name in files} - {"/index.html", "/manifest.json"}, set(manifest["assets"]))
-        source = [p for p in (ROOT / "web" / "assets").rglob("*") if p.is_file()]
-        self.assertEqual(len(manifest["assets"]), len(source))
+        # The daemon's manifest names exactly the assets built into it.
+        embedded = []
+        for name in ("embedded_assets.rs", "embedded_bundles.rs"):
+            table = (WEB_UI_RS / name).read_text(encoding="utf-8").split("&[EmbeddedAsset] = &[")[-1]
+            table = table.split("&[(&str, &str, &[u8])] = &[")[-1].split("\n];")[0]
+            embedded += re.findall(r'\(\s*"([^"]+)",\s*\w+,', table)
+        self.assertGreater(len(embedded), 100)
+        self.assertEqual(sorted(manifest["assets"]), sorted("/assets/" + path for path in embedded))
         lines = [f"/ {manifest['index_sha256']}\n"]
         lines += [f"{path} {digest}\n" for path, digest in sorted(manifest["assets"].items())]
         self.assertEqual(manifest["bundle_hash"], hashlib.sha256("".join(lines).encode()).hexdigest())
         self.assertGreater(files["index.html"].count(b"?v="), 0)
+        for name, data in files.items():
+            if name.startswith("assets/bundles/"):
+                self.assertEqual(web_shell.bundle_parts(Path(name).suffix, data), [], name)
+        # The page's own links to bundles, lazy scripts included, carry the packed hash.
+        page = files["index.html"].decode("utf-8")
+        lazy = re.findall(r'<link [^>]*rel="lazy-script" href="(/assets/[^"?]+)\?v=([0-9a-f]+)"', page)
+        self.assertEqual(len(lazy), page.count('rel="lazy-script" href='))
+        self.assertGreater(len(lazy), 0)
+        for path, digest in lazy:
+            self.assertEqual(manifest["assets"][path], digest)
 
     def test_changed_reserved_and_unusable_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -80,6 +99,47 @@ class WebShellBuildTests(unittest.TestCase):
             (web / "assets" / "a b.js").write_bytes(b"x")
             with self.assertRaisesRegex(ValueError, "cannot serve"):
                 web_shell.build_shell(web)
+
+    def test_bundle_parts_are_joined_like_the_daemon(self) -> None:
+        files = web_shell.build_shell(FIXTURE / "web")
+        self.assertEqual(files["assets/bundles/tour.js"], b"(() => {\r\n})();\n")
+        self.assertEqual(files["assets/bundles/dashboard.css"], b"a{}\nb{}\na{}\n")
+        self.assertRegex(files["index.html"], rb'rel="lazy-script" href="/assets/bundles/tour\.js\?v=')
+        for suffix, source, parts in (
+            (".js", b"let a;\n", []), (".js", b" //#part a.js\n", []), (".js", b"//#part \n", []),
+            (".js", b"\xff\n//#part a.js\n", []), (".js", b"//#part  a.js \r\ncode\n//#part b.js", ["a.js", "b.js"]),
+            (".js", b"//#part a.js\x1c", ["a.js\x1c"]), (".css", b"//#part a.css", []),
+            (".css", b"/*#part a.css", []), (".css", b"/*#part a.css */ \n/*#part b.css*/", ["a.css", "b.css"]),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(web_shell.bundle_parts(suffix, source), parts)
+
+    def test_unservable_bundles_stop_the_build(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            web = Path(tmp)
+            (web / "assets" / "bundles" / "app").mkdir(parents=True)
+            (web / "index.html").write_bytes(b"<html></html>")
+            (web / "assets" / "bundles" / "app" / "01.js").write_bytes(b"x" * 60)
+            (web / "assets" / "bundles" / "app" / "01.css").write_bytes(b"a{}")
+            (web / "assets" / "plain.js").write_bytes(b"//#part app/01.js\n")
+            bundle = web / "assets" / "bundles" / "app.js"
+            line = b"//#part app/01.js\n"
+            for source, message in (
+                (b"//#part app/gone.js\n", "Not a regular file"), (b"//#part ../../index.html\n", "refuses"),
+                (b"//#part app/01.css\n", "refuses"), (line * 257, "Too many"),
+            ):
+                bundle.write_bytes(source)
+                with self.subTest(source=source[:30]), self.assertRaisesRegex(ValueError, message):
+                    web_shell.build_shell(web)
+            bundle.write_bytes(line * 2)
+            files = web_shell.build_shell(web)
+            self.assertEqual(files["assets/bundles/app.js"], b"x" * 120)
+            # Only files directly in bundles/ can list parts, and parts are not served alone.
+            self.assertEqual(files["assets/plain.js"], line)
+            self.assertNotIn("assets/bundles/app/01.js", files)
+            with mock.patch.object(web_shell, "MAX_FILE_BYTES", 100):
+                with self.assertRaisesRegex(ValueError, "Larger than the daemon serves"):
+                    web_shell.build_shell(web)
 
     def test_page_stays_unversioned_when_versions_pass_the_size_limit(self) -> None:
         page = b'<script src="/assets/a.js"></script>'
@@ -115,7 +175,7 @@ class WebShellPackagingTests(unittest.TestCase):
     def test_unsigned_apk_contains_the_shell(self) -> None:
         code, out, err, _ = self.sdk.invoke_build(["--unsigned"])
         self.assertEqual(code, 0, err)
-        self.assertIn("PACKED web-shell files=4", out)
+        self.assertIn("PACKED web-shell files=6", out)
         with zipfile.ZipFile(self.apk) as apk:
             packed = {name[len("assets/web-shell/"):]: apk.read(name)
                       for name in apk.namelist() if name.startswith("assets/")}

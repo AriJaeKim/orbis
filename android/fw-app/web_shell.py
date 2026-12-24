@@ -3,7 +3,8 @@
 The files and hashes equal what a daemon built from the same source serves. The app uses a
 packed file only when the daemon's GET /assets/manifest.json reports the same hash.
 rust/crates/fw-daemon/src/web_host_routes/web_ui/ holds the daemon side: manifest.rs for the
-manifest, asset_versions.rs for the ?v= rules. tests/fixtures/web_shell/ checks both.
+manifest, asset_versions.rs for the ?v= rules, bundles.rs for joining bundle parts.
+tests/fixtures/web_shell/ checks both sides.
 """
 from __future__ import annotations
 
@@ -21,6 +22,13 @@ VERSION_HEX_LEN = 16
 # The daemon refuses to serve anything larger.
 MAX_FILE_BYTES = 8 * 1024 * 1024
 ASSET_SUFFIXES = (".js", ".css", ".svg", ".png", ".woff2", ".json", ".ico")
+# Files directly in bundles/ are served. Their subdirectories hold the parts to join.
+BUNDLES_DIR = "bundles"
+MAX_BUNDLE_PARTS = 256
+BUNDLE_PART_LINE = {".js": ("//#part ", ""), ".css": ("/*#part ", "*/")}
+# What Rust trims. str.strip() would also remove \x1c to \x1f.
+RUST_WHITESPACE = ("\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+                   "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000")
 # A fixed time keeps two builds of the same source identical.
 ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 
@@ -139,6 +147,48 @@ def _read(path: Path) -> bytes:
     return data
 
 
+def bundle_parts(suffix: str, source: bytes) -> list[str]:
+    """The parts a bundle lists, relative to bundles/. Empty for plain source."""
+    try:
+        lines = source.decode("utf-8").split("\n")
+    except UnicodeDecodeError:
+        return []
+    opening, closing = BUNDLE_PART_LINE[suffix]
+    parts = []
+    for line in lines:
+        line = line.rstrip(RUST_WHITESPACE)
+        if line.startswith(opening) and line[len(opening):].endswith(closing):
+            parts.append(line[len(opening):len(line) - len(closing)].strip(RUST_WHITESPACE))
+    return parts
+
+
+def _served(root: Path, path: Path) -> bytes:
+    """The bytes the daemon serves for this file: bundles are joined."""
+    data = _read(path)
+    bundles = root / BUNDLES_DIR
+    if path.parent != bundles or path.suffix not in BUNDLE_PART_LINE:
+        return data
+    parts = bundle_parts(path.suffix, data)
+    if not parts:
+        return data
+    if len(parts) > MAX_BUNDLE_PARTS:
+        raise ValueError(f"Too many bundle parts: {path}")
+    joined = bytearray()
+    for part in parts:
+        segments = part.split("/")
+        if any(not re.fullmatch(r"[A-Za-z0-9._-]+", s) or s in (".", "..") for s in segments) \
+                or Path(part).suffix != path.suffix:
+            raise ValueError(f"The daemon refuses this part of {path}: {part!r}")
+        joined += _read(bundles.joinpath(*segments))
+    if len(joined) > MAX_FILE_BYTES:
+        raise ValueError(f"Larger than the daemon serves: {path}")
+    return bytes(joined)
+
+
+def _is_bundle_part(rel_path: str) -> bool:
+    return rel_path.startswith(BUNDLES_DIR + "/") and rel_path.count("/") > 1
+
+
 def build_shell(web_dir: Path) -> dict[str, bytes]:
     """Packed files by name, manifest included."""
     root = web_dir / "assets"
@@ -146,11 +196,11 @@ def build_shell(web_dir: Path) -> dict[str, bytes]:
     versions: dict[str, str] = {}
     for path in sorted(p for p in root.rglob("*") if not p.is_dir()):
         rel_path = path.relative_to(root).as_posix()
-        if path.suffix not in ASSET_SUFFIXES or rel_path == MANIFEST_NAME:
+        if path.suffix not in ASSET_SUFFIXES or rel_path == MANIFEST_NAME or _is_bundle_part(rel_path):
             continue
         if not re.fullmatch(r"[A-Za-z0-9._/-]+", rel_path):
             raise ValueError(f"The daemon cannot serve this asset name: {rel_path}")
-        files["assets/" + rel_path] = _read(path)
+        files["assets/" + rel_path] = _served(root, path)
         versions[rel_path] = blake3_hex(files["assets/" + rel_path])[:VERSION_HEX_LEN]
     if not files:
         raise ValueError(f"No dashboard assets in {root}")
@@ -164,11 +214,12 @@ def build_shell(web_dir: Path) -> dict[str, bytes]:
     manifest = {
         "schema_version": SCHEMA_VERSION,
         "index_sha256": index_sha256,
-        "assets": assets,
+        "assets": dict(sorted(assets.items())),
         "bundle_hash": bundle_hash(index_sha256, assets),
     }
     files["index.html"] = index
-    files[MANIFEST_NAME] = (json.dumps(manifest, indent=1, sort_keys=True) + "\n").encode("ascii")
+    # The same bytes as the daemon's answer.
+    files[MANIFEST_NAME] = json.dumps(manifest, separators=(",", ":")).encode("ascii")
     return files
 
 

@@ -51,7 +51,7 @@ fn bundle_hash(index_sha256: &str, assets: &BTreeMap<String, String>) -> String 
 fn build(cfg: &WebHostConfig, index: &CachedWebUiIndex) -> CachedManifest {
     let mut stamps = Vec::new();
     let mut assets = BTreeMap::new();
-    for (rel_path, _, _) in EMBEDDED_WEB_UI_ASSETS {
+    for (rel_path, _, _) in embedded_assets() {
         // Stamp first: a write between the two reads then expires this entry.
         stamps.extend(AssetStamp::of_asset(cfg, rel_path));
         if let Some(version) = asset_versions::served_version(cfg, rel_path) {
@@ -154,8 +154,8 @@ mod tests {
         assert_eq!(page.header("ETag"), Some(format!("\"{}\"", &index_sha256[..32]).as_str()));
         let assets: BTreeMap<String, String> =
             serde_json::from_value(manifest["assets"].clone()).unwrap();
-        assert_eq!(assets.len(), EMBEDDED_WEB_UI_ASSETS.len());
-        for (rel_path, _, bytes) in EMBEDDED_WEB_UI_ASSETS {
+        assert_eq!(assets.len(), embedded_assets().count());
+        for (rel_path, _, bytes) in embedded_assets() {
             assert_eq!(assets[&format!("/assets/{rel_path}")], version(bytes), "{rel_path}");
         }
         assert_eq!(manifest["bundle_hash"], bundle_hash(&index_sha256, &assets));
@@ -207,6 +207,26 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_bundle_part_updates_the_manifest() {
+        let dir = crate::storage::tests::temp_root("fw-web-manifest-bundle");
+        fs::create_dir_all(dir.join("assets/bundles/tour")).unwrap();
+        // This page does not name the bundle, so only the manifest watches its parts.
+        fs::write(dir.join(WEB_UI_INDEX_FILENAME), "<html></html>").unwrap();
+        fs::write(dir.join("assets/bundles/tour.js"), "//#part tour/01.js\n").unwrap();
+        fs::write(dir.join("assets/bundles/tour/01.js"), "one").unwrap();
+        let cfg = WebHostConfig::new().with_ui_dir(&dir);
+        let first = fetch(&cfg);
+        assert_eq!(first["assets"]["/assets/bundles/tour.js"], version(b"one"));
+        assert_eq!(first["assets"].get("/assets/bundles/tour/01.js"), None);
+        fs::write(dir.join("assets/bundles/tour/01.js"), "three").unwrap();
+        assert_eq!(fetch(&cfg)["assets"]["/assets/bundles/tour.js"], version(b"three"));
+        // A bundle with a missing part is not served, so it is not listed.
+        fs::remove_file(dir.join("assets/bundles/tour/01.js")).unwrap();
+        assert_eq!(fetch(&cfg)["assets"].get("/assets/bundles/tour.js"), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn manifest_revalidates_compresses_and_rejects_queries() {
         let cfg = embedded();
         let get = |query, coding, tag| respond_web_ui_asset(MANIFEST_ASSET, query, Some(&cfg), coding, tag);
@@ -254,24 +274,40 @@ mod tests {
     #[test]
     fn apk_builder_fixture_matches_the_daemon() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/fixtures/web_shell");
-        let expected: Value =
-            serde_json::from_slice(&fs::read(root.join("expected-manifest.json")).unwrap()).unwrap();
+        let expected_bytes = fs::read(root.join("expected-manifest.json")).unwrap();
+        let expected: Value = serde_json::from_slice(&expected_bytes).unwrap();
         // The fixture stays outside the served directory rules: copy it to a plain one.
         let dir = crate::storage::tests::temp_root("fw-web-manifest-parity");
-        fs::create_dir_all(dir.join("assets/styles")).unwrap();
-        for name in ["index.html", "assets/peer_nodes.js", "assets/styles/projects-overhaul.css"] {
+        for name in [
+            "index.html",
+            "assets/peer_nodes.js",
+            "assets/styles/projects-overhaul.css",
+            "assets/bundles/tour.js",
+            "assets/bundles/tour/01.js",
+            "assets/bundles/tour/02.js",
+            "assets/bundles/dashboard.css",
+            "assets/bundles/dashboard/01.css",
+            "assets/bundles/dashboard/02.css",
+        ] {
+            fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
             fs::copy(root.join("web").join(name), dir.join(name)).unwrap();
         }
         let manifest = fetch(&WebHostConfig::new().with_ui_dir(&dir));
         assert_eq!(manifest["index_sha256"], expected["index_sha256"]);
         let assets: BTreeMap<String, String> =
             serde_json::from_value(expected["assets"].clone()).unwrap();
-        assert_eq!(assets.len(), 2);
+        assert_eq!(assets.len(), 4);
         for (path, hash) in &assets {
             assert_eq!(manifest["assets"][path], *hash, "{path}");
         }
         let index_sha256 = expected["index_sha256"].as_str().unwrap();
-        assert_eq!(expected["bundle_hash"], bundle_hash(index_sha256, &assets));
+        let same = WebManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            index_sha256,
+            assets: &assets,
+            bundle_hash: bundle_hash(index_sha256, &assets),
+        };
+        assert!(serde_json::to_vec(&same).unwrap() == expected_bytes, "the manifest bytes differ");
         let _ = fs::remove_dir_all(&dir);
     }
 }
