@@ -76,23 +76,26 @@ pub(in crate::guards) fn requote_all(text: &str, rules: Rules) -> (String, Vec<S
 }
 
 /// Like `requote_all`, but only for the `$(...)` at the start of `text`. Returns the bytes
-/// it takes, too. `steps` limits the work for all the expansions of one text.
+/// it takes, too, and nothing if it has no end. `steps` limits the work for all the
+/// expansions of one text.
 pub(in crate::guards) fn first_expansion(
     text: &str,
     rules: Rules,
     steps: &mut usize,
-) -> (String, Vec<String>, usize) {
+) -> Option<(String, Vec<String>, usize)> {
     let mut reader = Reader::new(text, rules, *steps, NESTING);
     reader.one = true;
     reader.read();
     *steps = reader.steps;
     let len = if reader.steps == 0 {
         text.len()
+    } else if reader.frames.len() > 1 {
+        return None;
     } else {
         reader.at
     };
     let expansions = quoted_expansions(&reader.out);
-    (write(reader.out), expansions, len)
+    Some((write(reader.out), expansions, len))
 }
 
 /// Writes `text` without quotes and escapes.

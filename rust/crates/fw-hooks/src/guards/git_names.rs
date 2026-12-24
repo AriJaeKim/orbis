@@ -205,7 +205,7 @@ pub(super) fn runs_words<'a>(words: impl IntoIterator<Item = &'a str>) -> bool {
 /// Whether a command in `text` may run what it reads from its input, or another text.
 pub(super) fn runs_text(text: &str) -> bool {
     let (bash, heredocs) = (true, Heredocs::Ignored);
-    let text = drop_redirects(&requote(text, Rules { bash, heredocs }).0, Reading::Bash);
+    let text = drop_redirects(&requote(text, Rules { bash, heredocs }).0, Reading::Bash).0;
     // Each quote within quotes is `'"'"'`.
     let (mut plain, mut open) = (String::with_capacity(text.len()), false);
     // The brace of `${0}` starts no group.

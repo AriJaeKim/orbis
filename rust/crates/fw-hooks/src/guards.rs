@@ -33,6 +33,7 @@ mod commands;
 mod desktop;
 mod git_names;
 mod heredocs;
+mod keywords;
 pub use desktop::valid_matcher;
 mod protected_branches;
 mod redirects;
