@@ -423,15 +423,8 @@ fn budget_or_hardline(text: &str) -> Finding {
 
 /// The strictest finding for the text and its other readings.
 pub(super) fn inspect(text: &str, cwd: Option<&str>, powershell: bool) -> Option<Finding> {
-    let mut found = inspect_text(text, cwd, powershell);
-    for reading in text_readings::others(text, powershell) {
-        if found.is_some_and(Finding::is_deny) {
-            break;
-        }
-        let other = inspect_text(&reading, cwd, powershell);
-        found = other.filter(|f| f.is_deny()).or(found).or(other);
-    }
-    found
+    let inspect = |reading: &str| inspect_text(reading, cwd, powershell);
+    text_readings::strictest(text, powershell, inspect, || budget_or_hardline(text))
 }
 
 fn inspect_text(text: &str, cwd: Option<&str>, powershell: bool) -> Option<Finding> {
@@ -475,7 +468,9 @@ fn inspect_text(text: &str, cwd: Option<&str>, powershell: bool) -> Option<Findi
         if depth > 4 {
             return Some(budget_or_hardline(text));
         }
-        for reading in text_readings::nested(&raw_body, depth, powershell) {
+        let (nested, truncated) = text_readings::nested(&raw_body, depth, powershell);
+        budget_hit |= truncated;
+        for (reading, depth) in nested {
             pending.push((reading, depth, local.clone(), powershell, detection_only));
         }
         let body = if depth > 0 && !powershell && raw_body.contains("<<") {

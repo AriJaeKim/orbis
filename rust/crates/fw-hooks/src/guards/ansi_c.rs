@@ -7,7 +7,7 @@
 
 use super::deobfuscate::{self, ScanBudget, MAX_SUBSTITUTION_DEPTH};
 use super::subst_state::{QuoteCtx, SubstParenState};
-use super::{heredoc, unicode, Failure};
+use super::{nested_documents, unicode, Failure};
 
 /// Whether `#` at `index` starts a shell comment (must begin a word and not follow an odd
 /// number of backslashes). A line continuation before it joins it to the text of the line above.
@@ -50,7 +50,7 @@ pub(super) fn skip_continuations(bytes: &[u8], mut i: usize) -> usize {
     }
 }
 
-fn decode_ansi_c_body(body: &str, budget: &mut ScanBudget) -> Result<String, Failure> {
+pub(super) fn decode_ansi_c_body(body: &str, budget: &mut ScanBudget) -> Result<String, Failure> {
     let bytes = body.as_bytes();
     let mut out = String::with_capacity(body.len());
     let mut i = 0;
@@ -317,7 +317,7 @@ fn expand_spans(
     let bytes = command.as_bytes();
     let mut out = String::with_capacity(command.len());
     let mut stack = vec![QuoteCtx::Unquoted];
-    let mut heredocs = heredoc::NestedDocuments::default();
+    let mut heredocs = nested_documents::NestedDocuments::default();
     let mut i = 0;
     while i < bytes.len() {
         budget.spend(1)?;
@@ -433,7 +433,8 @@ fn expand_spans(
             i = end;
             continue;
         }
-        if let Some(end) = heredoc::skip_nested(command, i, &stack, &mut heredocs, budget)? {
+        if let Some(end) = nested_documents::skip_nested(command, i, &stack, &mut heredocs, budget)?
+        {
             out.push_str(&command[i..end]);
             i = end;
             continue;

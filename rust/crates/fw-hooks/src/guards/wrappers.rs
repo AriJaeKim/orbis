@@ -390,6 +390,11 @@ pub(super) fn shell_flags(exe: &str, word: &str) -> ShellFlags {
     }
 }
 
+/// Whether a command runs the text of its input, a file, or its arguments.
+pub(super) fn reads_script(exe: &str) -> bool {
+    matches!(exe, "." | "source" | "eval") || super::fetch_exec::is_shell_sink(exe)
+}
+
 /// Whether a wrapper passes a command string to a shell instead of an argument vector.
 pub(super) fn is_command_carrier(exe: &str, args: &[String]) -> bool {
     match exe {

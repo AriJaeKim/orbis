@@ -143,9 +143,34 @@ pub(super) fn here_string<S: AsRef<str>>(words: &[S]) -> Option<&str> {
         .last()
 }
 
-/// Paths that name the standard input a command already has.
+/// Paths that name the standard input a command already has. Another descriptor can be a copy of
+/// it, so all of them count.
 pub(super) fn is_stdin_path(path: &str) -> bool {
-    matches!(path, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
+    if !path.starts_with('/') {
+        return false;
+    }
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    match parts[..] {
+        ["dev", "stdin"] => true,
+        ["dev", "fd", fd] => number(fd),
+        ["proc", process, "fd", fd] => {
+            number(fd)
+                && (number(process)
+                    || matches!(process, "self" | "thread-self")
+                    || process.starts_with('$'))
+        }
+        _ => false,
+    }
 }
 
 /// Whether a redirection takes standard input away from a pipe.

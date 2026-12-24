@@ -135,22 +135,24 @@ fn both_readings_of_an_escaped_carriage_return_are_checked() {
 
 #[test]
 fn readings_keep_the_rest_of_the_text() {
-    let list = |text: &str| others(text, false);
+    let list = |text: &str| others(text, false).texts;
     assert_eq!(list("a\\\r\nb\r\nc"), ["a\\\nb\r\nc", "a\u{fffd}\nb\r\nc"]);
     // The backslash is escaped, so only the carriage return is a plain character.
     assert!(list("a\\\\\r\nb").is_empty());
     assert_eq!(list("(a)#b"), ["(a) #b"]);
+    // Bash ignores what follows the list of an array.
+    assert_eq!(list("x=(a)b#c"), ["x=(a)"]);
     assert_eq!(list("#a\\\n#b"), ["#a\\ \n#b"]);
     assert_eq!(list("a\r(b)#"), ["a\u{fffd}(b)#", "a\u{fffd}(b) #"]);
-    for text in ["", "a # b\nc", "$(a)#b", "x=(a)b#c", "a\\\n#b", "a)\n#b"] {
+    for text in ["", "a # b\nc", "$(a)#b", "a\\\n#b", "a)\n#b"] {
         assert!(list(text).is_empty(), "{text:?}");
     }
     let text = "a\\\r\nb\r(c)#";
     // PowerShell reads a comment after the group, and its backslash is a plain character.
-    assert_eq!(others(text, true), ["a\\\r\nb\r(c) #"]);
-    assert!(nested(text, 0, false).is_empty());
-    assert_eq!(nested(text, 1, true).len(), 1);
-    assert_eq!(nested(text, 1, false).len(), 2);
+    assert_eq!(others(text, true).texts, ["a\\\r\nb\r(c) #"]);
+    assert!(nested(text, 0, false).0.is_empty());
+    assert_eq!(nested(text, 1, true).0.len(), 1);
+    assert_eq!(nested(text, 1, false).0.len(), 2);
 }
 
 #[test]

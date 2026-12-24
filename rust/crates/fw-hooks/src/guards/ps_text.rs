@@ -110,6 +110,15 @@ pub(super) fn arguments(text: &str, start: usize, depth: usize) -> Option<(Vec<&
             i = literal_end(text, i, depth)?;
             continue;
         }
+        if starts_line_comment(text, i) {
+            // A `)` in a comment closes nothing.
+            i += text[i..].find(['\r', '\n'])?;
+            continue;
+        }
+        if text[i..].starts_with("<#") && !continues_word(text, i) {
+            i += text[i..].find("#>")? + 2;
+            continue;
+        }
         match c {
             '`' => i += text[i + 1..].chars().next().map_or(0, char::len_utf8),
             '(' => open += 1,
@@ -143,14 +152,88 @@ fn starts_token(text: &str, i: usize) -> bool {
 /// Whether `<#` at `i` can follow a bare word. An argument keeps it as text, while an
 /// expression such as `$x.y<# c #>` ends there.
 fn continues_word(text: &str, i: usize) -> bool {
-    !starts_token(text, i)
-        && !text[..i].ends_with(|p: char| p == '=' || p == ':' || quote_kind(p).is_some())
+    if text[..i].ends_with('=') {
+        let from = text[..i].rfind(|c: char| c.is_whitespace() || ";|&(){},".contains(c));
+        let word = &text[from.map_or(0, |at| at + 1)..i];
+        // `$a=` ends before a comment, and `a=` is the start of a bare word.
+        return word.len() > 1 && !word.starts_with(['$', '[', '"', '\'', '+', '-', '*', '/', '%']);
+    }
+    !starts_token(text, i) && !text[..i].ends_with(|p: char| p == ':' || quote_kind(p).is_some())
 }
 
-/// Walk code and report each block comment and string literal that starts in it. `glued`
-/// also counts a comment written against a bare word.
-fn walk(text: &str, glued: bool) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
-    let (mut comments, mut strings) = (Vec::new(), Vec::new());
+/// Whether an argument that starts with this word ends after it, as `$x.member` and `$x[0]` do.
+/// A `#` after it then starts a comment.
+pub(super) fn is_member_access(word: &str) -> bool {
+    let name = |text: &str| {
+        text.find(|c: char| !c.is_alphanumeric() && c != '_')
+            .unwrap_or(text.len())
+    };
+    let mut rest = word;
+    if let Some(option) = word.strip_prefix('-') {
+        let Some((_, value)) = option.split_once(':').filter(|x| name(x.0) == x.0.len()) else {
+            return false;
+        };
+        if value.is_empty() {
+            return true;
+        }
+        rest = value;
+    }
+    let Some(variable) = rest.strip_prefix('$') else {
+        return false;
+    };
+    let mut end = match variable.strip_prefix('{') {
+        Some(braced) => braced.find('}').map_or(variable.len(), |at| at + 2),
+        None => name(variable),
+    };
+    let after = &variable[end..];
+    if after.starts_with(':') && !after.starts_with("::") {
+        end += 1 + name(&after[1..]);
+    }
+    rest = &variable[end..];
+    let mut accessed = false;
+    while !rest.is_empty() {
+        let access = rest.strip_prefix('?').unwrap_or(rest);
+        if let Some(index) = access.strip_prefix('[') {
+            let Some(close) = index.find(']') else {
+                return false;
+            };
+            rest = &index[close + 1..];
+        } else if let Some(member) = access.strip_prefix("::").or(access.strip_prefix('.')) {
+            let end = name(member);
+            let quoted = member[end..].starts_with(['"', '\'']);
+            if member.starts_with(|c: char| c.is_ascii_digit())
+                || (end == 0 && !quoted && !member.is_empty())
+            {
+                return false;
+            }
+            rest = &member[end..];
+            if quoted {
+                let Some(close) = string_end(member, end) else {
+                    return false;
+                };
+                rest = &member[close..];
+            }
+        } else {
+            return false;
+        }
+        accessed = true;
+    }
+    accessed
+}
+
+/// What starts or ends in code, outside of strings and comments.
+#[derive(Default)]
+struct Parts {
+    comments: Vec<Range<usize>>,
+    strings: Vec<Range<usize>>,
+    /// The end of each block of statements. A hash table is not one.
+    blocks: Vec<usize>,
+}
+
+/// Walk code and report its parts. `glued` also counts a comment written against a bare word.
+fn walk(text: &str, glued: bool) -> Parts {
+    let mut parts = Parts::default();
+    let mut braces = Vec::new();
     let (mut unclosed, mut open_brace) = (0, false);
     let mut i = 0;
     while let Some(c) = text[i..].chars().next() {
@@ -160,7 +243,7 @@ fn walk(text: &str, glued: bool) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
             .filter(|_| glued || !continues_word(text, i))
         {
             let end = comment.find("#>").map_or(text.len(), |at| i + at + 4);
-            comments.push(i..end);
+            parts.comments.push(i..end);
             i = end;
             continue;
         }
@@ -189,14 +272,50 @@ fn walk(text: &str, glued: bool) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
                 } else {
                     i = end;
                 }
-                strings.push(at..end);
+                parts.strings.push(at..end);
                 continue;
             }
             unclosed += 1;
         }
+        if c == '{' {
+            braces.push(!text[..i].ends_with(['@', '$']));
+        }
         i += c.len_utf8();
+        if c == '}' && braces.pop() == Some(true) {
+            parts.blocks.push(i);
+        }
     }
-    (comments, strings)
+    parts
+}
+
+/// The text with a line end after each block that text follows. The end of the block in
+/// `if (1) { 1 } echo a` ends the statement, so `echo` starts the next one.
+pub(super) fn split_after_blocks(text: &str) -> Option<String> {
+    if !text.contains('}') {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len() + 1);
+    let mut from = 0;
+    for end in walk(text, false).blocks {
+        let mut next = &text[end..];
+        loop {
+            next = next.trim_start_matches([' ', '\t']);
+            let line = next
+                .strip_prefix("`\r\n")
+                .or_else(|| next.strip_prefix("`\n"));
+            let Some(line) = line else { break };
+            next = line;
+        }
+        let starts =
+            |c: char| c.is_alphanumeric() || "&.$([`_".contains(c) || quote_kind(c).is_some();
+        if next.starts_with(starts) && !next.starts_with("&&") {
+            out.push_str(&text[from..end]);
+            out.push('\n');
+            from = text.len() - next.len();
+        }
+    }
+    out.push_str(&text[from..]);
+    (from > 0).then_some(out)
 }
 
 /// Replace every `<# ... #>` outside a string with a space.
@@ -224,7 +343,7 @@ pub(super) fn second_reading(text: &str) -> Option<String> {
     let marked = escaped.replace_all(current, "./$1");
     let mut out = String::new();
     let mut from = 0;
-    for literal in walk(&marked, false).1 {
+    for literal in walk(&marked, false).strings {
         let body = literal.start
             + marked[literal.start..]
                 .chars()
@@ -264,7 +383,7 @@ fn strip(text: &str, glued: bool) -> Cow<'_, str> {
     }
     let mut out = String::with_capacity(text.len());
     let mut from = 0;
-    for comment in walk(text, glued).0 {
+    for comment in walk(text, glued).comments {
         out.push_str(&text[from..comment.start]);
         out.push(' ');
         from = comment.end;
@@ -325,7 +444,7 @@ pub(super) fn dotnet_calls(text: &str) -> Result<Vec<DotnetCall<'_>>, Failure> {
             return Err(Failure::ParserBudgetExceeded);
         }
         let found = cap.get(0).unwrap().range();
-        let strings = strings.get_or_insert_with(|| walk(text, false).1);
+        let strings = strings.get_or_insert_with(|| walk(text, false).strings);
         let before = strings.partition_point(|s| s.start <= found.start);
         if before > 0 && strings[before - 1].end > found.start {
             continue;

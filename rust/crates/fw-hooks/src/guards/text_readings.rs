@@ -6,98 +6,134 @@
 #![forbid(unsafe_code)]
 
 use super::ansi_c::ends_in_escape;
-use super::comments;
 use super::unicode::as_plain;
+use super::{comments, document_ends, evaluated, expansions, ps_text, shell::Finding};
+
+/// The most readings of one text. A command needs a few.
+const MAX_READINGS: usize = 64;
+const MAX_READING_BYTES: usize = 1 << 20;
+
+/// Other texts to inspect for one command.
+#[derive(Default)]
+pub(super) struct Readings {
+    pub(super) texts: Vec<String>,
+    /// Whether a limit left some of them out, so the command cannot be allowed.
+    pub(super) truncated: bool,
+}
+
+impl Readings {
+    pub(super) fn add(&mut self, original: &str, texts: Vec<String>) {
+        for text in texts {
+            if text == original || self.texts.contains(&text) {
+                continue;
+            }
+            let bytes: usize = self.texts.iter().map(String::len).sum();
+            if self.texts.len() == MAX_READINGS || bytes + text.len() > MAX_READING_BYTES {
+                self.truncated = true;
+                return;
+            }
+            self.texts.push(text);
+        }
+    }
+
+    fn add_values(&mut self, original: &str, text: &str) {
+        let values = values(text);
+        self.truncated |= values.truncated;
+        self.add(original, values.texts);
+    }
+}
+
+/// The strictest finding for the text and its other readings. `too_many` is the finding for a
+/// text with more readings than are inspected.
+pub(super) fn strictest(
+    text: &str,
+    powershell: bool,
+    inspect: impl Fn(&str) -> Option<Finding>,
+    too_many: impl Fn() -> Finding,
+) -> Option<Finding> {
+    let mut found = inspect(text);
+    let readings = others(text, powershell);
+    if readings.truncated && !found.is_some_and(Finding::is_deny) {
+        found = Some(too_many());
+    }
+    for reading in readings.texts {
+        if found.is_some_and(Finding::is_deny) {
+            break;
+        }
+        let other = inspect(&reading);
+        found = other.filter(|f| f.is_deny()).or(found).or(other);
+    }
+    found
+}
 
 /// All other readings of the text, and the commands in its values that Bash can run later.
-pub(super) fn others(text: &str, ps: bool) -> Vec<String> {
-    let mut found = next(text, ps);
+pub(super) fn others(text: &str, ps: bool) -> Readings {
+    let mut found = Readings::default();
+    found.add(text, next(text, ps));
     let mut at = 0;
-    while let Some(reading) = found.get(at) {
-        let mut more = next(reading, ps);
-        more.retain(|x| x != text && !found.contains(x));
-        found.extend(more);
+    while let Some(reading) = found.texts.get(at) {
+        let more = next(reading, ps);
+        found.add(text, more);
         at += 1;
     }
     if !ps {
-        let evaluated: Vec<_> = std::iter::once(text)
-            .chain(found.iter().map(String::as_str))
-            .flat_map(|x| comments::evaluated(x).into_iter().chain(default_words(x)))
-            .collect();
-        for command in evaluated {
-            if !found.contains(&command) {
-                found.push(command);
-            }
+        let readings = found.texts.len();
+        found.add_values(text, text);
+        // The words of an expansion can hold a value, and a value can have such words.
+        for at in 0..readings {
+            let reading = found.texts[at].clone();
+            found.add_values(text, &reading);
+        }
+        for at in readings..found.texts.len() {
+            let value = found.texts[at].clone();
+            found.add(text, next(&value, ps));
+            found.add_values(text, &value);
         }
     }
     found
 }
 
-/// The text in which each `${x:-words}` has been replaced with its words, which Bash uses when the
-/// variable has no value, or for `+` when it has one. The words of a quoted expansion stay in the
-/// quotes around it.
-fn default_words(text: &str) -> Option<String> {
-    const MAX_DEPTH: usize = 16;
-    if !text.contains("${") {
-        return None;
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut open: Vec<(usize, bool)> = Vec::new();
-    let (mut quoted, mut changed) = (false, false);
-    for ch in text.chars() {
-        if ch == '}' {
-            if let Some((start, outside)) = open.pop() {
-                quoted = outside;
-                if let Some(at) = word_start(&out[start..]) {
-                    let words = out.split_off(start + at);
-                    out.truncate(start);
-                    if quoted && !words.contains(['(', '`']) {
-                        out.extend(words.split('"'));
-                    } else {
-                        out.push_str(&words);
-                    }
-                    changed = true;
-                    continue;
-                }
-            }
-        } else if ch == '{' && out.ends_with('$') && open.len() < MAX_DEPTH {
-            open.push((out.len() - 1, std::mem::take(&mut quoted)));
-        } else if ch == '"' && !out.ends_with('\\') {
-            quoted = !quoted;
-        }
-        out.push(ch);
-    }
-    changed.then_some(out)
-}
-
-/// The offset of the words in an expansion that starts with `${`.
-fn word_start(expansion: &str) -> Option<usize> {
-    let name =
-        expansion[2..].trim_start_matches(|c: char| c.is_ascii_alphanumeric() || "_@*".contains(c));
-    let operator = name.strip_prefix(':').unwrap_or(name);
-    (name.len() + 2 < expansion.len() && operator.starts_with(['-', '=', '+']))
-        .then(|| expansion.len() - operator.len() + 1)
-}
-
-/// The next readings of a nested command, which quotes may have held as an escape. The caller gives
-/// the outer command in all of its readings, and asks again for each one that this returns.
-pub(super) fn nested(text: &str, depth: usize, ps: bool) -> Vec<String> {
+/// The next readings of a nested command, which quotes may have held as an escape, each with its
+/// depth, and whether a limit left some of them out. The caller gives the outer command in all of
+/// its readings, and asks again for each one that this returns.
+pub(super) fn nested(text: &str, depth: usize, ps: bool) -> (Vec<(String, usize)>, bool) {
     if depth == 0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
-    next(text, ps)
+    let same = next(text, ps).into_iter().map(|reading| (reading, depth));
+    if ps {
+        return (same.collect(), false);
+    }
+    let later = values(text);
+    let deeper = later.texts.into_iter().map(|reading| (reading, depth + 1));
+    (same.chain(deeper).collect(), later.truncated)
+}
+
+/// The commands in the values of a Bash text, and the text with the default words of expansions.
+fn values(text: &str) -> Readings {
+    let mut found = evaluated::commands(text);
+    let (words, truncated) = expansions::default_words(text);
+    found.add(text, words);
+    found.truncated |= truncated;
+    found
 }
 
 fn next(text: &str, ps: bool) -> Vec<String> {
     if ps {
-        return comments::powershell(text);
+        let mut found = comments::powershell(text);
+        found.extend(ps_text::split_after_blocks(text));
+        return found;
     }
     if let Some(pair) = crlf_continuations(text) {
         return pair.into();
     }
-    as_plain(text, false)
-        .or_else(|| comments::joined_operators(text))
-        .map_or_else(|| comments::bash(text), |reading| vec![reading])
+    if let Some(plain) = as_plain(text, false) {
+        return vec![plain];
+    }
+    let mut found = comments::bash(text);
+    found.extend(comments::joined_operators(text));
+    found.extend(document_ends::readings(text));
+    found
 }
 
 /// Git Bash drops the carriage return of `\<CR><LF>` and continues the line. On Linux the backslash

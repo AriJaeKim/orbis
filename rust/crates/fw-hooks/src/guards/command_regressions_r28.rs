@@ -171,6 +171,7 @@ fn a_variable_can_hold_a_protected_push() {
             "a='gi'; b='t push origin main'; $a$b",
             "g=git; $g push origin main",
             "$EMPTY sh -c 'git push origin main'",
+            "printf -v x 'git push origin main'; $x",
         ],
     );
     // Which of the values runs is not known.
@@ -181,7 +182,6 @@ fn a_variable_can_hold_a_protected_push() {
             "x='git push origin main'; x=ls; $x",
             "read x <<<'git push origin main'; $x",
             "x=$(echo git push origin main); $x",
-            "printf -v x 'git push origin main'; $x",
             "echo 'git push origin main' | while read -r x; do $x; done",
         ],
     );
@@ -320,7 +320,7 @@ fn ordinary_commands_stay_allowed() {
 
 #[test]
 fn a_reading_changes_only_blanks_before_comments() {
-    let list = |text: &str| others(text, false);
+    let list = |text: &str| others(text, false).texts;
     for text in [
         "echo '(a)#b'",
         "echo \"(a)#b\"",
