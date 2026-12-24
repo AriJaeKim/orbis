@@ -786,7 +786,7 @@ pub fn run() {
             mailbox_ipc::daemon_list_messages,
             mailbox_ipc::daemon_send_message,
             mailbox_ipc::daemon_ack_message,
-            mailbox_ipc::daemon_list_t3_threads
+            mailbox_ipc::daemon_list_t3_threads, mailbox_ipc::daemon_get_t3_thread
         ])
         .run(tauri::generate_context!())
         .expect("the Fleet Watch window could not start");

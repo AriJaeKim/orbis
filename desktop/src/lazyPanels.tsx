@@ -51,6 +51,9 @@ export const { Panel: OnboardingModal, preload: preloadOnboarding } = lazyPanel(
 export const { Panel: SubagentInspectorDrawer, preload: preloadSubagents } = lazyPanel(
   () => import("./components/SubagentInspectorDrawer").then((module) => ({ default: module.SubagentInspectorDrawer })),
 );
+export const { Panel: T3ThreadTranscript } = lazyPanel(
+  () => import("./components/T3ThreadTranscript").then((module) => ({ default: module.T3ThreadTranscript })),
+);
 export const { Panel: PanelWorkbench, preload: preloadWorkbench } = lazyPanel(
   () => import("./panelWorkbench/PanelWorkbench").then((module) => ({ default: module.PanelWorkbench })),
 );

@@ -132,6 +132,7 @@ export type T3ThreadResponse = {
   next_before_id: string | null;
   next_before_seq: number | null;
   next_before_trace_id: string | null;
+  next_since_position?: string | null;
   parent_thread_id?: string | null;
   snapshot_status?: "degraded";
   source: "t3";
@@ -349,9 +350,13 @@ export type ThreadToolResult = {
 
 export type V1Queries = {
   getIntegrationsT3Outputs: { limit?: number; cursor?: string; };
-  getIntegrationsT3Threads: { offset?: number; };
+  getIntegrationsT3Threads: { offset?: number; limit?: number; view?: "full" | "summary"; };
   getIntegrationsT3ThreadsId: {
     limit?: number;
+    tail?: number;
+    before?: string;
+    since_position?: string;
+    view?: "full" | "summary";
     max_chars?: number;
     max_bytes?: number;
     before_id?: string;

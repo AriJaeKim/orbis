@@ -96,13 +96,10 @@ import {
   ScheduledTasksPanel, 
   ImprovementLoops, 
   OrbisFlowchartView, 
-  
-  
-  
   ThreadsWorkspaceDrawer, preloadThreads,
   OrchestratorPage, preloadPrompter,
   OnboardingModal, preloadOnboarding,
-  SubagentInspectorDrawer, preloadSubagents,
+  SubagentInspectorDrawer, preloadSubagents, T3ThreadTranscript,
   PanelWorkbench, IDLE_PRELOADS, preloadView,
 } from "./lazyPanels";
 import { WorkbenchChatContext } from "./components/live-chat/WorkbenchChatContext";
@@ -1437,6 +1434,7 @@ export function App(
                 onSelectNode={(nodeId) => setSelectedSubagentId(nodeId)}
                 onBack={() => setSelectedSubagentId(null)}
                 onStop={live ? (nodeId) => handleCancelDelegate(nodeId, true) : undefined}
+                renderDetail={(id) => live && id.startsWith("t3:") ? <T3ThreadTranscript threadId={id} /> : null}
                 disableEscape={Boolean(onboardingOpen) || cmdkOpen || addProviderOpen}
                 onClose={closeAgents}
               />

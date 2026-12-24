@@ -582,4 +582,35 @@ describe("browserDaemonTransport", () => {
       vi.useRealTimers();
     }
   });
+
+  it("forwards a caller abort until the body is read and then removes its listener", async () => {
+    const caller = new AbortController();
+    const add = vi.spyOn(caller.signal, "addEventListener");
+    const remove = vi.spyOn(caller.signal, "removeEventListener");
+    const read = () => browserDaemonFetchJson({ method: "GET", path: ROUTE_THREADS, signal: caller.signal });
+    fetchMock.mockResolvedValueOnce(jsonResponse({ schema_version: 1 }));
+    await read();
+    fetchMock.mockRejectedValueOnce(new TypeError("offline"));
+    await expect(read()).rejects.toMatchObject({ code: "unreachable" });
+    expect(add).toHaveBeenCalledTimes(2);
+    for (const [index, call] of add.mock.calls.entries()) {
+      expect(remove.mock.calls[index]).toEqual(["abort", call[1]]);
+    }
+
+    let forwarded: AbortSignal | null | undefined;
+    fetchMock.mockImplementationOnce(async (_url, init) => {
+      forwarded = init?.signal;
+      return new Response(new ReadableStream({
+        start(stream) {
+          init?.signal?.addEventListener("abort", () => stream.error(new Error("aborted")));
+        },
+      }), { status: 200 });
+    });
+    const pending = expect(read()).rejects.toMatchObject({ code: "malformed_response" });
+    await vi.waitFor(() => expect(forwarded).toBeDefined());
+    expect(forwarded?.aborted).toBe(false);
+    caller.abort();
+    await pending;
+    expect(forwarded?.aborted).toBe(true);
+  });
 });

@@ -247,12 +247,35 @@ fn direct_send_with_change(change: impl FnOnce(&Path, &Connection)) {
         );
         assert_eq!(response.status, 409);
         assert!(String::from_utf8_lossy(&response.body).contains("t3_thread_not_sendable"));
+        let _ = crate::estop::clear(dir);
     });
 }
 
 #[test]
 fn direct_send_stops_when_drain_begins_during_initialization() {
     direct_send_with_change(|dir, _| crate::t3_handoff::tests::start_drain(dir, "one"));
+}
+
+#[test]
+fn direct_send_stops_when_estop_begins_during_initialization() {
+    direct_send_with_change(|dir, _| crate::estop::engage(dir, None, chrono::Utc::now()).unwrap());
+}
+
+#[test]
+fn a_mailbox_send_ended_by_estop_is_reported_as_estopped() {
+    with_bridge(|_, live, _, _, _| {
+        // ESTOP can be cleared again before the last check, so only the transport knows.
+        let send = |key: &str, failure| {
+            mailbox_send_with(live, "one", key, b"reply".to_vec(), DeliveryMode::Queue, &|_| true,
+                |_, _, _, _, _| Err(failure))
+        };
+        assert_eq!(send("mbx:stopped", DeliveryError::Stopped), SendOutcome::Estopped);
+        assert_eq!(send("mbx:refused", DeliveryError::NotSendable), SendOutcome::NotSendable);
+        // The claim was released, so the same message can be sent later.
+        let sent = mailbox_send_with(live, "one", "mbx:stopped", b"reply".to_vec(),
+            DeliveryMode::Queue, &|_| true, |_, _, _, _, _| Ok(json!({"accepted":true})));
+        assert_eq!(sent, SendOutcome::Delivered { replayed: false });
+    });
 }
 
 #[test]

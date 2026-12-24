@@ -34,7 +34,7 @@ pub(crate) fn saved_detail(
 
 // Saved rows are already redacted. Preserve the original revision, length
 // and any links beyond the expansion cap. A later row never straddles pages.
-fn project_saved(row: &mut Value, limit: Option<usize>, remaining: &mut usize, first: bool) -> bool {
+pub(super) fn project_saved(row: &mut Value, limit: Option<usize>, remaining: &mut usize, first: bool) -> bool {
     let Some(Value::String(mut clean)) = row.get_mut("content").map(std::mem::take) else {
         return true;
     };
@@ -62,7 +62,7 @@ pub(crate) struct RecentPage(Page);
 impl RecentPage {
     pub(crate) fn parse(query: &str) -> Option<Self> {
         let page = Page::parse(query, false).ok()?;
-        (page.before_id.is_none() && page.before_seq.is_none()).then_some(Self(page))
+        (page.before_id.is_none() && page.before_seq.is_none() && page.since.is_none()).then_some(Self(page))
     }
 
     #[cfg(test)]
@@ -108,7 +108,7 @@ pub(crate) fn saved_tail_matches(data: &Value, poll: &Value, page: &RecentPage) 
     let mut remaining = page.0.byte_budget();
     for (i, (saved, live)) in rows[start..].iter().zip(latest).rev().enumerate() {
         let mut projected = saved.clone();
-        let chars = page.0.max_chars.unwrap_or(MESSAGE_CHARS);
+        let chars = page.0.chars();
         if !project_saved(&mut projected, Some(chars), &mut remaining, i == 0) || &projected != live {
             return false;
         }
@@ -193,11 +193,18 @@ pub(crate) fn saved_response(
         Request::Thread(_, page) if page.before_seq.is_none() => page,
         _ => return None,
     };
+    if !page.wants_traces() {
+        data["traces"] = json!([]);
+    }
     let rows = data.get_mut("messages")?.as_array_mut()?;
-    let chars = page.max_chars.unwrap_or(MESSAGE_CHARS);
+    let chars = page.chars();
     // The detached browser poll displays the entire saved transcript.
     // Explicit pages use the live row, byte and exclusive anchor rules.
-    if page.limit.is_none() && page.before_id.is_none() && page.max_bytes.is_none() {
+    if let Some(anchor) = &page.since {
+        if pages::saved_since(&mut data, anchor, &page).is_none() {
+            return Some(error(409, "cursor_expired"));
+        }
+    } else if page.limit.is_none() && page.before_id.is_none() && page.max_bytes.is_none() {
         for row in rows {
             let mut remaining = MAX_MESSAGE_BYTES;
             project_saved(row, Some(chars), &mut remaining, true);
@@ -223,9 +230,7 @@ pub(crate) fn saved_response(
         rows.drain(..start);
         let next = (start > 0).then(|| rows[0]["message_id"].clone());
         data["next_before_id"] = next.unwrap_or(Value::Null);
-        if page.before_id.is_some() {
-            data["traces"] = json!([]);
-        } else if let Some(limit) = page.limit
+        if let Some(limit) = page.limit
             && let Some(traces) = data["traces"].as_array_mut()
         {
             traces.drain(..traces.len().saturating_sub(limit));

@@ -292,7 +292,15 @@ pub(crate) fn engage(dir: &Path, reason: Option<String>, now: DateTime<Utc>) -> 
     result
 }
 
+/// Every local engage ends here, with or without an event bus.
 fn engage_locked(dir: &Path, reason: Option<String>, now: DateTime<Utc>, locked: bool) -> io::Result<()> {
+    let result = write_pause(dir, reason, now, locked);
+    // Close after the pause is written. A failed write can still have paused this process.
+    crate::t3_chat::close_sessions();
+    result
+}
+
+fn write_pause(dir: &Path, reason: Option<String>, now: DateTime<Utc>, locked: bool) -> io::Result<()> {
     let bytes = serde_json::to_vec(&Sentinel {
         reason: reason.and_then(clean_text),
         activated_at: now,
@@ -457,10 +465,11 @@ fn clear_locked(dir: &Path, after_sentinel_removed: impl FnOnce()) -> io::Result
 /// Serialize observations and publication per bus, including local API changes.
 pub(crate) fn notify(bus: &crate::sse::EventBus, active: bool) {
     let mut last = bus.last_estop.lock().unwrap_or_else(|err| err.into_inner());
+    let engaged = active && !*last;
     *last = active;
     publish_marker(bus, active);
     if active {
-        run_stop_action(bus);
+        run_stop_action(bus, engaged);
     }
 }
 
@@ -469,7 +478,12 @@ pub(crate) fn on_active(bus: &crate::sse::EventBus, action: impl Fn() + Send + S
     let _ = bus.on_estop.set(Box::new(action));
 }
 
-fn run_stop_action(bus: &crate::sse::EventBus) {
+/// `engaged` is true only when ESTOP was not active before. Closing the sessions again on every
+/// poll would also end the calls that stop T3 work.
+fn run_stop_action(bus: &crate::sse::EventBus, engaged: bool) {
+    if engaged {
+        crate::t3_chat::close_sessions();
+    }
     if let Some(action) = bus.on_estop.get() {
         action();
     }
@@ -491,12 +505,13 @@ pub(crate) fn poll(dir: &Path, bus: &crate::sse::EventBus) {
 
 fn observe(dir: &Path, bus: &crate::sse::EventBus, last: &mut bool) -> bool {
     let current = active(dir);
-    if *last != current {
+    let changed = *last != current;
+    if changed {
         *last = current;
         publish_marker(bus, current);
     }
     if current {
-        run_stop_action(bus);
+        run_stop_action(bus, changed);
     }
     current
 }

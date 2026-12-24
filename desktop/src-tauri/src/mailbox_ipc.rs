@@ -14,6 +14,9 @@ use crate::daemon_client::{
 
 const MESSAGES_ROUTE: &str = "/v1/messages";
 const T3_THREADS_ROUTE: &str = "/v1/integrations/t3/threads";
+const T3_PAGE_MESSAGES: usize = 20;
+const MAX_T3_THREAD_ID_BYTES: usize = 256;
+const MAX_T3_MESSAGE_ID_BYTES: usize = 1024;
 const CLAUDE_ML_EXCLUDED_CODE: &str = "claude_ml_context_excluded";
 const MAX_ADDRESS_BYTES: usize = 128;
 const MAX_POLL_LIMIT: usize = 200;
@@ -270,6 +273,40 @@ pub fn list_t3_threads(api: &LocalApi, offset: Option<u64>) -> Result<Value, Dae
     Ok(Value::Object(reply))
 }
 
+/// `GET /v1/integrations/t3/threads/{id}`: the newest messages, or the ones before `before`.
+pub fn get_t3_thread(api: &LocalApi, id: &str, before: Option<&str>) -> Result<Value, DaemonClientError> {
+    if !valid_t3_id(id, MAX_T3_THREAD_ID_BYTES) || before.is_some_and(|b| !valid_t3_id(b, MAX_T3_MESSAGE_ID_BYTES)) {
+        return Err(DaemonClientError::new(DaemonErrorCode::InvalidInput));
+    }
+    let mut path = format!("{T3_THREADS_ROUTE}/{}?limit={T3_PAGE_MESSAGES}", encode_t3_id(id));
+    if let Some(before) = before {
+        path.push_str("&before_id=");
+        path.push_str(&encode_t3_id(before));
+    }
+    let reply = request_object_client_with(api, "GET", &path, None, false)?;
+    if !reply.get("messages").is_some_and(Value::is_array) {
+        return Err(DaemonClientError::new(DaemonErrorCode::MalformedResponse));
+    }
+    Ok(Value::Object(reply))
+}
+
+// The daemon validates IDs in full. This keeps an ID from changing the request path.
+fn valid_t3_id(id: &str, max_bytes: usize) -> bool {
+    id.len() <= max_bytes
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && !id.contains("..")
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b":_.-%".contains(&b))
+}
+
+fn encode_t3_id(id: &str) -> String {
+    id.replace('%', "%25").replace(':', "%3A")
+}
+
+#[tauri::command]
+pub async fn daemon_get_t3_thread(id: String, before: Option<String>) -> Result<Value, DaemonClientError> {
+    crate::blocking_daemon(move |api| get_t3_thread(api, &id, before.as_deref())).await
+}
+
 #[tauri::command]
 pub async fn daemon_list_messages(
     to: Option<String>,
@@ -388,6 +425,21 @@ mod tests {
             .join()
             .unwrap()
             .starts_with("GET /v1/integrations/t3/threads?offset=10 HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn reads_one_t3_thread_page_and_rejects_ids_that_change_the_path() {
+        let (port, h) = serve_once(http_reply("200 OK", r#"{"messages":[],"next_before_id":null}"#));
+        let page = get_t3_thread(&api(port), "mcp:launch:a%3A1", Some("msg:2")).unwrap();
+        assert!(page["next_before_id"].is_null());
+        assert!(h.join().unwrap().starts_with(
+            "GET /v1/integrations/t3/threads/mcp%3Alaunch%3Aa%253A1?limit=20&before_id=msg%3A2 HTTP/1.1\r\n"
+        ));
+        let api = api(unused_port());
+        for bad in ["", "../x", "a/b", "a?b=1", "a&b", "a b", "a..b", &"a".repeat(257)] {
+            assert_eq!(get_t3_thread(&api, bad, None).unwrap_err().code, DaemonErrorCode::InvalidInput, "{bad}");
+        }
+        assert!(get_t3_thread(&api, "a", Some("b&limit=1")).is_err());
     }
 
     #[test]

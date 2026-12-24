@@ -1,0 +1,65 @@
+import { invoke } from "@tauri-apps/api/core";
+import { useEffect, useState } from "react";
+import { isLiveTauri } from "../api";
+import { browserDaemonFetchJson, shouldUseBrowserDaemonTransport } from "../browserDaemonTransport";
+import { isObj } from "../daemonValues";
+import { V1_CLIENT } from "../generated/v1-client";
+import { T3ThreadReader, type FetchT3Page, type T3Message, type T3ThreadPage, type T3ThreadView } from "../t3ThreadReader";
+import { redactLogStream } from "./SubagentInspectorDrawer";
+
+const PAGE_MESSAGES = 20;
+
+export function parseT3Page(raw: unknown): T3ThreadPage {
+  if (!isObj(raw) || !Array.isArray(raw.messages)) throw new Error("Missing T3 messages.");
+  const messages = raw.messages.map((row: unknown): T3Message => {
+    if (!isObj(row) || typeof row.message_id !== "string" || typeof row.role !== "string" ||
+        typeof row.content !== "string") throw new Error("Invalid T3 message.");
+    return { message_id: row.message_id, role: row.role, content: row.content, truncated: row.truncated === true };
+  });
+  return { messages, next_before_id: typeof raw.next_before_id === "string" ? raw.next_before_id : null };
+}
+
+const fetchPage: FetchT3Page = async (id, before, signal) => {
+  if (!shouldUseBrowserDaemonTransport(isLiveTauri())) {
+    // Tauri cannot cancel a command. The reader ignores its answer instead.
+    return parseT3Page(await invoke<unknown>("daemon_get_t3_thread", { id, before }));
+  }
+  return parseT3Page(await V1_CLIENT.getIntegrationsT3ThreadsId(
+    (method: "GET", path: string) => browserDaemonFetchJson({ method, path, signal, requireSchemaVersion: false }),
+    id,
+    before === null ? { limit: PAGE_MESSAGES } : { limit: PAGE_MESSAGES, before_id: before },
+  ));
+};
+
+/** Kept between selections, so that returning to a thread shows it at once. */
+const sharedReader = new T3ThreadReader(fetchPage);
+
+export function T3ThreadTranscript({ threadId, reader = sharedReader }: { threadId: string; reader?: T3ThreadReader }) {
+  const id = threadId.replace(/^t3:/, "");
+  const [view, setView] = useState<T3ThreadView | null>(null);
+  // eslint-disable-next-line no-restricted-syntax -- starts and cancels the daemon read for the selected thread
+  useEffect(() => {
+    void reader.open(id, setView);
+    return () => reader.close();
+  }, [id, reader]);
+  // Until the effect runs, the state can still hold the previous thread.
+  const current = view?.id === id ? view : null;
+  const page = current?.page;
+  return (
+    <div className="fw-subagent-block" aria-label="T3 messages" aria-busy={current?.loading ?? true}>
+      <h4 className="fw-subagent-section-label">Latest messages</h4>
+      {page?.next_before_id ? (
+        <button type="button" className="fw-subagent-back" disabled={current?.loading}
+          onClick={() => void reader.loadEarlier(id, setView)}>Load earlier</button>
+      ) : null}
+      {page?.messages.map((message) => (
+        <p key={message.message_id} className="fw-subagent-prose">
+          <strong>{message.role}</strong> {redactLogStream(message.content)}{message.truncated ? "…" : ""}
+        </p>
+      ))}
+      {current?.failed ? <p className="fw-subagent-prose" role="status">T3 messages are unavailable.</p>
+        : !page ? <p className="fw-subagent-prose" role="status">Loading messages…</p>
+        : page.messages.length === 0 ? <p className="fw-subagent-prose">No messages yet.</p> : null}
+    </div>
+  );
+}

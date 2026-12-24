@@ -362,6 +362,59 @@ test("T3 paints immediately, skips unchanged redraws and ignores late same-ID re
   assert.equal(rendered.at(-1).msgs[0].content, "new");
 });
 
+test("T3 list revalidates with its ETag and keeps the page after 304", async () => {
+  let now = 0;
+  const calls = [], replies = [[200, '"a"', { threads: [{ id: "1" }] }], [304, '"a"'], [500, '"bad"', { error: "offline" }], [304, '"a"']];
+  const ctx = vm.createContext({ T3_THREADS: "/t3", Date: { now: () => now },
+    async fetch(path, init) {
+      calls.push([path, init.headers?.["If-None-Match"]]);
+      const [status, tag, data] = replies.shift();
+      return { status, ok: status === 200, headers: { get: () => tag }, json: async () => data };
+    } });
+  vm.runInContext(section("  async function t3Request(", "  function t3List(")
+    + section("  const T3_FIRST_PAGE_TTL_MS", "  let t3Pending;"), ctx);
+  const page = await ctx.t3ListPage();
+  now = 3000;
+  assert.equal(await ctx.t3ListPage(), page);
+  now = 5000;
+  assert.equal(await ctx.t3ListPage(), page);
+  assert.equal(calls.length, 2, "a 304 starts a new shared interval");
+  now = 6000;
+  await assert.rejects(ctx.t3ListPage(), /offline/);
+  assert.equal(await ctx.t3ListPage(), page);
+  assert.deepEqual(calls, [["/t3?offset=0", undefined], ["/t3?offset=0", '"a"'], ["/t3?offset=0", '"a"'], ["/t3?offset=0", '"a"']],
+    "a failed read must not replace the tag");
+});
+
+test("rapid T3 switches paint cached messages at once, abort old reads and ignore out-of-order answers", async () => {
+  const requests = [];
+  const { ctx, rendered } = createHarness((path, body, signal) =>
+    new Promise(resolve => requests.push({ path, signal, resolve })));
+  const open = id => ctx.loadThread("t3:" + id, null, { id });
+  const answer = (request, content) => request.resolve({ messages: [{ content }] });
+  for (const id of ["a", "b"]) {
+    const opened = open(id);
+    answer(requests.pop(), id + " cached");
+    await opened;
+  }
+  const last = () => rendered.at(-1).msgs[0].content;
+  const opens = [];
+  for (const id of ["a", "b", "a"]) {
+    opens.push(open(id));
+    assert.equal(last(), id + " cached", "cached messages appear before any answer");
+  }
+  assert.deepEqual(requests.map(r => r.path.split("?")[0]), ["/threads/a", "/threads/b", "/threads/a"]);
+  assert.deepEqual(requests.map(r => r.signal.aborted), [true, true, false]);
+  answer(requests[2], "a new");
+  await opens[2];
+  const count = rendered.length;
+  answer(requests[1], "b late");
+  answer(requests[0], "a late");
+  await Promise.all(opens);
+  assert.equal(rendered.length, count);
+  assert.equal(last(), "a new");
+});
+
 test("T3 evicts the least recently viewed thread after 16 entries", async () => {
   const { ctx, rendered } = createHarness(async () => ({ messages: [] }));
   const open = id => ctx.loadThread("t3:" + id, null, { id: String(id) });

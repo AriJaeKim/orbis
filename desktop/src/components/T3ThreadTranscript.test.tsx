@@ -1,0 +1,45 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, expect, it } from "vitest";
+import { T3ThreadReader, type T3ThreadPage } from "../t3ThreadReader";
+import { parseT3Page, T3ThreadTranscript } from "./T3ThreadTranscript";
+
+afterEach(cleanup);
+
+const page = (content: string, before: string | null = null): T3ThreadPage => ({
+  messages: [{ message_id: content, role: "assistant", content, truncated: false }], next_before_id: before,
+});
+
+it("shows cached messages on return and never shows the previous thread's answer", async () => {
+  const answers = new Map<string, (page: T3ThreadPage) => void>();
+  const reader = new T3ThreadReader((id) => new Promise((resolve) => answers.set(id, resolve)));
+  const { rerender } = render(<T3ThreadTranscript threadId="t3:a" reader={reader} />);
+  expect(screen.getByRole("status").textContent).toContain("Loading");
+  await act(async () => answers.get("a")!(page("hello from a")));
+  expect(screen.getByText(/hello from a/)).toBeTruthy();
+
+  rerender(<T3ThreadTranscript threadId="t3:b" reader={reader} />);
+  expect(screen.queryByText(/hello from a/)).toBeNull();
+  const late = answers.get("b")!;
+  rerender(<T3ThreadTranscript threadId="t3:a" reader={reader} />);
+  expect(screen.getByText(/hello from a/)).toBeTruthy();
+  await act(async () => late(page("late answer")));
+  expect(screen.queryByText(/late answer/)).toBeNull();
+  expect(screen.getByText(/hello from a/)).toBeTruthy();
+});
+
+it("loads earlier messages on demand", async () => {
+  const reader = new T3ThreadReader(async (_id, before) => (before ? page("first") : page("second", "second")));
+  render(<T3ThreadTranscript threadId="t3:a" reader={reader} />);
+  const button = await screen.findByRole("button", { name: "Load earlier" });
+  expect(screen.queryByText(/first/)).toBeNull();
+  await act(async () => { fireEvent.click(button); });
+  expect(screen.getByText(/first/)).toBeTruthy();
+  expect(screen.getByText(/second/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Load earlier" })).toBeNull();
+});
+
+it("rejects a malformed page", () => {
+  expect(() => parseT3Page({ messages: [{ message_id: 1 }] })).toThrow();
+  expect(() => parseT3Page({})).toThrow();
+});
