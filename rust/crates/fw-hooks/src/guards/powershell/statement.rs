@@ -1,6 +1,6 @@
 //! Collects the words of one PowerShell command.
 
-use super::{expression, is_dash, is_name, is_quote, keyword, names_member, native};
+use super::{expression, is_dash, is_name, is_quote, keyword, names_member, native, stream};
 use super::{Block, Read, Stop, UNKNOWN};
 
 /// What the reader expects.
@@ -53,6 +53,8 @@ enum Link {
     Comma,
     /// A comma and a blank. PowerShell passes on all elements of such a list one by one.
     Gap,
+    /// The colon of `-a:`, which needs a value.
+    Colon,
 }
 
 struct Word {
@@ -187,6 +189,12 @@ impl Statement {
         self.mode() == Mode::Start && self.in_word()
     }
 
+    /// Whether the name of a function must follow.
+    pub(super) fn names_function(&self) -> bool {
+        let names = matches!(self.after, "function" | "filter" | "workflow");
+        names && self.header && self.words.is_empty() && self.word.is_none()
+    }
+
     /// The keyword that stands right before this place.
     pub(super) fn after(&self) -> &str {
         self.after
@@ -198,24 +206,32 @@ impl Statement {
         self.is_empty() || (called && self.words.is_empty() && self.word.is_none())
     }
 
-    /// Whether the statement goes on in the next line, as after `a,` and `a |`.
-    pub(super) fn goes_on(&self) -> bool {
+    /// Whether the statement goes on in the next line, `text`, as after `a,` and `a |`.
+    pub(super) fn goes_on(&self, text: &str) -> bool {
         // A keyword still needs its `{`.
         let types = self.keyword == Keyword::Open && matches!(self.after, "trap" | "catch");
         let header =
             (self.header && self.after != "using") || (types && self.mode == Mode::Expression);
         let waits = matches!(self.place, Place::Assigned | Place::Pipe | Place::Chain);
-        header || self.after_comma() || (waits && self.is_empty())
+        let labels = self.place == Place::Label && keyword::goes_on(":", text);
+        header || labels || self.after_comma() || (waits && self.is_empty())
     }
 
     /// What the next `{...}` in `block` holds. `param` is no keyword in the body of an `if`.
     pub(super) fn body(&self, block: Block) -> Block {
-        let named = |name| self.words.last().is_some_and(|(_, word)| word == name);
         match block {
             Block::Switch if !self.words.is_empty() => Block::Commands,
             _ if self.header && self.after == "switch" => Block::Switch,
+            _ if self.header && matches!(self.after, "data" | "foreach") => Block::Commands,
             _ if matches!(self.keyword, Keyword::Open | Keyword::Tested) => Block::Commands,
-            _ if self.words.len() == 1 && named("clean") => Block::Clean,
+            // The other blocks may follow that of a `clean`.
+            _ if self.words.first().is_some_and(|(_, word)| {
+                let word = word.to_lowercase();
+                word == "clean" || (word != "param" && keyword::is_named(&word))
+            }) =>
+            {
+                Block::Clean
+            }
             _ => Block::Script,
         }
     }
@@ -304,7 +320,10 @@ impl Statement {
             self.mode = Mode::Expression;
             return Ok(signs);
         }
-        let number = expression::number_len(text);
+        let number = match stream(text, false) {
+            Some(_) => 0,
+            None => expression::number_len(text),
+        };
         if starts && number > 0 {
             self.keyword = Keyword::Labeled;
             return Ok(number);
@@ -377,7 +396,7 @@ impl Statement {
     }
 
     fn after_comma(&self) -> bool {
-        self.word.is_none() && self.link != Link::Blank
+        self.word.is_none() && matches!(self.link, Link::Comma | Link::Gap)
     }
 
     fn start(&mut self, kind: Kind, text: &str, quoted: bool) {
@@ -449,9 +468,16 @@ impl Statement {
     }
 
     pub(super) fn parameter(&mut self, text: &str, ends: bool) {
+        if self.is_empty() && self.after == "foreach" && self.keyword == Keyword::Open {
+            // A workflow has `foreach -parallel ($a in b) {}`.
+            (self.mode, self.header) = (Mode::Command, true);
+        }
         self.start(Kind::Plain, text, false);
         if ends {
             self.end_word();
+            if text.ends_with(':') {
+                self.link = Link::Colon;
+            }
         }
     }
 
@@ -477,7 +503,7 @@ impl Statement {
         let tests = c == '(' && opens;
         let runs = opens || self.keyword == Keyword::Tested || self.header;
         if tests || (c == '{' && runs) {
-            let keyword = if tests && self.after != "until" {
+            let keyword = if tests && !matches!(self.after, "until" | "param") {
                 Keyword::Tested
             } else {
                 Keyword::None
@@ -667,11 +693,16 @@ impl Statement {
 
     /// Goes on after a `;` in `block`.
     pub(super) fn next(&mut self, block: Block) {
-        // `begin` may still follow a `param`, and that a `using`.
+        // `begin` may still follow a `param` or a sole `;`, and `param` a `using`.
         let using = self.after == "using" && (self.is_empty() || self.header);
         let named = self.is_empty() && keyword::is_named(self.after);
+        let after = match self.after {
+            after if using || named => after,
+            "" if self.first && self.is_empty() => "begin",
+            _ => "",
+        };
         *self = Self {
-            after: if using || named { self.after } else { "" },
+            after,
             first: using && self.first,
             ..Self::next_in(block)
         };
@@ -679,18 +710,21 @@ impl Statement {
 
     /// Goes on in the next line of `block`, which starts with `text`.
     pub(super) fn next_line(&mut self, block: Block, text: &str) {
-        if self.is_empty() && !self.after.is_empty() {
+        if self.is_empty() && (self.first || !self.after.is_empty()) {
             // The `{...}` of an `if` may stand there. In a table, a new name may do so too.
             let ended = self.keyword == Keyword::None && !keyword::goes_on(self.after, text);
             if self.keyword == Keyword::Param {
-                self.keyword = Keyword::Open;
+                // Without a `(` there, it was the name of a command.
+                if !keyword::skip_blanks(text).starts_with('(') {
+                    *self = Self::next_in(block);
+                }
             } else if block == Block::Table && ended {
                 self.next(block);
             }
             return;
         }
         // Only attributes and `using` may stand before a `param`.
-        let first = self.first && (self.is_empty() || self.attributes);
+        let first = self.first && self.attributes;
         self.next(block);
         self.first |= first;
     }
@@ -706,7 +740,9 @@ impl Statement {
         let mut lists = std::mem::take(&mut self.words).into_iter().peekable();
         while let Some((_, word)) = lists.next() {
             let (mut list, mut gap) = (vec![word], false);
-            while let Some((link, word)) = lists.next_if(|(link, _)| *link != Link::Blank) {
+            while let Some((link, word)) =
+                lists.next_if(|(link, _)| matches!(link, Link::Comma | Link::Gap))
+            {
                 gap |= link == Link::Gap;
                 list.push(word);
             }

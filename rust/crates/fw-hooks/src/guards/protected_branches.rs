@@ -3,7 +3,7 @@ use super::{
     bash_quotes::{is_assignment, requote, Heredocs, Rules},
     envelope,
     git_names::{forms, is_git, mentions_git, names_self, runs_words, ESCAPES, MAX_DEPTH},
-    powershell,
+    powershell::{self, Extent},
     redirects::{drop_redirects, take_here_strings, Reading},
     Checked,
     Failure::Invalid,
@@ -213,13 +213,12 @@ impl Guard<'_> {
                 None => readings.push((text, reading, trust)),
             }
         };
-        // PowerShell runs nothing of a text that it cannot read. What is unclear in it is so in
-        // the text as typed, too.
-        for (commands, whole) in powershell::commands(text) {
-            let trust = if whole {
-                Trust::Guess
-            } else {
-                Trust::Unsure
+        let mut broken = false;
+        for (commands, extent) in powershell::commands(text) {
+            broken |= extent == Extent::Broken;
+            let trust = match extent {
+                Extent::Part => Trust::Unsure,
+                _ => Trust::Guess,
             };
             add(commands, Reading::Bash, trust);
         }
@@ -257,6 +256,9 @@ impl Guard<'_> {
         }
         let start = self.current.clone();
         let (mut found, mut current) = (Ok(None), None);
+        if broken && self.is_suspect(text) {
+            found = Err(Invalid);
+        }
         for (text, reading, trust) in readings {
             self.readings += 1;
             if self.readings > MAX_READINGS {
@@ -282,6 +284,15 @@ impl Guard<'_> {
         found
     }
 
+    /// Whether `text`, which PowerShell seems not to run at all, has something that would break
+    /// a rule, or might, if it did.
+    fn is_suspect(&mut self, text: &str) -> bool {
+        let commands = powershell::suspects(text);
+        commands.is_none_or(|all| all.iter().any(|args| !matches!(self.git(args), Ok(None))))
+    }
+
+    /// Checks all commands of one reading. One that breaks a rule counts more than one that is
+    /// unclear, wherever they stand.
     fn inspect_reading(
         &mut self,
         text: &str,
@@ -307,89 +318,103 @@ impl Guard<'_> {
         });
         let shell = commands.iter().any(|(inputs, _)| !inputs.is_empty())
             && (runs_self || commands.iter().any(|(_, words)| runs(words)));
-        let all_inputs = || commands.iter().flat_map(|(inputs, _)| inputs);
-        for (inputs, words) in &commands {
-            for input in inputs.iter().filter(|_| shell) {
-                match self.inspect(input, depth + 1) {
-                    Ok(None) => {}
-                    Err(_) if !runs(words) && !mentions_git(input) => {}
-                    found => return found,
-                }
-            }
-            let mut args = words.as_slice();
-            let mut takes_input = false;
-            while let Some((program, tail)) = args.split_first() {
-                args = tail;
-                let name = program
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(program)
-                    .to_ascii_lowercase();
-                let exe = name.strip_suffix(".exe").unwrap_or(&name);
-                match exe {
-                    "git" => break,
-                    // `g\it` and `$'git'` run Git. The splitter keeps the backslash and the dollar.
-                    _ if is_git(&program.replace(ESCAPES, "").replace('$', "")) => break,
-                    "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "{" => {
-                        continue
-                    }
-                    "time" => {
-                        while args.first().is_some_and(|a| a == "-p" || a == "--") {
-                            args = &args[1..];
-                        }
-                        continue;
-                    }
-                    "sudo" | "doas" | "env" | "nice" | "ionice" | "timeout" | "wsl" | "xargs"
-                    | "command" | "builtin" | "exec" | "nohup" | "setsid" | "stdbuf" | "coproc" => {
-                        takes_input |= exe == "xargs";
-                        args = wrapper_args(exe, args)?;
-                        continue;
-                    }
-                    _ if is_posix_shell(exe)
-                        || is_powershell(exe)
-                        || matches!(exe, "su" | "cmd" | "eval") =>
-                    {
-                        let command = shell_command(exe, args)?;
-                        if let Some(rule) = self.inspect(&command, depth + 1)? {
-                            return Ok(Some(rule));
-                        }
-                    }
-                    _ if is_assignment(program) => continue,
-                    // The texts of `<<<` for this group are read above.
-                    "fi" | "done" | "esac" if shell && args.is_empty() => {}
-                    "echo" | "printf" | "grep" | "rg" | "cat" => {}
-                    _ if args.iter().chain(inputs).any(|a| mentions_git(a)) => return Err(Invalid),
-                    _ => {}
-                }
-                args = &[];
-                takes_input = false;
-            }
-            let mut with_input = Vec::new();
-            if takes_input && all_inputs().next().is_some() {
-                // `xargs` adds the words of a `<<<` to the command.
-                let plain = |word: &str| word.replace(['\'', '"', '\\'], "");
-                with_input.extend_from_slice(args);
-                with_input.extend(all_inputs().flat_map(|text| text.split_whitespace().map(plain)));
-                args = &with_input;
-            }
-            if args.is_empty() {
-                continue;
-            }
-            let mut found = self.git(args);
-            if !matches!(found, Ok(Some(_))) && args.iter().any(|a| a.contains(ESCAPES)) {
-                // Shells drop the backslash of `pu\sh`, and the splitter keeps it.
-                let plain: Vec<_> = args.iter().map(|a| a.replace(ESCAPES, "")).collect();
-                let other = self.git(&plain);
-                if found.is_ok() || matches!(other, Ok(Some(_))) {
-                    found = other;
-                }
-            }
-            if let Some(rule) = found? {
-                return Ok(Some(rule));
+        let mut unclear = false;
+        for command in &commands {
+            match self.inspect_command(command, &commands, shell, depth) {
+                Ok(None) => {}
+                Err(_) => unclear = true,
+                found => return found,
             }
         }
         // A shell may read on where this reading stopped.
-        closed.then_some(None).ok_or(Invalid)
+        (closed && !unclear).then_some(None).ok_or(Invalid)
+    }
+
+    /// Checks one command of `commands`, which has the texts of its `<<<` before its words.
+    /// `shell` says whether one of them may run those texts.
+    fn inspect_command(
+        &mut self,
+        (inputs, words): &(Vec<String>, Vec<String>),
+        commands: &[(Vec<String>, Vec<String>)],
+        shell: bool,
+        depth: usize,
+    ) -> Checked<Option<&'static str>> {
+        let runs = |words: &[String]| runs_words(words.iter().map(String::as_str));
+        let all_inputs = || commands.iter().flat_map(|(inputs, _)| inputs);
+        for input in inputs.iter().filter(|_| shell) {
+            match self.inspect(input, depth + 1) {
+                Ok(None) => {}
+                Err(_) if !runs(words) && !mentions_git(input) => {}
+                found => return found,
+            }
+        }
+        let mut args = words.as_slice();
+        let mut takes_input = false;
+        while let Some((program, tail)) = args.split_first() {
+            args = tail;
+            let name = program
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(program)
+                .to_ascii_lowercase();
+            let exe = name.strip_suffix(".exe").unwrap_or(&name);
+            match exe {
+                "git" => break,
+                // `g\it` and `$'git'` run Git. The splitter keeps the backslash and the dollar.
+                _ if is_git(&program.replace(ESCAPES, "").replace('$', "")) => break,
+                "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "{" => continue,
+                "time" => {
+                    while args.first().is_some_and(|a| a == "-p" || a == "--") {
+                        args = &args[1..];
+                    }
+                    continue;
+                }
+                "sudo" | "doas" | "env" | "nice" | "ionice" | "timeout" | "wsl" | "xargs"
+                | "command" | "builtin" | "exec" | "nohup" | "setsid" | "stdbuf" | "coproc" => {
+                    takes_input |= exe == "xargs";
+                    args = wrapper_args(exe, args)?;
+                    continue;
+                }
+                _ if is_posix_shell(exe)
+                    || is_powershell(exe)
+                    || matches!(exe, "su" | "cmd" | "eval") =>
+                {
+                    let command = shell_command(exe, args)?;
+                    if let Some(rule) = self.inspect(&command, depth + 1)? {
+                        return Ok(Some(rule));
+                    }
+                }
+                _ if is_assignment(program) => continue,
+                // The texts of `<<<` for this group are read above.
+                "fi" | "done" | "esac" if shell && args.is_empty() => {}
+                "echo" | "printf" | "grep" | "rg" | "cat" => {}
+                _ if args.iter().chain(inputs).any(|a| mentions_git(a)) => return Err(Invalid),
+                _ => {}
+            }
+            args = &[];
+            takes_input = false;
+        }
+        let mut with_input = Vec::new();
+        if takes_input && all_inputs().next().is_some() {
+            // `xargs` adds the words of a `<<<` to the command.
+            let plain = |word: &str| word.replace(['\'', '"', '\\'], "");
+            with_input.extend_from_slice(args);
+            with_input.extend(all_inputs().flat_map(|text| text.split_whitespace().map(plain)));
+            args = &with_input;
+        }
+        if args.is_empty() {
+            return Ok(None);
+        }
+        let mut found = self.git(args);
+        if !matches!(found, Ok(Some(_))) && args.iter().any(|a| a.contains(ESCAPES)) {
+            // Shells drop the backslash of `pu\sh`, and the splitter keeps it.
+            let plain: Vec<_> = args.iter().map(|a| a.replace(ESCAPES, "")).collect();
+            let other = self.git(&plain);
+            if found.is_ok() || matches!(other, Ok(Some(_))) {
+                found = other;
+            }
+        }
+        found
     }
 
     /// Checks the arguments of `git`.
