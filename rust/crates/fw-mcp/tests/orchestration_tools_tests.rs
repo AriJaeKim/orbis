@@ -151,6 +151,11 @@ fn tools_are_listed_with_closed_schemas_and_mutation_annotations() {
         ("schedule_list", true, false),
         ("schedule_delete", false, true),
         ("schedule_notepad", false, true),
+        ("backlog_claim", false, false),
+        ("backlog_claim_next", false, false),
+        ("backlog_heartbeat", false, false),
+        ("backlog_release", false, false),
+        ("backlog_complete", false, false),
         ("worktree_list", true, false),
         ("worktree_create", false, false),
         ("worktree_remove", false, true),
@@ -611,6 +616,34 @@ fn worktrees_list_create_and_clean_remove_without_exposing_host_paths() {
 }
 
 #[test]
+fn backlog_leases_reach_the_daemon_and_a_refusal_names_the_holder() {
+    let lease = "0123456789abcdef0123456789abcdef";
+    let won = json!({"ok":true,"item":{"id":"BL-0001"},"lease_id":lease,
+        "claimed_by_host":"pc-a","worker_id":"w1","expires_at":"2026-01-01T00:15:00+00:00"});
+    let (skill, worker) = spawn_daemon(vec![
+        exchange("POST /v1/backlog/BL-0001/claim", json!({"worker_id":"w1","lease_ttl_s":60}), 200, won.clone()),
+        exchange("POST /v1/backlog/claim-next", json!({"worker_id":"w2","slice_id":"s"}), 409,
+            json!({"error":"already_claimed","claimed_by_host":"pc-a","worker_id":"w1","expires_at":"soon"})),
+        exchange("POST /v1/backlog/BL-0001/heartbeat", json!({"lease_id":lease}), 200, json!({"ok":true})),
+        exchange("POST /v1/backlog/BL-0001/release", json!({"lease_id":lease}), 503,
+            json!({"error":{"code":"main_unreachable"}})),
+        exchange("POST /v1/backlog/BL-0001/complete", json!({"lease_id":lease,"head_sha":"abcdef1"}), 200, json!({"ok":true})),
+    ]);
+    let claim = skill.call("backlog_claim", json!({"id":"BL-0001","worker_id":"w1","lease_ttl_s":60}));
+    assert_eq!(assert_ok(claim), won);
+    let lost = skill.call("backlog_claim_next", json!({"worker_id":"w2","slice_id":"s"}));
+    assert!(lost.is_error);
+    assert_eq!(lost.payload, json!({"ok":false,"reason":"already_claimed","http_status":409,
+        "claimed_by_host":"pc-a","worker_id":"w1","expires_at":"soon"}));
+    assert_ok(skill.call("backlog_heartbeat", json!({"id":"BL-0001","lease_id":lease})));
+    let release = skill.call("backlog_release", json!({"id":"BL-0001","lease_id":lease}));
+    assert!(release.is_error);
+    assert_eq!(release.payload["reason"], "main_unreachable");
+    assert_ok(skill.call("backlog_complete", json!({"id":"BL-0001","lease_id":lease,"head_sha":"abcdef1"})));
+    worker.join().unwrap();
+}
+
+#[test]
 fn schema_validation_rejects_invalid_requests_before_daemon_discovery() {
     let skill = SkillDir::new();
     for (name, args) in [
@@ -647,6 +680,10 @@ fn schema_validation_rejects_invalid_requests_before_daemon_discovery() {
             "schedule_task",
             json!({"name":"Test","prompt":"Check","cron":"0 1 * * *","monitor":{"command":"git"}}),
         ),
+        ("backlog_claim", json!({"id":"../x","worker_id":"w"})),
+        ("backlog_claim", json!({"id":"BL-0001","worker_id":"w","lease_ttl_s":1})),
+        ("backlog_claim_next", json!({"slice_id":"s"})),
+        ("backlog_release", json!({"id":"BL-0001","force":true})),
         ("worktree_list", json!({"force":true})),
         ("worktree_create", json!({"id":"wt-1","branch":false})),
         ("worktree_remove", json!({"id":"wt-1","force":true})),

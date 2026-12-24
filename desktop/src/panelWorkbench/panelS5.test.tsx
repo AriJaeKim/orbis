@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { V1_ROUTES } from "../generated/v1-client";
 import { PanelWorkbench } from "./PanelWorkbench";
 import { createDecisionController } from "../components/approval-inbox/approvalInboxModel";
+import { forceReleaseBacklog } from "./backlogRelease";
 import { cancelRuntimeRequest, decideApproval, inviteTeammate, loadHud, loadRagSnapshot, loadTeam, reconcileApproval, updateRole } from "./panelFeeds";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
@@ -62,6 +63,26 @@ describe("S5 daemon panels", () => {
     replies.set(path, { ok: true, request: { id: "apr-one", state: "waiting_for_input" } });
     await expect(cancelRuntimeRequest("apr-one")).rejects.toThrow("Unconfirmed cancel");
     await expect(cancelRuntimeRequest("../x")).rejects.toThrow("Invalid request");
+  });
+
+  it("force releases one leased task and reads the queue again", async () => {
+    const { replies, writes } = daemon();
+    const row = { id: "BL-0001", title: "Task", repo: "fw", priority: "P1", status: "in_progress" };
+    const path = V1_ROUTES.postBacklogIdRelease.replace("{id}", row.id);
+    replies.set(V1_ROUTES.getBacklog, { items: [{ ...row, claim_owner_host: "pc-a", claim_worker_id: "w" }] });
+    replies.set(V1_ROUTES.getBacklogBookmarks, { ok: true, bookmarks: [] });
+    render(<PanelWorkbench sourceKind="live" live initialPanelId="queue-bookmarks" />);
+    await screen.findByText("Claimed by pc-a (w)");
+    replies.set(path, { ok: true, item: { ...row, status: "todo" } });
+    replies.set(V1_ROUTES.getBacklog, { items: [{ ...row, status: "todo", claim_owner_host: null }] });
+    fireEvent.click(screen.getByRole("button", { name: "Force Release" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Force Release" }));
+    await waitFor(() => expect(screen.queryByText("Claimed by pc-a (w)")).toBeNull());
+    await screen.findByText("Task");
+    expect(writes).toEqual([["POST", path, { force: true }]]);
+    await expect(forceReleaseBacklog("../x")).rejects.toThrow("Invalid backlog item");
+    replies.set(path, { ok: true, item: { id: "BL-0002" } });
+    await expect(forceReleaseBacklog("BL-0001")).rejects.toThrow("Unconfirmed release");
   });
 
   it("submits only the selected approval revision and attempt", async () => {

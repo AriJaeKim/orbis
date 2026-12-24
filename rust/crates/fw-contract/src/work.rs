@@ -427,6 +427,15 @@ pub struct BacklogEntry {
     pub pr_number: Option<i64>,
     pub head_sha: Option<String>,
     pub notes: Option<String>,
+    /// Groups the tasks of one slice for claim-next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_id: Option<String>,
+    /// Item this task was split from. Set when the task is created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    /// Repository-relative paths. Tasks with overlapping paths are never leased together.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_scope: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -436,7 +445,7 @@ pub enum BacklogRequest {
     Transition { id: String, action: String },
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 pub struct BacklogItem {
     pub id: String,
     #[serde(flatten)]
@@ -444,6 +453,16 @@ pub struct BacklogItem {
     pub created_at: String,
     pub updated_at: String,
     pub terminal_receipt_json: Option<Value>,
+    /// Computer that holds the lease. Host, worker and expiry are absent when unclaimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_owner_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_expires_at: Option<String>,
+    /// Pull request reported when the task was completed. Kept after the lease ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_pr_url: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]

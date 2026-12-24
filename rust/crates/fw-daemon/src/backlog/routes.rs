@@ -40,7 +40,7 @@ fn filter(query: Option<&str>) -> Result<snapshot::Filter> {
     }
     Ok(f)
 }
-fn failure(err: Error) -> Response {
+pub(super) fn failure(err: Error) -> Response {
     match err {
         Error::Invalid => error(400, "invalid_backlog_request"),
         Error::Conflict => error(409, "backlog_conflict"),
@@ -127,6 +127,12 @@ fn handle(
             body,
         });
     }
+    let path = store.ok_or(Error::Unavailable)?.path();
+    let dir = path.parent().ok_or(Error::Unavailable)?;
+    if is_lease_path(head.path) {
+        return Ok(authority::respond(head, dir));
+    }
+    with_ledger(store, |db| distributed_claims::sweep_expired(db, Utc::now()))?;
     if head.method == "POST" {
         let limit = crate::feature_requests::MAX_FEATURE_REQUEST_BODY_BYTES;
         if let Some(path) = head.path.strip_suffix("/close") {
@@ -150,7 +156,7 @@ fn handle(
                 let now = Utc::now().to_rfc3339();
                 if tx.execute(
                     "UPDATE backlog_items SET status=?,updated_at=? \
-                     WHERE id=? AND status=? AND terminal_receipt_json IS NULL",
+                     WHERE id=? AND status=? AND terminal_receipt_json IS NULL AND claim_lease_id IS NULL",
                     params![to, now, change.id, from],
                 )? != 1
                 {

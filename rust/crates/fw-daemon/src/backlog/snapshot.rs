@@ -10,8 +10,23 @@ pub(super) struct Item {
     created_at: String,
     updated_at: String,
     terminal_receipt_json: Option<TerminalReceipt>,
+    #[serde(flatten)]
+    claim: Claim,
 }
-const SELECT: &str = "SELECT id,repo,title,priority,status,owner,source,branch,worktree,pr_number,head_sha,notes,created_at,updated_at,terminal_receipt_json FROM backlog_items";
+/// Never includes the lease ID, which would let any reader act as the holder.
+#[derive(Default, Serialize)]
+struct Claim {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_owner_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_worker_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_expires_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    claim_pr_url: Option<String>,
+}
+const SELECT: &str = "SELECT id,repo,title,priority,status,owner,source,branch,worktree,pr_number,head_sha,notes,created_at,updated_at,terminal_receipt_json,\
+        slice_id,parent_id,file_scope,claim_owner_host,claim_worker_id,claim_expires_at,claim_pr_url FROM backlog_items";
 fn read(r: &rusqlite::Row) -> rusqlite::Result<Item> {
     Ok(Item {
         id: r.get(0)?,
@@ -27,6 +42,9 @@ fn read(r: &rusqlite::Row) -> rusqlite::Result<Item> {
             pr_number: r.get(9)?,
             head_sha: r.get(10)?,
             notes: r.get(11)?,
+            slice_id: r.get(15)?,
+            parent_id: r.get(16)?,
+            file_scope: file_scope::parse(r.get(17)?).map_err(|_| rusqlite::Error::InvalidQuery)?,
         },
         created_at: r.get(12)?,
         updated_at: r.get(13)?,
@@ -42,6 +60,13 @@ fn read(r: &rusqlite::Row) -> rusqlite::Result<Item> {
                 })
             })
             .transpose()?,
+        claim: Claim {
+            claim_owner_host: r.get(18)?,
+            claim_worker_id: r.get(19)?,
+            claim_expires_at: r.get::<_, Option<i64>>(20)?.map(distributed_claims::timestamp).transpose()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+            claim_pr_url: r.get(21)?,
+        },
     })
 }
 pub(super) fn item(db: &Connection, id: &str) -> Result<Item> {
@@ -261,7 +286,9 @@ impl Ledger {
 pub fn backlog_documents(ledger: &Ledger) -> Result<Vec<Document>> {
     items(&ledger.0, &Filter::default(), MAX_RAG_BACKLOG_DOCS)?
         .into_iter()
-        .map(|row| {
+        .map(|mut row| {
+            // Heartbeats would re-index the document, and recall must not name a holder.
+            row.claim = Claim { claim_pr_url: row.claim.claim_pr_url, ..Default::default() };
             let text = serde_json::to_string(&row).map_err(|_| Error::Unavailable)?;
             Ok(Document {
                 source: "backlog",

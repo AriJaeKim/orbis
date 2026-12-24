@@ -69,7 +69,7 @@ fn work_kind(res: &Resource<'_>, method: &str, query: Option<&str>) -> Option<Wo
         | Resource::ThreadArchive(_) | Resource::ThreadInterrupt(_) | Resource::ContextPolicy
         | Resource::Delegate(_) | Resource::DelegateCancel(_) | Resource::DelegateLogs(_)
         | Resource::Worktrees | Resource::Worktree(_) | Resource::WorktreeDiff(_) | Resource::Reviews
-        | Resource::Review(_) | Resource::Backlog | Resource::BacklogClose | Resource::BacklogSummary
+        | Resource::Review(_) | Resource::Backlog | Resource::BacklogClose | Resource::BacklogLease | Resource::BacklogSummary
         | Resource::FeatureRequests | Resource::FeatureRequest(_) | Resource::ModelRegistry
         | Resource::RegistryItem | Resource::ModelCatalog | Resource::DispatchEvaluate
         | Resource::SchedulePreview | Resource::Schedules | Resource::Schedule(_)
@@ -230,6 +230,7 @@ mod tests {
             (Some("scope=t3_resume"), WorkKind::Job),
             (Some("scope=lease_handoff"), WorkKind::Callback),
             (Some("scope=t3_checkpoints"), WorkKind::Callback),
+            (Some("scope=backlog_claim"), WorkKind::Callback),
             (Some("scope=t3_drain"), WorkKind::Callback),
             (None, WorkKind::Callback),
         ] {

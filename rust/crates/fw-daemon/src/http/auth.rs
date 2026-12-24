@@ -566,7 +566,7 @@ mod tests {
         for scope in ["local", "lease", "config_sync", "projects", "result&id=one"] {
             assert!(allowed("GET", &format!("/v1/peers?scope={scope}")), "{scope}");
         }
-        for scope in ["delegate", "handoff", "lease_handoff", "config_sync", "t3_checkpoints"] {
+        for scope in ["delegate", "handoff", "lease_handoff", "config_sync", "t3_checkpoints", "backlog_claim"] {
             assert!(allowed("POST", &format!("/v1/peers?scope={scope}")), "{scope}");
         }
         assert!(!allowed("GET","/v1/peers?scope=lease_handoff"));

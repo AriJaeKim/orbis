@@ -438,7 +438,7 @@ pub(super) fn respond_preflighted(
         let drift = provider_eval.map(ProviderEvalStore::drift);
         return crate::model_drift::routes::respond(route, head, drift, now);
     }
-    if matches!(res, Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose) {
+    if matches!(res, Resource::Backlog | Resource::BacklogSummary | Resource::BacklogClose | Resource::BacklogLease) {
         return crate::backlog::respond(head, feature_requests);
     }
     if matches!(

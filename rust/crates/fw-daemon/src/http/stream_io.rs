@@ -105,6 +105,8 @@ impl LoopbackServer {
                 let response = parse_head(&raw).map(|head| {
                     let mut response = if let Some(id) = head.path.strip_prefix("/v1/delegates/") {
                         peers::remote_result(&balancer, id)
+                    } else if crate::backlog::is_lease_path(head.path) {
+                        crate::backlog::forward(&head, &balancer)
                     } else if peers::local_transfer(&head) {
                         peers::transfer(&head, &balancer, live.as_ref())
                     } else {

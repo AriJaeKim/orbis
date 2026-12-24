@@ -298,8 +298,9 @@ class GeneratedClients(unittest.TestCase):
             onboarding = (ROOT / path).with_name("v1-onboarding.ts").read_text(encoding="utf-8")
             schedules = (ROOT / path).with_name("v1-schedules.ts").read_text(encoding="utf-8")
             authoring = (ROOT / path).with_name("v1-authoring.ts").read_text(encoding="utf-8")
+            backlog = (ROOT / path).with_name("v1-backlog.ts").read_text(encoding="utf-8")
             methods = re.findall(
-                r"^ +async (\w+)<", source + thread_source + onboarding + schedules + authoring, re.M)
+                r"^ +async (\w+)<", source + thread_source + onboarding + schedules + authoring + backlog, re.M)
             self.assertCountEqual(methods, expected.keys())
 
     def test_typescript_dispatch(self):
@@ -452,7 +453,7 @@ class GeneratedClients(unittest.TestCase):
                 compiled = (Path(tmp) / path).with_suffix(".js")
                 # Resolve generated runtime imports without a package install.
                 source = compiled.read_bytes()
-                for name in ("v1-threads", "v1-onboarding", "v1-schedules", "v1-authoring"):
+                for name in ("v1-threads", "v1-onboarding", "v1-schedules", "v1-authoring", "v1-backlog"):
                     script = compiled.with_name(name + ".js").read_bytes()
                     module = b"data:text/javascript;base64," + base64.b64encode(script)
                     source = source.replace(f'"./{name}"'.encode(), b'"' + module + b'"')

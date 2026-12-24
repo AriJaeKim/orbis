@@ -123,7 +123,7 @@ pub(super) fn method_allowed(res: Resource<'_>, method: &str) -> bool {
         Resource::FileCheck
         | Resource::CodexApiSettings
         | Resource::ProviderPacingMode
-        | Resource::BacklogClose | Resource::RagDocument | Resource::RagSyncConfig => {
+        | Resource::BacklogClose | Resource::BacklogLease | Resource::RagDocument | Resource::RagSyncConfig => {
             method == "POST"
         }
         Resource::RagPolicy => matches!(method, "GET" | "HEAD" | "PUT" | "POST"),

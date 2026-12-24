@@ -11,7 +11,8 @@ const LIMITED: [&str; 7] =
     ["read_only", "supervised", "auto_accept_edits", "auto", "unknown", "", "  "];
 
 /// Tools that change state. The list is explicit so a wrong `readOnlyHint` fails here too.
-const MUTATING: [&str; 35] = [
+const MUTATING: [&str; 40] = [
+    "backlog_claim", "backlog_claim_next", "backlog_complete", "backlog_heartbeat", "backlog_release",
     "ci_rerun", "collab_post", "create_threads", "delegate_task", "device_action",
     "device_screenshot", "dispatch_t3", "environment_link", "html_render", "lesson_propose",
     "lesson_verify", "link_pull_request", "mcp_server_update", "message_send", "pr_unwatch",

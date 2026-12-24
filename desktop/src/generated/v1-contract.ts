@@ -10,6 +10,16 @@ export type {
   RuntimeRequestResponse, RuntimeRequestsResponse
 } from "./v1-approvals";
 import type {
+  BacklogHeartbeatResponse, BacklogLeaseEnded, BacklogLeaseResponse, ClaimBacklogRequest,
+  ClaimNextBacklogRequest, CompleteBacklogRequest, HeartbeatBacklogRequest, ReleaseBacklogRequest,
+  SplitSliceRequest, SplitSliceResponse
+} from "./v1-backlog";
+export type {
+  BacklogHeartbeatResponse, BacklogLeaseConflict, BacklogLeaseEnded, BacklogLeaseResponse,
+  ClaimBacklogRequest, ClaimNextBacklogRequest, CompleteBacklogRequest, HeartbeatBacklogRequest,
+  ReleaseBacklogRequest, SliceChild, SplitSliceRequest, SplitSliceResponse
+} from "./v1-backlog";
+import type {
   DelegateRequest, DelegateResponse, DelegatesResponse
 } from "./v1-delegation";
 export type {
@@ -77,12 +87,13 @@ export type {
   ProjectMemoryResponse
 } from "./v1-project-memory";
 import type {
-  CreateScheduleRequest, RunScheduleRequest, ScheduleIncidentResponse, ScheduleIncidentsResponse,
-  ScheduleNotepadResponse, ScheduleQueued, ScheduleResponse, Scheduler, SchedulesResponse,
-  SetScheduleNote, UpdateScheduleIncident
+  CreateScheduleRequest, LoopCatalogResponse, LoopRequest, LoopResponse, RunScheduleRequest,
+  ScheduleIncidentResponse, ScheduleIncidentsResponse, ScheduleNotepadResponse, ScheduleQueued,
+  ScheduleResponse, SchedulesResponse, SetScheduleNote, UpdateScheduleIncident
 } from "./v1-schedules";
 export type {
-  CreateScheduleRequest, ExecutionMode, InitialScheduleStatus, NotepadEntry, RunRoute,
+  CreateScheduleRequest, ExecutionMode, InitialScheduleStatus, LoopCatalogResponse, LoopCategory,
+  LoopEdit, LoopEntry, LoopGroups, LoopRequest, LoopResponse, NotepadEntry, RunRoute,
   RunScheduleRequest, Schedule, ScheduleCadence, ScheduleCategory, ScheduleCounts, ScheduleIncident,
   ScheduleIncidentKind, ScheduleIncidentResolution, ScheduleIncidentResponse,
   ScheduleIncidentStatus, ScheduleIncidentUpdate, ScheduleIncidentsResponse, ScheduleMonitor,
@@ -108,11 +119,10 @@ export type {
   ThreadToolResult
 } from "./v1-threads";
 import type {
-  ActionsMode, BacklogClosed, BacklogMutationResponse, BacklogRequest, BacklogResponse,
-  CloseBacklogRequest, PromptRequest, PromptResponse, RagEngineResponse, RagEngineUpdate,
-  RagEngineUpdated, ThreadCreateRequest, ThreadDeleted, ThreadHealthResponse, ThreadPatch,
-  ThreadPatched, ThreadProfilePatch, ThreadProfileResponse, ThreadRagQuery, ThreadRagSearchResult,
-  ThreadResponse
+  BacklogClosed, BacklogMutationResponse, BacklogRequest, BacklogResponse, CloseBacklogRequest,
+  PromptRequest, PromptResponse, RagEngineResponse, RagEngineUpdate, RagEngineUpdated,
+  ThreadCreateRequest, ThreadDeleted, ThreadHealthResponse, ThreadPatch, ThreadPatched,
+  ThreadProfilePatch, ThreadProfileResponse, ThreadRagQuery, ThreadRagSearchResult, ThreadResponse
 } from "./v1-work";
 export type {
   ActionsMode, AdHocStatus, AdHocThreadRecord, AutoClearTrigger, BacklogClosed, BacklogCounts,
@@ -169,73 +179,6 @@ export type HealthResponse = {
   schema_version: number;
   service: string;
   version: string;
-};
-export type LoopCatalogResponse = {
-  calibration: unknown;
-  groups: LoopGroups;
-  loops: Array<LoopEntry>;
-  scheduler: Scheduler;
-  schema_version: number;
-  updated_at_ms: number;
-};
-export type LoopCategory = "improvement" | "autopilot";
-export type LoopEdit = {
-  actions_mode?: ActionsMode;
-  cadence?: string | null;
-  category?: LoopCategory;
-  compute?: Record<string, unknown> | null;
-  enabled?: boolean;
-  id: string;
-  name?: string;
-  prompt?: string;
-  provider?: string | null;
-} & (
-  { "actions_mode": ActionsMode }
-  | { "cadence": string | null }
-  | { "category": LoopCategory }
-  | { "compute": Record<string, unknown> | null }
-  | { "enabled": boolean }
-  | { "name": string }
-  | { "prompt": string }
-  | { "provider": string | null }
-);
-export type LoopEntry = {
-  cadence: string;
-  category: string;
-  effective_active: boolean;
-  enabled: boolean;
-  id: string;
-  name: string;
-  opted_in: boolean;
-  prompt: string;
-  provider: string;
-  updated_at_ms: number;
-  [key: string]: unknown;
-};
-export type LoopGroups = {
-  autopilot: Array<LoopEntry>;
-  improvement: Array<LoopEntry>;
-};
-export type LoopRequest = {
-  id: string;
-  run_now: true;
-} | {
-  id: string;
-  reset: true;
-} | LoopEdit;
-export type LoopResponse = {
-  id: string;
-  occurrence_id: string;
-  ok: boolean;
-  queued: boolean;
-  schema_version: number;
-} | {
-  groups: LoopGroups;
-  loop: LoopEntry;
-  ok: boolean;
-  scheduler: Scheduler;
-  schema_version: number;
-  updated_at_ms: number;
 };
 export type ReadyResponse = {
   max_snapshot_age_s: number;
@@ -332,7 +275,13 @@ export type V1Requests = {
   postAuthInit: AuthInitRequest;
   postAuthLogin: LoginRequest;
   postBacklog: BacklogRequest;
+  postBacklogClaimNext: ClaimNextBacklogRequest;
+  postBacklogSplitSlice: SplitSliceRequest;
+  postBacklogIdClaim: ClaimBacklogRequest;
   postBacklogIdClose: CloseBacklogRequest;
+  postBacklogIdComplete: CompleteBacklogRequest;
+  postBacklogIdHeartbeat: HeartbeatBacklogRequest;
+  postBacklogIdRelease: ReleaseBacklogRequest;
   postDelegates: DelegateRequest;
   postEstop: EstopRequest;
   postHooksRepair: HookRepairRequest;
@@ -385,7 +334,13 @@ export type V1Responses = {
   getAuthStatus: AuthStatus;
   getBacklog: BacklogResponse;
   postBacklog: BacklogMutationResponse;
+  postBacklogClaimNext: BacklogLeaseResponse;
+  postBacklogSplitSlice: SplitSliceResponse;
+  postBacklogIdClaim: BacklogLeaseResponse;
   postBacklogIdClose: BacklogClosed;
+  postBacklogIdComplete: BacklogLeaseEnded;
+  postBacklogIdHeartbeat: BacklogHeartbeatResponse;
+  postBacklogIdRelease: BacklogLeaseEnded;
   getDelegates: DelegatesResponse;
   postDelegates: DelegateResponse;
   getDoctor: DoctorResponse;

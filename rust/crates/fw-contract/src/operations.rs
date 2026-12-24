@@ -434,6 +434,8 @@ pub enum ReceiptKind {
     AlreadyMergedHistory,
     DroppedByOwner,
     SupersededBy,
+    /// Written by the lease holder's complete request. Close does not accept it.
+    CompletedByClaim,
 }
 
 #[derive(JsonSchema)]

@@ -4,7 +4,7 @@
 
 use fw_contract::{
     AUTH_INIT, AUTH_LOGIN, AUTH_LOGOUT, AUTH_STATUS, CANONICAL_V1_ROUTES, ROUTE_MEDIA_LOCAL, Route,
-    delivery::*, hook_health::*, mailbox::*, operations::*, pairing::*, payload::*, project_memory::*,
+    backlog_claims::*, delivery::*, hook_health::*, mailbox::*, operations::*, pairing::*, payload::*, project_memory::*,
     schedule_incidents::{self, ScheduleIncidentResponse, ScheduleIncidentsResponse, UpdateScheduleIncident},
     schedule_state::{self, ScheduleNotepadResponse, SetScheduleNote}, settings::*, slot_refill::*, turn_events::*, turn_settlement::*,
     token_efficiency::*, work::*,
@@ -77,6 +77,30 @@ fn bodies(route: &Route, schemas: &mut SchemaGenerator) -> (Option<Value>, Optio
         ("POST", "/v1/backlog/{id}/close") => write(
             content::<CloseBacklogRequest>(schemas),
             content::<BacklogClosed>(schemas),
+        ),
+        ("POST", "/v1/backlog/split-slice") => write(
+            content::<SplitSliceRequest>(schemas),
+            content::<SplitSliceResponse>(schemas),
+        ),
+        ("POST", "/v1/backlog/claim-next") => write(
+            content::<ClaimNextBacklogRequest>(schemas),
+            content::<BacklogLeaseResponse>(schemas),
+        ),
+        ("POST", "/v1/backlog/{id}/claim") => write(
+            content::<ClaimBacklogRequest>(schemas),
+            content::<BacklogLeaseResponse>(schemas),
+        ),
+        ("POST", "/v1/backlog/{id}/heartbeat") => write(
+            content::<HeartbeatBacklogRequest>(schemas),
+            content::<BacklogHeartbeatResponse>(schemas),
+        ),
+        ("POST", "/v1/backlog/{id}/release") => write(
+            content::<ReleaseBacklogRequest>(schemas),
+            content::<BacklogLeaseEnded>(schemas),
+        ),
+        ("POST", "/v1/backlog/{id}/complete") => write(
+            content::<CompleteBacklogRequest>(schemas),
+            content::<BacklogLeaseEnded>(schemas),
         ),
         ("POST", "/v1/schedules/{id}/run") => write(
             content::<RunScheduleRequest>(schemas),
@@ -259,6 +283,12 @@ fn main() {
                 | "/v1/prompt"
                 | "/v1/threads/{id}"
                 | "/v1/backlog/{id}/close"
+                | "/v1/backlog/split-slice"
+                | "/v1/backlog/claim-next"
+                | "/v1/backlog/{id}/claim"
+                | "/v1/backlog/{id}/heartbeat"
+                | "/v1/backlog/{id}/release"
+                | "/v1/backlog/{id}/complete"
                 | "/v1/schedules/{id}/run"
                 | schedule_state::NOTEPAD
                 | schedule_incidents::INCIDENTS
@@ -306,6 +336,16 @@ fn main() {
                 responses["409"] = json!({
                     "description": "ML delivery refused. Includes the scrubbed receipt.",
                     "content": content::<RefusedMessageResponse>(&mut schemas)
+                });
+            }
+            if route.method == "POST" && route.path.starts_with("/v1/backlog/") && !route.path.ends_with("/close") {
+                responses["409"] = json!({
+                    "description": "The lease was refused. No task changed owner.",
+                    "content": content::<BacklogLeaseConflict>(&mut schemas)
+                });
+                responses["503"] = json!({
+                    "description": "Main cannot be reached or is not configured. No lease was granted here.",
+                    "content": error
                 });
             }
             responses["2XX"]["content"] = body;
