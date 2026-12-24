@@ -5,7 +5,7 @@ use super::*;
 mod explicit;
 mod launch_gate;
 pub(super) use explicit::{check_explicit, explicit_policy};
-pub(super) use launch_gate::estopped;
+pub(super) use launch_gate::{estop_dir, estopped};
 
 use super::prompt_provider_selection::supported_thread_effort;
 use fw_core::managed_policy::ManagedPolicy;

@@ -96,16 +96,7 @@ pub(super) fn steer_receipt(
 /// Admission checked ESTOP before the wait, so check again. As at admission, a state
 /// directory that cannot be found or read refuses the message.
 fn estop_refusal(cfg: &WebHostConfig) -> Option<Response> {
-    let dir = match cfg.core_dir.clone() {
-        Some(dir) => Some(dir),
-        None => match cfg.prompt_state_dir() {
-            Ok(dir) => dir.or_else(|| {
-                cfg.task_routing_toggles.as_ref().map(|store| store.state_dir().to_owned())
-            }),
-            Err(()) => None,
-        },
-    };
-    match dir {
+    match prompt_dispatch::estop_dir(cfg).ok().flatten() {
         None => Some(error(503, "estop_unavailable")),
         Some(dir) => crate::estop::active(&dir).then(|| error(503, crate::estop::BLOCKED)),
     }

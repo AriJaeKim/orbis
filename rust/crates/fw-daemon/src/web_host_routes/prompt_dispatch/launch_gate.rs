@@ -2,10 +2,19 @@
 
 use super::*;
 
-/// ESTOP is on, or its state cannot be read. Without a thread store there is no
-/// state directory to hold it.
+/// The state directory that holds ESTOP, found as at admission: the core directory,
+/// then the thread store, then the routing toggles. `Err` when the store is unreadable.
+pub(in super::super) fn estop_dir(config: &WebHostConfig) -> Result<Option<std::path::PathBuf>, ()> {
+    if let Some(dir) = &config.core_dir {
+        return Ok(Some(dir.clone()));
+    }
+    Ok(config.prompt_state_dir()?.or_else(|| {
+        config.task_routing_toggles.as_ref().map(|store| store.state_dir().to_owned())
+    }))
+}
+
+/// ESTOP is on, or its state cannot be read. Without any state directory there is
+/// nothing that could hold it.
 pub(in super::super) fn estopped(config: &WebHostConfig) -> bool {
-    config.prompt_threads.as_ref().is_some_and(|threads| {
-        threads.lock().map_or(true, |store| crate::estop::active(store.state_dir()))
-    })
+    estop_dir(config).map_or(true, |dir| dir.is_some_and(|dir| crate::estop::active(&dir)))
 }

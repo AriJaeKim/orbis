@@ -183,7 +183,8 @@ fn stop_during_retrieval_ends_the_wait_and_never_launches() {
     assert_eq!(response.status, 409, "{}", String::from_utf8_lossy(&response.body));
     let turn = turn(&fixture);
     assert_eq!((&turn["status"], &turn["error"]), (&json!("interrupted"), &json!("prompt_interrupted")), "{turn}");
-    assert!(turn["rag_ms"].as_u64().is_none_or(|ms| ms < crate::dynamic_rag::RAG_STAGE_TIMEOUT_MS), "{turn}");
+    let rag_ms = turn["rag_ms"].as_u64().expect("the ended search was timed");
+    assert!((RETRIEVAL_TIME_MS..crate::dynamic_rag::RAG_STAGE_TIMEOUT_MS).contains(&rag_ms), "{turn}");
     assert_never_launched(&fixture, &turn);
 }
 
@@ -201,6 +202,7 @@ fn estop_during_retrieval_never_launches() {
     assert_eq!((response.status, &body["error"]["code"]), (503, &json!(crate::estop::BLOCKED)), "{body}");
     let turn = turn(&fixture);
     assert_eq!(turn["status"], "failed", "{turn}");
+    assert!(turn["rag_ms"].as_u64().is_some_and(|ms| ms >= RETRIEVAL_TIME_MS), "{turn}");
     assert_never_launched(&fixture, &turn);
 }
 

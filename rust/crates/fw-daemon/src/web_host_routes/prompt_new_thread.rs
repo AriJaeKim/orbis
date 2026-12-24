@@ -25,6 +25,8 @@ pub(super) fn assign_id(req: &mut PromptRequest) -> Result<Option<String>, Respo
         || req.target_node.is_some()
         || req.ad_hoc == Some(true)
         || req.save_to_backlog == Some(true)
+        // Delivery runs before creation, so it would act on an unrelated running thread.
+        || req.delivery_mode.is_some()
         // A recorded turn saves its own prompt, so a first message would be a second copy.
         || (req.record_in_thread && create.initial_message.is_some())
     {
