@@ -274,9 +274,10 @@ impl SubstParenState {
             return;
         }
         // Arrays (`x=(`), extglobs (`@(`), arithmetic (`((`), and `[[ ... ]]` groups
-        // hold data. A real subshell follows whitespace, a separator, or a keyword: any other word
-        // ends the command position.
-        let keyword = |p: u8| self.cmd_pos && (p.is_ascii_alphabetic() || matches!(p, b'!' | b'{'));
+        // hold data. A real subshell follows whitespace, a separator, a keyword, `time --`, or the
+        // name after `coproc`: any other word ends the command position.
+        let keyword =
+            |p: u8| self.cmd_pos && (p.is_ascii_alphanumeric() || b"!{-_].:/".contains(&p));
         let glued = !prev.is_none_or(|p| {
             p.is_ascii_whitespace() || matches!(p, b';' | b'|' | b'&' | b')') || keyword(p)
         });

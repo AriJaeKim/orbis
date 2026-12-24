@@ -1,7 +1,8 @@
 //! Bounded literal command context. Never reads the host environment or filesystem.
 #![forbid(unsafe_code)]
 use super::{
-    file_removal, git_commands, listings, normalized_tail, windows_hardline, wrappers, Failure,
+    file_removal, git_commands, listings, normalized_tail, tool_commands, windows_hardline,
+    wrappers, Failure,
 };
 use regex::Regex;
 use std::sync::OnceLock;
@@ -367,7 +368,7 @@ fn string_group<'a>(cap: &regex::Captures<'a>, first: usize) -> &'a str {
         .map_or("", |m| m.as_str())
 }
 
-fn extract_quoted_list(list_src: &str) -> String {
+pub(super) fn extract_quoted_list(list_src: &str) -> String {
     static ITEM: OnceLock<Regex> = OnceLock::new();
     ITEM.get_or_init(|| Regex::new(STRING).unwrap())
         .captures_iter(list_src)
@@ -407,8 +408,9 @@ pub(super) fn embedded(exe: &str, args: &[String]) -> Result<Vec<String>, ()> {
         }
         return Ok(out);
     }
+    let mut out = tool_commands::carried(exe, args);
     if !is_interpreter_name(exe) {
-        return Ok(Vec::new());
+        return Ok(out);
     }
     static CALL: OnceLock<Regex> = OnceLock::new();
     static ARGV_LIST: OnceLock<Regex> = OnceLock::new();
@@ -432,7 +434,6 @@ pub(super) fn embedded(exe: &str, args: &[String]) -> Result<Vec<String>, ()> {
         ))
         .unwrap()
     });
-    let mut out = Vec::new();
     for a in args {
         for cap in call.captures_iter(a) {
             let value = string_group(&cap, 2);

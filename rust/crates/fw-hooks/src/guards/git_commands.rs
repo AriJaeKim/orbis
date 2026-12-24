@@ -336,3 +336,34 @@ pub(super) fn check_symbolic_ref(
         .chain(target)
         .find_map(|name| check_ref(normalize_ref(name), protected, "protected-branch"))
 }
+
+/// Whether `git config` gives a command to an alias, which a later `git` can run.
+pub(super) fn sets_alias(args: &[String]) -> bool {
+    let reads = |word: &String| {
+        let word = word.to_ascii_lowercase();
+        let action = word.strip_prefix("--").unwrap_or(&word);
+        matches!(action, "list" | "remove-section") || {
+            let named = action.starts_with("get") || action.starts_with("unset");
+            named && (word.starts_with("--") || args.first().is_some_and(|x| *x == *action))
+        }
+    };
+    let at = args
+        .iter()
+        .position(|word| word.to_ascii_lowercase().starts_with("alias."));
+    at.is_some_and(|at| {
+        let value = args[at + 1..].iter().any(|word| !word.starts_with("--"));
+        value && !args[..at].iter().any(reads)
+    })
+}
+
+/// Whether the words set an alias through the variables that Git reads its settings from.
+pub(super) fn sets_alias_variable(words: &[String]) -> bool {
+    let named = words.iter().any(|word| {
+        let word = word.to_ascii_uppercase();
+        word.contains("GIT_CONFIG_KEY_") || word.contains("GIT_CONFIG_PARAMETERS")
+    });
+    named && {
+        let alias = |word: &String| word.to_ascii_lowercase().contains("alias.");
+        words.iter().any(alias)
+    }
+}

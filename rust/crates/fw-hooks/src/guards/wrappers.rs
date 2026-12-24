@@ -8,8 +8,8 @@
 pub(super) use super::wrapper_options::is_wrapper;
 use super::wrapper_options::{is_architecture, is_lookup_only, wrapper_options};
 use super::{
-    command_context as context, directories, redirects, start_process, windows_hardline, Checked,
-    Failure::Invalid,
+    command_context as context, directories, positional, redirects, start_process,
+    windows_hardline, Checked, Failure::Invalid,
 };
 
 pub(super) fn is_shell_keyword(word: &str) -> bool {
@@ -63,7 +63,20 @@ pub(super) fn is_env_assignment(word: &str) -> bool {
 
 /// An expansion in command position. When it is empty, the next word is the command.
 pub(super) fn may_expand_to_nothing(word: &str) -> bool {
-    word.is_empty() || (word.starts_with('$') && !word.contains(['/', '\\', '=', '.', '[']))
+    word.is_empty()
+        || (word.starts_with('$') && !word.contains(['/', '\\', '=', '.', '[']))
+        || is_one_expansion(word)
+}
+
+/// Whether all of the word is one `${...}`.
+fn is_one_expansion(word: &str) -> bool {
+    let mut open = 0usize;
+    let end = word.bytes().position(|b| {
+        open += usize::from(b == b'{');
+        open -= usize::from(b == b'}' && open > 0);
+        b == b'}' && open == 0
+    });
+    word.starts_with("${") && end == Some(word.len() - 1)
 }
 
 pub(super) fn peel_wrappers(mut parts: &[String]) -> Option<(&str, &[String])> {
@@ -637,12 +650,18 @@ fn posix_shell_command(exe: &str, args: &[String]) -> Checked<String> {
         }
     }
     if command {
-        return operand.cloned().ok_or(Invalid);
+        let given: Vec<String> = it.cloned().collect();
+        return Ok(positional::script(operand.ok_or(Invalid)?, &given));
     }
     // A script operand runs instead of standard input, unless it is that input.
     let script = operand.filter(|path| !redirects::is_stdin_path(path));
     let text = redirects::here_string(args).filter(|_| stdin || script.is_none());
-    Ok(text.unwrap_or_default().to_owned())
+    // The operands of `-s` are the arguments, and `/dev/stdin` is the name of the script.
+    let shell = exe.to_owned();
+    let name = (stdin || operand.is_none()).then_some(&shell);
+    let given = name.into_iter().chain(operand).chain(it);
+    let given: Vec<String> = given.cloned().collect();
+    Ok(positional::script(text.unwrap_or_default(), &given))
 }
 
 pub(super) fn shell_command(exe: &str, args: &[String]) -> Checked<String> {

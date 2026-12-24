@@ -375,8 +375,8 @@ impl<'a> Scanner<'a> {
     }
 }
 
-/// The text without the line continuations directly after `$`, `<`, `>`, and `=`, where they would
-/// hide an operator such as `$(`, `<<`, or `=(`.
+/// The text without the line continuations directly after `$`, `<`, `>`, `=`, and parentheses, where
+/// they would hide an operator such as `$(`, `<<`, `=(`, or `((`.
 pub(super) fn joined_operators(text: &str) -> Option<String> {
     if !text.contains("\\\n") {
         return None;
@@ -384,7 +384,7 @@ pub(super) fn joined_operators(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut from = 0;
-    for (at, _) in text.match_indices(['$', '<', '>', '=']) {
+    for (at, _) in text.match_indices(['$', '<', '>', '=', '(', ')']) {
         let end = skip_continuations(bytes, at + 1);
         if end > at + 1 {
             out.push_str(&text[from..=at]);
@@ -476,6 +476,7 @@ fn powershell_comments(text: &str, after_operators: bool) -> (Option<String>, Ve
         } else if ch == '`' {
             let escaped = text[end..].chars().next();
             end += escaped.map_or(0, char::len_utf8);
+            end += usize::from(escaped == Some('\r') && text[end..].starts_with('\n'));
             word_start = matches!(escaped, Some('\r' | '\n'));
             if mode == Mode::Start && !word_start {
                 mode = Mode::Arguments;

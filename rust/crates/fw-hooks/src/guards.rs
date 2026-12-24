@@ -82,6 +82,8 @@ mod command_regressions_r30;
 #[cfg(test)]
 mod command_regressions_r31;
 #[cfg(test)]
+mod command_regressions_r32;
+#[cfg(test)]
 mod command_regressions_r4;
 #[cfg(test)]
 mod command_regressions_r5;
@@ -102,6 +104,7 @@ mod document_ends;
 mod ends;
 mod evaluated;
 mod expansions;
+mod extglob;
 mod fetch_download;
 mod fetch_exec;
 mod fetch_subst;
@@ -126,8 +129,11 @@ use path_text::absolute;
 pub use path_text::candidate;
 pub(crate) use path_text::{in_workspace, normalized_tail, windows_prefix};
 mod pipelines;
+mod positional;
 mod printf;
 mod protected_branches;
+mod ps_aliases;
+mod ps_computed;
 mod ps_parens;
 mod ps_text;
 mod redirects;
@@ -135,15 +141,18 @@ mod script_text;
 mod self_repo;
 mod shell;
 mod start_process;
+mod streams;
 mod subst_state;
 mod text_readings;
 mod tmux;
+mod tool_commands;
 mod unicode;
 mod variables;
 mod whatif;
 mod windows_hardline;
 mod wrapper_options;
 mod wrappers;
+mod xargs;
 pub type Checked<T> = Result<T, Failure>;
 
 /// Built-in deobfuscated command-guard verdict for daemon guard preview.

@@ -8,7 +8,7 @@ use super::ansi_c::{
 };
 use super::deobfuscate::ScanBudget;
 use super::text_readings::Readings;
-use super::{ends, held_commands, heredoc, wrappers};
+use super::{ends, fetch_exec, held_commands, heredoc, streams, wrappers};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -17,6 +17,10 @@ const PROMPTS: [&str; 6] = ["ENV", "PS4", "PS0", "PS1", "PS2", PROMPT_COMMAND];
 const PROMPT_COMMAND: &str = "PROMPT_COMMAND";
 /// The most bytes of a value that others are put into.
 const MAX_VALUE: usize = 65_536;
+/// Lines of an input that `read` gets.
+const MAX_LINES: usize = 64;
+/// Statements of a group before a pipe, and names that `read` writes to.
+const MAX_GROUP: usize = 16;
 
 pub(super) struct Word {
     pub(super) raw: Range<usize>,
@@ -31,6 +35,13 @@ pub(super) struct Statement {
     pub(super) end: usize,
     /// The texts of its here-strings and here-documents, and whether standard input reads them.
     pub(super) inputs: Vec<(bool, String)>,
+    pub(super) redirects: Vec<Redirect>,
+}
+
+/// A redirection to or from a file, with its descriptor and operator, and the target alone.
+pub(super) struct Redirect {
+    pub(super) all: Range<usize>,
+    pub(super) target: Range<usize>,
 }
 
 /// The commands that Bash can run from the values in the text.
@@ -48,6 +59,7 @@ pub(super) fn commands(text: &str) -> Readings {
         "readarray",
         "alias",
         BASH_ALIASES,
+        PROMPT_COMMAND,
         "compgen",
         "complete",
         "<<",
@@ -55,14 +67,19 @@ pub(super) fn commands(text: &str) -> Readings {
         "\"",
         "\\",
         "$(",
+        ">(",
+        "xargs",
+        "parallel",
         "`",
     ];
     if features.iter().any(|feature| text.contains(feature)) {
-        let statements = statements(text, left);
+        let mut statements = statements(text, left);
+        piped_reads(text, &mut statements, left);
         appended_indexes(text, &statements, left, &mut found);
         options(&statements, left, &mut found);
         substituted(text, &statements, left, &mut found);
         aliases::commands(text, &statements, left, &mut found);
+        streams::commands(text, &statements, &mut found);
         inputs(text, &statements, &mut found);
         if text.contains(PROMPT_COMMAND) {
             printed_prompts(&statements, &mut found);
@@ -152,19 +169,35 @@ fn appended_indexes(text: &str, statements: &[Statement], left: &mut usize, foun
             held.0.push_str(&value);
             held.1 |= appends || split || filled;
         }
-        // `let "$x$y"` puts values together too.
-        let words = statement.words.iter().skip_while(|x| x.text != "let");
-        for word in words.skip(1) {
-            let (value, filled) = with_values(&word.text, &values, left);
-            if filled {
-                indexes(&value, false, left, found);
-            }
-        }
+        // `let "$x$y"`, `[[ $x$y -eq 0 ]]`, and `${z:$x$y}` put values together too.
+        joined_words(&statement.words, &values, left, found);
+    }
+    // An assignment that is written later can run first, as in a function or a loop.
+    for statement in statements {
+        joined_words(&statement.words, &values, left, found);
     }
     let mut joined: Vec<_> = values.into_values().filter(|(_, joined)| *joined).collect();
     joined.sort_unstable();
     for (value, _) in joined {
         indexes(&value, false, left, found);
+    }
+}
+
+/// The commands in the indexes of words that hold several values, or one between other text.
+fn joined_words(
+    words: &[Word],
+    values: &HashMap<String, (String, bool)>,
+    left: &mut usize,
+    found: &mut Readings,
+) {
+    if !values.values().any(|(value, _)| value.contains('[')) {
+        return;
+    }
+    for word in words.iter().filter(|word| word.text.contains('$')) {
+        let (value, filled) = with_values(&word.text, values, left);
+        if filled && value.contains('[') {
+            indexes(&value, false, left, found);
+        }
     }
 }
 
@@ -383,7 +416,7 @@ pub(super) fn statements(text: &str, left: &mut usize) -> Vec<Statement> {
             continue;
         }
         match b {
-            b'\n' | b';' | b'|' | b'&' | b'(' | b')' => {
+            b'\n' | b';' | b'|' | b'&' | b'(' | b')' if !text[i..].starts_with("&>") => {
                 now.end = i;
                 done.push(std::mem::take(&mut now));
                 i += 1;
@@ -398,10 +431,11 @@ pub(super) fn statements(text: &str, left: &mut usize) -> Vec<Statement> {
                     i = end;
                 }
             }
-            b'<' | b'>' if bytes.get(i + 1) != Some(&b'(') => {
+            b'<' | b'>' | b'&' if bytes.get(i + 1) != Some(&b'(') => {
                 let fd = now
                     .words
                     .pop_if(|word| word.raw.end == i && is_descriptor(&word.text));
+                let start = fd.as_ref().map_or(i, |word| word.raw.start);
                 let stdin = fd.is_none_or(|word| word.text.bytes().all(|b| b == b'0'));
                 if let Some(op) = heredoc::parse_heredoc_operator(text, i) {
                     i = op.end;
@@ -424,6 +458,9 @@ pub(super) fn statements(text: &str, left: &mut usize) -> Vec<Statement> {
                 }
                 if string {
                     now.inputs.push((stdin, unquote(&text[i..end], left)));
+                } else {
+                    let (all, target) = (start..end, i..end);
+                    now.redirects.push(Redirect { all, target });
                 }
                 i = end;
             }
@@ -463,6 +500,67 @@ fn printed(commands: &str, left: &mut usize) -> Option<String> {
         }
     }
     out.map(|text| text.trim_end_matches('\n').to_owned())
+}
+
+/// Give each `read` after a pipe the text that the commands before the pipe print. With `lastpipe`,
+/// it writes to a variable of the shell itself.
+fn piped_reads(text: &str, statements: &mut [Statement], left: &mut usize) {
+    for at in 1..statements.len() {
+        let after = &text[statements[at - 1].end..];
+        let piped = after.starts_with('|') && !after.starts_with("||");
+        if !piped || !statements[at].words.iter().any(|x| x.text == "read") {
+            continue;
+        }
+        // The output of a group is that of the statements before its end.
+        let is_group = |x: &Statement| x.words.first().is_none_or(|word| word.text == "}");
+        let from = if is_group(&statements[at - 1]) {
+            at.saturating_sub(MAX_GROUP)
+        } else {
+            at - 1
+        };
+        let words = statements[from..at].iter().find_map(|x| x.words.first());
+        let Some(start) = words.map(|word| word.raw.start) else {
+            continue;
+        };
+        if let Some(output) = printed(&text[start..statements[at - 1].end], left) {
+            statements[at].inputs.push((true, output));
+        }
+    }
+}
+
+/// The values that a command such as `read a b` can write to `target`: its input, and what is left
+/// of it after the fields of the names before the target.
+pub(super) fn read_values(
+    statements: &[Statement],
+    statement: &Statement,
+    target: &str,
+) -> Vec<String> {
+    let mut values: Vec<String> = statement.inputs.iter().map(|x| x.1.clone()).collect();
+    let names = statement.words.iter().skip_while(|x| x.text != "read");
+    let names = names.skip(1).take_while(|x| x.text != target).count();
+    let words = statements.iter().flat_map(|x| &x.words);
+    let mut separators: Vec<&str> = words.filter_map(|x| x.text.strip_prefix("IFS=")).collect();
+    separators.push(" \t");
+    separators.dedup();
+    for (_, input) in &statement.inputs {
+        for separators in separators.iter().rev().take(MAX_GROUP) {
+            let is_blank = |c: char| c.is_whitespace() && separators.contains(c);
+            let mut rest: Vec<&str> = input.lines().take(MAX_LINES).collect();
+            for _ in 0..=names.min(MAX_GROUP) {
+                // The target can also be before other names, which get the later fields.
+                let fields = rest.iter().map(|x| x.split(|c| separators.contains(c)));
+                let first: Vec<&str> = fields.filter_map(|mut x| x.next()).collect();
+                values.extend([rest.join("\n"), first.join("\n")]);
+                for line in &mut rest {
+                    let after = line.split_once(|c| separators.contains(c));
+                    *line = after.map_or("", |x| x.1).trim_start_matches(is_blank);
+                }
+            }
+        }
+    }
+    values.sort_unstable();
+    values.dedup();
+    values
 }
 
 fn blanks(text: &str) -> usize {
@@ -615,6 +713,7 @@ fn inputs(text: &str, statements: &[Statement], found: &mut Readings) {
     for statement in statements {
         let shared = statement.words.is_empty()
             || evaluated_words(statement).any(|word| functions.contains(word) || reads(word))
+            || script_reads(statement)
             || statement
                 .words
                 .iter()
@@ -631,6 +730,15 @@ fn inputs(text: &str, statements: &[Statement], found: &mut Readings) {
             }
         }
     }
+}
+
+/// Whether the script of `bash -c` runs its standard input.
+fn script_reads(statement: &Statement) -> bool {
+    let words: Vec<_> = statement.words.iter().map(|x| x.text.clone()).collect();
+    let script = |x: &String| x.starts_with('-') && x.contains('c');
+    words.iter().any(script)
+        && wrappers::peel_wrappers(&words)
+            .is_some_and(|(exe, args)| fetch_exec::executes_stdin(base(exe), args, 0))
 }
 
 /// The words of the commands that `eval` runs.
@@ -680,7 +788,8 @@ fn printed_prompts(statements: &[Statement], found: &mut Readings) {
         };
         if words().any(written) {
             let values = words().filter(|x| x.contains(' ')).map(str::to_owned);
-            let inputs = statement.inputs.iter().map(|x| x.1.clone());
+            let target = words().find(|word| written(word)).unwrap_or_default();
+            let inputs = read_values(statements, statement, target);
             let printed = printed_to(statement).map(|x| x.1);
             found.add("", values.chain(inputs).chain(printed).collect());
         }

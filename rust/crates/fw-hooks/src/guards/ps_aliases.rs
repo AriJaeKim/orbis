@@ -1,0 +1,318 @@
+//! The commands that PowerShell runs by another name: through an alias that the same text defines,
+//! or through `. name`, which runs a command as `& name` does. Text is read, never executed.
+#![forbid(unsafe_code)]
+
+use super::ps_text::{fold_quotes, is_blank, starts_line_comment, string_end};
+use std::collections::HashMap;
+use std::ops::Range;
+
+/// The most values of one alias that are read one by one.
+const MAX_VALUES: usize = 8;
+/// The most aliases that one text can define.
+const MAX_ALIASES: usize = 64;
+/// The longest name of a command that is read. A longer word is a group, or a name that is reported.
+const MAX_NAME: usize = 1 << 10;
+
+/// A statement or a stage of a pipeline: the place of each word in the text.
+type Command = Vec<Range<usize>>;
+
+/// The text with each alias as the command that it names, and with `&` for the dot of a call. The
+/// flag tells whether a limit left some aliases out.
+pub(super) fn readings(text: &str) -> (Vec<String>, bool) {
+    let commands = commands(text);
+    let mut aliases: HashMap<String, Vec<String>> = HashMap::new();
+    let mut truncated = false;
+    for command in &commands {
+        let long = command.first().filter(|word| word.len() > MAX_NAME);
+        truncated |= long.is_some_and(|word| {
+            let start = text[word.start..].chars().take(8).collect::<String>();
+            start
+                .to_lowercase()
+                .trim_start_matches("${")
+                .contains("alias")
+        });
+        if let Some((name, value)) = definition(text, command) {
+            let full = aliases.len() == MAX_ALIASES && !aliases.contains_key(&name);
+            if full || name.len() > MAX_NAME {
+                truncated = true;
+                break;
+            }
+            let values = aliases.entry(name).or_default();
+            if !values.contains(&value) {
+                truncated |= values.len() == MAX_VALUES;
+                values.push(value);
+                values.truncate(MAX_VALUES);
+            }
+        }
+    }
+    let most = aliases.values().map(Vec::len).max().unwrap_or(1);
+    let mut found = Vec::new();
+    for choice in 0..most {
+        let mut out = String::with_capacity(text.len());
+        let mut from = 0;
+        for command in &commands {
+            let Some(program) = command.first() else {
+                continue;
+            };
+            let word = &text[program.clone()];
+            let new = match word {
+                "." if calls_command(text, command) => Some("&".to_owned()),
+                _ if word.len() > MAX_NAME => None,
+                _ => resolve(&plain(word), &aliases, choice),
+            };
+            if let Some(new) = new {
+                out.push_str(&text[from..program.start]);
+                out.push_str(&new);
+                from = program.end;
+            }
+        }
+        if from > 0 {
+            out.push_str(&text[from..]);
+            if !found.contains(&out) {
+                found.push(out);
+            }
+        }
+    }
+    (found, truncated)
+}
+
+/// Whether `.` runs a command here. A path or one variable alone is a script to load.
+fn calls_command(text: &str, command: &Command) -> bool {
+    command.get(1).is_some_and(|word| {
+        let word = &text[word.clone()];
+        !(word.contains('$') && (command.len() == 2 || word.contains(['\\', '/'])))
+    })
+}
+
+/// The command that a name stands for in the end. An alias of itself stands for nothing.
+fn resolve(name: &str, aliases: &HashMap<String, Vec<String>>, choice: usize) -> Option<String> {
+    let mut value = None;
+    let mut name = name.to_owned();
+    for _ in 0..=aliases.len() {
+        let Some(values) = aliases.get(&name) else {
+            return value;
+        };
+        let next = &values[choice.min(values.len() - 1)];
+        name = plain(next);
+        value = Some(next.clone());
+    }
+    None
+}
+
+/// The word without its quotes and escapes, in lower case.
+fn plain(word: &str) -> String {
+    fold_quotes(word)
+        .replace(['\'', '"', '`'], "")
+        .to_lowercase()
+}
+
+/// The name on a drive such as `alias:zz`.
+fn on_alias_drive(path: &str) -> Option<&str> {
+    let (drive, name) = path.split_once(':')?;
+    let drive = drive.rsplit_once("::").map_or(drive, |(_, drive)| drive);
+    (drive == "alias").then(|| name.trim_start_matches([':', '\\', '/']))
+}
+
+/// The alias that a command defines, and the text of its value.
+fn definition(text: &str, command: &Command) -> Option<(String, String)> {
+    let (program, args) = command.split_first()?;
+    let raw = |at: &Range<usize>| text[at.clone()].to_owned();
+    let value_of = |raw: String| match plain(&raw) {
+        // A name in quotes needs an operator to run.
+        value if value.contains(char::is_whitespace) => format!("& {raw}"),
+        _ if raw.starts_with(['$', '(']) => format!("& {raw}"),
+        _ => fold_quotes(&raw).replace(['\'', '"', '`'], ""),
+    };
+    if program.len() > MAX_NAME {
+        return None;
+    }
+    let word = plain(&text[program.clone()]);
+    if let Some(variable) = word.strip_prefix('$') {
+        let variable = variable.trim_start_matches('{');
+        let (variable, glued) = variable.split_once('=').unwrap_or((variable, ""));
+        let name = on_alias_drive(variable.trim_end_matches('}'))?.to_owned();
+        if !glued.is_empty() {
+            let raw = text[program.clone()].split_once('=')?.1.to_owned();
+            return Some((name, value_of(raw)));
+        }
+        let mut rest = args.iter().map(raw);
+        let value = match word.ends_with('=') {
+            true => rest.next()?,
+            false => match rest.next()?.strip_prefix('=')? {
+                "" => rest.next()?,
+                value => value.to_owned(),
+            },
+        };
+        return Some((name, value_of(value)));
+    }
+    let program = word.rsplit('\\').next().unwrap_or(&word);
+    let program = program.trim_end_matches(".exe");
+    let on_drive = match program {
+        "sal" | "set-alias" | "nal" | "new-alias" => false,
+        "si" | "set-item" | "ni" | "new-item" | "sc" | "set-content" => true,
+        "cp" | "copy" | "cpi" | "copy-item" | "rni" | "ren" | "rename-item" => true,
+        _ => return None,
+    };
+    let (mut path, mut name, mut value) = (None, None, None);
+    let mut words = args.iter().map(raw).peekable();
+    let mut positional = Vec::new();
+    while let Some(word) = words.next() {
+        let Some(option) = word.strip_prefix(['-', '\u{2013}', '\u{2014}', '\u{2015}']) else {
+            positional.push(word);
+            continue;
+        };
+        let option = plain(option);
+        let (option, glued) = match option.split_once(':') {
+            Some((option, _)) => (
+                option.to_owned(),
+                word.split_once(':').map(|(_, x)| x.to_owned()),
+            ),
+            None => (option, None),
+        };
+        let is = |full: &str| !option.is_empty() && full.starts_with(option.as_str());
+        if ["force", "passthru", "confirm", "whatif", "verbose", "debug"]
+            .into_iter()
+            .any(is)
+        {
+            continue;
+        }
+        let glued = glued.filter(|x| !x.is_empty());
+        let Some(argument) = glued.or_else(|| words.next()) else {
+            break;
+        };
+        if is("name") || is("newname") {
+            name = Some(argument);
+        } else if is("value") || is("destination") {
+            value = Some(argument);
+        } else if is("path") || is("literalpath") {
+            path = Some(argument);
+        }
+    }
+    let mut positional = positional.into_iter();
+    if on_drive {
+        let path = plain(&path.or_else(|| positional.next())?);
+        let from = on_alias_drive(&path)?.to_owned();
+        let to = value.or_else(|| positional.next());
+        if program.starts_with(['c', 'r']) {
+            let to = plain(&to.or(name)?);
+            return Some((on_alias_drive(&to).unwrap_or(&to).to_owned(), from));
+        }
+        let name = if from.is_empty() { plain(&name?) } else { from };
+        return Some((name, value_of(to?)));
+    }
+    let name = plain(&name.or_else(|| positional.next())?);
+    Some((name, value_of(value.or_else(|| positional.next())?)))
+}
+
+/// The commands of a text, with those in groups and blocks.
+fn commands(text: &str) -> Vec<Command> {
+    let mut found: Vec<Command> = Vec::new();
+    // The commands around the group that is read, and the word that the group is in.
+    let mut around: Vec<(usize, Option<usize>)> = Vec::new();
+    found.push(Vec::new());
+    let mut current = 0;
+    let mut word: Option<usize> = None;
+    let mut i = 0;
+    macro_rules! end_word {
+        () => {
+            if let Some(start) = word.take() {
+                found[current].push(start..i);
+            }
+        };
+    }
+    macro_rules! next_command {
+        () => {
+            found.push(Vec::new());
+            current = found.len() - 1;
+        };
+    }
+    while let Some(c) = text[i..].chars().next() {
+        if word.is_none() && starts_line_comment(text, i) {
+            i += text[i..].find(['\r', '\n']).unwrap_or(text.len() - i);
+            continue;
+        }
+        if text[i..].starts_with("<#") {
+            end_word!();
+            i += text[i..].find("#>").map_or(text.len() - i, |at| at + 2);
+            continue;
+        }
+        if let Some(end) = string_end(text, i) {
+            word.get_or_insert(i);
+            i = end.max(i + c.len_utf8());
+            continue;
+        }
+        match c {
+            '`' => {
+                let next = &text[i + 1..];
+                if next.starts_with(['\r', '\n']) {
+                    end_word!();
+                    i += if next.starts_with("\r\n") { 3 } else { 2 };
+                } else {
+                    word.get_or_insert(i);
+                    i += 1 + next.chars().next().map_or(0, char::len_utf8);
+                }
+                continue;
+            }
+            '(' | '{' => {
+                // `${name}` is one word.
+                let name = c == '{' && text[..i].ends_with('$');
+                let end = name.then(|| text[i..].find('}')).flatten();
+                if let Some(end) = end {
+                    i += end + 1;
+                    continue;
+                }
+                around.push((current, word.take().or(Some(i))));
+                next_command!();
+            }
+            ')' | '}' => {
+                end_word!();
+                if let Some((outer, start)) = around.pop() {
+                    (current, word) = (outer, start);
+                } else {
+                    next_command!();
+                }
+                i += 1;
+                // The word of a block ends with it.
+                if c == '}' {
+                    end_word!();
+                }
+                continue;
+            }
+            ';' | '|' | '&' | '\n' | '\r' => {
+                end_word!();
+                next_command!();
+            }
+            c if is_blank(c) => end_word!(),
+            _ => {
+                word.get_or_insert(i);
+            }
+        }
+        i += c.len_utf8();
+    }
+    end_word!();
+    // The value of an assignment is a command too.
+    let values: Vec<Command> = found
+        .iter()
+        .filter_map(|command| {
+            let first = command.first()?;
+            if !text[first.start..].starts_with('$') {
+                return None;
+            }
+            let at = command
+                .iter()
+                .take(2)
+                .position(|word| text[word.clone()].contains('='))?;
+            let word = &command[at];
+            let start = word.start + text[word.clone()].find('=')? + 1;
+            let glued = (start < word.end).then_some(start..word.end);
+            let value: Command = glued
+                .into_iter()
+                .chain(command[at + 1..].to_vec())
+                .collect();
+            (!value.is_empty()).then_some(value)
+        })
+        .collect();
+    found.extend(values);
+    found.sort_by_key(|command| command.first().map(|word| word.start));
+    found
+}

@@ -47,7 +47,8 @@ pub(super) fn needs_branch_inspection(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     // The quotes are gone, since `git-"rebase"` is the same program.
     let bare = low.replace(['\'', '"'], "");
-    if any_word(&bare, is_git_write_verb) {
+    // `exec=git` and `alias.p=push` name a command after the sign.
+    if any_word(&bare, is_git_write_verb) || mentions_git(&bare.replace(['=', '+', '!'], " ")) {
         return true;
     }
     [
@@ -709,6 +710,7 @@ fn check_verb(
         "fetch" | "pull" => Ok(check_fetch(rest, protected)),
         "subtree" => check_subtree(rest, protected, unqualified),
         "worktree" => Ok(check_worktree(rest, protected)),
+        "config" if git_commands::sets_alias(rest) => Ok(Some("dynamic-git-alias")),
         "symbolic-ref" => Ok(git_commands::check_symbolic_ref(rest, protected, current)),
         "commit" if protected(current) => Ok(Some("protected-commit")),
         "merge" | "cherry-pick" | "revert" | "am" | "rebase" | "reset" => {

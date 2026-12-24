@@ -51,16 +51,12 @@ impl<'a> Aliases<'a> {
                     continue;
                 }
                 if let Some((name, value, appends)) = element(rest) {
-                    let held = aliases.values.get(&name).filter(|_| appends);
-                    for held in held.cloned().into_iter().flatten().take(MAX_LINES) {
-                        aliases.add(&name, &(held + &value));
-                    }
-                    aliases.add(&name, &value);
+                    aliases.add_element(&name, &value, appends);
                 } else if let Some((name, _)) = key(rest) {
                     // `printf -v` prints to the element, and `read` writes its input there.
                     let printed = printed_to(statement).map(|x| x.1);
-                    let inputs = statement.inputs.iter().map(|x| x.1.clone());
-                    for value in inputs.chain(printed) {
+                    let inputs = evaluated::read_values(statements, statement, &word.text);
+                    for value in inputs.into_iter().chain(printed) {
                         aliases.add(name, value.trim_end_matches('\n'));
                     }
                 }
@@ -71,7 +67,7 @@ impl<'a> Aliases<'a> {
                 let mut plain = Vec::new();
                 for word in words {
                     match element(&word.text) {
-                        Some((name, value, _)) => aliases.add(&name, &value),
+                        Some((name, value, appends)) => aliases.add_element(&name, &value, appends),
                         None => plain.push(word.text),
                     }
                 }
@@ -99,6 +95,15 @@ impl<'a> Aliases<'a> {
                 }
             }
         }
+    }
+
+    /// Add the value of an element, also after each value that `+=` appends it to.
+    fn add_element(&mut self, name: &str, value: &str, appends: bool) {
+        let held = self.values.get(name).filter(|_| appends).cloned();
+        for held in held.into_iter().flatten().take(MAX_LINES) {
+            self.add(name, &(held + value));
+        }
+        self.add(name, value);
     }
 
     fn add(&mut self, name: &str, value: &str) {

@@ -3,7 +3,7 @@
 
 use super::ansi_c::{is_shell_comment_start, skip_continuations, skip_dollar};
 use super::shell::NESTING;
-use super::{ends, lex_words};
+use super::{ends, lex_words, wrappers};
 
 /// The offset after the parameter of the expansion whose `{` is before `at`: a name, a number, or a
 /// special character, with an optional index.
@@ -238,11 +238,24 @@ fn other_kinds(operators: &[u8]) -> Vec<Keep> {
     [Keep::Defaults].into_iter().chain(alternatives).collect()
 }
 
+/// Whether the command can start after this word: a keyword, an assignment, or a wrapper with its
+/// options.
+fn is_prefix(word: &str) -> bool {
+    let name = word.rsplit('/').next().unwrap_or("");
+    matches!(word, "{" | "time")
+        || wrappers::is_env_assignment(word)
+        || word.starts_with('-')
+        || wrappers::is_shell_keyword(name)
+        || wrappers::is_wrapper(name)
+}
+
 impl Words {
     fn copy(&mut self, text: &str, outside: bool, depth: usize, out: &mut String) {
         let bytes = text.as_bytes();
         let shell = self.quotes == Quotes::Shell;
         let (mut quoted, mut i) = (outside, 0);
+        // The start of a word at which the command could start.
+        let mut word = None;
         while let Some(ch) = text[i..].chars().next().filter(|_| self.steps > 0) {
             let mut end = i + ch.len_utf8();
             match ch {
@@ -282,9 +295,20 @@ impl Words {
                         (self.place, self.start) = (0, true);
                     }
                 }
+                // A group starts a command in any place, as after the name of a function.
+                '{' if !quoted && text[end..].starts_with(char::is_whitespace) => {
+                    (self.place, self.start) = (0, true);
+                }
                 _ => {}
             }
-            self.start &= matches!(ch, ';' | '|' | '&' | '(' | ')' | '"') || ch.is_whitespace();
+            let ends = ch.is_whitespace() && !quoted;
+            if ends && word.take().is_some_and(|from| is_prefix(&text[from..i])) {
+                self.start = true;
+            }
+            if self.start && !matches!(ch, ';' | '|' | '&' | '(' | ')' | '"') && !ch.is_whitespace()
+            {
+                (word, self.start) = (Some(i), false);
+            }
             out.push_str(&text[i..end]);
             i = end;
         }
