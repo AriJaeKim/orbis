@@ -84,6 +84,7 @@ mod oss_harvest;
 mod pace;
 pub mod pairing;
 pub mod pairing_auth;
+pub mod peer_identity;
 mod file_policy;
 pub mod memory_files;
 mod personal_rag;
