@@ -496,6 +496,19 @@ fn pr_watcher_drafts_ci_repair_and_plans_builds_merge_train() {
         )
         .unwrap();
     assert!(draft.is_drafted(), "expected repair draft: {draft:?}");
+    assert!(
+        watcher
+            .ci_heal_validate_repair_diff(
+                &["rust/crates/fw-daemon/src/foo.rs"],
+                "+    let x = 1;\n"
+            )
+            .is_ok()
+    );
+    assert!(
+        watcher
+            .ci_heal_validate_repair_diff(&[".github/workflows/ci.yml"], "")
+            .is_err()
+    );
 
     let repo = TempDir::new().unwrap();
     let base = init_base_repo(repo.path());

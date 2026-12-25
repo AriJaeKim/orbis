@@ -23,7 +23,7 @@ pub use model::{
 };
 
 use crate::ci_heal::{
-    self, BudgetStore, RepairDraftOutcome, RepairGateContext, RepairRequest,
+    self, BudgetStore, RepairDraftOutcome, RepairGateContext, RepairPolicyViolation, RepairRequest,
 };
 use crate::merge_train::{self, MergeTrainError, SystemGitMergeTree};
 use crate::pr_links::{self, PrLink};
@@ -607,6 +607,15 @@ impl PrWatcher {
             &self.ci_heal_budget,
             now,
         ))
+    }
+
+    /// Validate proposed CI repair paths and unified diff against the repair safety policy.
+    pub fn ci_heal_validate_repair_diff(
+        &self,
+        changed_paths: &[&str],
+        unified_diff: &str,
+    ) -> Result<(), RepairPolicyViolation> {
+        ci_heal::repair::validate_repair_diff(changed_paths, unified_diff)
     }
 
     /// Plan a conflict-free ordered rollup merge train against `base_sha` without mutating

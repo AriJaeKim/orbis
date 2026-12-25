@@ -94,8 +94,10 @@ pub fn plan_train(
         }
     }
 
-    // Phase 2: Pairwise non-mutating `merge-tree --write-tree --merge-base=<base>` probes
-    // using the Phase-1 base-merged virtual commits.
+    // Phase 2: Pairwise non-mutating `merge-tree --write-tree` probes using the Phase-1
+    // base-merged virtual commits. Passing `None` lets Git use real commit ancestry so
+    // stacked PRs merge cleanly without false conflicts, while behind-base PRs are already
+    // normalized onto `base_sha` by Phase 1.
     let mut pairwise_conflicts = Vec::new();
     let mut conflict_map: BTreeMap<u64, BTreeMap<u64, String>> = BTreeMap::new();
     for i in 0..base_clean.len() {
@@ -103,7 +105,7 @@ pub fn plan_train(
             let (a, a_merged) = &base_clean[i];
             let (b, b_merged) = &base_clean[j];
             if let MergeTreeOutcome::Conflict { detail } =
-                git.merge_tree(repo_path, a_merged, b_merged, Some(&base_sha))?
+                git.merge_tree(repo_path, a_merged, b_merged, None)?
             {
                 let (pr_a, pr_b) = if a.pr_number <= b.pr_number {
                     (a.pr_number, b.pr_number)
@@ -357,6 +359,38 @@ mod tests {
         assert!(plan.dropped.is_empty());
         let ordered_prs: Vec<u64> = plan.ordered_slices.iter().map(|s| s.pr_number).collect();
         assert_eq!(ordered_prs, vec![30, 31]);
+    }
+
+    #[test]
+    fn stacked_prs_editing_same_line_stay_in_train_without_false_conflict() {
+        let dir = TempDir::new().unwrap();
+        let base_sha = init_base_repo(dir.path());
+        // PR A edits shared.txt line 1 on top of base_sha.
+        let pr_a = commit_branch_change(
+            dir.path(),
+            &base_sha,
+            "pr-a",
+            "shared.txt",
+            "pr-a-line1\nline2\nline3\n",
+        );
+        // PR C is stacked on top of PR A and further edits shared.txt line 1.
+        let pr_c = commit_branch_change(
+            dir.path(),
+            &pr_a,
+            "pr-c",
+            "shared.txt",
+            "pr-c-line1\nline2\nline3\n",
+        );
+
+        let candidates = vec![make_slice(40, pr_a, 0), make_slice(41, pr_c, 1)];
+        let git = SystemGitMergeTree::default();
+        let plan = plan_train(dir.path(), &base_sha, &candidates, &git).unwrap();
+
+        assert!(plan.pairwise_conflicts.is_empty());
+        assert!(plan.dropped.is_empty());
+        let ordered_prs: Vec<u64> = plan.ordered_slices.iter().map(|s| s.pr_number).collect();
+        assert_eq!(ordered_prs, vec![40, 41]);
+        assert!(plan.rollup_tree_oid.is_some());
     }
 
     #[test]
