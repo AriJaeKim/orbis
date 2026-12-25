@@ -22,6 +22,12 @@ pub const WATCH_PULL_REQUEST: &str = "watch_pull_request";
 pub const UNWATCH_PULL_REQUEST: &str = "unwatch_pull_request";
 pub const LINK_PULL_REQUEST: &str = "link_pull_request";
 pub const UNLINK_PULL_REQUEST: &str = "unlink_pull_request";
+/// Canonical PR tool names advertised in `tools/list` (`pr_watch`/`pr_unwatch` are server-side aliases).
+pub const CANONICAL_TOOL_NAMES: [&str; 7] = [
+    PR_LIST, CI_LOGS, CI_RERUN, WATCH_PULL_REQUEST, UNWATCH_PULL_REQUEST, LINK_PULL_REQUEST,
+    UNLINK_PULL_REQUEST,
+];
+/// All accepted PR tool names including legacy `pr_watch` and `pr_unwatch` aliases.
 pub const TOOL_NAMES: [&str; 9] = [
     PR_WATCH, PR_UNWATCH, PR_LIST, CI_LOGS, CI_RERUN, WATCH_PULL_REQUEST, UNWATCH_PULL_REQUEST,
     LINK_PULL_REQUEST, UNLINK_PULL_REQUEST,
@@ -79,45 +85,48 @@ fn run_id_schema(description: &str) -> Value {
     json!({"type": "integer", "minimum": 1, "description": description})
 }
 
-/// Compact `tools/list` descriptors for the PR tools.
+fn watch_descriptor(name: &str, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": "Watch a GitHub PR per thread. Wake on check results, conflicts, reviews, merge or closure. Merged and closed PRs are unwatched automatically.",
+        "annotations": mutating_annotations(false, true, true),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": required,
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_URL_BYTES,
+                    "description": "https URL of the pull request."
+                },
+                "thread_id": id_schema("Thread to wake on updates.")
+            }
+        }
+    })
+}
+
+fn unwatch_descriptor(name: &str) -> Value {
+    json!({
+        "name": name,
+        "description": "Stop watching a pull request by watch id.",
+        "annotations": mutating_annotations(true, true, false),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id"],
+            "properties": {"id": id_schema("Watch id from watch_pull_request, pr_watch or pr_list.")}
+        }
+    })
+}
+
+/// Compact `tools/list` descriptors for the 7 canonical PR tools (legacy `pr_watch` and
+/// `pr_unwatch` remain callable aliases via [`descriptor_for`] and [`build_request`]).
 pub fn descriptors() -> Vec<Value> {
-    let watch = |name: &str, required: &[&str]| {
-        json!({
-            "name": name,
-            "description": "Watch a GitHub PR per thread. Wake on check results, conflicts, reviews, merge or closure. Merged and closed PRs are unwatched automatically.",
-            "annotations": mutating_annotations(false, true, true),
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": required,
-                "properties": {
-                    "url": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": MAX_URL_BYTES,
-                        "description": "https URL of the pull request."
-                    },
-                    "thread_id": id_schema("Thread to wake on updates.")
-                }
-            }
-        })
-    };
-    let unwatch = |name: &str| {
-        json!({
-            "name": name,
-            "description": "Stop watching a pull request by watch id.",
-            "annotations": mutating_annotations(true, true, false),
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["id"],
-                "properties": {"id": id_schema("Watch id from watch_pull_request, pr_watch or pr_list.")}
-            }
-        })
-    };
+    let watch = watch_descriptor;
+    let unwatch = unwatch_descriptor;
     vec![
-        watch(PR_WATCH, &["url"]),
-        unwatch(PR_UNWATCH),
         json!({
             "name": PR_LIST,
             "description": "List watched pull requests with their last observed checks, review and lifecycle state.",
@@ -191,6 +200,15 @@ pub fn descriptors() -> Vec<Value> {
             }
         }),
     ]
+}
+
+/// Resolve the raw descriptor for any canonical PR tool or legacy alias (`pr_watch` / `pr_unwatch`).
+pub fn descriptor_for(name: &str) -> Option<Value> {
+    match name {
+        PR_WATCH => Some(watch_descriptor(PR_WATCH, &["url"])),
+        PR_UNWATCH => Some(unwatch_descriptor(PR_UNWATCH)),
+        _ => descriptors().into_iter().find(|desc| desc["name"] == name),
+    }
 }
 
 /// One validated daemon request.
@@ -489,16 +507,18 @@ mod tests {
     fn descriptors_are_strict_and_named() {
         let tools = descriptors();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, TOOL_NAMES);
+        assert_eq!(names, CANONICAL_TOOL_NAMES);
+        assert!(!names.contains(&PR_WATCH) && !names.contains(&PR_UNWATCH));
         for tool in &tools {
             assert_eq!(tool["inputSchema"]["additionalProperties"], false);
             assert!(tool["annotations"]["readOnlyHint"].is_boolean());
         }
-        assert_eq!(tools[2]["annotations"]["readOnlyHint"], true);
-        assert_eq!(tools[3]["annotations"]["readOnlyHint"], true);
-        assert_eq!(tools[1]["annotations"]["destructiveHint"], true);
-        assert_eq!(tools[4]["annotations"]["idempotentHint"], false);
+        assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+        assert_eq!(tools[1]["annotations"]["readOnlyHint"], true);
+        assert_eq!(tools[2]["annotations"]["idempotentHint"], false);
+        assert_eq!(tools[4]["annotations"]["destructiveHint"], true);
         assert!(TOOL_NAMES.iter().all(|n| is_pr_tool(n)));
+        assert!(TOOL_NAMES.iter().all(|n| descriptor_for(n).is_some()));
         assert!(!is_pr_tool("rag_search"));
     }
 
@@ -514,7 +534,8 @@ mod tests {
         let id = args(json!({"id":"pr_1"}));
         assert_eq!(build_request(UNWATCH_PULL_REQUEST, &id).unwrap(),
                    build_request(PR_UNWATCH, &id).unwrap());
-        assert_eq!(descriptors()[5]["inputSchema"]["required"], json!(["url","thread_id"]));
+        assert_eq!(descriptors()[3]["inputSchema"]["required"], json!(["url","thread_id"]));
+        assert_eq!(descriptor_for(PR_WATCH).unwrap()["inputSchema"]["required"], json!(["url"]));
         let url_only = args(json!({"url":url}));
         assert!(build_request(LINK_PULL_REQUEST, &url_only).is_err(), "links need an owning thread");
         let link = build_request(LINK_PULL_REQUEST, &input).unwrap();
@@ -522,7 +543,7 @@ mod tests {
         let unlink = build_request(UNLINK_PULL_REQUEST, &args(json!({"id":"prl_0123456789ab"}))).unwrap();
         assert_eq!((unlink.method, unlink.route.as_str()), ("DELETE", "/v1/prs/links/prl_0123456789ab"));
         assert!(build_request(UNLINK_PULL_REQUEST, &args(json!({"id":"../x"}))).is_err());
-        assert_eq!(descriptors()[8]["annotations"]["destructiveHint"], true);
+        assert_eq!(descriptors()[6]["annotations"]["destructiveHint"], true);
     }
 
     #[test]

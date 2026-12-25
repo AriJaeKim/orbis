@@ -62,10 +62,12 @@ fn assert_object_schemas_sanitized(node: &Value) {
                     map.get("properties").is_some_and(Value::is_object),
                     "object schema missing properties: {node}"
                 );
-                assert!(
-                    map.get("required").is_some_and(Value::is_array),
-                    "object schema missing required list: {node}"
-                );
+                if let Some(req) = map.get("required") {
+                    assert!(
+                        req.as_array().is_some_and(|a| !a.is_empty()),
+                        "empty required array must be omitted: {node}"
+                    );
+                }
             }
             if map.contains_key("$ref") {
                 assert!(
@@ -102,7 +104,7 @@ fn tools_list_emits_sanitized_schemas_for_all_registered_tools() {
     let tmp = TempSkillDir::new("list");
     let collab = tmp.0.join("collab.md");
     fs::write(&collab, "").expect("write collab");
-    let mut cfg = ServerConfig::new(tmp.0.clone());
+    let mut cfg = ServerConfig::eager(tmp.0.clone());
     cfg.collab_file = Some(collab);
     let mut server = McpServer::new(cfg);
 
@@ -125,7 +127,7 @@ fn tools_call_coerces_stringified_booleans_and_integers_but_rejects_invalid_valu
         "# To-Do\n- **Item A** | owner: N | updated: 2026-11-19 00:00 UTC\n\n# Done\n- **Item B** | owner: N | updated: 2026-11-19 00:00 UTC\n",
     )
     .expect("write queue");
-    let mut cfg = ServerConfig::new(tmp.0.clone());
+    let mut cfg = ServerConfig::eager(tmp.0.clone());
     cfg.queue_file = Some(queue);
     cfg.fixed_now = Some(1_795_155_900.0);
     let mut server = McpServer::new(cfg);
@@ -208,7 +210,7 @@ fn tools_call_coerces_stringified_booleans_and_integers_but_rejects_invalid_valu
 #[test]
 fn schedule_task_strips_top_level_oneof_for_llm_compat_and_enforces_modes() {
     let tmp = TempSkillDir::new("schedule_oneof");
-    let mut server = McpServer::new(ServerConfig::new(tmp.0.clone()));
+    let mut server = McpServer::new(ServerConfig::eager(tmp.0.clone()));
 
     let resp = rpc(&mut server, "tools/list", json!({}));
     let tools = resp["result"]["tools"].as_array().expect("tools array");

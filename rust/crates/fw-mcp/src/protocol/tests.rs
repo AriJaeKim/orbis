@@ -38,7 +38,7 @@ fn echo_args_handler(args: &Map<String, Value>) -> Result<ToolOutput, BadArgumen
 #[test]
 fn tools_list_sanitizes_dotted_keys_and_tools_call_unrenames_via_raw_schema() {
     let dir = temp_skill_dir("dotted_unrename");
-    let mut server = McpServer::new(ServerConfig::new(dir.clone()));
+    let mut server = McpServer::new(ServerConfig::eager(dir.clone()));
     server.register_test_tool(
         json!({
             "name": "dotted_echo",
@@ -120,7 +120,7 @@ fn tools_list_sanitizes_dotted_keys_and_tools_call_unrenames_via_raw_schema() {
 #[test]
 fn tools_call_rejects_nul_revealed_by_argument_coercion() {
     let dir = temp_skill_dir("coerced_nul");
-    let mut server = McpServer::new(ServerConfig::new(dir.clone()));
+    let mut server = McpServer::new(ServerConfig::eager(dir.clone()));
     server.register_test_tool(
         json!({
             "name": "nul_echo",

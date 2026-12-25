@@ -17,17 +17,85 @@ use std::{
     collections::{BTreeSet, HashMap, VecDeque},
 };
 
+use fw_core::bm25::{
+    ascii_identifiers as identifiers, ascii_words as words, idf as bm25_idf, stem_english,
+    tf_norm as bm25_tf_norm,
+};
 use serde_json::{json, Value};
 
 pub const TOOL_SEARCH: &str = "tool_search";
 pub const TOOL_CALL: &str = "tool_call";
 
-/// Tools a deferring client lists before it searches.
+/// Compact MCP descriptor for `tool_search` in `mode`.
+pub fn tool_search_descriptor(mode: ToolExposureMode) -> Value {
+    let description = if mode == ToolExposureMode::DeferredProxy {
+        "Find hidden tools and schemas by keyword."
+    } else {
+        "Find additional tools by keyword and add them to this session's tool list."
+    };
+    json!({
+        "name": TOOL_SEARCH,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": { "query": { "type": "string" } },
+            "required": ["query"],
+            "additionalProperties": false
+        }
+    })
+}
+
+/// Validate and unwrap a `DeferredProxy` `tool_call` payload (`{"name": ..., "arguments"?: {...}}`).
+pub fn unwrap_proxy_call(
+    args: &mut serde_json::Map<String, Value>,
+) -> Result<String, &'static str> {
+    if args.keys().any(|k| k != "name" && k != "arguments") {
+        return Err("unknown tool_call argument");
+    }
+    let target = args
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && *s != TOOL_SEARCH && *s != TOOL_CALL)
+        .map(str::to_owned)
+        .ok_or("unknown tool")?;
+    *args = match args.remove("arguments") {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(m)) => m,
+        Some(_) => return Err("arguments must be an object"),
+    };
+    Ok(target)
+}
+
+/// Compact MCP descriptor for `tool_call` in `DeferredProxy` mode.
+pub fn tool_call_descriptor() -> Value {
+    json!({
+        "name": TOOL_CALL,
+        "description": "Invoke a discovered tool by name with JSON arguments.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "arguments": { "type": "object" }
+            },
+            "required": ["name"],
+            "additionalProperties": false
+        }
+    })
+}
+
+/// Tools a legacy `Deferred` client lists before it searches.
 const DIRECT_TOOLS: [&str; 4] = [
     "orchestrator_capabilities",
     "delegate_task",
     "task_status",
     TOOL_SEARCH,
+];
+/// Lean tools listed on startup in `DeferredProxy` mode (keeps startup `tools/list` <= 2,000 B).
+const PROXY_DIRECT_TOOLS: [&str; 4] = [
+    "orchestrator_capabilities",
+    "task_status",
+    TOOL_SEARCH,
+    TOOL_CALL,
 ];
 /// Search term that also surfaces the scheduling tool in proxy mode.
 const SCHEDULE_TOOL: &str = "schedule_task";
@@ -43,24 +111,21 @@ pub const MAX_SESSIONS: usize = 256;
 pub const TRUNCATED_DESCRIPTION_CHARS: usize = 200;
 const TRUNCATION_NOTE: &str = " (Truncated: exceeds response budget.)";
 
-/// Dimensionless Okapi BM25 saturation and document-length normalization.
-const BM25_K1: f64 = 1.2;
-const BM25_B: f64 = 0.75;
-const BM25_IDF_SMOOTHING: f64 = 0.5;
 const TOOL_NAME_WEIGHT: f64 = 3.0;
 const TOOL_DESCRIPTION_WEIGHT: f64 = 1.0;
 const TOOL_SUBSTRING_BONUS: f64 = 0.5;
-const MIN_STEM_BYTES: usize = 3;
 const MIN_PREFIX_MATCH_BYTES: usize = 3;
 
 /// How the client discovers tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToolExposureMode {
-    /// Searched tools are listed to the session afterwards.
+    /// Default: tools stay hidden behind `tool_call`; `tools/list` never mutates mid-session.
     #[default]
-    Deferred,
-    /// Tools are never listed; they are invoked through `tool_call`.
     DeferredProxy,
+    /// Legacy opt-in (`--defer-tools`): searched tools are listed to the session afterwards.
+    Deferred,
+    /// Opt-out (`--eager-tools`): all enabled tools are listed upfront.
+    Eager,
 }
 
 /// A tool as returned from search.
@@ -97,81 +162,6 @@ pub struct SearchOutcome {
     pub tools: Vec<ListedTool>,
     /// True when the session's tool list grew and `tools/list_changed` should be announced.
     pub list_changed: bool,
-}
-
-fn stem_english(word: &str) -> Cow<'_, str> {
-    if !word.bytes().all(|b| b.is_ascii_lowercase()) {
-        return Cow::Borrowed(word);
-    }
-    let strip = |suffix| {
-        word.strip_suffix(suffix)
-            .filter(|stem| stem.len() >= MIN_STEM_BYTES)
-    };
-    if let Some(base) = strip("ification").or_else(|| strip("ifications")) {
-        return Cow::Owned(format!("{base}ify"));
-    }
-    if let Some(base) = word
-        .strip_suffix("ies")
-        .or_else(|| word.strip_suffix("ied"))
-        .filter(|base| base.len() + 'y'.len_utf8() >= MIN_STEM_BYTES)
-    {
-        return Cow::Owned(format!("{base}y"));
-    }
-    let singular = strip("es")
-        .filter(|base| {
-            ["ch", "sh", "ss", "x", "z"]
-                .iter()
-                .any(|s| base.ends_with(s))
-        })
-        .or_else(|| {
-            (!["ss", "us", "is"]
-                .iter()
-                .any(|ending| word.ends_with(ending)))
-            .then(|| strip("s"))
-            .flatten()
-        })
-        .unwrap_or(word);
-    let mut root = singular;
-    for suffix in ["ing", "ed", "ment", "ion"] {
-        let Some(base) = singular.strip_suffix(suffix) else {
-            continue;
-        };
-        if base.len() >= MIN_STEM_BYTES
-            && base.bytes().any(|b| b"aeiouy".contains(&b))
-            && (suffix != "ion" || base.ends_with(['t', 's']))
-        {
-            root = base;
-            if matches!(suffix, "ing" | "ed")
-                && ["bb", "dd", "gg", "mm", "nn", "pp", "rr", "tt"]
-                    .iter()
-                    .any(|ending| root.ends_with(ending))
-            {
-                root = &root[..root.len() - 1];
-            }
-            break;
-        }
-    }
-    // Fold silent e consistently for pairs like schedule and scheduling.
-    if let Some(base) = root.strip_suffix('e').filter(|base| {
-        base.len() >= MIN_STEM_BYTES
-            && base
-                .as_bytes()
-                .last()
-                .is_some_and(|b| !b"aeiouy".contains(b))
-    }) {
-        root = base;
-    }
-    Cow::Borrowed(root)
-}
-
-fn words(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|term| !term.is_empty())
-}
-
-fn identifiers(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .filter(|term| !term.trim_matches('_').is_empty())
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -243,19 +233,13 @@ impl<'a> SearchDocument<'a> {
         average_length: f64,
         identifiers: &[&str],
     ) -> f64 {
-        // An all-empty text field contributes no term frequency.
-        let norm = if average_length > 0.0 {
-            BM25_K1 * (1.0 - BM25_B + BM25_B * self.description_length as f64 / average_length)
-        } else {
-            BM25_K1
-        };
         let bm25: f64 = idf
             .iter()
             .map(|(term, idf)| {
                 let term = term.as_ref();
                 let text_score = self.description_counts.get(term).map_or(0.0, |&count| {
-                    let tf = count as f64;
-                    TOOL_DESCRIPTION_WEIGHT * tf * (BM25_K1 + 1.0) / (tf + norm)
+                    TOOL_DESCRIPTION_WEIGHT
+                        * bm25_tf_norm(count as f64, self.description_length, average_length)
                 });
                 let name_score = if self.name_terms.contains(term) {
                     TOOL_NAME_WEIGHT
@@ -299,12 +283,12 @@ fn rank_tools<'a>(
     if documents.is_empty() {
         return Vec::new();
     }
-    let count = documents.len() as f64;
+    let count = documents.len();
     let average_length = documents
         .iter()
         .map(|doc| doc.description_length)
         .sum::<usize>() as f64
-        / count;
+        / (count as f64);
     let idf: Vec<_> = terms
         .into_iter()
         .map(|term| {
@@ -314,10 +298,8 @@ fn rank_tools<'a>(
                     doc.name_terms.contains(term.as_ref())
                         || doc.description_counts.contains_key(term.as_ref())
                 })
-                .count() as f64;
-            let idf = ((count - frequency + BM25_IDF_SMOOTHING) / (frequency + BM25_IDF_SMOOTHING))
-                .ln_1p();
-            (term, idf)
+                .count();
+            (term, bm25_idf(count, frequency))
         })
         .collect();
     let mut matches: Vec<_> = documents
@@ -384,7 +366,7 @@ impl ToolExposure {
     ) -> SearchOutcome {
         let proxy = mode == ToolExposureMode::DeferredProxy;
         let tools = budgeted(rank_tools(tools, query, proxy).into_iter(), proxy);
-        if proxy {
+        if proxy || mode == ToolExposureMode::Eager {
             return SearchOutcome {
                 tools,
                 list_changed: false,
@@ -401,11 +383,12 @@ impl ToolExposure {
 
     /// Whether `tool` is visible to `session` in `mode`.
     pub fn is_listed(&self, session: &str, tool: &str, mode: ToolExposureMode) -> bool {
-        let direct = DIRECT_TOOLS.contains(&tool);
         match mode {
-            ToolExposureMode::DeferredProxy => direct || tool == TOOL_CALL,
+            ToolExposureMode::Eager => true,
+            ToolExposureMode::DeferredProxy => PROXY_DIRECT_TOOLS.contains(&tool),
             ToolExposureMode::Deferred => {
-                direct || self.loaded.get(session).is_some_and(|l| l.contains(tool))
+                DIRECT_TOOLS.contains(&tool)
+                    || self.loaded.get(session).is_some_and(|l| l.contains(tool))
             }
         }
     }
@@ -483,6 +466,17 @@ mod tests {
             tool(TOOL_SEARCH, "Search tools", 0),
             tool(TOOL_CALL, "Call a tool", 0),
         ]
+    }
+
+    #[test]
+    fn default_exposure_mode_is_deferred_proxy_with_lean_direct_tools() {
+        assert_eq!(ToolExposureMode::default(), ToolExposureMode::DeferredProxy);
+        let exposure = ToolExposure::new();
+        for name in ["orchestrator_capabilities", "task_status", TOOL_SEARCH, TOOL_CALL] {
+            assert!(exposure.is_listed("s", name, ToolExposureMode::DeferredProxy), "{name}");
+        }
+        assert!(!exposure.is_listed("s", "delegate_task", ToolExposureMode::DeferredProxy));
+        assert!(!exposure.is_listed("s", "usage_status", ToolExposureMode::DeferredProxy));
     }
 
     #[test]

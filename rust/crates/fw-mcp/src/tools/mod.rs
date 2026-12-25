@@ -373,9 +373,7 @@ pub fn raw_tool_descriptor_with_context(
             .find(|desc| desc["name"] == name),
         "theme_set" => Some(theme_tools::descriptor()),
         name if pr_tools::is_pr_tool(name) && pr_tools::enabled(skill_dir) => {
-            pr_tools::descriptors()
-                .into_iter()
-                .find(|desc| desc["name"] == name)
+            pr_tools::descriptor_for(name)
         }
         _ => None,
     }

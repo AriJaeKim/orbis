@@ -367,7 +367,7 @@ fn test_windows_device_path_detection() {
 #[test]
 fn test_initialize_tools_list_ping_and_cancelled_notification() {
     let tmp = TempDir::new("init");
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -481,7 +481,7 @@ fn test_initialize_tools_list_ping_and_cancelled_notification() {
 #[test]
 fn test_malformed_jsonrpc_error_codes_and_framing_bounds() {
     let tmp = TempDir::new("errors");
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     cfg.max_line_bytes = 256;
     let mut server = McpServer::new(cfg);
@@ -524,7 +524,7 @@ fn test_malformed_jsonrpc_error_codes_and_framing_bounds() {
     assert_eq!(responses[11]["result"], json!({}));
 
     // Output framing bound triggers fail-closed -32603 envelope rather than exceeding limit
-    let mut small_out_cfg = ServerConfig::new(tmp.path.clone());
+    let mut small_out_cfg = ServerConfig::eager(tmp.path.clone());
     small_out_cfg.fixed_now = Some(FIXED_NOW);
     small_out_cfg.max_output_bytes = 256;
     let mut small_out_server = McpServer::new(small_out_cfg);
@@ -543,7 +543,7 @@ fn test_usage_status_fresh_filtered_compact_and_corrupt() {
     write_fresh_usage_fixtures(&tmp, FIXED_NOW, 42.0, 35.0);
     tmp.write("config.json", r#"{"burn_mode":{"openai":true}}"#);
 
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -679,7 +679,7 @@ fn usage_status_reads_the_claude_pool_at_its_own_observation_time() {
 #[test]
 fn test_pace_status_neutral_labels_and_corrupt_fail_closed() {
     let tmp = TempDir::new("pace_status");
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -745,7 +745,7 @@ fn test_queue_status_parsing_filters_sanitization_and_unfinished_eof() {
     );
 
     // Unconfigured queue first
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
     let unconf = run_frames(
@@ -766,7 +766,7 @@ fn test_queue_status_parsing_filters_sanitization_and_unfinished_eof() {
     let loaded = load_sources_config(&sc_path).unwrap();
     assert_eq!(loaded.as_deref(), Some(queue_path.as_path()));
 
-    let mut cfg2 = ServerConfig::new(tmp.path.clone());
+    let mut cfg2 = ServerConfig::eager(tmp.path.clone());
     cfg2.fixed_now = Some(FIXED_NOW);
     cfg2.queue_file = Some(queue_path.clone());
     let mut server2 = McpServer::new(cfg2);
@@ -823,7 +823,7 @@ fn test_usage_history_paging_dst_ambiguity_and_malformed_fail_closed() {
         "2026-11-18 15:00:00, 2026-11-18 15:01:00\n",
     );
 
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -931,7 +931,7 @@ fn test_team_gate_decisions_latch_toggle_and_corrupt_config() {
     // codex weekly at 35% with 4 days left (elapsed ~42.9%) -> at_or_under_pace -> open
     write_fresh_usage_fixtures(&tmp, FIXED_NOW, 80.0, 35.0);
 
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -1025,7 +1025,7 @@ fn test_commercial_neutral_labels_in_wire_output_and_sources() {
     write_fresh_usage_fixtures(&tmp, FIXED_NOW, 40.0, 30.0);
     write_balance_input(&tmp, FIXED_NOW, "S");
 
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -1160,8 +1160,8 @@ fn deferred_stdio_discovers_only_enabled_tools_and_notifies_on_unlock() {
 #[test]
 fn deferred_tool_list_paginates_full_schemas_under_the_inline_limit() {
     let tmp = TempDir::new("deferred_pages");
-    let mut config = ServerConfig::new(tmp.path.clone());
-    config.tool_exposure = true;
+    let mut config = ServerConfig::eager(tmp.path.clone());
+    config.exposure_mode = fw_mcp::tool_exposure::ToolExposureMode::Deferred;
     let mut server = McpServer::new(config);
     // Exact names ensure each search unlocks the tool irrespective of other results.
     let catalog = fw_mcp::tools::list_tools(&tmp.path);
@@ -1206,6 +1206,7 @@ fn test_binary_stdio_round_trip_and_clean_eof() {
 
     let bin = env!("CARGO_BIN_EXE_fw-mcp");
     let mut child = Command::new(bin)
+        .arg("--eager-tools")
         .arg("--skill-dir")
         .arg(&tmp.path)
         .arg("--queue-file")
@@ -1328,7 +1329,7 @@ fn test_team_gate_hysteresis_throttle_and_failover() {
         .to_string(),
     );
 
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -1359,7 +1360,7 @@ fn test_usage_history_dst_gap_and_unterminated_line() {
     // 2026-03-08 02:30 does not exist in America/Los_Angeles (spring-forward DST gap)
     tmp.write("readings.csv", "2026-03-08 02:30:00, 10.0\n");
 
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -1388,7 +1389,7 @@ fn test_usage_history_dst_gap_and_unterminated_line() {
 #[test]
 fn test_nul_params_and_invalid_id_types_rejected() {
     let tmp = TempDir::new("nul_and_ids");
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -1443,7 +1444,7 @@ fn test_queue_status_bounded_parsing_large_headings_and_row_cap() {
     }
     let queue_path = tmp.write("big-queue.md", &content);
 
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     cfg.queue_file = Some(queue_path);
     let mut server = McpServer::new(cfg);
@@ -1478,7 +1479,7 @@ fn test_usage_history_strict_json_config_parsing() {
         "config.json",
         r#"{"timezone":"UTC","timezone":"Europe/London"}"#,
     );
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 
@@ -1528,7 +1529,7 @@ fn test_team_gate_step_down_requires_eligible_recipient_and_worker_drivers() {
     // claude weekly 80% (over_pace), codex weekly 99.5% (at_cap)
     write_fresh_usage_fixtures(&tmp, FIXED_NOW, 80.0, 99.5);
 
-    let mut cfg = ServerConfig::new(tmp.path.clone());
+    let mut cfg = ServerConfig::eager(tmp.path.clone());
     cfg.fixed_now = Some(FIXED_NOW);
     let mut server = McpServer::new(cfg);
 

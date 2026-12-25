@@ -11,12 +11,12 @@ const LIMITED: [&str; 7] =
     ["read_only", "supervised", "auto_accept_edits", "auto", "unknown", "", "  "];
 
 /// Tools that change state. The list is explicit so a wrong `readOnlyHint` fails here too.
-const MUTATING: [&str; 40] = [
+const MUTATING: [&str; 38] = [
     "backlog_claim", "backlog_claim_next", "backlog_complete", "backlog_heartbeat", "backlog_release",
     "ci_rerun", "collab_post", "create_threads", "delegate_task", "device_action",
     "device_screenshot", "dispatch_t3", "environment_link", "html_render", "lesson_propose",
-    "lesson_verify", "link_pull_request", "mcp_server_update", "message_send", "pr_unwatch",
-    "pr_watch", "preview_open", "preview_screenshot", "project_memory_delete",
+    "lesson_verify", "link_pull_request", "mcp_server_update", "message_send",
+    "preview_open", "preview_screenshot", "project_memory_delete",
     "project_memory_upsert", "request_secret", "schedule_delete", "schedule_notepad",
     "schedule_task", "task_cancel", "theme_set", "thread_interrupt", "thread_launch", "thread_organize", "thread_send",
     "unlink_pull_request", "unwatch_pull_request", "watch_pull_request", "worktree_create",
@@ -63,7 +63,7 @@ impl FullCatalog {
     }
 
     fn server(&self, profile: ToolProfile, mode: Option<&str>) -> McpServer {
-        let mut config = ServerConfig::new(self.0.clone());
+        let mut config = ServerConfig::eager(self.0.clone());
         config.collab_file = Some(self.collab());
         config.pinned_agent = Some("N".into());
         config.tool_profile = profile;
@@ -115,6 +115,14 @@ fn every_tool_without_a_read_only_hint_is_refused_to_limited_callers() {
     }
     refused.sort();
     assert_eq!(refused, MUTATING);
+    // Legacy aliases omitted from tools/list remain mutating and refused to limited callers.
+    for alias in ["pr_watch", "pr_unwatch"] {
+        for mode in LIMITED {
+            let out = fixture.call(alias, Some(mode)).unwrap_or_else(|_| panic!("{alias} {mode:?}"));
+            assert!(out.is_error, "{alias} {mode:?}");
+            assert_eq!(out.payload["reason"], "tool_requires_full_access", "{alias} {mode:?}");
+        }
+    }
 }
 
 #[test]

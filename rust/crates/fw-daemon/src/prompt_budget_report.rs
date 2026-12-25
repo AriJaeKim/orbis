@@ -5,9 +5,10 @@
 
 use std::sync::Arc;
 
+use fw_core::prompt_compiler::canonical::{ContentClass, estimate_tokens};
 use serde_json::{Value, json};
 
-use crate::context_packet::{Audience, Packet};
+use crate::context_packet::{Audience, Packet, SplitPacket};
 use crate::frozen_context::{Core, Store};
 use crate::threads::ThreadRecord;
 
@@ -18,33 +19,52 @@ pub(crate) fn ground(system: &mut String, thread_id: &str, project: Option<&str>
     }
 }
 
-/// The orchestrator context packet for `mandatory`, carrying `prefs` when they fit.
+/// Split orchestrator context packet separating stable Band 0–1 header from volatile tail
+/// (git `HEAD`/`branch`, `routine` prefs, and `observation_digest`).
+pub(crate) fn packet_split(
+    store: &Store,
+    project: Option<&str>,
+    mandatory: &str,
+    prefs: &str,
+    observation_tail: &str,
+) -> Result<SplitPacket, &'static str> {
+    Packet::new(Audience::Orchestrator, project, Some(&store.source), None).build_split(
+        mandatory,
+        0,
+        &[("routine", prefs), ("observation_digest", observation_tail)],
+    )
+}
+
+/// The stable orchestrator context packet header for `mandatory` (zero volatile tail).
 pub(crate) fn packet(
     store: &Store,
     project: Option<&str>,
     mandatory: &str,
     prefs: &str,
 ) -> Result<String, &'static str> {
-    Packet::new(Audience::Orchestrator, project, Some(&store.source), None)
-        .build(mandatory, 0, &[("routine", prefs)])
+    packet_split(store, project, mandatory, prefs, "").map(|split| split.stable_header)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Section {
-    Measured { bytes: usize, chars: usize },
+    Measured { bytes: usize, chars: usize, est_tokens: u32 },
     Unknown,
     NotApplicable,
 }
 
 impl Section {
     fn of(text: &str) -> Self {
-        Self::Measured { bytes: text.len(), chars: text.chars().count() }
+        Self::Measured {
+            bytes: text.len(),
+            chars: text.chars().count(),
+            est_tokens: estimate_tokens(text, ContentClass::Mixed),
+        }
     }
 
     fn json(self) -> Value {
         match self {
-            Self::Measured { bytes, chars } => {
-                json!({"status": "measured", "bytes": bytes, "chars": chars})
+            Self::Measured { bytes, chars, est_tokens } => {
+                json!({"status": "measured", "bytes": bytes, "chars": chars, "est_tokens": est_tokens})
             }
             Self::Unknown => json!({"status": "unknown", "bytes": null, "chars": null}),
             Self::NotApplicable => {
@@ -77,16 +97,18 @@ fn sections(store: Option<&Arc<Store>>, thread: &ThreadRecord) -> [Section; 3] {
     else {
         return [stable, Unknown, Unknown];
     };
-    let Ok(block) = packet(store, project, &system, &prefs) else {
+    let obs_tail = core.observation_tail().unwrap_or("");
+    let Ok(split) = packet_split(store, project, &system, &prefs, obs_tail) else {
         return [stable, Unknown, Unknown];
     };
-    let carried = if block.ends_with(&prefs) { prefs.as_str() } else { "" };
-    let header = &block[..block.len() - carried.len()];
+    let header = split.stable_header.as_str();
     let context = Measured {
         bytes: grounding + header.len(),
         chars: system[core.text().len()..].chars().count() + header.chars().count(),
+        est_tokens: estimate_tokens(&system[core.text().len()..], ContentClass::Mixed)
+            .saturating_add(estimate_tokens(header, ContentClass::JsonSchema)),
     };
-    [stable, context, Section::of(carried)]
+    [stable, context, Section::of(&split.volatile_tail)]
 }
 
 fn report(thread_id: Option<&str>, parts: [Section; 3]) -> Value {
@@ -95,7 +117,7 @@ fn report(thread_id: Option<&str>, parts: [Section; 3]) -> Value {
     let mut unknown = false;
     for part in parts {
         match part {
-            Section::Measured { bytes, chars } => {
+            Section::Measured { bytes, chars, .. } => {
                 let (b, c) = total.unwrap_or((0, 0));
                 total = Some((b + bytes, c + chars));
             }

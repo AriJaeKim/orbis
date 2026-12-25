@@ -101,7 +101,7 @@ fn enabled_config(mode: &str, rubric_mode: &str, match_enabled: bool, active_cap
 }
 
 fn server_for(dir: &TempDir, pinned: Option<&str>) -> McpServer {
-    let mut cfg = ServerConfig::new(dir.path.clone());
+    let mut cfg = ServerConfig::eager(dir.path.clone());
     cfg.pinned_agent = pinned.map(ToOwned::to_owned);
     cfg.fixed_now = Some(1_760_000_000.0);
     McpServer::new(cfg)

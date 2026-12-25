@@ -18,11 +18,13 @@ use crate::core_compat::json::{
     parse_strict, to_python_json_compact, JsonLimits, NonFinitePolicy,
 };
 use crate::core_compat::storage::{abspath, read_bytes_bounded, ReadState};
+use fw_core::bm25::{stem_english, Bm25Document, Bm25Index};
 use fw_core::redact::scrub_for_export;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// Hook module name accepted by `fw-hook-shim --module lesson_prompt_inject`.
 pub const MODULE_NAME: &str = "lesson_prompt_inject";
@@ -61,6 +63,12 @@ pub const KEYWORD_MIN_CHARS: usize = 3;
 pub const KEYWORD_CLAIM_WEIGHT: usize = 1;
 /// Keyword weight for words in a lesson's scope (`category`, `op`, `nodes`).
 pub const KEYWORD_SCOPE_WEIGHT: usize = 2;
+/// Default minimum milli-BM25 score required before injecting a matched lesson (`1.500`).
+pub const DEFAULT_MIN_SCORE_MILLI: usize = 1_500;
+/// Maximum tracked sessions in the in-memory lesson deduplication LRU.
+pub const MAX_DEDUP_SESSIONS: usize = 256;
+/// Minimum effective corpus size for BM25 IDF so 1–3 lesson stores remain discriminative.
+const MIN_IDF_CORPUS_SIZE: usize = 4;
 /// Maximum stdin payload bytes read from the host harness.
 pub const MAX_STDIN_BYTES: usize = 1 << 20;
 /// Maximum hooks-config / config.json file size accepted.
@@ -131,6 +139,7 @@ pub struct LessonInjectConfig {
     pub limit: usize,
     pub max_chars: usize,
     pub output_bytes: usize,
+    pub min_score_milli: usize,
 }
 
 impl Default for LessonInjectConfig {
@@ -142,8 +151,64 @@ impl Default for LessonInjectConfig {
             limit: DEFAULT_LIMIT,
             max_chars: DEFAULT_MAX_CHARS,
             output_bytes: DEFAULT_OUTPUT_BYTES,
+            min_score_milli: DEFAULT_MIN_SCORE_MILLI,
         }
     }
+}
+
+/// Bounded in-memory LRU tracking lesson IDs already injected per session (zero duplicates).
+#[derive(Debug, Default)]
+pub struct SessionDedup {
+    injected: BTreeMap<String, BTreeSet<String>>,
+    order: VecDeque<String>,
+}
+
+impl SessionDedup {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn already_injected(&self, session_id: &str, lesson_id: &str) -> bool {
+        self.injected
+            .get(session_id)
+            .is_some_and(|seen| seen.contains(lesson_id))
+    }
+
+    pub fn record(&mut self, session_id: &str, lesson_ids: impl IntoIterator<Item = String>) {
+        if session_id.trim().is_empty() {
+            return;
+        }
+        let mut seen = self.injected.remove(session_id).unwrap_or_default();
+        self.order.retain(|s| s != session_id);
+        seen.extend(lesson_ids);
+        self.injected.insert(session_id.to_owned(), seen);
+        self.order.push_back(session_id.to_owned());
+        while self.injected.len() > MAX_DEDUP_SESSIONS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.injected.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn clear_session(&mut self, session_id: &str) {
+        self.injected.remove(session_id);
+        self.order.retain(|s| s != session_id);
+    }
+}
+
+fn global_dedup() -> &'static Mutex<SessionDedup> {
+    static DEDUP: OnceLock<Mutex<SessionDedup>> = OnceLock::new();
+    DEDUP.get_or_init(|| Mutex::new(SessionDedup::new()))
+}
+
+/// Clear in-memory session deduplication state for `session_id` (e.g. on `/clear` or test reset).
+pub fn clear_session_dedup(session_id: &str) {
+    global_dedup()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear_session(session_id);
 }
 
 /// Sanitized live Coach lesson candidate eligible for prompt matching.
@@ -395,6 +460,15 @@ pub fn parse_config_value(doc: &Value, cli_skill_dir: Option<&Path>) -> LessonIn
         {
             cfg.store_path = validate_safe_path(raw_store, cfg.skill_dir.as_deref());
         }
+        if let Some(ms) = opts.get("min_score_milli").and_then(Value::as_u64) {
+            if let Ok(v) = usize::try_from(ms) {
+                cfg.min_score_milli = v;
+            }
+        } else if let Some(ms_f) = opts.get("min_score").and_then(Value::as_f64) {
+            if ms_f.is_finite() && ms_f >= 0.0 && ms_f <= 100.0 {
+                cfg.min_score_milli = (ms_f * 1000.0).round() as usize;
+            }
+        }
     }
 
     cfg
@@ -443,13 +517,14 @@ pub fn load_config(config_path: Option<&Path>, skill_dir: Option<&Path>) -> Less
         .unwrap_or_default()
 }
 
-/// Extract deterministic, stopword-filtered lowercase keywords from `text`,
+/// Extract deterministic, stopword-filtered lowercase stemmed keywords from `text`,
 /// ordered by descending frequency with first-seen tie-break, capped at `KEYWORD_CAP`.
 pub fn extract_keywords(text: &str) -> Vec<String> {
-    let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for (pos, token) in tokenize(text).into_iter().enumerate() {
+        let stemmed = stem_english(&token).into_owned();
         counts
-            .entry(token)
+            .entry(stemmed)
             .and_modify(|(count, _)| *count += 1)
             .or_insert((1, pos));
     }
@@ -459,16 +534,10 @@ pub fn extract_keywords(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn lesson_keywords(lesson: &LiveLesson) -> HashMap<String, usize> {
-    let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
-    let mut order = 0usize;
-    for token in tokenize(&lesson.claim) {
-        counts
-            .entry(token)
-            .and_modify(|(count, _)| *count += KEYWORD_CLAIM_WEIGHT)
-            .or_insert((KEYWORD_CLAIM_WEIGHT, order));
-        order += 1;
-    }
+fn lesson_bm25_document(lesson: &LiveLesson) -> Bm25Document {
+    let body_terms = tokenize(&lesson.claim)
+        .into_iter()
+        .map(|t| stem_english(&t).into_owned());
     let mut scope_parts = Vec::with_capacity(2 + lesson.nodes.len());
     scope_parts.push(lesson.category.as_str());
     scope_parts.push(lesson.op.as_str());
@@ -476,22 +545,22 @@ fn lesson_keywords(lesson: &LiveLesson) -> HashMap<String, usize> {
         scope_parts.push(node.as_str());
     }
     let scope = scope_parts.join(" ");
-    for token in tokenize(&scope) {
-        counts
-            .entry(token)
-            .and_modify(|(count, _)| *count += KEYWORD_SCOPE_WEIGHT)
-            .or_insert((KEYWORD_SCOPE_WEIGHT, order));
-        order += 1;
-    }
-    top_keywords(counts, KEYWORD_CAP).into_iter().collect()
+    let boosted_terms = tokenize(&scope)
+        .into_iter()
+        .map(|t| stem_english(&t).into_owned());
+    Bm25Document::from_terms(body_terms, boosted_terms)
 }
 
-fn top_keywords(counts: HashMap<String, (usize, usize)>, cap: usize) -> Vec<(String, usize)> {
+fn top_keywords(counts: BTreeMap<String, (usize, usize)>, cap: usize) -> Vec<(String, usize)> {
     let mut items: Vec<(String, usize, usize)> = counts
         .into_iter()
         .map(|(word, (weight, first_pos))| (word, weight, first_pos))
         .collect();
-    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+    items.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     items
         .into_iter()
         .take(cap)
@@ -530,8 +599,19 @@ fn push_if_keyword(out: &mut Vec<String>, token: String) {
     out.push(token);
 }
 
-/// Match `prompt` against `lessons`, returning up to `limit` best-scoring matches.
+/// Match `prompt` against `lessons` using shared `fw_core::bm25`, default min-score threshold,
+/// and keyword coverage gating, returning up to `limit` best-scoring matches.
 pub fn match_lessons(prompt: &str, lessons: &[LiveLesson], limit: usize) -> Vec<MatchedLesson> {
+    match_lessons_with_threshold(prompt, lessons, limit, DEFAULT_MIN_SCORE_MILLI)
+}
+
+/// Match `prompt` against `lessons` with an explicit milli-BM25 score threshold.
+pub fn match_lessons_with_threshold(
+    prompt: &str,
+    lessons: &[LiveLesson],
+    limit: usize,
+    min_score_milli: usize,
+) -> Vec<MatchedLesson> {
     if limit == 0 || lessons.is_empty() {
         return Vec::new();
     }
@@ -541,25 +621,29 @@ pub fn match_lessons(prompt: &str, lessons: &[LiveLesson], limit: usize) -> Vec<
         return Vec::new();
     }
 
-    let mut ranked: Vec<MatchedLesson> = Vec::new();
-    for lesson in lessons {
-        let kw = lesson_keywords(lesson);
-        let mut score = 0usize;
-        let mut matched_keywords = Vec::new();
-        for word in &prompt_words {
-            if let Some(&weight) = kw.get(word) {
-                score = score.saturating_add(weight);
-                matched_keywords.push(word.clone());
+    let docs: Vec<Bm25Document> = lessons.iter().map(lesson_bm25_document).collect();
+    let index = Bm25Index::with_min_idf_corpus_size(docs, MIN_IDF_CORPUS_SIZE);
+    let hits = index.score_terms(
+        &prompt_words,
+        KEYWORD_CLAIM_WEIGHT as f64,
+        KEYWORD_SCOPE_WEIGHT as f64,
+    );
+
+    let mut ranked: Vec<MatchedLesson> = hits
+        .into_iter()
+        .filter_map(|hit| {
+            let score = (hit.score * 1000.0).round() as usize;
+            // Require minimum BM25 score and either >= 2 matched terms or an explicit scope match.
+            if score < min_score_milli || (hit.matched_terms.len() < 2 && !hit.matched_boosted) {
+                return None;
             }
-        }
-        if score > 0 {
-            ranked.push(MatchedLesson {
-                lesson: lesson.clone(),
+            Some(MatchedLesson {
+                lesson: lessons[hit.doc_index].clone(),
                 score,
-                matched_keywords,
-            });
-        }
-    }
+                matched_keywords: hit.matched_terms,
+            })
+        })
+        .collect();
 
     ranked.sort_by(|a, b| {
         b.score
@@ -1140,11 +1224,13 @@ fn build_hook_envelope(additional_context: String) -> Value {
     })
 }
 
-/// Evaluate one `UserPromptSubmit` JSON event against `cfg`, returning an optional hook envelope.
-///
-/// Fails closed (returns `None`) on disabled config, wrong hook event, empty prompt,
-/// missing/corrupt/redirected store, or no matching live lessons.
-pub fn evaluate_event(event: &Value, cfg: &LessonInjectConfig) -> Option<Value> {
+/// Evaluate one `UserPromptSubmit` JSON event against `cfg`, using `dedup` to guarantee
+/// zero duplicate lesson re-injections within the same `session_id`.
+pub fn evaluate_event_with_dedup(
+    event: &Value,
+    cfg: &LessonInjectConfig,
+    dedup: Option<&mut SessionDedup>,
+) -> Option<Value> {
     if !cfg.enabled {
         return None;
     }
@@ -1154,13 +1240,34 @@ pub fn evaluate_event(event: &Value, cfg: &LessonInjectConfig) -> Option<Value> 
     }
     let prompt = extract_prompt(obj)?;
     let lessons = load_live_lessons(cfg)?;
-    let matches = match_lessons(&prompt, &lessons, cfg.limit.clamp(MIN_LIMIT, MAX_LIMIT));
+    let session_id = obj
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut matches = match_lessons_with_threshold(
+        &prompt,
+        &lessons,
+        cfg.limit.clamp(MIN_LIMIT, MAX_LIMIT),
+        cfg.min_score_milli,
+    );
+    if let (Some(sid), Some(state)) = (session_id, dedup.as_deref()) {
+        matches.retain(|m| !state.already_injected(sid, &m.lesson.id));
+    }
     let block = fit_injection_block(&matches, obj, cfg)?;
     if block.is_empty() {
         return None;
     }
+    if let (Some(sid), Some(state)) = (session_id, dedup) {
+        let emitted_ids: Vec<String> = matches
+            .iter()
+            .filter(|m| block.contains(&m.lesson.id))
+            .map(|m| m.lesson.id.clone())
+            .collect();
+        state.record(sid, emitted_ids);
+    }
     let mut envelope = build_hook_envelope(block);
-    let session_id = obj.get("session_id").and_then(Value::as_str);
     crate::output_spill::spill_hook_envelope_context(
         &mut envelope,
         session_id,
@@ -1168,6 +1275,17 @@ pub fn evaluate_event(event: &Value, cfg: &LessonInjectConfig) -> Option<Value> 
         cfg.skill_dir.as_deref(),
     );
     Some(envelope)
+}
+
+/// Evaluate one `UserPromptSubmit` JSON event against `cfg`, returning an optional hook envelope.
+///
+/// Fails closed (returns `None`) on disabled config, wrong hook event, empty prompt,
+/// missing/corrupt/redirected store, or no matching live lessons. Deduplicates per `session_id`.
+pub fn evaluate_event(event: &Value, cfg: &LessonInjectConfig) -> Option<Value> {
+    let mut guard = global_dedup()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    evaluate_event_with_dedup(event, cfg, Some(&mut guard))
 }
 
 /// Testable I/O entry point: reads hook event JSON from `stdin` and writes compact JSON to
@@ -1541,6 +1659,100 @@ mod tests {
         assert!(load_config(None, Some(&real_skill)).enabled);
 
         remove_dir_redirect(&link_skill);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bm25_min_score_rejects_single_word_noise_and_dedups_within_session() {
+        let root = temp_dir("fw-hooks-lpi-bm25-dedup");
+        let daemon = root.join(DAEMON_DIR);
+        fs::create_dir_all(&daemon).unwrap();
+        fs::write(
+            daemon.join("coach-lessons.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "available": true,
+                "lessons": [
+                    {
+                        "id": "L000101",
+                        "claim": "Always run cargo clippy with locked dependencies before pushing",
+                        "category": "engineering",
+                        "op": "add_check_step",
+                        "state": "active",
+                        "nodes": ["clippy-gate"]
+                    },
+                    {
+                        "id": "L000102",
+                        "claim": "Verify rollback checksum before headless rollout",
+                        "category": "ops",
+                        "op": "annotate",
+                        "state": "active",
+                        "nodes": ["rollout"]
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cfg = LessonInjectConfig {
+            enabled: true,
+            skill_dir: Some(root.clone()),
+            ..LessonInjectConfig::default()
+        };
+        let mut dedup = SessionDedup::new();
+
+        // Single generic word match ("pushing" -> "push") stays below min_score + coverage gate.
+        let noise = json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "sess-dedup-1",
+            "prompt": "Just pushing a quick typo comment"
+        });
+        assert!(
+            evaluate_event_with_dedup(&noise, &cfg, Some(&mut dedup)).is_none(),
+            "single generic word must not trigger false-positive lesson injection"
+        );
+
+        // Turn 1 in sess-dedup-1 matches L000101.
+        let turn1 = json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "sess-dedup-1",
+            "prompt": "Run cargo clippy for the engineering PR"
+        });
+        let env1 = evaluate_event_with_dedup(&turn1, &cfg, Some(&mut dedup))
+            .expect("turn 1 should inject L000101");
+        assert!(env1["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("L000101"));
+
+        // Turn 2 with the exact same prompt in the same session produces 0 duplicate re-injections.
+        assert!(
+            evaluate_event_with_dedup(&turn1, &cfg, Some(&mut dedup)).is_none(),
+            "same lesson must never re-inject in the same session"
+        );
+
+        // Turn 3 matching a different lesson in the same session injects only the new lesson.
+        let turn3 = json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "sess-dedup-1",
+            "prompt": "Prepare headless rollout with rollback checksum verification"
+        });
+        let env3 = evaluate_event_with_dedup(&turn3, &cfg, Some(&mut dedup))
+            .expect("turn 3 should inject newly matched L000102");
+        let ctx3 = env3["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(ctx3.contains("L000102") && !ctx3.contains("L000101"));
+
+        // A new session receives L000101 cleanly.
+        let new_sess = json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "sess-dedup-2",
+            "prompt": "Run cargo clippy for the engineering PR"
+        });
+        assert!(evaluate_event_with_dedup(&new_sess, &cfg, Some(&mut dedup)).is_some());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

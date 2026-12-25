@@ -50,11 +50,16 @@ fn revisions_and_revocations_replace_only_current_project() {
         &store,
         json!({"project_id":"demo","architecture_summary":"Local daemon","observation_digest":"Index ready"}),
     );
-    let first = snapshot(&store, "demo").unwrap();
+    let first_core = Core::load(Some(&store), Some("demo")).unwrap();
+    assert!(first_core.observation_tail().is_some_and(|obs| obs.contains("Index ready")));
+    let first = first_core
+        .freeze(Some("thread"), "generation".into(), "local", Some("model"))
+        .unwrap();
     assert!(
         first.contains("Use staging")
-            && first.contains("Index ready")
             && first.contains("Local daemon")
+            && !first.contains("Index ready"),
+        "volatile observation_digest must stay out of frozen Bands 0-1: {first}"
     );
     assert!(!first.contains("notes"));
     assert!(Arc::ptr_eq(&first, &snapshot(&store, "demo").unwrap()));
@@ -63,11 +68,27 @@ fn revisions_and_revocations_replace_only_current_project() {
     assert!(!other.contains("Use staging") && !other.contains("Index ready"));
     publish(
         &store,
-        json!({"project_id":"demo","observation_digest":"New digest"}),
+        json!({"project_id":"demo","architecture_summary":"Local daemon","observation_digest":"New digest"}),
     );
-    let second = snapshot(&store, "demo").unwrap();
-    assert!(second.contains("New digest") && !second.contains("Index ready"));
-    assert_ne!(first, second);
+    let second_core = Core::load(Some(&store), Some("demo")).unwrap();
+    assert!(second_core.observation_tail().is_some_and(|obs| obs.contains("New digest")));
+    let second = second_core
+        .freeze(Some("thread"), "generation".into(), "local", Some("model"))
+        .unwrap();
+    assert!(!second.contains("New digest") && !second.contains("Index ready"));
+    assert_eq!(
+        first.as_bytes(),
+        second.as_bytes(),
+        "mutating observation_digest must leave frozen prefix 100% byte-identical"
+    );
+    assert!(Arc::ptr_eq(&first, &second));
+    publish(
+        &store,
+        json!({"project_id":"demo","architecture_summary":"Updated daemon","observation_digest":"New digest"}),
+    );
+    let third = snapshot(&store, "demo").unwrap();
+    assert!(third.contains("Updated daemon") && !third.contains("Local daemon"));
+    assert_ne!(first, third);
     set_rules(&store, json!([{"enabled":false,"text":"Use staging"}]));
     let revoked = snapshot(&store, "demo").unwrap();
     assert!(!revoked.contains("Use staging"));
@@ -133,16 +154,26 @@ fn mandatory_bytes_win_and_optional_sections_are_atomic() {
         json!({"project_id":"demo","architecture_summary":"a".repeat(MAX_ARCH_SUMMARY_BYTES),
         "observation_digest":"small digest"}),
     );
-    let text = snapshot(&store, "demo").unwrap();
+    let core = Core::load(Some(&store), Some("demo")).unwrap();
+    assert!(
+        core.observation_tail()
+            .is_some_and(|obs| obs.contains("small digest"))
+    );
+    let text = core
+        .freeze(Some("thread"), "generation".into(), "local", Some("model"))
+        .unwrap();
     assert!(text.len() <= MAX_FROZEN_CONTEXT_BYTES);
     assert_eq!(text.matches('\u{754c}').count(), 5 * 512);
-    assert!(!text.contains("Architecture") && text.contains("small digest"));
+    assert!(!text.contains("Architecture") && !text.contains("small digest"));
     publish(
         &store,
         json!({"project_id":"demo","observation_digest":"b".repeat(MAX_OBSERVATION_DIGEST_BYTES+1)}),
     );
+    let oversized = Core::load(Some(&store), Some("demo")).unwrap();
+    assert!(oversized.observation_tail().is_none());
     assert!(
-        !snapshot(&store, "demo")
+        !oversized
+            .freeze(Some("thread"), "generation".into(), "local", Some("model"))
             .unwrap()
             .contains("Observational Memory")
     );

@@ -9,7 +9,10 @@ use crate::strict_json::{
     contains_nul, encode_compact_string, encode_frame, parse_strict_bytes, redact_secrets,
     MAX_FILE_JSON_DEPTH, MAX_OUTPUT_FRAME_BYTES, MAX_REQUEST_JSON_DEPTH,
 };
-use crate::tool_exposure::{SearchableTool, ToolExposure, ToolExposureMode, TOOL_SEARCH};
+use crate::tool_exposure::{
+    tool_call_descriptor, tool_search_descriptor, unwrap_proxy_call, SearchableTool, ToolExposure,
+    ToolExposureMode, TOOL_CALL, TOOL_SEARCH,
+};
 use crate::tool_profile::ToolProfile;
 use crate::tools::{
     call_tool_with_context, collab_tools, lesson_tools, list_tools_with_context, message_tools,
@@ -63,8 +66,8 @@ pub struct ServerConfig {
     pub fixed_now: Option<f64>,
     /// Token-efficiency switches for `tools/call` answers.
     pub compact: CompactOptions,
-    /// Start with core tools and discover additional tools through tool_search.
-    pub tool_exposure: bool,
+    /// Tool disclosure mode (defaults to `DeferredProxy`; `--eager-tools` opts out to `Eager`).
+    pub exposure_mode: ToolExposureMode,
     /// Role scope for the catalog; tools outside it are neither listed nor callable.
     pub tool_profile: ToolProfile,
     /// Caller's `FW_PERMISSION_MODE`. `None` means no limit was set for this session.
@@ -83,9 +86,17 @@ impl ServerConfig {
             max_output_bytes: MAX_OUTPUT_FRAME_BYTES,
             fixed_now: None,
             compact: CompactOptions::default(),
-            tool_exposure: false,
+            exposure_mode: ToolExposureMode::default(),
             tool_profile: ToolProfile::default(),
             permission_mode: permission_gate::mode_from_env(),
+        }
+    }
+
+    /// Build a config opted out into eager full-catalog mode (`--eager-tools`).
+    pub fn eager(skill_dir: PathBuf) -> Self {
+        Self {
+            exposure_mode: ToolExposureMode::Eager,
+            ..Self::new(skill_dir)
         }
     }
 }
@@ -188,19 +199,17 @@ impl McpServer {
     }
 
     fn deferred_tool_page(&self, id: Value, cursor: Option<&Value>) -> Value {
-        let mut tools: Vec<_> = self.tool_catalog().into_iter().filter(|tool| {
-            tool["name"].as_str().is_some_and(|name| {
-                self.exposure.is_listed(STDIO_SESSION, name, ToolExposureMode::Deferred)
-            })
-        }).collect();
-        tools.push(sanitize_mcp_tool_descriptor(&json!({
-            "name": TOOL_SEARCH,
-            "description": "Find additional tools by keyword and add them to this session's tool list.",
-            "inputSchema": {
-                "type": "object", "properties": { "query": { "type": "string" } },
-                "required": ["query"], "additionalProperties": false
-            }
-        })));
+        let mode = self.config.exposure_mode;
+        let mut tools: Vec<_> = self
+            .tool_catalog()
+            .into_iter()
+            .filter(|t| t["name"].as_str().is_some_and(|n| self.exposure.is_listed(STDIO_SESSION, n, mode)))
+            .collect();
+        tools.push(sanitize_mcp_tool_descriptor(&tool_search_descriptor(mode)));
+        if mode == ToolExposureMode::DeferredProxy {
+            tools.push(sanitize_mcp_tool_descriptor(&tool_call_descriptor()));
+            return jsonrpc_result(id, json!({ "tools": tools }));
+        }
         let start = match cursor {
             None => 0,
             Some(cursor) => match cursor.as_str().and_then(|s| s.parse::<usize>().ok()) {
@@ -240,7 +249,9 @@ impl McpServer {
                 enabled: true,
             })
         }).collect();
-        let outcome = self.exposure.search(STDIO_SESSION, query, ToolExposureMode::Deferred, &catalog);
+        let outcome = self
+            .exposure
+            .search(STDIO_SESSION, query, self.config.exposure_mode, &catalog);
         self.list_changed |= outcome.list_changed;
         let matches: Vec<_> = outcome.tools.iter().map(|tool| tool.to_json()).collect();
         let payload = json!({ "tools": matches });
@@ -342,7 +353,7 @@ impl McpServer {
                         "protocolVersion": version,
                         "capabilities": {
                             "tools": {
-                                "listChanged": self.config.tool_exposure
+                                "listChanged": self.config.exposure_mode == ToolExposureMode::Deferred
                             }
                         },
                         "serverInfo": {
@@ -355,15 +366,18 @@ impl McpServer {
             }
             "ping" => Some(jsonrpc_result(id_val, json!({}))),
             "tools/list" => {
-                let frame = if self.config.tool_exposure {
-                    self.deferred_tool_page(id_val, params_map.get("cursor"))
-                } else {
-                    jsonrpc_result(id_val, json!({ "tools": self.tool_catalog() }))
+                let frame = match self.config.exposure_mode {
+                    ToolExposureMode::Eager => {
+                        jsonrpc_result(id_val, json!({ "tools": self.tool_catalog() }))
+                    }
+                    ToolExposureMode::Deferred | ToolExposureMode::DeferredProxy => {
+                        self.deferred_tool_page(id_val, params_map.get("cursor"))
+                    }
                 };
                 Some(frame)
             }
             "tools/call" => {
-                let Some(tool_name) = params_map.get("name").and_then(Value::as_str) else {
+                let Some(requested_name) = params_map.get("name").and_then(Value::as_str) else {
                     return Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, "unknown tool"));
                 };
                 let mut args_map = match params_map.get("arguments") {
@@ -377,22 +391,31 @@ impl McpServer {
                         ));
                     }
                 };
+                let mode = self.config.exposure_mode;
+                if mode != ToolExposureMode::Eager && requested_name == TOOL_SEARCH {
+                    return Some(self.search_tools(id_val, &args_map));
+                }
+                let (tool_name, proxied) =
+                    if mode == ToolExposureMode::DeferredProxy && requested_name == TOOL_CALL {
+                        match unwrap_proxy_call(&mut args_map) {
+                            Ok(target) => (target, true),
+                            Err(msg) => return Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, msg)),
+                        }
+                    } else {
+                        (requested_name.to_owned(), false)
+                    };
+                let tool_name = tool_name.as_str();
                 let raw_descriptor = self.raw_tool_descriptor(tool_name);
-                if self.config.tool_profile != ToolProfile::Implementation
-                    && !(self.config.tool_exposure && tool_name == TOOL_SEARCH)
+                if (self.config.tool_profile != ToolProfile::Implementation || proxied)
                     && raw_descriptor.is_none()
                 {
                     return Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, "unknown tool"));
                 }
-                if self.config.tool_exposure {
-                    if tool_name == TOOL_SEARCH {
-                        return Some(self.search_tools(id_val, &args_map));
-                    }
-                    if !self.exposure.is_listed(STDIO_SESSION, tool_name, ToolExposureMode::Deferred)
-                        || raw_descriptor.is_none()
-                    {
-                        return Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, "unknown tool"));
-                    }
+                if mode == ToolExposureMode::Deferred
+                    && (!self.exposure.is_listed(STDIO_SESSION, tool_name, mode)
+                        || raw_descriptor.is_none())
+                {
+                    return Some(jsonrpc_error(id_val, ERR_INVALID_PARAMS, "unknown tool"));
                 }
                 if let Some(raw_schema) =
                     raw_descriptor.as_ref().and_then(|tool| tool.get("inputSchema"))

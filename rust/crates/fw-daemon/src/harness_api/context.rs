@@ -52,12 +52,13 @@ pub(super) fn thread_system(
         let project = thread.project_id.as_deref();
         let prefs = crate::project_memory::Store::new(&store.source.0)
             .preferences(project, Some(&thread.id));
-        let block = crate::prompt_budget_report::packet(store, project, &system, &prefs)
+        // Only the stable context header joins `system` (Bands 0–1); volatile git/prefs stay out.
+        let stable_header = crate::prompt_budget_report::packet(store, project, &system, &prefs)
             .map_err(|code| error(413, code))?;
-        if system.len() + block.len() + input.prompt.len() > budget {
+        if system.len() + stable_header.len() + input.prompt.len() > budget {
             return Err(error(400, "protected_context_too_large"));
         }
-        system.insert_str(0, &block);
+        system.insert_str(0, &stable_header);
     }
     Ok((!system.is_empty()).then_some(system))
 }

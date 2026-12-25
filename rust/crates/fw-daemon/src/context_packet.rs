@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Supplemental bytes only. Never truncate a task or part of a mandatory section.
 use crate::{dynamic_rag::RagPolicyStore, personal_rag, project_rules::Source};
+use fw_core::prompt_compiler::canonical::canonical_json_string;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -38,8 +39,21 @@ pub(crate) fn visible(dir: &Path, path: &Path) -> bool {
         })
 }
 
+/// Labels whose payloads are turn-volatile and must stay out of Bands 0–1 (`stable_header`).
+const VOLATILE_OPTIONAL_LABELS: [&str; 2] = ["routine", "observation_digest"];
+
+/// Split context packet separating KV-cache-frozen Bands 0–1 (`stable_header`)
+/// from turn-volatile metadata (`volatile_tail`: git `branch`/`commit`, `routine` prefs,
+/// and `observation_digest`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SplitPacket {
+    pub(crate) stable_header: String,
+    pub(crate) volatile_tail: String,
+}
+
 pub(crate) struct Packet {
     identity: serde_json::Value,
+    volatile_git: Option<serde_json::Value>,
     limit: usize,
 }
 impl Packet {
@@ -71,10 +85,15 @@ impl Packet {
             .and_then(Path::file_name)
             .and_then(|n| n.to_str())
             .map(fw_core::secrets::redact_string);
-        let identity = json!({"project_id":project,"repo":name,
-            "branch":git(&["branch","--show-current"]),"commit":git(&["rev-parse","--verify","HEAD"])});
+        let branch = git(&["branch", "--show-current"]);
+        let commit = git(&["rev-parse", "--verify", "HEAD"]);
+        let volatile_git = (branch.is_some() || commit.is_some())
+            .then(|| json!({"branch": branch, "commit": commit}));
+        // Frozen identity holds ONLY stable project/repo identifiers (zero git HEAD/branch).
+        let identity = json!({"project_id": project, "repo": name});
         Self {
             identity,
+            volatile_git,
             limit: audience.bytes(),
         }
     }
@@ -84,8 +103,84 @@ impl Packet {
         self
     }
 
+    /// Build a split context packet keeping `stable_header` 100% free of volatile `git HEAD`/
+    /// `branch`, `source_hashes["routine"]`, `routine` prefs, and `observation_digest`.
+    pub(crate) fn build_split(
+        &self,
+        mandatory: &str,
+        extra_bytes: usize,
+        optional: &[(&str, &str)],
+    ) -> Result<SplitPacket, &'static str> {
+        let available = self
+            .limit
+            .checked_sub(mandatory.len().saturating_add(extra_bytes))
+            .ok_or("protected_context_too_large")?;
+        let mut fields = self.identity.clone();
+        fields["source_hashes"] = json!({"mandatory": hash(mandatory)});
+        let render = |v: &serde_json::Value| {
+            let encoded = canonical_json_string(v);
+            let rev = hash(&encoded);
+            format!("\n\nOrbis context revision {rev}\n{encoded}\n")
+        };
+        let mut header = render(&fields);
+        if header.len() > available {
+            return Err("protected_context_too_large");
+        }
+        let mut stable_data = String::new();
+        let mut volatile_tail = String::new();
+
+        // Non-volatile optional items may join the stable prefix with deterministic hashes.
+        for &(label, text) in optional {
+            if text.is_empty() || VOLATILE_OPTIONAL_LABELS.contains(&label) {
+                continue;
+            }
+            if text.len() > available {
+                continue;
+            }
+            let mut candidate = fields.clone();
+            candidate["source_hashes"][label] = json!(hash(text));
+            let next = render(&candidate);
+            if next.len() + stable_data.len() + text.len() <= available {
+                header = next;
+                fields = candidate;
+                stable_data.push_str(text);
+            }
+        }
+        header.push_str(&stable_data);
+
+        // Volatile git HEAD/branch + routine prefs + observation_digest go to the volatile tail only.
+        let mut remaining = available.saturating_sub(header.len());
+        if let Some(git_meta) = &self.volatile_git {
+            let git_block = format!(
+                "\n\nOrbis volatile git state\n{}\n",
+                canonical_json_string(git_meta)
+            );
+            if git_block.len() <= remaining {
+                volatile_tail.push_str(&git_block);
+                remaining -= git_block.len();
+            }
+        }
+        for &(label, text) in optional {
+            if text.is_empty() || !VOLATILE_OPTIONAL_LABELS.contains(&label) {
+                continue;
+            }
+            if text.len() <= remaining {
+                volatile_tail.push_str(text);
+                remaining -= text.len();
+            }
+        }
+
+        Ok(SplitPacket {
+            stable_header: header,
+            volatile_tail,
+        })
+    }
+
     /// Mandatory and already assembled bytes are charged but stay in their original
     /// transport slots (including the system prefix and any protected history).
+    ///
+    /// Preserves caller order for `optional` payloads in the combined delegate supplement
+    /// while keeping volatile `git HEAD`/`branch` and `routine` out of `source_hashes`.
     pub(crate) fn build(
         &self,
         mandatory: &str,
@@ -97,27 +192,43 @@ impl Packet {
             .checked_sub(mandatory.len().saturating_add(extra_bytes))
             .ok_or("protected_context_too_large")?;
         let mut fields = self.identity.clone();
-        fields["source_hashes"] = json!({"mandatory":hash(mandatory)});
+        fields["source_hashes"] = json!({"mandatory": hash(mandatory)});
         let render = |v: &serde_json::Value| {
-            let rev = hash(&v.to_string());
-            format!("\n\nOrbis context revision {rev}\n{v}\n")
+            let encoded = canonical_json_string(v);
+            let rev = hash(&encoded);
+            format!("\n\nOrbis context revision {rev}\n{encoded}\n")
         };
         let mut header = render(&fields);
         if header.len() > available {
             return Err("protected_context_too_large");
         }
         let mut data = String::new();
+        if let Some(git_meta) = &self.volatile_git {
+            let git_block = format!(
+                "\n\nOrbis volatile git state\n{}\n",
+                canonical_json_string(git_meta)
+            );
+            if header.len() + data.len() + git_block.len() <= available {
+                data.push_str(&git_block);
+            }
+        }
         for &(label, text) in optional {
             if text.is_empty() || text.len() > available {
                 continue;
             }
-            let mut candidate = fields.clone();
-            candidate["source_hashes"][label] = json!(hash(text));
-            let next = render(&candidate);
-            if next.len() + data.len() + text.len() <= available {
-                header = next;
-                fields = candidate;
-                data.push_str(text);
+            if VOLATILE_OPTIONAL_LABELS.contains(&label) {
+                if header.len() + data.len() + text.len() <= available {
+                    data.push_str(text);
+                }
+            } else {
+                let mut candidate = fields.clone();
+                candidate["source_hashes"][label] = json!(hash(text));
+                let next = render(&candidate);
+                if next.len() + data.len() + text.len() <= available {
+                    header = next;
+                    fields = candidate;
+                    data.push_str(text);
+                }
             }
         }
         header.push_str(&data);
@@ -197,5 +308,39 @@ mod tests {
             assert!(packet.build(&"\u{03c0}".repeat(kib * 512), 0, &[]).is_err());
             assert!(packet.build("", kib * 1024 + 1, &[]).is_err());
         }
+    }
+
+    #[test]
+    fn volatile_git_head_branch_and_routine_prefs_never_mutate_stable_header() {
+        let mut p1 = Packet::new(Audience::Orchestrator, Some("orbis"), None, None);
+        p1.volatile_git = Some(json!({"branch": "feat/a", "commit": "111111111111"}));
+        let mut p2 = Packet::new(Audience::Orchestrator, Some("orbis"), None, None);
+        p2.volatile_git = Some(json!({"branch": "feat/b", "commit": "222222222222"}));
+
+        let s1 = p1
+            .build_split("mandatory rules", 0, &[("routine", "pref A"), ("observation_digest", "obs A")])
+            .unwrap();
+        let s2 = p2
+            .build_split("mandatory rules", 0, &[("routine", "pref B"), ("observation_digest", "obs B")])
+            .unwrap();
+
+        assert_eq!(
+            s1.stable_header, s2.stable_header,
+            "git HEAD/branch, routine prefs, and observation_digest must not enter stable_header"
+        );
+        assert!(!s1.stable_header.contains("111111111111"));
+        assert!(!s1.stable_header.contains("feat/a"));
+        assert!(!s1.stable_header.contains("routine"));
+        assert!(!s1.stable_header.contains("pref A"));
+        assert!(!s1.stable_header.contains("obs A"));
+
+        assert!(s1.volatile_tail.contains("111111111111"));
+        assert!(s1.volatile_tail.contains("feat/a"));
+        assert!(s1.volatile_tail.contains("pref A"));
+        assert!(s1.volatile_tail.contains("obs A"));
+        assert!(s2.volatile_tail.contains("222222222222"));
+        assert!(s2.volatile_tail.contains("feat/b"));
+        assert!(s2.volatile_tail.contains("pref B"));
+        assert!(s2.volatile_tail.contains("obs B"));
     }
 }
