@@ -38,6 +38,7 @@ pub(super) struct LiveInputs<'a> {
     pub(super) fw_dir: Option<&'a Path>,
     pub(super) lessons_path: Option<&'a Path>,
     pub(super) schedules: Option<&'a ScheduleAccess>,
+    pub(super) policy_dir: Option<&'a Path>,
 }
 
 fn burn_status(
@@ -56,11 +57,14 @@ fn burn_status(
 
 impl LiveInputs<'_> {
     pub(super) fn fingerprint(&self) -> LiveSnapshotFingerprint {
+        let toggle_dir = self.toggles.and_then(|t| t.path().parent().map(Path::to_path_buf));
+        let effective_policy_dir = self.policy_dir.or(self.daemon_dir).or(toggle_dir.as_deref());
         build_live_snapshot_fingerprint(
             self.daemon_dir,
             self.skill_dir,
             self.fw_dir,
             self.lessons_path,
+            effective_policy_dir,
             self.toggles,
             self.live,
             self.schedules,
@@ -86,9 +90,14 @@ impl LiveInputs<'_> {
         let (status, providers) = (self.status.clone(), self.providers.clone());
         let (toggles, live, schedules) =
             (self.toggles.cloned(), services.clone(), self.schedules.cloned());
-        let [daemon_dir, skill_dir, fw_dir, lessons_path] =
-            [self.daemon_dir, self.skill_dir, self.fw_dir, self.lessons_path]
-                .map(|path| path.map(Path::to_path_buf));
+        let [daemon_dir, skill_dir, fw_dir, lessons_path, policy_dir] = [
+            self.daemon_dir,
+            self.skill_dir,
+            self.fw_dir,
+            self.lessons_path,
+            self.policy_dir,
+        ]
+        .map(|path| path.map(Path::to_path_buf));
         let _ = std::thread::Builder::new()
             .name("fw-live-refresh".into())
             .spawn(move || {
@@ -102,6 +111,7 @@ impl LiveInputs<'_> {
                     fw_dir: fw_dir.as_deref(),
                     lessons_path: lessons_path.as_deref(),
                     schedules: schedules.as_ref(),
+                    policy_dir: policy_dir.as_deref(),
                 };
                 let body = Arc::new(LiveBody::new(inputs.build(false, Utc::now())));
                 body.prepare_like(&previous);
@@ -120,6 +130,7 @@ impl LiveInputs<'_> {
             fw_dir: effective_fw_dir,
             lessons_path: effective_lessons_path,
             schedules,
+            policy_dir,
         } = self;
         let toggle_state = toggles.map(ToggleStore::load).transpose();
         let pre_reset_burn = toggle_state.as_ref().map_or(Value::Null, |state| {
@@ -151,12 +162,12 @@ impl LiveInputs<'_> {
             effective_fw_dir
         };
         let toggle_dir = toggles.and_then(|t| t.path().parent().map(Path::to_path_buf));
-        let policy_dir = effective_daemon_dir.or(toggle_dir.as_deref());
+        let effective_policy_dir = policy_dir.or(effective_daemon_dir).or(toggle_dir.as_deref());
         let (rag, rag_contents, rag_server) = match rag_report {
             Some(mut report) if report.available => {
                 populate_vector_stats(&mut report, vector_fw_dir);
                 if let Some(policy) =
-                    crate::file_policy::Disclosure::current(policy_dir, rag_db_path.as_deref())
+                    crate::file_policy::Disclosure::current(effective_policy_dir, rag_db_path.as_deref())
                 {
                     let before = report.files.len();
                     report.files.retain(|file| {

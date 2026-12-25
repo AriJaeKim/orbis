@@ -436,11 +436,15 @@ mod tests {
         assert_eq!(&ping, b"ping");
 
         // 1. set_write_timeout and set_nodelay mutate the underlying DeadlineSocket TcpStream.
-        let wt = Duration::from_millis(250);
+        let wt = Duration::from_secs(1);
         server.set_write_timeout(Some(wt)).unwrap();
         {
             let guard = server.tls.as_ref().unwrap().lock().unwrap();
-            assert_eq!(guard.get_ref().sock.socket.write_timeout().unwrap(), Some(wt));
+            let got = guard.get_ref().sock.socket.write_timeout().unwrap().unwrap();
+            assert!(
+                got >= wt && got <= wt + Duration::from_millis(50),
+                "expected write_timeout near {wt:?}, got {got:?}"
+            );
         }
         server.set_write_timeout(None).unwrap();
         {

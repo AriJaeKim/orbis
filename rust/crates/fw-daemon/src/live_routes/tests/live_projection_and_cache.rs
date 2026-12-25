@@ -390,7 +390,7 @@ fn live_snapshot_cache_hits_within_ttl_and_bypasses_on_refresh() {
     let mut head = crate::http::parse_head(&raw).unwrap();
     for group in ["X25519MLKEM768", "X25519", "unknown"] {
         head.tls_group = group;
-        let response = respond_live(&head, &snap, None, Some(&services), None, None, None, None, now);
+        let response = respond_live(&head, &snap, None, Some(&services), None, None, None, None, None, now);
         let mut expected = b1.clone();
         expected["tls_group"] = json!(group);
         assert_eq!(serde_json::from_slice::<Value>(&response.body).unwrap(), expected);

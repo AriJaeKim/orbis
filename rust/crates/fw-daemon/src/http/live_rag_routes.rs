@@ -34,6 +34,7 @@ pub(super) fn respond(
             skill_dir(),
             coach_lessons_path,
             schedules,
+            policy_dir,
             now,
         ),
         Resource::FleetPeers => {

@@ -168,6 +168,7 @@ fn matches_marker(normalized: &str) -> bool {
                 | "inference"
                 | "modelrouting"
                 | "modelrouter"
+                | "modelcalibration"
                 | "machinelearning"
                 | "huggingface" | "pytorch" | "onnx" | "gguf" | "gliclass"
                 | "bonsai" | "ollama" | "vllm" | "lora" | "qlora"
@@ -194,6 +195,7 @@ fn matches_marker(normalized: &str) -> bool {
                             | "training"
                             | "fine"
                             | "inference"
+                            | "calibration"
                     )
                     | ("fine", "tune" | "tuning" | "tuned")
             )
@@ -235,6 +237,10 @@ mod tests {
             "model training",
             "model fine",
             "model inference",
+            "model calibration",
+            "model_calibration",
+            "modelCalibration",
+            "modelcalibration",
         ] {
             assert!(marker(ml_term), "expected ML marker for {ml_term}");
             let mut req = DispatchEvalRequest::inferred("implementation", &[]);
@@ -244,5 +250,9 @@ mod tests {
                 "ML context {ml_term} must exclude Claude"
             );
         }
+        assert!(
+            marker(crate::calibration::OUTPUT_CONTRACT),
+            "calibration OUTPUT_CONTRACT must trigger ML isolation"
+        );
     }
 }

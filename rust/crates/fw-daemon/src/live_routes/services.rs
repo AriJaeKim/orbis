@@ -37,6 +37,7 @@ pub(super) struct LiveSnapshotFingerprint {
     skill_dir: Option<PathBuf>,
     fw_dir: Option<PathBuf>,
     lessons_path: Option<PathBuf>,
+    policy_dir: Option<PathBuf>,
     has_schedules: bool,
     toggles_stamp: FileStatStamp,
     team_gate_stamp: FileStatStamp,
@@ -46,13 +47,17 @@ pub(super) struct LiveSnapshotFingerprint {
     t3_schedules_stamp: FileStatStamp,
     rag_index_stamp: FileStatStamp,
     lessons_stamp: FileStatStamp,
+    file_policy_stamp: FileStatStamp,
+    rag_policy_stamp: FileStatStamp,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_live_snapshot_fingerprint(
     effective_daemon_dir: Option<&Path>,
     effective_skill_dir: Option<&Path>,
     effective_fw_dir: Option<&Path>,
     effective_lessons_path: Option<&Path>,
+    effective_policy_dir: Option<&Path>,
     toggles: Option<&ToggleStore>,
     live: Option<&LiveServices>,
     schedules: Option<&ScheduleAccess>,
@@ -78,11 +83,18 @@ pub(super) fn build_live_snapshot_fingerprint(
         .map(|dir| file_stat_stamp(&dir.join("index").join("symbols.sqlite3")))
         .unwrap_or(None);
     let lessons_stamp = effective_lessons_path.map(file_stat_stamp).unwrap_or(None);
+    let file_policy_stamp = effective_policy_dir
+        .map(|dir| file_stat_stamp(&dir.join("file-policy.json")))
+        .unwrap_or(None);
+    let rag_policy_stamp = effective_policy_dir
+        .map(|dir| file_stat_stamp(&dir.join(crate::dynamic_rag::DYNAMIC_RAG_POLICY_FILE_NAME)))
+        .unwrap_or(None);
     LiveSnapshotFingerprint {
         daemon_dir: effective_daemon_dir.map(Path::to_path_buf),
         skill_dir: effective_skill_dir.map(Path::to_path_buf),
         fw_dir: effective_fw_dir.map(Path::to_path_buf),
         lessons_path: effective_lessons_path.map(Path::to_path_buf),
+        policy_dir: effective_policy_dir.map(Path::to_path_buf),
         has_schedules: matches!(schedules, Some(ScheduleAccess::Ready(_) | ScheduleAccess::EditOnly(_))),
         toggles_stamp,
         team_gate_stamp,
@@ -93,6 +105,8 @@ pub(super) fn build_live_snapshot_fingerprint(
         t3_schedules_stamp,
         rag_index_stamp,
         lessons_stamp,
+        file_policy_stamp,
+        rag_policy_stamp,
     }
 }
 
