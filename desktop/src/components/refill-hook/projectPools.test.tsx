@@ -9,7 +9,10 @@ import { fromDraft, newGuard, newPool, projectSlug, toDraft, type PoolSettings }
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => false, invoke: vi.fn() }));
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
-const pool = { project_id: "orbis", label: "Orbis", enabled: true, min_workers: 1, max_workers: null, priority_weight: 100, stretch_enabled: true, preferred_hosts: [], refill_mode: "always" as const };
+const pool = {
+  project_id: "orbis", label: "Orbis", enabled: true, min_workers: 1, max_workers: null,
+  priority_weight: 100, stretch_enabled: true, preferred_hosts: [], refill_mode: "always" as const,
+};
 const live = {
   schema_version: 1,
   refill_enabled: true, pools_configured: true, max_active_streams: 8, active_workers: 3, global_available_slots: 5,

@@ -406,3 +406,40 @@ fn elastic_burn_until_on_pace_holds_when_burn_headroom_zero_without_blocking_alw
     });
     assert_eq!(paused.project("burn-proj").unwrap().reason, PoolReason::EmptyBacklogPaused);
 }
+
+#[test]
+fn elastic_burn_provider_headroom_caps_total_burn_starts_without_starving_always() {
+    let pools = [
+        ProjectPool {
+            min_workers: 2,
+            priority_weight: 300,
+            refill_mode: RefillMode::BurnUntilOnPace,
+            ..pool("burn-a")
+        },
+        ProjectPool {
+            min_workers: 2,
+            priority_weight: 200,
+            refill_mode: RefillMode::BurnUntilOnPace,
+            ..pool("burn-b")
+        },
+        ProjectPool {
+            min_workers: 0,
+            priority_weight: 100,
+            refill_mode: RefillMode::Always,
+            ..pool("always-proj")
+        },
+    ];
+    let work = loads(&[("burn-a", 0, 4), ("burn-b", 0, 4), ("always-proj", 0, 4)]);
+    let plan = allocate_elastic_budgets(&ElasticInput {
+        provider_headroom: usize::MAX,
+        burn_provider_headroom: Some(1),
+        ..input(&pools, &work, 4)
+    });
+    let burn_starts =
+        plan.project("burn-a").unwrap().new_starts + plan.project("burn-b").unwrap().new_starts;
+    assert_eq!(burn_starts, 1, "burn-only pools must share at most burn_provider_headroom=1");
+    assert_eq!(plan.project("always-proj").unwrap().new_starts, 3, "always pool must not be starved");
+    assert_eq!(plan.project("burn-a").unwrap().reason, PoolReason::ProviderHeld);
+    assert_eq!(plan.project("burn-b").unwrap().reason, PoolReason::ProviderHeld);
+    assert_eq!(plan.project("always-proj").unwrap().reason, PoolReason::GlobalLimit);
+}

@@ -81,8 +81,19 @@ pub(super) fn parse_toggle_patch(body: &[u8]) -> Result<TogglePatch, Response> {
             return Err(error(400, "invalid_request"));
         }
     }
-    let patch: TogglePatch =
+    let preserve_pool_refill_modes: std::collections::BTreeSet<String> = value["engine_settings"]
+        ["slot_refill"]["project_pools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row.as_object())
+        .filter(|obj| !obj.contains_key("refill_mode"))
+        .filter_map(|obj| obj.get("project_id").and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    let mut patch: TogglePatch =
         serde_json::from_value(value).map_err(|_| error(400, "invalid_request"))?;
+    patch.preserve_pool_refill_modes = preserve_pool_refill_modes;
     patch.validate().map_err(map_toggle_error)?;
     Ok(patch)
 }

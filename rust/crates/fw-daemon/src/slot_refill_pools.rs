@@ -228,7 +228,10 @@ impl Live<'_> {
             let queued = loads.get(&project.project_id).map_or(0, |load| load.queued);
             if queued > 0 && resting.contains(&project.project_id) && extra != Some(project.project_id.as_str()) {
                 project.queued_demand = queued;
-                if matches!(project.reason, PoolReason::NoDemand | PoolReason::DemandMet) {
+                if matches!(
+                    project.reason,
+                    PoolReason::NoDemand | PoolReason::DemandMet | PoolReason::EmptyBacklogPaused
+                ) {
                     project.reason = PoolReason::NoLaunchableWork;
                 }
             } else if globally_empty && matches!(project.reason, PoolReason::NoDemand | PoolReason::DemandMet) {

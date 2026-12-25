@@ -265,3 +265,207 @@ fn burn_mode_multi_provider_balancing_spreads_live_refills_across_eligible_provi
         "expected balanced multi-provider dispatch, got codex={codex_runs}, claude={claude_runs}"
     );
 }
+
+#[test]
+fn burn_mode_does_not_promote_gateway_demoted_high_weight_provider_over_healthy() {
+    use crate::dispatch_eval::{ProviderKind, TaskKind};
+    use crate::model_registry::{ModelRegistry, WorkerOutcome};
+
+    let now = chrono::Utc::now();
+    // Codex has much larger deficit/weight (5% weekly) than Claude (35% weekly),
+    // but Codex is gateway-demoted after two consecutive HTTP 502 failures.
+    let status = json!({
+        "provider_pacing_modes": {"codex": "normal", "claude": "normal"},
+        "meters": {
+            "codex": meter_at_weekly_pct(now, 5.0, 4, "weekly"),
+            "claude": meter_at_weekly_pct(now, 35.0, 4, "seven_day")
+        }
+    });
+    let (dir, svc, runner, mut rt) = setup_env(
+        3,
+        json!([{"project_id":"orbis","refill_mode":"burn_until_on_pace"}]),
+    );
+    let registry = ModelRegistry::new(&dir);
+    let now_ms = now.timestamp_millis();
+    let fail_502 = WorkerOutcome {
+        http_status: 502,
+        success: false,
+        accepted: None,
+        latency_ms: Some(100),
+        input_tokens: None,
+        cached_tokens: None,
+        output_tokens: None,
+    };
+    registry
+        .record_worker("gw-fail-1", ProviderKind::Codex, "gpt-6.3-astra", TaskKind::Implementation, now_ms - 2_000, &fail_502)
+        .unwrap();
+    registry
+        .record_worker("gw-fail-2", ProviderKind::Codex, "gpt-6.3-astra", TaskKind::Implementation, now_ms - 1_000, &fail_502)
+        .unwrap();
+
+    for i in 0..3 {
+        queue_item(&dir, "orbis", i);
+    }
+    for _ in 0..6 {
+        run_tick(&mut rt, &dir, &status, &svc);
+        if runner.recorded_runs().len() >= 3 {
+            break;
+        }
+    }
+    let runs = runner.recorded_runs();
+    assert_eq!(runs.len(), 3);
+    assert!(
+        runs.iter().all(|r| r.provider.as_str() == "claude"),
+        "demoted codex must never leapfrog healthy claude: {:?}",
+        runs.iter().map(|r| r.provider.as_str()).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn always_project_preserves_primary_router_order_without_burn_balancing() {
+    let now = chrono::Utc::now();
+    // Both codex and claude are CatchUp; codex has lower utilization so primary router prefers codex.
+    let status = json!({
+        "provider_pacing_modes": {"codex": "normal", "claude": "normal"},
+        "meters": {
+            "codex": meter_at_weekly_pct(now, 10.0, 4, "weekly"),
+            "claude": meter_at_weekly_pct(now, 25.0, 4, "seven_day")
+        }
+    });
+    let (dir, svc, runner, mut rt) = setup_env(
+        4,
+        json!([{"project_id":"orbis","refill_mode":"always"}]),
+    );
+    for i in 0..4 {
+        queue_item(&dir, "orbis", i);
+    }
+    for _ in 0..6 {
+        run_tick(&mut rt, &dir, &status, &svc);
+        if runner.recorded_runs().len() >= 4 {
+            break;
+        }
+    }
+    let runs = runner.recorded_runs();
+    assert_eq!(runs.len(), 4);
+    assert!(
+        runs.iter().all(|r| r.provider.as_str() == "codex"),
+        "Always project must preserve primary router order: {:?}",
+        runs.iter().map(|r| r.provider.as_str()).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn resting_burn_until_on_pace_project_with_queued_work_reports_no_launchable_work() {
+    let now = chrono::Utc::now();
+    let status = json!({
+        "provider_pacing_modes": {"codex": "normal"},
+        "meters": {"codex": meter_at_weekly_pct(now, 20.0, 4, "weekly")}
+    });
+    let (dir, svc, _runner, mut rt) = setup_env(
+        2,
+        json!([
+            {"project_id":"burn-proj","refill_mode":"burn_until_on_pace"},
+            {"project_id":"other","refill_mode":"always"}
+        ]),
+    );
+    // Queue an unlaunchable item (missing git worktree) for burn-proj.
+    Ledger::open(&dir)
+        .unwrap()
+        .upsert(&Entry {
+            repo: "burn-proj".into(),
+            worktree: Some(dir.parent().unwrap().join("missing-burn-wt").to_string_lossy().into_owned()),
+            title: "Unlaunchable burn task".into(),
+            branch: Some("burn-0".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    queue_item(&dir, "other", 0);
+
+    let summary = run_tick(&mut rt, &dir, &status, &svc);
+    assert_eq!(summary["unlaunchable_projects"], json!(["burn-proj"]));
+    let seen = query_pools(&dir, &status, &svc);
+    let burn_status = seen.projects.iter().find(|p| p.settings.project_id == "burn-proj").unwrap();
+    assert_eq!(burn_status.queued_demand, 1);
+    assert_eq!(json!(burn_status.reason), "no_launchable_work");
+}
+
+#[test]
+fn multi_pass_one_slot_ticks_seed_burn_assigned_from_live_active_workers() {
+    let now = chrono::Utc::now();
+    // Similar CatchUp weights across codex (15% weekly) and claude (25% weekly).
+    let status = json!({
+        "provider_pacing_modes": {"codex": "normal", "claude": "normal"},
+        "meters": {
+            "codex": meter_at_weekly_pct(now, 15.0, 4, "weekly"),
+            "claude": meter_at_weekly_pct(now, 25.0, 4, "seven_day")
+        }
+    });
+    let (dir, svc, runner, mut rt) = setup_env(
+        1,
+        json!([{"project_id":"orbis","refill_mode":"burn_until_on_pace"}]),
+    );
+    for i in 0..4 {
+        queue_item(&dir, "orbis", i);
+    }
+    // Open exactly 1 new slot per tick so each tick launches 1 worker while prior workers stay live.
+    for max in 1..=4u32 {
+        let patch = json!({"engine_settings":{
+            "disk_free_gb":50, "tailscale_enabled":false, "tailscale_hosts":"",
+            "phone_https_bridge":false, "parallel_streams":null,
+            "slot_refill":{"enabled":true, "min_active_streams":1, "max_active_streams":max,
+                "max_ram_pct":85, "project_pools":[{"project_id":"orbis","refill_mode":"burn_until_on_pace"}],
+                "host_guards":[]},
+            "limits":{"max_concurrent_agents":null, "max_open_prs":null, "max_backlog_items":null}
+        }});
+        ToggleStore::new(&dir).apply_patch(&serde_json::from_value(patch).unwrap(), 123 + i64::from(max)).unwrap();
+        run_tick(&mut rt, &dir, &status, &svc);
+        assert_eq!(runner.recorded_runs().len(), max as usize);
+    }
+    let runs = runner.recorded_runs();
+    let codex_runs = runs.iter().filter(|r| r.provider.as_str() == "codex").count();
+    let claude_runs = runs.iter().filter(|r| r.provider.as_str() == "claude").count();
+    assert_eq!(codex_runs + claude_runs, 4);
+    assert!(
+        codex_runs >= 1 && claude_runs >= 1,
+        "1-slot ticks must seed burn_assigned from live workers, got codex={codex_runs}, claude={claude_runs}"
+    );
+}
+
+#[test]
+fn dropped_candidates_do_not_skew_burn_assigned_balancing() {
+    let now = chrono::Utc::now();
+    // Codex has higher weight (~127) than Claude (~102), so first valid candidate must go to codex.
+    let status = json!({
+        "provider_pacing_modes": {"codex": "normal", "claude": "normal"},
+        "meters": {
+            "codex": meter_at_weekly_pct(now, 15.0, 4, "weekly"),
+            "claude": meter_at_weekly_pct(now, 25.0, 4, "seven_day")
+        }
+    });
+    let (dir, svc, runner, mut rt) = setup_env(
+        1,
+        json!([{"project_id":"orbis","refill_mode":"burn_until_on_pace"}]),
+    );
+    // First item in priority order fails checkout check (missing worktree); second item is valid.
+    Ledger::open(&dir)
+        .unwrap()
+        .upsert(&Entry {
+            repo: "orbis".into(),
+            priority: Some("P0".into()),
+            worktree: Some(dir.parent().unwrap().join("missing-drop-wt").to_string_lossy().into_owned()),
+            title: "Broken checkout task".into(),
+            branch: Some("orbis-bad".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    queue_item(&dir, "orbis", 1);
+
+    run_tick(&mut rt, &dir, &status, &svc);
+    let runs = runner.recorded_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[0].provider.as_str(),
+        "codex",
+        "dropped P0 candidate must not advance burn_assigned past codex"
+    );
+}

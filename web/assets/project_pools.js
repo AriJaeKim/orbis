@@ -19,8 +19,13 @@
     cpu_gated: "Waiting for CPU",
     provider_held: "Waiting for provider quota",
     no_eligible_host: "No allowed computer can take work",
-    no_launchable_work: "Queued work cannot start. Check its worktree"
+    no_launchable_work: "Queued work cannot start. Check its worktree",
+    empty_backlog_paused: "Paused (empty backlog)"
   };
+  const REFILL_MODES = [
+    ["always", "Always"],
+    ["burn_until_on_pace", "Burn until on pace"]
+  ];
   // Used only when the daemon has no saved engine settings yet.
   const NEW_ENGINE = {
     disk_free_gb: null, tailscale_enabled: false, tailscale_hosts: "", phone_https_bridge: false, parallel_streams: null,
@@ -46,6 +51,19 @@
     input.value = String(value ?? "");
     input.placeholder = placeholder;
     input.setAttribute("aria-label", title);
+    label.append(make("span", title, "setting-desc"), input);
+    return {label, input};
+  }
+  function selectField(title, value, options) {
+    const label = make("label", "", "setting-stack");
+    const input = make("select", "", "num-stepper-input mono");
+    input.setAttribute("aria-label", title);
+    for (const [optValue, optLabel] of options) {
+      const option = make("option", optLabel);
+      option.value = optValue;
+      input.append(option);
+    }
+    input.value = String(value ?? options[0][0]);
     label.append(make("span", title, "setting-desc"), input);
     return {label, input};
   }
@@ -139,10 +157,16 @@
     const max = field("Maximum workers", pool.max_workers, "Unlimited");
     const weight = field("Priority", String(pool.priority_weight ?? 100));
     const hosts = field("Preferred computers", (pool.preferred_hosts ?? []).join(", "), "Any");
+    const refillMode = selectField(
+      "Refill mode",
+      pool.refill_mode === "burn_until_on_pace" ? "burn_until_on_pace" : "always",
+      REFILL_MODES
+    );
     const enabled = check("Enabled", pool.enabled !== false);
     const stretch = check("Stretch into idle slots", pool.stretch_enabled !== false);
-    const entry = {id: pool.project_id, box, counts, label, min, max, weight, hosts, enabled, stretch};
-    box.append(make("strong", pool.project_id, "mono"), counts, row(label.label, min.label, max.label, weight.label, hosts.label),
+    const entry = {id: pool.project_id, box, counts, label, min, max, weight, hosts, refillMode, enabled, stretch};
+    box.append(make("strong", pool.project_id, "mono"), counts,
+      row(label.label, min.label, max.label, weight.label, hosts.label, refillMode.label),
       row(enabled.label, stretch.label, button("Remove " + pool.project_id, () => {
         pools = pools.filter((other) => other !== entry);
         box.remove();
@@ -192,6 +216,7 @@
       live.global_available_slots + " free",
       live.ram_gated && "RAM limit reached or unknown",
       live.cpu_gated && "CPU limit reached or unknown",
+      live.empty_backlog_paused && "Empty backlog — refill paused",
       !live.refill_enabled && "Automatic refill is off",
       !live.pools_configured && "No project pools saved. Refill uses its normal target"
     ].filter(Boolean).join(" · ");
@@ -217,10 +242,11 @@
       const preferred_hosts = pool.hosts.input.value.split(",").map((host) => host.trim()).filter(Boolean);
       const bad = preferred_hosts.find((host) => !HOST.test(host));
       if (bad) throw new Error(pool.id + ": " + bad + " is not a computer name.");
+      const refill_mode = pool.refillMode.input.value === "burn_until_on_pace" ? "burn_until_on_pace" : "always";
       return {
         project_id: pool.id, label, enabled: pool.enabled.input.checked, min_workers, max_workers,
         priority_weight: whole(pool.weight.input, 1, 10000, pool.id + ": priority"),
-        stretch_enabled: pool.stretch.input.checked, preferred_hosts
+        stretch_enabled: pool.stretch.input.checked, preferred_hosts, refill_mode
       };
     });
     const seen = new Set();

@@ -199,10 +199,26 @@ pub struct EngineLimits {
 }
 
 impl EngineSettings {
-    /// Older clients resend the whole object without these lists. Only an explicit list changes one.
-    pub(super) fn keeping_lists(mut self, old: &Option<Self>) -> Self {
+    /// Older clients resend the whole object without these lists or newer per-pool fields.
+    /// Only an explicit list or field changes one.
+    pub(super) fn keeping_lists(
+        mut self,
+        old: &Option<Self>,
+        preserve_refill_modes: &std::collections::BTreeSet<String>,
+    ) -> Self {
         if let Some(old) = old.as_ref().map(|old| &old.slot_refill) {
             let refill = &mut self.slot_refill;
+            if let (Some(pools), Some(old_pools)) =
+                (refill.project_pools.as_mut(), old.project_pools.as_ref())
+            {
+                for pool in pools.iter_mut() {
+                    if preserve_refill_modes.contains(&pool.project_id)
+                        && let Some(prev) = old_pools.iter().find(|p| p.project_id == pool.project_id)
+                    {
+                        pool.refill_mode = prev.refill_mode;
+                    }
+                }
+            }
             refill.project_pools = refill.project_pools.take().or_else(|| old.project_pools.clone());
             refill.host_guards = refill.host_guards.take().or_else(|| old.host_guards.clone());
         }
@@ -562,6 +578,9 @@ pub struct TogglePatch {
     pub multi_family_approval: Option<MultiFamilyApprovalPatch>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub safety_guardrails: Option<SafetyGuardrailsPatch>,
+    /// Pool IDs whose `refill_mode` was omitted by an older client; existing saved modes stay.
+    #[serde(skip)]
+    pub preserve_pool_refill_modes: std::collections::BTreeSet<String>,
 }
 
 fn present<'de, D, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error>

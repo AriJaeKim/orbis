@@ -270,6 +270,7 @@ fn backlog(
         }
         routes.burn_queued |= input.snapshot.burn_mode_providers.contains(&provider);
         routes.cursor = None;
+        routes.record_kept_candidate(&provider);
         candidate.provider = provider;
         if let (Some(budget), Some(project)) = (&budget, project) {
             budget.offer(&project);
@@ -318,7 +319,7 @@ fn local(
     let burn = streams.allows_burn();
     routes.burn_eligible = streams.burn_eligible;
     routes.burn_weights = streams.burn_weights;
-    routes.burn_assigned.clear();
+    routes.seed_burn_assigned();
     let mut input = Input {
         snapshot: SlotSnapshot {
             active_slots_per_pool: active.map(|n| (LOCAL_POOL.into(), n)).into_iter().collect(),
