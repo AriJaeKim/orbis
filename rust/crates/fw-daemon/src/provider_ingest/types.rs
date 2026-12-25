@@ -135,12 +135,18 @@ pub struct CustomProviderRecord {
 }
 
 impl CustomProviderRecord {
+    /// Structural validation used when loading/saving the persisted store.
+    ///
+    /// `api_key_env` checks syntax only so legacy entries (e.g. `GROQ_API_KEY`)
+    /// stay listable, editable, and deletable instead of bricking the store.
+    /// Strict prefix checks remain enforced on upsert and at every secret lookup
+    /// (`to_view`, `EnvSecretLookup`, runtime, ingest).
     pub(super) fn validate(&self) -> Result<(), ProviderIngestError> {
         validate_custom_provider_id(&self.id)?;
         validate_display_name(&self.display_name)?;
         validate_provider_base_url(self.kind, &self.base_url)?;
         if let Some(ref env_name) = self.api_key_env {
-            validate_api_key_env(env_name)?;
+            validate_env_var_syntax(env_name)?;
         }
         if let Some(ref model) = self.default_model {
             validate_model_id(model)?;

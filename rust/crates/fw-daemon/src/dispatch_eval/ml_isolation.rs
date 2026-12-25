@@ -193,7 +193,6 @@ fn matches_marker(normalized: &str) -> bool {
                             | "drift"
                             | "weights"
                             | "training"
-                            | "fine"
                             | "inference"
                             | "calibration"
                     )
@@ -219,6 +218,7 @@ mod tests {
             "model_id",
             "update UserModel schema",
             "refactor models directory",
+            "model fine-grained locking",
         ] {
             assert!(!marker(ordinary), "false positive ML marker for {ordinary}");
             let req = DispatchEvalRequest::inferred("implementation", &[ordinary.to_owned()]);
@@ -235,7 +235,8 @@ mod tests {
             "model drift",
             "model weights",
             "model training",
-            "model fine",
+            "fine tuning",
+            "model finetuning",
             "model inference",
             "model calibration",
             "model_calibration",

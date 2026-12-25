@@ -529,3 +529,162 @@ fn api_key_env_requires_dedicated_prefix_and_blocks_ambient_secret_probing() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn legacy_store_entry_remains_manageable_while_blocking_ambient_secret_lookup() {
+    let dir = temp_root("fw-custom-providers-legacy-store");
+    let store = CustomProviderStore::new(&dir);
+    let legacy_doc = json!({
+        "schema_version": 1,
+        "providers": [
+            {
+                "id": "groq-legacy",
+                "display_name": "Legacy Groq",
+                "kind": "groq",
+                "base_url": "https://api.groq.com/openai/v1",
+                "api_key_env": "GROQ_API_KEY",
+                "default_model": "llama-3.3-70b-versatile",
+                "ingested_models": [],
+                "created_at": fixed_now().to_rfc3339(),
+                "updated_at": fixed_now().to_rfc3339(),
+                "last_ingested_at": null
+            },
+            {
+                "id": "groq-legacy-delete",
+                "display_name": "Legacy Delete",
+                "kind": "groq",
+                "base_url": "https://api.groq.com/openai/v1",
+                "api_key_env": "GROQ_API_KEY",
+                "default_model": null,
+                "ingested_models": [],
+                "created_at": fixed_now().to_rfc3339(),
+                "updated_at": fixed_now().to_rfc3339(),
+                "last_ingested_at": null
+            }
+        ]
+    });
+    fs::write(store.path(), serde_json::to_vec_pretty(&legacy_doc).unwrap()).unwrap();
+
+    let ambient_secret = "gsk_ambient_secret_must_never_be_read";
+    let prefixed_secret = "gsk_prefixed_secret_value";
+    let secrets: Arc<dyn SecretLookup> = Arc::new(
+        MapSecretLookup::default()
+            .with("GROQ_API_KEY", ambient_secret)
+            .with("ORBIS_CUSTOM_PROVIDER_KEY_GROQ", prefixed_secret),
+    );
+    let status = json!({});
+    let providers = json!({});
+    let snap = Snapshot {
+        status: &status,
+        providers: &providers,
+    };
+    let tok = bearer();
+
+    // EnvSecretLookup still refuses to read legacy unprefixed env vars.
+    assert_eq!(
+        EnvSecretLookup.lookup_with("GROQ_API_KEY", |_| Some(ambient_secret.into())),
+        None
+    );
+
+    // Store list succeeds (no 503) and to_view reports missing without probing GROQ_API_KEY.
+    let records = store.list().unwrap();
+    assert_eq!(records.len(), 2);
+    let direct_view = records[0].to_view(secrets.as_ref());
+    assert!(!direct_view.api_key_present);
+    assert_eq!(direct_view.api_key_status, ApiKeyStatus::Missing);
+
+    let resp = route_with_custom_providers(
+        &http_req("GET", CUSTOM_PROVIDERS_PATH, None, Some(TEST_TOKEN)),
+        &snap,
+        Some(&store),
+        None,
+        Some(&secrets),
+        Some(&tok),
+        fixed_now(),
+    );
+    assert_eq!(resp.status, 200);
+    let body_text = std::str::from_utf8(&resp.body).unwrap();
+    assert!(!body_text.contains(ambient_secret));
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["count"], 2);
+    assert_eq!(body["providers"][0]["id"], "groq-legacy");
+    assert_eq!(body["providers"][0]["api_key_env"], "GROQ_API_KEY");
+    assert_eq!(body["providers"][0]["api_key_present"], false);
+    assert_eq!(body["providers"][0]["api_key_status"], "missing");
+
+    // Re-upserting with legacy GROQ_API_KEY is still rejected with 400.
+    let bad_update = serde_json::to_vec(&json!({
+        "id": "groq-legacy",
+        "display_name": "Legacy Groq",
+        "kind": "groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "api_key_env": "GROQ_API_KEY"
+    }))
+    .unwrap();
+    let resp = route_with_custom_providers(
+        &http_req(
+            "POST",
+            CUSTOM_PROVIDERS_PATH,
+            Some(&bad_update),
+            Some(TEST_TOKEN),
+        ),
+        &snap,
+        Some(&store),
+        None,
+        Some(&secrets),
+        Some(&tok),
+        fixed_now(),
+    );
+    assert_eq!(resp.status, 400);
+    let err_body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(err_body["error"]["code"], "invalid_api_key_env");
+
+    // Upserting to a dedicated prefix succeeds even while another legacy entry remains.
+    let migrated = serde_json::to_vec(&json!({
+        "id": "groq-legacy",
+        "display_name": "Migrated Groq",
+        "kind": "groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "api_key_env": "ORBIS_CUSTOM_PROVIDER_KEY_GROQ"
+    }))
+    .unwrap();
+    let resp = route_with_custom_providers(
+        &http_req(
+            "POST",
+            CUSTOM_PROVIDERS_PATH,
+            Some(&migrated),
+            Some(TEST_TOKEN),
+        ),
+        &snap,
+        Some(&store),
+        None,
+        Some(&secrets),
+        Some(&tok),
+        fixed_now(),
+    );
+    assert_eq!(resp.status, 200);
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["created"], false);
+    assert_eq!(body["provider"]["api_key_present"], true);
+    assert_eq!(body["provider"]["api_key_status"], "redacted");
+
+    // Deleting an untouched legacy entry works cleanly.
+    let resp = route_with_custom_providers(
+        &http_req(
+            "DELETE",
+            "/v1/providers/custom/groq-legacy-delete",
+            None,
+            Some(TEST_TOKEN),
+        ),
+        &snap,
+        Some(&store),
+        None,
+        Some(&secrets),
+        Some(&tok),
+        fixed_now(),
+    );
+    assert_eq!(resp.status, 200);
+    assert_eq!(store.list().unwrap().len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
