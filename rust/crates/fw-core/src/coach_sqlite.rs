@@ -89,7 +89,7 @@ pub fn is_busy(e: &Error) -> bool {
 
 /// Run `quick_check(1)` for at most about `budget`. Replaces any progress handler.
 pub fn quick_check(db: &mut Connection, budget: Duration) -> Result<Health> {
-    use rusqlite::ErrorCode::{DatabaseCorrupt, OperationInterrupted};
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase, OperationInterrupted};
     let deadline = Instant::now() + budget;
     db.progress_handler(QUICK_CHECK_POLL_STEPS, Some(move || Instant::now() >= deadline))?;
     let found = db.query_row("PRAGMA main.quick_check(1)", [], |r| r.get::<_, String>(0));
@@ -99,7 +99,7 @@ pub fn quick_check(db: &mut Connection, budget: Duration) -> Result<Health> {
         Ok(_) => Ok(Health::Damaged),
         Err(e) => match e.sqlite_error_code() {
             Some(OperationInterrupted) => Ok(Health::Unchecked),
-            Some(DatabaseCorrupt) => Ok(Health::Damaged),
+            Some(DatabaseCorrupt | NotADatabase) => Ok(Health::Damaged),
             _ => Err(e),
         },
     }
@@ -342,6 +342,8 @@ mod tests {
         let middle = bytes.len() / 2;
         bytes[middle..middle + 8192].fill(0xA5);
         std::fs::write(dir.db(), bytes).unwrap();
+        assert_eq!(quick_check(&mut rw(&dir.db()), budget).unwrap(), Health::Damaged);
+        std::fs::write(dir.db(), b"not a database").unwrap();
         assert_eq!(quick_check(&mut rw(&dir.db()), budget).unwrap(), Health::Damaged);
     }
 }

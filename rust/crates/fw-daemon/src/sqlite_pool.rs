@@ -57,7 +57,6 @@ pub(crate) struct DbPool {
     busy: Duration,
     durability: Durability,
     idle_readers: Mutex<Vec<Connection>>,
-    /// Declared last so that it closes last: a reader cannot remove the WAL file.
     writer: Mutex<Option<Connection>>,
 }
 
@@ -82,7 +81,7 @@ impl DbPool {
         Self {
             path,
             schema,
-            busy,
+            busy: busy.max(MIN_BUSY_TIMEOUT),
             durability,
             writer: Mutex::new(None),
             idle_readers: Mutex::new(Vec::new()),
@@ -130,7 +129,8 @@ impl DbPool {
         if !storage::regular_exists_no_follow(&self.path).map_err(|_| self.unsafe_path())? {
             return Ok(None);
         }
-        let conn = self.connect(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        // A read-only connection that closes last would leave the WAL file behind.
+        let conn = self.connect(OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.pragma_update(None, "query_only", true)?;
         Ok(Some(conn))
     }
@@ -244,6 +244,21 @@ mod tests {
         configure(&conn, Duration::ZERO, Durability::Full).unwrap();
         assert_eq!(number(&conn, "busy_timeout"), 500);
         assert_eq!(number(&conn, "synchronous"), 2);
+        let pool = DbPool::new(PathBuf::new(), SCHEMA, Duration::ZERO, Durability::Full);
+        assert_eq!(pool.busy, MIN_BUSY_TIMEOUT);
+    }
+
+    #[test]
+    fn a_reader_that_closes_last_removes_the_wal_file() {
+        let dir = TempDir::new("fw-pool-last-reader");
+        let (writer, reader) = (pool(&dir), pool(&dir));
+        writer.write(|_| Ok(())).unwrap();
+        reader.read(|_| Ok(())).unwrap().unwrap();
+        let wal = dir.path().join("index/pool.sqlite3-wal");
+        drop(writer);
+        assert!(wal.exists());
+        drop(reader);
+        assert!(!wal.exists());
     }
 
     #[test]

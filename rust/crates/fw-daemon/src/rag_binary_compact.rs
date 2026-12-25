@@ -14,8 +14,9 @@ use crate::{
 };
 use rusqlite::{Connection, OpenFlags, params};
 use std::{
-    path::Path,
-    sync::{Arc, Mutex, PoisonError},
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::Duration,
 };
 
@@ -246,32 +247,50 @@ pub struct BinaryRecordMeta {
 }
 
 /// SQLite-backed 1-bit binary compact vector store (`<state_dir>/index/binary_compact.sqlite3`).
+/// Stores open on the same path at the same time share one pool.
 #[derive(Debug, Clone)]
-pub struct BinaryCompactStore {
-    pool: Arc<DbPool>,
-    /// The live-row list is a TEMP table on the one writer connection, so clones of a
-    /// store must not sync at the same time.
-    sync_turn: Arc<Mutex<()>>,
+pub struct BinaryCompactStore(Arc<Shared>);
+
+#[derive(Debug)]
+struct Shared {
+    pool: DbPool,
+    /// Held by a sync, and by an upsert so that a running sync cannot prune its row.
+    sync_turn: Mutex<()>,
+}
+
+/// The open store for `path`, or a new one. An entry does not keep its store open, and
+/// entries of closed stores are dropped here.
+fn shared(path: PathBuf) -> Arc<Shared> {
+    static OPEN: Mutex<BTreeMap<PathBuf, Weak<Shared>>> = Mutex::new(BTreeMap::new());
+    // Links are not resolved: a redirected path must still be refused when it is opened.
+    let key = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+    let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+    open.retain(|_, store| store.strong_count() > 0);
+    if let Some(store) = open.get(&key).and_then(Weak::upgrade) {
+        return store;
+    }
+    let store = Arc::new(Shared {
+        pool: DbPool::new(path, SCHEMA, SQLITE_BUSY_TIMEOUT, Durability::Relaxed),
+        sync_turn: Mutex::default(),
+    });
+    open.insert(key, Arc::downgrade(&store));
+    store
 }
 
 impl BinaryCompactStore {
     /// Construct a store rooted under `<state_dir>/index/binary_compact.sqlite3`.
     #[must_use]
     pub fn for_state_dir(state_dir: &Path) -> Self {
-        Self {
-            pool: Arc::new(DbPool::new(
-                state_dir.join(BINARY_COMPACT_DB_REL),
-                SCHEMA,
-                SQLITE_BUSY_TIMEOUT,
-                Durability::Relaxed,
-            )),
-            sync_turn: Arc::default(),
-        }
+        Self(shared(state_dir.join(BINARY_COMPACT_DB_REL)))
+    }
+
+    fn sync_turn(&self) -> MutexGuard<'_, ()> {
+        self.0.sync_turn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[must_use]
     pub fn db_path(&self) -> &Path {
-        self.pool.path()
+        self.0.pool.path()
     }
 
     /// Quantize an `f32` embedding to 1-bit and upsert it into the store.
@@ -304,12 +323,13 @@ impl BinaryCompactStore {
         bin: &BinaryVector,
         now_ms: i64,
     ) -> Result<(), BinaryCompactError> {
-        Ok(self.pool.write(|conn| upsert(conn, meta, bin, now_ms))?)
+        let _turn = self.sync_turn();
+        Ok(self.0.pool.write(|conn| upsert(conn, meta, bin, now_ms))?)
     }
 
     /// Count persisted 1-bit binary vectors (`0` if the store file does not yet exist).
     pub fn count(&self) -> Result<u64, BinaryCompactError> {
-        let count = self.pool.read(|conn| {
+        let count = self.0.pool.read(|conn| {
             conn.query_row("SELECT COUNT(*) FROM binary_vectors", [], |row| row.get::<_, i64>(0))
         })?;
         Ok(count.unwrap_or(0).max(0) as u64)
@@ -329,7 +349,7 @@ impl BinaryCompactStore {
             "SELECT source, path, symbol, kind, snippet, dims, bits
              FROM binary_vectors"
         };
-        let found = self.pool.read(|conn| {
+        let found = self.0.pool.read(|conn| {
             let mut stmt = conn.prepare_cached(sql)?;
             let mut rows = match project_id {
                 Some(pid) => stmt.query(params![pid])?,
@@ -409,41 +429,38 @@ impl BinaryCompactStore {
         ) else {
             return Ok(0);
         };
-        let _turn = self.sync_turn.lock().unwrap_or_else(PoisonError::into_inner);
-        self.pool.write(|conn| {
-            conn.execute_batch(
-                "CREATE TEMP TABLE IF NOT EXISTS _sync_live (id TEXT PRIMARY KEY);
-                 DELETE FROM _sync_live;",
-            )
-        })?;
-
-        let mut total_synced = 0usize;
+        let _turn = self.sync_turn();
+        let mut live: Vec<String> = Vec::new();
         let mut last_rowid = 0i64;
         loop {
             // Read and hash a page with no write lock held and no source snapshot left open.
             let (seen, page) = read_symbol_page(&mut stmt, &mut last_rowid)?;
-            self.pool.write(|conn| {
-                let mut mark_live =
-                    conn.prepare_cached("INSERT OR IGNORE INTO _sync_live(id) VALUES (?1)")?;
-                for (meta, bin) in &page {
-                    upsert(conn, meta, bin, now_ms)?;
-                    mark_live.execute(params![meta.id])?;
-                }
-                Ok(())
+            self.0.pool.write(|conn| {
+                page.iter().try_for_each(|(meta, bin)| upsert(conn, meta, bin, now_ms))
             })?;
-            total_synced += page.len();
+            live.extend(page.into_iter().map(|(meta, _)| meta.id));
             if seen < SYNC_PAGE_ROWS {
                 break;
             }
         }
-        self.pool.write(|conn| {
-            conn.execute(
-                "DELETE FROM binary_vectors WHERE id NOT IN (SELECT id FROM _sync_live)",
-                [],
-            )
-        })?;
-        Ok(total_synced)
+        self.0.pool.write(|conn| prune_except(conn, &live))?;
+        Ok(live.len())
     }
+}
+
+/// Delete every row whose id is not in `live`. Call it inside a transaction.
+fn prune_except(conn: &Connection, live: &[String]) -> rusqlite::Result<()> {
+    conn.execute_batch("CREATE TABLE temp._sync_live (id TEXT PRIMARY KEY)")?;
+    {
+        let mut mark = conn.prepare("INSERT OR IGNORE INTO temp._sync_live(id) VALUES (?1)")?;
+        for id in live {
+            mark.execute([id])?;
+        }
+    }
+    conn.execute_batch(
+        "DELETE FROM binary_vectors WHERE id NOT IN (SELECT id FROM temp._sync_live);
+         DROP TABLE temp._sync_live;",
+    )
 }
 
 fn upsert(
@@ -665,7 +682,8 @@ mod tests {
             )
             .unwrap();
 
-        // Reload from disk to confirm persistence.
+        // Close the shared pool, then reload from disk to confirm persistence.
+        drop(store);
         let reloaded = BinaryCompactStore::for_state_dir(dir.path());
         assert_eq!(reloaded.count().unwrap(), 3);
         let hits = reloaded
@@ -720,5 +738,46 @@ mod tests {
         conn.execute("DELETE FROM symbols", []).unwrap();
         assert_eq!(store.sync_from_symbols_db(&symbols_db, 300).unwrap(), 0);
         assert_eq!(store.count().unwrap(), 0);
+        let leftover = store.0.pool.write(|conn| conn.table_exists(Some("temp"), "_sync_live"));
+        assert!(!leftover.unwrap());
+    }
+
+    #[test]
+    fn stores_on_one_path_share_a_pool_until_the_last_one_closes() {
+        let dir = TempDir::new("fw-binary-compact-shared");
+        let first = BinaryCompactStore::for_state_dir(dir.path());
+        let second = BinaryCompactStore::for_state_dir(dir.path());
+        assert!(Arc::ptr_eq(&first.0, &second.0));
+        let other = BinaryCompactStore::for_state_dir(&dir.path().join("other"));
+        assert!(!Arc::ptr_eq(&first.0, &other.0));
+        let closed = Arc::downgrade(&first.0);
+        drop((first, second));
+        assert!(closed.upgrade().is_none());
+    }
+
+    #[test]
+    fn an_upsert_waits_for_a_running_sync() {
+        let dir = TempDir::new("fw-binary-compact-turn");
+        let store = BinaryCompactStore::for_state_dir(dir.path());
+        let writer = BinaryCompactStore::for_state_dir(dir.path());
+        let text = String::from;
+        let meta = BinaryRecordMeta {
+            id: text("a"),
+            project_id: text("p"),
+            source: text("p"),
+            path: text("a.rs"),
+            symbol: text("a"),
+            kind: text("fn"),
+            snippet: text("a"),
+        };
+        std::thread::scope(|scope| {
+            let turn = store.sync_turn();
+            let upsert = scope.spawn(|| writer.upsert_text(&meta, "a", DEFAULT_BINARY_DIMS, 1));
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(store.count().unwrap(), 0);
+            drop(turn);
+            upsert.join().unwrap().unwrap();
+        });
+        assert_eq!(store.count().unwrap(), 1);
     }
 }

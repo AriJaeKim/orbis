@@ -359,9 +359,9 @@ pub(crate) fn delete_project_memories(state_dir: &Path, project_id: &str) -> Res
 }
 
 /// `secure_delete` clears the main file only. Older copies of a row stay in the WAL
-/// until it is truncated. If a reader blocks that now, a later checkpoint does it.
+/// until it is truncated. If a reader blocks that now, a maintenance pass does it.
 fn drop_replaced_bytes(db: &Connection) {
-    let _ = db.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    crate::db_maintenance::truncate_wal_or_defer(db);
 }
 
 fn packet_line(mut memory: ProjectMemory, budget: usize) -> Option<String> {
@@ -425,27 +425,26 @@ pub(crate) fn maintain_store(dir: &Path) -> crate::db_maintenance::StoreOutcome 
 mod tests {
     use super::*;
 
-    #[test]
-    fn deleted_memory_leaves_no_bytes_on_disk() {
-        const CANARY: &str = "canary-project-memory-7be2a9";
-        let dir = std::env::temp_dir().join(format!("fw-memory-{}", getrandom::u64().unwrap()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let store = Store::new(&dir);
-        let copies = || -> usize {
-            ["", "-wal", "-journal"]
-                .iter()
-                .filter_map(|suffix| {
-                    std::fs::read(dir.join("index").join(format!("{DATABASE}{suffix}"))).ok()
-                })
-                .map(|bytes| {
-                    bytes
-                        .windows(CANARY.len())
-                        .filter(|window| *window == CANARY.as_bytes())
-                        .count()
-                })
-                .sum()
-        };
-        let memory = store
+    const CANARY: &str = "canary-project-memory-7be2a9";
+
+    /// How often the canary occurs in the database and its sidecars.
+    fn copies(dir: &Path) -> usize {
+        ["", "-wal", "-journal"]
+            .iter()
+            .filter_map(|suffix| {
+                std::fs::read(dir.join("index").join(format!("{DATABASE}{suffix}"))).ok()
+            })
+            .map(|bytes| {
+                bytes
+                    .windows(CANARY.len())
+                    .filter(|window| *window == CANARY.as_bytes())
+                    .count()
+            })
+            .sum()
+    }
+
+    fn create_canary(store: &Store) -> ProjectMemory {
+        store
             .create(
                 "a",
                 CreateProjectMemory {
@@ -458,16 +457,47 @@ mod tests {
                 },
                 1,
             )
-            .unwrap();
-        assert_eq!(copies(), 1);
+            .unwrap()
+    }
+
+    #[test]
+    fn deleted_memory_leaves_no_bytes_on_disk() {
+        let dir = std::env::temp_dir().join(format!("fw-memory-{}", getrandom::u64().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::new(&dir);
+        let memory = create_canary(&store);
+        assert_eq!(copies(&dir), 1);
         // An open connection keeps the WAL file, so closing cannot do the cleanup.
         let other = store.open(Access::Read).unwrap().unwrap();
         store.delete("a", &memory.id).unwrap();
-        assert_eq!(copies(), 0);
+        assert_eq!(copies(&dir), 0);
         assert!(other.execute("DELETE FROM project_memories", []).is_err());
         drop(other);
         let wal = dir.join("index").join(format!("{DATABASE}-wal"));
         assert!(!wal.exists(), "a reader that closes last removes the WAL file");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_delete_blocked_by_a_reader_is_finished_by_maintenance() {
+        use crate::db_maintenance::{Checkpoint, StoreOutcome, truncate_pending};
+        let dir = crate::storage::tests::TempDir::new("fw-memory-pending");
+        let store = Store::new(dir.path());
+        let memory = create_canary(&store);
+        // Stays open, so the WAL file is never removed by a last close.
+        let idle = store.open(Access::Read).unwrap().unwrap();
+        let reader = store.open(Access::Read).unwrap().unwrap();
+        reader.execute_batch("BEGIN; SELECT * FROM project_memories;").unwrap();
+
+        store.delete("a", &memory.id).unwrap();
+        assert!(truncate_pending(&idle));
+        assert!(copies(dir.path()) > 0);
+        assert_eq!(maintain_store(dir.path()), StoreOutcome::Maintained(Checkpoint::Busy));
+        assert!(truncate_pending(&idle));
+
+        drop(reader);
+        assert_eq!(maintain_store(dir.path()), StoreOutcome::Maintained(Checkpoint::Truncated));
+        assert!(!truncate_pending(&idle));
+        assert_eq!(copies(dir.path()), 0);
     }
 }

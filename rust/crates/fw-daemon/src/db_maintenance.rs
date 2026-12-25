@@ -2,10 +2,11 @@
 //! Bounded maintenance for caller-owned writable SQLite databases.
 //!
 //! Each pass checkpoints passively, which never blocks a reader or writer. It escalates
-//! to `RESTART` and then `TRUNCATE` only when the WAL stays pinned or grows too large.
-//! Both hold the write lock while they wait for readers, so the wait is kept shorter
-//! than any store's own busy timeout. A reader that never finishes still pins the WAL:
-//! no checkpoint can shrink it then, and the pass reports [`Checkpoint::Busy`].
+//! to `RESTART` when the WAL stays pinned, or to `TRUNCATE` when the WAL grows too large
+//! or still holds deleted data. Both hold the write lock while they wait for readers, so
+//! a pass runs at most one of them, for less than `sqlite_pool::MIN_BUSY_TIMEOUT`. A
+//! reader that never finishes still pins the WAL: no checkpoint can shrink it then, and
+//! the pass reports [`Checkpoint::Busy`].
 #![forbid(unsafe_code)]
 
 use fw_core::coach_sqlite::{self, Health, JOURNAL_SIZE_LIMIT_BYTES};
@@ -67,6 +68,8 @@ struct StoreState {
     integrity_checked: bool,
     pinned_passes: u32,
     legacy_noted: bool,
+    /// The WAL may hold deleted data, so the next pass cuts it whatever its size.
+    truncate_pending: bool,
 }
 
 fn with_state<T>(path: &Path, f: impl FnOnce(&mut StoreState) -> T) -> T {
@@ -160,8 +163,12 @@ pub(crate) fn maintain_with_opener(
     }
     match first_visit_check(&mut conn, &path) {
         Ok(Health::Damaged) => {
+            let probe = conn.pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0));
+            let not_a_database = probe.is_err_and(|e| {
+                e.sqlite_error_code() == Some(rusqlite::ErrorCode::NotADatabase)
+            });
             return StoreOutcome::Failed {
-                hint: hint_for(ffi::SQLITE_CORRUPT),
+                hint: hint_for(if not_a_database { ffi::SQLITE_NOTADB } else { ffi::SQLITE_CORRUPT }),
             };
         }
         Ok(Health::Healthy | Health::Unchecked) => {}
@@ -387,16 +394,57 @@ fn run_checkpoint(conn: &Connection, mode: &str) -> Result<bool> {
     })
 }
 
+/// Cut the WAL to zero bytes. If that fails while the cut is `owed`, it stays pending.
+fn truncate_wal(conn: &Connection, path: &Path, owed: bool) -> Result<bool> {
+    // Cleared first, so a delete that is blocked while this runs is not forgotten.
+    let owed = with_state(path, |state| std::mem::take(&mut state.truncate_pending)) || owed;
+    let done = run_checkpoint(conn, "TRUNCATE");
+    if owed && !matches!(done, Ok(true)) {
+        with_state(path, |state| state.truncate_pending = true);
+    }
+    done
+}
+
+/// Remove deleted data from the WAL now, or have the next pass do it if a reader or
+/// writer is in the way. Waits no longer than a pass does, so other writers do not fail.
+pub(crate) fn truncate_wal_or_defer(conn: &Connection) {
+    let path = Path::new(conn.path().unwrap_or_default());
+    let run = || {
+        let busy_ms: i64 = conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+        conn.busy_timeout(MAINTENANCE_BUSY_TIMEOUT)?;
+        let done = truncate_wal(conn, path, true);
+        conn.pragma_update(None, "busy_timeout", busy_ms)?;
+        done
+    };
+    if run().is_err() {
+        with_state(path, |state| state.truncate_pending = true);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn truncate_pending(conn: &Connection) -> bool {
+    with_state(Path::new(conn.path().unwrap()), |state| state.truncate_pending)
+}
+
 fn checkpoint(conn: &Connection) -> Result<Checkpoint> {
     let mode: String = conn.pragma_query_value(Some("main"), "journal_mode", |row| row.get(0))?;
     let Some(path) = conn.path().map(Path::new).filter(|_| mode == "wal") else {
         return Ok(Checkpoint::NoWal);
     };
     let wal = sidecar_path(path, "-wal");
-    let wal_bytes = || std::fs::metadata(&wal).map_or(0, |meta| meta.len());
     let set_pinned = |passes| with_state(path, |state| state.pinned_passes = passes);
+    let cut = || {
+        if !truncate_wal(conn, path, false)? {
+            return Ok(Checkpoint::Busy);
+        }
+        set_pinned(0);
+        Ok(Checkpoint::Truncated)
+    };
 
-    let before = wal_bytes();
+    let before = std::fs::metadata(&wal).map_or(0, |meta| meta.len());
+    if with_state(path, |state| state.truncate_pending) {
+        return cut();
+    }
     if before < WAL_FLOOR_BYTES {
         set_pinned(0);
         return Ok(Checkpoint::Small);
@@ -404,31 +452,24 @@ fn checkpoint(conn: &Connection) -> Result<Checkpoint> {
     let copied = run_checkpoint(conn, "PASSIVE")?;
     let pinned = if copied { 0 } else { with_state(path, |state| state.pinned_passes) + 1 };
     set_pinned(pinned);
-    if before <= WAL_STEADY_BYTES && pinned < PINNED_PASSES_LIMIT {
-        return Ok(if copied { Checkpoint::Passive } else { Checkpoint::Pinned });
-    }
-    if before < WAL_CEILING_BYTES {
+    if before <= WAL_STEADY_BYTES {
+        if pinned < PINNED_PASSES_LIMIT {
+            return Ok(if copied { Checkpoint::Passive } else { Checkpoint::Pinned });
+        }
         if !run_checkpoint(conn, "RESTART")? {
             return Ok(Checkpoint::Busy);
         }
         set_pinned(0);
-        // A later write by this daemon cuts the file. Other programs may not, so a file
-        // over the steady size is cut now.
-        if wal_bytes() <= WAL_STEADY_BYTES {
-            return Ok(Checkpoint::Restarted);
-        }
-    } else {
+        return Ok(Checkpoint::Restarted);
+    }
+    if before >= WAL_CEILING_BYTES {
         eprintln!(
             "db-maintenance: the WAL of {} reached {} MiB. Cutting it now.",
             path.display(),
             before / (1024 * 1024)
         );
     }
-    if !run_checkpoint(conn, "TRUNCATE")? {
-        return Ok(Checkpoint::Busy);
-    }
-    set_pinned(0);
-    Ok(Checkpoint::Truncated)
+    cut()
 }
 
 #[cfg(test)]
@@ -515,6 +556,30 @@ mod tests {
         assert_eq!(maintain(&db).unwrap(), Checkpoint::Busy);
         reader.execute_batch("COMMIT").unwrap();
         assert_eq!(maintain(&db).unwrap(), Checkpoint::Passive);
+    }
+
+    #[test]
+    fn a_blocked_truncate_waits_briefly_and_restores_the_callers_timeout() {
+        const CALLER_TIMEOUT: Duration = Duration::from_secs(30);
+        let dir = crate::storage::tests::TempDir::new("orbis-dbm-defer");
+        let path = dir.path().join("defer.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.busy_timeout(CALLER_TIMEOUT).unwrap();
+        grow_wal(&db, 0);
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN; SELECT count(*) FROM bulk;").unwrap();
+        db.execute("INSERT INTO bulk VALUES(1)", []).unwrap();
+
+        let started = Instant::now();
+        truncate_wal_or_defer(&db);
+        assert!(started.elapsed() < CALLER_TIMEOUT / 2);
+        assert_eq!(pragma(&db, "busy_timeout"), CALLER_TIMEOUT.as_millis() as i64);
+        assert!(truncate_pending(&db));
+
+        reader.execute_batch("COMMIT").unwrap();
+        truncate_wal_or_defer(&db);
+        assert!(!truncate_pending(&db));
+        assert_eq!(wal_len(&path), 0);
     }
 
     #[test]
