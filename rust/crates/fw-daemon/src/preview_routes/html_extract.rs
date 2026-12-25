@@ -26,22 +26,13 @@ pub struct ExtractedDocument {
 
 /// Redact secrets from extracted external text.
 ///
-/// Runs `fw_core::redact::scrub_secrets_only_cow` first so multi-line PEM blocks and
-/// inline tokens are scrubbed without wiping surrounding prose, then runs
-/// `fw_core::secrets::redact_rule` line-by-line as defense-in-depth.
+/// Runs inline `fw_core::redact::scrub_secrets_only_cow` so multi-line PEM blocks and
+/// inline tokens/credentials are scrubbed without wiping benign config/JSON/prose lines.
 pub fn redact_extracted_text(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
-    let scrubbed = fw_core::redact::scrub_secrets_only_cow(text);
-    let mut out = String::with_capacity(scrubbed.len());
-    for (idx, line) in scrubbed.split('\n').enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        out.push_str(&fw_core::secrets::redact_rule(line));
-    }
-    out
+    fw_core::redact::scrub_secrets_only_cow(text).into_owned()
 }
 
 /// Return `true` if `content_type` is an HTML, JSON, XML, or plain-text media type
@@ -109,6 +100,21 @@ fn is_html_content(content_type: Option<&str>, text: &str) -> bool {
         || prefix.starts_with("<html")
         || prefix.starts_with("<head")
         || prefix.starts_with("<body")
+}
+
+fn is_head_tag(tag: &[u8]) -> bool {
+    matches!(
+        tag,
+        b"head"
+            | b"title"
+            | b"base"
+            | b"link"
+            | b"meta"
+            | b"style"
+            | b"script"
+            | b"noscript"
+            | b"template"
+    )
 }
 
 fn is_hidden_tag(tag: &[u8]) -> bool {
@@ -179,9 +185,12 @@ pub fn extract_html_title_and_text(raw: &str) -> (Option<String>, String) {
         match token {
             Token::StartTag(tag) => {
                 let name = tag.name.as_slice();
-                if name == b"title" && !tag.self_closing && !title_done {
+                if in_head && !in_title && hidden_stack.is_empty() && !is_head_tag(name) {
+                    in_head = false;
+                }
+                if name == b"title" && !tag.self_closing && !title_done && hidden_stack.is_empty() {
                     in_title = true;
-                } else if name == b"head" && !tag.self_closing {
+                } else if name == b"head" && !tag.self_closing && hidden_stack.is_empty() {
                     in_head = true;
                 } else if name == b"body" {
                     in_head = false;
@@ -219,8 +228,13 @@ pub fn extract_html_title_and_text(raw: &str) -> (Option<String>, String) {
                     if title_bytes.len() < MAX_TITLE_CHARS * 4 {
                         title_bytes.extend_from_slice(&part);
                     }
-                } else if hidden_stack.is_empty() && !in_head {
-                    body_bytes.extend_from_slice(&part);
+                } else if hidden_stack.is_empty() {
+                    if in_head && part.iter().any(|b| !b.is_ascii_whitespace()) {
+                        in_head = false;
+                    }
+                    if !in_head {
+                        body_bytes.extend_from_slice(&part);
+                    }
                 }
             }
             _ => {}

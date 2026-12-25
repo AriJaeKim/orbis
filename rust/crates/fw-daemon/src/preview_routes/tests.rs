@@ -326,25 +326,30 @@ fn builds_headless_screenshot_and_snapshot_args_cleanly() {
         Some("http://127.0.0.1:5173/")
     );
 
-    let rules = build_host_resolver_rules(Some((
-        "example.com",
-        std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
-    )));
-    assert!(rules.contains("MAP metadata.google.internal ~NOTFOUND"));
-    assert!(rules.contains("MAP localhost ~NOTFOUND"));
-    assert!(rules.contains("MAP example.com 93.184.216.34"));
-
     let snap_chrome = build_headless_snapshot_args(
         "chrome",
         "https://example.com/",
         1280,
         800,
         Path::new("/tmp/snap-profile"),
-        &rules,
+        41234,
     );
     assert!(snap_chrome.iter().any(|a| a == "--headless=new"));
     assert!(snap_chrome.iter().any(|a| a == "--incognito"));
     assert!(snap_chrome.iter().any(|a| a == "--dump-dom"));
+    assert!(snap_chrome.iter().any(|a| a == "--proxy-server=http://127.0.0.1:41234"));
+    assert!(snap_chrome.iter().any(|a| a == "--proxy-bypass-list=<-loopback>"));
+    assert!(
+        snap_chrome
+            .iter()
+            .any(|a| a == "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1")
+    );
+    assert!(snap_chrome.iter().any(|a| a == "--disable-quic"));
+    assert!(
+        snap_chrome
+            .iter()
+            .any(|a| a == "--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+    );
     assert_eq!(
         snap_chrome.last().map(String::as_str),
         Some("https://example.com/")
@@ -356,11 +361,12 @@ fn builds_headless_screenshot_and_snapshot_args_cleanly() {
         1280,
         800,
         Path::new("/tmp/snap-profile"),
-        &rules,
+        41234,
     );
     assert!(!snap_shell.iter().any(|a| a == "--headless=new"));
     assert!(snap_shell.iter().any(|a| a == "--incognito"));
     assert!(snap_shell.iter().any(|a| a == "--dump-dom"));
+    assert!(snap_shell.iter().any(|a| a == "--proxy-server=http://127.0.0.1:41234"));
 }
 
 #[test]

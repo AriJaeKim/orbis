@@ -8,7 +8,9 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    browser_url_policy::{UrlBlock, UrlResolveError, parse_public_url, resolve_public_addrs},
+    browser_url_policy::{
+        UrlBlock, UrlResolveError, parse_public_url, resolve_public_addrs_with_deadline,
+    },
     http::{Response, SCHEMA_VERSION, error, json_response},
     preview_routes::{
         html_extract::{
@@ -33,6 +35,12 @@ use url::Url;
 pub const MAX_FETCH_BODY_BYTES: usize = 512 * 1024;
 /// Hard cap on raw HTTP response headers (32 KiB).
 pub const MAX_FETCH_HEADER_BYTES: usize = 32 * 1024;
+/// Maximum HTTP response headers accepted by `httparse`.
+const MAX_FETCH_HEADER_COUNT: usize = 128;
+/// Maximum byte length of a single chunk-size line in `Transfer-Encoding: chunked`.
+const MAX_CHUNK_LINE_BYTES: usize = 4096;
+/// Maximum per-address TCP connect attempt duration so multi-homed hosts fail over cleanly.
+const MAX_CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum HTTP redirect hops followed per request.
 pub const MAX_FETCH_REDIRECTS: usize = 5;
 /// Default wall-clock timeout for `POST /v1/preview/fetch` (15 seconds).
@@ -124,6 +132,53 @@ pub trait FetchTransport: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PublicHttpTransport;
 
+/// `TcpStream` wrapper that refreshes OS read/write timeouts to the remaining
+/// wall-clock deadline before every I/O operation (including TLS handshake/reads).
+pub(crate) struct DeadlineTcpStream {
+    inner: TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineTcpStream {
+    pub(crate) fn new(inner: TcpStream, deadline: Instant) -> Self {
+        Self { inner, deadline }
+    }
+
+    fn remaining_io(&self) -> io::Result<Duration> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "wall-clock deadline exceeded",
+            ))
+        } else {
+            Ok(self.deadline.saturating_duration_since(now))
+        }
+    }
+}
+
+impl Read for DeadlineTcpStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let rem = self.remaining_io()?;
+        self.inner.set_read_timeout(Some(rem))?;
+        self.inner.read(buf)
+    }
+}
+
+impl Write for DeadlineTcpStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let rem = self.remaining_io()?;
+        self.inner.set_write_timeout(Some(rem))?;
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let rem = self.remaining_io()?;
+        self.inner.set_write_timeout(Some(rem))?;
+        self.inner.flush()
+    }
+}
+
 fn remaining_time(deadline: Instant) -> Result<Duration, FetchError> {
     let now = Instant::now();
     if now >= deadline {
@@ -170,47 +225,133 @@ fn sanitize_header_value(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-fn decode_chunked_bounded(raw: &[u8], limit: usize) -> (Vec<u8>, bool) {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    let mut truncated = false;
-    while pos < raw.len() {
-        let Some(crlf_rel) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            truncated = true;
-            break;
-        };
-        let size_line = &raw[pos..pos + crlf_rel];
-        let size_hex = std::str::from_utf8(size_line)
-            .ok()
-            .and_then(|s| s.split(';').next())
-            .map(str::trim)
-            .unwrap_or("");
-        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
-            break;
-        };
-        pos += crlf_rel + 2;
-        if chunk_len == 0 {
-            break;
-        }
-        let avail = raw.len().saturating_sub(pos);
-        let take = chunk_len.min(avail);
-        let room = limit.saturating_sub(out.len());
-        if take > room {
-            out.extend_from_slice(&raw[pos..pos + room]);
-            truncated = true;
-            break;
-        }
-        out.extend_from_slice(&raw[pos..pos + take]);
-        if take < chunk_len {
-            truncated = true;
-            break;
-        }
-        pos += chunk_len;
-        if raw.get(pos..pos + 2) == Some(b"\r\n") {
-            pos += 2;
+fn refill_pending<R: Read>(
+    stream: &mut R,
+    pending: &mut Vec<u8>,
+    deadline: Instant,
+) -> Result<usize, FetchError> {
+    let mut buf = [0u8; 8192];
+    loop {
+        remaining_time(deadline)?;
+        match stream.read(&mut buf) {
+            Ok(0) => return Ok(0),
+            Ok(n) => {
+                pending.extend_from_slice(&buf[..n]);
+                return Ok(n);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(0),
+            Err(e) => return Err(map_io_err(e)),
         }
     }
-    (out, truncated)
+}
+
+fn read_crlf_line<R: Read>(
+    stream: &mut R,
+    pending: &mut Vec<u8>,
+    max_len: usize,
+    deadline: Instant,
+) -> Result<Option<Vec<u8>>, FetchError> {
+    loop {
+        if let Some(pos) = pending.windows(2).position(|w| w == b"\r\n") {
+            if pos > max_len {
+                return Err(FetchError::InvalidResponse);
+            }
+            let line = pending[..pos].to_vec();
+            pending.drain(..pos + 2);
+            return Ok(Some(line));
+        }
+        if pending.len() > max_len + 1 {
+            return Err(FetchError::InvalidResponse);
+        }
+        if refill_pending(stream, pending, deadline)? == 0 {
+            return if pending.is_empty() {
+                Ok(None)
+            } else {
+                Err(FetchError::InvalidResponse)
+            };
+        }
+    }
+}
+
+/// Parse `Transfer-Encoding: chunked` incrementally so reading stops immediately at
+/// the `0\r\n` + trailer terminator without waiting for peer EOF, and malformed
+/// chunk headers or framing fail closed with [`FetchError::InvalidResponse`].
+fn read_chunked_body_incremental<R: Read>(
+    stream: &mut R,
+    initial: &[u8],
+    limit: usize,
+    deadline: Instant,
+) -> Result<(Vec<u8>, bool), FetchError> {
+    let mut pending = initial.to_vec();
+    let mut out = Vec::new();
+    let mut saw_any_chunk = false;
+
+    loop {
+        let Some(size_line) = read_crlf_line(stream, &mut pending, MAX_CHUNK_LINE_BYTES, deadline)?
+        else {
+            return if saw_any_chunk {
+                Ok((out, true))
+            } else {
+                Err(FetchError::InvalidResponse)
+            };
+        };
+        saw_any_chunk = true;
+        let size_hex = std::str::from_utf8(&size_line)
+            .map_err(|_| FetchError::InvalidResponse)?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(FetchError::InvalidResponse);
+        }
+        let chunk_len =
+            usize::from_str_radix(size_hex, 16).map_err(|_| FetchError::InvalidResponse)?;
+
+        if chunk_len == 0 {
+            let mut trailer_bytes = 0usize;
+            loop {
+                match read_crlf_line(stream, &mut pending, MAX_FETCH_HEADER_BYTES, deadline)? {
+                    None => break,
+                    Some(line) if line.is_empty() => break,
+                    Some(line) => {
+                        trailer_bytes = trailer_bytes.saturating_add(line.len() + 2);
+                        if trailer_bytes > MAX_FETCH_HEADER_BYTES {
+                            return Err(FetchError::InvalidResponse);
+                        }
+                    }
+                }
+            }
+            return Ok((out, false));
+        }
+
+        let mut remaining_chunk = chunk_len;
+        while remaining_chunk > 0 {
+            if pending.is_empty() && refill_pending(stream, &mut pending, deadline)? == 0 {
+                return Ok((out, true));
+            }
+            let take = remaining_chunk.min(pending.len());
+            let room = limit.saturating_sub(out.len());
+            if take > room {
+                out.extend_from_slice(&pending[..room]);
+                return Ok((out, true));
+            }
+            out.extend_from_slice(&pending[..take]);
+            pending.drain(..take);
+            remaining_chunk -= take;
+        }
+
+        while pending.len() < 2 {
+            if refill_pending(stream, &mut pending, deadline)? == 0 {
+                return Ok((out, true));
+            }
+        }
+        if &pending[..2] != b"\r\n" {
+            return Err(FetchError::InvalidResponse);
+        }
+        pending.drain(..2);
+    }
 }
 
 fn gunzip_bounded(raw: &[u8], limit: usize, raw_truncated: bool) -> Result<(Vec<u8>, bool), FetchError> {
@@ -240,7 +381,7 @@ fn gunzip_bounded(raw: &[u8], limit: usize, raw_truncated: bool) -> Result<(Vec<
     Ok((out, truncated))
 }
 
-fn read_http_response<R: Read>(
+pub(crate) fn read_http_response<R: Read>(
     stream: &mut R,
     deadline: Instant,
     read_body: bool,
@@ -256,7 +397,7 @@ fn read_http_response<R: Read>(
             Err(e) => return Err(map_io_err(e)),
         };
         head_buf.extend_from_slice(&chunk[..n]);
-        let mut headers = [httparse::EMPTY_HEADER; 64];
+        let mut headers = [httparse::EMPTY_HEADER; MAX_FETCH_HEADER_COUNT];
         let mut resp = httparse::Response::new(&mut headers);
         match resp.parse(&head_buf) {
             Ok(httparse::Status::Complete(end)) => {
@@ -317,51 +458,48 @@ fn read_http_response<R: Read>(
         return Err(FetchError::UnsupportedContentType);
     }
 
-    let raw_limit = if is_chunked {
-        MAX_FETCH_BODY_BYTES + 64 * 1024
-    } else {
-        MAX_FETCH_BODY_BYTES
-    };
-    let mut raw_body = Vec::new();
-    let mut raw_truncated = false;
     let initial = &head_buf[header_end..];
-    if initial.len() > raw_limit {
-        raw_body.extend_from_slice(&initial[..raw_limit]);
-        raw_truncated = true;
-    } else {
-        raw_body.extend_from_slice(initial);
-    }
-
-    while !raw_truncated {
-        if let Some(cl) = content_length
-            && !is_chunked
-            && raw_body.len() >= cl
-        {
-            raw_body.truncate(cl);
-            break;
-        }
-        remaining_time(deadline)?;
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                let room = raw_limit.saturating_sub(raw_body.len());
-                if n > room {
-                    raw_body.extend_from_slice(&chunk[..room]);
-                    raw_truncated = true;
-                    break;
-                }
-                raw_body.extend_from_slice(&chunk[..n]);
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(map_io_err(e)),
-        }
-    }
-
     let (decoded, decoded_truncated) = if is_chunked {
-        let (d, t) = decode_chunked_bounded(&raw_body, MAX_FETCH_BODY_BYTES);
-        (d, t || raw_truncated)
+        read_chunked_body_incremental(stream, initial, MAX_FETCH_BODY_BYTES, deadline)?
     } else {
+        let mut raw_body = Vec::new();
+        let mut raw_truncated = false;
+        if initial.len() > MAX_FETCH_BODY_BYTES {
+            raw_body.extend_from_slice(&initial[..MAX_FETCH_BODY_BYTES]);
+            raw_truncated = true;
+        } else {
+            raw_body.extend_from_slice(initial);
+        }
+
+        while !raw_truncated {
+            if let Some(cl) = content_length
+                && raw_body.len() >= cl
+            {
+                raw_body.truncate(cl);
+                break;
+            }
+            remaining_time(deadline)?;
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = MAX_FETCH_BODY_BYTES.saturating_sub(raw_body.len());
+                    if n > room {
+                        raw_body.extend_from_slice(&chunk[..room]);
+                        raw_truncated = true;
+                        break;
+                    }
+                    raw_body.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(map_io_err(e)),
+            }
+        }
+        if let Some(cl) = content_length
+            && raw_body.len() < cl
+        {
+            raw_truncated = true;
+        }
         (raw_body, raw_truncated)
     };
 
@@ -387,14 +525,16 @@ impl FetchTransport for PublicHttpTransport {
         deadline: Instant,
         read_body: bool,
     ) -> Result<RawHttpResponse, FetchError> {
-        let addrs = resolve_public_addrs(url).map_err(|err| match err {
+        let addrs = resolve_public_addrs_with_deadline(url, deadline).map_err(|err| match err {
             UrlResolveError::Blocked(block) => FetchError::Blocked(block),
             UrlResolveError::DnsFailed => FetchError::DnsFailed,
+            UrlResolveError::Timeout => FetchError::Timeout,
         })?;
         let mut last_err = FetchError::TransportFailed;
         let mut stream = None;
         for addr in addrs {
-            match TcpStream::connect_timeout(&addr, remaining_time(deadline)?) {
+            let attempt_timeout = remaining_time(deadline)?.min(MAX_CONNECT_ATTEMPT_TIMEOUT);
+            match TcpStream::connect_timeout(&addr, attempt_timeout) {
                 Ok(s) => {
                     stream = Some(s);
                     break;
@@ -402,10 +542,7 @@ impl FetchTransport for PublicHttpTransport {
                 Err(e) => last_err = map_io_err(e),
             }
         }
-        let mut tcp = stream.ok_or(last_err)?;
-        let rem = remaining_time(deadline)?;
-        tcp.set_write_timeout(Some(rem)).map_err(map_io_err)?;
-        tcp.set_read_timeout(Some(rem)).map_err(map_io_err)?;
+        let mut tcp = DeadlineTcpStream::new(stream.ok_or(last_err)?, deadline);
 
         let host_header = format_host_header(url)?;
         let target = request_target(url);
@@ -506,32 +643,6 @@ pub fn fetch_public_url(
             text: extracted.text,
             truncated: extracted.truncated,
         });
-    }
-    Err(FetchError::TooManyRedirects)
-}
-
-/// Pre-flight check used by `preview_snapshot` before launching headless Chromium:
-/// verifies DNS + HTTP redirect hops all stay on public hosts/IPs and returns the
-/// final verified public URL.
-pub fn preflight_public_redirects(
-    initial: &Url,
-    timeout: Duration,
-    transport: &dyn FetchTransport,
-) -> Result<Url, FetchError> {
-    let deadline = Instant::now() + timeout;
-    let mut current = initial.clone();
-    for hops in 0..=MAX_FETCH_REDIRECTS {
-        let resp = transport.fetch_once(&current, deadline, false)?;
-        if is_redirect_status(resp.status)
-            && let Some(ref location) = resp.location
-        {
-            if hops == MAX_FETCH_REDIRECTS {
-                return Err(FetchError::TooManyRedirects);
-            }
-            current = resolve_redirect_target(&current, location)?;
-            continue;
-        }
-        return Ok(current);
     }
     Err(FetchError::TooManyRedirects)
 }

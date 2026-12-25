@@ -14,7 +14,7 @@ mod tests;
 
 pub use descriptors::descriptors;
 
-use crate::tools::rag_search::{DaemonError, LocalApiEndpoint, load_local_api, loopback_request};
+use crate::tools::rag_search::{DaemonError, LocalApiEndpoint, exchange_json, load_local_api};
 use crate::tools::{BadArguments, ToolOutput, parse_fields, project_payload};
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -31,6 +31,10 @@ const PREVIEW_OPEN_PATH: &str = "/v1/preview/open";
 const PREVIEW_SCREENSHOT_PATH: &str = "/v1/preview/screenshot";
 const PREVIEW_SNAPSHOT_PATH: &str = "/v1/preview/snapshot";
 const PREVIEW_FETCH_PATH: &str = "/v1/preview/fetch";
+
+/// Max loopback JSON response accepted from `fw-daemon` (512 KiB) so 64,000-char UTF-8/JSON
+/// `preview_snapshot` and `fetch_url` payloads never fail the client response cap.
+const PREVIEW_MAX_RESPONSE_BYTES: usize = 512 * 1024;
 
 const STATUS_TIMEOUT_MS: u64 = 5_000;
 const SCREENSHOT_TIMEOUT_MS: u64 = 25_000;
@@ -161,6 +165,83 @@ fn parse_viewport_dim(val: Option<&Value>, name: &'static str) -> Result<Option<
     parse_bounded_u64(val, name, MIN_VIEWPORT_DIM, MAX_VIEWPORT_DIM)
 }
 
+fn allowlisted_daemon_error_code(code: &str) -> Option<&'static str> {
+    match code {
+        "preview_url_metadata_blocked" => Some("preview_url_metadata_blocked"),
+        "preview_url_link_local_blocked" => Some("preview_url_link_local_blocked"),
+        "preview_url_private_blocked" => Some("preview_url_private_blocked"),
+        "preview_url_contains_secret" => Some("preview_url_contains_secret"),
+        "invalid_preview_url" => Some("invalid_preview_url"),
+        "no_active_preview_url" => Some("no_active_preview_url"),
+        "invalid_viewport" => Some("invalid_viewport"),
+        "invalid_max_chars" => Some("invalid_max_chars"),
+        "invalid_timeout_ms" => Some("invalid_timeout_ms"),
+        "preview_browser_unavailable" => Some("preview_browser_unavailable"),
+        "preview_screenshot_timeout" => Some("preview_screenshot_timeout"),
+        "preview_screenshot_failed" => Some("preview_screenshot_failed"),
+        "invalid_preview_screenshot" => Some("invalid_preview_screenshot"),
+        "preview_snapshot_dns_failed" => Some("preview_snapshot_dns_failed"),
+        "preview_snapshot_too_many_redirects" => Some("preview_snapshot_too_many_redirects"),
+        "preview_snapshot_timeout" => Some("preview_snapshot_timeout"),
+        "preview_snapshot_failed" => Some("preview_snapshot_failed"),
+        "fetch_dns_failed" => Some("fetch_dns_failed"),
+        "fetch_too_many_redirects" => Some("fetch_too_many_redirects"),
+        "unsupported_content_type" => Some("unsupported_content_type"),
+        "fetch_timeout" => Some("fetch_timeout"),
+        "fetch_transport_failed" => Some("fetch_transport_failed"),
+        "fetch_invalid_response" => Some("fetch_invalid_response"),
+        "preview_busy" => Some("preview_busy"),
+        "estop_active" => Some("estop_active"),
+        "daemon_draining" => Some("daemon_draining"),
+        "payload_too_large" => Some("payload_too_large"),
+        "unknown_query_parameter" => Some("unknown_query_parameter"),
+        "empty_body" => Some("empty_body"),
+        "invalid_json" => Some("invalid_json"),
+        "invalid_request" => Some("invalid_request"),
+        "uploads_forbidden" => Some("uploads_forbidden"),
+        "screenshot_write_failed" => Some("screenshot_write_failed"),
+        _ => None,
+    }
+}
+
+fn send_preview_request(
+    endpoint: &LocalApiEndpoint,
+    method: &str,
+    path: &str,
+    body: &str,
+    fields: Option<&[String]>,
+    timeout: Duration,
+) -> ToolOutput {
+    let deadline = Instant::now() + timeout;
+    match exchange_json(endpoint, method, path, body, deadline, PREVIEW_MAX_RESPONSE_BYTES) {
+        Ok((status, body_res)) if (200..=299).contains(&status) => match body_res {
+            Ok(resp) => success_output(resp, fields),
+            Err(err) => {
+                let (reason, st) = map_daemon_err(err);
+                unavailable_output(reason, st, fields)
+            }
+        },
+        Ok((status, body_res)) => {
+            let allowlisted = body_res
+                .ok()
+                .and_then(|v| v["error"]["code"].as_str().and_then(allowlisted_daemon_error_code));
+            let reason = match allowlisted {
+                Some(code) => code,
+                None => match status {
+                    401 | 403 => "daemon_auth_rejected",
+                    503 => "preview_endpoint_unavailable",
+                    _ => "daemon_http_error",
+                },
+            };
+            unavailable_output(reason, Some(status), fields)
+        }
+        Err(err) => {
+            let (reason, status) = map_daemon_err(err);
+            unavailable_output(reason, status, fields)
+        }
+    }
+}
+
 fn map_daemon_err(err: DaemonError) -> (&'static str, Option<u16>) {
     match err {
         DaemonError::Unavailable => ("preview_endpoint_unavailable", Some(503)),
@@ -248,14 +329,7 @@ pub fn execute_status(
     fields: Option<&[String]>,
     timeout: Duration,
 ) -> ToolOutput {
-    let deadline = Instant::now() + timeout;
-    match loopback_request(endpoint, "GET", PREVIEW_STATUS_PATH, "", deadline) {
-        Ok(resp) => success_output(resp, fields),
-        Err(err) => {
-            let (reason, status) = map_daemon_err(err);
-            unavailable_output(reason, status, fields)
-        }
-    }
+    send_preview_request(endpoint, "GET", PREVIEW_STATUS_PATH, "", fields, timeout)
 }
 
 fn handle_open(args: &Map<String, Value>, skill_dir: &Path) -> Result<ToolOutput, BadArguments> {
@@ -302,14 +376,14 @@ pub fn execute_open(
     fields: Option<&[String]>,
     timeout: Duration,
 ) -> ToolOutput {
-    let deadline = Instant::now() + timeout;
-    match loopback_request(endpoint, "POST", PREVIEW_OPEN_PATH, &body.to_string(), deadline) {
-        Ok(resp) => success_output(resp, fields),
-        Err(err) => {
-            let (reason, status) = map_daemon_err(err);
-            unavailable_output(reason, status, fields)
-        }
-    }
+    send_preview_request(
+        endpoint,
+        "POST",
+        PREVIEW_OPEN_PATH,
+        &body.to_string(),
+        fields,
+        timeout,
+    )
 }
 
 fn handle_screenshot(
@@ -365,20 +439,14 @@ pub fn execute_screenshot(
     fields: Option<&[String]>,
     timeout: Duration,
 ) -> ToolOutput {
-    let deadline = Instant::now() + timeout;
-    match loopback_request(
+    send_preview_request(
         endpoint,
         "POST",
         PREVIEW_SCREENSHOT_PATH,
         &body.to_string(),
-        deadline,
-    ) {
-        Ok(resp) => success_output(resp, fields),
-        Err(err) => {
-            let (reason, status) = map_daemon_err(err);
-            unavailable_output(reason, status, fields)
-        }
-    }
+        fields,
+        timeout,
+    )
 }
 
 fn handle_snapshot(
@@ -445,20 +513,14 @@ pub fn execute_snapshot(
     fields: Option<&[String]>,
     timeout: Duration,
 ) -> ToolOutput {
-    let deadline = Instant::now() + timeout;
-    match loopback_request(
+    send_preview_request(
         endpoint,
         "POST",
         PREVIEW_SNAPSHOT_PATH,
         &body.to_string(),
-        deadline,
-    ) {
-        Ok(resp) => success_output(resp, fields),
-        Err(err) => {
-            let (reason, status) = map_daemon_err(err);
-            unavailable_output(reason, status, fields)
-        }
-    }
+        fields,
+        timeout,
+    )
 }
 
 fn handle_fetch_url(
@@ -508,18 +570,12 @@ pub fn execute_fetch_url(
     fields: Option<&[String]>,
     timeout: Duration,
 ) -> ToolOutput {
-    let deadline = Instant::now() + timeout;
-    match loopback_request(
+    send_preview_request(
         endpoint,
         "POST",
         PREVIEW_FETCH_PATH,
         &body.to_string(),
-        deadline,
-    ) {
-        Ok(resp) => success_output(resp, fields),
-        Err(err) => {
-            let (reason, status) = map_daemon_err(err);
-            unavailable_output(reason, status, fields)
-        }
-    }
+        fields,
+        timeout,
+    )
 }

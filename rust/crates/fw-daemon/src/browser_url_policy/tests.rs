@@ -237,6 +237,83 @@ fn public_policy_blocks_loopback_private_cgnat_link_local_metadata_and_embedded_
 }
 
 #[test]
+fn public_policy_ipv6_global_unicast_allowlist_and_domain_dot_syntax() {
+    let http_host = |h: &str| format!("http://{h}/");
+    // Blocked special-purpose IPv6 ranges and IPv4 192.88.99.0/24.
+    for host in [
+        "192.88.99.1",
+        "192.88.99.254",
+        "[64:ff9b:1::1.1.1.1]",
+        "[64:ff9b:1::93.184.216.34]",
+        "[64:ff9b::127.0.0.1]",
+        "[64:ff9b::10.0.0.1]",
+        "[100::1]",
+        "[5f00::1]",
+        "[2001:db8::1]",
+        "[2001:2::1]",
+        "[2001:10::1]",
+        "[2001:1f::1]",
+        "[2001:20::1]",
+        "[2001:2f::1]",
+        "[3fff::1]",
+        "[3fff:0fff::1]",
+        "[2001:0:4136:e378:8000:63bf:3fff:fdd2]",
+        "[2002:0101:0101::1]",
+        "[4000::1]",
+        "[::ffff:1.1.1.1]",
+    ] {
+        let blocked = http_host(host);
+        assert_eq!(
+            parse_public_url(&blocked),
+            Err(UrlBlock::PrivateAddress),
+            "{blocked}"
+        );
+    }
+
+    // Allowed Global Unicast 2000::/3 outside special ranges, well-known NAT64 with public v4,
+    // and single trailing FQDN dot.
+    for allowed in [
+        "https://[2606:4700:4700::1111]/",
+        "https://[2001:4860:4860::8888]/",
+        "https://[2001:30::1]/",
+        "https://[2001:3::1]/",
+        "https://[3fff:1000::1]/",
+        "https://[64:ff9b::93.184.216.34]/",
+        "https://example.com./",
+    ] {
+        assert!(parse_public_url(allowed).is_ok(), "{allowed}");
+    }
+
+    // Multiple trailing dots fail syntax validation instead of being silently stripped.
+    for host in [
+        "example.com..",
+        "metadata.google.internal..",
+        "localhost..",
+        ".",
+    ] {
+        let bad_dots = http_host(host);
+        assert_eq!(
+            parse_public_url(&bad_dots),
+            Err(UrlBlock::Unparseable),
+            "{bad_dots}"
+        );
+        assert_eq!(
+            check_preview_url(&bad_dots),
+            Err(UrlBlock::Unparseable),
+            "{bad_dots}"
+        );
+    }
+
+    // Expired deadline fails closed with Timeout before hanging on DNS.
+    let parsed = parse_public_url("https://example.com/").unwrap();
+    let expired = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
+    assert_eq!(
+        resolve_public_addrs_with_deadline(&parsed, expired),
+        Err(UrlResolveError::Timeout)
+    );
+}
+
+#[test]
 fn preview_policy_blocks_credentials() {
     for url in secret_urls() {
         assert_eq!(check_preview_url(&url), Err(UrlBlock::SecretInUrl), "{url}");

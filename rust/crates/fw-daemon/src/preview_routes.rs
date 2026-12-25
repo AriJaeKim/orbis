@@ -16,6 +16,9 @@
 pub mod fetch;
 pub mod html_extract;
 pub mod snapshot;
+pub mod snapshot_proxy;
+#[cfg(test)]
+mod hardening_tests;
 #[cfg(test)]
 mod tests;
 
@@ -25,9 +28,8 @@ pub use html_extract::{
     extract_readable_content, redact_extracted_text,
 };
 pub use snapshot::{
-    HeadlessSnapshotBackend, PreviewSnapshotBackend, SnapshotCapture, SnapshotError,
-    build_headless_snapshot_args, build_host_resolver_rules, respond_snapshot,
-    respond_snapshot_with_backend,
+    HeadlessSnapshotBackend, PROXY_HOST_RESOLVER_RULES, PreviewSnapshotBackend, SnapshotCapture,
+    SnapshotError, build_headless_snapshot_args, respond_snapshot, respond_snapshot_with_backend,
 };
 
 use crate::{

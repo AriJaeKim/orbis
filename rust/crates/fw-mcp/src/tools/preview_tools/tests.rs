@@ -3,7 +3,11 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
 
-fn spawn_mock_daemon(expected_path: &'static str, response_body: &'static str) -> LocalApiEndpoint {
+fn spawn_mock_daemon_with_status(
+    expected_path: &'static str,
+    status_line: &'static str,
+    response_body: String,
+) -> LocalApiEndpoint {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let token = "0123456789abcdef0123456789abcdef".to_owned();
@@ -21,13 +25,17 @@ fn spawn_mock_daemon(expected_path: &'static str, response_body: &'static str) -
         let req = String::from_utf8_lossy(&req_bytes);
         assert!(req.contains(expected_path), "unexpected request: {req}");
         let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
             response_body.len(),
             response_body
         );
         stream.write_all(resp.as_bytes()).unwrap();
     });
     LocalApiEndpoint { addr, token }
+}
+
+fn spawn_mock_daemon(expected_path: &'static str, response_body: &'static str) -> LocalApiEndpoint {
+    spawn_mock_daemon_with_status(expected_path, "200 OK", response_body.to_owned())
 }
 
 #[test]
@@ -62,6 +70,8 @@ fn registers_all_five_preview_and_fetch_tool_schemas() {
     );
     assert_eq!(snapshot["inputSchema"]["additionalProperties"], false);
     assert_eq!(snapshot["inputSchema"]["properties"]["max_chars"]["maximum"], 64_000);
+    assert_eq!(snapshot["annotations"]["openWorldHint"], true);
+    assert_eq!(snapshot["annotations"]["idempotentHint"], false);
 
     let fetch = list.iter().find(|d| d["name"] == TOOL_FETCH_URL).unwrap();
     assert!(
@@ -72,6 +82,8 @@ fn registers_all_five_preview_and_fetch_tool_schemas() {
     );
     assert_eq!(fetch["inputSchema"]["required"], json!(["url"]));
     assert_eq!(fetch["inputSchema"]["additionalProperties"], false);
+    assert_eq!(fetch["annotations"]["openWorldHint"], true);
+    assert_eq!(fetch["annotations"]["idempotentHint"], false);
 }
 
 #[test]
@@ -182,4 +194,70 @@ fn rejects_bad_preview_and_fetch_args_before_network() {
     let mut extra = Map::new();
     extra.insert("bogus".into(), json!(true));
     assert!(handle_call(TOOL_PREVIEW_STATUS, &extra, &dir).is_err());
+}
+
+#[test]
+fn handles_large_payloads_surfaces_allowlisted_error_codes_and_preserves_untrusted_tags() {
+    // 1. Response > 256 KiB (300 KiB JSON) succeeds under the 512 KiB cap.
+    let big_text = "あ".repeat(100_000); // 300,000 UTF-8 bytes
+    let big_body = json!({
+        "ok": true,
+        "url": "https://example.com/",
+        "final_url": "https://example.com/",
+        "status": 200,
+        "text": big_text,
+        "truncated": false,
+        "untrusted_external_content": true,
+        "content_notice": "Untrusted external web content."
+    })
+    .to_string();
+    assert!(big_body.len() > 256 * 1024 && big_body.len() < 512 * 1024);
+    let ep_big = spawn_mock_daemon_with_status("POST /v1/preview/fetch HTTP/1.1", "200 OK", big_body);
+    let fields = vec!["text".to_owned()];
+    let out = execute_fetch_url(
+        &ep_big,
+        &json!({"url":"https://example.com/"}),
+        Some(&fields),
+        Duration::from_secs(2),
+    );
+    assert!(!out.is_error);
+    // Even with fields=["text"], untrusted_external_content and content_notice stay preserved.
+    assert_eq!(out.payload["untrusted_external_content"], true);
+    assert_eq!(
+        out.payload["content_notice"],
+        "Untrusted external web content."
+    );
+    assert!(out.payload.get("final_url").is_none());
+
+    // 2. Allowlisted daemon error code surfaces cleanly on non-2xx responses.
+    let ep_err = spawn_mock_daemon_with_status(
+        "POST /v1/preview/fetch HTTP/1.1",
+        "400 Bad Request",
+        r#"{"schema_version":1,"error":{"code":"preview_url_private_blocked"}}"#.to_owned(),
+    );
+    let err_out = execute_fetch_url(
+        &ep_err,
+        &json!({"url":"https://example.com/"}),
+        None,
+        Duration::from_secs(2),
+    );
+    assert!(err_out.is_error);
+    assert_eq!(err_out.payload["reason"], "preview_url_private_blocked");
+    assert_eq!(err_out.payload["http_status"], 400);
+
+    // 3. Unknown non-allowlisted code falls back to generic daemon_http_error.
+    let ep_unknown = spawn_mock_daemon_with_status(
+        "POST /v1/preview/snapshot HTTP/1.1",
+        "502 Bad Gateway",
+        r#"{"schema_version":1,"error":{"code":"unexpected_internal_trace"}}"#.to_owned(),
+    );
+    let unknown_out = execute_snapshot(
+        &ep_unknown,
+        &json!({"url":"https://example.com/"}),
+        None,
+        Duration::from_secs(2),
+    );
+    assert!(unknown_out.is_error);
+    assert_eq!(unknown_out.payload["reason"], "daemon_http_error");
+    assert_eq!(unknown_out.payload["http_status"], 502);
 }

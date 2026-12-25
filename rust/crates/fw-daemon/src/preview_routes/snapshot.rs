@@ -8,14 +8,16 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    browser_url_policy::{UrlBlock, UrlResolveError, parse_public_url, resolve_public_addrs},
+    browser_url_policy::{
+        UrlBlock, UrlResolveError, parse_public_url, resolve_public_addrs_with_deadline,
+    },
     http::{Response, SCHEMA_VERSION, error, json_response},
     preview_routes::{
-        BROWSER_POLL_INTERVAL, BrowserBinary, PreviewSessionStore,
-        fetch::{FetchError, PublicHttpTransport, preflight_public_redirects},
-        find_headless_browser,
+        BROWSER_POLL_INTERVAL, BrowserBinary, PreviewSessionStore, find_headless_browser,
         html_extract::{UNTRUSTED_CONTENT_NOTICE, extract_readable_content},
-        parse_optional_json_body, validate_max_chars, validate_timeout_ms, validate_viewport_dim,
+        parse_optional_json_body,
+        snapshot_proxy::SnapshotProxy,
+        validate_max_chars, validate_timeout_ms, validate_viewport_dim,
     },
     storage::nonce,
 };
@@ -26,6 +28,7 @@ use std::{
     io::Read,
     path::Path,
     process::Stdio,
+    sync::mpsc,
     time::{Duration, Instant},
 };
 use url::Url;
@@ -36,19 +39,11 @@ pub const MAX_SNAPSHOT_DOM_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_SNAPSHOT_TIMEOUT_MS: u64 = 20_000;
 /// Virtual time budget passed to Chromium so JS-heavy SPAs hydrate cleanly.
 const VIRTUAL_TIME_BUDGET_MS: u32 = 5_000;
+/// Maximum time to wait for the stdout reader thread after browser teardown.
+const STDOUT_RECV_GRACE: Duration = Duration::from_secs(2);
 
-/// Base Chromium `--host-resolver-rules` blocking local/private/metadata hostnames.
-const BASE_HOST_BLOCK_RULES: &str = concat!(
-    "MAP localhost ~NOTFOUND,",
-    "MAP *.localhost ~NOTFOUND,",
-    "MAP *.local ~NOTFOUND,",
-    "MAP *.internal ~NOTFOUND,",
-    "MAP *.lan ~NOTFOUND,",
-    "MAP *.home.arpa ~NOTFOUND,",
-    "MAP *.intranet ~NOTFOUND,",
-    "MAP metadata.google.internal ~NOTFOUND,",
-    "MAP metadata.goog ~NOTFOUND"
-);
+/// Chromium `--host-resolver-rules` forcing all DNS resolution through the local proxy.
+pub const PROXY_HOST_RESOLVER_RULES: &str = "MAP * ~NOTFOUND, EXCLUDE 127.0.0.1";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,26 +108,16 @@ pub trait PreviewSnapshotBackend: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HeadlessSnapshotBackend;
 
-/// Construct `--host-resolver-rules` blocking private/metadata hosts and optionally pinning one public host.
-pub fn build_host_resolver_rules(pinned: Option<(&str, std::net::IpAddr)>) -> String {
-    match pinned {
-        Some((host, ip)) if !host.contains([',', ' ', '\r', '\n']) => {
-            format!("{BASE_HOST_BLOCK_RULES},MAP {host} {ip}")
-        }
-        _ => BASE_HOST_BLOCK_RULES.to_owned(),
-    }
-}
-
-/// Construct the argv list for unauthenticated, isolated headless DOM extraction.
+/// Construct the argv list for unauthenticated, isolated, proxy-enforced headless DOM extraction.
 pub fn build_headless_snapshot_args(
     browser_name: &str,
     url: &str,
     width: u32,
     height: u32,
     user_data_dir: &Path,
-    host_resolver_rules: &str,
+    proxy_port: u16,
 ) -> Vec<String> {
-    let mut args = Vec::with_capacity(16);
+    let mut args = Vec::with_capacity(20);
     if browser_name != "chrome-headless-shell" {
         args.push("--headless=new".to_owned());
     }
@@ -146,10 +131,14 @@ pub fn build_headless_snapshot_args(
         "--disable-sync".to_owned(),
         "--disable-default-apps".to_owned(),
         "--mute-audio".to_owned(),
+        "--disable-quic".to_owned(),
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_owned(),
+        format!("--proxy-server=http://127.0.0.1:{proxy_port}"),
+        "--proxy-bypass-list=<-loopback>".to_owned(),
+        format!("--host-resolver-rules={PROXY_HOST_RESOLVER_RULES}"),
         format!("--virtual-time-budget={VIRTUAL_TIME_BUDGET_MS}"),
         format!("--window-size={width},{height}"),
         format!("--user-data-dir={}", user_data_dir.to_string_lossy()),
-        format!("--host-resolver-rules={host_resolver_rules}"),
         "--dump-dom".to_owned(),
         url.to_owned(),
     ]);
@@ -171,37 +160,20 @@ impl PreviewSnapshotBackend for HeadlessSnapshotBackend {
         let Some(browser) = find_headless_browser() else {
             return Err(SnapshotError::BrowserUnavailable);
         };
-        let started = Instant::now();
-        let preflight_budget = timeout.min(Duration::from_secs(8));
-        let final_url = match preflight_public_redirects(url, preflight_budget, &PublicHttpTransport)
-        {
-            Ok(resolved) => resolved,
-            Err(FetchError::Blocked(block)) => return Err(SnapshotError::Blocked(block)),
-            Err(FetchError::DnsFailed) => return Err(SnapshotError::DnsFailed),
-            Err(FetchError::TooManyRedirects) => return Err(SnapshotError::TooManyRedirects),
-            Err(FetchError::Timeout) => return Err(SnapshotError::Timeout),
-            // Sites that reject plain TLS probes (e.g. bot challenges) still proceed after DNS check.
-            Err(
-                FetchError::TransportFailed
-                | FetchError::InvalidResponse
-                | FetchError::UnsupportedContentType,
-            ) => url.clone(),
-        };
-
-        let addrs = resolve_public_addrs(&final_url).map_err(|err| match err {
+        let initial_url = parse_public_url(url.as_str()).map_err(SnapshotError::Blocked)?;
+        let deadline = Instant::now() + timeout;
+        // Fail closed before launching Chromium if the initial target is non-public, unresolvable, or timed out.
+        resolve_public_addrs_with_deadline(&initial_url, deadline).map_err(|err| match err {
             UrlResolveError::Blocked(block) => SnapshotError::Blocked(block),
             UrlResolveError::DnsFailed => SnapshotError::DnsFailed,
+            UrlResolveError::Timeout => SnapshotError::Timeout,
         })?;
-        let pinned = final_url
-            .host()
-            .and_then(|h| match h {
-                url::Host::Domain(d) => addrs.first().map(|a| (d, a.ip())),
-                _ => None,
-            });
-        let resolver_rules = build_host_resolver_rules(pinned);
 
-        let remaining = timeout
-            .checked_sub(started.elapsed())
+        let proxy = SnapshotProxy::start(deadline).map_err(|_| SnapshotError::CaptureFailed)?;
+        let proxy_port = proxy.port();
+
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or(SnapshotError::Timeout)?;
 
@@ -209,16 +181,17 @@ impl PreviewSnapshotBackend for HeadlessSnapshotBackend {
         let run_dir = std::env::temp_dir().join(format!("fw-preview-snap-{}", &tag[..16]));
         let profile_dir = run_dir.join("profile");
         if std::fs::create_dir_all(&profile_dir).is_err() {
+            let _ = proxy.shutdown();
             return Err(SnapshotError::CaptureFailed);
         }
 
         let args = build_headless_snapshot_args(
             browser.name,
-            final_url.as_str(),
+            initial_url.as_str(),
             width,
             height,
             &profile_dir,
-            &resolver_rules,
+            proxy_port,
         );
         let mut command =
             fw_core::child_env::command(&browser.path, fw_core::child_env::Child::Tool);
@@ -228,21 +201,52 @@ impl PreviewSnapshotBackend for HeadlessSnapshotBackend {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
-        let result = run_dom_browser_tree(&mut command, remaining, final_url.to_string());
-        let _ = std::fs::remove_dir_all(&run_dir);
-        result
+        let browser_result = run_dom_browser_tree(&mut command, remaining);
+        let proxy_summary = proxy.shutdown();
+        remove_temp_dir_with_retry(&run_dir);
+
+        if let Some(block) = proxy_summary.blocked_navigation {
+            return Err(SnapshotError::Blocked(block));
+        }
+
+        let (dom_html, truncated) = browser_result?;
+        let final_url = proxy_summary
+            .last_public_url
+            .unwrap_or_else(|| initial_url.to_string());
+        parse_public_url(&final_url).map_err(SnapshotError::Blocked)?;
+
+        Ok(SnapshotCapture {
+            final_url,
+            dom_html,
+            truncated,
+        })
+    }
+}
+
+fn remove_temp_dir_with_retry(dir: &Path) {
+    const RETRIES: usize = 5;
+    const DELAY: Duration = Duration::from_millis(50);
+    for attempt in 0..RETRIES {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) if attempt + 1 == RETRIES => {
+                eprintln!("preview snapshot temp cleanup failed: {err}");
+            }
+            Err(_) => std::thread::sleep(DELAY),
+        }
     }
 }
 
 fn run_dom_browser_tree(
     command: &mut std::process::Command,
     timeout: Duration,
-    final_url: String,
-) -> Result<SnapshotCapture, SnapshotError> {
+) -> Result<(Vec<u8>, bool), SnapshotError> {
     let Ok(mut guard) = ChildGuard::spawn_in_tree(command) else {
         return Err(SnapshotError::CaptureFailed);
     };
-    let reader = guard.child_mut().stdout.take().map(|mut stdout| {
+    let (tx, rx) = mpsc::sync_channel(1);
+    if let Some(mut stdout) = guard.child_mut().stdout.take() {
         std::thread::spawn(move || {
             let mut out = Vec::new();
             let mut truncated = false;
@@ -252,19 +256,24 @@ fn run_dom_browser_tree(
                     Ok(0) => break,
                     Ok(n) => {
                         let room = MAX_SNAPSHOT_DOM_BYTES.saturating_sub(out.len());
-                        if n > room {
+                        if room == 0 {
+                            // Drain and discard excess bytes so the browser does not fail with EPIPE.
+                            truncated = true;
+                        } else if n > room {
                             out.extend_from_slice(&chunk[..room]);
                             truncated = true;
-                            break;
+                        } else {
+                            out.extend_from_slice(&chunk[..n]);
                         }
-                        out.extend_from_slice(&chunk[..n]);
                     }
                     Err(_) => break,
                 }
             }
-            (out, truncated)
-        })
-    });
+            let _ = tx.send((out, truncated));
+        });
+    } else {
+        let _ = tx.send((Vec::new(), false));
+    }
 
     let start = Instant::now();
     let outcome = loop {
@@ -279,18 +288,18 @@ fn run_dom_browser_tree(
     if let Some(note) = survivors.note() {
         eprintln!("preview snapshot browser cleanup: {note}");
     }
-    let (dom_html, truncated) = reader
-        .and_then(|h| h.join().ok())
-        .unwrap_or_else(|| (Vec::new(), false));
-    outcome?;
+    let (dom_html, truncated) = rx
+        .recv_timeout(STDOUT_RECV_GRACE)
+        .unwrap_or_else(|_| (Vec::new(), false));
+    match outcome {
+        Ok(()) => {}
+        Err(SnapshotError::CaptureFailed) if truncated && !dom_html.is_empty() => {}
+        Err(err) => return Err(err),
+    }
     if dom_html.is_empty() {
         return Err(SnapshotError::CaptureFailed);
     }
-    Ok(SnapshotCapture {
-        final_url,
-        dom_html,
-        truncated,
-    })
+    Ok((dom_html, truncated))
 }
 
 /// Handle `POST /v1/preview/snapshot` using the production headless browser backend.

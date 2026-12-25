@@ -19,10 +19,15 @@
 #![forbid(unsafe_code)]
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 use url::{Host, Url};
 
 /// Maximum accepted URL length in bytes.
 pub const MAX_URL_LEN: usize = 2048;
+
+/// Default wall-clock cap for DNS resolution when a caller does not pass a deadline.
+const DEFAULT_DNS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Hostnames that serve cloud instance credentials.
 const METADATA_HOSTS: [&str; 2] = ["metadata.google.internal", "metadata.goog"];
@@ -84,6 +89,8 @@ pub enum UrlResolveError {
     Blocked(UrlBlock),
     /// DNS lookup failed or returned no addresses.
     DnsFailed,
+    /// DNS lookup exceeded the caller's deadline.
+    Timeout,
 }
 
 /// Parse and validate common syntax/secret invariants via WHATWG `url::Url`.
@@ -119,9 +126,10 @@ fn parse_base_url(raw: &str) -> Result<Url, UrlBlock> {
 }
 
 fn validate_domain_syntax(name: &str) -> Result<(), UrlBlock> {
-    let stripped = name.trim_end_matches('.');
+    let stripped = name.strip_suffix('.').unwrap_or(name);
     if stripped.is_empty()
         || stripped.starts_with('.')
+        || stripped.ends_with('.')
         || stripped.contains("..")
         || !stripped
             .bytes()
@@ -179,6 +187,16 @@ pub fn check_public_ip(ip: IpAddr) -> Result<(), UrlBlock> {
 /// Returning the verified [`SocketAddr`] list allows callers to connect directly to a
 /// pinned IP, preventing DNS rebinding between policy check and TCP connect.
 pub fn resolve_public_addrs(url: &Url) -> Result<Vec<SocketAddr>, UrlResolveError> {
+    resolve_public_addrs_with_deadline(url, Instant::now() + DEFAULT_DNS_TIMEOUT)
+}
+
+/// Resolve a validated public URL bounded by `deadline`, verifying every returned IP passes
+/// [`check_public_ip`]. Runs blocking system DNS lookup on a worker thread with `recv_timeout`
+/// so a stalled resolver cannot hang past the request deadline.
+pub fn resolve_public_addrs_with_deadline(
+    url: &Url,
+    deadline: Instant,
+) -> Result<Vec<SocketAddr>, UrlResolveError> {
     let port = url
         .port_or_known_default()
         .ok_or(UrlResolveError::Blocked(UrlBlock::Unparseable))?;
@@ -193,10 +211,25 @@ pub fn resolve_public_addrs(url: &Url) -> Result<Vec<SocketAddr>, UrlResolveErro
         }
         Host::Domain(domain) => {
             check_public_domain(domain).map_err(UrlResolveError::Blocked)?;
-            let mut addrs: Vec<SocketAddr> = (domain, port)
-                .to_socket_addrs()
-                .map_err(|_| UrlResolveError::DnsFailed)?
-                .collect();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(UrlResolveError::Timeout);
+            }
+            let (tx, rx) = mpsc::sync_channel(1);
+            let domain_owned = domain.to_owned();
+            std::thread::spawn(move || {
+                let resolved = (domain_owned.as_str(), port)
+                    .to_socket_addrs()
+                    .map(|iter| iter.collect::<Vec<_>>());
+                let _ = tx.send(resolved);
+            });
+            let mut addrs = match rx.recv_timeout(remaining) {
+                Ok(Ok(addrs)) => addrs,
+                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(UrlResolveError::DnsFailed);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(UrlResolveError::Timeout),
+            };
             if addrs.is_empty() {
                 return Err(UrlResolveError::DnsFailed);
             }
@@ -211,7 +244,7 @@ pub fn resolve_public_addrs(url: &Url) -> Result<Vec<SocketAddr>, UrlResolveErro
 }
 
 fn check_metadata_domain(name: &str) -> Result<(), UrlBlock> {
-    let name = name.trim_end_matches('.');
+    let name = name.strip_suffix('.').unwrap_or(name);
     if METADATA_HOSTS
         .iter()
         .any(|host| name.eq_ignore_ascii_case(host))
@@ -223,7 +256,7 @@ fn check_metadata_domain(name: &str) -> Result<(), UrlBlock> {
 
 fn check_public_domain(name: &str) -> Result<(), UrlBlock> {
     check_metadata_domain(name)?;
-    let lower = name.trim_end_matches('.').to_ascii_lowercase();
+    let lower = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
     if lower == "localhost"
         || !lower.contains('.')
         || PRIVATE_HOST_SUFFIXES
@@ -257,6 +290,7 @@ fn check_public_v4(ip: Ipv4Addr) -> Result<(), UrlBlock> {
         || a == 0
         || (a == 100 && (64..128).contains(&b)) // CGNAT & Tailscale (100.64.0.0/10)
         || (a == 192 && b == 0 && c == 0) // IETF protocol assignments
+        || (a == 192 && b == 88 && c == 99) // 6to4 relay anycast (192.88.99.0/24)
         || (a == 198 && (b == 18 || b == 19)) // Benchmarking (198.18.0.0/15)
         || a >= 240; // Reserved / Class E
     if non_public {
@@ -280,14 +314,17 @@ fn check_public_v6(ip: Ipv6Addr) -> Result<(), UrlBlock> {
     check_preview_v6(ip)?;
     embedded_v4(ip).into_iter().try_for_each(check_public_v4)?;
     let s = ip.segments();
-    let non_public = ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || (s[0] & 0xfe00) == 0xfc00 // Unique local (fc00::/7)
-        || (s[0] & 0xffc0) == 0xfec0 // Deprecated site-local (fec0::/10)
-        || (s[0] == 0x2001 && s[1] == 0x0db8) // Documentation (2001:db8::/32)
-        || s[0] == 0; // Reserved / IPv4-embedded space
-    if non_public {
+    let is_well_known_nat64 =
+        s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0;
+    let is_global_unicast = (s[0] & 0xe000) == 0x2000;
+    let is_special_global = (s[0] == 0x2001 && s[1] == 0x0db8) // Documentation (2001:db8::/32)
+        || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0x0000) // Benchmarking (2001:2::/48)
+        || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0010) // ORCHID (2001:10::/28)
+        || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020) // ORCHIDv2 (2001:20::/28)
+        || (s[0] == 0x3fff && (s[1] & 0xf000) == 0x0000) // Documentation RFC 9637 (3fff::/20)
+        || (s[0] == 0x2001 && s[1] == 0x0000) // Teredo (2001:0::/32)
+        || s[0] == 0x2002; // 6to4 (2002::/16)
+    if (!is_global_unicast && !is_well_known_nat64) || is_special_global {
         Err(UrlBlock::PrivateAddress)
     } else {
         Ok(())
