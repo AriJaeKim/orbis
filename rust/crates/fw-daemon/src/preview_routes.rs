@@ -1,17 +1,43 @@
-//! Shared headless browser preview session and screenshot routes.
+//! Shared headless browser preview session, screenshot, DOM snapshot, and public URL fetch routes.
 //!
-//! - `POST /v1/preview/html/validate` checks a raw HTML document before sandboxed rendering.
+//! - `POST /v1/preview/html/validate`: checks a raw HTML document before sandboxed rendering.
 //! - `GET /v1/preview/status`: reports the active preview URL, viewport, browser
 //!   availability, and last captured screenshot metadata.
-//! - `POST /v1/preview/open`: strictly validates an `http://` or `https://` URL and
-//!   records it as the active shared preview session.
-//! - `POST /v1/preview/screenshot`: captures a PNG screenshot using a headless
-//!   Edge/Chrome/Chromium binary (`--headless=new --screenshot`) with an isolated
-//!   temporary profile, zero visible windows, and a bounded timeout, saving the PNG
-//!   into the daemon uploads/temp directory and returning its path and URL.
+//! - `POST /v1/preview/open`: strictly validates an `http://` or `https://` URL via
+//!   [`crate::browser_url_policy`] and records it as the active shared preview session.
+//! - `POST /v1/preview/screenshot`: captures a PNG screenshot using an isolated headless
+//!   Chromium-family binary (`--headless=new --screenshot`).
+//! - `POST /v1/preview/snapshot`: extracts readable DOM text from a public URL using an
+//!   unauthenticated, incognito headless Chromium-family browser.
+//! - `POST /v1/preview/fetch`: fetches a public HTTP/HTTPS page via bounded `rustls` +
+//!   `webpki-roots` with post-DNS and redirect SSRF checks, returning clean redacted text.
 #![forbid(unsafe_code)]
 
+pub mod fetch;
+pub mod html_extract;
+pub mod snapshot;
+pub mod snapshot_cdp;
+pub mod snapshot_proxy;
+pub mod snapshot_ws;
+#[cfg(test)]
+mod hardening_tests;
+#[cfg(test)]
+mod snapshot_cdp_tests;
+#[cfg(test)]
+mod tests;
+
+pub use fetch::{FetchError, FetchResult, FetchTransport, respond_fetch, respond_fetch_with_transport};
+pub use html_extract::{
+    DEFAULT_MAX_CHARS, ExtractedDocument, HARD_MAX_CHARS, MIN_MAX_CHARS, UNTRUSTED_CONTENT_NOTICE,
+    extract_readable_content, redact_extracted_text,
+};
+pub use snapshot::{
+    HeadlessSnapshotBackend, PROXY_HOST_RESOLVER_RULES, PreviewSnapshotBackend, SnapshotCapture,
+    SnapshotError, build_headless_snapshot_args, respond_snapshot, respond_snapshot_with_backend,
+};
+
 use crate::{
+    browser_url_policy,
     device_routes::{is_valid_png, path_to_file_url, resolve_screenshot_dir},
     html_render_safety::{HtmlRenderRefusal, validate_html_document},
     http::{Response, SCHEMA_VERSION, error, json_response},
@@ -38,13 +64,17 @@ pub const PREVIEW_STATUS_PATH: &str = "/v1/preview/status";
 pub const PREVIEW_OPEN_PATH: &str = "/v1/preview/open";
 /// Endpoint to capture a headless PNG screenshot of the active or requested URL.
 pub const PREVIEW_SCREENSHOT_PATH: &str = "/v1/preview/screenshot";
+/// Endpoint to extract readable DOM text from a public URL via isolated headless Chromium.
+pub const PREVIEW_SNAPSHOT_PATH: &str = "/v1/preview/snapshot";
+/// Endpoint to fetch and extract readable text from a public HTTP/HTTPS URL without a browser.
+pub const PREVIEW_FETCH_PATH: &str = "/v1/preview/fetch";
 /// Endpoint that checks a document before the web UI renders it in a sandbox.
 pub const PREVIEW_HTML_VALIDATE_PATH: &str = "/v1/preview/html/validate";
 /// Upper bound on JSON request bodies for URL previews.
 pub const MAX_PREVIEW_BODY_BYTES: usize = 8 * 1024;
 /// Maximum accepted preview URL length in bytes.
-pub const MAX_PREVIEW_URL_LEN: usize = 2048;
-/// Maximum concurrent headless screenshot captures allowed by the HTTP server.
+pub const MAX_PREVIEW_URL_LEN: usize = browser_url_policy::MAX_URL_LEN;
+/// Maximum concurrent headless screenshot/snapshot/fetch operations allowed by the HTTP server.
 pub const MAX_CONCURRENT_PREVIEW_OPS: usize = 2;
 /// Optional environment override pointing to a Chromium-family browser executable.
 pub const PREVIEW_BROWSER_ENV: &str = "FW_PREVIEW_BROWSER";
@@ -54,7 +84,7 @@ const DEFAULT_VIEWPORT_HEIGHT: u32 = 800;
 const MIN_VIEWPORT_DIM: u32 = 160;
 const MAX_VIEWPORT_DIM: u32 = 3840;
 const SCREENSHOT_TIMEOUT: Duration = Duration::from_secs(20);
-const BROWSER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+pub(crate) const BROWSER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_PNG_BYTES: usize = 16 * 1024 * 1024;
 
 /// Active shared browser preview session state.
@@ -166,7 +196,7 @@ pub struct BrowserBinary {
     pub path: PathBuf,
 }
 
-/// Errors produced by headless browser capture.
+/// Errors produced by headless browser screenshot capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewCaptureError {
     BrowserUnavailable,
@@ -186,7 +216,7 @@ pub trait PreviewCaptureBackend: Send + Sync {
     ) -> Result<Vec<u8>, PreviewCaptureError>;
 }
 
-/// Production backend using headless Edge, Chrome, or Chromium (`--headless=new --screenshot`).
+/// Production backend using headless Edge, Chrome, Chromium, or `chrome-headless-shell`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HeadlessBrowserBackend;
 
@@ -235,72 +265,21 @@ pub(crate) fn respond_html_validate(query: Option<&str>, body: &[u8]) -> Respons
     )
 }
 
-/// Strictly validate a preview URL: must be `http://` or `https://` with a valid host,
-/// optional non-zero port, no userinfo (`@`), and no whitespace, backslashes, or control characters.
-/// [`crate::browser_url_policy`] also refuses cloud metadata, link-local and secret-bearing URLs.
+/// Validate and canonicalize a preview URL through [`crate::browser_url_policy::parse_preview_url`].
+///
+/// Uses a single WHATWG URL parser (closing manual-vs-WHATWG parser differentials) and
+/// refuses cloud metadata, link-local, secret-bearing, non-http(s), port-0, and malformed URLs.
 pub fn validate_preview_url(raw: &str) -> Result<String, &'static str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_PREVIEW_URL_LEN {
-        return Err("invalid_preview_url");
-    }
-    if trimmed
-        .bytes()
-        .any(|b| !b.is_ascii_graphic() || matches!(b, b'\\' | b'"' | b'\'' | b'<' | b'>' | b'`'))
-    {
-        return Err("invalid_preview_url");
-    }
-    crate::browser_url_policy::check_preview_url(trimmed).map_err(|block| block.code())?;
-    let (scheme, rest) = if let Some((s, r)) = trimmed.split_once("://") {
-        let lower = s.to_ascii_lowercase();
-        if lower != "http" && lower != "https" {
-            return Err("invalid_preview_url");
-        }
-        (lower, r)
-    } else {
-        return Err("invalid_preview_url");
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') {
-        return Err("invalid_preview_url");
-    }
-    let (host, port_opt) = if let Some(after_bracket) = authority.strip_prefix('[') {
-        let Some((h, tail)) = after_bracket.split_once(']') else {
-            return Err("invalid_preview_url");
-        };
-        if h.is_empty() || !h.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
-            return Err("invalid_preview_url");
-        }
-        let port = if tail.is_empty() {
-            None
-        } else {
-            Some(tail.strip_prefix(':').ok_or("invalid_preview_url")?)
-        };
-        (h, port)
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        (h, Some(p))
-    } else {
-        (authority, None)
-    };
-    if host.is_empty()
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || host.contains("..")
-        || !host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
-    {
-        return Err("invalid_preview_url");
-    }
-    if let Some(p) = port_opt {
-        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("invalid_preview_url");
-        }
-        let parsed = p.parse::<u16>().map_err(|_| "invalid_preview_url")?;
-        if parsed == 0 {
-            return Err("invalid_preview_url");
-        }
-    }
-    Ok(format!("{scheme}://{rest}"))
+    browser_url_policy::parse_preview_url(raw)
+        .map(|url| url.to_string())
+        .map_err(|block| block.code())
+}
+
+/// Validate and canonicalize a strictly public URL through [`crate::browser_url_policy::parse_public_url`].
+pub fn validate_public_url(raw: &str) -> Result<String, &'static str> {
+    browser_url_policy::parse_public_url(raw)
+        .map(|url| url.to_string())
+        .map_err(|block| block.code())
 }
 
 /// Validate an optional viewport dimension (`160..=3840`).
@@ -312,17 +291,43 @@ pub fn validate_viewport_dim(dim: Option<u32>) -> Result<Option<u32>, &'static s
     }
 }
 
-/// Locate an installed Edge, Chrome, or Chromium executable suitable for `--headless=new`.
+/// Validate an optional extracted text character cap (`256..=64_000`, default `16_000`).
+pub fn validate_max_chars(val: Option<usize>) -> Result<usize, &'static str> {
+    match val {
+        None => Ok(DEFAULT_MAX_CHARS),
+        Some(v) if (MIN_MAX_CHARS..=HARD_MAX_CHARS).contains(&v) => Ok(v),
+        Some(_) => Err("invalid_max_chars"),
+    }
+}
+
+/// Validate an optional wall-clock timeout in milliseconds (`1_000..=30_000`).
+pub fn validate_timeout_ms(val: Option<u64>, default_ms: u64) -> Result<Duration, &'static str> {
+    match val {
+        None => Ok(Duration::from_millis(default_ms)),
+        Some(v) if (fetch::MIN_TIMEOUT_MS..=fetch::MAX_TIMEOUT_MS).contains(&v) => {
+            Ok(Duration::from_millis(v))
+        }
+        Some(_) => Err("invalid_timeout_ms"),
+    }
+}
+
+/// Locate an installed Edge, Chrome, Chromium, or `chrome-headless-shell` executable.
 pub fn find_headless_browser() -> Option<BrowserBinary> {
     if let Ok(raw) = std::env::var(PREVIEW_BROWSER_ENV) {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
             if p.is_file() {
-                return Some(BrowserBinary {
-                    name: "custom",
-                    path: p,
-                });
+                let name = if p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().contains("headless-shell"))
+                {
+                    "chrome-headless-shell"
+                } else {
+                    "custom"
+                };
+                return Some(BrowserBinary { name, path: p });
             }
         }
     }
@@ -342,6 +347,7 @@ pub fn find_headless_browser() -> Option<BrowserBinary> {
     ];
     #[cfg(all(not(windows), not(target_os = "macos")))]
     let explicit_candidates: &[(&str, &str)] = &[
+        ("chrome-headless-shell", "/usr/bin/chrome-headless-shell"),
         ("chromium", "/usr/bin/chromium"),
         ("chromium", "/usr/bin/chromium-browser"),
         ("chrome", "/usr/bin/google-chrome"),
@@ -357,12 +363,14 @@ pub fn find_headless_browser() -> Option<BrowserBinary> {
 
     #[cfg(windows)]
     let path_names: &[(&str, &str)] = &[
+        ("chrome-headless-shell", "chrome-headless-shell.exe"),
         ("edge", "msedge.exe"),
         ("chrome", "chrome.exe"),
         ("chromium", "chromium.exe"),
     ];
     #[cfg(not(windows))]
     let path_names: &[(&str, &str)] = &[
+        ("chrome-headless-shell", "chrome-headless-shell"),
         ("chromium", "chromium"),
         ("chromium", "chromium-browser"),
         ("chrome", "google-chrome"),
@@ -430,8 +438,12 @@ impl PreviewCaptureBackend for HeadlessBrowserBackend {
             return Err(PreviewCaptureError::CaptureFailed);
         }
 
-        let args = build_headless_screenshot_args(url, width, height, &profile_dir, &output_png);
-        let mut command = fw_core::child_env::command(&browser.path, fw_core::child_env::Child::Tool);
+        let mut args = build_headless_screenshot_args(url, width, height, &profile_dir, &output_png);
+        if browser.name == "chrome-headless-shell" {
+            args.retain(|a| a != "--headless=new");
+        }
+        let mut command =
+            fw_core::child_env::command(&browser.path, fw_core::child_env::Child::Tool);
         command
             .args(&args)
             .stdin(Stdio::null())
@@ -456,9 +468,6 @@ impl PreviewCaptureBackend for HeadlessBrowserBackend {
 }
 
 /// Runs the browser to completion or `timeout`, then kills whatever is left of its tree.
-///
-/// Chromium starts GPU, renderer and network processes that outlive a killed parent and
-/// hold files in the profile directory, so every path cleans up the whole tree.
 fn run_browser_tree(
     command: &mut Command,
     timeout: Duration,
@@ -478,7 +487,7 @@ fn run_browser_tree(
     (outcome, guard.kill_and_report())
 }
 
-fn parse_json_body<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Response> {
+pub(crate) fn parse_json_body<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Response> {
     if body.is_empty() {
         return Err(error(400, "empty_body"));
     }
@@ -496,7 +505,7 @@ fn parse_json_body<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Respo
     serde_json::from_value(val).map_err(|_| error(400, "invalid_request"))
 }
 
-fn parse_optional_json_body<T: for<'de> Deserialize<'de>>(
+pub(crate) fn parse_optional_json_body<T: for<'de> Deserialize<'de>>(
     body: &[u8],
 ) -> Result<Option<T>, Response> {
     if body.is_empty() {
@@ -702,247 +711,4 @@ pub fn respond_screenshot_with_backend(
             },
         }),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::storage::tests::temp_root;
-    use crate::subprocess_runner::tests::{
-        assert_port_closed_promptly, helper_plan, wait_for_ready_port,
-    };
-
-    /// A stand-in browser that starts a child process holding a socket open.
-    fn fake_browser(mode: &str, ready_file: &Path) -> Command {
-        let plan = helper_plan(mode, "");
-        let mut command = Command::new(plan.program);
-        command
-            .args(plan.args)
-            // Literal `HELPER_ENV` and `GRANDCHILD_READY_ENV`: the size gate must read them.
-            .env("FW_TEST_SUBPROC_MODE", mode)
-            .env("FW_TEST_GRANDCHILD_READY", ready_file)
-            .current_dir(ready_file.parent().unwrap())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        command
-    }
-
-    #[test]
-    fn preview_timeout_kills_browser_tree() {
-        const TIMEOUT: Duration = Duration::from_secs(5);
-        let root = temp_root("fw-preview-tree-timeout");
-        let ready_file = root.join("ready.txt");
-        let mut command = fake_browser("spawn_grandchild_and_hang", &ready_file);
-        let (outcome, survivors) = run_browser_tree(&mut command, TIMEOUT);
-
-        assert_eq!(outcome, Err(PreviewCaptureError::Timeout));
-        assert_eq!(survivors, Survivors::None);
-        let port = wait_for_ready_port(&ready_file, Duration::ZERO);
-        assert_port_closed_promptly(port, Duration::ZERO);
-        std::fs::remove_dir_all(&root).expect("no process may still use the run directory");
-    }
-
-    #[test]
-    fn preview_exit_kills_browser_children_left_behind() {
-        let root = temp_root("fw-preview-tree-exit");
-        let ready_file = root.join("ready.txt");
-        let mut command = fake_browser("spawn_grandchild_and_exit", &ready_file);
-        let (outcome, survivors) = run_browser_tree(&mut command, SCREENSHOT_TIMEOUT);
-
-        assert_eq!(outcome, Ok(()));
-        assert_eq!(survivors, Survivors::None);
-        let port = wait_for_ready_port(&ready_file, Duration::ZERO);
-        assert_port_closed_promptly(port, Duration::ZERO);
-        std::fs::remove_dir_all(&root).expect("no process may still use the run directory");
-    }
-
-    struct FakeBrowserBackend {
-        available: bool,
-        png_result: Result<Vec<u8>, PreviewCaptureError>,
-    }
-
-    impl FakeBrowserBackend {
-        fn ok() -> Self {
-            Self {
-                available: true,
-                png_result: Ok(b"\x89PNG\r\n\x1a\npreview-shot".to_vec()),
-            }
-        }
-    }
-
-    impl PreviewCaptureBackend for FakeBrowserBackend {
-        fn browser_info(&self) -> Option<BrowserBinary> {
-            self.available.then(|| BrowserBinary {
-                name: "edge",
-                path: PathBuf::from("msedge"),
-            })
-        }
-
-        fn capture_png(
-            &self,
-            _url: &str,
-            _width: u32,
-            _height: u32,
-        ) -> Result<Vec<u8>, PreviewCaptureError> {
-            self.png_result.clone()
-        }
-    }
-
-    #[test]
-    fn html_preview_route_requires_auth_and_validates_raw_documents() {
-        use crate::http::{BearerToken, Snapshot, route_at};
-
-        let token = "html-preview-test-token-1234567890";
-        let bearer = BearerToken::new(token).unwrap();
-        let empty = json!({});
-        let snapshot = Snapshot { status: &empty, providers: &empty };
-        let request = |body: &[u8], declared_len, auth| {
-            let authorization = if auth {
-                format!("Authorization: Bearer {token}\r\n")
-            } else {
-                String::new()
-            };
-            let mut raw = format!(
-                "POST {PREVIEW_HTML_VALIDATE_PATH} HTTP/1.1\r\nHost: localhost\r\n{authorization}Content-Length: {declared_len}\r\n\r\n"
-            ).into_bytes();
-            raw.extend_from_slice(body);
-            route_at(&raw, &snapshot, Some(&bearer), Utc::now())
-        };
-        let html = b"<!doctype html><html><p>preview</p></html>";
-        assert_eq!(request(html, html.len(), false).status, 401);
-        assert_eq!(request(html, html.len(), true).status, 200);
-
-        for input in [
-            b"API_KEY=placeholder".as_slice(),
-            b"-----BEGIN PRIVATE KEY-----",
-            br#"{"format":"json"}"#,
-            b"\x89PNG\r\n\x1a\n",
-            b"<html>\xff</html>",
-        ] {
-            let response = request(input, input.len(), true);
-            assert_eq!(response.status, 400);
-            let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-            assert_eq!(body["error"], "invalid_html_document");
-        }
-
-        let trap = b"<html><style>main{min-height:100dvh}</style></html>";
-        let response = request(trap, trap.len(), true);
-        assert_eq!(response.status, 400);
-        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
-        assert_eq!(body["error"], "viewport_height_not_allowed");
-
-        let oversized = crate::html_render_safety::MAX_PAGE_BYTES as usize + 1;
-        assert_eq!(request(b"", oversized, true).status, 413);
-    }
-
-    #[test]
-    fn validates_preview_urls_strictly() {
-        for (input, expected) in [
-            ("http://127.0.0.1:3000/app", "http://127.0.0.1:3000/app"),
-            ("https://example.com/demo?a=1&b=2#top", "https://example.com/demo?a=1&b=2#top"),
-            ("HTTPS://example.com:8443/", "https://example.com:8443/"),
-            ("http://[::1]:5173/", "http://[::1]:5173/"),
-        ] {
-            assert_eq!(validate_preview_url(input).as_deref(), Ok(expected));
-        }
-
-        for bad in [
-            "",
-            "   ",
-            "file:///etc/passwd",
-            "javascript:alert(1)",
-            "data:text/html,<h1>hi</h1>",
-            "chrome://settings",
-            "ftp://example.com/file",
-            "https://user:pass@example.com/",
-            "http://example.com:0/",
-            "http://example.com/a b",
-            "http://example.com/a\"b",
-            "http://example.com\\evil",
-            "http://..bad/",
-        ] {
-            assert!(validate_preview_url(bad).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn validates_viewport_bounds() {
-        assert_eq!(validate_viewport_dim(None), Ok(None));
-        assert_eq!(validate_viewport_dim(Some(1280)), Ok(Some(1280)));
-        assert_eq!(validate_viewport_dim(Some(159)), Err("invalid_viewport"));
-        assert_eq!(validate_viewport_dim(Some(3841)), Err("invalid_viewport"));
-    }
-
-    #[test]
-    fn open_status_and_screenshot_session_lifecycle() {
-        let store = PreviewSessionStore::new();
-        let backend = FakeBrowserBackend::ok();
-        let now = Utc::now();
-
-        let initial = respond_status_with_backend(None, &store, &backend);
-        assert_eq!(initial.status, 200);
-        assert_eq!(initial.header("connection"), Some("close"));
-        let initial_json: serde_json::Value = serde_json::from_slice(&initial.body).unwrap();
-        assert_eq!(initial_json["active"], false);
-        assert_eq!(initial_json["browser_available"], true);
-        assert_eq!(initial_json["browser_name"], "edge");
-
-        // Screenshot before opening without explicit URL fails cleanly.
-        let dir = std::env::temp_dir().join(format!(
-            "fw_preview_shot_{}_{}",
-            std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let missing = respond_screenshot_with_backend(None, b"{}", &store, &dir, &backend, now);
-        assert_eq!(missing.status, 400);
-
-        // Open a valid preview URL.
-        let opened = respond_open(
-            None,
-            br#"{"url":"http://127.0.0.1:5173/","width":1440,"height":900}"#,
-            &store,
-            now,
-        );
-        assert_eq!(opened.status, 200);
-        let opened_json: serde_json::Value = serde_json::from_slice(&opened.body).unwrap();
-        assert_eq!(opened_json["active"], true);
-        assert_eq!(opened_json["url"], "http://127.0.0.1:5173/");
-        assert_eq!(opened_json["viewport"]["width"], 1440);
-        assert_eq!(opened_json["viewport"]["height"], 900);
-
-        // Capture screenshot using active session URL.
-        let shot = respond_screenshot_with_backend(None, b"{}", &store, &dir, &backend, now);
-        assert_eq!(shot.status, 200);
-        let shot_json: serde_json::Value = serde_json::from_slice(&shot.body).unwrap();
-        assert_eq!(shot_json["ok"], true);
-        assert_eq!(shot_json["mime"], "image/png");
-        let saved = PathBuf::from(shot_json["path"].as_str().unwrap());
-        assert!(saved.is_file());
-        assert!(shot_json["screenshot_url"].as_str().unwrap().starts_with("file:///"));
-        let _ = std::fs::remove_dir_all(&dir);
-
-        // Status now reflects the active URL and last screenshot metadata.
-        let status = respond_status_with_backend(None, &store, &backend);
-        let status_json: serde_json::Value = serde_json::from_slice(&status.body).unwrap();
-        assert_eq!(status_json["active"], true);
-        assert_eq!(status_json["url"], "http://127.0.0.1:5173/");
-        assert_eq!(status_json["last_screenshot_path"], shot_json["path"]);
-    }
-
-    #[test]
-    fn builds_headless_new_screenshot_args_cleanly() {
-        let args = build_headless_screenshot_args(
-            "http://127.0.0.1:5173/",
-            1280,
-            800,
-            Path::new("/tmp/profile"),
-            Path::new("/tmp/shot.png"),
-        );
-        assert!(args.iter().any(|a| a == "--headless=new"));
-        assert!(args.iter().any(|a| a == "--window-size=1280,800"));
-        assert!(args.iter().any(|a| a.starts_with("--screenshot=")));
-        assert_eq!(args.last().map(String::as_str), Some("http://127.0.0.1:5173/"));
-    }
 }

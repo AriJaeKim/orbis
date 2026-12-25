@@ -232,6 +232,8 @@ pub(super) fn preflight_head<'a>(
                 | Resource::PreviewStatus
                 | Resource::PreviewOpen
                 | Resource::PreviewScreenshot
+                | Resource::PreviewSnapshot
+                | Resource::PreviewFetch
                 | Resource::PreviewHtmlValidate
                 | Resource::WakeInbox
                 | Resource::PrWatches

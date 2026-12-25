@@ -12,6 +12,7 @@ pub mod token_efficiency;
 pub mod operations;
 pub mod pairing;
 pub mod payload;
+pub mod preview;
 pub mod project_memory;
 pub mod schedule_incidents;
 pub mod schedule_state;

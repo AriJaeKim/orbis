@@ -181,6 +181,47 @@ export type HealthResponse = {
   service: string;
   version: string;
 };
+export type PreviewFetchRequest = {
+  max_chars?: number | null;
+  timeout_ms?: number | null;
+  url: string;
+};
+export type PreviewFetchResponse = {
+  content_notice: string;
+  content_type?: string | null;
+  final_url: string;
+  ok: boolean;
+  schema_version: number;
+  status: number;
+  text: string;
+  title?: string | null;
+  truncated: boolean;
+  untrusted_external_content: boolean;
+  url: string;
+};
+export type PreviewSnapshotRequest = {
+  height?: number | null;
+  max_chars?: number | null;
+  timeout_ms?: number | null;
+  url?: string | null;
+  width?: number | null;
+};
+export type PreviewSnapshotResponse = {
+  content_notice: string;
+  final_url: string;
+  ok: boolean;
+  schema_version: number;
+  text: string;
+  title?: string | null;
+  truncated: boolean;
+  untrusted_external_content: boolean;
+  url: string;
+  viewport: PreviewViewport;
+};
+export type PreviewViewport = {
+  height: number;
+  width: number;
+};
 export type ReadyResponse = {
   max_snapshot_age_s: number;
   ready: boolean;
@@ -298,6 +339,8 @@ export type V1Requests = {
   postPairingApprove: PairingApproveRequest;
   postPairingBegin: PairingBeginRequest;
   postPairingDisconnect: PairingDisconnectRequest;
+  postPreviewFetch: PreviewFetchRequest;
+  postPreviewSnapshot: PreviewSnapshotRequest;
   postProjectsProjectIdMemory: CreateProjectMemory;
   patchProjectsProjectIdMemoryId: PatchProjectMemory;
   postPrompt: PromptRequest;
@@ -375,6 +418,8 @@ export type V1Responses = {
   postPairingBegin: PairingGrant;
   postPairingDisconnect: PairingDisconnected;
   getPairingSessions: PairingSessions;
+  postPreviewFetch: PreviewFetchResponse;
+  postPreviewSnapshot: PreviewSnapshotResponse;
   getProjectsProjectIdMemory: ProjectMemoryList;
   postProjectsProjectIdMemory: ProjectMemoryResponse;
   deleteProjectsProjectIdMemoryId: ProjectMemoryDeleted;

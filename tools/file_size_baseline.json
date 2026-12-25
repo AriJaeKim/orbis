@@ -564,12 +564,6 @@
       "lineage_id": "rust/crates/fw-daemon/src/pr_watch.rs",
       "mode": "advisory"
     },
-    "rust/crates/fw-daemon/src/preview_routes.rs": {
-      "advisory_until": "2027-03-31",
-      "initial_lines": 900,
-      "lineage_id": "rust/crates/fw-daemon/src/preview_routes.rs",
-      "mode": "advisory"
-    },
     "rust/crates/fw-daemon/src/rag_collections.rs": {
       "advisory_until": "2027-03-31",
       "initial_lines": 1623,
@@ -813,5 +807,8 @@
     "tools/gate_receipt.py": "tools/gate_receipt.py",
     "tools/release.py": "tools/release.py",
     "tools/rust_live_doctor.py": "tools/rust_live_doctor.py"
+  },
+  "retired": {
+    "rust/crates/fw-daemon/src/preview_routes.rs": "rust/crates/fw-daemon/src/preview_routes.rs"
   }
 }
