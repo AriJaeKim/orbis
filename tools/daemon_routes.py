@@ -124,16 +124,47 @@ def method_policy(http):
     return methods
 
 
-def dispatched_operations(http, constants):
-    dispatch = http.split("fn resource(", 1)[1].split("\n}", 1)[0]
-    methods = method_policy(http)
-    operations = set()
+def _static_resource_arms(dispatch, constants):
     pattern = rf"(?m)^[ \t]+({KEY}(?:\s*\|\s*{KEY})*)\s*=>\s*\{{?\s*Some\(Resource::(\w+)\)"
     for alternatives, variant in re.findall(pattern, dispatch):
         for name in re.split(r"\s*\|\s*", alternatives):
             path = value(name, constants)
             if path:
-                operations.update((method, path) for method in methods.get(variant, ()))
+                yield path, variant
+
+
+def resource_aliases(root, http):
+    """Derive same-Resource static route alias groups from resource_lookup.rs."""
+    if "fn resource(" not in http:
+        return {}
+    constants = route_constants(root, http)
+    dispatch = http.split("fn resource(", 1)[1].split("\n}", 1)[0]
+    grouped = {}
+    for path, variant in _static_resource_arms(dispatch, constants):
+        if path.startswith(("/v1/", "/api/")):
+            bucket = grouped.setdefault(variant, [])
+            if path not in bucket:
+                bucket.append(path)
+    return {variant: tuple(sorted(paths)) for variant, paths in sorted(grouped.items()) if len(paths) > 1}
+
+
+def uncalled_resource_aliases(aliases, registered, called):
+    """Report uncalled routes that share a Resource variant with a called route."""
+    pairs = []
+    for paths in aliases.values():
+        reg = [p for p in paths if p in registered]
+        live = [p for p in reg if p in called]
+        if live:
+            pairs.extend((path, live[0]) for path in reg if path not in called)
+    return sorted(pairs)
+
+
+def dispatched_operations(http, constants):
+    dispatch = http.split("fn resource(", 1)[1].split("\n}", 1)[0]
+    methods = method_policy(http)
+    operations = set()
+    for path, variant in _static_resource_arms(dispatch, constants):
+        operations.update((method, path) for method in methods.get(variant, ()))
     # A decision path requires exactly one nonempty segment between its collection and suffix.
     parameterized = (
         r"if let Some\(id\) = path.strip_prefix\(([\w:]+)\)"

@@ -60,6 +60,10 @@ def apply_advisories(matrix, advisories, registered):
         for name in names:
             if name not in matrix.get(surface, {}) or (surface, name) in seen:
                 raise ValueError(f"Stale or duplicate reality advisory: {surface} / {name}")
+            if matrix[surface][name] != LIVE:
+                raise ValueError(
+                    f"Conflicting or non-live reality advisory: {surface} / {name} ({matrix[surface][name]})"
+                )
             seen.add((surface, name))
         evidence.setdefault((surface, status, path, note), []).extend(names)
     rows = []

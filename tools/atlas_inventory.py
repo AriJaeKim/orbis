@@ -33,7 +33,15 @@ def tauri_ipc_summary(root, production):
             per_file[path.relative_to(src).as_posix()] = len(cmds)
             total += len(cmds)
     panel_ipc = production(src / "panel_ipc.rs") if (src / "panel_ipc.rs").is_file() else ""
-    panel_routes = len(re.findall(r'\("(?:GET|POST|PUT|PATCH|DELETE)",\s*"/v1/', panel_ipc))
+    panel_body = re.sub(
+        r"(?m)^\s*//[^\n]*",
+        "",
+        panel_ipc.partition("pub const PANEL_ROUTES:")[2].partition("];")[0],
+    )
+    panel_routes = len(re.findall(
+        r'\(\s*"(?:GET|POST|PUT|PATCH|DELETE)",\s*(?:"/v1/[^"]+"|[A-Za-z_][\w:]*),\s*(?:true|false)\s*\)',
+        panel_body,
+    ))
     parts = [f"`{name}` ({count})" for name, count in per_file.items()]
     return total, parts, panel_routes
 

@@ -7,7 +7,9 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 try:
+    from tools.feature_reality import tool_probe_callers
     from tools.feature_reality_callers import deadline_callers, desktop_callers, web_callers
+    from tools.probe_callers import python_probe_callers
 finally:
     sys.path.pop(0)
 
@@ -200,6 +202,38 @@ class WebCallers(unittest.TestCase):
                          ("getIntegrationsT3AttachmentsId", "unknownOperation")):
             with self.subTest(old=old):
                 self.assertFalse(web_callers("", [script.replace(old, new)]))
+
+    def test_logical_or_precedence_and_empty_fallbacks(self):
+        cases = (
+            ('const base = "/v1/old"; fetch(base || fallback ? "/v1/new" : "/v1/alt");',
+             {"/v1/new", "/v1/alt"}),
+            ('fetch("" || "/v1/fallback");', {"/v1/fallback"}),
+            ('fetch((flag ? unknownA : unknownB) || "/v1/fallback");', {"/v1/fallback"}),
+            ('fetch((flag ? "/v1/a" : "") || "/v1/b");', {"/v1/a", "/v1/b"}),
+            ('fetch(unknown || "/v1/a" + "/b");', {"/v1/a/b"}),
+            ('const known = "/v1/a"; fetch(known || "/v1/b");', {"/v1/a"}),
+        )
+        for script, expected in cases:
+            with self.subTest(script=script):
+                self.assertEqual(web_callers("", [script]), expected)
+
+
+class ProbeCallers(unittest.TestCase):
+    def test_doctor_probe_ast_detection(self):
+        self.assertEqual(tool_probe_callers(), {"/v1/ready"})
+        source = read(ROOT / "tools/doctor_probe.py")
+        self.assertEqual(python_probe_callers(source), {"/v1/ready"})
+        for bad in (
+            '# urllib.request.Request("/v1/ready")\n"""urllib.request.Request("/v1/ready")"""',
+            'import urllib.request\nreq = urllib.request.Request("/v1/ready")',
+            'import urllib.request\nreq = urllib.request.Request("/v1/ready")\nreq = other\nopener.open(req)',
+            source.replace('"/v1/ready"', '"/other"'),
+            source.replace("opener.open(req,", "log(req,"),
+        ):
+            with self.subTest(snippet=bad[:40]):
+                self.assertEqual(python_probe_callers(bad), set())
+        inline = 'import urllib.request\nopener.open(urllib.request.Request("/v1/health"))\nurllib.request.urlopen("/v1/status")'
+        self.assertEqual(python_probe_callers(inline), {"/v1/health", "/v1/status"})
 
 
 class NativeCallers(unittest.TestCase):

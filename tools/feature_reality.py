@@ -6,9 +6,9 @@ from pathlib import Path
 import re
 
 from tools import catalog_wiring, feature_reality_callers, generate_architecture_map as atlas
-from tools import internal_module_callers
+from tools import internal_module_callers, probe_callers
 from tools.feature_reality_manifest import apply_advisories, apply_gaps
-from tools.daemon_routes import ROUTE, code, rust
+from tools.daemon_routes import ROUTE, code, resource_aliases, rust, uncalled_resource_aliases
 from tools.tauri_calls import invocations
 from tools.settings_bindings import has_binding, script_controls
 from tools.wiring_ratchet import DEBT_BASELINE, check_base_debt, check_shrink_only, check_wiring, wiring_debt
@@ -118,21 +118,11 @@ def native_callers():
                 yield rust(path)
 
 
-def tool_probe_callers():
-    """Detect verified HTTP probes from tools/doctor_probe.py (e.g. GET /v1/ready)."""
-    called = set()
-    probe = ROOT / "tools/doctor_probe.py"
-    if probe.is_file():
-        src = atlas.read(probe)
-        if 'urllib.request.Request(' in src and '"/v1/ready"' in src:
-            called.add("/v1/ready")
-    return called
-
-
-V1_COMPAT_ALIASES = {
-    "/v1/dashboard": "/v1/dashboard/snapshot",
-    "/v1/models": "/v1/models/catalog",
-}
+def tool_probe_callers(probe=ROOT / "tools/doctor_probe.py"):
+    """Detect verified HTTP probes from tools/doctor_probe.py via AST analysis."""
+    if not probe.is_file():
+        return set()
+    return probe_callers.python_probe_callers(atlas.read(probe))
 
 
 def migrated_aliases(registry, registered, called):
@@ -412,9 +402,8 @@ def classify(families, modules, commands, tabs, settings, views, panels):
     called.update(tool_probe_callers())
     client_routes = {key: request_keys(paths) for key, paths in families.items()}
     registered_keys = request_keys(registered)
-    for alias, successor in V1_COMPAT_ALIASES.items():
-        if alias in registered_keys and successor in registered_keys and successor in called:
-            called.add(alias)
+    alias_pairs = uncalled_resource_aliases(
+        resource_aliases(DAEMON, routing_source()), registered_keys, called)
     migrated = migrated_aliases(json.loads(atlas.read(ROOT / "docs/api_sunset.json")), registered_keys, called)
     # Score a compatibility family through its successors only after every caller has migrated.
     retired = sorted(key for key, paths in client_routes.items() if paths and paths <= migrated.keys())
@@ -438,6 +427,9 @@ def classify(families, modules, commands, tabs, settings, views, panels):
     signals = (f"Found client requests for **{len(routes & registered_keys & called)} of {len(routes)}** "
                "distinct literals or dynamic prefixes across the full API. "
                f"**{mounted_count} of {len(panels)}** desktop panels have reachable mounts before behavioral overrides.")
+    if alias_pairs:
+        disclosed = ", ".join(f"{alias} → {target}" for alias, target in alias_pairs)
+        signals += f" Uncalled same-`Resource` compatibility aliases (excluded from caller counts): {disclosed}."
     if retired:
         signals += " The scorecard uses registered, called successors for " + ", ".join(retired) + ". The legacy URLs have no callers."
     raw = {surface: items.copy() for surface, items in matrix.items()}

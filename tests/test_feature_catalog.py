@@ -551,3 +551,18 @@ class FeatureCatalogTests(unittest.TestCase):
                     {"items": ["chats", "chats"]}, {"note": "bad `char`"}, {"status": reality.LIVE}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 reality.apply_advisories(matrix, [dict(advisory, **bad)], set())
+        for non_live in (reality.BUILT, reality.PARTIAL, reality.DEAD):
+            with self.subTest(non_live=non_live), self.assertRaisesRegex(ValueError, "non-live"):
+                reality.apply_advisories({"Web tabs": {"chats": non_live}}, [advisory], set())
+
+    def test_resource_aliases_disclosed_without_inflating_called(self):
+        self.assertFalse(hasattr(reality, "V1_COMPAT_ALIASES"))
+        aliases = reality.resource_aliases(reality.DAEMON, reality.routing_source())
+        self.assertEqual(aliases["DashboardSnapshot"], ("/v1/dashboard", "/v1/dashboard/snapshot"))
+        self.assertEqual(aliases["ModelCatalog"], ("/v1/models", "/v1/models/catalog"))
+        called = {"/v1/dashboard/snapshot", "/v1/models/catalog"}
+        registered = {"/v1/dashboard", "/v1/dashboard/snapshot", "/v1/models", "/v1/models/catalog"}
+        pairs = reality.uncalled_resource_aliases(aliases, registered, called)
+        self.assertEqual(pairs, [("/v1/dashboard", "/v1/dashboard/snapshot"),
+                                 ("/v1/models", "/v1/models/catalog")])
+        self.assertEqual(called, {"/v1/dashboard/snapshot", "/v1/models/catalog"})

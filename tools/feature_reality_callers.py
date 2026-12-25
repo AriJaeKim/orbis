@@ -126,13 +126,20 @@ def _value(expr, env):
     if len(expr) == 3 and expr[1] == ".":
         table = env.get(expr[0])
         return table.get(expr[2], UNKNOWN) if isinstance(table, dict) else UNKNOWN
+    if "?" in expr and ":" in expr and expr.index("?") < expr.index(":"):
+        start, end = expr.index("?"), expr.index(":")
+        return _paths(_value(expr[start+1:end], env)) | _paths(_value(expr[end+1:], env))
     for idx in range(len(expr) - 1):
         if expr[idx] == "|" and expr[idx + 1] == "|":
             left = _value(expr[:idx], env)
-            return left if left is not UNKNOWN else _value(expr[idx + 2:], env)
-    if "?" in expr and ":" in expr:
-        start, end = expr.index("?"), expr.index(":")
-        return _paths(_value(expr[start+1:end], env)) | _paths(_value(expr[end+1:], env))
+            if isinstance(left, (set, frozenset)):
+                truthy = {v for v in left if v}
+                if not truthy:
+                    return _value(expr[idx + 2:], env)
+                if "" in left:
+                    return truthy | _paths(_value(expr[idx + 2:], env))
+                return truthy
+            return left
     if "+" in expr:
         parts = iter(_split(expr, "+"))
         values = _paths(_value(next(parts), env))

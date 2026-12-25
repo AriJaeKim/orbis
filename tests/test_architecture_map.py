@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MAP = ROOT / "docs/ARCHITECTURE_MAP.md"
 sys.path.insert(0, str(ROOT))
 try:
-    from tools import daemon_routes, generate_architecture_map as atlas
+    from tools import atlas_inventory, daemon_routes, generate_architecture_map as atlas
 finally:
     sys.path.pop(0)
 
@@ -144,6 +144,30 @@ class ArchitectureMapTests(unittest.TestCase):
         linked = re.findall(r'<script[^>]+src="/?(assets/[^"]+)"', page)
         self.assertEqual(re.findall(r'`(assets/[^`]+)`', doc.split("### Named scripts")[0]), linked)
         self.assertIn("__fwRefreshModelSheet", doc)
+
+    def test_panel_routes_counts_literals_and_constants(self):
+        total, _, panel_routes = atlas_inventory.tauri_ipc_summary(ROOT, atlas.production)
+        self.assertEqual(panel_routes, 64)
+        self.assertIn(f"`daemon_panel_request`, {panel_routes} allowlisted `PANEL_ROUTES`", atlas.read(MAP))
+        self.assertGreater(total, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            src = root / "desktop/src-tauri/src"
+            src.mkdir(parents=True)
+            (src / "panel_ipc.rs").write_text("""
+                const ROUTE_A: &str = "/v1/a";
+                pub const PANEL_ROUTES: &[(&str, &str, bool)] = &[
+                    ("GET", "/v1/literal", true),
+                    ("POST", ROUTE_A, false),
+                    ("PATCH", monitoring::WATCH, true),
+                    // ("DELETE", "/v1/commented", true),
+                ];
+                fn unrelated() { let _ = ("GET", "/v1/outside", true); }
+                #[cfg(test)]
+                mod tests { const EXTRA: (&str, &str, bool) = ("GET", "/v1/test", true); }
+            """, encoding="utf-8")
+            _, _, count = atlas_inventory.tauri_ipc_summary(root, atlas.production)
+            self.assertEqual(count, 3)
 
     def test_privacy(self):
         self.assertEqual(list(findings(MAP.read_bytes(), b"docs/ARCHITECTURE_MAP.md")), [])

@@ -279,3 +279,106 @@ class StorageRetention(unittest.TestCase):
         self.assertEqual(report["planned"], [])
         self.assertEqual(report["removed"], [])
         self.assertTrue(receipt.exists() and sidecar.exists() and target.exists())
+
+    def test_receipt_snapshot_runs_before_companion_check_and_uses_dir_fd(self):
+        self.file(RECEIPTS / "solo.json", 40)
+        events = []
+        orig_snapshot = retention._snapshot_receipt_unit
+        orig_companion = retention._companion_missing
+
+        def traced_snapshot(*args, **kwargs):
+            events.append("snapshot")
+            return orig_snapshot(*args, **kwargs)
+
+        def traced_companion(*args, **kwargs):
+            events.append("companion")
+            return orig_companion(*args, **kwargs)
+
+        with patch.object(retention, "_snapshot_receipt_unit", traced_snapshot), \
+             patch.object(retention, "_companion_missing", traced_companion):
+            report = self.prune(apply=True)
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(events, ["snapshot", "snapshot", "companion"])
+
+        solo = self.file(RECEIPTS / "fdcheck.json", 40)
+        stat_calls = []
+
+        @contextlib.contextmanager
+        def fake_dir_fd(path):
+            self.assertEqual(path, solo.parent)
+            yield 123
+
+        def fake_stat(name, *, dir_fd=None, follow_symlinks=True):
+            stat_calls.append((name, dir_fd, follow_symlinks))
+            raise FileNotFoundError(name)
+
+        with patch.object(retention, "_directory_fd", fake_dir_fd), \
+             patch.object(os, "stat", fake_stat):
+            self.assertTrue(retention._companion_missing([solo]))
+        self.assertEqual(stat_calls, [("fdcheck.json.gate.json", 123, False)])
+
+    def test_receipt_groups_normcase_and_repeated_gate_suffixes(self):
+        with patch.object(os.path, "normcase", side_effect=str.lower):
+            entries = [
+                self.home / RECEIPTS / "JOB.json",
+                self.home / RECEIPTS / "job.json.gate.json",
+                self.home / RECEIPTS / "job.json.gate.json.gate.json",
+            ]
+            groups = retention._receipt_groups(entries)
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(groups[0], entries)
+
+        fresh_base = self.file(RECEIPTS / "nested.json", 5)
+        old_s1 = self.file(RECEIPTS / "nested.json.gate.json", 40)
+        old_s2 = self.file(RECEIPTS / "nested.json.gate.json.gate.json", 40)
+        self.assertEqual(self.prune(apply=True)["planned"], [])
+        for path in (fresh_base, old_s1, old_s2):
+            self.assertTrue(path.exists())
+
+        self.age(fresh_base, 40)
+        order = []
+        orig_unlink = os.unlink
+
+        def record_unlink(path, *args, **kwargs):
+            order.append(Path(path).name)
+            return orig_unlink(path, *args, **kwargs)
+
+        with patch.object(os, "unlink", record_unlink):
+            report = self.prune(apply=True)
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(order, [
+            "nested.json.gate.json.gate.json",
+            "nested.json.gate.json",
+            "nested.json",
+        ])
+
+    def test_receipt_partial_unlink_records_removed_and_actual_failing_path(self):
+        receipt = self.file(RECEIPTS / "half.json", 40)
+        sidecar = self.file(RECEIPTS / "half.json.gate.json", 40)
+        orig_unlink = os.unlink
+
+        def fail_on_receipt(path, *args, **kwargs):
+            if Path(path).name == "half.json":
+                raise PermissionError("locked")
+            return orig_unlink(path, *args, **kwargs)
+
+        with patch.object(os, "unlink", fail_on_receipt):
+            report = self.prune(apply=True)
+        self.assertEqual(report["removed"], [(RECEIPTS / "half.json.gate.json").as_posix()])
+        self.assertEqual(report["errors"], [[(RECEIPTS / "half.json").as_posix(), "PermissionError"]])
+        self.assertFalse(sidecar.exists())
+        self.assertTrue(receipt.exists())
+
+        sidecar2 = self.file(RECEIPTS / "failfirst.json.gate.json", 40)
+        receipt2 = self.file(RECEIPTS / "failfirst.json", 40)
+
+        def fail_on_sidecar(path, *args, **kwargs):
+            if Path(path).name == "failfirst.json.gate.json":
+                raise PermissionError("locked")
+            return orig_unlink(path, *args, **kwargs)
+
+        with patch.object(os, "unlink", fail_on_sidecar):
+            report2 = self.prune(apply=True)
+        self.assertNotIn((RECEIPTS / "failfirst.json.gate.json").as_posix(), report2["removed"])
+        self.assertIn([(RECEIPTS / "failfirst.json.gate.json").as_posix(), "PermissionError"], report2["errors"])
+        self.assertTrue(sidecar2.exists() and receipt2.exists())
