@@ -12,6 +12,7 @@ pub mod browser_url_policy;
 mod calibration;
 pub mod attachments_routes;
 mod auto_task_routing;
+pub mod ci_heal;
 pub mod clarify;
 mod claude;
 mod clock;

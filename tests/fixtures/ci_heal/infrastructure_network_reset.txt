@@ -1,0 +1,4 @@
+2026-12-25T10:20:11.102Z ##[group]Updating crates.io index
+2026-12-25T10:20:42.811Z warning: spurious network error (3 tries remaining): [35] SSL connect error (read: connection reset by peer)
+2026-12-25T10:21:14.902Z error: failed to download from `https://static.crates.io/crates/serde/serde-1.0.219.crate`: connection reset by peer
+2026-12-25T10:21:14.910Z ##[error]Process completed with exit code 101.

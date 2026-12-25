@@ -1,0 +1,5 @@
+2026-12-25T10:33:11.044Z running 6 tests
+2026-12-25T10:33:12.100Z test http::tests::binds_loopback_listener ... FAILED
+2026-12-25T10:33:12.102Z thread 'http::tests::binds_loopback_listener' panicked at rust/crates/fw-daemon/src/http.rs:412:10:
+2026-12-25T10:33:12.103Z failed to bind listener: Os { code: 98, kind: AddrInUse, message: "Address already in use" }
+2026-12-25T10:33:12.110Z test result: FAILED. 5 passed; 1 failed; 0 ignored
