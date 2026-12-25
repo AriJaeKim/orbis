@@ -1,8 +1,11 @@
 """Static and structural checks for .github/workflows/release.yml."""
 
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
+import sys
+import tempfile
 import unittest
 
 try:
@@ -12,6 +15,9 @@ except ImportError:  # pragma: no cover - stdlib-only CI runners
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+if sys.version_info >= (3, 11):
+    import check_release_docs as gate
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "release.yml"
 PREVIEW_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "preview-builds.yml"
 PINNED_ACTION_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$")
@@ -211,6 +217,82 @@ class ReleaseWorkflowTests(unittest.TestCase):
                         self.assertIs(step.get("with", {}).get("persist-credentials"), False)
                     run_script = step.get("run", "")
                     self.assertNotIn("${{ inputs.", run_script)
+
+
+@unittest.skipUnless(sys.version_info >= (3, 11), "requires tomllib")
+class SecurityGateTests(unittest.TestCase):
+    def fixture(self, *names):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for name in names:
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((ROOT / name).read_bytes())
+        return root
+
+    def security_errors(self, name, old, new):
+        root = self.fixture("VERSION", "SECURITY.md", gate.SECURITY_TXT)
+        path = root / name
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(old, text)
+        path.write_text(text.replace(old, new), encoding="utf-8")
+        return "\n".join(gate.check_security(root))
+
+    def test_repository_passes(self):
+        self.assertEqual(gate.check_security(), [])
+        self.assertEqual(gate.check_workflow_pins(), [])
+
+    def test_missing_files(self):
+        errors = "\n".join(gate.check_security(self.fixture("VERSION")))
+        self.assertIn("SECURITY.md: missing", errors)
+        self.assertIn("security.txt: missing", errors)
+
+    def test_expired_security_txt(self):
+        later = datetime(2100, 1, 1, tzinfo=timezone.utc)
+        self.assertIn("expired", "\n".join(gate.check_security(now=later)))
+
+    def test_bad_security_txt_fields(self):
+        cases = (
+            ("Expires: ", "X-Expires: ", "missing Expires"),
+            ("Expires: ", "Expires: soon ", "not an RFC 3339"),
+            ("Preferred-Languages: en", "", "missing Preferred-Languages"),
+            ("Contact: https://", "Contact: mailto:", "must be an https URL"),
+        )
+        for old, new, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertIn(expected, self.security_errors(gate.SECURITY_TXT, old, new))
+
+    def test_stale_security_policy(self):
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        series = ".".join(version.split(".")[:2]) + ".x"
+        cases = (
+            (f"`{series}`", "`0.1.x`", "not listed as supported"),
+            ("## Safe harbor", "## Other", "missing safe harbor"),
+            ("90-day", "30-day", "disclosure window"),
+        )
+        for old, new, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertIn(expected, self.security_errors("SECURITY.md", old, new))
+
+    def test_unpinned_actions_in_any_workflow(self):
+        root = self.fixture()
+        folder = root / ".github" / "workflows"
+        folder.mkdir(parents=True)
+        sha = "a" * 40
+        (folder / "ok.yml").write_text(
+            f"      - uses: actions/checkout@{sha}  # v1\n"
+            f"      - uses: actions/cache/restore@{sha}\n"
+            "      - uses: ./local-action\n"
+            "      # - uses: actions/checkout@v4\n", encoding="utf-8")
+        self.assertEqual(gate.check_workflow_pins(root), [])
+        (folder / "bad.yaml").write_text(
+            "      - uses: actions/checkout@v4\n"
+            "      - { uses: 'actions/setup-node@main' }\n"
+            "        uses: docker://alpine:3\n", encoding="utf-8")
+        errors = gate.check_workflow_pins(root)
+        self.assertEqual(len(errors), 3, errors)
+        self.assertIn("bad.yaml:1:", errors[0])
 
 
 if __name__ == "__main__":
