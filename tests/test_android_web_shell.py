@@ -208,7 +208,7 @@ class WebShellJavaTests(unittest.TestCase):
         main = (JAVA / "MainActivity.java").read_text(encoding="utf-8")
         body = main[main.index("shouldInterceptRequest("):main.index("shouldOverrideUrlLoading(")]
         self.assertLess(body.index("HTTP_FORBIDDEN"),
-                        body.index("webShell.intercept(savedUrl(MainActivity.this), request)"))
+                        body.index("webShell.intercept(saved, request)"))
 
 
 if __name__ == "__main__":
