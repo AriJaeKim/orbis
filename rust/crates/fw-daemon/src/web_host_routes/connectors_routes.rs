@@ -55,7 +55,9 @@ fn endpoint_url(url: &str) -> bool {
     };
     let host = rest.split('/').next().unwrap_or_default();
     match scheme {
-        "https" => crate::http::parse_authority(host).is_some(),
+        "https" => crate::http::parse_authority(host).is_some_and(|a| {
+            crate::browser_url_policy::EgressPolicy::Endpoint.check_host_text(&a.name).is_ok()
+        }),
         "http" => crate::http::is_strict_loopback_host(Some(host)),
         _ => false,
     }
@@ -157,4 +159,27 @@ pub(super) fn test(dir: &Path, id: &str) -> Response {
         200,
         &json!({"schema_version":SCHEMA_VERSION,"id":id,"ok":configured,"detail":detail}),
     )
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::endpoint_url;
+
+    #[test]
+    fn endpoints_follow_the_shared_egress_policy() {
+        for host in [
+            "169.254.169.254",
+            "2852039166",
+            "metadata.google.internal",
+            "[fd20:ce::254]",
+            "[::ffff:169.254.169.254]",
+            "0.0.0.0",
+            "hooks.example.com:0443",
+        ] {
+            assert!(!endpoint_url(&format!("https://{host}/hook")), "{host}");
+        }
+        for host in ["hooks.example.com", "192.168.1.10:8443", "box.tail1234.ts.net"] {
+            assert!(endpoint_url(&format!("https://{host}/hook")), "{host}");
+        }
+    }
 }

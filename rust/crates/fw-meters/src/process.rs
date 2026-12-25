@@ -217,6 +217,7 @@ fn spawn(executable: &Path, args: &[&str], stdin: Stdio, child: fw_core::child_e
 mod group;
 #[cfg(windows)]
 mod job;
+mod sandbox;
 pub mod stop;
 
 /// Owns a spawned child and reaps its process tree on explicit termination or drop.
@@ -228,9 +229,8 @@ pub mod stop;
 /// [`Self::new`] wraps an already-running child and falls back to `Child::kill()` if
 /// assignment fails. [`Self::spawn_in_tree`] requires containment before execution.
 ///
-/// On Unix, children spawned via [`Self::spawn_in_tree`] are placed in their own process
-/// group (`process_group(0)`), and [`Self::terminate_tree`] / [`Drop`] sends `SIGKILL` to
-/// the entire process group before falling back to `Child::kill()`.
+/// On Unix, [`Self::spawn_in_tree`] gives the child its own process group, and
+/// [`Self::terminate_tree`] / [`Drop`] sends `SIGKILL` to it before `Child::kill()`.
 pub struct ChildGuard {
     child: Child,
     #[cfg(windows)]

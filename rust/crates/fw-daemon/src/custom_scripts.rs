@@ -3,9 +3,9 @@
 //! Persists registered scripts and user-configurable allowlisted directories in
 //! `<state_dir>/custom-scripts.json` using [`crate::storage`] atomic writes and
 //! symlink/reparse-point rejection. Every execution is shell-free, bounded in
-//! stdout/stderr bytes and wall-clock time, isolated in a process tree via
-//! [`fw_meters::ChildGuard`], and scrubbed through secret redaction before
-//! returning over `/v1/custom-scripts`.
+//! stdout/stderr bytes and wall-clock time, isolated via
+//! [`fw_meters::ChildGuard::spawn_sandboxed`], and scrubbed through secret redaction
+//! before returning over `/v1/custom-scripts`.
 #![forbid(unsafe_code)]
 
 use crate::{
@@ -18,6 +18,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use fw_core::{
+    child_env::{self, FORBIDDEN_ENV_KEYS},
     json::{Limits, parse_strict},
     secrets,
 };
@@ -114,34 +115,20 @@ const SCRIPT_POLL_INTERVAL_MS: u64 = 10;
 const SCRIPT_READ_CHUNK_BYTES: usize = 8 * 1024;
 const SCRIPT_PIPE_DRAIN_GRACE_MS: u64 = 250;
 const SCRIPT_PIPE_READER_COUNT: usize = 2;
+/// Committed-memory cap for a script's whole process tree (512 MiB).
+const SCRIPT_MEMORY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
+/// Live process cap for a script's tree.
+const SCRIPT_MAX_PROCESSES: u32 = 16;
+/// How long `node --version` may take before Node's permission flags are left out.
+const NODE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// `FILE_SHARE_READ`: while the handle is open, nobody can write, rename or delete the file.
+#[cfg(windows)]
+const FILE_SHARE_READ: u32 = 1;
 const STORE_LOCK_WAIT: Duration = Duration::from_millis(500);
 const STORE_LOCK_POLL: Duration = Duration::from_millis(25);
 
 /// Environment variable prefix reserved for Fleet Watch sandbox metadata.
 const FW_SCRIPT_ENV_PREFIX: &str = "FW_SCRIPT_";
-
-/// Environment variable names that can hijack dynamic linkers, interpreters, or shells.
-const FORBIDDEN_ENV_KEYS: [&str; 19] = [
-    "PATH",
-    "PATHEXT",
-    "COMSPEC",
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
-    "NODE_OPTIONS",
-    "PYTHONSTARTUP",
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "RUBYOPT",
-    "RUBYLIB",
-    "PERL5OPT",
-    "JAVA_TOOL_OPTIONS",
-    "BASH_ENV",
-    "ENV",
-    "IFS",
-    "SHELL",
-];
 
 const COLLECTION_ALLOW: &str = "GET, HEAD, POST";
 const CONFIG_ALLOW: &str = "GET, HEAD, PUT";
@@ -210,7 +197,7 @@ pub enum RunPolicy {
     /// Restrict execution to configured directories.
     #[default]
     Allowlist,
-    /// Also require acknowledgement of the current revision on every run.
+    /// Also require acknowledgement of the current revision and file content on every run.
     Confirm,
     /// Permit paths outside configured directories, retaining file safety checks.
     Unrestricted,
@@ -226,10 +213,12 @@ pub struct ScriptPermissions {
     /// Whether this script may be invoked. Disabled scripts return HTTP 403.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
-    /// Advisory network policy flag exposed to the child via `FW_SCRIPT_ALLOW_NETWORK`.
+    /// Also exposed as `FW_SCRIPT_ALLOW_NETWORK`. `false` is enforced for Deno only; other
+    /// runs list `network` in [`CustomScriptRunResult::unenforced`].
     #[serde(default)]
     pub allow_network: bool,
-    /// Advisory read-only filesystem flag exposed via `FW_SCRIPT_READ_ONLY`.
+    /// Refuse file writes: Low integrity on Windows, runtime flags for Node and Deno. Runs
+    /// with neither list `filesystem` as unenforced. Exposed as `FW_SCRIPT_READ_ONLY`.
     #[serde(default = "default_read_only_fs")]
     pub read_only_fs: bool,
     /// Explicit non-secret host environment variable names permitted to pass through.
@@ -296,6 +285,10 @@ pub struct CustomScriptRecord {
     pub permissions: ScriptPermissions,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// BLAKE3 of the file that `updated_at_ms` stands for, kept for [`RunPolicy::Confirm`].
+    /// Covers the script file only, not modules it loads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_blake3: Option<String>,
     #[serde(default)]
     pub last_run_at_ms: Option<i64>,
     #[serde(default)]
@@ -402,6 +395,12 @@ pub struct CustomScriptRunResult {
     /// What was left of the script's process tree after cleanup.
     #[serde(default)]
     pub survivors: Survivors,
+    /// Containment in force, e.g. `windows_job_low_integrity+node_permissions`.
+    #[serde(default)]
+    pub enforcement_mode: String,
+    /// Denied permissions (`network`, `filesystem`) that nothing blocked in this run.
+    #[serde(default)]
+    pub unenforced: Vec<String>,
 }
 
 /// Errors returned by [`CustomScriptsStore`].
@@ -608,6 +607,7 @@ impl CustomScriptsStore {
             false,
         )?;
 
+        let script_blake3 = content_pin(req.permissions.policy, &resolved_path);
         let now_ms = now.timestamp_millis();
         let record = CustomScriptRecord {
             id,
@@ -620,6 +620,7 @@ impl CustomScriptsStore {
             permissions: req.permissions,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
+            script_blake3,
             last_run_at_ms: None,
             last_exit_code: None,
         };
@@ -679,6 +680,7 @@ impl CustomScriptsStore {
             candidate.invocation,
             false,
         )?;
+        candidate.script_blake3 = content_pin(candidate.permissions.policy, &resolved_path);
         candidate.path = resolved_path.to_string_lossy().into_owned();
         candidate.updated_at_ms = now.timestamp_millis().max(candidate.updated_at_ms.saturating_add(1));
 
@@ -781,6 +783,19 @@ impl CustomScriptsStore {
         };
 
         let _run_slot = self.try_acquire_run_slot()?;
+        // Held until the run ends, so on Windows the approved bytes are the executed bytes.
+        let _approved_file = if record.permissions.policy == RunPolicy::Confirm {
+            let (file, found) = hash_script(&canonical_script).map_err(|err| {
+                CustomScriptsError::ExecutionFailed(format!("script unreadable: {}", err.kind()))
+            })?;
+            if record.script_blake3.as_ref() != Some(&found) {
+                self.repin(&record, found, now)?;
+                return Err(CustomScriptsError::ConfirmationRequired);
+            }
+            Some(file)
+        } else {
+            None
+        };
 
         let mut all_args = Vec::with_capacity(total_args);
         all_args.extend(record.default_args.iter().cloned());
@@ -794,12 +809,14 @@ impl CustomScriptsStore {
             return Err(CustomScriptsError::InvalidInput("too_many_env_vars"));
         }
 
+        let runtime_flags = runtime_permission_flags(record.invocation, &record.permissions);
         let mut cmd = build_shell_free_command(
             &record,
             &canonical_script,
             &working_dir,
             &all_args,
             &merged_env,
+            &runtime_flags,
             req.stdin.is_some(),
         );
 
@@ -807,11 +824,17 @@ impl CustomScriptsStore {
         let start = Instant::now();
         let deadline = start + Duration::from_millis(effective_timeout_ms);
 
-        let mut child_guard = ChildGuard::spawn_in_tree(&mut cmd).map_err(|err| {
-            CustomScriptsError::ExecutionFailed(sanitize_stream_text(&format!(
-                "spawn failed: {err}"
-            )))
+        let (mut child_guard, process_mode) = ChildGuard::spawn_sandboxed(
+            &mut cmd,
+            SCRIPT_MEMORY_LIMIT_BYTES,
+            SCRIPT_MAX_PROCESSES,
+            record.permissions.read_only_fs,
+        )
+        .map_err(|err| {
+            let detail = format!("spawn failed: {err}");
+            CustomScriptsError::ExecutionFailed(sanitize_stream_text(&detail))
         })?;
+        let (enforcement_mode, unenforced) = enforcement(&record, process_mode, &runtime_flags);
 
         let stdin_pipe = child_guard.child_mut().stdin.take();
         let stdout_pipe = child_guard.child_mut().stdout.take();
@@ -923,7 +946,27 @@ impl CustomScriptsStore {
             started_at_ms,
             finished_at_ms,
             survivors,
+            enforcement_mode,
+            unenforced,
         })
+    }
+
+    /// Record new content under a new revision, so no earlier approval covers it.
+    fn repin(
+        &self,
+        seen: &CustomScriptRecord,
+        found: String,
+        now: DateTime<Utc>,
+    ) -> Result<(), CustomScriptsError> {
+        let _guard = self.lock_store_write()?;
+        let mut doc = self.load_document_locked()?;
+        let current = |s: &&mut CustomScriptRecord| s.id == seen.id && s.updated_at_ms == seen.updated_at_ms;
+        if let Some(entry) = doc.scripts.iter_mut().find(current) {
+            entry.script_blake3 = Some(found);
+            entry.updated_at_ms = now.timestamp_millis().max(seen.updated_at_ms.saturating_add(1));
+            self.save_document_locked(&doc)?;
+        }
+        Ok(())
     }
 
     fn try_acquire_run_slot(&self) -> Result<ActiveRunGuard, CustomScriptsError> {
@@ -952,11 +995,9 @@ impl CustomScriptsStore {
 
     fn lock_store_write(&self) -> Result<StoreWriteGuard<'_>, CustomScriptsError> {
         let mutex = self.lock_store()?;
-        ensure_dir_no_reparse(&self.state_dir)
-            .map_err(|e| CustomScriptsError::StoreUnavailable(e.to_string()))?;
+        ensure_dir_no_reparse(&self.state_dir).map_err(unavailable)?;
         let sidecar =
-            fw_core::storage::lock_sidecar(&self.lock_path, STORE_LOCK_WAIT, STORE_LOCK_POLL)
-                .map_err(|e| CustomScriptsError::StoreUnavailable(e.to_string()))?;
+            fw_core::storage::lock_sidecar(&self.lock_path, STORE_LOCK_WAIT, STORE_LOCK_POLL).map_err(unavailable)?;
         Ok(StoreWriteGuard {
             _sidecar: sidecar,
             _mutex: mutex,
@@ -972,19 +1013,14 @@ impl CustomScriptsStore {
     }
 
     fn load_document_locked(&self) -> Result<CustomScriptsDocument, CustomScriptsError> {
-        verify_dir_no_reparse(&self.state_dir)
-            .map_err(|e| CustomScriptsError::StoreUnavailable(e.to_string()))?;
-        let exists = regular_exists_no_follow(&self.file_path)
-            .map_err(|e| CustomScriptsError::StoreUnavailable(e.to_string()))?;
+        verify_dir_no_reparse(&self.state_dir).map_err(unavailable)?;
+        let exists = regular_exists_no_follow(&self.file_path).map_err(unavailable)?;
         if !exists {
             return Ok(self.default_document());
         }
-        let bytes = read(&self.file_path, MAX_SCRIPT_FILE_BYTES)
-            .map_err(|e| CustomScriptsError::StoreUnavailable(e.to_string()))?;
-        let val = parse_strict(&bytes, Limits::default())
-            .map_err(|e| CustomScriptsError::StoreUnavailable(e.to_string()))?;
-        let doc: CustomScriptsDocument = serde_json::from_value(val)
-            .map_err(|e| CustomScriptsError::StoreUnavailable(e.to_string()))?;
+        let bytes = read(&self.file_path, MAX_SCRIPT_FILE_BYTES).map_err(unavailable)?;
+        let val = parse_strict(&bytes, Limits::default()).map_err(unavailable)?;
+        let doc: CustomScriptsDocument = serde_json::from_value(val).map_err(unavailable)?;
         if doc.schema_version != CUSTOM_SCRIPTS_SCHEMA_VERSION {
             return Err(CustomScriptsError::StoreUnavailable(format!(
                 "unsupported schema_version {}",
@@ -1009,12 +1045,10 @@ impl CustomScriptsStore {
     }
 
     fn save_document_locked(&self, doc: &CustomScriptsDocument) -> Result<(), CustomScriptsError> {
-        ensure_dir_no_reparse(&self.state_dir)
-            .map_err(|e| CustomScriptsError::StoreUnavailable(e.to_string()))?;
-        let bytes = serde_json::to_vec_pretty(doc)
-            .map_err(|e| CustomScriptsError::StoreUnavailable(e.to_string()))?;
+        ensure_dir_no_reparse(&self.state_dir).map_err(unavailable)?;
+        let bytes = serde_json::to_vec_pretty(doc).map_err(unavailable)?;
         atomic(&self.file_path, &bytes, None)
-            .map_err(|e| CustomScriptsError::StoreUnavailable(e.to_string()))
+            .map_err(unavailable)
     }
 }
 
@@ -1068,12 +1102,103 @@ fn spawn_bounded_pipe_reader<R>(
     }
 }
 
+fn unavailable(err: impl fmt::Display) -> CustomScriptsError {
+    CustomScriptsError::StoreUnavailable(err.to_string())
+}
+
+/// Open `path` and hash it. On Windows the returned handle keeps the content fixed; elsewhere
+/// a writer can still change the file between this check and the interpreter reading it.
+fn hash_script(path: &Path) -> io::Result<(fs::File, String)> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, FILE_SHARE_READ);
+    let (mut file, _) = crate::storage::regular(path, &mut options)?;
+    let mut hasher = blake3::Hasher::new();
+    io::copy(&mut file, &mut hasher)?;
+    Ok((file, hasher.finalize().to_hex().to_string()))
+}
+
+/// The pin to store. `None` (file absent or unreadable) makes the first run ask again.
+fn content_pin(policy: RunPolicy, path: &Path) -> Option<String> {
+    (policy == RunPolicy::Confirm).then(|| hash_script(path).ok())?.map(|(_, hash)| hash)
+}
+
+/// Whether `node --version` output names a release with the stable `--permission` flag, and
+/// whether that release also gates the network behind `--allow-net`.
+fn node_permission_support(version: &str) -> (bool, bool) {
+    let mut parts = version.trim().trim_start_matches('v').split('.').map(str::parse::<u32>);
+    let (Some(Ok(major)), Some(Ok(minor))) = (parts.next(), parts.next()) else {
+        return (false, false);
+    };
+    (major >= 24 || (major == 23 && minor >= 5) || (major == 22 && minor >= 13), major >= 25)
+}
+
+fn probe_node_version() -> Option<String> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(child_env::command("node", child_env::Child::Tool).arg("--version").output());
+    });
+    let output = rx.recv_timeout(NODE_PROBE_TIMEOUT).ok()?.ok()?;
+    String::from_utf8(output.stdout).ok()
+}
+
+/// Flags that make the runtime itself enforce the permissions. Deno starts from deny-all,
+/// so only grants need a flag; `.` is the working directory. Child processes stay denied.
+fn runtime_permission_flags(invocation: InvocationMethod, perms: &ScriptPermissions) -> Vec<&'static str> {
+    match invocation {
+        InvocationMethod::Deno => {
+            let net = if perms.allow_network { "--allow-net" } else { "--cached-only" };
+            let mut flags = vec!["--deny-run", "--deny-ffi", net];
+            if !perms.read_only_fs {
+                flags.extend(["--allow-read=.", "--allow-write=."]);
+            }
+            flags
+        }
+        InvocationMethod::Node if perms.read_only_fs => {
+            let (supported, gates_network) = node_permission_support(&probe_node_version().unwrap_or_default());
+            let mut flags = Vec::new();
+            if supported {
+                flags.extend(["--permission", "--allow-fs-read=*"]);
+            }
+            if gates_network && perms.allow_network {
+                flags.push("--allow-net");
+            }
+            flags
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// What actually contained a run, and which denied permissions nothing enforced.
+fn enforcement(
+    record: &CustomScriptRecord,
+    process_mode: &str,
+    runtime_flags: &[&str],
+) -> (String, Vec<String>) {
+    let by_runtime = !runtime_flags.is_empty();
+    let mode = if by_runtime {
+        format!("{process_mode}+{}_permissions", record.invocation.as_str())
+    } else {
+        process_mode.to_owned()
+    };
+    let mut unenforced = Vec::new();
+    if !record.permissions.allow_network && record.invocation != InvocationMethod::Deno {
+        unenforced.push("network".to_owned());
+    }
+    if record.permissions.read_only_fs && !cfg!(windows) && !by_runtime {
+        unenforced.push("filesystem".to_owned());
+    }
+    (mode, unenforced)
+}
+
 fn build_shell_free_command(
     record: &CustomScriptRecord,
     canonical_script: &Path,
     working_dir: &Path,
     args: &[String],
     env: &BTreeMap<String, String>,
+    runtime_flags: &[&str],
     has_stdin: bool,
 ) -> Command {
     let mut cmd = match record.invocation {
@@ -1091,12 +1216,13 @@ fn build_shell_free_command(
         }
         InvocationMethod::Node => {
             let mut c = Command::new("node");
-            c.arg(canonical_script).args(args);
+            c.args(runtime_flags).arg(canonical_script).args(args);
             c
         }
         InvocationMethod::Deno => {
             let mut c = Command::new("deno");
             c.args(["run", "--no-prompt"])
+                .args(runtime_flags)
                 .arg(canonical_script)
                 .args(args);
             c
@@ -1124,9 +1250,7 @@ fn build_shell_free_command(
         }
     }
     for key in &record.permissions.allow_env_passthrough {
-        if !is_forbidden_env_key(key)
-            && let Some(val) = std::env::var_os(key)
-        {
+        if let Some(val) = child_env::passthrough_value(key) {
             cmd.env(key, val);
         }
     }
@@ -1138,22 +1262,9 @@ fn build_shell_free_command(
     // Apply sandbox metadata last so user-supplied env can never spoof FW_SCRIPT_* variables.
     cmd.env("FW_SCRIPT_SANDBOX", "1");
     cmd.env("FW_SCRIPT_ID", &record.id);
-    cmd.env(
-        "FW_SCRIPT_ALLOW_NETWORK",
-        if record.permissions.allow_network {
-            "1"
-        } else {
-            "0"
-        },
-    );
-    cmd.env(
-        "FW_SCRIPT_READ_ONLY",
-        if record.permissions.read_only_fs {
-            "1"
-        } else {
-            "0"
-        },
-    );
+    let flag = |on: bool| if on { "1" } else { "0" };
+    cmd.env("FW_SCRIPT_ALLOW_NETWORK", flag(record.permissions.allow_network));
+    cmd.env("FW_SCRIPT_READ_ONLY", flag(record.permissions.read_only_fs));
     cmd
 }
 
@@ -1168,7 +1279,7 @@ fn python_executable() -> &'static str {
 }
 
 fn generate_script_id() -> Result<String, CustomScriptsError> {
-    let raw = nonce().map_err(|e| CustomScriptsError::StoreUnavailable(e.to_string()))?;
+    let raw = nonce().map_err(unavailable)?;
     Ok(format!("{SCRIPT_ID_PREFIX}{}", &raw[..GENERATED_ID_HEX_LEN]))
 }
 
@@ -1729,6 +1840,26 @@ mod tests {
         path
     }
 
+    fn script_req(id: &str, path: &str, invocation: InvocationMethod) -> CreateCustomScriptRequest {
+        CreateCustomScriptRequest {
+            id: Some(id.into()),
+            name: id.into(),
+            description: String::new(),
+            path: path.into(),
+            invocation,
+            default_args: Vec::new(),
+            env: BTreeMap::new(),
+            permissions: ScriptPermissions::default(),
+        }
+    }
+
+    fn authed(target: &str, body: &str) -> String {
+        format!(
+            "{target} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
     #[test]
     fn policy_is_checked_on_create_edit_and_each_run() {
         let root = temp_root("script-policy");
@@ -1736,8 +1867,7 @@ mod tests {
         let path = write_script(&root, "outside.py", "print(1)");
         let mut req: CreateCustomScriptRequest = serde_json::from_value(json!({
             "name":"Example", "path":path, "invocation":"python"
-        }))
-        .unwrap();
+        })).unwrap();
         assert!(matches!(
             store.create(req.clone(), test_now()),
             Err(CustomScriptsError::PathForbidden(_))
@@ -1780,14 +1910,109 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_or_unpinned_confirmed_script_needs_a_new_approval() {
+        let root = temp_root("script-pin");
+        let store = CustomScriptsStore::new(&root);
+        let path = write_script(store.default_scripts_dir(), "pin.py", "print(1)");
+        let mut req = script_req("pin", "pin.py", InvocationMethod::Python);
+        req.permissions.policy = RunPolicy::Confirm;
+        let mut approved = store.create(req, test_now()).unwrap();
+        assert_eq!(approved.script_blake3, Some(blake3::hash(b"print(1)").to_hex().to_string()));
+        let run = |revision: i64| {
+            let confirmed_revision = Some(revision);
+            let req = RunCustomScriptRequest { confirmed_revision, ..Default::default() };
+            store.run("pin", req, test_now())
+        };
+        assert_eq!(run(approved.updated_at_ms).unwrap().stdout.trim(), "1");
+        // The approved revision stops working after an edit, and stays dead if it is undone.
+        for content in ["print(2)", "print(1)"] {
+            fs::write(&path, content).unwrap();
+            let old = approved.updated_at_ms;
+            assert_eq!(run(old), Err(CustomScriptsError::ConfirmationRequired), "{content}");
+            assert_eq!(run(old), Err(CustomScriptsError::ConfirmationRequired), "{content}");
+            approved = store.get("pin").unwrap();
+            assert!(approved.updated_at_ms > old);
+            assert!(run(approved.updated_at_ms).unwrap().success);
+        }
+        // A record written before pins existed has nothing to compare, so it asks again.
+        let saved = fs::read_to_string(store.file_path()).unwrap();
+        let mut doc: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        doc["scripts"][0].as_object_mut().unwrap().remove("script_blake3").unwrap();
+        fs::write(store.file_path(), doc.to_string()).unwrap();
+        assert_eq!(run(approved.updated_at_ms), Err(CustomScriptsError::ConfirmationRequired));
+        assert_eq!(store.get("pin").unwrap().script_blake3, approved.script_blake3);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn passthrough_leaks_no_daemon_or_provider_credential() {
+        const INNER: &str = "FW_TEST_PASSTHROUGH_INNER";
+        if std::env::var_os(INNER).is_none() {
+            // Run this test again in a process that really holds the credentials.
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "custom_scripts::tests::passthrough_leaks_no_daemon_or_provider_credential"])
+                .env("FW_TEST_PASSTHROUGH_INNER", "1")
+                .env("FW_LOCAL_API_TOKEN", TEST_TOKEN)
+                .env("ANTHROPIC_API_KEY", TEST_TOKEN)
+                .env("APP_MODE", "fast")
+                .status();
+            assert!(status.unwrap().success());
+            return;
+        }
+        let root = temp_root("script-passthrough");
+        let store = CustomScriptsStore::new(&root);
+        write_script(store.default_scripts_dir(), "env.py", "print(1)");
+        let req = script_req("env", "env.py", InvocationMethod::Python);
+        let mut record = store.create(req, test_now()).unwrap();
+        record.permissions.allow_env_passthrough =
+            ["FW_LOCAL_API_TOKEN", "ANTHROPIC_API_KEY", "APP_MODE"].map(String::from).to_vec();
+        assert!(validate_permissions(&record.permissions, &[]).is_err());
+        let path = Path::new(&record.path);
+        let cmd = build_shell_free_command(&record, path, &root, &[], &BTreeMap::new(), &[], false);
+        let has = |name: &str| cmd.get_envs().any(|(key, _)| key.eq_ignore_ascii_case(name));
+        assert!(!has("FW_LOCAL_API_TOKEN") && !has("ANTHROPIC_API_KEY"));
+        assert!(has("APP_MODE"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_run_reports_and_applies_its_enforcement() {
+        let root = temp_root("script-enforcement");
+        let store = CustomScriptsStore::new(&root);
+        let node = node_permission_support(&probe_node_version().unwrap_or_default()).0;
+        write_script(store.default_scripts_dir(), "w.py", "open('py.txt', 'w')");
+        write_script(store.default_scripts_dir(), "w.js", "require('fs').writeFileSync('js.txt', '')");
+        for (file, invocation, by_runtime) in
+            [("w.py", InvocationMethod::Python, false), ("w.js", InvocationMethod::Node, node)]
+        {
+            if invocation == InvocationMethod::Node && !node {
+                continue;
+            }
+            for read_only_fs in [true, false] {
+                let mut req = script_req(&format!("{}_{read_only_fs}", invocation.as_str()), file, invocation);
+                req.permissions.read_only_fs = read_only_fs;
+                let id = store.create(req, test_now()).unwrap().id;
+                let run = store.run(&id, Default::default(), test_now()).unwrap();
+                let blocked = read_only_fs && (cfg!(windows) || by_runtime);
+                assert_eq!(run.success, !blocked, "{id}: {}", run.stderr);
+                assert_eq!(run.enforcement_mode.ends_with("+node_permissions"), by_runtime && read_only_fs);
+                assert_eq!(run.unenforced.contains(&"filesystem".into()), read_only_fs && !blocked);
+                assert!(run.unenforced.contains(&"network".into()));
+            }
+        }
+        for (version, expected) in
+            [("v22.12.0", false), ("v22.13.0", true), ("v23.4.0", false), ("v24.1.0", true), ("", false)]
+        {
+            assert_eq!(node_permission_support(version).0, expected, "{version}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn crud_lifecycle_and_atomic_persistence() {
         let root = temp_root("fw-custom-scripts-crud");
         let store = CustomScriptsStore::new(&root);
-        let script_path = write_script(
-            store.default_scripts_dir(),
-            "hello.py",
-            "print('hello world')\n",
-        );
+        let script_path = write_script(store.default_scripts_dir(), "hello.py", "print('hello world')\n");
 
         let created = store
             .create(
@@ -1806,25 +2031,10 @@ mod tests {
             .expect("create should succeed");
         assert_eq!(created.id, "hello_script");
         assert_eq!(created.name, "Hello Script");
-        assert_eq!(
-            PathBuf::from(&created.path),
-            fs::canonicalize(&script_path).unwrap()
-        );
+        assert_eq!(PathBuf::from(&created.path), fs::canonicalize(&script_path).unwrap());
 
         // Duplicate ID is rejected.
-        let dup = store.create(
-            CreateCustomScriptRequest {
-                id: Some("hello_script".into()),
-                name: "Dup".into(),
-                description: String::new(),
-                path: "hello.py".into(),
-                invocation: InvocationMethod::Python,
-                default_args: Vec::new(),
-                env: BTreeMap::new(),
-                permissions: ScriptPermissions::default(),
-            },
-            test_now(),
-        );
+        let dup = store.create(script_req("hello_script", "hello.py", InvocationMethod::Python), test_now());
         assert_eq!(dup, Err(CustomScriptsError::DuplicateId));
 
         // Read back via fresh store instance to prove disk persistence.
@@ -1850,11 +2060,7 @@ mod tests {
         assert!(!updated.permissions.enabled);
 
         // Disabled script cannot run.
-        let run_disabled = reloaded.run(
-            "hello_script",
-            RunCustomScriptRequest::default(),
-            test_now(),
-        );
+        let run_disabled = reloaded.run("hello_script", Default::default(), test_now());
         assert_eq!(run_disabled, Err(CustomScriptsError::ScriptDisabled));
 
         // Delete script.
@@ -1873,44 +2079,15 @@ mod tests {
         let outside_script = write_script(&outside, "escape.py", "print('nope')\n");
 
         // 1. Parent traversal `..` is rejected.
-        let err = store.create(
-            CreateCustomScriptRequest {
-                id: Some("trav".into()),
-                name: "Traversal".into(),
-                description: String::new(),
-                path: "../escape.py".into(),
-                invocation: InvocationMethod::Python,
-                default_args: Vec::new(),
-                env: BTreeMap::new(),
-                permissions: ScriptPermissions::default(),
-            },
-            test_now(),
-        );
-        assert_eq!(
-            err,
-            Err(CustomScriptsError::PathForbidden("path_traversal_rejected"))
-        );
+        let err = store.create(script_req("trav", "../escape.py", InvocationMethod::Python), test_now());
+        assert_eq!(err, Err(CustomScriptsError::PathForbidden("path_traversal_rejected")));
 
         // 2. Absolute path outside allowlisted dirs is rejected.
         let err = store.create(
-            CreateCustomScriptRequest {
-                id: Some("outside".into()),
-                name: "Outside".into(),
-                description: String::new(),
-                path: outside_script.to_string_lossy().into_owned(),
-                invocation: InvocationMethod::Python,
-                default_args: Vec::new(),
-                env: BTreeMap::new(),
-                permissions: ScriptPermissions::default(),
-            },
+            script_req("outside", &outside_script.to_string_lossy(), InvocationMethod::Python),
             test_now(),
         );
-        assert_eq!(
-            err,
-            Err(CustomScriptsError::PathForbidden(
-                "script_outside_allowed_dirs"
-            ))
-        );
+        assert_eq!(err, Err(CustomScriptsError::PathForbidden("script_outside_allowed_dirs")));
 
         // 3. Symlink / NTFS junction redirect inside allowlisted dir is rejected.
         let fixture = RedirectFixture::new("fw-custom-scripts-reparse");
@@ -1925,44 +2102,18 @@ mod tests {
             .set_allowed_dirs(vec![fixture.root.to_string_lossy().into_owned()])
             .expect("real dir should be allowlisted");
         let err = store.create(
-            CreateCustomScriptRequest {
-                id: Some("via_link".into()),
-                name: "Via Link".into(),
-                description: String::new(),
-                path: fixture.link.join("linked.py").to_string_lossy().into_owned(),
-                invocation: InvocationMethod::Python,
-                default_args: Vec::new(),
-                env: BTreeMap::new(),
-                permissions: ScriptPermissions::default(),
-            },
+            script_req("via_link", &fixture.link.join("linked.py").to_string_lossy(), InvocationMethod::Python),
             test_now(),
         );
-        assert_eq!(
-            err,
-            Err(CustomScriptsError::PathForbidden("redirected_script_parent"))
-        );
+        assert_eq!(err, Err(CustomScriptsError::PathForbidden("redirected_script_parent")));
 
         // 4. Shell batch extensions are forbidden for Direct invocation.
         let bat_path = write_script(&fixture.target, "bad.cmd", "@echo off\n");
         let err = store.create(
-            CreateCustomScriptRequest {
-                id: Some("bad_cmd".into()),
-                name: "Bad Cmd".into(),
-                description: String::new(),
-                path: bat_path.to_string_lossy().into_owned(),
-                invocation: InvocationMethod::Direct,
-                default_args: Vec::new(),
-                env: BTreeMap::new(),
-                permissions: ScriptPermissions::default(),
-            },
+            script_req("bad_cmd", &bat_path.to_string_lossy(), InvocationMethod::Direct),
             test_now(),
         );
-        assert_eq!(
-            err,
-            Err(CustomScriptsError::PathForbidden(
-                "shell_script_extension_forbidden"
-            ))
-        );
+        assert_eq!(err, Err(CustomScriptsError::PathForbidden("shell_script_extension_forbidden")));
 
         drop(fixture);
         let _ = fs::remove_dir_all(&outside);
@@ -1990,22 +2141,15 @@ mod tests {
         store
             .create(
                 CreateCustomScriptRequest {
-                    id: Some("noisy".into()),
-                    name: "Noisy Secret".into(),
-                    description: String::new(),
-                    path: "noisy_secret.py".into(),
-                    invocation: InvocationMethod::Python,
-                    default_args: Vec::new(),
-                    env: BTreeMap::new(),
                     permissions: perms,
+                    ..script_req("noisy", "noisy_secret.py", InvocationMethod::Python)
                 },
                 test_now(),
             )
             .expect("register noisy");
 
         let res = store
-            .run("noisy", RunCustomScriptRequest::default(), test_now())
-            .expect("run noisy");
+            .run("noisy", RunCustomScriptRequest::default(), test_now()).expect("run noisy");
         assert!(res.success);
         assert!(!res.timed_out);
         assert_eq!(res.exit_code, Some(0));
@@ -2024,11 +2168,7 @@ mod tests {
         assert!(res.stderr.contains(secrets::REDACTED));
 
         // Script 2: sleeps longer than timeout -> must be killed and marked timed_out.
-        write_script(
-            store.default_scripts_dir(),
-            "sleeper.py",
-            "import time\ntime.sleep(10)\n",
-        );
+        write_script(store.default_scripts_dir(), "sleeper.py", "import time\ntime.sleep(10)\n");
         let slow_perms = ScriptPermissions {
             timeout_ms: TEST_TIMEOUT_MS,
             ..ScriptPermissions::default()
@@ -2036,22 +2176,15 @@ mod tests {
         store
             .create(
                 CreateCustomScriptRequest {
-                    id: Some("sleeper".into()),
-                    name: "Sleeper".into(),
-                    description: String::new(),
-                    path: "sleeper.py".into(),
-                    invocation: InvocationMethod::Python,
-                    default_args: Vec::new(),
-                    env: BTreeMap::new(),
                     permissions: slow_perms,
+                    ..script_req("sleeper", "sleeper.py", InvocationMethod::Python)
                 },
                 test_now(),
             )
             .expect("register sleeper");
 
         let slow_res = store
-            .run("sleeper", RunCustomScriptRequest::default(), test_now())
-            .expect("run sleeper");
+            .run("sleeper", RunCustomScriptRequest::default(), test_now()).expect("run sleeper");
         assert!(slow_res.timed_out);
         assert!(!slow_res.success);
         assert!(slow_res.duration_ms < TEST_MAX_TIMEOUT_ELAPSED_MS);
@@ -2060,21 +2193,12 @@ mod tests {
         // Secret env key/value rejected at registration time.
         let bad_env = store.create(
             CreateCustomScriptRequest {
-                id: Some("bad_env".into()),
-                name: "Bad Env".into(),
-                description: String::new(),
-                path: "noisy_secret.py".into(),
-                invocation: InvocationMethod::Python,
-                default_args: Vec::new(),
                 env: BTreeMap::from([("OPENAI_API_KEY".into(), "plain".into())]),
-                permissions: ScriptPermissions::default(),
+                ..script_req("bad_env", "noisy_secret.py", InvocationMethod::Python)
             },
             test_now(),
         );
-        assert_eq!(
-            bad_env,
-            Err(CustomScriptsError::InvalidInput("forbidden_secret_env_key"))
-        );
+        assert_eq!(bad_env, Err(CustomScriptsError::InvalidInput("forbidden_secret_env_key")));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -2096,14 +2220,12 @@ mod tests {
             providers: &providers_val,
         };
 
+        let call = |raw: &[u8]| {
+            route_with_custom_scripts(raw, &snap, Some(&store), Some(&token), test_now())
+        };
+
         // Unauthenticated GET /v1/custom-scripts -> 401.
-        let unauth = route_with_custom_scripts(
-            b"GET /v1/custom-scripts HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
-            &snap,
-            Some(&store),
-            Some(&token),
-            test_now(),
-        );
+        let unauth = call(b"GET /v1/custom-scripts HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
         assert_eq!(unauth.status, 401);
 
         // Missing token configuration also fails closed with 401.
@@ -2118,32 +2240,14 @@ mod tests {
 
         // Authenticated POST /v1/custom-scripts -> 201.
         let body = r#"{"id":"echo_one","name":"Echo One","path":"echo_arg.py","invocation":"python"}"#;
-        let create_req = format!(
-            "POST /v1/custom-scripts HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        let created = route_with_custom_scripts(
-            create_req.as_bytes(),
-            &snap,
-            Some(&store),
-            Some(&token),
-            test_now(),
-        );
+        let create_req = authed("POST /v1/custom-scripts", body);
+        let created = call(create_req.as_bytes());
         assert_eq!(created.status, 201);
 
         // Authenticated POST /v1/custom-scripts/echo_one/run -> 200 with stdout.
         let run_body = r#"{"args":["hello-fw"]}"#;
-        let run_req = format!(
-            "POST /v1/custom-scripts/echo_one/run HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{run_body}",
-            run_body.len()
-        );
-        let ran = route_with_custom_scripts(
-            run_req.as_bytes(),
-            &snap,
-            Some(&store),
-            Some(&token),
-            test_now(),
-        );
+        let run_req = authed("POST /v1/custom-scripts/echo_one/run", run_body);
+        let ran = call(run_req.as_bytes());
         assert_eq!(ran.status, 200);
         let parsed: serde_json::Value = serde_json::from_slice(&ran.body).unwrap();
         assert_eq!(parsed["result"]["success"], true);
@@ -2151,59 +2255,26 @@ mod tests {
 
         // Authenticated PUT /v1/custom-scripts/echo_one -> 200.
         let update_body = r#"{"description":"Updated description"}"#;
-        let update_req = format!(
-            "PUT /v1/custom-scripts/echo_one HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{update_body}",
-            update_body.len()
-        );
-        let updated = route_with_custom_scripts(
-            update_req.as_bytes(),
-            &snap,
-            Some(&store),
-            Some(&token),
-            test_now(),
-        );
+        let update_req = authed("PUT /v1/custom-scripts/echo_one", update_body);
+        let updated = call(update_req.as_bytes());
         assert_eq!(updated.status, 200);
         let updated_json: serde_json::Value = serde_json::from_slice(&updated.body).unwrap();
         assert_eq!(updated_json["script"]["description"], "Updated description");
 
         // Authenticated GET /v1/custom-scripts/config -> 200.
-        let cfg_req = format!(
-            "GET /v1/custom-scripts/config HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n"
-        );
-        let cfg_resp = route_with_custom_scripts(
-            cfg_req.as_bytes(),
-            &snap,
-            Some(&store),
-            Some(&token),
-            test_now(),
-        );
+        let cfg_req = authed("GET /v1/custom-scripts/config", "");
+        let cfg_resp = call(cfg_req.as_bytes());
         assert_eq!(cfg_resp.status, 200);
 
         // Authenticated DELETE /v1/custom-scripts/echo_one -> 200.
-        let del_req = format!(
-            "DELETE /v1/custom-scripts/echo_one HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n"
-        );
-        let deleted = route_with_custom_scripts(
-            del_req.as_bytes(),
-            &snap,
-            Some(&store),
-            Some(&token),
-            test_now(),
-        );
+        let del_req = authed("DELETE /v1/custom-scripts/echo_one", "");
+        let deleted = call(del_req.as_bytes());
         assert_eq!(deleted.status, 200);
 
         // Corrupt store fails closed with 503 and is never overwritten.
         fs::write(store.file_path(), b"{not valid json").unwrap();
-        let corrupt_req = format!(
-            "GET /v1/custom-scripts HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TEST_TOKEN}\r\n\r\n"
-        );
-        let corrupt_resp = route_with_custom_scripts(
-            corrupt_req.as_bytes(),
-            &snap,
-            Some(&store),
-            Some(&token),
-            test_now(),
-        );
+        let corrupt_req = authed("GET /v1/custom-scripts", "");
+        let corrupt_resp = call(corrupt_req.as_bytes());
         assert_eq!(corrupt_resp.status, 503);
         assert_eq!(fs::read(store.file_path()).unwrap(), b"{not valid json");
 
@@ -2229,14 +2300,8 @@ mod tests {
         ] {
             let err = store.create(
                 CreateCustomScriptRequest {
-                    id: Some("bad_env_key".into()),
-                    name: "Bad Env".into(),
-                    description: String::new(),
-                    path: "ok.py".into(),
-                    invocation: InvocationMethod::Python,
-                    default_args: Vec::new(),
                     env: BTreeMap::from([(key.into(), "1".into())]),
-                    permissions: ScriptPermissions::default(),
+                    ..script_req("bad_env_key", "ok.py", InvocationMethod::Python)
                 },
                 test_now(),
             );
@@ -2248,17 +2313,11 @@ mod tests {
 
             let passthrough_err = store.create(
                 CreateCustomScriptRequest {
-                    id: Some("bad_passthrough".into()),
-                    name: "Bad Passthrough".into(),
-                    description: String::new(),
-                    path: "ok.py".into(),
-                    invocation: InvocationMethod::Python,
-                    default_args: Vec::new(),
-                    env: BTreeMap::new(),
                     permissions: ScriptPermissions {
                         allow_env_passthrough: vec![key.into()],
                         ..ScriptPermissions::default()
                     },
+                    ..script_req("bad_passthrough", "ok.py", InvocationMethod::Python)
                 },
                 test_now(),
             );
@@ -2271,21 +2330,8 @@ mod tests {
 
         // Register a valid script, then verify run() also rejects forbidden env keys.
         store
-            .create(
-                CreateCustomScriptRequest {
-                    id: Some("good_one".into()),
-                    name: "Good".into(),
-                    description: String::new(),
-                    path: "ok.py".into(),
-                    invocation: InvocationMethod::Python,
-                    default_args: Vec::new(),
-                    env: BTreeMap::new(),
-                    permissions: ScriptPermissions::default(),
-                },
-                test_now(),
-            )
+            .create(script_req("good_one", "ok.py", InvocationMethod::Python), test_now())
             .expect("valid script should register");
-
         let run_err = store.run(
             "good_one",
             RunCustomScriptRequest {
@@ -2294,10 +2340,7 @@ mod tests {
             },
             test_now(),
         );
-        assert_eq!(
-            run_err,
-            Err(CustomScriptsError::InvalidInput("forbidden_env_key"))
-        );
+        assert_eq!(run_err, Err(CustomScriptsError::InvalidInput("forbidden_env_key")));
 
         // Tampering with custom-scripts.json on disk to inject LD_PRELOAD must fail closed on load/run.
         let mut raw_doc: serde_json::Value =
@@ -2308,10 +2351,8 @@ mod tests {
             serde_json::to_vec_pretty(&raw_doc).unwrap(),
         )
         .unwrap();
-        assert!(matches!(
-            store.run("good_one", RunCustomScriptRequest::default(), test_now()),
-            Err(CustomScriptsError::StoreUnavailable(_))
-        ));
+        let run_err = store.run("good_one", RunCustomScriptRequest::default(), test_now());
+        assert!(matches!(run_err, Err(CustomScriptsError::StoreUnavailable(_))));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -2325,23 +2366,12 @@ mod tests {
             let filename = format!("run.{ext}");
             write_script(store.default_scripts_dir(), &filename, "echo nope\n");
             let err = store.create(
-                CreateCustomScriptRequest {
-                    id: Some(format!("direct_{ext}")),
-                    name: format!("Direct {ext}"),
-                    description: String::new(),
-                    path: filename,
-                    invocation: InvocationMethod::Direct,
-                    default_args: Vec::new(),
-                    env: BTreeMap::new(),
-                    permissions: ScriptPermissions::default(),
-                },
+                script_req(&format!("direct_{ext}"), &filename, InvocationMethod::Direct),
                 test_now(),
             );
             assert_eq!(
                 err,
-                Err(CustomScriptsError::PathForbidden(
-                    "shell_script_extension_forbidden"
-                )),
+                Err(CustomScriptsError::PathForbidden("shell_script_extension_forbidden")),
                 "Direct invocation must reject .{ext}"
             );
         }
@@ -2359,46 +2389,28 @@ mod tests {
         // Nonexistent working_dir rejected at create time (HTTP 400 InvalidInput, not runtime 500).
         let create_missing = store.create(
             CreateCustomScriptRequest {
-                id: Some("missing_wd".into()),
-                name: "Missing WD".into(),
-                description: String::new(),
-                path: "work.py".into(),
-                invocation: InvocationMethod::Python,
-                default_args: Vec::new(),
-                env: BTreeMap::new(),
                 permissions: ScriptPermissions {
                     working_dir: Some(missing_dir.to_string_lossy().into_owned()),
                     ..ScriptPermissions::default()
                 },
+                ..script_req("missing_wd", "work.py", InvocationMethod::Python)
             },
             test_now(),
         );
-        assert_eq!(
-            create_missing,
-            Err(CustomScriptsError::InvalidInput("working_dir_not_found"))
-        );
+        assert_eq!(create_missing, Err(CustomScriptsError::InvalidInput("working_dir_not_found")));
 
         // Regular file passed as working_dir is rejected at create time.
         let create_file_wd = store.create(
             CreateCustomScriptRequest {
-                id: Some("file_wd".into()),
-                name: "File WD".into(),
-                description: String::new(),
-                path: "work.py".into(),
-                invocation: InvocationMethod::Python,
-                default_args: Vec::new(),
-                env: BTreeMap::new(),
                 permissions: ScriptPermissions {
                     working_dir: Some(script_file.to_string_lossy().into_owned()),
                     ..ScriptPermissions::default()
                 },
+                ..script_req("file_wd", "work.py", InvocationMethod::Python)
             },
             test_now(),
         );
-        assert_eq!(
-            create_file_wd,
-            Err(CustomScriptsError::PathForbidden("redirected_working_dir"))
-        );
+        assert_eq!(create_file_wd, Err(CustomScriptsError::PathForbidden("redirected_working_dir")));
 
         // Existing subdirectory succeeds on create, and updating to a nonexistent working_dir fails.
         let valid_wd = store.default_scripts_dir().join("subdir");
@@ -2406,17 +2418,11 @@ mod tests {
         let created = store
             .create(
                 CreateCustomScriptRequest {
-                    id: Some("valid_wd".into()),
-                    name: "Valid WD".into(),
-                    description: String::new(),
-                    path: "work.py".into(),
-                    invocation: InvocationMethod::Python,
-                    default_args: Vec::new(),
-                    env: BTreeMap::new(),
                     permissions: ScriptPermissions {
                         working_dir: Some(valid_wd.to_string_lossy().into_owned()),
                         ..ScriptPermissions::default()
                     },
+                    ..script_req("valid_wd", "work.py", InvocationMethod::Python)
                 },
                 test_now(),
             )
@@ -2434,10 +2440,7 @@ mod tests {
             },
             test_now(),
         );
-        assert_eq!(
-            update_missing,
-            Err(CustomScriptsError::InvalidInput("working_dir_not_found"))
-        );
+        assert_eq!(update_missing, Err(CustomScriptsError::InvalidInput("working_dir_not_found")));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -2451,10 +2454,7 @@ mod tests {
         assert_eq!(some.status, 500);
         let body: serde_json::Value = serde_json::from_slice(&some.body).unwrap();
         assert_eq!(body["error"]["code"], "script_execution_failed");
-        assert_eq!(
-            body["error"]["message"],
-            "2 processes still running after kill"
-        );
+        assert_eq!(body["error"]["message"], "2 processes still running after kill");
         assert_eq!(body["survivors"], json!({ "status": "some", "count": 2 }));
         assert!(!String::from_utf8_lossy(&some.body).contains("os error 5"));
 

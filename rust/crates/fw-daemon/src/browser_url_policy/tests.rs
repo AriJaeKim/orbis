@@ -1,10 +1,13 @@
 use super::*;
+use super::egress::carries_secret;
 use crate::preview_routes::{
     BrowserBinary, PreviewCaptureBackend, PreviewCaptureError, PreviewSessionStore, respond_open,
     respond_screenshot_with_backend, validate_preview_url,
 };
 use chrono::Utc;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 const METADATA: &[&str] = &[
     "http://169.254.169.254/",
@@ -19,7 +22,9 @@ const METADATA: &[&str] = &[
     "http://0251.0376.0251.0376/",
     "http://0xa9.254.0251.254/",
     "http://169.254.43518/",
+    "http://168.63.129.16/",
     // IPv6 and IPv4 carried inside IPv6.
+    "http://[fd20:ce::254]/",
     "http://[fd00:ec2::254]/",
     "http://[FD00:0EC2:0:0:0:0:0:0254]/",
     "http://[::ffff:169.254.169.254]/",
@@ -38,6 +43,9 @@ const METADATA: &[&str] = &[
     "http://METADATA.google.internal/",
     "http://metadata.google.internal./",
     "http://metadata.goog/",
+    "http://metadata.azure.internal/metadata/instance",
+    "http://instance-data/latest/",
+    "http://instance-data.ec2.internal/",
 ];
 
 const LINK_LOCAL: &[&str] = &[
@@ -402,4 +410,139 @@ fn preview_screenshot_rechecks_the_stored_session_url() {
     assert_eq!(body["error"]["code"], "preview_url_metadata_blocked");
     assert_eq!(backend.0.load(Ordering::SeqCst), 0);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Hosts every configured-endpoint check must refuse, in spellings each parser accepts.
+const REFUSED_ENDPOINT_HOSTS: &[&str] = &[
+    "169.254.169.254",
+    "169.254.170.2",
+    "100.100.100.200",
+    "168.63.129.16",
+    "2852039166",
+    "0xa9fea9fe",
+    "0.0.0.0",
+    "255.255.255.255",
+    "224.0.0.1",
+    "metadata.google.internal",
+    "METADATA.goog",
+    "metadata.azure.internal",
+    "instance-data",
+    "[fd00:ec2::254]",
+    "[fd20:ce::254]",
+    "[fe80::1]",
+    "[ff02::1]",
+    "[::]",
+    "[::ffff:169.254.169.254]",
+    "[::ffff:0:a9fe:a9fe]",
+    "[::a9fe:a9fe]",
+    "[64:ff9b::a9fe:a9fe]",
+    "[64:ff9b:1::a9fe:a9fe]",
+    "[2002:a9fe:a9fe::1]",
+    "[2001:0:a9fe:a9fe::1]",
+];
+
+const ALLOWED_ENDPOINT_HOSTS: &[&str] = &[
+    "localhost",
+    "127.0.0.1",
+    "[::1]",
+    "192.168.1.10",
+    "100.64.0.1",
+    "[fd7a:115c:a1e0::1]",
+    "[64:ff9b:1::c0a8:105]",
+    "api.example.com",
+    "box.tail1234.ts.net",
+];
+
+#[test]
+fn every_configured_endpoint_check_applies_the_shared_policy() {
+    use crate::provider_ingest::{CustomProviderKind, validate_provider_base_url};
+    type Check = fn(&str) -> bool;
+    let checks: [(&str, Check); 3] = [
+        ("rag", crate::modular_choices::validate_external_rag_url),
+        ("mcp", crate::mcp_manager::valid_url),
+        ("provider", |url| {
+            validate_provider_base_url(CustomProviderKind::OpenaiCompatible, url).is_ok()
+        }),
+    ];
+    for (caller, allowed) in checks {
+        for host in REFUSED_ENDPOINT_HOSTS {
+            assert!(!allowed(&format!("https://{host}/v1")), "{caller}: {host}");
+            assert!(!allowed(&format!("https://{host}:8443/v1")), "{caller}: {host}");
+        }
+        for host in ALLOWED_ENDPOINT_HOSTS {
+            assert!(allowed(&format!("https://{host}:8443/v1")), "{caller}: {host}");
+        }
+        for port in ["00443", "0443", "0", "65536", ""] {
+            assert!(!allowed(&format!("https://api.example.com:{port}/v1")), "{caller}: {port}");
+        }
+    }
+}
+
+#[test]
+fn one_refused_dns_answer_refuses_the_name() {
+    let at = |ip: &str| SocketAddr::new(ip.parse().unwrap(), 443);
+    let public = at("93.184.216.34");
+    let v6 = at("2606:4700:4700::1111");
+    for policy in [EgressPolicy::Public, EgressPolicy::Preview, EgressPolicy::Endpoint] {
+        for bad in ["169.254.169.254", "::ffff:169.254.169.254", "fd20:ce::254", "fe80::1"] {
+            let answer = policy.check_resolved("rebind.example.com", vec![public, at(bad)]);
+            assert!(matches!(answer, Err(UrlResolveError::Blocked(_))), "{policy:?}: {bad}");
+        }
+        assert_eq!(policy.check_resolved("example.com", vec![v6, public]), Ok(vec![public, v6]));
+        assert_eq!(policy.check_resolved("example.com", vec![]), Err(UrlResolveError::DnsFailed));
+        assert_eq!(
+            policy.check_resolved("localhost", vec![public]),
+            Err(UrlResolveError::Blocked(UrlBlock::PrivateAddress))
+        );
+    }
+    let lan = vec![at("192.168.1.10")];
+    assert!(EgressPolicy::Public.check_resolved("nas.example.com", lan.clone()).is_err());
+    assert!(EgressPolicy::Preview.check_resolved("nas.example.com", lan).is_ok());
+}
+
+#[test]
+fn held_credentials_are_found_raw_and_encoded() {
+    // Not key-shaped, so only the comparison with held values can catch it.
+    let held = vec!["correct/horse+battery".to_owned()];
+    let once = "correct%2Fhorse%2Bbattery";
+    for value in [held[0].as_str(), once, &once.replace('%', "%25"), "%63orrect/horse%2bbattery"] {
+        let url = format!("https://example.com/?q={value}");
+        assert!(carries_secret(&url, &held), "{url}");
+        assert!(!carries_secret(&url, &[]), "{url}");
+    }
+    assert!(!carries_secret("https://example.com/?q=100%&r=%zz", &held));
+}
+
+#[test]
+fn a_url_carrying_one_of_our_own_credentials_is_refused() {
+    const INNER: &str = "FW_TEST_HELD_SECRET_INNER";
+    const VALUE: &str = "plain-words-not-key-shaped";
+    if std::env::var_os(INNER).is_none() {
+        // Run this test again in a process that really holds the credential.
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "browser_url_policy::tests::a_url_carrying_one_of_our_own_credentials_is_refused"])
+            .env("FW_TEST_HELD_SECRET_INNER", "1")
+            .env("FW_LOCAL_API_TOKEN", VALUE)
+            .status();
+        assert!(status.unwrap().success());
+        return;
+    }
+    let url = format!("https://example.com/?q={VALUE}");
+    assert_eq!(parse_public_url(&url), Err(UrlBlock::SecretInUrl));
+    assert_eq!(check_preview_url(&url), Err(UrlBlock::SecretInUrl));
+}
+
+#[test]
+fn screenshot_browser_is_pinned_and_cannot_be_redirected_to_metadata() {
+    use crate::preview_routes::pinned_resolver_rules;
+    let rules = pinned_resolver_rules("http://localhost:3000/").unwrap();
+    for host in ["169.254.*", "168.63.129.16", "metadata.google.internal", "fd00:ec2::254"] {
+        assert!(rules.contains(&format!("MAP {host} ~NOTFOUND")), "{host}: {rules}");
+    }
+    // Chromium ignores bracketed patterns, and must keep trying both loopback families.
+    assert!(!rules.contains('[') && !rules.contains("MAP localhost"));
+    assert_eq!(
+        pinned_resolver_rules("http://169.254.169.254/"),
+        Err(PreviewCaptureError::Blocked(UrlBlock::Metadata))
+    );
 }

@@ -37,7 +37,7 @@ pub use snapshot::{
 };
 
 use crate::{
-    browser_url_policy,
+    browser_url_policy::{self, EgressPolicy, UrlBlock, UrlResolveError},
     device_routes::{is_valid_png, path_to_file_url, resolve_screenshot_dir},
     html_render_safety::{HtmlRenderRefusal, validate_html_document},
     http::{Response, SCHEMA_VERSION, error, json_response},
@@ -52,6 +52,7 @@ use fw_meters::{ChildGuard, Survivors};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
+    net::IpAddr,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
@@ -203,6 +204,8 @@ pub enum PreviewCaptureError {
     Timeout,
     CaptureFailed,
     InvalidPng,
+    /// The host resolved to an address previews may not open.
+    Blocked(UrlBlock),
 }
 
 /// Injectable headless browser capture backend for unit testing and live execution.
@@ -416,6 +419,33 @@ pub fn build_headless_screenshot_args(
     ]
 }
 
+/// Resolve and check the previewed host, and build the Chromium rules that pin it to the
+/// checked address. The rules also stop redirects and page resources from reaching the hosts
+/// every policy refuses; other hosts a page loads from are looked up by the browser unchecked.
+pub(crate) fn pinned_resolver_rules(url: &str) -> Result<String, PreviewCaptureError> {
+    let parsed = browser_url_policy::parse_preview_url(url).map_err(PreviewCaptureError::Blocked)?;
+    let mut rules: Vec<String> = browser_url_policy::always_refused_host_patterns()
+        .into_iter()
+        .map(|host| format!("MAP {host} ~NOTFOUND"))
+        .collect();
+    // Browsers send `localhost` to this computer without a lookup, over IPv4 or IPv6.
+    if let Some(name) = parsed.domain().filter(|n| !browser_url_policy::is_localhost_name(n)) {
+        let deadline = Instant::now() + browser_url_policy::DEFAULT_DNS_TIMEOUT;
+        let addrs = browser_url_policy::resolve_url(EgressPolicy::Preview, &parsed, deadline)
+            .map_err(|err| match err {
+                UrlResolveError::Blocked(block) => PreviewCaptureError::Blocked(block),
+                UrlResolveError::DnsFailed => PreviewCaptureError::CaptureFailed,
+                UrlResolveError::Timeout => PreviewCaptureError::Timeout,
+            })?;
+        let ip = match addrs.first().ok_or(PreviewCaptureError::CaptureFailed)?.ip() {
+            IpAddr::V4(ip) => ip.to_string(),
+            IpAddr::V6(ip) => format!("[{ip}]"),
+        };
+        rules.push(format!("MAP {name} {ip}"));
+    }
+    Ok(format!("--host-resolver-rules={}", rules.join(", ")))
+}
+
 impl PreviewCaptureBackend for HeadlessBrowserBackend {
     fn browser_info(&self) -> Option<BrowserBinary> {
         find_headless_browser()
@@ -430,6 +460,7 @@ impl PreviewCaptureBackend for HeadlessBrowserBackend {
         let Some(browser) = find_headless_browser() else {
             return Err(PreviewCaptureError::BrowserUnavailable);
         };
+        let resolver_rules = pinned_resolver_rules(url)?;
         let tag = nonce().map_err(|_| PreviewCaptureError::CaptureFailed)?;
         let run_dir = std::env::temp_dir().join(format!("fw-preview-{}", &tag[..16]));
         let profile_dir = run_dir.join("profile");
@@ -439,6 +470,7 @@ impl PreviewCaptureBackend for HeadlessBrowserBackend {
         }
 
         let mut args = build_headless_screenshot_args(url, width, height, &profile_dir, &output_png);
+        args.insert(0, resolver_rules);
         if browser.name == "chrome-headless-shell" {
             args.retain(|a| a != "--headless=new");
         }
@@ -520,6 +552,7 @@ fn map_capture_error(err: PreviewCaptureError) -> Response {
         PreviewCaptureError::Timeout => error(504, "preview_screenshot_timeout"),
         PreviewCaptureError::CaptureFailed => error(502, "preview_screenshot_failed"),
         PreviewCaptureError::InvalidPng => error(502, "invalid_preview_screenshot"),
+        PreviewCaptureError::Blocked(block) => error(400, block.code()),
     }
 }
 

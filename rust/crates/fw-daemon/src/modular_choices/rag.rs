@@ -1,6 +1,7 @@
 //! RAG engine choices and validation.
 
 use super::*;
+use crate::browser_url_policy::EgressPolicy;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 const MAX_DNS_NAME_LEN: usize = 253;
@@ -362,59 +363,6 @@ pub const fn validate_external_timeout_ms(timeout_ms: u64) -> bool {
     timeout_ms >= MIN_EXTERNAL_RAG_TIMEOUT_MS && timeout_ms <= MAX_EXTERNAL_RAG_TIMEOUT_MS
 }
 
-/// Return `true` when an IP address is forbidden as an external RAG target
-/// (cloud metadata / link-local, unspecified, broadcast, or multicast).
-/// Loopback, private LAN, Tailscale CGNAT/ULA, and public unicast IPs are allowed.
-#[must_use]
-pub fn is_forbidden_external_rag_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            let is_cloud_meta_v4 =
-                octets == [100, 100, 100, 200] || octets == [168, 63, 129, 16];
-            v4.is_unspecified()
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || octets[0] == 0
-                || is_cloud_meta_v4
-        }
-        std::net::IpAddr::V6(v6) => {
-            let segs = v6.segments();
-            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-            // AWS EC2 IPv6 IMDS (`fd00:ec2::254`) and GCP IPv6 metadata (`fd20:ce::254`).
-            let is_cloud_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
-                || segs == [0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254];
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_forbidden_external_rag_ip(std::net::IpAddr::V4(mapped));
-            }
-            // NAT64 well-known prefix `64:ff9b::/96` embedding an IPv4 address.
-            if segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
-                let embedded = Ipv4Addr::new(
-                    (segs[6] >> 8) as u8,
-                    (segs[6] & 0xff) as u8,
-                    (segs[7] >> 8) as u8,
-                    (segs[7] & 0xff) as u8,
-                );
-                return is_forbidden_external_rag_ip(std::net::IpAddr::V4(embedded));
-            }
-            v6.is_unspecified() || v6.is_multicast() || is_link_local || is_cloud_imds_v6
-        }
-    }
-}
-
-fn is_forbidden_metadata_host(host: &str) -> bool {
-    let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "metadata.google.internal"
-            | "metadata.goog"
-            | "metadata.azure.internal"
-            | "instance-data"
-            | "instance-data.ec2.internal"
-    )
-}
-
 /// Validate a custom `external_http` RAG endpoint URL (`http://` or `https://`).
 ///
 /// Rejects embedded credentials, query strings, fragments, path traversal segments,
@@ -477,10 +425,9 @@ fn validate_authority(authority: &str) -> bool {
         let Some((ipv6_host, tail)) = after_open.split_once(']') else {
             return false;
         };
-        let Ok(v6) = ipv6_host.parse::<Ipv6Addr>() else {
-            return false;
-        };
-        if is_forbidden_external_rag_ip(std::net::IpAddr::V6(v6)) {
+        if ipv6_host.parse::<Ipv6Addr>().is_err()
+            || EgressPolicy::Endpoint.check_host_text(ipv6_host).is_err()
+        {
             return false;
         }
         let port = if tail.is_empty() {
@@ -504,19 +451,15 @@ fn validate_authority(authority: &str) -> bool {
         return false;
     }
 
-    if let Ok(v4) = host.parse::<Ipv4Addr>() {
-        return !is_forbidden_external_rag_ip(std::net::IpAddr::V4(v4));
-    }
-
-    if is_forbidden_metadata_host(host) {
-        return false;
-    }
-
-    validate_dns_host(host)
+    EgressPolicy::Endpoint.check_host_text(host).is_ok()
+        && (host.parse::<Ipv4Addr>().is_ok() || validate_dns_host(host))
 }
 
 fn validate_port(port_str: &str) -> bool {
-    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+    if port_str.is_empty()
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
         return false;
     }
     matches!(port_str.parse::<u16>(), Ok(p) if p >= MIN_PORT)
