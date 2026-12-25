@@ -222,12 +222,12 @@
         if (envCandidate) {
           if (RAW_SECRET_RE.test(rawApiKey) || RAW_SECRET_RE.test(envCandidate)) {
             form.__fwSubmitAborted = true;
-            showToast("Use an env var name (e.g. OPENAI_API_KEY) — raw API keys are never saved");
+            showToast("Use an env var name (ORBIS_CUSTOM_PROVIDER_KEY_* or FW_CUSTOM_KEY_*) — raw API keys are never saved");
             return;
           }
-          if (!/^[A-Z][A-Z0-9_]{1,127}$/.test(envCandidate)) {
+          if (!(envCandidate.length <= 128 && /^(?:ORBIS_CUSTOM_PROVIDER_KEY_|FW_CUSTOM_KEY_)[A-Z0-9_]+$/.test(envCandidate))) {
             form.__fwSubmitAborted = true;
-            showToast("API Key field expects an uppercase env var name (e.g. OPENAI_API_KEY)");
+            showToast("API Key env var must start with ORBIS_CUSTOM_PROVIDER_KEY_ or FW_CUSTOM_KEY_ (e.g. ORBIS_CUSTOM_PROVIDER_KEY_DEEPSEEK)");
             return;
           }
         }
@@ -276,12 +276,12 @@
         form.__fwLastSubmittedProvider = {
           name,
           slug,
-          model: defaultModel || name,
+          model: defaultModel || slug,
           runEval: runEvalEl ? !!runEvalEl.checked : true
         };
-        const isDemo = Boolean((typeof fwDemoActive === "function" && fwDemoActive()) || window.FW_DEMO);
-        if (!isDemo && typeof fetch === "function") {
-          const customPath = window.fwCustomProvidersPath || "/v1/providers/custom";
+        const isDemo = Boolean(window.fwDemoActive?.() || (typeof fwDemoActive === "function" && fwDemoActive()) || window.FW_DEMO);
+        const customPath = window.fwCustomProvidersPath;
+        if (!isDemo && customPath && typeof fetch === "function") {
           fetch(customPath, {
             method: "POST",
             credentials: "same-origin",
@@ -294,9 +294,14 @@
               api_key_env: envCandidate || null,
               default_model: defaultModel || null
             })
-          }).then((res) => {
+          }).then(async (res) => {
             if (res && res.ok) window.__fwReloadModelCatalog?.();
-            else if (res) showToast("Added " + name + " locally (daemon sync HTTP " + res.status + ")");
+            else if (res) {
+              const errBody = await res.json?.().catch(() => null);
+              const errCode = (errBody && errBody.error && errBody.error.code) || (typeof errBody?.error === "string" ? errBody.error : "");
+              const detail = errCode ? ("HTTP " + res.status + " " + errCode) : ("HTTP " + res.status);
+              showToast("Added " + name + " locally (daemon sync " + detail + ")");
+            }
           }).catch(() => {});
         }
         form.reset();

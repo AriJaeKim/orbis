@@ -237,6 +237,7 @@
         banner.style.display = "none";
       }
       updateBrandBadge(false);
+      win?.__fwConnectDelegateEventStream?.();
       return { active: false };
     }
 

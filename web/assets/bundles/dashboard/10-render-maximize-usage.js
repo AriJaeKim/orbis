@@ -244,6 +244,11 @@
       return { available: true, items: raw, count: raw.length };
     }
     if (raw && typeof raw === "object") {
+      const hasContainer = "available" in raw || Array.isArray(raw.items) || Array.isArray(raw.entries) ||
+        typeof raw.count === "number" || typeof raw.total_count === "number";
+      if (!hasContainer) {
+        return { available: false, items: [], count: null };
+      }
       const items = Array.isArray(raw.items)
         ? raw.items
         : (Array.isArray(raw.entries) ? raw.entries : []);

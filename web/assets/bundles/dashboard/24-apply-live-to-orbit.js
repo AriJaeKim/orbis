@@ -186,7 +186,7 @@
         label: "Collab Log",
         desc: collabInfo.available
           ? ("Append-only collab.md · " + collabCount + " recent entries loaded.")
-          : "Collab log unavailable from /v1/live.",
+          : "Collab log unavailable from live snapshot.",
         loadText: collabInfo.available ? (collabCount + " entries") : "UNKNOWN",
         latText: collabInfo.available ? "LIVE" : "—",
         status: !collabInfo.available ? "UNKNOWN" : (collabCount > 0 ? "ACTIVE" : "EMPTY"),
@@ -305,7 +305,7 @@
         label: "Audit Log",
         desc: hasAuditLog
           ? (auditArr.length + " recent gate/breaker events from run-log.jsonl.")
-          : "Audit log telemetry unavailable from /v1/live.",
+          : "Audit log telemetry unavailable from live snapshot.",
         loadText: hasAuditLog ? (auditArr.length + " ev") : "UNKNOWN",
         latText: hasAuditLog ? "jsonl" : "—",
         status: hasAuditLog ? "LIVE" : "UNKNOWN",
