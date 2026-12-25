@@ -121,6 +121,9 @@ struct Row {
     terminal: bool,
     slice: Option<String>,
     scope: Vec<String>,
+    worktree: Option<String>,
+    head_sha: Option<String>,
+    branch: Option<String>,
     lease: Option<String>,
     host: Option<String>,
     worker: Option<String>,
@@ -130,7 +133,8 @@ fn load(tx: &Transaction, id: &str, caller: &Caller) -> Result<Row> {
     let (row, scope) = tx
         .query_row(
             "SELECT repo,status,priority,terminal_receipt_json IS NOT NULL,slice_id,claim_lease_id,
-             claim_owner_host,claim_worker_id,claim_expires_at,file_scope,parent_id IS NOT NULL FROM backlog_items WHERE id=?",
+             claim_owner_host,claim_worker_id,claim_expires_at,file_scope,parent_id IS NOT NULL,
+             worktree,head_sha,branch FROM backlog_items WHERE id=?",
             [id],
             |r| {
                 Ok((
@@ -142,6 +146,9 @@ fn load(tx: &Transaction, id: &str, caller: &Caller) -> Result<Row> {
                         terminal: r.get(3)?,
                         slice: r.get(4)?,
                         scope: Vec::new(),
+                        worktree: r.get(11)?,
+                        head_sha: r.get(12)?,
+                        branch: r.get(13)?,
                         lease: r.get(5)?,
                         host: r.get(6)?,
                         worker: r.get(7)?,
@@ -165,23 +172,79 @@ fn held_by(code: &str, id: &str, host: &Option<String>, worker: &Option<String>,
         "expires_at": expires.map(timestamp).transpose()?,
     })))
 }
+fn file_scope_conflict_reply(holder: &Holder, conflicts: &[file_scope::ConflictEntry], source: &str) -> Result<Reply> {
+    let conflicting_paths: Vec<&str> = conflicts.iter().map(|c| c.path.as_str()).collect();
+    Ok((409, json!({
+        "error": "file_scope_conflict", "id": holder.id, "claimed_by_host": holder.host,
+        "worker_id": holder.worker, "expires_at": holder.expires.map(timestamp).transpose()?,
+        "holder": {"id": holder.id, "claimed_by_host": holder.host, "worker_id": holder.worker},
+        "conflicting_paths": conflicting_paths, "conflicts": conflicts, "conflict_source": source,
+    })))
+}
 fn refused(code: &str, id: &str, row: &Row) -> Result<Reply> {
     Ok((409, json!({"error": code, "id": id, "status": row.status})))
 }
 
-/// Unfinished work with a file scope in one repository.
+/// Unfinished work with a file scope or git ref in one repository.
 struct Holder {
-    id: String,
-    host: Option<String>,
-    worker: Option<String>,
-    expires: Option<i64>,
-    scope: Vec<String>,
+    id: String, host: Option<String>, worker: Option<String>, expires: Option<i64>,
+    scope: Vec<String>, worktree: Option<String>, head_sha: Option<String>, branch: Option<String>,
 }
+/// Optional explicit git refs for pre-dispatch `git merge-tree --write-tree` conflict evaluation.
+pub(super) struct GitProbeContext<'a> {
+    pub(super) repo_path: &'a Path, pub(super) base_ref: &'a str, pub(super) candidate_ref: &'a str,
+}
+fn git_ref<'a>(head_sha: Option<&'a str>, branch: Option<&'a str>) -> Option<&'a str> {
+    head_sha.map(str::trim).filter(|s| !s.is_empty()).or_else(|| branch.map(str::trim).filter(|s| !s.is_empty()))
+}
+fn resolve_repo_path<'a>(candidate_wt: Option<&'a str>, holder_wt: Option<&'a str>) -> Option<&'a Path> {
+    candidate_wt.map(Path::new).filter(|p| file_scope::is_git_checkout(p))
+        .or_else(|| holder_wt.map(Path::new).filter(|p| file_scope::is_git_checkout(p)))
+}
+fn check_pair_conflict(
+    holder: &Holder, candidate_scope: &[String], candidate_wt: Option<&str>,
+    candidate_ref: Option<&str>, explicit_probe: Option<&GitProbeContext<'_>>,
+) -> Option<(&'static str, Vec<file_scope::ConflictEntry>)> {
+    let repo_path = explicit_probe.map(|c| c.repo_path).or_else(|| resolve_repo_path(candidate_wt, holder.worktree.as_deref()));
+    let policy = match repo_path {
+        Some(path) => std::borrow::Cow::Owned(file_scope::ConflictPolicy::load_from_repo(path)),
+        None => std::borrow::Cow::Borrowed(file_scope::ConflictPolicy::default_policy()),
+    };
+    let static_conflicts = file_scope::find_conflicts_with_policy(&holder.scope, candidate_scope, &policy);
+    if !static_conflicts.is_empty() {
+        return Some(("file_scope", static_conflicts));
+    }
+    let holder_ref = git_ref(holder.head_sha.as_deref(), holder.branch.as_deref())?;
+    let (repo_dir, base_ref, cand_ref) = match explicit_probe {
+        Some(ctx) => (ctx.repo_path, ctx.base_ref.to_owned(), ctx.candidate_ref),
+        None => {
+            let (repo_dir, cand_ref) = (repo_path?, candidate_ref?);
+            let base = file_scope::resolve_merge_base(repo_dir, holder_ref, cand_ref).ok()?;
+            (repo_dir, base, cand_ref)
+        }
+    };
+    match file_scope::probe_merge_tree_conflicts(repo_dir, &base_ref, holder_ref, cand_ref, &policy) {
+        Ok(file_scope::MergeTreeProbe::Conflict { blocking, .. }) if !blocking.is_empty() => Some(("merge_tree", blocking)),
+        _ => None,
+    }
+}
+fn find_holder_conflict<'a>(
+    active: &'a [Holder], candidate_id: &str, candidate_scope: &[String],
+    candidate_wt: Option<&str>, candidate_ref: Option<&str>, explicit_probe: Option<&GitProbeContext<'_>>,
+) -> Option<(&'a Holder, &'static str, Vec<file_scope::ConflictEntry>)> {
+    active.iter().filter(|h| h.id != candidate_id).find_map(|h| {
+        let (src, conflicts) = check_pair_conflict(h, candidate_scope, candidate_wt, candidate_ref, explicit_probe)?;
+        Some((h, src, conflicts))
+    })
+}
+
 fn holders(tx: &Transaction, repo: &str) -> Result<Vec<Holder>> {
     let mut stmt = tx.prepare(
-        "SELECT id,claim_owner_host,claim_worker_id,claim_expires_at,file_scope FROM backlog_items
-         WHERE repo=? AND terminal_receipt_json IS NULL AND file_scope IS NOT NULL
-         AND (status='in_progress' OR claim_lease_id IS NOT NULL)",
+        "SELECT id,claim_owner_host,claim_worker_id,claim_expires_at,file_scope,worktree,head_sha,branch
+         FROM backlog_items
+         WHERE repo=? AND terminal_receipt_json IS NULL
+         AND (status='in_progress' OR claim_lease_id IS NOT NULL)
+         AND (file_scope IS NOT NULL OR head_sha IS NOT NULL OR branch IS NOT NULL)",
     )?;
     let mut rows = stmt.query([repo])?;
     let mut found = Vec::new();
@@ -192,6 +255,9 @@ fn holders(tx: &Transaction, repo: &str) -> Result<Vec<Holder>> {
             worker: r.get(2)?,
             expires: r.get(3)?,
             scope: file_scope::parse(r.get(4)?)?,
+            worktree: r.get(5)?,
+            head_sha: r.get(6)?,
+            branch: r.get(7)?,
         });
     }
     Ok(found)
@@ -206,7 +272,16 @@ pub(super) fn refill_conflict(tx: &Transaction, id: &str, now: DateTime<Utc>) ->
         return Ok(true);
     }
     let row = load(tx, id, &Caller::Local)?;
-    Ok(holders(tx, &row.repo)?.iter().any(|h| h.id != id && file_scope::overlap(&h.scope, &row.scope)))
+    let active = holders(tx, &row.repo)?;
+    Ok(find_holder_conflict(
+        &active,
+        id,
+        &row.scope,
+        row.worktree.as_deref(),
+        git_ref(row.head_sha.as_deref(), row.branch.as_deref()),
+        None,
+    )
+    .is_some())
 }
 
 /// Reopens tasks whose lease ran out. The event keeps the last holder.
@@ -269,6 +344,17 @@ fn grant(tx: &Transaction, id: &str, by: &Worker, now: DateTime<Utc>, caller: &C
 }
 
 fn claim(tx: &Transaction, id: &str, by: &Worker, now: DateTime<Utc>, caller: &Caller) -> Result<Reply> {
+    claim_with_probe(tx, id, by, now, caller, None)
+}
+
+fn claim_with_probe(
+    tx: &Transaction,
+    id: &str,
+    by: &Worker,
+    now: DateTime<Utc>,
+    caller: &Caller,
+    explicit_probe: Option<&GitProbeContext<'_>>,
+) -> Result<Reply> {
     let row = load(tx, id, caller)?;
     if row.lease.is_some() {
         return held_by("already_claimed", id, &row.host, &row.worker, row.expires);
@@ -276,11 +362,16 @@ fn claim(tx: &Transaction, id: &str, by: &Worker, now: DateTime<Utc>, caller: &C
     if row.terminal {
         return refused("already_terminal", id, &row);
     }
-    if let Some(h) = holders(tx, &row.repo)?
-        .iter()
-        .find(|h| h.id != id && file_scope::overlap(&h.scope, &row.scope))
-    {
-        return held_by("file_scope_conflict", &h.id, &h.host, &h.worker, h.expires);
+    let active = holders(tx, &row.repo)?;
+    if let Some((holder, source, conflicts)) = find_holder_conflict(
+        &active,
+        id,
+        &row.scope,
+        row.worktree.as_deref(),
+        git_ref(row.head_sha.as_deref(), row.branch.as_deref()),
+        explicit_probe,
+    ) {
+        return file_scope_conflict_reply(holder, &conflicts, source);
     }
     match grant(tx, id, by, now, caller)? {
         Some(reply) => Ok(reply),
@@ -292,7 +383,7 @@ fn claim_next(
     tx: &Transaction, repo: Option<String>, slice: Option<String>, by: &Worker, now: DateTime<Utc>, caller: &Caller,
 ) -> Result<Reply> {
     let mut stmt = tx.prepare(&format!(
-        "SELECT id,repo,file_scope FROM backlog_items AS q WHERE {OPEN}
+        "SELECT id,repo,file_scope,worktree,head_sha,branch FROM backlog_items AS q WHERE {OPEN}
          AND (?2 IS NULL OR repo=?2) AND (?3 IS NULL OR slice_id=?3) ORDER BY priority,seq"
     ))?;
     let mut rows = stmt.query(params![now.timestamp_millis(), repo, slice])?;
@@ -304,12 +395,22 @@ fn claim_next(
             continue;
         }
         let scope = file_scope::parse(r.get(2)?)?;
+        let worktree: Option<String> = r.get(3)?;
+        let head_sha: Option<String> = r.get(4)?;
+        let branch: Option<String> = r.get(5)?;
         if !busy.contains_key(&repo) {
             busy.insert(repo.clone(), holders(tx, &repo)?);
         }
-        if let Some(h) = busy[&repo].iter().find(|h| file_scope::overlap(&h.scope, &scope)) {
+        if let Some((holder, source, conflicts)) = find_holder_conflict(
+            &busy[&repo],
+            &id,
+            &scope,
+            worktree.as_deref(),
+            git_ref(head_sha.as_deref(), branch.as_deref()),
+            None,
+        ) {
             if overlapped.is_none() {
-                overlapped = Some(held_by("file_scope_conflict", &h.id, &h.host, &h.worker, h.expires)?);
+                overlapped = Some(file_scope_conflict_reply(holder, &conflicts, source)?);
             }
             continue;
         }
@@ -533,3 +634,87 @@ pub(super) fn execute(
 #[cfg(test)]
 #[path = "distributed_claims_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod conflict_policy_tests {
+    use super::*;
+    use crate::merge_train::test_repo::{TempDir as GitTempDir, commit_branch_change, init_base_repo, run_git};
+    use crate::storage::tests::TempDir;
+
+    fn at(s: i64) -> DateTime<Utc> { DateTime::from_timestamp(1_700_000_000 + s, 0).unwrap() }
+    fn worker_req(host: &str) -> Value { json!({"host_id": host, "worker_id": format!("{host}-worker"), "lease_ttl_s": 60}) }
+    fn add_entry(db: &mut Ledger, title: &str, scope: &[&str], wt: Option<&Path>, sha: Option<&str>, br: Option<&str>) -> String {
+        db.upsert(&Entry {
+            repo: "orbis".into(), title: title.into(), slice_id: Some("w0".into()),
+            file_scope: scope.iter().map(|s| (*s).into()).collect(),
+            worktree: wt.map(|p| p.to_string_lossy().into_owned()),
+            head_sha: sha.map(str::to_owned), branch: br.map(str::to_owned), ..Default::default()
+        }).unwrap()
+    }
+
+    #[test]
+    fn generated_artifacts_only_overlap_passes_while_hard_source_and_hubs_reject_with_details() {
+        let dir = TempDir::new("claim-policy");
+        let mut db = Ledger::open(dir.path()).unwrap();
+        let slice_a = add_entry(&mut db, "a", &["rust/crates/fw-daemon/src/a.rs", "docs/ARCHITECTURE_MAP.md", "desktop/src/generated/v1-contract.ts"], None, None, None);
+        let slice_b = add_entry(&mut db, "b", &["rust/crates/fw-daemon/src/b.rs", "docs/ARCHITECTURE_MAP.md", "desktop/src/generated/v1-contract.ts"], None, None, None);
+        let hub_holder = add_entry(&mut db, "hub a", &["rust/Cargo.toml"], None, None, None);
+        let hub_contender = add_entry(&mut db, "hub b", &["rust/Cargo.toml"], None, None, None);
+        let hard_contender = add_entry(&mut db, "hard b", &["rust/crates/fw-daemon/src/a.rs"], None, None, None);
+
+        assert_eq!(execute(&mut db, Op::Claim, Some(&slice_a), worker_req("pc-a"), Caller::Local, &|| at(0)).unwrap().0, 200);
+        assert!(!refill_conflict(&db.0.unchecked_transaction().unwrap(), &slice_b, at(1)).unwrap());
+        assert_eq!(execute(&mut db, Op::Claim, Some(&slice_b), worker_req("pc-b"), Caller::Local, &|| at(1)).unwrap().0, 200);
+
+        let hard = execute(&mut db, Op::Claim, Some(&hard_contender), worker_req("pc-c"), Caller::Local, &|| at(2)).unwrap();
+        assert_eq!((hard.0, &hard.1["error"], &hard.1["id"], &hard.1["claimed_by_host"], &hard.1["worker_id"]),
+            (409, &json!("file_scope_conflict"), &json!(slice_a), &json!("pc-a"), &json!("pc-a-worker")));
+        assert_eq!((&hard.1["holder"]["id"], &hard.1["conflicting_paths"], &hard.1["conflicts"][0]["class"], &hard.1["conflict_source"]),
+            (&json!(slice_a), &json!(["rust/crates/fw-daemon/src/a.rs"]), &json!("hard_source"), &json!("file_scope")));
+
+        assert_eq!(execute(&mut db, Op::Claim, Some(&hub_holder), worker_req("pc-d"), Caller::Local, &|| at(3)).unwrap().0, 200);
+        let hub = execute(&mut db, Op::Claim, Some(&hub_contender), worker_req("pc-e"), Caller::Local, &|| at(4)).unwrap();
+        assert_eq!((hub.0, &hub.1["error"], &hub.1["id"], &hub.1["conflicting_paths"], &hub.1["conflicts"][0]["class"]),
+            (409, &json!("file_scope_conflict"), &json!(hub_holder), &json!(["rust/Cargo.toml"]), &json!("implicit_hub_lock")));
+    }
+
+    #[test]
+    fn merge_tree_probe_wired_into_claim_allows_generated_only_and_rejects_hard_conflicts() {
+        let git_dir = GitTempDir::new().unwrap();
+        let _initial = init_base_repo(git_dir.path());
+        std::fs::create_dir_all(git_dir.path().join("docs")).unwrap();
+        std::fs::write(git_dir.path().join("docs/ARCHITECTURE_MAP.md"), "base\n").unwrap();
+        run_git(git_dir.path(), &["add", "."]);
+        run_git(git_dir.path(), &["commit", "-m", "add map"]);
+        let base = run_git(git_dir.path(), &["rev-parse", "HEAD"]);
+        let gen_a = commit_branch_change(git_dir.path(), &base, "slice-gen-a", "docs/ARCHITECTURE_MAP.md", "a\n");
+        let gen_b = commit_branch_change(git_dir.path(), &base, "slice-gen-b", "docs/ARCHITECTURE_MAP.md", "b\n");
+        let hard_a = commit_branch_change(git_dir.path(), &base, "slice-hard-a", "shared.txt", "one\n");
+        let hard_b = commit_branch_change(git_dir.path(), &base, "slice-hard-b", "shared.txt", "two\n");
+
+        let db_dir = TempDir::new("claim-merge-tree");
+        let mut db = Ledger::open(db_dir.path()).unwrap();
+        let item_gen_a = add_entry(&mut db, "gen-a", &[], Some(git_dir.path()), Some(&gen_a), Some("slice-gen-a"));
+        let item_gen_b = add_entry(&mut db, "gen-b", &[], Some(git_dir.path()), Some(&gen_b), Some("slice-gen-b"));
+        let item_hard_a = add_entry(&mut db, "hard-a", &[], Some(git_dir.path()), Some(&hard_a), Some("slice-hard-a"));
+        let item_hard_b = add_entry(&mut db, "hard-b", &[], Some(git_dir.path()), Some(&hard_b), Some("slice-hard-b"));
+
+        assert_eq!(execute(&mut db, Op::Claim, Some(&item_gen_a), worker_req("pc-a"), Caller::Local, &|| at(0)).unwrap().0, 200);
+        assert_eq!(execute(&mut db, Op::Claim, Some(&item_gen_b), worker_req("pc-b"), Caller::Local, &|| at(1)).unwrap().0, 200);
+        assert_eq!(execute(&mut db, Op::Claim, Some(&item_hard_a), worker_req("pc-c"), Caller::Local, &|| at(2)).unwrap().0, 200);
+        let rejected = execute(&mut db, Op::Claim, Some(&item_hard_b), worker_req("pc-d"), Caller::Local, &|| at(3)).unwrap();
+        assert_eq!((rejected.0, &rejected.1["error"], &rejected.1["id"], &rejected.1["claimed_by_host"], &rejected.1["conflicting_paths"], &rejected.1["conflict_source"]),
+            (409, &json!("file_scope_conflict"), &json!(item_hard_a), &json!("pc-c"), &json!(["shared.txt"]), &json!("merge_tree")));
+        let next_rej = execute(&mut db, Op::ClaimNext, None, json!({"host_id": "pc-d", "worker_id": "pc-d-w", "project_id": "orbis", "slice_id": "w0"}), Caller::Local, &|| at(3)).unwrap();
+        assert_eq!((next_rej.0, &next_rej.1["error"], &next_rej.1["conflict_source"], &next_rej.1["conflicting_paths"]),
+            (409, &json!("file_scope_conflict"), &json!("merge_tree"), &json!(["shared.txt"])));
+
+        let explicit = db.write(|tx| {
+            let by = Worker::new(&Caller::Local, Some("pc-e".into()), "w-e".into(), Some(60))?;
+            let ctx = GitProbeContext { repo_path: git_dir.path(), base_ref: &base, candidate_ref: &hard_b };
+            claim_with_probe(tx, &item_hard_b, &by, at(4), &Caller::Local, Some(&ctx))
+        }).unwrap();
+        assert_eq!((explicit.0, &explicit.1["conflict_source"], &explicit.1["conflicting_paths"]),
+            (409, &json!("merge_tree"), &json!(["shared.txt"])));
+    }
+}
