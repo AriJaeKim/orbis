@@ -1,17 +1,23 @@
 import { type Connection, validateConnection } from '../api/connection';
 
+export interface SecureStorageOptions {
+  keychainAccessible?: number;
+}
+
 export interface SecureStorage {
-  getItemAsync(key: string): Promise<string | null>;
-  setItemAsync(key: string, value: string): Promise<void>;
-  deleteItemAsync(key: string): Promise<void>;
+  getItemAsync(key: string, options?: SecureStorageOptions): Promise<string | null>;
+  setItemAsync(key: string, value: string, options?: SecureStorageOptions): Promise<void>;
+  deleteItemAsync(key: string, options?: SecureStorageOptions): Promise<void>;
 }
 
 const KEY = 'orbis.connection.v1';
 
-export function createConnectionStore(storage: SecureStorage) {
+export function createConnectionStore(storage: SecureStorage, options?: SecureStorageOptions) {
   return {
     async load(): Promise<Connection | null> {
-      const stored = await storage.getItemAsync(KEY);
+      const stored = options
+        ? await storage.getItemAsync(KEY, options)
+        : await storage.getItemAsync(KEY);
       if (stored === null) return null;
       try {
         const value: unknown = JSON.parse(stored);
@@ -29,10 +35,13 @@ export function createConnectionStore(storage: SecureStorage) {
       }
     },
     async save(connection: Connection) {
-      await storage.setItemAsync(KEY, JSON.stringify(validateConnection(connection)));
+      const serialized = JSON.stringify(validateConnection(connection));
+      if (options) await storage.setItemAsync(KEY, serialized, options);
+      else await storage.setItemAsync(KEY, serialized);
     },
     async clear() {
-      await storage.deleteItemAsync(KEY);
+      if (options) await storage.deleteItemAsync(KEY, options);
+      else await storage.deleteItemAsync(KEY);
     },
   };
 }

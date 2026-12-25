@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import test from 'node:test';
 import { type Connection, validateConnection, validateServerUrl } from '../src/api/connection';
 import { createDaemonClient, DaemonError, type DaemonFetch } from '../src/api/daemonClient';
@@ -521,6 +523,40 @@ test('secure connection record saves, loads, rejects invalid data, and clears at
   await assert.rejects(store.load(), /saved connection is invalid/);
   await store.clear();
   assert.equal(await store.load(), null);
+});
+
+test('secure connection store forwards device-only keychain options and app config enforces ATS/no-backup', async () => {
+  const seen: Array<{ op: string; options: unknown }> = [];
+  const values = new Map<string, string>();
+  const opts = { keychainAccessible: 5 };
+  const store = createConnectionStore({
+    getItemAsync: async (key, options) => { seen.push({ op: 'get', options }); return values.get(key) ?? null; },
+    setItemAsync: async (key, value, options) => { seen.push({ op: 'set', options }); values.set(key, value); },
+    deleteItemAsync: async (key, options) => { seen.push({ op: 'del', options }); values.delete(key); },
+  }, opts);
+  await store.save(connection);
+  await store.load();
+  await store.clear();
+  assert.deepEqual(seen, [
+    { op: 'set', options: opts },
+    { op: 'get', options: opts },
+    { op: 'del', options: opts },
+  ]);
+
+  const appJson = JSON.parse(readFileSync(resolve(__dirname, '../app.json'), 'utf8')) as {
+    expo: {
+      android: { allowBackup?: boolean };
+      ios: { infoPlist: { NSAppTransportSecurity: Record<string, unknown> } };
+    };
+  };
+  assert.equal(appJson.expo.android.allowBackup, false);
+  const ats = appJson.expo.ios.infoPlist.NSAppTransportSecurity;
+  assert.equal(ats.NSAllowsLocalNetworking, true);
+  assert.equal(ats.NSAllowsArbitraryLoads, undefined);
+
+  const appTsx = readFileSync(resolve(__dirname, '../src/App.tsx'), 'utf8');
+  assert.match(appTsx, /keychainAccessible:\s*SecureStore\.WHEN_UNLOCKED_THIS_DEVICE_ONLY/);
+  assert.match(appTsx, /createConnectionStore\(SecureStore,\s*KEYCHAIN_OPTIONS\)/);
 });
 
 test('sendPrompt uses stored routing for ordinary and role threads and surfaces executor errors', async () => {

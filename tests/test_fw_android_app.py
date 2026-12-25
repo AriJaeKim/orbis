@@ -386,6 +386,8 @@ class FwAndroidBuildSigningTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertNotIn("apksigner", tools.found)
         self.assertTrue((self.here / "build" / BFA.UNSIGNED_NAME).is_file())
+        with zipfile.ZipFile(self.here / "build" / BFA.UNSIGNED_NAME) as zf:
+            self.assertEqual(zf.getinfo("classes.dex").date_time, BFA.web_shell.ZIP_TIME)
         self.assertFalse((self.here / "build" / BFA.MANIFEST_NAME).exists())
         self.assertIn("sha256=", out)
 
@@ -696,6 +698,20 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
         assert app is not None
         self.assertEqual(app.get(ns + "usesCleartextTraffic"), "true")
         self.assertEqual(app.get(ns + "allowBackup"), "false")
+        self.assertEqual(app.get(ns + "dataExtractionRules"), "@xml/data_extraction_rules")
+        self.assertEqual(app.get(ns + "fullBackupContent"), "@xml/backup_rules")
+        expected_domains = [("root", "."), ("file", "."), ("database", "."), ("sharedpref", "."), ("external", ".")]
+        full_backup = ET.parse(FW_APP / "res" / "xml" / "backup_rules.xml").getroot()
+        self.assertEqual(full_backup.tag, "full-backup-content")
+        self.assertEqual([(e.get("domain"), e.get("path")) for e in full_backup.findall("exclude")], expected_domains)
+        rules = ET.parse(FW_APP / "res" / "xml" / "data_extraction_rules.xml").getroot()
+        self.assertEqual(rules.tag, "data-extraction-rules")
+        for part in ("cloud-backup", "device-transfer"):
+            section = rules.find(part)
+            self.assertIsNotNone(section, part)
+            assert section is not None
+            self.assertEqual([(e.get("domain"), e.get("path")) for e in section.findall("exclude")], expected_domains)
+            self.assertEqual(section.findall("include"), [], part)
         receivers = app.findall("receiver")
         self.assertEqual(len(receivers), 1)
         self.assertEqual(receivers[0].get(ns + "exported"), "false")
@@ -704,6 +720,14 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
         self.assertIn("hasActiveVpnTransport(MainActivity.this)", main_java)
         self.assertIn("shouldInterceptRequest(", main_java)
         self.assertIn("NetworkCapabilities.TRANSPORT_VPN", main_java)
+        self.assertIn("cm.getAllNetworks()", main_java)
+        self.assertIn("cm.getLinkProperties(", main_java)
+        self.assertIn("ApkUpdateVerifier.isTailscaleCgnatIpv4Bytes(", main_java)
+        self.assertIn("ApkUpdateVerifier.isTailscaleCgnatRoute(", main_java)
+        self.assertIn("setAllowContentAccess(false)", main_java)
+        self.assertNotIn("setAllowContentAccess(true)", main_java)
+        self.assertIn("BubblePage.isAllowedSubresource(", main_java)
+        self.assertIn("ApkUpdateVerifier.isValidHttpsUrl(trustedBaseUrl)", main_java)
         self.assertIn("setInstanceFollowRedirects(false)", main_java)
         self.assertIn("ApkUpdateVerifier.validateRedirect(", main_java)
         self.assertIn("ApkUpdateVerifier.parseManifest(", main_java)
@@ -767,8 +791,43 @@ class FwAndroidStaticGuardrailsTests(unittest.TestCase):
         self.assertNotIn("DEBUG_PASS", build_py)
         self.assertNotIn("-genkeypair", build_py)
 
+        companion_build_py = (ROOT / "android" / "build_apk.py").read_text(encoding="utf-8")
+        self.assertIn("-storepass:env", companion_build_py)
+        self.assertIn("-keypass:env", companion_build_py)
+        self.assertIn("env:CUW_DEBUG_KS_PASS", companion_build_py)
+        self.assertIn("env:CUW_DEBUG_KEY_PASS", companion_build_py)
+        self.assertNotIn("'pass:' + DEBUG_PASS", companion_build_py)
+
         gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
         self.assertIn("android/fw-app/build/", gitignore)
+
+    def test_permission_and_activity_request_codes_are_unique(self) -> None:
+        src_dir = FW_APP / "src" / "com" / "fleetwatch" / "app"
+        codes: dict[str, int] = {}
+        pat = re.compile(r"\bstatic\s+final\s+int\s+(REQUEST_[A-Z0-9_]+)\s*=\s*(\d+)\s*;")
+        for path in sorted(src_dir.glob("*.java")):
+            text = path.read_text(encoding="utf-8")
+            for name, raw_val in pat.findall(text):
+                key = f"{path.stem}.{name}"
+                codes[key] = int(raw_val)
+        expected_keys = {
+            "MainActivity.REQUEST_FILE_CHOOSER",
+            "MainActivity.REQUEST_BUBBLE_PERMISSION",
+            "MainActivity.REQUEST_STARTUP_NOTIFICATIONS",
+            "MicBridge.REQUEST_AUDIO_PERMISSION",
+            "MicBridge.REQUEST_VOICE_RECOGNITION",
+        }
+        self.assertTrue(expected_keys.issubset(codes.keys()), f"Missing keys: {expected_keys - codes.keys()}")
+        by_value: dict[int, list[str]] = {}
+        for key, val in codes.items():
+            by_value.setdefault(val, []).append(key)
+        collisions = {val: names for val, names in by_value.items() if len(names) > 1}
+        self.assertEqual(collisions, {}, f"Request code collision: {collisions}")
+        self.assertEqual(codes["MainActivity.REQUEST_STARTUP_NOTIFICATIONS"], 4005)
+        self.assertNotEqual(
+            codes["MainActivity.REQUEST_STARTUP_NOTIFICATIONS"],
+            codes["MicBridge.REQUEST_AUDIO_PERMISSION"],
+        )
 
     def test_launcher_icons_present_for_all_densities(self) -> None:
         res_dir = FW_APP / "res"
