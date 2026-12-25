@@ -170,9 +170,6 @@ class StoreRegistry(unittest.TestCase):
             ("t3_appointment_intent", "t3-appointment.pending.json", "LockOrLog", "http::thread_ownership"),
             ("t3_handoff", "t3-handoff-checkpoints.json", "CanonicalJson", "t3_handoff"),
             ("t3_handoff_lock", "t3-handoff-checkpoints.lock", "LockOrLog", "t3_handoff"),
-            # Written on first observed PR head or CI heal budget mutation only.
-            ("ci_heal_budget", "ci_heal_budget.json", "CanonicalJson", "ci_heal::budget"),
-            ("ci_heal_budget_lock", "ci_heal_budget.lock", "LockOrLog", "ci_heal::budget"),
             ("stuck_turn_watchdog", "stuck-turn-watchdog.json", "CanonicalJson", "t3_chat::stuck_turn_watchdog::ledger"),
             ("stuck_turn_watchdog_lock", "stuck-turn-watchdog.lock", "LockOrLog", "t3_chat::stuck_turn_watchdog::ledger"),
             ("t3_thread_links", "t3-thread-links.json", "CanonicalJson", "http::thread_ownership"),
@@ -238,6 +235,8 @@ class StoreRegistry(unittest.TestCase):
              "LockOrLog", "service::relaunch"),
             # Written only when a version 1 capability store is upgraded.
             ("provider_capabilities_v1_backup", "provider-capabilities.v1.bak", "CanonicalJson", "provider_eval::migration"),
+            # Written when 1-Bit Binary Compact RAG indexes or queries symbols.
+            ("rag_binary_compact", "index/binary_compact.sqlite3", "CanonicalSqlite", "rag_binary_compact"),
         ):
             self.assertIn(entry, stores())
             paths.remove(entry[1])

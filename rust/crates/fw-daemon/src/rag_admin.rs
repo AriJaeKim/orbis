@@ -110,7 +110,7 @@ fn query_bge_semantic_hits(
         return Vec::new();
     };
     let model_dir = resolve_bge_model_dir(state_dir, cfg.and_then(|c| c.bge_model_dir.as_deref()));
-    let Some(embedder) = LocalBgeEmbedder::load(&model_dir).into_arc_if_ready() else {
+    let Some(embedder) = LocalBgeEmbedder::cached(&model_dir).as_ready_arc() else {
         return Vec::new();
     };
     let fw_dir = services
@@ -137,6 +137,96 @@ fn query_bge_semantic_hits(
             file_tokens_est: None,
         })
         .collect()
+}
+
+/// Apply active `ExternalHttp`, `BinaryCompact1Bit`, or `HybridBgeSmall` retrieval in `DynamicRagStage`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stage_retrieve_engine(
+    cfg: &crate::modular_choices::RagEngineConfig,
+    state_dir: &Path,
+    symbols_db: Option<&Path>,
+    query: &str,
+    project: Option<&str>,
+    max_hits: usize,
+    metadata_only: bool,
+    existing: crate::dynamic_rag::RagRetrievalOutcome,
+) -> crate::dynamic_rag::RagRetrievalOutcome {
+    use crate::{
+        dynamic_rag::{RagHitItem, RagRetrievalOutcome, RagVectorProvider, VectorSearch},
+        modular_choices::RagEngineType,
+    };
+    let to_hit = |h: crate::live_routes::RawRagProbeHit, ext: bool| RagHitItem {
+        source: if ext && !h.source.starts_with("external:") {
+            format!("external:{}", h.source)
+        } else {
+            h.source
+        },
+        path_or_id: h.path,
+        kind: h.kind,
+        score: h.score.unwrap_or(1.0),
+        snippet: if metadata_only { String::new() } else { h.snippet },
+    };
+    match cfg.engine {
+        RagEngineType::ExternalHttp => match crate::rag_external_http::query_external_rag(
+            cfg, query, project, max_hits, None,
+        ) {
+            Ok(hits) => RagRetrievalOutcome::Hits(
+                hits.into_iter().map(|h| to_hit(h, true)).collect(),
+            ),
+            Err(crate::rag_external_http::ExternalRagError::Timeout) => RagRetrievalOutcome::Timeout,
+            Err(_) => RagRetrievalOutcome::Unavailable,
+        },
+        RagEngineType::BinaryCompact1Bit => {
+            let bstore = crate::rag_binary_compact::BinaryCompactStore::for_state_dir(state_dir);
+            let Ok(bhits) = bstore.search_text(query, project, max_hits) else {
+                return existing;
+            };
+            if bhits.is_empty() {
+                return existing;
+            }
+            let mapped: Vec<RagHitItem> = bhits.into_iter().map(|h| to_hit(h, false)).collect();
+            match existing {
+                RagRetrievalOutcome::Hits(mut lex) => {
+                    lex.extend(mapped);
+                    RagRetrievalOutcome::Hits(lex)
+                }
+                _ => RagRetrievalOutcome::Hits(mapped),
+            }
+        }
+        RagEngineType::HybridBgeSmall => {
+            let model_dir = crate::rag_bge_embedder::resolve_bge_model_dir(
+                state_dir,
+                cfg.bge_model_dir.as_deref(),
+            );
+            let Some(embedder) =
+                crate::rag_bge_embedder::LocalBgeEmbedder::cached(&model_dir).as_ready_arc()
+            else {
+                return existing;
+            };
+            let Some(provider) =
+                crate::rag_vector_provider::CompactCollectionVectorProvider::for_fw_dir(
+                    state_dir, embedder, symbols_db,
+                )
+            else {
+                return existing;
+            };
+            let vhits = match provider.search(query, project, metadata_only, max_hits) {
+                VectorSearch::Hits(h) | VectorSearch::Verified { hits: h, .. } => h,
+                VectorSearch::Fallback(_) => return existing,
+            };
+            if vhits.is_empty() {
+                return existing;
+            }
+            match existing {
+                RagRetrievalOutcome::Hits(mut lex) => {
+                    lex.extend(vhits);
+                    RagRetrievalOutcome::Hits(lex)
+                }
+                _ => RagRetrievalOutcome::Hits(vhits),
+            }
+        }
+        _ => existing,
+    }
 }
 
 pub(crate) fn respond_query(
@@ -179,7 +269,25 @@ pub(crate) fn respond_query(
             let Some(cfg) = engine_cfg.as_ref() else {
                 return error(503, "rag_settings_unavailable");
             };
-            match crate::rag_external_http::query_external_rag(cfg, query, project_id, input.limit) {
+            let query_vec = choices.and_then(|s| {
+                let model_dir = crate::rag_bge_embedder::resolve_bge_model_dir(
+                    s.state_dir(),
+                    cfg.bge_model_dir.as_deref(),
+                );
+                let embedder = crate::rag_bge_embedder::LocalBgeEmbedder::cached(&model_dir)
+                    .as_ready_arc()?;
+                embedder
+                    .embed(query, std::time::Duration::from_millis(500))
+                    .ok()
+                    .map(|e| e.vector)
+            });
+            match crate::rag_external_http::query_external_rag(
+                cfg,
+                query,
+                project_id,
+                input.limit,
+                query_vec.as_deref(),
+            ) {
                 Ok(hits) => hits,
                 Err(err) => return error(503, err.as_code()),
             }
@@ -193,7 +301,10 @@ pub(crate) fn respond_query(
                 .and_then(|live| live.rag.as_deref())
                 .and_then(|index| index.search_local(&terms, project_id, input.limit))
                 .unwrap_or_default();
-            if persisted.is_empty() && lexical.is_empty() && services.and_then(|l| l.rag.as_deref()).is_none() {
+            if persisted.is_empty()
+                && lexical.is_empty()
+                && services.and_then(|l| l.rag.as_deref()).is_none()
+            {
                 return error(503, "rag_query_unavailable");
             }
             crate::rag_binary_compact::rescore_and_fuse_binary(
@@ -266,8 +377,14 @@ pub(crate) fn respond_query(
     let db = services
         .and_then(|live| live.rag.as_deref())
         .and_then(|index| index.sync_path());
-    let Some(policy) = crate::file_policy::Disclosure::current(policy_dir, db) else {
-        return error(503, "rag_query_unavailable");
+    let is_external = backend == RagQueryBackend::ExternalHttp;
+    let policy = if is_external {
+        None
+    } else {
+        match crate::file_policy::Disclosure::current(policy_dir, db) {
+            Some(p) => Some(p),
+            None => return error(503, "rag_query_unavailable"),
+        }
     };
     let home = default_home_dir();
     let home = home.as_ref().map(|path| path.to_string_lossy());
@@ -279,11 +396,17 @@ pub(crate) fn respond_query(
     };
     let hits: Vec<_> = raw
         .into_iter()
-        .filter(|hit| policy.allows(&hit.source, &hit.path))
+        .filter(|hit| policy.as_ref().is_none_or(|p| p.allows(&hit.source, &hit.path)))
         .take(input.limit)
         .map(|hit| {
+            let clean_source = clean(&hit.source);
+            let source = if is_external && !clean_source.starts_with("external:") {
+                format!("external:{clean_source}")
+            } else {
+                clean_source
+            };
             json!({
-                "source": clean(&hit.source),
+                "source": source,
                 "path": clean(&hit.path),
                 "symbol": clean(&hit.symbol),
                 "kind": clean(&hit.kind),

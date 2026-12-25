@@ -367,21 +367,36 @@ pub const fn validate_external_timeout_ms(timeout_ms: u64) -> bool {
 pub fn is_forbidden_external_rag_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cloud_meta_v4 =
+                octets == [100, 100, 100, 200] || octets == [168, 63, 129, 16];
             v4.is_unspecified()
                 || v4.is_link_local()
                 || v4.is_broadcast()
                 || v4.is_multicast()
-                || v4.octets()[0] == 0
+                || octets[0] == 0
+                || is_cloud_meta_v4
         }
         std::net::IpAddr::V6(v6) => {
             let segs = v6.segments();
             let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-            // AWS EC2 IPv6 IMDS (`fd00:ec2::254`).
-            let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            // AWS EC2 IPv6 IMDS (`fd00:ec2::254`) and GCP IPv6 metadata (`fd20:ce::254`).
+            let is_cloud_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+                || segs == [0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254];
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_forbidden_external_rag_ip(std::net::IpAddr::V4(mapped));
             }
-            v6.is_unspecified() || v6.is_multicast() || is_link_local || is_aws_imds_v6
+            // NAT64 well-known prefix `64:ff9b::/96` embedding an IPv4 address.
+            if segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+                let embedded = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_forbidden_external_rag_ip(std::net::IpAddr::V4(embedded));
+            }
+            v6.is_unspecified() || v6.is_multicast() || is_link_local || is_cloud_imds_v6
         }
     }
 }

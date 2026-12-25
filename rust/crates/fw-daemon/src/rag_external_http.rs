@@ -1,12 +1,11 @@
 //! Custom HTTP / External RAG adapter (`external_http` engine).
 //!
 //! Supports Generic JSON HTTP endpoints, Qdrant (`/collections/<col>/points/query`),
-//! and Chroma (`/api/v1/collections/<col>/query`) over plain HTTP or rustls HTTPS.
-//! Enforces strict URL + post-DNS IP validation (blocking cloud metadata / link-local
-//! / unspecified / multicast addresses while allowing loopback, LAN, Tailscale, and
-//! public HTTPS), bounded timeouts, bounded response sizes, and prefix-restricted
-//! API-key environment variables (`ORBIS_RAG_KEY_`, `ORBIS_CUSTOM_PROVIDER_KEY_`,
-//! `FW_CUSTOM_KEY_`).
+//! and Chroma (`/api/v1/collections/<id>/query` with name-to-UUID resolution) over
+//! plain HTTP or rustls HTTPS. Enforces strict URL + post-DNS IP validation, HTTPS
+//! transport whenever an API key is sent to a non-loopback host, fail-closed API-key
+//! env var checks (`ORBIS_RAG_KEY_`, `ORBIS_CUSTOM_PROVIDER_KEY_`, `FW_CUSTOM_KEY_`),
+//! bounded timeouts, and bounded response sizes.
 #![forbid(unsafe_code)]
 
 use crate::{
@@ -16,13 +15,15 @@ use crate::{
         MAX_EXTERNAL_RAG_TIMEOUT_MS, MIN_EXTERNAL_RAG_TIMEOUT_MS, RagEngineConfig,
         is_forbidden_external_rag_ip, validate_external_rag_url, validate_rag_api_key_env,
     },
+    rag_vector_provider::DEFAULT_EMBED_MODEL,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     io::{self, Read, Write},
-    net::{SocketAddr, TcpStream, ToSocketAddrs},
-    sync::Arc,
+    net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -32,6 +33,11 @@ const MAX_EXTERNAL_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_RESPONSE_HEADERS: usize = 48;
 /// Chunk size for socket reads.
 const READ_CHUNK_BYTES: usize = 8 * 1024;
+/// Maximum cached Chroma collection name -> UUID mappings.
+const MAX_CHROMA_COLLECTION_CACHE: usize = 64;
+
+static CHROMA_COLLECTION_CACHE: OnceLock<Mutex<HashMap<(String, String), String>>> =
+    OnceLock::new();
 
 /// Failure reasons for external HTTP RAG requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +45,8 @@ pub enum ExternalRagError {
     MissingUrl,
     InvalidUrl,
     ForbiddenHost,
+    InsecureApiKeyTransport,
+    MissingApiKeyEnv,
     Timeout,
     HttpStatus(u16),
     InvalidResponse,
@@ -52,6 +60,8 @@ impl ExternalRagError {
             Self::MissingUrl => "external_url_required",
             Self::InvalidUrl => "invalid_external_url",
             Self::ForbiddenHost => "forbidden_external_host",
+            Self::InsecureApiKeyTransport => "external_rag_api_key_requires_https",
+            Self::MissingApiKeyEnv => "external_rag_api_key_env_unset",
             Self::Timeout => "external_rag_timeout",
             Self::HttpStatus(_) => "external_rag_http_error",
             Self::InvalidResponse => "external_rag_invalid_response",
@@ -85,6 +95,15 @@ struct ParsedEndpoint {
     port: u16,
     host_header: String,
     base_path: String,
+}
+
+impl ParsedEndpoint {
+    fn is_loopback(&self) -> bool {
+        if self.host.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        self.host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }
 }
 
 fn parse_endpoint(raw: &str) -> Result<ParsedEndpoint, ExternalRagError> {
@@ -151,15 +170,27 @@ fn resolve_safe_addrs(endpoint: &ParsedEndpoint) -> Result<Vec<SocketAddr>, Exte
     Ok(addrs)
 }
 
-fn resolve_api_key(env_name: Option<&str>) -> Option<String> {
-    let name = env_name.map(str::trim).filter(|s| !s.is_empty())?;
+/// Resolve an optional configured API key env var, failing closed if the transport is
+/// non-loopback plain HTTP or if the configured env var is unset/empty.
+fn resolve_api_key(
+    endpoint: &ParsedEndpoint,
+    env_name: Option<&str>,
+) -> Result<Option<String>, ExternalRagError> {
+    let Some(name) = env_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
     if !validate_rag_api_key_env(name) {
-        return None;
+        return Err(ExternalRagError::MissingApiKeyEnv);
     }
-    std::env::var(name)
+    if endpoint.scheme == Scheme::Http && !endpoint.is_loopback() {
+        return Err(ExternalRagError::InsecureApiKeyTransport);
+    }
+    let val = std::env::var(name)
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty() && !v.contains(['\r', '\n']))
+        .ok_or(ExternalRagError::MissingApiKeyEnv)?;
+    Ok(Some(val))
 }
 
 fn effective_timeout(config: &RagEngineConfig) -> Duration {
@@ -256,9 +287,8 @@ fn send_http_request(
     body: Option<&[u8]>,
     api_key: Option<&str>,
     adapter: ExternalRagAdapter,
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<(u16, Vec<u8>), ExternalRagError> {
-    let deadline = Instant::now() + timeout;
     let addrs = resolve_safe_addrs(endpoint)?;
     let mut last_err = ExternalRagError::TransportFailed;
     let mut tcp = None;
@@ -329,13 +359,82 @@ fn send_http_request(
     }
 }
 
+fn looks_like_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Resolve a Chroma collection name to its UUID via `GET /api/v1/collections/<name>`
+/// (cached by `(endpoint, name)`), or return `collection` directly when already a UUID.
+fn resolve_chroma_collection_id(
+    endpoint: &ParsedEndpoint,
+    collection: &str,
+    api_key: Option<&str>,
+    deadline: Instant,
+) -> Result<String, ExternalRagError> {
+    if looks_like_uuid(collection) {
+        return Ok(collection.to_owned());
+    }
+    let cache_key = (
+        format!("{}{}", endpoint.host_header, endpoint.base_path),
+        collection.to_owned(),
+    );
+    let cache = CHROMA_COLLECTION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(id) = guard.get(&cache_key)
+    {
+        return Ok(id.clone());
+    }
+    let lookup_path = format!("{}/api/v1/collections/{collection}", endpoint.base_path);
+    let (status, body) = send_http_request(
+        endpoint,
+        "GET",
+        &lookup_path,
+        None,
+        api_key,
+        ExternalRagAdapter::Chroma,
+        deadline,
+    )?;
+    if !(200..300).contains(&status) {
+        return Err(ExternalRagError::HttpStatus(status));
+    }
+    let parsed: Value =
+        serde_json::from_slice(&body).map_err(|_| ExternalRagError::InvalidResponse)?;
+    let id = parsed
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && !s.contains(['/', '\\', '?', '#']))
+        .ok_or(ExternalRagError::InvalidResponse)?
+        .to_owned();
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_CHROMA_COLLECTION_CACHE && !guard.contains_key(&cache_key) {
+            guard.clear();
+        }
+        guard.insert(cache_key, id.clone());
+    }
+    Ok(id)
+}
+
 fn build_adapter_request(
     adapter: ExternalRagAdapter,
     base_path: &str,
-    collection: &str,
+    collection_id: &str,
     query: &str,
     project_id: Option<&str>,
     limit: usize,
+    query_vector: Option<&[f32]>,
 ) -> (String, Vec<u8>) {
     match adapter {
         ExternalRagAdapter::Generic => {
@@ -352,9 +451,15 @@ fn build_adapter_request(
             (path, serde_json::to_vec(&payload).unwrap_or_default())
         }
         ExternalRagAdapter::Qdrant => {
-            let path = format!("{base_path}/collections/{collection}/points/query");
+            let path = format!("{base_path}/collections/{collection_id}/points/query");
+            // Qdrant interprets a bare string in `query` as a point ID; send either a
+            // dense vector `[f32]` or Qdrant's Document inference object `{text, model}`.
+            let qdrant_query = match query_vector {
+                Some(vec) if !vec.is_empty() => json!(vec),
+                _ => json!({ "text": query, "model": DEFAULT_EMBED_MODEL }),
+            };
             let mut payload = json!({
-                "query": query,
+                "query": qdrant_query,
                 "limit": limit,
                 "with_payload": true,
             });
@@ -366,12 +471,19 @@ fn build_adapter_request(
             (path, serde_json::to_vec(&payload).unwrap_or_default())
         }
         ExternalRagAdapter::Chroma => {
-            let path = format!("{base_path}/api/v1/collections/{collection}/query");
-            let mut payload = json!({
-                "query_texts": [query],
-                "n_results": limit,
-                "include": ["documents", "metadatas", "distances"],
-            });
+            let path = format!("{base_path}/api/v1/collections/{collection_id}/query");
+            let mut payload = match query_vector {
+                Some(vec) if !vec.is_empty() => json!({
+                    "query_embeddings": [vec],
+                    "n_results": limit,
+                    "include": ["documents", "metadatas", "distances"],
+                }),
+                _ => json!({
+                    "query_texts": [query],
+                    "n_results": limit,
+                    "include": ["documents", "metadatas", "distances"],
+                }),
+            };
             if let Some(pid) = project_id {
                 payload["where"] = json!({ "project_id": pid });
             }
@@ -557,6 +669,7 @@ pub fn query_external_rag(
     query: &str,
     project_id: Option<&str>,
     limit: usize,
+    query_vector: Option<&[f32]>,
 ) -> Result<Vec<RawRagProbeHit>, ExternalRagError> {
     let raw_url = config
         .external_url
@@ -569,9 +682,22 @@ pub fn query_external_rag(
         .external_collection
         .as_deref()
         .unwrap_or(DEFAULT_EXTERNAL_RAG_COLLECTION);
-    let api_key = resolve_api_key(config.external_api_key_env.as_deref());
-    let (path, payload) =
-        build_adapter_request(adapter, &endpoint.base_path, collection, query, project_id, limit);
+    let api_key = resolve_api_key(&endpoint, config.external_api_key_env.as_deref())?;
+    let deadline = Instant::now() + effective_timeout(config);
+    let collection_id = if adapter == ExternalRagAdapter::Chroma {
+        resolve_chroma_collection_id(&endpoint, collection, api_key.as_deref(), deadline)?
+    } else {
+        collection.to_owned()
+    };
+    let (path, payload) = build_adapter_request(
+        adapter,
+        &endpoint.base_path,
+        &collection_id,
+        query,
+        project_id,
+        limit,
+        query_vector,
+    );
     let (status, body) = send_http_request(
         &endpoint,
         "POST",
@@ -579,7 +705,7 @@ pub fn query_external_rag(
         Some(&payload),
         api_key.as_deref(),
         adapter,
-        effective_timeout(config),
+        deadline,
     )?;
     if !(200..300).contains(&status) {
         return Err(ExternalRagError::HttpStatus(status));
@@ -613,12 +739,24 @@ pub fn probe_external_rag(config: &RagEngineConfig) -> ExternalRagProbeResult {
             };
         }
     };
+    let api_key = match resolve_api_key(&endpoint, config.external_api_key_env.as_deref()) {
+        Ok(k) => k,
+        Err(err) => {
+            return ExternalRagProbeResult {
+                reachable: false,
+                adapter,
+                status_code: None,
+                latency_ms: started.elapsed().as_millis() as u64,
+                error: Some(err.as_code()),
+            };
+        }
+    };
     let probe_path = match adapter {
         ExternalRagAdapter::Generic => format!("{}/health", endpoint.base_path),
         ExternalRagAdapter::Qdrant => format!("{}/readyz", endpoint.base_path),
         ExternalRagAdapter::Chroma => format!("{}/api/v1/heartbeat", endpoint.base_path),
     };
-    let api_key = resolve_api_key(config.external_api_key_env.as_deref());
+    let deadline = Instant::now() + effective_timeout(config).min(Duration::from_secs(2));
     match send_http_request(
         &endpoint,
         "GET",
@@ -626,7 +764,7 @@ pub fn probe_external_rag(config: &RagEngineConfig) -> ExternalRagProbeResult {
         None,
         api_key.as_deref(),
         adapter,
-        effective_timeout(config).min(Duration::from_secs(2)),
+        deadline,
     ) {
         Ok((status, _)) => ExternalRagProbeResult {
             reachable: (200..300).contains(&status),
@@ -646,202 +784,5 @@ pub fn probe_external_rag(config: &RagEngineConfig) -> ExternalRagProbeResult {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::modular_choices::{MODULAR_CHOICES_SCHEMA_VERSION, RagEngineType};
-    use std::{
-        net::{Ipv4Addr, TcpListener},
-        sync::Mutex,
-        thread,
-    };
-
-    fn start_mock_once(
-        status: &'static str,
-        body: String,
-        delay: Duration,
-    ) -> (String, Arc<Mutex<String>>, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let captured = Arc::new(Mutex::new(String::new()));
-        let cap = Arc::clone(&captured);
-        let handle = thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                let mut raw = Vec::new();
-                let mut chunk = [0u8; 1024];
-                while let Ok(n) = stream.read(&mut chunk) {
-                    if n == 0 {
-                        break;
-                    }
-                    raw.extend_from_slice(&chunk[..n]);
-                    let text = String::from_utf8_lossy(&raw);
-                    if let Some((head, b)) = text.split_once("\r\n\r\n") {
-                        let cl = head
-                            .lines()
-                            .find_map(|l| {
-                                l.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .and_then(|v| v.trim().parse::<usize>().ok())
-                            })
-                            .unwrap_or(0);
-                        if b.len() >= cl {
-                            break;
-                        }
-                    }
-                }
-                *cap.lock().unwrap() = String::from_utf8_lossy(&raw).into_owned();
-                if !delay.is_zero() {
-                    thread::sleep(delay);
-                }
-                let resp = format!(
-                    "HTTP/1.0 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
-            }
-        });
-        (format!("http://127.0.0.1:{port}"), captured, handle)
-    }
-
-    fn cfg(url: &str, adapter: ExternalRagAdapter) -> RagEngineConfig {
-        RagEngineConfig {
-            schema_version: MODULAR_CHOICES_SCHEMA_VERSION,
-            engine: RagEngineType::ExternalHttp,
-            external_url: Some(url.into()),
-            external_adapter: Some(adapter),
-            external_api_key_env: None,
-            external_collection: Some("orbis_docs".into()),
-            external_timeout_ms: Some(2_000),
-            bge_model_dir: None,
-            updated_at_ms: 0,
-        }
-    }
-
-    #[test]
-    fn generic_adapter_queries_loopback_server_and_parses_hits() {
-        let body = json!({
-            "hits": [
-                { "source": "orbis", "path": "src/rag.rs", "symbol": "query", "score": 0.91, "snippet": "generic hit" }
-            ]
-        })
-        .to_string();
-        let (url, captured, handle) = start_mock_once("200 OK", body, Duration::ZERO);
-        let hits = query_external_rag(&cfg(&url, ExternalRagAdapter::Generic), "rag", Some("orbis"), 5)
-            .unwrap();
-        handle.join().unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].path, "src/rag.rs");
-        assert_eq!(hits[0].snippet, "generic hit");
-        assert!(captured.lock().unwrap().starts_with("POST /query HTTP/1.0"));
-    }
-
-    #[test]
-    fn qdrant_adapter_formats_points_query_and_parses_payload() {
-        let body = json!({
-            "result": {
-                "points": [
-                    {
-                        "id": 42,
-                        "score": 0.88,
-                        "payload": {
-                            "source": "orbis",
-                            "path": "docs/architecture.md",
-                            "kind": "doc",
-                            "text": "Qdrant payload text"
-                        }
-                    }
-                ]
-            }
-        })
-        .to_string();
-        let (url, captured, handle) = start_mock_once("200 OK", body, Duration::ZERO);
-        let hits =
-            query_external_rag(&cfg(&url, ExternalRagAdapter::Qdrant), "arch", Some("orbis"), 3)
-                .unwrap();
-        handle.join().unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].path, "docs/architecture.md");
-        assert_eq!(hits[0].snippet, "Qdrant payload text");
-        assert!(
-            captured
-                .lock()
-                .unwrap()
-                .starts_with("POST /collections/orbis_docs/points/query HTTP/1.0")
-        );
-    }
-
-    #[test]
-    fn chroma_adapter_formats_query_and_converts_distance_to_score() {
-        let body = json!({
-            "ids": [["doc-1"]],
-            "documents": [["Chroma semantic match"]],
-            "metadatas": [[{"path": "README.md", "source": "orbis", "kind": "markdown"}]],
-            "distances": [[0.25]]
-        })
-        .to_string();
-        let (url, captured, handle) = start_mock_once("200 OK", body, Duration::ZERO);
-        let hits =
-            query_external_rag(&cfg(&url, ExternalRagAdapter::Chroma), "readme", None, 4).unwrap();
-        handle.join().unwrap();
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].path, "README.md");
-        assert_eq!(hits[0].snippet, "Chroma semantic match");
-        assert!((hits[0].score.unwrap() - 0.8).abs() < 1e-6);
-        assert!(
-            captured
-                .lock()
-                .unwrap()
-                .starts_with("POST /api/v1/collections/orbis_docs/query HTTP/1.0")
-        );
-    }
-
-    #[test]
-    fn rejects_cloud_metadata_and_non_http_urls() {
-        for bad in [
-            concat!("http://", "169.254.169.254", "/latest/meta-data"),
-            concat!("http://", "[fe80::1]:8080/query"),
-            concat!("http://", "[fd00:ec2::254]/latest/meta-data"),
-            concat!("http://metadata.google.", "internal/computeMetadata/v1"),
-            "http://0.0.0.0:8080/query",
-            "ftp://127.0.0.1:6333/query",
-            "file:///etc/passwd",
-        ] {
-            let err = query_external_rag(&cfg(bad, ExternalRagAdapter::Generic), "q", None, 2)
-                .unwrap_err();
-            assert_eq!(err, ExternalRagError::InvalidUrl, "{bad}");
-        }
-    }
-
-    #[test]
-    fn enforces_timeout_and_http_error_status() {
-        let (url, _, handle) =
-            start_mock_once("200 OK", "{}".into(), Duration::from_millis(600));
-        let mut c = cfg(&url, ExternalRagAdapter::Generic);
-        c.external_timeout_ms = Some(120);
-        assert_eq!(
-            query_external_rag(&c, "slow", None, 2).unwrap_err(),
-            ExternalRagError::Timeout
-        );
-        handle.join().unwrap();
-
-        let (url2, _, handle2) =
-            start_mock_once("502 Bad Gateway", "{}".into(), Duration::ZERO);
-        assert_eq!(
-            query_external_rag(&cfg(&url2, ExternalRagAdapter::Generic), "err", None, 2)
-                .unwrap_err(),
-            ExternalRagError::HttpStatus(502)
-        );
-        handle2.join().unwrap();
-    }
-
-    #[test]
-    fn health_probe_reports_reachable_loopback_endpoint() {
-        let (url, _, handle) = start_mock_once("200 OK", r#"{"ok":true}"#.into(), Duration::ZERO);
-        let probe = probe_external_rag(&cfg(&url, ExternalRagAdapter::Qdrant));
-        handle.join().unwrap();
-        assert!(probe.reachable);
-        assert_eq!(probe.status_code, Some(200));
-        assert_eq!(probe.adapter, ExternalRagAdapter::Qdrant);
-    }
-}
+#[path = "rag_external_http_tests.rs"]
+mod tests;

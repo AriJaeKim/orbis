@@ -1,3 +1,75 @@
+  function ensureRagConfigInputs(host, prefix) {
+    if (!host || typeof document.createElement !== "function") return {};
+    const mk = (tag, id, attrs) => {
+      let el = document.getElementById(id);
+      if (el) return el;
+      el = document.createElement(tag);
+      el.id = id;
+      Object.entries(attrs || {}).forEach(([k, v]) => el.setAttribute(k, v));
+      return el;
+    };
+    const bgeRow = mk("div", prefix + "BgeConfigRow", { class: "fw-rag-custom-row" });
+    bgeRow.hidden = true;
+    bgeRow.style.cssText = "display:grid;gap:6px;margin-top:8px;";
+    const bgeDir = mk("input", prefix + "BgeModelDir", {
+      class: "settings-input mono", type: "text",
+      placeholder: "Optional BGE-Small model dir (model.onnx + tokenizer.json)",
+      "aria-label": "Local BGE-Small model directory"
+    });
+    const bgeHint = mk("div", prefix + "BgeStatusHint", { class: "fw-wave-status mono", role: "status" });
+    if (!bgeDir.parentNode) bgeRow.append(bgeDir, bgeHint);
+    if (!bgeRow.parentNode && host.parentNode) host.parentNode.insertBefore(bgeRow, host);
+
+    const grid = mk("div", prefix + "ExternalExtraRow", {});
+    grid.style.cssText = "display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:6px;margin-top:6px;";
+    const adapter = mk("select", prefix + "ExternalAdapter", { class: "tool-select", "aria-label": "External RAG adapter" });
+    if (!adapter.options.length) {
+      [["generic", "Generic JSON HTTP"], ["qdrant", "Qdrant"], ["chroma", "Chroma"]].forEach(([val, txt]) => {
+        const opt = document.createElement("option");
+        opt.value = val; opt.textContent = txt; adapter.append(opt);
+      });
+    }
+    const collection = mk("input", prefix + "ExternalCollection", {
+      class: "settings-input mono", type: "text", placeholder: "Collection (default: orbis)",
+      "aria-label": "External RAG collection"
+    });
+    const apiKeyEnv = mk("input", prefix + "ExternalApiKeyEnv", {
+      class: "settings-input mono", type: "text", placeholder: "API key env (ORBIS_RAG_KEY_*)",
+      "aria-label": "External RAG API key env"
+    });
+    const timeoutMs = mk("input", prefix + "ExternalTimeoutMs", {
+      class: "settings-input mono", type: "number", min: "100", max: "15000", step: "100",
+      placeholder: "Timeout ms (3000)", "aria-label": "External RAG timeout ms"
+    });
+    if (!adapter.parentNode) grid.append(adapter, collection, apiKeyEnv, timeoutMs);
+    if (!grid.parentNode) {
+      if (host.tagName === "INPUT" && host.parentNode) {
+        grid.hidden = true;
+        host.parentNode.insertBefore(grid, host.nextSibling);
+      } else {
+        host.append(grid);
+      }
+    }
+    return { bgeRow, bgeDir, bgeHint, extraRow: grid, adapter, collection, apiKeyEnv, timeoutMs };
+  }
+
+  const ragExtra = ensureRagConfigInputs(ragCustomRow, "fwRag");
+  const ragBgeConfigRow = ragExtra.bgeRow || document.getElementById("fwRagBgeConfigRow");
+  const ragBgeModelDir = ragExtra.bgeDir || document.getElementById("fwRagBgeModelDir");
+  const ragBgeStatusHint = ragExtra.bgeHint || document.getElementById("fwRagBgeStatusHint");
+  const ragExternalAdapter = ragExtra.adapter || document.getElementById("fwRagExternalAdapter");
+  const ragExternalCollection = ragExtra.collection || document.getElementById("fwRagExternalCollection");
+  const ragExternalApiKeyEnv = ragExtra.apiKeyEnv || document.getElementById("fwRagExternalApiKeyEnv");
+  const ragExternalTimeoutMs = ragExtra.timeoutMs || document.getElementById("fwRagExternalTimeoutMs");
+  const engExtra = ensureRagConfigInputs(engRagCustomUrl, "fwEngineRag");
+  const engRagBgeModelDir = engExtra.bgeDir || document.getElementById("fwEngineRagBgeModelDir");
+  const engRagBgeRow = engExtra.bgeRow || engRagBgeModelDir;
+  const engRagCustomFields = engExtra.extraRow || document.getElementById("fwEngineRagCustomFields");
+  const engRagExternalAdapter = engExtra.adapter || document.getElementById("fwEngineRagExternalAdapter");
+  const engRagExternalCollection = engExtra.collection || document.getElementById("fwEngineRagExternalCollection");
+  const engRagExternalApiKeyEnv = engExtra.apiKeyEnv || document.getElementById("fwEngineRagExternalApiKeyEnv");
+  const engRagExternalTimeoutMs = engExtra.timeoutMs || document.getElementById("fwEngineRagExternalTimeoutMs");
+
   function syncRagEngineControls() {
     const warn = activeRagEngine === "off" || ragEngineUnavailable(activeRagEngine);
     const cannotApply = ragSaving || ragEngineUnavailable(selectedRagEngine);
@@ -28,9 +100,10 @@
     }
     const showBge = selectedRagEngine === "hybrid_bge_small";
     if (ragBgeConfigRow) ragBgeConfigRow.hidden = !showBge;
-    if (engRagBgeModelDir) engRagBgeModelDir.hidden = !showBge;
+    if (typeof engRagBgeRow !== "undefined" && engRagBgeRow) engRagBgeRow.hidden = !showBge;
     const showCustom = selectedRagEngine === "external_http";
     if (ragCustomRow) ragCustomRow.hidden = !showCustom;
+    if (engRagCustomUrl) engRagCustomUrl.hidden = !showCustom;
     if (engRagCustomFields) engRagCustomFields.hidden = !showCustom;
   }
 
@@ -118,8 +191,11 @@
       if (col) payload.external_collection = col;
       const keyEnv = String((keyEl && keyEl.value) || "").trim();
       if (keyEnv) payload.external_api_key_env = keyEnv;
-      const rawTimeout = Number((toEl && toEl.value) || "");
-      if (Number.isFinite(rawTimeout) && rawTimeout > 0) payload.external_timeout_ms = Math.round(rawTimeout);
+      const rawTimeoutStr = String((toEl && toEl.value) || "").trim();
+      if (rawTimeoutStr !== "") {
+        const parsedTimeout = Number(rawTimeoutStr);
+        payload.external_timeout_ms = Number.isFinite(parsedTimeout) ? Math.trunc(parsedTimeout) : rawTimeoutStr;
+      }
     } else if (engine === "hybrid_bge_small") {
       const dirEl = fromSettings ? engRagBgeModelDir : ragBgeModelDir;
       const bgeDir = String((dirEl && dirEl.value) || "").trim();

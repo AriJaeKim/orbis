@@ -437,6 +437,114 @@ impl BinaryCompactStore {
         let query = BinaryVector::from_text_simhash(query_text, DEFAULT_BINARY_DIMS)?;
         self.search_bits(&query, project_id, top_k)
     }
+
+    /// Populate or refresh `index/binary_compact.sqlite3` from indexed rows in `symbols.sqlite3`.
+    /// Bounded to `MAX_SYNC_ROWS` rows per pass so indexing stays fast and predictable.
+    pub fn sync_from_symbols_db(
+        &self,
+        symbols_db: &Path,
+        now_ms: i64,
+    ) -> Result<usize, BinaryCompactError> {
+        const MAX_SYNC_ROWS: i64 = 10_000;
+        if !regular_exists_no_follow(symbols_db).unwrap_or(false) {
+            return Ok(0);
+        }
+        let src = Connection::open_with_flags(symbols_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|_| BinaryCompactError::StoreUnavailable)?;
+        let _ = src.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS));
+        let mut stmt = match src.prepare(
+            "SELECT repo, file, name, kind, COALESCE(signature, ''), COALESCE(doc_summary, '')
+             FROM symbols LIMIT ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Ok(0),
+        };
+        let mut rows = stmt
+            .query(params![MAX_SYNC_ROWS])
+            .map_err(|_| BinaryCompactError::StoreUnavailable)?;
+        let mut batch: Vec<(BinaryRecordMeta, BinaryVector)> = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|_| BinaryCompactError::StoreUnavailable)?
+        {
+            let repo: String = row.get(0).unwrap_or_default();
+            let file: String = row.get(1).unwrap_or_default();
+            let name: String = row.get(2).unwrap_or_default();
+            let kind: String = row.get(3).unwrap_or_default();
+            let signature: String = row.get(4).unwrap_or_default();
+            let doc_summary: String = row.get(5).unwrap_or_default();
+            if file.is_empty() {
+                continue;
+            }
+            let snippet = if !doc_summary.is_empty() {
+                doc_summary
+            } else {
+                signature
+            };
+            let text = format!("{file} {name} {snippet}");
+            let Ok(bin) = BinaryVector::from_text_simhash(&text, DEFAULT_BINARY_DIMS) else {
+                continue;
+            };
+            let id = format!("{repo}:{file}:{name}");
+            batch.push((
+                BinaryRecordMeta {
+                    id,
+                    project_id: repo.clone(),
+                    source: repo,
+                    path: file,
+                    symbol: name,
+                    kind,
+                    snippet,
+                },
+                bin,
+            ));
+        }
+        if batch.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.open_rw()?;
+        let tx = conn
+            .transaction()
+            .map_err(|_| BinaryCompactError::StoreUnavailable)?;
+        {
+            let mut upsert = tx
+                .prepare(
+                    "INSERT INTO binary_vectors
+                     (id, project_id, source, path, symbol, kind, snippet, dims, bits, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(id) DO UPDATE SET
+                         project_id = excluded.project_id,
+                         source = excluded.source,
+                         path = excluded.path,
+                         symbol = excluded.symbol,
+                         kind = excluded.kind,
+                         snippet = excluded.snippet,
+                         dims = excluded.dims,
+                         bits = excluded.bits,
+                         updated_at_ms = excluded.updated_at_ms",
+                )
+                .map_err(|_| BinaryCompactError::StoreUnavailable)?;
+            for (meta, bin) in &batch {
+                upsert
+                    .execute(params![
+                        meta.id,
+                        meta.project_id,
+                        meta.source,
+                        meta.path,
+                        meta.symbol,
+                        meta.kind,
+                        meta.snippet,
+                        bin.dims() as i64,
+                        bin.as_bytes(),
+                        now_ms,
+                    ])
+                    .map_err(|_| BinaryCompactError::StoreUnavailable)?;
+            }
+        }
+        tx.commit()
+            .map_err(|_| BinaryCompactError::StoreUnavailable)?;
+        Ok(batch.len())
+    }
 }
 
 /// Rescore lexical FTS5 candidates with 1-bit SimHash Hamming similarity and fuse via RRF.

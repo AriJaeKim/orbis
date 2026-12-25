@@ -5,6 +5,8 @@ mod local;
 mod onnx_gliclass;
 #[cfg(feature = "onnx-decision")]
 pub use onnx_gliclass::OnnxGliClassClassifier;
+#[cfg(feature = "onnx-decision")]
+pub(crate) use onnx_gliclass::init_ort_runtime;
 mod receipts;
 #[cfg(test)]
 mod tests;

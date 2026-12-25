@@ -16,10 +16,10 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Component, Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 /// Optional env var pointing to a local directory containing `model.onnx` and `tokenizer.json`.
@@ -162,44 +162,21 @@ pub fn l2_normalize(vector: &mut [f32]) -> bool {
     true
 }
 
-/// Mean-pool a `[seq_len, hidden]` tensor over active `attention_mask` positions and L2-normalize.
-pub fn mean_pool_and_normalize(
+/// Extract the `[CLS]` token embedding (`hidden_state[0, 0, :]`) and L2-normalize it,
+/// matching the `BAAI/bge-small-en-v1.5` model card.
+pub fn cls_pool_and_normalize(
     flat_hidden: &[f32],
     seq_len: usize,
     hidden_size: usize,
-    attention_mask: &[u32],
 ) -> Option<Vec<f32>> {
     if seq_len == 0
         || hidden_size == 0
-        || attention_mask.len() < seq_len
         || flat_hidden.len() < seq_len.checked_mul(hidden_size)?
     {
         return None;
     }
-    let mut pooled = vec![0.0_f64; hidden_size];
-    let mut active_tokens = 0.0_f64;
-    for (tok_idx, &mask_val) in attention_mask.iter().take(seq_len).enumerate() {
-        if mask_val == 0 {
-            continue;
-        }
-        active_tokens += 1.0;
-        let offset = tok_idx * hidden_size;
-        for (dim, slot) in pooled.iter_mut().enumerate() {
-            let val = flat_hidden[offset + dim];
-            if !val.is_finite() {
-                return None;
-            }
-            *slot += f64::from(val);
-        }
-    }
-    if active_tokens <= 0.0 {
-        return None;
-    }
-    let mut out: Vec<f32> = pooled
-        .into_iter()
-        .map(|sum| (sum / active_tokens) as f32)
-        .collect();
-    l2_normalize(&mut out).then_some(out)
+    let mut cls = flat_hidden[..hidden_size].to_vec();
+    l2_normalize(&mut cls).then_some(cls)
 }
 
 #[cfg(feature = "onnx-decision")]
@@ -209,8 +186,6 @@ mod onnx_impl {
     use ort::{session::Session, value::Tensor};
     use std::sync::Mutex;
     use tokenizers::Tokenizer;
-
-    static BGE_ORT_INIT: Mutex<Option<PathBuf>> = Mutex::new(None);
 
     pub(super) struct OrtBgeModel {
         tokenizer: Tokenizer,
@@ -240,20 +215,7 @@ mod onnx_impl {
             tokenizer.with_padding(None);
 
             let model_bytes = storage::read(&model_path, MAX_BGE_MODEL_BYTES).ok()?;
-            let canonical_runtime = runtime_path.canonicalize().ok()?;
-            {
-                let mut guard = BGE_ORT_INIT.lock().ok()?;
-                match guard.as_ref() {
-                    Some(loaded) if loaded != &canonical_runtime => return None,
-                    Some(_) => {}
-                    None => {
-                        if !ort::init_from(&runtime_path).ok()?.commit() {
-                            return None;
-                        }
-                        *guard = Some(canonical_runtime);
-                    }
-                }
-            }
+            crate::decision_model::init_ort_runtime(&runtime_path)?;
             let session = Session::builder()
                 .ok()?
                 .with_intra_threads(1)
@@ -273,12 +235,23 @@ mod onnx_impl {
             })
         }
 
-        pub(super) fn embed_text(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
+        pub(super) fn embed_text(
+            &self,
+            text: &str,
+            budget: Duration,
+        ) -> Result<Vec<f32>, EmbedError> {
+            if budget.is_zero() {
+                return Err(EmbedError::Timeout);
+            }
+            let started = Instant::now();
             let truncated: String = text.chars().take(MAX_INPUT_CHARS).collect();
             let encoded = self
                 .tokenizer
                 .encode(truncated, true)
                 .map_err(|_| EmbedError::Unavailable)?;
+            if started.elapsed() >= budget {
+                return Err(EmbedError::Timeout);
+            }
             let ids = encoded.get_ids();
             let mask = encoded.get_attention_mask();
             if ids.is_empty() || ids.len() != mask.len() {
@@ -292,6 +265,9 @@ mod onnx_impl {
             let mask_tensor = Tensor::from_array(([1, seq_len], mask_i64))
                 .map_err(|_| EmbedError::Unavailable)?;
             let mut session = self.session.lock().map_err(|_| EmbedError::Unavailable)?;
+            if started.elapsed() >= budget {
+                return Err(EmbedError::Timeout);
+            }
             let outputs = if self.has_token_type_ids {
                 let type_tensor = Tensor::from_array(([1, seq_len], vec![0_i64; seq_len]))
                     .map_err(|_| EmbedError::Unavailable)?;
@@ -310,13 +286,16 @@ mod onnx_impl {
                     ])
                     .map_err(|_| EmbedError::Unavailable)?
             };
+            if started.elapsed() >= budget {
+                return Err(EmbedError::Timeout);
+            }
             let extract = |val: &ort::value::Value| -> Result<Vec<f32>, EmbedError> {
                 let (shape, data) = val
                     .try_extract_tensor::<f32>()
                     .map_err(|_| EmbedError::Unavailable)?;
                 match shape.as_ref() {
                     [1, s, h] if *s > 0 && *h > 0 => {
-                        mean_pool_and_normalize(data, *s as usize, *h as usize, mask)
+                        cls_pool_and_normalize(data, *s as usize, *h as usize)
                             .ok_or(EmbedError::Unavailable)
                     }
                     [1, h] if *h > 0 => {
@@ -338,6 +317,12 @@ mod onnx_impl {
         }
     }
 }
+
+/// Process-wide cache of loaded BGE-Small embedders keyed by canonical model directory
+/// so queries never reload the ONNX session and tokenizer per request.
+static BGE_EMBEDDER_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<LocalBgeEmbedder>>>> =
+    OnceLock::new();
+const MAX_CACHED_BGE_EMBEDDERS: usize = 4;
 
 /// Local BGE-Small query embedder implementing [`QueryEmbedder`].
 pub struct LocalBgeEmbedder {
@@ -374,6 +359,31 @@ impl LocalBgeEmbedder {
         }
     }
 
+    /// Return a cached `Arc<LocalBgeEmbedder>` for `model_dir` (only caching ready instances
+    /// so adding model files later is picked up automatically).
+    #[must_use]
+    pub fn cached(model_dir: &Path) -> Arc<Self> {
+        let key = model_dir
+            .canonicalize()
+            .unwrap_or_else(|_| model_dir.to_path_buf());
+        let cache = BGE_EMBEDDER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some(hit) = guard.get(&key)
+        {
+            return Arc::clone(hit);
+        }
+        let loaded = Arc::new(Self::load(model_dir));
+        if loaded.is_ready()
+            && let Ok(mut guard) = cache.lock()
+        {
+            if guard.len() >= MAX_CACHED_BGE_EMBEDDERS && !guard.contains_key(&key) {
+                guard.clear();
+            }
+            guard.insert(key, Arc::clone(&loaded));
+        }
+        loaded
+    }
+
     /// True if either local ONNX inference or a loopback embeddings server is ready.
     #[must_use]
     pub fn is_ready(&self) -> bool {
@@ -384,18 +394,21 @@ impl LocalBgeEmbedder {
         self.fallback.is_some()
     }
 
-    /// Wrap into a shared [`QueryEmbedder`] if ready.
+    /// Return a shared [`QueryEmbedder`] if ready.
     #[must_use]
-    pub fn into_arc_if_ready(self) -> Option<Arc<dyn QueryEmbedder>> {
-        self.is_ready().then(|| Arc::new(self) as Arc<dyn QueryEmbedder>)
+    pub fn as_ready_arc(self: Arc<Self>) -> Option<Arc<dyn QueryEmbedder>> {
+        self.is_ready().then_some(self as Arc<dyn QueryEmbedder>)
     }
 }
 
 impl QueryEmbedder for LocalBgeEmbedder {
     fn embed(&self, text: &str, budget: Duration) -> Result<QueryEmbedding, EmbedError> {
+        if budget.is_zero() {
+            return Err(EmbedError::Timeout);
+        }
         #[cfg(feature = "onnx-decision")]
         if let Some(model) = &self.model {
-            let vector = model.embed_text(text)?;
+            let vector = model.embed_text(text, budget)?;
             return Ok(QueryEmbedding {
                 scope: self.model_id.clone(),
                 vector,
@@ -517,16 +530,21 @@ mod tests {
     }
 
     #[test]
-    fn mean_pool_and_l2_normalize_produces_unit_vector() {
-        // Two active tokens, one masked padding token; hidden_size = 2.
-        let hidden = [3.0_f32, 0.0, 3.0, 8.0, 999.0, 999.0];
-        let mask = [1_u32, 1, 0];
-        let pooled = mean_pool_and_normalize(&hidden, 3, 2, &mask).unwrap();
-        // Mean of (3,0) and (3,8) is (3,4) -> norm 5 -> (0.6, 0.8).
+    fn cls_pool_and_l2_normalize_produces_unit_vector_from_cls_token() {
+        // Token 0 ([CLS]) = (3, 4); token 1 = (999, 999) ignored by CLS pooling.
+        let hidden = [3.0_f32, 4.0, 999.0, 999.0];
+        let pooled = cls_pool_and_normalize(&hidden, 2, 2).unwrap();
         assert!((pooled[0] - 0.6).abs() < 1e-5, "{pooled:?}");
         assert!((pooled[1] - 0.8).abs() < 1e-5, "{pooled:?}");
         let norm: f32 = pooled.iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn zero_budget_returns_timeout_immediately() {
+        let dir = TempDir::new("fw-bge-zero-budget");
+        let embedder = LocalBgeEmbedder::cached(dir.path());
+        assert_eq!(embedder.embed("q", Duration::ZERO), Err(EmbedError::Timeout));
     }
 
     #[test]
