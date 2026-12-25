@@ -350,8 +350,9 @@
     window.fwEstopBanner?.handleHeartbeat?.();
   }
   if (!window.FW_DEMO && window.fwDelegateEvents) {
-    (async () => {
+    if (!window.fwDemoActive?.()) (async () => {
       const { V1_ROUTES } = await import("/assets/generated/v1-routes.js");
+      if (window.fwDemoActive?.() || window.FW_DEMO) return;
       window.__fwDelegateEventStream = window.fwDelegateEvents.connect({
         url: V1_ROUTES.getEventsStream,
         onChange: onDelegateEvents,

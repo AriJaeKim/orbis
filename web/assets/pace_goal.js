@@ -4,8 +4,8 @@
   const fields = form.elements;
   const status = form.querySelector("[role=status]");
   const results = form.querySelector("[data-recommendations]");
-  const demo = window.FWX_DEMO === true || window.FW_DEMO === true;
-  const key = demo ? "pace_goal_demo" : "pace_goal";
+  const isDemo = () => Boolean(window.fwDemoActive?.() || window.FWX_DEMO === true || window.FW_DEMO === true);
+  const key = isDemo() ? "pace_goal_demo" : "pace_goal";
   const MILLION = 1e6, SECONDS_PER_HOUR = 3600, MAX_PROFILES = 32, MAX_NAME_BYTES = 80;
   const tiers = { light: "Light / Routine", standard: "Standard", complex: "Complex / Security" };
   // Initial cost weights are user-editable percentages, not observations.
@@ -141,7 +141,7 @@
     };
     const local = cache(true);
     status.textContent = local ? "Saved in this browser." : "Browser storage unavailable.";
-    if (demo) return;
+    if (isDemo()) return;
     queue = queue.then(async () => {
       try {
         const { V1_ROUTES } = await import("./generated/v1-routes.js");
@@ -201,5 +201,5 @@
     const EVIDENCE_REFRESH_MS = 5 * 60 * 1000;
     fwVisibleInterval(() => { if (!document.hidden) evidence(); }, EVIDENCE_REFRESH_MS);
   }
-  if (!demo) loadRemote().catch(() => { status.textContent = "Could not load pace settings."; });
+  if (!isDemo()) loadRemote().catch(() => { status.textContent = "Could not load pace settings."; });
 })();

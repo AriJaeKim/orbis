@@ -190,8 +190,10 @@
       }
     }
 
+    const demoActive = () => Boolean(win && (win.fwDemoActive?.() || win.FW_DEMO));
+
     async function syncFromDaemon(syncOpts) {
-      if (!fetchFn || inFlight) return { ok: false, skipped: true };
+      if (!fetchFn || inFlight || demoActive()) return { ok: false, skipped: true };
       const force = Boolean(syncOpts && syncOpts.force);
       inFlight = true;
       try {
@@ -224,6 +226,7 @@
     }
 
     async function patchDaemon(patch) {
+      if (demoActive()) return { ok: false, skipped: true };
       if (!fetchFn || !patch || typeof patch !== "object") {
         return { ok: false, error: "invalid_patch" };
       }
@@ -251,7 +254,7 @@
     function bindUiControls() {
       if (!doc || typeof doc.addEventListener !== "function") return;
       doc.addEventListener("click", (event) => {
-        if (win && win.FW_DEMO) return;
+        if (demoActive()) return;
         const target = event && event.target;
         if (!target || typeof target.closest !== "function") return;
         const themeBtn = target.closest("[data-set-theme]");
@@ -274,7 +277,7 @@
 
     function start() {
       hydrateLocalSidebar();
-      if (win && win.FW_DEMO) return;
+      if (demoActive()) return;
       bindUiControls();
       syncFromDaemon();
       // The page declares the scheduler as a script-scope const, not a window property.

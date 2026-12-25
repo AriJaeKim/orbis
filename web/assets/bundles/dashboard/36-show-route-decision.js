@@ -1,5 +1,5 @@
       async function pollLiveWorkActivity() {
-        if (tracePollInFlight || window.FW_DEMO) return;
+        if (tracePollInFlight || window.fwDemoActive?.() || window.FW_DEMO) return;
         tracePollInFlight = true;
         try {
           const tracePoll = pollPromptTrace().catch(() => null);

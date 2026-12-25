@@ -98,15 +98,9 @@
     const wtInfo = fwNormalizeWorktrees(liveData && liveData.worktrees);
     const wts = wtInfo.items || [];
     const wtCount = worktreeCountLabel(wtInfo);
-    const collabRaw = liveData && (liveData.collab != null ? liveData.collab : liveData.recent_activity);
-    const collab = Array.isArray(collabRaw)
-      ? collabRaw
-      : (collabRaw && Array.isArray(collabRaw.items)
-        ? collabRaw.items
-        : (collabRaw && Array.isArray(collabRaw.entries) ? collabRaw.entries : []));
-    const collabCount = (collabRaw && typeof collabRaw.total_count === "number" && isFinite(collabRaw.total_count))
-      ? collabRaw.total_count
-      : ((collabRaw && typeof collabRaw.count === "number" && isFinite(collabRaw.count)) ? collabRaw.count : collab.length);
+    const collabInfo = fwNormalizeCollab(liveData);
+    const collab = collabInfo.items;
+    const collabCount = collabInfo.count != null ? collabInfo.count : "?";
     if ($("pipelineWtCountTag")) $("pipelineWtCountTag").textContent = wtCount + " wt · " + collabCount + " collab";
     const wtHost = $("fleetWorktreesList");
     if (wtHost) {
@@ -270,20 +264,37 @@
   function renderSafety() {
     renderGuardSettings();
     const auditList = $("safetyAuditList");
-    auditList.innerHTML = "";
-    state.audit.forEach((ev) => {
-      const cls = ev.action === "ALLOW" ? "ok" : ev.action === "REDACTED" ? "accent" : "amber";
-      const row = document.createElement("div");
-      row.className = "list-row";
-      row.innerHTML =
-        '<div class="list-row-main">' +
-          '<div class="list-row-title"><span class="mono">' + ev.rule + '</span></div>' +
-          '<div class="list-row-sub">' + ev.ts + ' · ' + ev.detail + '</div>' +
-        '</div>' +
-        '<span class="tag ' + cls + '">' + ev.action + '</span>';
-      auditList.appendChild(row);
-    });
-    if ($("auditCountTag")) $("auditCountTag").textContent = state.audit.length + " live events";
+    if (auditList) {
+      auditList.replaceChildren();
+      state.audit.forEach((ev) => {
+        const cls = ev.action === "ALLOW" ? "ok" : ev.action === "REDACTED" ? "accent" : "amber";
+        const row = document.createElement("div");
+        row.className = "list-row";
+        const main = document.createElement("div");
+        main.className = "list-row-main";
+        const title = document.createElement("div");
+        title.className = "list-row-title";
+        const ruleSpan = document.createElement("span");
+        ruleSpan.className = "mono";
+        ruleSpan.textContent = String(ev.rule ?? "");
+        title.appendChild(ruleSpan);
+        const sub = document.createElement("div");
+        sub.className = "list-row-sub";
+        sub.textContent = String(ev.ts ?? "") + " · " + String(ev.detail ?? "");
+        main.append(title, sub);
+        const tag = document.createElement("span");
+        tag.className = "tag " + cls;
+        tag.textContent = String(ev.action ?? "");
+        row.append(main, tag);
+        auditList.appendChild(row);
+      });
+    }
+    if ($("auditCountTag")) {
+      const hasAudit = Array.isArray(liveData?.audit_log);
+      $("auditCountTag").textContent = (hasAudit || state.audit.length > 0)
+        ? (state.audit.length + " live events")
+        : "Audit log unknown";
+    }
   }
 
   function buildMachineSwipeCard(m, opts) {

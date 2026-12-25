@@ -89,7 +89,7 @@
   async function refreshInlineTraces() {
     if (document.hidden) return;
     if (document.documentElement.getAttribute("data-mode") !== "default") return;
-    if (window.FW_DEMO) {
+    if (window.fwDemoActive?.() || window.FW_DEMO) {
       renderInlineTraces((window.fwDemoSnapshot && window.fwDemoSnapshot.thinking_traces) || []);
       return;
     }

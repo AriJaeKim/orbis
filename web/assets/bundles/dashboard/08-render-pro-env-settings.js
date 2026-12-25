@@ -454,6 +454,6 @@
   let maxUsageSaving = false;
 
   function maxUsageLive() {
-    return !window.FW_DEMO && !window.FWX_DEMO && /^https?:$/.test(window.location.protocol);
+    return !(window.fwDemoActive?.() || window.FW_DEMO || window.FWX_DEMO) && /^https?:$/.test(window.location.protocol);
   }
 

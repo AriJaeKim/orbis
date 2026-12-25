@@ -34,7 +34,7 @@ if (window.location?.search && new URLSearchParams(window.location.search).getAl
 window.fwLivePath = "/v1/live";
 window.fwCustomProvidersPath = "/v1/providers/custom";
 function fwDemoActive() {
-  return document.documentElement?.dataset?.fwDemoMode === "true";
+  return document.documentElement?.dataset?.fwDemoMode === "true" || window.FW_DEMO === true;
 }
 function fwSyntheticSnapshot(data) {
   return data?.demo_mode === true || data?.status?.demo_mode === true || data?.synthetic === true;
@@ -7295,7 +7295,7 @@ html[data-mode="default"] .fw-inline-traces.is-active {
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
 
   // The string renderer cannot attach private thumbnail handlers until the
